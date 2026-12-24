@@ -127,6 +127,8 @@ RAISING_CALLS = {
     ("math", "log10"): ["ValueError"],
     ("math", "acos"): ["ValueError"],
     ("math", "asin"): ["ValueError"],
+    ("os", "mkdir"): ["OSError"],
+    ("os", "makedirs"): ["OSError"],
 }
 # Methods known to raise, by name, on any receiver: file and path access.
 RAISING_METHODS = {
@@ -139,6 +141,29 @@ RAISING_METHODS = {
     "rename": ["OSError"],
     "iterdir": ["OSError"],
 }
+# Standard calls that call a function given to them, before they return or
+# while what they return is read: its position (None: only by keyword) and
+# its keyword. Not `defaultdict(int)`, which gives `int` nothing to read,
+# nor `add_argument(type=int)`, whose errors argparse takes.
+CALLERS = {
+    (None, "map"): (0, None),
+    (None, "filter"): (0, None),
+    (None, "sorted"): (None, "key"),
+    (None, "min"): (None, "key"),
+    (None, "max"): (None, "key"),
+    ("functools", "cmp_to_key"): (0, "mycmp"),
+    ("functools", "reduce"): (0, None),
+    ("itertools", "accumulate"): (1, "func"),
+    ("itertools", "dropwhile"): (0, None),
+    ("itertools", "filterfalse"): (0, None),
+    ("itertools", "groupby"): (1, "key"),
+    ("itertools", "starmap"): (0, None),
+    ("itertools", "takewhile"): (0, None),
+    ("re", "sub"): (1, "repl"),
+    ("re", "subn"): (1, "repl"),
+}
+# The same for methods, on any receiver: a compiled pattern's, a list's.
+CALLER_METHODS = {"sub": (0, "repl"), "subn": (0, "repl"), "sort": (None, "key")}
 # File operations no runtime function does in v1 (the runtime changes
 # files only with open(p, "w"/"a"/"x"), Path.write_text and Path.mkdir):
 # marked unsupported with this construct, and convert stops before any
@@ -180,6 +205,8 @@ def surrogate_in(node):
 
 
 REGEX_SEARCH_USES = {"search", "match"}
+# How `regex_difference`'s reasons for such a `$` start.
+REGEX_DOLLAR = "$ without MULTILINE"
 
 # Stands for the text of a `re.escape(...)` part when a pattern is checked
 # (a private-use character no pattern needs): a run of plain characters of
@@ -618,6 +645,202 @@ def regex_difference(text, flags, use="other"):
     if why is None and helper and end_string:
         why = "$ without MULTILINE next to \\Z"
     return why, helper and why is None
+
+
+# Issue #182: a pattern with a `$` that is not MULTILINE written for the
+# runtime's `py::pattern::Pattern`, which gives Python's own match for it in
+# every method. The methods, and those that look for one match after another.
+PATTERN_METHODS = {"search", "match", "fullmatch", "findall", "finditer", "split", "sub", "subn"}
+PATTERN_REPEATED = {"findall", "finditer", "split", "sub", "subn"}
+# Characters written as they are in a translated pattern, outside and inside
+# a class; every other one is escaped or given by its number.
+REGEX_PLAIN = set(string.ascii_letters + string.digits + " _:,;=/@%!'<>")
+# A Python category as a class of the regex crate: (of `str` patterns, with
+# re.ASCII). `[\s\x1c-\x1f]`: `str.isspace` counts four separators the
+# crate's `\s` (White_Space) does not; `\w` is `str.isalnum` or `_`, without
+# the marks the crate's `\w` counts.
+REGEX_CATEGORIES = {
+    "CATEGORY_DIGIT": (r"\p{Nd}", "[0-9]"),
+    "CATEGORY_NOT_DIGIT": (r"\P{Nd}", "[^0-9]"),
+    "CATEGORY_SPACE": (r"[\s\x1c-\x1f]", r"[\t-\r ]"),
+    "CATEGORY_NOT_SPACE": (r"[^\s\x1c-\x1f]", r"[^\t-\r ]"),
+    "CATEGORY_WORD": (r"[\p{L}\p{N}_]", "[0-9A-Za-z_]"),
+    "CATEGORY_NOT_WORD": (r"[^\p{L}\p{N}_]", "[^0-9A-Za-z_]"),
+}
+every_character = []
+
+
+class NotCarried(Exception):
+    """Why a pattern cannot be written for `py::pattern::Pattern`."""
+
+
+def regex_character(code):
+    """The character of number `code` in a translated pattern."""
+    if 0xD800 <= code <= 0xDFFF:
+        raise NotCarried("a surrogate")
+    char = chr(code)
+    if char in REGEX_PLAIN:
+        return char
+    # The backslash by its number: `\b` in a translated pattern is then
+    # always a word boundary (the runtime looks for it).
+    if 32 < code < 127 and char not in "\\\"":
+        return "\\" + char
+    return "\\x{%x}" % code
+
+
+def regex_cases(ranges, flags):
+    """The ranges of every character that matches one of `ranges` without
+    regard to case, as CPython itself decides: with re.IGNORECASE its `i`
+    also matches `ı` and `İ`, which the regex crate's does not."""
+    if not every_character:
+        every_character.append("".join(map(chr, itertools.chain(range(0xD800), range(0xE000, 0x110000)))))
+    inside = "".join("\\U%08x-\\U%08x" % pair for pair in ranges)
+    found = []
+    for char in re.compile(f"[{inside}]", re.I | flags & re.A).findall(every_character[0]):
+        code = ord(char)
+        if found and found[-1][1] == (0xD7FF if code == 0xE000 else code - 1):
+            found[-1][1] = code
+        else:
+            found.append([code, code])
+    return [tuple(pair) for pair in found]
+
+
+def carried_regex(text, flags):
+    """Pattern `text`, which has a `$` that is not MULTILINE, written for
+    `py::pattern::Pattern`, as (pattern, group names with their numbers,
+    whether it can be looked for again and again). Raises NotCarried where
+    that would not be Python's match.
+
+    The runtime changes every newline of the text but a final one into a
+    NUL: `(?m:$)` then matches at the end and before that final newline, as
+    Python's `$` does, and nowhere else. (Not NUL as the crate's line
+    terminator instead: its reverse search, in regex-automata 0.4.19, takes
+    a newline for the end of a line all the same.) So here a class takes in
+    NUL when it matches a newline, and leaves it out when it does not (the
+    runtime stops on a text with a NUL of its own). Every character class
+    is written out, also what re.IGNORECASE adds, so no flag of the crate
+    decides one.
+
+    Both match the first way through the pattern that fits, trying a
+    repeat's longer (or lazy: shorter) runs and the alternatives in the
+    same order. Not carried, because they may differ there: a repeat of
+    what may be empty, and a group inside a repeat (Python keeps the group
+    of an earlier run in some versions). And `\\B` (Python's does not match
+    in an empty text), a `^` or `$` that is MULTILINE next to one that is
+    not.
+
+    findall, finditer, split and sub go on from an empty match with the
+    next one that is not empty at the same place. After an empty match the
+    runtime goes one character on, which is the same when an empty match
+    is always the last one tried: no lazy repeat, and no alternative that
+    may be empty but the last."""
+    c = REGEX_CONSTANTS
+    try:
+        parsed = REGEX_PARSER.parse(text, flags)
+    except re.error as exc:
+        raise NotCarried(exc.msg) from None
+    types = re.A | re.L | re.U
+    if parsed.state.flags & ~int(re.I | re.M | re.S | re.X | re.A | re.U):
+        raise NotCarried("another flag")
+    categories = {getattr(c, name): pair for name, pair in REGEX_CATEGORIES.items()}
+    newline_in = {getattr(c, n) for n in ("CATEGORY_SPACE", "CATEGORY_NOT_DIGIT", "CATEGORY_NOT_WORD")}
+    nul_in = {getattr(c, n) for n in ("CATEGORY_NOT_SPACE", "CATEGORY_NOT_DIGIT", "CATEGORY_NOT_WORD")}
+    groups = [0]
+    last_tried = [True]
+
+    def one(ranges, kinds, negate, state):
+        """A class of `ranges` and categories `kinds` for one character."""
+        if state & re.I and ranges:
+            ranges = regex_cases(ranges, state)
+        newline, nul = ((any(a <= code <= b for a, b in ranges) or any(k in of for k in kinds)) != negate
+                        for code, of in ((10, newline_in), (0, nul_in)))
+        if not negate and not kinds and len(ranges) == 1 and ranges[0][0] == ranges[0][1] and not (newline or nul):
+            return regex_character(ranges[0][0])
+        parts = [regex_character(a) if a == b else f"{regex_character(a)}-{regex_character(b)}" for a, b in ranges]
+        parts += [categories[k][bool(state & re.A)] for k in kinds]
+        whole = parts[0] if kinds and len(parts) == 1 and not negate else f"[{'^' if negate else ''}{''.join(parts)}]"
+        if newline and not nul:
+            return f"[{whole}\\x{{0}}]"
+        if nul and not newline:
+            return f"[{whole}--\\x{{0}}]"
+        return whole
+
+    def alternatives(av, state):
+        if any(alt.getwidth()[0] == 0 for alt in av[1][:-1]):
+            last_tried[0] = False
+        return "|".join(write(alt, state) for alt in av[1])
+
+    def write(items, state):
+        out = []
+        for op, av in items:
+            if op == c.LITERAL:
+                out.append(one([(av, av)], [], False, state))
+            elif op == c.NOT_LITERAL:
+                out.append(one([(av, av)], [], True, state))
+            elif op == c.ANY:
+                out.append("(?s:.)" if state & re.S else r"[^\n\x{0}]")
+            elif op == c.IN:
+                ranges, kinds, negate = [], [], False
+                for each, value in av:
+                    if each == c.NEGATE:
+                        negate = True
+                    elif each == c.LITERAL:
+                        ranges.append((value, value))
+                    elif each == c.RANGE:
+                        ranges.append(value)
+                    elif each == c.CATEGORY and value in categories:
+                        kinds.append(value)
+                    else:
+                        raise NotCarried("a class the rules do not know")
+                out.append(one(ranges, kinds, negate, state))
+            elif op == c.AT:
+                if av in (c.AT_BEGINNING, c.AT_END) and state & re.M:
+                    raise NotCarried("a MULTILINE ^ or $")
+                if av == c.AT_NON_BOUNDARY:
+                    raise NotCarried(r"\B")
+                written = {
+                    c.AT_BEGINNING: r"\A", c.AT_BEGINNING_STRING: r"\A", c.AT_END: "(?m:$)", c.AT_END_STRING: r"\z",
+                    c.AT_BOUNDARY: r"(?-u:\b)" if state & re.A else r"\b",
+                }.get(av)
+                if written is None:
+                    raise NotCarried("a place the rules do not know")
+                out.append(written)
+            elif op == c.SUBPATTERN:
+                group, add, delete, sub = av
+                inner = ((state & ~types if add & types else state) | add) & ~delete
+                if group is not None:
+                    groups[0] += 1
+                    if group != groups[0]:
+                        raise NotCarried("groups out of order")
+                # The alternatives of a group need no group of their own.
+                body = alternatives(sub[0][1], inner) if len(sub) == 1 and sub[0][0] == c.BRANCH else write(sub, inner)
+                out.append(f"({'' if group is not None else '?:'}{body})")
+            elif op == c.BRANCH:
+                out.append(f"(?:{alternatives(av, state)})")
+            elif op in (c.MAX_REPEAT, c.MIN_REPEAT):
+                least, most, sub = av
+                if sub.getwidth()[0] == 0 or most == 0:
+                    raise NotCarried("a repeat of what may be empty")
+                before = groups[0]
+                body = write(sub, state)
+                if groups[0] != before and most != 1:
+                    raise NotCarried("a group in a repeat")
+                if op == c.MIN_REPEAT:
+                    last_tried[0] = False
+                count = {(0, c.MAXREPEAT): "*", (1, c.MAXREPEAT): "+", (0, 1): "?"}.get((least, most))
+                if count is None:
+                    count = "{%s}" % (least if least == most else f"{least}," if most == c.MAXREPEAT else f"{least},{most}")
+                single = len(sub) == 1 and sub[0][0] in (c.LITERAL, c.NOT_LITERAL, c.ANY, c.IN)
+                out.append(f"{body if single else f'(?:{body})'}{count}{'?' if op == c.MIN_REPEAT else ''}")
+            else:
+                raise NotCarried(str(op).lower().replace("_", " "))
+        return "".join(out)
+
+    written = write(parsed, parsed.state.flags)
+    names = sorted(parsed.state.groupdict.items(), key=lambda item: item[1])
+    return written, names, last_tried[0] or parsed.getwidth()[0] > 0
+
+
 PATH_CHANGES_OUTSIDE_V1 = {
     "unlink", "rmdir", "rename", "replace", "touch", "write_bytes", "symlink_to", "hardlink_to", "chmod", "lchmod",
 }
@@ -628,9 +851,6 @@ STD_CHANGES_OUTSIDE_V1 = {
         # Process-wide state and raw descriptors (issue #21): the runtime
         # takes a mode per call instead.
         "umask", "open",
-        # `os` keeps the path as written in its errors (`'a//b/'`), where
-        # `Path.mkdir` reports it normalized (`'a/b'`) (issue #29).
-        "mkdir", "makedirs",
     )
 } | {
     ("shutil", name) for name in (
@@ -713,6 +933,10 @@ IMPLICIT_CLASS_METHODS = {"__new__", "__init_subclass__", "__class_getitem__"}
 # project that reads it nowhere. Not `__name__`, which an enum's and a named
 # tuple's repr read too.
 CLASS_DESCRIPTIONS = {"__module__": (), "__qualname__": ("dataclass",), "__doc__": ("getdoc",)}
+# Bases that give a class no attribute of their own (`class_states`), and
+# built-in classes a project class may derive from.
+PLAIN_BASES = {"ABC", "Generic", "Protocol"}
+LIBRARY_BASES = {"dict", "list", "set", "frozenset", "tuple", "str", "int", "float"}
 NAMESPACE_WRITES = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
 DYNAMIC_DUNDERS = {"__getattr__", "__getattribute__", "__setattr__", "__delattr__", "__slots__", "__class_getitem__"}
 
@@ -778,6 +1002,8 @@ def file_operation_outside_v1(call, scope, is_path):
     found = scope.dotted(func)
     if found and found[0] == "std" and ((found[1], found[2]) in STD_CHANGES_OUTSIDE_V1 or found[1] == "tempfile"):
         return f"{found[1]}.{found[2]}"
+    if found and found[0] == "std" and found[1] == "os" and found[2] in OS_FOLDER_CALLS and folder_mode_of(call, found[2]) is None:
+        return f"os.{found[2]}"
     opens = (found == ("builtin", None, "open") or found == ("std", "io", "open")
              or (isinstance(func, ast.Attribute) and func.attr == "open" and is_path(func.value)))
     # `opener` is `open`'s 8th parameter, also given by position
@@ -788,6 +1014,26 @@ def file_operation_outside_v1(call, scope, is_path):
     if opens and any(not (isinstance(v, ast.Constant) and v.value is None) for v in given):
         return "open with opener"
     return None
+
+
+# The parameters of `os.mkdir` and `os.makedirs` the runtime's
+# `py::folders` has (issue #182), by position; not `dir_fd`.
+OS_FOLDER_CALLS = {"mkdir": ["path", "mode"], "makedirs": ["name", "mode", "exist_ok"]}
+
+
+def folder_mode_of(call, name):
+    """The mode argument of a call of `os.mkdir` or `os.makedirs`, "none"
+    when it gives none, or None when the call has an argument the runtime
+    does not take or that cannot be seen (`*`, `**`, `dir_fd`)."""
+    names = OS_FOLDER_CALLS[name]
+    if len(call.args) > len(names) or any(isinstance(a, ast.Starred) for a in call.args):
+        return None
+    given = dict(zip(names, call.args))
+    for k in call.keywords:
+        if k.arg not in names or k.arg in given:
+            return None
+        given[k.arg] = k.value
+    return given.get("mode", "none") if names[0] in given else None
 
 
 COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
@@ -974,12 +1220,36 @@ def module_int_constants(tree, outside=frozenset()):
 
 
 def folder_modes(tree, outside=frozenset()):
-    """The `file_modes` records of a module: every `x.mkdir(...)` call in
-    it, with `bound` where every value of its mode is known. `outside` as
-    in module_int_constants."""
+    """The `file_modes` records of a module: every `x.mkdir(...)`,
+    `os.mkdir(...)` and `os.makedirs(...)` call in it, with `bound` where
+    every value of its mode is known. `outside` as in
+    module_int_constants."""
     constants = module_int_constants(tree, outside)
     records = []
+    # What the module's imports, wherever they stand, call `os` and its two
+    # functions (issue #182).
+    modules, functions = set(), {}
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(a.asname or "os" for a in node.names if a.name == "os" or a.name.startswith("os.") and not a.asname)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os" and not node.level:
+            functions.update((a.asname or a.name, a.name) for a in node.names if a.name in OS_FOLDER_CALLS)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = functions.get(func.id) if isinstance(func, ast.Name) else (
+                func.attr if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in modules else None)
+            if name in OS_FOLDER_CALLS:
+                mode = folder_mode_of(node, name)
+                given = mode if isinstance(mode, ast.AST) else None
+                record = {"call": f"os.{name}", "line": node.lineno, "mode": None,
+                          "options": None if given is None else " ".join(ast.unparse(given).split())[:120]}
+                bound = None if mode is None else PATH_MKDIR_DEFAULT if given is None else mode_bound(given, constants)
+                if bound is not None:
+                    # The parents `makedirs` makes get the default.
+                    record["bound"] = bound | PATH_MKDIR_DEFAULT if name == "makedirs" else bound
+                records.append(record)
+                continue
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "mkdir"):
             continue
         mode = parents = None
@@ -1039,6 +1309,10 @@ class Program:
         # regex_difference verdicts by (text, flags, use) (review of #65).
         self.helper_recorded = set()
         self.differences = {}
+        # Issue #182: the patterns the rules write (`carry`), and what
+        # `carried_regex` gave per (text, flags).
+        self.patterns = {}
+        self.translated = {}
         self.notes = []
         self.modules = {}
         # file -> names the module binds only to a pathlib.Path.
@@ -1163,7 +1437,9 @@ class Program:
             for text in texts:
                 why, helper = self.difference(text, value, use)
                 if why:
-                    self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
+                    why = self.carry(rel, call, texts, value, why, {name: [call.lineno]})
+                    if why:
+                        self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
                     return
                 if helper:
                     self.regex_helper_calls.add((rel, call.lineno))
@@ -1175,32 +1451,114 @@ class Program:
         # The uses come grouped by method, and a pattern is judged once per
         # method, not once per use: n class attributes of one name would
         # otherwise judge n patterns against n uses each (review of #65).
-        uses = None
-        for text in texts:
-            why, _ = self.difference(text, value, "other")
-            if not why:
-                continue
-            if self.difference(text, value, "search")[0] and self.difference(text, value, "fullmatch")[0]:
-                # No use could take it (lookaround, a `$` a pattern follows).
-                self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile)")
-                return
-            if uses is None:
-                uses = self.compiled_uses(rel, call)
-            if uses is None:
-                self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile, uses not followed)")
-                return
-            key, by_method = uses
-            for method, lines in by_method.items():
-                use = "search" if method in REGEX_SEARCH_USES else "fullmatch" if method == "fullmatch" else "other"
+        found = [why for why in (self.difference(text, value, "other")[0] for text in texts) if why]
+        if not found:
+            return
+        # Where no use could take it (lookaround), they are not looked for.
+        only = [why for why in found if not why.startswith(REGEX_DOLLAR)]
+        if only:
+            self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {only[0]} (re.compile)")
+            return
+        uses = self.compiled_uses(rel, call)
+        if uses is None:
+            self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {found[0]} (re.compile, uses not followed)")
+            return
+        key, by_method = uses
+        helped = []
+        for method, lines in by_method.items():
+            use = "search" if method in REGEX_SEARCH_USES else "fullmatch" if method == "fullmatch" else "other"
+            for text in texts:
                 why, helper = self.difference(text, value, use)
                 if why:
-                    self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile used by .{method})")
+                    # Issue #182: one method `py::re` cannot serve: the
+                    # rules write the pattern, for all its uses.
+                    why = self.carry(rel, call, texts, value, why, by_method)
+                    if why:
+                        self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile used by .{method})")
                     return
                 # The lines of one name's uses are recorded once, however
                 # many patterns of that name need the helper.
                 if helper and (key, method) not in self.helper_recorded:
-                    self.helper_recorded.add((key, method))
-                    self.regex_helper_calls.update((rel, line) for line in lines)
+                    helped.append((method, lines))
+        for method, lines in helped:
+            self.helper_recorded.add((key, method))
+            self.regex_helper_calls.update((rel, line) for line in lines)
+
+    def carry(self, rel, call, texts, flags, why, uses):
+        """Issue #182: takes the pattern of `re` call `call` (`why`: what
+        keeps the regex crate and `py::re` from it) as one the rules write,
+        a `py::pattern::Pattern` whose methods give Python's own results,
+        and returns None; or why it cannot be one: it is not one text, the
+        reason is no `$`, `carried_regex` refuses it, or a method of `uses`
+        ({method: [line, ...]}) is not one of the type's."""
+        if not why.startswith(REGEX_DOLLAR) or len(texts) != 1 or ESCAPE_MARK in texts[0]:
+            return why
+        if not PATTERN_METHODS.issuperset(uses):
+            return why
+        at = (rel, call.lineno, call.col_offset)
+        if at in self.patterns:
+            return None
+        # With every `$` MULTILINE, what else the crate lacks is left.
+        other = self.difference(texts[0], flags | re.M, "other")[0]
+        if other and not other.startswith(REGEX_DOLLAR):
+            return other
+        key = (texts[0], flags)
+        if key not in self.translated:
+            try:
+                self.translated[key] = carried_regex(*key)
+            except NotCarried as exc:
+                self.translated[key] = str(exc)
+        got = self.translated[key]
+        if isinstance(got, str):
+            return f"{why}, with {got}"
+        rust, names, repeats = got
+        if not repeats and not PATTERN_REPEATED.isdisjoint(uses):
+            return f"{why}, in a pattern that may match no text before a longer one"
+        # What the pattern is bound to: a constant of the module, an
+        # attribute of a class, or a name (or nothing) in other code.
+        stmt = self.parents(rel).get(id(call))
+        owner = self.parents(rel).get(id(stmt))
+        name = None
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is call:
+            target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
+            name = target.id if isinstance(target, ast.Name) else None
+        # The uses of a class attribute are found by its name alone: with
+        # two classes that have one, they could be of either pattern.
+        if name is not None and isinstance(owner, ast.ClassDef) and (
+                self.class_names_bound(rel).get(name) != 1 or self.parents(rel).get(id(owner)) is not self.trees[rel]):
+            return why
+        entry = {
+            "file": rel,
+            "line": call.lineno,
+            "source": ast.unparse(call),
+            "rust": rust,
+            "groups": [list(pair) for pair in names],
+            "repeats": repeats,
+            "uses": sorted({line for lines in uses.values() for line in lines}),
+        }
+        if name is not None:
+            entry["name"] = name
+            if isinstance(owner, ast.Module):
+                entry["constant"] = True
+            elif isinstance(owner, ast.ClassDef):
+                entry["class"] = owner.name
+        self.patterns[at] = entry
+        return None
+
+    def class_names_bound(self, rel):
+        """How many class bodies of module `rel` bind each name, counted
+        once per module."""
+        cache = self.__dict__.setdefault("_class_names_bound", {})
+        if rel not in cache:
+            counts = {}
+            for node in ast.walk(self.trees[rel]):
+                if isinstance(node, ast.ClassDef):
+                    names = {bound_name(n) for stmt in node.body if not isinstance(stmt, SCOPE_KINDS) for n in ast.walk(stmt)}
+                    names |= {stmt.name for stmt in node.body if isinstance(stmt, SCOPE_KINDS)}
+                    for name in names:
+                        counts[name] = counts.get(name, 0) + 1
+            cache[rel] = counts
+        return cache[rel]
 
     def difference(self, text, flags, use):
         """`regex_difference`, judged once per (text, flags, use): the same
@@ -1500,7 +1858,7 @@ class Program:
         plain = (len(call.args) == 1 and not isinstance(call.args[0], ast.Starred) and not call.keywords) or (
             not call.args and [k.arg for k in call.keywords] == ["string"]
         )
-        if attr.attr in REGEX_SEARCH_USES | {"fullmatch"} and not plain:
+        if attr.attr in REGEX_SEARCH_USES | {"fullmatch", "findall", "finditer"} and not plain:
             return (f"{attr.attr} with pos or endpos", call)
         return (attr.attr, call)
 
@@ -2616,8 +2974,14 @@ class Extractor:
 
         Issue #120: `setattr(Config, "MODE", 5)` and `delattr` count as the
         store they are, and `globals()["MODE"] = 5` as one to a module
-        constant."""
+        constant.
+
+        Issue #182: the stores to class attributes are only collected here
+        (`class_sets`); `class_states` keeps the attributes whose every
+        store it knows as state and marks the others."""
         program = self.program
+        self.class_sets = []
+        self.set_outside = []
         by_module = program.by_module
         packages = set()
         for name in by_module:
@@ -2785,7 +3149,7 @@ class Extractor:
                     name = given.value if isinstance(given, ast.Constant) else None
                 if name in CLASS_DESCRIPTIONS and not program.reads_description(name):
                     why = f"class {name} set (nothing in the project reads it)"
-                program.mark_unsupported(rel, node, why)
+                self.class_sets.append((rel, node, why))
 
             for node in ast.walk(tree):
                 if sets_globals(node):
@@ -2984,6 +3348,9 @@ class Extractor:
                         if file:
                             program.rebound_outside.setdefault(file, set()).add(part)
                             found.append((file, part))
+                            # `app.settings.X = 1` sets the last name only.
+                            if i == len(parts) - 1:
+                                self.set_outside.append((file, part))
                 elif (isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
                         and id(node) not in bases):
                     found_chain = chain(node)
@@ -3019,6 +3386,342 @@ class Extractor:
                     else:
                         program.mark_unsupported(rel, node, "project module used as a value (its constants could change where the rules cannot see)")
         return found
+
+    def class_states(self, scopes):
+        """Issue #182: the attributes of project classes that the rules
+        keep as state of the class's module: marks their fields `mutated`
+        and lists the other stores to a class attribute (`class_sets`) as
+        unsupported. Runs after the modules are read (hints need their
+        imports).
+
+        A class attribute is one value that `C.count += 1` changes for
+        every reader (`C.count`, `self.count`, `cls.count`, a subclass's
+        `count`) as long as nothing gives a subclass or an object a `count`
+        of its own. So `count` of class C is kept only when every store to
+        an attribute of that name in the project is known: `C.count` where
+        the name is the class itself (its own module's, or imported), or
+        `cls.count` in a classmethod, `self.__class__.count` and
+        `type(self).count` in a method, of C when no project class derives
+        from C; or `self.count` in a class that shares no base or subclass
+        with C, which is that object's own. And only when no class above or
+        below C binds the name, nothing reaches attributes by a name chosen
+        at run time, C has no decorator or keyword that may change it, and
+        the rules can write the first value: a number, text or bool, whose
+        type every store keeps, or an empty list, dict or set whose hint
+        says what is in it (also when nothing stores it anew: it is there
+        to be filled). Any other store stops the conversion as before."""
+        program = self.program
+        states, stores = self.kept_states(scopes)
+        for key, names in states.items():
+            for field in program.classes[key]["fields"]:
+                if field["name"] in names:
+                    field["ty"], field["initializer"] = names[field["name"]]
+                    field["is_static"] = field["mutated"] = True
+        for rel, node, why in self.class_sets:
+            if id(node) not in stores:
+                program.mark_unsupported(rel, node, why)
+
+    def kept_states(self, scopes):
+        """The attributes `class_states` keeps, as {(file, class): {name:
+        (type, first value as written)}}, and the ids of the nodes of the
+        stores that change one."""
+        program = self.program
+        if any(program.attribute_index(rel)[2] for rel in program.files):
+            return {}, set()
+        # The names `setattr(x, "count", ..)` and `delattr` give.
+        texts = set()
+        for rel in program.files:
+            for node in ast.walk(program.trees[rel]):
+                if attribute_set_of(node) is not None:
+                    texts.update(a.value for a in node.args[1:2] if isinstance(a, ast.Constant))
+        classes, bases, below, by_node = {}, {}, {}, {}
+        for rel in program.files:
+            for node in ast.walk(program.trees[rel]):
+                if isinstance(node, ast.ClassDef):
+                    top = program.parents(rel).get(id(node)) is program.trees[rel]
+                    key = (rel, node.name) if top and program.module_bindings(rel).get(node.name) == 1 else (rel, node)
+                    classes[key] = (rel, node)
+                    by_node[id(node)] = key
+                    bases[key] = [self.class_at(rel, base) for base in node.bases]
+        for key, above in bases.items():
+            for base in above:
+                if base is None or isinstance(base, tuple):
+                    below.setdefault(base, []).append(key)
+
+        def reached(start, edges):
+            seen, pending = set(), [start]
+            while pending:
+                for each in edges.get(pending.pop(), ()):
+                    if not isinstance(each, str) and each not in seen:
+                        seen.add(each)
+                        pending.append(each)
+            return seen
+
+        # A base the rules do not know (None) may be any project class.
+        unknown = below.get(None, [])
+        related, derived = {}, {}
+        for key in classes:
+            derived[key] = reached(key, below).union(*({each} | reached(each, below) for each in unknown))
+            related[key] = derived[key] | reached(key, bases) | {key}  # with None for a base not known
+
+        def names_bound(node):
+            return [name for stmt in node.body for name in (
+                [stmt.name] if isinstance(stmt, SCOPE_KINDS) else [bound_name(n) for n in ast.walk(stmt)]) if name]
+
+        found = {}
+        for key, (rel, node) in classes.items():
+            if (not isinstance(key[1], str) or node.keywords or None in related[key]
+                    or any(decorator_name(d) not in ("dataclass", "total_ordering") for d in node.decorator_list)
+                    or any(base == "library class" for base in bases[key])):
+                continue
+            bound = names_bound(node)
+            for stmt in node.body:
+                target = (stmt.targets[0] if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                          else stmt.target if isinstance(stmt, ast.AnnAssign) and stmt.value is not None else None)
+                if not isinstance(target, ast.Name) or bound.count(target.id) != 1 or target.id in texts:
+                    continue
+                if target.id.startswith("__") and target.id.endswith("__"):
+                    continue
+                if isinstance(stmt, ast.AnnAssign) and "ClassVar" not in ast.unparse(stmt.annotation) and node.decorator_list:
+                    continue  # a dataclass's field
+                kind = self.state_type(stmt, scopes[rel])  # (type, first value)
+                if kind is not None:
+                    found.setdefault(target.id, {})[key] = kind
+        bound_in = {}
+        for key, (_, node) in classes.items():
+            for name in found.keys() & set(names_bound(node)):
+                bound_in.setdefault(name, set()).add(key)
+
+        states, stores = {}, set()
+        for name, owners in found.items():
+            changed, kept = {}, True
+            for rel in program.files:
+                for node in program.attribute_index(rel)[0].get(name, []):
+                    if name.startswith("__") and not any(
+                            isinstance(key[1], str) and key[0] == rel and spans(classes[key][1], node) for key in owners):
+                        kept = False  # its real name goes by the class around it
+                    if isinstance(node.ctx, ast.Load):
+                        continue
+                    owner = self.state_owner(rel, node, by_node, derived)
+                    if owner in owners and self.keeps_type(rel, node, owners[owner][0]):
+                        changed.setdefault(owner, []).append(node)
+                    elif not (isinstance(owner, tuple) and owner[0] == "object"
+                              and not any(owner[1] in related[key] for key in owners)):
+                        kept = False
+            for key, kind in owners.items():
+                if (kept and not bound_in[name] & (related[key] - {key})
+                        and (key in changed or kind[0]["kind"] in ("array", "map", "set"))):
+                    states.setdefault(key, {})[name] = kind
+                    stores.update(id(node) for node in changed.get(key, ()))
+        return states, stores
+
+    def class_at(self, rel, node):
+        """The project class (file, name) expression `node` names, "other"
+        for `object`, `ABC`, `Generic` and `Protocol`, "library class" for
+        another class of Python's, or None when this does not know."""
+        program = self.program
+        if isinstance(node, ast.Subscript):
+            node = node.value
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            # `abc.ABC` after `import abc`.
+            if program.module_bindings(rel).get(node.value.id) == 1 and any(
+                    isinstance(stmt, ast.Import) and (a.asname or a.name) == node.value.id and program.resolve_module(a.name, rel, 0) is None
+                    for stmt in program.trees[rel].body if isinstance(stmt, ast.Import) for a in stmt.names):
+                return "other" if node.attr in PLAIN_BASES else "library class"
+            return None
+        if not isinstance(node, ast.Name) or not program.global_at(rel, node, node.id):
+            return None
+        return self.class_of_name(rel, node.id)
+
+    def class_of_name(self, rel, name, depth=0):
+        """`class_at` for global `name` of module `rel`."""
+        program = self.program
+        count = program.module_bindings(rel).get(name, 0)
+        if count == 0:
+            return "other" if name == "object" else "library class" if name in BUILTIN_EXCEPTIONS or name in LIBRARY_BASES else None
+        if count != 1 or depth > 8:
+            return None
+        for stmt in program.trees[rel].body:
+            if isinstance(stmt, ast.ClassDef) and stmt.name == name:
+                return rel, name
+            if isinstance(stmt, ast.ImportFrom):
+                for a in stmt.names:
+                    if (a.asname or a.name) == name:
+                        source = program.resolve_module(stmt.module, rel, stmt.level)
+                        if source:
+                            return self.class_of_name(source, a.name, depth + 1)
+                        if stmt.level:
+                            return None
+                        return "other" if a.name in PLAIN_BASES else "library class"
+        return None
+
+    def state_owner(self, rel, node, by_node, derived):
+        """Whose attribute the store to attribute `node` changes: a project
+        class's key, ("object", the key of the class) for a `self.x`, or
+        None when this does not know."""
+        program = self.program
+        parent = program.parents(rel).get(id(node))
+        if not (isinstance(parent, ast.Assign) and any(t is node for t in parent.targets)
+                or isinstance(parent, (ast.AugAssign, ast.AnnAssign)) and parent.target is node and parent.value is not None):
+            return None
+        target = node.value
+        around = [each for each, _, _ in program.around(rel, node)]
+        method = around[1] if len(around) == 2 else None
+        inside = None
+        if isinstance(method, ast.FunctionDef) and isinstance(around[0], ast.ClassDef):
+            key = by_node[id(around[0])]
+            first = [a.arg for a in method.args.posonlyargs + method.args.args][:1]
+            if first and not program.names_in(rel, method)[0].get(first[0], 0):
+                inside = first[0]
+        decorators = [decorator_name(d) for d in method.decorator_list] if inside else []
+        by_class = inside is not None and (decorators == ["classmethod"] or not decorators and method.name in IMPLICIT_CLASS_METHODS)
+        by_object = inside is not None and not by_class and all(d in ("property", "setter", "cache") for d in decorators)
+        if isinstance(target, ast.Name):
+            if target.id == inside and by_class:
+                return key if not derived[key] else None
+            if target.id == inside and by_object:
+                return "object", key
+            found = self.class_at(rel, target)
+            return found if isinstance(found, tuple) else None
+        if by_object and objects_class(target):
+            of = target.args[0] if isinstance(target, ast.Call) else target.value
+            if isinstance(of, ast.Name) and of.id == inside and not derived[key] and not program.module_bindings(rel).get("type"):
+                return key
+        return None
+
+    def state_type(self, stmt, scope):
+        """The type of the class attribute statement `stmt` binds and its
+        first value as written, when the rules can write that value and
+        every value it holds: a number, text (as JSON) or bool, or an empty
+        list, dict or set of those by its hint. Else None."""
+        value = json_literal(literal_of(stmt.value))
+        kind = {bool: "boolean", int: "int", float: "float", str: "string"}.get(type(value))
+        if kind == "int" and not -(2 ** 63) <= value < 2 ** 63:
+            return None
+        hint = TypeReader(self.program, scope).read(stmt.annotation) if isinstance(stmt, ast.AnnAssign) else None
+        if kind is not None:
+            written = json.dumps(value, ensure_ascii=False) if kind == "string" else ast.unparse(stmt.value)
+            return ({"kind": kind}, written) if hint is None or hint == {"kind": kind} or is_unknown(hint) else None
+        empty = {"[]": "array", "list()": "array", "{}": "map", "dict()": "map", "set()": "set"}.get(ast.unparse(stmt.value))
+
+        def held(ty):
+            return (ty.get("kind") in ("int", "float", "string", "boolean") or ty.get("kind") == "array" and held(ty["element"])
+                    or ty.get("kind") == "map" and ty["key"].get("kind") in ("int", "string") and held(ty["value"]))
+
+        if empty is None or hint is None or hint.get("kind") != empty:
+            return None
+        holds = hint["element"].get("kind") in ("int", "string") if empty == "set" else held(hint)
+        return (hint, ast.unparse(stmt.value)) if holds else None
+
+    def keeps_type(self, rel, node, kind):
+        """Whether the store to attribute `node` leaves a value of type
+        `kind` there."""
+        stmt = self.program.parents(rel)[id(node)]
+        if kind["kind"] in ("array", "map", "set"):
+            return isinstance(stmt, ast.Assign) and ast.unparse(stmt.value) in {
+                "array": ("[]", "list()"), "map": ("{}", "dict()"), "set": ("set()",)}[kind["kind"]]
+        given = self.simple_kind(rel, stmt.value, lambda e: isinstance(e, ast.Attribute) and e.attr == node.attr, kind["kind"])
+        if isinstance(stmt, ast.AugAssign):
+            given = binary_kind(stmt.op, kind["kind"], given)
+        return given == kind["kind"]
+
+    def simple_kind(self, rel, value, reads_own, own):
+        """The kind of expression `value` when it is plain that it is a
+        number, text or bool: a literal, a call to `len`, `int`, `float` or
+        `str`, a parameter with such a hint, what `reads_own` says is the
+        value stored to (whose kind is `own`), or `+ - * // % /` of those;
+        "null" for `None`. Else None."""
+        program = self.program
+        if reads_own(value):
+            return own
+        if isinstance(value, ast.Constant) and value.value is None:
+            return "null"
+        literal = literal_of(value)
+        if literal is not None:
+            return {bool: "boolean", int: "int", float: "float", str: "string"}.get(type(literal))
+        if isinstance(value, ast.JoinedStr):
+            return "string"
+        if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.Not):
+            return "boolean"
+        if isinstance(value, ast.BinOp):
+            sides = [self.simple_kind(rel, side, reads_own, own) for side in (value.left, value.right)]
+            return binary_kind(value.op, *sides)
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            named = value.func.id
+            if program.module_bindings(rel).get(named) or program.bound_here_at(rel, value.func, named):
+                return None
+            return {"len": "int", "int": "int", "float": "float", "str": "string"}.get(named)
+        if isinstance(value, ast.Name):
+            inner = [each for each, _, _ in program.around(rel, value)][-1:]
+            if inner and isinstance(inner[0], (ast.FunctionDef, ast.AsyncFunctionDef)) and not program.names_in(rel, inner[0])[0].get(value.id):
+                args = inner[0].args
+                for a in args.posonlyargs + args.args + args.kwonlyargs:
+                    if a.arg == value.id and isinstance(a.annotation, ast.Name):
+                        return {"int": "int", "float": "float", "str": "string", "bool": "boolean"}.get(a.annotation.id)
+        return None
+
+    def loosen_globals(self):
+        """Issue #182: a module variable's first value gives its type
+        (`total = 0` is an int), and the rules write its state with it. One
+        that code plainly gives another type (`global total; total +=
+        price` with `price: float`, `name = None` after `name = ""`) has no
+        type of its own: the model then writes the function that gives the
+        first value, and the state takes the type of that."""
+        program = self.program
+        for rel in program.files:
+            changed = {}
+            for node in ast.walk(program.trees[rel]):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and program.module_bindings(rel).get(node.id, 0) > 1:
+                    changed.setdefault(node.id, []).append(node)
+            for name, nodes in changed.items():
+                item = program.consts.get((rel, name))
+                if item is None or item["literal"] is None or item["ty"].get("kind") not in ("int", "float", "string", "boolean"):
+                    continue
+                own = item["ty"]["kind"]
+                for node in nodes:
+                    stmt = program.parents(rel).get(id(node))
+                    if (not isinstance(stmt, (ast.Assign, ast.AugAssign)) or node is stmt.value
+                            or not program.global_at(rel, node, name)):
+                        continue
+                    given = self.simple_kind(
+                        rel, stmt.value, lambda e: isinstance(e, ast.Name) and e.id == name and program.global_at(rel, e, name), own)
+                    if isinstance(stmt, ast.AugAssign):
+                        given = binary_kind(stmt.op, own, given)
+                    if given is not None and given != own:
+                        item["ty"] = dict(UNKNOWN)
+
+    def mark_copied_globals(self):
+        """Issue #182: `from state import total` at the top of a module
+        copies the value `total` has when the import runs. A function of
+        state.py that sets it later (`global total`), or another module
+        that does (`state.total = 5`, `set_outside`), does not change the copy,
+        while the rules keep one value for both: such an import stops the
+        conversion. A name only changed in place (`total.append(1)`) is one
+        object on both sides and passes."""
+        program = self.program
+        later = {}
+        for rel, name in self.set_outside:
+            later.setdefault(rel, set()).add(name)
+        for rel in program.files:
+            stack = list(program.tables[rel].get_children())
+            while stack:
+                table = stack.pop()
+                if table.get_type() == "function":
+                    later.setdefault(rel, set()).update(
+                        each.get_name() for each in table.get_symbols() if each.is_declared_global() and each.is_assigned())
+                stack.extend(table.get_children())
+        for rel in program.files:
+            for node in ast.walk(program.trees[rel]):
+                if not isinstance(node, ast.ImportFrom):
+                    continue
+                source = program.resolve_module(node.module, rel, node.level)
+                names = later.get(source, set())
+                if any(a.name == "*" for a in node.names):
+                    copied = sorted(name for name in names if not name.startswith("_"))
+                else:
+                    copied = [a.name for a in node.names if a.name in names]
+                if copied and not any(isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef)) for each, _, _ in program.around(rel, node)):
+                    program.mark_unsupported(rel, node, f"module variable imported by name and set later ({', '.join(copied)})")
 
     def mark_outside_rebinds(self, found):
         """A constant another module rebinds is not a `const` (the rules
@@ -4254,6 +4957,28 @@ class Analyzer:
             return RAISING_CALLS.get((found[1], found[2]))
         return None
 
+    def function_given(self, call):
+        """The call of the function that `call` is given and calls itself
+        (`map(int, words)`, `sorted(rows, key=rank)`, `re.sub(p, shout,
+        text)`), whose errors come out of `call`; None when it is given
+        none by name. A lambda is read where it stands. It gets arguments
+        that nobody knows: `int()` without any is a 0 that never fails."""
+        found = self.scope.dotted(call.func)
+        if found and found[0] in ("std", "builtin"):
+            place = CALLERS.get((found[1], found[2]))
+        else:
+            place = CALLER_METHODS.get(call.func.attr) if isinstance(call.func, ast.Attribute) else None
+        if place is None:
+            return None
+        position, keyword = place
+        given = [k.value for k in call.keywords if k.arg == keyword and keyword]
+        if position is not None and position < len(call.args):
+            given.append(call.args[position])
+        if not given or not isinstance(given[0], (ast.Name, ast.Attribute)):
+            return None
+        unknown = ast.Starred(value=given[0], ctx=ast.Load())
+        return ast.copy_location(ast.Call(func=given[0], args=[unknown], keywords=[]), given[0])
+
     def exception_name(self, node):
         """The class a `raise X(...)` or `except X` names."""
         if isinstance(node, ast.Call):
@@ -4450,20 +5175,14 @@ class Analyzer:
             if isinstance(func, ast.Name) or isinstance(func, ast.Attribute) and not isinstance(func.value, ast.Name):
                 pass
             return
-        if isinstance(func, ast.Attribute) and self.class_of(func.value) is None and self.unknown_receiver(func.value):
-            # A receiver of unknown class: any project method of this name
-            # may be the one called. A `Result` too many is safer than one
-            # missing, which the model could not add.
-            for key in self.methods_named(func.attr):
-                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+        self.outside_call(node, handlers, line)
+        given = self.function_given(node)
+        if given is not None and self.callee(given) is not None:
+            self.call(given, handlers, line)
+        elif given is not None:
+            self.outside_call(given, handlers, line)
         self.file_operation(node, func)
-        raised = self.std_call(node)
-        if raised:
-            label = ast.unparse(func)
-            unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
         if isinstance(func, ast.Attribute):
-            if func.attr in RAISING_METHODS:
-                unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
             if func.attr in MUTATING_METHODS:
                 self.changed(self.value(func.value))
             found = self.scope.dotted(func)
@@ -4473,6 +5192,25 @@ class Analyzer:
             return
         if isinstance(func, ast.Name) and func.id == "setattr":
             return
+
+    def outside_call(self, node, handlers, line):
+        """Notes what a call can raise that goes to no project function
+        this analysis can name: a standard call, or a method on a receiver
+        of unknown class."""
+        unit = self.unit
+        func = node.func
+        if isinstance(func, ast.Attribute) and self.class_of(func.value) is None and self.unknown_receiver(func.value):
+            # A receiver of unknown class: any project method of this name
+            # may be the one called. A `Result` too many is safer than one
+            # missing, which the model could not add.
+            for key in self.methods_named(func.attr):
+                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+        raised = self.std_call(node)
+        if raised:
+            label = ast.unparse(func)
+            unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
+        elif isinstance(func, ast.Attribute) and func.attr in RAISING_METHODS:
+            unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
 
 
 # ---------------------------------------------------------------- function values
@@ -5775,6 +6513,17 @@ class ObservedReader(TypeReader):
         return {"kind": "other", "text": ast.unparse(node)}
 
 
+def binary_kind(op, left, right):
+    """The kind of `left op right` for the kinds "int", "float" and
+    "string", or None."""
+    kinds = {left, right}
+    if kinds == {"string"}:
+        return "string" if isinstance(op, ast.Add) else None
+    if not kinds <= {"int", "float"} or not isinstance(op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+        return None
+    return "float" if "float" in kinds or isinstance(op, ast.Div) else "int"
+
+
 def is_unknown(ty):
     return ty.get("kind") in ("unknown", "any")
 
@@ -6419,6 +7168,15 @@ def main(argv):
     extractor.mark_outside_rebinds(rebinds)
     for item, value, scope, types in program.inferred:
         item["ty"] = extractor.infer(value, scope, types)
+    extractor.class_states(scopes)
+    extractor.mark_copied_globals()
+    extractor.loosen_globals()
+    # A pattern of a class body is a static of the module (issue #182).
+    for pattern in program.patterns.values():
+        if "class" in pattern:
+            item = program.classes.get((pattern["file"], pattern["class"]))
+            if item is not None:
+                item["fields"] = [f for f in item["fields"] if f["name"] != pattern["name"]]
     extractor.link_errors()
     extractor.analyze(scopes, modules)
     extractor.fixpoints()
@@ -6444,6 +7202,8 @@ def main(argv):
         out["notes"] = program.notes
     if program.regex_helper_calls:
         out["regex_helper_calls"] = [{"file": f, "line": n} for f, n in sorted(program.regex_helper_calls)]
+    if program.patterns:
+        out["regex_patterns"] = [program.patterns[at] for at in sorted(program.patterns)]
     if float_sums:
         out["float_sums"] = float_sums
     sys.stdout.write(json_text(out) + "\n")

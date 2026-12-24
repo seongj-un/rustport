@@ -60,6 +60,11 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// Python: the patterns with a `$` that is not MULTILINE that the
+    /// rules write as a static of their module (issue #182), sorted by
+    /// file and place. Their calls are in no `regex_helper_calls`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regex_patterns: Vec<RegexPattern>,
     /// Python: the calls of the built-in `sum` whose items are not known
     /// to be all ints. CPython adds floats there with a correction, which
     /// only `py::sum` does (issue #188).
@@ -69,6 +74,37 @@ pub struct Program {
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+}
+
+/// Python: a pattern the frontend translated for the runtime's
+/// `py::pattern::Pattern`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegexPattern {
+    pub file: String,
+    /// The line of the `re` call that holds the pattern.
+    pub line: u32,
+    /// The name the call is assigned to (a module constant, a class
+    /// attribute, a local); `None` for one used where it is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `name` is a module constant ([`Item::Const`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub constant: bool,
+    /// `name` is an attribute of this class (not among its `fields`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// The call, `re.compile('^\\d+$')`.
+    pub source: String,
+    /// The pattern for the regex crate, to run on the text with a NUL for
+    /// every newline but a final one.
+    pub rust: String,
+    /// The names of its named groups and their numbers.
+    pub groups: Vec<(String, u32)>,
+    /// Whether `findall`, `finditer`, `split` and `sub` are exact.
+    pub repeats: bool,
+    /// The lines of the calls that use it.
+    pub uses: Vec<u32>,
 }
 
 /// A line of a source file.
@@ -270,6 +306,11 @@ pub struct Interface {
     /// fields).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
+    /// Go: a package variable may hold values of the interface (`var
+    /// registry = map[string]Handler{..}`), so they are shared handles in
+    /// Rust (issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -325,6 +366,12 @@ pub struct ClassField {
     pub private: bool,
     /// The initializer as written (`= 0` gives `0`).
     pub initializer: Option<String>,
+    /// Python: a class attribute the program changes, all of whose stores
+    /// the frontend knows (issue #182): state of the class's module, not a
+    /// constant. Its `initializer` is a number, `True`, `False`, a JSON
+    /// string or an empty container.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mutated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,6 +390,12 @@ pub struct Method {
     /// `classmethod`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
+    /// Go: a call may change what other holders of the receiver see:
+    /// anything a pointer receiver points at, or what the copy a value
+    /// receiver gets still shares (a map's entries); a use the frontend
+    /// does not know counts (issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes_receiver: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -399,6 +452,17 @@ pub struct Function {
     /// next to an error), so the caller owns the value and `*T` is `T`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub returns_fresh: bool,
+    /// Go: the function returns a value of a [`Interface::shared`]
+    /// interface with no error beside it, and some return may give nil
+    /// (`h := registry[name]; return h`), which a handle cannot say
+    /// (issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_be_nil: bool,
+    /// Go: a call may reach a method of a value package variables hold in
+    /// a [`Interface::shared`] interface, through any chain of calls (a
+    /// command that lists the registry it is in; issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reentrant: bool,
 }
 
 /// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call
@@ -821,6 +885,12 @@ pub const MODULE_USED_AS_VALUE: &str = "project module used as a value";
 
 /// The same for Python's `globals()["MODE"] = 5`.
 pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
+
+/// The same for a Python name another module imports (`from state import
+/// total`, a copy) and code sets later (`global total` in a function of
+/// state.py, `state.total = 5`): the rules' state is one value for both
+/// (issue #182).
+pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and set later";
 
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
