@@ -2864,7 +2864,7 @@ fn the_recorded_c_conversion_replays_and_passes_every_case() {
     );
     assert_eq!(report["c2rust_references"], 0, "{report_text}");
     // Issue #35 (Cassandra): the real conversion also keeps the frontend's
-    // notes, in the report and on stdout (`qsort` is not stable).
+    // notes, in the report and on stdout (what `qsort` keeps).
     let notes: Vec<&str> = report["frontend_notes"]
         .as_array()
         .map(|a| a.iter().filter_map(|n| n.as_str()).collect())

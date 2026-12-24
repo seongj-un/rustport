@@ -102,7 +102,10 @@ fn wordstat_reads_into_modules_structs_and_functions() {
     assert_eq!(program.entry.as_deref(), Some("main.c"));
     assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
     assert!(
-        program.notes.iter().any(|n| n.contains("qsort")),
+        program
+            .notes
+            .iter()
+            .any(|n| n.contains("같은 값끼리 원래 순서를 지키고")),
         "{:?}",
         program.notes
     );
