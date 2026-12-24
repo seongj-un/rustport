@@ -101,7 +101,35 @@
               "source": "constructor(private value: number) {}"
             }
           },
-          "methods": [],
+          "methods": [
+            {
+              "function": {
+                "name": "size",
+                "exported": false,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "number"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 23,
+                    "column": 3,
+                    "end_line": 25
+                  },
+                  "source": "get size(): number {\n    return this.value;\n  }"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false,
+              "accessor": "get"
+            }
+          ],
           "snippet": {
             "span": {
               "line": 20,
@@ -179,13 +207,6 @@
       "column": 15,
       "construct": "constructor parameter property",
       "excerpt": "private value: number"
-    },
-    {
-      "file": "odd.ts",
-      "line": 23,
-      "column": 3,
-      "construct": "accessor",
-      "excerpt": "get size(): number {"
     },
     {
       "file": "odd.ts",
