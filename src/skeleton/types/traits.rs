@@ -595,7 +595,7 @@ fn trait_comment(rust: &str, interface: &ir::Interface, objects: &ir::ClassObjec
     );
     if is_mutable(interface, objects) {
         format!(
-            "{head}/// A value is `Rc<std::cell::RefCell<dyn {rust}>>`, made with\n/// `Rc::new(std::cell::RefCell::new(object))`; `Rc::clone` gives the same\n/// object, never a copy. Use it with `.borrow()`, or `.borrow_mut()` for\n/// `&mut self`, one call at a time.\n"
+            "{head}/// A value is `Rc<std::cell::RefCell<dyn {rust}>>`, made with\n/// `Rc::new(std::cell::RefCell::new(object))`; `Rc::clone` gives the same\n/// object, never a copy. Use it with `.borrow()`, or `.borrow_mut()` for\n/// `&mut self`, one call at a time. Compute its arguments in a `let` before\n/// it: they may use the same object.\n"
         )
     } else {
         format!(

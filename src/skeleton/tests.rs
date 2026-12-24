@@ -4038,6 +4038,11 @@ fn a_property_of_a_trait_is_a_field_or_a_getter() {
                 };
                 assert!(header.contains(value), "{value}\n{header}");
                 assert_eq!(
+                    header.contains("Compute its arguments in a `let` before"),
+                    !changed.is_empty(),
+                    "{header}"
+                );
+                assert_eq!(
                     s.slots.last().unwrap().signature.as_deref(),
                     Some("pub fn run(a: &dyn Step)")
                 );
