@@ -276,8 +276,9 @@ fn shapes_skeleton_follows_the_c_rules() {
         "pub fn area(mut r: &Rect) -> i64 {\n    todo!()\n}",
         "pub fn r#move(mut p: &mut Point, mut dx: i32) {",
         "pub fn sum(mut v: &[i32], mut n: usize) -> i32 {",
-        // A changed global is the model's (shared state).
-        "pub fn MOVES() {",
+        // A changed global starts at its C value (issue #181).
+        "pub static MOVES_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(MOVES());",
+        "pub fn MOVES() -> i32 {\n    0\n}",
         // Issue #28: `int *a, int n` changes the elements.
         "pub fn reverse(mut a: &mut [i32], mut n: i32) {",
         // `'\xe9'` (clang: -23) is the byte 0xE9.
@@ -719,7 +720,7 @@ fn program_of(source: &str) -> Program {
 /// Issue #160: `typedef enum {...} status;` is the enum `status`, as
 /// `typedef struct {...} point;` is the struct `point`; a second name is an
 /// alias of it. An unnamed enum no typedef names directly makes no type,
-/// and the typedef after it keeps its own.
+/// only constants (issue #181), and the typedef after it keeps its own.
 #[test]
 fn an_unnamed_enum_takes_the_name_of_its_typedef() {
     let program = program_of(
@@ -762,7 +763,6 @@ int main(void) { return check(OK) == BAD ? LIMIT : 0; }
             ("lamp", vec![0, 1]),
             ("size", vec![0, 1]),
             ("unit", vec![0, 1]),
-            ("twice", vec![1, 1]),
         ]
     );
 
@@ -778,66 +778,21 @@ int main(void) { return check(OK) == BAD ? LIMIT : 0; }
         "pub fn flip(mut l: Lamp) -> Lamp {",
         "pub fn big(mut s: Size) -> i32 {",
         "pub fn to_cm(mut u: UnitT) -> UnitT {",
+        "pub const LIMIT: i32 = 3;",
+        "pub const Y: i32 = 1;",
+        "pub type Pair = [u32; 2];",
+        "pub type Twice = u32;",
+        "pub fn both(mut t: Twice) -> i32 {",
     ] {
         assert!(code.contains(want), "{want}\n---\n{code}");
     }
-    // What stays the model's, and the function it takes with it.
+    // What stays the model's.
     assert_eq!(
         skeleton.notes,
         [
-            "main.c: twice (Rust Twice)는 모델이 정합니다: 값이 겹치거나 비어 있거나 i64를 넘는 enum",
             "main.c: lamp_list (Rust LampList)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(lamp *)",
-            "main.c: pair (Rust Pair)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(unnamed enum at ./main.c:8:9[2])",
-            "main.c: both의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 t(twice): 모델이 정하는 타입 Twice(C twice)를 가리킵니다",
         ]
     );
-}
-
-/// PR #174 review: an enum whose values the program combines as bits is the
-/// model's: a Rust enum has no `READ | WRITE`. Any other is a Rust enum.
-#[test]
-fn an_enum_whose_values_are_combined_is_left_to_the_model() {
-    // `@` numbers the names. Its declaration, what a function does with it,
-    // and whether the values are combined.
-    let perm = "typedef enum { R@ = 1, W@ = 2, X@ = 4 } perm@;";
-    let mode = "enum perm@ { R@ = 1 << 0, W@ = 1 << 1 };";
-    let cases = [
-        (perm, "return R@ | W@;", true),
-        (perm, "perm@ p = 0; p |= n; return p;", true),
-        (perm, "perm@ p = n; return p & 1;", true),
-        (perm, "return n & W@;", true),
-        (perm, "return n & ~(X@);", true),
-        (perm, "return n ^ (n ? R@ : 0);", true),
-        (perm, "return (int)R@ | n;", true),
-        (mode, "return R@ | W@;", true),
-        (mode, "enum perm@ m = R@; return m & 1;", true),
-        // Compared, counted, shifted by, or combined after a comparison.
-        (perm, "perm@ p = R@; return p == R@ || p == W@;", false),
-        (perm, "return (n == R@) | (n == W@);", false),
-        (perm, "return W@ + 1 + (1 << R@);", false),
-        (mode, "enum perm@ m = n ? R@ : W@; return m;", false),
-    ];
-    let mut source = String::new();
-    for (i, (declared, used, _)) in cases.iter().enumerate() {
-        let n = i.to_string();
-        source.push_str(&format!(
-            "{}\nint use{i}(int n) {{ {} }}\n",
-            declared.replace('@', &n),
-            used.replace('@', &n)
-        ));
-    }
-    source.push_str("int main(void) { return use0(1); }\n");
-    let skeleton = skeleton::generate(&program_of(&source), "flags");
-    let code = &skeleton.render_alone().files["src/main_c.rs"];
-    for (i, (declared, used, combined)) in cases.iter().enumerate() {
-        let shown = format!("{i}: {declared} {used}\n{:#?}\n{code}", skeleton.notes);
-        let enumerated = code.contains(&format!("pub enum Perm{i} {{"));
-        assert_eq!(enumerated, !combined, "{shown}");
-        let note = format!(
-            "main.c: perm{i} (Rust Perm{i})는 모델이 정합니다: 값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum: Rust enum에는 합친 값이 없습니다"
-        );
-        assert_eq!(skeleton.notes.contains(&note), *combined, "{shown}");
-    }
 }
 
 /// PR #174 review: a C type named like one of Rust's hid it: `Option` in
@@ -884,9 +839,10 @@ int main(int argc, char **argv) { vec v = {1, 2}; string s = {"a"}; return len(v
 }
 
 /// PR #174 review: a value past an `i64` took the one after the constant
-/// before it (`B = 6`), and so did any that is no `int`.
+/// before it (`B = 6`), and so did any that is no `int`. The first enum is
+/// an integer, which holds them (issue #181).
 #[test]
-fn an_enum_value_is_the_one_c_gives_or_none() {
+fn an_enum_value_is_the_one_c_gives() {
     let program = program_of(
         "typedef enum { A = 5, B = 0xFFFFFFFFFFFFFFFFull, C = 0x8000000000000000ull, D = 7, E } past;
 typedef enum { F = 5, G = 3000000000, H, I = -1 } wide;
@@ -895,37 +851,23 @@ wide next(wide w) { return w == F ? G : w; }
 int main(void) { return last(A) == A && next(F) == G; }
 ",
     );
-    let values: Vec<Vec<Option<i64>>> = module(&program, "main.c")
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Enum(e) => Some(
-                e.members
-                    .iter()
-                    .map(|m| m.value.as_ref().and_then(|v| v.as_i64()))
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        values,
-        [
-            vec![Some(5), None, None, Some(7), Some(8)],
-            vec![Some(5), Some(3000000000), Some(3000000001), Some(-1)],
-        ]
-    );
     let skeleton = skeleton::generate(&program, "wide");
     let code = &skeleton.render_alone().files["src/main_c.rs"];
-    assert!(!code.contains("pub enum Past"), "{code}");
-    assert!(code.contains("#[repr(i64)]\npub enum Wide {"), "{code}");
-    assert!(
-        skeleton.notes.iter().any(|n| n.starts_with(
-            "main.c: past (Rust Past)는 모델이 정합니다: 값이 겹치거나 비어 있거나 i64를 넘는 enum"
-        )),
-        "{:#?}",
-        skeleton.notes
-    );
+    for want in [
+        "pub type Past = u64;\n",
+        "pub const A: u64 = 5;\n",
+        "pub const B: u64 = 18446744073709551615;\n",
+        "pub const C: u64 = 9223372036854775808;\n",
+        "pub const E: u64 = 8;\n",
+        "#[repr(i64)]\npub enum Wide {",
+        "    F = 5,\n",
+        "    G = 3000000000,\n",
+        "    H = 3000000001,\n",
+        "    I = -1,\n",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    assert_eq!(skeleton.notes, Vec::<String>::new());
 }
 
 /// Issue #160: a table of string literals the program only reads is a
@@ -935,6 +877,8 @@ int main(void) { return last(A) == A && next(F) == G; }
 #[test]
 fn string_tables_are_constants_unless_the_program_may_change_them() {
     const CHANGED: &str = "코드가 바꾸거나 바꿀 수 있는 포인터로 넘기는 문자열 표";
+    // Rows have a Rust type of their own: a thread-local (issue #181).
+    const ROWS: &str = "pub fn";
     const NO_LITERALS: &str = "문자열 리터럴과 NULL로만 된 표가 아니거나, 문자열 안에 NUL이나 UTF-8이 아닌 바이트가 있거나, 너무 큰 표";
     let two = "&[&[u8]] = &[\n    b\"a\",\n    b\"bc\",\n]";
     let rows = "&[[u8; 3]] = &[\n    *b\"a\\x00\\x00\",\n    *b\"bcd\",\n]";
@@ -1015,22 +959,22 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
         (plain, "qsort(@, 2, sizeof *@, by_text);", Err(CHANGED)),
         (plain, "memcpy(@, out, sizeof @);", Err(CHANGED)),
         // The pointer `strchr` and the like return is into the table.
-        (grid, "char *b = strchr(@[1], 'b'); *b = 'x';", Err(CHANGED)),
+        (grid, "char *b = strchr(@[1], 'b'); *b = 'x';", Err(ROWS)),
         (
             grid,
             "char *end; strtol(@[1], &end, 10); *end = 'x';",
-            Err(CHANGED),
+            Err(ROWS),
         ),
         (
             grid,
             "char *end; strtod(@[0], &end); *end = 'x';",
-            Err(CHANGED),
+            Err(ROWS),
         ),
         (grid, "printf(\"%ld\", strtol(@[1], NULL, 10));", Ok(rows)),
         (
             grid,
             "char *b = memchr(@, 'b', sizeof @); *b = 'x';",
-            Err(CHANGED),
+            Err(ROWS),
         ),
         (
             plain,
@@ -1056,11 +1000,11 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
             "puts(@[0]);",
             Err(CHANGED),
         ),
-        (grid, "@[0][0] = 'x';", Err(CHANGED)),
-        (grid, "snprintf(@[0], 3, \"%s\", @[1]);", Err(CHANGED)),
-        (grid, "sprintf(@[0], \"x\");", Err(CHANGED)),
-        (grid, "strcpy(@[0], \"x\");", Err(CHANGED)),
-        (grid, "char *row = @[0]; row[0] = 'x';", Err(CHANGED)),
+        (grid, "@[0][0] = 'x';", Err(ROWS)),
+        (grid, "snprintf(@[0], 3, \"%s\", @[1]);", Err(ROWS)),
+        (grid, "sprintf(@[0], \"x\");", Err(ROWS)),
+        (grid, "strcpy(@[0], \"x\");", Err(ROWS)),
+        (grid, "char *row = @[0]; row[0] = 'x';", Err(ROWS)),
         // A pointer to other data, a NUL inside, a byte that is no UTF-8.
         (
             "static const char *const @[] = {\"a\", other};",
@@ -1089,11 +1033,7 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
             "@[0] = out;",
             Err("바뀌는 전역 변수"),
         ),
-        (
-            "static char @[2][3];",
-            "@[0][0] = 'x';",
-            Err("바뀌는 전역 변수"),
-        ),
+        ("static char @[2][3];", "@[0][0] = 'x';", Err(ROWS)),
         (
             "static int *@[2] = {0};",
             "puts(@[0] ? \"a\" : \"b\");",
@@ -1102,12 +1042,12 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
         (
             "static const char *const @[1][2] = {{\"a\", \"b\"}};",
             "puts(@[0][0]);",
-            Err("리터럴이 아닌 초기값"),
+            Err("규칙이 정하지 못하는 타입의 초기값"),
         ),
         (
             "static const struct { const char *name; } @[] = {{\"a\"}};",
             "puts(@[0].name);",
-            Err("리터럴이 아닌 초기값"),
+            Err("규칙이 정하지 못하는 타입의 초기값"),
         ),
     ];
     let mut source = String::from(
@@ -1138,6 +1078,11 @@ static int by_text(const void *a, const void *b) { return strcmp(*(char *const *
                 assert!(slot.is_none(), "{shown}");
                 let want = format!("\npub const T{i}: {value};\n");
                 assert!(code.contains(&want), "{shown}\n{want}\n---\n{code}");
+            }
+            Err(ROWS) => {
+                let signature = slot.and_then(|s| s.signature.as_deref());
+                let want = format!("pub fn T{i}() -> [[u8; 3]; 2]");
+                assert_eq!(signature, Some(want.as_str()), "{shown}");
             }
             Err(why) => {
                 let given = slot.and_then(|s| s.unmapped.as_deref()).unwrap_or("");
@@ -1240,9 +1185,815 @@ fn the_notes_say_why_the_model_writes_a_signature() {
     assert_eq!(
         skeleton.notes,
         [
-            "shapes.c: 전역 변수 moves의 타입과 초기값은 모델이 정합니다: 바뀌는 전역 변수(int)",
             "shapes.c: upper의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 s(char *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
             "shapes.c: peek의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 p(const int *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
         ]
     );
+}
+
+/// Issue #181: the constants of an enum without a name are constants of the
+/// type C gives them: `int`, or the enum's own type for all of them when a
+/// value goes past `int`.
+#[test]
+fn constants_of_an_unnamed_enum_keep_their_c_type_and_value() {
+    let program = program_of(
+        "enum { MAX = 100, NEXT, HALF = MAX / 2, LETTER = 'x', MINUS = -5 };
+enum { TOP = 0x80000000, AFTER };
+enum { DEEP = -3000000000, ZERO = 0 };
+enum { ALL = 0xFFFFFFFFFFFFFFFF, SINGLE = 1 };
+enum { ON, OFF } lamp = OFF;
+struct token { enum { NUM = 7, OP } kind; enum { NONE = -1 } *next; struct { enum { IN } deep; } in; };
+struct plain { enum { NO, YES } answer; };
+static int items[MAX];
+int main(void) {
+    enum { LOCAL = 3 };
+    struct plain p = {YES};
+    return items[LOCAL] + lamp + p.answer + (int)sizeof(struct token);
+}
+",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let skeleton = skeleton::generate(&program, "constants");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "\n/// C `MAX`.\npub const MAX: i32 = 100;\n",
+        "\npub const NEXT: i32 = 101;\n",
+        "\npub const HALF: i32 = 50;\n",
+        "\npub const LETTER: i32 = 120;\n",
+        "\npub const MINUS: i32 = -5;\n",
+        "\npub const TOP: u32 = 2147483648;\n",
+        "\npub const AFTER: u32 = 2147483649;\n",
+        "\npub const DEEP: i64 = -3000000000;\n",
+        "\npub const ZERO: i64 = 0;\n",
+        "\npub const ALL: u64 = 18446744073709551615;\n",
+        "\npub const SINGLE: u64 = 1;\n",
+        "\npub const OFF: i32 = 1;\n",
+        "\npub const NUM: i32 = 7;\n",
+        "\npub const OP: i32 = 8;\n",
+        "\npub const NONE: i32 = -1;\n",
+        "\npub const IN: i32 = 0;\n",
+        // The variable and the field are the enum's integer.
+        "\npub const LAMP: u32 = 1;\n",
+        "pub struct Plain {\n    pub answer: u32,\n}",
+        "\npub const ITEMS: [i32; 100] = [0; 100];\n",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    assert!(!code.contains("LOCAL"), "{code}");
+}
+
+/// Issue #181: one value past `int` gives every constant of its enum the
+/// enum's type, as GCC 13 and clang 20 do. clang 18 prints `int` for the
+/// others, and computed `ONE - 2` as -1. The values are what GCC 14 prints.
+#[test]
+fn the_type_of_an_enum_constant_does_not_depend_on_the_clang() {
+    let program = program_of(
+        "enum { TOP = 0x80000000, ONE = 1, TWO };
+enum { NOT_ONE = ~ONE, LEAST = TOP - 0x7fffffff };
+enum { LOW = -1, HIGH = 0x80000000, BELOW = LOW - 1 };
+enum { PLAIN = 5, LESS = PLAIN - 6 };
+enum level : unsigned char { QUIET = 1, LOUD = 1 };
+static const long minus = ONE - 2;
+static const int narrow = ONE - 2;
+static const long cast = (int)ONE - 2;
+static const long negated = -ONE;
+static const long flipped = ~TWO;
+static const long halved = (ONE - 2) / 2;
+static const long signed_wide = LOW + 0u;
+static const double real = ONE - 2;
+static const unsigned both = ONE | TOP;
+static const long shifted = ONE << 31;
+static const long by_one = 1 << ONE;
+static const long widened = 1L - TWO;
+static const long usual = PLAIN - 6;
+static const long letter = (char)ONE - 'c';
+int main(void) {
+    return minus + narrow + cast + negated + flipped + halved + signed_wide + real + both + shifted
+        + by_one + widened + usual + letter + LOUD + NOT_ONE + LEAST + HIGH + BELOW + LESS > 0;
+}
+",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let skeleton = skeleton::generate(&program, "types");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const TOP: u32 = 2147483648;",
+        "pub const ONE: u32 = 1;",
+        "pub const TWO: u32 = 2;",
+        "pub const NOT_ONE: u32 = 4294967294;",
+        "pub const LEAST: u32 = 1;",
+        "pub const LOW: i64 = -1;",
+        "pub const HIGH: i64 = 2147483648;",
+        // Within its enum `LOW` is still an `int`.
+        "pub const BELOW: i64 = -2;",
+        "pub const PLAIN: i32 = 5;",
+        "pub const LESS: i32 = -1;",
+        "pub type Level = u8;",
+        "pub const QUIET: u8 = 1;",
+        "pub const MINUS: i64 = 4294967295;",
+        "pub const NARROW: i32 = -1;",
+        "pub const CAST: i64 = -1;",
+        "pub const NEGATED: i64 = 4294967295;",
+        "pub const FLIPPED: i64 = 4294967293;",
+        "pub const HALVED: i64 = 2147483647;",
+        "pub const SIGNED_WIDE: i64 = -1;",
+        "pub const REAL: f64 = 4294967295.0;",
+        "pub const BOTH: u32 = 2147483649;",
+        "pub const SHIFTED: i64 = 2147483648;",
+        "pub const BY_ONE: i64 = 2;",
+        "pub const WIDENED: i64 = -1;",
+        "pub const USUAL: i64 = -1;",
+        "pub const LETTER: i64 = -98;",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    // An older compiler has them as `int`: said once for each such enum.
+    let said: Vec<&str> = program
+        .notes
+        .iter()
+        .filter_map(|note| note.split_once("의 타입은 ").map(|(named, _)| named))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "main.c: enum 상수 LEAST",
+            "main.c: enum 상수 LOW",
+            "main.c: enum 상수 ONE",
+        ],
+        "{:#?}",
+        program.notes
+    );
+}
+
+/// Issue #181: a name is the one its own file declares: a `struct entry`, a
+/// typedef struct, or a typedef enum of another `.c` file is another type.
+#[test]
+fn two_files_may_declare_a_type_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "shared.h",
+            "struct list;
+struct list *start(void);
+typedef struct { int both; } common;
+int run(int n);
+",
+        ),
+        (
+            "a.c",
+            "#include \"shared.h\"
+typedef enum { OK, BAD } status;
+struct entry { int id; double cost; };
+typedef struct { int x; } point;
+struct list { int head; };
+static status check(int n) { return n > 3 ? BAD : OK; }
+static double cost(struct entry e) { return e.cost * e.id; }
+static int px(point p) { return p.x; }
+static int both(common c) { return c.both; }
+int run(int n) { struct entry e = {n, 1.5}; point p = {n}; common c = {1}; return check(n) + (int)cost(e) + px(p) + both(c); }
+",
+        ),
+        (
+            "main.c",
+            "#include \"shared.h\"
+typedef enum { LOW = 1, HIGH } status;
+struct entry { char name[4]; int n; };
+typedef struct { double y; int z; } point;
+static status level(int n) { return n > 3 ? HIGH : LOW; }
+static int count(const struct entry *e) { return e->n; }
+static double py(point p) { return p.y + p.z; }
+static int both(common c) { return c.both; }
+int main(void) { struct entry e = {\"b\", 7}; point p = {0.5, 2}; common c = {2}; return run(1) + level(5) + count(&e) + (int)py(p) + both(c); }
+",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "twice");
+    let files = skeleton.render_alone().files;
+    let (a, main) = (&files["src/a.rs"], &files["src/main_c.rs"]);
+    for (code, want) in [
+        (
+            a,
+            "pub enum Status {\n    /// C `OK`.\n    Ok = 0,\n    /// C `BAD`.\n    Bad = 1,\n}",
+        ),
+        (
+            a,
+            "pub struct Entry {\n    pub id: i32,\n    pub cost: f64,\n}",
+        ),
+        (a, "pub struct Point {\n    pub x: i32,\n}"),
+        (a, "fn check(mut n: i32) -> Status {"),
+        (a, "fn cost(mut e: Entry) -> f64 {"),
+        (a, "fn px(mut p: Point) -> i32 {"),
+        (
+            main,
+            "pub enum Status {\n    /// C `LOW`.\n    Low = 1,\n    /// C `HIGH`.\n    High = 2,\n}",
+        ),
+        (
+            main,
+            "pub struct Entry {\n    pub name: [u8; 4],\n    pub n: i32,\n}",
+        ),
+        (
+            main,
+            "pub struct Point {\n    pub y: f64,\n    pub z: i32,\n}",
+        ),
+        (main, "fn level(mut n: i32) -> Status {"),
+        (main, "fn count(mut e: &Entry) -> i32 {"),
+        (main, "fn py(mut p: Point) -> f64 {"),
+        (main, "fn both(mut c: Common) -> i32 {"),
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    // Only what a header shows comes from another module.
+    let uses: Vec<&str> = main
+        .lines()
+        .filter(|l| l.starts_with("use crate::"))
+        .collect();
+    let imported = uses.join("\n");
+    assert!(imported.contains("Common"), "{imported}");
+    for own in ["Status", "Entry", "Point"] {
+        assert!(!imported.contains(own), "{own}\n{imported}");
+    }
+}
+
+/// Issue #181: an enum whose values the program combines as bits, or that
+/// has two names for one value, is the integer it is in C, with its
+/// constants; any other stays a Rust enum.
+#[test]
+fn an_enum_whose_values_are_combined_is_an_integer() {
+    // `@` numbers the names. Its declaration, what a function does with it,
+    // and whether it becomes an integer (of which type).
+    let perm = "typedef enum { R@ = 1, W@ = 2, X@ = 4 } perm@;";
+    let mode = "enum mode@ { T@ = 1 << 0, B@ = 1 << 1 };";
+    let cases: Vec<(&str, &str, Option<&str>)> = vec![
+        (perm, "perm@ p = R@ | W@; return p;", Some("u32")),
+        (perm, "perm@ p = 0; p |= n; return p;", Some("u32")),
+        (perm, "perm@ p = n; return p & 1;", Some("u32")),
+        (
+            perm,
+            "perm@ p = R@, q = W@; return (p & q) == q;",
+            Some("u32"),
+        ),
+        (perm, "return n & W@;", Some("u32")),
+        (perm, "return n & ~(X@);", Some("u32")),
+        (perm, "return n ^ (n ? R@ : 0);", Some("u32")),
+        (perm, "return (int)R@ | n;", Some("u32")),
+        (mode, "return T@ | B@;", Some("u32")),
+        (mode, "enum mode@ m = T@; return m & 1;", Some("u32")),
+        (
+            "typedef enum { A@, B@ = 0 } same@;",
+            "return A@;",
+            Some("u32"),
+        ),
+        (
+            "typedef enum { L@ = -1, M@ = 1 } sign@;",
+            "return L@ | M@;",
+            Some("i32"),
+        ),
+        (
+            "typedef enum { G@ = 4294967296, H@ = 1 } wide@;",
+            "return (G@ | H@) != 0;",
+            Some("u64"),
+        ),
+        // Compared, counted, shifted, indexed with, or combined after a
+        // comparison: one of the values.
+        (perm, "perm@ p = R@; return p == R@ || p == W@;", None),
+        (perm, "return (n == R@) | (n == W@);", None),
+        (perm, "return W@ + 1 + (1 << R@);", None),
+        (perm, "return !R@ && -W@ < n;", None),
+        (mode, "enum mode@ m = n ? T@ : B@; return m;", None),
+    ];
+    let mut source = String::new();
+    for (i, (declared, used, _)) in cases.iter().enumerate() {
+        let n = i.to_string();
+        source.push_str(&format!(
+            "{}\nint use{i}(int n) {{ {} }}\n",
+            declared.replace('@', &n),
+            used.replace('@', &n)
+        ));
+    }
+    source.push_str("int main(void) { return use0(1); }\n");
+    let program = program_of(&source);
+    let skeleton = skeleton::generate(&program, "flags");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for (i, (declared, used, want)) in cases.iter().enumerate() {
+        let shown = format!("{i}: {declared} {used}\n{code}");
+        let name = match declared {
+            d if d.contains("perm@") => "Perm",
+            d if d.contains("mode@") => "Mode",
+            d if d.contains("same@") => "Same",
+            d if d.contains("sign@") => "Sign",
+            _ => "Wide",
+        };
+        assert_eq!(
+            code.contains(&format!("pub enum {name}{i} {{")),
+            want.is_none(),
+            "{shown}"
+        );
+        if let Some(int) = want {
+            assert!(
+                code.contains(&format!("pub type {name}{i} = {int};\n")),
+                "{shown}"
+            );
+        }
+    }
+    for want in [
+        "/// C `enum perm0`, an integer as in C: a Rust enum cannot hold combined or equal values.\npub type Perm0 = u32;\n",
+        "\n/// C `R0`.\npub const R0: i32 = 1;\n",
+        "\npub const X0: i32 = 4;\n",
+        "\npub const B8: i32 = 2;\n",
+        "\npub const A10: i32 = 0;\n",
+        "\npub const B10: i32 = 0;\n",
+        "\npub const L11: i32 = -1;\n",
+        "\npub const G12: u64 = 4294967296;\n",
+        "\npub const H12: u64 = 1;\n",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    assert!(!code.contains("pub const R13:"), "{code}");
+    assert_eq!(skeleton.notes, Vec::<String>::new());
+}
+
+/// Issue #181: clang lists the elements of a partly filled initializer
+/// under another name, and what is called or indexed there was not seen.
+#[test]
+fn a_partly_filled_initializer_is_read_like_a_full_one() {
+    let program = program_of(
+        "#include <stdlib.h>
+#include <time.h>
+static int part(int *p) { int a[4] = {p[0], p[1]}; return a[3]; }
+static int full(int *p) { int a[2] = {p[0], p[1]}; return a[1]; }
+int main(void) {
+    int seed[4] = {rand()};
+    long when[3] = {(long)time(NULL)};
+    int two[2] = {1, 2};
+    return seed[1] + (int)when[1] + part(two) + full(two);
+}
+",
+    );
+    let found: Vec<(&str, u32)> = program
+        .unsupported
+        .iter()
+        .map(|u| {
+            let name = u.construct.rsplit('(').next().unwrap_or("");
+            (name.trim_end_matches(')'), u.line)
+        })
+        .collect();
+    assert_eq!(found, [("rand", 6), ("time", 7)]);
+    assert!(function(&program, "main.c", "full").params[0].indexed);
+    assert!(function(&program, "main.c", "part").params[0].indexed);
+}
+
+/// What the skeleton makes of a global variable.
+enum Global {
+    /// `pub const T: <this>;`
+    Constant(&'static str),
+    /// A thread-local of the type, started with the value.
+    State(&'static str, &'static str),
+    /// The rules give the type, the model the value.
+    Typed(&'static str),
+    /// The model's, for this reason.
+    Model(&'static str),
+}
+
+/// Issue #181: a global whose type the rules can write has it, and starts
+/// with the value literals give; one the program never changes is a
+/// constant.
+#[test]
+fn globals_have_their_c_type_and_first_value() {
+    use Global::{Constant, Model, State, Typed};
+    // `@` is the variable's name. Its declaration, what a function does
+    // with it, and what it becomes.
+    let cases: Vec<(&str, &str, Global)> = vec![
+        // Numbers, computed as C does.
+        ("static int @ = 7;", "use(@);", Constant("i32 = 7")),
+        ("static int @;", "use(@);", Constant("i32 = 0")),
+        ("static int @ = 7;", "@++;", State("i32", "7")),
+        ("static int @;", "@ = 3;", State("i32", "0")),
+        ("int @ = -(3 + 4) * 2 / 3 % 5;", "@--;", State("i32", "-4")),
+        (
+            "static int @ = 1 << 4 | 3;",
+            "use(@);",
+            Constant("i32 = 19"),
+        ),
+        (
+            "static const int @ = LIMIT * 2;",
+            "use(@);",
+            Constant("i32 = 20"),
+        ),
+        ("static unsigned char @ = 0xff;", "@++;", State("u8", "255")),
+        ("static unsigned char @ = 300;", "@++;", State("u8", "44")),
+        ("static char @ = '\\xe9';", "@++;", State("u8", "233")),
+        (
+            "static unsigned int @ = -1;",
+            "@++;",
+            State("u32", "4294967295"),
+        ),
+        (
+            "static unsigned int @ = 0u - 1;",
+            "@++;",
+            State("u32", "4294967295"),
+        ),
+        (
+            "static unsigned long long @ = ~0ull;",
+            "@++;",
+            State("u64", "18446744073709551615"),
+        ),
+        (
+            "static long @ = 1L << 40;",
+            "@++;",
+            State("i64", "1099511627776"),
+        ),
+        ("static size_t @ = 5;", "@++;", State("usize", "5")),
+        ("static double @ = 1;", "@ += 1;", State("f64", "1.0")),
+        (
+            "static double @ = 1.0 / 4;",
+            "@ += 1;",
+            State("f64", "0.25"),
+        ),
+        ("static float @ = 0.1f;", "@ += 1;", State("f32", "0.1")),
+        (
+            "static double @ = 0.1f;",
+            "@ += 1;",
+            State("f64", "0.10000000149011612"),
+        ),
+        ("static bool @ = true;", "@ = 0;", State("bool", "true")),
+        ("static bool @ = 5;", "@ = 0;", State("bool", "true")),
+        (
+            "static level @ = HIGH;",
+            "@ = LOW;",
+            State("Level", "Level::High"),
+        ),
+        ("static level @;", "@ = HIGH;", State("Level", "Level::Low")),
+        // A tentative definition and the one with the value.
+        ("static int @; static int @ = 3;", "@++;", State("i32", "3")),
+        ("static int @ = 3; static int @;", "@++;", State("i32", "3")),
+        // Filled by the reading functions of issue #184.
+        ("static int @ = 7;", "scanf(\"%d\", &@);", State("i32", "7")),
+        (
+            "static char @[8];",
+            "sscanf(\"ab\", \"%7s\", @);",
+            State("[u8; 8]", "[0; 8]"),
+        ),
+        (
+            "static size_t @;",
+            "fscanf(stdin, \"%zu\", &@);",
+            State("usize", "0"),
+        ),
+        // Arrays and structs.
+        (
+            "static int @[4] = {1, 2};",
+            "use(@[0]);",
+            Constant("&[i32] = &[\n    1, 2, 0, 0,\n]"),
+        ),
+        (
+            "static const int @[] = {[2] = 5, [0] = 1};",
+            "use(@[0]);",
+            Constant("&[i32] = &[\n    1, 0, 5,\n]"),
+        ),
+        (
+            "static int @[4] = {1, 2};",
+            "@[0] = 1;",
+            State("[i32; 4]", "[1, 2, 0, 0]"),
+        ),
+        (
+            "static int @[64];",
+            "@[0] = 1;",
+            State("[i32; 64]", "[0; 64]"),
+        ),
+        (
+            "static int @[2][3] = {{1}, {4, 5}};",
+            "@[1][1] = 1;",
+            State("[[i32; 3]; 2]", "[[1, 0, 0], [4, 5, 0]]"),
+        ),
+        (
+            "static double @[2] = {1, .5};",
+            "use((int)@[0]);",
+            Constant("&[f64] = &[\n    1.0, 0.5,\n]"),
+        ),
+        (
+            "static char @[8] = \"ab\";",
+            "@[0] = 'x';",
+            State("[u8; 8]", "*b\"ab\\x00\\x00\\x00\\x00\\x00\\x00\""),
+        ),
+        (
+            "static char @[8];",
+            "@[0] = 'x';",
+            State("[u8; 8]", "[0; 8]"),
+        ),
+        (
+            "static char @[8] = \"\";",
+            "@[0] = 'x';",
+            State("[u8; 8]", "[0; 8]"),
+        ),
+        (
+            "static const job @[] = {{\"a\", 1, HIGH}, {.cost = 2 * 3}};",
+            "use(@[0].cost);",
+            Constant(
+                "&[Job] = &[\n    Job { name: *b\"a\\x00\\x00\\x00\", cost: 1, level: Level::High },\n    Job { name: [0; 4], cost: 6, level: Level::Low },\n]",
+            ),
+        ),
+        (
+            "static const job @ = {\"a\"};",
+            "use(@.cost);",
+            Constant("Job = Job { name: *b\"a\\x00\\x00\\x00\", cost: 0, level: Level::Low }"),
+        ),
+        (
+            "static job @;",
+            "@.cost++;",
+            State("Job", "Job { name: [0; 4], cost: 0, level: Level::Low }"),
+        ),
+        (
+            "static job @[3];",
+            "@[1].cost++;",
+            State(
+                "[Job; 3]",
+                "[Job { name: [0; 4], cost: 0, level: Level::Low }; 3]",
+            ),
+        ),
+        // Rows of characters, not of texts.
+        (
+            "static char @[2][3] = {{' ', 'x'}, {'o'}};",
+            "@[1][1] = 'x';",
+            State("[[u8; 3]; 2]", "[[32, 120, 0], [111, 0, 0]]"),
+        ),
+        (
+            "static const char @[2][3] = {{' ', 'x'}, {'o'}};",
+            "use(@[1][1]);",
+            Constant("&[[u8; 3]] = &[\n    [32, 120, 0],\n    [111, 0, 0],\n]"),
+        ),
+        (
+            "static char @[2][3] = {{0}};",
+            "@[1][1] = 'x';",
+            State("[[u8; 3]; 2]", "[[0; 3]; 2]"),
+        ),
+        // What reads and what may change.
+        (
+            "static job @ = {\"a\"};",
+            "use(@.cost + @.name[0]); show(&@);",
+            Constant("Job = Job { name: *b\"a\\x00\\x00\\x00\", cost: 0, level: Level::Low }"),
+        ),
+        (
+            "static job @;",
+            "change(&@);",
+            State("Job", "Job { name: [0; 4], cost: 0, level: Level::Low }"),
+        ),
+        (
+            "static int @ = 7;",
+            "int *p = &@; use(*p);",
+            State("i32", "7"),
+        ),
+        (
+            "static int @ = 7;",
+            "printf(\"%d\", @);",
+            Constant("i32 = 7"),
+        ),
+        (
+            "static int @ = 7;",
+            "printf(\"a%n\", &@);",
+            State("i32", "7"),
+        ),
+        // The type is the rules', the value the model's.
+        ("static size_t @ = sizeof(job);", "@++;", Typed("usize")),
+        (
+            "static const int @[2] = {sizeof(int)};",
+            "use(@[1]);",
+            Typed("[i32; 2]"),
+        ),
+        (
+            "static int @[1025] = {1};",
+            "@[0] = 2;",
+            Typed("[i32; 1025]"),
+        ),
+        (
+            "static int @[1000] = {1};",
+            "@[0] = 2;",
+            State("[i32; 1000]", "[1, 0, 0,"),
+        ),
+        // The model's.
+        (
+            "static bool @[65536];",
+            "@[0] = 1;",
+            State("[bool; 65536]", "[false; 65536]"),
+        ),
+        (
+            "static level @[16384];",
+            "@[0] = HIGH;",
+            State("[Level; 16384]", "[Level::Low; 16384]"),
+        ),
+        (
+            "static char @[65536];",
+            "@[0] = 'x';",
+            State("[u8; 65536]", "[0; 65536]"),
+        ),
+        (
+            "static char @[65537];",
+            "@[0] = 'x';",
+            Model("64KiB가 넘어 모델이 타입을 정하는 전역 변수(char[65537])"),
+        ),
+        // An element of no bytes counts as one.
+        (
+            "static const int @[65536][0];",
+            "use(sizeof @);",
+            Constant("[[i32; 0]; 65536] = [[0; 0]; 65536]"),
+        ),
+        (
+            "static const int @[65537][0];",
+            "use(sizeof @);",
+            Model("64KiB가 넘어 모델이 타입을 정하는 전역 변수("),
+        ),
+        (
+            "static const char *@ = \"a.txt\";",
+            "@ = \"b\";",
+            Model("바뀌는 전역 변수(const char *)"),
+        ),
+        (
+            "static int *@;",
+            "use(@ == 0); @ = &other;",
+            Model("바뀌는 전역 변수(int *)"),
+        ),
+        (
+            "static struct { int x; } @;",
+            "@.x = 1;",
+            Model("바뀌는 전역 변수("),
+        ),
+    ];
+    let mut source = String::from(
+        "#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n
+enum { LIMIT = 10 };
+typedef enum { LOW, HIGH } level;
+typedef struct { char name[4]; int cost; level level; } job;
+static int other;
+static void use(int n) { other += n; }
+static void show(const job *j) { use(j->cost); }
+static void change(job *j) { j->cost++; }\n",
+    );
+    for (i, (declared, used, _)) in cases.iter().enumerate() {
+        let name = format!("G{i}");
+        source.push_str(&format!(
+            "{}\nvoid use{i}(void) {{ {} }}\n",
+            declared.replace('@', &name),
+            used.replace('@', &name)
+        ));
+    }
+    source.push_str("int main(void) { job j = {\"a\"}; show(&j); change(&j); return 0; }\n");
+    let program = program_of(&source);
+    let skeleton = skeleton::generate(&program, "globals");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for (i, (declared, used, want)) in cases.iter().enumerate() {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == format!("G{i}"));
+        let shown = format!("G{i}: {declared} {used}\n{slot:?}");
+        let (signature, body) = slot.map_or((None, None), |s| {
+            (s.signature.as_deref(), s.rule_body.as_deref())
+        });
+        let state = |ty: &str| {
+            format!(
+                "pub static G{i}_STATE: std::cell::RefCell<{ty}> = std::cell::RefCell::new(G{i}());"
+            )
+        };
+        match want {
+            Constant(value) => {
+                assert!(slot.is_none(), "{shown}");
+                let want = format!("\npub const G{i}: {value};\n");
+                assert!(code.contains(&want), "{shown}\n{want}\n---\n{code}");
+            }
+            State(ty, value) => {
+                let want = format!("pub fn G{i}() -> {ty}");
+                assert_eq!(signature, Some(want.as_str()), "{shown}");
+                let body = body.unwrap_or_else(|| panic!("{shown}"));
+                assert!(body.starts_with(&format!("{{\n    {value}")), "{shown}");
+                assert!(code.contains(&state(ty)), "{shown}\n---\n{code}");
+            }
+            Typed(ty) => {
+                let want = format!("pub fn G{i}() -> {ty}");
+                assert_eq!((signature, body), (Some(want.as_str()), None), "{shown}");
+            }
+            Model(why) => {
+                assert_eq!((signature, body), (None, None), "{shown}");
+                let given = slot.and_then(|s| s.unmapped.as_deref()).unwrap_or("");
+                assert!(given.starts_with(why), "{shown}");
+            }
+        }
+    }
+}
+
+/// Issue #181: a line of C is a kilobyte of Rust (`int T[1000] = {1};`), and
+/// a struct of two of the one before it doubles forty times: the values of a
+/// program have a limit too, and a size is looked up, not added up again.
+#[test]
+fn short_declarations_do_not_grow_without_a_limit() {
+    let mut source = String::from("struct s0 { int x; };\n");
+    for i in 1..=40 {
+        source.push_str(&format!("struct s{i} {{ struct s{} a, b; }};\n", i - 1));
+    }
+    source.push_str("static struct s40 huge;\nstatic struct s12 big;\nstatic struct s3 small;\n");
+    // 1001 values each, of 65536.
+    for i in 0..66 {
+        source.push_str(&format!("static int t{i}[1000] = {{1}};\n"));
+    }
+    source.push_str("int main(void) {\n");
+    for i in 0..66 {
+        source.push_str(&format!("    t{i}[0]++;\n"));
+    }
+    source.push_str("    small.a.b.a.x++; big.a.a.a.a.a.a.a.a.a.a.a.a.x++;\n    huge.a = huge.b;\n    return 0;\n}\n");
+    let skeleton = skeleton::generate(&program_of(&source), "limits");
+    let slot = |name: &str| skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+    assert!(slot("small").rule_body.is_some());
+    let why = slot("huge").unmapped.as_deref().unwrap();
+    assert!(why.starts_with("64KiB가 넘어"), "{why}");
+    // 16 KiB: its type, but too many values.
+    assert_eq!(
+        slot("big").signature.as_deref(),
+        Some("pub fn BIG() -> S12")
+    );
+    assert_eq!(slot("big").rule_body, None);
+    let left: Vec<String> = (0..66)
+        .map(|i| format!("t{i}"))
+        .filter(|name| slot(name).rule_body.is_none())
+        .collect();
+    assert_eq!(left, ["t65"]);
+    assert_eq!(
+        slot("t65").signature.as_deref(),
+        Some("pub fn T65() -> [i32; 1000]")
+    );
+}
+
+/// Issue #181: a pointer to a function has the type of the functions it can
+/// point to, when they agree; else the model writes what uses it.
+#[test]
+fn a_function_pointer_has_the_type_of_its_functions() {
+    let program = program_of(
+        "#include <stdio.h>
+#include <stdlib.h>
+typedef struct { char name[8]; int cost; } job;
+typedef int (*by)(const job *, const job *);
+typedef struct { job items[4]; int n; by order; } heap;
+typedef void (*visit)(const int *, int);
+typedef int (*any)();
+typedef int (*print)(const char *, ...);
+typedef void (*drop)(void *);
+typedef int (*level0)(int);
+typedef level0 (*level1)(level0, level0);
+typedef level1 (*level2)(level1, level1);
+struct list { struct list *next; int (*same)(const struct list *); };
+static int by_cost(const job *a, const job *b) { return a->cost - b->cost; }
+static int total(const int *v, int n) { int s = 0; for (int i = 0; i < n; i++) s += v[i]; return s; }
+static void each(const int *v, int n) { for (int i = 0; i < n; i++) printf(\"%d\\n\", v[i]); }
+static int apply(int (*op)(int, int), int a, int b) { return op(a, b); }
+static int add(int a, int b) { return a + b; }
+static int maybe(int (*op)(int, int), int a) { return op ? op(a, a) : a; }
+static int fold(int (*f)(const int *, int), const int *v, int n) { return f(v, n); }
+static void push(heap *h, job j) { h->items[h->n++] = j; }
+static by pick(int n) { return n ? by_cost : 0; }
+static void on_each(visit v) { int one = 1; v(&one, 1); }
+static int call(any a) { return a(); }
+static int say(print p) { return p(\"x\"); }
+static int clean(drop d) { d(0); return 0; }
+static int twice(double (*f)(double)) { return (int)f(2); }
+static double half(double x) { return x / 2; }
+int main(void) {
+    int two[2] = {1, 2};
+    heap h = {.order = by_cost};
+    job j = {\"a\", 1};
+    push(&h, j);
+    on_each(each);
+    return h.order(&j, &j) + apply(add, 1, 2) + maybe(add, 1) + fold(total, two, 2) + (pick(0) == 0) + twice(half);
+}
+",
+    );
+    let skeleton = skeleton::generate(&program, "pointers");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "/// C `typedef by`.\npub type By = Option<fn(&Job, &Job) -> i32>;\n",
+        "    pub order: By,\n",
+        "fn apply(mut op: fn(i32, i32) -> i32, mut a: i32, mut b: i32) -> i32 {",
+        "fn push(mut h: &mut Heap, mut j: Job) {",
+        "fn pick(mut n: i32) -> By {",
+        "fn twice(mut f: fn(f64) -> f64) -> i32 {",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    for (start, why) in [
+        ("main.c: visit (", "void (*)(const int *, int)"),
+        ("main.c: any (", "variadic function"),
+        ("main.c: print (", "variadic function"),
+        ("main.c: drop (", "void (*)(void *)"),
+        ("main.c: level1 (", "규칙으로 옮기지 못하는 타입"),
+        ("main.c: level2 (", "규칙으로 옮기지 못하는 타입"),
+        ("main.c: maybe의", "NULL과 비교하므로"),
+        (
+            "main.c: fold의",
+            "타입이 같은 함수 total의 매개변수가 fn(&i32, i32) -> i32와 맞지 않습니다",
+        ),
+    ] {
+        assert!(
+            skeleton
+                .notes
+                .iter()
+                .any(|n| n.starts_with(start) && n.contains(why)),
+            "{start} {why}\n{:#?}",
+            skeleton.notes
+        );
+    }
 }
