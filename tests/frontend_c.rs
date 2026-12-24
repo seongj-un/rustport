@@ -2467,26 +2467,26 @@ int main(void) { return one.mode + two[1].on + deep.base.mode + dim.at + lit.at;
 /// Issue #279: a struct without a name has its place in the list of values,
 /// so the bit fields after it are cut to their own widths. `big` was cut to
 /// the three bits of `low` and the whole struct became zero. GCC 14 prints
-/// 8 and 0 for `early`, 0, 8 and 1 for `later`.
+/// 8 and 0 for `first`, 0, 8 and 1 for `second`.
 #[test]
 fn a_member_without_a_name_keeps_the_widths_of_the_others_in_place() {
     let program = program_of(
         "struct early { struct { int p; }; int big; unsigned low : 3; };
 struct later { int big; unsigned low : 3; int : 4; union { int q; char r; }; int last; };
 struct plain { struct { int p; }; int big; };
-static const struct early early = {.big = 8, .low = 0};
-static const struct later later = {.low = 8, .last = 8, .q = 1};
-static const struct plain plain = {.big = 8};
-int main(void) { return early.big + later.last + plain.big; }
+static const struct early first = {.big = 8, .low = 0};
+static const struct later second = {.low = 8, .last = 8, .q = 1};
+static const struct plain third = {.big = 8};
+int main(void) { return first.big + second.last + third.big; }
 ",
     );
     let skeleton = skeleton::generate(&program, "unnamed");
     let code = &skeleton.render_alone().files["src/main_c.rs"];
     // The rules have no field for the member, so the model writes the values.
     for (name, signature) in [
-        ("early", "pub fn EARLY() -> Early"),
-        ("later", "pub fn LATER() -> Later"),
-        ("plain", "pub fn PLAIN() -> Plain"),
+        ("first", "pub fn FIRST() -> Early"),
+        ("second", "pub fn SECOND() -> Later"),
+        ("third", "pub fn THIRD() -> Plain"),
     ] {
         let slot = skeleton.slots.iter().find(|s| s.ts_name == name);
         let slot = slot.unwrap_or_else(|| panic!("{name} has a value\n{code}"));
