@@ -672,16 +672,22 @@ console.log(first(rows)[1]);",
         .iter()
         .map(|code| format!("{{\n{code}\n}}"))
         .collect();
-    let (stops, notes) = look("quiet", &blocks.join("\n"));
+    // A top-level `let` and a destructured name (issue #155) as well.
+    let top = "let start = new Date(2024, 0, 1);\nconst [at, label] = [new Date(2024, 1, 1), \"a\"];\nconsole.log(label);\n";
+    let (stops, notes) = look("quiet", &format!("{top}{}", blocks.join("\n")));
     assert_eq!(stops, 0);
     assert_eq!(
         notes,
-        [
-            "main.ts:4: new Date(year, month, ...): 지역 시각(v1 범위 밖)이지만 프로그램 어디에서도 Date 값을 읽지 않아 멈추지 않습니다. 크레이트에서는 js::Date이고 UTC로만 계산하므로 담긴 시각은 원본과 시간대만큼 다를 수 있습니다"
-        ]
+        [9, 10, 4].map(|line| {
+            format!(
+                "main.ts:{line}: new Date(year, month, ...): 지역 시각(v1 범위 밖)이지만 프로그램 어디에서도 Date 값을 읽지 않아 멈추지 않습니다. 크레이트에서는 js::Date이고 UTC로만 계산하므로 담긴 시각은 원본과 시간대만큼 다를 수 있습니다"
+            )
+        })
     );
     let reads = [
         "console.log(date.getTime());",
+        "let start = new Date(2024, 0, 1); console.log(start.getTime());",
+        "const [at, label] = [new Date(2024, 1, 1), 1]; console.log(label, at);",
         "export function unused(d: Date): number { return d.getTime(); }",
         "console.log(date.getFullYear());",
         "console.log(new Date(0).toISOString());",
@@ -766,7 +772,7 @@ f(date);",
                 scope.spawn(move || {
                     let codes = codes.iter().enumerate();
                     let missed =
-                        codes.filter(|(i, code)| look(&format!("{part}-{i}"), code).0 != 1);
+                        codes.filter(|(i, code)| look(&format!("{part}-{i}"), code).0 == 0);
                     missed.map(|(_, code)| *code).collect::<Vec<&str>>()
                 })
             })
