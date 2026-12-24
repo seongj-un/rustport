@@ -1,0 +1,2 @@
+# The header does not match: the byte that does not match stays unread.
+stdin = "stdin.txt"

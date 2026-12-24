@@ -224,9 +224,13 @@ pub fn qual_type(node: &Value) -> Option<(&str, Option<&str>)> {
     ))
 }
 
+/// The child nodes. clang puts those of an initializer list with elements
+/// left out (`int a[4] = {rand()}`) under `array_filler`: the value of the
+/// rest, then the elements up to the last one given.
 pub fn children(node: &Value) -> &[Value] {
-    node.get("inner")
-        .and_then(Value::as_array)
+    ["inner", "array_filler"]
+        .iter()
+        .find_map(|key| node.get(key).and_then(Value::as_array))
         .map(Vec::as_slice)
         .unwrap_or(&[])
 }

@@ -207,6 +207,9 @@ pub fn run_with(
             ""
         }
     );
+    // What the rules left open may be on no case's path: shown before the
+    // model costs anything (issue #271).
+    crate::convert::show_notes(&skeleton.notes);
     fill_all(&ctx, &mut llm, &mut state);
     let mut binary = if state.stopped.is_none() {
         build_until_ok(&ctx, &mut llm, &mut state)?
@@ -1418,8 +1421,14 @@ impl<'a> Report<'a> {
         if let Some(stopped) = &self.stopped {
             say!("멈춘 이유: {stopped}");
         }
+        // Also when every case passes: a note may be about code that no case
+        // runs (issue #271).
+        let notes = match self.notes.len() {
+            0 => String::new(),
+            n => format!(" (참고 {n}개는 이 보고서의 notes에 있습니다)"),
+        };
         say!(
-            "{}: {}",
+            "{}: {}{notes}",
             if self.complete {
                 "변환 완료"
             } else {

@@ -16,7 +16,8 @@ pub enum CType {
         element: Box<CType>,
         len: Option<u64>,
     },
-    /// `returns (params)`.
+    /// `returns (params)`; `variadic` also for `returns ()`, whose
+    /// parameters C does not check.
     Function {
         returns: Box<CType>,
         params: Vec<CType>,
@@ -320,7 +321,7 @@ impl Parser<'_> {
     fn params(&self, start: usize, end: usize) -> Option<(Vec<CType>, bool)> {
         let toks = &self.toks[start..end];
         if toks.is_empty() || toks == [Tok::Word("void".into())] {
-            return Some((Vec::new(), false));
+            return Some((Vec::new(), toks.is_empty()));
         }
         let mut params = Vec::new();
         let mut variadic = false;
