@@ -81,6 +81,10 @@ pub fn prune(
         .regex_helper_calls
         .retain(|l| keep.contains_key(&l.file));
     pruned.json_reads.retain(|r| keep.contains_key(&r.file));
+    // The constants of every module left stay, also those that are patterns.
+    pruned
+        .regex_patterns
+        .retain(|p| kept_items.contains_key(&p.file));
     pruned.float_sums.retain(|l| keep.contains_key(&l.file));
     pruned.entry = None;
     pruned

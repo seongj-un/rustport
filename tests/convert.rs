@@ -849,6 +849,30 @@ fn every_fixture_skeleton_passes_cargo_check() {
         color.contains("    #[serde(rename = \"content-type\")]\n    pub content_type: String,"),
         "{color}"
     );
+    // Issue #182: a counter and a registry of a class, a counter behind
+    // `global`, and patterns with a `$` (a constant, a class attribute, a
+    // local, a call) are the rules' own, with their first values.
+    let out = dir.path().join("py-small-cli/src");
+    let accounts = fs::read_to_string(out.join("accounts.rs")).unwrap();
+    for expect in [
+        "pub static ACCOUNT_COUNT_STATE: std::cell::RefCell<i64> = std::cell::RefCell::new(1000);",
+        "pub static ACCOUNT_OWNERS_STATE: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());",
+        "pub static ACCOUNT_LABEL_STATE: std::cell::RefCell<String> = std::cell::RefCell::new(\"acct \\\"x\\\"\".to_string());",
+        "pub static NEXT_CODE_STATE: std::cell::RefCell<i64>",
+        "pub struct Account {\n    pub number: i64,\n    pub owner: String,\n    pub balance: i64,\n}",
+    ] {
+        assert!(accounts.contains(expect), "{expect}\n{accounts}");
+    }
+    let main = fs::read_to_string(out.join("main_py.rs")).unwrap();
+    for expect in [
+        "pub static LINE: py::pattern::Pattern = py::pattern::Pattern::translated(\n",
+        "[[\\s\\x1c-\\x1f]\\x{0}]*([^\\n\\x{0}]*)(?m:$)\",\n    &[(\"amount\", 2)],\n    true,\n);",
+        "pub static NOTES_NOTE: py::pattern::Pattern",
+        "pub static RX_LINE_24: py::pattern::Pattern",
+        "pub static REGEX_LINE_34: py::pattern::Pattern",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
     // Dictionaries by an index signature or a named `Record`, and types
     // declared in functions (issues #148, #149).
     let out = dir.path().join("index-types/src");
@@ -1663,7 +1687,7 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     fs::create_dir_all(py.join("src")).unwrap();
     fs::write(
         py.join("src/main.py"),
-        "import os\nimport sys\nfrom pathlib import Path\n\nSTALE = Path(\"ledger.lock\")\nif STALE.exists():\n    STALE.unlink()\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef opener(path: str, flags: int) -> int:\n    return os.open(path, flags, 0o600)\n\n\ndef clean(name: str, shop: Shop) -> None:\n    STALE.rename(name + \".lock\")\n    os.umask(0o077)\n    os.makedirs(name, mode=0o700, exist_ok=True)\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n    d = Path(name)\n    for q in d.iterdir():\n        q.chmod(0o600)\n    for p in [\"a-b\", \"c-d\"]:\n        print(p.replace(\"-\", \"_\"))\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n    path = Path(sys.argv[1])\n    path = path.read_text().strip()\n    print(path.replace(\"\\t\", \" \"))\n    with open(sys.argv[1], \"a\", opener=opener) as f:\n        f.write(\"x\")\n    with open(sys.argv[1], \"a\", opener=None) as f:\n        f.write(\"y\")\n",
+        "import os\nimport sys\nfrom pathlib import Path\n\nSTALE = Path(\"ledger.lock\")\nif STALE.exists():\n    STALE.unlink()\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef opener(path: str, flags: int) -> int:\n    return os.open(path, flags, 0o600)\n\n\ndef clean(name: str, shop: Shop) -> None:\n    STALE.rename(name + \".lock\")\n    os.umask(0o077)\n    os.makedirs(*[name], mode=0o700, exist_ok=True)\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n    d = Path(name)\n    for q in d.iterdir():\n        q.chmod(0o600)\n    for p in [\"a-b\", \"c-d\"]:\n        print(p.replace(\"-\", \"_\"))\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n    path = Path(sys.argv[1])\n    path = path.read_text().strip()\n    print(path.replace(\"\\t\", \" \"))\n    with open(sys.argv[1], \"a\", opener=opener) as f:\n        f.write(\"x\")\n    with open(sys.argv[1], \"a\", opener=None) as f:\n        f.write(\"y\")\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -1688,7 +1712,7 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
             // `STALE.unlink()` at the top level, `p.unlink()` in a
             // function, `q.chmod` on an `iterdir()` item; not `.replace`
             // on a name rebound to a str (in a `for` and in the guard).
-            // `os.umask`, `os.open`, `os.makedirs` (issue #29) and
+            // `os.umask`, `os.open`, `os.makedirs` with a `*` and
             // `open(.., opener=f)`; not `opener=None`. `STALE.rename` in a
             // function: a module path constant.
             vec![
@@ -2112,9 +2136,10 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     fs::create_dir_all(py.join("src")).unwrap();
     fs::write(
         py.join("src/main.py"),
-        // `end\s?$`: a bounded repeat before `$` still stops (issue #57;
-        // `end$` alone now goes through py::re).
-        "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end\\s?$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
+        // `end(\s)*$`: a group in a repeat before `$` still stops (issues
+        // #57 and #182; `end$` alone goes through py::re, and the rules
+        // write `end\s?$`).
+        "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end(\\s)*$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -2136,7 +2161,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다",
             "regex_outside_v1",
             vec![
-                "main.py:6: regular expression outside the v1 range: $ without MULTILINE (re.search)",
+                "main.py:6: regular expression outside the v1 range: $ without MULTILINE, with a group in a repeat (re.search)",
                 "main.py:10: regular expression outside the v1 range: pattern chosen at run time (re.compile)",
             ],
         ),
@@ -2272,9 +2297,9 @@ fn what_changes_no_constant_goes_on_to_the_model() {
 }
 
 /// Issue #120: what the rules write as a constant and the program changes
-/// (a class attribute, a module constant through the module as a value or
-/// `globals()`) stops before any model call (an empty replay folder: a
-/// call would fail). A conversion that keeps the first value builds and
+/// (a class attribute the rules cannot keep as state, a module constant
+/// through the module as a value or `globals()`) stops before any model
+/// call (an empty replay folder: a call would fail). A conversion that keeps the first value builds and
 /// would count as complete. The other marks of such code (`setattr()` on
 /// an instance) do not stop, and `--skeleton-only` still writes the
 /// skeleton with the mark as a note.
@@ -2286,9 +2311,9 @@ fn constants_the_program_changes_stop_before_any_model_call() {
     let why = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나";
     for (what, setup, line) in [
         (
-            "a class attribute",
-            "    Config.MODE = 5",
-            "main.py:10: class attribute set outside its class body (the rules make class attributes constants): Config.MODE = 5",
+            "a class attribute of two types",
+            "    Config.MODE = \"five\"",
+            "main.py:10: class attribute set outside its class body (the rules make class attributes constants): Config.MODE = \"five\"",
         ),
         (
             "an object's class",
@@ -2353,7 +2378,7 @@ fn constants_the_program_changes_stop_before_any_model_call() {
     assert!(stdout.contains("녹화"), "asked for a function: {stdout}");
     assert!(report.get("constants_changed").is_none(), "{report}");
 
-    let text = format!("{class}def setup() -> None:\n    Config.MODE = 5\n");
+    let text = format!("{class}def setup() -> None:\n    Config.MODE = \"five\"\n");
     let dir = tempfile::tempdir().unwrap();
     let target = shared_target("convert-python-stops");
     let (code, stdout, report) = convert_python(
@@ -2373,6 +2398,77 @@ fn constants_the_program_changes_stop_before_any_model_call() {
             .contains("class attribute set outside its class body"),
         "{report}"
     );
+}
+
+/// Issue #182: ordinary small programs go on to the model (an empty replay
+/// folder: the first call is refused): numbers given out by a class
+/// attribute, a compiled pattern with a `$`, a counter in a module
+/// variable. Each with one thing more that the rules cannot see through
+/// stops as before: a subclass, a group in a repeat, a copy of the
+/// variable in another module.
+#[test]
+fn counters_and_compiled_patterns_reach_the_model() {
+    let _serial = serial();
+    let account = "class Account:\n    count = 1000\n\n    @classmethod\n    def number(cls) -> int:\n        cls.count += 1\n        return cls.count\n\n\nprint(Account.number())\n";
+    let line = "import re\n\nLINE = re.compile(r\"^(\\d{2}):(\\d{2})\\s*(.*)$\")\n\n\ndef read(text: str) -> int:\n    m = LINE.match(text)\n    return int(m.group(1)) if m else 0\n\n\nprint(read(\"12:30 a\"), LINE.sub(\"\", \"x\"))\n";
+    let state = "total = 0\n\n\ndef add(n: int) -> int:\n    global total\n    total += n\n    return total\n";
+    let child = format!("{account}\n\nclass Child(Account):\n    pass\n");
+    let repeat = line.replace("(.*)$", "(?:(\\w)-)*$");
+    for (what, files, stopped) in [
+        ("a class attribute", vec![("main.py", account)], None),
+        (
+            "with a subclass",
+            vec![("main.py", &*child)],
+            Some("constants_changed"),
+        ),
+        ("a pattern", vec![("main.py", line)], None),
+        (
+            "with a group in a repeat",
+            vec![("main.py", &*repeat)],
+            Some("regex_outside_v1"),
+        ),
+        (
+            "a module variable",
+            vec![
+                ("main.py", "from state import add\n\nprint(add(2))\n"),
+                ("state.py", state),
+            ],
+            None,
+        ),
+        (
+            "copied by an import",
+            vec![
+                (
+                    "main.py",
+                    "from state import add, total\n\nprint(add(2), total)\n",
+                ),
+                ("state.py", state),
+            ],
+            Some("constants_changed"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &files,
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{what}: {stdout}");
+        assert_eq!(
+            stdout.contains("녹화된 응답이 없습니다"),
+            stopped.is_none(),
+            "{what}: {stdout}"
+        );
+        for key in ["constants_changed", "regex_outside_v1"] {
+            assert_eq!(
+                report.get(key).map(|found| found.as_array().unwrap().len()),
+                (stopped == Some(key)).then_some(1),
+                "{what}: {report}"
+            );
+        }
+    }
 }
 
 /// Issue #135: a string with an unpaired surrogate stops `convert` with
