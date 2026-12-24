@@ -1051,6 +1051,7 @@ impl Gen<'_> {
             file_modes,
             rule_body,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
