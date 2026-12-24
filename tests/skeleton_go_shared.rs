@@ -944,6 +944,71 @@ func main() {
     }
 }
 
+/// A type may have an interface's method from what it embeds, and another
+/// one of the same name itself: only embedding stops there, with its
+/// reason, also when the embedded type is in a package that is not read.
+#[test]
+fn a_method_that_only_has_the_name_does_not_implement() {
+    let inner = "package store
+
+type Store interface{ open(dir string, names []string) error }
+
+type Base struct{}
+
+func (Base) open(dir string, names []string) error { return nil }
+
+func Use(s Store) error { return s.open(\"a\", nil) }
+";
+    let main = "package main
+
+import \"probe/store\"
+
+type node struct {
+	store.Base
+	flags int
+}
+
+func (n *node) open(flags int) { n.flags = flags }
+
+func main() {
+	n := &node{}
+	n.open(1)
+	store.Use(n)
+}
+";
+    let outside = "package main
+
+import \"example.com/fuse\"
+
+type Store interface{ Open(dir string, name string, tags []string) error }
+
+type node struct {
+	fuse.Inode
+	flags int
+}
+
+func (n *node) Open(flags int) { n.flags = flags }
+
+func main() { (&node{}).Open(1) }
+";
+    let requires = "module probe\n\ngo 1.27\n\nrequire example.com/fuse v1.0.0\n";
+    for files in [
+        &[("main.go", main), ("store/store.go", inner)][..],
+        &[("main.go", outside), ("go.mod", requires)][..],
+    ] {
+        let program = extract(files);
+        let stops: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert!(
+            stops.iter().any(|s| s.starts_with("struct embedding")),
+            "{stops:?}"
+        );
+    }
+}
+
 /// Go runs every `init` of a file, in the order written.
 #[test]
 fn every_init_of_a_file_runs() {

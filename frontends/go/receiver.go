@@ -169,7 +169,10 @@ func receiverType(fn *types.Func) *types.TypeName {
 }
 
 // implementers are the methods that may run when method m of the interface
-// iface is called.
+// iface is called. A type may have the interface's method from a type it
+// embeds and another one of the same name itself (`open` of another
+// package), and types.Implements holds for any type that embeds one the
+// checker could not find: the method itself has to be m.
 func (x *extractor) implementers(iface *types.TypeName, m *types.Func) []*types.Func {
 	nt, ok := iface.Type().(*types.Named)
 	if !ok || nt.TypeParams().Len() > 0 {
@@ -178,7 +181,8 @@ func (x *extractor) implementers(iface *types.TypeName, m *types.Func) []*types.
 	want := nt.Underlying().(*types.Interface)
 	var found []*types.Func
 	for _, fn := range x.methodsNamed[m.Name()] {
-		if types.Implements(types.NewPointer(receiverType(fn).Type()), want) {
+		if fn.Id() == m.Id() && types.Identical(fn.Type(), m.Type()) &&
+			types.Implements(types.NewPointer(receiverType(fn).Type()), want) {
 			found = append(found, fn)
 		}
 	}
