@@ -37,6 +37,10 @@ type useFlags struct {
 	passed bool
 	// nilCheck: compared with nil.
 	nilCheck bool
+	// kept: a slice or map put in a value that package variables may hold
+	// (keptAs); keptWritten: in one that a method of such a value may
+	// write into.
+	kept, keptWritten bool
 }
 
 // owned: the function needs its own value (a Vec or map by value): it
@@ -55,6 +59,8 @@ func (f *useFlags) merge(o useFlags) {
 	f.addressed = f.addressed || o.addressed
 	f.passed = f.passed || o.passed
 	f.nilCheck = f.nilCheck || o.nilCheck
+	f.kept = f.kept || o.kept
+	f.keptWritten = f.keptWritten || o.keptWritten
 }
 
 // mutatingStd are the standard functions that change their first
@@ -90,8 +96,10 @@ func (x *extractor) allFuncs() []funcDecl {
 
 // analyzeParams settles what every function does with its parameters. A
 // call passes a parameter on to the callee's flags, so it repeats until
-// nothing changes.
+// nothing changes. An interface's method changes a parameter when some
+// type's does (linkInterfaces).
 func (x *extractor) analyzeParams() {
+	x.linkInterfaces()
 	funcs := x.allFuncs()
 	for round := 0; round < 20; round++ {
 		changed := false
@@ -104,16 +112,96 @@ func (x *extractor) analyzeParams() {
 			for i := 0; i < sig.Params().Len(); i++ {
 				v := sig.Params().At(i)
 				flags := x.usesOf(v, fd.d.Body, fd.p.info, 0)
+				flags.mutated = flags.mutated || x.lentMut[v]
 				if flags != x.paramFlags[v] {
 					x.paramFlags[v] = flags
 					changed = true
 				}
 			}
 		}
+		if x.readImplementers() {
+			changed = true
+		}
 		if !changed {
 			return
 		}
 	}
+}
+
+// ifaceLink ties a parameter of a project interface's method to the same
+// one of the methods that may run.
+type ifaceLink struct {
+	param *types.Var
+	runs  []*types.Var
+}
+
+// linkInterfaces finds the slice, map and pointer parameters of the
+// methods the project's interfaces declare, once.
+func (x *extractor) linkInterfaces() {
+	if x.ifaceLinks != nil {
+		return
+	}
+	x.ifaceLinks = []ifaceLink{}
+	for _, p := range x.m.order {
+		scope := p.types.Scope()
+		for _, name := range scope.Names() {
+			obj, ok := scope.Lookup(name).(*types.TypeName)
+			if !ok || obj.IsAlias() {
+				continue
+			}
+			iface, ok := obj.Type().Underlying().(*types.Interface)
+			if !ok {
+				continue
+			}
+			for i := 0; i < iface.NumExplicitMethods(); i++ {
+				m := iface.ExplicitMethod(i)
+				params := m.Type().(*types.Signature).Params()
+				var links []ifaceLink
+				var at []int
+				for k := 0; k < params.Len(); k++ {
+					if isRefType(params.At(k).Type()) {
+						links = append(links, ifaceLink{param: params.At(k)})
+						at = append(at, k)
+					}
+				}
+				if len(links) == 0 {
+					continue
+				}
+				for _, fn := range x.implementers(obj, m) {
+					for n, k := range at {
+						links[n].runs = append(links[n].runs, fn.Type().(*types.Signature).Params().At(k))
+					}
+				}
+				x.ifaceLinks = append(x.ifaceLinks, links...)
+			}
+		}
+	}
+}
+
+// readImplementers takes over what the implementing methods do with each
+// parameter. When one of them changes it, the interface's method and every
+// one of theirs, which have its signature, take it as `&mut`, and so does
+// a caller of any. Whether one keeps it stays with that one.
+func (x *extractor) readImplementers() (changed bool) {
+	for _, link := range x.ifaceLinks {
+		var all useFlags
+		for _, v := range link.runs {
+			all.merge(x.paramFlags[v])
+		}
+		x.ifaceFlags[link.param] = all
+		if !all.mutated && !all.addressed {
+			continue
+		}
+		for _, v := range append(link.runs[:len(link.runs):len(link.runs)], link.param) {
+			if flags := x.paramFlags[v]; !flags.mutated {
+				flags.mutated = true
+				x.paramFlags[v] = flags
+				x.lentMut[v] = true
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // usesOf walks root for the uses of obj.
@@ -208,11 +296,23 @@ climb:
 				continue
 			}
 			// A method call or method value: a pointer receiver may
-			// change it.
+			// change it (where only what the method does counts: when it
+			// does), and so may a value receiver whose copy shares a map
+			// or slice the method writes (`func (r registry) add(..) {
+			// r[k] = v }`, issue #104). A struct whose field holds the
+			// map counts as changed only as a package variable.
 			if fn, ok := sel.Obj().(*types.Func); ok {
 				if recv := fn.Type().(*types.Signature).Recv(); recv != nil {
 					if _, ptr := recv.Type().(*types.Pointer); ptr {
-						f.mutated = true
+						if !x.byEffect(fn.Origin()) || x.facts.writes[fn.Origin()] {
+							f.mutated = true
+						}
+					} else if x.writesValue(fn.Origin()) {
+						if isRefType(recv.Type()) {
+							f.mutated = true
+						} else {
+							f.passed = true
+						}
 					}
 				}
 			}
@@ -243,13 +343,13 @@ climb:
 			f.rebound = true
 		}
 		for j, rhs := range p.Rhs {
-			if rhs != cur || inside {
+			if rhs != cur || len(p.Lhs) != len(p.Rhs) {
 				continue
 			}
-			if len(p.Lhs) != len(p.Rhs) {
-				continue
+			x.keptInPlace(p.Lhs[j], cur, info, f)
+			if !inside {
+				x.aliasedInto(p.Lhs[j], info, root, depth, f)
 			}
-			x.aliasedInto(p.Lhs[j], info, root, depth, f)
 		}
 	case *ast.ValueSpec:
 		for j, v := range p.Values {
@@ -297,9 +397,13 @@ climb:
 		if !inside || isRefType(info.TypeOf(cur)) {
 			f.stored = true
 		}
+		x.keptInLiteral(stack, i, cur, info, f)
 	case *ast.KeyValueExpr:
 		if p.Value == cur && (!inside || isRefType(info.TypeOf(cur))) {
 			f.stored = true
+		}
+		if p.Value == cur {
+			x.keptInLiteral(stack, i, cur, info, f)
 		}
 	case *ast.BinaryExpr:
 		if (p.Op == token.EQL || p.Op == token.NEQ) && !inside {
@@ -380,6 +484,10 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 		// it shares.
 		if b, ok := tv.Type.Underlying().(*types.Basic); !ok || b.Info()&types.IsString == 0 {
 			f.passed = f.passed || shared
+			if t := info.TypeOf(call.Args[k]); len(x.keepers) > 0 && holdsShared(t, 0) {
+				x.keptAs(tv.Type, f) // `tagSet(items)`
+				x.keptBy(tv.Type, t, f)
+			}
 		}
 		return
 	}
@@ -421,6 +529,13 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	f.passed = f.passed || pf.passed
 	if pf.owned() && !inside {
 		f.stored = true
+	}
+	if len(x.keepers) > 0 {
+		x.keptBy(pv.Type(), info.TypeOf(call.Args[k]), f)
+		if all, ok := x.ifaceFlags[pv]; ok {
+			pf = all
+		}
+		f.kept, f.keptWritten = f.kept || pf.kept, f.keptWritten || pf.keptWritten
 	}
 }
 

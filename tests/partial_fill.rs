@@ -1230,6 +1230,136 @@ fn a_chosen_function_no_case_calls_is_not_accepted_and_not_asked_again() {
     );
 }
 
+/// A recorded Python sample `rates` under `dir`: `rate` of `calc.py`
+/// reads a constant of `consts.py` under another name, and `spare`,
+/// which no test here chooses, reads another. `consts.py` holds no
+/// function.
+fn rates_project(dir: &Path) -> PathBuf {
+    let project = dir.join("rates");
+    write(
+        &project.join("sample.toml"),
+        "name = \"rates\"\nlang = \"python\"\ndescription = \"a constant of another module\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"rates\"\n",
+    );
+    write(&project.join("cases/basic/case.toml"), "args = [\"3\"]\n");
+    write(
+        &project.join("src/consts.py"),
+        "RATES = {str(i): i * 2 for i in range(5)}\nUNUSED = [n * n for n in range(3)]\n",
+    );
+    write(
+        &project.join("src/calc.py"),
+        "from consts import RATES as R, UNUSED\n\n\ndef rate(k: str) -> int:\n    return R.get(k, 0)\n\n\ndef spare() -> int:\n    return len(UNUSED)\n",
+    );
+    write(
+        &project.join("src/main.py"),
+        "import sys\n\nimport calc\n\nif __name__ == \"__main__\":\n    print(calc.rate(sys.argv[1]), calc.rate(\"zz\"), calc.spare())\n",
+    );
+    let out = rustport().arg("record").arg(&project).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    project
+}
+
+/// Review of PR #179: a function that reads a constant of another module
+/// (`from consts import RATES as R` beside `R.get(k, 0)`) was asked for
+/// with nothing of `R` in the request, and the constant was not asked for
+/// either: `consts.py` holds no function of the core, so it was cut with
+/// its import. The module now stays for the constant, which is shown and
+/// asked for before the function that reads it. A constant of that
+/// module that nothing of the core reads is still not asked for.
+#[test]
+fn a_constant_of_another_module_is_shown_and_asked_for_before_its_reader() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = rates_project(dir.path());
+    // A script without an answer: the run stops at its first request.
+    let run = fill_of(
+        "calc.py:rate",
+        &project,
+        &dir.path().join("out"),
+        Vec::new(),
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(!run.accepted());
+    assert_eq!(run.requests.len(), 1);
+    let prompt = &run.requests[0].prompt;
+    for shown in [
+        "Write these functions of src/consts.rs, converted from `consts.py`:",
+        "RATES = {str(i): i * 2 for i in range(5)}",
+        "Python `RATES`",
+        // The reader's module names it by the name its import gives.
+        "use crate::consts::{rates as r};",
+        "Not part of this conversion, because no function of the core reads them: `consts::unused` (Python `UNUSED`). Do not write them and do not use them.\n\n",
+    ] {
+        assert!(prompt.contains(shown), "{shown}:\n{prompt}");
+    }
+    for hidden in [
+        "UNUSED = [n * n for n in range(3)]",
+        "def spare",
+        "def rate",
+    ] {
+        assert!(!prompt.contains(hidden), "{hidden}:\n{prompt}");
+    }
+    let report = run.report();
+    assert_eq!(report["not_asked"], serde_json::json!(["consts::unused"]));
+    assert_eq!(
+        report["missing"],
+        serde_json::json!(["consts::rates", "calc::rate"])
+    );
+}
+
+/// With the constant and its reader written, such a core is accepted:
+/// the request for the reader shows the import and the signature the
+/// constant was given, and the function reads it through that name.
+#[test]
+fn a_core_that_reads_a_constant_of_another_module_is_accepted() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = rates_project(dir.path());
+    // Written by hand from the two declarations above.
+    let table = "pub fn rates() -> IndexMap<String, i64> {\n    (0..5_i64).map(|i| (i.to_string(), i * 2)).collect()\n}\n";
+    let reader = "pub fn rate(k: &str) -> i64 {\n    r().get(k).copied().unwrap_or(0)\n}\n";
+    let run = fill_of(
+        "calc.py:rate",
+        &project,
+        &dir.path().join("out"),
+        vec![Ok(block(table)), Ok(block(reader))],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.requests.len(), 2);
+    let asked = &run.requests[1].prompt;
+    for shown in [
+        "Write these functions of src/calc.rs, converted from `calc.py`:",
+        "use crate::consts::{rates as r};",
+        "pub fn rates() -> IndexMap<String, i64>",
+    ] {
+        assert!(asked.contains(shown), "{shown}:\n{asked}");
+    }
+    let core = |file: &str| fs::read_to_string(run.out.join("core/src").join(file)).unwrap();
+    assert!(
+        core("consts.rs").contains("pub fn rates() -> IndexMap<String, i64> {"),
+        "{}",
+        core("consts.rs")
+    );
+    assert!(
+        core("calc.rs").contains("use crate::consts::{rates as r};")
+            && core("calc.rs").contains("r().get(k).copied().unwrap_or(0)"),
+        "{}",
+        core("calc.rs")
+    );
+    let report = run.report();
+    assert_eq!(report["core_left"], "accepted");
+    assert_eq!(report["missing"], serde_json::json!([]));
+    assert_eq!(report["not_asked"], serde_json::json!(["consts::unused"]));
+}
+
 /// The model's limits: the call cap is counted before a request is sent,
 /// a rate limit stops the run at once, and a replay folder without the
 /// answer stops it with the request kept. No body is written.

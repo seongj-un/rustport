@@ -296,7 +296,7 @@ fn is_value(slot: &Slot) -> bool {
 
 /// Whether `text` has `name` as a whole name: no letter, digit, `_` or
 /// `$` right before or after it. A name that is not known counts as there.
-fn has_name(text: &str, name: &str) -> bool {
+pub(super) fn has_name(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return true;
     }
@@ -2931,6 +2931,7 @@ Cases whose calls could not be recorded: b
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
@@ -2939,7 +2940,7 @@ Cases whose calls could not be recorded: b
             name: name.to_string(),
             ts_file: format!("{name}.py"),
             header: header.to_string(),
-            has_init: false,
+            inits: Vec::new(),
         }
     }
 
@@ -3167,6 +3168,35 @@ Cases whose calls could not be recorded: b
         );
         typed.ts_file = "m.ts".to_string();
         assert_eq!(unread(&[user, names, typed]), [] as [&str; 0]);
+    }
+
+    /// What a core imports of a module decides what is asked for there
+    /// (`core_crate::prune_with_constants` leaves imported only the
+    /// constants that are read): a value imported under another name is
+    /// read, and a module imported whole (`import m`) makes none of its
+    /// values read by that alone.
+    #[test]
+    fn a_value_imported_under_another_name_is_read_and_a_module_imported_whole_reads_none() {
+        let rates = slot("rates", "RATES", SlotKind::Constant, "RATES = build()\n");
+        let step = slot("step", "STEP", SlotKind::Constant, "STEP = 3\n");
+        let slots = [rates, step];
+        let renamed = [
+            module("m", ""),
+            module("n", "use crate::m::{rates as r};\n"),
+        ];
+        assert_eq!(
+            unread_values(&slots, &renamed, &[], &[])
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["m::step"]
+        );
+        let whole = [module("m", ""), module("n", "use crate::m as m;\n")];
+        assert_eq!(
+            unread_values(&slots, &whole, &[], &[])
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["m::rates", "m::step"]
+        );
     }
 
     #[test]

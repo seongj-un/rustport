@@ -52,7 +52,7 @@ pub fn plan_for(
     // No record classes: 5A-ts moves no class (interfaces and type aliases
     // stay with their modules, as for Python).
     let pruned = core_crate::prune(&input.program, &keep, &BTreeSet::new());
-    let core = skeleton::generate(&pruned, CORE_LIB);
+    let core = skeleton::generate_partial(&pruned, CORE_LIB);
     // The boundary read again on the core the bind crate calls: its
     // structs and signatures are the ones that will be built.
     let found = boundaries(&pruned, &core);

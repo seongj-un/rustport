@@ -1966,3 +1966,44 @@ func main() {
         );
     }
 }
+
+/// Issue #241: the methods of a type the model writes are functions named
+/// after both. Neither part is escaped, only the whole name, and one that
+/// is taken gets a number: `store_r#type` was no name at all.
+#[test]
+fn methods_named_like_keywords_are_functions_of_one_name() {
+    let (s, r) = rendered(&repo().join("tests/fixtures/skeleton/keyword-names-go/src"));
+    let methods: Vec<(&str, &str)> = s
+        .slots
+        .iter()
+        .filter(|slot| slot.ts_name.contains('.'))
+        .map(|slot| (slot.ts_name.as_str(), slot.id.as_str()))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("store.Type", "main_go::store_type"),
+            ("store.Do", "main_go::store_do"),
+            ("store.Move", "main_go::store_move"),
+            ("store.Open", "main_go::store_open"),
+            // `clientType` is there too, and keeps its name.
+            ("client.Type", "main_go::client_type2"),
+            ("job.RunAll", "main_go::job_run_all"),
+            ("jobRun.All", "main_go::job_run_all2"),
+            ("rt.Open", "main_go::rt_open_"),
+            ("include.Str", "main_go::include_str_"),
+            ("Set.Union", "main_go::set_union"),
+            ("Set.Len", "main_go::set_len"),
+        ]
+    );
+    assert!(s.slots.iter().any(|slot| slot.id == "main_go::client_type"));
+    let module = &r.files["src/main_go.rs"];
+    for want in [
+        "static IN_CELL: ",
+        "pub fn r#in() -> go::Ptr<String> {",
+        "pub fn init_value_of_in() -> go::Ptr<String>",
+        "pub static MATCH_STATE: ",
+    ] {
+        assert!(module.contains(want), "lacks {want:?}:\n{module}");
+    }
+}

@@ -320,6 +320,287 @@ pub fn json_quote(s: &str) -> String {
     serde_json::to_string(s).expect("strings always serialize")
 }
 
+// ------------------------------------------------------------------ locale
+
+/// Stops the program where Node goes on with an answer this runtime does
+/// not know. A panic, not an error value: the program must not catch it and
+/// go on with something else.
+fn outside_v1(what: &str) -> ! {
+    panic!("{what} is outside rustport v1")
+}
+
+/// Characters in the order of their primary weights in ICU's root
+/// collation, which `en-US` uses: ASCII and Latin-1 without the letters
+/// with an accent, the upper-case letters and the compatibility forms of
+/// other characters (`collation_elements` has those). U+2044 is only here
+/// for `¼`, `½` and `¾`.
+const COLLATION_ORDER: &str = "\t\n\u{b}\u{c}\r\u{85} _-,;:!¡?¿.·'\"«»()[]{}§¶@*/\\&#%`´^¯¨¸°©®+±÷×<=>¬|¦~\u{2044}¤¢$£¥0123456789abcdefghijklmnopqrstuvwxyzþµ";
+
+/// Latin-1 letters with an accent: the letter, then its accented forms in
+/// the order of their secondary weights.
+const COLLATION_ACCENTS: &[(char, &str)] = &[
+    ('a', "áàâåäã"),
+    ('c', "ç"),
+    ('d', "ð"),
+    ('e', "éèêë"),
+    ('i', "íìîï"),
+    ('n', "ñ"),
+    ('o', "óòôöõø"),
+    ('u', "úùûü"),
+    ('y', "ýÿ"),
+];
+
+/// One collation element: the primary weight (0 for an accent), the
+/// secondary weight (0 unless it is an accent) and the tertiary weight
+/// (0 plain, 1 upper case, 2 a compatibility form such as `²`).
+type CollationElement = (u32, u8, u8);
+
+/// Weights are this far apart, so that the numbers of `numeric` fit
+/// between `0` and `1`.
+const COLLATION_STEP: u32 = 1000;
+
+/// The primary weight of a character of `COLLATION_ORDER`, else 0.
+fn collation_weight(c: char) -> u32 {
+    static WEIGHTS: std::sync::OnceLock<Vec<(char, u32)>> = std::sync::OnceLock::new();
+    let weights = WEIGHTS.get_or_init(|| {
+        let mut all: Vec<(char, u32)> = COLLATION_ORDER
+            .chars()
+            .zip(1..)
+            .map(|(c, i)| (c, i * COLLATION_STEP))
+            .collect();
+        all.sort();
+        all
+    });
+    weights
+        .binary_search_by_key(&c, |(c, _)| *c)
+        .map_or(0, |at| weights[at].1)
+}
+
+/// Adds the collation elements of `c`; `false` for a character whose order
+/// this runtime does not know.
+fn collation_elements(c: char, out: &mut Vec<CollationElement>) -> bool {
+    let weight = collation_weight;
+    // Control characters and the soft hyphen have no weight at all (tab,
+    // the line ends and U+0085 are white space, in `COLLATION_ORDER`).
+    if c == '\u{ad}' || (c.is_control() && weight(c) == 0) {
+        return true;
+    }
+    // A Hangul syllable is its two or three letters: first consonants
+    // before vowels before last consonants, all after Latin.
+    if ('가'..='힣').contains(&c) {
+        let n = c as u32 - '가' as u32;
+        out.push((1_000_000 + n / 588, 0, 0));
+        out.push((2_000_000 + n / 28 % 21, 0, 0));
+        let last = n % 28;
+        if last > 0 {
+            out.push((3_000_000 + last, 0, 0));
+        }
+        return true;
+    }
+    let upper = c.is_ascii_uppercase() || (('À'..='Þ').contains(&c) && c != '×');
+    let lower = if upper {
+        char::from_u32(c as u32 + 0x20).unwrap_or(c)
+    } else {
+        c
+    };
+    let case = u8::from(upper);
+    // Another character's compatibility form, or several.
+    let same_as = match lower {
+        '\u{a0}' => " ",
+        'ª' => "a",
+        'º' => "o",
+        '¹' => "1",
+        '²' => "2",
+        '³' => "3",
+        '¼' => "1\u{2044}4",
+        '½' => "1\u{2044}2",
+        '¾' => "3\u{2044}4",
+        _ => "",
+    };
+    if !same_as.is_empty() {
+        out.extend(same_as.chars().map(|c| (weight(c), 0, 2)));
+        return true;
+    }
+    if let 'æ' | 'ß' = lower {
+        let (first, second) = if lower == 'æ' {
+            ('a', 'e')
+        } else {
+            ('s', 's')
+        };
+        out.push((weight(first), 0, case));
+        out.push((0, u8::MAX, 0));
+        out.push((weight(second), 0, case));
+        return true;
+    }
+    let accented = COLLATION_ACCENTS.iter().find_map(|(letter, forms)| {
+        let at = forms.chars().position(|f| f == lower)?;
+        Some((*letter, at as u8 + 1))
+    });
+    let letter = accented.map_or(lower, |(letter, _)| letter);
+    if weight(letter) == 0 || letter == '\u{2044}' {
+        return false;
+    }
+    out.push((weight(letter), 0, case));
+    if let Some((_, accent)) = accented {
+        out.push((0, accent, 0));
+    }
+    true
+}
+
+/// The collation elements of `s`; with `numeric`, a run of digits is one
+/// number: its length without leading zeros, then its digits.
+fn collation_key(s: &str, numeric: bool) -> Vec<CollationElement> {
+    let mut out = Vec::with_capacity(s.len() + 1);
+    let mut rest = s.chars().peekable();
+    while let Some(c) = rest.next() {
+        if numeric && c.is_ascii_digit() {
+            let mut run = String::from(c);
+            while let Some(d) = rest.next_if(char::is_ascii_digit) {
+                run.push(d);
+            }
+            let value = run.trim_start_matches('0');
+            if value.len() > 254 {
+                outside_v1("localeCompare of a number longer than 254 digits");
+            }
+            out.push((collation_weight('0') + 1 + value.len() as u32, 0, 0));
+            out.extend(value.chars().map(|d| (collation_weight(d), 0, 0)));
+        } else if matches!(c, 'l' | 'L') && rest.next_if_eq(&'·').is_some() {
+            // `l·` (Catalan) is one letter, an `l` with an accent.
+            out.push((collation_weight('l'), 0, u8::from(c == 'L')));
+            out.push((0, u8::MAX, 0));
+        } else if (numeric && "¹²³¼½¾".contains(c)) || !collation_elements(c, &mut out) {
+            outside_v1(&format!(
+                "localeCompare of the character {c:?} (U+{:04X})",
+                c as u32
+            ));
+        }
+    }
+    out
+}
+
+/// `a.localeCompare(b)`, also with `undefined`, `"en"` or `"en-US"` as the
+/// locale: -1, 0 or 1 in Node's `en-US` order (letters first, then accents,
+/// then lower before upper case), which is not the order of `<`. In a sort:
+/// `xs.sort_by(|a, b| js::ordering(js::locale_compare(a, b)))`. A character
+/// outside ASCII, Latin-1 and the Hangul syllables stops the program with a
+/// message.
+pub fn locale_compare(a: &str, b: &str) -> f64 {
+    locale_compare_with(a, b, false, "variant")
+}
+
+/// `a.localeCompare(b, "en-US", { numeric, sensitivity })`: with `numeric`
+/// a run of digits compares by its value (`"a2"` before `"a10"`);
+/// `sensitivity` is `"variant"` (the default), `"accent"` (case makes no
+/// difference) or `"base"` (accents make none either).
+pub fn locale_compare_with(a: &str, b: &str, numeric: bool, sensitivity: &str) -> f64 {
+    let levels = match sensitivity {
+        "variant" => 3,
+        "accent" => 2,
+        "base" => 1,
+        other => outside_v1(&format!("localeCompare with sensitivity {other:?}")),
+    };
+    if a == b {
+        return 0.0;
+    }
+    let (x, y) = (collation_key(a, numeric), collation_key(b, numeric));
+    let primary =
+        |v: &[CollationElement]| -> Vec<u32> { v.iter().map(|e| e.0).filter(|p| *p > 0).collect() };
+    let mut order = primary(&x).cmp(&primary(&y));
+    if levels > 1 {
+        order = order.then_with(|| x.iter().map(|e| e.1).cmp(y.iter().map(|e| e.1)));
+    }
+    if levels > 2 {
+        order = order.then_with(|| x.iter().map(|e| e.2).cmp(y.iter().map(|e| e.2)));
+    }
+    f64::from(order as i8)
+}
+
+/// `n.toLocaleString()`, also with `undefined`, `"en"` or `"en-US"` as the
+/// locale, and `new Intl.NumberFormat("en-US").format(n)`: `1,234.568`, at
+/// most three fraction digits, halves of the printed number away from zero.
+pub fn to_locale_string(n: f64) -> String {
+    group_digits(n, 0, 3)
+}
+
+/// `n.toLocaleString("en-US", { minimumFractionDigits, maximumFractionDigits })`
+/// and `new Intl.NumberFormat("en-US", { .. }).format(n)`; `None` for an
+/// option the original leaves out. Digits outside 0..=100, or a minimum
+/// above the maximum, throw `RangeError`.
+pub fn to_locale_string_with(
+    n: f64,
+    minimum_fraction_digits: Option<f64>,
+    maximum_fraction_digits: Option<f64>,
+) -> Result<String, JsError> {
+    let range_error =
+        |name: &str| JsError::new("RangeError", &format!("{name} value is out of range."));
+    let digits = |value: Option<f64>, name: &str| match value {
+        Some(v) if !(0.0..=100.0).contains(&v) => Err(range_error(name)),
+        other => Ok(other.map(|v| v.floor() as usize)),
+    };
+    let min = digits(minimum_fraction_digits, "minimumFractionDigits")?;
+    let max = digits(maximum_fraction_digits, "maximumFractionDigits")?;
+    let (min, max) = match (min, max) {
+        (None, max) => (0, max.unwrap_or(3)),
+        (Some(min), None) => (min, min.max(3)),
+        (Some(min), Some(max)) if min > max => return Err(range_error("maximumFractionDigits")),
+        (Some(min), Some(max)) => (min, max),
+    };
+    Ok(group_digits(n, min, max))
+}
+
+/// ICU's `en-US` decimal format: the shortest digits that read back as `n`
+/// (not its exact value: `1.005` is a half), rounded half away from zero to
+/// `max` fraction digits, with at least `min` of them and `,` every three.
+fn group_digits(n: f64, min: usize, max: usize) -> String {
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    let sign = if n.is_sign_negative() { "-" } else { "" };
+    if n.is_infinite() {
+        return format!("{sign}∞");
+    }
+    let (digits, exponent) = shortest_digits(n.abs());
+    let (mut digits, mut point) = (digits.into_bytes(), i64::from(exponent) + 1);
+    let keep = point + max as i64;
+    if keep < digits.len() as i64 {
+        let up = keep >= 0 && digits[keep as usize] >= b'5';
+        digits.truncate(keep.max(0) as usize);
+        if up {
+            while digits.last() == Some(&b'9') {
+                digits.pop();
+            }
+            match digits.last_mut() {
+                Some(last) => *last += 1,
+                None => {
+                    digits.push(b'1');
+                    point += 1;
+                }
+            }
+        }
+    }
+    let digit = |at: i64| -> char {
+        let found = usize::try_from(at).ok().and_then(|at| digits.get(at));
+        found.map_or('0', |d| *d as char)
+    };
+    let mut out = String::from(sign);
+    let whole = point.max(1);
+    for i in 0..whole {
+        if i > 0 && (whole - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit(point - whole + i));
+    }
+    let mut fraction: String = (0..max as i64).map(|i| digit(point + i)).collect();
+    while fraction.len() > min && fraction.ends_with('0') {
+        fraction.pop();
+    }
+    if !fraction.is_empty() {
+        out.push('.');
+        out.push_str(&fraction);
+    }
+    out
+}
+
 // ------------------------------------------------------------------- JSON
 
 /// `JSON.stringify(value, null, indent)`; `indent` 0 is the compact form.
@@ -1095,6 +1376,495 @@ pub fn date_utc(
         year
     };
     time_clip(make_day(year, month, day) * MS_PER_DAY + make_time(hours, minutes, seconds, ms))
+}
+
+/// `Date.parse(text)`; `new Date(text)` is
+/// `js::Date::from_ms(js::date_parse(text))`. Reads what Node reads (ISO
+/// dates, `Fri, 05 Jan 2024 10:00:00 GMT`, ...); text Node cannot read is
+/// `NaN`, an invalid date. Text that names no time zone (`2024-01-05T10:00`,
+/// `Jan 5 2024`; a date alone such as `2024-01-05` is UTC) needs the local
+/// one and stops the program with a message.
+pub fn date_parse(text: &str) -> f64 {
+    let Some(parts) = DateReader::new(text).read() else {
+        return f64::NAN;
+    };
+    let [y, m, d, h, mi, s, ms] = parts.fields.map(|v| v as f64);
+    let local = make_day(y, m, d) * MS_PER_DAY + make_time(h, mi, s, ms);
+    match parts.offset {
+        Some(seconds) => time_clip(local - seconds as f64 * 1000.0),
+        // No zone is 16 hours from UTC: beyond that it is out of range in all.
+        None if local.is_nan() || local.abs() >= 8.64e15 + 16.0 * 3_600_000.0 => f64::NAN,
+        None => outside_v1(&format!(
+            "a date without a time zone, which needs the local one ({text:?}),"
+        )),
+    }
+}
+
+/// What a date text says: year, month from 0, day, hours, minutes, seconds,
+/// milliseconds, and the offset from UTC in seconds when it names one.
+struct DateParts {
+    fields: [i64; 7],
+    offset: Option<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DateWord {
+    Month(i64),
+    /// Hours from UTC.
+    Zone(i64),
+    /// `am` is 0, `pm` 12.
+    HalfDay(i64),
+    /// The `T` of an ISO date and time.
+    T,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DateToken {
+    End,
+    Space,
+    Unknown,
+    /// One of `:-+.)`.
+    Symbol(char),
+    /// The value (nine digits at most) and the number of digits.
+    Number(i64, usize),
+    /// A word and its length.
+    Word(DateWord, usize),
+}
+
+/// V8's date reader (`src/date/dateparser*`), step for step: first the ISO
+/// form, then from where that ended the old forms (`Jan 5 2024 10:00 GMT`),
+/// so the same texts are dates and the same ones are not.
+struct DateReader {
+    text: Vec<u16>,
+    at: usize,
+    next: DateToken,
+    day: Vec<i64>,
+    named_month: Option<i64>,
+    iso: bool,
+    time: Vec<i64>,
+    half_day: Option<i64>,
+    sign: Option<i64>,
+    zone_hour: Option<i64>,
+    zone_minute: Option<i64>,
+}
+
+impl DateReader {
+    fn new(text: &str) -> DateReader {
+        let mut reader = DateReader {
+            text: text.encode_utf16().collect(),
+            at: 0,
+            next: DateToken::End,
+            day: Vec::new(),
+            named_month: None,
+            iso: false,
+            time: Vec::new(),
+            half_day: None,
+            sign: None,
+            zone_hour: None,
+            zone_minute: None,
+        };
+        reader.next = reader.scan();
+        reader
+    }
+
+    /// The code unit at the reading position, 0 at the end (and a NUL in
+    /// the text ends it, as in V8).
+    fn unit(&self) -> u16 {
+        self.text.get(self.at).copied().unwrap_or(0)
+    }
+
+    fn scan(&mut self) -> DateToken {
+        let char_of = |unit: u16| char::from_u32(unit.into()).unwrap_or('\u{fffd}');
+        // In a word: from `A` on, white space apart (V8 counts U+2028 and
+        // U+2029 as line ends, not as white space, here).
+        let in_word = |unit: u16| {
+            unit >= 0x41 && (!is_space(char_of(unit)) || matches!(unit, 0x2028 | 0x2029))
+        };
+        let start = self.at;
+        let c = char_of(self.unit());
+        if c == '\0' {
+            return DateToken::End;
+        }
+        if c.is_ascii_digit() {
+            let (mut value, mut taken) = (0, 0);
+            while let Some(d) = char_of(self.unit()).to_digit(10) {
+                if (value > 0 || d > 0) && taken < 9 {
+                    value = value * 10 + i64::from(d);
+                    taken += 1;
+                }
+                self.at += 1;
+            }
+            return DateToken::Number(value, self.at - start);
+        }
+        if in_word(self.unit()) {
+            while in_word(self.unit()) {
+                self.at += 1;
+            }
+            return DateToken::Word(date_word(&self.text[start..self.at]), self.at - start);
+        }
+        self.at += 1;
+        match c {
+            ':' | '-' | '+' | '.' | ')' => DateToken::Symbol(c),
+            '(' => {
+                let mut open = 1;
+                while open > 0 && self.unit() != 0 {
+                    match char_of(self.unit()) {
+                        '(' => open += 1,
+                        ')' => open -= 1,
+                        _ => {}
+                    }
+                    self.at += 1;
+                }
+                DateToken::Unknown
+            }
+            c if is_space(c) => DateToken::Space,
+            _ => DateToken::Unknown,
+        }
+    }
+
+    fn take(&mut self) -> DateToken {
+        let token = self.next;
+        self.next = self.scan();
+        token
+    }
+
+    fn skip(&mut self, symbol: char) -> bool {
+        let found = self.next == DateToken::Symbol(symbol);
+        if found {
+            self.take();
+        }
+        found
+    }
+
+    /// Takes a number written with `length` digits, from `low` to `high`.
+    fn number(&mut self, length: usize, low: i64, high: i64) -> Option<i64> {
+        match self.next {
+            DateToken::Number(n, l) if l == length && (low..=high).contains(&n) => {
+                self.take();
+                Some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// The ISO form. `Some(token)` is where the old forms go on (the end
+    /// when it was read whole), `None` a text that is no date.
+    fn read_iso(&mut self) -> Option<DateToken> {
+        if let DateToken::Symbol(sign @ ('+' | '-')) = self.next {
+            let token = self.take();
+            let Some(year) = self.number(6, 0, 999_999) else {
+                return Some(token);
+            };
+            if sign == '-' && year == 0 {
+                return Some(token);
+            }
+            self.day.push(if sign == '-' { -year } else { year });
+        } else if let Some(year) = self.number(4, 0, 9999) {
+            self.day.push(year);
+        } else {
+            return Some(self.take());
+        }
+        for high in [12, 31] {
+            if !self.skip('-') {
+                break;
+            }
+            let Some(n) = self.number(2, 1, high) else {
+                return Some(self.take());
+            };
+            self.day.push(n);
+        }
+        if matches!(self.next, DateToken::Word(DateWord::T, _)) {
+            self.take();
+            self.read_iso_time()?;
+            if self.next != DateToken::End {
+                return None;
+            }
+        } else if self.next != DateToken::End {
+            return Some(self.take());
+        }
+        if self.zone_hour.is_none() && self.time.is_empty() {
+            // A date alone is UTC.
+            self.set_zone(0);
+        }
+        self.iso = true;
+        Some(DateToken::End)
+    }
+
+    /// `HH:mm[:ss[.sss]][Z|(+|-)hh[:]mm]`.
+    fn read_iso_time(&mut self) -> Option<()> {
+        let hour = self.number(2, 0, 24)?;
+        // 24:00 is the end of the day; nothing else starts with 24.
+        let last = if hour == 24 { 0 } else { 59 };
+        self.time.push(hour);
+        if !self.skip(':') {
+            return None;
+        }
+        let minute = self.number(2, 0, last)?;
+        self.time.push(minute);
+        if self.skip(':') {
+            let second = self.number(2, 0, last)?;
+            self.time.push(second);
+            if self.skip('.') {
+                match self.next {
+                    DateToken::Number(n, length) if hour < 24 || n == 0 => {
+                        self.take();
+                        self.time.push(milliseconds(n, length));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if self.next == DateToken::Word(DateWord::Zone(0), 1) {
+            self.take();
+            self.set_zone(0);
+        } else if let DateToken::Symbol(sign @ ('+' | '-')) = self.next {
+            self.take();
+            self.sign = Some(if sign == '+' { 1 } else { -1 });
+            let (hour, minute) = if let Some(both) = self.number(4, 0, 2359) {
+                (both / 100, both % 100)
+            } else {
+                let hour = self.number(2, 0, 23)?;
+                if !self.skip(':') {
+                    return None;
+                }
+                (hour, self.number(2, 0, 59)?)
+            };
+            if minute > 59 {
+                return None;
+            }
+            self.zone_hour = Some(hour);
+            self.zone_minute = Some(minute);
+        }
+        Some(())
+    }
+
+    fn set_zone(&mut self, hours: i64) {
+        self.sign = Some(if hours < 0 { -1 } else { 1 });
+        self.zone_hour = Some(hours.abs());
+        self.zone_minute = Some(0);
+    }
+
+    /// Whether `n` can be the next part of a time that has begun.
+    fn time_goes_on(&self, n: i64) -> bool {
+        match self.time.len() {
+            1 | 2 => (0..=59).contains(&n),
+            3 => (0..=999).contains(&n),
+            _ => false,
+        }
+    }
+
+    /// The last part of a time: the rest is 0.
+    fn end_time(&mut self, n: i64) {
+        self.time.push(n);
+        self.time.resize(4, 0);
+    }
+
+    fn read(mut self) -> Option<DateParts> {
+        let mut token = self.read_iso()?;
+        let mut number_read = !self.day.is_empty();
+        while token != DateToken::End {
+            match token {
+                DateToken::Number(n, _) => {
+                    number_read = true;
+                    self.read_old_number(n)?;
+                }
+                DateToken::Word(DateWord::HalfDay(hours), _) if !self.time.is_empty() => {
+                    self.half_day = Some(hours);
+                }
+                DateToken::Word(DateWord::Month(month), _) => {
+                    self.named_month = Some(month);
+                    self.skip('-');
+                }
+                DateToken::Word(DateWord::Zone(hours), _) if number_read => self.set_zone(hours),
+                // Other words only stand before the first number, and not
+                // right before it.
+                DateToken::Word(..) => {
+                    if number_read || matches!(self.next, DateToken::Number(..)) {
+                        return None;
+                    }
+                }
+                DateToken::Symbol(sign @ ('+' | '-'))
+                    if !self.time.is_empty()
+                        || (self.zone_hour == Some(0) && self.zone_minute == Some(0)) =>
+                {
+                    number_read = true;
+                    self.read_old_offset(sign)?;
+                }
+                DateToken::Symbol('+' | '-' | ')') if number_read => return None,
+                _ => {}
+            }
+            token = self.take();
+        }
+        self.finish()
+    }
+
+    fn read_old_number(&mut self, n: i64) -> Option<()> {
+        if self.skip(':') {
+            if self.skip(':') {
+                // `10::30` has no minutes.
+                if !self.time.is_empty() {
+                    return None;
+                }
+                self.time.extend([n, 0]);
+            } else {
+                if self.time.len() == 4 {
+                    return None;
+                }
+                self.time.push(n);
+                self.skip('.');
+            }
+            return Some(());
+        }
+        let point = self.skip('.');
+        if point && self.time_goes_on(n) {
+            let DateToken::Number(ms, length) = self.next else {
+                return None;
+            };
+            self.take();
+            self.time.push(n);
+            // V8 puts the milliseconds in the next place, whichever it is.
+            if self.time.len() < 4 {
+                self.end_time(milliseconds(ms, length));
+            }
+        } else if self.zone_hour.is_some() && self.zone_minute.is_none() && (0..=59).contains(&n) {
+            self.zone_minute = Some(n);
+        } else if self.time_goes_on(n) {
+            self.end_time(n);
+            match self.next {
+                DateToken::End
+                | DateToken::Space
+                | DateToken::Symbol('+' | '-')
+                | DateToken::Word(DateWord::Zone(0), 1) => {}
+                _ => return None,
+            }
+        } else {
+            if self.day.len() == 3 {
+                return None;
+            }
+            self.day.push(n);
+            self.skip('-');
+        }
+        Some(())
+    }
+
+    /// `+hhmm`, `+hh` or `+hh:` after a time or `GMT`.
+    fn read_old_offset(&mut self, sign: char) -> Option<()> {
+        self.sign = Some(if sign == '+' { 1 } else { -1 });
+        let (n, length) = match self.next {
+            DateToken::Number(n, length) => {
+                self.take();
+                (n, length)
+            }
+            _ => (0, 0),
+        };
+        let (hour, minute) = match length {
+            _ if self.next == DateToken::Symbol(':') => (n, None),
+            1 | 2 => (n, Some(0)),
+            3 | 4 => (n / 100, Some(n % 100)),
+            _ => return None,
+        };
+        self.zone_hour = Some(hour);
+        self.zone_minute = minute;
+        Some(())
+    }
+
+    fn finish(mut self) -> Option<DateParts> {
+        if self.day.is_empty() {
+            return None;
+        }
+        self.day.resize(3, 1);
+        let [a, b, c] = [self.day[0], self.day[1], self.day[2]];
+        let is_day = |n: i64| (1..=31).contains(&n);
+        let (mut year, month, day) = match self.named_month {
+            None if self.iso || !is_day(a) => (a, b, c),
+            None => (c, a, b),
+            Some(month) if !is_day(a) => (a, month, b),
+            Some(month) => (b, month, a),
+        };
+        if !self.iso {
+            year += match year {
+                0..=49 => 2000,
+                50..=99 => 1900,
+                _ => 0,
+            };
+        }
+        if !(1..=12).contains(&month) || !is_day(day) {
+            return None;
+        }
+        self.time.resize(4, 0);
+        let [mut h, mi, s, ms] = [self.time[0], self.time[1], self.time[2], self.time[3]];
+        if let Some(half_day) = self.half_day {
+            if !(0..=12).contains(&h) {
+                return None;
+            }
+            h = h % 12 + half_day;
+        }
+        let in_day = (0..=23).contains(&h)
+            && (0..=59).contains(&mi)
+            && (0..=59).contains(&s)
+            && (0..=999).contains(&ms);
+        if !in_day && (h, mi, s, ms) != (24, 0, 0, 0) {
+            return None;
+        }
+        let offset = match self.sign {
+            None => None,
+            Some(sign) => {
+                let hours = self.zone_hour.unwrap_or(0) as u32;
+                let minutes = self.zone_minute.unwrap_or(0) as u32;
+                // V8 counts in 32 bits.
+                let seconds = hours
+                    .wrapping_mul(3600)
+                    .wrapping_add(minutes.wrapping_mul(60));
+                Some(sign * i64::from(i32::try_from(seconds).ok()?))
+            }
+        };
+        Some(DateParts {
+            fields: [year, month - 1, day, h, mi, s, ms],
+            offset,
+        })
+    }
+}
+
+/// The word V8 reads `units` as: by its first three letters, a longer word
+/// only as a month (`January`).
+fn date_word(units: &[u16]) -> DateWord {
+    let mut start = [0u8; 3];
+    for (to, unit) in start.iter_mut().zip(units) {
+        *to = u8::try_from(*unit).map_or(0xff, |b| b.to_ascii_lowercase());
+    }
+    const MONTHS: [&[u8; 3]; 12] = [
+        b"jan", b"feb", b"mar", b"apr", b"may", b"jun", b"jul", b"aug", b"sep", b"oct", b"nov",
+        b"dec",
+    ];
+    if let Some(month) = MONTHS.iter().position(|m| **m == start) {
+        return DateWord::Month(month as i64 + 1);
+    }
+    if units.len() > 3 {
+        return DateWord::Other;
+    }
+    match &start {
+        b"am\0" => DateWord::HalfDay(0),
+        b"pm\0" => DateWord::HalfDay(12),
+        b"ut\0" | b"utc" | b"z\0\0" | b"gmt" => DateWord::Zone(0),
+        b"cdt" | b"est" => DateWord::Zone(-5),
+        b"cst" | b"mdt" => DateWord::Zone(-6),
+        b"edt" => DateWord::Zone(-4),
+        b"mst" | b"pdt" => DateWord::Zone(-7),
+        b"pst" => DateWord::Zone(-8),
+        b"t\0\0" => DateWord::T,
+        _ => DateWord::Other,
+    }
+}
+
+/// The first three digits of a fraction of `length` digits read as `n`.
+fn milliseconds(n: i64, length: usize) -> i64 {
+    match length {
+        1 => n * 100,
+        2 => n * 10,
+        // Nine digits are read at most.
+        _ => n / 10i64.pow(length.min(9) as u32 - 3),
+    }
 }
 
 /// ECMAScript TimeClip.

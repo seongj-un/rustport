@@ -361,6 +361,14 @@ fn describe(slot: &Slot, lang: &str) -> String {
             String::new()
         }
     };
+    // What the rules add about this function, a sentence each: a pattern
+    // they wrote as a static of the module goes through `py::pattern`
+    // (issue #182). Without the sentence the model writes the pattern
+    // again, with the regex crate's own `$`.
+    let what = slot
+        .hints
+        .iter()
+        .fold(what, |what, hint| format!("{what} {hint}"));
     match &slot.signature {
         Some(sig) => format!("- `{sig}` ({place}, {lang} `{}`).{what}", slot.ts_name),
         None => format!(
@@ -726,7 +734,35 @@ mod tests {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
+    }
+
+    /// PR #216 gave a slot the sentences the rules add about it, and the
+    /// outline shows `py::pattern` only to a crate with such a sentence: a
+    /// request of a partial fill says them too, after what the function
+    /// is, in the rules' order. A slot without one reads as before.
+    #[test]
+    fn a_request_says_what_the_rules_hint_for_a_function() {
+        let mut slot = value("m::lines", "LINES");
+        let plain = "- free function `lines` (Python `LINES`): write the signature too; the rules could not map its types (). Make it `pub` and usable by its callers. It returns the value of the Python constant; it is called wherever the constant is read.";
+        assert_eq!(describe(&slot, "Python"), plain);
+        let pattern = "The pattern r\"a$\" (line 3) is the static `LINES_RE` the rules wrote: call its methods (`crate::py::pattern`), do not write that pattern again.";
+        slot.hints = vec![pattern.to_string(), "A second sentence.".to_string()];
+        assert_eq!(
+            describe(&slot, "Python"),
+            format!("{plain} {pattern} A second sentence.")
+        );
+        // A function with a signature of the rules gets them as well.
+        slot.kind = SlotKind::Function;
+        slot.signature = Some("pub fn lines(text: &str) -> Vec<String>".to_string());
+        slot.hints.truncate(1);
+        assert_eq!(
+            describe(&slot, "Python"),
+            format!(
+                "- `pub fn lines(text: &str) -> Vec<String>` (free function, Python `LINES`). {pattern}"
+            )
+        );
     }
 
     #[test]

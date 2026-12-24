@@ -197,6 +197,14 @@ pub fn convert_partial_with(
         say!("cargo check: core와 bind를 확인했습니다");
         return Ok(true);
     }
+    // What the requests say about the core's functions decides which
+    // parts of the runtime the outline shows (`py::pattern`, issue #182):
+    // one outline for every request of the fill, as in a whole conversion.
+    let hints: Vec<&str> = core
+        .slots
+        .iter()
+        .flat_map(|slot| slot.hints.iter().map(String::as_str))
+        .collect();
     fill::run(
         &fill::Job {
             options,
@@ -210,7 +218,7 @@ pub fn convert_partial_with(
             bundle,
             system: fill::python::system(),
             runtime_intro: fill::python::RUNTIME_INTRO,
-            runtime_outline: crate::fill::prompt::runtime_outline_py(),
+            runtime_outline: crate::fill::prompt::runtime_outline_py(&hints),
             boundary: fill::python::boundary(&plan.functions),
             extra: Vec::new(),
             classes,
@@ -264,8 +272,20 @@ pub fn plan_for(
         .filter(|c| c.is_record())
         .map(|c| (c.file.clone(), c.name.clone()))
         .collect();
-    let pruned = core_crate::prune(&input.program, &keep, &record_classes);
-    let core = skeleton::generate(&pruned, bind_py::CORE_LIB);
+    // A function reads constants of other modules too (`from consts import
+    // RATES as R`): the module of each stays with its constants, so the
+    // model is shown the constant and asked for it like one of the
+    // function's own module. The facts name what a function reads by the
+    // file that defines it, an import inside the function included.
+    let reads: BTreeSet<(String, String)> = bundle
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()))
+        .flat_map(|f| f.reads_state.iter())
+        .filter_map(|state| state.split_once(':'))
+        .map(|(file, name)| (file.to_string(), name.to_string()))
+        .collect();
+    let pruned = core_crate::prune_with_constants(&input.program, &keep, &record_classes, &reads);
+    let core = skeleton::generate_partial(&pruned, bind_py::CORE_LIB);
     let records = records::records(&facts, &core);
     let slots: BTreeMap<(&str, &str), &skeleton::Slot> = core
         .slots
