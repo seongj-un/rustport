@@ -9,6 +9,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - 종료 코드: 0 변환 완료(빌드 성공, 실패한 함수 0개, 샘플이면 케이스 전부 통과), 1 미완료(보고서에 이유), 2 사용법 오류(Landlock을 쓸 수 없는 경우 포함)
 - 출력: `--out` 폴더의 크레이트(`Cargo.toml`, `src/`)와 보고서 `rustport-report.json`, stdout의 요약
+- 참고: 규칙이 옮기지 못했거나 원본과 다를 수 있다고 적은 것(보고서의 `notes`)은 모델을 부르기 전에 화면에 `참고` 줄로 100개까지 나옵니다. `--skeleton-only`와 같은 형식입니다. 마지막 줄에는 보고서의 `notes`가 모두 몇 개인지 적습니다(`변환 완료: <보고서> (참고 3개는 이 보고서의 notes에 있습니다)`). 케이스를 모두 통과해도 적습니다. 케이스가 지나지 않는 코드에 대한 참고일 수 있기 때문입니다(issue #271). 이 수에는 채우는 동안 더해진 참고도 들어가므로 앞에 나온 줄보다 많을 수 있습니다.
 - `--out`은 새 폴더, 빈 폴더, 또는 이전 변환 결과(`rustport-report.json`이 있는 폴더)만 받습니다. 이전 결과면 `Cargo.toml`, `src/`, 보고서만 지우고 다시 씁니다.
 
 ## 옵션
@@ -132,7 +133,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 라이브러리의 `Date`는 런타임의 `js::Date`(UTC, `Copy`)로 옮깁니다. 매개변수는 값으로 받고 반환과 필드도 `js::Date`입니다. `js::Date`에는 `Serialize`가 없으므로 `Date` 필드가 있는 타입은 `Clone`만 붙고, 그 값을 `JSON.stringify`로 쓰는 코드는 모델이 씁니다.
 
-중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 남습니다.
+중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`와 화면의 `참고`에 남습니다.
 
 ### 함수 자리
 
