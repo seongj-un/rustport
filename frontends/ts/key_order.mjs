@@ -695,10 +695,11 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     const values = valuesOf(symbol);
     if (values.literals.length === 0 && !values.open) return { keys: names };
     const words = names.filter((name) => !isArrayIndex(name));
-    const isText = (name) => !isFunction(checker.getTypeOfSymbol(checker.getPropertyOfType(type, name)));
+    // Not looked up by name, which finds no `[Symbol.iterator]`.
+    const texts = checker.getPropertiesOfType(type).filter((p) => !isArrayIndex(p.name) && !isFunction(checker.getTypeOfSymbol(p)));
     top = {
       // JSON shows no function.
-      isShown: words.filter(isText).length > 1,
+      isShown: texts.length > 1,
       symbol, names: words, index: new Map(words.map((name, i) => [name, i])), brought: new Map(),
       needed: new Set(checker.getPropertiesOfType(type).filter((p) => (p.flags & SymbolFlags.Optional) === 0).map((p) => p.name)
         .filter((name) => !isArrayIndex(name))),

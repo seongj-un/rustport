@@ -1295,6 +1295,10 @@ console.log(make({ a: 1 }));";
 let s: Same = { b: 1, a: 1 }; let t: Todo = { ...s };
 s = { c: 1, ...t }; t = s; console.log(t);";
     assert_eq!(order(each_other), is("a b c", 2));
+    // The checker finds no property by the name of such a key.
+    let symbol = "interface Rows extends Todo { [Symbol.iterator](): Iterator<number> }
+const rows: Rows = { b: 1, a: 2, *[Symbol.iterator]() { yield 1; } }; console.log(rows);";
+    assert_eq!(order(symbol), is("a b c", 1));
 
     let chain = |values: usize, spread: &dyn Fn(usize) -> String| {
         let next = |i: usize| {
