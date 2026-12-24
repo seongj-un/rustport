@@ -767,6 +767,15 @@ fn shown_pattern(pattern: &ir::RegexPattern) -> String {
     }
 }
 
+/// A name of the source inside a `/* ... */` of the outline: on one line,
+/// and with nothing that ends the comment or begins one inside it (a
+/// method `"a*/b"() {}`, issue #146).
+fn in_a_block_comment(name: &str) -> String {
+    escape_controls(name)
+        .replace("*/", "* /")
+        .replace("/*", "/ *")
+}
+
 /// The thread-local that holds a module constant functions change:
 /// `seen` is `SEEN_STATE`.
 pub fn shared_state_name(ts_name: &str) -> String {
@@ -2857,7 +2866,7 @@ impl Skeleton {
                             out,
                             "{place}/* {} ({lang} `{}`): signature not written yet */{close}",
                             slot.name,
-                            escape_controls(&slot.ts_name)
+                            in_a_block_comment(&slot.ts_name)
                         );
                     }
                 }
