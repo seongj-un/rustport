@@ -791,12 +791,7 @@ pub(crate) fn check_skeleton(
         "뼈대: 모듈 {}개, 함수 자리 {slots}개(규칙이 쓴 것 {by_rules}개, 시그니처를 모델이 정할 것 {unmapped}개)",
         skeleton.modules.len()
     );
-    for note in skeleton.notes.iter().take(MAX_SHOWN_NOTES) {
-        say!("  참고  {note}");
-    }
-    if let Some(rest) = notes_not_shown(skeleton.notes.len()) {
-        say!("  참고  이 밖의 {rest}개는 보고서의 notes에 있습니다");
-    }
+    show_notes(&skeleton.notes);
     let target_dir = options
         .target_dir
         .as_deref()
@@ -825,6 +820,18 @@ pub(crate) fn check_skeleton(
             failure.error.print();
             Ok(false)
         }
+    }
+}
+
+/// The rules' notes on the screen, one per line: after the skeleton of
+/// `--skeleton-only`, and in the real conversion before its first model
+/// call (issue #271).
+pub(crate) fn show_notes(notes: &[String]) {
+    for note in notes.iter().take(MAX_SHOWN_NOTES) {
+        say!("  참고  {note}");
+    }
+    if let Some(rest) = notes_not_shown(notes.len()) {
+        say!("  참고  이 밖의 {rest}개는 보고서의 notes에 있습니다");
     }
 }
 
