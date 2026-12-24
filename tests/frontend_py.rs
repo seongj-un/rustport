@@ -849,9 +849,10 @@ print(settings.Y, config.Z)
 /// settings`) makes `app.settings` and `from app import settings` that
 /// submodule, so stores through them rebind its constants. A store to a
 /// project class's attribute outside its class body (imported class, a
-/// chain through modules, a classmethod's `cls`) stops: the rules make
-/// class attributes constants. A parameter with the class's name is not
-/// the class.
+/// chain through modules) stops: the rules make class attributes
+/// constants. A parameter with the class's name is not the class. A
+/// classmethod's `cls.COUNT` of a class nothing derives from is state
+/// (issue #182).
 #[test]
 fn package_aliases_and_class_attribute_stores() {
     let dir = tempfile::tempdir().unwrap();
@@ -932,11 +933,7 @@ print(app.settings.F_MODE, Config.MODE)
         "class attribute set outside its class body (the rules make class attributes constants)";
     assert_eq!(
         stops,
-        [
-            ("app/klass.py", 8, class_store),
-            ("main.py", 9, class_store),
-            ("main.py", 16, class_store),
-        ]
+        [("main.py", 9, class_store), ("main.py", 16, class_store),]
     );
 }
 
@@ -945,7 +942,9 @@ print(app.settings.F_MODE, Config.MODE)
 /// (`type(self).count += 1`, `self.__class__.count += 1`, in any file,
 /// also one naming no class) and through a name assigned a project class
 /// (`alias = Config`, an alias of that, a closure reading it). A name
-/// assigned something else is not the class.
+/// assigned something else is not the class. (Since issue #182 the
+/// object's own class is state when no class derives from it: `Local` has
+/// `Inner` for that, `Alone` has none.)
 #[test]
 fn class_attribute_stores_through_the_objects_class_or_an_alias_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -972,6 +971,12 @@ class Local:
     def __init__(self) -> None:
         type(self).count += 1
         self.__class__.count += 1
+
+
+class Inner(Local): pass
+class Alone:
+    made = 0
+    def __init__(self) -> None: type(self).made += 1
 
 
 def bump(obj: object) -> None:
@@ -1028,10 +1033,10 @@ def pick() -> None:
             ("helper.py", 2, through),
             ("main.py", 8, through),
             ("main.py", 9, through),
-            ("main.py", 15, class_store),
-            ("main.py", 24, class_store),
-            ("main.py", 30, through),
-            ("main.py", 37, class_store),
+            ("main.py", 21, class_store),
+            ("main.py", 30, class_store),
+            ("main.py", 36, through),
+            ("main.py", 43, class_store),
         ]
     );
 }
@@ -1942,7 +1947,8 @@ fn module_alias_and_class_lookups_of_2000_read_in_time() {
             "klass" => {
                 main.push_str("def bump() -> None:\n");
                 for i in 0..n {
-                    main.push_str(&format!("    Config.A{i} = {}\n", i + 1));
+                    // Another type than the first value's: no state.
+                    main.push_str(&format!("    Config.A{i} = \"{i}\"\n"));
                 }
             }
             _ => {
@@ -2047,7 +2053,7 @@ fn reexported_names_cost_their_number() {
             main.push_str(&format!("from pkg import f{i}\n"));
         }
         main.push_str(
-            "\n\ndef bump() -> None:\n    Config.MODE = 2\n\n\nprint(f0(), Config.MODE)\n",
+            "\n\ndef bump() -> None:\n    Config.MODE = \"2\"\n\n\nprint(f0(), Config.MODE)\n",
         );
         fs::write(dir.path().join("pkg/__init__.py"), init).unwrap();
         fs::write(dir.path().join("pkg/impl.py"), implementation).unwrap();
@@ -2889,10 +2895,9 @@ fn a_type_alias_hint_matches_what_it_names() {
 
 /// Issue #50: the model writes the regex crate, whose syntax and `$`
 /// differ from Python's `re`. A pattern chosen at run time, flags chosen
-/// at run time, and a fixed pattern with lookaround, a backreference, a
-/// `$` that is not MULTILINE, or that Python refuses stop the conversion;
-/// fixed patterns without them (also with `re.escape` parts, MULTILINE,
-/// `\Z`) pass.
+/// at run time, and a fixed pattern with lookaround, a backreference, or
+/// that Python refuses stop the conversion; fixed patterns without them
+/// (also with `re.escape` parts, MULTILINE, `\Z`) pass.
 #[test]
 fn regular_expressions_the_regex_crate_cannot_match_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -2940,9 +2945,15 @@ fn regular_expressions_the_regex_crate_cannot_match_stop() {
             format!("14 {why}: a pattern Python refuses (unknown extension ?<n) (re.compile)"),
             format!("17 {why}: backreference (re.compile)"),
             format!("18 {why}: flags chosen at run time (re.split)"),
-            format!("19 {why}: $ without MULTILINE (re.findall)"),
         ]
     );
+    // `(?:a|b$)` for `re.findall`: the rules write it (issue #182).
+    let carried: Vec<(u32, &str)> = program
+        .regex_patterns
+        .iter()
+        .map(|p| (p.line, p.rust.as_str()))
+        .collect();
+    assert_eq!(carried, [(19, "(?:a|b(?m:$))")]);
     // `re.search(r"end$", s)` passes since issue #57, through the helper.
     let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
     assert_eq!(helper, [10]);
@@ -2952,9 +2963,9 @@ fn regular_expressions_the_regex_crate_cannot_match_stop() {
 /// `re.search`/`re.match` passes when the runtime's helper gives Python's
 /// match (rules A, B and C of `regex_difference`), and the frontend lists
 /// those calls for the answer check. A bounded or lazy repeat before it,
-/// `$` as an earlier alternative, and any other function stop. A compiled
-/// pattern passes only when every use is found and is `.search`,
-/// `.match` or `.fullmatch` with the text alone.
+/// `$` as an earlier alternative, and any other function get a pattern the
+/// rules write (issue #182). A compiled pattern passes only when every use
+/// is found and is a method the runtime has, with the text alone.
 #[test]
 fn dollar_patterns_pass_where_the_helper_matches_like_python() {
     let dir = tempfile::tempdir().unwrap();
@@ -3002,15 +3013,33 @@ fn dollar_patterns_pass_where_the_helper_matches_like_python() {
     assert_eq!(
         got,
         [
-            format!("7 {why} (re.compile used by .sub)"),
             format!("8 {why} (re.compile, uses not followed)"),
             format!("9 {why} (re.compile used by .search with pos or endpos)"),
             format!("10 {why} (re.compile, uses not followed)"),
-            format!("22 {why} (re.match)"),
-            format!("22 {why} (re.search)"),
-            format!("22 {why} (re.search)"),
-            format!("23 {why} (re.findall)"),
-            format!("23 {why} next to \\Z (re.search)"),
+        ]
+    );
+    let space = "[[\\s\\x1c-\\x1f]\\x{0}]";
+    let carried: Vec<(u32, Option<&str>, &str, &[u32])> = program
+        .regex_patterns
+        .iter()
+        .map(|p| {
+            (
+                p.line,
+                p.name.as_deref(),
+                p.rust.as_str(),
+                p.uses.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        carried,
+        [
+            (7, Some("SUBBED"), "\\A\\p{Nd}+(?m:$)", &[21][..]),
+            (22, None, &format!("a{space}?(?m:$)"), &[22]),
+            (22, None, &format!("a(?:(?m:$)|{space})"), &[22]),
+            (22, None, &format!("a{space}*?(?m:$)"), &[22]),
+            (23, None, &format!("{space}*(?m:$)"), &[23]),
+            (23, None, &format!("(?:a\\z|b{space}*(?m:$))"), &[23]),
         ]
     );
     let helper: Vec<(&str, u32)> = program
@@ -3037,6 +3066,425 @@ fn dollar_patterns_pass_where_the_helper_matches_like_python() {
         .map(|s| s.ts_name.as_str())
         .collect();
     assert_eq!(marked, ["local", "main"]);
+}
+
+/// Issue #182: a pattern whose `$` is not MULTILINE, compiled once and
+/// used by any method of the runtime's pattern, is translated for the
+/// rules to write, with its group names and the lines that use it: a
+/// module constant, a class attribute (then no field), a local, a call
+/// used where it is written. What the translation cannot say exactly
+/// stops with its reason: a group in a repeat (Python keeps what an
+/// earlier turn matched), a MULTILINE `^` next to it, `\B`, a match of
+/// nothing tried before a longer one for a method that looks again (not
+/// for `.search`), lookaround, `pos`.
+#[test]
+fn compiled_dollar_patterns_are_translated_for_the_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import re
+
+LINE = re.compile(r"^(\d{2}):(?P<rest>\s*(.*))$")
+GROUPED = re.compile(r"^(?:(\w)-)*$")
+MIXED = re.compile(r"(?m:^)a$")
+LAZY = re.compile(r"a??$")
+NOT_B = re.compile(r"\Ba$")
+AHEAD = re.compile(r"a(?=b)$")
+LAZY_ONCE = re.compile(r"a??$")
+
+
+class Parser:
+    ITEM = re.compile(r"[^,k]*$", re.I)
+    size = 1
+
+    def read(self, text: str) -> list[str]:
+        return self.ITEM.split(text)
+
+
+def read(text: str, start: int) -> None:
+    rx = re.compile(r",\s*$|\bx\b")
+    print(LINE.match(text), LINE.sub("", text), rx.findall(text))
+    print(GROUPED.sub("", text), MIXED.sub("", text), LAZY.sub("", text))
+    print(LAZY_ONCE.search(text), NOT_B.sub("", text), AHEAD.sub("", text))
+    print(re.sub(r"\s+$", "", text), re.compile(r"-$").finditer(text, start))
+
+
+read("a", 0)
+print(Parser().read("a"))
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<String> = program
+        .unsupported
+        .iter()
+        .map(|u| format!("{} {}", u.line, u.construct))
+        .collect();
+    let why = "regular expression outside the v1 range";
+    assert_eq!(
+        stops,
+        [
+            format!(
+                "4 {why}: $ without MULTILINE, with a group in a repeat (re.compile used by .sub)"
+            ),
+            format!(
+                "5 {why}: $ without MULTILINE, with a MULTILINE ^ or $ (re.compile used by .sub)"
+            ),
+            format!(
+                "6 {why}: $ without MULTILINE, in a pattern that may match no text before a longer one (re.compile used by .sub)"
+            ),
+            format!("7 {why}: $ without MULTILINE, with \\B (re.compile used by .sub)"),
+            format!("8 {why}: lookaround (re.compile)"),
+            format!(
+                "25 {why}: $ without MULTILINE (re.compile used by .finditer with pos or endpos)"
+            ),
+        ]
+    );
+    // Line, class, name, translated pattern, lines of its uses, repeats.
+    type Carried<'a> = (
+        u32,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a str,
+        &'a [u32],
+        bool,
+    );
+    let carried: Vec<Carried> = program
+        .regex_patterns
+        .iter()
+        .map(|p| {
+            (
+                p.line,
+                p.class.as_deref(),
+                p.name.as_deref(),
+                p.rust.as_str(),
+                p.uses.as_slice(),
+                p.repeats,
+            )
+        })
+        .collect();
+    let space = "[[\\s\\x1c-\\x1f]\\x{0}]";
+    assert_eq!(
+        carried,
+        [
+            (
+                3,
+                None,
+                Some("LINE"),
+                &*format!("\\A(\\p{{Nd}}{{2}}):({space}*([^\\n\\x{{0}}]*))(?m:$)"),
+                &[22][..],
+                true
+            ),
+            // KELVIN SIGN is a `k` to IGNORECASE.
+            (
+                13,
+                Some("Parser"),
+                Some("ITEM"),
+                "[^,Kk\\x{212a}]*(?m:$)",
+                &[17],
+                true
+            ),
+            (
+                21,
+                None,
+                Some("rx"),
+                &format!("(?:,{space}*(?m:$)|\\bx\\b)"),
+                &[22],
+                true
+            ),
+            (25, None, None, &format!("{space}+(?m:$)"), &[25], true),
+        ]
+    );
+    assert_eq!(program.regex_patterns[0].groups, [("rest".to_string(), 2)]);
+    assert!(program.regex_patterns[0].constant && !program.regex_patterns[1].constant);
+    let lines: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
+    assert_eq!(
+        lines,
+        [24],
+        "LAZY_ONCE.search is served by the helper or a pattern"
+    );
+    let class = program.modules[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Class(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    let fields: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(fields, ["size"]);
+}
+
+/// Issue #182: a class attribute whose every store the frontend knows is
+/// state (`mutated`, with its first value for the rules to write): a
+/// counter through the class's name, a value through `cls` or the object's
+/// class when nothing derives from it, a list with a hint that is only
+/// filled. Where another class or object could get a value of its own
+/// (`cls.x` with a subclass, `self.x`), the type changes, the first value
+/// says no type, or the store goes through a module, the store stops the
+/// conversion as before; an attribute nothing changes stays a constant.
+#[test]
+fn class_attributes_the_program_changes_are_state() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from typing import ClassVar
+
+import shop
+
+
+class Account:
+    _count: ClassVar[int] = 1000
+    names: ClassVar[list[str]] = []
+    rate = 0.5
+    label = "a\"b"
+    limit = 10
+
+    def __init__(self, name: str) -> None:
+        Account._count += 1
+        self.names.append(name)
+        self.__class__.rate = self.rate * 2.0
+
+    @classmethod
+    def rename(cls, label: str) -> None:
+        cls.label = label
+
+
+class Base:
+    made = 0
+
+    @classmethod
+    def make(cls) -> None:
+        cls.made += 1
+
+
+class Child(Base):
+    pass
+
+
+class Shadow:
+    size = 0
+
+    def grow(self) -> None:
+        self.size += 1
+        Shadow.size += 1
+
+
+class Mean:
+    value = 0
+
+    def add(self) -> None:
+        Mean.value += 0.5
+
+
+class Single:
+    instance = None
+
+    def __init__(self) -> None:
+        Single.instance = self
+
+
+shop.Shop.sold += 1
+Account("x")
+Account.rename("b")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("shop.py"),
+        "class Shop:
+    sold = 0
+",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let state: Vec<(&str, &str, &str)> = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .filter_map(|item| match item {
+            Item::Class(c) => Some(c),
+            _ => None,
+        })
+        .flat_map(|c| c.fields.iter().map(move |f| (c, f)))
+        .filter(|(_, f)| f.mutated)
+        .map(|(c, f)| {
+            (
+                c.name.as_str(),
+                f.name.as_str(),
+                f.initializer.as_deref().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        state,
+        [
+            ("Account", "_count", "1000"),
+            ("Account", "names", "[]"),
+            ("Account", "rate", "0.5"),
+            ("Account", "label", r#""a\"b""#),
+        ]
+    );
+    let why =
+        "class attribute set outside its class body (the rules make class attributes constants)";
+    let stops: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        stops,
+        [(28, why), (40, why), (47, why), (54, why), (57, why)]
+    );
+}
+
+/// Issue #182: `from state import total` copies a module variable, and
+/// `global total` in a function (or `state.seen = 5` in another module)
+/// does not change the copy, while the rules keep one value: such an
+/// import at the top of a module stops. An import in a function reads the
+/// value of that time, and a list changed in place is one list.
+#[test]
+fn module_variables_copied_by_an_import_and_set_later_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("state.py"),
+        r#"total = 0
+names: list[str] = []
+seen = 0
+fixed = 1
+
+
+def add(n: int) -> None:
+    global total
+    total += n
+    names.append(str(n))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import state
+from state import add, fixed, names, total
+from state import seen as shown
+
+add(2)
+state.seen = 5
+print(total, state.total, names, fixed, shown)
+
+
+def late() -> int:
+    from state import total
+    return total
+
+
+print(late())
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    // `import *` copies every public name.
+    fs::write(dir.path().join("star.py"), "from state import *\n").unwrap();
+    let star = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let why = rustport::ir::MODULE_VARIABLE_COPIED;
+    assert!(
+        star.unsupported
+            .iter()
+            .any(|u| u.file == "star.py" && u.construct == format!("{why} (seen, total)")),
+        "{:?}",
+        star.unsupported
+    );
+    assert_eq!(
+        stops,
+        [
+            ("main.py", 2, &*format!("{why} (total)")),
+            ("main.py", 3, &*format!("{why} (seen)")),
+        ]
+    );
+    let changed: Vec<&str> = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .filter_map(|item| match item {
+            Item::Const(c) if c.mutated => Some(c.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, ["total", "names", "seen"]);
+}
+
+/// Issue #182: the rules write the state of a changed module variable
+/// with the type of its first value. One that code gives another type (a
+/// float added to `0`, `None` for a text, `/` of an int) has none of its
+/// own: the model writes the function of the first value, whose type the
+/// state takes. A local of the same name is not the variable.
+#[test]
+fn module_variables_given_another_type_have_none_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import sys
+
+total = 0
+count = 0
+name = ""
+flag = False
+label = "a"
+size = 1
+rate = 1
+
+
+def add(price: float, n: int) -> None:
+    global total, count, name, flag, label, size
+    total += price
+    count = count + n
+    name = None
+    flag = not flag
+    label = label + str(n)
+    size = size / 2
+
+
+def local(price: float) -> float:
+    count = price
+    return count
+
+
+rate = rate + len(sys.argv)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let types: Vec<(&str, &Type)> = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) if c.mutated => Some((c.name.as_str(), &c.ty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        types,
+        [
+            ("total", &Type::Unknown),
+            ("count", &Type::Int),
+            ("name", &Type::Unknown),
+            ("flag", &Type::Boolean),
+            ("label", &Type::String),
+            ("size", &Type::Unknown),
+            ("rate", &Type::Int),
+        ]
+    );
+    let skeleton = rustport::skeleton::generate(&program, "kinds");
+    let by_rules = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        (slot.signature.is_some(), slot.rule_body.is_some())
+    };
+    assert_eq!(by_rules("count"), (true, true));
+    assert_eq!(by_rules("total"), (false, false));
 }
 
 /// Issue #59: a parameter of a module function every call of which (all
@@ -3107,8 +3555,8 @@ fn helper_parameters_and_str_methods_of_constants_are_fixed() {
 /// module's global bound once (symtable): a local, a parameter or a
 /// comprehension target of that name, a `global` rebinding elsewhere or a
 /// second binding inside a top-level `if` is a pattern chosen at run time.
-/// `re.fullmatch` takes a `$` nothing follows (it is `\z`), not one a
-/// pattern follows or a repeat holds.
+/// `re.fullmatch` takes a `$` nothing follows (it is `\z`); one a pattern
+/// follows is the rules' (issue #182), a group in a repeat stops.
 #[test]
 fn module_constant_patterns_must_be_the_one_global_binding() {
     let dir = tempfile::tempdir().unwrap();
@@ -3165,7 +3613,7 @@ fn module_constant_patterns_must_be_the_one_global_binding() {
         .collect();
     let why = "regular expression outside the v1 range";
     let run_time = |line: u32| format!("{line} {why}: pattern chosen at run time (re.search)");
-    let dollar = format!("31 {why}: $ without MULTILINE (re.fullmatch)");
+    let dollar = format!("31 {why}: $ without MULTILINE, with a group in a repeat (re.fullmatch)");
     assert_eq!(
         got,
         [
@@ -3173,7 +3621,6 @@ fn module_constant_patterns_must_be_the_one_global_binding() {
             run_time(19),
             run_time(28),
             run_time(28),
-            dollar.clone(),
             dollar,
             run_time(35),
         ]
@@ -3456,7 +3903,6 @@ class Rec:
     assert_eq!(
         stops,
         [
-            format!("10 {why}: $ without MULTILINE (re.compile used by .sub)"),
             format!("11 {why}: lookaround (re.compile)"),
             format!("18 {why}: lookaround (re.search)"),
             format!("22 {why}: pattern chosen at run time (re.search)"),
@@ -3470,7 +3916,14 @@ class Rec:
         "{:?}",
         program.unsupported
     );
-    assert_eq!(helper, [14, 19, 30, 46, 49, 54, 58, 78]);
+    assert_eq!(helper, [19, 30, 46, 49, 54, 58, 78]);
+    // `.sub` is not the helper's: the rules write `LINE` (issue #182).
+    let carried: Vec<(u32, Option<&str>, &[u32])> = program
+        .regex_patterns
+        .iter()
+        .map(|p| (p.line, p.class.as_deref(), p.uses.as_slice()))
+        .collect();
+    assert_eq!(carried, [(10, Some("Parser"), &[14][..])]);
     // `Parser` and `Cfg` have class attributes that are not literals: the
     // skeleton does not move them (a note), so they have no slots.
     let skeleton = rustport::skeleton::generate(&program, "places");
@@ -4277,8 +4730,8 @@ fn observations_that_fit_the_hint_are_not_reported() {
 /// function's parameters are their own names: a `str` called like a path
 /// outside is not a path inside, at the top level and in functions, and
 /// the outer path is still one after them (issue #29). `open`'s `opener`
-/// counts when given by position too; `os.mkdir`/`os.makedirs` are
-/// outside v1.
+/// counts when given by position too; `os.mkdir`/`os.makedirs` with an
+/// argument the runtime does not take are outside v1.
 #[test]
 fn inner_scopes_do_not_borrow_outer_paths() {
     let dir = tempfile::tempdir().unwrap();
@@ -4312,8 +4765,8 @@ def work(names: list[str]) -> None:
         f.write("x")
     with open("o", "a", -1, None, None, None, True, opener_fn) as f:
         f.write("x")
-    os.makedirs("d", mode=0o700, exist_ok=True)
-    os.mkdir("e")
+    os.makedirs(*["d"], mode=0o700, exist_ok=True)
+    os.mkdir("e", dir_fd=3)
 
 
 def opener_fn(path: str, flags: int) -> int:
@@ -4347,6 +4800,382 @@ if __name__ == "__main__":
             (28, " (os.mkdir)"),
             (38, " (Path.rename)"),
         ]
+    );
+}
+
+/// Issue #182: `os.makedirs` and `os.mkdir`, by any name the imports give
+/// them, are the runtime's: each call is recorded with the most bits it
+/// can give (`makedirs` makes parents with 0o777), and the skeleton tells
+/// which function to call and caps the folders' bits. An argument the
+/// runtime does not take (`dir_fd`, `**`) stops the conversion.
+#[test]
+fn os_makedirs_is_the_runtimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |text: &str| fs::write(dir.path().join("main.py"), text).unwrap();
+    let text = r#"import os
+import sys
+from os import makedirs as mk
+
+DIR = 0o750
+
+
+def make(p: str) -> None:
+    os.makedirs(p, exist_ok=True)
+    os.mkdir(p, mode=0o700)
+
+
+def deep(p: str, bits: int) -> None:
+    mk(p, DIR, True)
+    os.mkdir(p, DIR)
+
+
+make(sys.argv[1])
+"#;
+    write(text);
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let outside = rustport::ir::FILE_OPERATION_OUTSIDE_V1;
+    let marked = |program: &Program| -> Vec<String> {
+        program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with(outside))
+            .map(|u| format!("{} {}", u.line, u.construct))
+            .collect()
+    };
+    assert!(marked(&program).is_empty(), "{:?}", program.unsupported);
+    let modes: Vec<(&str, u32, Option<u64>)> = program.modules[0]
+        .file_modes
+        .iter()
+        .map(|m| (m.call.as_str(), m.line, m.bound))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            ("os.makedirs", 9, Some(0o777)),
+            ("os.mkdir", 10, Some(0o700)),
+            ("os.makedirs", 14, Some(0o777)),
+            ("os.mkdir", 15, Some(0o750)),
+        ]
+    );
+    let skeleton = rustport::skeleton::generate(&program, "folders");
+    let hints = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        assert!(slot.writes_files, "{name}");
+        slot.hints.join(" ")
+    };
+    for name in ["make", "deep"] {
+        assert!(hints(name).contains("py::folders::rt_makedirs(&p, exist_ok, mode)"));
+        assert!(hints(name).contains("py::folders::rt_mkdir(&p, mode)"));
+    }
+
+    write(&(text.replace("0o700)", "0o700, dir_fd=3)") + "mk(sys.argv[1], **{})\n"));
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        marked(&program),
+        [
+            format!("10 {outside} (os.mkdir)"),
+            format!("19 {outside} (os.makedirs)")
+        ]
+    );
+}
+
+/// Review of PR #216: the runtime's `rt_mkdir`, `rt_makedirs` and
+/// `try_sub_with` give a `Result`, so a function that calls `os.mkdir` or
+/// `os.makedirs` by any name, or hands `re.sub` a function that raises,
+/// throws, and so does its caller; without that its signature has no
+/// `Result` and the handler in `main` no error to take.
+#[test]
+fn what_makedirs_and_a_replacement_raise_reaches_the_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import os
+import re
+import sys
+from os import makedirs as make, mkdir
+
+END = re.compile(r"\w$")
+
+
+def prepare(out: str) -> None:
+    os.makedirs(out, exist_ok=True)
+
+
+def through(out: str) -> None:
+    prepare(out)
+
+
+def one(out: str) -> None:
+    os.mkdir(out)
+
+
+def bare(out: str) -> None:
+    mkdir(out)
+
+
+def renamed(out: str) -> None:
+    make(out)
+
+
+def narrow(out: str) -> None:
+    try:
+        os.makedirs(out)
+    except FileExistsError:
+        print("there")
+
+
+def guarded(out: str) -> None:
+    try:
+        os.makedirs(out)
+    except OSError:
+        print("no")
+
+
+def shout(m: re.Match[str]) -> str:
+    if m.group(0) == "x":
+        raise ValueError("x")
+    return m.group(0).upper()
+
+
+def quiet(m: re.Match[str]) -> str:
+    return m.group(0).lower()
+
+
+def last(text: str) -> str:
+    return re.sub(r"\w$", shout, text)
+
+
+def compiled(text: str) -> str:
+    return END.sub(repl=shout, string=text)
+
+
+def lower(text: str) -> str:
+    return re.sub(r"\w$", quiet, text)
+
+
+def main() -> None:
+    try:
+        through(sys.argv[1])
+    except OSError as err:
+        print(f"error: {err}")
+
+
+if __name__ == "__main__":
+    main()
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let skeleton = rustport::skeleton::generate(&program, "folders");
+    let signature = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        slot.signature.clone().unwrap()
+    };
+    let raising = |name: &str, because: &str, wanted: &str| {
+        let f = function(&program, "main.py", name);
+        assert!(f.throws, "{name}");
+        assert_eq!(f.throws_because, [because], "{name}");
+        assert_eq!(signature(name), wanted, "{name}");
+    };
+    let folder = |name: &str| format!("pub fn {name}(out: &str) -> Result<(), Exception>");
+    for (name, because) in [
+        ("prepare", "os.makedirs() raises OSError (line 10)"),
+        ("through", "calls prepare (line 14)"),
+        ("one", "os.mkdir() raises OSError (line 18)"),
+        ("bare", "mkdir() raises OSError (line 22)"),
+        ("renamed", "make() raises OSError (line 26)"),
+        ("narrow", "os.makedirs() raises OSError (line 31)"),
+    ] {
+        raising(name, because, &folder(name));
+    }
+    for (name, because) in [
+        ("last", "calls shout (line 54)"),
+        ("compiled", "calls shout (line 58)"),
+    ] {
+        let wanted = format!("pub fn {name}(text: &str) -> Result<String, Exception>");
+        raising(name, because, &wanted);
+    }
+    for name in ["guarded", "lower", "main"] {
+        assert!(!function(&program, "main.py", name).throws, "{name}");
+    }
+    assert_eq!(signature("guarded"), "pub fn guarded(out: &str)");
+    assert_eq!(signature("lower"), "pub fn lower(text: &str) -> String");
+}
+
+/// Review of PR #216: a function given by name to a standard call that
+/// calls it (`map(int, words)`, `sorted(words, key=rank)`) raises there as
+/// a lambda or a comprehension does, so the function around it throws and
+/// its signature has the `Result` a caller's `except ValueError` needs. Not
+/// where nothing can come out: `defaultdict(int)`, argparse's `type=int`,
+/// a function that does not raise, and a handler around the call.
+#[test]
+fn a_function_given_to_a_standard_call_raises_there() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import argparse
+import sys
+from collections import defaultdict
+from functools import cmp_to_key, reduce
+from itertools import groupby, takewhile
+
+
+class Row:
+    def __init__(self, text: str) -> None:
+        self.size = int(text)
+
+    @staticmethod
+    def read(text: str) -> int:
+        return int(text)
+
+
+def rank(text: str) -> int:
+    if not text:
+        raise ValueError("empty")
+    return len(text)
+
+
+def order(a: str, b: str) -> int:
+    return rank(a) - rank(b)
+
+
+def ints(xs: list[str]) -> list[int]:
+    return list(map(int, xs))
+
+
+def total(xs: list[str]) -> float:
+    return sum(map(float, xs))
+
+
+def ranks(xs: list[str]) -> list[int]:
+    return list(map(rank, xs))
+
+
+def rows(xs: list[str]) -> list[Row]:
+    return list(map(Row, xs))
+
+
+def sizes(xs: list[str]) -> list[int]:
+    return list(map(Row.read, xs))
+
+
+def ordered(xs: list[str]) -> list[str]:
+    return sorted(xs, key=rank)
+
+
+def in_place(xs: list[str]) -> None:
+    xs.sort(key=rank)
+
+
+def compared(xs: list[str]) -> list[str]:
+    return sorted(xs, key=cmp_to_key(order))
+
+
+def least(xs: list[str]) -> str:
+    return min(xs, key=rank)
+
+
+def most(xs: list[str]) -> str:
+    return max(xs, key=int)
+
+
+def kept(xs: list[str]) -> list[str]:
+    return list(filter(rank, xs))
+
+
+def folded(xs: list[str]) -> int:
+    return reduce(order, xs)
+
+
+def head(xs: list[str]) -> list[str]:
+    return list(takewhile(rank, xs))
+
+
+def grouped(xs: list[str]) -> int:
+    return len(list(groupby(xs, rank)))
+
+
+def guarded(xs: list[str]) -> list[int]:
+    try:
+        return list(map(int, xs))
+    except ValueError:
+        return []
+
+
+def counted(xs: list[str]) -> int:
+    seen: dict[str, int] = defaultdict(int)
+    for x in xs:
+        seen[x] += 1
+    return len(seen)
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser()
+    p.add_argument("n", type=int)
+    return p
+
+
+def by_length(xs: list[str]) -> list[str]:
+    return sorted(filter(None, map(str.strip, xs)), key=len)
+
+
+def main() -> None:
+    try:
+        print(ints(sys.argv[1:]))
+    except ValueError as err:
+        print(f"error: {err}")
+
+
+if __name__ == "__main__":
+    main()
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let because = |name: &str| {
+        let f = function(&program, "main.py", name);
+        assert_eq!(f.throws, !f.throws_because.is_empty(), "{name}");
+        f.throws_because.join("; ")
+    };
+    for (name, wanted) in [
+        ("ints", "int() raises ValueError (line 28)"),
+        ("total", "float() raises ValueError (line 32)"),
+        ("ranks", "calls rank (line 36)"),
+        ("rows", "calls Row (line 40)"),
+        ("sizes", "calls Row.read (line 44)"),
+        ("ordered", "calls rank (line 48)"),
+        ("in_place", "calls rank (line 52)"),
+        ("compared", "calls order (line 56)"),
+        ("least", "calls rank (line 60)"),
+        ("most", "int() raises ValueError (line 64)"),
+        ("kept", "calls rank (line 68)"),
+        ("folded", "calls order (line 72)"),
+        ("head", "calls rank (line 76)"),
+        ("grouped", "calls rank (line 80)"),
+        ("guarded", ""),
+        ("counted", ""),
+        ("parser", ""),
+        ("by_length", ""),
+        ("main", ""),
+    ] {
+        assert_eq!(because(name), wanted, "{name}");
+    }
+    let skeleton = rustport::skeleton::generate(&program, "given");
+    let signature = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        slot.signature.clone().unwrap()
+    };
+    assert_eq!(
+        signature("ints"),
+        "pub fn ints(xs: &[String]) -> Result<Vec<i64>, Exception>"
+    );
+    assert_eq!(
+        signature("ordered"),
+        "pub fn ordered(xs: &[String]) -> Result<Vec<String>, Exception>"
+    );
+    assert_eq!(
+        signature("guarded"),
+        "pub fn guarded(xs: &[String]) -> Vec<i64>"
     );
 }
 
