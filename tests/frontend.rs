@@ -319,7 +319,6 @@ fn unsupported_constructs_are_listed_not_dropped() {
         "enum",
         "namespace",
         "async function",
-        "constructor parameter property",
         "export list",
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
@@ -2326,4 +2325,66 @@ fn syntax_errors_stop_the_frontend() {
         "{}",
         err.message()
     );
+}
+
+fn class<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Class {
+    match program.item("main.ts", name) {
+        Some(Item::Class(c)) => c,
+        other => panic!("{name} is not a class: {other:?}"),
+    }
+}
+
+/// Issue #157: `constructor(public id: number)` declares a field, before
+/// the class's own, with what its modifiers and `?` say. Classes with one
+/// came out without it.
+#[test]
+fn parameter_properties_are_fields_before_the_others() {
+    let program = read_main(
+        "export class Item {
+  count = 1;
+  constructor(public readonly id: number, protected label = \"none\", private note?: string, plain = 0, readonly tags: string[] = []) {
+    id = plain;
+  }
+}
+export class Failure extends Error {
+  constructor(public code: number, message: string) { super(message); }
+}
+export class Plain { count = 1; constructor(id: number) { this.count = id; } }
+",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let fields = |name: &str| -> Vec<(String, bool, bool, bool, Option<String>)> {
+        let fields = class(&program, name).fields.iter();
+        fields
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    f.optional,
+                    f.readonly,
+                    f.private,
+                    f.initializer.clone(),
+                )
+            })
+            .collect()
+    };
+    let field = |name: &str, optional, readonly, private| {
+        (name.to_string(), optional, readonly, private, None)
+    };
+    assert_eq!(
+        fields("Item"),
+        [
+            field("id", false, true, false),
+            field("label", false, false, false),
+            field("note", true, false, true),
+            field("tags", false, true, false),
+            ("count".into(), false, false, false, Some("1".into())),
+        ]
+    );
+    let note = &class(&program, "Item").fields[2];
+    assert_eq!(note.ty, Type::String, "without the `undefined` of `?`");
+    assert_eq!(fields("Failure"), [field("code", false, false, false)]);
+    assert_eq!(fields("Plain").len(), 1, "a plain parameter is no field");
+    let ctor = class(&program, "Item").constructor.as_ref().unwrap();
+    let params: Vec<&str> = ctor.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(params, ["id", "label", "note", "plain", "tags"]);
 }

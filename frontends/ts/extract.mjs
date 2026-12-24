@@ -1766,11 +1766,6 @@ function functionOf(node, name, exported, outer, asItem = false) {
     const [shape] = checker.getTypeAtLocation(node).getCallSignatures();
     fn.type_params = (shape?.typeParameters ?? []).map((t) => t.symbol.name);
   }
-  for (const p of node.parameters) {
-    if (ts.isParameterPropertyDeclaration?.(p, node) || (ts.isConstructorDeclaration(node) && ts.getModifiers(p)?.length)) {
-      markUnsupported(p, "constructor parameter property");
-    }
-  }
   // Scanned once every unit is known (below `modules`). Parameter default
   // values run with the body (`function stamp(now = new Date())`, issue
   // #35), and so do the getters a pattern reads.
@@ -2654,6 +2649,22 @@ function classItem(node, module, topLevel) {
   const statics = [];
   const parent = parentClass(node);
   if (parent !== undefined) extendedClasses.add(parent);
+  // `constructor(public name: string)` declares a field too, before the
+  // class's own (issue #157).
+  const written = node.members.find((m) => ts.isConstructorDeclaration(m) && m.body);
+  for (const [index, param] of (written?.parameters ?? []).entries()) {
+    if (!ts.isParameterPropertyDeclaration(param, written)) continue;
+    const { name, ty, optional } = paramOf(param, index);
+    fields.push({
+      name,
+      ty,
+      optional,
+      readonly: hasModifier(param, ts.SyntaxKind.ReadonlyKeyword),
+      is_static: false,
+      private: hasModifier(param, ts.SyntaxKind.PrivateKeyword),
+      initializer: null,
+    });
+  }
   for (const member of node.members) {
     if (ts.isPropertyDeclaration(member) && hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
       statics.push(staticItem(node, member, topLevel));
