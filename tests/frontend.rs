@@ -2738,6 +2738,153 @@ class Log {
     }
 }
 
+/// Issue #278: a function that gives a part of its parameter gives a copy
+/// too. The code that changes it changes its own argument, so that is `&mut`
+/// where it is a parameter, and the prompt says to change it there.
+#[test]
+fn a_part_of_an_argument_that_a_function_gave_is_changed_in_the_argument() {
+    let types = "type In = { k: number };\ntype Row = { n: number; in: In; tags: string[] };\n";
+    let gives = "const byId = (rows: Row[], n: number): Row => rows.find((r) => r.n === n)!;
+const open = (rows: Row[]): Row[] => rows.filter((r) => r.n > 0);
+const same = (r: Row): Row => r;
+const inner = (r: Row): In => r.in;
+const larger = (a: Row, b: Row): Row => (a.n > b.n ? a : b);
+const twice = (rows: Row[], n: number): Row => same(byId(rows, n));
+const copied = (r: Row): Row => ({ ...r });
+const first = (rows: Row[]): Row => { const r = rows[0]!; rows.shift(); return r; };
+const count = (r: Row): number => r.n;
+const label = (r: Row, tag: string): void => { r.tags.push(tag); };
+";
+    // The function under test is in line 13.
+    let changes = |params: &str, body: &str| {
+        let program = read_main(&format!(
+            "{types}{gives}export function go({params}): void {{ {body} }}\n"
+        ));
+        let go = program.modules[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Function(f) if f.name == "go" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let mutated: Vec<String> = go
+            .params
+            .iter()
+            .filter(|p| p.mutated)
+            .map(|p| p.name.clone())
+            .collect();
+        let told: Vec<(u32, String, Vec<String>)> = program
+            .copy_changes
+            .into_iter()
+            .map(|c| (c.line, c.from, c.of_params))
+            .collect();
+        (mutated.join(" "), told)
+    };
+    let told = |from: &str, params: &[&str]| {
+        let params = params.iter().map(|p| p.to_string()).collect();
+        (13, from.to_string(), params)
+    };
+    for (params, body, mutated, want) in [
+        (
+            "todos: Row[]",
+            "const t = byId(todos, 1); t.n = 2;",
+            "todos",
+            vec![told("byId", &["rows"])],
+        ),
+        // An element of the new array, and a call that changes its argument.
+        (
+            "todos: Row[]",
+            "for (const t of open(todos)) t.n += 1;",
+            "todos",
+            vec![told("open", &["rows"])],
+        ),
+        (
+            "todos: Row[]",
+            "label(byId(todos, 1), \"a\");",
+            "todos",
+            vec![told("byId", &["rows"])],
+        ),
+        // One of two, through a second function, and a part of a part.
+        (
+            "x: Row, y: Row",
+            "larger(x, y).n = 1;",
+            "x y",
+            vec![told("larger", &["a", "b"])],
+        ),
+        (
+            "todos: Row[]",
+            "twice(todos, 1).n = 1;",
+            "todos",
+            vec![told("twice", &["rows"])],
+        ),
+        (
+            "x: Row",
+            "inner(same(x)).k = 1;",
+            "x",
+            vec![told("inner", &["r"]), told("same", &["r"])],
+        ),
+        // Only read, the new array itself, a new object, a number.
+        ("todos: Row[]", "console.log(byId(todos, 1).n);", "", vec![]),
+        ("todos: Row[]", "open(todos).reverse();", "", vec![]),
+        ("x: Row", "copied(x).n = 1;", "", vec![]),
+        (
+            "x: Row",
+            "let n = count(x); n += 1; console.log(n);",
+            "",
+            vec![],
+        ),
+        // What the function took out is not in the argument any more.
+        ("todos: Row[]", "first(todos).n = 1;", "todos", vec![]),
+        // What it gives takes the place of the argument.
+        ("x: Row", "x = same(x); x.n = 1;", "x", vec![]),
+        (
+            "x: Row",
+            "let y = same(x); y = same(y); y.n = 1;",
+            "x",
+            vec![told("same", &["r"])],
+        ),
+        // Nothing else has the argument.
+        (
+            "",
+            "same({ n: 1, in: { k: 1 }, tags: [] }).n = 2;",
+            "",
+            vec![],
+        ),
+    ] {
+        assert_eq!(changes(params, body), (mutated.to_string(), want), "{body}");
+    }
+    let program = read_main(&format!(
+        "{types}{gives}class Store {{
+  rows: Row[] = [];
+  mark(): void {{ byId(this.rows, 1).n = 2; }}
+}}
+const shared: Row[] = [];
+function touch(): void {{ byId(shared, 1).n = 2; }}
+new Store().mark();
+touch();
+"
+    ));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let hints = |id: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.id == id);
+        slot.unwrap().hints.join(" ")
+    };
+    let copy = |line: u32| {
+        format!(
+            "`byId` gives a copy here (line {line}); in the original the change stays in what `byId` is given as `rows`, as long as the value is still in there. Change it in its place (`get_mut(..)`, `iter_mut()` or `&mut` on the argument for `rows`), not in what `byId` gives."
+        )
+    };
+    assert_eq!(hints("main_ts::Store::mark"), copy(15));
+    assert_eq!(hints("main_ts::touch"), copy(18));
+    let mark = skeleton
+        .slots
+        .iter()
+        .find(|s| s.id == "main_ts::Store::mark");
+    let signature = mark.unwrap().signature.clone().unwrap();
+    assert_eq!(signature, "pub fn mark(&mut self)");
+}
+
 /// Review of PR #249: a prompt names the first few values and functions and
 /// tells the number of the others, however many the program has.
 #[test]

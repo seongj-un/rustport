@@ -152,6 +152,9 @@ pub struct CopyChange {
     pub values: Vec<ConstRef>,
     /// It is a part of the object that `from` was called on.
     pub of_object: bool,
+    /// The parameters of `from` whose argument it is, or is a part of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of_params: Vec<String>,
 }
 
 /// A constant of a module, by the name of its item (`Config.instance`).
