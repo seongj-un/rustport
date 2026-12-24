@@ -12,6 +12,7 @@
 import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { classObjects } from "./objects.mjs";
 
 import { shownShapes, untypedValues } from "./json_shapes.mjs";
 
@@ -2102,13 +2103,18 @@ function scanUnit(body, params, unit) {
   // a member or an element of what it gave, and `free` what `who` lost or
   // never had (`queue.shift()`). `unsure`: a method of which the project has
   // only the type (`driver.open()`) gave it, maybe anew; `loose`: `from` was
-  // called on such a value; `before`: the given value `from` was called on
-  // (`theBank().get(id)`); `read`: where `who` is read, and of "this" the
-  // `field`; `key`: what the element of it was read by. `undefined` for
-  // anything else.
+  // called on such a value. `shared`: an object by its interface, or a part
+  // of one; in Rust too that is the object itself, not a copy (issue #157).
+  // `before`: the given value `from` was called on (`theBank().get(id)`);
+  // `read`: where `who` is read, and of "this" the `field`; `key`: what the
+  // element of it was read by. `undefined` for anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
+  const byType = (v, type) => (v && byInterface.isObject(type) ? { ...v, shared: true } : v);
   const value = (e) => {
-    if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
+    const type = checker.getTypeAtLocation(e);
+    return unchangeable(type) ? undefined : byType(partOf(e), type);
+  };
+  const partOf = (e) => {
     if (bare(e) !== e) return value(bare(e));
     if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
     if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
@@ -2174,12 +2180,14 @@ function scanUnit(body, params, unit) {
   // What reads the element of the field or constant that `v` is in, `key`
   // when `v` is the field itself.
   const keyIn = (v, key) => (v.who === "this" && v.field === undefined ? undefined : v.key ?? key);
+  // Not of who gave the object by its interface that `from` is a method of:
+  // it is the same object for whoever has it.
   const given = (v, from) => ({
-    who: from, copy: false, ...v, from, deep: false, free: false, unsure: false, loose: v?.unsure || v?.loose,
-    before: v?.from !== undefined && !v.unsure ? v : undefined,
+    copy: false, ...v, who: v === undefined || (v.shared && units.has(v.who)) ? from : v.who, from, deep: false, free: false, unsure: false, shared: false, loose: v?.unsure || v?.loose,
+    before: v?.from !== undefined && !v.unsure && !v.shared ? v : undefined,
   });
-  // Whom a change of `v` is told of.
-  const owners = (v) => new Set(v.from === undefined ? [v.who] : [v.who, v.from]);
+  // Whom a change of `v` is told of: a function only where it gives a copy.
+  const owners = (v) => new Set([v.who, v.from].filter((who) => who !== undefined && !(v.shared && units.has(who))));
   const bind = (name, v) => {
     if (ts.isIdentifier(name)) {
       if (v === undefined) return;
@@ -2198,7 +2206,7 @@ function scanUnit(body, params, unit) {
   // The node being read, for where a use of a given value is.
   let at;
   const usesGiven = (v, how) => {
-    if (v.from !== undefined && !v.unsure) facts.givenUses.push({ v, at, ...how });
+    if (v.from !== undefined && !v.unsure && !v.shared) facts.givenUses.push({ v, at, ...how });
   };
   // `v` is changed in place (not when it is a new array of elements).
   const changed = (v) => {
@@ -2341,10 +2349,11 @@ function scanUnit(body, params, unit) {
           // parameters, the same ones an inline callback's would be.
           const callback = callbackUnit(argument);
           if (callback !== undefined) {
-            callback.parameters.forEach((_, index) => {
+            callback.parameters.forEach((p, index) => {
               if (index === 0 && accumulating) return;
-              usesGiven(elements, { callee: callback, index });
-              for (const who of owners(elements)) facts.argUses.push({ who, decl: callback, index });
+              const v = byType(elements, checker.getTypeAtLocation(p));
+              usesGiven(v, { callee: callback, index });
+              for (const who of owners(v)) facts.argUses.push({ who, decl: callback, index });
             });
             continue;
           }
@@ -2408,11 +2417,11 @@ function scanUnit(body, params, unit) {
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
           changed(value(node.expression.expression));
+          if (REMOVING_METHODS.has(node.expression.name.text)) takesOut(node.expression.expression, removedBy(node));
+          else putsIn(node.arguments);
           // `process.argv.shift()`
           const root = rootName(node.expression.expression);
           if (root !== undefined && isNodeFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
-          if (REMOVING_METHODS.has(node.expression.name.text)) takesOut(node.expression.expression, removedBy(node));
-          else putsIn(node.arguments);
         }
         // `Object.assign(target, ...)` changes its first argument.
         if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
@@ -2532,11 +2541,6 @@ function functionOf(node, name, exported, outer, asItem = false) {
   if (!node.typeParameters && ts.isVariableDeclaration(node.parent)) {
     const [shape] = checker.getTypeAtLocation(node).getCallSignatures();
     fn.type_params = (shape?.typeParameters ?? []).map((t) => t.symbol.name);
-  }
-  for (const p of node.parameters) {
-    if (ts.isParameterPropertyDeclaration?.(p, node) || (ts.isConstructorDeclaration(node) && ts.getModifiers(p)?.length)) {
-      markUnsupported(p, "constructor parameter property");
-    }
   }
   // Scanned once every unit is known (below `modules`). Parameter default
   // values run with the body (`function stamp(now = new Date())`, issue
@@ -3351,13 +3355,15 @@ function interfaceItem(node) {
       };
     }
   }
+  const marks = unsupported.length;
   for (const member of node.members) {
     if (!ts.isPropertySignature(member)) markUnsupported(member, "interface member other than a property");
   }
+  const marked = unsupported.slice(marks);
   if (checker.getIndexInfosOfType(type).length > 0 && !node.members.some(ts.isIndexSignatureDeclaration)) {
     markUnsupported(node, "index signature of an extended interface");
   }
-  return {
+  const item = {
     item: "interface",
     name: node.name.text,
     exported: isExported(node),
@@ -3365,6 +3371,55 @@ function interfaceItem(node) {
     fields: checker.getPropertiesOfType(type).map((p) => fieldOf(p, node)),
     snippet: snippetOf(node),
   };
+  interfaceItems.push({ node, item, marked });
+  return item;
+}
+
+/** The interfaces with what was marked for their methods, for
+ * `readObjects`. */
+const interfaceItems = [];
+
+/** The interfaces that stand for objects of classes (issue #157): their
+ * functions are methods, each a unit that runs those of the classes. Read
+ * once every module is, so that nothing before depends on it. */
+function readObjects() {
+  const known = classObjects({
+    ts, checker, sources: files.map((rel) => program.getSourceFile(path.join(root, rel))), bare, targetSymbol, namedSymbol,
+    unchangeable, assignedBy, mutating: MUTATING_METHODS, runsAtOnce, isItem, isProjectFile, relOf, spanOf, plainName,
+  });
+  for (const { node, item, marked } of interfaceItems) {
+    const own = known.of(node);
+    if (own === undefined) continue;
+    item.objects = {
+      classes: own.classes,
+      changed: own.changed,
+      ...(own.lent ? { lent: own.lent } : {}),
+      ...(own.refused ? { refused: own.refused.place } : {}),
+    };
+    if (own.refused) {
+      markUnsupported(own.refused.node, `object of a class as the interface ${item.name}: ${own.refused.why}`);
+      continue;
+    }
+    for (const mark of marked) unsupported.splice(unsupported.indexOf(mark), 1);
+    item.fields = item.fields.filter((field) => !own.methods.has(field.name));
+    item.methods = [...own.methods].map(([name, signature]) => signatureUnit(name, signature));
+  }
+  for (const [decl, { fn }] of units) {
+    decl.parameters?.forEach((param, index) => {
+      if (known.kept(param)) fn.params[index].kept = true;
+    });
+  }
+  return known;
+}
+
+/** The method an interface's `signature` asks for, one for all the
+ * interfaces that inherit it. */
+function signatureUnit(name, signature) {
+  if (!units.has(signature)) {
+    const fn = functionOf(signature, name, false, ts.findAncestor(signature, ts.isTypeElement));
+    units.get(signature).method = { function: fn, is_static: false, private: false, mutates_this: false };
+  }
+  return units.get(signature).method;
 }
 
 function errorChain(node) {
@@ -3426,6 +3481,22 @@ function classItem(node, module, topLevel) {
   const statics = [];
   const parent = parentClass(node);
   if (parent !== undefined) extendedClasses.add(parent);
+  // `constructor(public name: string)` declares a field too, before the
+  // class's own (issue #157).
+  const written = node.members.find((m) => ts.isConstructorDeclaration(m) && m.body);
+  for (const [index, param] of (written?.parameters ?? []).entries()) {
+    if (!ts.isParameterPropertyDeclaration(param, written)) continue;
+    const { name, ty, optional } = paramOf(param, index);
+    fields.push({
+      name,
+      ty,
+      optional,
+      readonly: hasModifier(param, ts.SyntaxKind.ReadonlyKeyword),
+      is_static: false,
+      private: hasModifier(param, ts.SyntaxKind.PrivateKeyword),
+      initializer: null,
+    });
+  }
   for (const member of node.members) {
     if (ts.isPropertyDeclaration(member) && hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
       statics.push(staticItem(node, member, topLevel));
@@ -3823,12 +3894,25 @@ for (const cls of extendedClasses) {
   const set = item?.error_chain.length > 0 ? nameSetBy(cls.members.find((m) => ts.isConstructorDeclaration(m) && m.body)) : undefined;
   if (set !== undefined) item.sets_name = set;
 }
+const byInterface = readObjects();
 
 // Scanning resolves calls to known units only, so it waits until every
 // module is read: a call to a function declared later in the file, or in
 // a module read later, counts too.
 for (const [decl, unit] of units) unit.facts = scanUnit(unit.body, unit.params, ts.isFunctionLike(decl) ? decl : undefined);
 const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
+// A call through an interface may run the method of any of its classes, and
+// gives what that one gives.
+const behind = new Map();
+for (const { signature, methods } of byInterface.implementations()) {
+  const { fn, facts } = units.get(signature);
+  behind.set(signature, methods);
+  for (const decl of methods) {
+    facts.gives.push({ who: "this", from: decl, copy: false });
+    for (const known of [facts.calls, facts.callees, facts.thisCallees]) known.add(decl);
+    fn.params.forEach((param, index) => facts.argUses.push({ who: param.name, decl, index }));
+  }
+}
 // A class whose `new` runs only its field initializers runs its parent's
 // construction too: the implicit `super()` (issue #35).
 for (const [decl, unit] of units) {
@@ -3979,12 +4063,17 @@ function copyChanges() {
     if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
     // `theBank().get(id).pay(5)`: what `theBank` gave is a copy too.
     for (let given = v, whole = true; given !== undefined && whole; given = given.before) {
-      const { values, self } = lostOf(given.from, surely, given !== v || v.deep);
+      const lost = (decl) => lostOf(decl, surely, given !== v || v.deep);
+      const { values, self } = lost(given.from);
       whole = self;
-      if (values.length === 0 && !self) continue;
+      const loses = (of) => of.values.length > 0 || of.self;
+      // Through an interface, whichever class the object is of.
+      const through = behind.get(given.from);
+      if (!loses({ values, self }) || (through && !through.every((decl) => loses(lost(decl))))) continue;
       const change = {
         file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(given.from).fn.name,
         values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
+        ...(through ? { by_interface: true } : {}),
       };
       found.set(JSON.stringify(change), change);
     }
@@ -4050,18 +4139,21 @@ function partsOf(e) {
   return COPYING_METHODS.has(method) && method !== "map" && method !== "flatMap" ? copied(partsOf(receiver)) : [];
 }
 
-/** Whether a function in `node` may run after `node` did: any but the
- * callback of one of `CALLING_METHODS`. An `async` one goes on later. */
+/** Whether a function in `node` may run after `node` did. */
 function holdsLater(node) {
-  if (ts.isFunctionLike(node)) {
-    const call = node.parent;
-    if (hasModifier(node, ts.SyntaxKind.AsyncKeyword) || !ts.isCallExpression(call) || call.arguments[0] !== node
-      || !ts.isPropertyAccessExpression(call.expression) || !CALLING_METHODS.has(call.expression.name.text)) return true;
-    const receiver = checker.getTypeAtLocation(call.expression.expression);
-    const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
-    if (!collection && !checker.isArrayType(receiver) && !checker.isTupleType(receiver)) return true;
-  }
+  if (ts.isFunctionLike(node) && !runsAtOnce(node)) return true;
   return ts.forEachChild(node, holdsLater) ?? false;
+}
+
+/** Whether `fn` is the callback of one of `CALLING_METHODS` and runs only
+ * before that returns. An `async` one or a generator goes on later. */
+function runsAtOnce(fn) {
+  const call = fn.parent;
+  if (hasModifier(fn, ts.SyntaxKind.AsyncKeyword) || fn.asteriskToken || !ts.isCallExpression(call) || call.arguments[0] !== fn
+    || !ts.isPropertyAccessExpression(call.expression) || !CALLING_METHODS.has(call.expression.name.text)) return false;
+  const receiver = checker.getTypeAtLocation(call.expression.expression);
+  const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
+  return collection || checker.isArrayType(receiver) || checker.isTupleType(receiver);
 }
 
 /** Two top-level names for one object (`let tail = head`, `const { todos }
@@ -4078,6 +4170,8 @@ function refuseSecondNames() {
     for (const { decl, sources } of value.names) {
       const type = checker.getTypeAtLocation(decl.name);
       if (unchangeable(type) || type.getCallSignatures().length > 0) continue;
+      // Two names of one object in Rust too (issue #157).
+      if (byInterface.isObject(type)) continue;
       for (const { from, key } of sources) {
         for (const part of partsOf(from)) {
           if ((part.copy && key === undefined) || part.root === decl) continue;
@@ -4155,7 +4249,9 @@ function refuseSecondNames() {
 // A first value that depends on when it is computed (it reads a variable
 // the program changes) or does something besides (it prints, reads stdin,
 // throws) is computed once, at its place among the top-level statements
-// (issue #155). Any other gives the same value whenever it is read.
+// (issue #155), and so is one that holds an object by an interface, which
+// others may hold too (issue #157). Any other gives the same value
+// whenever it is read.
 const timed = (facts) => facts.effects || facts.throws || facts.localTime.length > 0
   || [...facts.reads].some((decl) => constItems.get(decl).mutated);
 const callersOf = new Map();
@@ -4186,7 +4282,7 @@ for (let before = -1; before !== left.length;) {
   const reads = (facts) => [...facts.reads].some((decl) => tied.has(decl));
   const readers = reaching(reads);
   left = left.filter(({ facts, items, names }) => {
-    const own = timed(facts) || calls(facts, timedUnits);
+    const own = timed(facts) || calls(facts, timedUnits) || names.some(({ decl }) => byInterface.holds(checker.getTypeAtLocation(decl.name)));
     if (!own && !reads(facts) && !calls(facts, readers)) return true;
     if (own || facts.given || calls(facts, givenUnits)) for (const item of items) item.in_order = true;
     for (const { decl } of names) tied.add(decl);
