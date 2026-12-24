@@ -826,6 +826,52 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
     }
+    // Getters, setters, static fields, methods that return `this` and the
+    // names of error classes (issue #156).
+    let out = dir.path().join("class-members/src");
+    let shelf = fs::read_to_string(out.join("shelf.rs")).unwrap();
+    for expect in [
+        "use crate::id::{ID_MADE_STATE, ID_NEXT_STATE, ID_PREFIX, Id, id_label, id_made, id_next};",
+        // No getter is a field: JSON.stringify prints none.
+        "pub struct Shelf {\n    #[serde(rename = \"_items\")]\n    pub items: Vec<f64>,\n    #[serde(skip)]\n    pub reads: f64,\n    pub id: crate::id::Id,\n}",
+        "pub static SHELF_OPEN_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(shelf_open());",
+        "pub static SHELF_LAST_STATE: std::cell::RefCell<Option<String>>",
+        "pub fn open() -> f64 {",
+        "pub fn size(&self) -> f64 {",
+        "pub fn first(&mut self) -> Result<f64, Exception> {",
+        "pub fn set_first(&mut self, v: f64) {",
+        "pub fn set_limit2(&mut self, n: f64) {",
+        "pub fn set_limit(&mut self, n: f64) -> &mut Shelf {",
+        "pub fn add(&mut self, v: f64) -> &mut Shelf {",
+        "pub fn say(&mut self, text: &str) -> &mut Shelf {",
+        "pub fn take(&mut self, n: f64) -> Result<&mut Shelf, Exception> {",
+        "pub fn copy(&self) -> Shelf {",
+        "pub fn put(&mut self, v: &T) -> &mut Pile<T> {",
+        "pub fn size_of(shelf: &Shelf) -> f64 {",
+        "pub fn first_of(shelf: &mut Shelf) -> Result<f64, Exception> {",
+        "pub fn chain(shelf: &mut Shelf) {",
+    ] {
+        assert!(shelf.contains(expect), "{expect}\n{shelf}");
+    }
+    let id = fs::read_to_string(out.join("id.rs")).unwrap();
+    for expect in [
+        "pub static ID_NEXT_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(id_next());",
+        "/// TypeScript `Id.PREFIX`.\npub const ID_PREFIX: &str = \"id-\";",
+        "pub static ID_MADE_STATE: std::cell::RefCell<Vec<String>>",
+        "pub static ID_LAST_STATE: std::cell::RefCell<String>",
+        "pub fn id_label(n: f64) -> String {",
+        "pub fn peek() -> String {",
+    ] {
+        assert!(id.contains(expect), "{expect}\n{id}");
+    }
+    let errors = fs::read_to_string(out.join("errors.rs")).unwrap();
+    for expect in [
+        "        NotFound {\n            message: message.to_string(),\n            name: \"NotFound\".to_string(),\n",
+        "        Gone {\n            name: \"NotFound\".to_string(),\n",
+        "        Plain {\n            name: \"Error\".to_string(),\n",
+    ] {
+        assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();

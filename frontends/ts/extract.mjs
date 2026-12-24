@@ -236,6 +236,8 @@ function convert(type, depth = 0, expandAlias = undefined) {
   if (f & ts.TypeFlags.String) return { kind: "string" };
   if (f & ts.TypeFlags.Number) return { kind: "number" };
   if (f & ts.TypeFlags.BigInt) return { kind: "bigint" };
+  // `this` as a type (`add(n: number): this`): the class it is written in.
+  if (f & ts.TypeFlags.TypeParameter && type.isThisType) return next(checker.getBaseConstraintOfType(type));
   if (f & ts.TypeFlags.TypeParameter) return { kind: "type_param", name: type.symbol?.name ?? checker.typeToString(type) };
   if (type.isUnion()) return writtenOut(type, 2, () => ({ kind: "union", types: unionMembers(type.types, next) }));
   if (type.isIntersection()) return writtenOut(type, 2, () => ({ kind: "intersection", types: type.types.map(next) }));
@@ -273,7 +275,9 @@ function convertObject(type, depth, next) {
   const typeArgs = type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
   if (decl && isProjectFile(decl.getSourceFile()) && (ts.isClassDeclaration(decl) || ts.isInterfaceDeclaration(decl))) {
     if (isItem(decl)) {
-      return { kind: "named", name: symbol.name, file: relOf(decl.getSourceFile()), args: deeper(2, () => typeArgs.map(next)) };
+      // `extends Shape` gives the parent's `this` as one more argument.
+      const own = typeArgs.slice(0, type.target?.typeParameters?.length ?? 0);
+      return { kind: "named", name: symbol.name, file: relOf(decl.getSourceFile()), args: deeper(2, () => own.map(next)) };
     }
     if (ts.isClassDeclaration(decl)) return onlyNamed(type);
   }
@@ -522,8 +526,8 @@ function fieldOf(symbol, at, depth = 0) {
 /** Every function-like unit (functions, arrow constants, methods,
  * constructors) by its declaration node, for the throw and mutation passes. */
 const units = new Map();
-/** IR constants by their declaration node (a variable, or a name in a
- * top-level destructuring), for the mutation pass. */
+/** IR constants by their declaration node (a variable, a name in a
+ * top-level destructuring or a static field), for the mutation pass. */
 const constItems = new Map();
 /** The code that gives constants their first values (an initializer, with
  * the defaults of a pattern), and the constants it is for. */
@@ -531,9 +535,6 @@ const constValues = [];
 /** Each module's top-level code (its statements and the first values of
  * its variables), for the mutation pass. */
 const topLevelBodies = [];
-/** Static field initializers of every class: they run when the module
- * does, so they count as top-level code. */
-const classStaticInits = [];
 
 const ASSIGNMENTS = new Set([
   ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.MinusEqualsToken,
@@ -1173,6 +1174,38 @@ function runsGiven(call) {
     || (call.arguments ?? []).some((a) => !ts.isArrowFunction(a) && !ts.isFunctionExpression(a) && !ts.isSpreadElement(a) && isFunction(a));
 }
 
+/** Whether a method gives back the object it is called on and nothing else
+ * but `undefined` or `null` (issue #156): it says so (`add(n: number):
+ * this`) or every `return` of it does. `return ok ? this : other` may give
+ * another object, which is no borrow of this one. */
+function returnsThis(method) {
+  if (hasModifier(method, ts.SyntaxKind.StaticKeyword) || method.asteriskToken) return false;
+  if (method.type?.kind === ts.SyntaxKind.ThisType) return true;
+  const given = [];
+  const add = (e) => {
+    const inner = e && bare(e);
+    if (inner && ts.isConditionalExpression(inner)) {
+      add(inner.whenTrue);
+      add(inner.whenFalse);
+    } else if (inner?.kind === ts.SyntaxKind.ThisKeyword) given.push("this");
+    else if (inner && inner.kind !== ts.SyntaxKind.NullKeyword && !(ts.isIdentifier(inner) && inner.text === "undefined")) given.push("other");
+  };
+  const visit = (node) => {
+    if (ts.isReturnStatement(node)) add(node.expression);
+    if (!ts.isFunctionLike(node) && !ts.isClassLike(node)) ts.forEachChild(node, visit);
+  };
+  visit(method.body);
+  return given.length > 0 && given.every((g) => g === "this");
+}
+
+/** The static field (its constant's declaration) that `Shop.count`, or
+ * `this.count` in a static method, names. */
+function staticField(e) {
+  const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e.argumentExpression);
+  const decl = symbol?.valueDeclaration;
+  return decl && ts.isPropertyDeclaration(decl) && constItems.has(decl) ? decl : undefined;
+}
+
 /** What `node` assigns to: `x` of `x = 1`, `x += 1`, `x++` and `for (x of
  * ..)`, and each target of a pattern (`[a[i], { b: this.c }] = ..`). */
 function* assignedBy(node) {
@@ -1242,6 +1275,8 @@ function scanUnit(body, params) {
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
   const aliases = new Map();
+  // Assignment targets, and whether they are read too (`x += 1`).
+  const targets = new Map();
   const constant = (symbol) => {
     const target = targetSymbol(symbol);
     const decl = target?.valueDeclaration ?? target?.declarations?.[0];
@@ -1268,6 +1303,8 @@ function scanUnit(body, params) {
       return constant(symbol);
     }
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      const field = staticField(e);
+      if (field !== undefined) return { who: field, copy: false };
       // `data.rooms` on a namespace import `data` is the constant `rooms`.
       if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
         const ns = targetSymbol(checker.getSymbolAtLocation(e.expression));
@@ -1323,19 +1360,59 @@ function scanUnit(body, params) {
   // An assignment target, `++`/`--` operand or `delete` operand changes
   // the object it is a member or element of.
   const changedAt = (target) => {
-    let e = target;
-    while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
-    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) changed(value(e.expression));
+    const e = bare(target);
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      const field = staticField(e);
+      if (field !== undefined) facts.constsMutated.add(field);
+      else changed(value(e.expression));
+    }
     // `process.exitCode = 1`
     const root = rootName(e);
     if (root !== undefined && !isProjectFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
   };
+  // `decl`, called on `receiver`, can change what the receiver is part of.
+  const calledOn = (receiver, decl) => {
+    const v = value(receiver);
+    if (v === undefined || v.copy) {
+      // Not a part of anything the unit changes.
+    } else if (v.who === "this") facts.thisCallees.add(decl);
+    else {
+      const callees = typeof v.who === "string" ? facts.paramCallees : facts.constCallees;
+      if (!callees.has(v.who)) callees.set(v.who, new Set());
+      callees.get(v.who).add(decl);
+    }
+  };
+  // Reading `box.size` or assigning to it runs the getter or the setter
+  // (issue #156), as a call does; `const { size } = box` runs the getter.
+  const runsAccessor = (symbol, kind, caught, receiver) => {
+    for (const decl of symbol?.declarations ?? []) {
+      if (decl.kind !== kind || !units.has(decl)) continue;
+      facts.calls.add(decl);
+      if (!caught) facts.callees.add(decl);
+      if (receiver) calledOn(receiver, decl);
+    }
+  };
   const visit = (node, caught) => {
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
+      if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) {
+        if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, node.expression);
+        if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, node.expression);
+      }
+    }
+    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
+      const key = node.propertyName ?? node.name;
+      if (ts.isIdentifier(key)) {
+        runsAccessor(checker.getPropertyOfType(checker.getTypeAtLocation(node.parent), key.text), ts.SyntaxKind.GetAccessor, caught,
+          node.parent.parent.initializer);
+      }
+    }
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
     // A name in a type (`e: Event`) runs nothing (issue #35).
     if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
       let d = namedSymbol(node)?.valueDeclaration;
+      if (d && ts.isAccessor(d)) d = undefined;
       if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
       if (d && units.has(d)) facts.calls.add(d);
@@ -1395,22 +1472,18 @@ function scanUnit(body, params) {
       if (node.finallyBlock) visit(node.finallyBlock, caught);
       return;
     }
-    for (const target of assignedBy(node)) changedAt(target);
+    for (const target of assignedBy(node)) {
+      changedAt(target);
+      targets.set(bare(target), !ts.isForOfStatement(node)
+        && !(ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken));
+    }
     if (ts.isDeleteExpression(node)) changedAt(node.expression);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-          const v = value(node.expression.expression);
-          if (v === undefined || v.copy) {
-            // Not a part of anything the unit changes.
-          } else if (v.who === "this") facts.thisCallees.add(decl);
-          else {
-            const callees = typeof v.who === "string" ? facts.paramCallees : facts.constCallees;
-            if (!callees.has(v.who)) callees.set(v.who, new Set());
-            callees.get(v.who).add(decl);
-          }
+          calledOn(node.expression.expression, decl);
         }
         // Passed where the callee changes its parameter (worked out below).
         (node.arguments ?? []).forEach((argument, index) => {
@@ -2330,13 +2403,18 @@ function errorChain(node) {
   return [];
 }
 
-function classItem(node) {
+/** A class. Its static fields are constants of the module (issue #156),
+ * put in `module` after it. */
+function classItem(node, module, topLevel) {
   const extendsClause = node.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
   const fields = [];
   let constructor = null;
   const methods = [];
+  const statics = [];
   for (const member of node.members) {
-    if (ts.isPropertyDeclaration(member)) {
+    if (ts.isPropertyDeclaration(member) && hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
+      statics.push(staticItem(node, member, topLevel));
+    } else if (ts.isPropertyDeclaration(member)) {
       const optional = member.questionToken !== undefined;
       let ty = convert(checker.getTypeAtLocation(member));
       if (optional) ty = withoutUndefined(ty);
@@ -2345,24 +2423,30 @@ function classItem(node) {
         ty,
         optional,
         readonly: hasModifier(member, ts.SyntaxKind.ReadonlyKeyword),
-        is_static: hasModifier(member, ts.SyntaxKind.StaticKeyword),
+        is_static: false,
         private: ts.isPrivateIdentifier(member.name) || hasModifier(member, ts.SyntaxKind.PrivateKeyword),
         initializer: member.initializer ? member.initializer.getText() : null,
       });
     } else if (ts.isConstructorDeclaration(member) && member.body) {
       constructor = functionOf(member, "constructor", false);
-    } else if (ts.isMethodDeclaration(member) && member.body) {
+    } else if ((ts.isMethodDeclaration(member) || ts.isAccessor(member)) && member.body) {
       const fn = functionOf(member, plainName(member.name), false);
       const method = {
         function: fn,
         is_static: hasModifier(member, ts.SyntaxKind.StaticKeyword),
         private: ts.isPrivateIdentifier(member.name) || hasModifier(member, ts.SyntaxKind.PrivateKeyword),
         mutates_this: false,
+        ...(ts.isAccessor(member) ? { accessor: ts.isGetAccessor(member) ? "get" : "set" } : {}),
       };
+      // The caller may change the object it is given back.
+      if (returnsThis(member)) {
+        method.returns_this = true;
+        method.mutates_this = true;
+      }
       units.get(member).method = method;
       methods.push(method);
-    } else if (!ts.isSemicolonClassElement(member) && !(ts.isMethodDeclaration(member) || ts.isConstructorDeclaration(member))) {
-      markUnsupported(member, ts.isGetAccessor(member) || ts.isSetAccessor(member) ? "accessor" : "class member");
+    } else if (!ts.isSemicolonClassElement(member) && !ts.isFunctionLike(member)) {
+      markUnsupported(member, "class member");
     } else if (!member.body && !ts.isSemicolonClassElement(member)) {
       markUnsupported(member, "overload signature");
     }
@@ -2370,12 +2454,10 @@ function classItem(node) {
   // Field initializers run too (issue #31): instance ones with every
   // `new`, as part of the constructor's unit (or a unit of their own when
   // there is no constructor), static ones once, with the module's top
-  // level.
-  const initializers = (isStatic) => node.members
-    .filter((m) => ts.isPropertyDeclaration(m) && m.initializer !== undefined
-      && hasModifier(m, ts.SyntaxKind.StaticKeyword) === isStatic)
+  // level (`staticItem`).
+  const instanceInits = node.members
+    .filter((m) => ts.isPropertyDeclaration(m) && m.initializer !== undefined && !hasModifier(m, ts.SyntaxKind.StaticKeyword))
     .map((m) => m.initializer);
-  const instanceInits = initializers(false);
   if (instanceInits.length > 0) {
     const ctor = node.members.find((m) => ts.isConstructorDeclaration(m) && m.body);
     if (ctor !== undefined) {
@@ -2388,8 +2470,7 @@ function classItem(node) {
       });
     }
   }
-  classStaticInits.push(...initializers(true));
-  return {
+  module.items.push({
     item: "class",
     name: node.name?.text ?? "default",
     exported: isExported(node),
@@ -2400,7 +2481,26 @@ function classItem(node) {
     constructor,
     methods,
     snippet: snippetOf(node),
-  };
+  }, ...statics);
+}
+
+/** A static field: the constant `Shop.count` of its module, or a function
+ * when it holds one that nothing replaces. */
+function staticItem(cls, member, topLevel) {
+  const name = `${cls.name?.text ?? "default"}.${ts.isPrivateIdentifier(member.name) ? member.name.text : plainName(member.name)}`;
+  const exported = isExported(cls) && !ts.isPrivateIdentifier(member.name) && !hasModifier(member, ts.SyntaxKind.PrivateKeyword);
+  const init = member.initializer;
+  if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && !memberAssigned(member)) {
+    return functionOf(init, name, exported, member, true);
+  }
+  const item = constItem(member, member, name, exported);
+  // `static last?: string;`: `undefined` until the program assigns it.
+  if (!init) item.ty = orUndefined(item.ty);
+  if (init) {
+    topLevel.push(init);
+    constValues.push({ statement: member, code: [init], items: [item], names: [{ decl: member, sources: [{ from: init }] }] });
+  }
+  return item;
 }
 
 /** The variables a file assigns to, by symbol, read once per file. */
@@ -2415,6 +2515,24 @@ function assignedIn(sf) {
   visit(sf);
   assignedNames.set(sf, found);
   return found;
+}
+
+/** The members some file of the program assigns to (`Shop.count = 1`). */
+let assignedMembers;
+function memberAssigned(decl) {
+  if (assignedMembers === undefined) {
+    assignedMembers = new Set();
+    const visit = (node) => {
+      for (const target of assignedBy(node)) {
+        const e = bare(target);
+        const name = ts.isPropertyAccessExpression(e) ? e.name : ts.isElementAccessExpression(e) ? e.argumentExpression : undefined;
+        if (name) assignedMembers.add(checker.getSymbolAtLocation(name)?.valueDeclaration);
+      }
+      ts.forEachChild(node, visit);
+    };
+    for (const rel of files) visit(program.getSourceFile(path.join(root, rel)));
+  }
+  return assignedMembers.has(decl);
 }
 
 /** Whether the program assigns the top-level variable `decl` again. Only
@@ -2542,9 +2660,10 @@ function mayBeMissing(el) {
   return checker.getPropertyOfType(whole, key.text) === undefined;
 }
 
-/** An IR constant: `decl` is a variable, or a name in a destructuring. */
-function constItem(statement, decl) {
-  const init = ts.isVariableDeclaration(decl) ? decl.initializer : undefined;
+/** An IR constant: `decl` is a variable, a name in a destructuring or a
+ * static field. */
+function constItem(statement, decl, name = decl.name.text, exported = isExported(statement)) {
+  const init = ts.isBindingElement(decl) ? undefined : decl.initializer;
   let literal = null;
   if (init) {
     if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) literal = init.text;
@@ -2555,8 +2674,8 @@ function constItem(statement, decl) {
   }
   const item = {
     item: "const",
-    name: decl.name.text,
-    exported: isExported(statement),
+    name,
+    exported,
     ty: convert(checker.getTypeAtLocation(decl.name)),
     literal,
     // Set below when some code changes the value in place.
@@ -2631,7 +2750,7 @@ function moduleOf(rel) {
     } else if (ts.isClassDeclaration(statement)) {
       if (hasModifier(statement, ts.SyntaxKind.DefaultKeyword)) markUnsupported(statement, "export default");
       if (hasModifier(statement, ts.SyntaxKind.AbstractKeyword)) markUnsupported(statement, "abstract class");
-      module.items.push(classItem(statement));
+      classItem(statement, module, topLevel);
     } else if (ts.isFunctionDeclaration(statement)) {
       if (!statement.body) {
         markUnsupported(statement, "overload signature");
@@ -2678,7 +2797,7 @@ const modules = files.map(moduleOf);
 // module is read: a call to a function declared later in the file, or in
 // a module read later, counts too.
 for (const unit of units.values()) unit.facts = scanUnit(unit.body, unit.params);
-const topLevelFacts = [...topLevelBodies, classStaticInits].map((body) => scanUnit(body, []));
+const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
 // A class whose `new` runs only its field initializers runs its parent's
 // construction too: the implicit `super()` (issue #35).
 for (const [decl, unit] of units) {

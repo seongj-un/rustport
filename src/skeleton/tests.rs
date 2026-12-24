@@ -3362,6 +3362,116 @@ fn error_classes_have_the_names_they_set() {
     assert_eq!(body("Late"), None);
 }
 
+/// Issue #156: the method written in the source keeps `set_size`, and a
+/// class brings its static fields along where it is imported.
+#[test]
+fn accessors_and_static_fields_are_written() {
+    let number = || serde_json::json!({"kind": "number"});
+    let text = || serde_json::json!({"kind": "string"});
+    let mutated = r#"{"mutated": true}"#;
+    let method = |name: &str, accessor: &str, is_static: bool, params: &[&str]| {
+        let params: Vec<serde_json::Value> = params
+            .iter()
+            .map(|p| {
+                serde_json::json!({"name": p, "ty": number(), "optional": false, "rest": false,
+                    "default": null, "pattern": null, "mutated": false})
+            })
+            .collect();
+        let mut m = serde_json::json!({
+            "function": {"name": name, "exported": false, "type_params": [], "params": params,
+                "returns": if params.is_empty() { number() } else { serde_json::json!({"kind": "void"}) },
+                "generator": false, "is_async": false, "arrow": false, "throws": false,
+                "snippet": ir_snippet(2)},
+            "is_static": is_static, "private": false, "mutates_this": accessor == "set",
+        });
+        if !accessor.is_empty() {
+            m["accessor"] = accessor.into();
+        }
+        m
+    };
+    let class = |name: &str, more: serde_json::Value| {
+        let mut class = ir_class(name, 1, vec![]);
+        for (key, value) in more.as_object().unwrap() {
+            class[key] = value.clone();
+        }
+        class
+    };
+    let import = |name: &str, alias: &str, type_only: bool| {
+        serde_json::json!([{"from": "./a.ts", "file": "a.ts",
+            "names": [{"name": name, "alias": alias, "type_only": type_only}]}])
+    };
+    let module = |file: &str, imports: serde_json::Value, items: Vec<serde_json::Value>| serde_json::json!({"file": file, "imports": imports, "items": items, "statements": []});
+    let mut hidden = ir_const("Tray.#own", 4, text(), mutated);
+    hidden["exported"] = false.into();
+    let program = Program::from_json(
+        &serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+            "unsupported": [],
+            "modules": [
+                module("a.ts", serde_json::json!([]), vec![
+                    class("Tray", serde_json::json!({"methods": [
+                        method("size", "set", false, &["v"]),
+                        method("size", "get", false, &[]),
+                        method("setSize", "", false, &["v"]),
+                        method("count", "get", true, &[]),
+                    ]})),
+                    ir_const("Tray.next", 2, number(), mutated),
+                    ir_const("Tray.LIMIT", 3, number(), r#"{"literal": 10}"#),
+                    hidden,
+                    class("Trays", serde_json::json!({})),
+                    ir_const("Trays.all", 6, text(), "{}"),
+                ]),
+                module("b.ts", import("Tray", "Crate", false), vec![]),
+                module("c.ts", import("Tray", "Tray", true), vec![]),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let s = generate(&program, "demo");
+    let signatures: Vec<(&str, &str)> = s
+        .slots
+        .iter()
+        .filter(|slot| slot.kind == SlotKind::Method)
+        .map(|slot| (slot.ts_name.as_str(), slot.signature.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        signatures,
+        [
+            ("Tray.size (setter)", "pub fn set_size2(&mut self, v: f64)"),
+            ("Tray.size (getter)", "pub fn size(&self) -> f64"),
+            ("Tray.setSize", "pub fn set_size(&self, v: f64)"),
+            ("Tray.count (getter)", "pub fn count() -> f64"),
+        ]
+    );
+    assert_eq!(
+        s.notes,
+        ["a.ts: Tray.size의 setter: 메서드 set_size이(가) 이미 있어 set_size2으로 씁니다"]
+    );
+    let header = |file: &str| -> &str {
+        let module = s.modules.iter().find(|m| m.ts_file == file).unwrap();
+        &module.header
+    };
+    let a = header("a.ts");
+    assert!(
+        a.contains("/// TypeScript `Tray.LIMIT`.\npub const TRAY_LIMIT: f64 = 10.0;"),
+        "{a}"
+    );
+    assert!(
+        a.contains("pub static TRAY_NEXT_STATE: std::cell::RefCell<f64>"),
+        "{a}"
+    );
+    let uses = |file: &str| -> Vec<String> {
+        let lines = header(file).lines().filter(|l| l.contains("crate::a"));
+        lines.map(str::to_string).collect()
+    };
+    assert_eq!(
+        uses("b.ts"),
+        ["use crate::a::{TRAY_LIMIT, TRAY_NEXT_STATE, Tray as Crate, tray_next};"]
+    );
+    assert_eq!(uses("c.ts"), ["use crate::a::{Tray};"]);
+}
+
 /// Review of PR #122: an alias that names itself, straight or through
 /// other aliases (Python: `A: TypeAlias = "A"`), has no type at its end.
 /// The rules followed it until the stack ran out; now each alias on the

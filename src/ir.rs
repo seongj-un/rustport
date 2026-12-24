@@ -343,6 +343,20 @@ pub struct Method {
     /// `classmethod`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
+    /// TypeScript: the method gives back the object it is called on
+    /// (`return this`, issue #156), so that calls can be chained.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_this: bool,
+    /// TypeScript: `get size()` or `set size(v)` (issue #156).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessor: Option<Accessor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accessor {
+    Get,
+    Set,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

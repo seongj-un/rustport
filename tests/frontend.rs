@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rustport::frontend::extract_ts;
-use rustport::ir::{Item, Type};
+use rustport::ir::{Accessor, Item, Type};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -313,11 +313,171 @@ fn unsupported_constructs_are_listed_not_dropped() {
         "namespace",
         "async function",
         "constructor parameter property",
-        "accessor",
         "export list",
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
     }
+}
+
+/// Issue #156: a getter and a setter are methods, reading or assigning the
+/// property runs them, and a static field is a constant of the module.
+#[test]
+fn accessors_and_static_fields_are_methods_and_constants() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("box.ts"),
+        r#"export class Box {
+  static next = 1;
+  static readonly LIMIT = 10;
+  static readonly names = new Map<string, number>();
+  static start = Box.next + 1;
+  static label = (n: number): string => `#${n}`;
+  static swapped = (n: number): number => n;
+  static last?: string;
+  private static own = 0;
+  #reads = 0;
+  items: number[] = [];
+
+  get size(): number { return this.items.length; }
+  get first(): number {
+    if (this.items.length === 0) throw new Error("empty");
+    return this.items[0];
+  }
+  set first(v: number) { this.items[0] = v; }
+  get reads(): number { this.#reads += 1; return this.#reads; }
+  static get count(): number { return Box.own; }
+  add(v: number): this { this.items.push(v); return this; }
+  say(): this { console.log(this.size); return this; }
+  either(other: Box): Box { return this.size > 0 ? this : other; }
+  chosen(n: number): Box | undefined { return n > 0 ? this : undefined; }
+  twice(): number { return [1].map(() => { return this.size; })[0] * 2; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("use.ts"),
+        r#"import { Box } from "./box.ts";
+export function size(b: Box): number { return b.size; }
+export function first(b: Box): number { return b.first; }
+export function reads(b: Box): number { return b["reads"]; }
+export function taken(b: Box): number { const { reads } = b; return reads; }
+export function named(b: Box): number { const { first: f } = b; return f; }
+export function write(b: Box): void { b.first = 1; }
+export function grow(b: Box): void { b.first += 1; }
+export function swap(b: Box, c: number[]): void { [b.first, c[0]] = [c[0], 2]; }
+export function safe(b: Box): number { try { return b.first; } catch { return 0; } }
+export function next(): number { return Box.next++; }
+export function name(n: string): void { Box.names.set(n, 1); }
+export function replace(): void { Box.swapped = (n) => n + 1; }
+"#,
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let Some(Item::Class(class)) = program.item("box.ts", "Box") else {
+        panic!("no Box")
+    };
+    let fields: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(fields, ["reads", "items"]);
+    let methods: Vec<(&str, Option<Accessor>, bool, bool)> = class
+        .methods
+        .iter()
+        .map(|m| {
+            let f = &m.function;
+            (f.name.as_str(), m.accessor, m.mutates_this, f.throws)
+        })
+        .collect();
+    let (get, set) = (Some(Accessor::Get), Some(Accessor::Set));
+    assert_eq!(
+        methods,
+        [
+            ("size", get, false, false),
+            ("first", get, false, true),
+            ("first", set, true, false),
+            ("reads", get, true, false),
+            ("count", get, false, false),
+            ("add", None, true, false),
+            // It hands out the object itself.
+            ("say", None, true, false),
+            ("either", None, false, false),
+            ("chosen", None, true, false),
+            ("twice", None, false, false),
+        ]
+    );
+    let handed: Vec<&str> = class
+        .methods
+        .iter()
+        .filter(|m| m.returns_this)
+        .map(|m| m.function.name.as_str())
+        .collect();
+    assert_eq!(handed, ["add", "say", "chosen"]);
+    // `this` as a type is the class.
+    assert_eq!(
+        class.methods[5].function.returns,
+        class.methods[7].function.returns
+    );
+    let items = &program.module("box.ts").unwrap().items;
+    let consts: Vec<(&str, bool, bool, bool)> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Const(c) => Some((c.name.as_str(), c.mutated, c.in_order, c.exported)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        consts,
+        [
+            ("Box.next", true, false, true),
+            ("Box.LIMIT", false, false, true),
+            ("Box.names", true, false, true),
+            // Reads what the program changes: once, at its place.
+            ("Box.start", false, true, true),
+            ("Box.swapped", true, false, true),
+            ("Box.last", false, false, true),
+            ("Box.own", false, false, false),
+        ]
+    );
+    let Some(Item::Const(last)) = program.item("box.ts", "Box.last") else {
+        panic!("no Box.last")
+    };
+    assert!(
+        matches!(&last.ty, Type::Union { types } if types.contains(&Type::Undefined)),
+        "{:?}",
+        last.ty
+    );
+    assert!(function(&program, "box.ts", "Box.label").arrow);
+    let uses: Vec<(&str, bool, bool)> = program
+        .module("use.ts")
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Function(f) => Some((
+                f.name.as_str(),
+                f.params.first().is_some_and(|p| p.mutated),
+                f.throws,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            ("size", false, false),
+            ("first", false, true),
+            ("reads", true, false),
+            ("taken", true, false),
+            ("named", false, true),
+            ("write", true, false),
+            ("grow", true, true),
+            ("swap", true, false),
+            ("safe", false, false),
+            ("next", false, false),
+            ("name", false, false),
+            ("replace", false, false),
+        ]
+    );
 }
 
 /// An unnamed default function or class (`export default function () {}`,

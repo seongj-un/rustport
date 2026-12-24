@@ -970,6 +970,27 @@ impl Gen<'_> {
             // A constant kept in a thread-local comes with it.
             values.extend(self.shared.get(&key).map(|s| (s.clone(), s.clone())));
         }
+        // A class brings its static fields, which are constants and
+        // functions of its module (`Id.next`, issue #156).
+        if !name.type_only
+            && let Some(Item::Class(class)) = self.program.item(dep, &name.name)
+        {
+            let of_class = format!("{}.", class.name);
+            let items = self.program.module(dep).map_or(&[][..], |m| &m.items);
+            for item in items {
+                let exported = match item {
+                    Item::Const(c) => c.exported,
+                    Item::Function(f) => f.exported,
+                    _ => false,
+                };
+                if !exported || !item.name().starts_with(&of_class) {
+                    continue;
+                }
+                let key = (dep.to_string(), item.name().to_string());
+                let names = [self.fn_names.get(&key), self.shared.get(&key)];
+                values.extend(names.into_iter().flatten().map(|n| (n.clone(), n.clone())));
+            }
+        }
         for (rust, local) in values {
             let from = format!("{dep}:{rust}");
             let clash = |n: &str| !self.python && taken.get(n).is_some_and(|f| *f != from);
@@ -1201,6 +1222,10 @@ impl Gen<'_> {
         // A literal the program assigns over (Python's `global X`, `X += 1`
         // at the top level, a TypeScript `let`) cannot be a `const`.
         let literal = if c.mutated { None } else { c.literal.as_ref() };
+        // A static field: which class it is of.
+        if literal.is_some() && !self.python && c.name.contains('.') {
+            let _ = writeln!(header, "/// TypeScript `{}`.", escape_controls(&c.name));
+        }
         match literal {
             Some(serde_json::Value::String(s)) => {
                 let _ = writeln!(header, "pub const {name}: &str = {s:?};");
@@ -1540,17 +1565,42 @@ impl Gen<'_> {
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
         }
+        // A getter is a method of its name, a setter `set_` and its name
+        // (issue #156), which a method written in the source keeps.
+        let is_setter = |m: &ir::Method| m.accessor == Some(ir::Accessor::Set);
         let mut taken: BTreeSet<String> = BTreeSet::from(["new".to_string()]);
-        for method in &class.methods {
-            let name = if self.python {
-                python_method_name(&method.function.name)
-            } else {
-                ts_method_name(&method.function.name)
-            };
-            let name = names::unique(name, |n| taken.contains(n));
-            taken.insert(name.clone());
+        let mut names = vec![String::new(); class.methods.len()];
+        for setters in [false, true] {
+            for (method, name) in class.methods.iter().zip(&mut names) {
+                if is_setter(method) != setters {
+                    continue;
+                }
+                let own = if self.python {
+                    python_method_name(&method.function.name)
+                } else if setters {
+                    names::snake(&format!("set {}", method.function.name))
+                } else {
+                    ts_method_name(&method.function.name)
+                };
+                *name = names::unique(own.clone(), |n| taken.contains(n));
+                if setters && *name != own {
+                    self.notes.push(format!(
+                        "{}: {}.{}의 setter: 메서드 {own}이(가) 이미 있어 {name}으로 씁니다",
+                        module.file, class.name, method.function.name
+                    ));
+                }
+                taken.insert(name.clone());
+            }
+        }
+        for (method, name) in class.methods.iter().zip(names) {
             let mut slot = self.method_slot(module, rust_mod, &owner, &name, method);
             slot.ts_name = format!("{}.{}", class.name, method.function.name);
+            if let Some(accessor) = method.accessor {
+                slot.ts_name.push_str(match accessor {
+                    ir::Accessor::Get => " (getter)",
+                    ir::Accessor::Set => " (setter)",
+                });
+            }
             self.slots.push(slot);
         }
     }
@@ -1751,9 +1801,12 @@ impl Gen<'_> {
                 format!("{}({receiver}, {rest}", &sig[..open])
             };
             // A changing method that returns a project class instance hands
-            // out the stored one, as JavaScript does (`getOrCreate`).
+            // out the stored one, as JavaScript does (`getOrCreate`), and
+            // one that returns `this` the object itself.
             let class_return = returns_class(self.program, &method.function.returns);
-            slot.signature = Some(if method.mutates_this && class_return {
+            slot.signature = Some(if method.returns_this {
+                borrowed_return(&joined)
+            } else if method.mutates_this && class_return {
                 mutable_return(&joined)
             } else {
                 joined
@@ -2142,6 +2195,24 @@ fn returns_class(program: &Program, ty: &Type) -> bool {
             rest.len() == 1 && is_class(rest[0])
         }
         other => is_class(other),
+    }
+}
+
+/// `-> Shelf<T>` of a method that returns `this` becomes `-> &mut Shelf<T>`,
+/// inside `Result` and `Option` too.
+fn borrowed_return(sig: &str) -> String {
+    fn borrowed(ty: &str) -> String {
+        for (open, close) in [("Result<", ", Exception>"), ("Option<", ">")] {
+            let inner = ty.strip_prefix(open).and_then(|t| t.strip_suffix(close));
+            if let Some(inner) = inner {
+                return format!("{open}{}{close}", borrowed(inner));
+            }
+        }
+        format!("&mut {ty}")
+    }
+    match sig.rfind(" -> ") {
+        Some(at) => format!("{}{}", &sig[..at + 4], borrowed(&sig[at + 4..])),
+        None => sig.to_string(),
     }
 }
 
