@@ -18,6 +18,7 @@ pub mod c;
 pub mod compare;
 pub mod convert;
 pub mod core_crate;
+pub mod fill;
 pub mod records;
 pub mod suggest;
 pub mod ts;
@@ -41,6 +42,9 @@ pub const PLAN_FILE: &str = "rustport-partial.json";
 pub const SUGGEST_FILE: &str = "rustport-suggest.json";
 /// `compare --partial`'s report, in the partial folder.
 pub const REPORT_FILE: &str = "rustport-partial-report.json";
+/// What the fill of `convert --partial` did (stage 5B): the conditions of
+/// acceptance, each function, the model calls and the speed.
+pub const FILL_REPORT_FILE: &str = "rustport-partial-fill.json";
 
 /// Whether `s` is a name as the rules write it in Rust: a keyword is raw
 /// (`r#type`, `r#match`).

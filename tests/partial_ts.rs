@@ -641,7 +641,7 @@ fn a_ts_function_compared_on_no_call_fails_the_comparison() {
         report["unchecked_reasons"],
         serde_json::json!({
             "calc.ts:far": "모든 호출이 비교할 수 없는 것입니다: 인자나 결과를 기록할 수 없는 호출 1개",
-            "calc.ts:size": "모든 호출이 비교할 수 없는 것입니다: core가 답하지 않고 원본으로 되돌아간 호출(surrogate 1)",
+            "calc.ts:size": "모든 호출이 비교할 수 없는 것입니다: core가 값을 돌려주지 않고 원본으로 되돌아간 호출(surrogate 1)",
         }),
         "{report}"
     );

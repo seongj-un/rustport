@@ -11,7 +11,7 @@
 - `rustport convert`([docs/convert.md](docs/convert.md)): TypeScript 프로젝트의 `src/`를 Rust 크레이트로 옮깁니다. TypeScript 컴파일러 API로 읽은 중간 표현([docs/ir.md](docs/ir.md))에서 규칙이 타입과 함수 시그니처를 만들고, 함수 본문은 이 서버의 Claude 구독으로 `claude` CLI가 채웁니다. 샘플이면 격리 안에서 빌드하고 케이스를 돌려, 컴파일 오류와 케이스 차이를 모델에 돌려줍니다. 결과 크레이트에는 `rustport-report.json`(함수별 규칙/LLM/실패, 케이스 결과, `unsafe` 개수, 실행 시간, LLM 호출 수와 사용량)이 함께 남습니다.
 
 - `rustport record`, `rustport compare`: 원본 프로그램과 Rust 크레이트를 같은 입력으로 실행해 stdout, stderr, 종료 코드, 결과 파일을 비교합니다.
-- 부분 변환(5단계, [docs/partial.md](docs/partial.md)): `rustport suggest`가 Python 프로젝트에서 Rust로 옮길 만한 함수를 이유와 함께 추천하고, `convert --partial`이 고른 함수만 core 크레이트와 PyO3 경계 크레이트로 만들며, `compare --partial`이 원본이 그 함수를 부르는 형태로 케이스, 함수 대조, 시간을 봅니다. 지금은 5A-py(모듈 수준 함수, 규칙이 쓰는 부분)까지입니다.
+- 부분 변환(5단계, [docs/partial.md](docs/partial.md)): `rustport suggest`가 Python 프로젝트에서 Rust로 옮길 만한 함수를 이유와 함께 추천하고, `convert --partial`이 고른 함수만 core 크레이트와 PyO3 경계 크레이트로 만들며, `compare --partial`이 원본이 그 함수를 부르는 형태로 케이스, 함수 대조, 시간을 봅니다. `convert --partial`에서 `--skeleton-only`를 빼면 모델이 core 본문을 채우고, `compare --partial`의 결과가 조건을 모두 채워야 수락합니다(5B, 지금은 Python 프로젝트만).
 - 실행 격리([docs/sandbox.md](docs/sandbox.md)): 빌드와 실행은 모두 Landlock(파일, TCP), seccomp(소켓 차단), 자원 상한 안에서 돕니다. cargo는 깨끗한 환경으로 돌고, 빌드 전에 크레이트를 검사합니다(빌드 스크립트, cargo 설정, 허용 목록 밖 의존성, `src/` 밖 소스 거절).
 - 언어별 샘플 CLI 3개(`samples/`)와 케이스, 사람이 손으로 옮긴 Rust 정답 크레이트(`reference-rust/`)
   - `samples/python/csvsum`: 판매 CSV를 열로 묶어 건수, 합계, 평균을 표나 JSON으로 냅니다.
@@ -47,6 +47,9 @@ target/debug/rustport convert samples/python/dupfind --skeleton-only --out /tmp/
     --partial samples/python/dupfind/reference-partial/rustport-partial.toml --target-dir target/partial
 cp samples/python/dupfind/reference-partial/core/src/textcore.rs /tmp/dupfind-partial/core/src/
 target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-partial --target-dir target/partial
+target/debug/rustport convert samples/python/dupfind --out /tmp/dupfind-filled \
+    --partial textcore.py:near_pairs,textcore.py:edit_distance,textcore.py:group_pairs \
+    --record-llm /tmp/dupfind-rec --target-dir target/partial    # 모델이 core 본문을 채움(실제 모델 호출)
 ```
 
 - 종료 코드: 0 전부 통과, 1 불일치나 실행 실패(빌드 전 검사 거절, 빌드 실패, 시간 초과 포함), 2 사용법 오류(잘못된 인자, 없는 폴더, 잘못된 `sample.toml`/`case.toml`, Landlock이 없어 신뢰하지 않는 크레이트를 거절한 경우)
