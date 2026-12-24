@@ -1427,6 +1427,30 @@ int main(void) { return used + cast + both + LATER + MAYBE > 0; }
     assert!(!code.contains("pub const MAYBE: i32"), "{code}");
 }
 
+/// Issue #181: the model gets the whole text of such an enum with its first
+/// constant only. In each of 3,000 it made 60 MB of 20 KB.
+#[test]
+fn the_text_of_an_uncertain_enum_is_in_the_program_once() {
+    let names: String = (0..3000).map(|i| format!(", C{i}")).collect();
+    let program = program_of(&format!(
+        "enum {{ LOW = -1, HIGH = 0x8000000000000000{names} }};\nint main(void) {{ return 0; }}\n"
+    ));
+    let sources: Vec<&str> = module(&program, "main.c")
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => Some(c.snippet.source.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sources.len(), 3002);
+    assert!(sources[0].starts_with("enum { LOW") && sources[0].contains("C2999"));
+    assert_eq!(sources[1], "HIGH = 0x8000000000000000");
+    assert_eq!(sources[3001], "C2999");
+    let ir = serde_json::to_string(&program).unwrap();
+    assert!(ir.len() < 3_000_000, "{}", ir.len());
+}
+
 /// Issue #181: the constants of an enum are items of their module, so a
 /// struct of the same name takes another; it was left out.
 #[test]
