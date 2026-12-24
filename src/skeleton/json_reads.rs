@@ -192,7 +192,8 @@ mod tests {
     #[test]
     fn a_constant_does_not_hide_the_type_of_its_name() {
         let named = |name: &str| serde_json::json!({"kind": "named", "name": name, "file": "a.ts", "args": []});
-        let snippet = serde_json::json!({"span": {"line": 1, "column": 1, "end_line": 1}, "source": ""});
+        let snippet =
+            serde_json::json!({"span": {"line": 1, "column": 1, "end_line": 1}, "source": ""});
         let constant = serde_json::json!({
             "item": "const", "name": "Status", "exported": false, "literal": null, "mutated": false,
             "ty": {"kind": "object", "fields": []}, "snippet": snippet
