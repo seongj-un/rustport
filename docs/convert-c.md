@@ -83,7 +83,8 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
     - `(sscanf with a character outside ASCII in its format)`: glibc가 로케일에 따라 다르게 읽음
   - 위치 이동과 버퍼 설정: `fseek`, `ftell`, `rewind`, `ungetc`, `getdelim`, `setvbuf`, `vprintf`와 `vscanf` 계열
   - 다른 프로그램 실행: `system`, `popen`
-  - 같은 이름의 함수를 프로젝트가 직접 선언했으면 표시하지 않습니다. 문자열과 메모리 함수(`strlen`, `memcpy`, `malloc`)는 모델이 Rust 타입으로 옮기므로 범위 안입니다.
+  - 프로세스, 시그널, 함수 밖으로 건너뛰기(issue #317): `fork`, `vfork`, `posix_spawn`, `exec`와 `wait` 계열, `signal`, `sigaction`, `setjmp`, `longjmp`(`sigsetjmp`, `siglongjmp` 포함). `main`에서 닿는 함수가 부를 때만 표시합니다. 직접 부르는 것, 함수 이름을 넘기는 것, 전역 변수의 처음 값에 있는 것을 모두 닿는 것으로 봅니다. 닿지 않는 함수가 부르면 멈추지 않고 `frontend_notes`에 함수 이름과 함께 남깁니다.
+  - 같은 이름의 함수를 프로젝트가 직접 정의했으면 표시하지 않습니다. 선언만 했으면(`int fork(void);`) 라이브러리 함수로 보고 표시합니다. 문자열과 메모리 함수(`strlen`, `memcpy`, `malloc`)는 모델이 Rust 타입으로 옮기므로 범위 안입니다. `write`, `strtok`, `opendir`처럼 모델이 `std`로 옮길 수 있는 것도 표시하지 않습니다.
 - `qsort`의 같은 값 순서(issue #219): glibc의 `qsort`는 병합 정렬이라 같은 값끼리 원래 순서가 남습니다. 변환한 코드가 쓰는 `sort_by`도 안정 정렬이므로 결과가 같습니다. 2.35부터 2.42까지는 소스를 읽었고, 2.39와 2.41은 실행해서 확인했습니다. 다음 세 경우는 다를 수 있습니다. `qsort`를 쓰면 앞의 두 가지를 `frontend_notes`에 남깁니다.
   - 정렬용 임시 버퍼를 얻지 못할 때: glibc가 안정 정렬이 아닌 방법으로 바꿉니다. 2.38까지는 버퍼가 실제 메모리의 4분의 1을 넘거나 `malloc`이 실패하면 퀵 정렬, 2.39부터는 `malloc`이 실패하면 힙 정렬입니다. 1024바이트보다 작은 버퍼는 스택에 두므로 해당하지 않습니다.
   - 비교 함수가 출력하거나 입력을 읽을 때: 어느 두 값을 어떤 순서로 비교하는지가 `sort_by`와 다릅니다.
