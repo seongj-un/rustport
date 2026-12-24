@@ -5,7 +5,7 @@
 //! give in the original. A kind's cap is the union of its records' bounds:
 //! files (`writeFileSync`, `appendFileSync`, `os.WriteFile`, `os.OpenFile`,
 //! `os.Create`) and folders (`mkdirSync`, `os.Mkdir`, `os.MkdirAll`,
-//! `Path.mkdir`). A record without a bound (a value the frontend could not
+//! `Path.mkdir`, `os.makedirs`). A record without a bound (a value the frontend could not
 //! follow to constants) leaves its kind without a cap; a kind the original
 //! never makes is capped at no bits. `main` hands the caps to the runtime
 //! before anything else runs ([`super::Skeleton::main_rs`]), and the
@@ -48,10 +48,11 @@ impl Cap {
     }
 }
 
-/// Whether `call` (`mkdirSync`, `os.MkdirAll`, `Path.mkdir` ..) makes a
-/// folder rather than a file.
+/// Whether `call` (`mkdirSync`, `os.MkdirAll`, `Path.mkdir`,
+/// `os.makedirs` ..) makes a folder rather than a file.
 fn makes_folder(call: &str) -> bool {
-    call.to_ascii_lowercase().contains("mkdir")
+    let call = call.to_ascii_lowercase();
+    call.contains("mkdir") || call.contains("makedirs")
 }
 
 /// Every file-making record of `program`.
