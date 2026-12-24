@@ -295,6 +295,12 @@ pub struct Class {
     /// first, when it is an error class (`extends Error`, directly or not):
     /// `["UsageError", "Error"]`. Empty otherwise.
     pub error_chain: Vec<String>,
+    /// TypeScript: what the constructor of an error class gives its `name`
+    /// (issue #156): the source of the value (`"AppError"`), or
+    /// `constructor.name` for the name of the class that is made
+    /// (`this.constructor.name`, `new.target.name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sets_name: Option<String>,
     pub fields: Vec<ClassField>,
     pub constructor: Option<Function>,
     pub methods: Vec<Method>,

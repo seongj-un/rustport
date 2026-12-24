@@ -19,6 +19,7 @@
             "AppError",
             "Error"
           ],
+          "sets_name": "\"AppError\"",
           "fields": [],
           "constructor": {
             "name": "constructor",

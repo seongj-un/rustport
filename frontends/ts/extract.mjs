@@ -531,6 +531,8 @@ const units = new Map();
 const constItems = new Map();
 /** Whether a method gives back its own object (`returnsThis`), once known. */
 const givesThis = new Map();
+/** IR classes by their declaration node. */
+const classItems = new Map();
 /** The project classes another one extends. */
 const extendedClasses = new Set();
 /** The code that gives constants their first values (an initializer, with
@@ -2521,6 +2523,36 @@ function errorChain(node) {
   return [];
 }
 
+/** What the constructor of an error class gives `name` in the end: the source
+ * of the value, `constructor.name` for the name of the class that is made
+ * (`this.constructor.name`, `new.target.name`), and the statement around it
+ * where that decides (`if (code) this.name = "Coded"`). */
+function nameSetBy(ctor) {
+  let set;
+  const visit = (node, statement) => {
+    if (ts.isClassLike(node) || (ts.isFunctionLike(node) && !ts.isArrowFunction(node))) return;
+    if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) {
+      const target = bare(node.left);
+      if (ts.isPropertyAccessExpression(target) && target.name.text === "name" && bare(target.expression).kind === ts.SyntaxKind.ThisKeyword) {
+        const plain = node.operatorToken.kind === ts.SyntaxKind.EqualsToken && node.parent === statement && ts.isExpressionStatement(statement);
+        set = plain ? nameGiven(bare(node.right)) : statement.getText();
+      }
+    }
+    ts.forEachChild(node, (child) => visit(child, statement));
+  };
+  for (const statement of ctor?.body.statements ?? []) visit(statement, statement);
+  return set;
+}
+
+function nameGiven(e) {
+  if (!ts.isPropertyAccessExpression(e) || e.name.text !== "name") return e.getText();
+  const of = bare(e.expression);
+  if (ts.isMetaProperty(of) || (ts.isPropertyAccessExpression(of) && of.name.text === "constructor"
+    && bare(of.expression).kind === ts.SyntaxKind.ThisKeyword)) return "constructor.name";
+  const cls = ts.isIdentifier(of) ? declarationOf(namedSymbol(of)) : undefined;
+  return cls !== undefined && ts.isClassDeclaration(cls) && cls.name ? JSON.stringify(cls.name.text) : e.getText();
+}
+
 /** A class. Its static fields are constants of the module (issue #156),
  * put in `module` after it. */
 function classItem(node, module, topLevel) {
@@ -2593,7 +2625,7 @@ function classItem(node, module, topLevel) {
       });
     }
   }
-  module.items.push({
+  const item = {
     item: "class",
     name: node.name?.text ?? "default",
     exported: isExported(node),
@@ -2604,7 +2636,9 @@ function classItem(node, module, topLevel) {
     constructor,
     methods,
     snippet: snippetOf(node),
-  }, ...statics);
+  };
+  classItems.set(node, item);
+  module.items.push(item, ...statics);
 }
 
 /** A static field: the constant `Shop.count` of its module, or a function
@@ -2915,6 +2949,12 @@ function moduleOf(rel) {
 
 const notes = [];
 const modules = files.map(moduleOf);
+// The name a class that extends an error class has without one of its own.
+for (const cls of extendedClasses) {
+  const item = classItems.get(cls);
+  const set = item?.error_chain.length > 0 ? nameSetBy(cls.members.find((m) => ts.isConstructorDeclaration(m) && m.body)) : undefined;
+  if (set !== undefined) item.sets_name = set;
+}
 
 // Scanning resolves calls to known units only, so it waits until every
 // module is read: a call to a function declared later in the file, or in

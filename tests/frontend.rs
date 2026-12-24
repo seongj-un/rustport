@@ -2064,6 +2064,41 @@ console.log(new Late().text, new Tag().name);
     assert_eq!(listed(&program), [(3, GETTER), (6, GETTER)]);
 }
 
+/// Review of PR #249: what a constructor gives `name` is the name of the
+/// classes that extend its class without a constructor.
+#[test]
+fn the_name_a_constructor_sets_is_read() {
+    let program = read_main(
+        "class Base extends Error { constructor(m: string) { super(m); this.name = this.constructor.name; } }
+class Made extends Error { constructor(m: string) { super(m); this.name = new.target.name; } }
+class Fixed extends Error { constructor(m: string) { super(m); this.name = \"First\"; this.name = 'FixedError'; } }
+class Own extends Error { constructor(m: string) { super(m); this.name = Own.name; } }
+class Some extends Error { constructor(m: string) { super(m); if (m) this.name = \"Some\"; } }
+class Given extends Error { constructor(name: string) { super(\"\"); this.name = name; } }
+class Plain extends Error { constructor(m: string) { super(m); } }
+class A extends Base {}
+class B extends Made {}
+class C extends Fixed {}
+class D extends Own {}
+class E extends Some {}
+class F extends Given {}
+class G extends Plain {}
+class Alone extends Error { constructor(m: string) { super(m); this.name = \"Alone\"; } }
+console.log([new A(\"\"), new B(\"\"), new C(\"\"), new D(\"\"), new E(\"\"), new F(\"\"), new G(\"\")].map((e) => e.name));
+",
+    );
+    let name = |class: &str| class_of(&program, class).sets_name.as_deref();
+    assert_eq!(name("Base"), Some("constructor.name"));
+    assert_eq!(name("Made"), Some("constructor.name"));
+    assert_eq!(name("Fixed"), Some("'FixedError'"));
+    assert_eq!(name("Own"), Some("\"Own\""));
+    assert_eq!(name("Some"), Some("if (m) this.name = \"Some\";"));
+    assert_eq!(name("Given"), Some("name"));
+    assert_eq!(name("Plain"), None);
+    // Nothing extends it.
+    assert_eq!(name("Alone"), None);
+}
+
 /// Issue #156: `const same = table.add(1)` is `table` when the method
 /// returns `this`, and `Table.all` one object whatever its other name.
 #[test]

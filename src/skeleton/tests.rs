@@ -3328,10 +3328,27 @@ fn error_classes_have_the_names_they_set() {
         }
         class
     };
+    // What the constructor of a class gives `name`.
+    let sets = |name: &str, chain: &[&str], source: &str| {
+        let mut class = error(name, chain, None);
+        class["sets_name"] = source.into();
+        class
+    };
     let program = ir_program(
         "typescript",
         "e.ts",
         vec![
+            sets("Base", &["Base", "Error"], "constructor.name"),
+            error("Child", &["Child", "Base", "Error"], None),
+            error(
+                "Grandchild",
+                &["Grandchild", "Child", "Base", "Error"],
+                None,
+            ),
+            sets("Fixed", &["Fixed", "Error"], "\"FixedError\""),
+            error("Same", &["Same", "Fixed", "Error"], None),
+            sets("Given", &["Given", "Error"], "name"),
+            error("Named", &["Named", "Given", "Error"], None),
             error("Lost", &["Lost", "Error"], Some("\"Lost\"")),
             error("Gone", &["Gone", "Lost", "Error"], None),
             error("Late", &["Late", "Error"], Some("makeName()")),
@@ -3358,8 +3375,12 @@ fn error_classes_have_the_names_they_set() {
     );
     assert_eq!(body("Gone"), written("Gone", "Lost"));
     assert_eq!(body("Plain"), written("Plain", "Error"));
+    assert_eq!(body("Child"), written("Child", "Child"));
+    assert_eq!(body("Grandchild"), written("Grandchild", "Grandchild"));
+    assert_eq!(body("Same"), written("Same", "FixedError"));
     // Not a value the rules can write: the model does.
     assert_eq!(body("Late"), None);
+    assert_eq!(body("Named"), None);
 }
 
 /// Issue #156: the method written in the source keeps `set_size`, and a
