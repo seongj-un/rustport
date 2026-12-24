@@ -5019,7 +5019,13 @@ class Analyzer:
             raised = RAISING_CALLS.get((None, found[2]))
             if not raised or self.program.constant_number(self.scope.rel, call, found) is not None:
                 return None
-            return raised if self.program.builtin_at(self.scope.rel, func, found[2]) else None
+            # What a parameter holds is not known: `def ask(input=input)` is
+            # given the built-in.
+            given = any(
+                found[2] in parameter_names(each.args)
+                for each, _, _ in self.program.around(self.scope.rel, func) if hasattr(each, "args")
+            )
+            return raised if given or self.program.builtin_at(self.scope.rel, func, found[2]) else None
         if found and found[0] == "std":
             return RAISING_CALLS.get((found[1], found[2]))
         return None

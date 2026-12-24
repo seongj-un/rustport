@@ -660,20 +660,7 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
                 return;
             }
             out.push('{');
-            // JavaScript prints array-index keys first, ascending (by
-            // reference: cloning the map would copy the whole subtree at
-            // every level).
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            if entries.iter().any(|(k, _)| is_array_index(k)) {
-                entries.sort_by_key(|(k, _)| {
-                    if is_array_index(k) {
-                        (0, k.parse::<u64>().unwrap_or(0))
-                    } else {
-                        (1, 0)
-                    }
-                });
-            }
-            for (i, (key, item)) in entries.into_iter().enumerate() {
+            for (i, (key, item)) in js_entries(map).into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -688,6 +675,148 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
             newline(out, level);
             out.push('}');
         }
+    }
+}
+
+/// The entries of `map` in the order JavaScript prints them: array indexes
+/// first, ascending, then the rest (by reference: cloning the map would
+/// copy the whole subtree at every level).
+fn js_entries(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<(&String, &serde_json::Value)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    if entries.iter().any(|(k, _)| is_array_index(k)) {
+        entries.sort_by_key(|(k, _)| {
+            if is_array_index(k) {
+                (0, k.parse::<u64>().unwrap_or(0))
+            } else {
+                (1, 0)
+            }
+        });
+    }
+    entries
+}
+
+/// `value as T` for a value `JSON.parse` gave. JavaScript keeps the object
+/// as it was read; a Rust type holds only what it declares. So the typed
+/// value is written back as JSON and compared with `value`: when they
+/// differ (a key `T` does not have, another key order, a missing field, a
+/// value of another type), the program ends here with a message that says
+/// where, before it can lose the data or make a value up.
+pub fn json_as<T: serde::de::DeserializeOwned + serde::Serialize>(value: serde_json::Value) -> T {
+    let (typed, difference) = json_typed(&value, false);
+    if let Some(at) = difference {
+        let at = json_shown(&at);
+        panic!(
+            "a JSON value does not fit its declared type (outside rustport v1): ${at} would not be written back as it was read"
+        );
+    }
+    typed
+}
+
+/// `value as T` where the program reads only fields that `T` declares and
+/// never writes the object or lists its keys: keys `T` does not have are
+/// left out, and their order does not matter. A missing field and a value of
+/// another type still end the program with a message.
+pub fn json_as_declared<T: serde::de::DeserializeOwned + serde::Serialize>(
+    value: serde_json::Value,
+) -> T {
+    let (typed, difference) = json_typed(&value, true);
+    if let Some(at) = difference {
+        let at = json_shown(&at);
+        panic!(
+            "a JSON value does not fit its declared type (outside rustport v1): ${at} is not as the type declares it"
+        );
+    }
+    typed
+}
+
+/// The value of an optional field that the text has: `null` is no value of
+/// `T`, and `None` would say that the field is not there.
+pub fn json_given<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
+}
+
+/// `value` as `T`, and where the two differ ([`json_difference`]).
+fn json_typed<T: serde::de::DeserializeOwned + serde::Serialize>(
+    value: &serde_json::Value,
+    declared_only: bool,
+) -> (T, Option<String>) {
+    let typed = T::deserialize(value).unwrap_or_else(|e| {
+        let why = json_shown(&e.to_string());
+        panic!("a JSON value does not fit its declared type (outside rustport v1): {why}")
+    });
+    let back = serde_json::to_value(&typed).expect("the value converts to JSON");
+    let difference = json_difference(value, &back, declared_only);
+    (typed, difference)
+}
+
+/// Text with keys and values of the data in it, for a message: characters
+/// that control a terminal, end a line or turn its direction as visible
+/// escapes, and of more than 200 characters the first and the last 100.
+fn json_shown(text: &str) -> String {
+    const ENDS: usize = 100;
+    let count = text.chars().count();
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if count > 2 * ENDS && (ENDS..count - ENDS).contains(&i) {
+            if i == ENDS {
+                out.push_str(" ... ");
+            }
+        } else if c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Where `read` and `back` first differ as JSON text, as a path
+/// (`[0].note`), or `None`. `declared_only`: keys only `read` has, and the
+/// order of keys, are no difference.
+fn json_difference(
+    read: &serde_json::Value,
+    back: &serde_json::Value,
+    declared_only: bool,
+) -> Option<String> {
+    use serde_json::Value;
+    match (read, back) {
+        // A number of the text may be an integer; a typed one is a double.
+        (Value::Number(a), Value::Number(b)) if a.as_f64() == b.as_f64() => None,
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            a.iter().zip(b).enumerate().find_map(|(i, (a, b))| {
+                json_difference(a, b, declared_only).map(|at| format!("[{i}]{at}"))
+            })
+        }
+        (Value::Object(a), Value::Object(b)) if declared_only => {
+            js_entries(b).into_iter().find_map(|(key, back)| {
+                let Some(item) = a.get(key) else {
+                    return Some(format!(".{key}"));
+                };
+                json_difference(item, back, declared_only).map(|at| format!(".{key}{at}"))
+            })
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            let (a, b) = (js_entries(a), js_entries(b));
+            for (i, (key, item)) in a.iter().enumerate() {
+                let Some((other, back)) = b.get(i).filter(|(other, _)| other == key) else {
+                    return Some(format!(".{key}"));
+                };
+                if let Some(at) = json_difference(item, back, declared_only) {
+                    return Some(format!(".{other}{at}"));
+                }
+            }
+            b.get(a.len()).map(|(key, _)| format!(".{key}"))
+        }
+        (a, b) if a == b => None,
+        _ => Some(String::new()),
     }
 }
 
@@ -2155,6 +2284,267 @@ pub fn exists(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Todo {
+        id: f64,
+        title: String,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            default,
+            deserialize_with = "json_given"
+        )]
+        due: Option<String>,
+        #[serde(rename = "nextId")]
+        next_id: Option<f64>,
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "kind")]
+    enum Shape {
+        #[serde(rename = "circle")]
+        Circle { r: f64 },
+        #[serde(rename = "dot")]
+        Dot,
+    }
+
+    type ById = indexmap::IndexMap<String, f64>;
+
+    /// The value `read` gives, printed, or the message it ends the program
+    /// with.
+    fn read_with<T: serde::Serialize>(read: fn(serde_json::Value) -> T, text: &str) -> String {
+        let value = json_parse(text).unwrap();
+        match std::panic::catch_unwind(|| json_stringify(&read(value), 0)) {
+            Ok(printed) => printed,
+            Err(message) => message.downcast_ref::<String>().unwrap().clone(),
+        }
+    }
+
+    fn read_as<T: serde::de::DeserializeOwned + serde::Serialize>(text: &str) -> String {
+        read_with(json_as::<T>, text)
+    }
+
+    /// Issue #189: a typed value is given only when it is written back as it
+    /// was read.
+    #[test]
+    fn json_as_keeps_every_value_it_gives() {
+        assert_eq!(
+            json_as::<Vec<Todo>>(
+                json_parse(r#"[{"id":1,"title":"a","due":"x","nextId":null}]"#).unwrap()
+            ),
+            [Todo {
+                id: 1.0,
+                title: "a".into(),
+                due: Some("x".into()),
+                next_id: None
+            }]
+        );
+        for text in [
+            r#"[]"#,
+            r#"[{"id":1.5,"title":"","nextId":2}]"#,
+            r#"[{"id":-1e-7,"title":"사과","due":"","nextId":null}]"#,
+        ] {
+            assert_eq!(read_as::<Vec<Todo>>(text), text);
+        }
+        // Numbers a double rounds, `-0` and white space print as in Node.
+        assert_eq!(
+            read_as::<Vec<f64>>("[ 9007199254740993, -0, 1E3, 9223372036854775807 ]"),
+            "[9007199254740992,0,1000,9223372036854776000]"
+        );
+        for text in [r#"{"kind":"circle","r":2}"#, r#"{"kind":"dot"}"#] {
+            assert_eq!(read_as::<Shape>(text), text);
+        }
+        // Integer keys come first in JavaScript, in the text or not.
+        assert_eq!(
+            read_as::<ById>(r#"{"b":4,"10":1,"2":3,"01":5}"#),
+            r#"{"2":3,"10":1,"b":4,"01":5}"#
+        );
+        let any = r#"{"b":1,"a":[null,{"z":true}]}"#;
+        assert_eq!(read_as::<serde_json::Value>(any), any);
+    }
+
+    #[test]
+    fn json_as_stops_where_the_type_cannot_hold_what_was_read() {
+        let differs = |at: &str| {
+            format!(
+                "a JSON value does not fit its declared type (outside rustport v1): {at} would not be written back as it was read"
+            )
+        };
+        for (text, at) in [
+            // A key the type does not declare: at the end, in the middle.
+            (
+                r#"[{"id":1,"title":"a","nextId":null,"note":"keep"}]"#,
+                "$[0].note",
+            ),
+            (
+                r#"[{"id":1,"note":"keep","title":"a","nextId":null}]"#,
+                "$[0].note",
+            ),
+            // Another key order.
+            (r#"[{"title":"a","id":1,"nextId":null}]"#, "$[0].title"),
+            // A key the type prints although the text has none.
+            (r#"[{"id":1,"title":"a"}]"#, "$[0].nextId"),
+        ] {
+            assert_eq!(read_as::<Vec<Todo>>(text), differs(at), "{text}");
+        }
+        assert_eq!(
+            read_as::<Shape>(r#"{"r":2,"kind":"circle"}"#),
+            differs("$.r")
+        );
+        assert_eq!(read_as::<Shape>(r#"{"kind":"dot","r":2}"#), differs("$.r"));
+        // A missing field, a value of another type, an unknown variant.
+        for (message, want) in [
+            (
+                read_as::<Vec<Todo>>(r#"[{"id":1}]"#),
+                "missing field `title`",
+            ),
+            (
+                read_as::<Vec<Todo>>(r#"[{"id":"1","title":"a"}]"#),
+                "invalid type: string \"1\", expected f64",
+            ),
+            (
+                read_as::<Vec<Todo>>(r#"[{"id":1,"title":"a","due":null,"nextId":null}]"#),
+                "invalid type: null, expected a string",
+            ),
+            (
+                read_as::<Vec<Todo>>(r#"{"todos":[]}"#),
+                "invalid type: map, expected a sequence",
+            ),
+            (
+                read_as::<Vec<f64>>("[1e400]"),
+                "invalid type: null, expected f64",
+            ),
+            (
+                read_as::<Shape>(r#"{"kind":"box"}"#),
+                "unknown variant `box`, expected `circle` or `dot`",
+            ),
+        ] {
+            assert_eq!(
+                message,
+                format!(
+                    "a JSON value does not fit its declared type (outside rustport v1): {want}"
+                )
+            );
+        }
+    }
+
+    /// A key or a value of the data in the message does not reach the
+    /// terminal as it is, nor at any length.
+    #[test]
+    fn json_as_shows_keys_of_the_data_escaped_and_cut() {
+        let message = |shown: &str| {
+            format!("a JSON value does not fit its declared type (outside rustport v1): {shown}")
+        };
+        let differs =
+            |at: &str| message(&format!("$.{at} would not be written back as it was read"));
+        let with_key = |key: &str| {
+            let text = format!(r#"{{"kind":"circle","r":2,"{key}":1}}"#);
+            read_as::<Shape>(&text)
+        };
+        assert_eq!(
+            with_key(r"\u001b[2J\n\u202ex\u2066\u2028"),
+            differs(r"\u{1b}[2J\n\u{202e}x\u{2066}\u{2028}")
+        );
+        assert_eq!(with_key("키 é `x`"), differs("키 é `x`"));
+        // The path is the key and the dot before it: 200 characters, 201.
+        let long = "가".repeat(199);
+        assert_eq!(with_key(&long), differs(&long));
+        let longer = "가".repeat(200);
+        let (start, end) = ("가".repeat(99), "가".repeat(100));
+        assert_eq!(with_key(&longer), differs(&format!("{start} ... {end}")));
+        assert_eq!(
+            read_with(json_as_declared::<Shape>, r#"{"kind":"\u001b[2J\u202e"}"#),
+            message(r"unknown variant `\u{1b}[2J\u{202e}`, expected `circle` or `dot`")
+        );
+        let kind = "k".repeat(300);
+        assert_eq!(
+            read_as::<Shape>(&format!(r#"{{"kind":"{kind}"}}"#)),
+            message(&format!(
+                "unknown variant `{} ... {}`, expected `circle` or `dot`",
+                "k".repeat(83),
+                "k".repeat(71)
+            ))
+        );
+    }
+
+    /// Issue #189: where only declared fields are read, other keys and the
+    /// order of keys do not end the program; what the type cannot hold does.
+    #[test]
+    fn json_as_declared_leaves_out_only_keys_the_type_does_not_have() {
+        let read = |text: &str| read_with(json_as_declared::<Vec<Todo>>, text);
+        for (text, want) in [
+            ("[]", "[]"),
+            (
+                r#"[{"nextId":2,"note":null,"due":"x","tags":[{"a":1}],"title":"a","id":1}]"#,
+                r#"[{"id":1,"title":"a","due":"x","nextId":2}]"#,
+            ),
+            (
+                r#"[{"id":1,"title":"a","nextId":null,"__proto__":1}]"#,
+                r#"[{"id":1,"title":"a","nextId":null}]"#,
+            ),
+        ] {
+            assert_eq!(read(text), want, "{text}");
+        }
+        let shape = |text: &str| read_with(json_as_declared::<Shape>, text);
+        assert_eq!(
+            shape(r#"{"r":2,"x":0,"kind":"circle"}"#),
+            r#"{"kind":"circle","r":2}"#
+        );
+        // A record keeps every key.
+        let by_id = r#"{"2":3,"10":1,"b":4}"#;
+        assert_eq!(read_with(json_as_declared::<ById>, by_id), by_id);
+
+        for (message, want) in [
+            (read(r#"[{"id":1,"nextId":2}]"#), "missing field `title`"),
+            (
+                read(r#"[{"id":1,"title":"a"}]"#),
+                "$[0].nextId is not as the type declares it",
+            ),
+            (
+                read(r#"[{"id":1,"title":2,"nextId":2}]"#),
+                "invalid type: integer `2`, expected a string",
+            ),
+            // `todo.due` is `null` in JavaScript, not `undefined`.
+            (
+                read(r#"[{"id":1,"title":"a","due":null,"nextId":2}]"#),
+                "invalid type: null, expected a string",
+            ),
+            // serde would take the fields of a struct from a list.
+            (
+                read(r#"[[1,"a","x",2]]"#),
+                "$[0] is not as the type declares it",
+            ),
+            (
+                shape(r#"{"kind":"box"}"#),
+                "unknown variant `box`, expected `circle` or `dot`",
+            ),
+        ] {
+            assert_eq!(
+                message,
+                format!(
+                    "a JSON value does not fit its declared type (outside rustport v1): {want}"
+                )
+            );
+        }
+    }
+
+    /// An optional field of any type keeps a `null` the text has.
+    #[test]
+    fn json_given_tells_null_from_a_field_that_is_not_there() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Extra {
+            #[serde(
+                skip_serializing_if = "Option::is_none",
+                default,
+                deserialize_with = "json_given"
+            )]
+            extra: Option<serde_json::Value>,
+        }
+        for text in ["{}", r#"{"extra":null}"#, r#"{"extra":{"b":[]}}"#] {
+            assert_eq!(read_as::<Extra>(text), text);
+            assert_eq!(read_with(json_as_declared::<Extra>, text), text);
+        }
+    }
 
     #[test]
     fn argv_names_the_entry_file_after_node() {
