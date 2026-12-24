@@ -36,7 +36,7 @@
 - `regex_patterns`(Python만, issue #182): 규칙이 `py::pattern::Pattern`으로 쓸 패턴. `file`, `line`, `source`(`re` 호출), `rust`(번역한 패턴), `groups`(이름과 번호), `repeats`(`sub`·`split`·`findall`·`finditer`도 Python과 같은지), `uses`(쓰는 줄), 그리고 `name`과 `constant`(모듈 상수), `class`(클래스 속성. 그 클래스의 `fields`에는 없습니다). 없으면 빠집니다.
 - `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 없으면 빠집니다.
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
-- `library_calls`: C만 채우고, 비어 있으면 JSON에서 빠집니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(`sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184).
+- `library_calls`: C와 Go만 채우고, 비어 있으면 JSON에서 빠집니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(C는 `sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184. Go는 `fmt.Scan`과 `Fscan`, `Sscan` 계열, `skeleton::RUNTIME_GO_SCAN`, issue #312).
 - 모든 선언과 함수에는 `snippet`(`span`과 원문 `source`)이 있습니다. 모델에게 보내는 원문이 이것입니다.
 
 ## 선언(`items[]`, `item` 필드로 구분)
