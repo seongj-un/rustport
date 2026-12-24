@@ -10,6 +10,8 @@ const AGAIN = "an object used again after it is handed over";
 const HELD = "an object something else holds";
 const OTHER_TYPE = "a value of another type";
 const OTHER_USE = "used other than through its members";
+/** Functions that take `any` and look at no field of it. */
+const READS_NO_FIELD = new Set(["isArray", "hasOwnProperty", "getOwnPropertyNames"]);
 /** How often `mentions` writes out one generic type with other arguments:
  * `interface Nest<T> { deeper?: Nest<Nest<T>> }` has no end. */
 const MOST_TIMES = 8;
@@ -238,6 +240,50 @@ export function classObjects({
     return other ? written.map(interfaceOf).find(Boolean) : undefined;
   }
 
+  const isAny = (type) => (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+
+  /** Whether all that is in the value `e` may be read there: it is given as
+   * `any` (`JSON.stringify(sinks)`, `const all: any = { sinks }`). */
+  function givenWhole(e, wanted) {
+    let { node, parent } = placeOf(e);
+    if (ts.isSpreadElement(parent)) ({ node, parent } = placeOf(parent));
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
+      const callee = bare(parent.expression);
+      const nameOf = (f) => (ts.isPropertyAccessExpression(f) ? f.name.text : ts.isIdentifier(f) ? f.text : undefined);
+      const name = nameOf(callee) === "call" ? nameOf(callee.expression) : nameOf(callee);
+      if (READS_NO_FIELD.has(name)) return false;
+      // The class says itself what is shown.
+      if (name === "stringify" && checker.getPropertyOfType(checker.getTypeAtLocation(e), "toJSON")) return false;
+      // Without its types `console` is `any` itself.
+      if (name === "structuredClone" || isAny(checker.getTypeAtLocation(callee))) return true;
+      const params = checker.getResolvedSignature(parent)?.declaration?.parameters ?? [];
+      const p = params[Math.min(parent.arguments.indexOf(node), params.length - 1)];
+      const type = p && checker.getTypeAtLocation(p);
+      wanted = p?.dotDotDotToken ? type.getNumberIndexType() : type;
+    }
+    return wanted !== undefined && isAny(wanted);
+  }
+
+  /** Refuses the interfaces of the objects in `e` where all of it may be
+   * read: JavaScript shows private fields too, and a trait has none. What is
+   * in a literal is looked at with it: asking for the type of each literal
+   * in another takes a power of their depth. */
+  const whole = new Set();
+  function refuseWhole(e, wanted) {
+    const { parent } = placeOf(e);
+    const literal = ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e);
+    const inside = whole.has(ts.isPropertyAssignment(parent) ? parent.parent : parent);
+    if (!inside && !givenWhole(e, wanted)) return false;
+    if (literal) whole.add(e);
+    if (inside) return false;
+    const type = checker.getTypeAtLocation(e);
+    if (!(type.flags & (ts.TypeFlags.Object | ts.TypeFlags.UnionOrIntersection | ts.TypeFlags.TypeParameter))
+      || type.getCallSignatures().length > 0) return false;
+    const held = mentions(type);
+    for (const own of held) refuse(own, e, OTHER_USE);
+    return held.size > 0;
+  }
+
   const isNothing = (type) => (type.flags & ts.TypeFlags.Void) !== 0;
 
   function look(e) {
@@ -257,6 +303,7 @@ export function classObjects({
     const target = parts(wanted).map(interfaceOf).find(Boolean);
     if (isLiteral(e)) {
       if (ts.isObjectLiteralExpression(e) && target) target.literal ??= e;
+      if (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e)) refuseWhole(e, wanted);
       return;
     }
     const type = checker.getTypeAtLocation(e);
@@ -279,7 +326,7 @@ export function classObjects({
     const own = parts(type).map(interfaceOf).find(Boolean);
     if (own) {
       if (!isUse(e, own, wanted)) refuse(own, e, OTHER_USE);
-    } else if (wanted !== undefined) {
+    } else if (!refuseWhole(e, wanted) && wanted !== undefined) {
       for (const { to, given } of lost(type, wanted)) {
         if (given.length === 0) refuse(to, e, OTHER_TYPE);
         for (const part of given) mixed(to, part, e);

@@ -2841,6 +2841,43 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "new Logger(new Memory(\"m\"));\nconst all = { a: new Memory(\"a\") };\nconst sinks: Record<string, Sink> = all;\ndelete sinks.a;",
             Some((3, OTHER)),
         ),
+        // All of an object is read, private fields too.
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log(JSON.stringify(all));",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log(all);",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log({ all });",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log(...all);",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst copy = structuredClone(all); copy.pop();",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst any: any = all; any.pop();",
+            Some((2, USE)),
+        ),
+        (
+            "const l = new Logger(new Memory(\"m\"));\nconsole.log(l);",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log(all.length, Array.isArray(all), all.map((s) => s.name));",
+            None,
+        ),
+        (
+            "class Report { constructor(private sink: Sink) {} toJSON() { return { n: this.sink.size() }; } }\nconsole.log(JSON.stringify(new Report(new Memory(\"m\"))));",
+            None,
+        ),
         // Classes and interfaces no trait is written for.
         (
             "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",
