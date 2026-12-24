@@ -361,7 +361,12 @@ pub fn convert_partial(
                 bundle: &plan.bundle,
                 system: fill::c::system(),
                 runtime_intro: fill::c::RUNTIME_INTRO,
-                runtime_outline: crate::fill::prompt::runtime_outline_c(),
+                // What the prompts describe only on use
+                // (`skeleton::RUNTIME_C_ON_USE`: `sscanf`, `getline`,
+                // `strtoll`) is shown when a function of the core calls
+                // it: `core_crate::prune` leaves the core only the calls
+                // of its own functions (issue #184).
+                runtime_outline: crate::fill::prompt::runtime_outline_c(&core),
                 boundary: fill::c::boundary(&plan.functions, &plan.structs),
                 extra: context,
                 // C has no classes.
