@@ -2182,6 +2182,14 @@ function finish(r: { done: boolean }) { r.done = true; }
 function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
 ";
     let open = |line: u32| (line, "open".to_string(), vec!["rooms".to_string()], false);
+    let log = "type Row = { n: number };
+const row = (): Row => ({ n: 0 });
+class Log {
+  rows: Row[] = [row()];
+  byId = new Map<string, Row>([[\"a\", row()]]);
+
+";
+    let f = |line: u32| (line, "f".to_string(), vec![], true);
     for (text, want) in [
         // An element, also through a function that is given it.
         (format!("{rooms}open().forEach(finish);\nfinish(open()[0]!);\n"), vec![open(5), open(6)]),
@@ -2205,6 +2213,15 @@ function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
                 (7, "first".to_string(), vec![], true),
             ],
         ),
+        // What a function took out is no longer in the object.
+        (format!("{log}  f() { const all = this.rows; this.rows = []; return all; }\n}\nnew Log().f().push(row());\n"), vec![]),
+        (format!("{log}  f() { const r = this.byId.get(\"a\")!; this.byId.delete(\"a\"); return r; }\n}\nnew Log().f().n = 1;\n"), vec![]),
+        (format!("{log}  f() { const r = this.rows[0]!; const last = this.rows.pop()!; if (this.rows.length > 0) this.rows[0] = last; return r; }\n}\nnew Log().f().n = 1;\n"), vec![]),
+        ("let rows: { n: number }[] = [];\nfunction drain() { const all = rows; rows = []; return all; }\ndrain().push({ n: 1 });\n".to_string(), vec![]),
+        // It is again, or it was another field, or before the value was read.
+        (format!("{log}  f() { const r = this.byId.get(\"a\")!; this.byId.delete(\"a\"); this.byId.set(\"a\", r); return r; }\n}\nnew Log().f().n = 1;\n"), vec![f(9)]),
+        (format!("{log}  f() { const r = this.byId.get(\"a\")!; this.rows = []; return r; }\n}\nnew Log().f().n = 1;\n"), vec![f(9)]),
+        (format!("{log}  f() { while (this.rows.length > 1) this.rows.pop(); return this.rows[0]!; }\n}\nnew Log().f().n = 1;\n"), vec![f(9)]),
         // The project has only the type of `make`, which may give a new one.
         (
             "interface Maker { make(): { n: number } }\nclass Db {\n  maker: Maker;\n  constructor(m: Maker) { this.maker = m; }\n  conn() { return this.maker.make(); }\n}\nnew Db({ make: () => ({ n: 0 }) }).conn().n = 1;\n".to_string(),

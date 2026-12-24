@@ -30,6 +30,9 @@ const MUTATING_METHODS = new Set([
   "set", "delete", "clear", "add",
 ]);
 
+/** Those of them that take out what they are not given. */
+const REMOVING_METHODS = new Set(["pop", "shift", "splice", "delete", "clear"]);
+
 /** Runtime modules whose synchronous calls throw on failure. */
 const THROWING_MODULES = new Set(["node:fs", "fs"]);
 
@@ -1438,6 +1441,29 @@ function scanUnit(body, params, unit) {
   const aliases = new Map();
   // Assignment targets, and whether they are read too (`x += 1`).
   const targets = new Map();
+  // Where it takes something out of a field or a constant (`place`), and the
+  // names of what it puts in one.
+  const takenOut = [];
+  const putIn = new Set();
+  const place = (e) => {
+    e = bare(e);
+    if (ts.isIdentifier(e)) return constant(checker.getSymbolAtLocation(e))?.who;
+    if (!ts.isPropertyAccessExpression(e)) return undefined;
+    return staticField(e) ?? (bare(e.expression).kind === ts.SyntaxKind.ThisKeyword ? e.name.text : undefined);
+  };
+  // `this.lines = []`, `this.rows[0] = last`, `this.byId.delete(id)`
+  const takesOut = (e) => {
+    e = bare(e);
+    const from = place(e) ?? (ts.isElementAccessExpression(e) ? place(e.expression) : undefined);
+    if (from !== undefined) takenOut.push({ from, pos: e.pos });
+  };
+  const putsIn = (parts) => {
+    for (const part of parts) if (ts.isIdentifier(bare(part))) putIn.add(checker.getSymbolAtLocation(bare(part)));
+  };
+  // `const all = this.lines; this.lines = []; return all;`: `v`, named by
+  // `e`, is no longer a part of what it was read from.
+  const isTakenOut = (e, v) => !(ts.isIdentifier(e) && putIn.has(checker.getSymbolAtLocation(e)))
+    && takenOut.some(({ from, pos }) => pos > v.read && (from === (v.who === "this" ? v.field ?? from : v.who)));
   const constant = (symbol) => {
     const target = targetSymbol(symbol);
     const decl = target?.valueDeclaration ?? target?.declarations?.[0];
@@ -1453,7 +1479,8 @@ function scanUnit(body, params, unit) {
   // never had (`queue.shift()`). `unsure`: a method of which the project has
   // only the type (`driver.open()`) gave it, maybe anew; `loose`: `from` was
   // called on such a value; `before`: the given value `from` was called on
-  // (`theBank().get(id)`). `undefined` for anything else.
+  // (`theBank().get(id)`); `read`: where `who` is read, and of "this" the
+  // `field`. `undefined` for anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
@@ -1461,17 +1488,18 @@ function scanUnit(body, params, unit) {
       || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
     if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
     if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
-    if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false };
+    if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false, read: e.pos };
     if (ts.isIdentifier(e)) {
       const symbol = checker.getSymbolAtLocation(e);
       if (symbol === undefined) return undefined;
       if (aliases.has(symbol)) return aliases.get(symbol);
       if (paramSymbols.has(symbol)) return { who: paramSymbols.get(symbol), copy: false };
-      return constant(symbol);
+      const read = constant(symbol);
+      return read && { ...read, read: e.pos };
     }
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       const field = staticField(e);
-      if (field !== undefined) return { who: field, copy: false };
+      if (field !== undefined) return { who: field, copy: false, read: e.pos };
       // `data.rooms` on a namespace import `data` is the constant `rooms`.
       if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
         const ns = targetSymbol(checker.getSymbolAtLocation(e.expression));
@@ -1482,6 +1510,7 @@ function scanUnit(body, params, unit) {
       }
       // A member or an element is part of the same value, also of a copy.
       const whole = element(value(e.expression));
+      if (whole?.who === "this" && whole.field === undefined && whole.from === undefined) whole.field = place(e);
       const getter = getterOf(e);
       return getter === undefined ? whole : given(whole, getter);
     }
@@ -1704,7 +1733,14 @@ function scanUnit(body, params, unit) {
       targets.set(bare(target), !ts.isForOfStatement(node)
         && !(ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken));
     }
-    if (ts.isDeleteExpression(node)) changedAt(node.expression);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      takesOut(node.left);
+      if (!ts.isIdentifier(node.left)) putsIn(ts.isArrayLiteralExpression(node.right) ? node.right.elements : [node.right]);
+    }
+    if (ts.isDeleteExpression(node)) {
+      changedAt(node.expression);
+      takesOut(bare(node.expression).expression);
+    }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) {
@@ -1729,6 +1765,8 @@ function scanUnit(body, params, unit) {
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
           changed(value(node.expression.expression));
+          if (REMOVING_METHODS.has(node.expression.name.text)) takesOut(node.expression.expression);
+          else putsIn(node.arguments);
         }
         // `Object.assign(target, ...)` changes its first argument.
         if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
@@ -1747,7 +1785,7 @@ function scanUnit(body, params, unit) {
       : ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) ? [e.left, e.right] : undefined;
     if (sides !== undefined) return sides.forEach(gives);
     const v = value(e);
-    if (v !== undefined && !v.free) facts.gives.push(v);
+    if (v !== undefined && !v.free) facts.gives.push(isTakenOut(e, v) ? { ...v, unsure: true } : v);
   };
   for (const node of [].concat(body ?? [])) visit(node, false);
   if (unit !== undefined && ts.isArrowFunction(unit) && !ts.isBlock(unit.body)) gives(unit.body);
