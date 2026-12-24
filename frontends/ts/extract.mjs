@@ -529,6 +529,8 @@ const units = new Map();
 /** IR constants by their declaration node (a variable, a name in a
  * top-level destructuring or a static field), for the mutation pass. */
 const constItems = new Map();
+/** Whether a method gives back its own object (`returnsThis`), once known. */
+const givesThis = new Map();
 /** The code that gives constants their first values (an initializer, with
  * the defaults of a pattern), and the constants it is for. */
 const constValues = [];
@@ -1174,28 +1176,79 @@ function runsGiven(call) {
     || (call.arguments ?? []).some((a) => !ts.isArrowFunction(a) && !ts.isFunctionExpression(a) && !ts.isSpreadElement(a) && isFunction(a));
 }
 
-/** Whether a method gives back the object it is called on and nothing else
- * but `undefined` or `null` (issue #156): it says so (`add(n: number):
- * this`) or every `return` of it does. `return ok ? this : other` may give
- * another object, which is no borrow of this one. */
-function returnsThis(method) {
-  if (hasModifier(method, ts.SyntaxKind.StaticKeyword) || method.asteriskToken || method.body === undefined) return false;
-  if (method.type?.kind === ts.SyntaxKind.ThisType) return true;
-  const given = [];
+/** The methods of its own object whose value a method hands on (`return
+ * this.add(x)`), when each `return` of it gives `this`, `null`, `undefined`
+ * or such a call; undefined when one gives anything else or none gives
+ * `this`. */
+function handedOnThis(method) {
+  if (hasModifier(method, ts.SyntaxKind.StaticKeyword) || method.asteriskToken || method.body === undefined) return undefined;
+  const calls = [];
+  let gives = false;
   const add = (e) => {
-    const inner = e && bare(e);
-    if (inner && ts.isConditionalExpression(inner)) {
-      add(inner.whenTrue);
-      add(inner.whenFalse);
-    } else if (inner?.kind === ts.SyntaxKind.ThisKeyword) given.push("this");
-    else if (inner && inner.kind !== ts.SyntaxKind.NullKeyword && !(ts.isIdentifier(inner) && inner.text === "undefined")) given.push("other");
+    e = bare(e);
+    if (ts.isConditionalExpression(e)) return add(e.whenTrue) && add(e.whenFalse);
+    if (isNoValue(e)) return true;
+    // `this.add(a).add(b)`: `this` when each method of the chain gives it.
+    while (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
+      const called = checker.getResolvedSignature(e)?.declaration;
+      if (called === undefined || !ts.isMethodDeclaration(called) || !isProjectFile(called.getSourceFile())) return false;
+      calls.push(called);
+      e = bare(e.expression.expression);
+    }
+    gives = true;
+    return e.kind === ts.SyntaxKind.ThisKeyword || e.kind === ts.SyntaxKind.SuperKeyword;
   };
   const visit = (node) => {
-    if (ts.isReturnStatement(node)) add(node.expression);
-    if (!ts.isFunctionLike(node) && !ts.isClassLike(node)) ts.forEachChild(node, visit);
+    if (ts.isReturnStatement(node)) return node.expression === undefined || add(node.expression);
+    if (ts.isFunctionLike(node) || ts.isClassLike(node)) return true;
+    return !ts.forEachChild(node, (child) => !visit(child));
   };
-  visit(method.body);
-  return given.length > 0 && given.every((g) => g === "this");
+  return visit(method.body) && gives ? calls : undefined;
+}
+
+/** Whether a method gives back the object it is called on and nothing else
+ * but `undefined` or `null` (issue #156), by its `return` statements. Its
+ * type does not say so: `plus(m: number): this { return new Money(..) as
+ * this; }` gives another object of the class. `return ok ? this : other`
+ * may, which is no borrow of this one. */
+function returnsThis(method) {
+  const way = [];
+  const seen = new Set();
+  const enter = (m) => {
+    seen.add(m);
+    way.push({ m, calls: givesThis.get(m) === false ? undefined : handedOnThis(m)?.values() });
+  };
+  if (givesThis.get(method) === undefined) enter(method);
+  while (way.length > 0) {
+    const { calls } = way.at(-1);
+    if (calls === undefined) {
+      // Each on the way hands on what the next one gives.
+      for (const { m } of way) givesThis.set(m, false);
+      return false;
+    }
+    const { value: next, done } = calls.next();
+    if (done) way.pop();
+    else if (!seen.has(next) && givesThis.get(next) !== true) enter(next);
+  }
+  for (const m of seen) givesThis.set(m, true);
+  return givesThis.get(method);
+}
+
+/** Whether the type a method gives is its own class, maybe with `null` or
+ * `undefined`: `move(n: number): Point { ..; return this; }` of a class that
+ * implements `Point` gives a value of another Rust type. */
+function givesOwnClass(method) {
+  const type = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(method));
+  return (type.isUnion() ? type.types : [type]).every((t) => (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0
+    || t.isThisType || t.symbol === method.parent.symbol);
+}
+
+/** The getter that reading `e` (`box.items`) runs. */
+function getterOf(e) {
+  if (!ts.isPropertyAccessExpression(e) && !ts.isElementAccessExpression(e)) return undefined;
+  const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e.argumentExpression);
+  if (symbol === undefined || !(symbol.flags & ts.SymbolFlags.Accessor)) return undefined;
+  return symbol.declarations?.find((d) => ts.isGetAccessor(d) && units.has(d));
 }
 
 /** The static field (its constant's declaration) that `Shop.count`, or
@@ -2439,7 +2492,7 @@ function classItem(node, module, topLevel) {
         ...(ts.isAccessor(member) ? { accessor: ts.isGetAccessor(member) ? "get" : "set" } : {}),
       };
       // The caller may change the object it is given back.
-      if (returnsThis(member)) {
+      if (returnsThis(member) && givesOwnClass(member)) {
         method.returns_this = true;
         method.mutates_this = true;
       }

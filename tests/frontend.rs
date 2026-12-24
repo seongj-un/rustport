@@ -1169,6 +1169,14 @@ fn read_main(text: &str) -> rustport::ir::Program {
     extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
+/// The class `name` of `main.ts`.
+fn class_of<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Class {
+    let Some(Item::Class(class)) = program.item("main.ts", name) else {
+        panic!("{:?}", program.modules[0].items);
+    };
+    class
+}
+
 /// The constants of `main.ts`: name, type, `mutated`, `in_order`.
 fn constants(program: &rustport::ir::Program) -> Vec<(String, Type, bool, bool)> {
     let consts = program.modules[0].items.iter().filter_map(|i| match i {
@@ -1755,6 +1763,114 @@ console.log(cwd.size, root.size);
             .collect();
         assert_eq!(&computed_once, in_order, "{text}");
     }
+}
+
+/// Security review of PR #249: `this` as a return type is an object of the
+/// same class, not the same object. The `return` statements say which.
+#[test]
+fn the_return_statements_say_whether_a_method_returns_this() {
+    let program = read_main(
+        "class Money {
+  n = 0;
+  plus(m: number): this { const next = new Money() as this; next.n = this.n + m; return next; }
+}
+const a = new Money();
+const b = a.plus(2);
+b.n += 1;
+console.log(a.n, b.n);
+",
+    );
+    assert_eq!(program.unsupported, []);
+    let plus = &class_of(&program, "Money").methods[0];
+    assert!(!plus.returns_this && !plus.mutates_this);
+    let state: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    assert_eq!(state, [("a".to_string(), false), ("b".to_string(), true)]);
+
+    // Each of 60 methods hands on the next one's value twice.
+    let steps: String = (0..60)
+        .map(|i| {
+            let next = i + 1;
+            format!("  step{i}(c: boolean): this {{ return c ? this.step{next}(c) : this.step{next}(!c); }}\n")
+        })
+        .collect();
+    let program = read_main(&format!(
+        "class Base {{
+  xs: number[] = [];
+  push(n: number): this {{ this.xs.push(n); return this; }}
+}}
+class Bag extends Base {{
+  add(n: number): this {{ this.xs.push(n); return this; }}
+  addAll(ns: number[]): this {{ for (const n of ns) this.xs.push(n); return this.add(0); }}
+  twice(n: number) {{ return this.add(n)!.addAll([n]) as Bag; }}
+  above(n: number): this {{ return super.push(n); }}
+  even(n: number): this {{ return n === 0 ? this : this.odd(n - 1); }}
+  odd(n: number): this {{ return n === 0 ? this : this.even(n - 1); }}
+  maybe(n: number) {{ return n > 0 ? this : n < 0 ? null : undefined; }}
+  each(): this {{ this.xs.forEach((n) => {{ return n; }}); return this; }}
+{steps}  step60(c: boolean): this {{ return c ? this : this.step0(!c); }}
+  // Another object, or one that may be.
+  fresh(): this {{ return new Bag() as this; }}
+  copy(): this {{ return this.fresh(); }}
+  copied(): this {{ return this.fresh().add(1); }}
+  pick(ok: boolean, other: Bag) {{ return ok ? this : other; }}
+  ping(n: number): this {{ return n > 0 ? this.pong(n - 1) : this; }}
+  pong(n: number): this {{ return n > 0 ? this.ping(n - 1) : (new Bag() as this); }}
+  of(other: Bag) {{ return other.add(1); }}
+  size() {{ return this.xs.length; }}
+  clear() {{ this.xs = []; }}
+}}
+console.log(new Bag().add(1).size());
+"
+    ));
+    let own: Vec<&str> = class_of(&program, "Bag")
+        .methods
+        .iter()
+        .filter(|m| m.returns_this)
+        .map(|m| m.function.name.as_str())
+        .filter(|name| !name.starts_with("step"))
+        .collect();
+    assert_eq!(
+        own,
+        [
+            "add", "addAll", "twice", "above", "even", "odd", "maybe", "each"
+        ]
+    );
+    let steps = class_of(&program, "Bag").methods.iter();
+    let steps = steps.filter(|m| m.function.name.starts_with("step") && m.returns_this);
+    assert_eq!(steps.count(), 61);
+}
+
+/// Review of PR #249: only a method whose type is its own class hands out a
+/// `&mut` to it. A `Point` of a `Vector` is another type in Rust.
+#[test]
+fn a_method_typed_as_something_else_gives_a_value() {
+    let program = read_main(
+        "interface Point { x: number }
+class Vector<T> implements Point {
+  x = 0;
+  tag: T | undefined;
+  move(n: number): Point { this.x += n; return this; }
+  toJSON(): object { return this; }
+  by(n: number): Vector<T> { this.x += n; return this; }
+  maybe(n: number): this | undefined { this.x += n; return n ? this : undefined; }
+  plain(n: number) { this.x += n; return this; }
+}
+const v = new Vector<string>();
+v.move(1);
+console.log(v.by(2).plain(3).x);
+",
+    );
+    let methods = &class_of(&program, "Vector").methods;
+    let own: Vec<&str> = methods
+        .iter()
+        .filter(|m| m.returns_this)
+        .map(|m| m.function.name.as_str())
+        .collect();
+    assert_eq!(own, ["by", "maybe", "plain"]);
+    assert_eq!(program.unsupported, []);
 }
 
 /// Issue #156: `const same = table.add(1)` is `table` when the method
