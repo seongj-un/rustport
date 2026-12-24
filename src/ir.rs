@@ -306,6 +306,11 @@ pub struct Interface {
     /// fields).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
+    /// Go: a package variable may hold values of the interface (`var
+    /// registry = map[string]Handler{..}`), so they are shared handles in
+    /// Rust (issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -385,6 +390,12 @@ pub struct Method {
     /// `classmethod`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
+    /// Go: a call may change what other holders of the receiver see:
+    /// anything a pointer receiver points at, or what the copy a value
+    /// receiver gets still shares (a map's entries); a use the frontend
+    /// does not know counts (issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes_receiver: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -441,6 +452,17 @@ pub struct Function {
     /// next to an error), so the caller owns the value and `*T` is `T`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub returns_fresh: bool,
+    /// Go: the function returns a value of a [`Interface::shared`]
+    /// interface with no error beside it, and some return may give nil
+    /// (`h := registry[name]; return h`), which a handle cannot say
+    /// (issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_be_nil: bool,
+    /// Go: a call may reach a method of a value package variables hold in
+    /// a [`Interface::shared`] interface, through any chain of calls (a
+    /// command that lists the registry it is in; issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reentrant: bool,
 }
 
 /// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call
