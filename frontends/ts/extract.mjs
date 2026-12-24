@@ -3021,9 +3021,8 @@ const reached = reachedUnits({
   topLevel: [...topLevelBodies, classStaticInits].map((code, i) => ({ code, calls: topLevelFacts[i].calls })),
 });
 let datesRead;
-const readsDate = () => (datesRead ??= readsDates({
-  checker, isLibFile, fsFunctionName, sources: program.getSourceFiles().filter((sf) => !isLibFile(sf)),
-}));
+const isOwnFile = (sf) => inside(sf.fileName, root);
+const readsDate = () => (datesRead ??= readsDates({ checker, isOwnFile, fsFunctionName, sources: program.getSourceFiles().filter(isOwnFile) }));
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
