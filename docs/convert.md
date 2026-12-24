@@ -207,16 +207,17 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
 - 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 약속을 만든 자리에서 기다리는 코드는 원본도 적힌 순서대로 실행하므로 그대로 옮깁니다.
   - `async` 함수는 보통 함수입니다. `Promise<T>`를 돌려주는 함수의 시그니처는 `T`(던질 수 있으면 `Result<T, Exception>`)를 돌려주고, `await f()`는 그 함수를 부르는 것입니다. 이런 자리가 있는 함수와 최상위 문장의 프롬프트에 그렇게 적습니다(중간 표현의 `waits`).
-  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈춥니다.
+  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈추고, `const later = fs.promises`처럼 모듈을 값으로 쓰는 것도 멈춥니다.
   - 진입 파일이 마지막으로 하는 `main()`, `main().catch(..)`, `(async () => { .. })()`와 진입 파일의 최상위 `await`는 뒤에 이어지는 코드가 없거나 기다리므로 옮깁니다. 아무도 잡지 않은 오류로 끝나면 종료 코드는 1입니다.
   - 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드는 이름을 적지 않고도 부를 수 있으므로(인터페이스, 부모 클래스, `any`) 그 메서드가 부르는 함수까지 언제나 닿는 것으로 봅니다.
-    - 형태: async 제너레이터, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`.
-    - 만든 자리에서 기다리지 않는 약속: 뒤에 다른 코드가 이어지는 호출(`save();`), 변수나 배열에 담아 둔 약속, 배열 메서드에 넘긴 콜백(`rows.forEach(async (r) => ..)`). 프로젝트 함수에 넘긴 콜백은 매개변수의 타입이 약속을 돌려주면(`work: () => Promise<T>`) 옮깁니다.
-    - 약속을 모르는 자리에 넣은 `async` 함수(`const run: () => void = async () => ..`, `draw(): void`를 `async draw()`로 구현한 메서드).
-    - `try { return f(); }`: `f`가 거부한 오류를 그 `try`가 잡지 못합니다. `async`가 아닌 함수에 붙인 `.catch(..)`: 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못합니다.
+    - 형태: async 제너레이터, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`, `await using`, `import(..)`, `node:timers/promises`처럼 `fs/promises`가 아닌 `promises` 모듈의 import, `then` 메서드가 있는 객체의 `await`, 약속을 준 태그 템플릿.
+    - 만든 자리에서 기다리지 않는 약속: 뒤에 다른 코드가 이어지는 호출(`save();`)과 게터(`store.rows;`), 변수나 배열에 담아 둔 약속, 배열 메서드에 넘긴 콜백(`rows.forEach(async (r) => ..)`), `f() || g()`의 왼쪽(약속은 언제나 참이므로 `g`를 부르지 않습니다).
+    - 약속을 모르는 자리에 넣은 약속이나 `async` 함수: 약속, 또는 약속을 돌려주는 함수나 메서드가 있는 값은 그 자리의 타입도 약속이라고 적은 곳에만 넣을 수 있습니다. 변수, 매개변수, 필드, 반환값, `as`, 배열과 객체의 자리를 모두 보고, 제네릭은 채운 타입과 선언한 타입을 모두 봅니다. `work: () => Promise<T>`에 넘긴 콜백은 옮기고, `const run: () => void = f`, `Record<string, () => void>`에 담은 `async` 함수, `work: () => T`에 넘긴 `f`, `any`나 `unknown`에 넣은 `f`, `draw(): void`를 `async draw()`로 구현한 메서드는 멈춥니다. 타입이 너무 크거나 끝없이 커져서 끝까지 볼 수 없으면 약속이 있는 것으로 봅니다.
+    - `try { return f(); }`와 `finally`가 있는 `catch { return f(); }`: `f`가 거부한 오류를 그 `try`가 잡지 못하고, `finally`가 `f`보다 먼저 끝납니다. `async`가 아닌 함수에 붙인 `.catch(..)`: 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못합니다.
     - 타입을 알 수 없는 값을 기다리는 `await`(패키지가 준 값)와, 다른 파일이 가져오는 파일의 최상위 `await`.
     - 마지막 `main()`의 오류를 아무도 잡지 않는 프로그램에서 `Error`가 아닌 값을 던지는 `throw "text"`: Node가 stderr에 쓰는 글이 `throw`와 다릅니다.
-  - 남는 한계: 타입이 `any`인 값이 준 약속을 기다리지 않는 것은 찾지 못합니다.
+    - `process.on("unhandledRejection", ..)`과 `"uncaughtException"`: 프로그램이 끝나는 방식을 바꿉니다.
+  - 남는 한계: 프로그램 밖에서 온, 타입이 `any`인 값(패키지가 준 값)이 준 약속을 기다리지 않는 것은 찾지 못합니다.
 - 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 아래 "런타임이 계산하는 호출" 말고는 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
   - 런타임이 계산하는 호출(issue #183)은 표시하지 않습니다. 로캘은 없거나 `undefined`, `"en"`, `"en-US"`여야 하고, 옵션은 그 자리에 쓴 객체여야 합니다(변수에 담은 옵션과 전개는 멈춤).
     - `a.localeCompare(b)`: 옵션은 `numeric`(`true`/`false`)과 `sensitivity`(`"base"`, `"accent"`, `"variant"`)만 됩니다.
