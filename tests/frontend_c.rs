@@ -2616,3 +2616,70 @@ int main(void) {
         );
     }
 }
+
+/// Issue #195: a function or variable of an included file that is neither
+/// `.c` nor `.h` was left out without a word, and a table only that
+/// function changes became a constant. The conversion stops and says where.
+#[test]
+fn a_declaration_of_an_included_file_that_is_not_read_stops() {
+    const MAIN: &str = "static char names[2][4] = {\"ab\", \"cd\"};
+#include \"parts/edit.inc\"
+int main(void) { edit(); return names[0][0]; }
+";
+    let stop = |files: &[(&str, &str)]| -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, source) in files {
+            let path = dir.path().join("src").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
+        let input = rustport::convert::read_input(dir.path(), Some(rustport::lang::Lang::C));
+        input.err().map(|error| {
+            assert_eq!(error.kind(), rustport::error::ErrorKind::Usage);
+            error.to_string()
+        })
+    };
+    let edit = "/* one */\n\nstatic void edit(void) { names[0][0] = 'X'; }\nstatic int more;\n";
+    let error = stop(&[("main.c", MAIN), ("parts/edit.inc", edit)]).unwrap();
+    assert!(
+        error.contains("parts/edit.inc:3: static void edit(void) { names[0][0] = 'X'; }"),
+        "{error}"
+    );
+    // One line for each file.
+    assert_eq!(error.matches("edit.inc:").count(), 1, "{error}");
+    // Whatever kind of declaration it is, in a file of any name, read by a
+    // header.
+    for (declaration, line) in [
+        ("unsigned char logo[] = {1, 2};", 1),
+        ("extern int size;\nint size = 3;", 2),
+        ("struct edge { int from; };", 1),
+        ("struct edge;\nenum { LIMIT = 4 };", 2),
+        ("typedef int number;", 1),
+        ("#define F(n) int n(void) { return 1; }\nF(one)", 2),
+    ] {
+        let error = stop(&[
+            ("main.c", "#include \"a.h\"\nint main(void) { return 0; }\n"),
+            ("a.h", "#include \"data\"\n"),
+            ("data", declaration),
+        ]);
+        let place = format!("data:{line}: {}", declaration.lines().last().unwrap());
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(&place)),
+            "{declaration}: {error:?}"
+        );
+    }
+    // Nothing of the program is lost with macros, prototypes, and the
+    // values of a table the rules read.
+    for (main, part) in [
+        (
+            "#include \"part.inc\"\nint main(void) { return LIMIT; }\n",
+            "#define LIMIT 3\nint far(int n);\nextern int size;\nstruct edge;\n;\n",
+        ),
+        (
+            "static const int table[] = {\n#include \"part.inc\"\n};\nint main(void) { return table[0]; }\n",
+            "1, 2, 3\n",
+        ),
+    ] {
+        assert_eq!(stop(&[("main.c", main), ("part.inc", part)]), None);
+    }
+}

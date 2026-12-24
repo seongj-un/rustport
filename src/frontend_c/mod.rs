@@ -412,6 +412,9 @@ fn extract(
         ))
     };
     let mut units = Vec::new();
+    // The first declaration of each file the program includes and that is
+    // not in `sources`.
+    let mut unread: BTreeMap<String, ir::Unsupported> = BTreeMap::new();
     let mut total = 0usize;
     for file in &flags.files {
         let mut argv: Vec<OsString> = vec![
@@ -441,11 +444,27 @@ fn extract(
             return Err(too_large(file, AST_TOTAL_CAP));
         }
         // Only the project's declarations are kept, each as it is read.
-        let decls =
-            clang::top_level_decls(&ran.stdout, &|raw| build::project_file_of(raw, &sources))
-                .map_err(|e| {
-                    Error::failed(format!("clang의 구문 트리를 읽지 못했습니다({file}): {e}"))
-                })?;
+        let kept = clang::top_level_decls(&ran.stdout, &|raw| build::file_of(raw, &sources))
+            .map_err(|e| {
+                Error::failed(format!("clang의 구문 트리를 읽지 못했습니다({file}): {e}"))
+            })?;
+        let (decls, others): (Vec<_>, Vec<_>) = kept
+            .into_iter()
+            .partition(|(file, _)| sources.contains_key(file));
+        let mut texts: BTreeMap<String, String> = BTreeMap::new();
+        for (file, node) in others {
+            if unread.contains_key(&file) {
+                continue;
+            }
+            let text = texts.entry(file.clone()).or_insert_with(|| {
+                fsutil::read_capped_below(&src, &file, MAX_SOURCE_BYTES)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default()
+            });
+            if let Some(entry) = build::unread(&file, &node, text) {
+                unread.insert(file, entry);
+            }
+        }
         units.push(build::Unit {
             file: file.clone(),
             decls,
@@ -453,6 +472,7 @@ fn extract(
     }
     let clang_version = runner.version(&clang, &src).unwrap_or_else(|| "?".into());
     let mut program = build::program(&units, &sources, &flags.files);
+    program.unsupported.extend(unread.into_values());
     if !translate {
         let facts = crate::partial::c::facts::facts(&units, &sources, &flags.files);
         drop(units);

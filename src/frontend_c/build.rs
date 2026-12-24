@@ -32,9 +32,9 @@ use super::ctype::{self, Base, CType};
 // stops on it before any model call, as for Python and TypeScript.
 // `STD_FUNCTION_OUTSIDE_V1`, a standard function the runtime lacks, too.
 use crate::ir::{
-    EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function, Import, ImportedName,
-    Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1, Snippet,
-    Span, Type, TypeAlias, Unsupported,
+    DECLARATION_NOT_READ, EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function, Import,
+    ImportedName, Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1,
+    Snippet, Span, Type, TypeAlias, Unsupported,
 };
 use crate::skeleton::RUNTIME_C_ON_USE;
 use crate::text::cut;
@@ -48,10 +48,47 @@ pub struct Unit {
     pub decls: Vec<(String, Value)>,
 }
 
-/// The project file (relative to `src`) clang names `raw` by, if any:
-/// what [`clang::top_level_decls`] keeps.
-pub fn project_file_of(raw: &str, sources: &BTreeMap<String, String>) -> Option<String> {
-    project_file(raw, sources)
+/// The file clang names `raw` by, what [`clang::top_level_decls`] keeps: a
+/// project file relative to `src`, or one the program includes that
+/// `sources` lacks (`edit.inc`, a link), for [`unread`]. `None` for a system
+/// header and for what clang makes up (`<built-in>`).
+pub fn file_of(raw: &str, sources: &BTreeMap<String, String>) -> Option<String> {
+    if raw.starts_with(['/', '<']) {
+        return None;
+    }
+    let plain = || raw.trim_start_matches("./").to_string();
+    Some(project_file(raw, sources).unwrap_or_else(plain))
+}
+
+/// The entry for a declaration of an included file that is not read, if the
+/// program loses something with it: a prototype says nothing more than the
+/// calls. `text` is the file's, when it can be read.
+pub fn unread(file: &str, node: &Value, text: &str) -> Option<Unsupported> {
+    let lost = match clang::kind(node) {
+        "FunctionDecl" => clang::children(node)
+            .iter()
+            .any(|child| clang::kind(child) == "CompoundStmt"),
+        "VarDecl" => {
+            node.get("init").is_some()
+                || node.get("storageClass").and_then(Value::as_str) != Some("extern")
+        }
+        "RecordDecl" => record_is_complete(node),
+        "EnumDecl" | "TypedefDecl" => true,
+        _ => false,
+    };
+    if !lost {
+        return None;
+    }
+    let (line, column) = line_col(text, node_offset(node).unwrap_or(0));
+    let source = text.lines().nth(line as usize - 1);
+    let shown = source.or(clang::name(node)).unwrap_or("").trim();
+    Some(Unsupported {
+        file: file.to_string(),
+        line,
+        column,
+        construct: DECLARATION_NOT_READ.into(),
+        excerpt: shown.chars().take(EXCERPT_CHARS).collect(),
+    })
 }
 
 /// The headers of the C11 standard library.
