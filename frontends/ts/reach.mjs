@@ -36,8 +36,9 @@ function isTakenApart(node) {
  * that runs by itself as `{ code, calls }`, `calls` being the units it
  * names; `units` and the helpers are those of `extract.mjs`. */
 export function reachedUnits({ checker, units, topLevel, isProjectFile, namedSymbol, targetSymbol, constructionUnit }) {
-  const members = [...units.keys()].filter((decl) => ts.isClassLike(decl.parent)
-    && (ts.isMethodDeclaration(decl) || ts.isAccessor(decl)));
+  // The unit of `static now = () => ..` is the function the field holds.
+  const members = [...units.keys()].map((decl) => (ts.isPropertyDeclaration(decl.parent) ? decl.parent : decl))
+    .filter((decl) => ts.isClassLike(decl.parent) && (ts.isMethodDeclaration(decl) || ts.isAccessor(decl) || ts.isPropertyDeclaration(decl)));
 
   const byName = Map.groupBy(members, (decl) => decl.name.text);
   const answered = new Map();
@@ -226,7 +227,8 @@ export function reachedUnits({ checker, units, topLevel, isProjectFile, namedSym
     reach(unnamed(code));
   }
   while (pending.length > 0) {
-    const decl = pending.pop();
+    const next = pending.pop();
+    const decl = ts.isPropertyDeclaration(next) ? next.initializer : next;
     if (reached.has(decl) || !units.has(decl)) continue;
     reached.add(decl);
     const { facts, body } = units.get(decl);

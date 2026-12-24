@@ -682,6 +682,18 @@ class Timed extends Base { at = 0; constructor() { super(); this.at = Date.now()
 Timed.make();"
                 .to_string(),
         ),
+        (
+            "the function of a static field as a value",
+            "class Clock { static now = (n: number): number => n + Date.now(); }
+console.log([1, 2].map(Clock.now));"
+                .to_string(),
+        ),
+        (
+            "the function of a static field behind any",
+            "class Clock { static now = (): number => Date.now(); }
+const clock: any = Clock; console.log(clock.now());"
+                .to_string(),
+        ),
         ("300 classes and 500 calls", many),
     ];
     let dir = tempfile::tempdir().unwrap();
