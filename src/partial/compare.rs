@@ -46,6 +46,24 @@ pub(crate) const BENCH_SECONDS: f64 = 0.3;
 /// recorded calls run three ways (the original, the linked function, the
 /// core alone), then two timings of about [`BENCH_SECONDS`].
 const CALLS_TIMEOUT: Duration = Duration::from_secs(600);
+/// How the error of a function comparison starts whose process ended
+/// with another exit code than 0 or with a signal; the exit and `)`
+/// follow.
+const CALLS_ENDED: &str = "함수 대조가 실패했습니다(종료 코드 ";
+
+/// The signal that ended the function comparison's process (`signal 11`),
+/// when `error` is [`run_calls`]'s error for a process a signal ended. An
+/// exit code is none: that is the comparison's own failure. A partial
+/// fill asks by this (`partial::fill`): a core whose recursion does not
+/// end overflows the stack and takes the process with it, and the model
+/// is shown that instead of the fill ending there.
+pub(crate) fn calls_signal(error: &Error) -> Option<&str> {
+    error
+        .message()
+        .strip_prefix(CALLS_ENDED)?
+        .strip_suffix(')')
+        .filter(|exit| exit.starts_with("signal "))
+}
 
 /// `compare --partial` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -720,6 +738,7 @@ fn millis(d: Option<Duration>) -> Value {
 /// `rustport compare <sample> --partial <folder>`.
 pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let sample = sample::load(&options.sample)?;
+    crate::partial::check_lang(sample.lang)?;
     let (isolation, warning) =
         commands::choose_isolation(sandbox::support(), options.no_sandbox, Trust::Untrusted)?;
     if let Some(warning) = warning {
@@ -937,22 +956,25 @@ pub(crate) fn report(
 }
 
 /// Why no call of a chosen function was compared, from its entry in the
-/// comparison's report, or None when one was. Such a function fails the
-/// comparison: a core that is still `todo!()` would pass it (PR #140's
-/// review: every call was given a string with an unpaired surrogate and
-/// could not be recorded). None too for a function whose module could not
-/// be imported (`error`), which fails already.
+/// comparison's report, or None when one was. A call compares the
+/// function when it says something of the core (`compared`, counted by
+/// each language's comparison): the core returned a value that was held
+/// against the original's, or it failed. A call that only went back to
+/// the original says nothing, since a core that is still `todo!()` gives
+/// the same. So a function fails the comparison when every call of it
+/// could not be recorded (PR #140's review: a string with an unpaired
+/// surrogate), went back before the core ran (PR #179's review: a `float`
+/// parameter given only `int`s; an `int` beyond i64) or raised in the
+/// original (issue #186). An entry without the count has no such call.
+/// None too for a function whose module could not be imported (`error`),
+/// which fails already.
 fn nothing_compared(f: Option<&Value>) -> Option<String> {
     let none = "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)";
     let Some(f) = f else {
         return Some(none.to_string());
     };
     let n = |key: &str| f[key].as_u64().unwrap_or(0);
-    // Python compares every call it counts as the same or different.
-    let compared = f["compared"]
-        .as_u64()
-        .unwrap_or_else(|| n("same") + n("different"));
-    if compared > 0 || f["error"].is_string() {
+    if n("compared") > 0 || f["error"].is_string() {
         return None;
     }
     // TypeScript counts a call the original answers otherwise outside its
@@ -979,12 +1001,15 @@ fn nothing_compared(f: Option<&Value>) -> Option<String> {
         .collect();
     if !back.is_empty() {
         parts.push(format!(
-            "core가 답하지 않고 원본으로 되돌아간 호출({})",
+            "core가 값을 돌려주지 않고 원본으로 되돌아간 호출({})",
             shown_reasons(&back)
         ));
     }
     if parts.is_empty() {
-        return Some(none.to_string());
+        return Some(match n("calls") {
+            0 => none.to_string(),
+            calls => format!("호출 {calls}개 가운데 core가 값을 돌려준 것이 없습니다"),
+        });
     }
     Some(format!(
         "모든 호출이 비교할 수 없는 것입니다: {}",
@@ -1032,7 +1057,8 @@ fn run_case(
     let hooked = |dir: &Path, linked: Option<&Path>| {
         let argv = sample::expand(&sample.run, dir, None);
         hooks_argv(&argv, dir, "run", &record, "-").map(|full| {
-            let jail = commands::original_jail(isolation, &full, dir, linked, Some(hooks_dir));
+            let jail = commands::original_jail(isolation, &full, dir, linked, Some(hooks_dir))
+                .script(commands::run_script(&sample.run, dir));
             (full, jail)
         })
     };
@@ -1275,11 +1301,10 @@ pub(crate) fn run_calls(
     let (observed, _) = exec::run_case(&argv, &case, &jail)
         .map_err(|e| Error::failed(format!("함수 대조를 실행하지 못했습니다: {e}")))?;
     if observed.exit != "0" {
-        return Err(Error::failed(format!(
-            "함수 대조가 실패했습니다(종료 코드 {})",
-            escape_controls(&observed.exit)
-        ))
-        .with_log(tail_lines(&observed.stderr, 20)));
+        return Err(
+            Error::failed(format!("{CALLS_ENDED}{})", escape_controls(&observed.exit)))
+                .with_log(tail_lines(&observed.stderr, 20)),
+        );
     }
     let Some(report) = observed.files.get(CALLS_REPORT) else {
         return Err(Error::failed(format!(
@@ -1556,34 +1581,61 @@ mod tests {
     }
 
     /// A chosen function compared on no call says why, as each language's
-    /// report counts it; one compared call is enough, also one that went
-    /// back for its type (docs/partial.md).
+    /// report counts it (`compared`); one compared call is enough. A call
+    /// that went back to the original without a value of the core is not
+    /// one (docs/partial.md): until the review of PR #179 two calls that
+    /// went back for their type passed as compared.
     #[test]
     fn a_function_compared_on_no_call_says_why() {
         let none = "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)";
         let all = "모든 호출이 비교할 수 없는 것입니다: ";
+        let back = "core가 값을 돌려주지 않고 원본으로 되돌아간 호출";
         let cases = [
             (None, Some(none.to_string())),
             // Python: `calls` leaves the unusable ones out.
             (
-                Some(json!({"calls": 0, "same": 0, "different": 0, "unusable": 0})),
+                Some(json!({"calls": 0, "compared": 0, "same": 0, "different": 0, "unusable": 0})),
                 Some(none.to_string()),
             ),
             (
-                Some(json!({"calls": 0, "same": 0, "different": 0, "unusable": 3})),
+                Some(json!({"calls": 0, "compared": 0, "same": 0, "different": 0, "unusable": 3})),
                 Some(format!("{all}인자나 결과를 기록할 수 없는 호출 3개")),
             ),
             (
-                Some(json!({"calls": 1, "same": 1, "different": 0, "unusable": 9})),
+                Some(json!({"calls": 1, "compared": 1, "same": 1, "different": 0, "unusable": 9})),
                 None,
             ),
             (
-                Some(json!({"calls": 1, "same": 0, "different": 1, "unusable": 9})),
+                Some(json!({"calls": 1, "compared": 1, "same": 0, "different": 1, "unusable": 9})),
                 None,
             ),
+            // Every call went back before the core ran, or the core gave
+            // no value: the linked function's answers are the original's.
             (
-                Some(json!({"calls": 2, "same": 2, "different": 0, "fallbacks": {"type": 2}})),
+                Some(json!({"calls": 2, "compared": 0, "same": 2, "different": 0,
+                    "fallbacks": {"type": 2}})),
+                Some(format!(
+                    "{all}{back}(type 2(경계 타입 불일치: core에 닿지 않음))"
+                )),
+            ),
+            (
+                Some(
+                    json!({"calls": 3, "compared": 0, "same": 3, "different": 0, "unusable": 1,
+                    "fallbacks": {"exception": 1, "int-range": 1, "panic": 1}}),
+                ),
+                Some(format!(
+                    "{all}인자나 결과를 기록할 수 없는 호출 1개, {back}(exception 1, int-range 1, panic 1)"
+                )),
+            ),
+            (
+                Some(json!({"calls": 3, "compared": 1, "same": 3, "different": 0,
+                    "fallbacks": {"type": 2}})),
                 None,
+            ),
+            // A count that is not there is no call compared.
+            (
+                Some(json!({"calls": 2, "same": 2, "different": 0})),
+                Some("호출 2개 가운데 core가 값을 돌려준 것이 없습니다".to_string()),
             ),
             (Some(json!({"error": "calc import: SystemExit: 0"})), None),
             // TypeScript: `calls` holds them.
@@ -1591,7 +1643,7 @@ mod tests {
                 Some(json!({"calls": 5, "compared": 0, "same": 2, "unusable": 3,
                     "original_differs": 2, "fallbacks": {"surrogate": 2}})),
                 Some(format!(
-                    "{all}인자나 결과를 기록할 수 없는 호출 1개, 케이스 밖에서 원본이 다르게 답하는 호출 2개, core가 답하지 않고 원본으로 되돌아간 호출(surrogate 2)"
+                    "{all}인자나 결과를 기록할 수 없는 호출 1개, 케이스 밖에서 원본이 다르게 답하는 호출 2개, {back}(surrogate 2)"
                 )),
             ),
             (
@@ -1602,14 +1654,45 @@ mod tests {
             // C: every call refused by the bind's checks.
             (
                 Some(json!({"calls": 5, "compared": 0, "unusable": 0, "fallbacks": {"null": 5}})),
-                Some(format!(
-                    "{all}core가 답하지 않고 원본으로 되돌아간 호출(null 5)"
-                )),
+                Some(format!("{all}{back}(null 5)")),
             ),
         ];
         for (entry, why) in cases {
             assert_eq!(nothing_compared(entry.as_ref()), why, "{entry:?}");
         }
+    }
+
+    /// Only a function comparison a signal ended is one the fill shows
+    /// the model: an exit code is the comparison's own failure, and any
+    /// other error has another text.
+    #[test]
+    fn the_signal_that_ended_a_function_comparison_is_read_from_its_error() {
+        let ended = |exit: &str| Error::failed(format!("{CALLS_ENDED}{exit})"));
+        assert_eq!(
+            ended("signal 11").message(),
+            "함수 대조가 실패했습니다(종료 코드 signal 11)"
+        );
+        assert_eq!(calls_signal(&ended("signal 11")), Some("signal 11"));
+        assert_eq!(calls_signal(&ended("signal 6")), Some("signal 6"));
+        assert_eq!(calls_signal(&ended("1")), None);
+        assert_eq!(calls_signal(&ended("101")), None);
+        // The same words in another error, or the text cut short.
+        assert_eq!(
+            calls_signal(&Error::failed("함수 대조를 실행하지 못했습니다: signal 11")),
+            None
+        );
+        assert_eq!(
+            calls_signal(&Error::failed(
+                "함수 대조가 실패했습니다(종료 코드 signal 11"
+            )),
+            None
+        );
+        assert_eq!(
+            calls_signal(&Error::failed(
+                "x 함수 대조가 실패했습니다(종료 코드 signal 11)"
+            )),
+            None
+        );
     }
 
     /// The function comparison's report is its file, never its stdout

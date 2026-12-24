@@ -86,11 +86,17 @@ pub fn c2rust_program() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// The flag every C tool rustport runs gets: `char` has a sign, as on
+/// x86_64 Linux, which the rules and the prompts follow. There it is the
+/// default; on aarch64 `char` has none without it (issue #163).
+pub const SIGNED_CHAR: &str = "-fsigned-char";
+
 /// What the build command gives the C tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flags {
-    /// `-std=c11`, `-DNAME=1`, `-UNAME`, `-I<folder in src>` as clang gets
-    /// them (run in `src`, so `-I` paths are relative to it).
+    /// [`SIGNED_CHAR`], then `-std=c11`, `-DNAME=1`, `-UNAME`, `-I<folder in
+    /// src>` as clang gets them (run in `src`, so `-I` paths are relative to
+    /// it).
     pub args: Vec<String>,
     /// The `.c` files, relative to `src`, in build order.
     pub files: Vec<String>,
@@ -100,8 +106,9 @@ pub struct Flags {
 /// -o {bin} {src}/main.c ...`): language and macro flags and include
 /// folders inside `src` are kept, the `.c` files under `{src}/` are the
 /// files; warnings, optimization, `-o` and link flags do not change the
-/// syntax tree and are left out. Without a build command every `.c` file
-/// in `src` is read with `-std=c11`.
+/// syntax tree and are left out, and a flag that takes the sign of `char`
+/// away is refused. Without a build command every `.c` file in `src` is
+/// read with `-std=c11`.
 pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
     let Some(build) = build else {
         let mut files = Vec::new();
@@ -114,11 +121,11 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
             )));
         }
         return Ok(Flags {
-            args: vec!["-std=c11".into()],
+            args: vec![SIGNED_CHAR.into(), "-std=c11".into()],
             files,
         });
     };
-    let mut args = Vec::new();
+    let mut args = vec![SIGNED_CHAR.to_string()];
     let mut files = Vec::new();
     let mut words = build.iter().skip(1).peekable();
     while let Some(word) = words.next() {
@@ -162,6 +169,10 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
         ) {
             return Err(Error::usage(format!(
                 "build 명령의 {word} 플래그는 v1에서 받지 않습니다(docs/convert-c.md)"
+            )));
+        } else if matches!(word, "-funsigned-char" | "-fno-signed-char") {
+            return Err(Error::usage(format!(
+                "build 명령의 {word} 플래그는 받지 않습니다. char에 부호가 있는 것으로 보고 옮기기 때문입니다(docs/convert-c.md)"
             )));
         } else if word.ends_with(".c") {
             let Some(rel) = word.strip_prefix("{src}/") else {
@@ -617,7 +628,14 @@ mod tests {
         let flags = flags(Some(&build), Path::new("/x")).unwrap();
         assert_eq!(
             flags.args,
-            ["-std=c11", "-DNDEBUG", "-DN=3", "-Iinc", "-I."]
+            [
+                "-fsigned-char",
+                "-std=c11",
+                "-DNDEBUG",
+                "-DN=3",
+                "-Iinc",
+                "-I."
+            ]
         );
         assert_eq!(flags.files, ["main.c", "lib/t.c"]);
         for bad in [
@@ -626,6 +644,8 @@ mod tests {
             vec!["cc", "/tmp/a.c"],
             vec!["cc", "-include", "x.h", "{src}/a.c"],
             vec!["cc", "-o", "{bin}"],
+            vec!["cc", "-funsigned-char", "{src}/a.c"],
+            vec!["cc", "{src}/a.c", "-fno-signed-char"],
         ] {
             let bad: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(flags_of(&bad).is_err(), "{bad:?}");

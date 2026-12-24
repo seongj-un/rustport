@@ -2,11 +2,9 @@
 // `edit_distance`, `group_pairs` (the bundle adds `normalize`), written by
 // hand from `samples/python/dupfind/src/textcore.py` alone: what a model's
 // answer to the fill request holds. `tests/partial_fill.rs` sends it as
-// that answer; it is no recording of a model.
-
-pub fn normalized() -> IndexMap<String, String> {
-    IndexMap::new()
-}
+// that answer; it is no recording of a model. The module's cache
+// `_NORMALIZED` has no function here: only `cached_normalize` reads it, and
+// that one stays in Python, so a fill does not ask for it.
 
 pub fn normalize(name: &str) -> String {
     let lowered = name.to_lowercase();

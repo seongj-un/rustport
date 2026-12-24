@@ -564,8 +564,9 @@ fn case_fixes_stop_after_their_rounds() {
 
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
-/// Infinity and NaN fields, a generic class), written out with `todo!()`
-/// bodies, passes the confined `cargo check`.
+/// Infinity and NaN fields, a generic class, types that hold themselves,
+/// those in Python too), written out with `todo!()` bodies, passes the
+/// confined `cargo check`.
 #[test]
 fn every_fixture_skeleton_passes_cargo_check() {
     let _serial = serial();
@@ -609,6 +610,77 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // A class of a `NamedTuple(...)` call has its fields and the
+    // constructor the rules write; one whose fields nothing types and one
+    // of a base nothing knows are left out.
+    let bases = fs::read_to_string(dir.path().join("tuple-bases/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Item {\n    pub name: String,\n    pub price: f64,\n    pub count: i64,\n}",
+        "    pub fn new(name: String, price: f64, count: i64) -> Self {",
+        "    pub fn cost(&self) -> f64 {",
+        "pub fn bill(items: &[Item]) -> f64 {",
+    ] {
+        assert!(bases.contains(expect), "{expect}\n{bases}");
+    }
+    for class in ["Point", "Other"] {
+        assert!(!bases.contains(&format!("pub struct {class}")), "{bases}");
+    }
+    // Classes that hold themselves (issues #154 and #161): the `Box`, and
+    // the bound where a type parameter is a key.
+    let nodes = fs::read_to_string(dir.path().join("python-nodes/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Node<T> {\n    pub data: T,\n    pub next: Option<Box<Node<T>>>,\n}",
+        "    pub top: Option<Node<T>>,",
+        "pub struct Link {\n    pub name: String,\n    pub next: Option<Box<Link>>,\n}",
+        "pub struct Scope<K: Eq + std::hash::Hash, V> {\n    pub values: IndexMap<K, V>,\n    pub outer: Option<Box<Scope<K, V>>>,\n}",
+    ] {
+        assert!(nodes.contains(expect), "{expect}\n{nodes}");
+    }
+    // Issue #161: Python's type variables are type parameters (hashed where
+    // the class uses one as a key, itself or through a class it holds), an
+    // `OrderedDict` is an `IndexMap`, and `float("-inf")` raises nothing.
+    let kinds = fs::read_to_string(dir.path().join("python-generics/src/kinds.rs")).unwrap();
+    let code = fs::read_to_string(dir.path().join("python-generics/src/main_py.rs")).unwrap();
+    for (file, expect) in [
+        (
+            &kinds,
+            "pub struct Pair<K, V> {\n    pub key: K,\n    pub value: V,\n}",
+        ),
+        (
+            &kinds,
+            "impl<K: Clone + PartialEq + std::fmt::Debug, V: Clone + PartialEq + std::fmt::Debug> Pair<K, V> {",
+        ),
+        (&kinds, "    pub fn swap(&self, value: &V) -> Pair<K, V> {"),
+        (&code, "use crate::kinds::{Pair, Total};"),
+        (&code, "    pub fn push(&mut self, item: &T) {"),
+        (&code, "    pub fn pop(&mut self) -> Option<T> {"),
+        (
+            &code,
+            "pub struct Cache<K: Eq + std::hash::Hash, V> {\n    pub capacity: i64,\n    pub data: IndexMap<K, V>,\n}",
+        ),
+        (
+            &code,
+            "impl<K: Clone + Eq + std::hash::Hash + std::fmt::Debug, V: Clone + PartialEq + std::fmt::Debug> Cache<K, V> {",
+        ),
+        (&code, "    pub fn get(&mut self, key: &K) -> Option<V> {"),
+        (
+            &code,
+            "pub struct Shelf<K: Eq + std::hash::Hash> {\n    pub cache: Cache<K, i64>,\n}",
+        ),
+        (&code, "impl Stats {\n\n    pub fn new() -> Self {"),
+        (
+            &code,
+            "pub fn oldest(order: &mut IndexMap<String, i64>) -> String {",
+        ),
+        (&code, "pub fn farthest() -> f64 {"),
+    ] {
+        assert!(file.contains(expect), "{expect}\n{file}");
+    }
+    // No type variable is left as a function that gives a value.
+    for name in ["k", "v", "n", "t"] {
+        let slot = format!("pub fn {name}(");
+        assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();
@@ -626,6 +698,73 @@ fn every_fixture_skeleton_passes_cargo_check() {
         code.contains("pub static STATS_STATE: std::cell::RefCell<Stats>"),
         "{code}"
     );
+    // Issue #160, C: an enum named by its typedef types what uses it, in
+    // both files; tables of string literals that are only read are
+    // constants, the changed ones stay the model's, each with a note.
+    let out = dir.path().join("c-tables");
+    let names = fs::read_to_string(out.join("src/names.rs")).unwrap();
+    let main = fs::read_to_string(out.join("src/main_c.rs")).unwrap();
+    for (code, expect) in [
+        (&names, "pub enum Level {\n    /// C `LOW`.\n    Low = 0,"),
+        (&names, "pub type Paint = Color;"),
+        (&names, "pub fn parse_level(mut text: &[u8]) -> Level {"),
+        (&names, "pub fn show_paint(mut p: Paint) {"),
+        (&main, "fn next(mut l: Level) -> Level {"),
+        // `option` and `vec` do not hide Rust's (PR #174 review).
+        (&main, "fn area(mut v: Vec2, mut o: Option2) -> i32 {"),
+        (
+            &main,
+            "pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32 {",
+        ),
+        (
+            &names,
+            "pub const LEVELS: &[&[u8]] = &[\n    b\"low\",\n    b\"mid\",\n    b\"high\",\n];",
+        ),
+        (&main, "LEVELS, "),
+        (
+            &main,
+            "pub const WORDS: &[Option<&[u8]>] = &[\n    Some(b\"alpha\"),\n    Some(b\"\\\"b\\\"\\n\"),\n    Some(b\"\\xed\\x95\\x9c\\xea\\xb8\\x80\"),\n    None,\n];",
+        ),
+        (
+            &main,
+            "pub const GRID: &[[u8; 4]] = &[\n    *b\"ab\\x00\\x00\",\n    *b\"wxyz\",\n    *b\"\\x00\\x00\\x00\\x00\",\n];",
+        ),
+        (&main, "pub const MARKS: &[[u8; 3]] = &["),
+        (&main, "pub const STEPS: &[&[u8]] = &["),
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("rustport-report.json")).unwrap()).unwrap();
+    let notes: Vec<&str> = report["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    let left = [
+        ("main.c: 전역 변수 SWAP의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 BUF의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 ORDER의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 AGAIN의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 MIXED의", "문자열 리터럴과 NULL로만"),
+        ("main.c: 전역 변수 CUT의", "문자열 안에 NUL이나"),
+        ("main.c: show의 시그니처를", "포인터의 포인터"),
+        (
+            "main.c: word의 시그니처를",
+            "포인터(const char *)를 돌려주는",
+        ),
+        ("names.c: 전역 변수 UNITS의", "바꿀 수 있는 포인터로"),
+    ];
+    for (start, why) in left {
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with(start) && n.contains(why)),
+            "{start} {why}\n{notes:#?}"
+        );
+    }
+    assert_eq!(report["signature_by_model"], left.len(), "{notes:#?}");
     // Changes through a project method called from two functions, one
     // level inside, through a function that changes its parameter, and
     // through other names (a `for ... of` variable, `forEach` and
@@ -700,6 +839,31 @@ fn every_fixture_skeleton_passes_cargo_check() {
     );
     let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
     assert!(main.contains("first_of"), "{main}");
+    // Types that hold themselves (issue #154): a `Box` on the fields of the
+    // circle and none on the holder outside it, an alias of itself as a
+    // struct, and constructors that take what the fields hold.
+    let code = fs::read_to_string(dir.path().join("recursive-types/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Tree {\n    pub value: f64,\n    pub left: Option<Box<Tree>>,\n    pub right: Option<Box<Tree>>,\n}",
+        "pub struct ListNode {\n    pub value: String,\n    pub next: Option<Box<ListNode>>,\n}",
+        "    pub head: Option<ListNode>,\n",
+        "pub struct Link<T> {\n    pub value: T,\n    pub next: Option<Box<Link<T>>>,\n}",
+        "    Add {\n        left: Box<Expr>,\n        right: Box<Expr>,\n    },\n",
+        "pub struct Nest(pub Vec<Nest>);",
+        "pub struct Folder(pub IndexMap<String, Entry>);",
+        "pub struct Entry(pub (f64, Option<Folder>));",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("recursive-types-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Tree {\n    pub value: i64,\n    pub left: Option<Box<Tree>>,\n    pub right: Option<Box<Tree>>,\n}",
+        "    pub fn new(value: i64, left: Option<Box<Tree>>, right: Option<Box<Tree>>) -> Self {\n        Tree {\n",
+        "pub struct Block {\n    pub first: Box<Step>,\n    pub rest: Option<Box<Block>>,\n}",
+        "pub struct Nest(pub IndexMap<String, Nest>);",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
 }
 
 /// A project of `n` types `E0`..`E<n-1>`, each naming the next one, which
@@ -759,9 +923,10 @@ fn forward_types(
 /// - a cycle of 1000 and a chain of 2000 whose fields are functions
 ///   taking the next type are a skeleton that passes `cargo check`, every
 ///   type declared, the far end of the chain first;
-/// - the cycle whose fields are the next type itself is no Rust type (a
-///   struct holding itself has no size): the conversion ends as it does
-///   for a cycle of three, with cargo's report and exit status 1;
+/// - a cycle whose fields are the next type itself has a `Box` in each
+///   (issue #154): one of three passes `cargo check`, and one of 1000 with
+///   the attribute that lets rustc follow so many types inside each other
+///   (E0320 without it), which the one of three does not have;
 /// - a type nested 150 deep ends both commands with a reason and exit
 ///   status 1 (Python; the TypeScript frontend cuts a type off sooner).
 #[test]
@@ -837,17 +1002,13 @@ fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
             let project = forward_types(dir.path(), python, true, true, n);
             let (run, out) = skeleton(&project);
             let what = format!("convert {}", project.display());
-            assert_eq!(code(&run, &what), Some(1), "{what}:\n{}", stderr_text(&run));
-            let stderr = stderr_text(&run);
-            assert!(
-                stderr.contains("Rust 크레이트 빌드에 실패했습니다") && stderr.contains("E0072"),
-                "{what}:\n{stderr}"
-            );
+            assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
+            let root = fs::read_to_string(out.join("src/main.rs")).unwrap();
+            let raised = root.contains("\n#![recursion_limit = \"4000\"]\n");
+            assert_eq!(raised, n == 1000, "{what}:\n{root}");
             let text = fs::read_to_string(out.join(module)).unwrap();
-            assert!(
-                text.contains(&format!("pub struct E{} {{", n - 1)),
-                "{what}"
-            );
+            let last = format!("pub struct E{} {{\n    pub next: Box<E0>,\n}}", n - 1);
+            assert!(text.contains(&last), "{what}");
         }
     }
 

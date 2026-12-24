@@ -15,9 +15,11 @@ use tempfile::TempDir;
 use crate::crate_check::{self, CoreRuntime, Origin};
 use crate::error::Error;
 use crate::exec::{self, CaseError, Env, Jail, RunError, Spec, Stdin};
+use crate::frontend_c::SIGNED_CHAR;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::lang::Lang;
 use crate::outcome::{self, ExpectedError, Field, FileProblem, Mismatch};
+use crate::partial::c::suggest::compiler;
 use crate::sample::{self, Case, Sample};
 use crate::sandbox::{self, Confinement, Isolation, Limits, Policy, Support};
 use crate::text::{format_millis, millis, show_path, tail_lines};
@@ -32,6 +34,10 @@ const BUILD_OUTPUT_CAP: usize = 8 * 1024 * 1024;
 const BUILD_LOG_LINES: usize = 60;
 /// Version of the `compare --json` report (`docs/samples.md`).
 pub const SCHEMA_VERSION: u32 = 2;
+
+/// Whether C's `char` has no sign on this machine unless the compiler is
+/// told (aarch64).
+const CHAR_HAS_NO_SIGN: bool = std::ffi::c_char::MIN == 0;
 
 /// The original program, ready to run: `[original] run` with `{src}` and
 /// `{bin}` filled in, how its cases run, and the temporary folder holding
@@ -98,6 +104,17 @@ fn is_own_reference(sample_dir: &Path, krate: &Path) -> bool {
 /// installation, the sample `src/`, and the built binary's folder. The
 /// Python type observer runs the same way and also reads its own folder
 /// (`extra_read`).
+/// The script `[original] run` hands its interpreter, with `{src}` at
+/// `src`: the first word below `{src}/`. `None` when `run` starts what the
+/// build made: a source file it is given then is an argument.
+pub(crate) fn run_script(run: &[String], src: &Path) -> Option<PathBuf> {
+    if run.first().is_some_and(|word| word == "{bin}") {
+        return None;
+    }
+    let script = run.iter().find_map(|word| word.strip_prefix("{src}/"))?;
+    Some(src.join(script))
+}
+
 pub(crate) fn original_jail(
     isolation: Isolation,
     argv: &[OsString],
@@ -118,6 +135,19 @@ pub(crate) fn original_jail(
         policy.read(dir);
     }
     Jail::new(isolation, policy)
+}
+
+/// The words of a build command as rustport runs it: a C compiler gets
+/// [`SIGNED_CHAR`] in front of the command's own flags, which so keep the
+/// last word (`-funsigned-char`). None when the command is C's and has no
+/// place for it (`make`, a script) nor names the flag itself.
+fn with_signed_char(lang: Lang, build: &[String]) -> Option<Vec<String>> {
+    let mut words = build.to_vec();
+    if lang == Lang::C && !build.iter().any(|word| word == SIGNED_CHAR) {
+        compiler(build)?;
+        words.insert(1, SIGNED_CHAR.to_string());
+    }
+    Some(words)
 }
 
 /// Builds the original once (when the sample has a build command) into a
@@ -141,7 +171,8 @@ pub fn build_original(
     let Some(build) = &sample.build else {
         let argv = sample::expand(&sample.run, &src, None);
         return Ok(Original {
-            jail: original_jail(isolation, &argv, &src, None, None),
+            jail: original_jail(isolation, &argv, &src, None, None)
+                .script(run_script(&sample.run, &src)),
             argv,
             _build: None,
         });
@@ -155,7 +186,13 @@ pub fn build_original(
             .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     }
     let bin = bin_dir.join(&sample.name);
-    let mut argv = sample::expand(build, &src, Some(&bin));
+    let words = with_signed_char(sample.lang, build);
+    if words.is_none() && CHAR_HAS_NO_SIGN {
+        note!(
+            "경고: [original] build가 cc, gcc, clang을 바로 부르지 않아 {SIGNED_CHAR}를 더하지 못했습니다. 이 컴퓨터의 C는 char에 부호가 없어 x86_64와 결과가 다를 수 있습니다. 빌드가 이 플래그를 쓰게 해 주세요(docs/convert-c.md)"
+        );
+    }
+    let mut argv = sample::expand(words.as_deref().unwrap_or(build), &src, Some(&bin));
     argv.extend(extra.iter().cloned());
     let confine = original_jail(isolation, &argv, &src, None, None)
         .confine(&[dir.path()])
@@ -188,8 +225,14 @@ pub fn build_original(
         .with_log(tail_lines(&log, BUILD_LOG_LINES)));
     }
     let argv = sample::expand(&sample.run, &src, Some(&bin));
+    let mut jail = original_jail(isolation, &argv, &src, Some(&bin_dir), None)
+        .script(run_script(&sample.run, &src));
+    // An interpreter or another tool that `run` starts keeps its own name.
+    if sample.run.first().is_some_and(|word| word == "{bin}") {
+        jail = jail.named(&sample.name);
+    }
     Ok(Original {
-        jail: original_jail(isolation, &argv, &src, Some(&bin_dir), None),
+        jail,
         argv,
         _build: Some(dir),
     })
@@ -203,6 +246,15 @@ pub struct RustBinary {
     _copy: TempDir,
     _target: Option<TempDir>,
     _lock: Option<File>,
+}
+
+impl RustBinary {
+    /// Its cases run with `name` as `argv[0]`, as the original's do
+    /// ([`Jail::named`]).
+    pub fn named(mut self, name: &str) -> RustBinary {
+        self.jail = self.jail.named(name);
+        self
+    }
 }
 
 fn check_crate_dir(dir: &Path) -> Result<(), Error> {
@@ -1219,10 +1271,12 @@ pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
         &sample.rust_bin,
         isolation,
     );
-    let rust = built.map_err(|failure| {
-        failure.error.print();
-        failure.reason
-    });
+    let rust = built
+        .map(|binary| binary.named(&sample.name))
+        .map_err(|failure| {
+            failure.error.print();
+            failure.reason
+        });
     let mut reports = Vec::with_capacity(sample.cases.len());
     for case in &sample.cases {
         let report = compare_case(case, &original, rust.as_ref().map_err(|r| *r));
@@ -1377,6 +1431,33 @@ fn print_json(sample: &Sample, reports: &[CaseReport], passed: usize) -> Result<
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
+
+    #[test]
+    fn a_c_compiler_gets_signed_char_before_the_builds_own_flags() {
+        let run = |lang, build: &[&str]| {
+            let build: Vec<String> = build.iter().map(|s| s.to_string()).collect();
+            with_signed_char(lang, &build).map(|words| words.join(" "))
+        };
+        for (build, want) in [
+            (&["cc", "-O2", "a.c"][..], "cc -fsigned-char -O2 a.c"),
+            (
+                &["/usr/bin/gcc-13", "a.c", "-funsigned-char"],
+                "/usr/bin/gcc-13 -fsigned-char a.c -funsigned-char",
+            ),
+            (&["clang"], "clang -fsigned-char"),
+            (&["cc", "a.c", "-fsigned-char"], "cc a.c -fsigned-char"),
+            (
+                &["make", "CFLAGS=", "-fsigned-char"],
+                "make CFLAGS= -fsigned-char",
+            ),
+        ] {
+            assert_eq!(run(Lang::C, build).as_deref(), Some(want), "{build:?}");
+        }
+        assert_eq!(run(Lang::C, &["make", "all"]), None);
+        assert_eq!(run(Lang::C, &["sh", "build.sh"]), None);
+        assert_eq!(run(Lang::Python, &["cc", "a.c"]).as_deref(), Some("cc a.c"));
+        assert_eq!(run(Lang::Go, &["go", "build"]).as_deref(), Some("go build"));
+    }
 
     /// `--target-dir` may sit in a tree someone else made: a `CACHEDIR.TAG`
     /// or `.rustport.lock` there that is a link must not be written through.

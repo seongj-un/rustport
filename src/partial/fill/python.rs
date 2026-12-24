@@ -34,6 +34,20 @@ failure of yours: compute an intermediate value that can leave i64 (a product be
 before a division) in i128 and convert the result back. When a value that must be an int does not \
 fit i64 after all, stop with exactly `panic!(\"{INT_OVERFLOW}\")`. Never use wrapping_*, \
 saturating_* or an `as` cast to make a value fit.
+- `<<` is not covered by the overflow checks: bits shifted out are lost without a panic \
+(`(1i64 << 62) << 2` is 0), and only a shift count of 64 or more panics. Python loses no bit. \
+Shift in i128 as well (`i64::try_from((x as i128) << n)` for a count below 64) and treat a result \
+that does not fit like any other value that leaves i64.
+- sum() over floats is not a plain loop. Since Python 3.12 it carries a correction term (Neumaier \
+summation): sum([0.1, 0.2, 0.3]) is 0.6, and adding one by one gives 0.6000000000000001. Never \
+write `.iter().sum()`, a fold or a `+=` loop for a Python sum() of floats. Write, for the f64 items \
+in order: `let (mut total, mut c) = (0.0_f64, 0.0_f64); for x in items {{ let t = total + x; \
+c += if total.abs() >= x.abs() {{ (total - t) + x }} else {{ (x - t) + total }}; total = t; }} \
+if c != 0.0 && c.is_finite() {{ total += c; }}`, and `total` is the sum. A float start value \
+(sum(xs, 0.5)) is what `total` starts from. With an int start value other than 0, or ints before \
+the first float, add those as ints first and the first float to them with a plain `+`; the loop \
+goes on from there. sum() over ints only is an ordinary int sum, and a `+=` loop the original \
+writes out itself stays a plain loop.
 - Numbers to text: str(x) and f\"{{x}}\" are py::str(&x), never format!(\"{{}}\") on an f64 (Python \
 prints 1.0, 1e+16, 1e-05); repr(x) and {{x!r}} are py::repr(&x). A format spec (f\"{{x:,.2f}}\", \
 format(x, spec), \"{{:>8}}\".format(x)) is py::format(&x, spec); `%` formatting is py::percent. \
@@ -231,5 +245,38 @@ How the Python program calls the core (through the boundary crate rustport wrote
         );
         // The same text every time: a recording is keyed on it.
         assert!(std::ptr::eq(system(), text));
+    }
+
+    #[test]
+    fn the_system_prompt_says_how_python_sums_floats() {
+        // `sum()` of floats is compensated since CPython 3.12, and a
+        // model that writes `.iter().sum()` differs from it in the last
+        // digit (review of PR #179). The loop is CPython's own, with its
+        // last step: the correction is added only when it is finite.
+        let text = system();
+        assert!(text.contains(
+            "sum([0.1, 0.2, 0.3]) is 0.6, and adding one by one gives 0.6000000000000001"
+        ));
+        assert!(text.contains("Never write `.iter().sum()`, a fold or a `+=` loop"));
+        assert!(text.contains(
+            "`let (mut total, mut c) = (0.0_f64, 0.0_f64); for x in items { let t = total + x; c += if total.abs() >= x.abs() { (total - t) + x } else { (x - t) + total }; total = t; } if c != 0.0 && c.is_finite() { total += c; }`"
+        ));
+        // What starts the sum: a float start value, or ints.
+        assert!(text.contains("A float start value (sum(xs, 0.5)) is what `total` starts from."));
+        assert!(
+            text.contains("add those as ints first and the first float to them with a plain `+`")
+        );
+        // No brace of the `format!` is left doubled.
+        assert!(!text.contains("{{") && !text.contains("}}"));
+    }
+
+    #[test]
+    fn the_system_prompt_says_that_a_left_shift_loses_bits_without_a_panic() {
+        // The overflow checks do not see bits a `<<` shifts out (review
+        // of PR #179): the note on `+`, `-` and `*` alone would let a
+        // shifted value wrap.
+        let text = system();
+        assert!(text.contains("`(1i64 << 62) << 2` is 0"));
+        assert!(text.contains("`i64::try_from((x as i128) << n)` for a count below 64"));
     }
 }

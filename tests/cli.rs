@@ -207,6 +207,124 @@ fn record_writes_expected_results_of_the_original() {
     assert!(text.contains("stdout: 2번째 줄부터 다릅니다"), "{text}");
 }
 
+/// Issue #190: a C program that prints `argv[0]` in its usage. Both sides
+/// run under the sample's name, whatever the binary is called, so the case
+/// is recorded and compared with its stderr; a tool that `run` starts
+/// itself keeps its own name.
+#[test]
+fn a_usage_with_the_program_name_is_recorded_and_compared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("named");
+    let toml = |run: &str| {
+        format!(
+            "name = \"wc-lite\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nbuild = [\"cc\", \"-o\", \"{{bin}}\", \"{{src}}/main.c\"]\nrun = {run}\n\n[rust]\nbin = \"mini\"\n"
+        )
+    };
+    write(&sample.join("sample.toml"), &toml("[\"{bin}\"]"));
+    write(
+        &sample.join("src/main.c"),
+        "#include <stdio.h>\nint main(int argc, char **argv) {\n  if (argc < 2) { fprintf(stderr, \"usage: %s <file>\\n\", argv[0]); return 2; }\n  printf(\"%s: %s\\n\", argv[0], argv[1]);\n  return 0;\n}\n",
+    );
+    write(&sample.join("cases/usage/case.toml"), "args = []\n");
+    write(&sample.join("cases/file/case.toml"), "args = [\"a.txt\"]\n");
+    record_ok(&sample);
+    let expected = |case: &str, file: &str| {
+        fs::read_to_string(sample.join("cases").join(case).join("expected").join(file)).unwrap()
+    };
+    assert_eq!(expected("usage", "stderr"), "usage: wc-lite <file>\n");
+    assert_eq!(expected("usage", "exit_code"), "2\n");
+    assert_eq!(expected("file", "stdout"), "wc-lite: a.txt\n");
+
+    let krate = |dir: &str, name: &str| {
+        mini_crate(
+            tmp.path(),
+            dir,
+            &format!(
+                "fn main() {{\n    let argv: Vec<String> = std::env::args().collect();\n    if argv.len() < 2 {{\n        eprintln!(\"usage: {{}} <file>\", {name});\n        std::process::exit(2);\n    }}\n    println!(\"{{}}: {{}}\", {name}, argv[1]);\n}}\n"
+            ),
+        )
+    };
+    let out = compare_json(&sample, &krate("good", "argv[0]"));
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    // stderr is still compared: another name is a difference.
+    let report = parse_report(&compare_json(&sample, &krate("bad", "\"mini\"")));
+    assert_eq!(report["summary"]["passed"], 0, "{report}");
+
+    write(
+        &sample.join("sample.toml"),
+        &toml("[\"sh\", \"-c\", \"echo $0; exec {bin}\"]"),
+    );
+    fs::remove_dir_all(sample.join("cases/file")).unwrap();
+    write(
+        &sample.join("cases/usage/case.toml"),
+        "args = []\nstderr = \"ignore\"\n",
+    );
+    record_ok(&sample);
+    assert_eq!(expected("usage", "stdout"), "sh\n");
+}
+
+/// Issue #190: `sys.argv[0]` and `process.argv[1]` are the script's path,
+/// another one on every machine. The recording has the file's name, which
+/// is what the converted program prints; the original still finds the file
+/// next to it.
+#[test]
+fn a_usage_with_the_script_name_is_recorded_and_compared() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (lang, run, script, source) in [
+        (
+            "python",
+            "\"python3\", \"-B\"",
+            "main.py",
+            "import os, sys\nhere = os.path.dirname(sys.argv[0])\nif len(sys.argv) < 2:\n    print('usage: %s <file>' % sys.argv[0], file=sys.stderr)\n    sys.exit(2)\nwith open(os.path.join(here, 'greeting.txt')) as f:\n    print(os.path.basename(sys.argv[0]), f.read(), sys.argv[1])\n",
+        ),
+        (
+            "ts",
+            "\"node\", \"--disable-warning=ExperimentalWarning\"",
+            "todo.ts",
+            "import { readFileSync } from \"node:fs\";\nimport path from \"node:path\";\nconst script: string = process.argv[1]!;\nif (process.argv.length < 3) {\n  console.error(`usage: ${script} <file>`);\n  process.exitCode = 2;\n} else {\n  const text = readFileSync(path.join(path.dirname(script), \"greeting.txt\"), \"utf8\");\n  console.log(path.basename(script), text, process.argv[2]);\n}\n",
+        ),
+    ] {
+        let sample = tmp.path().join(lang);
+        write(
+            &sample.join("sample.toml"),
+            &format!(
+                "name = \"greet\"\nlang = \"{lang}\"\ndescription = \"test sample\"\n\n[original]\nrun = [{run}, \"{{src}}/{script}\"]\n\n[rust]\nbin = \"mini\"\n"
+            ),
+        );
+        write(&sample.join("src").join(script), source);
+        write(&sample.join("src/greeting.txt"), "hello");
+        write(&sample.join("cases/usage/case.toml"), "args = []\n");
+        write(&sample.join("cases/file/case.toml"), "args = [\"a.txt\"]\n");
+        record_ok(&sample);
+        let expected = |case: &str, file: &str| {
+            let dir = sample.join("cases").join(case).join("expected");
+            fs::read_to_string(dir.join(file)).unwrap()
+        };
+        assert_eq!(
+            expected("usage", "stderr"),
+            format!("usage: {script} <file>\n")
+        );
+        assert_eq!(
+            expected("file", "stdout"),
+            format!("{script} hello a.txt\n")
+        );
+
+        let krate = |dir: &str, name: &str| {
+            mini_crate(
+                tmp.path(),
+                &format!("{lang}-{dir}"),
+                &format!(
+                    "fn main() {{\n    let Some(file) = std::env::args().nth(1) else {{\n        eprintln!(\"usage: {name} <file>\");\n        std::process::exit(2);\n    }};\n    println!(\"{name} hello {{file}}\");\n}}\n"
+                ),
+            )
+        };
+        let out = compare_json(&sample, &krate("good", script));
+        assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+        let report = parse_report(&compare_json(&sample, &krate("bad", "main")));
+        assert_eq!(report["summary"]["passed"], 0, "{report}");
+    }
+}
+
 #[test]
 fn record_warns_when_the_sandbox_may_have_shaped_the_original() {
     let tmp = tempfile::tempdir().unwrap();
@@ -830,6 +948,173 @@ fn record_and_compare_refuse_a_linked_src_folder() {
     assert!(!sample.join("cases/main/expected").exists());
 }
 
+/// Issue #145: a source folder with no file of the language is refused in
+/// every language, by `convert` and by `suggest` (which reads no Go), and
+/// nothing is written. One file more and it is read; a file that is there
+/// but not read (`a.tsx`, `x_test.go`) is named.
+#[test]
+fn a_source_folder_without_a_source_file_is_a_usage_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let go_mod = "module example.com/app\n\ngo 1.22\n";
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, &str, Files, &str); 8] = [
+        (
+            "py",
+            "python",
+            &[("notes.txt", "x")],
+            "읽은 .py 파일이 0개입니다",
+        ),
+        (
+            "py-hidden",
+            "python",
+            &[(".old/a.py", "x = 1\n")],
+            "읽은 .py 파일이 0개입니다",
+        ),
+        (
+            "ts",
+            "ts",
+            &[("notes.txt", "x")],
+            "읽은 .ts 파일이 0개입니다",
+        ),
+        (
+            "tsx",
+            "ts",
+            &[("a.tsx", "export {};\n"), ("b.js", "\n")],
+            "읽은 .ts 파일이 0개입니다(읽지 않은 것 2개, 처음은 a.tsx)",
+        ),
+        ("c", "c", &[("a.h", "int a;\n")], "src에 .c 파일이 없습니다"),
+        (
+            "go",
+            "go",
+            &[("go.mod", go_mod)],
+            "읽은 .go 파일이 0개입니다",
+        ),
+        (
+            "go-tests",
+            "go",
+            &[("go.mod", go_mod), ("a_test.go", "package main\n")],
+            "읽은 .go 파일이 0개입니다",
+        ),
+        (
+            "go-bare",
+            "go",
+            &[("notes.txt", "x")],
+            "읽은 .go 파일이 0개입니다",
+        ),
+    ];
+    for (name, lang, files, message) in cases {
+        let project = tmp.path().join(name);
+        for (file, text) in files {
+            write(&project.join("src").join(file), text);
+        }
+        let to = tmp.path().join(format!("{name}-out"));
+        for command in ["convert", "suggest"] {
+            if command == "suggest" && lang == "go" {
+                continue;
+            }
+            let mut run = rustport();
+            run.arg(command).arg(&project).args(["--lang", lang]);
+            if command == "convert" {
+                run.arg("--skeleton-only").arg("--out").arg(&to);
+            }
+            let out = run.output().unwrap();
+            let err = stderr_text(&out);
+            assert_eq!(out.status.code(), Some(2), "{name} {command}: {err}");
+            assert!(err.contains(message), "{name} {command}: {err}");
+            assert_eq!(err.lines().count(), 1, "{name} {command}: {err}");
+            assert!(!stdout_text(&out).contains("변환 완료"), "{name} {command}");
+        }
+        assert!(!to.exists(), "{name}");
+    }
+    // The control: one source file, and it is converted.
+    write(&tmp.path().join("py/src/main.py"), "LIMIT = 3\n");
+    let out = rustport()
+        .arg("convert")
+        .arg(tmp.path().join("py"))
+        .args(["--lang", "python", "--skeleton-only", "--out"])
+        .arg(tmp.path().join("py-out"))
+        .arg("--target-dir")
+        .arg(shared_target("skeletons"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+}
+
+/// Issue #145: `os.walk` passes over a folder it may not open; both of the
+/// Python scripts stop and name it instead, as the other languages'
+/// frontends always did. (Root may open every folder: there is nothing to
+/// see then.)
+#[test]
+fn a_source_folder_that_cannot_be_read_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("app/src");
+    write(&src.join("main.py"), "from pkg import a\n\nprint(a.X)\n");
+    write(&src.join("pkg/a.py"), "X = 1\n");
+    let lock = |dir: &Path, mode: u32| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (locked, name) in [(src.join("pkg"), "pkg"), (src.clone(), "src")] {
+        lock(&locked, 0o000);
+        if fs::read_dir(&locked).is_ok() {
+            lock(&locked, 0o755);
+            eprintln!("this user may read every folder: not checked");
+            return;
+        }
+        let facts = rustport::partial::read_facts(&src);
+        let to = tmp.path().join("out");
+        let run = rustport()
+            .arg("convert")
+            .arg(tmp.path().join("app"))
+            .args(["--lang", "python", "--skeleton-only", "--out"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        lock(&locked, 0o755);
+        let refused = facts.unwrap_err();
+        let said = format!("partial_facts.py: cannot read the folder {name}: Permission denied");
+        assert_eq!(refused.log(), Some(said.as_str()), "{refused}");
+        let err = stderr_text(&run);
+        assert_eq!(run.status.code(), Some(1), "{name}: {err}");
+        assert!(
+            err.contains(&format!(
+                "extract.py: cannot read the folder {name}: Permission denied"
+            )),
+            "{err}"
+        );
+        assert!(!to.exists(), "{name}");
+    }
+    let go_mod = "module example.com/app\n\ngo 1.22\n";
+    let go = "package main\n\nfunc main() {}\n";
+    let others: [(&str, &[(&str, &str)]); 3] = [
+        ("ts", &[("main.ts", "export const A = 1;\n")]),
+        ("c", &[("main.c", "int main(void) { return 0; }\n")]),
+        ("go", &[("go.mod", go_mod), ("main.go", go)]),
+    ];
+    for (lang, files) in others {
+        let src = tmp.path().join(lang).join("src");
+        for (file, text) in files {
+            write(&src.join(file), text);
+        }
+        let locked = src.join("shut");
+        fs::create_dir(&locked).unwrap();
+        lock(&locked, 0o000);
+        let to = tmp.path().join(format!("{lang}-out"));
+        let run = rustport()
+            .arg("convert")
+            .arg(tmp.path().join(lang))
+            .args(["--lang", lang, "--skeleton-only", "--out"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        lock(&locked, 0o755);
+        let err = stderr_text(&run);
+        assert_eq!(run.status.code(), Some(1), "{lang}: {err}");
+        assert!(err.contains("shut"), "{lang}: {err}");
+        assert!(!to.exists(), "{lang}");
+    }
+}
+
 #[test]
 fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();
@@ -920,10 +1205,70 @@ fn convert_checks_its_input_before_converting() {
 fn help_and_version_exit_0() {
     let help = rustport().arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
-    assert!(stdout_text(&help).contains("사용법:"));
+    let text = stdout_text(&help);
+    for line in [
+        "  rustport compare <샘플 폴더> --partial <부분 변환 폴더> [--json] [--target-dir <폴더>]",
+        "  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]",
+        "  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> [--skeleton-only]",
+        "                   [--lang ts|python|c] [--model <이름>]",
+        "                   [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]",
+        "                            Python, C를 받습니다. --skeleton-only를 주면 뼈대만 쓰고,",
+        "                            샘플이어야 하고, 아직 Python 프로젝트만 됩니다).",
+        "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
+        "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
+        "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
     let version = rustport().arg("--version").output().unwrap();
     assert_eq!(version.status.code(), Some(0));
     assert!(stdout_text(&version).starts_with("rustport "));
+}
+
+/// The Go file does not parse, so a run that reads the project first ends
+/// with another error (as does one without the Go toolchain).
+#[test]
+fn a_partial_conversion_refuses_a_go_project_before_reading_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("p");
+    write(&project.join("src/go.mod"), "module p\n\ngo 1.24\n");
+    write(&project.join("src/main.go"), "not a Go file\n");
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    let toml = fs::read_to_string(sample.join("sample.toml")).unwrap();
+    write(
+        &sample.join("sample.toml"),
+        &toml.replace("lang = \"python\"", "lang = \"go\""),
+    );
+    let project = project.display().to_string();
+    let sample = sample.display().to_string();
+    let out = tmp.path().join("out");
+    let out_arg = out.display().to_string();
+    let convert = [
+        "--out",
+        &out_arg,
+        "--skeleton-only",
+        "--partial",
+        "main.go:main",
+    ];
+    let runs: [Vec<&str>; 6] = [
+        vec!["suggest", &project, "--out", &out_arg],
+        vec!["suggest", &project, "--out", &out_arg, "--lang", "go"],
+        vec!["suggest", &sample, "--out", &out_arg],
+        [&["convert", &project][..], &convert].concat(),
+        [&["convert", &project, "--lang", "go"][..], &convert].concat(),
+        vec!["compare", &sample, "--partial", &out_arg],
+    ];
+    for args in &runs {
+        let run = rustport().args(args).output().unwrap();
+        assert_eq!(
+            stderr_text(&run),
+            "rustport: 부분 변환(suggest, convert --partial, compare --partial)은 TypeScript, Python, C만 받습니다: go\n",
+            "{args:?}"
+        );
+        assert_eq!(run.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout_text(&run), "", "{args:?}");
+        assert!(!out.exists(), "{args:?}");
+    }
 }
 
 #[test]
@@ -1023,4 +1368,41 @@ fn assert_temp_base_empty(cache: &Path) {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert!(left.is_empty(), "temporary folders left behind: {left:?}");
+}
+
+/// Issue #163: rustport cannot give `-fsigned-char` to a compiler a script
+/// calls. Where C's `char` has no sign the run says so; elsewhere the flag
+/// changes nothing and there is nothing to say.
+#[test]
+fn a_c_build_by_a_script_is_noted_where_char_has_no_sign() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("script");
+    write(
+        &sample.join("src/main.c"),
+        "#include <stdio.h>\nint main(void) { puts(\"ok\"); return 0; }\n",
+    );
+    write(
+        &sample.join("src/build.sh"),
+        "exec cc -o \"$1\" \"$2/main.c\" $3\n",
+    );
+    write(&sample.join("cases/main/case.toml"), "args = []\n");
+    let toml = |more: &str| {
+        format!(
+            "name = \"script\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nbuild = [\"sh\", \"{{src}}/build.sh\", \"{{bin}}\", \"{{src}}\"{more}]\nrun = [\"{{bin}}\"]\n\n[rust]\nbin = \"script\"\n"
+        )
+    };
+    for (more, noted) in [
+        ("", std::ffi::c_char::MIN == 0),
+        (", \"-fsigned-char\"", false),
+    ] {
+        write(&sample.join("sample.toml"), &toml(more));
+        let out = rustport().arg("record").arg(&sample).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        assert_eq!(
+            stderr_text(&out).contains("-fsigned-char를 더하지 못했습니다"),
+            noted,
+            "{more:?}: {}",
+            stderr_text(&out)
+        );
+    }
 }

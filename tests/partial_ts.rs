@@ -641,7 +641,7 @@ fn a_ts_function_compared_on_no_call_fails_the_comparison() {
         report["unchecked_reasons"],
         serde_json::json!({
             "calc.ts:far": "모든 호출이 비교할 수 없는 것입니다: 인자나 결과를 기록할 수 없는 호출 1개",
-            "calc.ts:size": "모든 호출이 비교할 수 없는 것입니다: core가 답하지 않고 원본으로 되돌아간 호출(surrogate 1)",
+            "calc.ts:size": "모든 호출이 비교할 수 없는 것입니다: core가 값을 돌려주지 않고 원본으로 되돌아간 호출(surrogate 1)",
         }),
         "{report}"
     );
@@ -703,6 +703,43 @@ fn ts_suggest_takes_number_keys_and_bounds_the_argument_check() {
     let grow = entry(&report, "edge.ts:grow");
     assert_eq!(codes(grow), ["mutates_args"], "{grow}");
     assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
+}
+
+/// An interface that holds itself, by value (a `Box` in its struct, issue
+/// #154) or in an array, does not cross the boundary, nor does one that
+/// holds it; the core of a function beside them is still written.
+#[test]
+fn ts_suggest_leaves_out_types_that_hold_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("shapes/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("shapes.ts"),
+        "export interface Point { x: number }\n\
+         export interface Node { value: number; next: Node | null }\n\
+         export interface Tree { children: Tree[] }\n\
+         export interface Head { first: Node | null }\n\
+         export function length(node: Node): number { return node.next === null ? 1 : 1 + length(node.next); }\n\
+         export function leaves(tree: Tree): number { return tree.children.length; }\n\
+         export function has(head: Head): boolean { return head.first !== null; }\n\
+         export function shifted(at: Point): number { return at.x + 1; }\n",
+    )
+    .unwrap();
+    let project = dir.path().join("shapes");
+    let report = suggest(&project, dir.path());
+    for (name, held) in [("length", "Node"), ("leaves", "Tree"), ("has", "Node")] {
+        let entry = entry(&report, &format!("shapes.ts:{name}"));
+        assert_eq!(codes(entry), ["boundary"], "{entry:#}");
+        let why = format!("자기 자신을 담는 타입 {held}");
+        assert!(details(entry).ends_with(&why), "{entry:#}");
+    }
+    let selection = dir.path().join("partial.toml");
+    fs::write(&selection, "functions = [\"shapes.ts:shifted\"]\n").unwrap();
+    let out_dir = dir.path().join("out");
+    let run = convert(&project, &selection, &out_dir);
+    assert_eq!(run.status.code(), Some(0), "{}", stderr_text(&run));
+    let core = fs::read_to_string(out_dir.join("core/src/shapes.rs")).unwrap();
+    assert!(core.contains("pub next: Option<Box<Node>>,"), "{core}");
 }
 
 /// A function returning an array, object or Map its arguments reach (as

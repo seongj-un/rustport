@@ -45,8 +45,8 @@ use crate::partial::compare::{self, CheckFailure, PartialCompareOptions};
 use crate::partial::{FILL_REPORT_FILE, REPORT_FILE, core_crate};
 use crate::sample;
 use crate::sandbox::Isolation;
-use crate::skeleton::{Filled, Rendered, Skeleton, Slot, SlotKind, USE_ID};
-use crate::text::show_path;
+use crate::skeleton::{Filled, Rendered, RustModule, Skeleton, Slot, SlotKind, USE_ID};
+use crate::text::{escape_controls, show_path};
 use crate::verify::{self, CompileError, RECORDING_INFO};
 
 use self::prompt::Shown;
@@ -67,6 +67,12 @@ const MISMATCH_CHARS: usize = 1200;
 const SHOWN_CALLS: usize = 3;
 /// Characters of one call shown.
 const CALL_CHARS: usize = 1500;
+/// Entries shown of one map of counts (by reason, by kind, by function).
+const SHOWN_ENTRIES: usize = 12;
+/// Names shown of one list (functions not compared, cases not recorded).
+const SHOWN_NAMES: usize = 12;
+/// Characters of one such name shown.
+const NAME_CHARS: usize = 200;
 
 /// The model of a fill: `convert --partial` builds it from its options;
 /// a test gives its own backend.
@@ -196,9 +202,12 @@ fn write_recording_info(dir: &Path, lang: &str, selected: &[String]) -> Result<(
 }
 
 /// `--replay`: stops before anything is written when the recording is a
-/// whole conversion's or was made for another language or selection.
-/// Such a run asks other prompts, and the first one misses. A folder
-/// without [`RECORDING_INFO`] is not checked.
+/// whole conversion's or was made for another language or selection, or
+/// for the same functions chosen in another order (the prompts show how
+/// the boundary calls the functions in the order they were chosen). Such
+/// a run asks other prompts, and the first one misses. A folder without
+/// [`RECORDING_INFO`] is not checked. What the file says is shown with
+/// its control characters escaped: the folder may come from elsewhere.
 pub fn check_replay(dir: &Path, lang: &str, selected: &[String]) -> Result<(), Error> {
     let path = dir.join(RECORDING_INFO);
     if !path.is_file() {
@@ -221,18 +230,27 @@ pub fn check_replay(dir: &Path, lang: &str, selected: &[String]) -> Result<(), E
     }
     let info: RecordingInfo =
         serde_json::from_value(value).map_err(|e| unreadable(e.to_string()))?;
-    let recorded: BTreeSet<&str> = info.selected.iter().map(String::as_str).collect();
-    let now: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
-    if info.lang != lang || recorded != now {
-        let list = |ids: &BTreeSet<&str>| ids.iter().copied().collect::<Vec<_>>().join(", ");
-        return Err(Error::usage(format!(
-            "이 녹화는 다른 선택으로 만들었습니다(녹화: {} {} / 지금: {lang} {}). 프롬프트가 달라 재생되지 않습니다. 녹화와 같은 함수를 고르세요",
-            info.lang,
-            crate::text::escape_controls(&list(&recorded)),
-            crate::text::escape_controls(&list(&now)),
-        )));
+    if info.lang == lang && info.selected == selected {
+        return Ok(());
     }
-    Ok(())
+    let shown = |lang: &str, ids: &[String]| escape_controls(&format!("{lang} {}", ids.join(", ")));
+    let both = format!(
+        "녹화: {} / 지금: {}",
+        shown(&info.lang, &info.selected),
+        shown(lang, selected)
+    );
+    let set = |ids: &'_ [String]| -> BTreeSet<String> { ids.iter().cloned().collect() };
+    Err(Error::usage(
+        if info.lang == lang && set(&info.selected) == set(selected) {
+            format!(
+                "이 녹화는 같은 함수를 다른 순서로 골라 만들었습니다({both}). 프롬프트가 고른 순서를 따르므로 재생되지 않습니다. 녹화와 같은 순서로 고르세요"
+            )
+        } else {
+            format!(
+                "이 녹화는 다른 선택으로 만들었습니다({both}). 프롬프트가 달라 재생되지 않습니다. 녹화와 같은 함수를 고르세요"
+            )
+        },
+    ))
 }
 
 /// Runs the fill with `claude`, or with the `--replay` recordings.
@@ -269,11 +287,118 @@ struct State {
     notes: Vec<String>,
 }
 
-/// The functions the model writes: every slot the rules left a body to.
-fn model_slots(core: &Skeleton) -> Vec<&Slot> {
+/// Whether `slot` is a module value (a constant the rules could not write
+/// as a literal), not a function.
+fn is_value(slot: &Slot) -> bool {
+    matches!(slot.kind, SlotKind::Constant | SlotKind::SharedConstant)
+}
+
+/// Whether `text` has `name` as a whole name: no letter, digit, `_` or
+/// `$` right before or after it. A name that is not known counts as there.
+fn has_name(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(name).any(|(at, found)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + found.len()..].chars().next().is_some_and(part)
+    })
+}
+
+/// The ids of the module values among `slots` that nothing of the core
+/// reads: no function of the core (one the rules wrote too) names the
+/// value in its original, no value that is read does, no other part of
+/// the original the model is shown (`extra`) does, and no other module
+/// imports it. A partial core keeps every value of its modules
+/// (`core_crate::prune`), also the ones only code left in the original
+/// uses. Such a value is not asked for: its answer would be compiled and
+/// reported for nothing, a missing one would stand in the way of
+/// acceptance, and `K = TypeVar("K")` has no Rust form at all (review of
+/// PR #179).
+///
+/// The names are looked for as text. A value named only in a comment, in
+/// a string or by a local variable of the same name still counts as read,
+/// so a value that is read is not left out. One left out wrongly (a name
+/// put together at run time) keeps the skeleton's `todo!()`, panics where
+/// it is read and fails the comparison.
+fn unread_values<'a>(
+    slots: &'a [Slot],
+    modules: &[RustModule],
+    extra: &[(String, String)],
+) -> BTreeSet<&'a str> {
+    let values: Vec<&Slot> = slots.iter().filter(|s| is_value(s)).collect();
+    let mut texts: Vec<&str> = slots
+        .iter()
+        .filter(|s| !is_value(s))
+        .map(|s| s.ts_source.as_str())
+        .chain(extra.iter().map(|(_, text)| text.as_str()))
+        .collect();
+    let imported = |slot: &Slot| {
+        let from = format!("use crate::{}::", slot.module);
+        modules
+            .iter()
+            .filter(|m| m.name != slot.module)
+            .flat_map(|m| m.header.lines())
+            .any(|line| line.trim_start().starts_with(&from) && has_name(line, &slot.name))
+    };
+    let mut read: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let before = read.len();
+        for slot in &values {
+            if read.contains(slot.id.as_str()) {
+                continue;
+            }
+            // Without a name to look for, nothing shows it is unread.
+            let name = slot.ts_name.rsplit('.').next().unwrap_or_default();
+            if name.is_empty() || imported(slot) || texts.iter().any(|text| has_name(text, name)) {
+                read.insert(&slot.id);
+                texts.push(&slot.ts_source);
+            }
+        }
+        if read.len() == before {
+            break;
+        }
+    }
+    values
+        .into_iter()
+        .map(|s| s.id.as_str())
+        .filter(|id| !read.contains(id))
+        .collect()
+}
+
+/// The slots the rules left a body to, apart: the ones the model writes,
+/// and the module values nothing of the core reads, which it is not
+/// asked for ([`unread_values`]).
+fn asked_and_left_out<'a>(job: &Job<'a>) -> (Vec<&'a Slot>, Vec<&'a Slot>) {
+    let core: &'a Skeleton = job.core;
+    let unread = unread_values(&core.slots, &core.modules, &job.extra);
     core.slots
         .iter()
         .filter(|s| s.rule_body.is_none())
+        .partition(|s| !unread.contains(s.id.as_str()))
+}
+
+/// What the model writes.
+fn model_slots<'a>(job: &Job<'a>) -> Vec<&'a Slot> {
+    asked_and_left_out(job).0
+}
+
+/// Whether `filled` holds no code of the model's.
+fn nothing_filled(filled: &Filled) -> bool {
+    filled.functions.is_empty()
+        && filled.items.is_empty()
+        && filled.methods.is_empty()
+        && filled.uses.values().all(BTreeSet::is_empty)
+}
+
+/// The ids of the slots the model was asked for whose body is not in
+/// `filled`.
+fn missing_bodies(job: &Job<'_>, filled: &Filled) -> Vec<String> {
+    model_slots(job)
+        .into_iter()
+        .filter(|s| !filled.contains(&s.id))
+        .map(|s| s.id.clone())
         .collect()
 }
 
@@ -351,12 +476,22 @@ fn fill_modules(
     state: &mut State,
     limits: Limits,
 ) -> Result<(), Error> {
+    let (asked, left_out) = asked_and_left_out(job);
+    if !left_out.is_empty() {
+        let ids: Vec<String> = left_out.iter().map(|s| s.id.clone()).collect();
+        let note = format!(
+            "core의 어떤 함수도 읽지 않는 모듈 값 {}개는 모델에 묻지 않습니다(core에는 뼈대대로 남습니다): {}",
+            ids.len(),
+            some_names(&ids)
+        );
+        say!("{note}");
+        state.notes.push(note);
+    }
     for module in &job.core.modules {
-        let slots: Vec<&Slot> = job
-            .core
-            .module_slots(&module.name)
-            .into_iter()
-            .filter(|s| s.rule_body.is_none())
+        let slots: Vec<&Slot> = asked
+            .iter()
+            .copied()
+            .filter(|s| s.module == module.name)
             .collect();
         if slots.is_empty() {
             continue;
@@ -488,6 +623,35 @@ fn give_up(core: &Skeleton, state: &mut State, id: &str, messages: &[String]) ->
     true
 }
 
+/// Compiler errors of a failed check that an error's log shows.
+const SHOWN_ERRORS: usize = 5;
+
+/// The error of a failed `cargo check` with the compiler's errors in the
+/// core's files as its log. The check asks cargo for JSON messages, so
+/// cargo's own text ends at "could not compile" and says nothing of why
+/// (review of PR #179).
+fn with_compile_errors(failure: CheckFailure) -> Error {
+    let errors = verify::compile_errors(&failure.messages);
+    if errors.is_empty() {
+        return failure.error;
+    }
+    let mut log = String::new();
+    for error in errors.iter().take(SHOWN_ERRORS) {
+        log.push_str(error.text.trim_end());
+        log.push('\n');
+    }
+    if errors.len() > SHOWN_ERRORS {
+        log.push_str(&format!(
+            "(컴파일 오류 {}개 더)\n",
+            errors.len() - SHOWN_ERRORS
+        ));
+    }
+    if let Some(cargo) = failure.error.log() {
+        log.push_str(cargo);
+    }
+    failure.error.with_log(log)
+}
+
 /// How the compile loop ended.
 enum Compiled {
     /// The core in the folder passes `cargo check` with the bind crate.
@@ -512,7 +676,7 @@ fn compile_until_ok(
     limits: Limits,
 ) -> Result<Compiled, Error> {
     let out = &job.options.out;
-    let max_rounds = 2 + model_slots(job.core).len() * (limits.compile_retries + 1);
+    let max_rounds = 2 + model_slots(job).len() * (limits.compile_retries + 1);
     // What the answer check refused of each module's last fix, and that
     // request: only the round right after a refusal quotes it.
     let mut refused: BTreeMap<String, Vec<Problem>> = BTreeMap::new();
@@ -610,7 +774,10 @@ fn compile_until_ok(
             let slots: Vec<&Slot> = errors.keys().filter_map(|id| job.core.slot(id)).collect();
             let errors: BTreeMap<String, Vec<String>> = errors
                 .into_iter()
-                .map(|(id, messages)| (id, messages.iter().map(|m| scrub.clean(m)).collect()))
+                .map(|(id, messages)| {
+                    let shown = messages.iter().map(|m| scrub.compile_error(m)).collect();
+                    (id, shown)
+                })
                 .collect();
             let text = prompt::compile_fix(
                 shown,
@@ -970,6 +1137,7 @@ fn capped(text: &str, max: usize) -> String {
 /// The counts of a function entry the model is shown, in this order.
 const COUNT_KEYS: &[&str] = &[
     "calls",
+    "compared",
     "same",
     "different",
     "core_failed",
@@ -993,12 +1161,39 @@ const CALL_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+/// A map of the report (counts by reason, by kind, by function) as the
+/// model is shown it: at most [`SHOWN_ENTRIES`] entries and
+/// [`MISMATCH_CHARS`] characters, with how much was left out. The keys of
+/// such a map come from the program that was run, so neither their number
+/// nor their length is known.
+fn capped_map(map: &serde_json::Map<String, Value>) -> String {
+    let kept: serde_json::Map<String, Value> = map
+        .iter()
+        .take(SHOWN_ENTRIES)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut text = capped(&Value::Object(kept).to_string(), MISMATCH_CHARS);
+    if map.len() > SHOWN_ENTRIES {
+        text.push_str(&format!(
+            " ...[cut: {} more entries]",
+            map.len() - SHOWN_ENTRIES
+        ));
+    }
+    text
+}
+
 /// What `compare --partial` reported, as the model is shown it: the
 /// cases that differ with their differences, every function's counts and
 /// the calls the report shows, and what was not compared. Only the keys
 /// listed here are read, so no time measured in this run gets into a
-/// prompt (a recording is keyed on the prompt). The text is not yet
-/// cleaned of this machine's paths ([`Scrub`]).
+/// prompt (a recording is keyed on the prompt). What the program that was
+/// run decides the size of is cut at a length: the cases that differ and
+/// their differences, the calls, the maps by reason, kind or function,
+/// and the names of cases and of functions not compared. The list of
+/// function entries is not cut; it holds the chosen functions. The paths
+/// of this machine must be out of `report` already ([`Scrub::findings`]):
+/// a value is cut by its length, and a path left in it would move the
+/// cut.
 pub fn findings(report: &Value) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1017,8 +1212,8 @@ pub fn findings(report: &Value) -> String {
         let _ = writeln!(
             out,
             "- case `{}` ({}):",
-            case["name"].as_str().unwrap_or("?"),
-            case["status"].as_str().unwrap_or("?")
+            capped(case["name"].as_str().unwrap_or("?"), NAME_CHARS),
+            capped(case["status"].as_str().unwrap_or("?"), NAME_CHARS)
         );
         if let Some(error) = case["error"].as_str() {
             let _ = writeln!(out, "  {}", capped(error, MISMATCH_CHARS));
@@ -1042,7 +1237,7 @@ pub fn findings(report: &Value) -> String {
             let _ = writeln!(
                 out,
                 "  calls that failed in the core, by function and kind: {}",
-                Value::Object(failed.clone())
+                capped_map(failed)
             );
         }
     }
@@ -1060,7 +1255,7 @@ pub fn findings(report: &Value) -> String {
         let _ = writeln!(
             out,
             "Calls that went back to the original function, by reason: {}",
-            Value::Object(reasons.clone())
+            capped_map(reasons)
         );
     }
     out.push_str(
@@ -1080,43 +1275,69 @@ pub fn findings(report: &Value) -> String {
         }
         for key in ["core_failed_kinds", "fallbacks"] {
             if let Some(map) = entry[key].as_object().filter(|m| !m.is_empty()) {
-                let _ = writeln!(out, "  {key}: {}", Value::Object(map.clone()));
+                let _ = writeln!(out, "  {key}: {}", capped_map(map));
             }
         }
         for (key, what) in CALL_KEYS {
-            let calls: &[Value] = entry[*key].as_array().map_or(&[], Vec::as_slice);
+            // Each different call once, the short ones first: a call
+            // repeated says nothing new, and a long one is cut before the
+            // place that differs shows (review of PR #180).
+            let mut calls: Vec<String> = entry[*key]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(Value::to_string)
+                .collect();
+            calls.sort_by(|a, b| {
+                (a.chars().count(), a.as_str()).cmp(&(b.chars().count(), b.as_str()))
+            });
+            calls.dedup();
             if calls.is_empty() {
                 continue;
             }
             let _ = writeln!(out, "  {what}:");
             for call in calls.iter().take(SHOWN_CALLS) {
-                let _ = writeln!(out, "    {}", capped(&call.to_string(), CALL_CHARS));
+                let _ = writeln!(out, "    {}", capped(call, CALL_CHARS));
             }
         }
     }
     // What was not compared. A function no call of which was recorded has
-    // no entry above, or one with no call; of one that has calls, the
-    // counts above say what became of them.
+    // no entry above, or one with no call; one that has calls gave no
+    // value of the core on any of them (each went back to the original or
+    // could not be recorded), and the counts above say what became of
+    // them.
     let unchecked = listed(report, "unchecked_functions");
     if !unchecked.is_empty() {
         out.push_str("Functions no call of which was compared:\n");
-        for id in unchecked {
-            let calls = report["functions"][id]["calls"].as_u64().unwrap_or(0);
+        for id in unchecked.iter().take(SHOWN_NAMES) {
+            let calls = report["functions"][*id]["calls"].as_u64().unwrap_or(0);
             let why = if calls == 0 {
                 "no call of it was recorded in any case (changing its code cannot alter that)"
             } else {
-                "no call of it could be compared (its counts are above)"
+                "the core returned a value on none of its calls (its counts and `fallbacks` are above)"
             };
-            let _ = writeln!(out, "- `{id}`: {why}");
+            let _ = writeln!(out, "- `{}`: {why}", capped(id, NAME_CHARS));
+        }
+        if unchecked.len() > SHOWN_NAMES {
+            let _ = writeln!(out, "- ({} more functions)", unchecked.len() - SHOWN_NAMES);
         }
     }
     let unrecorded = listed(report, "unrecorded_cases");
     if !unrecorded.is_empty() {
-        let _ = writeln!(
+        let shown: Vec<String> = unrecorded
+            .iter()
+            .take(SHOWN_NAMES)
+            .map(|name| capped(name, NAME_CHARS))
+            .collect();
+        let _ = write!(
             out,
             "Cases whose calls could not be recorded: {}",
-            unrecorded.join(", ")
+            shown.join(", ")
         );
+        if unrecorded.len() > SHOWN_NAMES {
+            let _ = write!(out, " ({} more cases)", unrecorded.len() - SHOWN_NAMES);
+        }
+        out.push('\n');
     }
     out
 }
@@ -1226,11 +1447,21 @@ impl Scrub {
             .map(|base| spellings(&base))
             .unwrap_or_default();
         let mut named: Vec<(String, String)> = Vec::new();
-        for (path, name) in [
+        let mut places = vec![
             (options.out.as_path(), "<out>"),
             (options.project.as_path(), "<project>"),
             (target, "<target>"),
-        ] {
+        ];
+        // The recording folders: what stopped a run names them (a
+        // request the replay folder does not hold), and that text goes
+        // into the fill's report.
+        if let Some(dir) = &options.replay {
+            places.push((dir.as_path(), "<replay>"));
+        }
+        if let Some(dir) = &options.record_llm {
+            places.push((dir.as_path(), "<recording>"));
+        }
+        for (path, name) in places {
             for text in spellings(path) {
                 named.push((text, name.to_string()));
             }
@@ -1252,6 +1483,87 @@ impl Scrub {
     fn clean(&self, text: &str) -> String {
         without_thread_ids(&scrub(text, &self.temp, &self.named))
     }
+
+    /// Every string in `value` cleaned ([`Scrub::clean`]), the keys of
+    /// its maps too.
+    fn clean_strings(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.clean(text),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.clean_strings(v)),
+            Value::Object(map) => {
+                for (key, mut entry) in std::mem::take(map) {
+                    self.clean_strings(&mut entry);
+                    map.insert(self.clean(&key), entry);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What the comparison reported, as a feedback request shows it
+    /// ([`findings`]). The paths are taken out of the report's strings
+    /// first and the values are cut to length after. Cut first, a long
+    /// difference would end at another place on a machine whose paths
+    /// are longer, and a path cut in half would stay in the prompt; a
+    /// recording is keyed on the prompt (review of PR #179).
+    fn findings(&self, report: &Value) -> String {
+        let mut cleaned = report.clone();
+        self.clean_strings(&mut cleaned);
+        findings(&cleaned)
+    }
+
+    /// What a feedback request shows of a comparison that did not finish:
+    /// a signal (`signal`, as [`compare::calls_signal`] gives it) ended
+    /// the process that calls the core's functions with the recorded
+    /// calls, and `log` is what it wrote last. A recursion without an end
+    /// overflows the stack and takes the process with it; no panic is
+    /// caught then, and no report is written. The model is shown that
+    /// much, as it is shown a difference: a fill that just stopped here
+    /// would throw away the answers it paid for (security review of PR
+    /// #179). The paths are taken out of `log` before it is cut.
+    fn died(&self, signal: &str, log: Option<&str>) -> String {
+        let mut text = format!(
+            "The comparison did not finish: `{signal}` ended the process that calls the core's functions with the recorded calls, before it reported a call. That is the core's doing more often than not. A recursion that does not end, or one much deeper than the original's, overflows the stack, and the process ends with a signal (11 or 6) instead of a panic.\n"
+        );
+        if let Some(log) = log.map(str::trim).filter(|log| !log.is_empty()) {
+            text.push_str("What the process wrote last:\n");
+            text.push_str(&capped(&self.clean(log), MISMATCH_CHARS));
+            text.push('\n');
+        }
+        text
+    }
+
+    /// One compiler error as a compile fix request shows it: without
+    /// this machine's paths ([`Scrub::clean`]) and without the lines in
+    /// which rustc says where it wrote the full name of a long type.
+    /// That file's name holds a hash that changes from run to run, so a
+    /// request quoting it would never replay from its recording, and an
+    /// answer that leaves out a `collect()` is enough for such a line
+    /// (security review of PR #179). The model cannot read the file
+    /// anyway.
+    fn compile_error(&self, text: &str) -> String {
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| !names_long_type_file(line))
+            .collect();
+        let mut cleaned = self.clean(&kept.join("\n"));
+        if text.ends_with('\n') {
+            cleaned.push('\n');
+        }
+        cleaned
+    }
+}
+
+/// Whether `line` of a compiler message is one of rustc's two notes on a
+/// type too long to print: where the full name was written (a file named
+/// `<crate>-<hash>.long-type-<hash>.txt`), and the hint to print it with
+/// `--verbose`.
+fn names_long_type_file(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("= note:")
+        && (line.contains("the full name for the type has been written to")
+            || line.contains(".long-type-")
+            || line.contains("to print the full type name to the console"))
 }
 
 /// How a feedback request ended.
@@ -1266,8 +1578,9 @@ enum Round {
     Stopped,
 }
 
-/// Step 3's request: shows what the comparison reported and takes
-/// corrected functions.
+/// Step 3's request: shows what the comparison found (`found`, ready to
+/// show: [`Scrub::findings`], or [`Scrub::died`] when it did not finish)
+/// and takes corrected functions.
 #[allow(clippy::too_many_arguments)]
 fn feedback_round(
     job: &Job<'_>,
@@ -1275,11 +1588,11 @@ fn feedback_round(
     scrub: &Scrub,
     llm: &mut Llm<'_>,
     state: &mut State,
-    report: &Value,
+    found: &str,
     problems: &mut Vec<Problem>,
     last_prompt: &mut Option<String>,
 ) -> Result<Round, Error> {
-    let slots = model_slots(job.core);
+    let slots = model_slots(job);
     let rendered = core_crate::filled_library(job.core, &state.filled);
     let mut names: Vec<&str> = slots.iter().map(|s| s.module.as_str()).collect();
     names.dedup();
@@ -1291,14 +1604,7 @@ fn feedback_round(
             modules.push((module.name.clone(), code.clone()));
         }
     }
-    let text = prompt::feedback(
-        shown,
-        &state.filled,
-        &modules,
-        &slots,
-        &scrub.clean(&findings(report)),
-        problems,
-    );
+    let text = prompt::feedback(shown, &state.filled, &modules, &slots, found, problems);
     if last_prompt.as_deref() == Some(text.as_str()) {
         state.notes.push(
             "되먹임 요청이 바로 앞 요청과 같아 다시 묻지 않았습니다(코드와 비교 결과가 그대로입니다)"
@@ -1360,10 +1666,48 @@ struct Best {
     report: String,
 }
 
+/// Which state of the core the loop left in the folder (`core_left` in
+/// the fill's report).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CoreLeft {
+    /// The accepted core.
+    Accepted,
+    /// The best state that was compared, with its report.
+    Compared,
+    /// The last state that passed `cargo check`; none was compared.
+    Compiled,
+    /// The answers as received: none was compiled to the end.
+    Received,
+    /// The skeleton: no answer was taken.
+    #[default]
+    Skeleton,
+}
+
+impl CoreLeft {
+    /// The line the screen shows for a core that was not accepted.
+    fn on_screen(self) -> &'static str {
+        match self {
+            CoreLeft::Accepted => "core에는 수락한 본문이 있습니다",
+            CoreLeft::Compared => {
+                "core에는 비교한 상태 가운데 수락 조건에 가장 가까운 것을 그 비교 보고서와 함께 남겼습니다"
+            }
+            CoreLeft::Compiled => {
+                "core에는 cargo check를 통과한 마지막 상태를 남겼습니다(비교하지 못한 코드입니다)"
+            }
+            CoreLeft::Received => {
+                "core에는 받은 답을 그대로 남겼습니다(컴파일되는지 확인하지 못한 코드입니다)"
+            }
+            CoreLeft::Skeleton => "core는 뼈대 그대로입니다(받아들인 답이 없습니다)",
+        }
+    }
+}
+
 /// What the loop reached.
 #[derive(Default)]
 struct Outcome {
     accepted: bool,
+    left: CoreLeft,
     /// The verdict of the state left in the folder, when it was compared.
     verdict: Option<Verdict>,
     /// Why the loop ended without acceptance.
@@ -1375,9 +1719,35 @@ struct Outcome {
     hard: Option<Error>,
 }
 
+/// Makes what `state` says of each of `slots` fit the state left in the
+/// folder (`state.filled`): a body that is there has no failure, and one
+/// that is not has a reason. A try that failed on the way (an answer
+/// given up after the state that stays was compared, or before a fix
+/// wrote the body) used to stay next to the body as its failure, so the
+/// report said `written` and `failure` of one function (review of PR
+/// #179); it is a note now.
+fn settle_failures(slots: &[&Slot], state: &mut State) {
+    for slot in slots {
+        if state.filled.contains(&slot.id) {
+            if let Some(why) = state.failed.remove(&slot.id) {
+                state.notes.push(format!(
+                    "{}: 본문은 core에 남긴 상태에 들어 있습니다. 도중에 실패한 시도가 있었습니다: {why}",
+                    slot.id
+                ));
+            }
+        } else {
+            state
+                .failed
+                .entry(slot.id.clone())
+                .or_insert_with(|| "본문을 쓰지 못했습니다".to_string());
+        }
+    }
+}
+
 /// The whole loop: fill, compile, compare, feedback. Leaves in the
 /// folder the accepted core, or else the best compared one, or else the
-/// last one that compiled, or else the skeleton.
+/// last one that compiled, or else the answers as they were received, or
+/// else the skeleton ([`CoreLeft`]).
 fn drive(
     job: &Job<'_>,
     shown: &Shown<'_>,
@@ -1392,7 +1762,7 @@ fn drive(
     // The skeleton as written must pass on its own: an error there is
     // the rules', and no call is spent on it.
     if let Some(failure) = (job.check_core)(out, Some(target), job.isolation)? {
-        return Err(failure.error);
+        return Err(with_compile_errors(failure));
     }
     say!("cargo check: 뼈대 core와 bind를 확인했습니다");
     let mut compiled: Option<Filled> = None;
@@ -1428,51 +1798,98 @@ fn drive(
                 }
                 _ => {}
             }
-            let passed = compare::compare_partial(&PartialCompareOptions {
+            let compared = compare::compare_partial(&PartialCompareOptions {
                 sample: job.options.project.clone(),
                 partial: out.clone(),
                 json: false,
                 target_dir: Some(target.to_path_buf()),
                 no_sandbox: false,
-            })?;
-            let text = fs::read_to_string(&report_path).map_err(|e| {
-                Error::failed(format!(
-                    "비교 보고서를 읽지 못했습니다: {}: {e}",
-                    show_path(&report_path)
-                ))
-            })?;
-            let v = verdict(&text, passed, job.selected);
-            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if best
-                .as_ref()
-                .is_none_or(|b| v.distance < b.verdict.distance)
-            {
-                best = Some(Best {
-                    verdict: v.clone(),
-                    filled: state.filled.clone(),
-                    report: text,
-                });
-            }
-            if v.accepted() {
-                outcome.accepted = true;
-                outcome.verdict = Some(v);
-                outcome.report = Some(value);
-                return Ok(());
-            }
-            // Nothing the model wrote differs or failed. What is left (a
-            // chosen function no call of which was compared, a case whose
-            // calls were not recorded) is not the core's doing: no
-            // request is spent on it.
-            if v.only_uncompared() {
-                outcome.ended = Some(NOT_COMPARED.to_string());
-                return Ok(());
-            }
+            });
+            // What the next request shows, and why the fill ends when no
+            // request is left for it.
+            let (found, unmet) = match compared {
+                Ok(passed) => {
+                    let text = fs::read_to_string(&report_path).map_err(|e| {
+                        Error::failed(format!(
+                            "비교 보고서를 읽지 못했습니다: {}: {e}",
+                            show_path(&report_path)
+                        ))
+                    })?;
+                    let v = verdict(&text, passed, job.selected);
+                    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    let accepted = v.accepted();
+                    if accepted
+                        || best
+                            .as_ref()
+                            .is_none_or(|b| v.distance < b.verdict.distance)
+                    {
+                        best = Some(Best {
+                            verdict: v.clone(),
+                            filled: state.filled.clone(),
+                            report: text,
+                        });
+                    }
+                    if accepted {
+                        // The conditions are read from the comparison,
+                        // which sees what the cases reach. A body the
+                        // model was asked for and that is not there (a
+                        // helper only another input calls stays
+                        // `todo!()`) is not accepted with them, and the
+                        // requests for it are spent (review of PR #179).
+                        let missing = missing_bodies(job, &state.filled);
+                        if missing.is_empty() {
+                            outcome.accepted = true;
+                            outcome.left = CoreLeft::Accepted;
+                            outcome.verdict = Some(v);
+                            outcome.report = Some(value);
+                            return Ok(());
+                        }
+                        outcome.ended = Some(format!(
+                            "비교는 조건을 모두 채웠지만 본문이 빠진 항목이 {}개 있습니다: {}",
+                            missing.len(),
+                            some_names(&missing)
+                        ));
+                        return Ok(());
+                    }
+                    // Nothing the model wrote differs or failed. What is
+                    // left (a chosen function no call of which was
+                    // compared, a case whose calls were not recorded) is
+                    // not the core's doing: no request is spent on it.
+                    if v.only_uncompared() {
+                        outcome.ended = Some(NOT_COMPARED.to_string());
+                        return Ok(());
+                    }
+                    (
+                        scrub.findings(&value),
+                        format!(
+                            "되먹임 {}번 뒤에도 수락 조건을 채우지 못했습니다",
+                            limits.fix_rounds
+                        ),
+                    )
+                }
+                // A signal ended the process that calls the core: the
+                // model is shown that much, like a difference. Any other
+                // error of the comparison ends the fill.
+                Err(e) => {
+                    let Some(signal) = compare::calls_signal(&e) else {
+                        return Err(e);
+                    };
+                    let note = format!("채운 core로는 비교를 끝내지 못했습니다: {}", e.message());
+                    say!("{note}");
+                    state.notes.push(note);
+                    (
+                        scrub.died(signal, e.log()),
+                        format!(
+                            "{}. 되먹임 {}번 뒤에도 비교를 끝내지 못했습니다",
+                            e.message(),
+                            limits.fix_rounds
+                        ),
+                    )
+                }
+            };
             loop {
                 if state.feedback_rounds >= limits.fix_rounds {
-                    outcome.ended = Some(format!(
-                        "되먹임 {}번 뒤에도 수락 조건을 채우지 못했습니다",
-                        limits.fix_rounds
-                    ));
+                    outcome.ended = Some(unmet);
                     return Ok(());
                 }
                 match feedback_round(
@@ -1481,7 +1898,7 @@ fn drive(
                     scrub,
                     llm,
                     state,
-                    &value,
+                    &found,
                     &mut problems,
                     &mut last_prompt,
                 )? {
@@ -1502,13 +1919,29 @@ fn drive(
     })();
     let hard = stage.err();
     if !outcome.accepted {
-        // Leave the best state, and its own report with it.
-        let (keep, kept_report) = match best {
-            Some(best) => {
+        // Leave the best state, and its own report with it. With none
+        // compared, the last one that compiled; with none of those, the
+        // answers as they were received: they are paid for, and a rerun
+        // would ask for them again (review of PR #179).
+        let (keep, kept_report) = match (best, compiled) {
+            (Some(best), _) => {
+                outcome.left = CoreLeft::Compared;
                 outcome.verdict = Some(best.verdict);
                 (best.filled, Some(best.report))
             }
-            None => (compiled.unwrap_or_default(), None),
+            (None, Some(compiled)) => {
+                outcome.left = CoreLeft::Compiled;
+                (compiled, None)
+            }
+            (None, None) if nothing_filled(&state.filled) => (Filled::default(), None),
+            (None, None) => {
+                outcome.left = CoreLeft::Received;
+                state.notes.push(
+                    "컴파일도 비교도 끝내지 못해, 받은 답을 core에 그대로 남겼습니다(컴파일되는지 확인하지 못한 코드입니다)"
+                        .to_string(),
+                );
+                (state.filled.clone(), None)
+            }
         };
         let rendered = core_crate::filled_library(job.core, &keep);
         convert::write_crate(&out.join("core"), &rendered.files)?;
@@ -1526,17 +1959,9 @@ fn drive(
                 let _ = fs::remove_file(&report_path);
             }
         }
-        // What the report says of a function is about the state left.
-        for slot in model_slots(job.core) {
-            if !keep.contains(&slot.id) {
-                state
-                    .failed
-                    .entry(slot.id.clone())
-                    .or_insert_with(|| "본문을 쓰지 못했습니다".to_string());
-            }
-        }
         state.filled = keep;
     }
+    settle_failures(&model_slots(job), state);
     if let Some(e) = hard {
         outcome.ended = Some(e.message().to_string());
         outcome.hard = Some(e);
@@ -1662,6 +2087,7 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
         limits.max_calls,
     )
     .with_system(job.system);
+    let (asked, left_out) = asked_and_left_out(job);
     let shown = Shown {
         core: job.core,
         lang: job.lang,
@@ -1671,6 +2097,7 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
         boundary: &job.boundary,
         extra: &job.extra,
         classes: &job.classes,
+        left_out: &left_out,
     };
     let scrub = Scrub::new(job.options, &target);
     let mut state = State::default();
@@ -1680,8 +2107,8 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
     }
     let mut outcome = result?;
 
-    let functions: Vec<FunctionReport<'_>> = model_slots(job.core)
-        .into_iter()
+    let functions: Vec<FunctionReport<'_>> = asked
+        .iter()
         .map(|slot| FunctionReport {
             id: &slot.id,
             original: &slot.ts_name,
@@ -1698,6 +2125,14 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
             failure: state.failed.get(&slot.id).map(String::as_str),
         })
         .collect();
+    // What the model was asked for and is not in the core left in the
+    // folder, and what it was not asked for.
+    let missing: Vec<String> = asked
+        .iter()
+        .filter(|slot| !state.filled.contains(&slot.id))
+        .map(|slot| slot.id.clone())
+        .collect();
+    let not_asked: Vec<&str> = left_out.iter().map(|slot| slot.id.as_str()).collect();
     let mut reasons: Vec<String> = Vec::new();
     if !outcome.accepted {
         reasons.extend(outcome.ended.clone());
@@ -1706,15 +2141,18 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
             None => reasons.push("비교까지 가지 못했습니다".to_string()),
         }
     }
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "schema_version": FILL_REPORT_SCHEMA_VERSION,
         "lang": job.lang_id,
         "selected": job.selected,
         "bundle": job.bundle,
         "accepted": outcome.accepted,
+        "core_left": outcome.left,
         "conditions": outcome.verdict,
         "reasons": reasons,
         "functions": functions,
+        "missing": missing,
+        "not_asked": not_asked,
         "llm": LlmReport {
             model: &job.options.model,
             replay,
@@ -1728,6 +2166,12 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
         "notes": state.notes,
         "seconds": started.elapsed().as_secs_f64(),
     });
+    // The report is a file people pass on. What stopped a run can name
+    // the recording folder or the home folder (a request the replay
+    // folder does not hold), so the paths of this machine are taken out
+    // of every string of it, as out of a prompt (security review of PR
+    // #179). The screen keeps the paths as they are.
+    scrub.clean_strings(&mut report);
     let text = serde_json::to_string_pretty(&report)
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
     let path = out.join(FILL_REPORT_FILE);
@@ -1776,6 +2220,14 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
         note!("수락하지 않았습니다:");
         for reason in &reasons {
             note!("- {reason}");
+        }
+        note!("{}", outcome.left.on_screen());
+        if !missing.is_empty() {
+            note!(
+                "본문이 빠진 항목 {}개(core에 todo!()로 남았거나 없습니다): {}",
+                missing.len(),
+                some_names(&missing)
+            );
         }
     }
     Ok(outcome.accepted)
@@ -2140,8 +2592,10 @@ mod tests {
             json!([{"args": [1, 2], "expected": 3, "linked": 4}]);
         report["functions"]["m.py:f"]["core_failed_shown"] =
             json!([{"args": [9], "expected": 1, "rust": null, "kinds": ["panic"]}]);
-        report["functions"]["m.py:g"] =
-            json!({"calls": 2, "same": 0, "different": 0, "core_failed": 0, "unusable": 2});
+        report["functions"]["m.py:g"] = json!({
+            "calls": 2, "compared": 0, "same": 2, "different": 0, "core_failed": 0,
+            "fallbacks": {"type": 2},
+        });
         report["unchecked_functions"] = json!(["m.py:g"]);
         assert_eq!(
             findings(&report),
@@ -2159,9 +2613,10 @@ Functions, each call compared with the original (`expected` is what the original
     {\"args\":[1,2],\"expected\":3,\"linked\":4}
   calls that failed in the core:
     {\"args\":[9],\"expected\":1,\"rust\":null,\"kinds\":[\"panic\"]}
-- `m.py:g`: calls 2, same 0, different 0, core_failed 0, unusable 2
+- `m.py:g`: calls 2, compared 0, same 2, different 0, core_failed 0
+  fallbacks: {\"type\":2}
 Functions no call of which was compared:
-- `m.py:g`: no call of it could be compared (its counts are above)
+- `m.py:g`: the core returned a value on none of its calls (its counts and `fallbacks` are above)
 "
         );
     }
@@ -2254,10 +2709,10 @@ Functions no call of which was compared:
         assert!(
             text.ends_with(
                 "\
-- `m.py:g`: calls 3, same 0, different 0, core_failed 0, args_changed 0, unusable 3, original_differs 2
+- `m.py:g`: calls 3, compared 0, same 0, different 0, core_failed 0, args_changed 0, unusable 3, original_differs 2
 - `m.py:h`: calls 0, same 0, different 0, core_failed 0
 Functions no call of which was compared:
-- `m.py:g`: no call of it could be compared (its counts are above)
+- `m.py:g`: the core returned a value on none of its calls (its counts and `fallbacks` are above)
 - `m.py:h`: no call of it was recorded in any case (changing its code cannot alter that)
 - `m.py:k`: no call of it was recorded in any case (changing its code cannot alter that)
 Cases whose calls could not be recorded: b
@@ -2364,19 +2819,33 @@ Cases whose calls could not be recorded: b
         // No info file: not checked.
         check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap();
         write_recording_info(dir.path(), "python", &ids(&["m.py:g", "m.py:f"])).unwrap();
-        // The same selection in another order.
-        check_replay(dir.path(), "python", &ids(&["m.py:f", "m.py:g"])).unwrap();
+        // The selection as it was recorded, in its order.
+        check_replay(dir.path(), "python", &ids(&["m.py:g", "m.py:f"])).unwrap();
+        // The same functions in another order: the prompts follow the
+        // order, so the first request would find no recording.
+        let reordered =
+            check_replay(dir.path(), "python", &ids(&["m.py:f", "m.py:g"])).unwrap_err();
+        assert_eq!(reordered.kind(), crate::error::ErrorKind::Usage);
+        assert_eq!(
+            reordered.message(),
+            "이 녹화는 같은 함수를 다른 순서로 골라 만들었습니다(녹화: python m.py:g, m.py:f / 지금: python m.py:f, m.py:g). 프롬프트가 고른 순서를 따르므로 재생되지 않습니다. 녹화와 같은 순서로 고르세요"
+        );
         let other = check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap_err();
         assert_eq!(other.kind(), crate::error::ErrorKind::Usage);
-        assert!(
-            other
-                .message()
-                .contains("녹화: python m.py:f, m.py:g / 지금: python m.py:f"),
-            "{}",
-            other.message()
+        assert_eq!(
+            other.message(),
+            "이 녹화는 다른 선택으로 만들었습니다(녹화: python m.py:g, m.py:f / 지금: python m.py:f). 프롬프트가 달라 재생되지 않습니다. 녹화와 같은 함수를 고르세요"
         );
-        let lang = check_replay(dir.path(), "c", &ids(&["m.py:f", "m.py:g"])).unwrap_err();
+        // The same functions of another language are another selection.
+        let lang = check_replay(dir.path(), "c", &ids(&["m.py:g", "m.py:f"])).unwrap_err();
         assert_eq!(lang.kind(), crate::error::ErrorKind::Usage);
+        assert!(
+            lang.message().starts_with(
+                "이 녹화는 다른 선택으로 만들었습니다(녹화: python m.py:g, m.py:f / 지금: c m.py:g, m.py:f)"
+            ),
+            "{}",
+            lang.message()
+        );
         // A whole conversion's info file.
         fs::write(
             dir.path().join(RECORDING_INFO),
@@ -2395,5 +2864,545 @@ Cases whose calls could not be recorded: b
         fs::write(dir.path().join(RECORDING_INFO), "not json").unwrap();
         let broken = check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap_err();
         assert!(broken.message().contains("녹화 정보를 읽지 못했습니다"));
+    }
+
+    /// A recording folder can come from elsewhere, and what its info file
+    /// says is printed: an escape sequence in it must not reach the
+    /// terminal as one.
+    #[test]
+    fn what_a_recording_says_of_itself_is_shown_with_its_control_characters_escaped() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(RECORDING_INFO),
+            "{\"kind\": \"partial\", \"lang\": \"py\\u001b[2Jthon\", \"selected\": [\"m.py:\\u001b[1mf\"]}\n",
+        )
+        .unwrap();
+        let error = check_replay(dir.path(), "python", &["m.py:f".to_string()]).unwrap_err();
+        assert_eq!(error.kind(), crate::error::ErrorKind::Usage);
+        assert!(!error.message().contains('\u{1b}'), "{:?}", error.message());
+        assert!(
+            error
+                .message()
+                .contains("녹화: py\\u{1b}[2Jthon m.py:\\u{1b}[1mf / 지금: python m.py:f"),
+            "{:?}",
+            error.message()
+        );
+    }
+
+    /// A slot of module `m` as the skeleton holds one.
+    fn slot(name: &str, original: &str, kind: SlotKind, source: &str) -> Slot {
+        Slot {
+            id: format!("m::{name}"),
+            module: "m".to_string(),
+            ts_file: "m.py".to_string(),
+            owner: None,
+            name: name.to_string(),
+            ts_name: original.to_string(),
+            kind,
+            signature: None,
+            unmapped: None,
+            ts_source: source.to_string(),
+            writes_files: false,
+            file_modes: Vec::new(),
+            rule_body: None,
+            regex_helper: false,
+        }
+    }
+
+    fn module(name: &str, header: &str) -> RustModule {
+        RustModule {
+            name: name.to_string(),
+            ts_file: format!("{name}.py"),
+            header: header.to_string(),
+            has_init: false,
+        }
+    }
+
+    /// The ids [`unread_values`] gives for `slots` of the one module `m`.
+    fn unread(slots: &[Slot]) -> Vec<&str> {
+        unread_values(slots, &[module("m", "")], &[])
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn a_name_is_found_only_as_a_whole_name() {
+        assert!(has_name("return TABLE[x]", "TABLE"));
+        assert!(has_name("TABLE", "TABLE"));
+        assert!(has_name("m.TABLE.get(k)", "TABLE"));
+        // Part of a longer name is another name.
+        assert!(!has_name("return TABLES[x]", "TABLE"));
+        assert!(!has_name("return _TABLE[x]", "TABLE"));
+        assert!(!has_name("return TABLE2", "TABLE"));
+        assert!(!has_name("return $TABLE", "TABLE"));
+        assert!(!has_name("return 표TABLE", "TABLE"));
+        // The second place counts when the first is a longer name.
+        assert!(has_name("TABLES = TABLE", "TABLE"));
+        assert!(!has_name("", "TABLE"));
+        // A name that is not known counts as there.
+        assert!(has_name("anything", ""));
+    }
+
+    #[test]
+    fn a_module_value_no_function_of_the_core_reads_is_not_asked_for() {
+        let f = slot(
+            "f",
+            "f",
+            SlotKind::Function,
+            "def f(x):\n    return TABLE[x]\n",
+        );
+        let table = slot("table", "TABLE", SlotKind::Constant, "TABLE = build()\n");
+        let cache = slot("cache", "_CACHE", SlotKind::SharedConstant, "_CACHE = {}\n");
+        let key = slot("key", "K", SlotKind::Constant, "K = TypeVar(\"K\")\n");
+        assert_eq!(
+            unread(&[f.clone(), table.clone(), cache.clone(), key.clone()]),
+            ["m::cache", "m::key"]
+        );
+        // A function of the core that the rules wrote reads values too.
+        let mut ruled = slot(
+            "g",
+            "g",
+            SlotKind::Function,
+            "def g():\n    return len(_CACHE)\n",
+        );
+        ruled.rule_body = Some("{ 0 }".to_string());
+        assert_eq!(unread(&[f.clone(), ruled, cache.clone()]), [] as [&str; 0]);
+        // A longer name that only starts like the value does not read it.
+        let other = slot(
+            "h",
+            "h",
+            SlotKind::Function,
+            "def h():\n    return _CACHED\n",
+        );
+        assert_eq!(unread(&[other, cache.clone()]), ["m::cache"]);
+        // No function at all: every value is unread.
+        assert_eq!(unread(&[table, key]), ["m::key", "m::table"]);
+    }
+
+    #[test]
+    fn a_value_read_only_through_another_value_is_read_when_that_one_is() {
+        let f = slot(
+            "f",
+            "f",
+            SlotKind::Function,
+            "def f(x):\n    return TABLE[x]\n",
+        );
+        // `_SEED` comes before the value that names it: one pass in order
+        // would not find it.
+        let seed = slot("seed", "_SEED", SlotKind::Constant, "_SEED = make()\n");
+        let table = slot(
+            "table",
+            "TABLE",
+            SlotKind::Constant,
+            "TABLE = build(_SEED)\n",
+        );
+        assert_eq!(unread(&[f, seed.clone(), table.clone()]), [] as [&str; 0]);
+        // Without a function that reads `TABLE`, neither is read.
+        assert_eq!(unread(&[seed, table]), ["m::seed", "m::table"]);
+    }
+
+    #[test]
+    fn a_value_another_module_imports_or_the_shown_original_names_is_read() {
+        let limit = slot("limit", "Config.LIMIT", SlotKind::Constant, "LIMIT = 3\n");
+        let slots = [limit];
+        // Nothing names it.
+        assert_eq!(unread(&slots), ["m::limit"]);
+        // Another module imports it by its Rust name.
+        let imports = [
+            module("m", ""),
+            module("n", "use crate::m::{limit, other};\n"),
+        ];
+        assert!(unread_values(&slots, &imports, &[]).is_empty());
+        // A longer name, another module's item of that name, and the
+        // module's own header are no import of it.
+        let near = [
+            module("m", "use crate::m::limit;\n"),
+            module("n", "use crate::m::limits;\nuse crate::k::limit;\n"),
+        ];
+        assert_eq!(
+            unread_values(&slots, &near, &[])
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["m::limit"]
+        );
+        // The original's name is the part after the last dot, and the
+        // other parts of the original the model is shown count as readers.
+        let extra = [("Macros".to_string(), "#define MAX LIMIT\n".to_string())];
+        assert!(unread_values(&slots, &[module("m", "")], &extra).is_empty());
+        let not_it = [("Macros".to_string(), "#define MAX LIMITS\n".to_string())];
+        assert_eq!(
+            unread_values(&slots, &[module("m", "")], &not_it)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["m::limit"]
+        );
+        // A value whose original name is not known is never left out.
+        let unnamed = [slot("x", "", SlotKind::Constant, "")];
+        assert!(unread(&unnamed).is_empty());
+    }
+
+    #[test]
+    fn what_the_report_says_of_a_function_fits_the_state_left_in_the_folder() {
+        let f = slot("f", "f", SlotKind::Function, "");
+        let g = slot("g", "g", SlotKind::Function, "");
+        let h = slot("h", "h", SlotKind::Function, "");
+        let mut state = State::default();
+        state
+            .filled
+            .functions
+            .insert("m::f".to_string(), "pub fn f() {}".to_string());
+        state
+            .filled
+            .functions
+            .insert("m::h".to_string(), "pub fn h() {}".to_string());
+        // `f` is in the state that stays, and a later answer for it was
+        // given up; `g` is not there and has its reason; `h` is there and
+        // never failed.
+        state.failed.insert(
+            "m::f".to_string(),
+            "컴파일 오류가 재시도 뒤에도 남았습니다: error[E0308]: mismatched types".to_string(),
+        );
+        state.failed.insert(
+            "m::g".to_string(),
+            "받아들일 수 있는 본문을 받지 못했습니다: 응답에 이 함수가 없습니다".to_string(),
+        );
+        settle_failures(&[&f, &g, &h], &mut state);
+        assert_eq!(
+            state.failed,
+            BTreeMap::from([(
+                "m::g".to_string(),
+                "받아들일 수 있는 본문을 받지 못했습니다: 응답에 이 함수가 없습니다".to_string()
+            )])
+        );
+        assert_eq!(
+            state.notes,
+            [
+                "m::f: 본문은 core에 남긴 상태에 들어 있습니다. 도중에 실패한 시도가 있었습니다: 컴파일 오류가 재시도 뒤에도 남았습니다: error[E0308]: mismatched types"
+            ]
+        );
+        // A body that is missing without a reason gets one.
+        let mut state = State::default();
+        settle_failures(&[&f], &mut state);
+        assert_eq!(
+            state.failed,
+            BTreeMap::from([("m::f".to_string(), "본문을 쓰지 못했습니다".to_string())])
+        );
+        assert_eq!(state.notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_state_left_in_the_folder_has_a_name_in_the_report_and_a_line_on_the_screen() {
+        let names: Vec<Value> = [
+            CoreLeft::Accepted,
+            CoreLeft::Compared,
+            CoreLeft::Compiled,
+            CoreLeft::Received,
+            CoreLeft::Skeleton,
+        ]
+        .iter()
+        .map(|left| serde_json::to_value(left).unwrap())
+        .collect();
+        assert_eq!(
+            names,
+            ["accepted", "compared", "compiled", "received", "skeleton"]
+        );
+        assert_eq!(CoreLeft::default(), CoreLeft::Skeleton);
+        // What was not checked is said as plainly as what was.
+        assert_eq!(
+            CoreLeft::Received.on_screen(),
+            "core에는 받은 답을 그대로 남겼습니다(컴파일되는지 확인하지 못한 코드입니다)"
+        );
+        assert_eq!(
+            CoreLeft::Compiled.on_screen(),
+            "core에는 cargo check를 통과한 마지막 상태를 남겼습니다(비교하지 못한 코드입니다)"
+        );
+        assert_eq!(
+            CoreLeft::Skeleton.on_screen(),
+            "core는 뼈대 그대로입니다(받아들인 답이 없습니다)"
+        );
+    }
+
+    /// The paths a test's [`Scrub`] knows.
+    fn scrubber() -> Scrub {
+        Scrub {
+            temp: Vec::new(),
+            named: vec![
+                ("/home/somebody/work/out".to_string(), "<out>".to_string()),
+                ("/home/somebody/t".to_string(), "<target>".to_string()),
+            ],
+        }
+    }
+
+    #[test]
+    fn the_paths_are_taken_out_of_a_difference_before_it_is_cut() {
+        let mut report = clean();
+        report["cases"][1]["status"] = json!("fail");
+        report["passed"] = json!(1);
+        report["cases"][1]["mismatches"] = json!([format!(
+            "{} /home/somebody/work/out/core/src/a.rs:3 differs",
+            "x".repeat(1190)
+        )]);
+        let text = scrubber().findings(&report);
+        // Cut first, the 1200 characters end inside the path (`/home/som`),
+        // and what is left of it is no path that could be taken out.
+        assert!(!text.contains("/home/som"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "  - {} <out>/cor ...[cut: 20 more characters]\n",
+                "x".repeat(1190)
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_compile_error_is_shown_without_the_file_rustc_wrote_a_long_type_to() {
+        let scrub = scrubber();
+        let error = "\
+error[E0308]: mismatched types
+  --> src/textcore.rs:12:18: expected `i64`, found `Map<Iter<'_, String>, ...>`
+     |     let n: i64 = names.iter().map(|name| name.len());
+  = note: expected type `i64`
+  = note: the full name for the type has been written to '/home/somebody/t/release/deps/partial_core-0e5dd15592198776.long-type-3360942924589053710.txt'
+  = note: consider using `--verbose` to print the full type name to the console
+";
+        assert_eq!(
+            scrub.compile_error(error),
+            "\
+error[E0308]: mismatched types
+  --> src/textcore.rs:12:18: expected `i64`, found `Map<Iter<'_, String>, ...>`
+     |     let n: i64 = names.iter().map(|name| name.len());
+  = note: expected type `i64`
+"
+        );
+        // Two runs of one answer differ in the hash of that file's name
+        // and in nothing else: what is shown is the same.
+        let again = error.replace("3360942924589053710", "1122334455667788990");
+        assert_ne!(again, error);
+        assert_eq!(scrub.compile_error(&again), scrub.compile_error(error));
+        // Any other note stays, without this machine's paths.
+        assert_eq!(
+            scrub.compile_error("  = note: required by /home/somebody/t/x.rs\n"),
+            "  = note: required by <target>/x.rs\n"
+        );
+        // A line of the code that quotes such a name is no note of rustc's.
+        let code = "     |     let name = \"a.long-type-1.txt\";\n";
+        assert_eq!(scrub.compile_error(code), code);
+        // No line end is added to a text without one.
+        assert_eq!(scrub.compile_error("error: x"), "error: x");
+    }
+
+    #[test]
+    fn a_comparison_a_signal_ended_is_shown_with_what_the_process_wrote_last() {
+        let scrub = scrubber();
+        let said = scrub.died("signal 11", None);
+        assert_eq!(
+            said,
+            "The comparison did not finish: `signal 11` ended the process that calls the core's functions with the recorded calls, before it reported a call. That is the core's doing more often than not. A recursion that does not end, or one much deeper than the original's, overflows the stack, and the process ends with a signal (11 or 6) instead of a panic.\n"
+        );
+        // Nothing written is not shown as an empty log.
+        assert_eq!(scrub.died("signal 11", Some(" \n")), said);
+        // What it wrote: without this machine's paths, and cut after that.
+        let log = format!(
+            "thread 'main' (4242) has overflowed its stack at /home/somebody/work/out/core/src/m.rs\n{}",
+            "y".repeat(1200)
+        );
+        // The first line is 68 characters without the path, then its line
+        // end and 1131 of the 1200 `y`: 1200 in all, 69 cut.
+        assert_eq!(
+            scrub.died("signal 6", Some(&log)),
+            format!(
+                "{}What the process wrote last:\nthread 'main' (4242) has overflowed its stack at <out>/core/src/m.rs\n{} ...[cut: 69 more characters]\n",
+                said.replace("`signal 11`", "`signal 6`"),
+                "y".repeat(1131)
+            )
+        );
+    }
+
+    #[test]
+    fn a_skeleton_that_does_not_compile_shows_the_compiler_s_errors() {
+        let line = |n: usize| {
+            json!({"reason": "compiler-message", "message": {
+                "level": "error",
+                "message": format!("cannot find type `T{n}` in this scope"),
+                "code": {"code": "E0412"},
+                "spans": [{
+                    "file_name": "src/m.rs", "line_start": n, "column_start": 9,
+                    "is_primary": true, "label": "not found in this scope",
+                    "text": [{"text": format!("    pub x: T{n},")}],
+                }],
+                "children": [],
+            }})
+            .to_string()
+        };
+        let cargo = "error: could not compile `partial_core` (lib) due to 1 previous error";
+        let failure = |errors: usize| CheckFailure {
+            error: Error::failed("cargo check가 실패했습니다").with_log(cargo),
+            messages: (1..=errors)
+                .map(line)
+                .chain(["{\"reason\":\"build-finished\",\"success\":false}".to_string()])
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+        };
+        // One error: its text, then what cargo said itself.
+        let one = with_compile_errors(failure(1));
+        assert_eq!(one.message(), "cargo check가 실패했습니다");
+        assert_eq!(
+            one.log(),
+            Some(
+                "error[E0412]: cannot find type `T1` in this scope\n  --> src/m.rs:1:9: not found in this scope\n     |     pub x: T1,\nerror: could not compile `partial_core` (lib) due to 1 previous error"
+            )
+        );
+        // Five are shown whole; a sixth is counted.
+        let five = with_compile_errors(failure(5));
+        let log = five.log().unwrap();
+        assert!(log.contains("`T5`") && !log.contains("개 더"), "{log}");
+        let six = with_compile_errors(failure(6));
+        let log = six.log().unwrap();
+        assert!(log.contains("`T5`") && !log.contains("`T6`"), "{log}");
+        assert!(
+            log.contains("     |     pub x: T5,\n(컴파일 오류 1개 더)\nerror: could not compile"),
+            "{log}"
+        );
+        // No compiler error in the core's files: the error as it was.
+        let none = with_compile_errors(failure(0));
+        assert_eq!(none.log(), Some(cargo));
+    }
+
+    #[test]
+    fn a_call_shown_twice_is_shown_once_and_the_short_calls_come_first() {
+        let mut report = clean();
+        let long =
+            json!({"args": ["a much longer argument than the others"], "expected": 1, "linked": 2});
+        let short = json!({"args": [1], "expected": 1, "linked": 2});
+        let mid = json!({"args": [10, 20], "expected": 1, "linked": 2});
+        let other = json!({"args": [2], "expected": 1, "linked": 2});
+        report["functions"]["m.py:f"]["different"] = json!(6);
+        report["functions"]["m.py:f"]["shown"] = json!([long, short, short, mid, short, other]);
+        let text = findings(&report);
+        // Three different calls, the shortest first and equal lengths in
+        // the order of their text; the long one is the fourth and not
+        // shown.
+        assert!(
+            text.contains(
+                "  calls whose result differs from the original's:\n    {\"args\":[1],\"expected\":1,\"linked\":2}\n    {\"args\":[2],\"expected\":1,\"linked\":2}\n    {\"args\":[10,20],\"expected\":1,\"linked\":2}\n- `m.py:g`"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("{\"args\":[1],").count(), 1, "{text}");
+        assert!(!text.contains("a much longer argument"), "{text}");
+    }
+
+    #[test]
+    fn the_findings_cut_the_maps_and_the_lists_of_names_too() {
+        let reasons = |n: usize| -> Value {
+            Value::Object(
+                (0..n)
+                    .map(|i| (format!("reason{i:02}"), json!(1)))
+                    .collect(),
+            )
+        };
+        // Twelve entries are shown whole, a thirteenth is counted.
+        let mut report = clean();
+        report["fallback_reasons"] = reasons(12);
+        let text = findings(&report);
+        assert!(
+            text.contains("\"reason11\":1}\n") && !text.contains("more entries"),
+            "{text}"
+        );
+        report["fallback_reasons"] = reasons(13);
+        report["functions"]["m.py:f"]["fallbacks"] = reasons(14);
+        report["functions"]["m.py:f"]["core_failed_kinds"] = reasons(15);
+        report["cases"][1]["status"] = json!("fail");
+        report["cases"][1]["core_failed"] = reasons(16);
+        report["passed"] = json!(1);
+        let text = findings(&report);
+        assert!(
+            text.contains("by reason: {\"reason00\":1,")
+                && text.contains("\"reason11\":1} ...[cut: 1 more entries]\n"),
+            "{text}"
+        );
+        assert!(!text.contains("reason12"), "{text}");
+        assert!(text.contains("  fallbacks: {\"reason00\":1,"), "{text}");
+        assert!(
+            text.contains("\"reason11\":1} ...[cut: 2 more entries]\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  core_failed_kinds: {\"reason00\":1,"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"reason11\":1} ...[cut: 3 more entries]\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("by function and kind: {\"reason00\":1,")
+                && text.contains("\"reason11\":1} ...[cut: 4 more entries]\n"),
+            "{text}"
+        );
+        // A map of few entries and long keys is cut by its length.
+        let mut report = clean();
+        report["fallback_reasons"] = json!({"k".repeat(1300): 1});
+        let text = findings(&report);
+        assert!(
+            text.contains(&format!(
+                "by reason: {{\"{} ...[cut: 106 more characters]\n",
+                "k".repeat(1198)
+            )),
+            "{text}"
+        );
+        // Names: twelve functions and cases are listed, the rest counted,
+        // and a name of 201 characters is cut where one of 200 is not.
+        let mut report = clean();
+        let ids: Vec<String> = (0..13).map(|i| format!("m.py:f{i:02}")).collect();
+        report["unchecked_functions"] = json!(ids);
+        report["unrecorded_cases"] =
+            json!((0..14).map(|i| format!("case{i:02}")).collect::<Vec<_>>());
+        let text = findings(&report);
+        assert!(
+            text.contains("- `m.py:f11`: no call of it was recorded"),
+            "{text}"
+        );
+        assert!(!text.contains("m.py:f12"), "{text}");
+        assert!(text.contains("- (1 more functions)\n"), "{text}");
+        assert!(
+            text.ends_with("case10, case11 (2 more cases)\n") && !text.contains("case12"),
+            "{text}"
+        );
+        let mut report = clean();
+        report["unchecked_functions"] = json!(["f".repeat(200), "g".repeat(201)]);
+        report["unrecorded_cases"] = json!(["c".repeat(200), "d".repeat(201)]);
+        report["cases"][0]["name"] = json!("n".repeat(201));
+        report["cases"][0]["status"] = json!("fail");
+        report["passed"] = json!(1);
+        let text = findings(&report);
+        assert!(
+            text.contains(&format!("- `{}`: no call", "f".repeat(200))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "- `{} ...[cut: 1 more characters]`: no call",
+                "g".repeat(200)
+            )),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                "recorded: {}, {} ...[cut: 1 more characters]\n",
+                "c".repeat(200),
+                "d".repeat(200)
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "- case `{} ...[cut: 1 more characters]` (fail):\n",
+                "n".repeat(200)
+            )),
+            "{text}"
+        );
     }
 }

@@ -560,7 +560,7 @@ fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() 
     );
     assert!(run.accepted(), "{}", run.report());
 
-    // One request: the five functions of the one module.
+    // One request: the four functions of the one module.
     assert_eq!(run.requests.len(), 1);
     let request = &run.requests[0];
     assert_eq!(request.model, MODEL);
@@ -582,7 +582,6 @@ fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() 
         "def edit_distance(a: str, b: str) -> int:",
         "def near_pairs(names: list[str], max_distance: int)",
         "def group_pairs(count: int, pairs: list[tuple[int, int, int]])",
-        "_NORMALIZED = {}",
     ] {
         assert!(
             request.prompt.contains(shown),
@@ -590,18 +589,28 @@ fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() 
             request.prompt
         );
     }
-    for hidden in ["def fingerprint", "def sort_names", "def cached_normalize"] {
+    // `_NORMALIZED` is the cache of `cached_normalize`, which stays in
+    // Python: no function of the core reads it, so its original is not
+    // shown and it is not asked for (review of PR #179).
+    for hidden in [
+        "def fingerprint",
+        "def sort_names",
+        "def cached_normalize",
+        "_NORMALIZED = {}",
+        "free function `normalized`",
+    ] {
         assert!(
             !request.prompt.contains(hidden),
             "{hidden}:\n{}",
             request.prompt
         );
     }
-    // What it is asked, and how the boundary calls it.
+    // What it is asked, what it is told to leave alone, and how the
+    // boundary calls it.
     for asked in [
         "Write these functions of src/textcore.rs, converted from `textcore.py`:",
         "- `pub fn edit_distance(a: &str, b: &str) -> i64` (free function, Python `edit_distance`).",
-        "- free function `normalized` (Python `_NORMALIZED`): write the signature too;",
+        "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`). Do not write them and do not use them.\n\n",
         "- Python function `near_pairs` of `textcore.py` calls `partial_core::textcore::near_pairs`: `names`: `Vec<String>` by reference, `max_distance`: `i64` by value; the result is `Vec<(i64, i64, i64)>`, and an `Err` is raised in Python.",
     ] {
         assert!(
@@ -635,7 +644,6 @@ fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() 
     assert_eq!(
         ids,
         [
-            "textcore::normalized",
             "textcore::normalize",
             "textcore::edit_distance",
             "textcore::near_pairs",
@@ -646,10 +654,24 @@ fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() 
         assert_eq!(function["written"], true, "{function}");
         assert_eq!(function["asked"], 1, "{function}");
         assert_eq!(function["compile_fixes"], 0, "{function}");
+        assert_eq!(function["signature_by"], "rules", "{function}");
         assert!(function.get("failure").is_none(), "{function}");
     }
-    assert_eq!(functions[0]["signature_by"], "model");
-    assert_eq!(functions[1]["signature_by"], "rules");
+    // What is in the folder, what the model was asked for and is not
+    // there, and what it was not asked for.
+    assert_eq!(report["core_left"], "accepted");
+    assert_eq!(report["missing"], serde_json::json!([]));
+    assert_eq!(
+        report["not_asked"],
+        serde_json::json!(["textcore::normalized"])
+    );
+    let notes = report["notes"].as_array().unwrap();
+    assert!(
+        notes.contains(&serde_json::json!(
+            "core의 어떤 함수도 읽지 않는 모듈 값 1개는 모델에 묻지 않습니다(core에는 뼈대대로 남습니다): textcore::normalized"
+        )),
+        "{notes:?}"
+    );
     assert_eq!(report["llm"]["model"], MODEL);
     assert_eq!(report["llm"]["calls"], 1);
     assert_eq!(report["llm"]["replay"], false);
@@ -669,8 +691,10 @@ fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() 
         core.contains("fn list_slot(") && !core.contains("todo!()"),
         "{core}"
     );
+    // The value that was not asked for has no signature of the rules, so
+    // the core holds neither a function for it nor its thread-local.
     assert!(
-        core.contains("pub static NORMALIZED_STATE: std::cell::RefCell<IndexMap<String, String>>"),
+        !core.contains("fn normalized(") && !core.contains("NORMALIZED_STATE"),
         "{core}"
     );
 
@@ -1035,7 +1059,7 @@ fn a_refused_answer_and_a_compile_error_are_asked_again() {
     assert_eq!(run.purposes(), ["fill", "fill", "compile_fix"]);
     assert_no_local_text(&run.requests, &[dir.path()]);
 
-    // The refused answer: nothing of it was kept, so all five functions
+    // The refused answer: nothing of it was kept, so all four functions
     // are asked again, with the reason.
     let again = &run.requests[1].prompt;
     assert!(
@@ -1239,15 +1263,30 @@ fn a_call_cap_a_rate_limit_and_a_missing_recording_stop_the_fill() {
     assert_eq!(report["speed"], Value::Null);
     // A request the limit held back asked for nothing.
     let functions = report["functions"].as_array().unwrap();
-    assert_eq!(functions.len(), 5);
+    assert_eq!(functions.len(), 4);
     for function in functions {
         assert_eq!(function["asked"], 0, "{function}");
         assert_eq!(function["written"], false, "{function}");
         assert_eq!(function["failure"], "본문을 쓰지 못했습니다", "{function}");
     }
-    // The skeleton is left as it was written.
+    // The skeleton is left as it was written, and the report names what
+    // has no body.
     assert!(capped.core().contains("todo!()"));
     assert!(!capped.out.join("rustport-partial-report.json").exists());
+    assert_eq!(report["core_left"], "skeleton");
+    assert_eq!(
+        report["missing"],
+        serde_json::json!([
+            "textcore::normalize",
+            "textcore::edit_distance",
+            "textcore::near_pairs",
+            "textcore::group_pairs"
+        ])
+    );
+    assert_eq!(
+        report["not_asked"],
+        serde_json::json!(["textcore::normalized"])
+    );
 
     let limited = fill(
         &project,
@@ -1268,6 +1307,7 @@ fn a_call_cap_a_rate_limit_and_a_missing_recording_stop_the_fill() {
         "{stopped}"
     );
     assert!(limited.core().contains("todo!()"));
+    assert_eq!(report["core_left"], "skeleton");
 
     // The command with an empty replay folder: the request is kept as
     // `<key>.missed.json` and no model is asked.
@@ -1297,12 +1337,360 @@ fn a_call_cap_a_rate_limit_and_a_missing_recording_stop_the_fill() {
         .collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(kept[0].ends_with(".missed.json"), "{kept:?}");
+    // The screen says what is in the folder and what has no body.
+    let screen = stderr_text(&out);
+    for line in [
+        "수락하지 않았습니다:",
+        "core는 뼈대 그대로입니다(받아들인 답이 없습니다)",
+        "본문이 빠진 항목 4개(core에 todo!()로 남았거나 없습니다): textcore::normalize, textcore::edit_distance, textcore::near_pairs, textcore::group_pairs",
+    ] {
+        assert!(screen.contains(line), "{line}:\n{screen}");
+    }
     let report: Value = serde_json::from_str(
         &fs::read_to_string(out_dir.join("rustport-partial-fill.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(report["accepted"], false);
     assert_eq!(report["llm"]["replay"], true);
+    assert_eq!(report["core_left"], "skeleton");
+}
+
+/// The fill's report is a file people pass on. What stopped a replay
+/// names the recording folder and the request kept in it, and that text
+/// is in the report three times (what stopped the run, the reasons, the
+/// call's own error): with the folder as `<replay>`, and no path of this
+/// machine (security review of PR #179). The screen keeps the path.
+#[test]
+fn the_report_of_a_replay_that_stopped_names_no_path_of_this_machine() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let empty = dir.path().join("empty-recording");
+    fs::create_dir(&empty).unwrap();
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", SELECTION, "--model", MODEL, "--replay"])
+        .arg(&empty)
+        .arg("--target-dir")
+        .arg(target())
+        .arg("--out")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let screen = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{screen}");
+    let text = fs::read_to_string(out_dir.join("rustport-partial-fill.json")).unwrap();
+    assert_clean(&text, &local_texts(&[dir.path()]));
+    let report: Value = serde_json::from_str(&text).unwrap();
+    let stopped = report["llm"]["stopped"].as_str().unwrap();
+    assert!(
+        stopped.contains("녹화된 응답이 없습니다: <replay>/")
+            && stopped.contains("요청을 남겼습니다: <replay>/")
+            && stopped.contains(".missed.json"),
+        "{stopped}"
+    );
+    assert_eq!(report["reasons"][0], stopped);
+    let error = report["llm"]["log"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("녹화된 응답이 없습니다: <replay>/"),
+        "{error}"
+    );
+    // The person at the screen is told where the request was kept.
+    let kept = empty.display().to_string();
+    assert!(screen.contains(&kept), "{kept}:\n{screen}");
+}
+
+/// The answers a run got before it stopped are paid for. When a rate
+/// limit ends it before the first comparison they stay in the core as
+/// they were received, and the report says that this code was not
+/// compiled to the end. They used to go back to `todo!()`, and a rerun
+/// asked for all of them again (review of PR #179).
+#[test]
+fn the_answers_received_before_a_stop_stay_in_the_core() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    // Does not compile, inside `near_pairs`; the request for the fix is
+    // what the rate limit answers.
+    let broken = with(
+        &dupfind_answer(),
+        "let mut pairs = Vec::new();",
+        "let mut pairs: Vec<(i64, i64, i64)> = \"none\";",
+    );
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        vec![
+            Ok(block(&broken)),
+            Err("API Error: 429 Too Many Requests".into()),
+        ],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(!run.accepted(), "{}", run.report());
+    assert_eq!(run.requests.len(), 2, "a rate limit is not retried");
+    assert_eq!(run.purposes(), ["fill", "compile_fix"]);
+    // The four bodies are in the core, the one that does not compile too.
+    let core = run.core();
+    assert!(
+        core.contains("let mut pairs: Vec<(i64, i64, i64)> = \"none\";")
+            && core.contains("let cost = if ca == cb { 0 } else { 1 };")
+            && !core.contains("todo!()"),
+        "{core}"
+    );
+    let report = run.report();
+    assert_eq!(report["accepted"], false);
+    assert_eq!(report["core_left"], "received");
+    assert_eq!(report["missing"], serde_json::json!([]));
+    assert_eq!(report["conditions"], Value::Null);
+    let functions = report["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 4);
+    for function in functions {
+        assert_eq!(function["written"], true, "{function}");
+        assert!(function.get("failure").is_none(), "{function}");
+    }
+    let notes = report["notes"].as_array().unwrap();
+    assert!(
+        notes.contains(&serde_json::json!(
+            "컴파일도 비교도 끝내지 못해, 받은 답을 core에 그대로 남겼습니다(컴파일되는지 확인하지 못한 코드입니다)"
+        )),
+        "{notes:?}"
+    );
+    let reasons: Vec<&str> = report["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert!(
+        reasons[0].starts_with("사용 한도 오류(429)로 멈췄습니다"),
+        "{reasons:?}"
+    );
+    assert_eq!(reasons[1], "비교까지 가지 못했습니다");
+    // No comparison ran: no report of one is left next to this core.
+    assert!(!run.out.join("rustport-partial-report.json").exists());
+}
+
+/// A body the model was asked for and never gave is not accepted, even
+/// when the comparison holds every condition: the cases of this copy
+/// reach `near_pairs` and `group_pairs` with no names, so nothing calls
+/// `normalize`, and a core in which it is still `todo!()` compares the
+/// same as a whole one. Such a core used to be accepted without a word
+/// (review of PR #179). The screen and the report name what is missing.
+#[test]
+fn a_core_with_a_body_missing_is_not_accepted_and_says_which() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    for entry in fs::read_dir(project.join("cases")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "empty-file" {
+            fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+    // `edit_distance` is left out of the selection: no call of it is
+    // made in this case, and a chosen function nothing calls is refused
+    // for that alone. The bundle still holds it and `normalize`.
+    let selection = "textcore.py:near_pairs,textcore.py:group_pairs";
+    let answer = dupfind_answer();
+    let normalize = function_of(&answer, "normalize");
+    let without = with(&answer, &normalize, "");
+    let recording = dir.path().join("recording");
+    let run = fill_of(
+        selection,
+        &project,
+        &dir.path().join("out"),
+        // The second answer holds no function either; a third request
+        // would be the second one again and is not sent.
+        vec![
+            Ok(block(&without)),
+            Ok(block("// normalize is not needed.\n")),
+        ],
+        DEFAULT_LIMITS,
+        Some(&recording),
+    );
+    assert!(!run.accepted(), "{}", run.report());
+    assert_eq!(run.purposes(), ["fill", "fill"]);
+    let again = &run.requests[1].prompt;
+    assert!(
+        again.contains("- textcore::normalize: 응답에 이 함수가 없습니다"),
+        "{again}"
+    );
+
+    // The comparison itself holds every condition.
+    let compared = run.json("rustport-partial-report.json");
+    assert_eq!(compared["passed"], 1, "{compared}");
+    assert_eq!(compared["unchecked_functions"], serde_json::json!([]));
+    let report = run.report();
+    for condition in [
+        "compare_passed",
+        "cases_same",
+        "functions_same",
+        "core_failures_none",
+        "all_compared",
+    ] {
+        assert_eq!(report["conditions"][condition], true, "{condition}");
+    }
+    assert_eq!(report["accepted"], false);
+    assert_eq!(
+        report["reasons"],
+        serde_json::json!([
+            "비교는 조건을 모두 채웠지만 본문이 빠진 항목이 1개 있습니다: textcore::normalize"
+        ])
+    );
+    assert_eq!(
+        report["missing"],
+        serde_json::json!(["textcore::normalize"])
+    );
+    assert_eq!(report["core_left"], "compared");
+    let normalize_entry = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "textcore::normalize")
+        .unwrap();
+    assert_eq!(normalize_entry["written"], false, "{normalize_entry}");
+    assert_eq!(normalize_entry["asked"], 2, "{normalize_entry}");
+    assert_eq!(
+        normalize_entry["failure"],
+        "받아들일 수 있는 본문을 받지 못했습니다: 응답에 이 함수가 없습니다",
+        "{normalize_entry}"
+    );
+    // The other bodies stay, next to the one that is still the skeleton's.
+    let core = run.core();
+    assert!(
+        core.contains("fn list_slot(") && core.contains("todo!()"),
+        "{core}"
+    );
+
+    // The command says it too, and ends with 1.
+    let out_dir = dir.path().join("out-replayed");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", selection, "--model", MODEL, "--replay"])
+        .arg(&recording)
+        .arg("--target-dir")
+        .arg(target())
+        .arg("--out")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let screen = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{}{screen}", stdout_text(&out));
+    for line in [
+        "수락하지 않았습니다:",
+        "- 비교는 조건을 모두 채웠지만 본문이 빠진 항목이 1개 있습니다: textcore::normalize",
+        "core에는 비교한 상태 가운데 수락 조건에 가장 가까운 것을 그 비교 보고서와 함께 남겼습니다",
+        "본문이 빠진 항목 1개(core에 todo!()로 남았거나 없습니다): textcore::normalize",
+    ] {
+        assert!(screen.contains(line), "{line}:\n{screen}");
+    }
+    assert!(!stdout_text(&out).contains("수락했습니다"));
+}
+
+/// A compile error over a type too long to print: rustc writes the full
+/// name to a file and names that file in a note, and the file's name
+/// holds a hash that differs from run to run. The request for the fix
+/// shows the error without that note, or its recording would never
+/// replay (security review of PR #179: an answer that leaves out a
+/// `collect()` is enough).
+#[test]
+fn a_compile_error_over_a_long_type_is_asked_about_without_the_file_rustc_names() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    // An iterator chain where a list is expected, inside `near_pairs`.
+    let broken = with(
+        &dupfind_answer(),
+        "let mut pairs = Vec::new();",
+        "let mut pairs: Vec<(i64, i64, i64)> = keys.iter().zip(lengths.iter()).enumerate().filter(|(i, _)| *i > 0).map(|(i, (key, length))| (i as i64, *length, key.len() as i64)).skip(1).step_by(2).take(100).chain(std::iter::empty()).peekable();",
+    );
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        // The script ends after the first answer: the fix is asked for
+        // and not answered.
+        vec![Ok(block(&broken))],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(!run.accepted(), "{}", run.report());
+    assert_eq!(run.purposes(), ["fill", "compile_fix"]);
+    assert_no_local_text(&run.requests, &[dir.path()]);
+    let fix = &run.requests[1].prompt;
+    assert!(
+        fix.contains(
+            "`cargo check` reports these errors:\n\nIn `textcore::near_pairs`:\nerror[E0308]"
+        ),
+        "{fix}"
+    );
+    for gone in ["long-type", "has been written to", "--verbose"] {
+        assert!(!fix.contains(gone), "{gone}:\n{fix}");
+    }
+}
+
+/// A core that takes the comparison's process down. An `edit_distance`
+/// whose recursion does not end overflows the stack, and a signal ends
+/// the process before it reports a call; no panic is caught. The model
+/// is shown that much and asked again, like after a difference: the fill
+/// used to end there with the answers thrown away (security review of PR
+/// #179).
+#[test]
+fn a_core_that_ends_the_comparison_with_a_signal_is_asked_again() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let answer = dupfind_answer();
+    let right = function_of(&answer, "edit_distance");
+    // A helper that calls itself twice, so the compiler cannot turn the
+    // recursion into a loop, and whose end no run reaches.
+    let endless = "fn sink(depth: u64, text: &str) -> i64 {\n    if depth == u64::MAX {\n        return 0;\n    }\n    let left = sink(depth + 1, text);\n    let right = sink(depth + 2, text);\n    left + right + text.len() as i64\n}\n\npub fn edit_distance(a: &str, b: &str) -> i64 {\n    sink(0, a) + b.len() as i64\n}\n";
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        vec![
+            Ok(block(&with(&answer, &right, endless))),
+            Ok(block(&right)),
+        ],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.purposes(), ["fill", "feedback"]);
+    assert_no_local_text(&run.requests, &[dir.path()]);
+    let feedback = &run.requests[1].prompt;
+    for shown in [
+        "    sink(0, a) + b.len() as i64",
+        "It reports:\n\nThe comparison did not finish: `signal ",
+        "` ended the process that calls the core's functions with the recorded calls, before it reported a call.",
+        "Find the functions that cause these differences",
+    ] {
+        assert!(feedback.contains(shown), "{shown}:\n{feedback}");
+    }
+    let report = run.report();
+    assert_eq!(report["llm"]["calls"], 2);
+    assert_eq!(report["core_left"], "accepted");
+    let notes = report["notes"].to_string();
+    assert!(
+        notes.contains(
+            "채운 core로는 비교를 끝내지 못했습니다: 함수 대조가 실패했습니다(종료 코드 signal "
+        ),
+        "{notes}"
+    );
+    // The corrected function took the place of the one that fell.
+    let core = run.core();
+    assert!(
+        core.contains("let cost = if ca == cb { 0 } else { 1 };") && !core.contains("sink(0, a)"),
+        "{core}"
+    );
 }
 
 /// What a fill refuses before it writes anything or starts a program.
@@ -1379,31 +1767,42 @@ fn a_fill_is_refused_before_anything_is_written() {
     assert!(!fresh.exists(), "{fresh:?}");
 }
 
+/// What `convert --partial --replay` says of a recording folder whose
+/// recording info is `info`, for dupfind and [`SELECTION`] in the folder
+/// `dir`. The command must refuse the folder: it ends with 2 and writes
+/// no output folder.
+fn refused_replay(dir: &Path, info: &str) -> String {
+    let project = dir.join("dupfind");
+    if !project.exists() {
+        copy_sample("samples/python/dupfind", &project);
+    }
+    let out_dir = dir.join("out");
+    let recording = dir.join("recording");
+    write(&recording.join("rustport-recording.json"), info);
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", SELECTION, "--model", MODEL, "--replay"])
+        .arg(&recording)
+        .arg("--target-dir")
+        .arg(target())
+        .arg("--out")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(!out_dir.exists(), "a refused replay wrote {out_dir:?}");
+    stderr_text(&out)
+}
+
 /// A replay folder made for something else is refused before the folder
-/// is written: a whole conversion's recording, and another selection's.
+/// is written: a whole conversion's recording, another selection's, and
+/// the same selection's in another order.
 #[test]
 fn a_recording_of_something_else_is_not_replayed() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("dupfind");
-    copy_sample("samples/python/dupfind", &project);
-    let out_dir = dir.path().join("out");
-    let replay = |info: &str| -> String {
-        let recording = dir.path().join("recording");
-        write(&recording.join("rustport-recording.json"), info);
-        let out = rustport()
-            .arg("convert")
-            .arg(&project)
-            .args(["--partial", SELECTION, "--model", MODEL, "--replay"])
-            .arg(&recording)
-            .arg("--out")
-            .arg(&out_dir)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
-        assert!(!out_dir.exists(), "a refused replay wrote {out_dir:?}");
-        stderr_text(&out)
-    };
+    let replay = |info: &str| refused_replay(dir.path(), info);
     let text = replay("{\"frontend\": \"python 3.13\"}\n");
     assert!(
         text.contains("부분 변환(convert --partial)의 녹화가 아닙니다"),
@@ -1415,6 +1814,36 @@ fn a_recording_of_something_else_is_not_replayed() {
     assert!(
         text.contains("다른 선택으로 만들었습니다")
             && text.contains("녹화: python textcore.py:fingerprint"),
+        "{text}"
+    );
+    // The same functions in another order: the requests follow the order
+    // of the selection, so no answer of the recording would be found
+    // (review of PR #179).
+    let text = replay(
+        "{\"kind\": \"partial\", \"lang\": \"python\", \"selected\": [\"textcore.py:edit_distance\", \"textcore.py:near_pairs\", \"textcore.py:group_pairs\"]}\n",
+    );
+    assert!(
+        text.contains("같은 함수를 다른 순서로 골라 만들었습니다(녹화: python textcore.py:edit_distance, textcore.py:near_pairs, textcore.py:group_pairs / 지금: python textcore.py:near_pairs, textcore.py:edit_distance, textcore.py:group_pairs)")
+            && text.contains("녹화와 같은 순서로 고르세요"),
+        "{text}"
+    );
+}
+
+/// What a recording says of itself reaches the screen with its control
+/// characters escaped: a forged recording folder cannot write an escape
+/// sequence to the terminal. The language used to be printed as it was
+/// (security review of PR #179).
+#[test]
+fn what_a_forged_recording_says_of_itself_reaches_the_screen_escaped() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let text = refused_replay(
+        dir.path(),
+        "{\"kind\": \"partial\", \"lang\": \"py\\u001b[2Jthon\", \"selected\": [\"textcore.py:\\u001b[1mfingerprint\"]}\n",
+    );
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert!(
+        text.contains("녹화: py\\u{1b}[2Jthon textcore.py:\\u{1b}[1mfingerprint"),
         "{text}"
     );
 }

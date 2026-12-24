@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::convert::{self, ConvertOptions};
 use crate::error::Error;
+use crate::frontend_c::SIGNED_CHAR;
 use crate::lang::Lang;
 use crate::partial::bind_py::CORE_LIB;
 use crate::partial::c::facts::{CFacts, CFunction};
@@ -375,7 +376,7 @@ pub fn convert_partial(
     say!("cargo check: core와 bind를 확인했습니다");
     if sample.is_some() {
         say!(
-            "연결된 복사본({})은 원본 빌드 명령 뒤에 {LINK_FILE}, 빌드한 {}과 시스템 라이브러리를 더해 빌드합니다(compare --partial이 그렇게 합니다)",
+            "연결된 복사본({})은 원본 빌드 명령에 {SIGNED_CHAR}를 주고, 뒤에 {LINK_FILE}, 빌드한 {}과 시스템 라이브러리를 더해 빌드합니다(compare --partial이 그렇게 합니다)",
             show_path(&out.join("c")),
             bind::LIBRARY
         );

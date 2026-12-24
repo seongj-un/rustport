@@ -246,6 +246,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         thrown: String::new(),
         impl_generics: BTreeMap::new(),
         python: None,
+        script: None,
         c: None,
         go: Some(GoEntry {
             module: entry,
@@ -256,6 +257,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         mode_caps: super::mode_caps(program),
         mode_caps_widened: Vec::new(),
         classes: BTreeMap::new(),
+        recursion_limit: String::new(),
     }
 }
 
