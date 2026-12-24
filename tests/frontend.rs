@@ -2051,6 +2051,12 @@ fn static_fields_of_subclasses_and_error_getters_are_listed_where_they_run() {
 class NotFound extends AppError {}
 class Alone { static n = 0; static bump() { this.n += 1; } }
 ";
+    let total = "class Total {
+  static n = 0;
+  static set all(n: number) { this.n = n; }
+}
+class Sub extends Total {}
+";
     let coded = "class Coded extends Error {
   code = 1;
   get name() { return `E${this.code}`; }
@@ -2069,6 +2075,20 @@ class Tag { get name() { return \"tag\"; } }
         // `this` is the class the method is called on.
         (app, "NotFound.twice();\n", vec![(4, SUBCLASS)], vec![]),
         (app, "AppError.twice();\nAlone.bump();\n", vec![], vec![4]),
+        (
+            app,
+            "class Low extends AppError { static go() { this.bump(); } static own() {} }\nLow.go();\n",
+            vec![(4, SUBCLASS)],
+            vec![],
+        ),
+        (
+            app,
+            "class Low extends AppError { static go() { this.bump(); } static own() {} }\nLow.own();\n",
+            vec![],
+            vec![4],
+        ),
+        (total, "Sub.all = 5;\n", vec![(3, SUBCLASS)], vec![]),
+        (total, "Total.all = 5;\n", vec![], vec![3]),
         (
             app,
             "function unused() { NotFound.count = 5; }\n",

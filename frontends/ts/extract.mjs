@@ -1457,8 +1457,9 @@ function scanUnit(body, params, unit) {
     // Where (`at`) it changes, passes or calls a method on what a function
     // gave it (`v`, as `value` has it).
     givenUses: [],
-    // The project classes it names, the static methods it calls on a class
-    // below their own, and the static fields it may give such a class.
+    // The project classes it names, the static methods and accessors it runs
+    // on a class below their own, and the static fields it may give such a
+    // class.
     classes: new Set(), subclassCalls: new Set(), staticSets: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
@@ -1646,9 +1647,17 @@ function scanUnit(body, params, unit) {
   };
   // Reading `box.size` or assigning to it runs the getter or the setter
   // (issue #156), as a call does; `const { size } = box` runs the getter.
-  const runsAccessor = (symbol, kind, caught, on) => {
+  // `decl`, of `on`, may be static and run with `this` a class below its own.
+  const mayRunBelow = (on, decl) => {
+    if (!hasModifier(decl, ts.SyntaxKind.StaticKeyword)) return;
+    const cls = on.kind === ts.SyntaxKind.ThisKeyword ? ts.findAncestor(on, ts.isClassLike)
+      : ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
+    if (on.kind === ts.SyntaxKind.SuperKeyword || (cls !== undefined && ts.isClassLike(cls) && cls !== decl.parent)) facts.subclassCalls.add(decl);
+  };
+  const runsAccessor = (symbol, kind, caught, on, through) => {
     for (const decl of symbol?.declarations ?? []) {
       if (decl.kind !== kind || !units.has(decl)) continue;
+      if (through !== undefined) mayRunBelow(bare(through), decl);
       facts.calls.add(decl);
       if (!caught) facts.callees.add(decl);
       calledOn(on, decl);
@@ -1774,9 +1783,7 @@ function scanUnit(body, params, unit) {
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
           const on = bare(node.expression.expression);
           calledOn(value(on), decl);
-          const cls = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
-          if (hasModifier(decl, ts.SyntaxKind.StaticKeyword) && (on.kind === ts.SyntaxKind.SuperKeyword
-            || (cls !== undefined && ts.isClassDeclaration(cls) && cls !== decl.parent))) facts.subclassCalls.add(decl);
+          mayRunBelow(on, decl);
         }
         // Passed where the callee changes its parameter (worked out below).
         (node.arguments ?? []).forEach((argument, index) => {
