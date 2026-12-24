@@ -1995,6 +1995,53 @@ fn functions_seen_to_stay_are_refused_where_what_they_use_changes_later() {
     assert_eq!(found, expected);
 }
 
+/// Top-level variables and destructured names (issue #155) are read where they
+/// are at every call of a function that names them. A function that was given
+/// one holds a copy.
+const OVER_TOP_LEVEL_NAMES: &str = r#"interface Store { items: string[]; n: number }
+type Job = () => string;
+const shown: Job[] = [];
+function keep(store: Store): void { shown.push(() => store.items.join(",")); }
+function made(): { left: Store; right: Store; list: Store[] } {
+  return { left: { items: ["l"], n: 0 }, right: { items: ["r"], n: 0 }, list: [{ items: ["x"], n: 0 }] };
+}
+function add(store: Store): void { store.items.push("add"); }
+
+let total = 0;
+let name = "a";
+let current: Store = { items: ["c"], n: 0 };
+let later: Store = { items: ["d"], n: 0 };
+var old: Store = { items: ["o"], n: 0 };
+const { left, right, list: [first] } = made();
+const { left: still } = made();
+let handler: (s: string) => string = (s) => s + "1";
+
+// What a callback names at the top of a module is read there at every call.
+shown.push(() => { total += 1; return `${total} ${name} ${current.items.length} ${left.n} ${handler("h")}`; });
+keep(current); // refused
+keep(later);
+keep(old); // refused
+keep(left); // refused
+keep(right); // refused
+keep(first); // refused
+keep(still);
+name = "b";
+current.items.push("e");
+later = { items: ["new"], n: 1 };
+function change(): void { old.items.push("p"); right.n += 1; first.items = []; }
+add(left);
+handler = (s) => { if (s === "") throw new Error("empty"); return s + "2"; };
+change();
+console.log(shown.map((f) => f()).join(" | "), later.n);
+"#;
+
+#[test]
+fn kept_functions_read_top_level_variables_and_hold_what_they_were_given() {
+    let (found, expected) = refused_lines(OVER_TOP_LEVEL_NAMES);
+    assert_eq!(expected.len(), 5);
+    assert_eq!(found, expected);
+}
+
 /// Functions over what changes that are called and done with, or given to a
 /// library function that says nothing about them.
 const ONLY_CALLED: &str = r#"interface Todo { text: string; done: boolean }
