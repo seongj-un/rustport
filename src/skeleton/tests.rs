@@ -2629,6 +2629,42 @@ fn auto_counts_from_the_largest_value_so_far() {
     assert!(!past.contains("fn value("), "{past}");
 }
 
+/// Issue #201: only a call of `auto` counts on; what a function whose name
+/// ends like it gives is not known, and the enum has no `value()` then.
+#[test]
+fn only_a_call_of_auto_is_auto() {
+    let code = |source: &str| {
+        let item = serde_json::json!({"item": "enum", "name": "Level", "exported": true, "base": "Enum",
+            "members": [
+                {"name": "A", "value": 4, "source": "4"},
+                {"name": "B", "value": null, "source": source},
+            ],
+            "snippet": ir_snippet(1)});
+        let s = generate(&ir_program("python", "a.py", vec![item]), "demo");
+        s.modules[0].header.clone()
+    };
+    for source in ["auto()", "enum.auto()", "e.auto()"] {
+        let code = code(source);
+        assert!(
+            code.contains("            Level::B => 5,\n"),
+            "{source}: {code}"
+        );
+    }
+    for source in [
+        "next_auto()",
+        "enum.next_auto()",
+        "1 + auto()",
+        "-enum.auto()",
+        "Auto()",
+        ".auto()",
+        "auto",
+    ] {
+        let code = code(source);
+        assert!(code.contains("pub enum Level {"), "{source}: {code}");
+        assert!(!code.contains("fn value("), "{source}: {code}");
+    }
+}
+
 /// Review of PR #122, the failure issue #91 names (the process aborted
 /// with a stack overflow instead of stopping with a reason): an unnamed
 /// type that holds itself. `children: (TreeNode & { index: number })[]`
