@@ -183,6 +183,9 @@ struct Builder<'a> {
     /// The integer type C keeps each enum in, by its name in clang's types
     /// (`enum level`, or its typedef), as the enums before give it.
     enum_types: BTreeMap<String, Option<IntType>>,
+    /// The width of each field of the structs that have bit fields, by module
+    /// and item: `None` for any other field.
+    bit_fields: BTreeMap<(String, String), Vec<Option<BitField>>>,
     /// The integer type of the last enum without a name, for the variable
     /// or field declared with it (`enum { ON, OFF } lamp;`).
     unnamed_enum_type: &'static str,
@@ -1044,6 +1047,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         typedefs: Places::default(),
         enum_values: BTreeMap::new(),
         enum_types: BTreeMap::new(),
+        bit_fields: BTreeMap::new(),
         unnamed_enum_type: "int",
         combined: combined_enums(units),
         changed: changed_globals(units),
@@ -1852,6 +1856,7 @@ impl Builder<'_> {
     /// `tag`: the name [`Builder::structs`] has it under.
     fn struct_item(&mut self, file: &str, node: &Value, name: &str, tag: &str) -> Item {
         let mut fields = Vec::new();
+        let mut widths = Vec::new();
         for field in clang::children(node) {
             if clang::kind(field) == "EnumDecl" {
                 // The type of the field after it (`enum { NUM, OP } kind;`).
@@ -1860,11 +1865,8 @@ impl Builder<'_> {
             if clang::kind(field) != "FieldDecl" {
                 continue;
             }
-            if field
-                .get("isBitfield")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            let is_bit_field = field.get("isBitfield").and_then(Value::as_bool) == Some(true);
+            if is_bit_field {
                 self.mark(file, field, "bitfield".into());
             }
             let text = clang::qual_type(field).map(|(q, _)| q).unwrap_or("");
@@ -1878,12 +1880,29 @@ impl Builder<'_> {
                 self.mark(file, field, "anonymous struct member".into());
                 continue;
             };
+            let ty = self.ty_text(text);
+            widths.push(is_bit_field.then(|| {
+                BitField {
+                    bits: clang::children(field)
+                        .iter()
+                        .find_map(|width| self.enum_value(width))
+                        .and_then(|(bits, ty)| ty.and(u8::try_from(bits).ok())),
+                    signed: match ty {
+                        Type::Boolean => Some(false),
+                        _ => int_type(field).map(|(_, signed)| signed),
+                    },
+                }
+            }));
             fields.push(Field {
                 name: field_name.to_string(),
-                ty: self.ty_text(text),
+                ty,
                 optional: false,
                 readonly: parsed.as_ref().is_some_and(CType::is_const),
             });
+        }
+        if widths.iter().any(Option::is_some) {
+            self.bit_fields
+                .insert((self.module.clone(), name.to_string()), widths);
         }
         Item::Interface(Interface {
             name: name.to_string(),
@@ -2504,6 +2523,36 @@ const INT: IntType = (32, true);
 /// `_Bool`, which C computes with as an `int`.
 const BOOL: IntType = (8, false);
 
+/// A bit field (`unsigned mode : 3;`).
+#[derive(Debug, Clone, Copy)]
+struct BitField {
+    bits: Option<u8>,
+    /// Of its integer type; `None` for an enum's.
+    signed: Option<bool>,
+}
+
+impl BitField {
+    /// `value` as the field keeps it: its low bits (`9` in three bits is 1,
+    /// `1` in a signed one is -1). `None` when that is not known.
+    fn kept(self, value: Value) -> Option<Value> {
+        let Some(number) = value
+            .as_i64()
+            .map(i128::from)
+            .or(value.as_u64().map(i128::from))
+        else {
+            // Left out: zero.
+            return value.is_null().then_some(value);
+        };
+        let bits = self.bits.filter(|bits| (1..=64).contains(bits))?;
+        match self.signed {
+            Some(signed) => int_value(wrapped(number, (bits, signed))),
+            // An enum's sign is the compiler's choice: a value that is the
+            // same with both.
+            None => (0..1 << (bits - 1)).contains(&number).then_some(value),
+        }
+    }
+}
+
 /// A number the program's own literals give.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Number {
@@ -2590,11 +2639,21 @@ impl Builder<'_> {
     fn initial_value(&self, node: &Value) -> Option<Value> {
         match clang::kind(node) {
             "ImplicitValueInitExpr" => Some(Value::Null),
-            "InitListExpr" => list_elements(node)?
-                .iter()
-                .map(|element| self.initial_value(element))
-                .collect::<Option<Vec<Value>>>()
-                .map(Value::Array),
+            "InitListExpr" => {
+                let widths = self.widths_in(node).unwrap_or_default();
+                list_elements(node)?
+                    .iter()
+                    .enumerate()
+                    .map(|(at, element)| {
+                        let value = self.initial_value(element)?;
+                        match widths.get(at) {
+                            Some(Some(field)) => field.kept(value),
+                            _ => Some(value),
+                        }
+                    })
+                    .collect::<Option<Vec<Value>>>()
+                    .map(Value::Array)
+            }
             "StringLiteral" => {
                 let bytes = c_string(node.get("value")?.as_str()?)?;
                 String::from_utf8(bytes).ok().map(Value::String)
@@ -2611,6 +2670,19 @@ impl Builder<'_> {
                 }
                 Number::Float(value) => serde_json::Number::from_f64(value).map(Value::Number),
             },
+        }
+    }
+
+    /// The widths of the fields a list gives values to, of a struct with bit
+    /// fields.
+    fn widths_in(&self, list: &Value) -> Option<&[Option<BitField>]> {
+        if self.bit_fields.is_empty() {
+            return None;
+        }
+        let (written, plain) = clang::qual_type(list)?;
+        match self.ty_text(plain.unwrap_or(written)) {
+            Type::Named { name, file, .. } => self.bit_fields.get(&(file, name)).map(Vec::as_slice),
+            _ => None,
         }
     }
 

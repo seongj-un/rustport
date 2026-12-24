@@ -2228,6 +2228,40 @@ static void change(job *j) { j->cost++; }\n",
     }
 }
 
+/// Issue #235: a bit field keeps the low bits of its initial value. The
+/// values are what GCC 14 prints.
+#[test]
+fn a_bit_field_starts_with_the_bits_it_holds() {
+    let program = program_of(
+        "#include <stdbool.h>
+typedef enum { OFF, SLOW, FAST, FULL } speed;
+struct flags { unsigned mode : 3; int on : 1; int : 4; int plain; signed char low : 4; bool set : 1; };
+typedef struct flags alias;
+typedef struct { struct flags base; unsigned long long wide : 40; } outer;
+typedef struct { speed at : 2; } lamp;
+static const struct flags one = {9, 1, 300, 0x18, true};
+static const alias two[2] = {{.on = 0, .plain = 7}, {7, -1, 9, 7}};
+static const outer deep = {{8, 2}, 0x10000000001};
+static const lamp dim = {SLOW};
+static const lamp lit = {FULL};
+int main(void) { return one.mode + two[1].on + deep.base.mode + dim.at + lit.at; }
+",
+    );
+    let skeleton = skeleton::generate(&program, "bits");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const ONE: Flags = Flags { mode: 1, on: -1, plain: 300, low: -8, set: true };",
+        "    Flags { mode: 0, on: 0, plain: 7, low: 0, set: false },\n",
+        "    Flags { mode: 7, on: -1, plain: 9, low: 7, set: false },\n",
+        "pub const DEEP: Outer = Outer { base: Flags { mode: 0, on: 0, plain: 0, low: 0, set: false }, wide: 1 };",
+        "pub const DIM: Lamp = Lamp { at: Speed::Slow };",
+        // 3 is -1 where the compiler takes the enum as signed.
+        "pub fn LIT() -> Lamp {",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+}
+
 /// Issue #181: a line of C is a kilobyte of Rust (`int T[1000] = {1};`), and
 /// a struct of two of the one before it doubles forty times: the values of a
 /// program have a limit too, and a size is looked up, not added up again.
