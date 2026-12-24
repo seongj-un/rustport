@@ -331,13 +331,14 @@ fn reading(slot: &Slot) -> Cow<'_, str> {
 /// The ids of the module values among `slots` that nothing of the core
 /// reads: no function of the core (one the rules wrote too) names the
 /// value in its original ([`reading`]), no value that is read does, no
-/// other part of the original the model is shown (`extra`) does, and no
-/// other module imports it. A partial core keeps every value of its
-/// modules (`core_crate::prune`), also the ones only code left in the
-/// original uses. Such a value is not asked for: its answer would be
-/// compiled and reported for nothing, a missing one would stand in the
-/// way of acceptance, and `K = TypeVar("K")` has no Rust form at all
-/// (review of PR #179).
+/// other part of the original the model is shown does (`extra`, and the
+/// `classes` shown whole: a field of a class may start from a value, and
+/// no slot holds that line), and no other module imports it. A partial
+/// core keeps every value of its modules (`core_crate::prune`), also the
+/// ones only code left in the original uses. Such a value is not asked
+/// for: its answer would be compiled and reported for nothing, a missing
+/// one would stand in the way of acceptance, and `K = TypeVar("K")` has
+/// no Rust form at all (review of PR #179).
 ///
 /// The names are looked for as text. A value named only in a comment, in
 /// a string or by a local variable of the same name still counts as read,
@@ -348,6 +349,7 @@ fn unread_values<'a>(
     slots: &'a [Slot],
     modules: &[RustModule],
     extra: &[(String, String)],
+    classes: &[prompt::ClassSource],
 ) -> BTreeSet<&'a str> {
     let values: Vec<&Slot> = slots.iter().filter(|s| is_value(s)).collect();
     let mut texts: Vec<Cow<'_, str>> = slots
@@ -355,6 +357,7 @@ fn unread_values<'a>(
         .filter(|s| !is_value(s))
         .map(reading)
         .chain(extra.iter().map(|(_, text)| Cow::Borrowed(text.as_str())))
+        .chain(classes.iter().map(|c| Cow::Borrowed(c.source.as_str())))
         .collect();
     let imported = |slot: &Slot| {
         let from = format!("use crate::{}::", slot.module);
@@ -394,7 +397,7 @@ fn unread_values<'a>(
 /// asked for ([`unread_values`]).
 fn asked_and_left_out<'a>(job: &Job<'a>) -> (Vec<&'a Slot>, Vec<&'a Slot>) {
     let core: &'a Skeleton = job.core;
-    let unread = unread_values(&core.slots, &core.modules, &job.extra);
+    let unread = unread_values(&core.slots, &core.modules, &job.extra, &job.classes);
     core.slots
         .iter()
         .filter(|s| s.rule_body.is_none())
@@ -2942,7 +2945,22 @@ Cases whose calls could not be recorded: b
 
     /// The ids [`unread_values`] gives for `slots` of the one module `m`.
     fn unread(slots: &[Slot]) -> Vec<&str> {
-        unread_values(slots, &[module("m", "")], &[])
+        unread_values(slots, &[module("m", "")], &[], &[])
+            .into_iter()
+            .collect()
+    }
+
+    /// The same when the core holds the classes `sources` whole.
+    fn unread_beside<'a>(slots: &'a [Slot], sources: &[&str]) -> Vec<&'a str> {
+        let classes: Vec<prompt::ClassSource> = sources
+            .iter()
+            .map(|source| prompt::ClassSource {
+                module: "m".to_string(),
+                owner: "Oops".to_string(),
+                source: (*source).to_string(),
+            })
+            .collect();
+        unread_values(slots, &[module("m", "")], &[], &classes)
             .into_iter()
             .collect()
     }
@@ -3034,7 +3052,7 @@ Cases whose calls could not be recorded: b
             module("m", ""),
             module("n", "use crate::m::{limit, other};\n"),
         ];
-        assert!(unread_values(&slots, &imports, &[]).is_empty());
+        assert!(unread_values(&slots, &imports, &[], &[]).is_empty());
         // A longer name, another module's item of that name, and the
         // module's own header are no import of it.
         let near = [
@@ -3042,7 +3060,7 @@ Cases whose calls could not be recorded: b
             module("n", "use crate::m::limits;\nuse crate::k::limit;\n"),
         ];
         assert_eq!(
-            unread_values(&slots, &near, &[])
+            unread_values(&slots, &near, &[], &[])
                 .into_iter()
                 .collect::<Vec<_>>(),
             ["m::limit"]
@@ -3050,10 +3068,10 @@ Cases whose calls could not be recorded: b
         // The original's name is the part after the last dot, and the
         // other parts of the original the model is shown count as readers.
         let extra = [("Macros".to_string(), "#define MAX LIMIT\n".to_string())];
-        assert!(unread_values(&slots, &[module("m", "")], &extra).is_empty());
+        assert!(unread_values(&slots, &[module("m", "")], &extra, &[]).is_empty());
         let not_it = [("Macros".to_string(), "#define MAX LIMITS\n".to_string())];
         assert_eq!(
-            unread_values(&slots, &[module("m", "")], &not_it)
+            unread_values(&slots, &[module("m", "")], &not_it, &[])
                 .into_iter()
                 .collect::<Vec<_>>(),
             ["m::limit"]
@@ -3061,6 +3079,36 @@ Cases whose calls could not be recorded: b
         // A value whose original name is not known is never left out.
         let unnamed = [slot("x", "", SlotKind::Constant, "")];
         assert!(unread(&unnamed).is_empty());
+    }
+
+    /// A class the core holds whole is shown as the file has it, and only
+    /// its members have slots. A field that starts from a module value is
+    /// in no slot's original: the class reads the value all the same.
+    #[test]
+    fn a_value_only_a_class_shown_whole_names_is_read() {
+        let code = slot(
+            "code",
+            "DEFAULT_CODE",
+            SlotKind::Constant,
+            "const DEFAULT_CODE = loadCode();\n",
+        );
+        let table = slot("table", "TABLE", SlotKind::Constant, "TABLE = build()\n");
+        let mut constructor = slot(
+            "new",
+            "constructor",
+            SlotKind::Constructor,
+            "constructor(message: string) {\n    super(message);\n  }",
+        );
+        constructor.owner = Some("Oops".to_string());
+        constructor.ts_file = "m.ts".to_string();
+        let slots = [code, table, constructor];
+        // No member of the class names either value.
+        assert_eq!(unread(&slots), ["m::code", "m::table"]);
+        let oops = "class Oops extends Error {\n  code = DEFAULT_CODE;\n  constructor(message: string) {\n    super(message);\n  }\n}";
+        assert_eq!(unread_beside(&slots, &[oops]), ["m::table"]);
+        // A longer name in the class is another name.
+        let near = "class Oops extends Error {\n  code = DEFAULT_CODES;\n}";
+        assert_eq!(unread_beside(&slots, &[near]), ["m::code", "m::table"]);
     }
 
     /// `UserId = NewType("UserId", int)` and `Names = Sequence[str]` stay
