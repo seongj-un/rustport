@@ -121,8 +121,9 @@ struct Place {
     kind: Kind,
     /// A header declares it: the files that include the header see it.
     header: bool,
-    /// Defined there, not only named (`struct entry;`).
-    complete: bool,
+    /// The file that defines it; `None` when it is only named there
+    /// (`struct entry;`).
+    defined: Option<String>,
 }
 
 /// The tags or typedefs of the program by name. Two files may each declare
@@ -137,25 +138,18 @@ impl Places {
         match places.iter_mut().find(|p| p.module == place.module) {
             Some(known) => {
                 known.header |= place.header;
-                known.complete |= place.complete;
+                known.defined = known.defined.take().or(place.defined);
             }
             None => places.push(place),
         }
     }
 
-    /// What `name` is in the files of `module`: its own definition, else
-    /// one in a header, else any.
-    fn seen_from(&self, name: &str, module: &str) -> Option<&Place> {
-        let places = self.0.get(name)?;
-        places
-            .iter()
-            .min_by_key(|p| (!p.complete, p.module != module, !p.header))
-    }
-
     /// The definition of `name` in `module` itself.
     fn own(&self, name: &str, module: &str) -> Option<&Place> {
         let places = self.0.get(name)?;
-        places.iter().find(|p| p.complete && p.module == module)
+        places
+            .iter()
+            .find(|p| p.defined.is_some() && p.module == module)
     }
 
     /// Whether other files see the definition of `name` in `module`: a
@@ -164,7 +158,7 @@ impl Places {
         let places = self.0.get(name).into_iter().flatten();
         places
             .filter(|p| p.header)
-            .any(|p| p.module == module || !p.complete)
+            .any(|p| p.module == module || p.defined.is_none())
     }
 }
 
@@ -174,6 +168,8 @@ struct Builder<'a> {
     /// The module whose declarations are being read: names are looked up
     /// from there.
     module: String,
+    /// The `.c` files clang read each project file with.
+    readers: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// By tag; also by the typedef that names a struct without a tag.
     structs: Places,
     enums: Places,
@@ -947,6 +943,32 @@ fn project_includes(
     (found, false)
 }
 
+/// The declarations with their C name, and whether they are typedefs, behind
+/// each type item, by module and item.
+type TypesByItem<'a> = BTreeMap<(&'a str, &'a str), Vec<(&'a Places, &'a str, bool)>>;
+
+/// Files named in the reason for a type with several definitions.
+const MAX_NAMED_FILES: usize = 3;
+
+/// A type C calls `text` that is no item, or one of several: then with the
+/// files that define one each, for the reason the model gets.
+fn undecided(text: &str, places: &[&Place]) -> Type {
+    let mut files: Vec<&str> = places.iter().filter_map(|p| p.defined.as_deref()).collect();
+    let more = if files.len() > MAX_NAMED_FILES {
+        " 등"
+    } else {
+        ""
+    };
+    files.truncate(MAX_NAMED_FILES);
+    Type::Other {
+        text: if files.is_empty() {
+            text.to_string()
+        } else {
+            format!("{text}(정의가 {}{more}에 따로 있음)", files.join(", "))
+        },
+    }
+}
+
 /// The module a file's declarations go to.
 pub fn module_of(file: &str, c_files: &[String]) -> String {
     if let Some(stem) = file.strip_suffix(".h") {
@@ -1001,6 +1023,12 @@ fn has_a_typedef(decls: &[Decl], at: usize) -> bool {
 /// file of `src`; `c_files` are the files the units are of.
 pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[String]) -> Program {
     let decls = project_decls(units);
+    let mut readers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for unit in units {
+        for file in unit.decls.iter().map(|(file, _)| file).chain([&unit.file]) {
+            readers.entry(file).or_default().insert(&unit.file);
+        }
+    }
     let project_functions: BTreeSet<String> = decls
         .iter()
         .filter(|d| clang::kind(d.node) == "FunctionDecl")
@@ -1010,6 +1038,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         sources,
         c_files,
         module: String::new(),
+        readers,
         structs: Places::default(),
         enums: Places::default(),
         typedefs: Places::default(),
@@ -1132,6 +1161,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             (file.clone(), names)
         })
         .collect();
+    let types = b.types_by_item();
     let mut cut = Vec::new();
     for (file, list) in items {
         let (includes, was_cut) = project_includes(&read, &file, c_files, sources);
@@ -1154,6 +1184,9 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
                     .map(|names| {
                         names
                             .iter()
+                            .filter(|(name, type_only)| {
+                                !type_only || b.means_item(&types, &file, &target, name)
+                            })
                             .map(|(name, type_only)| ImportedName {
                                 name: name.clone(),
                                 alias: name.clone(),
@@ -1308,7 +1341,7 @@ impl Builder<'_> {
                 item,
                 kind,
                 header: decl.file.ends_with(".h"),
-                complete,
+                defined: complete.then(|| decl.file.clone()),
             };
             // A tag that is also an ordinary name of the module.
             let tagged = |tag: &str, suffix: &str| {
@@ -1874,11 +1907,9 @@ impl Builder<'_> {
         match t {
             CType::Base { name, .. } => match name {
                 Base::Builtin(b) => builtin_type(b),
-                Base::Struct(tag) => match self.structs.seen_from(tag, &self.module) {
-                    Some(place) => named(place),
-                    None => Type::Other {
-                        text: format!("struct {tag}"),
-                    },
+                Base::Struct(tag) => match self.seen_from(&self.structs, tag, &self.module)[..] {
+                    [place] => named(place),
+                    ref places => undecided(&format!("struct {tag}"), places),
                 },
                 Base::Union(tag) => Type::Other {
                     text: format!("union {tag}"),
@@ -1886,16 +1917,14 @@ impl Builder<'_> {
                 // clang calls an unnamed enum by its typedef (`enum
                 // status`) where another typedef names it again.
                 Base::Enum(tag) => {
-                    let by_typedef = || {
-                        self.typedefs
-                            .seen_from(tag, &self.module)
-                            .filter(|p| p.kind == Kind::Enum)
-                    };
-                    match self.enums.seen_from(tag, &self.module).or_else(by_typedef) {
-                        Some(place) => named(place),
-                        None => Type::Other {
-                            text: format!("enum {tag}"),
-                        },
+                    let mut places = self.seen_from(&self.enums, tag, &self.module);
+                    if places.is_empty() {
+                        places = self.seen_from(&self.typedefs, tag, &self.module);
+                        places.retain(|p| p.kind == Kind::Enum);
+                    }
+                    match places[..] {
+                        [place] => named(place),
+                        ref places => undecided(&format!("enum {tag}"), places),
                     }
                 }
                 Base::Typedef(n) => self.typedef_type(n),
@@ -1946,14 +1975,83 @@ impl Builder<'_> {
         if name == "bool" {
             return Type::Boolean;
         }
-        let Some(place) = self.typedefs.seen_from(name, &self.module) else {
+        // Two headers may name one type twice (`typedef struct node node;`):
+        // where a file reads both, C has them the same.
+        let typedefs = self.seen_from(&self.typedefs, name, &self.module);
+        let Some(place) = typedefs.first() else {
             return Type::Other { text: name.into() };
         };
-        // A typedef of a struct is the struct, wherever it is defined.
-        match self.structs.seen_from(name, &self.module) {
-            Some(tag) if place.kind == Kind::Struct => named(tag),
-            _ => named(place),
+        if place.kind != Kind::Struct {
+            return named(place);
         }
+        // A typedef of a struct is the struct, wherever it is defined.
+        match self.seen_from(&self.structs, name, &self.module)[..] {
+            [] => named(place),
+            [tag] => named(tag),
+            ref places => undecided(name, places),
+        }
+    }
+
+    /// What `name` is in the files of `module`: its own definition, else
+    /// the one it reads (a header's), else any of the program, as a header
+    /// that only names a type (`struct node;`) leaves open. More than one
+    /// when two files have such a definition each.
+    fn seen_from<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
+        let Some(places) = places.0.get(name) else {
+            return Vec::new();
+        };
+        let defined: Vec<&Place> = places.iter().filter(|p| p.defined.is_some()).collect();
+        if let Some(own) = defined.iter().find(|p| p.module == module) {
+            return vec![*own];
+        }
+        let with = |file: &str| self.readers.get(file);
+        let read_with = |p: &Place| {
+            let theirs = p.defined.as_deref().and_then(with);
+            theirs
+                .zip(with(module))
+                .is_some_and(|(theirs, own)| !theirs.is_disjoint(own))
+        };
+        let read: Vec<&Place> = defined.iter().copied().filter(|p| read_with(p)).collect();
+        if !read.is_empty() {
+            read
+        } else if !defined.is_empty() {
+            defined
+        } else {
+            places.iter().take(1).collect()
+        }
+    }
+
+    /// The C names behind each type item, by module and item. A typedef of
+    /// a struct goes by the struct.
+    fn types_by_item(&self) -> TypesByItem<'_> {
+        let mut out = TypesByItem::new();
+        for (places, typedefs) in [
+            (&self.structs, false),
+            (&self.enums, false),
+            (&self.typedefs, true),
+        ] {
+            for (name, declared) in &places.0 {
+                for p in declared {
+                    if !(typedefs && p.kind == Kind::Struct) {
+                        let key = (p.module.as_str(), p.item.as_str());
+                        out.entry(key).or_default().push((places, name, typedefs));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the type item `name` of the module `target` is what the
+    /// files of `module` mean by its C name. They may have a type of their
+    /// own under it, or read it from a third file, and two of a name cannot
+    /// be imported.
+    fn means_item(&self, types: &TypesByItem, module: &str, target: &str, name: &str) -> bool {
+        let behind = types.get(&(target, name)).into_iter().flatten();
+        behind.into_iter().all(|(places, c_name, typedefs)| {
+            let seen = self.seen_from(places, c_name, module);
+            (*typedefs || seen.len() == 1) && seen.first().is_some_and(|p| p.module == target)
+        })
     }
 
     /// Calls in a function body that v1 does not convert, and the facts

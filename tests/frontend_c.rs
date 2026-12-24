@@ -1595,6 +1595,176 @@ int main(void) { struct entry e = {\"b\", 7}; point p = {0.5, 2}; common c = {2}
     }
 }
 
+/// Issue #235: a header that only names a type (`typedef struct node node;`)
+/// leaves open whose it is. A file's own definition wins and is not imported
+/// next to it (`E0255`), one definition in the program is the type, and a
+/// file that sees none of two gets no type but the names of both files.
+#[test]
+fn a_type_a_header_only_names_is_the_one_the_file_defines() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "list.h",
+            "typedef struct node node;
+typedef struct single single;
+typedef struct { int both; } common;
+typedef int num;
+int first(const node *n);
+int make(void);
+",
+        ),
+        (
+            "tree.h",
+            "typedef struct node node;
+struct single;
+typedef int num;
+int depth(const node *n);
+",
+        ),
+        (
+            "list.c",
+            "#include \"list.h\"
+struct node { int value; int weight; };
+struct single { int one; };
+int first(const node *n) { return n->value * n->weight; }
+int make(void) { node n = {2, 3}; return first(&n); }
+",
+        ),
+        (
+            "tree.c",
+            "#include \"list.h\"
+#include \"tree.h\"
+struct node { char name[4]; double depth; };
+int depth(const node *n) { return (int)n->depth; }
+",
+        ),
+        // `main.c` reads the first of these and not the second.
+        ("own.h", "struct leaf { int own; };\n"),
+        (
+            "leaf.c",
+            "struct leaf { double other; };\ndouble other(struct leaf l) { return l.other; }\n",
+        ),
+        (
+            "main.c",
+            "#include \"list.h\"
+#include \"tree.h\"
+#include \"own.h\"
+static int again(const node *n) { return first(n) + depth(n); }
+static int pass(const struct single *s) { return s == s; }
+static int leaf(struct leaf l) { return l.own; }
+static num both(common c) { return c.both; }
+int main(void) { struct leaf l = {1}; common c = {2}; return leaf(l) + both(c) + (make() ? 0 : again(0) + pass(0)); }
+",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "named");
+    let files = skeleton.render_alone().files;
+    // The types a file imports.
+    let types = |file: &str| -> Vec<&str> {
+        let lines = files[file].lines().filter(|l| l.starts_with("use crate::"));
+        let names = lines.filter_map(|l| l.split_once('{')?.1.strip_suffix("};"));
+        names
+            .flat_map(|names| names.split(", "))
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
+            .collect()
+    };
+    let (tree, main) = (&files["src/tree.rs"], &files["src/main_c.rs"]);
+    for (code, want) in [
+        (
+            tree,
+            "pub struct Node {\n    pub name: [u8; 4],\n    pub depth: f64,\n}",
+        ),
+        (tree, "pub fn depth(mut n: &Node) -> i32 {"),
+        (main, "fn pass(mut s: &Single) -> i32 {"),
+        (main, "fn leaf(mut l: Leaf) -> i32 {"),
+        (main, "fn both(mut c: Common) -> Num {"),
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    // `tree.h` has a `Num` of its own.
+    assert_eq!(types("src/tree.rs"), ["Common", "Single"]);
+    // One `Num` of the two headers', and no `Node`.
+    assert_eq!(types("src/main_c.rs"), ["Common", "Num", "Single", "Leaf"]);
+    let again = skeleton.slots.iter().find(|s| s.ts_name == "again");
+    let again = again.unwrap();
+    assert_eq!(again.signature, None);
+    let why = again.unmapped.as_deref().unwrap();
+    assert!(
+        why.contains("node(정의가 list.c, tree.c에 따로 있음)"),
+        "{why}"
+    );
+}
+
+/// Issue #235: two headers may each define a struct of one name; a file has
+/// the one of the header it reads, and imported both (`E0252`).
+#[test]
+fn a_file_has_the_struct_of_the_header_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "list.h",
+            "struct node { int value; int next; };
+enum { MAX = 4 };
+int list_sum(void);
+",
+        ),
+        (
+            "tree.h",
+            "struct node { double weight; int left, right; };
+enum { MAX = 8 };
+double tree_sum(void);
+",
+        ),
+        (
+            "alist.c",
+            "#include \"list.h\"
+static struct node pool[MAX] = {{1, 2}, {3, 4}};
+int list_sum(void) { pool[0].value++; return pool[0].value + pool[1].next; }
+",
+        ),
+        (
+            "btree.c",
+            "#include \"tree.h\"
+static struct node pool[MAX] = {{1.5, 2, 3}, {.weight = 4}};
+double tree_sum(void) { pool[0].weight++; return pool[0].weight + pool[1].left; }
+",
+        ),
+        (
+            "main.c",
+            "#include \"list.h\"
+double tree_sum(void);
+int main(void) { return list_sum() + (int)tree_sum(); }
+",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "headers");
+    let files = skeleton.render_alone().files;
+    for (file, own, other, first) in [
+        ("src/alist.rs", "list", "tree", "Node { value: 1, next: 2 }"),
+        (
+            "src/btree.rs",
+            "tree",
+            "list",
+            "Node { weight: 1.5, left: 2, right: 3 }",
+        ),
+    ] {
+        let code = &files[file];
+        let imported = |module: &str| {
+            code.lines()
+                .filter(|l| l.starts_with(&format!("use crate::{module}::")))
+                .any(|l| l.contains("Node"))
+        };
+        assert!(imported(own) && !imported(other), "{file}\n---\n{code}");
+        assert!(code.contains(first), "{first}\n---\n{code}");
+    }
+}
+
 /// Issue #181: an enum whose values the program combines as bits, or that
 /// has two names for one value, is the integer it is in C, with its
 /// constants; any other stays a Rust enum.
