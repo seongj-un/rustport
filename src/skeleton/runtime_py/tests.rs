@@ -493,15 +493,60 @@ fn the_lines_of_a_file_end_as_newline_says() {
     }
 }
 
-/// `input()` in a body: the runtime has none, and `sys.stdin` with a pipe
-/// is what it reads.
-fn input() -> Result<String, String> {
-    let line = py::sys::stdin().readline().unwrap();
-    match line.strip_suffix('\n') {
-        Some(line) => Ok(line.to_string()),
-        None if line.is_empty() => Err("EOF when reading a line".to_string()),
-        None => Ok(line),
+/// `input(prompt)`: what it gives, or the message of its `EOFError`. The
+/// prompt is all it writes, also where nothing is left to read.
+fn input(prompt: &str) -> String {
+    let mut line = Ok(String::new());
+    let written = py::captured(|| line = py::input(prompt));
+    assert_eq!(written, prompt);
+    line.unwrap_or_else(|e| {
+        assert_eq!(e.class, "EOFError");
+        e.message
+    })
+}
+
+/// Runs the running test again with `key` set to `value` and `stdin` as its
+/// standard input, of which a process has one. The error is its output.
+fn again(key: &str, value: &str, stdin: String) -> Result<(), String> {
+    let name = std::thread::current().name().unwrap().to_string();
+    let run = crate::exec::run(&crate::exec::Spec {
+        argv: vec![
+            std::env::current_exe().unwrap().into(),
+            "--exact".into(),
+            name.into(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: crate::exec::Env::Clean(vec![(key.into(), value.into())]),
+        stdin: crate::exec::Stdin::Bytes(stdin.into_bytes()),
+        timeout: std::time::Duration::from_secs(60),
+        output_cap: 64 * 1024,
+        limits: None,
+        confine: None,
+    })
+    .unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    if run.status.success() && out.contains("1 passed") {
+        return Ok(());
     }
+    Err(out.into_owned())
+}
+
+/// Issue #250: `input()` and `readline()` take no more than their line. At a
+/// terminal the next one is typed after the answer to this one, so a runtime
+/// that reads to the end would wait for the end first.
+#[test]
+fn a_line_is_read_no_further_than_its_end() {
+    let key = "RUSTPORT_TEST_LINE";
+    if std::env::var_os(key).is_none() {
+        again(key, "1", "a\nb\nc\nd".into()).unwrap_or_else(|out| panic!("{out}"));
+        return;
+    }
+    assert_eq!(input("이름? "), "a");
+    assert_eq!(py::sys::stdin().readline().unwrap(), "b\n");
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut rest).unwrap();
+    assert_eq!(rest, "c\nd");
+    assert_eq!(input(""), "EOF when reading a line");
 }
 
 /// Issue #247: CPython changes no line break of `sys.stdin` on Linux and
@@ -534,34 +579,17 @@ fn stdin_reads_like_cpython() {
                         }
                     }
                 }
-                _ => out.push(input().unwrap_or_else(|e| e)),
+                _ => out.push(input("> ")),
             }
         }
         assert_eq!(shown(&out), want, "{how}: {n} `a` and {rest:?}");
         return;
     }
-    let name = std::thread::current().name().unwrap().to_string();
     let mut failed = Vec::new();
     for (row, (_, n, rest, _)) in STDIN.iter().enumerate() {
         let text = "a".repeat(*n) + rest;
-        let run = crate::exec::run(&crate::exec::Spec {
-            argv: vec![
-                std::env::current_exe().unwrap().into(),
-                "--exact".into(),
-                name.clone().into(),
-            ],
-            cwd: std::env::temp_dir(),
-            env: crate::exec::Env::Clean(vec![(key.into(), row.to_string().into())]),
-            stdin: crate::exec::Stdin::Bytes(text.into_bytes()),
-            timeout: std::time::Duration::from_secs(60),
-            output_cap: 64 * 1024,
-            limits: None,
-            confine: None,
-        })
-        .unwrap();
-        let out = String::from_utf8_lossy(&run.stdout);
-        if !(run.status.success() && out.contains("1 passed")) {
-            failed.push(out.into_owned());
+        if let Err(out) = again(key, &row.to_string(), text) {
+            failed.push(out);
         }
     }
     let count = failed.len();
@@ -570,6 +598,46 @@ fn stdin_reads_like_cpython() {
         "{count} of {}: {}",
         STDIN.len(),
         failed.concat()
+    );
+}
+
+/// Issue #280: standard input lives as long as the program, so what was read
+/// to its end does not stay in memory (4 bytes for each character). Linux
+/// says how much a process holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn standard_input_read_to_its_end_is_freed() {
+    const SIZE: usize = 36 << 20;
+    let key = "RUSTPORT_TEST_STDIN_FREED";
+    let Some(how) = std::env::var_os(key) else {
+        for how in ["read", "lines"] {
+            let text = "a".repeat(SIZE - 1) + "\n";
+            again(key, how, text).unwrap_or_else(|out| panic!("{how}: {out}"));
+        }
+        return;
+    };
+    let held = || -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let before = held();
+    let stdin = py::sys::stdin();
+    if how == "read" {
+        assert_eq!(stdin.read().unwrap().len(), SIZE);
+    } else {
+        // The last `readline` frees the text as `read` does.
+        let text = py::TextIO::from_text(&stdin.read().unwrap(), None);
+        assert_eq!(text.lines().unwrap()[0].len(), SIZE);
+        assert_eq!(text.readline().unwrap(), "");
+        assert_eq!(text.read().unwrap(), "");
+        assert!(held() < before + (SIZE >> 9), "{} KiB", held());
+    }
+    assert_eq!(stdin.read().unwrap(), "");
+    assert!(
+        held() < before + (SIZE >> 9),
+        "{before} KiB, then {}",
+        held()
     );
 }
 
@@ -1092,6 +1160,122 @@ fn os_makedirs_matches_cpython() {
     let stopped = std::panic::catch_unwind(|| py::folders::rt_makedirs("no\0/x", true, None));
     let text = *stopped.unwrap_err().downcast::<&str>().unwrap();
     assert_eq!(text, "a path with a NUL character is outside rustport v1");
+}
+
+/// Issue #256: `os.path` on a path as text.
+#[test]
+fn os_path_text_matches_cpython() {
+    let pair = |[a, b]: &[&str; 2]| (a.to_string(), b.to_string());
+    for (path, halves, ext, norm) in OS_PATHS {
+        assert_eq!(py::ospath::split(path), pair(halves), "split {path:?}");
+        assert_eq!(py::ospath::dirname(path), halves[0], "dirname {path:?}");
+        assert_eq!(py::ospath::basename(path), halves[1], "basename {path:?}");
+        assert_eq!(py::ospath::splitext(path), pair(ext), "splitext {path:?}");
+        assert_eq!(py::ospath::normpath(path), *norm, "normpath {path:?}");
+    }
+    for (path, parts, joined) in OS_JOINS {
+        assert_eq!(py::ospath::join(path, parts), *joined, "{path:?} {parts:?}");
+    }
+}
+
+/// Issue #256: `os.path` on what is there: files, folders, links that lead
+/// somewhere, nowhere and to themselves, a trailing `/`, the empty path.
+#[test]
+fn os_path_looks_match_cpython() {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+    use std::panic::AssertUnwindSafe;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_str().unwrap();
+    let at = |rel: &str| match rel {
+        "" | "/" => rel.to_string(),
+        rel => format!("{base}/{rel}"),
+    };
+    std::fs::write(at("f"), "x").unwrap();
+    std::fs::create_dir(at("d")).unwrap();
+    std::fs::write(at("d/한글.txt"), "가나").unwrap();
+    for (link, to) in [
+        ("link", "f"),
+        ("dlink", "d"),
+        ("broken", "gone"),
+        ("loop", "loop"),
+    ] {
+        symlink(to, at(link)).unwrap();
+    }
+    for (rel, exists, file, folder) in OS_LOOKS {
+        let path = at(rel);
+        assert_eq!(
+            (
+                py::ospath::exists(&path),
+                py::ospath::is_file(&path),
+                py::ospath::is_dir(&path)
+            ),
+            (*exists, *file, *folder),
+            "{rel:?}"
+        );
+    }
+    for (rel, expected) in OS_SIZES {
+        let got = py::ospath::env::getsize(&at(rel))
+            .map(|n| n.to_string())
+            .map_err(|e| (e.class, e.message.replace(&format!("{base}/"), "")));
+        let want = expected
+            .map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()));
+        assert_eq!(got, want, "{rel:?}");
+    }
+    let cwd = py::ospath::env::getcwd();
+    assert_eq!(cwd, std::env::current_dir().unwrap().to_str().unwrap());
+    for (path, expected) in OS_ABSPATHS {
+        let want = expected.replace("{cwd}", &cwd);
+        assert_eq!(py::ospath::env::abspath(path), want, "{path:?}");
+    }
+    // What Python gives with surrogates, and a folder that is gone.
+    let name = std::ffi::OsString::from_vec(b"/caf\xe9".to_vec());
+    for (dir, message) in [
+        (
+            Ok(name.into()),
+            "a folder name that is not UTF-8 is outside rustport v1",
+        ),
+        (
+            Err(std::io::ErrorKind::NotFound.into()),
+            "a working folder that is gone is outside rustport v1",
+        ),
+    ] {
+        let stopped = std::panic::catch_unwind(AssertUnwindSafe(|| py::ospath::env::text_of(dir)));
+        let text = *stopped.unwrap_err().downcast::<&str>().unwrap();
+        assert_eq!(text, message);
+    }
+}
+
+/// Issue #256: which numbers `time.sleep` takes, and that it waits.
+#[test]
+fn sleep_matches_cpython() {
+    for (seconds, expected) in SLEEPS {
+        let got = py::time::sleep(*seconds).map(|()| "").map_err(err_of);
+        let want = expected.map_err(|(c, m)| (c.to_string(), m.to_string()));
+        assert_eq!(got, want, "{seconds:?}");
+    }
+    let start = std::time::Instant::now();
+    py::time::sleep(0.05).unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_millis(50));
+    let start = std::time::Instant::now();
+    py::time::sleep(1).unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_secs(1));
+}
+
+/// On a terminal Python shows a text with a line end or a `\r` in it at once.
+#[test]
+fn a_text_with_a_carriage_return_does_not_wait() {
+    for (text, waits) in [
+        ("\r10%", true),
+        ("10%\r", true),
+        ("a\nb", true),
+        ("a\r\n", false),
+        ("a\n", false),
+        ("a", false),
+        ("", false),
+    ] {
+        assert_eq!(py::line_waits(text), waits, "{text:?}");
+    }
 }
 
 #[test]
