@@ -1022,6 +1022,18 @@ function isError(e) {
   return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || checker.getPropertyOfType(type, "stack") !== undefined;
 }
 
+/** What a promise of `type` gives. */
+function promisedValue(type) {
+  const promise = type.isUnionOrIntersection() ? type.types.find(isPromise) : type;
+  return checker.getTypeArguments(promise)[0] ?? checker.getAnyType();
+}
+
+/** The type of what `fn` gives what waits for it. */
+function returnedType(fn) {
+  const type = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(fn));
+  return isPromise(type) ? promisedValue(type) : type;
+}
+
 /** Whether calling `e`, a function, gives a promise. */
 function givesPromise(e) {
   return checker.getTypeAtLocation(e).getCallSignatures().some((signature) => isPromise(checker.getReturnTypeOfSignature(signature)));
@@ -1042,7 +1054,7 @@ function asyncUse(node) {
     return readsLines(node.expression) ? "for await over the lines of readline" : "for await";
   }
   if (ts.isAwaitExpression(node)) {
-    const waited = bare(node.expression);
+    const waited = withoutParens(node.expression);
     if (checker.getTypeAtLocation(waited).flags & ts.TypeFlags.Any && !(ts.isCallExpression(waited) && promisedFile(waited))) {
       return "await of a value whose type is not known";
     }
@@ -1050,7 +1062,7 @@ function asyncUse(node) {
     return "await at the top level of an imported file";
   }
   if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
-  const callee = bare(node.expression);
+  const callee = withoutParens(node.expression);
   if (isGlobalName(callee, "Promise")) return "new Promise";
   if (ts.isPropertyAccessExpression(callee)) {
     if (isGlobalName(callee.expression, "Promise")) return `Promise.${callee.name.text}`;
@@ -1076,7 +1088,7 @@ function settled(node) {
 const promisedFile = (call) => callsPromisedFs(call) && fsFunctionName(call)?.endsWith("Sync") === true;
 
 /** Whether the value of `e` is a promise, or may be one. */
-const makesPromise = (e) => isPromise(checker.getTypeAtLocation(e)) || (ts.isCallExpression(bare(e)) && callsPromisedFs(bare(e)));
+const makesPromise = (e) => isPromise(checker.getTypeAtLocation(e)) || (ts.isCallExpression(withoutParens(e)) && callsPromisedFs(withoutParens(e)));
 
 /** Whether what `e`, a function, is given to waits for what it gives. */
 function expectsPromise(e) {
@@ -1109,25 +1121,28 @@ const isImported = (file) => modules.some((m) => m.imports.some((i) => i.file ==
 
 /** Whether `e` is an interface of `node:readline`, or the name of one. */
 function readsLines(e) {
-  e = bare(e);
+  e = withoutParens(e);
   if (ts.isIdentifier(e)) {
     const decl = declarationOf(namedSymbol(e));
-    e = decl && ts.isVariableDeclaration(decl) && decl.initializer ? bare(decl.initializer) : e;
+    e = decl && ts.isVariableDeclaration(decl) && decl.initializer ? withoutParens(decl.initializer) : e;
   }
   if (!ts.isCallExpression(e)) return false;
-  const callee = bare(e.expression);
+  const callee = withoutParens(e.expression);
   return (ts.isPropertyAccessExpression(callee) ? callee.name.text : callee.text) === "createInterface";
 }
+
+/** Whether `call` is `f().catch(h)`, which has the value of `f()`. */
+const handlesRejection = (call) => ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "catch" && makesPromise(call.expression.expression);
 
 /** What `call`, `f().catch(h)`, is. Awaited, or at the end of the program,
  * it is a `try` around `f()` when `f` is `async`: what another function
  * throws before it gives its promise does not come to `h`. */
 function handledPromise(call, callee) {
   const name = `Promise.prototype.${callee.name.text}`;
-  const from = bare(callee.expression);
+  const from = withoutParens(callee.expression);
   if (callee.name.text !== "catch" || call.arguments.length !== 1 || !ts.isCallExpression(from)
     || givesPromise(call.arguments[0]) || unawaited(call) !== undefined) return name;
-  const direct = bare(from.expression);
+  const direct = withoutParens(from.expression);
   if (promisedFile(from)) return undefined;
   const called = ts.isFunctionLike(direct) ? direct : resolvedDeclaration(from);
   if (called === undefined || !ts.isFunctionLike(called)) return name;
@@ -1140,7 +1155,7 @@ function handledPromise(call, callee) {
 function unawaited(call) {
   let at = call;
   let { parent } = at;
-  const passesOn = () => bare(parent) !== parent || ts.isVoidExpression(parent)
+  const passesOn = () => withoutParens(parent) !== parent || ts.isVoidExpression(parent)
     || (ts.isConditionalExpression(parent) && parent.condition !== at)
     || (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind));
   while (passesOn()) [at, parent] = [parent, parent.parent];
@@ -1593,7 +1608,7 @@ function returnsThis(method) {
  * `undefined`: `move(n: number): Point { ..; return this; }` of a class that
  * implements `Point` gives a value of another Rust type. */
 function givesOwnClass(method) {
-  const type = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(method));
+  const type = returnedType(method);
   return (type.isUnion() ? type.types : [type]).every((t) => (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0
     || t.isThisType || t.symbol === method.parent.symbol);
 }
@@ -1809,8 +1824,7 @@ function scanUnit(body, params, unit) {
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
-    if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
-      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
+    if (bare(e) !== e) return value(bare(e));
     if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
     if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
     if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false, read: e.pos };
@@ -1846,6 +1860,7 @@ function scanUnit(body, params, unit) {
     }
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
       const callee = e.expression;
+      if (handlesRejection(e)) return value(callee.expression);
       if (ts.isIdentifier(callee.expression) && e.arguments.length > 0
         && ((callee.expression.text === "Object" && ["values", "entries"].includes(callee.name.text))
           || (callee.expression.text === "Array" && callee.name.text === "from"))) {
@@ -2402,6 +2417,11 @@ function joinPart(into, m) {
 }
 
 function bare(e) {
+  // What waits for a promise has its value (issue #269).
+  while (ts.isAwaitExpression(e = withoutParens(e))) e = e.expression;
+  return e;
+}
+function withoutParens(e) {
   while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
     || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) e = e.expression;
   return e;
@@ -3687,7 +3707,7 @@ const changedCopies = copyChanges();
 /** Whether a function gives an instance of a project class that is no error,
  * maybe `null` or `undefined`. */
 function givesClass(decl) {
-  const type = checker.getNonNullableType(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(decl)));
+  const type = checker.getNonNullableType(returnedType(decl));
   const cls = declarationOf((type.isThisType ? checker.getBaseConstraintOfType(type) : type)?.symbol);
   return cls !== undefined && ts.isClassDeclaration(cls) && isProjectFile(cls.getSourceFile()) && errorChain(cls).length === 0;
 }
@@ -3721,6 +3741,7 @@ function partsOf(e) {
   }
   if (ts.isArrayLiteralExpression(e)) return e.elements.filter(ts.isSpreadElement).flatMap((x) => copied(partsOf(x.expression)));
   if (!ts.isCallExpression(e)) return [];
+  if (handlesRejection(e)) return partsOf(e.expression.expression);
   const own = resolvedDeclaration(e);
   // `const same = table.addRow(1)`, whose method returns `this`.
   if (own !== undefined && ts.isMethodDeclaration(own) && returnsThis(own)) return partsOf(e.expression.expression);

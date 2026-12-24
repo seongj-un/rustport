@@ -1027,6 +1027,60 @@ function plain(n: number): number { return n + 1; }
     assert_eq!(init.hints.len(), 1, "{:?}", init.hints);
 }
 
+/// Issue #269: what waits for a value has that value, so everything known of
+/// the program without its `async` and `await` is known of it too: what
+/// throws, what changes, and what a function gives as a copy (issue #156).
+#[test]
+fn waiting_for_a_value_keeps_what_is_known_of_it() {
+    fn facts(program: &rustport::ir::Program) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for text in ["is_async", "waits", "span", "source", "excerpt", "column"] {
+                        map.remove(text);
+                    }
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(program).unwrap();
+        strip(&mut value);
+        value
+    }
+    let mut copies = Vec::new();
+    for text in [
+        "type Task = { id: number; done: boolean };\nconst tasks: Task[] = [{ id: 1, done: false }];\nasync function find(id: number) { return tasks.find((t) => t.id === id)!; }\nasync function hands(id: number) { return find(id); }\nasync function main() {\n  const task = await find(1);\n  task.done = true;\n  (await hands(1)).done = true;\n  for (const t of await open()) t.done = true;\n  const other = (await find(2)) ?? tasks[0]!;\n  other.done = true;\n}\nasync function open() { return tasks.filter((t) => !t.done); }\nawait main();\n",
+        "type Task = { id: number; done: boolean };\nconst tasks: Task[] = [{ id: 1, done: false }];\nasync function mark(all: Task[]) { for (const t of all) t.done = true; }\nasync function all() { return tasks; }\nasync function main() {\n  await mark(tasks);\n  (await all()).push({ id: 2, done: true });\n  mark2(await all());\n}\nfunction mark2(all: Task[]) { all.pop(); }\nawait main();\n",
+        "class Sum {\n  n = 0;\n  async add(x: number) { this.n += x; return this; }\n}\nconst sum = new Sum();\nasync function main() {\n  await (await sum.add(1)).add(2);\n  const same = await sum.add(3);\n  console.log(same.n);\n}\nawait main();\n",
+        "const rows = [{ n: 1 }];\nasync function pick() { return rows[0]!; }\nconst best = await pick();\nrows[0]!.n = 2;\nconsole.log(best.n, rows);\n",
+        "class Config {\n  static one: Config | null = null;\n  mode = \"a\";\n  static async get() { if (Config.one === null) Config.one = new Config(); return Config.one; }\n  set(mode: string) { this.mode = mode; }\n}\nasync function main() { (await Config.get()).set(\"b\"); }\nawait main();\n",
+        "async function check(n: number) { if (n < 0) throw new Error(\"below\"); return n; }\nasync function hands(n: number) { return await check(n); }\nasync function quiet() { try { return await check(-1); } catch { return 0; } }\nasync function main() { console.log(await hands(1), await quiet()); }\nawait main();\n",
+        "let n = 0;\nasync function next() { n += 1; return n; }\nconst first = await next();\nconst last = await next();\nconsole.log(first, last);\n",
+    ] {
+        let waiting = read_main(text);
+        let plain = read_main(&text.replace("async ", "").replace("await ", ""));
+        assert!(!waiting.waits.is_empty() && plain.waits.is_empty());
+        assert_eq!(facts(&waiting), facts(&plain), "{text}");
+        copies.push(waiting.copy_changes.len());
+    }
+    assert_eq!(copies, [4, 2, 0, 0, 1, 0, 0]);
+    // `catch` gives what the call gives.
+    let text = "const rows = [{ n: 1 }];
+async function pick() { return rows[0]!; }
+async function main() {
+  const row = await pick().catch(() => ({ n: 0 }));
+  row.n = 2;
+}
+await main();
+export {};
+";
+    let program = read_main(text);
+    let lines: Vec<u32> = program.copy_changes.iter().map(|c| c.line).collect();
+    assert_eq!(lines, [5], "{:?}", program.copy_changes);
+}
+
 /// Issue #269: only the entry file does its last call last. What another
 /// file waits for at its top level may go on while a third one runs.
 #[test]
