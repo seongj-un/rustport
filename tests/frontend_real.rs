@@ -980,10 +980,10 @@ new Dated().show();"#,
         (
             "a parent that a function gives",
             r#"class Base { show(): void {} }
-function loud(b: typeof Base): typeof Base {
+function above(b: typeof Base): typeof Base {
   return class extends b { at: unknown = 0; show(): void { console.log(this.at); } };
 }
-class Dated extends loud(Base) { at: Date = date; }
+class Dated extends above(Base) { at: Date = date; }
 new Dated().show();"#,
         ),
         (
