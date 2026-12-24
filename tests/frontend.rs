@@ -2028,6 +2028,87 @@ const bank = new Bank();
     }
 }
 
+/// Functions of object literals. One that uses `this` works on the object
+/// it is a field of, which it cannot reach in Rust (issue #297); an arrow
+/// function has the `this` around it.
+const LITERAL_THIS: &str = r#"interface Counter { n: number; inc(): number }
+class Shop {
+  n = 0;
+  table = { up: () => ++this.n, down: () => { this.n -= 1; return this.n; } };
+  handlers(): { add: (by: number) => number } { return { add: (by) => (this.n += by) }; }
+}
+const own = {
+  n: 0,
+  inc(): number { return ++this.n; }, // refused
+  get next(): number { return this.n + 1; }, // refused
+  set last(v: number) { this.n = v; }, // refused
+  twice: function (): number { return this.n * 2; }, // refused
+  half: (function (this: Counter): number { return this.n / 2; }) as () => number, // refused
+  later(): number { return [1].map((x) => x + this.n)[0]; }, // refused
+  read(): string { const { n } = this; return String(n); }, // refused
+  add(a: number, b: number): number { return a + b; },
+  make(): Shop { return new (class extends Shop { up(): number { return this.n; } })(); },
+  sum: (a: number, b: number): number => a + b,
+};
+function make(): Counter {
+  return {
+    n: 0,
+    inc() { return ++this.n; }, // refused
+  };
+}
+export function unused(): Counter {
+  return { n: 0, inc() { return ++this.n; } }; // noted
+}
+function byValue(): Counter { return { n: 0, inc() { return ++this.n; } }; } // refused
+interface Makes { make(): Counter }
+class Maker implements Makes {
+  make(): Counter { return { n: 0, inc() { return ++this.n; } }; } // refused
+}
+const maker: Makes = new Maker();
+console.log([byValue].map((f) => f().inc()), maker.make().inc());
+const shop = new Shop();
+console.log(own.inc(), own.n, own.next, own.twice(), own.half(), own.later(), own.read(), own.add(1, 2), own.sum(1, 2), own.make().n);
+own.last = 5;
+console.log(own.n, make().inc(), shop.table.up(), shop.handlers().add(2));
+"#;
+
+#[test]
+fn a_function_of_an_object_literal_that_uses_this_is_outside_v1() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.ts"), LITERAL_THIS).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let marked: Vec<usize> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                == "class use outside the v1 range (this in a function of an object literal)"
+        })
+        .map(|u| u.line as usize)
+        .collect();
+    let lines = |mark: &str| -> Vec<usize> {
+        (1..)
+            .zip(LITERAL_THIS.lines())
+            .filter(|(_, line)| line.ends_with(mark))
+            .map(|(n, _)| n)
+            .collect()
+    };
+    assert_eq!(lines("// refused").len(), 10);
+    assert_eq!(marked, lines("// refused"));
+    // Nothing calls the last one.
+    let noted = format!(
+        "main.ts:{}: 객체 리터럴의 메서드가 this를 쓰는 코드(v1 범위 밖)",
+        lines("// noted")[0]
+    );
+    let notes: Vec<&String> = program
+        .notes
+        .iter()
+        .filter(|n| n.contains("객체 리터럴"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].starts_with(&noted), "{notes:?}");
+}
+
 /// Review of PR #249: assigning to a static field through a class that
 /// extends the field's gives that class a field of its own, and an error's
 /// getter for `name` is not what the code that reports errors reads. Both
