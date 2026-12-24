@@ -565,10 +565,11 @@ pub struct Const {
     pub literal: Option<serde_json::Value>,
     /// Some code changes the value in place (assigns into it, calls a
     /// changing method on it, or passes it where a function changes its
-    /// parameter), also through another name that refers into it. Such a
-    /// constant is shared state in Rust (`docs/convert.md`). C: a variable
-    /// not declared `const`, unless it is a table of string literals the
-    /// program only reads.
+    /// parameter), also through another name that refers into it, or
+    /// assigns another value to it (a TypeScript `let`). Such a constant is
+    /// shared state in Rust (`docs/convert.md`). C: a variable not declared
+    /// `const`, unless it is a table of string literals the program only
+    /// reads.
     #[serde(default)]
     pub mutated: bool,
     pub snippet: Snippet,
@@ -606,6 +607,19 @@ pub struct Const {
     /// write, computed once in a cell (issue #67).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flag_target: bool,
+    /// TypeScript: the names one top-level destructuring binds (`const
+    /// [a, b] = f()`), in source order and the same list on the constant of
+    /// each: one value is computed for them together. Empty for a
+    /// constant of its own, a pattern of one name among them (issue #155).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pattern: Vec<String>,
+    /// TypeScript: the first value depends on when it is computed (it
+    /// calls code that prints, reads a file or throws, or it reads a
+    /// variable the program changes): it is computed once, at its place
+    /// among the module's top-level statements. The default, `false`: the
+    /// value is the same whenever it is computed (issue #155).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_order: bool,
 }
 
 impl Const {
@@ -824,8 +838,9 @@ pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
-/// entry point reaches: `localeCompare`, `normalize`, `toLocale*`, `Intl`.
-/// `convert` stops before any model call; elsewhere it is a note.
+/// entry point reaches: `localeCompare`, `normalize`, `toLocale*`, `Intl`,
+/// but for the `en-US` calls the runtime answers (issue #183). `convert`
+/// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C

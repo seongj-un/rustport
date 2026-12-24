@@ -367,6 +367,9 @@ pub struct Types<'p> {
     /// Python classes that extend a runtime class: (module, Rust name) to
     /// the runtime type in their `base` field.
     pub runtime_bases: BTreeMap<(String, String), RTy>,
+    /// A partial conversion's core: field names in ASCII
+    /// ([`names::ascii`]).
+    pub ascii_fields: bool,
     /// The structs with type parameters no field uses: (module, Rust name)
     /// to the name of the `PhantomData` field for them
     /// ([`Types::close_unused_params`]).
@@ -618,6 +621,7 @@ impl<'p> Types<'p> {
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
+            ascii_fields: false,
             phantoms: BTreeMap::new(),
             keyed: BTreeSet::new(),
             param_names: BTreeMap::new(),
@@ -1416,9 +1420,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             };
             // `process` gives `process_` (and a serde rename): the checks
             // read a bare `process` in a macro call as `std::process`.
-            let rust_name = names::unique(names::value(names::snake(&f.name)), |n| {
-                out.iter().any(|o| o.rust_name == n)
-            });
+            let name = names::value(names::snake(&f.name));
+            let name = if self.t().ascii_fields {
+                names::ascii(name)
+            } else {
+                name
+            };
+            let rust_name = names::unique(name, |n| out.iter().any(|o| o.rust_name == n));
             out.push(FieldCode {
                 ts_name: f.name.clone(),
                 rust_name,
@@ -2700,7 +2708,7 @@ fn tagged_code(
     }
     code.push_str("}\n\n");
     code.push_str(&format!("impl{generics} {name}{generics} {{\n"));
-    let tag_fn = names::snake(tag);
+    let tag_fn = names::value(names::snake(tag));
     let tag_ty = tag_enum.unwrap_or("&'static str");
     code.push_str(&format!(
         "    /// `.{}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n",

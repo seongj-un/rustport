@@ -610,6 +610,59 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // Issue #169: names the checks of the crate refuse wherever they
+    // stand get a `_` in every language, and fields keep their JSON names.
+    for (file, expected) in [
+        (
+            "refused-names/src/include_ts.rs",
+            &[
+                "    #[serde(rename = \"include\")]\n    pub include_: Vec<String>,",
+                "    #[serde(rename = \"unsafe\")]\n    pub unsafe_: bool,",
+                "    #[serde(rename = \"extern\")]\n    pub extern_: f64,",
+                "    pub r#type: String,\n    #[serde(rename = \"Type\")]\n    pub type2: String,\n    #[serde(rename = \"type2\")]\n    pub type22: String,",
+                "pub fn include_(config: &Config, unsafe_: &str) -> Config",
+                "pub fn macro_(&self) -> &'static str",
+            ][..],
+        ),
+        (
+            "refused-names/src/main_ts.rs",
+            &[
+                "use crate::include_ts::{",
+                "pub fn include_(&mut self, macro_: &crate::include_ts::Part) -> String",
+            ],
+        ),
+        (
+            "refused-names-py/src/include_py.rs",
+            &[
+                "    pub unsafe_: bool,",
+                "    pub include_: Vec<String>,",
+                "pub fn macro_(&self, include_: &str) -> String",
+                "pub fn include_(config: &mut Config, unsafe_: &str) -> i64",
+            ],
+        ),
+        (
+            "refused-names-c/src/main_c.rs",
+            &[
+                "    pub include_: i32,\n    pub unsafe_: i32,\n    pub macro_: i32,",
+                "\nfn include_(mut config: &mut Config, mut unsafe_: i32) -> i32",
+            ],
+        ),
+        (
+            "refused-names-go/src/main_go.rs",
+            &[
+                "    pub include_: Vec<String>,",
+                "    pub unsafe_: bool,",
+                "    pub extern_: i64,",
+                "pub fn include_(",
+                "macro_(",
+            ],
+        ),
+    ] {
+        let code = fs::read_to_string(dir.path().join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // A const and a type, a function and an interface of one name (issue
     // #144): both come with an import, `import type` brings the type
     // only, and the interface is one struct wherever it is used.
@@ -687,6 +740,38 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub struct Boxed {\n    pub v: f64,\n    pub all: Vec<f64>,\n    pub name: String,\n}",
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    // `let` and destructuring at the top of a module, and first values
+    // computed at their place (issue #155).
+    let out = dir.path().join("top-level-names/src");
+    let main = fs::read_to_string(out.join("main.rs")).unwrap();
+    assert!(
+        main.contains("    main_ts::x();\n    main_ts::module_init();\n    main_ts::before();\n    main_ts::seen();\n    main_ts::module_init_2();\n    main_ts::after();\n    main_ts::module_init_3();\n    js::exit("),
+        "{main}"
+    );
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "use crate::counter::{TOTAL_STATE, count, total};",
+        "pub static NEXT_ID_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(next_id());",
+        "pub fn next_id() -> f64 {\n    1.0\n}",
+        "pub const INDENT: &str = \"  \";",
+        "pub static UNSET_STATE: std::cell::RefCell<Option<String>>",
+        "pub fn second() -> Option<String> {\n    FIRST_SECOND_VALUES.with(|cell| cell.get_or_init(init_values_of_first_second).1.clone())\n}",
+        "pub fn init_values_of_first_second() -> (String, Option<String>) {",
+        "pub static LOW_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(low());",
+        "pub fn rest() -> Rest {",
+        "pub fn seen() -> f64 {\n    SEEN_CELL.with(|cell| cell.get_or_init(init_value_of_seen).clone())\n}",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("fn floor"), "{main}");
+    let order = fs::read_to_string(out.join("order.rs")).unwrap();
+    for expect in [
+        "pub static DECK_STATE: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(deck());",
+        "pub fn swap(xs: &mut Vec<f64>, i: f64, j: f64) {",
+        "pub fn init_value_of_code() -> f64 {",
+    ] {
+        assert!(order.contains(expect), "{expect}\n{order}");
     }
     // A type parameter no field uses has a field of its own, which the
     // constructors the rules write set.
@@ -1533,6 +1618,115 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     }
 }
 
+/// Issue #213: `도구/계산.py` was the module `도구_계산_py`, which rustc
+/// refuses (E0754). The skeletons build, and the head of each module keeps
+/// the name of its file. Go takes no import path with such letters, so its
+/// files are those of one package. Needs clang and Go.
+#[test]
+fn skeletons_of_files_with_korean_names_pass_cargo_check() {
+    type Pairs = &'static [(&'static str, &'static str)];
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let projects: [(&str, Pairs, Pairs); 4] = [
+        (
+            "python",
+            &[
+                (
+                    "main.py",
+                    "from 도구.계산 import 합계\nfrom 도구.출력 import 보이기\n\n\ndef main() -> None:\n    보이기(합계([1, 2]))\n\n\nif __name__ == \"__main__\":\n    main()\n",
+                ),
+                (
+                    "도구/계산.py",
+                    "세율 = 10\n\n\ndef 합계(값: list[int]) -> int:\n    return len(값) * 세율\n",
+                ),
+                (
+                    "도구/출력.py",
+                    "def 보이기(금액: int) -> None:\n    print(금액)\n",
+                ),
+            ],
+            &[("module", "도구/계산.py"), ("module2", "도구/출력.py")],
+        ),
+        (
+            "ts",
+            &[
+                (
+                    "main.ts",
+                    "import { total } from \"./도구/계산.ts\";\nimport * as out from \"./도구/출력 1.ts\";\n\nout.show(total([1, 2]));\n",
+                ),
+                (
+                    "도구/계산.ts",
+                    "export function total(values: number[]): number {\n  return values.length;\n}\n",
+                ),
+                (
+                    "도구/출력 1.ts",
+                    "export function show(value: number): void {\n  console.log(value);\n}\n",
+                ),
+            ],
+            &[("module", "도구/계산.ts"), ("n1", "도구/출력 1.ts")],
+        ),
+        (
+            "c",
+            &[
+                (
+                    "main.c",
+                    "#include <stdio.h>\n#include \"도구/계산.h\"\n\nint main(void) {\n  printf(\"%d\\n\", total(2));\n  return 0;\n}\n",
+                ),
+                ("도구/계산.h", "int total(int value);\n"),
+                (
+                    "도구/계산.c",
+                    "#include \"계산.h\"\n\nint total(int value) { return value + 1; }\n",
+                ),
+            ],
+            &[("module", "도구/계산.c")],
+        ),
+        (
+            "go",
+            &[
+                ("go.mod", "module example.com/korean\n\ngo 1.22\n"),
+                (
+                    "main.go",
+                    "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(total(2))\n}\n",
+                ),
+                (
+                    "계산.go",
+                    "package main\n\nfunc total(value int) int {\n\treturn value + 1\n}\n",
+                ),
+            ],
+            &[("main_go", "main.go, 계산.go")],
+        ),
+    ];
+    for (lang, files, modules) in projects {
+        let project = dir.path().join(lang);
+        for (file, text) in files {
+            let path = project.join("src").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let out = dir.path().join(format!("{lang}-rs"));
+        let run = rustport()
+            .arg("convert")
+            .arg(&project)
+            .args(["--lang", lang, "--skeleton-only", "--out"])
+            .arg(&out)
+            .arg("--target-dir")
+            .arg(shared_target("skeletons"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{lang}:\n{}{}",
+            stdout_text(&run),
+            stderr_text(&run)
+        );
+        for (module, source) in modules {
+            let code = fs::read_to_string(out.join(format!("src/{module}.rs"))).unwrap();
+            let head = code.lines().next().unwrap();
+            assert!(head.contains(source), "{lang}: {head}");
+        }
+    }
+}
+
 /// Issue #136, through the frontend: a discriminant with a newline wrote a
 /// constant into the `impl` of its union, a field with one wrote a `참고`
 /// line of its own, and the source line of a call outside v1 was shown
@@ -1684,6 +1878,71 @@ fn unknown_file_modes_stop_before_any_model_call() {
         stdout.contains("main.ts:14: file mode source unknown (mkdirSync)"),
         "{stdout}"
     );
+}
+
+/// Issue #183: a program that sorts with `localeCompare`, prints numbers with
+/// `toLocaleString` and reads dates from text reaches the model (the empty
+/// replay folder keeps the request it had no answer for), and its prompt
+/// shows the runtime functions that do these as Node does. The calls without
+/// a locale are listed on the screen and in the report, not in the prompt.
+#[test]
+fn ordinary_locale_calls_and_date_text_reach_the_model() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let project = dir.path().join("locale-dates");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::copy(
+        repo().join("tests/fixtures/skeleton/locale-dates/src/main.ts"),
+        project.join("src/main.ts"),
+    )
+    .unwrap();
+    let run = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--out")
+        .arg(dir.path().join("out"))
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (stdout_text(&run), stderr_text(&run));
+    assert!(
+        !stdout.contains("모델을 부르지 않고 멈췄습니다"),
+        "{stdout}"
+    );
+    let missed: Vec<String> = fs::read_dir(&replay)
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(missed.len(), 1, "{stdout}\n{stderr}");
+    let request: serde_json::Value = serde_json::from_str(&missed[0]).unwrap();
+    let prompt = request["prompt"].as_str().unwrap();
+    for shown in [
+        "pub fn locale_compare(a: &str, b: &str) -> f64;",
+        "pub fn locale_compare_with(a: &str, b: &str, numeric: bool, sensitivity: &str) -> f64;",
+        "pub fn to_locale_string(n: f64) -> String;",
+        "pub fn date_parse(text: &str) -> f64;",
+        "`js::Date::from_ms(js::date_parse(text))`",
+    ] {
+        assert!(prompt.contains(shown), "{shown}\n{prompt}");
+    }
+    let report = fs::read_to_string(dir.path().join("out/rustport-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let notes = report["frontend_notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    for (note, call) in notes.iter().zip([
+        "main.ts:27: localeCompare",
+        "main.ts:39: toLocaleString",
+        "main.ts:48: localeCompare",
+    ]) {
+        let line = format!("{call}: 로캘을 적지 않아 en-US로 계산합니다.");
+        assert!(note.as_str().unwrap().starts_with(&line), "{note}");
+        assert!(stdout.contains(&line), "{stdout}");
+    }
+    assert!(!prompt.contains("로캘을 적지 않아"), "{prompt}");
 }
 
 /// Issues #50 and #51: a Python `re` pattern the regex crate cannot match

@@ -1331,6 +1331,8 @@ impl Builder<'_> {
                     plain: false,
                     error_text: None,
                     flag_target: false,
+                    pattern: Vec::new(),
+                    in_order: false,
                 }))
             }
             _ => None,

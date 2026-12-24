@@ -152,6 +152,50 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
     }
 }
 
+/// The runtime's locale and date-text functions show only in the prompts
+/// whose TypeScript calls what they stand for (issue #183): every other
+/// prompt, and the recordings keyed by it, stay as they were.
+#[test]
+fn locale_and_date_text_functions_show_where_they_are_used() {
+    let plain = prompt::runtime_outline("", "const d = new Date(0);");
+    let shown = |ts: &str| -> Vec<&str> {
+        let outline = prompt::runtime_outline("", ts);
+        let found: Vec<&str> = [
+            "locale_compare",
+            "locale_compare_with",
+            "to_locale_string",
+            "to_locale_string_with",
+            "date_parse",
+        ]
+        .into_iter()
+        .filter(|name| outline.contains(&format!("pub fn {name}(")))
+        .collect();
+        assert_eq!(found.is_empty(), outline == plain, "{ts}");
+        found
+    };
+    for ts in [
+        "",
+        "const now = new Date();",
+        "new Date( 86400000 )",
+        "class Report extends DateRange {} new DateRange(text)",
+        "words.sort()",
+    ] {
+        assert!(shown(ts).is_empty(), "{ts}");
+    }
+    let compare = ["locale_compare", "locale_compare_with"];
+    let format = ["to_locale_string", "to_locale_string_with"];
+    assert_eq!(shown("a.localeCompare(b)"), compare);
+    assert_eq!(shown("n.toLocaleString()"), format);
+    assert_eq!(shown("new Intl.NumberFormat(\"en-US\").format(n)"), format);
+    assert_eq!(shown("new Date( text )"), ["date_parse"]);
+    assert_eq!(shown("Date.parse(text)"), ["date_parse"]);
+    let outline = prompt::runtime_outline("", "a.localeCompare(b)");
+    assert!(
+        outline.contains("js::ordering(js::locale_compare(a, b))"),
+        "{outline}"
+    );
+}
+
 /// The number-keyed Map lookup over the TypeScript a prompt shows (issue
 /// #99), n = 2000 and 4000 functions of near misses (`Map  <  numbers`,
 /// `Map<string`) and one hit at the end: 4000 within four times 2000 plus a
@@ -282,6 +326,36 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     let runtime = text.find("The runtime module `crate::py`").unwrap();
     let crate_outline = text.find("The crate: every module").unwrap();
     assert!(runtime < crate_outline);
+}
+
+/// Issue #169: a local variable is the model's to name. Where the source
+/// uses a name the checks refuse wherever it stands, the slot's line says
+/// what to write; every other prompt stays as it was (recordings key on
+/// the text), and C's `#include` and `extern` are no such names.
+#[test]
+fn a_slot_with_a_refused_name_is_told_the_name_to_write() {
+    let ir = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py/flow/ir.json"),
+    )
+    .unwrap();
+    let program = crate::ir::Program::from_json(&ir).unwrap();
+    let s = crate::skeleton::generate(&program, "flow");
+    let mut slot = s.slots[0].clone();
+    slot.ts_source = "const included = xs.include2 + $include;".into();
+    let plain = prompt::describe_slot(&slot);
+    assert!(!plain.contains("may be named"), "{plain}");
+    slot.ts_source = "const include = 1, unsafe = include;".into();
+    let rule = "No variable, parameter, field or function may be named `unsafe`, `include` in the Rust code: write `unsafe_`, `include_`, as the crate's own names do.";
+    assert_eq!(prompt::describe_slot(&slot), format!("{plain} {rule}"));
+
+    let c = "extern int n;\n#include <stdio.h>\n# include \"a.h\"\n";
+    assert_eq!(prompt::refused_names(c, "C"), None);
+    let told = prompt::refused_names(&format!("{c}int macro = 1;\n"), "C").unwrap();
+    assert!(
+        told.contains("named `macro` in") && told.contains("write `macro_`,"),
+        "{told}"
+    );
+    assert!(prompt::refused_names("extern := 1", "Go").is_some());
 }
 
 /// Issue #146: the line of a function shows its name in the source and, for
