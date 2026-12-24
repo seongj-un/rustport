@@ -19,6 +19,7 @@ use crate::ir::{self, Item, Program, Type};
 use crate::text::escape_controls;
 
 mod circles;
+mod refused;
 #[cfg(test)]
 pub(super) use circles::OWNED_NOTE;
 
@@ -358,6 +359,9 @@ pub struct Types<'p> {
     anon: BTreeMap<(String, String), RTy>,
     /// What they and the refused ones took of [`UNNAMED_BYTES`].
     unnamed_bytes: usize,
+    /// A refused declaration named an unnamed type of its own first
+    /// ([`Types::refused_to_take_back`]).
+    left_behind: bool,
     /// Error classes: (module, Rust name), in program order.
     pub error_classes: Vec<(String, String)>,
     /// Fields of every class struct, for constructors written by rules.
@@ -616,6 +620,7 @@ impl<'p> Types<'p> {
             taken: BTreeSet::new(),
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
+            left_behind: false,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
@@ -737,9 +742,10 @@ impl<'p> Types<'p> {
             .collect()
     }
 
-    /// Declares every interface, class and alias (in program order), then
-    /// puts a `Box` where one would hold itself by value
-    /// ([`Types::close_circles`]).
+    /// Declares every interface, class and alias (in program order), again
+    /// without the refused ones when one of them left something behind
+    /// ([`Types::refused_to_take_back`]), then puts a `Box` where one would
+    /// hold itself by value ([`Types::close_circles`]).
     pub fn declare_all(&mut self) {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
@@ -750,8 +756,14 @@ impl<'p> Types<'p> {
                 }
             }
         }
-        for key in ordered {
-            let _ = self.resolve(&key.0, &key.1);
+        loop {
+            for key in &ordered {
+                let _ = self.resolve(&key.0, &key.1);
+            }
+            let Some(refused) = self.refused_to_take_back() else {
+                break;
+            };
+            self.start_over(refused);
         }
         self.close_circles();
     }
@@ -820,6 +832,9 @@ struct Pass<'t, 'p, 'c> {
     /// declaration of a named item in progress, the innermost last. See
     /// [`Pass::unnamed`].
     unnamed: RefCell<Vec<BTreeMap<String, String>>>,
+    /// Per map of `unnamed`, whether a name was claimed for an unnamed
+    /// type there.
+    named_one: RefCell<Vec<bool>>,
 }
 
 impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
@@ -830,6 +845,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             wanted: RefCell::new(None),
             found: RefCell::new(None),
             unnamed: RefCell::new(vec![BTreeMap::new()]),
+            named_one: RefCell::new(vec![false]),
         }
     }
 
@@ -932,19 +948,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     /// went only through what the type is made of, and the second is
     /// read as the first was: it gets to a third, unless a field off
     /// that way stops it before. The caller refuses it like a field of a
-    /// type the rules cannot move: nothing is named or written for the
-    /// second, and what the first wrote and named until here stays.
-    ///
-    /// The rules before issue #91 went on until the stack ran out, or
-    /// until such a field did stop a later round. A field stops a later
-    /// round and not the first when the first took it from a struct
-    /// written earlier under the same name, while a declaration that the
-    /// struct holds was still being read, and that declaration has been
-    /// refused since: the later round reads the field anew under its
-    /// longer name. The declaration with the type that holds itself was
-    /// refused then too, for that field's reason, and what the further
-    /// rounds had written and named stayed in the header
-    /// (`docs/convert.md` has what that changes for a program).
+    /// type the rules cannot move, and the declaration with it, which then
+    /// leaves nothing behind ([`Types::refused_to_take_back`]).
     fn unnamed(&self, parts: &str) -> Option<String> {
         self.unnamed
             .borrow()
@@ -961,6 +966,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             Some(name) => begun.insert(parts.to_string(), name.to_string()),
             None => begun.remove(parts),
         };
+    }
+
+    /// The name of the unnamed type at the place `hint`.
+    fn claim_unnamed(&self, module: &str, hint: &str) -> String {
+        *self.named_one.borrow_mut().last_mut().expect("one per map") = true;
+        self.t().claim(module, names::pascal(hint))
     }
 
     /// Counts the unnamed type made of `parts` at the place `hint` against
@@ -996,6 +1007,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         };
         self.t().declared.get_mut(&key).expect("present").result = Some(Ok(provisional));
         self.unnamed.borrow_mut().push(BTreeMap::new());
+        self.named_one.borrow_mut().push(false);
         let module = declared.module.clone();
         let rust_name = declared.name.clone();
         let (kind, result) = match item {
@@ -1033,7 +1045,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
         };
         self.unnamed.borrow_mut().pop();
+        let named_one = self.named_one.borrow_mut().pop() == Some(true);
         let mut types = self.t();
+        types.left_behind |= named_one && result.is_err();
         let entry = types.declared.get_mut(&key).expect("present");
         entry.kind = Some(kind);
         entry.result = Some(result);
@@ -1971,7 +1985,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 hashable: false,
                 stateful: false,
             },
-            Type::Other { text } => return Err(format!("알 수 없는 타입 `{text}`")),
+            Type::Other { text } => {
+                return Err(format!("알 수 없는 타입 `{}`", cut(text, CAUSE)));
+            }
             Type::Int
             | Type::Float
             | Type::Num
@@ -2092,7 +2108,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 return Err(format!("자기 자신을 담는 이름 없는 유니언 {name}"));
             }
             self.count_unnamed(&parts, hint)?;
-            let name = self.t().claim(module, names::pascal(hint));
+            let name = self.claim_unnamed(module, hint);
             self.set_unnamed(&parts, Some(&name));
             let ty = (self.declare_tagged(module, &name, Params::default(), members, file)).await;
             self.set_unnamed(&parts, None);
@@ -2100,8 +2116,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             self.t().anon.insert(key, ty.clone());
             return Ok(ty);
         }
-        let shown: Vec<String> = types.iter().copied().map(describe).collect();
-        Err(format!("유니언 타입 {}", shown.join(" | ")))
+        Err(format!("유니언 타입 {}", members_shown(types)))
     }
 
     async fn anonymous_struct(
@@ -2126,7 +2141,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             return Err(format!("자기 자신을 담는 이름 없는 객체 타입 {name}"));
         }
         self.count_unnamed(&parts, hint)?;
-        let name = self.t().claim(module, names::pascal(hint));
+        let name = self.claim_unnamed(module, hint);
         self.set_unnamed(&parts, Some(&name));
         let ty = (self.declare_struct(module, &name, Params::default(), fields, file)).await;
         self.set_unnamed(&parts, None);
@@ -2134,6 +2149,39 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.t().anon.insert(key, ty.clone());
         Ok(ty)
     }
+}
+
+/// How many bytes of the program's text a reason shows at its end, so that
+/// the cause is whole in what [`on_the_way`] keeps of a long way (issue
+/// #151: of a union with 250 members only the last ones were left, not
+/// that it was a union).
+const CAUSE: usize = 300;
+
+/// `text` up to `most` bytes, then `...`.
+fn cut(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_string();
+    }
+    let mut to = most;
+    while !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    format!("{}...", &text[..to])
+}
+
+/// The members of a union the rules cannot move: the first ones that fit
+/// in [`CAUSE`], and how many more there are.
+fn members_shown(types: &[&Type]) -> String {
+    let mut shown = cut(&describe(types[0]), CAUSE);
+    for (i, ty) in types.iter().enumerate().skip(1) {
+        let member = describe(ty);
+        if shown.len() + " | ".len() + member.len() > CAUSE {
+            return format!("{shown} 외 {}개", types.len() - i);
+        }
+        shown.push_str(" | ");
+        shown.push_str(&member);
+    }
+    shown
 }
 
 /// The type parameters of a class for a reason: the first three and how
