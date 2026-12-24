@@ -23,6 +23,5 @@ function add(todos: Todo[], title: string): Todo[] {
   return [...todos, { title, done: false, id: todos.length + 1 }];
 }
 
-const start = process.argv[2] === "new" ? [] : load();
-save(add(start, process.argv[3] ?? ""));
+save(add(process.argv[2] === "new" ? [] : load(), process.argv[3] ?? ""));
 process.stdout.write(`${load().length} todos\n`);
