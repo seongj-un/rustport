@@ -201,7 +201,7 @@ fn typescript_prompts_name_the_json_reader_only_where_json_gets_a_type() {
     let both = rule(None);
     assert!(
         both.contains(
-            " For `Page<Todo>`, `Store`, `Todo`, `Todo[]` write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is for `Shape`, `T`, `{ a, b }` and any type not named here. "
+            " For `Page<Todo>`, `Store`, `Todo`, `Todo[]`, `Wood` write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is for `Shape`, `T`, `{ a, b }` and any type not named here. "
         ),
         "{both}"
     );

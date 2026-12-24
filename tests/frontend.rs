@@ -196,6 +196,43 @@ const cfg = JSON.parse(text) as Config;
         ("for_in", false, "for (const k in cfg) console.log(k);"),
         ("in_operator", false, "console.log('extra' in cfg);"),
         (
+            "own_key_call",
+            false,
+            "console.log(Object.prototype.hasOwnProperty.call(cfg, key));",
+        ),
+        (
+            "own_key_call_of_another",
+            true,
+            "console.log(Object.prototype.hasOwnProperty.call({ a: 1 }, key), cfg.name);",
+        ),
+        // What `Object.fromEntries` gives has a type without a name, declared
+        // in the library.
+        (
+            "from_entries",
+            false,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(JSON.stringify(g));",
+        ),
+        (
+            "from_entries_printed",
+            false,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(g);",
+        ),
+        (
+            "from_entries_returned",
+            false,
+            "function f() { return Object.fromEntries([cfg].map((c) => [c.name, c])); } console.log(JSON.stringify(f()));",
+        ),
+        (
+            "from_entries_filtered",
+            false,
+            "const g = Object.fromEntries(Object.entries({ a: cfg }).filter(([k]) => k !== key)); console.log(JSON.stringify(g));",
+        ),
+        (
+            "from_entries_fields",
+            true,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(g[key].name);",
+        ),
+        (
             "has_own",
             false,
             "console.log(cfg.hasOwnProperty('extra'), Object.hasOwn(cfg, key));",
@@ -327,6 +364,103 @@ const cfg = JSON.parse(text) as Config;
         ),
     ];
     assert_eq!(reads("generic", &generic), want(&generic));
+
+    // The walk over the types is bounded (review of PR #217): 2,000 object
+    // types in one value, and 100 of them inside each other where a value is
+    // used as another type. Past either every key counts as seen.
+    let chain = |name: &str, n: usize| -> String {
+        let field = |i: usize| match i + 1 < n {
+            true => format!("next?: {name}{}", i + 1),
+            false => "last: number".to_string(),
+        };
+        (0..n)
+            .map(|i| format!("interface {name}{i} {{ {} }}\n", field(i)))
+            .collect()
+    };
+    let held = |n: usize| {
+        let types = chain("A", n);
+        format!("{types}const a = JSON.parse(text) as A0; console.log(a.next === undefined);")
+    };
+    let used_as = |n: usize| {
+        let types = chain("A", n) + &chain("B", n);
+        format!(
+            "{types}const a = JSON.parse(text) as A0; const b: B0 = a; console.log(b.next === undefined);"
+        )
+    };
+    // A new type at every depth, without end.
+    let grows = "interface G<T> { v: T; a?: G<T[]>; b?: G<{ of: T }> } interface H<T> { v: T; a?: H<T[]>; b?: H<{ of: T }> }
+const g = JSON.parse(text) as G<number>; const h: H<number> = g; console.log(h.v);";
+    for (name, unseen, body) in [
+        ("held_2000", true, held(2000)),
+        ("held_2001", false, held(2001)),
+        ("deep_100", true, used_as(100)),
+        ("deep_101", false, used_as(101)),
+        ("grows", false, grows.to_string()),
+    ] {
+        let module = [(name, unseen, body.as_str())];
+        assert_eq!(reads(name, &module), want(&module));
+    }
+}
+
+/// Review of PR #217: a check leaves a type that says a little more than
+/// `unknown` (`any[]` after `Array.isArray`, `object` after `typeof`). Such
+/// a value is a read when it comes from `JSON.parse`, not when the program
+/// made it. Each program with the names of the types it reads.
+#[test]
+fn a_checked_json_value_is_still_a_read() {
+    const HEAD: &str = "
+interface Todo { id: number; title: string }
+interface Config { todos: Todo[]; name: string }
+declare const text: string;
+declare const lines: string[];
+";
+    let array =
+        "const p: unknown = JSON.parse(text); if (!Array.isArray(p)) throw new Error('no array');";
+    let object = "const p: unknown = JSON.parse(text); if (typeof p !== 'object' || p === null) throw new Error('no object');";
+    let cases: &[(&str, &str, String)] = &[
+        ("array_cast", "Todo[]", format!("function f(): Todo[] {{ {array} return p as Todo[]; }}")),
+        ("array_returned", "Todo[]", format!("function f(): Todo[] {{ {array} return p; }}")),
+        ("object_part", "Config", format!("function f(): Todo[] {{ {object} return (p as Config).todos; }}")),
+        ("object_or_null", "Config", "const p: unknown = JSON.parse(text); if (typeof p === 'object') console.log((p as Config).name);".into()),
+        ("key_checked", "Config", format!("{object} if ('todos' in p) console.log((p as Config).name);")),
+        ("or_empty", "Todo[]", "const p: unknown = JSON.parse(text); const all = Array.isArray(p) ? p : []; console.log((all as Todo[]).length);".into()),
+        ("declared", "Config", "const p: object = JSON.parse(text); console.log((p as Config).name);".into()),
+        ("filtered", "Todo[]", format!("{array} console.log((p.filter((x) => x) as Todo[]).length);")),
+        ("callback", "Todo", format!("{array} console.log(p.map((t: Todo) => t.title).join());")),
+        ("callback_by_name", "Todo", "function title(t: Todo): string { return t.title; } const p = JSON.parse(text); console.log(p.map(title).join());".into()),
+        ("lines", "Todo[]", "console.log((lines.map((l) => JSON.parse(l)) as Todo[]).length);".into()),
+        ("pushed", "Todo[]", "const all: unknown[] = []; for (const l of lines) all.push(JSON.parse(l)); console.log((all as Todo[]).length);".into()),
+        ("parameter", "Todo[]", "function f(p: unknown[]): number { return (p as Todo[]).length; } console.log(f(JSON.parse(text)));".into()),
+        ("result", "Todo[]", "function f(): unknown[] { return JSON.parse(text); } console.log((f() as Todo[]).length);".into()),
+        ("field", "Todo[]", "class S { rows: unknown[] = []; load() { this.rows = JSON.parse(text); } get() { return this.rows as Todo[]; } } console.log(new S().get().length);".into()),
+        // The program made these values.
+        ("own_array", "", "const all: any[] = [{ id: 1, title: text }]; console.log((all as Todo[]).length, JSON.parse(text));".into()),
+        ("own_pushed", "", "const all: unknown[] = []; all.push({ id: 1, title: text }); console.log((all as Todo[]).length, JSON.parse(text));".into()),
+        ("own_object", "", "const o: unknown = { todos: [], name: text }; if (typeof o === 'object' && o !== null) console.log((o as Config).name, JSON.parse(text));".into()),
+        ("own_parameter", "", "function f(p: object): string { return (p as Config).name; } console.log(f({ todos: [], name: text }), JSON.parse(text));".into()),
+        ("caught", "", "try { console.log(JSON.parse(text)); } catch (e) { if (typeof e === 'object' && e !== null) console.log((e as { code: string }).code); }".into()),
+        // No type of the program is asked for.
+        ("still_loose", "", format!("{array} console.log(Object.keys(p as object).length, (p as string[]).length, Array.from(p).length, p.concat([1]).length);")),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, want, body) in cases {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.ts"), format!("{HEAD}{body}\nexport {{}};\n")).unwrap();
+        let program = extract_ts(&src).unwrap();
+        let got: std::collections::BTreeSet<String> = (program.json_reads.iter())
+            .map(|r| match &r.ty {
+                Type::Array { element } => match &**element {
+                    Type::Named { name, .. } => format!("{name}[]"),
+                    other => format!("{other:?}[]"),
+                },
+                Type::Named { name, .. } => name.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let got: Vec<String> = got.into_iter().collect();
+        assert_eq!(got.join(" "), *want, "{name}");
+    }
 }
 
 #[test]
