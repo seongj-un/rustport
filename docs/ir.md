@@ -34,6 +34,7 @@
 - `json_reads`(TypeScript, 비어 있으면 빠짐): 타입을 모르는 값(`any`, `unknown`)에 선언한 타입이 붙는 자리. `file`, `line`, `ty`, 그리고 선언에 없는 키가 드러날 자리를 프로그램에서 찾지 못했으면 `keys_unseen: true`(아니면 빠짐). `JSON.parse`를 쓰는 프로그램만 채우고, `string[]`이나 `Record<string, number>`처럼 객체가 들 수 없는 타입은 적지 않습니다. `any`나 `unknown`인 값이 정말 `JSON.parse`에서 왔는지는 따지지 않습니다. 검사를 거쳐 `any[]`나 `object`가 된 값은 프로그램 안에서 거슬러 올라가 `JSON.parse`나 `any`, `unknown` 값에 닿을 때만 적습니다(issue #189).
 - `imports[].file`: 프로젝트 안 파일이면 그 경로, `node:fs` 같은 런타임 모듈이면 `null`. `names[].name`은 내보낸 이름이고 기본 import는 `default`, 네임스페이스 import는 `*`입니다.
 - `regex_patterns`(Python만, issue #182): 규칙이 `py::pattern::Pattern`으로 쓸 패턴. `file`, `line`, `source`(`re` 호출), `rust`(번역한 패턴), `groups`(이름과 번호), `repeats`(`sub`·`split`·`findall`·`finditer`도 Python과 같은지), `uses`(쓰는 줄), 그리고 `name`과 `constant`(모듈 상수), `class`(클래스 속성. 그 클래스의 `fields`에는 없습니다). 없으면 빠집니다.
+- `enum_values`(TypeScript만, issue #271): 다른 파일에 선언한 `enum`의 멤버를 쓰는 곳. `file`, `line`, `declared`(선언한 파일), `enum`, `member`(쓴 그대로, `Result.HomeWin`), `value`(`"H"`나 `5`). `enum` 자체를 쓰는 곳(`Object.keys(Level)`)에는 멤버를 모두 적습니다. 실행 중에 계산하는 값은 적지 않습니다. 없으면 빠집니다.
 - `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 없으면 빠집니다.
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
 - `library_calls`: C만 채우고, 비어 있으면 JSON에서 빠집니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(`sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184).
@@ -95,6 +96,7 @@ Python 프런트엔드만 채우고, 비어 있으면 JSON에서 빠집니다.
 - 매개변수: `observed`(케이스 실행 중 본 타입 이름), `keywords`(`**kwargs`).
 - 타입: `int`, `float`, `num`(같은 자리에 `int`와 `float`이 모두 오는 수. `self.total = 0`으로 시작한 힌트 없는 필드에 실행 중 `float`도 온 것 포함, issue #212), `counter`(`key`, `value`), `default_dict`(`key`, `value`), `runtime`(`name`, `args`. 런타임이 대신하는 표준 모듈 타입. `typing.TextIO`, `csv.DictReader`, `argparse.Namespace`, `pathlib.Path` 등). Python의 `None` 값 타입은 `null`, 아무것도 돌려주지 않는 함수의 반환은 `void`입니다.
 - 문서의 `system_calls`: 런타임의 `py::ospath`와 `py::time`이 맡는 `os.path`, `os.getcwd`, `time.sleep`을 쓰는 곳의 `file`, `line`, `call`(issue #256).
+- 문서의 `outside_uses`: 진입 파일에서 닿는 코드가 쓰는데 변환한 프로그램에는 없는 것(issue #271). `file`, `line`, `kind`(`standard`, `package`, `project_module`, `run_time_code`, `construct`), `name`(`datetime.datetime.now`처럼 원래 이름). 진입 파일은 프런트엔드의 `--entry`로 받습니다. `convert`는 이 목록이 있으면 모델을 부르지 않습니다([convert-python.md](convert-python.md)). 프로젝트 폴더에서 `src` 옆에 있는 모듈은 `convert`가 `package`를 `project_module`로 바꿉니다.
 
 ## 프런트엔드 실행
 

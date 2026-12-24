@@ -2713,6 +2713,207 @@ fn an_unpaired_surrogate_stops_the_skeleton_too() {
     }
 }
 
+/// Issue #271: names of standard modules and packages the converted program
+/// would not have, project modules that are not in `src`, code made while
+/// the program runs and dropped constructs stop `convert` before any model
+/// call (an empty replay folder: a call would fail). Each name has one line
+/// with its first three places and the number of the rest, each kind one
+/// reason, and the report every place.
+#[test]
+fn what_the_converted_program_would_not_have_stops_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // A module beside `src` is the project's, not a package.
+    fs::create_dir_all(dir.path().join("project/shop")).unwrap();
+    let main = "import click\nimport random as r\nfrom datetime import datetime\n\nfrom shop.cart import total\nimport store\nfrom . import gone\n\n\ndef log(f):\n    return f\n\n\n@log\ndef roll() -> int:\n    return r.randint(1, 6) + r.randint(1, 6)\n\n\ndef three() -> None:\n    r.randint(1, 1)\n    r.randint(1, 2)\n    r.randint(1, 3)\n\n\nif __name__ == \"__main__\":\n    three()\n    click.echo(datetime.now())\n    click.echo(datetime.now())\n    print(eval(\"1\"), roll(), total(), store.now())\n";
+    let store =
+        "from datetime import datetime\n\n\ndef now() -> str:\n    return str(datetime.now())\n";
+    let files = [("main.py", main), ("store.py", store)];
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let (code, stdout, report) = convert_python(
+        dir.path(),
+        &files,
+        &["--replay".as_ref(), replay.as_os_str()],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(!stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("  범위 밖  "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "random.randint: main.py:16, main.py:20, main.py:21 외 1곳",
+            "datetime.datetime.now: main.py:27, main.py:28, store.py:5",
+            "click.echo: main.py:27, main.py:28",
+            ".gone: main.py:7",
+            "shop.cart.total: main.py:29",
+            "eval: main.py:29",
+            "@log: main.py:14",
+        ]
+    );
+    let stopped = report["stopped"].as_str().unwrap();
+    for why in [
+        "런타임에 없는 표준 모듈의 이름",
+        "외부 패키지를 써서",
+        "src가 프로그램을 실행하는 폴더가 맞는지",
+        "실행 중에 만드는 코드",
+        "빠져도 컴파일 오류로 드러나지 않는 구문",
+    ] {
+        assert_eq!(stopped.matches(why).count(), 1, "{why}: {stopped}");
+        assert!(stdout.contains(why), "{why}: {stdout}");
+    }
+    assert_eq!(report["llm"]["calls"], 0);
+    let uses = report["outside_uses"].as_array().unwrap();
+    assert_eq!(uses.len(), lines.len(), "{report}");
+    assert_eq!(
+        uses[0],
+        serde_json::json!({
+            "kind": "standard",
+            "name": "random.randint",
+            "places": ["main.py:16", "main.py:20", "main.py:21", "main.py:22"],
+        })
+    );
+    assert_eq!(uses[4]["kind"], "project_module", "{report}");
+}
+
+/// The controls of the test above: what only code that nothing reaches
+/// uses, an import nothing reads and what the runtime has go on to the
+/// model, and `--skeleton-only` writes the skeleton and says in a note what
+/// the real conversion would stop for.
+#[test]
+fn what_nothing_reaches_goes_on_to_the_model() {
+    let _serial = serial();
+    let unused = "import os\nimport random\nimport tkinter\n\n\ndef never() -> int:\n    return random.randint(1, 6)\n\n\ndef here() -> str:\n    return os.getcwd()\n\n\nif __name__ == \"__main__\":\n    print(here())\n";
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let (_, stdout, report) = convert_python(
+        dir.path(),
+        &[("main.py", unused)],
+        &["--replay".as_ref(), replay.as_os_str()],
+    );
+    assert!(stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+    assert!(!stdout.contains("범위 밖  "), "{stdout}");
+    assert!(report.get("outside_uses").is_none(), "{report}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let used = unused.replace("print(here())", "print(here(), never())");
+    let (_, stdout, report) = convert_python(
+        dir.path(),
+        &[("main.py", used.as_str())],
+        &["--skeleton-only".as_ref()],
+    );
+    let notes: Vec<&str> = report["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n.as_str())
+        .filter(|n| n.contains("실제 변환은"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "random.randint: main.py:7: 변환한 프로그램에 없는 것이라 실제 변환은 모델을 부르지 않고 멈춥니다"
+        ],
+        "{stdout}"
+    );
+    assert!(dir.path().join("out/src/main.rs").exists(), "{stdout}");
+}
+
+/// Issue #271: a TypeScript member name with half a character is another
+/// name in the skeleton, and compiles; it stops before any model call. The
+/// prompt of code shows its own file, so what the members of an enum of
+/// another file are is said beside the code that names them, and beside no
+/// other.
+#[test]
+fn half_character_names_stop_and_enum_values_of_other_files_reach_the_prompt() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("scores");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/result.ts"),
+        "export enum MatchResult { HomeWin = \"H\", AwayWin = \"A\", Draw = \"D\" }\nexport enum Level { Low, High = 5, \"odd one\", Now = Date.now() }\nexport function low(): Level {\n  return Level.Low;\n}\n",
+    )
+    .unwrap();
+    let main = "import { MatchResult as Result, Level, low } from \"./result.ts\";\n\nexport function won(r: Result): boolean {\n  return r === Result.HomeWin || r === Result[\"AwayWin\"] || r === Result.HomeWin;\n}\n\nexport function levels(): number {\n  return Object.keys(Level).length;\n}\n\nexport function draw(r: Result): Result {\n  return r;\n}\n\nconsole.log(won(draw(Result.Draw)), levels(), low());\n";
+    fs::write(project.join("src/main.ts"), main).unwrap();
+    let input = convert::read_input(&project, None).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let hints = |id: &str| -> Vec<String> {
+        let slot = skeleton.slots.iter().find(|s| s.id == id);
+        slot.unwrap_or_else(|| panic!("{id}: {:?}", skeleton.slots))
+            .hints
+            .clone()
+    };
+    assert_eq!(
+        hints("main::won"),
+        [
+            "Of the enum `MatchResult` of `result.ts`, `Result.HomeWin` is \"H\", `Result[\"AwayWin\"]` is \"A\"."
+        ]
+    );
+    // The enum itself: every member but the one computed at run time.
+    assert_eq!(
+        hints("main::levels"),
+        [
+            "Of the enum `Level` of `result.ts`, `Level.Low` is 0, `Level.High` is 5, `Level[\"odd one\"]` is 6."
+        ]
+    );
+    // Code of the module itself, one that names nothing of an enum but its
+    // type, and one that names an enum of its own file.
+    assert_eq!(
+        hints("main::module_init"),
+        ["Of the enum `MatchResult` of `result.ts`, `Result.Draw` is \"D\"."]
+    );
+    assert_eq!(hints("main::draw"), Vec::<String>::new());
+    assert_eq!(hints("result::low"), Vec::<String>::new());
+
+    fs::write(
+        project.join("src/main.ts"),
+        "interface Row { \"\\uD800\": number }\n\nexport function f(r: Row): number {\n  return Object.keys(r).length;\n}\n\nconsole.log(f({ \"\\uD800\": 1 }));\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--out")
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains("멈춘 이유: 짝 없는 서러게이트가 든 멤버 이름이 있어"),
+        "{stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let names = report["half_a_character_names"].as_array().unwrap();
+    assert!(
+        names[0]
+            .as_str()
+            .unwrap()
+            .starts_with("main.ts:1: member name with half a character"),
+        "{report}"
+    );
+}
+
 /// A C program that calls a standard function the runtime does not have
 /// (`time`) stops before any model call (an empty replay folder: a call
 /// would fail), with the call in the report; a project function named

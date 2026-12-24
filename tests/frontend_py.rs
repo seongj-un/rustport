@@ -6126,3 +6126,173 @@ fn a_number_of_a_constant_raises_only_when_python_does() {
         }
     }
 }
+
+/// Issue #271: what the code that the entry point reaches uses and the
+/// converted program would not have, one entry for each name and line. The
+/// controls next to them: what only unreached code uses, an import nothing
+/// reads, names of the project's own, what the runtime has.
+#[test]
+fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>, &'a [&'a str]);
+    let cases: &[Case] = &[
+        // By the module's own name, whatever the program calls it; not the
+        // name in a hint, not `date` in a function nothing calls.
+        (
+            &[(
+                "main.py",
+                "import random as r\nfrom datetime import date, datetime as dt\nimport click\n\n\ndef day(d: date) -> int:\n    return dt.now().year + r.randint(1, 2)\n\n\ndef never() -> date:\n    return date.today()\n\n\nif __name__ == \"__main__\":\n    print(day(None))\n",
+            )],
+            None,
+            &[
+                "Standard datetime.datetime.now main.py:7",
+                "Standard random.randint main.py:7",
+            ],
+        ),
+        // A method nothing names is not reached, one of the same name is.
+        (
+            &[(
+                "main.py",
+                "import random\n\n\nclass Dice:\n    def roll(self):\n        return random.randint(1, 6)\n\n    def cheat(self):\n        return random.choice([6])\n\n\nclass Coin:\n    def roll(self):\n        return random.random()\n\n\nprint(Dice().roll())\n",
+            )],
+            None,
+            &["Standard random.randint main.py:6"],
+        ),
+        // A name computed while the program runs reaches every function.
+        (
+            &[(
+                "main.py",
+                "import random\nimport sys\n\n\nclass Dice:\n    def do_roll(self):\n        return random.randint(1, 6)\n\n\ndef never():\n    return random.random()\n\n\nprint(getattr(Dice(), \"do_\" + sys.argv[1])())\n",
+            )],
+            None,
+            &[
+                "Standard random.randint main.py:7",
+                "Standard random.random main.py:11",
+            ],
+        ),
+        // The entry file says which modules run: not `tool.py`, and not the
+        // main guard of `used.py`. Without it every module counts.
+        (
+            &[
+                ("main.py", "import used\n\nprint(used.A)\n"),
+                (
+                    "used.py",
+                    "import random\n\nA = random.random()\nif __name__ == \"__main__\":\n    print(random.choice([1]))\n",
+                ),
+                (
+                    "tool.py",
+                    "import random\n\nif __name__ == \"__main__\":\n    print(random.random())\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random used.py:3"],
+        ),
+        (
+            &[
+                ("main.py", "import used\n\nprint(used.A)\n"),
+                (
+                    "used.py",
+                    "import random\n\nA = random.random()\nif __name__ == \"__main__\":\n    print(random.choice([1]))\n",
+                ),
+                (
+                    "tool.py",
+                    "import random\n\nif __name__ == \"__main__\":\n    print(random.random())\n",
+                ),
+            ],
+            None,
+            &[
+                "Standard random.random tool.py:4",
+                "Standard random.random used.py:3",
+                "Standard random.choice used.py:5",
+            ],
+        ),
+        // A module that lies in the folder of the file and not in the
+        // source folder, and relative imports of nothing.
+        (
+            &[
+                (
+                    "app/main.py",
+                    "import store\nfrom . import gone\nfrom .lost import x\nfrom .store import y\n\nprint(store.y)\n",
+                ),
+                ("app/store.py", "y = 1\n"),
+            ],
+            Some("app/main.py"),
+            &[
+                "ProjectModule store app/main.py:1",
+                "ProjectModule .gone app/main.py:2",
+                "ProjectModule .lost app/main.py:3",
+            ],
+        ),
+        // An import the type checker alone runs, and one the program does
+        // without; the second is used.
+        (
+            &[(
+                "main.py",
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from gone import Thing\ntry:\n    import yaml\nexcept ImportError:\n    yaml = None\n\nprint(yaml)\n",
+            )],
+            None,
+            &["Package yaml main.py:10"],
+        ),
+        // `eval` of the builtins, not the project's `exec` nor `re.compile`.
+        (
+            &[(
+                "main.py",
+                "from re import compile\n\n\ndef exec(x):\n    return x\n\n\nprint(eval(\"1\"), exec(\"2\"), compile(\"a\"))\n",
+            )],
+            None,
+            &["RunTimeCode eval main.py:8"],
+        ),
+        // Constructs the rules leave out where the crate still compiles;
+        // not an abstract class, an enum with a `str` base, a property.
+        (
+            &[(
+                "main.py",
+                "from abc import ABC, abstractmethod\nfrom enum import Enum\n\n\nclass Shape(ABC):\n    @abstractmethod\n    def area(self): ...\n\n\nclass Color(str, Enum):\n    RED = \"r\"\n\n\nclass Base:\n    @property\n    def x(self):\n        return 1\n\n\nclass Both(Base, Shape):\n    def __getattr__(self, name):\n        return name\n\n    def area(self):\n        return 1\n\n\nclass Unused(Base, Shape):\n    pass\n\n\nprint(Color.RED, Both().q)\n",
+            )],
+            None,
+            &[
+                "Construct Both.__getattr__ main.py:21",
+                "Construct class Both(Base, Shape) main.py:20",
+            ],
+        ),
+        // What `os` and `time` give the runtime, and what they do not.
+        (
+            &[(
+                "main.py",
+                "import os\nimport time\n\nprint(os.getcwd(), os.path.exists(\"a\"), os.environ[\"A\"])\ntime.sleep(0)\nprint(time.time())\n",
+            )],
+            None,
+            &[
+                "Standard os.environ main.py:4",
+                "Standard time.time main.py:6",
+            ],
+        ),
+        // The same for an import inside the main guard.
+        (
+            &[(
+                "main.py",
+                "if __name__ == \"__main__\":\n    import os\n\n    print(os.getcwd(), os.name)\n",
+            )],
+            None,
+            &["Standard os.name main.py:4"],
+        ),
+    ];
+    for (files, entry, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in *files {
+            let path = dir.path().join("src").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let program = frontend::extract_py_from(&dir.path().join("src"), None, *entry)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut found: Vec<String> = program
+            .outside_uses
+            .iter()
+            .map(|u| format!("{:?} {} {}:{}", u.kind, u.name, u.file, u.line))
+            .collect();
+        found.sort();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{files:?}");
+    }
+}

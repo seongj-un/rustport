@@ -278,7 +278,31 @@ Cassandra의 보지 않은 샘플은 이 범위 안에서 만듭니다.
 | `itertools`, `functools` | 일부 | 모델이 Rust 반복자로 씀 |
 | `__future__` | `annotations` | |
 
-위에 없는 표준 모듈(`datetime`, `random`, `subprocess`, 네트워크 등)과 서드파티 패키지를 불러오면 `unsupported`에 남습니다.
+위에 없는 표준 모듈(`datetime`, `random`, `subprocess`, 네트워크 등)과 서드파티 패키지를 불러오면 `unsupported`에 남습니다. 실행되는 코드가 그 이름을 쓰면 `convert`는 모델을 부르지 않고 멈춥니다(바로 아래).
+
+#### 변환한 프로그램에 없는 것을 쓰면 멈춥니다
+
+issue #271의 규칙입니다. 전에는 알림만 남기고 모델을 불렀습니다. 그래서 케이스가 그 부분을 지나지 않으면 "변환 완료"만 보였습니다.
+
+| 실행되는 코드가 쓰는 것 | 예 | 할 수 있는 일 |
+|---|---|---|
+| 현재 시각, 난수 | `datetime`, `time.time`, `random`, `uuid`, `secrets` | 값을 명령줄 인자나 입력 파일로 받게 바꿉니다. 실행마다 결과가 다른 프로그램은 케이스로 비교할 수도 없습니다. |
+| 환경과 시스템 정보 | `os.environ`, `os.listdir`, `os.sep`, `platform`, `getpass` | 명령줄 인자나 표준 입력으로 받게 바꿉니다(파일 이름의 목록도). |
+| 다른 프로그램, 네트워크, 데이터베이스, 화면, 스레드 | `subprocess`, `socket`, `urllib`, `sqlite3`, `tkinter`, `threading`, `asyncio` | 바꿔 쓸 것이 없습니다. 그 부분을 Python에 두고 계산하는 함수만 옮깁니다([partial.md](partial.md)). |
+| 계산을 돕는 표준 모듈 | `copy`, `textwrap`, `statistics`, `decimal`, `hashlib`, `logging` | 쓰는 함수를 프로젝트 안에 직접 쓰거나, 그 부분만 Python에 둡니다. |
+| 외부 패키지 | `click`, `requests`, `yaml` | 위와 같습니다. 프로젝트의 모듈인데 패키지로 나오면 그 파일이 `src` 폴더 안에 있는지 확인합니다. |
+| 찾지 못한 프로젝트 모듈 | `from .store import total`인데 `store.py`가 없음, `src` 옆에 있는 `shop/` | `src`가 프로그램을 실행하는 폴더인지 확인하고, 빠진 파일을 넣습니다. |
+| 실행 중에 만드는 코드 | `eval`, `exec`, `compile`, `__import__` | 읽을 값의 형식을 정해 직접 읽거나 `json.loads`를 씁니다. |
+| 빠져도 컴파일 오류가 나지 않는 구문 | 프로젝트의 데코레이터(`@timed`), 기반 클래스 둘 이상, `metaclass=`, `__getattr__` | 데코레이터가 하던 일을 함수 안에서 부르고, 기반 클래스를 하나로 줄입니다. |
+
+- 이름마다 한 줄로 알려 줍니다. `datetime.datetime.now: main.py:12, main.py:40, store.py:3 외 2곳`처럼 처음 세 곳과 남은 수를 적고, 종류마다 이유를 한 번 적습니다. 보고서 `outside_uses`에는 `kind`, `name`, 모든 자리(`places`)가 있습니다.
+- 모듈이 아니라 쓰는 이름을 봅니다. `import random`이 있어도 실행되는 코드가 쓰지 않으면 멈추지 않습니다. 타입 힌트에만 쓴 이름과 `if TYPE_CHECKING:` 안의 import도 세지 않습니다. `string`의 상수(`string.digits` 등)와 `abc`의 `ABC`, `ABCMeta`, `abstractmethod`는 없어도 옮길 수 있어 멈추지 않습니다.
+- 표에 있는 모듈(`math`, `re`, `itertools` 등)에서 런타임에 없는 이름을 쓰는 것은 여기서 보지 않습니다. `os`, `os.path`, `time`은 아래 절의 규칙으로 봅니다.
+- 실행되는 코드는 진입 파일에서 시작해 이름을 따라갑니다. 진입 파일은 `sample.toml`의 `[original] run`에 있는 파일이고, 없으면 `if __name__ == "__main__":`이 있는 유일한 파일입니다. 어느 쪽도 아니면 모든 파일을 진입 파일로 봅니다.
+  - 진입 파일과 거기서 import하는 모듈의 최상위 코드, 그 코드가 이름을 쓰는 함수와 클래스, 이름을 쓰는 클래스의 메서드 가운데 이름이 나오는 것을 셉니다. 타입이 아니라 이름을 따라가므로 실제보다 많이 셀 수 있습니다(`x.close()`는 이름이 나온 모든 클래스의 `close`를 셉니다).
+  - 계산한 이름으로 읽는 코드(`getattr(self, "do_" + word)`, `globals()`, `eval`)가 있으면 모든 함수를 셉니다.
+- 아무도 부르지 않는 코드에만 있으면 전처럼 알림으로만 남습니다.
+- `--skeleton-only`는 멈추지 않고 뼈대를 쓰며, 같은 줄을 `notes`에 남깁니다. 일부만 옮기는 변환(`--partial`)에는 이 규칙이 없습니다.
 
 #### `os.path`, `os.getcwd`, `time.sleep`
 
