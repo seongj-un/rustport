@@ -2927,6 +2927,7 @@ fn a_program_that_asks_for_input_runs_like_the_original() {
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
 
+    let program = target.join("release").join(&skeleton.package);
     let end = "EOFError: EOF when reading a line";
     for (stdin, code, error) in [
         ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
@@ -2959,7 +2960,7 @@ fn a_program_that_asks_for_input_runs_like_the_original() {
         let original = run(common::Run::new("python3").arg(project.join("src/main.py")));
         assert_eq!(original.0, Some(code), "{stdin:?}: {original:?}");
         assert_eq!(original.2, error, "{stdin:?}");
-        let ours = run(&mut common::Run::new(target.join("release/asks-input")));
+        let ours = run(&mut common::Run::new(&program));
         assert_eq!(ours, original, "{stdin:?}");
     }
 }
