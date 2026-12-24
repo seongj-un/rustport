@@ -1272,7 +1272,7 @@ fn a_new_value_that_is_kept_elsewhere_is_given_back_as_a_pointer() {
     const STOP: &str =
         "pointer that a function returns after giving it to an error or a standard library value";
     const PART: &str = "address of a field or an element kept elsewhere by a function that returns a pointer to the whole value";
-    let text = r#"package main
+    let text = r#"package PACKAGE
 
 import (
 	"bufio"
@@ -1285,13 +1285,51 @@ import (
 type Command interface{ Run() }
 
 type App struct {
-	cmds map[string]Command
-	n    int
-	seat seat
-	buf  [4]byte
+	cmds  map[string]Command
+	n     int
+	seat  seat
+	buf   [4]byte
+	seats []seat
+	named map[string]*seat
+	cur   *seat
+	at    *int
+	err   error
+	in    *bufio.Scanner
+	big   int64
 }
 
-type seat struct{ n int }
+type seat struct {
+	n    int
+	next *seat
+}
+
+func (a *App) num() *int { return &a.n }
+
+func (a *App) pick(i int) *seat { s := &a.seats[i]; return s }
+
+func (a *App) focus(i int) { a.cur = &a.seats[i]; a.at = &a.n }
+
+func (a *App) move(s *seat) { a.cur = s }
+
+func link(s, to *seat) { s.next = to }
+
+func one(nums ...*int) *int { return nums[0] }
+
+func (a *App) check() error { if a.n > 9 { return a }; return nil }
+
+func (a *App) open() error { return fmt.Errorf("app %d", a.n) }
+
+func (a *App) enroll(d *desk) { d.app = a }
+
+func two(a *App) (int, *App) { return 1, a }
+
+func second(n int, a *App) *App { return a }
+
+func parse() []string { flag.Parse(); return flag.Args() }
+
+func pair() { args := parse(); fmt.Println(args) }
+
+func maybe() { if len(flag.Args()) > 0 { flag.Parse() } }
 
 func (s *seat) Sit() { s.n++ }
 
@@ -1328,6 +1366,10 @@ type help struct{ app *App }
 func (h *help) Run() { fmt.Println(h.app.n) }
 
 type desk struct {
+	nums []*int
+	key map[*App]bool
+	keys map[string]*int
+	list []*holder
 	app *App
 	all []*App
 	by  map[string]*App
@@ -1339,6 +1381,46 @@ type desk struct {
 	seat *seat
 	buf []byte
 }
+
+type holder struct {
+	num *int
+	err error
+}
+
+func (h *holder) show() { fmt.Println(*h.num) }
+
+func (h holder) save(d *desk) { d.list = append(d.list, &h) }
+
+func (d *desk) first() *holder { return d.list[0] }
+
+func (d *desk) spare() *holder { return &holder{} }
+
+func found(d *desk) *holder { return d.list[0] }
+
+func (d *desk) note(n *int) { d.num = n }
+
+type noter interface{ note(n *int) }
+
+func (d *desk) hold(nums ...*int) { d.nums = append(d.nums, nums...) }
+
+func (d *desk) Load(a *App) error { a.n = 3; return nil }
+
+func (d *desk) Save(a *App) error { d.err = a; return nil }
+
+type saver interface{ Save(a *App) error }
+
+type taker interface{ Take(a *App) }
+
+type plain struct{}
+
+func (plain) Take(a *App) { a.n = 0 }
+
+type box[T any] struct {
+	app *App
+	val T
+}
+
+func (b *box[T]) Take(a *App) { b.app = a }
 
 func keep(a *App, d *desk) { d.app = a }
 
@@ -1378,13 +1460,13 @@ func same(a *App) *App { return a.With(1) }
 
 func twice(a *App, d *desk) *App { d.app = same(a); return a }
 
-func NewApp(d *desk) *App {
+func NewApp(d *desk) (*App, error) {
 	a := &App{cmds: map[string]Command{}}
 	BODY
-	return a
+	return a, nil
 }
 
-func main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}}).n, look(nil), strings.ToUpper("x"), bufio.ScanLines) }
+func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); fmt.Println(look(nil), strings.ToUpper("x"), bufio.ScanLines) }
 "#;
     let cases = [
         ("kept", "a.Add(\"help\", &help{app: a})"),
@@ -1409,7 +1491,7 @@ func main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}}).n, 
         ("stop", "b := a; d.err = b"),
         (
             "stop",
-            "b := a; d.app = a; d.err = b; if a.n > 0 { return b }",
+            "b := a; d.app = a; d.err = b; if a.n > 0 { return b, nil }",
         ),
         ("stop", "fail(a, d)"),
         ("stop", "a.Fail(d)"),
@@ -1434,7 +1516,10 @@ func main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}}).n, 
         ("fresh", "a.Add(\"help\", &help{app: &App{}})"),
         ("fresh", "a.With(3)"),
         ("fresh", "for i := range 3 { a.n += i }"),
-        ("neither", "if a == nil { return nil }"),
+        (
+            "neither",
+            "if a == nil { return nil, nil }; b := a; b = nil; if d.app != nil { return b, nil }",
+        ),
         ("fresh", "a.With(3).With(4)"),
         ("fresh", "b := a.With(3); b.n++"),
         ("kept", "d.app = a.With(3)"),
@@ -1480,12 +1565,142 @@ func main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}}).n, 
         ("fresh", "set := func(a *App, n int) { a.n = n }; set(a, 1)"),
         ("kept", "d.app = same(a)"),
         ("kept", "twice(a, d)"),
+        (
+            "fresh",
+            "a.pick(0).n = 3; a.pick(1).Sit(); *a.num() = 2; fmt.Println(*a.num(), a.pick(0))",
+        ),
+        ("fresh", "s := a.pick(0); s.n++; s.Same().Sit()"),
+        ("part", "d.num = a.num()"),
+        ("part", "d.seat = a.pick(0).Same()"),
+        ("part", "s := a.pick(0); d.seat = s"),
+        ("fresh", "a.focus(0); a.cur.n = 2"),
+        (
+            "fresh",
+            "for i := range a.seats { a.named[\"x\"] = &a.seats[i] }",
+        ),
+        (
+            "fresh",
+            "a.seat.next = &a.seat; a.move(a.pick(0)); link(&a.seat, a.pick(1))",
+        ),
+        (
+            "fresh",
+            "var last *seat; for i := range a.seats { s := &a.seats[i]; if last != nil { last.next = s }; last = s }",
+        ),
+        ("part", "link(d.seat, &a.seat)"),
+        (
+            "part",
+            "h := &holder{num: &a.n}; d.list = append(d.list, h)",
+        ),
+        (
+            "fresh",
+            "h := &holder{num: &a.n}; h.show(); nums := []*int{&a.n}; for _, n := range nums { *n = 1 }",
+        ),
+        (
+            "part",
+            "nums := []*int{&a.n}; for _, n := range nums { d.num = n }",
+        ),
+        (
+            "part",
+            "nums := map[string]*int{}; nums[\"x\"] = &a.n; d.keys = nums",
+        ),
+        ("part", "d.hold(&a.n)"),
+        ("fresh", "*one(&a.n) = 3"),
+        ("part", "d.num = one(&a.n)"),
+        ("part", "var n noter = d; n.note(&a.n)"),
+        ("part", "n := d.note; n(&a.n)"),
+        ("part", "f := func() *int { return &a.n }; d.num = f()"),
+        ("part", "p := &a.n; d.run = func() { *p = 3 }"),
+        ("part", "far := d; far.num = &a.n"),
+        ("fresh", "h := &holder{}; h.num = &a.n; h.show()"),
+        ("part", "h := holder{num: &a.n}; h.save(d)"),
+        ("part", "d.first().num = &a.n"),
+        ("fresh", "h := d.spare(); h.num = &a.n; h.show()"),
+        (
+            "part",
+            "h := found(d); h.num = &a.n; d.list = append(d.list, h)",
+        ),
+        ("stop", "f := func() *App { return a }; d.err = f()"),
+        ("kept", "for _, b := range []*App{a} { b.enroll(d) }"),
+        ("fresh", "if a.open() != nil { return nil, a.open() }"),
+        (
+            "fresh",
+            "if err := a.open(); err != nil { return nil, fmt.Errorf(\"load %v: %w\", a, err) }",
+        ),
+        ("fresh", "if a.n > 0 { return nil, a }"),
+        (
+            "fresh",
+            "if a.n > 0 { return nil, fmt.Errorf(\"load: %w\", a) }",
+        ),
+        (
+            "stop",
+            "if a.n > 0 { return a, fmt.Errorf(\"load: %w\", a) }",
+        ),
+        (
+            "fresh",
+            "if err := a.check(); err != nil { return nil, err }",
+        ),
+        ("stop", "d.err = a.check()"),
+        ("stop", "a.err = a"),
+        (
+            "fresh",
+            "if err := d.Load(a); err != nil { return nil, err }",
+        ),
+        (
+            "stop",
+            "if err := d.Save(a); err != nil { return nil, err }",
+        ),
+        ("stop", "var s saver = d; s.Save(a)"),
+        ("stop", "f := d.Save; f(a)"),
+        ("stop", "d.list = []*holder{{err: a}}"),
+        ("kept", "keep(second(two(a)), d)"),
+        ("kept", "var t taker = plain{}; t.Take(a)"),
+        ("kept", "a.enroll(d)"),
+        ("kept", "d.key[a] = true"),
+        (
+            "fresh",
+            "flag.Int64Var(&a.big, \"big\", 0, \"\"); flag.Parse()",
+        ),
+        ("fresh", "flag.IntVar(&a.n, \"n\", 0, \"\"); pair()"),
+        (
+            "fresh",
+            "if a.n == 0 { flag.IntVar(&a.n, \"n\", 0, \"\") }; if len(parse()) > 1 { a.n++ }",
+        ),
+        ("part", "flag.IntVar(&a.n, \"n\", 0, \"\"); maybe()"),
+        (
+            "part",
+            "flag.IntVar(&a.n, \"n\", 0, \"\"); if a.n > 0 { flag.Parse() }",
+        ),
+        (
+            "fresh",
+            "a.in = bufio.NewScanner(strings.NewReader(\"x\")); a.in.Scan()",
+        ),
     ];
-    for (want, body) in cases {
-        let program = extract(&[("main.go", &text.replace("BODY", body))]);
+    // Every case is a package of one program.
+    let package = |n: usize| format!("p{n}/app.go");
+    let mut files: Vec<(String, String)> = cases
+        .iter()
+        .enumerate()
+        .map(|(n, (_, body))| {
+            let text = text.replace("PACKAGE", &format!("p{n}"));
+            (package(n), text.replace("BODY", body))
+        })
+        .collect();
+    let lines = |line: &dyn Fn(usize) -> String| (0..cases.len()).map(line).collect::<String>();
+    files.push((
+        "main.go".into(),
+        format!(
+            "package main\n\nimport (\n{})\n\nfunc main() {{\n{}}}\n",
+            lines(&|n| format!("\t\"probe/p{n}\"\n")),
+            lines(&|n| format!("\tp{n}.Main()\n")),
+        ),
+    ));
+    let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (&**f, &**t)).collect();
+    let program = extract(&files);
+    for (n, (want, body)) in cases.iter().enumerate() {
         let new_app = program
             .modules
             .iter()
+            .filter(|m| m.file == package(n))
             .flat_map(|m| &m.items)
             .find_map(|i| match i {
                 Item::Function(f) if f.name == "NewApp" => Some(f),
@@ -1495,21 +1710,18 @@ func main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}}).n, 
         let stops: Vec<&str> = program
             .unsupported
             .iter()
+            .filter(|u| u.file == package(n))
             .map(|u| u.construct.as_str())
             .collect();
         let got = match (new_app.returns_kept, new_app.returns_fresh) {
             (true, false) if stops == [STOP] => "stop",
             (true, false) if stops == [PART] => "part",
-            (true, false) => "kept",
-            (false, true) => "fresh",
-            (false, false) => "neither",
-            (true, true) => "both",
+            (true, false) if stops.is_empty() => "kept",
+            (false, true) if stops.is_empty() => "fresh",
+            (false, false) if stops.is_empty() => "neither",
+            _ => "something else",
         };
-        assert_eq!(got, want, "{body}\n{stops:?}");
-        assert!(
-            ["stop", "part"].contains(&want) || stops.is_empty(),
-            "{body}\n{stops:?}"
-        );
+        assert_eq!(got, *want, "{body}\n{stops:?}");
     }
 }
 

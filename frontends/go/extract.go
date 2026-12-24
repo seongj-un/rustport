@@ -84,6 +84,8 @@ type extractor struct {
 	reentrant    map[*types.Func]bool
 	declOf       map[*types.Func]funcDecl
 	methodsNamed map[string][]*types.Func
+	// genericNamed are the names of the methods of generic types.
+	genericNamed map[string]bool
 	// ifaceFlags is what the implementing methods together do with each
 	// parameter of an interface's method (linkInterfaces, in ifaceLinks);
 	// lentMut are the parameters of both that one of them changes.
@@ -102,14 +104,15 @@ type extractor struct {
 	// those values (findKeptResults).
 	keptResults map[*types.Func]bool
 	keptTypes   map[*types.TypeName]bool
-	givesBack   map[*types.Var]bool
-	flagsPart   map[*types.Var]bool
+	follower    *follower
+	// parsers are the functions that call `flag.Parse` (callsParse).
+	parsers map[*types.Func]bool
 	// funcValues are the types of the functions that a function value may
-	// be, unknownValue that there are some whose type is not in it, and
-	// litOwner the literal a parameter is of (indexValues).
-	funcValues   []*types.Signature
-	unknownValue bool
-	litOwner     map[*types.Var]funcDecl
+	// be, unknownValues the ones of those whose parameters are not looked
+	// up, and litOwner the literal a parameter is of (indexValues).
+	funcValues    []*types.Signature
+	unknownValues []types.Type
+	litOwner      map[*types.Var]funcDecl
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -136,6 +139,8 @@ func extract(src, goroot string) (*Program, error) {
 		constOf:        map[*types.Var]*Const{},
 		declOf:         map[*types.Func]funcDecl{},
 		methodsNamed:   map[string][]*types.Func{},
+		genericNamed:   map[string]bool{},
+		parsers:        map[*types.Func]bool{},
 		ifaceFlags:     map[*types.Var]useFlags{},
 		lentMut:        map[*types.Var]bool{},
 		sharing:        map[*ast.ValueSpec]bool{},
@@ -146,6 +151,8 @@ func extract(src, goroot string) (*Program, error) {
 			x.declOf[fn] = fd
 			if receiverType(fn) != nil {
 				x.methodsNamed[fn.Name()] = append(x.methodsNamed[fn.Name()], fn)
+			} else if fn.Type().(*types.Signature).Recv() != nil {
+				x.genericNamed[fn.Name()] = true
 			}
 		}
 	}
