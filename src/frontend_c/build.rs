@@ -1579,14 +1579,21 @@ impl Builder<'_> {
                 methods: Vec::new(),
             }));
         }
-        for (member, value) in members {
+        for (at, (member, value)) in members.into_iter().enumerate() {
+            // The model reads the values off the whole enum. It has it once:
+            // in every constant it would grow with their square.
+            let source = if types.is_none() && at == 0 {
+                node
+            } else {
+                member
+            };
             out.push(Item::Const(crate::ir::Const {
                 name: clang::name(member).unwrap_or("").to_string(),
                 exported: file.ends_with(".h"),
                 ty: ty(types.map(|types| types.constant)),
                 literal: types.and_then(|_| int_value(value)),
                 mutated: false,
-                snippet: self.snippet(file, types.map_or(node, |_| member)),
+                snippet: self.snippet(file, source),
                 file_modes: Vec::new(),
                 variable: false,
                 init_order: None,
