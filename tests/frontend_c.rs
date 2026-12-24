@@ -423,6 +423,21 @@ fn scanf_formats_the_runtime_lacks_are_outside_v1() {
     assert_eq!(no_width(&program), 0, "{:?}", program.notes);
 }
 
+/// Issue #318: the runtime moves in a file and puts bytes back, so these
+/// calls are in the v1 range and the prompt describes them; `fgetpos` is
+/// not.
+#[test]
+fn moves_in_a_file_are_in_the_range() {
+    let (program, calls) = outside_calls(
+        "#define _GNU_SOURCE\n#include <stdio.h>\nint main(void)\n{\n    FILE *f = fopen(\"a\", \"rb\");\n    fseek(f, 0, SEEK_END);\n    long n = ftell(f);\n    rewind(f);\n    ungetc(getc(f), f);\n    fseeko(f, 1, SEEK_CUR);\n    n += (long)ftello(f);\n    fpos_t at;\n    fgetpos(f, &at);\n    return (int)n;\n}\n",
+    );
+    assert_eq!(calls, [(13, "fgetpos".to_string())]);
+    assert_eq!(
+        program.library_calls,
+        ["fseek", "fseeko", "ftell", "ftello", "rewind", "ungetc"]
+    );
+}
+
 /// Issue #184: `rand` gives glibc's numbers for a seed the program knows.
 /// Where the seed may change from run to run the call that gives it is
 /// listed: `time` always, `getpid` and its kin only in a program that calls

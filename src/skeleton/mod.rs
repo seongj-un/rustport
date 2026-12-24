@@ -95,6 +95,13 @@ pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
     ("strtof", &["strtof"]),
     ("atof", &["atof"]),
     ("atol", &["atol", "atoll"]),
+    ("SEEK_SET", &["fseek", "fseeko"]),
+    ("SEEK_CUR", &["fseek", "fseeko"]),
+    ("SEEK_END", &["fseek", "fseeko"]),
+    ("fseek", &["fseek", "fseeko"]),
+    ("ftell", &["ftell", "ftello"]),
+    ("rewind", &["rewind"]),
+    ("ungetc", &["ungetc"]),
 ];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
