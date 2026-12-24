@@ -65,6 +65,9 @@ pub struct Program {
     /// only `py::sum` does (issue #188).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float_sums: Vec<SourceLine>,
+    /// Python: the lines that name the built-in `input` (issue #250).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<SourceLine>,
     /// Python: the version that ran the sample's cases (`3.12.3`), set by
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

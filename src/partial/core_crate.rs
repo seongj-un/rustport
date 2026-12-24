@@ -81,6 +81,7 @@ pub fn prune(
         .regex_helper_calls
         .retain(|l| keep.contains_key(&l.file));
     pruned.float_sums.retain(|l| keep.contains_key(&l.file));
+    pruned.inputs.retain(|l| keep.contains_key(&l.file));
     pruned.entry = None;
     pruned
 }

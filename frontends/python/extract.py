@@ -118,6 +118,7 @@ RAISING_CALLS = {
     (None, "float"): ["ValueError"],
     (None, "int"): ["ValueError"],
     (None, "open"): ["OSError"],
+    (None, "input"): ["EOFError"],
     (None, "next"): ["StopIteration"],
     ("json", "loads"): ["json.JSONDecodeError"],
     ("json", "load"): ["json.JSONDecodeError"],
@@ -1394,6 +1395,22 @@ class Program:
                     bound[name] = bound.get(name, 0) + 1
             cache[key] = (bound, params, loads)
         return cache[key]
+
+    def builtin_lines(self, name, scopes):
+        """The lines that name the built-in `name`: neither the module nor
+        a function around them binds it."""
+        lines = set()
+        for rel, tree in self.trees.items():
+            if scopes[rel].lookup(name) is not None:
+                continue
+            for node in self.names_in(rel, tree)[2].get(name, []):
+                scopes_around = [each for each, _, _ in self.around(rel, node) if not isinstance(each, ast.ClassDef)]
+                if not any(
+                    name in self.names_in(rel, each)[0] or hasattr(each, "args") and name in parameter_names(each.args)
+                    for each in scopes_around
+                ):
+                    lines.add((rel, node.lineno))
+        return [{"file": file, "line": line} for file, line in sorted(lines)]
 
     def around(self, rel, node):
         """The functions, lambdas, classes and comprehensions of module
@@ -5180,6 +5197,7 @@ def main(argv):
         except (OSError, ValueError) as exc:
             fail(f"cannot read the observed types: {exc}")
         apply_observations(program, Observed(program, data), scopes, modules)
+    inputs = program.builtin_lines("input", scopes)
     # After the observations: they fill the types the hints leave open.
     float_sums = FloatSums(program, scopes, type_aliases(modules)).find()
     program.unsupported.sort(key=lambda u: (u["file"], u["line"], u["column"]))
@@ -5196,6 +5214,8 @@ def main(argv):
         out["regex_helper_calls"] = [{"file": f, "line": n} for f, n in sorted(program.regex_helper_calls)]
     if float_sums:
         out["float_sums"] = float_sums
+    if inputs:
+        out["inputs"] = inputs
     sys.stdout.write(json_text(out) + "\n")
 
 

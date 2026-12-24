@@ -2291,6 +2291,59 @@ fn sums_that_may_add_floats_are_listed() {
     assert!(extract_py(&src, None).unwrap().float_sums.is_empty());
 }
 
+/// Issue #250: the built-in `input` raises `EOFError`, which a function
+/// that catches it does not pass on, and the lines that name it are listed.
+/// A parameter, a local, a class attribute and a project's own function of
+/// that name are not the built-in.
+#[test]
+fn input_raises_and_its_lines_are_listed() {
+    let src = common::repo().join("tests/fixtures/skeleton/asks-input/src");
+    let program = extract_py(&src, None).unwrap();
+    for (name, throws) in [
+        ("ask_count", true),
+        ("ask_pair", true),
+        ("ask_price", true),
+        ("read_rest", false),
+        ("main", true),
+    ] {
+        let f = function(&program, "main.py", name);
+        let raises = f.raises.iter().any(|r| r == "EOFError");
+        assert_eq!((f.throws, raises), (throws, throws), "{name}: {f:?}");
+    }
+    let source = fs::read_to_string(src.join("main.py")).unwrap();
+    let calls: Vec<u32> = (1..)
+        .zip(source.lines())
+        .filter(|(_, l)| l.contains("input(") && !l.contains("`input()`"))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(calls.len(), 4);
+    let listed = |p: &Program| p.inputs.iter().map(|l| l.line).collect::<Vec<_>>();
+    assert_eq!(listed(&program), calls);
+
+    let dir = tempfile::tempdir().unwrap();
+    for (text, want) in [
+        ("def f(input: str) -> int:\n    return len(input)\n", vec![]),
+        (
+            "def f() -> str:\n    input = str\n    return input(3)\n",
+            vec![],
+        ),
+        ("f = lambda input: input\nprint(f(1))\n", vec![]),
+        (
+            "def input() -> str:\n    return \"\"\n\n\nprint(input())\n",
+            vec![],
+        ),
+        (
+            "class A:\n    input = 1\n\n    def f(self) -> str:\n        return input()\n",
+            vec![5],
+        ),
+        ("ask = input\nprint(ask())\n", vec![1]),
+    ] {
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap();
+        assert_eq!(listed(&program), want, "{text}");
+    }
+}
+
 /// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
 /// as the parser it belongs to (the runtime adds commands on the parser),
 /// and a function that adds arguments or commands changes its parameter.
