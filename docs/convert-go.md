@@ -104,6 +104,10 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
   - 인터페이스 메서드의 슬라이스·map·포인터 매개변수는 그 메서드를 구현하는 타입 중 하나라도 바꾸면 `&mut`입니다. 트레이트, 모든 구현, 그것을 부르는 함수의 매개변수가 같이 `&mut`가 됩니다.
   - Go처럼 매개변수는 모두 `mut`입니다.
 - 반환: `(T, error)`는 `Result<T, go::Error>`, `error` 하나는 `Result<(), go::Error>`입니다. `Unwrap() error`는 `Option<go::Error>`입니다. 포인터 반환은 그 자리에서 만든 값(`return &T{...}`)이면 값으로, 아니면 모델이 정합니다.
+  - 만든 값의 포인터를 다른 곳에도 담은 뒤 돌려주면(`a.Add("help", &help{app: a}); return a`, IR `returns_kept`, issue #245) `go::Ptr<T>`로 돌려줍니다. 담은 쪽과 돌려받은 쪽이 같은 값이어야 하기 때문입니다. 담는 자리는 필드, 복합 리터럴, map과 슬라이스의 원소, 함수 밖에 남는 클로저, 그리고 이런 곳에 담는 함수나 인터페이스 메서드의 인자입니다. 함수 안의 별칭, 지역 클로저, 지역 `bufio.Writer`처럼 함수가 끝나면 없어지는 것과 받은 포인터를 돌려주거나 그 필드만 바꾸는 메서드와 함수(`a.With(3)`)는 담는 것으로 보지 않습니다. 함수 값(`option(a)`)은 그 타입의 클로저와 값으로 쓰인 함수를, 인터페이스 메서드는 그것을 구현하는 메서드를 모두 봅니다.
+  - 그런 `T`와 그 안의 인터페이스, `T`가 구현하는 인터페이스에는 아래 "패키지 변수가 담는 인터페이스"의 규칙이 그대로 적용됩니다(`Rc<dyn Command>`, `this: &go::Ptr<App>`). 그 포인터를 보관하는 함수의 매개변수도 `&go::Ptr<T>`입니다.
+  - 포인터를 `error`나 표준 라이브러리 값(`bufio.NewWriter(a)`)에 담은 뒤 돌려주면 Rust에서는 복사본이 되므로 멈춥니다(`pointer that a function returns after giving it to an error or a standard library value`). 그 값의 필드나 배열 원소의 주소를 다른 곳에 남겨도(`v.p = &a.n`) `go::Ptr`이 다른 값의 일부를 가리킬 수 없으므로 멈춥니다(`address of a field or an element kept elsewhere by a function that returns a pointer to the whole value`). `flag.StringVar(&o.name, ..)`도 같은데, 등록한 함수나 그 함수를 부른 함수가 돌려주기 전에 `flag.Parse()`까지 부르면 값이 다 정해진 뒤라 지금처럼 `T`를 돌려줍니다.
+  - 돌려주지 않고 `main` 같은 함수 안에서만 담고 쓰는 값(`a := &App{..}; a.Add("help", &help{app: a}); a.Run(..)`)과, 매개변수로 받은 포인터를 담는 함수(`func setup(a *App)`)는 이 규칙이 보지 않습니다. 앞의 것은 모델이 정하고, 뒤의 것은 그 타입을 위와 같이 돌려주는 함수가 있을 때만 `&go::Ptr<T>`를 받습니다.
 - 구조체: 필드 타입을 모두 규칙으로 옮길 수 있으면 선언합니다. 값 리시버는 `&self`, 포인터 리시버는 `&mut self`입니다(패키지 변수가 담는 인터페이스를 구현하는 타입은 아래에서 따로 정함). 다만 `Error`, `String`, `Unwrap`, `Is`는 런타임 트레이트를 구현하므로 `&self`입니다.
 - 정의 타입(`type Op int`)은 `pub struct Op(pub i64)`입니다. 정수, 실수, bool 위의 정의 타입은 `Copy`입니다.
 - `fmt`: 규칙이 `go::Value`를 구현합니다. 값 리시버의 `String()`이나 `Error()`가 있으면 그것으로 찍고, 없으면 필드를 찍습니다. 소문자 필드는 Go처럼 메서드를 부르지 않고 바탕 값을 찍습니다(`go::Value::plain`). `Error() string`이 있는 타입은 `go::errors::ErrorValue`도 구현합니다(포인터 리시버면 `%T`는 `*stock.LineError`).
@@ -115,7 +119,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
   - 그래도 남는 다시 부르기는 `RefCell already borrowed` 패닉으로 멈춥니다. 출력이 조용히 달라지지는 않습니다. registry를 가진 구조체가 포인터가 아니라 값인 패키지 변수(`var reg Registry`)이고 그 메서드가 자기 상태를 바꾸면서 명령을 부르는데 그 명령이 `reg`를 다시 읽는 경우, 값 리시버 메서드가 도는 동안 같은 값을 바꾸는 메서드가 불리는 경우, 공유하지 않는 인터페이스의 메서드나 `String()`처럼 런타임이 부르는 메서드가 registry를 훑는 경우입니다.
   - registry가 다른 구조체의 필드에 값으로 들어 있으면(`var app = &App{commands: Registry{..}}`) 그 메서드는 읽기만 해도 포인터 리시버대로 `&mut self`입니다. 그래서 `app.commands.Names()`를 부르는 `help`처럼 읽기만 하는 명령도 같은 패닉(종료 코드 101)으로 끝납니다.
   - `Rc<dyn Trait>`로 둔 값에는 타입 스위치나 타입 단언(`c.(*help)`)을 쓸 수 없습니다. 멈추는 검사가 없으므로 모델이 옮기지 못하면 컴파일이나 검증에서 실패합니다(알려진 한계).
-  - registry에 넣는 값의 필드에 담은 슬라이스나 map을 다른 곳에서도 쓰고, 둘 중 하나가 그것을 바꾸면 멈춥니다(`slice or map shared with a value that package variables hold, which one of them changes`). Go에서는 `addCmd{items}`와 `countCmd{items}`가 같은 map을 보지만 뼈대에서는 각자 복사본을 가지기 때문입니다. 패키지 변수나 메서드의 리시버가 가진 것은 담기만 해도, 지역 변수와 매개변수는 담은 뒤에 다시 쓸 때 멈춥니다(담은 `if`의 `else`나 `switch`의 다른 `case`에서 쓰는 것은 함께 돌지 않으므로 빼고). 만들어서 넘기기만 하는 map(`m := map[string]int{}; register(&add{m})`)은 멈추지 않습니다. 함수가 돌려준 슬라이스나 map을 다른 곳도 가진 경우는 보지 못합니다(위 "알려진 빈틈").
+  - registry에 넣는 값의 필드에 담은 슬라이스나 map을 다른 곳에서도 쓰고, 둘 중 하나가 그것을 바꾸면 멈춥니다(`slice or map shared with a value that package variables hold, which one of them changes`, 다른 곳에도 담은 포인터를 돌려주는 함수가 있으면 `package variables or a returned pointer hold`). Go에서는 `addCmd{items}`와 `countCmd{items}`가 같은 map을 보지만 뼈대에서는 각자 복사본을 가지기 때문입니다. 패키지 변수나 메서드의 리시버가 가진 것은 담기만 해도, 지역 변수와 매개변수는 담은 뒤에 다시 쓸 때 멈춥니다(담은 `if`의 `else`나 `switch`의 다른 `case`에서 쓰는 것은 함께 돌지 않으므로 빼고). 만들어서 넘기기만 하는 map(`m := map[string]int{}; register(&add{m})`)은 멈추지 않습니다. 함수가 돌려준 슬라이스나 map을 다른 곳도 가진 경우는 보지 못합니다(위 "알려진 빈틈").
   - 담는 map을 `range`로 얻은 것(`for name, m := range groups { commands[name] = &addCmd{m} }`), map의 원소에서 꺼낸 것(`m := groups["x"]`), 담기 전에 다른 변수에도 둔 것(`seen := m`), 함수 값에 인자로 넘긴 것(`makers[name](items)`)도 보지 못합니다. 멈추지 않고 복사하므로 출력이 조용히 달라질 수 있습니다.
   - 바뀌지 않는 변수의 셀은 값 전체를 `Rc` 하나로 둡니다(`pub fn registry() -> Rc<HashMap<String, Rc<dyn Handler>>>`). 읽을 때마다 map을 복사하지 않습니다. 바뀌는 변수는 다른 변수처럼 상태(`REGISTRY_STATE`)입니다.
   - 이런 인터페이스를 오류 없이 돌려주는 함수가 nil을 줄 수 있으면(`h, ok := registry[name]; return h, ok`, IR `may_be_nil`) 시그니처는 모델이 정합니다(`Option`).
@@ -194,8 +198,8 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 
 - `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음, UTF-8이 아닌 입력의 안내
 - `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙, 모델이 쓰는 타입의 메서드 이름(`tests/fixtures/skeleton/keyword-names-go`, 뼈대의 `cargo check`는 `tests/convert.rs`)
-- `tests/skeleton_go_shared.rs`: 패키지 변수가 담는 인터페이스의 규칙, 리시버를 바꾸는지의 판정 70가지, 도는 동안 다시 불릴 수 있는 메서드의 시그니처, map을 나눠 갖는 명령 26가지, 여전히 멈추는 모양, n=2000과 타입·인터페이스 400개씩의 시간 시험
-- `tests/go_registry.rs`: 값과 포인터를 섞은 registry, 모델이 쓰는 인터페이스, 도는 동안 자기 자신을 다시 부르는 명령, 읽기만 하는 값 리시버(패키지 변수 없음)를 Go 1.27.5로 기록하고, 뼈대에 손으로 쓴 답을 채워 케이스마다 비교합니다. 답은 모델의 답과 같은 검사로 읽습니다.
+- `tests/skeleton_go_shared.rs`: 패키지 변수가 담는 인터페이스의 규칙, 리시버를 바꾸는지의 판정 70가지, 도는 동안 다시 불릴 수 있는 메서드의 시그니처, map을 나눠 갖는 명령 26가지, 여전히 멈추는 모양, 다른 곳에도 담은 값을 돌려주는 함수 75가지, n=2000과 타입·인터페이스 400개씩의 시간 시험
+- `tests/go_registry.rs`: 값과 포인터를 섞은 registry, 모델이 쓰는 인터페이스, 도는 동안 자기 자신을 다시 부르는 명령, 읽기만 하는 값 리시버(패키지 변수 없음), 자신을 명령에 넘긴 뒤 돌려주는 생성자를 Go 1.27.5로 기록하고, 뼈대에 손으로 쓴 답을 채워 케이스마다 비교합니다. 답은 모델의 답과 같은 검사로 읽습니다.
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
 - `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 대신 녹화로 재현한 변환 결과를 비교합니다(아래 `tests/convert.rs`). 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
 - `tests/fill_go.rs`: Go 프롬프트(시스템 규칙, 런타임 개요, 패키지의 모든 파일)와 응답 검사의 Go 규칙(표준 입출력, `std::process`, `rt_` 이름, 권한 대조, 트레이트 블록), n=2000 시간 시험
