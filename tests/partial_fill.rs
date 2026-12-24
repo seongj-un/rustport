@@ -986,31 +986,42 @@ fn a_fill_is_refused_before_anything_is_written() {
     assert!(!fresh.exists(), "{fresh:?}");
 }
 
+/// What `convert --partial --replay` says of a recording folder whose
+/// recording info is `info`, for dupfind and [`SELECTION`] in the folder
+/// `dir`. The command must refuse the folder: it ends with 2 and writes
+/// no output folder.
+fn refused_replay(dir: &Path, info: &str) -> String {
+    let project = dir.join("dupfind");
+    if !project.exists() {
+        copy_sample("samples/python/dupfind", &project);
+    }
+    let out_dir = dir.join("out");
+    let recording = dir.join("recording");
+    write(&recording.join("rustport-recording.json"), info);
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", SELECTION, "--model", MODEL, "--replay"])
+        .arg(&recording)
+        .arg("--target-dir")
+        .arg(target())
+        .arg("--out")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(!out_dir.exists(), "a refused replay wrote {out_dir:?}");
+    stderr_text(&out)
+}
+
 /// A replay folder made for something else is refused before the folder
-/// is written: a whole conversion's recording, and another selection's.
+/// is written: a whole conversion's recording, another selection's, and
+/// the same selection's in another order.
 #[test]
 fn a_recording_of_something_else_is_not_replayed() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("dupfind");
-    copy_sample("samples/python/dupfind", &project);
-    let out_dir = dir.path().join("out");
-    let replay = |info: &str| -> String {
-        let recording = dir.path().join("recording");
-        write(&recording.join("rustport-recording.json"), info);
-        let out = rustport()
-            .arg("convert")
-            .arg(&project)
-            .args(["--partial", SELECTION, "--model", MODEL, "--replay"])
-            .arg(&recording)
-            .arg("--out")
-            .arg(&out_dir)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
-        assert!(!out_dir.exists(), "a refused replay wrote {out_dir:?}");
-        stderr_text(&out)
-    };
+    let replay = |info: &str| refused_replay(dir.path(), info);
     let text = replay("{\"frontend\": \"python 3.13\"}\n");
     assert!(
         text.contains("부분 변환(convert --partial)의 녹화가 아닙니다"),
@@ -1022,6 +1033,36 @@ fn a_recording_of_something_else_is_not_replayed() {
     assert!(
         text.contains("다른 선택으로 만들었습니다")
             && text.contains("녹화: python textcore.py:fingerprint"),
+        "{text}"
+    );
+    // The same functions in another order: the requests follow the order
+    // of the selection, so no answer of the recording would be found
+    // (review of PR #179).
+    let text = replay(
+        "{\"kind\": \"partial\", \"lang\": \"python\", \"selected\": [\"textcore.py:edit_distance\", \"textcore.py:near_pairs\", \"textcore.py:group_pairs\"]}\n",
+    );
+    assert!(
+        text.contains("같은 함수를 다른 순서로 골라 만들었습니다(녹화: python textcore.py:edit_distance, textcore.py:near_pairs, textcore.py:group_pairs / 지금: python textcore.py:near_pairs, textcore.py:edit_distance, textcore.py:group_pairs)")
+            && text.contains("녹화와 같은 순서로 고르세요"),
+        "{text}"
+    );
+}
+
+/// What a recording says of itself reaches the screen with its control
+/// characters escaped: a forged recording folder cannot write an escape
+/// sequence to the terminal. The language used to be printed as it was
+/// (security review of PR #179).
+#[test]
+fn what_a_forged_recording_says_of_itself_reaches_the_screen_escaped() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let text = refused_replay(
+        dir.path(),
+        "{\"kind\": \"partial\", \"lang\": \"py\\u001b[2Jthon\", \"selected\": [\"textcore.py:\\u001b[1mfingerprint\"]}\n",
+    );
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert!(
+        text.contains("녹화: py\\u{1b}[2Jthon textcore.py:\\u{1b}[1mfingerprint"),
         "{text}"
     );
 }

@@ -44,7 +44,7 @@ use crate::partial::{FILL_REPORT_FILE, REPORT_FILE, core_crate};
 use crate::sample;
 use crate::sandbox::Isolation;
 use crate::skeleton::{Filled, Rendered, Skeleton, Slot, SlotKind, USE_ID};
-use crate::text::show_path;
+use crate::text::{escape_controls, show_path};
 use crate::verify::{self, CompileError, RECORDING_INFO};
 
 use self::prompt::Shown;
@@ -191,9 +191,12 @@ fn write_recording_info(dir: &Path, lang: &str, selected: &[String]) -> Result<(
 }
 
 /// `--replay`: stops before anything is written when the recording is a
-/// whole conversion's or was made for another language or selection.
-/// Such a run asks other prompts, and the first one misses. A folder
-/// without [`RECORDING_INFO`] is not checked.
+/// whole conversion's or was made for another language or selection, or
+/// for the same functions chosen in another order (the prompts show how
+/// the boundary calls the functions in the order they were chosen). Such
+/// a run asks other prompts, and the first one misses. A folder without
+/// [`RECORDING_INFO`] is not checked. What the file says is shown with
+/// its control characters escaped: the folder may come from elsewhere.
 pub fn check_replay(dir: &Path, lang: &str, selected: &[String]) -> Result<(), Error> {
     let path = dir.join(RECORDING_INFO);
     if !path.is_file() {
@@ -216,18 +219,27 @@ pub fn check_replay(dir: &Path, lang: &str, selected: &[String]) -> Result<(), E
     }
     let info: RecordingInfo =
         serde_json::from_value(value).map_err(|e| unreadable(e.to_string()))?;
-    let recorded: BTreeSet<&str> = info.selected.iter().map(String::as_str).collect();
-    let now: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
-    if info.lang != lang || recorded != now {
-        let list = |ids: &BTreeSet<&str>| ids.iter().copied().collect::<Vec<_>>().join(", ");
-        return Err(Error::usage(format!(
-            "이 녹화는 다른 선택으로 만들었습니다(녹화: {} {} / 지금: {lang} {}). 프롬프트가 달라 재생되지 않습니다. 녹화와 같은 함수를 고르세요",
-            info.lang,
-            crate::text::escape_controls(&list(&recorded)),
-            crate::text::escape_controls(&list(&now)),
-        )));
+    if info.lang == lang && info.selected == selected {
+        return Ok(());
     }
-    Ok(())
+    let shown = |lang: &str, ids: &[String]| escape_controls(&format!("{lang} {}", ids.join(", ")));
+    let both = format!(
+        "녹화: {} / 지금: {}",
+        shown(&info.lang, &info.selected),
+        shown(lang, selected)
+    );
+    let set = |ids: &'_ [String]| -> BTreeSet<String> { ids.iter().cloned().collect() };
+    Err(Error::usage(
+        if info.lang == lang && set(&info.selected) == set(selected) {
+            format!(
+                "이 녹화는 같은 함수를 다른 순서로 골라 만들었습니다({both}). 프롬프트가 고른 순서를 따르므로 재생되지 않습니다. 녹화와 같은 순서로 고르세요"
+            )
+        } else {
+            format!(
+                "이 녹화는 다른 선택으로 만들었습니다({both}). 프롬프트가 달라 재생되지 않습니다. 녹화와 같은 함수를 고르세요"
+            )
+        },
+    ))
 }
 
 /// Runs the fill with `claude`, or with the `--replay` recordings.
@@ -2358,19 +2370,33 @@ Cases whose calls could not be recorded: b
         // No info file: not checked.
         check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap();
         write_recording_info(dir.path(), "python", &ids(&["m.py:g", "m.py:f"])).unwrap();
-        // The same selection in another order.
-        check_replay(dir.path(), "python", &ids(&["m.py:f", "m.py:g"])).unwrap();
+        // The selection as it was recorded, in its order.
+        check_replay(dir.path(), "python", &ids(&["m.py:g", "m.py:f"])).unwrap();
+        // The same functions in another order: the prompts follow the
+        // order, so the first request would find no recording.
+        let reordered =
+            check_replay(dir.path(), "python", &ids(&["m.py:f", "m.py:g"])).unwrap_err();
+        assert_eq!(reordered.kind(), crate::error::ErrorKind::Usage);
+        assert_eq!(
+            reordered.message(),
+            "이 녹화는 같은 함수를 다른 순서로 골라 만들었습니다(녹화: python m.py:g, m.py:f / 지금: python m.py:f, m.py:g). 프롬프트가 고른 순서를 따르므로 재생되지 않습니다. 녹화와 같은 순서로 고르세요"
+        );
         let other = check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap_err();
         assert_eq!(other.kind(), crate::error::ErrorKind::Usage);
-        assert!(
-            other
-                .message()
-                .contains("녹화: python m.py:f, m.py:g / 지금: python m.py:f"),
-            "{}",
-            other.message()
+        assert_eq!(
+            other.message(),
+            "이 녹화는 다른 선택으로 만들었습니다(녹화: python m.py:g, m.py:f / 지금: python m.py:f). 프롬프트가 달라 재생되지 않습니다. 녹화와 같은 함수를 고르세요"
         );
-        let lang = check_replay(dir.path(), "c", &ids(&["m.py:f", "m.py:g"])).unwrap_err();
+        // The same functions of another language are another selection.
+        let lang = check_replay(dir.path(), "c", &ids(&["m.py:g", "m.py:f"])).unwrap_err();
         assert_eq!(lang.kind(), crate::error::ErrorKind::Usage);
+        assert!(
+            lang.message().starts_with(
+                "이 녹화는 다른 선택으로 만들었습니다(녹화: python m.py:g, m.py:f / 지금: c m.py:g, m.py:f)"
+            ),
+            "{}",
+            lang.message()
+        );
         // A whole conversion's info file.
         fs::write(
             dir.path().join(RECORDING_INFO),
@@ -2389,5 +2415,28 @@ Cases whose calls could not be recorded: b
         fs::write(dir.path().join(RECORDING_INFO), "not json").unwrap();
         let broken = check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap_err();
         assert!(broken.message().contains("녹화 정보를 읽지 못했습니다"));
+    }
+
+    /// A recording folder can come from elsewhere, and what its info file
+    /// says is printed: an escape sequence in it must not reach the
+    /// terminal as one.
+    #[test]
+    fn what_a_recording_says_of_itself_is_shown_with_its_control_characters_escaped() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(RECORDING_INFO),
+            "{\"kind\": \"partial\", \"lang\": \"py\\u001b[2Jthon\", \"selected\": [\"m.py:\\u001b[1mf\"]}\n",
+        )
+        .unwrap();
+        let error = check_replay(dir.path(), "python", &["m.py:f".to_string()]).unwrap_err();
+        assert_eq!(error.kind(), crate::error::ErrorKind::Usage);
+        assert!(!error.message().contains('\u{1b}'), "{:?}", error.message());
+        assert!(
+            error
+                .message()
+                .contains("녹화: py\\u{1b}[2Jthon m.py:\\u{1b}[1mf / 지금: python m.py:f"),
+            "{:?}",
+            error.message()
+        );
     }
 }
