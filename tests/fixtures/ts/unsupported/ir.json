@@ -67,7 +67,19 @@
           "type_params": [],
           "extends": null,
           "error_chain": [],
-          "fields": [],
+          "fields": [
+            {
+              "name": "value",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": true,
+              "initializer": null
+            }
+          ],
           "constructor": {
             "name": "constructor",
             "exported": false,
@@ -200,13 +212,6 @@
       "column": 1,
       "construct": "async function",
       "excerpt": "export async function fetchIt(): Promise<number> {"
-    },
-    {
-      "file": "odd.ts",
-      "line": 21,
-      "column": 15,
-      "construct": "constructor parameter property",
-      "excerpt": "private value: number"
     },
     {
       "file": "odd.ts",

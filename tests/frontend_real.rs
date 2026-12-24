@@ -175,9 +175,8 @@ export class Holder {
         .collect();
     marked.sort();
     let local = |what: &str| format!("local time outside the v1 range ({what})");
-    // `process.argv[2]` (line 6) is `any` without @types/node and `text:
-    // string` (line 12) the plain string from data: `js::date_parse` reads
-    // them.
+    // `process.argv[2]` (line 6) and `text: string` (line 12) are plain
+    // strings from data: `js::date_parse` reads them.
     let want = [
         ("main.ts", 7, local("new Date(text)")),
         ("main.ts", 8, local("new Date(text)")),
@@ -1223,10 +1222,10 @@ new Dated().show();"#,
         (
             "a parent that a function gives",
             r#"class Base { show(): void {} }
-function loud(b: typeof Base): typeof Base {
+function above(b: typeof Base): typeof Base {
   return class extends b { at: unknown = 0; show(): void { console.log(this.at); } };
 }
-class Dated extends loud(Base) { at: Date = date; }
+class Dated extends above(Base) { at: Date = date; }
 new Dated().show();"#,
         ),
         (
@@ -1308,11 +1307,8 @@ fn node_only(src: &Path, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
     let program = extract_ts(src).unwrap_or_else(|e| panic!("{files:?}: {e:?}"));
     let name = |u: &rustport::ir::Unsupported| {
         let rest = u.construct.strip_prefix(rustport::ir::NODE_OUTSIDE_V1)?;
-        Some(
-            rest.trim_start_matches(" (")
-                .trim_end_matches(')')
-                .to_string(),
-        )
+        let name = rest.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+        Some(name.to_string())
     };
     let stops = program.unsupported.iter().filter_map(name).collect();
     (stops, program.notes)
