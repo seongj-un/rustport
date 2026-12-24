@@ -1644,7 +1644,7 @@ pub fn read_python(
             &format!("  분석  {}", escape_controls(error)),
         );
     }
-    let skeleton = skeleton::generate(&input.program, &input.package);
+    let skeleton = skeleton::generate_partial(&input.program, &input.package);
     Ok((input, facts, skeleton))
 }
 
@@ -1672,7 +1672,10 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
         Some(sample) => {
             let measured = measure(sample, isolation)?;
             for why in &measured.missing {
-                progress(options.json, &format!("  프로파일 없음  {why}"));
+                progress(
+                    options.json,
+                    &format!("  프로파일 없음  {}", escape_controls(why)),
+                );
             }
             if !measured.ints_missing.is_empty() {
                 progress(

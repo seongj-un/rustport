@@ -33,8 +33,9 @@ pub fn show_path(path: &Path) -> String {
     escape_controls(&path.to_string_lossy())
 }
 
-/// One line of program output for a report: invalid UTF-8 replaced, control
-/// characters escaped, at most `max` characters. A line without its final
+/// One line of program output for a report: invalid UTF-8 replaced, what
+/// would break or turn the line escaped as in [`escape_controls`], at most
+/// `max` characters. A line without its final
 /// `\n` is marked, so two lines that differ only there do not look the same.
 pub fn excerpt(line: &[u8], max: usize) -> String {
     let (body, ended) = match line.strip_suffix(b"\n") {
@@ -48,7 +49,7 @@ pub fn excerpt(line: &[u8], max: usize) -> String {
             out.push_str("...");
             break;
         }
-        if c.is_control() {
+        if breaks_a_line(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -82,6 +83,20 @@ pub fn tail_lines(bytes: &[u8], max_lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #146: a line of program output that turns the text after it,
+    /// or breaks its line with U+2028, showed as something else in the
+    /// comparison.
+    #[test]
+    fn an_excerpt_shows_what_breaks_or_turns_its_line() {
+        let line = "합 \u{202e}21\u{2028}가\u{1b}[2K\n";
+        assert_eq!(
+            excerpt(line.as_bytes(), 40),
+            "\"합 \\u{202e}21\\u{2028}가\\u{1b}[2K\""
+        );
+        // Counted by the characters of the line, not of the escapes.
+        assert_eq!(excerpt("a\u{202e}bc\n".as_bytes(), 2), "\"a\\u{202e}...\"");
+    }
 
     #[test]
     fn escape_controls_keeps_hangul_and_escapes_newlines() {

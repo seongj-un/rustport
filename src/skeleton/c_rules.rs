@@ -56,9 +56,8 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             .file
             .strip_suffix(".c")
             .or_else(|| module.file.strip_suffix(".h"))
-            .unwrap_or(&module.file)
-            .replace('/', "_");
-        let mut name = names::snake_plain(&stem);
+            .unwrap_or(&module.file);
+        let mut name = names::module(stem);
         if RESERVED_MODULES.contains(&name.as_str())
             || crate::crate_check::CoreRuntime::C.reserves(&name)
             || !names::is_plain_ident(&name)
@@ -146,6 +145,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         // C's file functions take no permission records: no caps.
         mode_caps: super::ModeCaps::default(),
         mode_caps_widened: Vec::new(),
+        model_types: Vec::new(),
         classes: Default::default(),
         recursion_limit: String::new(),
     }
@@ -771,6 +771,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
@@ -797,6 +798,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 

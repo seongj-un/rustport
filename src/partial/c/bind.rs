@@ -28,6 +28,7 @@ use std::fmt::Write as _;
 
 use crate::partial::c::shape::{CFieldTy, CPass, CRet, CStruct, Scalar};
 use crate::partial::c::{CBoundFn, check_name, export_name};
+use crate::text::escape_controls;
 
 /// The bind crate's `Cargo.lock` (registry-free: std, the core and the
 /// bind crate; kept as a template like the other bindings').
@@ -257,7 +258,7 @@ impl Gen<'_> {
         let _ = writeln!(
             out,
             "\n/// The checks of `{}`.\n///\n/// # Safety\n/// The arguments are the C program's.\nunsafe fn check_{}({}) -> Result<(), i32> {{",
-            self.f.id,
+            escape_controls(&self.f.id),
             self.index,
             self.params().join(", ")
         );
@@ -359,7 +360,7 @@ impl Gen<'_> {
         let _ = writeln!(
             out,
             "\n/// `{}`: its checks alone.\n///\n/// # Safety\n/// The arguments are the C program's.\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {}({}) -> i32 {{\n    match unsafe {{ check_{}({}) }} {{\n        Ok(()) => OK,\n        Err(status) => status,\n    }}\n}}",
-            self.f.id,
+            escape_controls(&self.f.id),
             check_name(self.index),
             params.join(", "),
             self.index,
@@ -378,7 +379,7 @@ impl Gen<'_> {
         let _ = writeln!(
             out,
             "\n/// `{}` in Rust: the checks, then the core.\n///\n/// # Safety\n/// The arguments are the C program's; `out` is the linking code's.\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {}({}) -> i32 {{\n    quiet();",
-            self.f.id,
+            escape_controls(&self.f.id),
             export_name(self.index),
             all.join(", ")
         );
@@ -419,7 +420,7 @@ fn mirror(index: usize, s: &CStruct, out: &mut String) {
     let _ = writeln!(
         out,
         "\n/// C `{}` as the compiler lays it out ({} bytes, aligned to {}).\n#[repr(C)]\n#[derive(Clone, Copy)]\npub struct {name} {{",
-        s.c_type.as_deref().unwrap_or(&s.rust_path),
+        escape_controls(s.c_type.as_deref().unwrap_or(&s.rust_path)),
         s.size,
         s.align
     );
@@ -499,5 +500,31 @@ mod tests {
         assert!(toml.contains("crate-type = [\"staticlib\"]"));
         assert!(toml.contains("overflow-checks = true"));
         assert!(!toml.contains("build ="));
+    }
+
+    /// Issue #146: rustc refuses a comment that turns the direction of its
+    /// text, so a C file with such a name stopped the build of the crate.
+    #[test]
+    fn a_file_name_that_turns_its_line_is_escaped_in_the_comments() {
+        let f = CBoundFn {
+            id: "a\u{202e}b.c:run".into(),
+            file: "a\u{202e}b.c".into(),
+            name: "run".into(),
+            export: export_name(0),
+            rust_path: "partial_core::ab::run".into(),
+            is_static: false,
+            params: Vec::new(),
+            c_returns: "void".into(),
+            returns: CRet::Void,
+        };
+        let code = lib_rs(&[f], &[]);
+        assert!(!code.contains('\u{202e}'), "{code}");
+        for line in [
+            "/// The checks of `a\\u{202e}b.c:run`.\n",
+            "/// `a\\u{202e}b.c:run`: its checks alone.\n",
+            "/// `a\\u{202e}b.c:run` in Rust: the checks, then the core.\n",
+        ] {
+            assert!(code.contains(line), "{line}{code}");
+        }
     }
 }
