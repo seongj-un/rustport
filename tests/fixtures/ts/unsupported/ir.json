@@ -20,6 +20,24 @@
       ],
       "items": [
         {
+          "item": "const",
+          "name": "counter",
+          "exported": true,
+          "ty": {
+            "kind": "number"
+          },
+          "literal": 0,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 14,
+              "column": 1,
+              "end_line": 14
+            },
+            "source": "export let counter = 0;"
+          }
+        },
+        {
           "item": "function",
           "name": "fetchIt",
           "exported": true,
@@ -147,13 +165,6 @@
       "column": 1,
       "construct": "namespace",
       "excerpt": "namespace Inner {"
-    },
-    {
-      "file": "odd.ts",
-      "line": 14,
-      "column": 1,
-      "construct": "top-level let or var",
-      "excerpt": "export let counter = 0;"
     },
     {
       "file": "odd.ts",

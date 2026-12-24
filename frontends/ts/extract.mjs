@@ -534,10 +534,14 @@ function fieldOf(symbol, at, depth = 0) {
 /** Every function-like unit (functions, arrow constants, methods,
  * constructors) by its declaration node, for the throw and mutation passes. */
 const units = new Map();
-/** IR constants by their declaration node, for the mutation pass. */
+/** IR constants by their declaration node (a variable, or a name in a
+ * top-level destructuring), for the mutation pass. */
 const constItems = new Map();
-/** Each module's top-level code (its statements and constant
- * initializers), for the mutation pass. */
+/** The code that gives constants their first values (an initializer, with
+ * the defaults of a pattern), and the constants it is for. */
+const constValues = [];
+/** Each module's top-level code (its statements and the first values of
+ * its variables), for the mutation pass. */
 const topLevelBodies = [];
 /** Static field initializers of every class: they run when the module
  * does, so they count as top-level code. */
@@ -890,34 +894,37 @@ function isDate(e) {
  * and time without one (`2024-01-31T09:00`), and any other form, is local
  * time. */
 const UTC_DATE_TEXT = /^(\d{4}|[+-]\d{6})(-\d{2}(-\d{2})?)?(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/;
+/** The end of a date text built with a time and no zone (`${day}T09:00`). */
+const LOCAL_TIME_END = /^[-/\d]*[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
 
-/** Whether `new Date(arg)` or `Date.parse(arg)` may read local time: a
- * string that is not UTC text written in the code (a literal, a constant
- * of literal type); text from data could be either (issue #31). Numbers
- * (UTC milliseconds) and `Date` objects (a copy) are not. */
+/** Whether `new Date(arg)` or `Date.parse(arg)` needs the local time zone
+ * on every run: text written in the code (a literal, a constant of literal
+ * type) that is a date (`"none"` is an invalid one everywhere) and not UTC
+ * text, or a template or a `+` that ends in a time without a zone
+ * (`${day}T00:00:00`, `day + " 09:30"`). Other text from data (issue #31) is for the runtime: `js::date_parse`
+ * reads it as Node does and stops the program at text that needs the local
+ * time zone (issue #183). */
 function readsLocalText(arg) {
+  const local = (text) => !UTC_DATE_TEXT.test(text) && !Number.isNaN(Date.parse(text));
   let e = arg;
   while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
-  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return !UTC_DATE_TEXT.test(e.text);
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return local(e.text);
+  const end = ts.isTemplateExpression(e) ? e.templateSpans.at(-1).literal
+    : ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken ? e.right : undefined;
+  if (end !== undefined && LOCAL_TIME_END.test(end.text ?? "")) return true;
   const type = checker.getTypeAtLocation(e);
   const parts = type.isUnion() ? type.types : [type];
   return parts.some((t) => {
-    // A type parameter (`T extends string`) by its constraint, and a
-    // branded string (`string & { __brand: "Iso" }`) by its parts (issue
-    // #35).
+    // A type parameter by its constraint (`T extends "2024-01-01T09:00"`).
     const base = checker.getBaseConstraintOfType(t) ?? t;
-    const pieces = base.isUnionOrIntersection() ? base.types : [base];
-    return pieces.some((p) => {
-      if (p.isStringLiteral()) return !UTC_DATE_TEXT.test(p.value);
-      return (p.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-    });
+    return (base.isUnionOrIntersection() ? base.types : [base]).some((p) => p.isStringLiteral() && local(p.value));
   });
 }
 
 /** What local-time or current-time `Date` use a call is
  * (`Date.getFullYear`, `new Date()`, `Date.now`), or undefined.
  * `new Date(ms)` is UTC; `new Date(text)` and `Date.parse(text)` are
- * local time unless the text is UTC text written in the code. */
+ * local time when the code itself writes such text (`readsLocalText`). */
 function localTimeUse(node) {
   if (ts.isNewExpression(node) && isGlobalDate(node.expression)) {
     const n = node.arguments?.length ?? 0;
@@ -939,22 +946,85 @@ function localTimeUse(node) {
 }
 
 /** Text functions whose result depends on ICU's locale and Unicode data
- * (issue #51): the runtime has none of them, and the model's stand-in
- * differs from Node (`localeCompare` order of accents, compatibility jamo
- * and full-width letters; `normalize("NFKC")` of circled digits, ligatures,
- * conjoining jamo). `LOCALE_OUTSIDE_V1 (<what>)`, read like local time:
- * a stop where the entry point reaches it, a note elsewhere. */
+ * (issue #51): but for the calls `runtimeLocaleCall` names, the runtime has
+ * none of them, and the model's stand-in differs from Node (`localeCompare`
+ * order of accents, compatibility jamo and full-width letters;
+ * `normalize("NFKC")` of circled digits, ligatures, conjoining jamo).
+ * `LOCALE_OUTSIDE_V1 (<what>)`, read like local time: a stop where the entry
+ * point reaches it, a note elsewhere. */
 const LOCALE_OUTSIDE_V1 = "locale or Unicode data function outside the v1 range";
 const LOCALE_METHODS = new Set([
   "localeCompare", "normalize", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
   "toLocaleUpperCase", "toLocaleLowerCase",
 ]);
 
-/** `localeCompare`, `normalize`, `toLocale*` of a library type (not a
- * project method of the same name), or any use of the global `Intl`
- * (`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`); else
- * undefined. `Date`'s `toLocale*String` is local time first. */
+/** What a `localeCompare` option may be: the runtime does these exactly. */
+const COMPARE_OPTIONS = {
+  numeric: (e) => e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword,
+  sensitivity: (e) => ts.isStringLiteral(e) && ["base", "accent", "variant"].includes(e.text),
+};
+/** Fraction digits may be any number: the runtime checks them as Node does. */
+const FORMAT_OPTIONS = { minimumFractionDigits: isNumber, maximumFractionDigits: isNumber };
+
+/** Whether `e` is always a number (or `undefined`, an option left out). */
+function isNumber(e) {
+  const type = checker.getTypeAtLocation(e);
+  return (type.isUnion() ? type.types : [type])
+    .every((t) => (t.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.Undefined)) !== 0);
+}
+
+/** Whether an argument is left out: not there, or `undefined`. */
+const absent = (e) => e === undefined || (ts.isIdentifier(e) && e.text === "undefined");
+
+/** Whether the locale and options arguments `args` are ones the runtime
+ * does: no locale (Node then takes the machine's, `en-US` in the cases'
+ * environment, `docs/convert.md`; `localeUse` has a note on it), `undefined`,
+ * `"en"` or `"en-US"`, and an object written in place with `options` only. */
+function enUsArguments(args, options) {
+  const [locale, opts, ...rest] = args;
+  if (rest.length > 0 || !(absent(locale) || (ts.isStringLiteral(locale) && ["en", "en-US"].includes(locale.text)))) return false;
+  if (absent(opts)) return true;
+  return ts.isObjectLiteralExpression(opts) && opts.properties.every((p) => {
+    if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return false;
+    const allowed = Object.hasOwn(options, p.name.text) ? options[p.name.text] : undefined;
+    return allowed !== undefined && allowed(ts.isPropertyAssignment(p) ? p.initializer : p.name);
+  });
+}
+
+/** Whether the runtime has this call with Node's answer (issue #183):
+ * `a.localeCompare(b)` (`js::locale_compare`), `n.toLocaleString()` of a
+ * number and `new Intl.NumberFormat("en-US", ..).format(n)`
+ * (`js::to_locale_string`), with the arguments `enUsArguments` takes.
+ * `localeCompare` stops the program at a character it does not know. */
+function runtimeLocaleCall(node) {
+  if (!ts.isPropertyAccessExpression(node.expression)) return false;
+  if (ts.isNewExpression(node)) {
+    const format = node.parent;
+    const call = format.parent;
+    return node.expression.name.text === "NumberFormat"
+      && ts.isPropertyAccessExpression(format) && format.name.text === "format"
+      && ts.isCallExpression(call) && call.expression === format && call.arguments.length === 1
+      && isNumber(call.arguments[0]) && enUsArguments(node.arguments ?? [], FORMAT_OPTIONS);
+  }
+  const { name, expression: receiver } = node.expression;
+  if (name.text === "localeCompare") {
+    return node.arguments.length > 0 && !ts.isSpreadElement(node.arguments[0])
+      && enUsArguments(node.arguments.slice(1), COMPARE_OPTIONS);
+  }
+  return name.text === "toLocaleString" && isNumber(receiver) && enUsArguments(node.arguments, FORMAT_OPTIONS);
+}
+
+/** The name of `localeCompare`, `normalize`, `toLocale*` of a library type
+ * (not a project method of the same name), or of any use of the global
+ * `Intl` (`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`), and
+ * whether the call is one the runtime has but names no locale (`enUs`: the
+ * original follows the machine's); else undefined, as for a call the runtime
+ * has that names one. `Date`'s `toLocale*String` is local time first. */
 function localeUse(node) {
+  const use = (name, locale) => {
+    if (!runtimeLocaleCall(node)) return { name };
+    return absent(locale) ? { name, enUs: true } : undefined;
+  };
   if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
   let root = node.expression;
   let first;
@@ -964,21 +1034,25 @@ function localeUse(node) {
   }
   if (ts.isIdentifier(root) && root.text === "Intl") {
     const decl = declarationOf(checker.getSymbolAtLocation(root));
-    if (decl === undefined || !isProjectFile(decl.getSourceFile())) return first ? `Intl.${first}` : "Intl";
+    if (decl === undefined || !isProjectFile(decl.getSourceFile())) {
+      return use(first ? `Intl.${first}` : "Intl", node.arguments?.[0]);
+    }
   }
   const callee = node.expression;
   if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(callee) || !LOCALE_METHODS.has(callee.name.text)) {
     return undefined;
   }
+  const name = callee.name.text;
+  const locale = node.arguments[name === "localeCompare" ? 1 : 0];
   const decls = checker.getSymbolAtLocation(callee.name)?.declarations ?? [];
   if (decls.length === 0) {
     // On an `any` or `unknown` value (`JSON.parse` output) the checker
     // has no declaration: unknown is treated as the library's, as the
     // file-mode rules do (stop rather than let the model approximate).
     const receiver = checker.getTypeAtLocation(callee.expression);
-    return receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? callee.name.text : undefined;
+    return receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? use(name, locale) : undefined;
   }
-  return decls.every((d) => isLibFile(d.getSourceFile())) ? callee.name.text : undefined;
+  return decls.every((d) => isLibFile(d.getSourceFile())) ? use(name, locale) : undefined;
 }
 
 /** The name of the `node:fs` (or `fs`) function `call` calls: imported by
@@ -1078,8 +1152,7 @@ function fsModule(e) {
   return decl !== undefined && fsImport(decl);
 }
 
-/** A `const` at the top of a module whose value is not a function: what
- * `constItem` turns into an IR constant. */
+/** A `const` at the top of a module whose value is not a function. */
 function isModuleConst(decl) {
   return decl !== undefined && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name)
     && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0
@@ -1105,6 +1178,12 @@ const COPYING_METHODS = new Set([
   "filter", "map", "flatMap", "flat", "slice", "concat", "toSorted", "toReversed", "toSpliced", "with",
   "keys", "values", "entries",
 ]);
+/** Methods of arrays, `Map` and `Set` that call their first argument before
+ * they return. Others (`push`, `set`, `add`) keep it for later. */
+const CALLING_METHODS = new Set([
+  "forEach", "map", "flatMap", "filter", "find", "findIndex", "findLast", "findLastIndex", "some", "every",
+  "reduce", "reduceRight", "sort", "toSorted",
+]);
 const EITHER_SIDE = new Set([
   ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken,
 ]);
@@ -1118,6 +1197,88 @@ const UNCHANGEABLE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.Type
 function unchangeable(type) {
   if (type.isUnion()) return type.types.every(unchangeable);
   return (type.flags & UNCHANGEABLE) !== 0;
+}
+
+/** The variable the name `id` reads: in `{ rows }` the variable, not the
+ * property the checker gives for the same node. */
+function namedSymbol(id) {
+  const symbol = ts.isShorthandPropertyAssignment(id.parent) && id.parent.name === id
+    ? checker.getShorthandAssignmentValueSymbol(id.parent) : checker.getSymbolAtLocation(id);
+  return targetSymbol(symbol);
+}
+
+/** The name an expression starts at: `rows` of `rows[0].cells.at(1)`. */
+function rootName(e) {
+  e = bare(e);
+  while (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isCallExpression(e)) e = bare(e.expression);
+  return ts.isIdentifier(e) ? e : undefined;
+}
+
+/** Whether a call or `new` that runs no unit does nothing but give a value
+ * (issue #155): the language's own functions but `Math.random`, a project
+ * class with nothing to run, and a function held by a parameter or a local
+ * name (`runsGiven` tells of those). Anything else (`console`, `process`,
+ * `node:fs`) may read or change what is outside the program. */
+function onlyGivesValue(call) {
+  const callee = bare(call.expression);
+  if (ts.isNewExpression(call)) {
+    const cls = ts.isIdentifier(callee) ? declarationOf(namedSymbol(callee)) : undefined;
+    if (cls && ts.isClassDeclaration(cls) && isProjectFile(cls.getSourceFile())) return true;
+  }
+  if (callee.kind === ts.SyntaxKind.SuperKeyword) return true;
+  // `xs.forEach(console.log)`
+  if ((call.arguments ?? []).some((a) => ts.isPropertyAccessExpression(a) && isGlobalName(a.expression, "console"))) return false;
+  const made = checker.getResolvedSignature(call)?.declaration;
+  if (made === undefined) return false;
+  if (isLibFile(made.getSourceFile())) {
+    return !(ts.isPropertyAccessExpression(callee) && callee.name.text === "random" && isGlobalName(callee.expression, "Math"));
+  }
+  return callsLocalName(callee);
+}
+
+/** Whether `callee` starts at a parameter or a local name of a function. */
+function callsLocalName(callee) {
+  const root = rootName(callee);
+  const decl = root && declarationOf(namedSymbol(root));
+  return decl !== undefined && isProjectFile(decl.getSourceFile()) && ts.findAncestor(decl, ts.isFunctionLike) !== undefined;
+}
+
+/** Whether a call that runs no unit runs a function that was written
+ * elsewhere, which the call does not name: one held by a parameter or a
+ * local name (`h()` of `const h = table[name]`), or one passed on as a value
+ * (`xs.map(printer.print)`). */
+function runsGiven(call) {
+  // `text.split(..)` and `xs.map(Number)` run the language's own.
+  const isOwn = (signature) => !isLibFile(signature?.declaration?.getSourceFile());
+  const isFunction = (e) => checker.getNonNullableType(checker.getTypeAtLocation(e)).getCallSignatures().some(isOwn);
+  return (callsLocalName(bare(call.expression)) && isOwn(checker.getResolvedSignature(call)))
+    || (call.arguments ?? []).some((a) => !ts.isArrowFunction(a) && !ts.isFunctionExpression(a) && !ts.isSpreadElement(a) && isFunction(a));
+}
+
+/** What `node` assigns to: `x` of `x = 1`, `x += 1`, `x++` and `for (x of
+ * ..)`, and each target of a pattern (`[a[i], { b: this.c }] = ..`). */
+function* assignedBy(node) {
+  if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) yield* targetsOf(node.left);
+  else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+    && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) yield node.operand;
+  else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+    yield* targetsOf(node.initializer);
+  }
+}
+
+function* targetsOf(target) {
+  const e = bare(target);
+  if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part);
+  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression);
+  // `[x = 1] = ..`
+  else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left);
+  else if (ts.isObjectLiteralExpression(e)) {
+    for (const p of e.properties) {
+      if (ts.isShorthandPropertyAssignment(p)) yield p.name;
+      else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer);
+      else if (ts.isSpreadAssignment(p)) yield* targetsOf(p.expression);
+    }
+  } else yield target;
 }
 
 /** The unit a function name stands for when it is passed as a callback
@@ -1152,7 +1313,13 @@ function scanUnit(body, params) {
   const facts = {
     throws: false, callees: new Set(), thisMutated: false, thisCallees: new Set(), mutated: new Set(),
     paramCallees: new Map(), constsMutated: new Set(), constCallees: new Map(), argUses: [],
+    // Those of `constsMutated` changed in a member or an element.
+    constsInside: new Set(),
     calls: new Set(), localTime: [],
+    // For what depends on when it runs (issue #155): something read or
+    // changed outside the program, the module variables it names, and
+    // whether it runs a function it does not name (`runsGiven`).
+    effects: false, reads: new Set(), given: false,
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1160,18 +1327,20 @@ function scanUnit(body, params) {
   const constant = (symbol) => {
     const target = targetSymbol(symbol);
     const decl = target?.valueDeclaration ?? target?.declarations?.[0];
-    return isModuleConst(decl) ? { who: decl, copy: false } : undefined;
+    return constItems.has(decl) ? { who: decl, copy: false } : undefined;
   };
-  // What an expression's value is part of: `{ who, copy }`, `who` being
-  // "this", a parameter's name or a module constant's declaration, and
-  // `copy` marking a new array (or iterator) of the elements of `who`.
+  // What an expression's value is part of: `{ who, copy, inner }`, `who`
+  // being "this", a parameter's name or a module constant's declaration,
+  // `copy` marking a new array (or iterator) of the elements of `who`, and
+  // `inner` what may be a member or an element of `who`, not `who` itself.
   // `undefined` for anything else.
+  const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
     if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
       || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
-    if (ts.isConditionalExpression(e)) return value(e.whenTrue) ?? value(e.whenFalse);
-    if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return value(e.left) ?? value(e.right);
+    if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
+    if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
     if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false };
     if (ts.isIdentifier(e)) {
       const symbol = checker.getSymbolAtLocation(e);
@@ -1190,8 +1359,7 @@ function scanUnit(body, params) {
         }
       }
       // A member or an element is part of the same value, also of a copy.
-      const whole = value(e.expression);
-      return whole && { who: whole.who, copy: false };
+      return element(value(e.expression));
     }
     if (ts.isArrayLiteralExpression(e) && e.elements.length === 1 && ts.isSpreadElement(e.elements[0])) {
       const whole = value(e.elements[0].expression);
@@ -1208,16 +1376,18 @@ function scanUnit(body, params) {
       // Other methods (`find`, `get`, `at`, a project method) may give a
       // part of their receiver.
       const whole = value(callee.expression);
-      return whole && { who: whole.who, copy: COPYING_METHODS.has(callee.name.text) };
+      return whole && { who: whole.who, copy: COPYING_METHODS.has(callee.name.text), inner: true };
     }
     return undefined;
   };
-  const element = (v) => v && { who: v.who, copy: false };
+  const element = (v) => v && { who: v.who, copy: false, inner: true };
   const bind = (name, v) => {
     if (v === undefined) return;
     if (ts.isIdentifier(name)) {
       const symbol = checker.getSymbolAtLocation(name);
-      if (symbol !== undefined) aliases.set(symbol, v);
+      // `let p = head; while (p) { p.n = 1; p = p.next; }`
+      const moves = assignedIn(name.getSourceFile()).has(symbol);
+      if (symbol !== undefined) aliases.set(symbol, moves ? { ...v, inner: true } : v);
     } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
       for (const part of name.elements) if (!ts.isOmittedExpression(part)) bind(part.name, element(v));
     }
@@ -1227,7 +1397,10 @@ function scanUnit(body, params) {
     if (v === undefined || v.copy) return;
     if (v.who === "this") facts.thisMutated = true;
     else if (typeof v.who === "string") facts.mutated.add(v.who);
-    else facts.constsMutated.add(v.who);
+    else {
+      facts.constsMutated.add(v.who);
+      if (v.inner) facts.constsInside.add(v.who);
+    }
   };
   // An assignment target, `++`/`--` operand or `delete` operand changes
   // the object it is a member or element of.
@@ -1235,32 +1408,41 @@ function scanUnit(body, params) {
     let e = target;
     while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) changed(value(e.expression));
+    // `process.exitCode = 1`
+    const root = rootName(e);
+    if (root !== undefined && !isProjectFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
   };
   const visit = (node, caught) => {
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
     // A name in a type (`e: Event`) runs nothing (issue #35).
     if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
-      let d = targetSymbol(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      let d = namedSymbol(node)?.valueDeclaration;
+      if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
       if (d && units.has(d)) facts.calls.add(d);
     }
+    if (ts.isAwaitExpression(node)) facts.effects = true;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) facts.calls.add(decl);
+      else {
+        if (!onlyGivesValue(node)) facts.effects = true;
+        if (runsGiven(node)) facts.given = true;
+      }
       const local = localTimeUse(node);
       if (local !== undefined) {
         facts.localTime.push({ node, name: local });
       } else {
         const locale = localeUse(node);
-        if (locale !== undefined) facts.localTime.push({ node, name: locale, locale: true });
+        if (locale !== undefined) facts.localTime.push({ node, ...locale, locale: true });
       }
     }
     // Names that refer into something, before the code that uses them.
     if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
       for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression)));
     }
-    if (ts.isVariableDeclaration(node) && node.initializer && !isModuleConst(node)) {
+    if (ts.isVariableDeclaration(node) && node.initializer) {
       bind(node.name, value(node.initializer));
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
@@ -1295,11 +1477,7 @@ function scanUnit(body, params) {
       if (node.finallyBlock) visit(node.finallyBlock, caught);
       return;
     }
-    if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) changedAt(node.left);
-    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
-      changedAt(node.operand);
-    }
+    for (const target of assignedBy(node)) changedAt(target);
     if (ts.isDeleteExpression(node)) changedAt(node.expression);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
@@ -2307,8 +2485,148 @@ function classItem(node) {
   };
 }
 
-function constItem(statement, decl) {
+/** The variables a file assigns to, by symbol, read once per file. */
+const assignedNames = new Map();
+function assignedIn(sf) {
+  if (assignedNames.has(sf)) return assignedNames.get(sf);
+  const found = new Set();
+  const visit = (node) => {
+    for (const target of assignedBy(node)) if (ts.isIdentifier(bare(target))) found.add(namedSymbol(bare(target)));
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  assignedNames.set(sf, found);
+  return found;
+}
+
+/** Whether the program assigns the top-level variable `decl` again. Only
+ * its own file can: an import is read-only. */
+const reassigned = (decl) => assignedIn(decl.getSourceFile()).has(checker.getSymbolAtLocation(decl.name));
+
+/** `ty` with `undefined` among its values (once). */
+function orUndefined(ty) {
+  if (ty.kind === "any" || ty.kind === "unknown" || ty.kind === "undefined") return ty;
+  const types = ty.kind === "union" ? ty.types : [ty];
+  return types.some((t) => t.kind === "undefined") ? ty : { kind: "union", types: [...types, { kind: "undefined" }] };
+}
+
+/** A variable of a module's top level (issue #155): a `const`, `let` or
+ * `var` is one item, a destructuring one for each name it binds. A `let`
+ * the program never assigns again is as good as a `const`; another one is
+ * state, as a `const` some code changes in place is. The first values are
+ * top-level code. */
+function topLevelVariable(statement, decl, module, topLevel) {
+  const { flags } = statement.declarationList;
+  const isConst = (flags & ts.NodeFlags.Const) !== 0;
   const init = decl.initializer;
+  const refuse = (construct) => {
+    markUnsupported(statement, construct);
+    if (init) topLevel.push(init);
+  };
+  if ((flags & ts.NodeFlags.Using) !== 0) return refuse("top-level using");
+  if (!isConst && hasModifier(statement, ts.SyntaxKind.DeclareKeyword)) return refuse("declare let or var");
+  if (!ts.isIdentifier(decl.name)) return topLevelPattern(statement, decl, module, topLevel);
+  if ((checker.getSymbolAtLocation(decl.name)?.declarations ?? []).filter(ts.isVariableDeclaration).length > 1) {
+    return refuse("top-level var declared more than once");
+  }
+  const changes = !isConst && reassigned(decl);
+  if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && !changes) {
+    module.items.push(functionOf(init, decl.name.text, isExported(statement), statement, true));
+    return;
+  }
+  const item = constItem(statement, decl);
+  item.mutated = changes;
+  // `let path: string;`: `undefined` until the program assigns it.
+  if (!isConst && !init) item.ty = orUndefined(item.ty);
+  module.items.push(item);
+  if (init) {
+    topLevel.push(init);
+    constValues.push({ statement, code: [init], items: [item], names: [{ decl, sources: [{ from: init }] }] });
+  }
+}
+
+/** `const [a, b = 1] = ..`, `let { x, y: { z }, ...rest } = ..`: an item for
+ * each name, `pattern` naming them all when there are several, since one
+ * value is computed for them together. */
+function topLevelPattern(statement, decl, module, topLevel) {
+  const code = [decl.initializer];
+  const bound = [];
+  // `sources`: the expressions the pattern's value may come from, each with
+  // the first property on the way to it.
+  const names = new Map();
+  const walk = (pattern, sources) => {
+    pattern.elements.forEach((el, index) => {
+      if (ts.isOmittedExpression(el)) return;
+      if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) code.push(el.propertyName.expression);
+      if (el.initializer) code.push(el.initializer);
+      const name = el.propertyName ?? el.name;
+      const key = ts.isArrayBindingPattern(pattern) ? String(index) : ts.isComputedPropertyName(name) ? null : name.text;
+      const from = sources.map((source) => ({ from: source.from, key: source.key === undefined ? key : source.key }));
+      if (el.initializer) from.push({ from: el.initializer });
+      // `...rest` is a new value.
+      if (el.dotDotDotToken) from.length = 0;
+      if (ts.isIdentifier(el.name)) {
+        bound.push(el);
+        names.set(el, from);
+      } else walk(el.name, from);
+    });
+  };
+  walk(decl.name, [{ from: decl.initializer }]);
+  topLevel.push(...code);
+  // `const { floor } = Math`, `const { readFileSync } = fs`: another name
+  // for the runtime's function, as an import gives it. Its calls are read
+  // where they are.
+  const runtime = bound.filter((el) => namesRuntimeFunction(decl.initializer, el));
+  if (runtime.length > 0) {
+    const names = runtime.map((el) => el.name.text).join(", ");
+    notes.push(`${relOf(decl.getSourceFile())}:${spanOf(statement).line}: ${names}: 런타임 함수를 꺼낸 이름이라 상수로 두지 않습니다. 쓰는 자리에서 그 함수를 부릅니다`);
+  }
+  const kept = bound.filter((el) => !runtime.includes(el));
+  if (bound.length === 0) markUnsupported(statement, "top-level destructuring that binds no name");
+  const modes = kept.length > 0 ? fileModesOf(code) : [];
+  const items = kept.map((el) => {
+    const item = constItem(statement, el);
+    item.mutated = reassigned(el);
+    if (mayBeMissing(el)) item.ty = orUndefined(item.ty);
+    if (kept.length > 1) item.pattern = kept.map((k) => k.name.text);
+    // One function computes the value for all of them.
+    if (modes.length > 0) item.file_modes = modes;
+    return item;
+  });
+  module.items.push(...items);
+  if (items.length > 0) constValues.push({ statement, code, items, names: kept.map((el) => ({ decl: el, sources: names.get(el) })) });
+}
+
+/** Whether the name `el` takes a function out of a runtime object: a
+ * module of Node's (whose types the frontend does not have) or a global. */
+function namesRuntimeFunction(from, el) {
+  from = bare(from);
+  if (!ts.isIdentifier(from)) return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(from));
+  const imported = decl && importDeclarationOf(decl);
+  if (imported ? imported.moduleSpecifier.text.startsWith(".") : isProjectFile(decl?.getSourceFile())) return false;
+  const type = checker.getTypeAtLocation(el.name);
+  if (checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0) return true;
+  return (type.flags & ts.TypeFlags.Any) !== 0 && !isProcessObject(from);
+}
+
+/** Whether nothing may be there for the name `el`, which the checker does
+ * not say: past the end of an array (not a tuple), or a key a dictionary
+ * may lack. `const [, path] = process.argv.slice(2)` has a `path` that is
+ * `string` to the checker and `undefined` to the program. */
+function mayBeMissing(el) {
+  if (el.initializer !== undefined || el.dotDotDotToken !== undefined) return false;
+  const whole = checker.getTypeAtLocation(el.parent);
+  if (whole.flags & ts.TypeFlags.Any) return false;
+  if (ts.isArrayBindingPattern(el.parent)) return !checker.isTupleType(whole);
+  const key = el.propertyName ?? el.name;
+  if (ts.isComputedPropertyName(key)) return true;
+  return checker.getPropertyOfType(whole, key.text) === undefined;
+}
+
+/** An IR constant: `decl` is a variable, or a name in a destructuring. */
+function constItem(statement, decl) {
+  const init = ts.isVariableDeclaration(decl) ? decl.initializer : undefined;
   let literal = null;
   if (init) {
     if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) literal = init.text;
@@ -2381,8 +2699,8 @@ function importOf(node, fromFile) {
 function moduleOf(rel) {
   const sf = program.getSourceFile(path.join(root, rel));
   const module = { file: rel, imports: [], items: [], statements: [] };
-  // Code that runs at the top level: the statements and the initializers
-  // of constants (functions are units of their own).
+  // Code that runs at the top level: the statements and the first values
+  // of variables (functions are units of their own).
   const topLevel = [];
   const statements = [];
   for (const statement of sf.statements) {
@@ -2406,19 +2724,7 @@ function moduleOf(rel) {
       // `default`, as the class beside it.
       module.items.push(functionOf(statement, statement.name?.text ?? "default", isExported(statement), undefined, true));
     } else if (ts.isVariableStatement(statement)) {
-      const isConst = (statement.declarationList.flags & ts.NodeFlags.Const) !== 0;
-      for (const decl of statement.declarationList.declarations) {
-        if (!isConst) {
-          markUnsupported(statement, "top-level let or var");
-        } else if (!ts.isIdentifier(decl.name)) {
-          markUnsupported(statement, "top-level destructuring");
-        } else if (decl.initializer && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
-          module.items.push(functionOf(decl.initializer, decl.name.text, isExported(statement), statement, true));
-        } else {
-          module.items.push(constItem(statement, decl));
-          if (decl.initializer) topLevel.push(decl.initializer);
-        }
-      }
+      for (const decl of statement.declarationList.declarations) topLevelVariable(statement, decl, module, topLevel);
     } else if (ts.isEnumDeclaration(statement)) {
       markUnsupported(statement, "enum");
     } else if (ts.isModuleDeclaration(statement)) {
@@ -2447,6 +2753,7 @@ function moduleOf(rel) {
   return module;
 }
 
+const notes = [];
 const modules = files.map(moduleOf);
 
 // Scanning resolves calls to known units only, so it waits until every
@@ -2505,27 +2812,216 @@ for (let changed = true; changed;) {
   }
 }
 
-// A module constant is changed when some code (a function, a method or
-// the top level) changes it directly, calls a method on it that changes
-// `this`, or passes it where a callee changes its parameter.
-for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
-  const changes = new Set(facts.constsMutated);
+/** The module constants some code changes in place: directly (`own`), by
+ * calling a method on one that changes `this`, or by passing one where a
+ * callee changes its parameter. */
+function changesOf(facts, own = facts.constsMutated) {
+  const changes = new Set(own);
   for (const [decl, callees] of facts.constCallees) {
     if ([...callees].some((d) => units.get(d).method?.mutates_this)) changes.add(decl);
   }
   for (const use of facts.argUses) {
     if (typeof use.who !== "string" && changesArgument(use.decl, use.index)) changes.add(use.who);
   }
-  for (const decl of changes) {
-    const item = constItems.get(decl);
-    if (item !== undefined) item.mutated = true;
+  return changes;
+}
+for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
+  for (const decl of changesOf(facts)) constItems.get(decl).mutated = true;
+}
+refuseSecondNames();
+
+/** The top-level values the value of `e` is, or is a part of: `root`, the
+ * first property on the way (`null` for one only the running program
+ * knows), whether it is a new array of the elements (`copy`) and whether
+ * the root lost it (`taken`, `queue.shift()`). A value a project function
+ * gives is taken for a new one. */
+function partsOf(e) {
+  e = bare(e);
+  if (unchangeable(checker.getTypeAtLocation(e))) return [];
+  if (ts.isConditionalExpression(e)) return [...partsOf(e.whenTrue), ...partsOf(e.whenFalse)];
+  if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [...partsOf(e.left), ...partsOf(e.right)];
+  const inside = (parts, key) => parts.map((p) => ({ ...p, key: p.key === undefined ? key : p.key, copy: false }));
+  const copied = (parts) => inside(parts, null).map((p) => ({ ...p, copy: true }));
+  const isAccess = ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e);
+  const name = ts.isIdentifier(e) ? e : isAccess ? e.name ?? e.argumentExpression : undefined;
+  const symbol = name && targetSymbol(ts.isIdentifier(e) ? namedSymbol(e) : checker.getSymbolAtLocation(name));
+  // Also `data.rooms` of `import * as data`.
+  if (constItems.has(symbol?.valueDeclaration)) return [{ root: symbol.valueDeclaration, copy: false }];
+  if (isAccess) {
+    if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) return [];
+    const known = ts.isIdentifier(name) && e.name === name || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name);
+    return inside(partsOf(e.expression), known ? name.text : null);
   }
+  if (ts.isArrayLiteralExpression(e)) return e.elements.filter(ts.isSpreadElement).flatMap((x) => copied(partsOf(x.expression)));
+  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression) || resolvedDeclaration(e) !== undefined) return [];
+  const { expression: receiver, name: { text: method } } = e.expression;
+  if (e.arguments.length > 0 && ((isGlobalName(receiver, "Object") && ["values", "entries"].includes(method))
+    || (isGlobalName(receiver, "Array") && method === "from"))) return copied(partsOf(e.arguments[0]));
+  if (isGlobalName(receiver, "Object") && method === "assign" && e.arguments.length > 0) return partsOf(e.arguments[0]);
+  if (["sort", "reverse", "fill", "copyWithin"].includes(method)) return partsOf(receiver);
+  if (["find", "findLast", "at", "get", "next"].includes(method)) return inside(partsOf(receiver), null);
+  const taken = (parts) => parts.map((p) => ({ ...p, taken: true }));
+  if (method === "shift" || method === "pop") return taken(inside(partsOf(receiver), null));
+  if (method === "splice") return taken(copied(partsOf(receiver)));
+  // `rows.reduce((a, b) => (a.n > b.n ? a : b))` gives one of them.
+  if (ACCUMULATING_METHODS.has(method)) {
+    const element = checker.getIndexTypeOfType(checker.getTypeAtLocation(receiver), ts.IndexKind.Number);
+    const given = checker.getNonNullableType(checker.getTypeAtLocation(e));
+    return element !== undefined && checker.getNonNullableType(element) === given ? inside(partsOf(receiver), null) : [];
+  }
+  return COPYING_METHODS.has(method) && method !== "map" && method !== "flatMap" ? copied(partsOf(receiver)) : [];
+}
+
+/** Whether a function in `node` may run after `node` did: any but the
+ * callback of one of `CALLING_METHODS`. An `async` one goes on later. */
+function holdsLater(node) {
+  if (ts.isFunctionLike(node)) {
+    const call = node.parent;
+    if (hasModifier(node, ts.SyntaxKind.AsyncKeyword) || !ts.isCallExpression(call) || call.arguments[0] !== node
+      || !ts.isPropertyAccessExpression(call.expression) || !CALLING_METHODS.has(call.expression.name.text)) return true;
+    const receiver = checker.getTypeAtLocation(call.expression.expression);
+    const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
+    if (!collection && !checker.isArrayType(receiver) && !checker.isTupleType(receiver)) return true;
+  }
+  return ts.forEachChild(node, holdsLater) ?? false;
+}
+
+/** Two top-level names for one object (`let tail = head`, `const { todos }
+ * = store`) are two values in Rust. That is the same while nothing changes
+ * the object, or while only one of them is used; else the second name is
+ * refused, and the first is state. A change of the container alone leaves
+ * its parts as they are (`rows.push(..)` beside `const best = rows[0]`). So
+ * does a change made before there are two names: while the first value is
+ * computed (`const sorted = names.sort()`), or by top-level code above. */
+function refuseSecondNames() {
+  let links = [];
+  const roots = new Map();
+  for (const value of constValues) {
+    for (const { decl, sources } of value.names) {
+      const type = checker.getTypeAtLocation(decl.name);
+      if (unchangeable(type) || type.getCallSignatures().length > 0) continue;
+      for (const { from, key } of sources) {
+        for (const part of partsOf(from)) {
+          if ((part.copy && key === undefined) || part.root === decl) continue;
+          links.push({ decl, value, root: part.root, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) });
+          if (!roots.has(from)) roots.set(from, new Set());
+          roots.get(from).add(part.root);
+        }
+      }
+    }
+  }
+  // What the root lost has one name, unless another was there before.
+  const shared = links.filter((l) => !l.taken);
+  links = links.filter((l) => !l.taken || shared.some((s) => s.root === l.root || s.decl === l.root));
+  if (links.length === 0) return;
+  const used = new Set();
+  // What code changes, `inside` in a member or an element; how deep a
+  // method or a function that is given the object goes is not known.
+  // `code` is the top-level code that does it, where it does it at once.
+  const changes = [];
+  const look = (facts, own, code) => {
+    const others = (decls) => new Set([...decls].filter((decl) => !own?.has(decl)));
+    for (const decl of others(facts.reads)) used.add(decl);
+    const none = new Set();
+    changes.push({ changed: others(changesOf(facts, none)), inside: others(changesOf(facts, none)) });
+    changes.push({ changed: others(facts.constsMutated), inside: others(facts.constsInside), code });
+  };
+  for (const { facts } of units.values()) look(facts);
+  for (const code of topLevelBodies.flat()) look(scanUnit(code, []), roots.get(code), holdsLater(code) ? undefined : code);
+  // Names of one object, joined. `data.rows` and `data.cols` are two when
+  // nothing uses `data` itself.
+  const second = new Set(links.map((l) => l.decl));
+  const whole = new Set(links.filter((l) => typeof l.key !== "string" || used.has(l.root) || second.has(l.root)).map((l) => l.root));
+  const joined = new Map();
+  const first = (x) => {
+    while (joined.has(x)) x = joined.get(x);
+    return x;
+  };
+  const parts = new Map();
+  for (const { decl, root, key } of links) {
+    let to = root;
+    if (!whole.has(root)) {
+      if (!parts.has(root)) parts.set(root, new Map());
+      if (!parts.get(root).has(key)) parts.get(root).set(key, {});
+      to = parts.get(root).get(key);
+    }
+    const [a, b] = [first(decl), first(to)];
+    if (a !== b) joined.set(a, b);
+  }
+  const groups = new Map();
+  for (const decl of new Set(links.flatMap((l) => [l.decl, l.root]))) {
+    if (!groups.has(first(decl))) groups.set(first(decl), []);
+    groups.get(first(decl)).push(decl);
+  }
+  // The second names, and what one of them stands for as a whole.
+  const named = new Set(links.flatMap((l) => (l.key === undefined ? [l.decl, l.root] : [l.decl])));
+  const refused = new Set();
+  for (const group of groups.values()) {
+    if (group.filter((decl) => used.has(decl)).length < 2) continue;
+    const own = links.filter((l) => group.includes(l.decl));
+    const above = (code) => code !== undefined && own.every(({ value: { statement } }) =>
+      statement.getSourceFile() === code.getSourceFile() && code.end <= statement.getStart());
+    if (!changes.some(({ changed, inside, code }) => !above(code)
+      && group.some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))) continue;
+    for (const { value, root } of own) {
+      refused.add(value);
+      constItems.get(root).mutated = true;
+    }
+  }
+  for (const { statement, items } of refused) {
+    markUnsupported(statement, "second top-level name for an object that changes");
+    for (const module of modules) module.items = module.items.filter((item) => !items.includes(item));
+  }
+}
+
+// A first value that depends on when it is computed (it reads a variable
+// the program changes) or does something besides (it prints, reads stdin,
+// throws) is computed once, at its place among the top-level statements
+// (issue #155). Any other gives the same value whenever it is read.
+const timed = (facts) => facts.effects || facts.throws || facts.localTime.length > 0
+  || [...facts.reads].some((decl) => constItems.get(decl).mutated);
+const callersOf = new Map();
+for (const [decl, unit] of units) {
+  for (const callee of unit.facts.calls) {
+    if (!callersOf.has(callee)) callersOf.set(callee, []);
+    callersOf.get(callee).push(decl);
+  }
+}
+/** The units with `is` true of their facts, and those that reach one. */
+function reaching(is) {
+  const found = new Set([...units].filter(([, unit]) => is(unit.facts)).map(([decl]) => decl));
+  for (const decl of found) for (const caller of callersOf.get(decl) ?? []) found.add(caller);
+  return found;
+}
+const calls = (facts, found) => [...facts.calls].some((decl) => found.has(decl));
+const timedUnits = reaching(timed);
+const givenUnits = reaching((facts) => facts.given);
+// A function the code does not name (`dispatch(handlers, "list")`) is held
+// by a constant, and one holding a function that prints is computed in
+// order itself. So a value that runs such a function and reads a constant
+// `tied` to one computed in order (it is one, or its first value reads one)
+// is computed in order too.
+const tied = new Set();
+let left = constValues.map((value) => ({ ...value, facts: scanUnit(value.code, []) }));
+for (let before = -1; before !== left.length;) {
+  before = left.length;
+  const reads = (facts) => [...facts.reads].some((decl) => tied.has(decl));
+  const readers = reaching(reads);
+  left = left.filter(({ facts, items, names }) => {
+    const own = timed(facts) || calls(facts, timedUnits);
+    if (!own && !reads(facts) && !calls(facts, readers)) return true;
+    if (own || facts.given || calls(facts, givenUnits)) for (const item of items) item.in_order = true;
+    for (const { decl } of names) tied.add(decl);
+    return false;
+  });
 }
 
 // Local time where the entry point can reach it stops the conversion
 // before any model call; in code nothing runs, it is only a note. The
 // top-level code of every module is where running starts (a module the
-// entry does not import counts too, which only errs toward stopping).
+// entry does not import counts too, which only errs toward stopping). A
+// call that follows the machine's locale is converted as `en-US`, with a
+// note where it runs.
 const reached = new Set();
 const pending = topLevelFacts.flatMap((facts) => [...facts.calls]);
 while (pending.length > 0) {
@@ -2534,13 +3030,14 @@ while (pending.length > 0) {
   reached.add(decl);
   pending.push(...units.get(decl).facts.calls);
 }
-const notes = [];
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
 ];
-for (const { node, name, runs, locale } of localUses) {
-  if (runs) {
+for (const { node, name, runs, locale, enUs } of localUses) {
+  if (enUs) {
+    if (runs) notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 로캘을 적지 않아 en-US로 계산합니다. 원본은 컴퓨터의 로캘을 따르므로 다른 로캘에서는 결과가 다를 수 있습니다`);
+  } else if (runs) {
     markUnsupported(node, `${locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
   } else {
     const span = spanOf(node);

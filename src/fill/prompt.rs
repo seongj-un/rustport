@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 use quote::ToTokens;
 
+use crate::skeleton::names;
 use crate::skeleton::{
     Filled, JsonReads, RUNTIME_C, RUNTIME_GO, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind,
     squash,
@@ -638,6 +639,31 @@ fn names_number_map(ts: &str) -> bool {
     })
 }
 
+/// Whether the runtime function `name` is one that only programs using what
+/// it stands for see (`a.localeCompare(b)`, `n.toLocaleString()`,
+/// `new Date(text)`, issue #183), and `ts` does not: every other prompt,
+/// and the recordings keyed by it, stay as they were. `new Date()` and
+/// `new Date(0)` read no text.
+fn hidden_without_use(name: &str, ts: &str) -> bool {
+    match name {
+        "locale_compare" | "locale_compare_with" => !ts.contains("localeCompare"),
+        "to_locale_string" | "to_locale_string_with" => {
+            !ts.contains("toLocaleString") && !ts.contains("NumberFormat")
+        }
+        "date_parse" => {
+            !ts.contains("Date.parse")
+                && !ts.match_indices("new Date").any(|(at, word)| {
+                    let argument = ts[at + word.len()..].trim_start().strip_prefix('(');
+                    argument.is_some_and(|a| {
+                        !a.trim_start()
+                            .starts_with(|c: char| c == ')' || c.is_ascii_digit())
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Signatures (with their documentation) of the public items of the
 /// runtime `crate::js`, for a crate whose outline is `crate_outline`, in a
 /// prompt that shows the TypeScript `ts_shown` (the functions to write or
@@ -659,6 +685,7 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
                 continue;
             }
             syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
+            syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown) => continue,
             syn::Item::Impl(imp) if hidden(&squash(&imp.self_ty.to_token_stream().to_string())) => {
                 continue;
             }
@@ -724,6 +751,40 @@ pub fn describe_slot(slot: &Slot) -> String {
     describe(slot, &TS)
 }
 
+/// The rule for the names in `source` that the checks refuse wherever they
+/// stand ([`names::REFUSED_NAMES`], issue #169), or `None` without one. The
+/// skeleton's own names have the `_` already; a local is the model's to
+/// name, and one called `include` stopped the whole crate.
+pub(super) fn refused_names(source: &str, lang: &str) -> Option<String> {
+    let used: Vec<&str> = names::REFUSED_NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            // C: `extern` is the keyword there, `#include` no name.
+            (lang != C.lang || *name != "extern")
+                && source.match_indices(name).any(|(at, _)| {
+                    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                    let (before, after) = (&source[..at], &source[at + name.len()..]);
+                    !before.trim_end_matches([' ', '\t']).ends_with('#')
+                        && !before.ends_with(part)
+                        && !after.starts_with(part)
+                })
+        })
+        .collect();
+    if used.is_empty() {
+        return None;
+    }
+    let list = |suffix: &str| {
+        let quoted: Vec<String> = used.iter().map(|n| format!("`{n}{suffix}`")).collect();
+        quoted.join(", ")
+    };
+    Some(format!(
+        "No variable, parameter, field or function may be named {} in the Rust code: write {}, as the crate's own names do.",
+        list(""),
+        list("_")
+    ))
+}
+
 /// What the model is asked to write for one slot, in the words of the
 /// source language (the TypeScript text is unchanged from 1B).
 fn describe(slot: &Slot, words: &Words) -> String {
@@ -756,6 +817,15 @@ fn describe(slot: &Slot, words: &Words) -> String {
                 ts_name
             )
         }
+        // TypeScript: a cell's value (issue #155).
+        SlotKind::Constant if slot.name.starts_with("init_values_of_") => format!(
+            " It returns the values the top-level destructuring gives the names {}, as a tuple in that order, defaults applied and None where the original has undefined. src/main.rs or the first read runs it once; code reads each name through the function of that name the rules wrote.",
+            slot.ts_name
+        ),
+        SlotKind::Constant if slot.name.starts_with("init_value_of_") => format!(
+            " It returns the value of the {lang} constant `{}`: src/main.rs runs it once, at its place among the top-level statements, and the function the rules wrote for that constant keeps it; code reads the constant through that function.",
+            slot.ts_name
+        ),
         SlotKind::Constant => format!(
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
@@ -773,6 +843,12 @@ fn describe(slot: &Slot, words: &Words) -> String {
                 " It returns the initial value of a {lang} constant that functions change. The value lives in the thread-local `{state}` {declared}: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
             )
         }
+        // One of several runs of statements, with constants computed
+        // between them (issue #155).
+        SlotKind::ModuleInit if slot.ts_name != "(top-level statements)" => format!(
+            " It runs these top-level statements of the module and no others, in order; main() calls it once at start, between the constants computed before and after them:\n```{}\n{}\n```",
+            words.fence, slot.ts_source
+        ),
         SlotKind::ModuleInit => {
             " It runs the module's top-level statements, in order; main() calls it once at start."
                 .to_string()
@@ -795,6 +871,10 @@ fn describe(slot: &Slot, words: &Words) -> String {
         )
     } else {
         what
+    };
+    let what = match refused_names(&slot.ts_source, words.lang) {
+        Some(names) => format!("{what} {names}"),
+        None => what,
     };
     match &slot.signature {
         Some(sig) => format!("- `{sig}` ({place}, {lang} `{ts_name}`).{what}"),
