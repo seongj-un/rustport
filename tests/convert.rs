@@ -632,6 +632,57 @@ fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
     }
 }
 
+/// Issue #224: the program makes a todo in another order than it declares.
+/// Its file has the keys in the order of the original, and it can read back
+/// what it or the original wrote: with the fields as declared, the first case
+/// wrote another file, and the second stopped at the order of the keys.
+#[test]
+fn a_program_reads_the_json_it_wrote_in_the_order_it_makes_objects() {
+    const FILL: &str = "```rust
+pub fn load() -> Result<Vec<Todo>, Exception> {
+    let text = js::read_file_utf8(\"todos.json\")?;
+    Ok(js::json_as::<Vec<Todo>>(js::json_parse(&text)?))
+}
+
+pub fn save(todos: &[Todo]) -> Result<(), Exception> {
+    js::rt_write_file(\"todos.json\", &(js::json_stringify(todos, 2) + \"\\n\"), None)?;
+    Ok(())
+}
+
+pub fn add(todos: &[Todo], title: &str) -> Vec<Todo> {
+    let mut all = todos.to_vec();
+    all.push(Todo { id: todos.len() as f64 + 1.0, title: title.to_string(), done: false });
+    all
+}
+
+fn run() -> Result<usize, Exception> {
+    let argv = js::argv();
+    let start = if argv[2] == \"new\" { Vec::new() } else { load()? };
+    save(&add(&start, &argv[3]))?;
+    Ok(load()?.len())
+}
+
+pub fn module_init() {
+    match run() {
+        Ok(n) => js::stdout_write(&format!(\"{} todos\\n\", js::number_to_string(n as f64))),
+        Err(e) => panic!(\"{e:?}\"),
+    }
+}
+```";
+    let run = convert_scripted(
+        "keyorder",
+        &[FILL],
+        Limits {
+            max_calls: 1,
+            compile_retries: 0,
+            fix_rounds: 0,
+        },
+        Setup::default(),
+    );
+    assert_eq!(run.report["compare"]["passed"], 2, "{:#}", run.report);
+    assert_eq!(run.report["compare"]["failing"], serde_json::json!([]));
+}
+
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,

@@ -34,8 +34,9 @@ const OWN_KEY = new Set(["hasOwnProperty", "propertyIsEnumerable"]);
 
 const NOTHING = new Set();
 
-/** `(type) => boolean` for the program in `sources`: whether a key that
- * `type`, or an object type in it, does not declare could be seen. */
+/** `(type, deep) => boolean` for the program in `sources`: whether a key
+ * that `type`, or an object type in it (not when `deep` is false), does not
+ * declare could be seen. */
 export function shownShapes(ts, checker, sources, isProjectFile) {
   const { TypeFlags, ObjectFlags, SyntaxKind } = ts;
   const UNTYPED = TypeFlags.Any | TypeFlags.Unknown;
@@ -411,8 +412,8 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
 
   const keepsEveryKey = (piece) => checker.getPropertiesOfType(piece).length === 0
     && checker.getIndexInfosOfType(piece).length > 0;
-  return (type) => {
-    const all = [...everything(type)];
+  return (type, deep = true) => {
+    const all = deep ? [...everything(type)] : pieces(type);
     return everyType || all.some((piece) => isOpen(piece)
       || (!isUntyped(piece) && !isLibrary(piece) && !keepsEveryKey(piece) && shown.has(keyOf(piece))));
   };

@@ -14,6 +14,7 @@ import path from "node:path";
 import ts from "typescript";
 
 import { shownShapes, untypedValues } from "./json_shapes.mjs";
+import { createdOrder } from "./key_order.mjs";
 
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
@@ -267,7 +268,14 @@ function convertObject(type, depth, next) {
   if (calls.length > 0 || checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0) {
     return { kind: "other", text: checker.typeToString(type) };
   }
-  return writtenOut(type, () => inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth)));
+  return writtenOut(type, () => laidOut(type, inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth))));
+}
+
+/** The object types whose fields are written out, for `orderFields`. */
+const layouts = [];
+function laidOut(type, fields) {
+  layouts.push({ type, fields });
+  return fields;
 }
 
 /** The unnamed object types being written out, the outermost first. A field
@@ -2030,7 +2038,7 @@ function interfaceItem(node) {
     name: node.name.text,
     exported: isExported(node),
     type_params: (node.typeParameters ?? []).map((t) => t.name.text),
-    fields: checker.getPropertiesOfType(type).map((p) => fieldOf(p, node)),
+    fields: laidOut(type, checker.getPropertiesOfType(type).map((p) => fieldOf(p, node))),
     snippet: snippetOf(node),
   };
 }
@@ -2452,10 +2460,41 @@ function jsonReads() {
   };
   for (const sf of sources) visit(sf);
   if (!parses || found.size === 0) return [];
-  const isShown = shownShapes(ts, checker, sources, isProjectFile);
-  return [...found.values()].map(({ read, types }) => (types.some(isShown) ? read : { ...read, keys_unseen: true }));
+  const isShown = keysShown();
+  return [...found.values()].map(({ read, types }) => (types.some((t) => isShown(t)) ? read : { ...read, keys_unseen: true }));
+}
+
+let shown;
+const sourceFiles = () => files.map((file) => program.getSourceFile(path.join(root, file)));
+const keysShown = () => (shown ??= shownShapes(ts, checker, sourceFiles(), isProjectFile));
+
+/** Puts the fields of the object types whose keys can be seen in the order
+ * in which the program makes such objects (issue #224). It runs last: what
+ * it asks the checker would change the order of the members of unions. */
+function orderFields() {
+  const seen = layouts.filter(({ type }) => keysShown()(type, false));
+  if (seen.length === 0) return;
+  const inOrder = createdOrder(ts, checker, sourceFiles(), isProjectFile);
+  const place = (node) => `${relOf(node.getSourceFile())}:${spanOf(node).line}`;
+  const said = new Map();
+  for (const { type, fields } of seen) {
+    const names = fields.map((f) => f.name);
+    const { keys, places, made, tag } = inOrder(type, names);
+    if (keys && keys !== names) fields.sort((a, b) => keys.indexOf(a.name) - keys.indexOf(b.name));
+    // The Rust enum of a union writes the field that tells its members apart first.
+    const tagLater = tag !== undefined && (keys ?? names)[0] !== tag;
+    if (!places && !tagLater) continue;
+    said.set(type.symbol.declarations[0], places
+      ? `객체의 키 순서가 하나로 정해지지 않아(${places.map(place).join(", ")}) 선언 순서로 둡니다`
+      : `유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다(${tag}, ${place(made)})`);
+  }
+  for (const [node, why] of said) {
+    const named = ts.isInterfaceDeclaration(node) ? node : ts.isTypeAliasDeclaration(node.parent) ? node.parent : undefined;
+    notes.push(`${place(node)}: ${named?.name.text ?? "이름 없는 타입"}: ${why}. JSON과 console.log에 나오는 키 순서가 원본과 다를 수 있습니다`);
+  }
 }
 const reads = jsonReads();
+orderFields();
 
 unsupported.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.column - b.column));
 const out = {
