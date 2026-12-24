@@ -129,11 +129,23 @@ impl RTy {
         }
     }
 
-    /// The form inside a function type: like a parameter, never `&mut`.
-    pub fn fn_arg(&self) -> String {
+    /// The form of a parameter that is there after the call has returned
+    /// (issue #158): a function is shared, since a borrowed one can go into
+    /// no field, state or other function. Everything else is borrowed as
+    /// ever, and what is kept of it copied.
+    pub fn kept_param(&self, mutated: bool) -> String {
+        match self {
+            RTy::Fn(..) => self.owned(),
+            RTy::Option(t, _) => format!("Option<{}>", t.kept_param(mutated)),
+            other => other.param(mutated),
+        }
+    }
+
+    /// The form inside a function type: like a parameter.
+    pub fn fn_arg(&self, mutated: bool) -> String {
         match self {
             RTy::Fn(..) => format!("&{}", self.owned()),
-            other => other.param(false),
+            other => other.param(mutated),
         }
     }
 
@@ -439,7 +451,9 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
                     walk(t, uses);
                 }
             }
-            Type::Function { params, returns } => {
+            Type::Function {
+                params, returns, ..
+            } => {
                 for p in params {
                     walk(&p.ty, uses);
                 }
@@ -1958,7 +1972,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     .ok_or_else(|| "객체가 아닌 타입의 교차 타입".to_string())?;
                 self.anonymous_struct(fields, file, module, hint).await?
             }
-            Type::Function { params, returns } => {
+            Type::Function {
+                params,
+                returns,
+                throws,
+            } => {
                 let mut args = Vec::new();
                 for p in params {
                     let t = self
@@ -1969,12 +1987,21 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     } else {
                         t
                     };
-                    args.push(t.fn_arg());
+                    args.push(t.fn_arg(p.mutated));
                 }
-                let ret = self
-                    .value(returns, file, module, &format!("{hint}Result"))
-                    .await?;
-                RTy::Fn(args, ret.owned())
+                // One that gives back nothing (`Callable[[int], None]`).
+                let ret = match returns.as_ref() {
+                    Type::Null | Type::Undefined => RTy::Unit,
+                    ty => {
+                        self.value(ty, file, module, &format!("{hint}Result"))
+                            .await?
+                    }
+                };
+                let ret = match throws {
+                    true => format!("Result<{}, Exception>", ret.owned()),
+                    false => ret.owned(),
+                };
+                RTy::Fn(args, ret)
             }
             Type::Named {
                 name,

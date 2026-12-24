@@ -66,7 +66,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
 | `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
-| 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>` |
+| 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>`. 부르기만 하는 매개변수는 `&dyn Fn(&A) -> R`(아래 "함수를 값으로 쓰는 곳") |
 | 자기 자신을 값으로 담는 타입 `interface Tree { left: Tree \| null }` | 순환을 닫는 필드에 `Box`: `left: Option<Box<Tree>>` |
 | 자기 자신을 가리키는 별칭 `type Nest = Nest[]` | 그 타입을 감싼 `struct Nest(pub Vec<Nest>)` (`#[serde(transparent)]`, `Deref`) |
 | 필드가 쓰지 않는 타입 매개변수 `interface Event<T> { name: string }` | `unused_params: std::marker::PhantomData<T>` 필드 (JSON에서 빠짐) |
@@ -117,6 +117,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 선언하지 못한 타입의 이유는 거쳐 온 단계를 앞에 붙여 적습니다: "필드 f: 필드 v: bigint", 별칭을 거치면 "타입 A0: 타입 A1: bigint". 단계 이름과 그 뒤의 이유가 합쳐 2,000바이트를 넘으면 가운데를 빼고 단계 이름(100자까지), `...`, 이유의 마지막 500바이트만 적어서, 못 옮긴 타입이 끝에 남습니다(`the_reason_of_a_short_way_names_every_step`, `the_reason_of_a_long_way_leaves_out_its_middle`). 남긴 500바이트는 단계의 가운데에서 시작할 수 있습니다("필드 f: ...  f: 필드 f: 필드 v: bigint"). 이유의 끝이 되는 원인은 500바이트 안에 들어가게 씁니다: 못 옮긴 유니언의 멤버는 300바이트까지 앞에서부터 적고 나머지는 "외 226개"처럼 개수로 적으며, 모르는 타입의 원문도 300바이트까지만 적습니다(issue #151, `a_long_reason_keeps_its_cause`. 전에는 멤버가 많은 유니언의 이유에서 "유니언 타입"이 잘려 나갔습니다). 전에는 이유가 사슬 길이만큼 길어지고 선언마다 자기 이유를 가져서 합이 길이의 제곱이었습니다: 끝이 `bigint`인 `interface E<i> { f: E<i+1>[] }` 8000개에 `suggest`가 637 MiB를 썼고(지금 217 MiB, 16000개는 252 MiB), `convert --skeleton-only`는 2000개에서 알림을 20 MB 출력했습니다(지금 2.5 MB, 4000개는 5.0 MB).
 - 매개변수는 `Copy`가 아닌 값을 빌립니다(`&str`, `&[T]`, `&T`). 함수 안에서 바꾸는 매개변수는 `&mut`입니다. 선택 매개변수와 기본값이 있는 매개변수는 `Option`입니다.
 - 던질 수 있는 함수(본문에 `throw`가 있거나, 던질 수 있는 함수를 부르는 함수)는 `Result<T, Exception>`을 돌려줍니다.
+- 함수를 값으로 쓰는 곳(issue #158). TypeScript와 Python이 같습니다.
+  - 함수 타입의 매개변수는 부르기만 하면 `&dyn Fn(..)`이고, 호출이 끝난 뒤에도 남을 수 있으면 `Rc<dyn Fn(..)>`입니다. 필드, 모듈 상태, 배열이나 맵에 넣거나, 돌려주거나, 남는 다른 함수 안에서 쓰거나, 남기는 매개변수에 넘기는 것이 그런 경우입니다(중간 표현의 `kept`). 지역 변수와 안쪽 함수는 따라갑니다. 받은 함수를 부르기만 한다고 아는 표준 함수(`map`, `filter`, `sort`, `sorted`의 `key`, `itertools.groupby`, `heapq.nlargest`, 컴파일한 정규식의 `sub` 등. TypeScript에서 받는 값이 `any`이면 메서드 이름으로 봅니다)에 넘기는 것과 있는지 확인하는 것은 남기는 것이 아니고, 그 밖의 표준 함수에 넘기면 남기는 것으로 봅니다. 전에는 모두 `&dyn Fn(..)`이어서 콜백을 필드에 담는 생성자나 등록 함수를 채울 수 없었습니다. 함수 타입의 별칭(`run: Command`)으로 적은 매개변수는 `&Rc<dyn Fn(..)>`이라 그대로 복제해 담습니다.
+  - 함수 타입은 그 타입의 함수들이 하는 일을 적습니다. 하나라도 매개변수를 바꾸면 그 자리가 `&mut`이고, 하나라도 던지면 `Result<R, Exception>`을 돌려줍니다. 그 타입의 값을 부르는 함수는 바꾸고 던지는 함수를 부른 것과 같습니다(`COMMANDS[name].run(store, args)`를 부르는 `dispatch`의 `store`는 `&mut Store`). 어떤 함수가 그 타입인지는 매개변수와 반환의 타입으로 정합니다. TypeScript는 checker가 그 자리에 기대하는 타입을 쓰고, Python은 힌트의 개수와 타입이 맞는 함수를 모두 그 타입의 값으로 봅니다. 그래서 타입이 같은 함수끼리는 한 함수가 던지면 모두 `Result`입니다.
+  - 남는 함수는 그 안에서 쓰는 매개변수와 `this`의 사본을 담습니다. 사본이 원본과 달라지는 경우에는 모델을 부르지 않고 멈춥니다(아래 "규칙이 옮기지 못하는 것").
 - 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로).
 
 ### 규칙이 옮기지 못하는 것
@@ -133,6 +137,20 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 라이브러리의 `Date`는 런타임의 `js::Date`(UTC, `Copy`)로 옮깁니다. 매개변수는 값으로 받고 반환과 필드도 `js::Date`입니다. `js::Date`에는 `Serialize`가 없으므로 `Date` 필드가 있는 타입은 `Clone`만 붙고, 그 값을 `JSON.stringify`로 쓰는 코드는 모델이 씁니다.
 
 중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 남습니다.
+
+담아 두는 콜백(issue #158)은 Rust에서 자기가 쓰는 객체의 사본을 담습니다. 그 객체가 바뀌면 원본에서는 서로 보이고 Rust에서는 보이지 않으므로, TypeScript와 Python 프런트엔드가 `stored callback outside the v1 range (<이유>)`로 표시하고 `convert`는 모델을 부르지 않고 멈춥니다(보고서 `callbacks_outside_v1`). 콜백이 남는 것과 콜백이 쓰는 것이 바뀌는 것이 둘 다 보일 때만 멈춥니다.
+
+남는 것으로 보는 것은 필드, 모듈 변수, 매개변수로 받은 객체에 넣거나(`self.handlers += [f]`와 `Object.assign(this, ..)` 포함), 돌려주거나 `yield`하거나, 이렇게 남기는 매개변수에 넘기는 것입니다. 부모 생성자(`super().__init__(f)`)와, 인터페이스나 `Protocol`의 메서드를 거쳐 넘기는 것도 그 이름의 메서드를 찾아 봅니다. 프로그램에 없는 부모 클래스의 메서드에 `super()`로 넘긴 콜백은 남는 것으로 봅니다. 지역 변수, 객체와 배열 리터럴, `Map`, Python의 `partial`과 컴프리헨션, 함수 안의 함수가 돌려준 것은 따라갑니다. 그래서 함수 안에서 만들어 이름으로 찾아 부르기만 하는 명령 표(`const commands = { add: () => .. }; commands[cmd]?.()`)와, 콜백을 부르기만 하는 함수에 넘기는 것은 타입에 별칭이 있어도 멈추지 않습니다. 프로젝트 밖의 함수(`process.on`, `setTimeout`, `any`인 값의 메서드)에 넘긴 콜백은 남는지 알 수 없으므로 멈추지 않고 알리지도 않습니다.
+
+돌려준 콜백도 받은 쪽이 모두 바로 쓰고 버리면 남는 것이 아닙니다. 그 함수의 이름이 나오는 곳이 프로젝트 안에서 모두 호출이고, 결과를 바로 부르거나, 부르기만 하는 라이브러리 함수에 넘기거나(`names.sort(this.byPrice())`, `sorted(names, key=self.by_price())`), 그렇게만 쓰는 지역 변수에 담을 때입니다. 지역 변수에 담으면 그 변수가 있는 함수가 콜백이 쓰는 객체를 바꾸지 않아야 합니다. Python의 `map(f, rows)`나 제너레이터 식처럼 나중에 부르는 것은 그 자리에서 끝까지 읽을 때(`list(map(f, rows))`, `sum(f(row) for row in rows)`)만입니다. 콜백이나 콜백을 만든 함수가 `this`나 매개변수를 바꾸면 바로 쓰고 버려도 멈춥니다.
+
+멈추는 경우는 셋입니다.
+
+- 콜백이 `this`(Python은 `self`)를 쓰고 그것이 바뀝니다. 필드를 읽는 콜백은 그 필드를 생성자 밖에서 대입하거나 그 안의 것을 바꾸는 곳이 있을 때, 메서드를 부르거나 `this`를 넘기는 콜백은 클래스의 메서드가 객체를 바꿀 때입니다. `this.commands.set("up", () => this.up())`이나 Python의 `{"up": self.up}`, 필드에 담은 화살표 함수(`up = () => { this.n += 1; }`)가 그렇습니다. 콜백을 필드에 담는 대신 이름을 `switch`나 `if`로 나눠 메서드를 부르면 옮길 수 있습니다.
+- 콜백이 함수의 매개변수를 쓰고 그 함수가 콜백을 만든 뒤에, 또는 콜백 안에서 매개변수를 바꿉니다. `function build(store) { return { add: (x) => { store.items.push(x); } }; }`가 그렇습니다. 그 객체를 누가 만들었는지, 다른 곳에서도 쓰는지는 보지 않습니다. 기본값(`store = shared`)이나 생성자의 매개변수, Python의 `**options`도 같습니다. `store`를 콜백의 매개변수로 넘기면(`add: (store, x) => ..`) 옮길 수 있습니다.
+- 콜백이 쓰는 매개변수에 넘긴 객체를 부른 쪽이 나중에 바꿉니다. `const list = lister(store); store.items.push("a");`가 그렇습니다. 부르기 전에만 바꾸면 됩니다. 다른 함수 안에서 바꾸면 그 함수를 언제 부르는지 보지 않고 나중으로 봅니다. 객체 리터럴의 메서드처럼 클래스가 없는 `this`를 넘기면 그 타입의 객체를 바꾸는 곳이 있을 때 멈춥니다. 부른 쪽이 자기 매개변수를 그대로 넘기면 그 함수를 부르는 곳도 같은 방법으로 봅니다. Python에서 `partial(show, store)`에 넘긴 값과 콜백의 기본값(`lambda s=store: ..`)도 콜백이 쓰는 객체로 봅니다.
+
+보지 못하는 것은 객체가 다른 이름으로 남아 바뀌는 경우입니다. 필드나 배열에도 담은 객체를 그쪽에서 바꾸거나, 객체 리터럴에 넣어 넘기는 것(`make({ store })`), TypeScript의 `this.add.bind(this)`와 `const self = this`, 지역 변수의 객체를 담은 뒤 `for .. of`의 변수나 `find`로 꺼낸 원소를 바꾸는 것이 그렇습니다. 콜백이 쓰는 매개변수의 타입을 프로그램의 다른 곳이 바꾸면 "담아 두는 콜백은 함수가 받은 객체의 사본을 담습니다"라는 알림에 자리를 적습니다. Python에서 타입을 모르는 값의 속성에 대입하는 것(`other.text = ..`)은 `text`가 있는 클래스가 바뀐다는 증거로 보지 않습니다. 멈추지 않고 콜백의 자리를 같은 알림에 적습니다. 지역 변수를 쓰는 콜백은 모델이 본문에서 `Rc<RefCell<..>>`나 `Cell`로 나눠 갖게 쓸 수 있으므로 멈추지 않습니다.
 
 ### 함수 자리
 

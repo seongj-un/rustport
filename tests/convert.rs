@@ -623,8 +623,8 @@ pub fn module_init() {
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,
-/// those in Python too), written out with `todo!()` bodies, passes the
-/// confined `cargo check`.
+/// stored callbacks, those in Python too), written out with `todo!()`
+/// bodies, passes the confined `cargo check`.
 #[test]
 fn every_fixture_skeleton_passes_cargo_check() {
     let _serial = serial();
@@ -1119,6 +1119,33 @@ fn every_fixture_skeleton_passes_cargo_check() {
     );
     let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
     assert!(main.contains("first_of"), "{main}");
+    // Stored callbacks (issue #158): a parameter that outlives the call is
+    // an `Rc`, one that is only called stays borrowed, and a function type
+    // takes and returns what the functions of that type do.
+    let code = fs::read_to_string(dir.path().join("stored-callbacks/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub type Command = Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>;",
+        "pub fn register(name: &str, run: Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>) {",
+        "pub fn dispatch(store: &mut Store, line: &str) -> Result<String, Exception> {",
+        "    pub fn on(&mut self, name: &str, handler: Rc<dyn Fn(f64)>) {",
+        "pub fn compose(f: Rc<dyn Fn(f64) -> f64>, g: Rc<dyn Fn(f64) -> f64>) -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn thrice(f: Rc<dyn Fn(f64) -> f64>) -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn count(list: &[f64], keep: &dyn Fn(f64) -> bool) -> f64 {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("stored-callbacks-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub fn commands() -> IndexMap<String, Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>> {",
+        "pub fn register(name: &str, run: Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>) {",
+        "    pub handlers: IndexMap<String, Vec<Rc<dyn Fn(i64)>>>,\n    pub any: Option<Rc<dyn Fn(&str)>>,",
+        "    pub fn on(&mut self, name: &str, handler: Rc<dyn Fn(i64)>) {",
+        "    pub fn new(times: i64, work: Rc<dyn Fn(i64) -> bool>, on_fail: Option<Rc<dyn Fn(i64)>>) -> Self {",
+        "pub fn compose(f: Rc<dyn Fn(i64) -> i64>, g: Rc<dyn Fn(i64) -> i64>) -> Rc<dyn Fn(i64) -> i64> {",
+        "pub fn count(items: &[i64], keep: &dyn Fn(i64) -> bool) -> i64 {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Types that hold themselves (issue #154): a `Box` on the fields of the
     // circle and none on the holder outside it, an alias of itself as a
     // struct, and constructors that take what the fields hold.
@@ -2203,6 +2230,70 @@ fn what_changes_no_constant_goes_on_to_the_model() {
                 stops.then_some(1),
                 "{text}: {report}"
             );
+        }
+    }
+}
+
+/// Issue #158: a kept function that uses what the program changes (the
+/// object of a class, a parameter) would hold a copy in Rust, so the
+/// conversion stops before any model call (an empty replay folder: a call
+/// would fail) and lists each under `callbacks_outside_v1`.
+#[test]
+fn callbacks_outside_v1_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    for (lang, file, source, calls) in [
+        (
+            "ts",
+            "main.ts",
+            "class Counter {\n  private n = 0;\n  private commands = new Map<string, () => number>();\n  constructor() {\n    this.commands.set(\"up\", () => this.up());\n  }\n  up(): number { this.n += 1; return this.n; }\n  run(name: string): number { return this.commands.get(name)?.() ?? -1; }\n}\nconsole.log(new Counter().run(\"up\"));\n",
+            ["main.ts:5: stored callback outside the v1 range (it uses `this`, which changes)"],
+        ),
+        (
+            "python",
+            "main.py",
+            "from typing import Callable\n\n\ndef adder(items: list[str]) -> Callable[[str], None]:\n    return lambda s: items.append(s)\n\n\nif __name__ == \"__main__\":\n    found: list[str] = []\n    adder(found)(\"a\")\n    print(found)\n",
+            [
+                "main.py:5: stored callback outside the v1 range (it uses the parameter items, which adder changes)",
+            ],
+        ),
+    ] {
+        let project = dir.path().join(lang);
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src").join(file), source).unwrap();
+        let out = dir.path().join(format!("{lang}-out"));
+        let run = rustport()
+            .arg("convert")
+            .arg(&project)
+            .arg("--out")
+            .arg(&out)
+            .arg("--replay")
+            .arg(&replay)
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        let stdout = stdout_text(&run);
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "{stdout}\n{}",
+            stderr_text(&run)
+        );
+        assert!(
+            stdout
+                .contains("담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다"),
+            "{stdout}"
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["llm"]["calls"], 0);
+        let listed = report["callbacks_outside_v1"].as_array().unwrap();
+        assert_eq!(listed.len(), calls.len(), "{lang}: {listed:?}");
+        for (line, want) in listed.iter().zip(calls) {
+            assert!(line.as_str().unwrap().starts_with(want), "{lang}: {line}");
         }
     }
 }

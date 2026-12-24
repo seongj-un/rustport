@@ -46,7 +46,7 @@
 - `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
   - Go는 `returns_fresh`(그 자리에서 만든 포인터를 돌려줌), `may_be_nil`(`shared` 인터페이스 값을 오류 없이 nil로 돌려줄 수 있음), `reentrant`(부르면 패키지 변수가 담은 값의 메서드에 닿을 수 있음)를 참일 때만 적습니다.
-  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈).
+  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈), `kept`(TypeScript와 Python의 함수 타입 매개변수가 호출이 끝난 뒤에도 남을 수 있음. 참일 때만 적음. issue #158).
 - `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`), `mutated`(어떤 코드가 값을 그 자리에서 바꾸거나 다시 대입함). TypeScript의 최상위 `let`·`var`와 최상위 구조 분해가 묶는 이름도 `const` 항목입니다(issue #155). `literal`: C의 문자열 표(`char *T[]`, `char T[n][m]`)는 원소마다 문자열이나 `null`(`NULL`)인 배열입니다.
   - `pattern`(TypeScript만): 구조 분해 하나가 묶는 이름 전부, 소스 순서. 그 이름들의 항목이 모두 같은 목록을 갖습니다. 이름이 하나뿐이면 빠집니다.
   - `in_order`(TypeScript만): 처음 값이 언제 계산하느냐에 따라 달라지거나 값을 주는 것 말고 다른 일도 하므로, 최상위 문장 사이의 그 자리에서 한 번 계산해야 함. `false`면 빠집니다.
@@ -61,7 +61,7 @@
 - `array` (`element`), `tuple` (`elements`), `map` (`key`, `value`), `set` (`element`), `record` (`key`, `value`. `Record<K, V>`와, 인덱스 시그니처 하나만 있는 타입)
 - `union` (`types`), `intersection` (`types`)
 - `object` (`fields`): 타입 리터럴, `Pick` 같은 유틸리티 타입의 결과, 객체 리터럴의 추론 타입, 모듈 최상위가 아닌 곳에 선언한 interface
-- `function` (`params`, `returns`): 호출 시그니처 하나만 있는 타입. 자기 타입 매개변수가 있는 함수(`<T>(x: T) => T`)는 `other`
+- `function` (`params`, `returns`, 그 타입의 함수가 던지면 `throws: true`): 호출 시그니처 하나만 있는 타입. 매개변수의 `mutated`는 그 타입의 함수가 그 값을 바꾼다는 뜻입니다(issue #158). 자기 타입 매개변수가 있는 함수(`<T>(x: T) => T`)는 `other`
 - `named` (`name`, `file`, `args`): 프로젝트의 모듈 최상위에 선언된 interface, class, type alias. 함수, 블록, `namespace` 안에 선언한 것은 항목이 아니라서 쓰이는 자리에 내용을 적고, class면 `other`입니다
 - `type_param` (`name`): 둘러싼 선언의 타입 매개변수
 - `generator` (`element`): 제너레이터가 내는 값

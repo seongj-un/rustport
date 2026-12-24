@@ -285,6 +285,110 @@ fn signatures_borrow_and_return_owned_values() {
     assert!(s.notes.iter().any(|n| n.contains("pick")));
 }
 
+/// A function parameter that is kept (issue #158) is taken shared, also one
+/// that may be missing; one that is only called stays borrowed, and what a
+/// kept parameter of another type means does not change. A function type
+/// says what its functions do: `&mut` for a parameter they change, a
+/// `Result` when they throw, nothing for one that gives nothing back.
+#[test]
+fn kept_functions_are_shared_and_function_types_say_what_they_do() {
+    let number = serde_json::json!({"kind": "number"});
+    let store = ir_named("main.ts", "Store");
+    let param = |name: &str, ty: &serde_json::Value, more: &[&str]| {
+        let mut p = serde_json::json!({"name": name, "ty": ty, "optional": false, "rest": false,
+            "default": null, "pattern": null, "mutated": false});
+        for key in more {
+            p[*key] = true.into();
+        }
+        p
+    };
+    let function_type = |params: Vec<serde_json::Value>, returns: &str, throws: bool| {
+        let mut ty =
+            serde_json::json!({"kind": "function", "params": params, "returns": {"kind": returns}});
+        if throws {
+            ty["throws"] = true.into();
+        }
+        ty
+    };
+    let plain = function_type(vec![param("n", &number, &[])], "number", false);
+    let maybe = serde_json::json!({"kind": "union", "types": [plain.clone(), {"kind": "null"}]});
+    let command = function_type(vec![param("s", &store, &["mutated"])], "string", true);
+    let look = function_type(vec![param("s", &store, &[])], "null", false);
+    let nested = function_type(vec![param("f", &plain, &[])], "void", true);
+    let mut items = vec![ir_interface(
+        "Store",
+        1,
+        vec![
+            ir_field("n", number.clone()),
+            ir_field("run", command.clone()),
+        ],
+    )];
+    let cases = [
+        (
+            "kept",
+            param("f", &plain, &["kept"]),
+            "f: Rc<dyn Fn(f64) -> f64>",
+        ),
+        ("called", param("f", &plain, &[]), "f: &dyn Fn(f64) -> f64"),
+        (
+            "kept_maybe",
+            param("f", &maybe, &["kept"]),
+            "f: Option<Rc<dyn Fn(f64) -> f64>>",
+        ),
+        (
+            "called_maybe",
+            param("f", &maybe, &[]),
+            "f: Option<&dyn Fn(f64) -> f64>",
+        ),
+        ("kept_store", param("s", &store, &["kept"]), "s: &Store"),
+        (
+            "kept_changed",
+            param("s", &store, &["kept", "mutated"]),
+            "s: &mut Store",
+        ),
+        (
+            "commanded",
+            param("f", &command, &[]),
+            "f: &dyn Fn(&mut Store) -> Result<String, Exception>",
+        ),
+        (
+            "looked",
+            param("f", &look, &["kept"]),
+            "f: Rc<dyn Fn(&Store)>",
+        ),
+        (
+            "nested",
+            param("f", &nested, &[]),
+            "f: &dyn Fn(&Rc<dyn Fn(f64) -> f64>) -> Result<(), Exception>",
+        ),
+    ];
+    for (i, (name, param, _)) in cases.iter().enumerate() {
+        let mut function = ir_function(name, i + 2, number.clone());
+        function["params"] = serde_json::json!([param]);
+        items.push(function);
+    }
+    let program = ir_program("typescript", "main.ts", items);
+    assert_eq!(
+        serde_json::to_value(&program).unwrap(),
+        serde_json::to_value(read_back(&program)).unwrap()
+    );
+    let s = generate(&program, "demo");
+    for (name, _, taken) in &cases {
+        assert_eq!(
+            signature(&s, &format!("main_ts::{name}")).as_deref(),
+            Some(format!("pub fn {name}({taken})").as_str()),
+            "{name}"
+        );
+    }
+    let code = &s.render_alone().files["src/main_ts.rs"];
+    assert!(
+        code.contains("    pub run: Rc<dyn Fn(&mut Store) -> Result<String, Exception>>,"),
+        "{code}"
+    );
+    let (passed, log) = cargo_check(&s);
+    assert!(passed, "{log}");
+}
+
 #[test]
 fn modules_import_entry_runs_last_and_exceptions_cover_error_classes() {
     let s = skeleton();

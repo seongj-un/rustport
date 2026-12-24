@@ -1473,12 +1473,14 @@ impl Gen<'_> {
         // A constant holding a function is that function. A `let` that
         // holds one function after another is a state like any other.
         let function_type = match &c.ty {
-            Type::Function { params, returns } if !c.mutated => {
-                Some((params.clone(), (**returns).clone()))
-            }
+            Type::Function {
+                params,
+                returns,
+                throws,
+            } if !c.mutated => Some((params.clone(), (**returns).clone(), *throws)),
             _ => None,
         };
-        if let Some((params, returns)) = function_type {
+        if let Some((params, returns, throws)) = function_type {
             let f = ir::Function {
                 name: c.name.clone(),
                 exported: c.exported,
@@ -1488,7 +1490,7 @@ impl Gen<'_> {
                 generator: false,
                 is_async: false,
                 arrow: true,
-                throws: false,
+                throws,
                 snippet: c.snippet.clone(),
                 raises: vec![],
                 throws_because: vec![],
@@ -2136,6 +2138,7 @@ impl Gen<'_> {
                     .map_err(|e| format!("매개변수 {}: {e}", p.name))?;
                 let param = match &mapped {
                     RTy::Json => "&impl serde::Serialize".to_string(),
+                    other if p.kept => other.kept_param(p.mutated),
                     other => other.param(p.mutated),
                 };
                 if (p.optional || p.default.is_some()) && !matches!(mapped, RTy::Option(..)) {

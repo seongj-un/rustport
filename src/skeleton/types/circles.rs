@@ -82,7 +82,9 @@ fn named_in(ty: &Type) -> Vec<(&str, &str)> {
             | Type::Counter { key, value }
             | Type::DefaultDict { key, value } => open.extend([&**key, &**value]),
             Type::Tuple { elements: types } | Type::Union { types } => open.extend(types),
-            Type::Function { params, returns } => {
+            Type::Function {
+                params, returns, ..
+            } => {
                 open.push(returns);
                 open.extend(params.iter().map(|p| &p.ty));
             }
