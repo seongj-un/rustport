@@ -674,8 +674,9 @@ fn every_fixture_skeleton_passes_cargo_check() {
     // `Date` and what holds one do not.
     let code = fs::read_to_string(dir.path().join("jsonreads/src/main_ts.rs")).unwrap();
     let reads = |code: &str, name: &str| {
-        let at = code
-            .find(&format!(" {name} {{"))
+        let at = ["pub struct", "pub enum"]
+            .iter()
+            .find_map(|item| code.find(&format!("{item} {name} {{")))
             .or_else(|| code.find(&format!("pub struct {name}(")))
             .expect(name);
         let head = &code[code[..at].rfind("#[derive").expect(name)..at];
