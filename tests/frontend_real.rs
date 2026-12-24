@@ -676,6 +676,10 @@ class Rows extends Reader<Row> { toRow(s: string): Row { return [date, s, 1]; } 
 const reader = new Rows(); reader.read(); console.log(reader.data.length);",
         "const some: { name: string; at?: Date } = { name: \"n\" }; console.log(some.name);",
         "rows.forEach((r) => { console.log(r[1]); });",
+        "class Box<T> { constructor(private value: T) {} get(): T { return this.value; } }
+console.log(new Box(3).get());",
+        "class Bad extends Error { constructor(text: string) { super(text); this.name = \"Bad\"; } }
+console.log(new Bad(\"x\").message);",
     ];
     let blocks: Vec<String> = put_away
         .iter()
@@ -811,6 +815,10 @@ const loud = (e: Named): void => { console.log(JSON.stringify(e)); };
         .map(|i| format!("interface K{i} {{ k: {i} }}\nfunction f{i}(b: Box<K{i}>): number {{ const c = b; return c.v.k; }}\n"))
         .collect();
     let many = format!("interface Box<T> {{ v: T; next: Box<Box<T>> | null }}\n{many}");
+    let chain: String = (1..500)
+        .map(|i| format!("class C{i} extends C{} {{ m{i} = 0; }}\n", i - 1))
+        .collect();
+    let chain = format!("class C0 {{ m0 = 0; }}\n{chain}");
     let cases = [
         (
             "this of an object spread into another",
@@ -877,8 +885,72 @@ const f = tagger(date.toISOString())<string>; console.log(f("x"));"#,
             "a module loaded by a name",
             r#"const name = "./main.ts"; const all = await import(name); console.log(all.date);"#,
         ),
+        (
+            "members only a type parameter knows",
+            r#"function dump<T>(x: Readonly<T>): void { console.log(JSON.stringify(x)); }
+dump(entry);"#,
+        ),
+        (
+            "a mapped type of the program",
+            r#"type Same<T> = { [K in keyof T]: T[K] };
+class Box<T> { constructor(public all: Same<T>[]) {} show(): void { console.log(JSON.stringify(this.all)); } }
+new Box([entry]).show();"#,
+        ),
+        (
+            "a method behind an optional member",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+const hooks: { show?: () => void } = new Plain();
+const row = { at: date, show: hooks.show }; row.show?.();"#,
+        ),
+        (
+            "a method behind unknown",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+const holder: { show: unknown } = new Plain();
+const row = { at: date, show: holder.show as (() => void) | undefined }; row.show?.();"#,
+        ),
+        (
+            "a method behind a type parameter",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+function pick<T>(from: { show: T }): T { return from.show; }
+const row = { at: date, show: pick(new Plain()) }; row.show();"#,
+        ),
+        (
+            "a method taken by an assignment pattern",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+let show = (): void => {}; ({ show } = new Plain());
+const row = { at: date, show }; row.show();"#,
+        ),
+        (
+            "a parent with an index signature",
+            r#"class Bag { [key: string]: unknown; show(): void { console.log(this.at); } }
+class Dated extends Bag { at: Date = date; }
+new Dated().show();"#,
+        ),
+        (
+            "a field of the type of this",
+            r#"class Base { peer?: this; show(): void { console.log(this.peer); } }
+class Dated extends Base { at: Date = date; }
+const d = new Dated(); d.peer = d; d.show();"#,
+        ),
+        (
+            "this from a method of the library",
+            r#"class Base { show(): void { console.log(this.valueOf()); } }
+class Dated extends Base { at: Date = date; }
+new Dated().show();"#,
+        ),
+        (
+            "a member an object spread does not show",
+            r#"const box: object = { run: loud };
+const row: { run?: (e: Entry) => void } = { ...box }; row.run?.(entry);"#,
+        ),
+        (
+            "methods lent by __proto__",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+const row = { __proto__: new Plain(), at: date } as unknown as Plain; row.show();"#,
+        ),
         ("100 array literals in one another", &nested),
         ("types that make new types", &many),
+        ("500 classes in one another", &chain),
     ];
     let dir = tempfile::tempdir().unwrap();
     let local = format!(

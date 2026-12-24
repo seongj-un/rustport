@@ -15,15 +15,20 @@
 //   date hides behind `any`, `object` or `{ name: string }`.
 // - A method runs on an object of its class: `this` stands only in a class
 //   and only to take a member of it, and no method is a value.
+//
+// The checker answers "none" both for what a type does not have and for
+// what it cannot tell (the properties of `Readonly<T>`, the signatures of
+// `(() => void) | undefined`). Only the types of `EMPTY` hold nothing.
 
 import ts from "typescript";
 
 /** Array methods that hand elements to their callback, or take one, and do
  * nothing else with them. */
 const ELEMENT_METHODS = new Set(["map", "forEach", "filter", "find", "some", "every", "push"]);
-/** Work for one program: nodes and types looked at, a new type counting
- * `TYPE_STEPS` (the checker may have to make it). */
-const MAX_STEPS = 200_000;
+/** Work for one program: nodes and types looked at, a new type and each
+ * property of a type counting `TYPE_STEPS` (the checker may have to make
+ * them). Public programs of 2,500 lines take under 40,000. */
+const MAX_STEPS = 100_000;
 const TYPE_STEPS = 10;
 /** Array and object literals inside one another: for each inner one the
  * checker works out from the outermost which type it goes to. */
@@ -31,12 +36,15 @@ const MAX_NESTED = 20;
 /** Types that stand for another one, not known here. */
 const OPEN = ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Conditional | ts.TypeFlags.Substitution;
 const ANY = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
-/** Types whose values hold nothing. */
+/** Types whose values are not functions and hold nothing. */
 const PLAIN = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.BooleanLike
-  | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void | ts.TypeFlags.Never;
+  | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void | ts.TypeFlags.Never
+  | ts.TypeFlags.Index;
+/** Types that name no date: what goes to them is compared on the way in. */
+const EMPTY = PLAIN | ANY | ts.TypeFlags.NonPrimitive;
 /** Names that reach around the types: values, prototypes and modules the
  * checker does not see. */
-const AROUND = new Set(["arguments", "eval", "Function", "Reflect", "Proxy", "require", "createRequire"]);
+const AROUND = new Set(["arguments", "eval", "Function", "Reflect", "Proxy", "globalThis", "require", "createRequire"]);
 const AROUND_MEMBERS = new Set(["prototype", "__proto__", "create", "setPrototypeOf", "defineProperty", "defineProperties", "createRequire"]);
 const TOO_MUCH = Symbol("too much");
 
@@ -50,17 +58,17 @@ function inner(e) {
   return e;
 }
 
-/** Whether the project files `sources` (all of the program but TypeScript's
- * own library) read a `Date` anywhere, in code that runs or not.
- * `isLibFile` tells the files of that library; `fsFunctionName` names the
- * `node:fs` function a call calls. */
-export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
+/** Whether the files `sources` of the project, its declaration files
+ * too, read a `Date` anywhere, in code that runs or not. `isOwnFile` tells
+ * them from the libraries' (TypeScript's, Node's); `fsFunctionName` names
+ * the `node:fs` function a call calls. */
+export function readsDates({ checker, sources, isOwnFile, fsFunctionName }) {
   let steps = 0;
   const step = (n = 1) => {
     steps += n;
     if (steps > MAX_STEPS) throw TOO_MUCH;
   };
-  const isLib = (decl) => isLibFile(decl.getSourceFile());
+  const isLib = (decl) => !isOwnFile(decl.getSourceFile());
   /** Declared by the program alone. */
   const isOwn = (symbol) => symbol?.declarations?.length > 0 && !symbol.declarations.some(isLib);
   const typeOf = (node) => {
@@ -71,27 +79,38 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
   const isList = (type) => checker.isArrayType(type) || checker.isTupleType(type);
   /** A class or an interface of the library: only its type arguments count. */
   const isLibraryType = (type) => ((type.target ?? type).objectFlags & ts.ObjectFlags.ClassOrInterface) !== 0 && !isOwn(type.symbol);
-  /** The type of `this` in a class is a type parameter of its own. */
+  /** The type `this` stands for any class made from this one; its members
+   * are at least those of this one. */
   const plain = (type) => (type.isThisType ? checker.getBaseConstraintOfType(type) ?? type : type);
   /** The types a value of `type` may have, but for `undefined` and `null`. */
   const members = (type) => {
-    const whole = plain(type);
-    const all = whole.isUnion() ? whole.types.map(plain) : [whole];
+    const all = type.isUnion() ? type.types : [type];
     step(all.length);
     return all.filter((t) => (t.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) === 0);
   };
   const calls = (type) => checker.getSignaturesOfType(type, ts.SignatureKind.Call);
   const constructs = (type) => checker.getSignaturesOfType(type, ts.SignatureKind.Construct);
   const typesOf = (signature) => signature.parameters.map((p) => checker.getTypeOfSymbol(p));
+  const infos = (type) => checker.getIndexInfosOfType(type);
+  /** Whether `type` stands for another one, not known here: also `Readonly<T>`
+   * and `{ [K in keyof T]: T[K] }`, whose members nobody knows before `T`. */
+  const isOpen = (type) => (type.flags & OPEN) !== 0 || ((type.flags & ts.TypeFlags.Object) !== 0
+    && (type.objectFlags & ts.ObjectFlags.Mapped) !== 0 && checker.getPropertiesOfType(type).length === 0 && infos(type).length === 0);
+  /** Whether a value of `type` may be a function, as far as the type tells. */
+  const mayBeCalled = (type) => members(type).some((t) => isOpen(t) || calls(t).length > 0 || (t.symbol?.name === "Function" && isLibraryType(t)));
+  /** Whether the type of a value says whether it is a function: `unknown`,
+   * `object`, `{}` and `Function` do not. */
+  const tells = (type) => (type.flags & PLAIN) !== 0 || calls(type).length > 0
+    || ((type.flags & ts.TypeFlags.Object) !== 0 && !mayBeCalled(type)
+      && checker.getPropertiesOfType(type).length + constructs(type).length + infos(type).length > 0);
 
   const parts = (type) => {
     if (type.isUnionOrIntersection()) return type.types;
-    if ((type.flags & ts.TypeFlags.Object) === 0) return [];
     if (isList(type) || isLibraryType(type)) return type.target === undefined ? [] : checker.getTypeArguments(type);
     return [
       ...checker.getPropertiesOfType(type).map((p) => checker.getTypeOfSymbol(p)),
       ...[...calls(type), ...constructs(type)].flatMap((s) => [...typesOf(s), s.getReturnType()]),
-      ...checker.getIndexInfosOfType(type).map((i) => i.type),
+      ...infos(type).map((i) => i.type),
     ];
   };
   const known = new Map();
@@ -101,11 +120,11 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
     const seen = new Set();
     const todo = [whole];
     while (todo.length > 0) {
-      const type = plain(todo.pop());
-      if (seen.has(type) || known.get(type) === false) continue;
+      const type = todo.pop();
+      if ((type.flags & EMPTY) !== 0 || seen.has(type) || known.get(type) === false) continue;
       seen.add(type);
       step(TYPE_STEPS);
-      if (known.get(type) || isDate(type) || (type.flags & OPEN) !== 0) {
+      if (known.get(type) || isDate(type) || isOpen(type) || (!type.isUnionOrIntersection() && (type.flags & ts.TypeFlags.Object) === 0)) {
         known.set(whole, true);
         return true;
       }
@@ -117,11 +136,12 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
   };
 
   /** Whether neither type has a date to hide. A function from a value
-   * without a type may take anything, and be a method (`any.print`). */
-  const hasNone = (from, to) => !mentions(from) && !mentions(to) && ((from.flags & ANY) === 0 || calls(to).length === 0);
+   * whose type does not say so may take anything, and be a method
+   * (`any.print`). */
+  const hasNone = (from, to) => !mentions(from) && !mentions(to) && (!mayBeCalled(to) || members(from).every(tells));
   /** Whether each type of `from` is one of `to`, or neither has a date. */
   const isSame = (from, to) => {
-    if (plain(from) === plain(to)) return true;
+    if (from === to) return true;
     const places = new Set(members(to));
     return members(from).every((type) => (type.flags & PLAIN) !== 0 || places.has(type) || hasNone(type, to));
   };
@@ -148,7 +168,11 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
     const [f, t] = [members(from), members(to)];
     return f.length === 1 && t.length === 1 && isSameCall(calls(f[0]), calls(t[0]));
   };
-  const propertiesOf = (type) => new Map(checker.getPropertiesOfType(type).map((p) => [p.escapedName, checker.getTypeOfSymbol(p)]));
+  const propertiesOf = (type) => {
+    const properties = checker.getPropertiesOfType(type);
+    step(TYPE_STEPS * properties.length);
+    return new Map(properties.map((p) => [p.escapedName, checker.getTypeOfSymbol(p)]));
+  };
   const isFixed = (type) => !checker.isTupleType(type) || type.target.elementFlags.every((f) => f === ts.ElementFlags.Required);
   /** Whether a place of the type `to` shows every date of a value of the
    * type `from`, neither a union: their members are of the same types. */
@@ -160,10 +184,9 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
       if (checker.isTupleType(to)) return checker.isTupleType(from) && xs.length === ys.length && xs.every((x, i) => isSame(x, ys[i]));
       return xs.every((x) => isSame(x, ys[0]));
     }
-    if ([from, to].some((t) => isList(t) || isLibraryType(t) || constructs(t).length > 0 || checker.getIndexInfosOfType(t).length > 0)) return false;
+    if ([from, to].some((t) => isList(t) || isLibraryType(t) || constructs(t).length > 0 || infos(t).length > 0)) return false;
     if ((calls(from).length > 0 || calls(to).length > 0) && !isSameCall(calls(from), calls(to), isItself)) return false;
     const [ps, qs] = [propertiesOf(from), propertiesOf(to)];
-    step(ps.size + qs.size);
     return [...new Set([...ps.keys(), ...qs.keys()])].every((name) => {
       const [p, q] = [ps.get(name), qs.get(name)];
       return p !== undefined && q !== undefined ? isSameMember(p, q) : !mentions(p ?? q);
@@ -219,12 +242,16 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
       });
     }
     const types = propertiesOf(place);
+    // After `...some`, a member that `some` does not show may come from it.
+    const last = e.properties.findLastIndex(ts.isSpreadAssignment);
+    const given = new Set(e.properties.slice(last + 1).map((p) => p.symbol?.escapedName));
     return e.properties.every((p) => {
       step();
       if (ts.isSpreadAssignment(p)) {
         const from = typeOf(p.expression);
-        return !from.isUnion() && [...propertiesOf(from)].every(([name, type]) => (
-          types.has(name) ? isSameMember(type, types.get(name)) : !mentions(type)));
+        const shown = propertiesOf(from);
+        return (tells(from) || !mentions(place)) && [...shown].every(([name, type]) => (types.has(name) ? isSameMember(type, types.get(name)) : !mentions(type)))
+          && [...types].every(([name, type]) => shown.has(name) || given.has(name) || !mentions(type));
       }
       const type = types.get(p.symbol.escapedName);
       if (ts.isPropertyAssignment(p)) return goes(p.initializer, type ?? place);
@@ -253,8 +280,8 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
     && isList(checker.getNonNullableType(typeOf(callee.expression))) && !isOwn(checker.getSymbolAtLocation(callee.name));
   /** One type of the program's own: no union, no type parameter, no `any`. */
   const isOne = (type) => {
-    const all = members(type);
-    return all.length === 1 && (all[0].flags & (OPEN | ANY)) === 0;
+    const all = members(plain(type));
+    return all.length === 1 && !isOpen(all[0]) && (all[0].flags & ANY) === 0;
   };
   /** A call that runs a function of the program with the parameters the
    * checker sees. Of a union it sees the parameters of all at once, behind
@@ -283,7 +310,7 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
     const type = plain(typeOf(pattern));
     if (pattern.elements.some((e) => ts.isBindingElement(e) && e.dotDotDotToken !== undefined)) return false;
     if (ts.isArrayBindingPattern(pattern)) return isList(type);
-    return !type.isUnion() && (type.flags & OPEN) === 0 && pattern.elements.every((e) => {
+    return !type.isUnion() && !isOpen(type) && pattern.elements.every((e) => {
       const name = e.propertyName ?? e.name;
       return ts.isIdentifier(name) && isOwn(checker.getPropertyOfType(type, name.text));
     });
@@ -334,9 +361,9 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
   const isHiddenByParent = (cls) => {
     const parent = cls.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
     if (parent === undefined) return false;
-    const type = typeOf(cls);
+    const type = checker.getDeclaredTypeOfSymbol(cls.symbol);
     const base = typeOf(parent);
-    if ((base.flags & ts.TypeFlags.Object) === 0 || isList(base) || !isOwn(base.symbol)) return mentions(type);
+    if ((base.flags & ts.TypeFlags.Object) === 0 || isList(base) || !isOwn(base.symbol) || infos(base).length > 0) return mentions(type);
     const own = propertiesOf(type);
     return [...propertiesOf(base)].some(([name, inBase]) => !own.has(name) || !isSameMember(own.get(name), inBase));
   };
@@ -400,9 +427,13 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
     if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
     return symbol && checker.getTypeOfSymbol(symbol);
   };
-  /** Whether `node` is a `this` that takes a member of the class around it. */
+  /** Whether `node` is a `this` that takes a member of the class around it,
+   * or a text or a number (`this.message`) of its parent in the library,
+   * whose methods may give the object itself (`this.valueOf()`). */
   const isMemberOfThis = (node) => {
     if (!ts.isPropertyAccessExpression(node.parent)) return false;
+    const symbol = checker.getSymbolAtLocation(node.parent.name);
+    if (!isOwn(symbol) && (symbol === undefined || members(checker.getTypeOfSymbol(symbol)).some((t) => (t.flags & PLAIN) === 0))) return false;
     const holder = ts.findAncestor(node, (n) => ts.isSourceFile(n) || ts.isClassElement(n) || ts.isModuleBlock(n)
       || (ts.isFunctionLike(n) && !ts.isArrowFunction(n)));
     return ts.isClassElement(holder) && ts.isClassLike(holder.parent) && !ts.isClassStaticBlockDeclaration(holder) && !isStatic(holder);
@@ -414,11 +445,21 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
   /** Whether `node` takes a function out of an object without calling it:
    * another object may call it, with itself as `this`. */
   const takesMethod = (node) => {
-    if (ts.isBindingElement(node)) return ts.isObjectBindingPattern(node.parent) && calls(typeOf(node.name)).length > 0;
-    if (!isAccess(node) || callOf(node) !== undefined || calls(typeOf(node)).length === 0) return false;
+    if (ts.isBindingElement(node)) return ts.isObjectBindingPattern(node.parent) && mayBeCalled(typeOf(node.name));
+    if (!isAccess(node) || callOf(node) !== undefined || !mayBeCalled(typeOf(node))) return false;
+    // `this.value: T` is a field of the class, `items[0]: T` an element.
+    if (calls(typeOf(node)).length === 0 && (ts.isPropertyAccessExpression(node) ? node.expression.kind === ts.SyntaxKind.ThisKeyword
+      && !ts.isMethodDeclaration(checker.getSymbolAtLocation(node.name)?.valueDeclaration ?? node) : isList(typeOf(node.expression)))) return false;
     const p = node.parent;
     if (ts.isCallExpression(p) && p.expression !== node && callsWithoutThis(p)) return false;
     return !(ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && p.left === node);
+  };
+  /** Whether an assignment takes a function out of an object by a pattern
+   * (`({ show } = hooks)`), whose type does not name the object's. */
+  const hasObjectPattern = (e) => {
+    const target = ts.isBinaryExpression(e) ? inner(e.left) : inner(e);
+    return ts.isObjectLiteralExpression(target)
+      || (ts.isArrayLiteralExpression(target) && target.elements.some((part) => hasObjectPattern(ts.isSpreadElement(part) ? part.expression : part)));
   };
   /** Expressions whose type is not asked for: their values hold nothing,
    * or the expressions in them are looked at. A sum of 1,000 terms has
@@ -448,7 +489,13 @@ export function readsDates({ checker, sources, isLibFile, fsFunctionName }) {
     if (ts.isIdentifier(node) && AROUND.has(node.text)) return true;
     if (ts.isPropertyAccessExpression(node) && AROUND_MEMBERS.has(node.name.text) && !isOwn(checker.getSymbolAtLocation(node.name))) return true;
     if (node.kind === ts.SyntaxKind.ImportKeyword && ts.isCallExpression(node.parent)) return true;
-    if (node.kind === ts.SyntaxKind.ThisKeyword && !isMemberOfThis(node)) return true;
+    if (node.kind === ts.SyntaxKind.ThisKeyword) return !isMemberOfThis(node);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && hasObjectPattern(node.left)) return true;
+    if (ts.isForOfStatement(node) && !ts.isVariableDeclarationList(node.initializer) && hasObjectPattern(node.initializer)) return true;
+    // `{ __proto__: plain }` lends the methods; `[key] = 1` in a class is a
+    // field its type does not have.
+    if (ts.isPropertyAssignment(node) && node.name.text === "__proto__") return true;
+    if (ts.isPropertyDeclaration(node) && ts.isComputedPropertyName(node.name)) return true;
     // `console.log(Dated)` and a static method of the parent show them.
     if (ts.isPropertyDeclaration(node) && isStatic(node) && mentions(typeOf(node.name))) return true;
     if (takesMethod(node)) return true;
