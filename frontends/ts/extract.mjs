@@ -535,6 +535,8 @@ const givesThis = new Map();
 const classItems = new Map();
 /** The project classes another one extends. */
 const extendedClasses = new Set();
+/** The getters for `name` and `message` in error classes. */
+const errorGetters = [];
 /** The code that gives constants their first values (an initializer, with
  * the defaults of a pattern), and the constants it is for. */
 const constValues = [];
@@ -948,6 +950,11 @@ function localTimeUse(node) {
  * `LOCALE_OUTSIDE_V1 (<what>)`, read like local time: a stop where the entry
  * point reaches it, a note elsewhere. */
 const LOCALE_OUTSIDE_V1 = "locale or Unicode data function outside the v1 range";
+
+/** A use of a class that would go another way in Rust without a word (issue
+ * #156), read like local time: a stop where the entry point reaches it, a
+ * note elsewhere. `CLASS_USE_OUTSIDE_V1 (<why>)`. */
+const CLASS_USE_OUTSIDE_V1 = "class use outside the v1 range";
 const LOCALE_METHODS = new Set([
   "localeCompare", "normalize", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
   "toLocaleUpperCase", "toLocaleLowerCase",
@@ -1417,6 +1424,9 @@ function scanUnit(body, params, unit) {
     effects: false, reads: new Set(), given: false,
     // What its `return` statements give, as `value` has it.
     gives: [],
+    // The project classes it names, the static methods it calls on a class
+    // below their own, and the static fields it may give such a class.
+    classes: new Set(), subclassCalls: new Set(), staticSets: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1534,8 +1544,9 @@ function scanUnit(body, params, unit) {
         // `NotFound.count = 1` gives the class that extends the field's one
         // of its own; `this` in a static method may be such a class.
         const on = bare(e.expression);
-        if (extendedClasses.has(field.parent) && !(ts.isIdentifier(on) && declarationOf(namedSymbol(on)) === field.parent)) {
-          markOnce(e, "static field assigned through a class that extends its own");
+        const named = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
+        if (extendedClasses.has(field.parent) && named !== field.parent) {
+          facts.staticSets.push({ node: e, below: named !== undefined && ts.isClassDeclaration(named) });
         }
       } else changed(value(e.expression));
     }
@@ -1598,6 +1609,7 @@ function scanUnit(body, params, unit) {
       let d = namedSymbol(node)?.valueDeclaration;
       if (d && ts.isAccessor(d)) d = undefined;
       if (constItems.has(d)) facts.reads.add(d);
+      if (d && ts.isClassDeclaration(d)) facts.classes.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
       if (d && units.has(d)) facts.calls.add(d);
     }
@@ -1673,7 +1685,11 @@ function scanUnit(body, params, unit) {
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-          calledOn(value(node.expression.expression), decl);
+          const on = bare(node.expression.expression);
+          calledOn(value(on), decl);
+          const cls = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
+          if (hasModifier(decl, ts.SyntaxKind.StaticKeyword) && (on.kind === ts.SyntaxKind.SuperKeyword
+            || (cls !== undefined && ts.isClassDeclaration(cls) && cls !== decl.parent))) facts.subclassCalls.add(decl);
         }
         // Passed where the callee changes its parameter (worked out below).
         (node.arguments ?? []).forEach((argument, index) => {
@@ -2675,7 +2691,7 @@ function classItem(node, module, topLevel) {
     } else if ((ts.isMethodDeclaration(member) || ts.isAccessor(member)) && member.body) {
       // The code that reports an error reads the fields.
       if (ts.isGetAccessor(member) && ["name", "message"].includes(plainName(member.name)) && errorChain(node).length > 0
-        && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) markUnsupported(member, "getter for the name or message of an error");
+        && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) errorGetters.push(member);
       const fn = functionOf(member, plainName(member.name), false);
       const method = {
         function: fn,
@@ -3406,6 +3422,30 @@ for (const { node, name, runs, locale, enUs } of localUses) {
     const what = locale ? "로캘·유니코드 데이터 함수" : "지역 시각·현재 시각";
     notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
   }
+}
+
+// The uses of classes that go another way, as local time.
+const running = new Set([...topLevelFacts, ...[...reached].map((decl) => units.get(decl).facts)]);
+// The static methods that run with `this` a class below their own.
+const belowOwn = new Set([...running].flatMap((facts) => [...facts.subclassCalls]));
+for (const decl of belowOwn) for (const callee of units.get(decl).facts.thisCallees) belowOwn.add(callee);
+// The code that reports an error reads its fields, so naming the class, or
+// one below it, is enough for a getter.
+const named = new Set([...running].flatMap((facts) => [...facts.classes]));
+for (const cls of named) if (parentClass(cls) !== undefined) named.add(parentClass(cls));
+const classUses = [
+  ...allFacts.flatMap((facts) => facts.staticSets.map(({ node, below }) => ({
+    node, why: "a static field assigned through a subclass", what: "상속한 클래스로 정적 필드에 대입하는 코드",
+    runs: running.has(facts) && (below || ts.findAncestor(node, (n) => belowOwn.has(n)) !== undefined),
+  }))),
+  ...errorGetters.map((node) => ({
+    node, why: "a getter for the name or message of an error", what: "오류 클래스의 name이나 message를 정하는 getter",
+    runs: named.has(node.parent),
+  })),
+];
+for (const { node, why, what, runs } of classUses) {
+  if (runs) markUnsupported(node, `${CLASS_USE_OUTSIDE_V1} (${why})`);
+  else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${what}(v1 범위 밖)이지만 진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다`);
 }
 
 unsupported.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.column - b.column));

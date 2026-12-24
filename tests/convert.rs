@@ -2041,9 +2041,26 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end(\\s)*$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
     )
     .unwrap();
+    // Issue #156: a subclass gets a static field of its own.
+    let classes = dir.path().join("classes");
+    fs::create_dir_all(classes.join("src")).unwrap();
+    fs::write(
+        classes.join("src/main.ts"),
+        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
+    )
+    .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
+        (
+            &classes,
+            "ts",
+            "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다",
+            "class_uses_outside_v1",
+            vec![
+                "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
+            ],
+        ),
         (
             &ts,
             "ts",
@@ -2065,7 +2082,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             ],
         ),
     ] {
-        let out = dir.path().join(format!("{lang}-out"));
+        let out = dir.path().join(format!("{key}-out"));
         let run = rustport()
             .args(["convert"])
             .arg(project)

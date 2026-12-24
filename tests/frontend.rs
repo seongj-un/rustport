@@ -2030,38 +2030,76 @@ const bank = new Bank();
 
 /// Review of PR #249: assigning to a static field through a class that
 /// extends the field's gives that class a field of its own, and an error's
-/// getter for `name` is not what the code that reports errors reads.
+/// getter for `name` is not what the code that reports errors reads. Both
+/// stop the conversion where they run, and are a note elsewhere.
 #[test]
-fn static_fields_of_subclasses_and_error_getters_are_listed() {
-    const SUBCLASS: &str = "static field assigned through a class that extends its own";
-    const GETTER: &str = "getter for the name or message of an error";
-    let program = read_main(
-        "class AppError extends Error {
+fn static_fields_of_subclasses_and_error_getters_are_listed_where_they_run() {
+    const SUBCLASS: &str =
+        "class use outside the v1 range (a static field assigned through a subclass)";
+    const GETTER: &str =
+        "class use outside the v1 range (a getter for the name or message of an error)";
+    let app = "class AppError extends Error {
   static count = 0;
   static seen: string[] = [];
   static bump() { this.count += 1; }
-  static add() { AppError.count += 1; this.seen.push(\"a\"); }
+  static twice() { this.bump(); AppError.count += 1; this.seen.push(\"a\"); }
 }
 class NotFound extends AppError {}
 class Alone { static n = 0; static bump() { this.n += 1; } }
-NotFound.count = 5;
-NotFound.seen.push(\"b\");
-console.log(AppError.count, NotFound.count, Alone.n);
-",
-    );
-    assert_eq!(listed(&program), [(4, SUBCLASS), (9, SUBCLASS)]);
-    let program = read_main(
-        "class Coded extends Error {
+";
+    let coded = "class Coded extends Error {
   code = 1;
   get name() { return `E${this.code}`; }
   get text() { return `${this.name}: ${this.message}`; }
 }
 class Late extends Coded { get message() { return \"late\"; } }
 class Tag { get name() { return \"tag\"; } }
-console.log(new Late().text, new Tag().name);
-",
-    );
-    assert_eq!(listed(&program), [(3, GETTER), (6, GETTER)]);
+";
+    for (before, more, want, noted) in [
+        (
+            app,
+            "NotFound.count = 5;\nNotFound.seen.push(\"b\");\n",
+            vec![(9, SUBCLASS)],
+            vec![4],
+        ),
+        // `this` is the class the method is called on.
+        (app, "NotFound.twice();\n", vec![(4, SUBCLASS)], vec![]),
+        (app, "AppError.twice();\nAlone.bump();\n", vec![], vec![4]),
+        (
+            app,
+            "function unused() { NotFound.count = 5; }\n",
+            vec![],
+            vec![4, 9],
+        ),
+        (
+            coded,
+            "console.log(new Late().text, new Tag().name);\n",
+            vec![(3, GETTER), (6, GETTER)],
+            vec![],
+        ),
+        (
+            coded,
+            "try { throw new Coded(\"a\"); } catch (e) { console.log(String(e)); }\n",
+            vec![(3, GETTER)],
+            vec![6],
+        ),
+        (
+            coded,
+            "function unused() { throw new Late(); }\nconsole.log(new Tag().name);\n",
+            vec![],
+            vec![3, 6],
+        ),
+    ] {
+        let program = read_main(&format!("{before}{more}"));
+        assert_eq!(listed(&program), want, "{more}");
+        let lines: Vec<u32> = program
+            .notes
+            .iter()
+            .filter(|n| n.contains("진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다"))
+            .map(|n| n.split(':').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(lines, noted, "{more}: {:?}", program.notes);
+    }
 }
 
 /// Review of PR #249: what a constructor gives `name` is the name of the

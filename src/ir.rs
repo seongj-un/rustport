@@ -911,6 +911,15 @@ pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and s
 /// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
+/// use of a class that would go another way in Rust (issue #156): `class use
+/// outside the v1 range (a static field assigned through a subclass)`, which
+/// gives the subclass a field of its own there, and `(a getter for the name
+/// or message of an error)`, which the code that reports errors does not
+/// call. `convert` stops before any model call where the entry point reaches
+/// it; elsewhere it is a note.
+pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
+
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
 /// outside the v1 runtime (rand)`, issue #28): `convert` stops before any
