@@ -2828,6 +2828,19 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "const s: Sink = new Memory(\"m\");\nconst named: { name: string } = s;\nnamed.name = \"\";",
             Some((2, USE)),
         ),
+        // In a type the library writes, and in `this`: no other type.
+        (
+            "const all: Record<string, Sink> = { a: new Memory(\"a\") };\nfor (const [k, s] of Object.entries(all)) s.write(k);\nfor (const s of Object.values(all)) s.write(\"\");",
+            None,
+        ),
+        (
+            "class Machine { constructor(public sink: Sink) {} run(): void { press(this); } }\nfunction press(m: Machine): void { m.sink.write(\"a\"); }\nnew Machine(new Memory(\"m\")).run();",
+            None,
+        ),
+        (
+            "new Logger(new Memory(\"m\"));\nconst all = { a: new Memory(\"a\") };\nconst sinks: Record<string, Sink> = all;\ndelete sinks.a;",
+            Some((3, OTHER)),
+        ),
         // Classes and interfaces no trait is written for.
         (
             "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",
@@ -3018,6 +3031,97 @@ for (const one of all) one.rows().push(\"a\");
     let lost = "returned top-level value or field that the caller changes";
     assert_eq!(listed(&program), [(1, lost)]);
     assert_eq!(program.copy_changes, []);
+}
+
+/// Review of PR #273: a constant that holds objects by their interface is
+/// computed once, also where the library writes its type. Each reading would
+/// make new objects otherwise, and what was done to them would be lost.
+#[test]
+fn constants_with_objects_in_a_library_type_are_computed_once() {
+    for (table, in_order) in [
+        (
+            "table: Record<string, Sink> = { a: new Memory(\"a\") }",
+            true,
+        ),
+        (
+            "table: Partial<Record<\"a\" | \"b\", Sink>> = { a: new Memory(\"a\") }",
+            true,
+        ),
+        (
+            "table: Readonly<{ a: Sink }> = { a: new Memory(\"a\") }",
+            true,
+        ),
+        (
+            "table: Record<string, Sink[]> = { a: [new Memory(\"a\")] }",
+            true,
+        ),
+        (
+            "table: { [name: string]: Sink } = { a: new Memory(\"a\") }",
+            true,
+        ),
+        ("table: Record<string, number> = { a: 1 }", false),
+    ] {
+        let program = read_main(&format!(
+            "{SINKS}const {table};\nfunction pick() {{ return table[\"a\"]; }}\nconsole.log(pick() === undefined);\n"
+        ));
+        let found = constants(&program).into_iter().find(|c| c.0 == "table");
+        assert_eq!(found.expect(table).3, in_order, "{table}");
+    }
+}
+
+/// Review of PR #273: a generic type that names itself with other arguments
+/// has no end when it is written out, with and without an interface that
+/// stands for objects.
+#[test]
+fn types_that_name_themselves_with_other_arguments_have_an_end() {
+    for (code, in_order) in [
+        (
+            "type Maybe<T> = { value: T | null; map: <U>(f: (v: T) => U) => Maybe<U> };
+function wrap<T>(value: T | null): Maybe<T> {
+  return { value, map: (f) => wrap(value === null ? null : f(value)) };
+}
+const first = wrap(\"3\");
+console.log(first.map((s) => s.length).value);
+",
+            false,
+        ),
+        (
+            "class Box<T> { constructor(readonly v: T) {} map = <U>(f: (v: T) => U): Box<U> => new Box(f(this.v)); }
+const first = new Box(\"3\");
+console.log(first.map((s) => s.length).v);
+",
+            false,
+        ),
+        (
+            "interface Nest<T> { value: T; deeper?: Nest<Nest<T>> }
+const first: Nest<number> = { value: 1 };
+console.log(first.value);
+",
+            false,
+        ),
+        (
+            "interface Nest<T> { value: T; deeper?: Nest<Nest<T>> }
+const first: Nest<Sink> = { value: new Memory(\"m\") };
+first.value.write(\"a\");
+",
+            true,
+        ),
+        // One declaration written out ten times beside each other.
+        (
+            "const one = <T>(v: T) => ({ v });
+const first = [
+  one(1), one(\"2\"), one([3]), one([\"4\"]), one([[5]]), one([[\"6\"]]), one(true), one([true]), one([[true]]),
+  one<Sink>(new Memory(\"m\")),
+] as const;
+first[9].v.write(\"a\");
+",
+            true,
+        ),
+    ] {
+        let program = read_main(&format!("{SINKS}{code}"));
+        let found = constants(&program).into_iter().find(|c| c.0 == "first");
+        assert_eq!(found.expect(code).3, in_order, "{code}");
+    }
 }
 
 /// Issue #157: an interface with functions stays an object with functions

@@ -45,3 +45,12 @@ const failure = new Failure(7, "bad");
 console.log(failure.code, failure.message);
 const refused = new Refused("no");
 console.log(refused.message, refused.retry, refused.name);
+
+// Computed once: every reading gives the same objects.
+const named: Record<string, Sink> = { x: new Memory("x"), y: new Memory("y") };
+function pick(name: string): Sink {
+  return named[name]!;
+}
+pick("x").write("1");
+pick("x").write("2");
+for (const [key, sink] of Object.entries(named)) console.log(key, sink.lines.join("|"));

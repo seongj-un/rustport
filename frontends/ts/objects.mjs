@@ -10,6 +10,9 @@ const AGAIN = "an object used again after it is handed over";
 const HELD = "an object something else holds";
 const OTHER_TYPE = "a value of another type";
 const OTHER_USE = "used other than through its members";
+/** How often `mentions` writes out one generic type with other arguments:
+ * `interface Nest<T> { deeper?: Nest<Nest<T>> }` has no end. */
+const MOST_TIMES = 8;
 
 export function classObjects({
   ts, checker, sources, bare, targetSymbol, namedSymbol, unchangeable, assignedBy, mutating, isItem, isProjectFile,
@@ -75,13 +78,15 @@ export function classObjects({
   /** The interfaces a value of `type` holds objects of, at any depth. */
   const mentioned = new Map();
   function mentions(type) {
-    if (type === undefined) return new Set();
+    if (type === undefined || interfaces.size === 0) return new Set();
     if (mentioned.has(type)) return mentioned.get(type);
     const found = new Set();
     const seen = new Set();
+    const times = new Map();
     const open = [type];
     while (open.length > 0) {
-      const t = open.pop();
+      let t = open.pop();
+      if (t?.isThisType) t = checker.getBaseConstraintOfType(t);
       if (t === undefined || seen.has(t)) continue;
       seen.add(t);
       const own = interfaceOf(t);
@@ -91,9 +96,19 @@ export function classObjects({
       }
       if (t.isUnionOrIntersection()) open.push(...t.types);
       if (!(t.flags & ts.TypeFlags.Object)) continue;
-      if (t.objectFlags & ts.ObjectFlags.Reference) open.push(...checker.getTypeArguments(t));
+      // What it is written out with, so that `MOST_TIMES` leaves out nothing.
+      const reference = t.objectFlags & ts.ObjectFlags.Reference;
+      const args = [...(t.aliasTypeArguments ?? []), ...(reference ? checker.getTypeArguments(t) : [])];
+      open.push(...args);
       const decl = t.symbol?.declarations?.[0];
-      if (decl === undefined || !isProjectFile(decl.getSourceFile())) continue;
+      // `Record<string, Sink>` too: the library writes the type, the
+      // project what is in it.
+      if (decl === undefined
+        || !(isProjectFile(decl.getSourceFile()) || ts.isMappedTypeNode(decl) || ts.isTypeLiteralNode(decl))) continue;
+      times.set(decl, (times.get(decl) ?? 0) + 1);
+      // One without a name (`{ value: T }` of a function) does not say what
+      // it is written out with.
+      if (times.get(decl) > (args.length > 0 ? MOST_TIMES : 25 * MOST_TIMES)) continue;
       for (const property of checker.getPropertiesOfType(t)) {
         if (!(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Prototype))) open.push(checker.getTypeOfSymbolAtLocation(property, decl));
       }
@@ -636,6 +651,8 @@ export function classObjects({
     return own?.classes.size > 0 ? own : undefined;
   };
 
+  const anyObjects = [...interfaces.values()].some((own) => own.classes.size > 0 && !own.refused);
+
   const isObject = (type) => parts(type).some((t) => {
     const own = interfaceOf(t);
     return own !== undefined && own.classes.size > 0 && !own.refused;
@@ -668,7 +685,7 @@ export function classObjects({
     isObject,
     /** Whether a value of `type` holds an object of a class by an
      * interface: a second reading of it must give the same object. */
-    holds: (type) => [...mentions(type)].some((own) => own.classes.size > 0 && !own.refused),
+    holds: (type) => anyObjects && [...mentions(type)].some((own) => own.classes.size > 0 && !own.refused),
     /** The methods of classes a signature of an interface stands for. */
     *implementations() {
       for (const own of interfaces.values()) {
