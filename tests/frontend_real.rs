@@ -575,6 +575,7 @@ class Rows { rows = [1]; map(): number { return Date.now(); } } // dead
 const rows = [1, 2];
 const last = rows.length - 1;
 console.log(rows.map((n) => n + 1)[last], new Rows().rows);
+console.log(process.argv[2], JSON.parse("[[1]]")[0][last]);
 class Job { at: number; constructor() { this.at = Date.now(); } static c1(): number { return 3; } } // dead
 console.log(Job.c1(), JSON.parse("1") instanceof Job, JSON.stringify({ a1: 1 }));
 console.log(commands.one());
@@ -610,6 +611,95 @@ console.log(commands.one());
     let mut want = marked(commands, "commands.ts", "// runs");
     want.extend(marked(dead, "main.ts", "// dead"));
     assert_eq!((stops, notes), (vec![], want));
+}
+
+/// The reviews of PR #284: a method runs too where the program does not
+/// say which one (a key of an open type, `Reflect.get`), where the library
+/// calls it (an iterator, a handler, a method that takes the place of the
+/// library's), and in a class below one nobody knows. 500 calls with 300
+/// classes to choose from ended in a `RangeError`.
+#[test]
+fn local_time_counts_in_methods_the_program_does_not_choose() {
+    let app = "class App { used(): number { return 1; } now(): number { return Date.now(); } }";
+    let many: String = (0..300)
+        .map(|i| format!("class C{i} {{ now(): number {{ return {i}; }} }}\n"))
+        .collect();
+    let many = format!(
+        "{many}{app}\nconst apps: {{ now(): number }}[] = [new C0(), new App()];\n{}",
+        "console.log(apps[1]!.now());\n".repeat(500)
+    );
+    let of_app = |code: &str| format!("{app}\n{code}");
+    let cases = [
+        (
+            "a key of a record",
+            of_app("const o: Record<string, any> = new App(); o[process.argv[2] ?? \"now\"]();"),
+        ),
+        (
+            "a key of a type parameter",
+            of_app(
+                "function run<T extends object>(o: T, k: keyof T): void { (o[k] as () => void)(); }\nrun(new App(), \"now\");",
+            ),
+        ),
+        (
+            "a key of the type object",
+            of_app("const o: object = new App(); const k = \"now\" as keyof typeof o; (o[k] as () => void)();"),
+        ),
+        (
+            "Reflect.get",
+            of_app("(Reflect.get(new App(), \"now\") as () => number)();"),
+        ),
+        (
+            "an iterator",
+            "class Ticks { next(): IteratorResult<number> { return { done: true, value: Date.now() }; }
+  [Symbol.iterator](): Ticks { return this; } }
+for (const t of new Ticks()) console.log(t);"
+                .to_string(),
+        ),
+        (
+            "a handler of a proxy",
+            "class Handler { get(): number { return Date.now(); } }
+console.log(new Proxy({ a: 1 }, new Handler()).a);"
+                .to_string(),
+        ),
+        (
+            "a method the library's constructor calls",
+            "class Late extends Map<string, number> { set(k: string, v: number): this { return super.set(k, v + Date.now()); } }
+console.log(new Late([[\"a\", 1]]).size);"
+                .to_string(),
+        ),
+        (
+            "a class below an unknown one",
+            "import { Writable } from \"node:stream\";
+class Sink extends Writable { _write(): void { console.log(Date.now()); } }
+class Last extends Sink {}
+new Last().write(\"a\");"
+                .to_string(),
+        ),
+        (
+            "a static method that makes its class",
+            "class Base { static make(): Base { return new this(); } }
+class Timed extends Base { at = 0; constructor() { super(); this.at = Date.now(); } }
+Timed.make();"
+                .to_string(),
+        ),
+        ("300 classes and 500 calls", many),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let missed: Vec<&str> = (0..)
+        .zip(&cases)
+        .filter(|(i, (name, code))| {
+            let src = dir.path().join(i.to_string());
+            write(&src, "main.ts", code);
+            let program = extract_ts(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let local = rustport::ir::LOCAL_TIME_OUTSIDE_V1;
+            !program
+                .unsupported
+                .iter()
+                .any(|u| u.construct.starts_with(local))
+        })
+        .map(|(_, (name, _))| *name)
+        .collect();
+    assert_eq!(missed, [] as [&str; 0]);
 }
 
 /// Issue #51: `localeCompare`/`normalize` on an `any` value (a
