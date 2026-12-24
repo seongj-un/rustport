@@ -2064,6 +2064,14 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
     )
     .unwrap();
+    // Issue #265: a name without a value in the source.
+    let declared = dir.path().join("declared");
+    fs::create_dir_all(declared.join("src")).unwrap();
+    fs::write(
+        declared.join("src/main.ts"),
+        "declare const VERSION: string;\nexport function banner(): string {\n  return `v${VERSION}`;\n}\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconsole.log(banner());\n",
+    )
+    .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
@@ -2075,6 +2083,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
             ],
+        ),
+        (
+            &declared,
+            "ts",
+            "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다",
+            "declared_without_value",
+            vec!["main.ts:3: name declared without a value (VERSION)"],
         ),
         (
             &ts,

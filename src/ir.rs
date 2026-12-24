@@ -948,6 +948,14 @@ pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the
 /// it; elsewhere it is a note.
 pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
+/// name that the program only declares and the entry point reads (`name
+/// declared without a value (VERSION)`, issue #265): `declare const`, `let`,
+/// `function` or `class`, or a global of a `.d.ts` file. What runs the
+/// program gives its value, so `convert` stops before any model call. In
+/// code nothing reaches, the frontend writes a note instead.
+pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
+
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
 /// outside the v1 runtime (rand)`, issue #28): `convert` stops before any

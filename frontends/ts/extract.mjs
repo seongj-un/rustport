@@ -9,7 +9,7 @@
 // files: the compiler host refuses every other path. Exit codes: 0 written,
 // 1 the sources have syntax errors, 2 usage or I/O errors.
 
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
@@ -50,6 +50,7 @@ try {
 if (!rootStat.isDirectory()) fail(`not a folder: ${args[0]}`);
 
 const unsupported = [];
+const declarationFiles = [];
 
 /** Every .ts file under the folder, sorted, as "/"-separated relative paths. */
 function listFiles(dir, prefix) {
@@ -64,6 +65,7 @@ function listFiles(dir, prefix) {
       files.push(...listFiles(full, rel + "/"));
     } else if (name.endsWith(".d.ts")) {
       unsupported.push({ file: rel, line: 1, column: 1, construct: "declaration file", excerpt: "" });
+      declarationFiles.push(full);
     } else if (name.endsWith(".ts")) {
       files.push(rel);
     } else if (/\.(m|c)?[jt]sx?$/.test(name)) {
@@ -160,6 +162,31 @@ function markUnsupported(node, construct) {
 
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
+/** Whether `statement` only says that a name is there when the program runs
+ * (`declare const VERSION: string`, issue #265). A `declare type` is a type
+ * like any other, and a `const enum` has its values in the source. */
+const isAmbient = (statement) => hasModifier(statement, ts.SyntaxKind.DeclareKeyword)
+  && !ts.isTypeAliasDeclaration(statement) && !ts.isInterfaceDeclaration(statement) && !ts.isPropertyDeclaration(statement)
+  && !(ts.isEnumDeclaration(statement) && hasModifier(statement, ts.SyntaxKind.ConstKeyword));
+/** Whether `node` is a `declare global { .. }`. */
+const isGlobalBlock = (node) => ts.isModuleDeclaration(node) && (node.flags & ts.NodeFlags.GlobalAugmentation) !== 0;
+/** Whether `decl` is in such a statement, which has no value for it. */
+const isDeclaredOnly = (decl) => ts.findAncestor(decl, isAmbient) !== undefined;
+/** Whether the project's own code gives `decl` its value: any other name is
+ * the runtime's, also where the project declares it (`declare const process`). */
+const isOwn = (decl) => decl !== undefined && isProjectFile(decl.getSourceFile()) && !isDeclaredOnly(decl);
+/** The names the project's `.d.ts` files declare for all its files. These
+ * files are not part of the program. */
+const declaredGlobals = new Set();
+for (const file of declarationFiles) {
+  const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), options.target, true);
+  const statements = ts.isExternalModule(sf) ? sf.statements.filter(isGlobalBlock).flatMap((s) => [...s.body.statements]) : sf.statements;
+  for (const s of statements) {
+    const names = ts.isVariableStatement(s) ? s.declarationList.declarations.map((d) => d.name)
+      : ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s) ? [] : [s.name];
+    for (const name of names) if (name && ts.isIdentifier(name)) declaredGlobals.add(name.text);
+  }
+}
 /** A class member's name as the program sees it, `JSON.stringify`
  * included: `"content-type"` without its quotes and `0x10` as `16`
  * (issue #147), `#secret` without the `#`. */
@@ -206,7 +233,7 @@ function interfaceOf(type) {
 /** Whether `decl` is an item of its module, which a type can name. One
  * declared in a function, a block or a `namespace` is not (issue #148):
  * by its name it was a missing item, or another one of that name. */
-const isItem = (decl) => decl !== undefined && isProjectFile(decl.getSourceFile()) && ts.isSourceFile(decl.parent);
+const isItem = (decl) => isOwn(decl) && ts.isSourceFile(decl.parent);
 
 function literalValue(type) {
   if (type.flags & ts.TypeFlags.BooleanLiteral) return checker.typeToString(type) === "true";
@@ -786,7 +813,7 @@ function isGlobalProcess(e, member) {
   const base = e.expression;
   if (!ts.isIdentifier(base) || base.text !== "process") return false;
   const decl = declarationOf(checker.getSymbolAtLocation(base));
-  return decl === undefined || !isProjectFile(decl.getSourceFile());
+  return !isOwn(decl);
 }
 
 const PROCESS_MODULES = new Set(["node:process", "process"]);
@@ -810,7 +837,7 @@ function isKey(key, name) {
 function isGlobalName(e, name) {
   if (!ts.isIdentifier(e) || e.text !== name) return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
-  return decl === undefined || !isProjectFile(decl.getSourceFile());
+  return !isOwn(decl);
 }
 
 /** Whether `e` is Node's `process` object: the global (not a project name
@@ -833,7 +860,7 @@ function isProcessObject(e, depth = 0) {
   if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer !== undefined && depth < 8) {
     return isProcessObject(decl.initializer, depth + 1);
   }
-  return e.text === "process" && !isProjectFile(decl.getSourceFile());
+  return e.text === "process" && !isOwn(decl);
 }
 
 /** Whether `call` calls Node's `umask` (issue #29): on `process` (global,
@@ -894,7 +921,7 @@ const LOCAL_DATE_METHODS = new Set([
 function isGlobalDate(e) {
   if (!ts.isIdentifier(e) || e.text !== "Date") return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
-  return decl === undefined || !isProjectFile(decl.getSourceFile());
+  return !isOwn(decl);
 }
 
 /** Whether `e` is a `Date` object (the library's `Date` type), also when
@@ -975,6 +1002,29 @@ const LOCALE_OUTSIDE_V1 = "locale or Unicode data function outside the v1 range"
  * #156), read like local time: a stop where the entry point reaches it, a
  * note elsewhere. `CLASS_USE_OUTSIDE_V1 (<why>)`. */
 const CLASS_USE_OUTSIDE_V1 = "class use outside the v1 range";
+
+/** A name the program reads and only declares (issue #265), listed as local
+ * time is: `DECLARED_WITHOUT_VALUE (<name>)`. */
+const DECLARED_WITHOUT_VALUE = "name declared without a value";
+const RUNTIME_GLOBALS = new Set(["process", "console"]);
+
+/** Whether the name `id` in an expression is one the project only declares,
+ * and the runtime does not have it. */
+function readsDeclaredOnly(id) {
+  if (RUNTIME_GLOBALS.has(id.text)) return false;
+  const { parent } = id;
+  const symbol = namedSymbol(id);
+  if (symbol === undefined) {
+    // Nor has a member of an `any` value a symbol.
+    const isMember = (ts.isPropertyAccessExpression(parent) && parent.name === id) || (ts.isBindingElement(parent) && parent.propertyName === id);
+    return !isMember && declaredGlobals.has(id.text);
+  }
+  const decl = symbol.valueDeclaration;
+  if (decl === undefined || ts.isSourceFile(decl) || !isProjectFile(decl.getSourceFile())) return false;
+  // Not `name` of `Host.name`: `Host` is the name that is read.
+  const statement = ts.isVariableDeclaration(decl) ? decl.parent.parent : decl;
+  return isAmbient(statement) || (ts.isModuleBlock(statement.parent) && isGlobalBlock(statement.parent.parent));
+}
 const LOCALE_METHODS = new Set([
   "localeCompare", "normalize", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
   "toLocaleUpperCase", "toLocaleLowerCase",
@@ -1590,7 +1640,7 @@ function scanUnit(body, params, unit) {
     }
     // `process.exitCode = 1`
     const root = rootName(e);
-    if (root !== undefined && !isProjectFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
+    if (root !== undefined && !isOwn(declarationOf(namedSymbol(root)))) facts.effects = true;
   };
   // `decl`, called on `v`, can change what `v` is part of.
   const calledOn = (v, decl) => {
@@ -1646,6 +1696,7 @@ function scanUnit(body, params, unit) {
     // as a value (`items.map(format)`), for what the entry point reaches.
     // A name in a type (`e: Event`) runs nothing (issue #35).
     if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
+      if (readsDeclaredOnly(node)) facts.localTime.push({ node, name: node.text, declared: true });
       let d = namedSymbol(node)?.valueDeclaration;
       if (d && ts.isAccessor(d)) d = undefined;
       if (constItems.has(d)) facts.reads.add(d);
@@ -2727,7 +2778,10 @@ function classItem(node, module, topLevel) {
   const methods = [];
   const statics = [];
   const parent = parentClass(node);
-  if (parent !== undefined) extendedClasses.add(parent);
+  if (parent !== undefined) {
+    extendedClasses.add(parent);
+    if (isDeclaredOnly(parent)) topLevel.push(extendsClause.types[0].expression);
+  }
   for (const member of node.members) {
     if (ts.isPropertyDeclaration(member) && hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
       statics.push(staticItem(node, member, topLevel));
@@ -2882,7 +2936,6 @@ function topLevelVariable(statement, decl, module, topLevel) {
     if (init) topLevel.push(init);
   };
   if ((flags & ts.NodeFlags.Using) !== 0) return refuse("top-level using");
-  if (!isConst && hasModifier(statement, ts.SyntaxKind.DeclareKeyword)) return refuse("declare let or var");
   if (!ts.isIdentifier(decl.name)) return topLevelPattern(statement, decl, module, topLevel);
   if ((checker.getSymbolAtLocation(decl.name)?.declarations ?? []).filter(ts.isVariableDeclaration).length > 1) {
     return refuse("top-level var declared more than once");
@@ -3064,6 +3117,8 @@ function moduleOf(rel) {
   const topLevel = [];
   const statements = [];
   for (const statement of sf.statements) {
+    // No value to convert; the places that read the name are listed.
+    if (isAmbient(statement) && !ts.isEnumDeclaration(statement) && !ts.isModuleDeclaration(statement)) continue;
     if (ts.isImportDeclaration(statement)) {
       module.imports.push(importOf(statement, rel));
     } else if (ts.isTypeAliasDeclaration(statement)) {
@@ -3505,15 +3560,15 @@ const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
 ];
-for (const { node, name, runs, locale, enUs } of localUses) {
+for (const { node, name, runs, locale, enUs, declared } of localUses) {
   if (enUs) {
     if (runs) notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 로캘을 적지 않아 en-US로 계산합니다. 원본은 컴퓨터의 로캘을 따르므로 다른 로캘에서는 결과가 다를 수 있습니다`);
   } else if (runs) {
-    markUnsupported(node, `${locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
+    markUnsupported(node, `${declared ? DECLARED_WITHOUT_VALUE : locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
   } else {
     const span = spanOf(node);
-    const what = locale ? "로캘·유니코드 데이터 함수" : "지역 시각·현재 시각";
-    notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
+    const what = declared ? "선언만 있고 값이 없는 이름" : `${locale ? "로캘·유니코드 데이터 함수" : "지역 시각·현재 시각"}(v1 범위 밖)`;
+    notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
   }
 }
 
