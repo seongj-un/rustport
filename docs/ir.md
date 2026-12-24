@@ -52,6 +52,7 @@
   - TypeScript의 정적 필드는 `fields`가 아니라 클래스 바로 뒤의 `const` 항목 `Shop.count`입니다(비공개면 `Shop.#count`). 함수를 담고 다시 대입하지 않는 정적 필드는 `function` 항목입니다.
 - `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
+  - TypeScript에서 오버로드가 있는 함수, 메서드, 생성자는 본문이 있는 선언 하나만 항목이 되고, 오버로드 시그니처는 `unsupported`에 `overload signature`로 남습니다. 부르는 코드는 그 본문을 부르는 것으로 봅니다(issue #281).
   - Go는 `returns_fresh`(그 자리에서 만든 포인터를 돌려줌), `may_be_nil`(`shared` 인터페이스 값을 오류 없이 nil로 돌려줄 수 있음), `reentrant`(부르면 패키지 변수가 담은 값의 메서드에 닿을 수 있음)를 참일 때만 적습니다.
   - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈).
 - `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`), `mutated`(어떤 코드가 값을 그 자리에서 바꾸거나 다시 대입함). TypeScript의 최상위 `let`·`var`와 최상위 구조 분해가 묶는 이름도 `const` 항목입니다(issue #155). `literal`: C의 문자열 표(`char *T[]`, `char T[n][m]`)는 원소마다 문자열이나 `null`(`NULL`)인 배열입니다. C의 다른 배열과 구조체는 원소나 필드 순서대로의 배열이고, 적지 않은 칸(0)은 `null`입니다. 초기값이 없는 C 변수는 `0`입니다.
@@ -83,7 +84,7 @@
 
 Python 프런트엔드만 채우고, 비어 있으면 JSON에서 빠집니다.
 
-- 문서: `notes`(프런트엔드가 정하지 못해 보고하는 것. 타입 힌트와 실행 중 관찰이 어긋남, 힌트도 관찰도 없는 함수 등), `entry`(진입 파일. 프런트엔드는 비워 두고 `convert`가 `sample.toml`의 `[original] run`에서 채웁니다), `float_sums`(더하는 값이 모두 `int`라고 확인하지 못한 내장 `sum` 호출의 `file`과 `line`, issue #188), `python`(케이스를 실행한 Python의 버전. `convert`가 관찰 단계에서 채웁니다).
+- 문서: `notes`(프런트엔드가 정하지 못해 보고하는 것. 타입 힌트와 실행 중 관찰이 어긋남, 힌트도 관찰도 없는 함수 등), `entry`(진입 파일. 프런트엔드는 비워 두고 `convert`가 `sample.toml`의 `[original] run`에서 채웁니다), `float_sums`(더하는 값이 모두 `int`라고 확인하지 못한 내장 `sum` 호출의 `file`과 `line`, issue #188), `inputs`(내장 `input`의 이름이 나오는 줄의 `file`과 `line`, issue #250), `python`(케이스를 실행한 Python의 버전. `convert`가 관찰 단계에서 채웁니다).
 - 모듈: `main_guard`(`if __name__ == "__main__":`의 본문. 진입 파일일 때만 실행되므로 `statements`에 넣지 않습니다).
 - 선언 `enum`: `Enum`, `IntEnum`, `StrEnum`을 상속한 클래스. `base`, `members`(`name`, 리터럴이면 `value`, 원문 `source`). C의 `base`는 `int`입니다.
 - 클래스: `decorators`(`dataclass` 등). dataclass의 `constructor`는 생성되는 `__init__`입니다. 필드마다 매개변수 하나이고, 필드의 기본값이 매개변수 기본값입니다. 예외 클래스의 `error_chain`은 표준 예외 이름(`Exception`, `ValueError` 등)에서 끝납니다.

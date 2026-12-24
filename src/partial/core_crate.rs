@@ -95,6 +95,8 @@ pub fn prune(
         .regex_patterns
         .retain(|p| kept_items.contains_key(&p.file));
     pruned.float_sums.retain(|l| keep.contains_key(&l.file));
+    // A core reads no input: its runtime refuses `py::input`.
+    pruned.inputs.clear();
     pruned.entry = None;
     pruned
 }

@@ -309,22 +309,75 @@ fn the_number_map_lookup_of_2000_functions_runs_in_time() {
     );
 }
 
+/// A Python fixture's intermediate representation, with the lines that name
+/// the built-in `input` replaced by `inputs`.
+fn python_fixture(fixture: &str, inputs: Vec<crate::ir::SourceLine>) -> crate::ir::Program {
+    let path = format!("tests/fixtures/py/{fixture}/ir.json");
+    let ir = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path));
+    let mut program = crate::ir::Program::from_json(&ir.unwrap()).unwrap();
+    program.inputs = inputs;
+    program
+}
+
+fn first_prompt_of(s: &crate::skeleton::Skeleton) -> String {
+    let slot = &s.slots[0];
+    let sources = std::collections::BTreeMap::new();
+    let filled = crate::skeleton::Filled::default();
+    prompt::fill(s, &filled, &slot.module, &sources, &[slot], &[])
+}
+
+/// The first prompt of a [`python_fixture`].
+fn first_python_prompt(fixture: &str, inputs: Vec<crate::ir::SourceLine>) -> String {
+    let program = python_fixture(fixture, inputs);
+    first_prompt_of(&crate::skeleton::generate(&program, fixture))
+}
+
+/// Issue #250: only a program that names the built-in `input` gets the
+/// paragraph on `py::input`, right after the runtime's outline, which does
+/// not name it. Every other prompt stays as it was.
+#[test]
+fn python_prompts_name_the_input_helper_only_where_input_is_called() {
+    let without = first_python_prompt("commands", Vec::new());
+    for text in ["py::input", "fn input("] {
+        assert!(!without.contains(text), "{text}");
+        assert!(!prompt::runtime_outline_py(&[]).contains(text), "{text}");
+    }
+    let line = crate::ir::SourceLine {
+        file: "main.py".into(),
+        line: 3,
+    };
+    let with = first_python_prompt("commands", vec![line]);
+    assert_eq!(with.matches(prompt::PY_INPUT).count(), 1, "{with}");
+    assert_eq!(with.replace(prompt::PY_INPUT, ""), without);
+    let after = with.split(prompt::PY_INPUT).nth(1).unwrap();
+    assert!(after.starts_with("The crate: every module"), "{after}");
+}
+
+/// A partial core is refused `py::input`, so its prompt does not offer it,
+/// also not when a function of a file it takes from calls `input()`.
+#[test]
+fn the_prompt_of_a_partial_core_does_not_name_the_input_helper() {
+    use crate::partial::{bind_py, core_crate};
+    let file = "notes_cli.py".to_string();
+    let line = crate::ir::SourceLine {
+        file: file.clone(),
+        line: 3,
+    };
+    let program = python_fixture("commands", vec![line]);
+    let keep = [(file, ["add_common".to_string()].into())].into();
+    let core = core_crate::prune(&program, &keep, &std::collections::BTreeSet::new());
+    let core = crate::skeleton::generate_partial(&core, bind_py::CORE_LIB);
+    assert_eq!(core.slots[0].ts_name, "add_common");
+    let shown = first_prompt_of(&core);
+    assert!(!shown.contains("py::input"), "{shown}");
+}
+
 /// Issue #188: only a program that may add floats with the built-in `sum`
 /// gets the line on `py::sum`; the runtime's outline names neither it nor
 /// what `main` calls, so every other prompt stays as it was.
 #[test]
 fn python_prompts_name_the_sum_helper_only_for_float_sums() {
-    use crate::skeleton::{self, Filled};
-    let sources = std::collections::BTreeMap::new();
-    let first_prompt = |fixture: &str| {
-        let path = format!("tests/fixtures/py/{fixture}/ir.json");
-        let ir =
-            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
-                .unwrap();
-        let s = skeleton::generate(&crate::ir::Program::from_json(&ir).unwrap(), fixture);
-        let slot = &s.slots[0];
-        prompt::fill(&s, &Filled::default(), &slot.module, &sources, &[slot], &[])
-    };
+    let first_prompt = |fixture: &str| first_python_prompt(fixture, Vec::new());
     let with = first_prompt("sums");
     let lines: Vec<usize> = (0..)
         .zip(with.lines())
