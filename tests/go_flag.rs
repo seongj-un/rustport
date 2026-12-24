@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use common::{parse_report, rustport, shared_target, stderr_text, stdout_text, write};
 use serde_json::Value;
 
-/// The usage prints a fixed name: `os.Args[0]` is the temporary binary's
-/// path, which changes from run to run (docs/samples.md).
+/// The usage prints `os.Args[0]`, which is the sample's name in a case
+/// (issue #190), as Go's own usage does when the program sets none.
 const GO_MAIN: &str = r#"package main
 
 import (
@@ -32,10 +32,12 @@ func main() {
 	n := flag.Int("n", 3, "how many `rows`")
 	name := flag.String("name", "anon", "who to greet")
 	quiet := flag.Bool("q", false, "say less")
-	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "Usage of %s:\n", "flagout")
-		flag.PrintDefaults()
-		fmt.Fprintln(flag.CommandLine.Output(), "  files...")
+	if _, err := os.ReadFile("own-usage"); err != nil {
+		flag.Usage = func() {
+			fmt.Fprintf(flag.CommandLine.Output(), "Usage of %s:\n", os.Args[0])
+			flag.PrintDefaults()
+			fmt.Fprintln(flag.CommandLine.Output(), "  files...")
+		}
 	}
 	flag.Parse()
 	if !*quiet {
@@ -54,11 +56,14 @@ pub fn main() {
     let n = go::flag::int("n", 3, "how many `rows`");
     let name = go::flag::string("name", "anon", "who to greet");
     let quiet = go::flag::bool("q", false, "say less");
-    go::flag::set_usage(|| {
-        go::fprintf!(&mut go::flag::command_line().output(), "Usage of %s:\n", "flagout");
-        go::flag::print_defaults();
-        go::fprintln!(&mut go::flag::command_line().output(), "  files...");
-    });
+    if go::os::read_file("own-usage").is_err() {
+        go::flag::set_usage(|| {
+            let name = go::os::args()[0].clone();
+            go::fprintf!(&mut go::flag::command_line().output(), "Usage of %s:\n", name);
+            go::flag::print_defaults();
+            go::fprintln!(&mut go::flag::command_line().output(), "  files...");
+        });
+    }
     go::flag::parse();
     if !quiet.get() {
         go::fprintln!(&mut go::flag::command_line().output(), "verbose: on");
@@ -100,6 +105,9 @@ fn sample(root: &Path) -> PathBuf {
             write(&dir.join("input/to-stdout"), "");
         }
     }
+    let own = sample.join("cases/own-usage");
+    write(&own.join("case.toml"), "args = [\"-h\"]\n");
+    write(&own.join("input/own-usage"), "");
     sample
 }
 
@@ -131,6 +139,10 @@ fn flag_output_and_set_output_match_go() {
     let usage = "Usage of flagout:\n  -n rows\n    \thow many rows (default 3)\n  -name string\n    \twho to greet (default \"anon\")\n  -q\tsay less\n  files...\n";
     assert_eq!(expected(&sample, "help", "stderr"), usage);
     assert_eq!(expected(&sample, "help", "stdout"), "");
+    assert_eq!(
+        expected(&sample, "own-usage", "stderr"),
+        usage.replace("  files...\n", "")
+    );
     assert_eq!(expected(&sample, "help", "exit_code"), "0\n");
     assert_eq!(expected(&sample, "out-help", "stdout"), usage);
     assert_eq!(expected(&sample, "out-help", "stderr"), "");
@@ -176,7 +188,7 @@ fn flag_output_and_set_output_match_go() {
     let cases = report["cases"]
         .as_array()
         .unwrap_or_else(|| panic!("{}", stderr_text(&json)));
-    assert_eq!(cases.len(), CASES.len());
+    assert_eq!(cases.len(), CASES.len() + 1);
     for case in cases {
         assert_eq!(
             case["mismatches"],
