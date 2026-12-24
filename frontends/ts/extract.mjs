@@ -2759,6 +2759,7 @@ const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${s
 const callbacks = functionValues({
   ts, checker, units, assignments: ASSIGNMENTS, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
   resolvedDeclaration, targetSymbol, unchangeable, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
+  files: program.getSourceFiles().filter(isProjectFile),
 });
 /** The unit a call goes to: a function's, or a function type's own. */
 const unitOf = (callee) => units.get(callee) ?? callee;

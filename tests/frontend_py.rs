@@ -6241,7 +6241,9 @@ def main() -> None:
     shell.count(2)
     shell.late("a")
     shell.own()
-    print(shell.all()["n"](), shell.table()[0](), shell.each(["a"])[0](), shell.runs["a"][0]())
+    table, rows, each = shell.all(), shell.table(), shell.each(["a"])
+    shell.count(1)
+    print(table["n"](), rows[0](), each[0](), shell.runs["a"][0]())
     print(before(Store())(), after(Store())())
     renamed(Store(), Store())
     earlier()
@@ -6256,6 +6258,264 @@ if __name__ == "__main__":
 fn functions_seen_to_stay_are_refused_where_what_they_use_changes_later() {
     let (found, expected) = refused_lines(SEEN_TO_STAY);
     assert_eq!(expected.len(), 8);
+    assert_eq!(found, expected);
+}
+
+/// More ways to stay: `+=`, `yield`, `super().__init__`, a function in a function,
+/// and functions over an object the program can reach by another name. No
+/// matter who made the object, a function that changes its copy stops.
+const MORE_WAYS_TO_STAY: &str = r#"from __future__ import annotations
+from collections import deque
+from functools import partial
+from typing import Callable, Iterator, Optional, Protocol
+
+Handler = Callable[[int], object]
+
+
+class Store:
+    def __init__(self) -> None:
+        self.items: list[int] = []
+        self.size = 0
+
+    def add(self, n: int) -> None:
+        self.items.append(n)
+        self.size += 1
+
+
+class Bus(Protocol):
+    def on(self, handler: Handler) -> None: ...
+
+
+class Base:
+    def __init__(self, handler: Handler) -> None:
+        self.handler = handler
+
+
+class Hub(Base):
+    def __init__(self) -> None:
+        self.n = 0
+        self.own: list[Handler] = []
+        super().__init__(lambda n: self.add(n))  # refused
+
+    def add(self, n: int) -> None:
+        self.n += n
+
+    def on(self, handler: Handler) -> None:
+        self.own.append(handler)
+
+    def plus(self) -> None:
+        self.own += [lambda n: self.add(n)]  # refused
+
+    def longer(self) -> None:
+        self.own = self.own + [lambda n: self.add(n)]  # refused
+
+    def queue(self) -> None:
+        self.queued = deque([lambda n: self.add(n)])  # refused
+
+    def each(self) -> Iterator[Handler]:
+        yield lambda n: self.add(n)  # refused
+
+    def pairs(self) -> Iterator[tuple[str, Handler]]:
+        yield ("a", lambda n: self.add(n))  # refused
+
+    def start(self, bus: Bus) -> None:
+        bus.on(lambda n: self.add(n))  # refused
+
+    def inner(self) -> None:
+        def make() -> Handler:
+            return lambda n: self.add(n)  # refused
+
+        self.own.append(make())
+
+    def inner_once(self) -> None:
+        def make() -> Handler:
+            return lambda n: self.add(n)
+
+        make()(1)
+
+    def again(self) -> None:
+        Base.__init__(self, lambda n: self.add(n))  # refused
+
+
+def show(store: Store) -> str:
+    return f"{len(store.items)} items"
+
+
+def put(store: Store, n: int) -> None:
+    store.add(n)
+
+
+shows: list[Callable[[], object]] = []
+shared = Store()
+
+
+class App:
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        shows.append(lambda: store.add(1))  # refused
+
+
+def options(**given: Store) -> None:
+    shows.append(lambda: given["store"].add(1))  # refused
+
+
+def partly(store: Store) -> None:
+    shows.append(partial(put, store, 1))  # refused
+
+
+def rebound(store: Optional[Store] = None) -> None:
+    if store is None:
+        store = shared
+    shows.append(lambda: store.add(1))  # refused
+
+
+def held(store: Store) -> None:
+    shows.append(partial(show, store))
+
+
+def held_by_default(store: Store) -> None:
+    shows.append(lambda s=store: show(s))
+
+
+def held_by_its_name(store: Store) -> None:
+    shows.append(lambda store=store: show(store))
+
+
+def held_part(store: Store) -> None:
+    shows.append(lambda size=store.size: size)
+    shows.append(partial(str, store.size))
+
+
+hub = Hub()
+hub.plus()
+hub.longer()
+hub.queue()
+hub.start(hub)
+hub.inner()
+hub.inner_once()
+hub.again()
+for handler in [*hub.own, *hub.queued, hub.handler, *hub.each(), *(f for _, f in hub.pairs())]:
+    handler(1)
+app = App(Store())
+options(store=shared)
+partly(shared)
+rebound()
+first = Store()
+second = Store()
+third = Store()
+fourth = Store()
+held(first)  # refused
+held_by_default(second)  # refused
+held_by_its_name(third)  # refused
+held_part(fourth)
+for store in [first, second, third, fourth]:
+    store.add(2)
+first.add(3)
+second.add(3)
+third.add(3)
+fourth.add(3)
+print(hub.n, [f() for f in shows], shared.items, app.store.items)
+"#;
+
+#[test]
+fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
+    let (found, expected) = refused_lines(MORE_WAYS_TO_STAY);
+    assert_eq!(expected.len(), 16);
+    assert_eq!(found, expected);
+}
+
+/// Functions a method gives back: used at once by every caller, or held
+/// while the object changes.
+const GIVEN_BACK: &str = r#"from __future__ import annotations
+from typing import Callable, Iterator
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.prices: dict[str, int] = {}
+        self.seen = 0
+
+    def add(self, name: str, price: int) -> None:
+        self.prices[name] = price
+
+    def by_price(self) -> Callable[[str], int]:
+        return lambda name: self.prices[name]
+
+    def cheapest(self) -> list[str]:
+        return sorted(self.prices, key=self.by_price())
+
+    def columns(self) -> dict[str, Callable[[str], str]]:
+        return {"name": lambda n: n.upper(), "price": lambda n: str(self.prices[n])}
+
+    def lines(self) -> list[str]:
+        columns = self.columns()
+        return [" ".join(show(name) for show in columns.values()) for name in self.prices]
+
+    def size(self) -> Callable[[], int]:
+        def count() -> int:
+            return len(self.prices)
+
+        return count
+
+    def counting(self) -> Callable[[str], int]:
+        def count(name: str) -> int:  # refused
+            self.seen += 1
+            return self.seen
+
+        return count
+
+    def count(self) -> list[int]:
+        return list(map(self.counting(), self.prices))
+
+    def eager(self) -> Callable[[str], int]:
+        return lambda name: self.prices[name]
+
+    def total(self) -> int:
+        price = self.eager()
+        return sum(price(name) for name in self.prices)
+
+    def lazy(self) -> Callable[[str], int]:
+        return lambda name: self.prices[name]  # refused
+
+    def lazily(self, names: list[str]) -> Iterator[int]:
+        return map(self.lazy(), names)
+
+    def late(self) -> Callable[[str], int]:
+        return lambda name: self.prices[name]  # refused
+
+    def use(self) -> int:
+        late = self.late()
+        self.add("late", 9)
+        return late("late")
+
+    def held(self) -> Callable[[], int]:
+        return lambda: len(self.prices)  # refused
+
+    def twice(self) -> Callable[[], int]:
+        return lambda: len(self.prices)  # refused
+
+    def passed(self) -> Callable[[], int]:
+        return self.twice()
+
+
+def adder(shop: Shop) -> Callable[[str], None]:
+    return lambda name: shop.add(name, 1)  # refused
+
+
+shop = Shop()
+held = shop.held()
+passed = shop.passed()
+adder(shop)("milk")
+lazily = shop.lazily(["milk"])
+shop.add("milk", 2)
+shop.add("mint", 0)
+print(list(lazily), shop.total(), shop.cheapest(), shop.lines(), shop.size()(), shop.count(), shop.use(), held(), passed())
+"#;
+
+#[test]
+fn a_function_given_back_and_used_at_once_is_not_kept() {
+    let (found, expected) = refused_lines(GIVEN_BACK);
+    assert_eq!(expected.len(), 6);
     assert_eq!(found, expected);
 }
 

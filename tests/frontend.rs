@@ -2044,6 +2044,108 @@ fn kept_functions_read_top_level_variables_and_hold_what_they_were_given() {
     assert_eq!(found, expected);
 }
 
+/// More ways to stay: `yield`, `Object.assign`, an interface, a function in a function,
+/// and functions over an object the program can reach by another name. No
+/// matter who made the object, a function that changes its copy stops.
+const MORE_WAYS_TO_STAY: &str = r#"type Handler = (n: number) => void;
+class Store { count = 0; add(n: number): void { this.count += n; } }
+interface Bus { on(handler: Handler): void }
+interface Sink { put: (handler: Handler) => void }
+interface Each { each: (visit: Handler) => void }
+const handlers: Handler[] = [];
+const stores: Store[] = [];
+const shared = new Store();
+const sink: Sink = { put: (handler) => { handlers.push(handler); } };
+const once: Each = { each: (visit) => { visit(1); } };
+
+function byDefault(store: Store = shared): void { handlers.push((n) => store.add(n)); } // refused
+function byPattern({ store = shared }: { store?: Store }): void { handlers.push((n) => store.add(n)); } // refused
+function givenBack(store: Store): Store { handlers.push((n) => store.add(n)); return store; } // refused
+function listed(store: Store): void { stores.push(store); handlers.push((n) => store.add(n)); } // refused
+function bind(store: Store): void { handlers.push((n) => store.add(n)); } // refused
+class App {
+  store: Store;
+  constructor(store: Store) {
+    this.store = store;
+    handlers.push((n) => store.add(n)); // refused
+  }
+}
+class Plain { hear(handler: Handler): void { handler(1); } }
+class Later extends Plain {
+  heard: Handler[] = [];
+  hear(handler: Handler): void { this.heard.push(handler); }
+}
+class Hub implements Bus {
+  own: Handler[] = [];
+  n = 0;
+  on(handler: Handler): void { this.own.push(handler); }
+  all(list: Handler[]): void { list.forEach((handler) => this.own.push(handler)); }
+  *each(): Generator<Handler> { yield (n) => { this.n += n; }; } // refused
+  assign(): void { Object.assign(this, { extra: () => this.n }); } // refused
+  start(bus: Bus): void { bus.on((n) => { this.n += n; }); } // refused
+  many(): void { this.all([(n) => { this.n += n; }]); } // refused
+  inner(): void { const make = () => (n: number) => { this.n += n; }; this.own.push(make()); } // refused
+  innerOnce(): void { const make = () => (n: number) => { this.n += n; }; make()(1); }
+  put(to: Sink): void { to.put((n) => { this.n += n; }); } // refused
+  visit(of: Each): void { of.each((n) => { this.n += n; }); }
+  over(plain: Plain): void { plain.hear((n) => { this.n += n; }); } // refused
+}
+
+byDefault(); byPattern({}); listed(new Store()); [shared].forEach(bind);
+const back = givenBack(new Store());
+const app = new App(new Store());
+const hub = new Hub();
+hub.start(hub); hub.many(); hub.inner(); hub.innerOnce(); hub.assign(); hub.put(sink); hub.visit(once); hub.over(new Later());
+for (const handler of [...hub.each(), ...hub.own, ...handlers]) handler(1);
+console.log(hub.n, shared.count, back.count, stores[0].count, app.store.count);
+"#;
+
+#[test]
+fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
+    let (found, expected) = refused_lines(MORE_WAYS_TO_STAY);
+    assert_eq!(expected.len(), 13);
+    assert_eq!(found, expected);
+}
+
+/// Functions a method gives back: used at once by every caller, or held
+/// while the object changes.
+const GIVEN_BACK: &str = r#"class Shop {
+  prices = new Map<string, number>();
+  names: string[] = [];
+  seen = 0;
+  add(name: string, price: number): void { this.prices.set(name, price); this.names.push(name); }
+  byPrice(): (a: string, b: string) => number { return (a, b) => this.prices.get(a)! - this.prices.get(b)!; }
+  sorted(): string[] { return this.names.slice().sort(this.byPrice()); }
+  columns(): Record<string, (name: string) => string> {
+    return { name: (name) => name, price: (name) => String(this.prices.get(name)) };
+  }
+  lines(): string[] { const columns = this.columns(); return this.names.map((name) => name + columns.price(name)); }
+  line(name: string): string { return Object.values(this.columns()).map((show) => show(name)).join(" "); }
+  size(): () => number { return () => this.names.length; }
+  counting(): (name: string) => void { return () => { this.seen += 1; }; } // refused
+  count(): number { this.names.forEach(this.counting()); return this.seen; }
+  late(): (name: string) => number { return (name) => this.prices.get(name) ?? 0; } // refused
+  use(): number { const late = this.late(); this.add("late", 9); return late("late"); }
+  held(): () => number { return () => this.names.length; } // refused
+  twice(): () => number { return () => this.names.length; } // refused
+  passed(): () => number { return this.twice(); }
+}
+function adder(shop: Shop): (name: string) => void { return (name) => shop.add(name, 1); } // refused
+const shop = new Shop();
+const held = shop.held();
+const passed = shop.passed();
+adder(shop)("milk");
+shop.add("mint", 0);
+console.log(shop.sorted(), shop.lines(), shop.line("milk"), shop.size()(), shop.count(), shop.use(), held(), passed());
+"#;
+
+#[test]
+fn a_function_given_back_and_used_at_once_is_not_kept() {
+    let (found, expected) = refused_lines(GIVEN_BACK);
+    assert_eq!(expected.len(), 5);
+    assert_eq!(found, expected);
+}
+
 /// Functions over what changes that are called and done with, or given to a
 /// library function that says nothing about them.
 const ONLY_CALLED: &str = r#"interface Todo { text: string; done: boolean }
