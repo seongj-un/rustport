@@ -746,7 +746,6 @@ fn unsupported_constructs_are_listed_not_dropped() {
         "enum",
         "namespace",
         "async function",
-        "constructor parameter property",
         "export list",
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
@@ -3220,4 +3219,854 @@ fn syntax_errors_stop_the_frontend() {
         "{}",
         err.message()
     );
+}
+
+fn interface<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Interface {
+    match program.item("main.ts", name) {
+        Some(Item::Interface(i)) => i,
+        other => panic!("{name} is not an interface: {other:?}"),
+    }
+}
+
+fn class<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Class {
+    match program.item("main.ts", name) {
+        Some(Item::Class(c)) => c,
+        other => panic!("{name} is not a class: {other:?}"),
+    }
+}
+
+/// Issue #157: `constructor(public id: number)` declares a field, before
+/// the class's own, with what its modifiers and `?` say. Classes with one
+/// came out without it.
+#[test]
+fn parameter_properties_are_fields_before_the_others() {
+    let program = read_main(
+        "export class Item {
+  count = 1;
+  constructor(public readonly id: number, protected label = \"none\", private note?: string, plain = 0, readonly tags: string[] = []) {
+    id = plain;
+  }
+}
+export class Failure extends Error {
+  constructor(public code: number, message: string) { super(message); }
+}
+export class Plain { count = 1; constructor(id: number) { this.count = id; } }
+",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let fields = |name: &str| -> Vec<(String, bool, bool, bool, Option<String>)> {
+        let fields = class(&program, name).fields.iter();
+        fields
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    f.optional,
+                    f.readonly,
+                    f.private,
+                    f.initializer.clone(),
+                )
+            })
+            .collect()
+    };
+    let field = |name: &str, optional, readonly, private| {
+        (name.to_string(), optional, readonly, private, None)
+    };
+    assert_eq!(
+        fields("Item"),
+        [
+            field("id", false, true, false),
+            field("label", false, false, false),
+            field("note", true, false, true),
+            field("tags", false, true, false),
+            ("count".into(), false, false, false, Some("1".into())),
+        ]
+    );
+    let note = &class(&program, "Item").fields[2];
+    assert_eq!(note.ty, Type::String, "without the `undefined` of `?`");
+    assert_eq!(fields("Failure"), [field("code", false, false, false)]);
+    assert_eq!(fields("Plain").len(), 1, "a plain parameter is no field");
+    let ctor = class(&program, "Item").constructor.as_ref().unwrap();
+    let params: Vec<&str> = ctor.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(params, ["id", "label", "note", "plain", "tags"]);
+}
+
+const SINKS: &str = "interface Sink { name: string; lines: string[]; write(line: string): void; size: () => number }
+class Memory implements Sink {
+  lines: string[] = [];
+  constructor(public name: string) {}
+  write(line: string): void { this.lines.push(line); }
+  size(): number { return this.lines.length; }
+}
+class Strict {
+  name = \"strict\";
+  lines: string[] = [];
+  write(line: string): void { if (line === \"\") throw new Error(\"empty\"); }
+  size(): number { return 0; }
+}
+";
+
+/// Issue #157: an interface the program gives objects of its classes for
+/// has them listed, whether they say `implements` or not, and its
+/// functions are methods, which do what those of the classes do.
+#[test]
+fn interfaces_know_the_classes_whose_objects_they_stand_for() {
+    let program = read_main(&format!(
+        "{SINKS}
+class Logger {{
+  constructor(private sink: Sink) {{}}
+  log(text: string): void {{ this.sink.write(text); }}
+  size(): number {{ return this.sink.size(); }}
+}}
+function fill(sink: Sink): void {{ sink.write(\"x\"); }}
+function lines(sink: Sink | null): number {{ return sink ? sink.lines.length : 0; }}
+function pass(sink: Sink): number {{ return lines(sink); }}
+function keep(sink: Sink): Logger {{ return new Logger(sink); }}
+function later(sink: Sink): () => void {{ return () => sink.write(\"y\"); }}
+const strict = new Strict();
+fill(strict);
+const shared: Sink = new Memory(\"m\");
+const logger = keep(shared);
+const n = 1;
+later(shared)();
+logger.log(\"a\");
+console.log(logger.size(), pass(strict), n);
+"
+    ));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let sink = interface(&program, "Sink");
+    let objects = sink.objects.as_ref().expect("objects of classes");
+    let classes: Vec<&str> = objects.classes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(classes, ["Strict", "Memory"], "in the order they are given");
+    assert_eq!((&objects.changed, &objects.refused), (&vec![], &None));
+    let fields: Vec<&str> = sink.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(fields, ["name", "lines"]);
+    let methods: Vec<(&str, bool, bool)> = (sink.methods.iter())
+        .map(|m| (m.function.name.as_str(), m.mutates_this, m.function.throws))
+        .collect();
+    assert_eq!(
+        methods,
+        [("write", true, true), ("size", false, false)],
+        "Memory's write changes it, and Strict's throws"
+    );
+    // What calls one does as much.
+    let param = |name: &str| {
+        let f = function_of(&program, name);
+        (f.throws, f.params[0].mutated, f.params[0].kept)
+    };
+    assert_eq!(param("fill"), (true, true, false));
+    assert_eq!(param("lines"), (false, false, false));
+    assert_eq!(param("pass"), (false, false, false));
+    assert_eq!(param("keep"), (false, false, true));
+    assert!(param("later").2, "a function that is given back uses it");
+    let log = &class(&program, "Logger").methods[0];
+    assert!(log.function.throws && log.mutates_this);
+    let ctor = class(&program, "Logger").constructor.as_ref().unwrap();
+    assert!(ctor.params[0].kept);
+    // A second reading of these has to give the same object.
+    let in_order: Vec<String> = (constants(&program).into_iter())
+        .filter(|(.., in_order)| *in_order)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(in_order, ["shared", "logger"]);
+}
+
+/// Issue #157: `&mut dyn Sink` borrows the object for the whole call. A
+/// function that runs other code of the program, which may reach the same
+/// object, takes an `Rc` instead; where one of its calls has no more than a
+/// borrow to give, the place that gives it a shared object is told.
+#[test]
+fn a_function_that_runs_other_code_takes_an_object_of_its_own() {
+    let program = |body: &str, more: &str| {
+        read_main(&format!(
+            "{SINKS}
+class Logger {{
+  constructor(private sink: Sink) {{}}
+  get size(): number {{ return this.sink.size(); }}
+  log(): void {{ this.sink.write(\"\"); }}
+}}
+function other(): number {{ return 1; }}
+function pass(sink: Sink): void {{ sink.write(\"\"); }}
+function deep(sink: Sink): void {{ sink.write(String(other())); }}
+function use(sink: Sink, logger: Logger, items: string[]): void {{ {body} }}
+const shared: Sink = new Memory(\"m\");
+const logger = new Logger(shared);
+const strict = new Strict();
+{more}
+use(shared, logger, []);
+console.log(strict.size());
+"
+        ))
+    };
+    let line = SINKS.lines().count() + 15;
+    for (body, alone) in [
+        (
+            "sink.write(\"a\"); for (const i of items) sink.write(i.trim());",
+            true,
+        ),
+        (
+            "console.log(sink.lines.length, items.map((i) => i + \"b\"), Math.max(1));",
+            true,
+        ),
+        ("sink.lines.push(...items); pass(sink);", true),
+        ("logger.log();", false),
+        ("console.log(logger.size);", false),
+        ("console.log(items.map(other));", false),
+        ("const f: any = other; f();", false),
+        ("console.log(new Logger(shared) === logger);", false),
+        ("console.log(`${logger}`);", false),
+        ("deep(sink);", false),
+    ] {
+        let facts = |more: &str| {
+            let program = program(body, more);
+            let objects = interface(&program, "Sink").objects.clone().unwrap();
+            assert_eq!(objects.refused, None, "{body}");
+            (function_of(&program, "use").params[0].kept, objects.lent)
+        };
+        assert_eq!(facts(""), (!alone, None), "{body}");
+        let place = (!alone).then(|| format!("main.ts:{line}"));
+        assert_eq!(facts("use(strict, logger, []);"), (false, place), "{body}");
+    }
+}
+
+/// Issue #157: what is done with the property of an object known by an
+/// interface decides whether the trait gives it to change.
+#[test]
+fn properties_changed_through_an_interface_are_listed() {
+    for (code, changed) in [
+        (
+            "console.log(s.lines.length, s.name, s.lines[0], s.lines.join());",
+            vec![],
+        ),
+        ("s.lines.push(\"a\");", vec!["lines"]),
+        ("s.lines[0] = \"a\";", vec!["lines"]),
+        ("s.name += \"a\";", vec!["name"]),
+        ("s.lines = []; delete s.lines[0];", vec!["lines"]),
+        ("const l = s.lines; l.push(\"a\");", vec!["lines"]),
+        (
+            "const { lines, name } = s; lines.push(name);",
+            vec!["lines"],
+        ),
+        (
+            "s.lines.forEach((l, i, all) => all.push(l));",
+            vec!["lines"],
+        ),
+        ("[s.name] = [\"a\"];", vec!["name"]),
+    ] {
+        let text = format!("{SINKS}const s: Sink = new Memory(\"m\");\n{code}\n");
+        let program = read_main(&text);
+        let objects = interface(&program, "Sink").objects.clone().expect(code);
+        assert_eq!(objects.refused, None, "{code}");
+        assert_eq!(objects.changed, changed, "{code}");
+    }
+}
+
+/// Issue #157: an object in an `Rc` has one more name for each clone, and
+/// one behind a name of its class is another object. What would need both,
+/// or more than a trait can do, is refused with the place, never copied.
+#[test]
+fn objects_a_trait_cannot_stand_for_are_refused() {
+    const AGAIN: &str = "an object used again after it is handed over";
+    const HELD: &str = "an object something else holds";
+    const OTHER: &str = "a value of another type";
+    const USE: &str = "used other than through its members";
+    let logger = "class Logger { constructor(private sink: Sink) {} log(): void { this.sink.write(\"\"); } }\nfunction lend(s: Sink): void { s.write(\"x\"); }\n";
+    let from = SINKS.lines().count() + 2;
+    for (code, why) in [
+        // Handed over once, as the last thing done with the name.
+        (
+            "function f() { const m = new Memory(\"m\"); m.write(\"a\"); if (m.size() > 0) m.name = \"b\"; return new Logger(m); }\nf();",
+            None,
+        ),
+        (
+            "function make(n: string) { return n ? new Memory(n) : new Memory(\"-\"); }\nnew Logger(make(\"a\"));",
+            None,
+        ),
+        ("const m = new Memory(\"m\");\nnew Logger(m);", None),
+        // Lent as often as the program likes.
+        (
+            "const m = new Memory(\"m\");\nlend(m); lend(m);\nconsole.log(m.lines);",
+            None,
+        ),
+        (
+            "const list: Sink[] = [new Memory(\"a\"), new Strict()];\nlist.push(new Strict());\nfor (const s of list) s.write(\"a\");\nconsole.log(list.filter((s) => s.size() > 0).length, list[0] === list[1]);",
+            None,
+        ),
+        (
+            "let list: Sink[] | string | null = null;\nlist = \"none\";\nlist = [new Memory(\"a\")];\nconsole.log(list.length);",
+            None,
+        ),
+        (
+            "const m = new Memory(\"m\");\nnew Logger(m);\nconsole.log(m.lines);",
+            Some((2, AGAIN)),
+        ),
+        (
+            "const m = new Memory(\"m\");\nfor (let i = 0; i < 2; i++) new Logger(m);",
+            Some((2, AGAIN)),
+        ),
+        (
+            "const m = new Memory(\"m\");\nfunction f() { new Logger(m); }\nf();",
+            Some((2, AGAIN)),
+        ),
+        (
+            "const m = new Memory(\"m\");\nconst l = m.lines;\nnew Logger(m);\nl.push(\"a\");",
+            Some((3, AGAIN)),
+        ),
+        (
+            "const m = new Memory(\"m\");\nconst all = [m];\nnew Logger(m);\nall.pop();",
+            Some((3, AGAIN)),
+        ),
+        (
+            "let m = new Memory(\"m\");\nm = new Memory(\"n\");\nnew Logger(m);",
+            Some((3, AGAIN)),
+        ),
+        (
+            "function f(m: Memory) { return new Logger(m); }\nf(new Memory(\"m\"));",
+            Some((1, HELD)),
+        ),
+        (
+            "class Box { m = new Memory(\"m\"); l(): Logger { return new Logger(this.m); } }\nnew Box().l();",
+            Some((1, HELD)),
+        ),
+        (
+            "const all = [new Memory(\"m\")];\nfunction first() { return all[0]; }\nnew Logger(first());",
+            Some((3, HELD)),
+        ),
+        // More than one kind of value.
+        (
+            "new Logger(new Memory(\"m\"));\nconst s: Sink = { name: \"\", lines: [], write() {}, size: () => 0 };\nlend(s);",
+            Some((2, "an object literal of the same interface")),
+        ),
+        (
+            "new Logger(new Memory(\"m\"));\nconst all = [new Memory(\"n\")];\nconst sinks: Sink[] = all;\nsinks.pop();",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"n\"), new Strict()];\nfunction last(sinks: Sink[]) { return sinks[1].size(); }\nlast(all);",
+            Some((3, OTHER)),
+        ),
+        (
+            "new Logger(new Memory(\"m\"));\nlend(JSON.parse(\"{}\"));",
+            Some((2, OTHER)),
+        ),
+        (
+            "const s: Sink = new Memory(\"m\");\nObject.assign(s, { name: \"b\" });",
+            Some((2, USE)),
+        ),
+        (
+            "class Page { id = 7; name = \"\"; lines: string[] = []; write(l: string): void {} size() { return 0; } }\nconst s: Sink = new Page();\nfunction isPage(sink: Sink): sink is Page { return sink.name === \"\"; }\nif (isPage(s)) console.log(s.id);",
+            Some((4, USE)),
+        ),
+        (
+            "const sink = new Memory(\"m\");\nconst deps: { sink: Sink } = { sink };\ndeps.sink.write(\"a\");",
+            None,
+        ),
+        (
+            "const sink = new Memory(\"m\");\nconst deps: { sink: Sink } = { sink };\ndeps.sink.write(sink.name);",
+            Some((2, AGAIN)),
+        ),
+        (
+            "const s: Sink = new Memory(\"m\");\nconsole.log(s);",
+            Some((2, USE)),
+        ),
+        (
+            "const s: Sink = new Memory(\"m\");\nconsole.log(s instanceof Memory);",
+            Some((2, USE)),
+        ),
+        (
+            "const s: Sink = new Memory(\"m\");\nconst write = s.write;\nwrite(\"a\");",
+            Some((2, USE)),
+        ),
+        (
+            "const s: Sink = new Memory(\"m\");\nconst copy = { ...s };\ncopy.name = \"\";",
+            Some((2, USE)),
+        ),
+        (
+            "const s: Sink = new Memory(\"m\");\nconst named: { name: string } = s;\nnamed.name = \"\";",
+            Some((2, USE)),
+        ),
+        // In a type the library writes, and in `this`: no other type.
+        (
+            "const all: Record<string, Sink> = { a: new Memory(\"a\") };\nfor (const [k, s] of Object.entries(all)) s.write(k);\nfor (const s of Object.values(all)) s.write(\"\");",
+            None,
+        ),
+        (
+            "class Machine { constructor(public sink: Sink) {} run(): void { press(this); } }\nfunction press(m: Machine): void { m.sink.write(\"a\"); }\nnew Machine(new Memory(\"m\")).run();",
+            None,
+        ),
+        (
+            "new Logger(new Memory(\"m\"));\nconst all = { a: new Memory(\"a\") };\nconst sinks: Record<string, Sink> = all;\ndelete sinks.a;",
+            Some((3, OTHER)),
+        ),
+        // All of an object is read, private fields too.
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log(JSON.stringify(all));",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log(all);",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log({ all });",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log(...all);",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst copy = structuredClone(all); copy.pop();",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst any: any = all; any.pop();",
+            Some((2, USE)),
+        ),
+        (
+            "const l = new Logger(new Memory(\"m\"));\nconsole.log(l);",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconsole.log(all.length, Array.isArray(all), all.map((s) => s.name));",
+            None,
+        ),
+        (
+            "class Report { constructor(private sink: Sink) {} toJSON() { return { n: this.sink.size() }; } }\nconsole.log(JSON.stringify(new Report(new Memory(\"m\"))));",
+            None,
+        ),
+        // Given on by a spread or to a callback.
+        (
+            "const all = [new Memory(\"a\")];\nconst sinks: Sink[] = [...all, new Strict()]; sinks.pop();",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"a\")];\nall.forEach(lend);",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"a\")];\nconsole.log(all.map((s: Sink) => s.size()).length);",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"a\")];\nclass Group { constructor(...sinks: Sink[]) { sinks.pop(); } }\nnew Group(...all, new Strict());",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nall.forEach(console.log);",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nall.map((s: { name: string }) => s.name).join();",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst more: Sink[] = [...all, ...new Set<Sink>([new Strict()])];\nmore.forEach(lend);\nconst same = <T>(x: T): T => x;\nconsole.log(more.map(same).map((s: Sink) => s.size()).reduce((a, b) => Math.max(a, b), 0));",
+            None,
+        ),
+        // Classes and interfaces no trait is written for.
+        (
+            "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",
+            Some((2, "write() that is no method of Arrow")),
+        ),
+        (
+            "class Box<T> { name = \"\"; lines: string[] = []; v?: T; write(l: string): void {} size() { return 0; } }\nnew Logger(new Box<number>());",
+            Some((2, "a class with type parameters")),
+        ),
+        (
+            "interface Bag<T> { all(): T[] }\nclass Ints implements Bag<number> { all() { return [1]; } }\nconst b: Bag<number> = new Ints();\nb.all();",
+            Some((1, "an interface with type parameters")),
+        ),
+        (
+            "interface Bag { move(): Bag }\nclass Ints implements Bag { n = 0; move(): Bag { this.n += 1; return this; } }\nconst b: Bag = new Ints();\nb.move().move();",
+            Some((2, HELD)),
+        ),
+        (
+            "interface Bag { all?(): number[] }\nclass Ints implements Bag { all() { return [1]; } }\nconst b: Bag = new Ints();\nb.all?.();",
+            Some((1, "a method that may be missing")),
+        ),
+        (
+            "interface Bag extends Iterator<string> {}\nclass Ints { next(): IteratorResult<string> { return { done: true, value: \"\" }; } }\nconst b: Bag = new Ints();\nb.next();",
+            Some((1, "a method that may be missing")),
+        ),
+    ] {
+        let text = format!("{SINKS}{logger}{code}\n");
+        let program = read_main(&text);
+        let name = if code.starts_with("interface Bag") {
+            "Bag"
+        } else {
+            "Sink"
+        };
+        let i = interface(&program, name);
+        let refused = i
+            .objects
+            .as_ref()
+            .unwrap_or_else(|| panic!("no objects: {code}"))
+            .refused
+            .clone();
+        let expected = why.map(|(line, why)| (from + line, why));
+        assert_eq!(
+            refused,
+            expected.map(|(line, why)| format!("{why}, main.ts:{line}")),
+            "{code}"
+        );
+        assert_eq!(i.methods.is_empty(), why.is_some(), "{code}");
+        let construct = expected.map(|(line, why)| {
+            (
+                line as u32,
+                format!("object of a class as the interface {name}: {why}"),
+            )
+        });
+        let listed = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line, u.construct.clone()));
+        let listed: Vec<_> = listed.filter(|(_, c)| c.starts_with("object of")).collect();
+        assert_eq!(listed, Vec::from_iter(construct), "{code}");
+    }
+}
+
+/// Issue #157: an object that one part of the program knows by one
+/// interface and another by a second would need both traits.
+#[test]
+fn an_object_by_two_interfaces_refuses_both() {
+    let program = read_main(&format!(
+        "{SINKS}interface Numbered extends Sink {{ id: number }}
+class Page implements Numbered {{ id = 1; name = \"\"; lines: string[] = []; write(line: string): void {{}} size() {{ return 0; }} }}
+function lend(sink: Sink): void {{ sink.write(\"x\"); }}
+const page: Numbered = new Page();
+lend(page);
+"
+    ));
+    let line = SINKS.lines().count() + 5;
+    let refused = |name: &str| {
+        let objects = interface(&program, name).objects.clone().expect(name);
+        assert_eq!(objects.classes[0].name, "Page", "{name}");
+        objects.refused.expect(name)
+    };
+    assert_eq!(
+        refused("Numbered"),
+        format!("used other than through its members, main.ts:{line}")
+    );
+    assert_eq!(
+        refused("Sink"),
+        format!("a value of another type, main.ts:{line}")
+    );
+}
+
+/// Issue #157 with the review of PR #249: an object by its interface is an
+/// `Rc`, the same one for whoever gets it, so a change of what a function
+/// gives is lost only where that is a part of the object.
+#[test]
+fn only_parts_of_objects_by_an_interface_are_copies() {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    let before = "interface Sink { lines: string[]; write(line: string): void; rows(): string[]; fresh(): string[] }
+class Memory implements Sink { lines: string[] = []; private kept: string[] = []; write(line: string): void { this.lines.push(line); } rows(): string[] { return this.kept; } fresh(): string[] { return [...this.kept]; } }
+class Hub { private sinks: Sink[] = [new Memory()]; all(): Sink[] { return this.sinks; } first(): Sink { return this.sinks[0]!; } }
+const shared: Sink = new Memory();
+const hub = new Hub();
+function getShared(): Sink { return shared; }
+function lines(): string[] { return getShared().lines; }
+function getHub(): Hub { return hub; }
+function end(sink: Sink): void { sink.write(\"end\"); }
+";
+    let none = || (vec![], vec![]);
+    for (more, (want, changes)) in [
+        // The object itself, by its functions, its properties and names.
+        (
+            "getShared().write(\"a\");\ngetShared().lines.push(\"b\");\n",
+            none(),
+        ),
+        (
+            "hub.first().write(\"a\");\ngetHub().first().write(\"b\");\nend(hub.first());\n",
+            none(),
+        ),
+        (
+            "for (const s of hub.all()) s.write(\"a\");\nhub.all()[0]!.lines.push(\"b\");\nhub.all().forEach(end);\n",
+            none(),
+        ),
+        (
+            "function main() { const s = getShared(); s.write(\"a\"); s.lines.push(\"b\"); }\nmain();\n",
+            none(),
+        ),
+        (
+            "const again = getShared();\nagain.write(\"a\");\nconsole.log(shared.lines.length);\n",
+            none(),
+        ),
+        // Only read, or made anew.
+        (
+            "console.log(lines().length, getShared().rows().length);\ngetShared().fresh().push(\"a\");\n",
+            none(),
+        ),
+        // The array of the objects, and a part of one.
+        (
+            "hub.all().push(new Memory());\n",
+            (vec![(3, LOST)], vec![(10, "all", vec![], true, false)]),
+        ),
+        (
+            "lines().push(\"a\");\n",
+            (
+                vec![(7, LOST)],
+                vec![(10, "lines", vec!["shared"], false, false)],
+            ),
+        ),
+        (
+            "getShared().rows().push(\"a\");\n",
+            (vec![(1, LOST)], vec![(10, "rows", vec![], true, true)]),
+        ),
+    ] {
+        let program = read_main(&format!("{before}{more}"));
+        let sinks = interface(&program, "Sink").objects.as_ref().expect(more);
+        assert_eq!(sinks.refused, None, "{more}");
+        assert_eq!(listed(&program), want, "{more}");
+        let found = program.copy_changes.iter().map(|c| {
+            let values = c.values.iter().map(|v| v.name.as_str()).collect();
+            (c.line, c.from.as_str(), values, c.of_object, c.by_interface)
+        });
+        assert_eq!(Vec::from_iter(found), changes, "{more}");
+    }
+    // Beside another type, which is a copy.
+    let either = "interface Sink { kind: \"sink\"; write(line: string): void }
+interface Row { kind: \"row\"; n: number }
+class Memory implements Sink { kind: \"sink\" = \"sink\"; lines: string[] = []; write(line: string): void { this.lines.push(line); } }
+const row: Row = { kind: \"row\", n: 1 };
+const sink: Sink = new Memory();
+function pick(a: boolean): Sink | Row { return a ? sink : row; }
+";
+    let program = read_main(&format!(
+        "{either}function main(): void {{
+  const got = pick(false);
+  if (got.kind === \"row\") got.n = 5;
+  console.log(row.n);
+}}
+main();
+"
+    ));
+    let sinks = interface(&program, "Sink").objects.as_ref().unwrap();
+    assert_eq!(sinks.refused, None);
+    assert_eq!(listed(&program), [(6, LOST)]);
+    let found: Vec<_> = (program.copy_changes.iter())
+        .map(|c| (c.line, c.from.as_str(), c.by_interface))
+        .collect();
+    assert_eq!(found, [(9, "pick", false)]);
+    let program = read_main(&format!(
+        "{either}const got = pick(false);
+if (got.kind === \"row\") got.n = 5;
+console.log(row.n);
+"
+    ));
+    const SECOND: &str = "second top-level name for an object that changes";
+    let lines = listed(&program);
+    assert!(lines.contains(&(7, SECOND)), "{lines:?}");
+    // What the prompt says: a trait shows no field to change.
+    let program = read_main(&format!(
+        "{before}function main(): void {{\n  getShared().write(\"a\");\n  getShared().rows().push(\"b\");\n}}\nmain();\n"
+    ));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let told: Vec<_> = (skeleton.slots.iter())
+        .filter(|s| !s.hints.is_empty())
+        .map(|s| (s.id.as_str(), s.hints.join(" ")))
+        .collect();
+    assert_eq!(
+        told,
+        [(
+            "main_ts::main",
+            "`rows` gives a copy here (line 12); in the original the change stays in the object `rows` is asked of. Change it in its place (a method of that object's trait that takes the changed value), not in what `rows` gives.".to_string()
+        )]
+    );
+}
+
+/// Issue #157: where only one of two classes gives a part of its object, the
+/// prompt cannot say that a change stays there.
+#[test]
+fn a_copy_that_only_one_class_gives_is_listed_without_a_hint() {
+    let program = read_main(
+        "interface Rows { rows(): string[] }
+class Kept implements Rows { private kept: string[] = []; rows(): string[] { return this.kept; } }
+class Fresh implements Rows { rows(): string[] { return []; } }
+const all: Rows[] = [new Kept(), new Fresh()];
+for (const one of all) one.rows().push(\"a\");
+",
+    );
+    let lost = "returned top-level value or field that the caller changes";
+    assert_eq!(listed(&program), [(1, lost)]);
+    assert_eq!(program.copy_changes, []);
+}
+
+/// Review of PR #273: a constant that holds objects by their interface is
+/// computed once, also where the library writes its type. Each reading would
+/// make new objects otherwise, and what was done to them would be lost.
+#[test]
+fn constants_with_objects_in_a_library_type_are_computed_once() {
+    for (table, in_order) in [
+        (
+            "table: Record<string, Sink> = { a: new Memory(\"a\") }",
+            true,
+        ),
+        (
+            "table: Partial<Record<\"a\" | \"b\", Sink>> = { a: new Memory(\"a\") }",
+            true,
+        ),
+        (
+            "table: Readonly<{ a: Sink }> = { a: new Memory(\"a\") }",
+            true,
+        ),
+        (
+            "table: Record<string, Sink[]> = { a: [new Memory(\"a\")] }",
+            true,
+        ),
+        (
+            "table: { [name: string]: Sink } = { a: new Memory(\"a\") }",
+            true,
+        ),
+        ("table: Record<string, number> = { a: 1 }", false),
+    ] {
+        let program = read_main(&format!(
+            "{SINKS}const {table};\nfunction pick() {{ return table[\"a\"]; }}\nconsole.log(pick() === undefined);\n"
+        ));
+        let found = constants(&program).into_iter().find(|c| c.0 == "table");
+        assert_eq!(found.expect(table).3, in_order, "{table}");
+    }
+}
+
+/// Review of PR #273: a generic type that names itself with other arguments
+/// has no end when it is written out, with and without an interface that
+/// stands for objects.
+#[test]
+fn types_that_name_themselves_with_other_arguments_have_an_end() {
+    for (code, in_order) in [
+        (
+            "type Maybe<T> = { value: T | null; map: <U>(f: (v: T) => U) => Maybe<U> };
+function wrap<T>(value: T | null): Maybe<T> {
+  return { value, map: (f) => wrap(value === null ? null : f(value)) };
+}
+const first = wrap(\"3\");
+console.log(first.map((s) => s.length).value);
+",
+            false,
+        ),
+        (
+            "class Box<T> { constructor(readonly v: T) {} map = <U>(f: (v: T) => U): Box<U> => new Box(f(this.v)); }
+const first = new Box(\"3\");
+console.log(first.map((s) => s.length).v);
+",
+            false,
+        ),
+        (
+            "interface Nest<T> { value: T; deeper?: Nest<Nest<T>> }
+const first: Nest<number> = { value: 1 };
+console.log(first.value);
+",
+            false,
+        ),
+        (
+            "interface Nest<T> { value: T; deeper?: Nest<Nest<T>> }
+const first: Nest<Sink> = { value: new Memory(\"m\") };
+first.value.write(\"a\");
+",
+            true,
+        ),
+        // One declaration written out ten times beside each other.
+        (
+            "const one = <T>(v: T) => ({ v });
+const first = [
+  one(1), one(\"2\"), one([3]), one([\"4\"]), one([[5]]), one([[\"6\"]]), one(true), one([true]), one([[true]]),
+  one<Sink>(new Memory(\"m\")),
+] as const;
+first[9].v.write(\"a\");
+",
+            true,
+        ),
+    ] {
+        let program = read_main(&format!("{SINKS}{code}"));
+        let found = constants(&program).into_iter().find(|c| c.0 == "first");
+        assert_eq!(found.expect(code).3, in_order, "{code}");
+    }
+}
+
+/// Review of PR #273: what a function gives is looked up once, however many
+/// functions give it on and however many `return` each has.
+#[test]
+fn objects_that_many_functions_give_on_are_followed_once() {
+    let mut code = SINKS.to_string();
+    for i in 0..12 {
+        let next = format!("return make{}(n);", i + 1);
+        let all = (0..6).map(|k| format!("if (n === {k}) {next} "));
+        let all: String = all.collect();
+        code += &format!("function make{i}(n: number): Memory {{ {all}{next} }}\n");
+    }
+    code += "function make12(n: number): Memory { return new Memory(String(n)); }\nconst s: Sink = make0(1);\ns.write(\"a\");\n";
+    let program = read_main(&code);
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    assert_eq!(objects.refused, None);
+    // One that gives what it gave itself.
+    let text = code.replace(
+        "return new Memory(String(n));",
+        "return n > 9 ? make0(n) : new Memory(\"\");",
+    );
+    let program = read_main(&text);
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    let line = SINKS.lines().count() + 14;
+    let held = format!("an object something else holds, main.ts:{line}");
+    assert_eq!(objects.refused, Some(held));
+}
+
+/// Review of PR #273: a callback that runs at once uses the object while the
+/// function does, so a borrow is enough; any other keeps it.
+#[test]
+fn callbacks_that_run_at_once_borrow_their_object() {
+    for (body, kept) in [
+        ("return items.map((i) => sink.size() + i.length);", false),
+        (
+            "items.forEach((i) => { if (items.some((j) => j !== i)) sink.write(i); });",
+            false,
+        ),
+        (
+            "items.filter((i) => items.some((j) => sink.size() > j.length + i.length));",
+            false,
+        ),
+        ("items.forEach(async (i) => sink.write(i));", true),
+        ("return items.map((i) => () => sink.write(i));", true),
+        ("const later = () => sink.size(); return later;", true),
+    ] {
+        let program = read_main(&format!(
+            "{SINKS}function use(sink: Sink, items: string[]) {{ {body} }}
+const strict = new Strict();
+use(strict, []);
+use(strict, []);
+"
+        ));
+        let objects = interface(&program, "Sink").objects.clone().expect(body);
+        let line = SINKS.lines().count() + 3;
+        let refused = format!("an object used again after it is handed over, main.ts:{line}");
+        assert_eq!(objects.refused, kept.then_some(refused), "{body}");
+    }
+}
+
+/// Issue #157: an interface with functions stays an object with functions
+/// in it where no object of a class goes to it.
+#[test]
+fn interfaces_without_objects_of_classes_stay_as_they_are() {
+    let program = read_main(
+        "interface Op { name: string; run(n: number): number }
+class Unused implements Op { name = \"\"; run(n: number): number { return n; } }
+interface Point { x: number }
+class Dot { x = 1; }
+const ops: Op[] = [{ name: \"inc\", run: (n) => n + 1 }];
+function use(op: Op, at: Point): number { return op.run(at.x); }
+console.log(ops.map((op) => use(op, new Dot())));
+",
+    );
+    for name in ["Op", "Point"] {
+        let i = interface(&program, name);
+        assert!(i.objects.is_none() && i.methods.is_empty(), "{i:?}");
+    }
+    let fields: Vec<&str> = (interface(&program, "Op").fields.iter())
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(fields, ["name", "run"]);
+    assert!(!function_of(&program, "use").params[0].kept);
+    let constructs: Vec<&str> = (program.unsupported.iter())
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert_eq!(constructs, ["interface member other than a property"]);
 }

@@ -4107,6 +4107,416 @@ fn accessors_and_static_fields_are_written() {
     assert_eq!(uses("c.ts"), ["use crate::a::{Tray};"]);
 }
 
+/// A method or function of the intermediate representation: `params` as
+/// (name, type, more), `more` replacing what it names.
+fn ir_method(
+    name: &str,
+    params: Vec<(&str, serde_json::Value, serde_json::Value)>,
+    returns: &str,
+    more: serde_json::Value,
+) -> serde_json::Value {
+    let params = params.into_iter().map(|(name, ty, more)| {
+        let mut p = serde_json::json!({"name": name, "ty": ty, "optional": false, "rest": false,
+            "default": null, "pattern": null, "mutated": false});
+        p.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        p
+    });
+    let params: Vec<serde_json::Value> = params.collect();
+    let mut m = serde_json::json!({
+        "function": {"name": name, "exported": false, "type_params": [], "params": params,
+            "returns": ir_kind(returns), "generator": false, "is_async": false, "arrow": false,
+            "throws": more["throws"] == true, "snippet": ir_snippet(2)},
+        "is_static": false, "private": false, "mutates_this": more["mutates_this"] == true,
+    });
+    if !more["returns"].is_null() {
+        m["function"]["returns"] = more["returns"].clone();
+    }
+    for key in ["accessor", "returns_this"] {
+        if !more[key].is_null() {
+            m[key] = more[key].clone();
+        }
+    }
+    m
+}
+
+/// Issue #157: the class's own method stays as it is, and its `impl` of
+/// the trait makes up for the parameters it leaves out, the value nobody
+/// asks for and the error it cannot throw. What cannot be made up for
+/// refuses the interface, and with it what names it.
+#[test]
+fn a_class_does_what_the_trait_asks_or_the_interface_is_refused() {
+    let none = || serde_json::json!({});
+    let kind = |k: &str| ir_kind(k);
+    let row = || ir_array(ir_kind("string"));
+    let optional = || serde_json::json!({"optional": true});
+    let mutated = || serde_json::json!({"mutated": true});
+    let throws = || serde_json::json!({"throws": true});
+    // (the interface's method, the class's, the body or the reason)
+    let cases = [
+        (
+            ir_method(
+                "go",
+                vec![("a", kind("string"), none()), ("b", kind("number"), none())],
+                "void",
+                none(),
+            ),
+            ir_method("go", vec![("x", kind("string"), none())], "void", none()),
+            Ok("fn go(&self, a: &str, b: f64) {\n        Job::go(self, a)\n    }"),
+        ),
+        (
+            ir_method("go", vec![], "void", none()),
+            ir_method(
+                "go",
+                vec![("x", kind("string"), optional())],
+                "number",
+                none(),
+            ),
+            Ok("fn go(&self) {\n        Job::go(self, None);\n    }"),
+        ),
+        (
+            ir_method(
+                "go",
+                vec![("a", kind("string"), none())],
+                "number",
+                throws(),
+            ),
+            ir_method(
+                "go",
+                vec![("a", kind("string"), optional())],
+                "number",
+                none(),
+            ),
+            Ok(
+                "fn go(&self, a: &str) -> Result<f64, Exception> {\n        Ok(Job::go(self, Some(a)))\n    }",
+            ),
+        ),
+        (
+            ir_method("go", vec![("a", row(), mutated())], "void", throws()),
+            ir_method("go", vec![("a", row(), none())], "string", throws()),
+            Ok(
+                "fn go(&self, a: &mut Vec<String>) -> Result<(), Exception> {\n        Job::go(self, a).map(|_| ())\n    }",
+            ),
+        ),
+        (
+            ir_method(
+                "new",
+                vec![],
+                "number",
+                serde_json::json!({"mutates_this": true}),
+            ),
+            ir_method("new", vec![], "number", none()),
+            Ok("fn new(&mut self) -> f64 {\n        Job::new2(self)\n    }"),
+        ),
+        (
+            ir_method("go", vec![("a", kind("string"), none())], "void", none()),
+            ir_method("go", vec![("a", kind("number"), none())], "void", none()),
+            Err(
+                "클래스 Job: 메서드 go: 매개변수 a: 클래스의 타입 f64이(가) interface의 &str과(와) 다름",
+            ),
+        ),
+        (
+            ir_method("go", vec![], "void", none()),
+            ir_method("go", vec![("a", kind("number"), none())], "void", none()),
+            Err("클래스 Job: 메서드 go: interface에 없는 매개변수 a"),
+        ),
+        (
+            ir_method("go", vec![], "number", none()),
+            ir_method("go", vec![], "string", none()),
+            Err(
+                "클래스 Job: 메서드 go: 클래스의 반환 타입 String이(가) interface의 f64과(와) 다름",
+            ),
+        ),
+        (
+            // `go(): this` gives the class's object, `&mut Job` in Rust.
+            ir_method(
+                "go",
+                vec![],
+                "void",
+                serde_json::json!({"mutates_this": true, "returns": ir_named("a.ts", "Step")}),
+            ),
+            ir_method(
+                "go",
+                vec![],
+                "void",
+                serde_json::json!({"mutates_this": true, "returns_this": true, "returns": ir_named("a.ts", "Job")}),
+            ),
+            Err("클래스 Job: 메서드 go: 객체의 일부를 돌려주는 메서드"),
+        ),
+        (
+            ir_method("go", vec![("a", kind("unknown"), none())], "void", none()),
+            ir_method("go", vec![("a", kind("unknown"), none())], "void", none()),
+            Err("메서드 go: 타입이 unknown/any인 매개변수"),
+        ),
+        (
+            ir_method("go", vec![("a", kind("bigint"), none())], "void", none()),
+            ir_method("go", vec![], "void", none()),
+            Err("메서드 go: 매개변수 a: bigint"),
+        ),
+    ];
+    for (asked, own, expected) in cases {
+        let mut step = ir_interface("Step", 1, vec![]);
+        step["methods"] = serde_json::json!([asked]);
+        step["objects"] = serde_json::json!({
+            "classes": [{"name": "Job", "file": "a.ts"}], "changed": []});
+        let mut job = ir_class("Job", 2, vec![]);
+        job["methods"] = serde_json::json!([own]);
+        let holder = ir_interface("Plan", 3, vec![ir_field("step", ir_named("a.ts", "Step"))]);
+        let s = generate(
+            &ir_program("typescript", "a.ts", vec![step, job, holder]),
+            "demo",
+        );
+        let header = &s.modules[0].header;
+        match expected {
+            Ok(body) => {
+                assert!(header.contains(body), "{body}\n{header}");
+                assert!(header.contains("impl Step for Job {"), "{header}");
+                assert_eq!(s.notes, Vec::<String>::new());
+            }
+            Err(reason) => {
+                let reasons = reasons(&s);
+                assert_eq!(reasons["Step"], format!("interface Step: {reason}"));
+                assert_eq!(
+                    reasons["Plan"],
+                    format!("필드 step: interface Step: {reason}")
+                );
+                assert!(
+                    !header.contains("Step") && !header.contains("Plan"),
+                    "{header}"
+                );
+                assert!(
+                    header.contains("pub struct Job"),
+                    "the class stays: {header}"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #157: a `RefCell` borrowed for a whole call stops the program at
+/// the next borrow, so an interface that would need that is refused. Where
+/// nothing changes the objects there is no `RefCell`.
+#[test]
+fn a_shared_object_is_not_borrowed_while_other_code_runs() {
+    for mutates in [true, false] {
+        let method = ir_method(
+            "go",
+            vec![],
+            "void",
+            serde_json::json!({"mutates_this": mutates}),
+        );
+        let mut step = ir_interface("Step", 1, vec![]);
+        step["methods"] = serde_json::json!([method]);
+        step["objects"] = serde_json::json!({
+            "classes": [{"name": "Job", "file": "a.ts"}], "changed": [], "lent": "a.ts:9"});
+        let mut job = ir_class("Job", 2, vec![]);
+        job["methods"] = serde_json::json!([method]);
+        let used = ir_function("run", 3, ir_named("a.ts", "Step"));
+        let s = generate(
+            &ir_program("typescript", "a.ts", vec![step, job, used]),
+            "demo",
+        );
+        let signature = s.slots.last().unwrap().signature.as_deref();
+        if mutates {
+            assert_eq!(signature, None);
+            assert_eq!(
+                reasons(&s)["Step"],
+                "interface Step: 다른 이름도 가진 객체를 부르는 동안 내내 빌려주는 자리가 있음(a.ts:9)"
+            );
+        } else {
+            assert_eq!(signature, Some("pub fn run(a: &dyn Step)"));
+            assert_eq!(s.notes, Vec::<String>::new());
+        }
+    }
+}
+
+/// Issues #157 and #189: no JSON text gives an object of a trait. Its
+/// methods are not among its fields, which alone would pass.
+#[test]
+fn json_does_not_give_an_object_of_a_trait() {
+    for is_trait in [true, false] {
+        let mut step = ir_interface("Step", 1, vec![]);
+        let mut job = ir_class("Job", 2, vec![]);
+        if is_trait {
+            let method = ir_method("go", vec![], "void", serde_json::json!({}));
+            step["methods"] = serde_json::json!([method]);
+            step["objects"] = serde_json::json!({
+                "classes": [{"name": "Job", "file": "a.ts"}], "changed": []});
+            job["methods"] = serde_json::json!([method]);
+        } else {
+            step["fields"] = serde_json::json!([ir_field("id", ir_kind("number"))]);
+        }
+        let plan = ir_interface("Plan", 3, vec![ir_field("step", ir_named("a.ts", "Step"))]);
+        let row = ir_interface("Row", 4, vec![ir_field("id", ir_kind("number"))]);
+        let mut program = ir_program("typescript", "a.ts", vec![step, job, plan, row]);
+        program.json_reads = ["Step", "Plan", "Row"]
+            .map(|name| crate::ir::JsonRead {
+                file: "a.ts".to_string(),
+                line: 9,
+                ty: serde_json::from_value(ir_named("a.ts", name)).unwrap(),
+                keys_unseen: false,
+            })
+            .to_vec();
+        let s = generate(&program, "demo");
+        let header = &s.modules[0].header;
+        let read: Vec<&str> = s.json_reads.whole.iter().map(String::as_str).collect();
+        if is_trait {
+            assert_eq!(read, ["Row"]);
+            assert!(header.contains("impl Step for Job {"), "{header}");
+        } else {
+            assert_eq!(read, ["Plan", "Row", "Step"]);
+        }
+        assert_eq!(
+            header.matches("serde::Deserialize").count(),
+            read.len(),
+            "{header}"
+        );
+    }
+}
+
+/// Issue #157: a property of the interface is the class's field, given by
+/// value when nothing can be changed in it, to change when the program
+/// does; or a getter that only reads.
+#[test]
+fn a_property_of_a_trait_is_a_field_or_a_getter() {
+    let field = |name: &str, ty: serde_json::Value| {
+        let mut field = ir_field(name, ty);
+        field["is_static"] = false.into();
+        field["private"] = false.into();
+        field["initializer"] = serde_json::Value::Null;
+        field
+    };
+    let list = || ir_array(ir_kind("string"));
+    let getter = |returns: &str, more: &str| {
+        let mut more: serde_json::Value = serde_json::from_str(more).unwrap();
+        more["accessor"] = "get".into();
+        ir_method("v", vec![], returns, more)
+    };
+    let next = || ir_or_null("Job");
+    // (the property, the changed ones, the class's fields and methods, the
+    // code or the reason)
+    type Members = Vec<serde_json::Value>;
+    type Case<'a> = (
+        serde_json::Value,
+        &'a [&'a str],
+        (Members, Members),
+        Result<&'a str, &'a str>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            ir_kind("number"),
+            &[],
+            (vec![field("v", ir_kind("number"))], vec![]),
+            Ok("impl Step for Job {\n    fn v(&self) -> f64 {\n        self.v\n    }\n}"),
+        ),
+        (
+            ir_or_null_kind("string"),
+            &[],
+            (
+                vec![
+                    field("w", ir_kind("number")),
+                    field("v", ir_or_null_kind("string")),
+                ],
+                vec![],
+            ),
+            Ok("    fn v(&self) -> Option<String> {\n        self.v.clone()\n    }\n}"),
+        ),
+        (
+            list(),
+            &["v"],
+            (vec![field("v", list())], vec![]),
+            Ok(
+                "    fn v(&self) -> &Vec<String> {\n        &self.v\n    }\n    fn v_mut(&mut self) -> &mut Vec<String> {\n        &mut self.v\n    }\n}",
+            ),
+        ),
+        (
+            ir_kind("string"),
+            &[],
+            (vec![], vec![getter("string", "{}")]),
+            Ok("    fn v(&self) -> String {\n        Job::v(self)\n    }\n}"),
+        ),
+        (
+            ir_kind("string"),
+            &[],
+            (vec![], vec![getter("string", r#"{"throws": true}"#)]),
+            Err("값을 바꾸거나 던지거나 객체를 주는 getter"),
+        ),
+        (
+            ir_kind("string"),
+            &["v"],
+            (vec![], vec![getter("string", "{}")]),
+            Err("값을 바꾸거나 던지거나 객체를 주는 getter"),
+        ),
+        (
+            ir_kind("string"),
+            &[],
+            (vec![field("v", ir_kind("number"))], vec![]),
+            Err("클래스의 타입 f64이(가) interface의 String과(와) 다름"),
+        ),
+        (
+            next(),
+            &[],
+            (vec![field("v", next())], vec![]),
+            Err("클래스 자신에 닿는 타입"),
+        ),
+        (
+            ir_kind("string"),
+            &[],
+            (vec![], vec![]),
+            Err("클래스에 없음"),
+        ),
+    ];
+    for (ty, changed, (fields, methods), expected) in cases {
+        let mut step = ir_interface("Step", 1, vec![ir_field("v", ty)]);
+        step["objects"] = serde_json::json!({
+            "classes": [{"name": "Job", "file": "a.ts"}], "changed": changed});
+        let mut job = ir_class("Job", 2, fields);
+        job["methods"] = methods.into();
+        let used = ir_function("run", 3, ir_named("a.ts", "Step"));
+        let s = generate(
+            &ir_program("typescript", "a.ts", vec![step, job, used]),
+            "demo",
+        );
+        let header = &s.modules[0].header;
+        match expected {
+            Ok(code) => {
+                assert!(header.contains(code), "{code}\n{header}");
+                let value = if changed.is_empty() {
+                    "`Rc<dyn Step>`, made with `Rc::new(object)`"
+                } else {
+                    "`Rc<std::cell::RefCell<dyn Step>>`"
+                };
+                assert!(header.contains(value), "{value}\n{header}");
+                assert_eq!(
+                    header.contains("Compute its arguments in a `let` before"),
+                    !changed.is_empty(),
+                    "{header}"
+                );
+                assert_eq!(
+                    s.slots.last().unwrap().signature.as_deref(),
+                    Some("pub fn run(a: &dyn Step)")
+                );
+            }
+            Err(reason) => {
+                let expected = format!("interface Step: 클래스 Job: 필드 v: {reason}");
+                assert!(
+                    s.notes.iter().any(|n| n.ends_with(&expected)),
+                    "{expected}\n{:?}",
+                    s.notes
+                );
+                assert!(!header.contains("trait Step"), "{header}");
+                assert_eq!(s.slots.last().unwrap().signature, None);
+            }
+        }
+    }
+}
+
+/// `kind` or `null`.
+fn ir_or_null_kind(kind: &str) -> serde_json::Value {
+    ir_union(vec![ir_kind(kind), ir_kind("null")])
+}
+
 /// Review of PR #122: an alias that names itself, straight or through
 /// other aliases (Python: `A: TypeAlias = "A"`), has no type at its end.
 /// The rules followed it until the stack ran out; now each alias on the

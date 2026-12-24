@@ -21,6 +21,7 @@ use crate::text::{cut, escape_controls};
 
 mod circles;
 mod refused;
+mod traits;
 mod unused;
 #[cfg(test)]
 pub(super) use circles::OWNED_NOTE;
@@ -54,6 +55,13 @@ pub enum RTy {
     /// An anonymous function type: argument types (already in argument
     /// form) and the owned return type.
     Fn(Vec<String>, String),
+    /// An object of a class by an interface (`types/traits.rs`): `Rc<dyn
+    /// Sink>`, with a `RefCell` when using it by the interface may change
+    /// it.
+    Trait {
+        path: String,
+        mutable: bool,
+    },
     Regex,
     Json,
     Exception,
@@ -105,6 +113,11 @@ impl RTy {
             RTy::Tuple(ts) => tuple(ts.iter().map(RTy::owned)),
             RTy::Named { path, .. } => path.clone(),
             RTy::Fn(args, ret) => format!("Rc<dyn Fn({}){}>", args.join(", "), arrow(ret)),
+            RTy::Trait {
+                path,
+                mutable: false,
+            } => format!("Rc<dyn {path}>"),
+            RTy::Trait { path, .. } => format!("Rc<std::cell::RefCell<dyn {path}>>"),
             RTy::Regex => "regex::Regex".into(),
             RTy::Json => "serde_json::Value".into(),
             RTy::Exception => "Exception".into(),
@@ -125,6 +138,8 @@ impl RTy {
             RTy::Option(t, _) => format!("Option<{}>", t.param(mutated)),
             RTy::Boxed(t) => t.param(mutated),
             RTy::Fn(args, ret) => format!("&dyn Fn({}){}", args.join(", "), arrow(ret)),
+            RTy::Trait { path, mutable } if mutated && *mutable => format!("&mut dyn {path}"),
+            RTy::Trait { path, .. } => format!("&dyn {path}"),
             other if mutated => format!("&mut {}", other.owned()),
             other => format!("&{}", other.owned()),
         }
@@ -133,7 +148,7 @@ impl RTy {
     /// The form inside a function type: like a parameter, never `&mut`.
     pub fn fn_arg(&self) -> String {
         match self {
-            RTy::Fn(..) => format!("&{}", self.owned()),
+            RTy::Fn(..) | RTy::Trait { .. } => format!("&{}", self.owned()),
             other => other.param(false),
         }
     }
@@ -150,7 +165,11 @@ impl RTy {
     /// Debug, PartialEq and Serialize can be derived for it.
     pub fn is_plain(&self) -> bool {
         match self {
-            RTy::Fn(..) | RTy::Regex | RTy::Exception | RTy::DefaultDict(..) => false,
+            RTy::Fn(..)
+            | RTy::Trait { .. }
+            | RTy::Regex
+            | RTy::Exception
+            | RTy::DefaultDict(..) => false,
             RTy::Named { plain, args, .. } => *plain && args.iter().all(RTy::is_plain),
             RTy::Runtime { plain, .. } => *plain,
             RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) | RTy::Boxed(t) => t.is_plain(),
@@ -195,6 +214,8 @@ pub enum DeclKind {
     /// A union of string literals: a `Copy` enum with `as_str`.
     LiteralEnum(Vec<String>),
     Struct,
+    /// An interface that stands for objects of classes.
+    Trait,
     /// A union of object types told apart by a literal field.
     Tagged,
     Alias,
@@ -765,8 +786,9 @@ impl<'p> Types<'p> {
     /// Declares every interface, class and alias (in program order), again
     /// without the refused ones when one of them left something behind
     /// ([`Types::refused_to_take_back`]), with a use for every type
-    /// parameter ([`Types::close_unused_params`]), then puts a `Box` where
-    /// one would hold itself by value ([`Types::close_circles`]).
+    /// parameter ([`Types::close_unused_params`]) and the traits
+    /// ([`Types::close_traits`]), then puts a `Box` where one would hold
+    /// itself by value ([`Types::close_circles`]).
     pub fn declare_all(&mut self) {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
@@ -780,8 +802,9 @@ impl<'p> Types<'p> {
             for key in &ordered {
                 let _ = self.resolve(&key.0, &key.1);
             }
-            let unused = self.close_unused_params();
-            let Some(refused) = self.refused_to_take_back(unused) else {
+            let mut written = self.close_unused_params();
+            written.extend(self.close_traits());
+            let Some(refused) = self.refused_to_take_back(written) else {
                 break;
             };
             self.start_over(refused);
@@ -1085,6 +1108,20 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 DeclKind::Struct,
                 Err("Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다".into()),
             ),
+            Item::Interface(ir::Interface {
+                name,
+                objects: Some(objects),
+                ..
+            }) if objects.refused.is_some() => (
+                DeclKind::Trait,
+                Err(format!(
+                    "interface {name}: 클래스의 객체를 담지만 규칙으로 옮길 수 없는 쓰임이 있음({})",
+                    objects.refused.as_deref().unwrap_or_default()
+                )),
+            ),
+            Item::Interface(i) if i.objects.is_some() => {
+                (DeclKind::Trait, traits::value_type(i, rust_name.clone()))
+            }
             Item::Interface(i) => {
                 let fields = i
                     .fields
@@ -1380,7 +1417,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 Type::Named { name, file, args } if args.is_empty() => {
                     let item = self.t().items.get(&(file.as_str(), name.as_str())).copied();
                     match item {
-                        Some((_, Item::Interface(i))) if i.type_params.is_empty() => &i.fields,
+                        Some((_, Item::Interface(i)))
+                            if i.type_params.is_empty() && i.objects.is_none() =>
+                        {
+                            &i.fields
+                        }
                         Some((file, Item::TypeAlias(a))) if a.type_params.is_empty() => {
                             let circle = |name: &str| format!("자기 자신을 가리키는 별칭 {name}");
                             match self.alias_end((file, a.name.as_str()), a) {
@@ -2126,6 +2167,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                         plain,
                         hashable: hashable && keys,
                         class,
+                    },
+                    RTy::Trait { mutable, .. } => RTy::Trait {
+                        path: self.path_from(&declared, module, ""),
+                        mutable,
                     },
                     other => other,
                 }

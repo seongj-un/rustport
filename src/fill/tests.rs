@@ -561,6 +561,59 @@ fn a_slot_with_a_refused_name_is_told_the_name_to_write() {
     assert!(prompt::refused_names("extern := 1", "Go").is_some());
 }
 
+/// Issue #157: the crate has the trait of an interface and the `impl` for
+/// each class, which call the class's own methods; those are the model's to
+/// write, and the `impl` is not.
+#[test]
+fn a_class_behind_a_trait_is_filled_by_its_own_methods() {
+    let method = serde_json::json!({
+        "function": {"name": "go", "exported": false, "type_params": [], "params": [],
+            "returns": {"kind": "void"}, "generator": false, "is_async": false, "arrow": false,
+            "throws": false,
+            "snippet": {"span": {"line": 2, "column": 1, "end_line": 2}, "source": "go(): void { this.n += 1; }"}},
+        "is_static": false, "private": false, "mutates_this": true,
+    });
+    let snippet = |line: u32| serde_json::json!({"span": {"line": line, "column": 1, "end_line": line}, "source": "-"});
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "typescript", "frontend": "test", "unsupported": [],
+        "modules": [{"file": "a.ts", "imports": [], "statements": [], "items": [
+            {"item": "interface", "name": "Step", "exported": true, "type_params": [], "fields": [],
+             "methods": [method], "objects": {"classes": [{"name": "Job", "file": "a.ts"}], "changed": []},
+             "snippet": snippet(1)},
+            {"item": "class", "name": "Job", "exported": true, "type_params": [], "extends": null,
+             "error_chain": [], "constructor": null, "methods": [method],
+             "fields": [{"name": "n", "ty": {"kind": "number"}, "optional": false, "readonly": false,
+                "is_static": false, "private": false, "initializer": "0"}],
+             "snippet": snippet(2)},
+        ]}],
+    });
+    let program = crate::ir::Program::from_json(&program.to_string()).unwrap();
+    let s = crate::skeleton::generate(&program, "demo");
+    let wanted = std::collections::BTreeSet::from(["a::Job::go".to_string()]);
+    let ask = accept::Ask {
+        skeleton: &s,
+        default_module: Some("a"),
+        wanted: &wanted,
+        require_all: true,
+    };
+    let own = "impl Job {\n    pub fn go(&mut self) {\n        self.n += 1.0;\n    }\n}\n";
+    let answer = accept::read(&ask, &format!("```rust\n{own}```\n"));
+    let problems: Vec<&str> = answer.problems.iter().map(|p| p.message.as_str()).collect();
+    assert_eq!(problems, Vec::<&str>::new());
+    let outline = s.outline(&crate::skeleton::Filled::default());
+    for expect in [
+        "pub trait Step {\n    fn go(&mut self);\n}",
+        "`Rc::new(std::cell::RefCell::new(object))`",
+        "impl Step for Job {\n    fn go(&mut self) {\n        Job::go(self)\n    }\n}",
+        "impl Job { pub fn go(&mut self) { ... } }",
+    ] {
+        assert!(outline.contains(expect), "{expect}\n{outline}");
+    }
+    let whole = "impl Step for Job {\n    fn go(&mut self) {\n        Job::go(self)\n    }\n}\n";
+    let answer = accept::read(&ask, &format!("```rust\n{own}{whole}```\n"));
+    assert_eq!(answer.problems.len(), 1, "the crate has this impl already");
+}
+
 /// Issue #146: the line of a function shows its name in the source and, for
 /// one without a signature, the types the rules could not map. A newline in
 /// either (a method whose string name goes on in the next line after a
