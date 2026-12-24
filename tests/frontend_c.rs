@@ -1664,6 +1664,17 @@ fn globals_have_their_c_type_and_first_value() {
             "@[0] = 'x';",
             Model("64KiB가 넘어 모델이 타입을 정하는 전역 변수(char[65537])"),
         ),
+        // An element of no bytes counts as one.
+        (
+            "static const int @[65536][0];",
+            "use(sizeof @);",
+            Constant("[[i32; 0]; 65536] = [[0; 0]; 65536]"),
+        ),
+        (
+            "static const int @[65537][0];",
+            "use(sizeof @);",
+            Model("64KiB가 넘어 모델이 타입을 정하는 전역 변수("),
+        ),
         (
             "static const char *@ = \"a.txt\";",
             "@ = \"b\";",

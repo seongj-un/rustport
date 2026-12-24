@@ -744,7 +744,8 @@ impl Gen<'_> {
     }
 
     /// The bytes a value of a rules type takes, not counting the padding of
-    /// a struct.
+    /// a struct. An element of no bytes (`int T[50000000][0]`) counts as one,
+    /// so that every array has a limit.
     fn bytes(&self, ty: &Type) -> Option<u64> {
         match ty {
             Type::CInt { bits, .. } | Type::CFloat { bits } => Some(u64::from(*bits) / 8),
@@ -752,7 +753,7 @@ impl Gen<'_> {
             Type::CArray {
                 element,
                 len: Some(len),
-            } => self.bytes(element)?.checked_mul(*len),
+            } => self.bytes(element)?.max(1).checked_mul(*len),
             Type::Named { name, file, .. } => self
                 .declared
                 .get(&(file.clone(), name.clone()))
