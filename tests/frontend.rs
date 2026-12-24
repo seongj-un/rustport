@@ -439,6 +439,12 @@ declare const lines: string[];
         ("own_object", "", "const o: unknown = { todos: [], name: text }; if (typeof o === 'object' && o !== null) console.log((o as Config).name, JSON.parse(text));".into()),
         ("own_parameter", "", "function f(p: object): string { return (p as Config).name; } console.log(f({ todos: [], name: text }), JSON.parse(text));".into()),
         ("caught", "", "try { console.log(JSON.parse(text)); } catch (e) { if (typeof e === 'object' && e !== null) console.log((e as { code: string }).code); }".into()),
+        // A module as a value (`zod` does so): the frontend ended here.
+        (
+            "module",
+            "",
+            "import * as own from './main.ts'; console.log(own as object === null, JSON.parse(text));".into(),
+        ),
         // No type of the program is asked for.
         ("still_loose", "", format!("{array} console.log(Object.keys(p as object).length, (p as string[]).length, Array.from(p).length, p.concat([1]).length);")),
     ];

@@ -559,7 +559,9 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     if (isPart) return [...from, node.expression];
     if (from.length > 0 || symbol === undefined) return from;
     // A parameter nothing here gives a value: the caller is not known.
-    const caught = symbol.valueDeclaration && ts.isCatchClause(symbol.valueDeclaration.parent);
+    // `import * as all`: the declaration is a file, which has no parent.
+    const around = symbol.valueDeclaration?.parent;
+    const caught = around !== undefined && ts.isCatchClause(around);
     return !caught && isUntyped(checker.getTypeOfSymbol(symbol)) ? true : [];
   }
 
