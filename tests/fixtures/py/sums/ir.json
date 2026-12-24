@@ -1,0 +1,952 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "ledger.py",
+      "imports": [
+        {
+          "from": "sys",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "sys",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "collections",
+          "file": null,
+          "names": [
+            {
+              "name": "Counter",
+              "alias": "Counter",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "dataclasses",
+          "file": null,
+          "names": [
+            {
+              "name": "dataclass",
+              "alias": "dataclass",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "const",
+          "name": "RATES",
+          "exported": true,
+          "ty": {
+            "kind": "array",
+            "element": {
+              "kind": "float"
+            }
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 7,
+              "column": 1,
+              "end_line": 7
+            },
+            "source": "RATES = [0.1, 0.2, 0.3]"
+          }
+        },
+        {
+          "item": "const",
+          "name": "SIZES",
+          "exported": true,
+          "ty": {
+            "kind": "array",
+            "element": {
+              "kind": "int"
+            }
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 8,
+              "column": 1,
+              "end_line": 8
+            },
+            "source": "SIZES = (1, 2, 3)"
+          }
+        },
+        {
+          "item": "const",
+          "name": "bonus",
+          "exported": true,
+          "ty": {
+            "kind": "int"
+          },
+          "literal": 0,
+          "mutated": true,
+          "snippet": {
+            "span": {
+              "line": 9,
+              "column": 1,
+              "end_line": 9
+            },
+            "source": "bonus = 0"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Entry",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "qty",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "price",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": true,
+            "type_params": [],
+            "params": [
+              {
+                "name": "name",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "qty",
+                "ty": {
+                  "kind": "int"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "price",
+                "ty": {
+                  "kind": "float"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 12,
+                "column": 1,
+                "end_line": 22
+              },
+              "source": "@dataclass\nclass Entry:\n    name: str\n    qty: int\n    price: float\n\n    def cost(self) -> float:\n        return self.qty * self.price\n\n    def units(self) -> int:\n        return self.qty"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "cost",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "float"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 18,
+                    "column": 5,
+                    "end_line": 19
+                  },
+                  "source": "    def cost(self) -> float:\n        return self.qty * self.price"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            },
+            {
+              "function": {
+                "name": "units",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "int"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 21,
+                    "column": 5,
+                    "end_line": 22
+                  },
+                  "source": "    def units(self) -> int:\n        return self.qty"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 12,
+              "column": 1,
+              "end_line": 22
+            },
+            "source": "@dataclass\nclass Entry:\n    name: str\n    qty: int\n    price: float\n\n    def cost(self) -> float:\n        return self.qty * self.price\n\n    def units(self) -> int:\n        return self.qty"
+          },
+          "decorators": [
+            "dataclass"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "rates",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 25,
+              "column": 1,
+              "end_line": 26
+            },
+            "source": "def rates() -> float:\n    return sum(RATES)  # floats"
+          }
+        },
+        {
+          "item": "function",
+          "name": "sizes",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 29,
+              "column": 1,
+              "end_line": 30
+            },
+            "source": "def sizes() -> int:\n    return sum(SIZES)  # ints"
+          }
+        },
+        {
+          "item": "function",
+          "name": "value",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "entries",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Entry",
+                  "file": "ledger.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 33,
+              "column": 1,
+              "end_line": 34
+            },
+            "source": "def value(entries: list[Entry]) -> float:\n    return sum(e.qty * e.price for e in entries)  # floats"
+          }
+        },
+        {
+          "item": "function",
+          "name": "quantity",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "entries",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Entry",
+                  "file": "ledger.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 37,
+              "column": 1,
+              "end_line": 38
+            },
+            "source": "def quantity(entries: list[Entry]) -> int:\n    return sum(e.qty for e in entries)  # ints"
+          }
+        },
+        {
+          "item": "function",
+          "name": "costs",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "entries",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Entry",
+                  "file": "ledger.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 41,
+              "column": 1,
+              "end_line": 42
+            },
+            "source": "def costs(entries: list[Entry]) -> float:\n    return sum([e.cost() for e in entries], 0.5)  # floats"
+          }
+        },
+        {
+          "item": "function",
+          "name": "units",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "entries",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Entry",
+                  "file": "ledger.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 45,
+              "column": 1,
+              "end_line": 46
+            },
+            "source": "def units(entries: list[Entry]) -> int:\n    return sum(e.units() for e in entries) + sum(1 for e in entries if e.price > 1)  # ints"
+          }
+        },
+        {
+          "item": "function",
+          "name": "average",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "entries",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Entry",
+                  "file": "ledger.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 49,
+              "column": 1,
+              "end_line": 50
+            },
+            "source": "def average(entries: list[Entry]) -> float:\n    return sum(e.price for e in entries) / len(entries)  # floats"
+          }
+        },
+        {
+          "item": "function",
+          "name": "words",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "text",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 53,
+              "column": 1,
+              "end_line": 56
+            },
+            "source": "def words(text: str) -> int:\n    counts = Counter(text.split())\n    lengths = {w: len(w) for w in counts}\n    return sum(counts.values()) + sum(n * len(w) for w, n in counts.items()) + len(lengths)  # not known: a Counter may hold floats"
+          }
+        },
+        {
+          "item": "function",
+          "name": "started",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 59,
+              "column": 1,
+              "end_line": 60
+            },
+            "source": "def started(xs: list[int]) -> float:\n    return sum(xs, 0.5)  # floats: the start is one"
+          }
+        },
+        {
+          "item": "function",
+          "name": "joined",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "rows",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "array",
+                  "element": {
+                    "kind": "int"
+                  }
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "int"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 63,
+              "column": 1,
+              "end_line": 64
+            },
+            "source": "def joined(rows: list[list[int]]) -> list[int]:\n    return sum(rows, [])  # lists"
+          }
+        },
+        {
+          "item": "function",
+          "name": "halves",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 67,
+              "column": 1,
+              "end_line": 68
+            },
+            "source": "def halves(xs: list[int]) -> float:\n    return sum(x / 2 for x in xs)  # floats"
+          }
+        },
+        {
+          "item": "function",
+          "name": "changed",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 71,
+              "column": 1,
+              "end_line": 74
+            },
+            "source": "def changed(xs: list[int]) -> float:\n    step = 1\n    step = step * 0.5\n    return sum(step for _ in xs)  # floats: step is bound twice"
+          }
+        },
+        {
+          "item": "function",
+          "name": "loop",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 77,
+              "column": 1,
+              "end_line": 81
+            },
+            "source": "def loop(xs: list[int]) -> int:\n    n = 0\n    for x in xs:\n        n += x\n    return sum([n, 1])  # ints"
+          }
+        },
+        {
+          "item": "function",
+          "name": "with_bonus",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 84,
+              "column": 1,
+              "end_line": 85
+            },
+            "source": "def with_bonus(xs: list[int]) -> float:\n    return sum(bonus for _ in xs)  # not known: another function changes it"
+          }
+        },
+        {
+          "item": "function",
+          "name": "set_bonus",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 88,
+              "column": 1,
+              "end_line": 90
+            },
+            "source": "def set_bonus() -> None:\n    global bonus\n    bonus = 0.25"
+          }
+        },
+        {
+          "item": "function",
+          "name": "each",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "rows",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "array",
+                  "element": {
+                    "kind": "float"
+                  }
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "float"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 93,
+              "column": 1,
+              "end_line": 94
+            },
+            "source": "def each(rows: list[list[float]]) -> list[float]:\n    return list(map(sum, rows))  # not known: called by map"
+          }
+        },
+        {
+          "item": "function",
+          "name": "own",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "float"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 97,
+              "column": 1,
+              "end_line": 101
+            },
+            "source": "def own(xs: list[float]) -> float:\n    sum = 0.0\n    for x in xs:\n        sum += x\n    return sum  # a variable, not the built-in"
+          }
+        },
+        {
+          "item": "function",
+          "name": "main",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 104,
+              "column": 1,
+              "end_line": 109
+            },
+            "source": "def main() -> None:\n    entries = [Entry(\"a\", 3, 0.1), Entry(\"b\", 2, 0.2), Entry(\"c\", 1, 1.3)]\n    set_bonus()\n    print(rates(), sizes(), value(entries), quantity(entries), costs(entries), units(entries), average(entries))\n    print(words(\"a bb a\"), started([1, 2]), joined([[1], [2]]), halves([1, 2]), changed([1, 2, 3]))\n    print(loop([1, 2]), with_bonus([1, 2, 3]), each([[0.1, 0.2, 0.3], []]), own([0.1, 0.2, 0.3]))"
+          }
+        }
+      ],
+      "statements": [],
+      "main_guard": {
+        "span": {
+          "line": 112,
+          "column": 1,
+          "end_line": 113
+        },
+        "source": "if __name__ == \"__main__\":\n    sys.exit(main())"
+      }
+    }
+  ],
+  "unsupported": [],
+  "float_sums": [
+    {
+      "file": "ledger.py",
+      "line": 26
+    },
+    {
+      "file": "ledger.py",
+      "line": 34
+    },
+    {
+      "file": "ledger.py",
+      "line": 42
+    },
+    {
+      "file": "ledger.py",
+      "line": 50
+    },
+    {
+      "file": "ledger.py",
+      "line": 56
+    },
+    {
+      "file": "ledger.py",
+      "line": 60
+    },
+    {
+      "file": "ledger.py",
+      "line": 68
+    },
+    {
+      "file": "ledger.py",
+      "line": 74
+    },
+    {
+      "file": "ledger.py",
+      "line": 85
+    },
+    {
+      "file": "ledger.py",
+      "line": 94
+    }
+  ]
+}

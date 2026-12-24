@@ -393,6 +393,20 @@ pub fn runtime_outline_c() -> String {
     out
 }
 
+/// Public functions of the Python runtime its outline leaves out: `main`
+/// calls `set_python_minor`, and [`PY_FLOAT_SUM`] names `sum` where a
+/// program needs it. Every other program's prompt stays as it was
+/// (recordings are keyed by the prompt).
+const RUNTIME_PY_UNLISTED: &[&str] = &["set_python_minor", "sum"];
+
+/// The rule for a program that may add floats with the built-in `sum`
+/// (issue #188): the one line its prompts have more than others.
+pub const PY_FLOAT_SUM: &str = "This program may add floats with the built-in sum(). CPython corrects \
+the rounding of such a sum, so a loop, a fold or Iterator::sum prints other digits. Write sum(items) as \
+py::sum(items, 0) and sum(items, start) as py::sum(items, start): `pub fn sum<T: Into<Num>>(items: impl \
+IntoIterator<Item = T>, start: impl Into<Num>) -> Num` (.as_f64() gives an f64; the sum of no items is the \
+int 0). Where the original itself adds in a loop (`total += x`), keep the loop.\n\n";
+
 /// Signatures (with their documentation) of the public items of the
 /// Python runtime `crate::py` and its submodules, module by module.
 /// Trait impls are listed by name only, so the model knows which types
@@ -400,7 +414,7 @@ pub fn runtime_outline_c() -> String {
 pub fn runtime_outline_py() -> String {
     let mut out = String::new();
     for (path, text) in RUNTIME_PY {
-        let Ok(file) = syn::parse_file(text) else {
+        let Ok(mut file) = syn::parse_file(text) else {
             continue;
         };
         let module = path
@@ -408,6 +422,10 @@ pub fn runtime_outline_py() -> String {
             .trim_end_matches(".rs")
             .replace('/', "::");
         let _ = writeln!(out, "// crate::{module} ({path})");
+        file.items.retain(|item| {
+            !matches!(item, syn::Item::Fn(f)
+                if RUNTIME_PY_UNLISTED.contains(&f.sig.ident.to_string().as_str()))
+        });
         outline_items(&file.items, &module, &mut out);
         out.push('\n');
     }
@@ -792,7 +810,11 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
         // conversion, so a prompt cache can keep it.
         out.push_str("The runtime module `crate::py` (src/py.rs and src/py/), imported in every module as `py`:\n\n```rust\n");
         out.push_str(&runtime_outline_py());
-        out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
+        out.push_str("```\n\n");
+        if skeleton.sums_floats() {
+            out.push_str(PY_FLOAT_SUM);
+        }
+        out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));
         out.push_str("```\n\n");
         return;

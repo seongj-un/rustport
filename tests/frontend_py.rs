@@ -2253,6 +2253,44 @@ fn review_shapes_match_their_snapshot() {
     assert_eq!(params, ["both"]);
 }
 
+/// Issue #188 (`tests/fixtures/py/sums`): the calls of the built-in `sum`
+/// that may add floats are listed by line, and the comment at the end of
+/// each line says what it adds. Sums of ints and of lists, a project's own
+/// `sum` and a variable of that name are not listed.
+#[test]
+fn sums_that_may_add_floats_are_listed() {
+    let program = check_snapshot("sums");
+    let source = fs::read_to_string(fixture("sums").join("src/ledger.py")).unwrap();
+    let listed = |word: &str| -> Vec<u32> {
+        (1..)
+            .zip(source.lines())
+            .filter(|(_, l)| l.contains("sum") && l.contains(word))
+            .map(|(n, _)| n)
+            .collect()
+    };
+    let mut want = [listed("  # floats"), listed("  # not known")].concat();
+    want.sort();
+    assert_eq!(want.len(), 10, "{want:?}");
+    let got: Vec<u32> = program.float_sums.iter().map(|l| l.line).collect();
+    assert_eq!(got, want);
+    assert_eq!(listed("  # ints").len(), 4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("own.py"),
+        "def sum(xs):\n    return xs[0]\n\n\nprint(sum([0.1, 0.2]))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.py"),
+        "from own import sum\n\nprint(sum([0.1, 0.2]))\n",
+    )
+    .unwrap();
+    assert!(extract_py(&src, None).unwrap().float_sums.is_empty());
+}
+
 /// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
 /// as the parser it belongs to (the runtime adds commands on the parser),
 /// and a function that adds arguments or commands changes its parameter.
@@ -2520,6 +2558,14 @@ fn types_without_hints_come_from_the_cases_and_values_do_not() {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py-observe");
     let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
     let observed = input.observed.expect("a Python sample is observed");
+    // The version the runtime follows is the one that ran the cases.
+    assert!(
+        observed
+            .python
+            .as_deref()
+            .is_some_and(|v| v.starts_with("3."))
+    );
+    assert_eq!(input.program.python, observed.python);
     assert_eq!(observed.cases, 2, "{:?}", observed.missing);
     assert!(observed.missing.is_empty(), "{:?}", observed.missing);
     assert!(
@@ -4258,4 +4304,586 @@ if __name__ == "__main__":
         "{:?}",
         program.unsupported
     );
+}
+
+/// Issue #161: the program of a folder with these files.
+fn program_of(files: &[(&str, &str)]) -> Program {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for (name, text) in files {
+        fs::create_dir_all(src.join(name).parent().unwrap()).unwrap();
+        fs::write(src.join(name), text).unwrap();
+    }
+    extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn class<'a>(program: &'a Program, file: &str, name: &str) -> &'a rustport::ir::Class {
+    match program.item(file, name) {
+        Some(Item::Class(c)) => c,
+        other => panic!("{file}: {name} is not a class: {other:?}"),
+    }
+}
+
+fn method<'a>(class: &'a rustport::ir::Class, name: &str) -> &'a Function {
+    let found = class.methods.iter().find(|m| m.function.name == name);
+    &found.unwrap_or_else(|| panic!("no {name}")).function
+}
+
+#[test]
+fn type_variables_are_type_parameters_not_constants() {
+    let program = program_of(&[
+        (
+            "kinds.py",
+            "import typing as t\n\nK = t.TypeVar(\"K\", bound=\"Hashable\")\nLIMIT = 3\n",
+        ),
+        (
+            "main.py",
+            r#"from typing import Callable, Generic, Literal, TypeVar
+from kinds import K as Key, LIMIT
+
+T = TypeVar("T")
+U = TypeVar("U", covariant=False)
+N = TypeVar("N", int, float)
+B = TypeVar("B", bound="Named")
+TypeVarLike = dict
+
+
+class Stack(Generic[T]):
+    def __init__(self, first: T) -> None:
+        self.first = first
+
+    def push(self, x: T, tag: Literal["U"] = "U") -> "Stack[T]":
+        return self
+
+    def map(self, f: Callable[[T], U]) -> "Stack[U]":
+        return Stack(f(self.first))
+
+
+class Index(Generic[Key, N, B]):
+    def put(self, key: Key, n: N) -> None:
+        pass
+
+    def name(self, b: B) -> None:
+        pass
+
+
+class Box[A, C: (int, str)]:
+    def put(self, a: A, c: C) -> None:
+        pass
+
+
+def first(xs: list[T], other: "U | None" = None) -> T:
+    return xs[0]
+
+
+def plain(xs: list[int]) -> int:
+    return xs[0]
+
+
+class Shelf:
+    def size(self: T, *names: int) -> int:
+        return 0
+
+    def all(self: T, *names: U, **more: Key) -> T:
+        return self
+"#,
+        ),
+    ]);
+    // Neither module has a value of a type variable's name, and nothing
+    // imports one.
+    let names = |file: &str| -> Vec<String> {
+        let module = program.module(file).unwrap();
+        module.items.iter().map(|i| i.name().to_string()).collect()
+    };
+    assert_eq!(names("kinds.py"), ["LIMIT"]);
+    assert_eq!(
+        names("main.py"),
+        [
+            "TypeVarLike",
+            "Stack",
+            "Index",
+            "Box",
+            "first",
+            "plain",
+            "Shelf"
+        ]
+    );
+    let main = program.module("main.py").unwrap();
+    assert!(main.statements.is_empty(), "{:?}", main.statements);
+    let kinds = main.imports.iter().find(|i| i.from == "kinds").unwrap();
+    let imported: Vec<&str> = kinds.names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(imported, ["LIMIT"]);
+
+    let param = |name: &str| Type::TypeParam { name: name.into() };
+    let stack = class(&program, "main.py", "Stack");
+    assert_eq!(stack.type_params, ["T"]);
+    assert_eq!(stack.fields[0].ty, param("T"));
+    let push = method(stack, "push");
+    assert!(push.type_params.is_empty(), "{:?}", push.type_params);
+    assert_eq!(push.params[0].ty, param("T"));
+    let stack_of = |name: &str| Type::Named {
+        name: "Stack".into(),
+        file: "main.py".into(),
+        args: vec![param(name)],
+    };
+    assert_eq!(push.returns, stack_of("T"));
+    // A variable that is not the class's belongs to the method.
+    let map = method(stack, "map");
+    assert_eq!(map.type_params, ["U"]);
+    assert_eq!(map.returns, stack_of("U"));
+
+    // `N` and `B` stand for values that can do more than the rules ask of
+    // a type parameter: the reason a signature is the model's names them.
+    let index = class(&program, "main.py", "Index");
+    assert_eq!(index.type_params, ["Key", "N", "B"]);
+    let put = method(index, "put");
+    assert_eq!(put.params[0].ty, param("Key"));
+    let other = |text: &str| Type::Other { text: text.into() };
+    assert_eq!(put.params[1].ty, other("TypeVar('N', int, float)"));
+    assert_eq!(
+        method(index, "name").params[0].ty,
+        other("TypeVar('B', bound='Named')")
+    );
+    let boxed = method(class(&program, "main.py", "Box"), "put");
+    assert_eq!(boxed.params[0].ty, param("A"));
+    assert_eq!(boxed.params[1].ty, other("C"));
+
+    let first = function(&program, "main.py", "first");
+    assert_eq!(first.type_params, ["T", "U"]);
+    assert_eq!(first.returns, param("T"));
+    let plain = function(&program, "main.py", "plain");
+    assert!(plain.type_params.is_empty(), "{:?}", plain.type_params);
+    // The hint of `self` is not part of a method's signature.
+    let shelf = class(&program, "main.py", "Shelf");
+    let size = method(shelf, "size");
+    assert!(size.type_params.is_empty(), "{:?}", size.type_params);
+    assert_eq!(method(shelf, "all").type_params, ["U", "Key", "T"]);
+}
+
+#[test]
+fn a_generic_base_class_is_a_base_class() {
+    let program = program_of(&[(
+        "main.py",
+        "from typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\nclass Stack(Generic[T]):\n    pass\n\n\nclass Ints(Stack[int]):\n    pass\n\n\nclass Names(dict[str, int]):\n    pass\n",
+    )]);
+    assert_eq!(class(&program, "main.py", "Stack").extends, None);
+    assert_eq!(
+        class(&program, "main.py", "Ints").extends,
+        Some(Type::Named {
+            name: "Stack".into(),
+            file: "main.py".into(),
+            args: vec![],
+        })
+    );
+    assert_eq!(
+        class(&program, "main.py", "Names").extends,
+        Some(Type::Other {
+            text: "dict[str, int]".into()
+        })
+    );
+}
+
+/// Review of PR #172: a base class that is a call or a name of three parts
+/// was dropped without a word, so `class A(app.models.Base)` was a class
+/// of nothing.
+#[test]
+fn a_base_class_that_is_not_known_is_kept() {
+    let program = program_of(&[
+        ("app/__init__.py", ""),
+        (
+            "app/models.py",
+            "class Base:\n    def hi(self) -> str:\n        return \"hi\"\n",
+        ),
+        (
+            "main.py",
+            "import app.models\n\n\ndef made(n: int):\n    return object\n\n\nclass A(app.models.Base):\n    pass\n\n\nclass B(made(1)):\n    pass\n\n\nclass C(object):\n    pass\n",
+        ),
+    ]);
+    for (name, base) in [("A", "app.models.Base"), ("B", "made(1)")] {
+        assert_eq!(
+            class(&program, "main.py", name).extends,
+            Some(Type::Other { text: base.into() }),
+            "{name}"
+        );
+    }
+    assert_eq!(class(&program, "main.py", "C").extends, None);
+}
+
+/// Review of PR #172 (54 places in public code): `class P(namedtuple("P",
+/// ["x", "y"]))` was a class without fields. It is a `NamedTuple` of those
+/// names; one that makes its tuple itself, or whose names are not in the
+/// source, keeps its base, which the rules refuse.
+#[test]
+fn a_class_of_a_named_tuple_call_has_its_fields() {
+    let program = program_of(&[(
+        "main.py",
+        r#"import collections
+from collections import namedtuple
+from typing import NamedTuple
+
+NAMES = ["x"]
+
+
+class P(namedtuple("P", ["x", "y"], defaults=[None])):
+    __slots__ = ()
+
+    def total(self) -> int:
+        return self.x
+
+
+class Q(collections.namedtuple("Q", "a, b c")):
+    LIMIT = 3
+
+
+class R(NamedTuple("R", [("n", int), ("name", str)])):
+    pass
+
+
+class New(namedtuple("New", "x y")):
+    def __new__(cls, x):
+        return super().__new__(cls, x, 0)
+
+
+class Sets(namedtuple("Sets", "x")):
+    def put(self) -> None:
+        self.z = 1
+
+
+class Hides(namedtuple("Hides", "x")):
+    def x(self) -> int:
+        return 1
+
+
+class Hinted(namedtuple("Hinted", "x")):
+    y: int = 0
+
+
+class Far(namedtuple("Far", NAMES)):
+    pass
+
+
+class Bad(namedtuple("Bad", "class x")):
+    pass
+
+
+class Renamed(namedtuple("Renamed", "x _y", rename=True)):
+    pass
+
+
+class Twice(namedtuple("Twice", "x"), dict):
+    pass
+"#,
+    )]);
+    let fields = |name: &str| -> Vec<(String, Type, Option<String>)> {
+        let made = class(&program, "main.py", name);
+        assert!(made.named_tuple && made.extends.is_none(), "{name}");
+        let params = &made.constructor.as_ref().expect("a constructor").params;
+        let own = made.fields.iter().filter(|f| !f.is_static);
+        let fields: Vec<_> = own
+            .map(|f| (f.name.clone(), f.ty.clone(), f.initializer.clone()))
+            .collect();
+        let taken: Vec<_> = (params.iter())
+            .map(|p| (p.name.clone(), p.ty.clone(), p.default.clone()))
+            .collect();
+        assert_eq!(fields, taken, "{name}");
+        fields
+    };
+    let unknown = |name: &str| (name.to_string(), Type::Unknown, None);
+    let none = Some("None".to_string());
+    assert_eq!(
+        fields("P"),
+        [unknown("x"), ("y".to_string(), Type::Unknown, none)]
+    );
+    assert_eq!(fields("Q"), [unknown("a"), unknown("b"), unknown("c")]);
+    assert_eq!(
+        fields("R"),
+        [
+            ("n".to_string(), Type::Int, None),
+            ("name".to_string(), Type::String, None)
+        ]
+    );
+    for name in [
+        "New", "Sets", "Hides", "Hinted", "Far", "Bad", "Renamed", "Twice",
+    ] {
+        let made = class(&program, "main.py", name);
+        assert!(!made.named_tuple, "{name}");
+        assert!(
+            matches!(&made.extends, Some(Type::Other { text }) if text.contains(name)),
+            "{name}: {:?}",
+            made.extends
+        );
+    }
+    let marks: Vec<&str> = (program.unsupported.iter())
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert_eq!(marks, ["multiple inheritance"]);
+}
+
+/// The fields of such a class have no hints: the run says what they hold,
+/// as for the attributes of other classes.
+#[test]
+fn the_fields_of_a_named_tuple_call_are_seen_in_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("points");
+    let write = |rel: &str, text: &str| {
+        let path = sample.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "sample.toml",
+        "name = \"points\"\nlang = \"python\"\ndescription = \"named tuples\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"points\"\n",
+    );
+    write("cases/basic/case.toml", "args = []\n");
+    write(
+        "src/main.py",
+        "from collections import namedtuple\n\n\nclass Point(namedtuple(\"Point\", \"x label size\", defaults=[0])):\n    pass\n\n\ndef show(p: Point) -> str:\n    return f\"{p.label}{p.x}{p.size}\"\n\n\nprint(show(Point(1.5, \"a\")), show(Point(2.5, \"b\", 3)))\n",
+    );
+    let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let point = class(&input.program, "main.py", "Point");
+    let wanted = [
+        ("x", Type::Float),
+        ("label", Type::String),
+        ("size", Type::Int),
+    ];
+    let of_fields: Vec<_> = (point.fields.iter())
+        .map(|f| (f.name.as_str(), f.ty.clone()))
+        .collect();
+    assert_eq!(of_fields, wanted);
+    let params = &point.constructor.as_ref().unwrap().params;
+    let of_params: Vec<_> = (params.iter())
+        .map(|p| (p.name.as_str(), p.ty.clone()))
+        .collect();
+    assert_eq!(of_params, wanted);
+    assert!(
+        !input.program.notes.iter().any(|n| n.contains("__init__")),
+        "{:?}",
+        input.program.notes
+    );
+}
+
+/// Review of PR #172: a `TypeVar` call was left out also where it does
+/// something (its argument prints), where `typing` is a file of the
+/// project, and where the name is bound to a value later.
+#[test]
+fn a_type_variable_call_that_may_do_more_is_a_value() {
+    let names = |files: &[(&str, &str)], file: &str| -> Vec<String> {
+        let program = program_of(files);
+        let module = program.module(file).unwrap();
+        module.items.iter().map(|i| i.name().to_string()).collect()
+    };
+    let main = r#"from typing import Callable, TypeVar
+
+
+def say(text: str) -> str:
+    print(text)
+    return text
+
+
+A = TypeVar(say("A"))
+B = TypeVar("B", bound=say("int"))
+C = TypeVar("C", bound=Callable[[int], str])
+D = TypeVar("D")
+D = 3
+"#;
+    assert_eq!(
+        names(&[("main.py", main)], "main.py"),
+        ["say", "A", "B", "D"]
+    );
+    let own = [
+        (
+            "typing.py",
+            "def TypeVar(name: str) -> str:\n    return name\n",
+        ),
+        (
+            "main.py",
+            "from typing import TypeVar\n\nT = TypeVar(\"T\")\n",
+        ),
+    ];
+    assert_eq!(names(&own, "main.py"), ["T"]);
+}
+
+#[test]
+fn an_ordered_dict_is_a_dict_that_move_to_end_changes() {
+    let program = program_of(&[(
+        "main.py",
+        r#"import collections
+import typing
+from collections import OrderedDict
+
+Index = OrderedDict[str, int]
+SEEN = OrderedDict()
+
+
+class Cache:
+    def __init__(self) -> None:
+        self.data: OrderedDict[str, int] = OrderedDict()
+        self.bare = collections.OrderedDict()
+
+    def touch(self, key: str) -> None:
+        self.data.move_to_end(key)
+
+    def get(self, key: str) -> int:
+        try:
+            return self.data[key]
+        except KeyError:
+            return 0
+
+
+def touch(a: collections.OrderedDict[str, int], b: typing.OrderedDict[str, int], c: OrderedDict) -> None:
+    a.move_to_end("x", last=False)
+    print(b, c)
+"#,
+    )]);
+    let map = |key: Type, value: Type| Type::Map {
+        key: Box::new(key),
+        value: Box::new(value),
+    };
+    let counts = map(Type::String, Type::Int);
+    let open = map(Type::Unknown, Type::Unknown);
+    match program.item("main.py", "Index") {
+        Some(Item::TypeAlias(a)) => assert_eq!(a.ty, counts),
+        other => panic!("{other:?}"),
+    }
+    match program.item("main.py", "SEEN") {
+        Some(Item::Const(c)) => assert_eq!(c.ty, open),
+        other => panic!("{other:?}"),
+    }
+    let cache = class(&program, "main.py", "Cache");
+    assert_eq!(cache.fields[0].ty, counts);
+    assert_eq!(cache.fields[1].ty, open);
+    let changes: Vec<bool> = cache.methods.iter().map(|m| m.mutates_this).collect();
+    assert_eq!(changes, [true, false]);
+    let touch = function(&program, "main.py", "touch");
+    let params: Vec<(&Type, bool)> = touch.params.iter().map(|p| (&p.ty, p.mutated)).collect();
+    assert_eq!(params, [(&counts, true), (&counts, false), (&open, false)]);
+}
+
+/// Review of PR #172: the project's own `float`, or a parameter named
+/// `int`, was read as the builtin.
+#[test]
+fn a_number_of_a_hidden_builtin_is_not_known() {
+    let program = program_of(&[
+        (
+            "own.py",
+            "def float(text: str) -> int:\n    return len(text)\n\n\nclass Low:\n    def __init__(self) -> None:\n        self.low = float(\"-inf\")\n        self.high = int(\"3\")\n",
+        ),
+        (
+            "main.py",
+            "def read(int) -> str:\n    return str(int(\"3\"))\n\n\ndef plain() -> str:\n    return str(int(\"3\"))\n",
+        ),
+    ]);
+    let low = class(&program, "own.py", "Low");
+    let types: Vec<_> = low
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), &f.ty))
+        .collect();
+    assert_eq!(types, [("low", &Type::Unknown), ("high", &Type::Int)]);
+    assert!(function(&program, "main.py", "read").throws);
+    assert!(!function(&program, "main.py", "plain").throws);
+}
+
+/// Review of PR #172: two `OrderedDict`s with their keys in another order
+/// are not equal in Python and are as `IndexMap`s. The report names the
+/// lines; a comparison with a plain dict does not look at the order.
+#[test]
+fn comparisons_of_ordered_dicts_are_noted() {
+    let source = r#"import collections
+from collections import OrderedDict
+
+
+class Index:
+    def __init__(self) -> None:
+        self.held = OrderedDict()
+
+    def same(self, other: collections.OrderedDict) -> bool:
+        return self.held == other
+
+    def plain(self, other: dict[str, int]) -> bool:
+        return self.held == other
+
+
+def moved(a: OrderedDict[str, int], b: OrderedDict[str, int], n: int) -> bool:
+    return n == 1 or a != b
+
+
+def size(a: OrderedDict[str, int]) -> bool:
+    return len(a) == 0
+
+
+LAST = OrderedDict()
+
+
+def outer(a: OrderedDict[str, int]) -> bool:
+    def inner(a: dict[str, int]) -> bool:
+        return a == LAST
+
+    return a == LAST and inner(dict(a))
+"#;
+    let program = program_of(&[("main.py", source)]);
+    let notes: Vec<&String> = (program.notes.iter())
+        .filter(|n| n.contains("OrderedDict"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "main.py: OrderedDict끼리의 비교(줄 10, 17, 31)는 순서까지 보지만 옮긴 IndexMap의 ==는 순서를 보지 않습니다. 순서도 같아야 하면 a.iter().eq(b.iter())로 비교해야 합니다"
+        ]
+    );
+}
+
+#[test]
+fn a_number_of_a_constant_raises_only_when_python_does() {
+    let calls = [
+        ("float(\"-inf\")", false),
+        ("float(\"nan\")", false),
+        ("float(\" 1_0.5\\n\")", false),
+        // Too big for a float is `inf`, not an error.
+        ("float(\"1e999\")", false),
+        ("float()", false),
+        ("float(-3)", false),
+        ("int(\"12\")", false),
+        ("int(\"ff\", 16)", false),
+        ("int(2.5)", false),
+        ("float(\"\")", true),
+        ("float(\"1,5\")", true),
+        ("int(\"12.5\")", true),
+        ("int(\"ff\")", true),
+        ("int(\"12\", base=8)", true),
+        ("float(text)", true),
+        ("float(\"-\" + text)", true),
+    ];
+    let mut source = String::new();
+    for (i, (call, _)) in calls.iter().enumerate() {
+        source.push_str(&format!(
+            "class C{i}:\n    def __init__(self, text: str) -> None:\n        self.best: float = {call}\n\n\n"
+        ));
+    }
+    source.push_str("LOW = float(\"-inf\")\nMASK = int(\"ff\", 16)\nBAD = float(\"x\")\n");
+    // Past an `i64` the type is not known, which the report says (review
+    // of PR #172); the call still does not fail.
+    source.push_str("LAST = int(\"9223372036854775807\")\nPAST = int(\"9223372036854775808\")\n");
+    source.push_str("LEAST = int(\"-9223372036854775808\")\nLESS = int(-3e20)\n");
+    let program = program_of(&[("main.py", &source)]);
+    for (i, (call, raises)) in calls.iter().enumerate() {
+        let made = class(&program, "main.py", &format!("C{i}"));
+        let constructor = made.constructor.as_ref().unwrap();
+        assert_eq!(constructor.throws, *raises, "{call}");
+    }
+    for (name, ty) in [
+        ("LOW", Type::Float),
+        ("MASK", Type::Int),
+        ("BAD", Type::Unknown),
+        ("LAST", Type::Int),
+        ("PAST", Type::Unknown),
+        ("LEAST", Type::Int),
+        ("LESS", Type::Unknown),
+    ] {
+        match program.item("main.py", name) {
+            Some(Item::Const(c)) => assert_eq!(c.ty, ty, "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
 }
