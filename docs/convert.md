@@ -175,6 +175,11 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 현재 시각: `new Date()`, `Date()`, `Date.now()`
   - 진입점에서 닿는 코드에 있으면 프런트엔드가 `local time outside the v1 range (<이름>)`로 표시하고, `convert`가 파일 작업처럼 모델을 부르지 않고 멈춥니다(보고서 `local_time_outside_v1`).
     - 닿는 코드는 모듈 최상위 코드에서 시작해, 부르거나 값으로 넘기는(`items.map(format)`) 함수를 따라갑니다.
+    - 호출이 이름으로 가리키지 않는 함수도 닿는 것으로 봅니다(issue #263, `frontends/ts/reach.mjs`). 전에는 인터페이스나 부모 클래스를 거쳐 불리는 메서드 안의 `Date.now()`를 "닿지 않는 함수"라고 안내하고 지나갔습니다.
+      - 닿는 코드가 `x.now`, `x["now"]`, `const { now } = x`로 꺼내는 이름과 같은 이름의 클래스 메서드는 모두 닿습니다. `x`의 타입이 프로젝트 클래스나 라이브러리 타입이면, 그 타입의 필수 멤버 이름을 모두 가진 클래스의 메서드만 닿습니다. `x[key]`처럼 키를 모르면 그 타입의 모든 이름을 꺼낸 것으로 봅니다.
+      - 클래스를 값으로 쓰면(`{ job: Job }`, `make(Job)`) 그 생성자와 필드 초기값이 닿고, `import * as commands`를 값으로 쓰거나 `commands[name]`으로 읽으면 내보낸 함수와 클래스가 모두 닿습니다.
+      - 언어가 스스로 부르는 `toString`, `toLocaleString`, `valueOf`, `toJSON`, `then`과 이름을 계산하는 메서드(`[Symbol.iterator]`)는 늘 닿는 것으로 봅니다.
+      - 이름으로 판단하므로, 실제로는 불리지 않는데 이름이 같아 멈추는 메서드가 있을 수 있습니다.
     - 최상위 `const`, `let`, `var`, 구조 분해의 초기값과 패턴의 기본값도 최상위 코드입니다(issue #155). 전에는 `let got = stamp()`나 `const { at } = stamp()`만 부르는 `stamp`를 닿지 않는 함수로 봐서, 그 안의 `Date.now()`에서 멈추지 않았습니다.
     - 클래스 필드의 초기값도 봅니다(issue #31). 인스턴스 필드는 생성자와 함께 `new`가 돌리므로 생성자(없으면 필드 초기값만의 단위)에 넣고, `static` 필드는 모듈이 읽힐 때 돌므로 최상위 코드로 봅니다.
     - 부모 클래스의 필드 초기값도 `new`가 돌립니다(issue #35). 생성자 없는 자식 클래스의 암묵적 `super()`, 부모에 생성자가 없을 때의 명시적 `super()`, 자기 필드도 생성자도 없는 클래스(`class Task extends Base {}`)를 모두 부모로 따라갑니다. 프로젝트 클래스의 `new`와 `super()`는 타입 검사기가 고른 생성자보다 그 클래스가 실제로 먼저 돌리는 단위를 앞세웁니다. 생성자 없는 클래스의 시그니처는 가장 가까운 조상의 생성자라, 그 사이 클래스의 필드 초기값(`Later extends Dated extends Root`에서 `Dated`의 `on = new Date()`)을 건너뛰기 때문입니다(issue #37).
