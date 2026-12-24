@@ -1396,6 +1396,22 @@ function callbackUnit(e) {
   return fn !== undefined && units.has(fn) && ts.isFunctionLike(fn) ? fn : undefined;
 }
 
+/** Whether the name `id` of a function is a value there that something else
+ * runs: passed on (`xs.map(pick)`), kept or given back. What it throws
+ * counts there, as for an arrow function written in its place (issue #288).
+ * Not where it is called, which counts as a call, compared or only read. */
+function isHandedOn(id) {
+  let e = ts.isPropertyAccessExpression(id.parent) && id.parent.name === id ? id.parent : id;
+  while (e.parent !== bare(e.parent)) e = e.parent;
+  const { parent } = e;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  if (parent.name === e || ts.isTypeOfExpression(parent) || ts.isTypeQueryNode(parent)) return false;
+  // `pick.call(this, x)` runs it and `pick.bind(this)` gives it.
+  if (ts.isPropertyAccessExpression(parent)) return ["call", "apply", "bind"].includes(parent.name.text);
+  if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return parent.expression !== e;
+  return !ts.isBinaryExpression(parent) || EITHER_SIDE.has(parent.operatorToken.kind);
+}
+
 /** The accessor that taking `el` out of an object reads (`const { size } =
  * box`), if it is one. */
 function boundAccessor(el) {
@@ -1641,7 +1657,10 @@ function scanUnit(body, params, unit) {
       if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isClassDeclaration(d)) facts.classes.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
-      if (d && units.has(d)) facts.calls.add(d);
+      if (d && units.has(d)) {
+        facts.calls.add(d);
+        if (!caught && ts.isFunctionLike(d) && isHandedOn(node)) facts.callees.add(d);
+      }
     }
     if (ts.isAwaitExpression(node)) facts.effects = true;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
