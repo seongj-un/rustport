@@ -739,10 +739,10 @@ int main(void) { return last(A) == A && next(F) == G; }
     let code = &skeleton.render_alone().files["src/main_c.rs"];
     for want in [
         "pub type Past = u64;\n",
-        "pub const A: i32 = 5;\n",
+        "pub const A: u64 = 5;\n",
         "pub const B: u64 = 18446744073709551615;\n",
         "pub const C: u64 = 9223372036854775808;\n",
-        "pub const E: i32 = 8;\n",
+        "pub const E: u64 = 8;\n",
         "#[repr(i64)]\npub enum Wide {",
         "    F = 5,\n",
         "    G = 3000000000,\n",
@@ -1076,7 +1076,8 @@ fn the_notes_say_why_the_model_writes_a_signature() {
 }
 
 /// Issue #181: the constants of an enum without a name are constants of the
-/// type C gives them: `int`, or the enum's own wider type.
+/// type C gives them: `int`, or the enum's own type for all of them when a
+/// value goes past `int`.
 #[test]
 fn constants_of_an_unnamed_enum_keep_their_c_type_and_value() {
     let program = program_of(
@@ -1107,9 +1108,9 @@ int main(void) {
         "\npub const TOP: u32 = 2147483648;\n",
         "\npub const AFTER: u32 = 2147483649;\n",
         "\npub const DEEP: i64 = -3000000000;\n",
-        "\npub const ZERO: i32 = 0;\n",
+        "\npub const ZERO: i64 = 0;\n",
         "\npub const ALL: u64 = 18446744073709551615;\n",
-        "\npub const SINGLE: i32 = 1;\n",
+        "\npub const SINGLE: u64 = 1;\n",
         "\npub const OFF: i32 = 1;\n",
         "\npub const NUM: i32 = 7;\n",
         "\npub const OP: i32 = 8;\n",
@@ -1123,6 +1124,89 @@ int main(void) {
         assert!(code.contains(want), "{want}\n---\n{code}");
     }
     assert!(!code.contains("LOCAL"), "{code}");
+}
+
+/// Issue #181: one value past `int` gives every constant of its enum the
+/// enum's type, as GCC 13 and clang 20 do. clang 18 prints `int` for the
+/// others, and computed `ONE - 2` as -1. The values are what GCC 14 prints.
+#[test]
+fn the_type_of_an_enum_constant_does_not_depend_on_the_clang() {
+    let program = program_of(
+        "enum { TOP = 0x80000000, ONE = 1, TWO };
+enum { NOT_ONE = ~ONE, LEAST = TOP - 0x7fffffff };
+enum { LOW = -1, HIGH = 0x80000000, BELOW = LOW - 1 };
+enum { PLAIN = 5, LESS = PLAIN - 6 };
+enum level : unsigned char { QUIET = 1, LOUD = 1 };
+static const long minus = ONE - 2;
+static const int narrow = ONE - 2;
+static const long cast = (int)ONE - 2;
+static const long negated = -ONE;
+static const long flipped = ~TWO;
+static const long halved = (ONE - 2) / 2;
+static const long signed_wide = LOW + 0u;
+static const double real = ONE - 2;
+static const unsigned both = ONE | TOP;
+static const long shifted = ONE << 31;
+static const long by_one = 1 << ONE;
+static const long widened = 1L - TWO;
+static const long usual = PLAIN - 6;
+static const long letter = (char)ONE - 'c';
+int main(void) {
+    return minus + narrow + cast + negated + flipped + halved + signed_wide + real + both + shifted
+        + by_one + widened + usual + letter + LOUD + NOT_ONE + LEAST + HIGH + BELOW + LESS > 0;
+}
+",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let skeleton = skeleton::generate(&program, "types");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const TOP: u32 = 2147483648;",
+        "pub const ONE: u32 = 1;",
+        "pub const TWO: u32 = 2;",
+        "pub const NOT_ONE: u32 = 4294967294;",
+        "pub const LEAST: u32 = 1;",
+        "pub const LOW: i64 = -1;",
+        "pub const HIGH: i64 = 2147483648;",
+        // Within its enum `LOW` is still an `int`.
+        "pub const BELOW: i64 = -2;",
+        "pub const PLAIN: i32 = 5;",
+        "pub const LESS: i32 = -1;",
+        "pub type Level = u8;",
+        "pub const QUIET: u8 = 1;",
+        "pub const MINUS: i64 = 4294967295;",
+        "pub const NARROW: i32 = -1;",
+        "pub const CAST: i64 = -1;",
+        "pub const NEGATED: i64 = 4294967295;",
+        "pub const FLIPPED: i64 = 4294967293;",
+        "pub const HALVED: i64 = 2147483647;",
+        "pub const SIGNED_WIDE: i64 = -1;",
+        "pub const REAL: f64 = 4294967295.0;",
+        "pub const BOTH: u32 = 2147483649;",
+        "pub const SHIFTED: i64 = 2147483648;",
+        "pub const BY_ONE: i64 = 2;",
+        "pub const WIDENED: i64 = -1;",
+        "pub const USUAL: i64 = -1;",
+        "pub const LETTER: i64 = -98;",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    // An older compiler has them as `int`: said once for each such enum.
+    let said: Vec<&str> = program
+        .notes
+        .iter()
+        .filter_map(|note| note.split_once("의 타입은 ").map(|(named, _)| named))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "main.c: enum 상수 LEAST",
+            "main.c: enum 상수 LOW",
+            "main.c: enum 상수 ONE",
+        ],
+        "{:#?}",
+        program.notes
+    );
 }
 
 /// Issue #181: a name is the one its own file declares: a `struct entry`, a
@@ -1307,7 +1391,7 @@ fn an_enum_whose_values_are_combined_is_an_integer() {
         "\npub const B10: i32 = 0;\n",
         "\npub const L11: i32 = -1;\n",
         "\npub const G12: u64 = 4294967296;\n",
-        "\npub const H12: i32 = 1;\n",
+        "\npub const H12: u64 = 1;\n",
     ] {
         assert!(code.contains(want), "{want}\n---\n{code}");
     }

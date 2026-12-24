@@ -20,6 +20,7 @@
 //! - What v1 does not convert is listed in `unsupported` (stage 3
 //!   decision 5 and 6, `docs/convert-c.md`).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -179,8 +180,9 @@ struct Builder<'a> {
     /// (`typedef struct {...} point;`, `typedef struct point point;`).
     /// [`Kind::Enum`]: it names an enum without a tag, which is the item.
     typedefs: Places,
-    /// The values of the enum constants by name, in the unit being read.
-    enum_values: BTreeMap<String, i128>,
+    /// The values and C types of the enum constants by name, in the unit
+    /// being read.
+    enum_values: BTreeMap<String, (i128, IntType)>,
     /// The integer type of the last enum without a name, for the variable
     /// or field declared with it (`enum { ON, OFF } lamp;`).
     unnamed_enum_type: &'static str,
@@ -198,6 +200,9 @@ struct Builder<'a> {
     table_cells: u64,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
+    /// A note for each enum whose constants have another type before GCC 13
+    /// ([`Builder::enum_members`]).
+    enum_notes: BTreeSet<String>,
     /// Functions the project declares (with or without a body): a call of
     /// one is never a standard function outside v1, whatever its name.
     project_functions: BTreeSet<String>,
@@ -931,6 +936,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         table_cells: 0,
         unsupported: Vec::new(),
         uses_qsort: false,
+        enum_notes: BTreeSet::new(),
         project_functions: decls
             .iter()
             .filter(|d| clang::kind(d.node) == "FunctionDecl")
@@ -1096,6 +1102,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
                 .to_string(),
         );
     }
+    notes.extend(b.enum_notes);
     for file in cut {
         notes.push(format!(
             "{file}: include하는 프로젝트 파일이 {MAX_INCLUDED_FILES}개나 합쳐 {}KiB를 넘어 프롬프트에는 그 앞까지만 넣습니다",
@@ -1485,9 +1492,19 @@ impl Builder<'_> {
     /// that go past an `i64`, is what it is in C: an integer type and its
     /// constants.
     fn enum_items(&mut self, file: &str, node: &Value, name: Option<&str>) -> Vec<Item> {
-        let (members, int) = self.enum_members(node);
+        let (members, int, constant) = self.enum_members(node);
         if members.is_empty() {
             return Vec::new();
+        }
+        let small = members.iter().find(|(_, value)| fits_int(*value));
+        if let Some((small, _)) = small
+            && constant != "int"
+            && node.get("fixedUnderlyingType").is_none()
+        {
+            self.enum_notes.insert(format!(
+                "{file}: enum 상수 {}의 타입은 {constant}입니다. 값은 int에 들어가지만 같은 enum에 int를 넘는 값이 있고, 이때 C23과 GCC 13, clang 20부터는 상수가 모두 enum의 타입입니다. 더 옛 컴파일러에서는 int라서, 그것으로 빌드한 원본과는 음수가 나오는 계산과 비교가 다를 수 있습니다(docs/convert-c.md)",
+                clang::name(small).unwrap_or("")
+            ));
         }
         let mut out = Vec::new();
         if let Some(name) = name {
@@ -1537,11 +1554,10 @@ impl Builder<'_> {
             }));
         }
         for (member, value) in members {
-            let text = clang::qual_type(member).map_or("int", |(q, _)| q);
             out.push(Item::Const(crate::ir::Const {
                 name: clang::name(member).unwrap_or("").to_string(),
                 exported: file.ends_with(".h"),
-                ty: self.ty_text(text),
+                ty: builtin_type(constant),
                 literal: int_value(value),
                 mutated: false,
                 snippet: self.snippet(file, member),
@@ -1556,44 +1572,85 @@ impl Builder<'_> {
         out
     }
 
-    /// The constants of an enum with their values, and the integer type C
-    /// keeps the enum in (clang's and gcc's choice).
-    fn enum_members<'a>(&mut self, node: &'a Value) -> (Vec<(&'a Value, i128)>, &'static str) {
+    /// The constants of an enum with their values, the integer type C keeps
+    /// the enum in (clang's and gcc's choice), and the type of its constants.
+    ///
+    /// That is `int` when every value fits one, else the enum's type for all
+    /// of them: the rule of C23, which GCC follows since 13 and clang since
+    /// 20, whatever `-std` says. The type clang prints is not used: before 20
+    /// it is `int` for each value that fits, also where the compiler that
+    /// builds the original is a newer one.
+    fn enum_members<'a>(
+        &mut self,
+        node: &'a Value,
+    ) -> (Vec<(&'a Value, i128)>, &'static str, &'static str) {
         let mut members = Vec::new();
         let mut next: i128 = 0;
         for member in clang::children(node) {
             if clang::kind(member) != "EnumConstantDecl" {
                 continue;
             }
-            let value = clang::children(member)
+            let (value, ty) = clang::children(member)
                 .iter()
-                .find_map(enum_value)
-                .unwrap_or(next);
+                .find_map(|written| self.enum_value(written))
+                .unwrap_or((next, None));
             next = value + 1;
             if let Some(name) = clang::name(member) {
-                self.enum_values.insert(name.to_string(), value);
+                // Up to the end of its enum: `int`, or what it is written as.
+                let ty = match ty {
+                    _ if fits_int(value) => INT,
+                    Some(ty) => ty,
+                    None => ctype::builtin_int(enum_int(&[value])).unwrap_or(INT),
+                };
+                self.enum_values.insert(name.to_string(), (value, ty));
             }
             members.push((member, value));
         }
-        let fits = |signed: bool| {
-            members.iter().all(|(_, v)| {
-                if signed {
-                    i32::try_from(*v).is_ok()
-                } else {
-                    u32::try_from(*v).is_ok()
-                }
-            })
+        let values: Vec<i128> = members.iter().map(|(_, value)| *value).collect();
+        // `enum level : unsigned char` (C23): the type of all of it.
+        let fixed = node
+            .get("fixedUnderlyingType")
+            .and_then(|ty| ty.get("desugaredQualType").or_else(|| ty.get("qualType")))
+            .and_then(Value::as_str)
+            .and_then(ctype::parse)
+            .and_then(|ty| match ty {
+                CType::Base {
+                    name: Base::Builtin(name),
+                    ..
+                } => ctype::builtin_int(name).map(|_| name),
+                _ => None,
+            });
+        let int = fixed.unwrap_or_else(|| enum_int(&values));
+        let constant = match fixed {
+            None if values.iter().all(|value| fits_int(*value)) => "int",
+            _ => int,
         };
-        let int = match members.iter().any(|(_, v)| *v < 0) {
-            true if fits(true) => "int",
-            true => "long",
-            false if fits(false) => "unsigned int",
-            false => "unsigned long",
-        };
+        for (member, value) in &members {
+            if let (Some(name), Some(ty)) = (clang::name(member), ctype::builtin_int(constant)) {
+                self.enum_values.insert(name.to_string(), (*value, ty));
+            }
+        }
         if clang::name(node).is_none() {
             self.unnamed_enum_type = int;
         }
-        (members, int)
+        (members, int, constant)
+    }
+
+    /// The value written for an enum constant, with its type when literals
+    /// and other constants give it. clang's own value otherwise: an older
+    /// clang computes `~READ` with another type of `READ` than C has
+    /// ([`Builder::enum_members`]).
+    fn enum_value(&self, node: &Value) -> Option<(i128, Option<IntType>)> {
+        match node.get("value").and_then(Value::as_str) {
+            Some(value) => match self.number(node) {
+                Some(Number::Int(value, ty)) => Some((value, ty)),
+                _ => Some((value.parse().ok()?, None)),
+            },
+            None if clang::kind(node) == "ImplicitCastExpr" => clang::children(node)
+                .first()
+                .and_then(|written| self.enum_value(written)),
+            None => None,
+        }
     }
 
     /// `tag`: the name [`Builder::structs`] has it under.
@@ -2113,14 +2170,20 @@ fn string_table(node: &Value, ty: &Type) -> Option<Value> {
     has_text.then_some(Value::Array(entries))
 }
 
-/// The value of an enum constant's expression, which clang has computed.
-fn enum_value(node: &Value) -> Option<i128> {
-    match node.get("value").and_then(Value::as_str) {
-        Some(value) => value.parse().ok(),
-        None if clang::kind(node) == "ImplicitCastExpr" => {
-            clang::children(node).first().and_then(enum_value)
-        }
-        None => None,
+/// Whether a value fits a C `int`.
+fn fits_int(value: i128) -> bool {
+    i32::try_from(value).is_ok()
+}
+
+/// The integer type clang and gcc keep an enum of these values in.
+fn enum_int(values: &[i128]) -> &'static str {
+    let negative = values.iter().any(|value| *value < 0);
+    let fits = |fit: fn(i128) -> bool| values.iter().all(|value| fit(*value));
+    match negative {
+        true if fits(fits_int) => "int",
+        true => "long",
+        false if fits(|value| u32::try_from(value).is_ok()) => "unsigned int",
+        false => "unsigned long",
     }
 }
 
@@ -2132,16 +2195,46 @@ fn int_value(value: i128) -> Option<Value> {
         .ok()
 }
 
+/// The bits and sign of an integer type.
+type IntType = (u8, bool);
+
+/// `int`.
+const INT: IntType = (32, true);
+
 /// A number the program's own literals give.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Number {
-    Int(i128),
+    /// With its C type; `None` for an enum and a `_Bool`, which clang casts
+    /// to an integer type before it computes with them.
+    Int(i128, Option<IntType>),
     Float(f64),
+}
+
+/// The type C computes in for an operand: at least an `int`.
+fn promoted(ty: IntType) -> IntType {
+    if ty.0 < INT.0 { INT } else { ty }
+}
+
+/// The type C computes in for two promoted operands: the wider one, the
+/// unsigned one of the same width.
+fn common(a: IntType, b: IntType) -> IntType {
+    match a.0.cmp(&b.0) {
+        Ordering::Less => b,
+        Ordering::Equal => (a.0, a.1 && b.1),
+        Ordering::Greater => a,
+    }
+}
+
+/// The result of arithmetic in `ty`: unsigned arithmetic wraps, signed
+/// overflow has no value.
+fn computed(value: i128, ty: IntType) -> Option<Number> {
+    let low = wrapped(value, ty);
+    (!ty.1 || low == value).then_some(Number::Int(low, Some(ty)))
 }
 
 /// The bits and sign of an expression's integer type; `char` is signed on
 /// x86_64. `None` for any other type, an enum too.
-fn int_type(node: &Value) -> Option<(u8, bool)> {
+fn int_type(node: &Value) -> Option<IntType> {
     let (written, plain) = clang::qual_type(node)?;
     match ctype::parse(plain.unwrap_or(written))? {
         CType::Base { name, .. } => match name {
@@ -2155,7 +2248,7 @@ fn int_type(node: &Value) -> Option<(u8, bool)> {
 }
 
 /// `value` converted to an integer type as C on x86_64 does: the low bits.
-fn wrapped(value: i128, (bits, signed): (u8, bool)) -> i128 {
+fn wrapped(value: i128, (bits, signed): IntType) -> i128 {
     let low = value & ((1 << bits) - 1);
     if signed && low >> (bits - 1) == 1 {
         low - (1 << bits)
@@ -2210,7 +2303,10 @@ impl Builder<'_> {
                 self.initial_value(&clang::children(node)[0])
             }
             _ => match self.number(node)? {
-                Number::Int(value) => int_value(value),
+                // Converted to the type of what it initializes.
+                Number::Int(value, _) => {
+                    int_value(int_type(node).map_or(value, |ty| wrapped(value, ty)))
+                }
                 Number::Float(value) => serde_json::Number::from_f64(value).map(Value::Number),
             },
         }
@@ -2219,51 +2315,53 @@ impl Builder<'_> {
     /// The value of an arithmetic constant expression as C computes it;
     /// `None` for one that overflows or that is not made of literals and
     /// enum constants (`sizeof`, another variable).
+    ///
+    /// The type an operator computes in comes from its operands, not from
+    /// clang's text: an older clang gives some enum constants, and so what is
+    /// computed with them, another type than C does
+    /// ([`Builder::enum_members`]).
     fn number(&self, node: &Value) -> Option<Number> {
         use Number::{Float, Int};
         let child = |at: usize| clang::children(node).get(at).and_then(|n| self.number(n));
+        let operand = |at: usize| clang::children(node).get(at).and_then(|n| self.operand(n));
         let opcode = node.get("opcode").and_then(Value::as_str).unwrap_or("");
         let text = || node.get("value").and_then(Value::as_str);
-        // Unsigned arithmetic wraps; signed overflow has no value.
-        let int = |value: i128| match int_type(node)? {
-            ty @ (_, false) => Some(Int(wrapped(value, ty))),
-            ty => (wrapped(value, ty) == value).then_some(Int(value)),
-        };
         match clang::kind(node) {
             "ParenExpr" | "ConstantExpr" => child(0),
-            "IntegerLiteral" => text()?.parse().ok().map(Int),
+            "IntegerLiteral" => Some(Int(text()?.parse().ok()?, int_type(node))),
             "FloatingLiteral" => rounded(node, text()?.parse().ok()?),
             "CharacterLiteral" => {
                 let value = node.get("value")?.as_i64()?;
+                let ty = int_type(node);
                 // clang prints an `int` character constant as unsigned 32
                 // bits (`'\xe9'` is 4294967273); its C value is -23, x86_64
                 // `char` being signed. Other character types keep theirs.
-                Some(Int(match int_type(node) {
-                    Some(ty @ (32, true)) => wrapped(value.into(), ty),
+                let value = match ty {
+                    Some(INT) => wrapped(value.into(), INT),
                     _ => value.into(),
-                }))
+                };
+                Some(Int(value, ty))
             }
             "DeclRefExpr" => {
                 let constant = node.get("referencedDecl")?;
                 if clang::kind(constant) != "EnumConstantDecl" {
                     return None;
                 }
-                self.enum_values
-                    .get(clang::name(constant)?)
-                    .copied()
-                    .map(Int)
+                let (value, ty) = self.enum_values.get(clang::name(constant)?)?;
+                Some(Int(*value, Some(*ty)))
             }
             "ImplicitCastExpr" | "CStyleCastExpr" => {
                 match (node.get("castKind")?.as_str()?, child(0)?) {
+                    // To an enum: its constants have their value. `(int)ONE`
+                    // is no conversion for a clang that has `ONE` as an `int`.
+                    ("IntegralCast" | "NoOp", Int(value, _)) => {
+                        let ty = int_type(node);
+                        Some(Int(ty.map_or(value, |ty| wrapped(value, ty)), ty))
+                    }
                     ("NoOp", value) => Some(value),
-                    // To an enum: its constants have their value.
-                    ("IntegralCast", Int(value)) => Some(Int(match int_type(node) {
-                        Some(ty) => wrapped(value, ty),
-                        None => value,
-                    })),
-                    ("IntegralToBoolean", Int(value)) => Some(Int(i128::from(value != 0))),
+                    ("IntegralToBoolean", Int(value, _)) => Some(Int(i128::from(value != 0), None)),
                     // From the whole number: rounded once, as C does.
-                    ("IntegralToFloating", Int(value)) => Some(Float(if is_float(node)? {
+                    ("IntegralToFloating", Int(value, _)) => Some(Float(if is_float(node)? {
                         f64::from(value as f32)
                     } else {
                         value as f64
@@ -2272,39 +2370,66 @@ impl Builder<'_> {
                     _ => None,
                 }
             }
-            "UnaryOperator" => match (opcode, child(0)?) {
-                ("+", value) => Some(value),
-                ("-", Int(value)) => int(-value),
+            "UnaryOperator" => match (opcode, operand(0)?) {
+                ("+", Float(value)) => Some(Float(value)),
                 ("-", Float(value)) => Some(Float(-value)),
-                ("~", Int(value)) => int(!value),
+                ("+", Int(value, ty)) => computed(value, promoted(ty?)),
+                ("-", Int(value, ty)) => computed(-value, promoted(ty?)),
+                ("~", Int(value, ty)) => computed(!value, promoted(ty?)),
                 _ => None,
             },
-            "BinaryOperator" => match (opcode, child(0)?, child(1)?) {
-                ("+", Int(a), Int(b)) => int(a + b),
-                ("-", Int(a), Int(b)) => int(a - b),
-                ("*", Int(a), Int(b)) => int(a.checked_mul(b)?),
-                ("/", Int(a), Int(b)) => int(a.checked_div(b)?),
-                ("%", Int(a), Int(b)) => int(a.checked_rem(b)?),
-                ("|", Int(a), Int(b)) => int(a | b),
-                ("&", Int(a), Int(b)) => int(a & b),
-                ("^", Int(a), Int(b)) => int(a ^ b),
-                ("<<", Int(a), Int(b))
-                    if a >= 0 && (0..i128::from(int_type(node)?.0)).contains(&b) =>
-                {
-                    int(a << b)
+            "BinaryOperator" => match (operand(0)?, operand(1)?) {
+                (Int(a, left), Int(b, right)) => {
+                    let (left, right) = (promoted(left?), promoted(right?));
+                    if matches!(opcode, "<<" | ">>") {
+                        // In the type of what is shifted.
+                        if a < 0 || !(0..i128::from(left.0)).contains(&b) {
+                            return None;
+                        }
+                        return computed(if opcode == "<<" { a << b } else { a >> b }, left);
+                    }
+                    let ty = common(left, right);
+                    let (a, b) = (wrapped(a, ty), wrapped(b, ty));
+                    let value = match opcode {
+                        "+" => a + b,
+                        "-" => a - b,
+                        "*" => a.checked_mul(b)?,
+                        "/" => a.checked_div(b)?,
+                        "%" => a.checked_rem(b)?,
+                        "|" => a | b,
+                        "&" => a & b,
+                        "^" => a ^ b,
+                        _ => return None,
+                    };
+                    computed(value, ty)
                 }
-                (">>", Int(a), Int(b))
-                    if a >= 0 && (0..i128::from(int_type(node)?.0)).contains(&b) =>
-                {
-                    int(a >> b)
-                }
-                ("+", Float(a), Float(b)) => rounded(node, a + b),
-                ("-", Float(a), Float(b)) => rounded(node, a - b),
-                ("*", Float(a), Float(b)) => rounded(node, a * b),
-                ("/", Float(a), Float(b)) => rounded(node, a / b),
+                (Float(a), Float(b)) => match opcode {
+                    "+" => rounded(node, a + b),
+                    "-" => rounded(node, a - b),
+                    "*" => rounded(node, a * b),
+                    "/" => rounded(node, a / b),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// An operand with its own type: without the conversion clang writes
+    /// around it for the operator, which follows from the types clang has.
+    fn operand(&self, node: &Value) -> Option<Number> {
+        let converted = clang::kind(node) == "ImplicitCastExpr"
+            && node.get("castKind").and_then(Value::as_str) == Some("IntegralCast");
+        if !converted {
+            return self.number(node);
+        }
+        match self.number(clang::children(node).first()?)? {
+            Number::Int(value, None) => {
+                let ty = int_type(node)?;
+                Some(Number::Int(wrapped(value, ty), Some(ty)))
+            }
+            own => Some(own),
         }
     }
 }

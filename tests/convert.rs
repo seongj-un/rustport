@@ -705,8 +705,8 @@ fn every_fixture_skeleton_passes_cargo_check() {
     let shop = fs::read_to_string(out.join("src/shop.rs")).unwrap();
     let main = fs::read_to_string(out.join("src/main_c.rs")).unwrap();
     for (code, expect) in [
-        (&shop, "pub const MAX_ITEMS: i32 = 6;"),
-        (&shop, "pub const HALF: i32 = 3;"),
+        (&shop, "pub const MAX_ITEMS: u32 = 6;"),
+        (&shop, "pub const HALF: u32 = 3;"),
         (&shop, "pub const TOP_BIT: u32 = 2147483648;"),
         (&shop, "pub type Marks = u32;"),
         (&shop, "pub const PAID: i32 = 2;"),
