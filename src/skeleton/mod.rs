@@ -1072,8 +1072,9 @@ impl Gen<'_> {
     }
 
     /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses, and about the runtime functions of `os`,
-    /// `os.path` and `time` it calls.
+    /// `file` makes or uses, about the runtime functions of `os`,
+    /// `os.path` and `time` it calls, and about the enums of other files it
+    /// names.
     fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
         let here = |line: &u32| (span.line..=span.end_line).contains(line);
         let calls: BTreeSet<&str> = self
@@ -1104,6 +1105,34 @@ impl Gen<'_> {
             })
             .chain(folders)
             .chain(self.system_calls(file, here))
+            .chain(self.enum_values(file, here))
+            .collect()
+    }
+
+    /// Issue #271: what the members of enums of other files that the code
+    /// `here` names are, one sentence for each enum.
+    fn enum_values(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
+        let mut enums: Vec<((&str, &str), Vec<String>)> = Vec::new();
+        for v in &self.program.enum_values {
+            if v.file != file || !here(&v.line) {
+                continue;
+            }
+            let key = (v.declared.as_str(), v.enum_name.as_str());
+            let shown = format!("`{}` is {}", v.member, v.value);
+            match enums.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, values)) if values.contains(&shown) => {}
+                Some((_, values)) => values.push(shown),
+                None => enums.push((key, vec![shown])),
+            }
+        }
+        enums
+            .into_iter()
+            .map(|((declared, name), values)| {
+                escape_controls(&format!(
+                    "Of the enum `{name}` of `{declared}`, {}.",
+                    values.join(", ")
+                ))
+            })
             .collect()
     }
 
@@ -1690,7 +1719,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
-            hints: Vec::new(),
+            hints: self.hints(&module.file, &c.snippet.span),
         }
     }
 
@@ -2012,7 +2041,9 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body,
             regex_helper: self.class_body_regex_helper(&module.file, class),
-            hints: Vec::new(),
+            hints: self.enum_values(&module.file, |line| {
+                (class.snippet.span.line..=class.snippet.span.end_line).contains(line)
+            }),
         });
     }
 

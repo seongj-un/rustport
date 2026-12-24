@@ -81,6 +81,8 @@ pub fn prune(
         .regex_helper_calls
         .retain(|l| keep.contains_key(&l.file));
     pruned.system_calls.retain(|c| keep.contains_key(&c.file));
+    pruned.outside_uses.retain(|u| keep.contains_key(&u.file));
+    pruned.enum_values.retain(|v| keep.contains_key(&v.file));
     // The constants of every module left stay, also those that are patterns.
     pruned
         .regex_patterns

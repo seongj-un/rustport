@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::text::escape_controls;
+
 /// Version of the JSON form. A frontend that writes another version is
 /// refused. 2 added the Python fields (`main_guard`, `enum` items,
 /// decorators, `raises`, observed types and the `int`, `float`, `num`,
@@ -71,6 +73,17 @@ pub struct Program {
     /// function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system_calls: Vec<SystemCall>,
+    /// Python: what the code that the entry point reaches uses and the
+    /// converted program would not have (issue #271), sorted by file and
+    /// line. `convert` stops for it before any model call. What only code
+    /// that nothing reaches uses is not here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside_uses: Vec<OutsideUse>,
+    /// TypeScript: the members of enums of another file that the code names
+    /// (all of them where it takes the enum itself), sorted by file and
+    /// place (issue #271). The prompt of code shows its own file only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<EnumValue>,
     /// Python: the calls of the built-in `sum` whose items are not known
     /// to be all ints. CPython adds floats there with a correction, which
     /// only `py::sum` does (issue #188).
@@ -92,6 +105,79 @@ pub struct SystemCall {
     /// Its name with the module, `os.path.join`, by whatever name the
     /// program imports it.
     pub call: String,
+}
+
+/// TypeScript: what one member of an enum of another file is, where the
+/// code names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumValue {
+    pub file: String,
+    pub line: u32,
+    /// The file that declares the enum, and its name there.
+    pub declared: String,
+    #[serde(rename = "enum")]
+    pub enum_name: String,
+    /// As the code names it: `MatchResult.HomeWin`, `Level["odd one"]`.
+    pub member: String,
+    /// `"H"` (with the quotes) or `5`.
+    pub value: String,
+}
+
+/// Python: one place that uses something the converted program would not
+/// have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutsideUse {
+    pub file: String,
+    pub line: u32,
+    pub kind: OutsideKind,
+    /// What it is, by its own name whatever the program calls it:
+    /// `datetime.datetime.now`, `click.command`, `tkinter.*` (a star
+    /// import), `.store` (an import), `eval`, `@timed`, `class A(B, C)`.
+    pub name: String,
+}
+
+/// The kind of an [`OutsideUse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideKind {
+    /// A name of a standard module the runtime does not have.
+    Standard,
+    /// A name of a package.
+    Package,
+    /// An import of the project's own that no source file answers.
+    ProjectModule,
+    /// `eval`, `exec`, `compile`, `__import__`.
+    RunTimeCode,
+    /// A construct the rules leave out where no compile error shows it: a
+    /// decorator of the project, a second base class, a metaclass, a
+    /// method that answers for names the class does not define.
+    Construct,
+}
+
+/// One thing of [`Program::outside_uses`] and every place that uses it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct OutsideName<'a> {
+    pub kind: OutsideKind,
+    pub name: &'a str,
+    /// `main.py:12`, each line once.
+    pub places: Vec<String>,
+}
+
+/// Places [`OutsideName`] shows on one line.
+const SHOWN_PLACES: usize = 3;
+
+impl std::fmt::Display for OutsideName<'_> {
+    /// `datetime.datetime.now: main.py:12, store.py:3, store.py:9 외 2곳`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = &self.places[..self.places.len().min(SHOWN_PLACES)];
+        write!(f, "{}: {}", escape_controls(self.name), shown.join(", "))?;
+        match self.places.len() - shown.len() {
+            0 => Ok(()),
+            rest => write!(f, " 외 {rest}곳"),
+        }
+    }
 }
 
 /// Python: a pattern the frontend translated for the runtime's
@@ -870,6 +956,11 @@ pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
 /// call.
 pub const REGEX_OUTSIDE_V1: &str = "regular expression outside the v1 range";
 
+/// The `construct` of an [`Unsupported`] entry for a TypeScript member name
+/// with an unpaired surrogate (`"\uD800"`): the frontend gives the name as
+/// the source writes it, which is another name.
+pub const HALF_A_CHARACTER_NAME: &str = "member name with half a character";
+
 /// The start of the `construct` of an [`Unsupported`] entry for a Python
 /// string constant that holds a surrogate code point (`unpaired surrogate
 /// in a string (..)`, `"\ud800"`, issue #135), and for a source file whose
@@ -962,6 +1053,29 @@ impl Program {
         }
         program.validate()?;
         Ok(program)
+    }
+
+    /// [`Program::outside_uses`] by name: kind after kind, and within one
+    /// the names in the order the program first uses them.
+    pub fn outside_names(&self) -> Vec<OutsideName<'_>> {
+        let mut at: BTreeMap<(OutsideKind, &str), usize> = BTreeMap::new();
+        let mut names: Vec<OutsideName<'_>> = Vec::new();
+        for u in &self.outside_uses {
+            let i = *at.entry((u.kind, u.name.as_str())).or_insert_with(|| {
+                names.push(OutsideName {
+                    kind: u.kind,
+                    name: &u.name,
+                    places: Vec::new(),
+                });
+                names.len() - 1
+            });
+            let place = escape_controls(&format!("{}:{}", u.file, u.line));
+            if names[i].places.last() != Some(&place) {
+                names[i].places.push(place);
+            }
+        }
+        names.sort_by_key(|n| n.kind);
+        names
     }
 
     pub fn module(&self, file: &str) -> Option<&Module> {

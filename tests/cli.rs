@@ -1160,6 +1160,31 @@ fn convert_checks_its_input_before_converting() {
         stderr_text(&out)
     );
     assert!(!missing_out.exists());
+    // So is one that leaves the source folder (issue #271).
+    write(
+        &missing.join("lib/math.ts"),
+        "export const twice = (n: number): number => n * 2;\n",
+    );
+    write(
+        &missing.join("src/main.ts"),
+        "import { twice } from \"../lib/math.ts\";\nconsole.log(twice(2));\n",
+    );
+    let out = rustport()
+        .arg("convert")
+        .arg(&missing)
+        .arg("--out")
+        .arg(&missing_out)
+        .arg("--skeleton-only")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("import한 파일을 소스 폴더에서 찾지 못했습니다")
+            && stderr_text(&out).contains("main.ts:1"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert!(!missing_out.exists());
 
     // --out must be new, empty or an earlier output.
     let busy = tmp.path().join("busy");

@@ -163,8 +163,10 @@ fn read_input_inner(
                 }
                 observed = Some(found);
             }
-            let mut program = frontend::extract_py(&src, observed.as_ref())?;
-            program.entry = sample.as_ref().and_then(|s| python_entry(&s.run));
+            let entry = sample.as_ref().and_then(|s| python_entry(&s.run));
+            let mut program = frontend::extract_py_from(&src, observed.as_ref(), entry.as_deref())?;
+            modules_beside_src(project, &mut program);
+            program.entry = entry;
             program.python = observed.as_ref().and_then(|o| o.python.clone());
             program
         }
@@ -320,10 +322,27 @@ pub fn prepare_out(out: &Path) -> Result<(), Error> {
     }
 }
 
+/// What the frontend took for a package and lies beside `src` is a module
+/// of the project (issue #271): `from src.shop import total`, or `utils/`
+/// next to `src/`. The reason to stop names the folder then.
+fn modules_beside_src(project: &Path, program: &mut ir::Program) {
+    for used in &mut program.outside_uses {
+        let top = used.name.split('.').next().unwrap_or_default();
+        if used.kind == ir::OutsideKind::Package
+            && (project.join(top).is_dir() || project.join(format!("{top}.py")).is_file())
+        {
+            used.kind = ir::OutsideKind::ProjectModule;
+        }
+    }
+}
+
 /// The construct the TypeScript frontend marks a relative import with when
 /// no source file answers it (`./lib/math` with neither `lib/math.ts`,
 /// `lib/math/index.ts` nor, for `.js`, the `.ts` beside it).
 const UNRESOLVED_IMPORT: &str = "import of a file that is not a .ts source";
+
+/// The same for a relative import that leaves the source folder.
+const IMPORT_FROM_OUTSIDE: &str = "import from outside the source folder";
 
 /// One line for a construct outside the range, whatever the file name and
 /// the source line in it hold (issue #136).
@@ -364,7 +383,7 @@ fn unresolved_imports(program: &ir::Program) -> Result<(), Error> {
     let mut found: Vec<String> = program
         .unsupported
         .iter()
-        .filter(|u| u.construct == UNRESOLVED_IMPORT)
+        .filter(|u| [UNRESOLVED_IMPORT, IMPORT_FROM_OUTSIDE].contains(&u.construct.as_str()))
         .map(|u| escape_controls(&format!("{}:{}: {}", u.file, u.line, u.excerpt.trim())))
         .collect();
     for module in &program.modules {
@@ -510,6 +529,8 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         .flat_map(not_go)
         .collect(),
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
+        half_names: listed(ir::HALF_A_CHARACTER_NAME),
+        uses: input.program.outside_names(),
         go: go_constructs,
     };
     // The frontend's notes (c2rust missing, `qsort` not stable) on every
@@ -523,6 +544,9 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         return stop_outside_v1(&input, options, &outside);
     }
     if options.skeleton_only {
+        skeleton.notes.extend(outside.uses.iter().map(|used| {
+            format!("{used}: 변환한 프로그램에 없는 것이라 실제 변환은 모델을 부르지 않고 멈춥니다")
+        }));
         return check_skeleton(&skeleton, options, isolation, frontend_report(&input));
     }
     crate::verify::run(&input, &skeleton, options, isolation)
@@ -561,7 +585,7 @@ fn recorded_modes(sample: &Sample) -> Vec<(String, String, u32)> {
 
 /// What the frontend marked outside v1 that stops a conversion before any
 /// model call, each as `file:line: construct: excerpt`.
-struct Outside {
+struct Outside<'a> {
     /// [`ir::FILE_OPERATION_OUTSIDE_V1`].
     files: Vec<String>,
     /// [`ir::FILE_MODE_UNKNOWN`] (TypeScript, issue #45).
@@ -582,12 +606,16 @@ struct Outside {
     changed_constants: Vec<String>,
     /// [`ir::UNPAIRED_SURROGATE`] (Python, issue #135).
     surrogates: Vec<String>,
+    /// [`ir::HALF_A_CHARACTER_NAME`] (TypeScript).
+    half_names: Vec<String>,
+    /// Python: [`ir::Program::outside_uses`] (issue #271).
+    uses: Vec<ir::OutsideName<'a>>,
     /// Go: every other construct the frontend lists (goroutines, packages
     /// the runtime lacks, package variables the rules cannot keep).
     go: Vec<String>,
 }
 
-impl Outside {
+impl Outside<'_> {
     fn is_empty(&self) -> bool {
         self.files.is_empty()
             && self.file_modes.is_empty()
@@ -597,6 +625,8 @@ impl Outside {
             && self.locale.is_empty()
             && self.changed_constants.is_empty()
             && self.surrogates.is_empty()
+            && self.half_names.is_empty()
+            && self.uses.is_empty()
             && self.go.is_empty()
     }
 }
@@ -611,7 +641,7 @@ impl Outside {
 fn stop_outside_v1(
     input: &Input,
     options: &ConvertOptions,
-    outside: &Outside,
+    outside: &Outside<'_>,
 ) -> Result<bool, Error> {
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
@@ -621,6 +651,7 @@ fn stop_outside_v1(
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
+    let half_names = "짝 없는 서러게이트가 든 멤버 이름이 있어 모델을 부르지 않고 멈췄습니다(Rust String에 담을 수 없어 JSON의 키로 쓸 수 없습니다, docs/convert.md)";
     let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
     let stopped: Vec<&str> = [
         (files, &outside.files),
@@ -631,11 +662,19 @@ fn stop_outside_v1(
         (locale, &outside.locale),
         (changed_constants, &outside.changed_constants),
         (surrogates, &outside.surrogates),
+        (half_names, &outside.half_names),
         (go, &outside.go),
     ]
     .into_iter()
     .filter(|(_, found)| !found.is_empty())
     .map(|(why, _)| why)
+    .chain(
+        // One reason for each kind; the names come kind after kind.
+        outside
+            .uses
+            .chunk_by(|a, b| a.kind == b.kind)
+            .map(|same| why_outside(same[0].kind)),
+    )
     .collect();
     let stopped = stopped.join("; ");
     let mut report = serde_json::json!({
@@ -669,6 +708,12 @@ fn stop_outside_v1(
     if !outside.surrogates.is_empty() {
         report["unpaired_surrogates"] = serde_json::json!(outside.surrogates);
     }
+    if !outside.half_names.is_empty() {
+        report["half_a_character_names"] = serde_json::json!(outside.half_names);
+    }
+    if !outside.uses.is_empty() {
+        report["outside_uses"] = serde_json::json!(outside.uses);
+    }
     if !outside.go.is_empty() {
         report["go_outside_range"] = serde_json::json!(outside.go);
     }
@@ -697,12 +742,37 @@ fn stop_outside_v1(
         .chain(&outside.locale)
         .chain(&outside.changed_constants)
         .chain(&outside.surrogates)
+        .chain(&outside.half_names)
         .chain(&outside.go)
     {
         say!("  범위 밖  {line}");
     }
+    for used in &outside.uses {
+        say!("  범위 밖  {used}");
+    }
     say!("멈춘 이유: {stopped}");
     Ok(false)
+}
+
+/// Why a use of each kind stops, and what the user can do.
+fn why_outside(kind: ir::OutsideKind) -> &'static str {
+    match kind {
+        ir::OutsideKind::Standard => {
+            "실행되는 코드가 런타임에 없는 표준 모듈의 이름을 써서 모델을 부르지 않고 멈췄습니다(쓸 수 있는 모듈과 바꾸는 방법은 docs/convert-python.md)"
+        }
+        ir::OutsideKind::Package => {
+            "실행되는 코드가 외부 패키지를 써서 모델을 부르지 않고 멈췄습니다(변환한 프로그램에는 그 패키지가 없습니다. 프로젝트의 모듈이면 그 파일이 src 폴더에 있어야 합니다, docs/convert-python.md)"
+        }
+        ir::OutsideKind::ProjectModule => {
+            "프로젝트 모듈을 찾지 못해 모델을 부르지 않고 멈췄습니다(src가 프로그램을 실행하는 폴더가 맞는지 확인해 주세요, docs/convert-python.md)"
+        }
+        ir::OutsideKind::RunTimeCode => {
+            "실행 중에 만드는 코드가 있어 모델을 부르지 않고 멈췄습니다(eval, exec, compile, __import__, docs/convert-python.md)"
+        }
+        ir::OutsideKind::Construct => {
+            "빠져도 컴파일 오류로 드러나지 않는 구문이 있어 모델을 부르지 않고 멈췄습니다(프로젝트의 데코레이터, 둘 이상의 기반 클래스, 메타클래스, __getattr__ 등, docs/convert-python.md)"
+        }
+    }
 }
 
 /// The original's Python (path and version, decision 4); `None` for
