@@ -130,6 +130,8 @@ struct Place {
     /// The file that defines it; `None` when it is only named there
     /// (`struct entry;`).
     defined: Option<String>,
+    /// The type a typedef gives the name to, as clang writes it.
+    means: String,
 }
 
 /// The tags or typedefs of the program by name. Two files may each declare
@@ -1357,6 +1359,9 @@ impl Builder<'_> {
                     .into_iter()
                     .collect(),
                 defined: complete.then(|| decl.file.clone()),
+                means: clang::qual_type(node)
+                    .map(|(written, plain)| plain.unwrap_or(written).to_string())
+                    .unwrap_or_default(),
             };
             // A tag that is also an ordinary name of the module.
             let tagged = |tag: &str, suffix: &str| {
@@ -2023,11 +2028,21 @@ impl Builder<'_> {
             return Type::Boolean;
         }
         // Two headers may name one type twice (`typedef struct node node;`):
-        // where a file reads both, C has them the same.
+        // where a file reads both, C has them the same. A header read next
+        // to each may find another type in each.
         let typedefs = self.seen_from(&self.typedefs, name, &self.module);
-        let Some(place) = typedefs.first() else {
+        let Some((place, others)) = typedefs.split_first() else {
             return Type::Other { text: name.into() };
         };
+        let same = |p: &&Place| match p.kind {
+            Kind::Struct => place.kind == Kind::Struct,
+            Kind::Alias => place.kind == Kind::Alias && p.means == place.means,
+            // Each names an enum of its own.
+            Kind::Enum => false,
+        };
+        if !others.iter().all(same) {
+            return undecided(name, &typedefs);
+        }
         if place.kind != Kind::Struct {
             return named(place);
         }

@@ -1805,6 +1805,59 @@ int main(void) { return again(0) + twice(0); }
     assert!(tree.contains("pub depth: f64"), "{tree}");
 }
 
+/// Issue #279: a header that is read after two others has the `num` of
+/// either, and took the first. The same type twice is no question.
+#[test]
+fn a_name_with_two_meanings_is_left_to_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "a.h",
+            "typedef int num;\ntypedef long size;\ntypedef enum { A } kind;\n",
+        ),
+        (
+            "b.h",
+            "typedef long long num;\ntypedef long size;\ntypedef enum { B } kind;\n",
+        ),
+        (
+            "common.h",
+            "static inline int one(num n) { return n > 0; }
+static inline int two(size n) { return n > 0; }
+static inline int three(kind k) { return k == 0; }
+",
+        ),
+        (
+            "first.c",
+            "#include \"a.h\"
+#include \"common.h\"
+int first(num n) { return one(n) + two(1) + three(A); }
+",
+        ),
+        (
+            "main.c",
+            "#include \"b.h\"
+#include \"common.h\"
+int first(int n);
+int main(void) { return one(3) + first(2) + three(B); }
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "meanings");
+    let why = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        slot.unmapped.clone()
+    };
+    for (name, text) in [("one", "num"), ("three", "kind")] {
+        let why = why(name).unwrap_or_default();
+        let want = format!("{text}(정의가 a.h, b.h에 따로 있음)");
+        assert!(why.contains(&want), "{name}: {why}");
+    }
+    assert_eq!((why("two"), why("first")), (None, None));
+}
+
 /// Issue #279: the reason names files, whose paths may be long, once for
 /// each field.
 #[test]
