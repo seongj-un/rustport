@@ -64,6 +64,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | 숫자 리터럴 유니언, 불리언 리터럴 유니언 | `f64`, `bool` |
 | 공통 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드) |
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
+| 클래스의 객체를 담는, 메서드가 있는 interface `interface Sink { write(line: string): void }` | `trait`과 클래스마다 `impl`. 값은 `Rc<dyn Sink>`, 쓰면서 객체가 바뀌면 `Rc<RefCell<dyn Sink>>` |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
 | `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
 | 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>` |
@@ -127,6 +128,20 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `static field assigned through a class that extends its own`으로 알립니다. 상속한 클래스가 있는 클래스의 정적 메서드에서 `this.count += 1`로 대입해도 같습니다. `AppError.count += 1`은 알리지 않습니다.
   - 오류 클래스의 `get name()`과 `get message()`는 메서드로 옮기지만, 잡은 오류의 `name()`과 `message()`는 필드를 읽으므로 `getter for the name or message of an error`로 알립니다.
   - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
+- TypeScript의 생성자 매개변수 속성(`constructor(public readonly id: number)`)은 필드입니다(issue #157). Node가 `JSON.stringify`와 `Object.keys`에서 먼저 보여 주므로 선언한 필드보다 앞에 둡니다. `private`과 `protected`도 필드이고, `note?: string`은 다른 선택 필드처럼 `Option`입니다. 필드에 넣는 코드는 생성자를 쓰는 모델이 씁니다.
+- TypeScript의 interface에 클래스의 객체를 넣으면 trait입니다(issue #157). 모듈 최상위에 선언하고 메서드(`write(line: string): void`나 `flush: () => number`)가 있는 interface만 봅니다. 클래스에 `implements`가 없어도, interface를 기대하는 자리에 그 클래스의 객체를 주면 됩니다.
+  - 값은 `Rc<dyn Sink>`이고, interface로 부른 메서드나 속성으로 객체가 바뀔 수 있으면 `Rc<std::cell::RefCell<dyn Sink>>`입니다. `Box`가 아니라 `Rc`인 이유는, JavaScript에서는 객체 하나를 여러 이름이 가리키고 `Rc`는 복사해도 같은 객체이기 때문입니다.
+  - 클래스의 메서드는 그대로이고, `impl Sink for Memory`는 규칙이 써서 그 메서드를 부릅니다. 클래스가 덜 받는 매개변수는 버리고, 클래스에서만 생략할 수 있는 매개변수에는 `Some(..)`이나 `None`을 주고, 다른 클래스의 메서드만 던지면 `Ok(..)`로 감쌉니다. 속성 `lines`는 메서드 `lines()`이고, interface로 바꿀 수 있으면 `lines_mut()`도 있습니다.
+  - 매개변수는 `&dyn Sink`나 `&mut dyn Sink`로 빌립니다. 객체를 간직하는 함수(필드에 넣기, 돌려주기, 클로저에서 쓰기 등)는 `Rc`를 받습니다. 객체의 메서드 말고 프로그램의 다른 코드도 돌리는 함수도 `Rc`를 받습니다. 빌린 동안 그 코드가 같은 객체를 다른 이름으로 바꾸면 `RefCell`이 프로그램을 멈추기 때문입니다.
+  - 이런 객체를 담은 상수는 최상위 문장 사이의 그 자리에서 한 번만 계산합니다. 다시 계산하면 다른 객체입니다.
+  - 다음은 이유와 자리를 남기고 거절합니다. 그 interface를 쓰는 시그니처는 모델이 정합니다.
+    - 넘겨준 뒤에도 클래스의 이름으로 쓰는 객체, 다른 것이 이미 담고 있는 객체(`this`, 필드, 배열의 원소). 복사하면 다른 객체가 되기 때문입니다. 빌리기만 하는 함수에는 몇 번이든 줄 수 있습니다.
+    - 같은 interface를 객체 리터럴로도 만듦, `Circle[]`을 `Shape[]`로 쓰거나 다른 interface의 값으로 쓰는 것처럼 타입이 바뀌는 자리.
+    - 속성과 메서드 호출, 대입, 비교, 전달이 아닌 쓰임: `console.log(sink)`, `sink instanceof Memory`, `{ ...sink }`, `const f = sink.write`.
+    - 타입 매개변수가 있는 interface나 클래스, 생략할 수 있거나 제네릭이거나 시그니처가 여러 개인 메서드, 인덱스 시그니처나 호출 시그니처.
+    - 클래스의 메서드가 아니라 필드에 담은 함수, 매개변수나 반환 타입이 interface와 다른 메서드, 객체 자신이나 그 일부를 돌려주는 메서드(`move(): this`), 다른 클래스를 상속한 클래스.
+    - 여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리는 함수에 빌려줄 수밖에 없는 자리(같은 함수에 다른 곳에서는 계속 쓸 클래스의 객체를 줌).
+  - 남은 한계: 두 객체가 서로를 담고 메서드 안에서 상대를 거쳐 자신을 다시 부르면, 변환한 프로그램이 `RefCell`의 오류(`already borrowed`)로 멈출 수 있습니다. 규칙이 미리 찾지 못합니다. 객체를 넣는 type alias, 메서드가 없는 interface, `extends`와 `abstract`는 trait으로 옮기지 않습니다.
 - 생성자가 없는 오류 클래스의 `name`은 필드로 적은 값입니다(`name = "NotFound"`). 상속한 프로젝트 클래스가 필드로 적거나 생성자에서 정했으면(`this.name = "AppError"`) 그 값이고, 생성자가 `this.constructor.name`이나 `new.target.name`으로 정했으면 만들어지는 클래스의 이름입니다. 생성자가 다른 값으로 정하면(매개변수, 조건) 모델이 씁니다. 아무도 정하지 않았으면 `"Error"`입니다.
 
 ### 규칙이 옮기지 못하는 것
@@ -394,6 +409,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `top-level-names`: 최상위 `let`과 구조 분해, 문장 사이에서 한 번 계산해야 하는 상수(issue #155).
+  - `class-interfaces`: 클래스의 객체를 담는 interface(바뀌는 것과 안 바뀌는 것), 생성자 매개변수 속성(issue #157).
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
   - `refused-names`, `refused-names-py`, `refused-names-c`, `refused-names-go`: 모듈, 필드, 함수, 메서드, 매개변수의 이름이 `include`, `unsafe`, `extern`, `macro`인 프로그램. `_`가 붙은 이름으로 크레이트 검사를 통과합니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.

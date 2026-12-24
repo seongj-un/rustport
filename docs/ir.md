@@ -38,8 +38,9 @@
 ## 선언(`items[]`, `item` 필드로 구분)
 
 - `type_alias`: `name`, `exported`, `type_params`, `ty`(한 단계 펼친 타입). 속성 없이 인덱스, 호출, 생성 시그니처만 있는 interface도 이 항목입니다(`interface Lines { [word: string]: number }`의 `ty`는 `record`).
-- `interface`: `fields`(상속한 속성 포함, 선언 순서). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`.
-- `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`.
+- `interface`: `fields`(상속한 속성 포함, 선언 순서). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`, 메서드는 `interface member other than a property`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`.
+  - 프로그램이 클래스의 객체를 넣는, 메서드가 있는 TypeScript interface에는 `objects`가 있습니다(issue #157). `classes`(`name`, `file`), `changed`(interface로 바꿀 수 있는 속성), `lent`(여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리면서 빌리기만 하는 함수에 주는 자리. 없으면 빠짐), `refused`(옮길 수 없는 이유와 자리. 없으면 빠짐)입니다. 거절하지 않은 interface의 메서드는 `fields`가 아니라 `methods`이고, 클래스들의 메서드 가운데 하나라도 던지거나 `this`를 바꾸면 `throws`나 `mutates_this`가 참입니다. 거절한 interface는 `unsupported`에도 `object of a class as the interface Sink: ..`로 적습니다.
+- `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`. 생성자 매개변수 속성도 필드이고, 선언한 필드보다 앞이며 `initializer`가 `null`입니다(issue #157).
   - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다.
   - TypeScript에서 자기 객체를 돌려주는 메서드는 `returns_this`가 참입니다(issue #156): 모든 `return`이 `this`나 `undefined`, `null`, 또는 그런 메서드를 자기 객체에서 부른 값(`return this.add(x)`)입니다. 반환 타입 `this`는 같은 클래스라는 뜻일 뿐이라 보지 않습니다(`plus(m): this { return new Money(..) as this; }`는 다른 객체). 반환 타입이 그 클래스가 아니면(`move(n): Point`) 참이 아닙니다. 받은 쪽이 그 객체를 바꿀 수 있으므로 `mutates_this`도 참입니다.
   - `sets_name`(TypeScript): 다른 클래스가 상속한 오류 클래스의 생성자가 `name`에 주는 값의 원문(`"AppError"`)입니다. 만들어지는 클래스의 이름이면(`this.constructor.name`, `new.target.name`) `constructor.name`입니다.
@@ -47,7 +48,7 @@
   - TypeScript의 정적 필드는 `fields`가 아니라 클래스 바로 뒤의 `const` 항목 `Shop.count`입니다(비공개면 `Shop.#count`). 함수를 담고 다시 대입하지 않는 정적 필드는 `function` 항목입니다.
 - `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
-  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈).
+  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈), `kept`(TypeScript의 `objects`가 있는 interface가 타입일 때, 함수가 빌리지 않고 객체를 가리키는 `Rc`를 받음. `false`면 빠짐).
 - `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`), `mutated`(어떤 코드가 값을 그 자리에서 바꾸거나 다시 대입함). TypeScript의 최상위 `let`·`var`와 최상위 구조 분해가 묶는 이름도 `const` 항목입니다(issue #155). `literal`: C의 문자열 표(`char *T[]`, `char T[n][m]`)는 원소마다 문자열이나 `null`(`NULL`)인 배열입니다.
   - `pattern`(TypeScript만): 구조 분해 하나가 묶는 이름 전부, 소스 순서. 그 이름들의 항목이 모두 같은 목록을 갖습니다. 이름이 하나뿐이면 빠집니다.
   - `in_order`(TypeScript만): 처음 값이 언제 계산하느냐에 따라 달라지거나 값을 주는 것 말고 다른 일도 하므로, 최상위 문장 사이의 그 자리에서 한 번 계산해야 함. `false`면 빠집니다.
