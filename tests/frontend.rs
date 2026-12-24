@@ -650,18 +650,134 @@ declare const title: string; declare const next: number;
             "3 4",
             "let t; if (next > 1) t = { title, id: next, done: false };\nelse t = { id: next, title, done: false }; const all: Todo[] = [t]; console.log(all);",
         ),
+        // A value gets in as the result of a function, from an object of a
+        // class or out of a generic type, and has another type before.
+        (
+            "function_of_another",
+            DECLARED,
+            "5 4",
+            "interface Same { id: number; title: string; done: boolean } const make = (): Same => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "function_of_any",
+            DECLARED,
+            "5 4",
+            "const make = (): any => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "function_of_readonly",
+            DECLARED,
+            "5 4",
+            "const make = (): Readonly<Todo> => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "generic_function",
+            DECLARED,
+            "3 5",
+            "function make<A, B>(id: A, title: B) { return { id, title, done: false }; }\nconst show = (f: (id: number, title: string) => Todo) => console.log(f(next, title)); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "callback_parameter",
+            DECLARED,
+            "5 4",
+            "interface Same { id: number; title: string; done: boolean } const all: Same[] = [{ id: next, title, done: false }]; const show = (t: Todo) => console.log(t);\nall.forEach(show);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "class_of_another",
+            DECLARED,
+            "5 4",
+            "interface Same { id: number; title: string; done: boolean } interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class Made { get(): Same { return { id: next, title, done: false }; } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "class_instance",
+            DECLARED,
+            "5 4",
+            "interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class One { done = false; constructor(public id: number, public title: string) {} } class Made { get() { return new One(next, title); } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "class_passed",
+            DECLARED,
+            "5 4",
+            "class One { done = false; constructor(public id: number, public title: string) {} } const show = (C: new (id: number, title: string) => Todo) => console.log(new C(next, title));\nshow(One);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "set_of_another",
+            DECLARED,
+            "5 4",
+            "interface Same { id: number; title: string; done: boolean } const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<Same>([{ id: next, title, done: false }]);\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "set_of_any",
+            DECLARED,
+            "5 4",
+            "const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<any>(); all.add({ id: next, title, done: false });\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "set_of_literals",
+            DECLARED,
+            "3 5",
+            "const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set([{ id: next, title, done: false }]);\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "record_of_another",
+            DECLARED,
+            "5 4",
+            "interface Same { id: number; title: string; done: boolean } const show = (r: Record<string, Todo>) => console.log(Object.values(r)); const all: { [k: string]: Same } = { a: { id: next, title, done: false } };\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "only_another",
+            DECLARED,
+            "3 4",
+            "interface Same { id: number; title: string; done: boolean } const one: Same = { title, id: next, done: false };\nconst t: Todo = one; console.log(t);",
+        ),
+        (
+            "function_made",
+            MADE,
+            "",
+            "const make = () => ({ title, id: next, done: false }); const f = (g: () => Todo) => console.log(g()); f(make); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "class_made",
+            MADE,
+            "",
+            "interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class Made { get() { return { title, id: next, done: false }; } } show(new Made()); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "set_made",
+            MADE,
+            "",
+            "const show = (s: ReadonlySet<Todo>) => console.log([...s]); show(new Set([{ title, id: next, done: false }])); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "map_as_pairs",
+            MADE,
+            "",
+            "const show = (m: Iterable<[string, Todo]>) => { for (const [, t] of m) console.log(t); }; show(new Map([[title, { title, id: next, done: false }]])); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "generic_class",
+            MADE,
+            "",
+            "class Store<V> { items: V[] = []; add(v: V): this { this.items.push(v); return this; } } console.log(new Store<Todo>().add({ title, id: next, done: false }).items); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
         // Where these literals go is not followed: one in another order that
         // could be a Todo is enough to leave the declared one.
         (
+            "yielded",
+            DECLARED,
+            "3 5",
+            "function* one() { yield { id: next, title, done: false }; }\nfunction* each() {\nyield { title, id: next, done: false }; yield* one(); } const all: Todo[] = [...each()]; console.log(all);",
+        ),
+        (
             "function_passed",
             DECLARED,
-            "5 3",
+            "3 5",
             "const make = () => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "method_passed",
             DECLARED,
-            "5 3",
+            "3 5",
             "class Made { get() { return { id: next, title, done: false }; } }\nconst show = (f: { get(): Todo }) => console.log(f.get()); show(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
