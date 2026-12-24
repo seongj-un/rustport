@@ -146,12 +146,13 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - 변형의 이름은 값에서 짓습니다: `true`는 `True`, `404`는 `V404`, `-1`은 `Minus1`, `1.5`는 `V1Point5`. 접근 메서드(`result.ok()`, `reply.status()`)는 `bool`과 `f64`를 돌려줍니다.
 - serde의 `tag`는 문자열만 쓸 수 있어서 `impl serde::Serialize`를 규칙이 직접 씁니다. JSON의 판별 필드는 `true`나 `404`이고, 필드 순서는 타입에 적힌 순서이며, 값이 없는 선택 필드는 빠집니다.
+- 이 유니언과 이것을 담은 타입에는 `serde::Deserialize`가 붙지 않아 `js::json_as`로 읽을 수 없습니다. `JSON.parse` 결과를 그런 타입으로 읽는 자리마다 참고에 `main.ts:5: JSON에서 읽는 타입 Reply: 판별 필드 ok의 값이 문자열이 아닌 유니언이 있어 js::json_as로 만들 수 없음`이 남고, 그 변환은 모델이 씁니다.
 - 문자열로 구분되면 그 필드를 먼저 고릅니다(`ok`와 `kind`가 다 있으면 `kind`). 그다음이 불리언, 숫자입니다.
 - 한 값이 두 멤버에 있거나, 판별 필드가 선택 필드이거나, `boolean`처럼 값이 정해지지 않았거나, 값의 종류가 섞인(`1`과 `true`) 유니언은 전과 같이 거절합니다.
 
 ### 키로 쓰는 타입 매개변수
 
-`class Registry<K>`의 `K`를 `Map`과 `Record`의 키나 `Set`의 원소로 쓰면 `struct`와 `impl`의 `K`에 `Eq + std::hash::Hash`가 붙습니다(issue #162). interface와 별칭도 같고, `Registry<A>`를 담은 타입의 `A`도 같습니다. 키로 쓰지 않는 매개변수의 제약은 그대로입니다.
+`class Registry<K>`의 `K`를 `Map`과 `Record`의 키나 `Set`의 원소로 쓰면 `struct`와 `impl`의 `K`에 `Eq + std::hash::Hash`가 붙습니다(issue #162). interface와 별칭도 같고, `Registry<A>`를 담은 타입의 `A`도 같습니다. 선언 안의 이름 없는 타입(`class Index<K> { data: { m: Map<K, number> } }`의 `IndexData<K>`)도 그 안에서 키로 쓰는 매개변수에 같은 제약을 받습니다. 키로 쓰지 않는 매개변수의 제약은 그대로입니다.
 
 - 그 자리에 해시할 수 없는 타입을 준 시그니처는 이유와 함께 거절합니다: `Registry<number>`는 "Registry의 키 K 자리에 온 f64". `Map`은 `NaN`을 한 키로 보지만 Rust의 `f64`는 키가 될 수 없습니다.
 - 객체와 튜플을 준 것(`Registry<Point>`, `Set<[string, string]>`)도 거절합니다. `Map`은 이것들을 같은 객체일 때만 같은 키로 보는데, Rust의 키는 값이 같으면 같습니다.
@@ -277,7 +278,7 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
     - 어느 쪽인지는 프런트엔드(`json_shapes.mjs`)가 TypeScript 타입으로 정합니다. 그 타입이나 그 안의 객체 타입의 값이 다음 자리에 닿을 수 있으면 `js::json_as`입니다: `JSON.stringify`와 `console.log`처럼 `any`나 `unknown`을 받는 자리, `Object.keys`, `Object.entries`, `Object.values`, `for..in`, `in`, `hasOwnProperty`(`Object.prototype.hasOwnProperty.call(..)` 포함), 타입에 없는 키로 꺼내기, `throw`. 스프레드, 대입, 인자, 반환으로 다른 타입이 되는 것도 따라갑니다. 옮겨 간 타입에 필드가 더 있으면(`nick?: string`) 파일에 있던 그 이름의 키가 드러나므로 역시 `js::json_as`입니다. `{ ...item, total: 1 }`처럼 스프레드 뒤에 적어 덮어쓰는 필드는 드러나지 않는 것으로 봅니다.
     - 판정 단위는 값이 아니라 타입입니다. 같은 타입의 값이 한 곳에서라도 그런 자리에 닿으면 그 타입의 읽기는 모두 `js::json_as`입니다. 그런 자리에 타입 매개변수가 있거나 검사가 상한(단계 50만, 값 하나에 든 객체 타입 2,000개, 다른 타입과 견주는 깊이 100)을 넘으면 프로그램의 모든 타입이 `js::json_as`입니다. 타입 검사기가 말하는 타입만 보므로, `@ts-ignore`로 타입을 어긴 코드는 놓칠 수 있습니다.
     - 프런트엔드는 `JSON.parse`가 있는 프로그램에서 `any`나 `unknown` 값에 선언한 타입이 붙는 자리(`as T`, 타입을 적은 변수와 반환과 인자, `x is T`, 콜백 매개변수)를 IR `json_reads`에 적습니다. `Array.isArray`나 `typeof`로 검사해 `any[]`나 `object`가 된 값도 변수, 필드, 매개변수, 반환을 거슬러 올라가 `JSON.parse`에 닿으면 적습니다. 거슬러 올라가지 못하는 모양도 있습니다: 객체에 넣었다가 다시 꺼낸 값, 매개변수의 기본값, 반환한 함수를 부른 결과, `Map`의 `set`과 `get`, `Object.assign(config, JSON.parse(..))`, 자기 자신을 담는 `Json` 타입. 이런 읽기는 적히지 않으므로 프롬프트에 규칙이 들어가지 않을 수 있습니다. 그 타입에 필드가 있는 객체나 타입 매개변수가 있으면 프로그램의 구조체, 판별 유니언, 문자열 유니언에 `serde::Deserialize`가 붙고, 프롬프트에 어느 함수를 쓰라는 한 줄이 들어갑니다. 두 가지가 다 있는 프로그램이면 그 줄이 `js::json_as_declared`로 읽을 타입의 이름을 적고, 나머지는 `js::json_as`입니다. 다른 프로그램의 뼈대와 프롬프트는 그대로입니다.
-    - class, `Map`, `Set`, `Date`, 함수가 든 타입은 JSON에서 만들 수 없어 `Deserialize`가 붙지 않습니다. 그런 타입으로의 변환과, 필드를 하나씩 꺼내 객체를 만드는 코드는 모델이 씁니다. 응답이 두 함수 가운데 맞는 것을 실제로 불렀는지는 검사하지 않습니다.
+    - class, `Map`, `Set`, `Date`, 함수, [불리언이나 숫자로 구분하는 유니언](#불리언과-숫자-판별-필드)이 든 타입은 JSON에서 만들 수 없어 `Deserialize`가 붙지 않습니다. 그런 타입으로의 변환과, 필드를 하나씩 꺼내 객체를 만드는 코드는 모델이 씁니다. 응답이 두 함수 가운데 맞는 것을 실제로 불렀는지는 검사하지 않습니다.
   - 깊이 상한(issue #31): 배열과 객체는 `JSON_MAX_DEPTH`(5000)단까지 읽고, 더 깊으면 `RangeError: Maximum call stack size exceeded`를 돌려줍니다. 프로그램이 `catch`로 잡을 수 있는 오류입니다. 전에는 5만 단쯤에서 스택이 넘쳐 프로세스가 abort로 끝났습니다. Node 26.12.1은 100만 단도 읽으므로 이것은 알려진 차이입니다. 읽기, 출력(`json_stringify`, 들여쓰기 포함), 해제는 재귀입니다. 5000단에서 이 셋을 합쳐 release 빌드 스택 2~4 MiB를 써서, 생성 프로그램의 주 스레드(8 MiB)에 들어갑니다(서버에서 잰 값).
   - V8은 위치 10부터 문맥 앞에 `...`를 붙입니다. 위치 10은 앞이 잘리지 않는데도 붙습니다(issue #31, 위치 9·10·11을 Node 표와 대조).
 - 객체: `Object`는 모양이 정해지지 않은 객체입니다. 전개 `{ ...p, start, end }`, 나중에 키를 더하거나 지우는 객체, 데이터에서 온 키가 해당합니다(issue #27).
