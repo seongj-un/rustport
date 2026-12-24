@@ -3068,6 +3068,39 @@ function end(sink: Sink): void { sink.write(\"end\"); }
         });
         assert_eq!(Vec::from_iter(found), changes, "{more}");
     }
+    // Beside another type, which is a copy.
+    let either = "interface Sink { kind: \"sink\"; write(line: string): void }
+interface Row { kind: \"row\"; n: number }
+class Memory implements Sink { kind: \"sink\" = \"sink\"; lines: string[] = []; write(line: string): void { this.lines.push(line); } }
+const row: Row = { kind: \"row\", n: 1 };
+const sink: Sink = new Memory();
+function pick(a: boolean): Sink | Row { return a ? sink : row; }
+";
+    let program = read_main(&format!(
+        "{either}function main(): void {{
+  const got = pick(false);
+  if (got.kind === \"row\") got.n = 5;
+  console.log(row.n);
+}}
+main();
+"
+    ));
+    let sinks = interface(&program, "Sink").objects.as_ref().unwrap();
+    assert_eq!(sinks.refused, None);
+    assert_eq!(listed(&program), [(6, LOST)]);
+    let found: Vec<_> = (program.copy_changes.iter())
+        .map(|c| (c.line, c.from.as_str(), c.by_interface))
+        .collect();
+    assert_eq!(found, [(9, "pick", false)]);
+    let program = read_main(&format!(
+        "{either}const got = pick(false);
+if (got.kind === \"row\") got.n = 5;
+console.log(row.n);
+"
+    ));
+    const SECOND: &str = "second top-level name for an object that changes";
+    let lines = listed(&program);
+    assert!(lines.contains(&(7, SECOND)), "{lines:?}");
     // What the prompt says: a trait shows no field to change.
     let program = read_main(&format!(
         "{before}function main(): void {{\n  getShared().write(\"a\");\n  getShared().rows().push(\"b\");\n}}\nmain();\n"

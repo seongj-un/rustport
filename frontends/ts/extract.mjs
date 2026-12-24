@@ -1520,8 +1520,10 @@ function scanUnit(body, params, unit) {
     return undefined;
   };
   const element = (v) => v && { ...v, copy: false, inner: true, deep: true };
+  // Not of who gave the object by its interface that `from` is a method of:
+  // it is the same object for whoever has it.
   const given = (v, from) => ({
-    who: from, copy: false, ...v, from, deep: false, free: false, unsure: false, shared: false, loose: v?.unsure || v?.loose,
+    copy: false, ...v, who: v === undefined || (v.shared && units.has(v.who)) ? from : v.who, from, deep: false, free: false, unsure: false, shared: false, loose: v?.unsure || v?.loose,
   });
   // Whom a change of `v` is told of: a function only where it gives a copy.
   const owners = (v) => new Set([v.who, v.from].filter((who) => who !== undefined && !(v.shared && units.has(who))));
