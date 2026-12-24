@@ -53,7 +53,7 @@ impl Decl {
                 .map(|f| (Some(f.ts_name.as_str()), f.ty.owned()))
                 .collect(),
             DeclBody::Tagged { variants, .. } => (variants.iter())
-                .flat_map(|(_, _, fields)| fields)
+                .flat_map(|variant| &variant.fields)
                 .map(|f| (Some(f.ts_name.as_str()), f.ty.owned()))
                 .collect(),
         }

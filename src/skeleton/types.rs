@@ -56,10 +56,9 @@ pub enum RTy {
     Regex,
     Json,
     Exception,
-    /// A type parameter, and whether it can be a key: where a Python class
-    /// uses one so, its declaration asks for a hashed type
-    /// ([`Types::keyed`]).
-    Param(String, bool),
+    /// A type parameter. It can be a key: a declaration that uses one so
+    /// asks for a hashed type ([`Types::keyed`]).
+    Param(String),
     /// Python `int`.
     I64,
     /// A Python number that is sometimes an `int`, sometimes a `float`:
@@ -107,7 +106,7 @@ impl RTy {
             RTy::Regex => "regex::Regex".into(),
             RTy::Json => "serde_json::Value".into(),
             RTy::Exception => "Exception".into(),
-            RTy::Param(name, _) => name.clone(),
+            RTy::Param(name) => name.clone(),
         }
     }
 
@@ -174,8 +173,7 @@ impl RTy {
     /// Usable as a map key or set element (Hash + Eq).
     pub fn is_hashable(&self) -> bool {
         match self {
-            RTy::Str | RTy::Bool | RTy::I64 => true,
-            RTy::Param(_, keyed) => *keyed,
+            RTy::Str | RTy::Bool | RTy::I64 | RTy::Param(_) => true,
             RTy::Named { hashable, .. } | RTy::Runtime { hashable, .. } => *hashable,
             RTy::Tuple(ts) => ts.iter().all(RTy::is_hashable),
             _ => false,
@@ -280,9 +278,19 @@ enum DeclBody {
     },
     Tagged {
         tag: String,
-        variants: Vec<(String, String, Vec<FieldCode>)>,
+        variants: Vec<Variant>,
         tag_enum: Option<LiteralEnum>,
     },
+}
+
+/// A variant of a tagged union.
+struct Variant {
+    name: String,
+    /// The tag's value: all strings, all booleans or all numbers.
+    value: serde_json::Value,
+    /// How many of the fields come before the tag in the source.
+    tag_at: usize,
+    fields: Vec<FieldCode>,
 }
 
 /// A declared string-literal enum, as another declaration names it.
@@ -323,7 +331,7 @@ impl Decl {
                 tag_enum,
             } => tagged_code(
                 &self.name,
-                &generics,
+                params,
                 tag,
                 variants,
                 self.plain,
@@ -393,7 +401,7 @@ pub struct Types<'p> {
     /// to the name of the `PhantomData` field for them
     /// ([`Types::close_unused_params`]).
     pub phantoms: BTreeMap<(String, String), String>,
-    /// Python: the type parameters used as keys ([`keyed_params`]).
+    /// The type parameters used as keys ([`keyed_params`]).
     keyed: BTreeSet<TypeParamOf<'p>>,
     /// The type parameters whose Rust name is another one, by (Rust
     /// module, name in the source) ([`Types::name_params`]).
@@ -406,16 +414,17 @@ pub struct Types<'p> {
     pub depth: usize,
 }
 
-/// A type parameter of a generic class or alias: (file, item, parameter).
+/// A type parameter of a generic type: (file, item, parameter).
 type TypeParamOf<'p> = (&'p str, &'p str, &'p str);
 
-/// The type parameters whose values are keys of a dict or elements of a
-/// set somewhere in their class (a field, or the signature of a method) or
-/// alias: `K` of `class Cache(Generic[K, V])` with a `dict[K, V]` in it,
-/// and `A` of a class that holds a `Cache[A, int]`. Rust hashes those, so
-/// the struct and its `impl` ask for `Eq + Hash`.
+/// The type parameters whose values are keys of a map or elements of a
+/// set somewhere in their class (a field, or the signature of a method),
+/// interface or alias: `K` of `class Cache(Generic[K, V])` with a `dict[K,
+/// V]` in it, `K` of `class Registry<K>` with a `Map<K, number>`, and `A`
+/// of a class that holds a `Cache[A, int]`. Rust hashes those, so the
+/// struct and its `impl` ask for `Eq + Hash`.
 fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
-    /// What one class or alias says about its own parameters.
+    /// What one type says about its own parameters.
     #[derive(Default)]
     struct Uses<'p> {
         keys: BTreeSet<&'p str>,
@@ -433,6 +442,7 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
                 return elements.iter().flat_map(|t| walk(t, uses)).collect();
             }
             Type::Map { key, value }
+            | Type::Record { key, value }
             | Type::Counter { key, value }
             | Type::DefaultDict { key, value } => {
                 let keys = walk(key, uses);
@@ -446,9 +456,14 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
             Type::Array { element } | Type::Generator { element } => {
                 walk(element, uses);
             }
-            Type::Union { types } => {
+            Type::Union { types } | Type::Intersection { types } => {
                 for t in types {
                     walk(t, uses);
+                }
+            }
+            Type::Object { fields } => {
+                for f in fields {
+                    walk(&f.ty, uses);
                 }
             }
             Type::Function {
@@ -488,6 +503,7 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
                     (&c.type_params, fields.chain(signatures).collect())
                 }
                 Item::TypeAlias(a) => (&a.type_params, vec![&a.ty]),
+                Item::Interface(i) => (&i.type_params, i.fields.iter().map(|f| &f.ty).collect()),
                 _ => continue,
             };
             if names.is_empty() {
@@ -588,9 +604,10 @@ pub(super) const UNNAMED_BYTES: usize = 8 << 20;
 /// twice as many per level (issue #137).
 pub(super) const INTERSECTION_PARTS: usize = 4096;
 
-/// The tag field of a tagged union and, per member, its tag values and
-/// fields.
-type TaggedMembers<'a> = (String, Vec<(Vec<String>, Vec<FlatField<'a>>)>);
+/// The tag field of a tagged union and, per member, its tag values, how
+/// many fields come before the tag, and the fields without it.
+type TaggedMembers<'a> = (String, Vec<TaggedMember<'a>>);
+type TaggedMember<'a> = (Vec<&'a serde_json::Value>, usize, Vec<FlatField<'a>>);
 
 /// Where a chain of aliases of aliases (`type A = B; type B = C; ...`)
 /// ends.
@@ -644,14 +661,11 @@ impl<'p> Types<'p> {
             runtime_bases: BTreeMap::new(),
             ascii_fields: false,
             phantoms: BTreeMap::new(),
-            keyed: BTreeSet::new(),
+            keyed: keyed_params(program),
             param_names: BTreeMap::new(),
             boxed: Vec::new(),
             depth: 0,
         };
-        if types.python {
-            types.keyed = keyed_params(program);
-        }
         for module in &program.modules {
             let rust_mod = types.modules[&module.file].clone();
             for item in &module.items {
@@ -747,16 +761,15 @@ impl<'p> Types<'p> {
         name
     }
 
-    /// Whether the type parameter `param` of the class or alias `name` of
-    /// `file` is a key somewhere in it, which its `impl` has to say.
+    /// Whether the type parameter `param` of the type `name` of `file` is a
+    /// key somewhere in it, which its `impl` has to say.
     pub fn keyed(&self, file: &str, name: &str, param: &str) -> bool {
         self.keyed.contains(&(file, name, param))
     }
 
-    /// The names of the module's aliases that became a struct around their
-    /// type.
-    pub fn wrappers(&self, module: &str) -> BTreeSet<String> {
-        (self.decls.get(module).into_iter().flatten())
+    /// The names of the aliases that became a struct around their type.
+    pub fn wrappers(&self) -> BTreeSet<String> {
+        (self.decls.values().flatten())
             .filter(|decl| matches!(decl.body, DeclBody::Wrapper { .. }))
             .map(|decl| decl.name.clone())
             .collect()
@@ -1216,7 +1229,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                         args: Vec::new(),
                         copy: other.is_copy(),
                         plain,
-                        hashable: other.is_hashable(),
+                        hashable: self.is_key(other),
                         class: false,
                     },
                 };
@@ -1394,26 +1407,35 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         if members.len() < 2 {
             return Ok(None);
         }
-        let candidates: Vec<String> = members[0].iter().map(|f| f.name.clone()).collect();
-        'field: for tag in candidates {
-            let mut seen = BTreeSet::new();
-            let mut out = Vec::new();
-            for fields in &members {
-                let Some(field) = fields.iter().find(|f| f.name == tag && !f.optional) else {
-                    continue 'field;
-                };
-                let Some(values) = string_literals(field.ty) else {
-                    continue 'field;
-                };
-                for v in &values {
-                    if !seen.insert(v.clone()) {
+        // A string first: next to one, `ok: true` is a field like any other.
+        let kinds = [
+            serde_json::Value::is_string,
+            serde_json::Value::is_boolean,
+            serde_json::Value::is_number,
+        ];
+        for kind in kinds {
+            'field: for candidate in &members[0] {
+                let tag = &candidate.name;
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for fields in &members {
+                    let at = fields.iter().position(|f| f.name == *tag && !f.optional);
+                    let Some(at) = at else {
                         continue 'field;
+                    };
+                    let Some(values) = literals(fields[at].ty, kind) else {
+                        continue 'field;
+                    };
+                    for v in &values {
+                        if !seen.insert(v.to_string()) {
+                            continue 'field;
+                        }
                     }
+                    let rest = fields.iter().filter(|f| f.name != *tag).cloned().collect();
+                    out.push((values, at, rest));
                 }
-                let rest = fields.iter().filter(|f| f.name != tag).cloned().collect();
-                out.push((values, rest));
+                return Ok(Some((tag.clone(), out)));
             }
-            return Ok(Some((tag, out)));
         }
         Ok(None)
     }
@@ -1494,25 +1516,32 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         (tag, members): TaggedMembers<'c>,
         file: &str,
     ) -> Result<RTy, String> {
-        let mut variants: Vec<(String, String, Vec<FieldCode>)> = Vec::new();
-        let mut all_values = Vec::new();
-        for (values, fields) in &members {
+        let generics = generics(&params.names);
+        let mut variants: Vec<Variant> = Vec::new();
+        for (values, tag_at, fields) in &members {
             for value in values {
-                let variant = names::unique(names::pascal(value), |n| {
-                    variants.iter().any(|(v, _, _)| v == n)
+                let name = names::unique(variant_name(value), |n| {
+                    variants.iter().any(|v| v.name == n)
                 });
-                let hint = format!("{rust_name}{variant}");
-                let codes = self.fields_code(fields, file, module, &hint).await?;
-                variants.push((variant, value.clone(), codes));
-                all_values.push(value.clone());
+                let hint = format!("{rust_name}{name}");
+                let fields = self.fields_code(fields, file, module, &hint).await?;
+                variants.push(Variant {
+                    name,
+                    value: (*value).clone(),
+                    tag_at: *tag_at,
+                    fields,
+                });
             }
         }
         let plain = variants
             .iter()
-            .all(|(_, _, fs)| fs.iter().all(|f| f.ty.is_plain()));
-        // The tag's type: a declared string-literal enum with exactly these
-        // values, else a string.
-        let tag_enum = self.literal_enum_with(&all_values, module);
+            .all(|v| v.fields.iter().all(|f| f.ty.is_plain()));
+        // The type of a string tag: a declared string-literal enum with
+        // exactly these values, else a string.
+        let strings: Option<Vec<String>> = (variants.iter())
+            .map(|v| v.value.as_str().map(str::to_string))
+            .collect();
+        let tag_enum = strings.and_then(|values| self.literal_enum_with(&values, module));
         let body = DeclBody::Tagged {
             tag,
             variants,
@@ -1520,7 +1549,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         };
         self.push_decl(module, rust_name, &params, plain, body);
         Ok(RTy::Named {
-            path: format!("{rust_name}{}", generics(&params.names)),
+            path: format!("{rust_name}{generics}"),
             args: Vec::new(),
             copy: false,
             plain,
@@ -1803,10 +1832,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         })
     }
 
-    /// The type parameters of a declared class or alias.
+    /// The type parameters of a declared class, interface or alias.
     fn type_params(&self, file: &str, name: &str) -> &'p [String] {
         match self.item(file, name) {
             Some(Item::Class(c)) => &c.type_params,
+            Some(Item::Interface(i)) => &i.type_params,
             Some(Item::TypeAlias(a)) => &a.type_params,
             _ => &[],
         }
@@ -1826,12 +1856,17 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         ))
     }
 
-    /// The `i`th type parameter of a declared class or alias when it is a
-    /// key in it.
+    /// The `i`th type parameter of a declared type when it is a key in it.
     fn keyed_at(&self, file: &str, name: &str, i: usize) -> Option<&'p String> {
         self.type_params(file, name)
             .get(i)
             .filter(|p| self.t().keyed(file, name, p))
+    }
+
+    /// Whether the rules make it a key. A JavaScript tuple is an array,
+    /// which `Map` and `Set` tell apart by identity and Rust by its values.
+    fn is_key(&self, ty: &RTy) -> bool {
+        ty.is_hashable() && (self.python || !matches!(ty, RTy::Tuple(_)))
     }
 
     /// Path of a declared type as seen from `module`.
@@ -1948,7 +1983,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 } else {
                     self.value(key, file, module, &format!("{hint}Key")).await?
                 };
-                if !k.is_hashable() {
+                if !self.is_key(&k) {
                     return Err(format!("키가 {}인 Map/Record", k.owned()));
                 }
                 let v = self
@@ -1960,7 +1995,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 let e = self
                     .value(element, file, module, &format!("{hint}Item"))
                     .await?;
-                if !e.is_hashable() {
+                if !self.is_key(&e) {
                     return Err(format!("원소가 {}인 Set", e.owned()));
                 }
                 RTy::Set(Box::new(e))
@@ -2017,7 +2052,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 let mut mapped = Vec::new();
                 for (i, a) in args.iter().enumerate() {
                     let arg = self.value(a, file, module, hint).await?;
-                    if self.python && !arg.is_hashable() {
+                    if !self.is_key(&arg) {
                         keys = false;
                         if let Some(param) = self.keyed_at(decl_file, name, i) {
                             return Err(format!(
@@ -2051,7 +2086,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     other => other,
                 }
             }
-            Type::TypeParam { name } => RTy::Param(self.t().param_name(module, name), self.python),
+            Type::TypeParam { name } => RTy::Param(self.t().param_name(module, name)),
             Type::Generator { element } => {
                 RTy::Vec(Box::new(self.value(element, file, module, hint).await?))
             }
@@ -2364,23 +2399,35 @@ fn json_like(ty: &Type) -> bool {
 
 /// The values of a string literal type or a union of them.
 pub fn string_literals(ty: &Type) -> Option<Vec<String>> {
-    match ty {
-        Type::Literal {
-            value: serde_json::Value::String(s),
-        } => Some(vec![s.clone()]),
-        Type::Union { types } => {
-            let mut out = Vec::new();
-            for t in types {
-                match t {
-                    Type::Literal {
-                        value: serde_json::Value::String(s),
-                    } => out.push(s.clone()),
-                    _ => return None,
-                }
-            }
-            Some(out)
-        }
+    let values = literals(ty, serde_json::Value::is_string)?;
+    let strings = values.into_iter().filter_map(|v| v.as_str());
+    Some(strings.map(str::to_string).collect())
+}
+
+/// The values of a literal type or a union of them, all of one `kind`.
+fn literals<'t>(
+    ty: &'t Type,
+    kind: fn(&serde_json::Value) -> bool,
+) -> Option<Vec<&'t serde_json::Value>> {
+    let one = |t: &'t Type| match t {
+        Type::Literal { value } if kind(value) => Some(value),
         _ => None,
+    };
+    match ty {
+        Type::Union { types } => types.iter().map(one).collect(),
+        _ => one(ty).map(|value| vec![value]),
+    }
+}
+
+/// The variant for a value of the tag: `Added` for `"added"`, `True`,
+/// `V404`, `Minus1`, `V1Point5`.
+fn variant_name(value: &serde_json::Value) -> String {
+    match value.as_str() {
+        Some(text) => names::pascal(text),
+        None => {
+            let text = value.to_string();
+            names::pascal(&text.replace('-', "minus ").replace('.', " point "))
+        }
     }
 }
 
@@ -2655,6 +2702,15 @@ fn derives(plain: bool) -> &'static str {
     }
 }
 
+/// The same for a type whose JSON is written by hand.
+fn derives_but_json(plain: bool) -> &'static str {
+    if plain {
+        "#[derive(Debug, Clone, PartialEq)]\n"
+    } else {
+        derives(plain)
+    }
+}
+
 fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) -> String {
     let mut code = String::new();
     for f in fields {
@@ -2699,7 +2755,7 @@ fn struct_code(
 ) -> String {
     let sequence = sequence && plain && generics.is_empty();
     let mut code = String::from(if sequence {
-        "#[derive(Debug, Clone, PartialEq)]\n"
+        derives_but_json(plain)
     } else {
         derives(plain)
     });
@@ -2731,54 +2787,70 @@ fn struct_code(
 
 fn tagged_code(
     name: &str,
-    generics: &str,
+    (bounded, generics): (&str, &str),
     tag: &str,
-    variants: &[(String, String, Vec<FieldCode>)],
+    variants: &[Variant],
     plain: bool,
     tag_enum: Option<&LiteralEnum>,
 ) -> String {
-    let mut code = String::from(derives(plain));
-    if plain {
+    // serde writes a tag as a string only.
+    let by_serde = variants.iter().all(|v| v.value.is_string());
+    let mut code = String::from(if by_serde {
+        derives(plain)
+    } else {
+        derives_but_json(plain)
+    });
+    if plain && by_serde {
         code.push_str(&format!("#[serde(tag = {})]\n", rust_string(tag)));
     }
-    code.push_str(&format!("pub enum {name}{generics} {{\n"));
-    for (variant, value, fields) in variants {
-        if plain {
+    code.push_str(&format!("pub enum {name}{bounded} {{\n"));
+    for v in variants {
+        if let Some(value) = v.value.as_str().filter(|_| plain) {
             code.push_str(&format!("    #[serde(rename = {})]\n", rust_string(value)));
         }
-        if fields.is_empty() {
-            code.push_str(&format!("    {variant},\n"));
+        if v.fields.is_empty() {
+            code.push_str(&format!("    {},\n", v.name));
         } else {
-            code.push_str(&format!("    {variant} {{\n"));
-            code.push_str(&field_lines(fields, "        ", false, plain));
+            code.push_str(&format!("    {} {{\n", v.name));
+            code.push_str(&field_lines(
+                &v.fields,
+                "        ",
+                false,
+                plain && by_serde,
+            ));
             code.push_str("    },\n");
         }
     }
     code.push_str("}\n\n");
-    code.push_str(&format!("impl{generics} {name}{generics} {{\n"));
+    code.push_str(&format!("impl{bounded} {name}{generics} {{\n"));
     let tag_fn = names::value(names::snake(tag));
-    let tag_ty = tag_enum.map_or("&'static str", |e| e.path.as_str());
+    let tag_ty = match variants.first().map(|v| &v.value) {
+        Some(serde_json::Value::Bool(_)) => "bool",
+        Some(serde_json::Value::Number(_)) => "f64",
+        _ => tag_enum.map_or("&'static str", |e| e.path.as_str()),
+    };
     code.push_str(&format!(
         "    /// `.{}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n",
         escape_controls(tag)
     ));
-    for (variant, value, _) in variants {
-        let result = match tag_enum {
-            Some(e) => format!("{}::{}", e.path, e.variants[value]),
-            None => rust_string(value),
+    for v in variants {
+        let result = match (tag_enum, v.value.as_str()) {
+            (Some(e), Some(value)) => format!("{}::{}", e.path, e.variants[value]),
+            _ => tag_value(&v.value),
         };
         code.push_str(&format!(
-            "            {name}::{variant} {{ .. }} => {result},\n"
+            "            {name}::{} {{ .. }} => {result},\n",
+            v.name
         ));
     }
     code.push_str("        }\n    }\n");
     // Fields every variant has, with the same type: an accessor each. The
     // Rust name alone may stand for another field: `x_` and `x` are `x` and
     // `x2` in the order each variant lists them (issue #244).
-    if let Some((_, _, first)) = variants.first() {
-        for field in first {
-            let everywhere = variants.iter().all(|(_, _, fs)| {
-                fs.iter().any(|f| {
+    if let Some(first) = variants.first() {
+        for field in &first.fields {
+            let everywhere = variants.iter().all(|v| {
+                v.fields.iter().any(|f| {
                     f.ts_name == field.ts_name && f.rust_name == field.rust_name && f.ty == field.ty
                 })
             });
@@ -2787,7 +2859,7 @@ fn tagged_code(
             }
             let arms: Vec<String> = variants
                 .iter()
-                .map(|(v, _, _)| format!("{name}::{v} {{ {}, .. }}", field.rust_name))
+                .map(|v| format!("{name}::{} {{ {}, .. }}", v.name, field.rust_name))
                 .collect();
             code.push_str(&format!(
                 "\n    /// `.{}` (every variant has it).\n    pub fn {}(&self) -> {} {{\n        match self {{\n            {} => {}.clone(),\n        }}\n    }}\n",
@@ -2800,5 +2872,86 @@ fn tagged_code(
         }
     }
     code.push_str("}\n");
+    if plain && !by_serde {
+        code.push_str(&tagged_json(name, (bounded, generics), tag, variants));
+    }
+    code
+}
+
+/// The Rust literal of a tag's value.
+fn tag_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => rust_string(text),
+        serde_json::Value::Number(n) => format!("{:?}", n.as_f64().unwrap_or(f64::NAN)),
+        other => other.to_string(),
+    }
+}
+
+/// The JSON of a union whose tag is a boolean or a number, as
+/// `JSON.stringify` writes the object: the tag as what it is, where the
+/// source has it among the fields, and no field for one that is absent.
+fn tagged_json(
+    name: &str,
+    (bounded, generics): (&str, &str),
+    tag: &str,
+    variants: &[Variant],
+) -> String {
+    // `<K: Eq + std::hash::Hash, V>`: each one has to be written, too.
+    let bounded = bounded.trim_matches(['<', '>']).split(", ");
+    let bounded = (bounded.filter(|p| !p.is_empty()))
+        .map(|p| {
+            format!(
+                "{p}{} serde::Serialize",
+                if p.contains(':') { " +" } else { ":" }
+            )
+        })
+        .collect::<Vec<_>>();
+    // The method has a parameter of its own.
+    let to = names::unique("S".to_string(), |n| {
+        (bounded.iter()).any(|p| p.split(':').next() == Some(n))
+    });
+    let bounded = self::generics(&bounded);
+    let mut code = format!(
+        "\n/// As the TypeScript value: `{}` is no string, which serde's own tags are.\nimpl{bounded} serde::Serialize for {name}{generics} {{\n    fn serialize<{to}: serde::Serializer>(&self, s: {to}) -> Result<{to}::Ok, {to}::Error> {{\n        use serde::ser::SerializeMap;\n        let mut object = s.serialize_map(None)?;\n        match self {{\n",
+        escape_controls(tag)
+    );
+    for v in variants {
+        // Names of their own: a field can have the name `object` or `s`.
+        let held: Vec<String> = (v.fields.iter().enumerate())
+            .map(|(i, f)| format!("{}: f{i}", f.rust_name))
+            .collect();
+        let held = match held.as_slice() {
+            [] => String::new(),
+            held => format!(" {{ {} }}", held.join(", ")),
+        };
+        code.push_str(&format!("            {name}::{}{held} => {{\n", v.name));
+        let mut lines: Vec<String> = (v.fields.iter().enumerate())
+            .map(|(i, f)| {
+                let entry = format!(
+                    "object.serialize_entry({}, f{i})?;",
+                    rust_string(&f.ts_name)
+                );
+                match f.skip_none {
+                    true => format!(
+                        "if f{i}.is_some() {{\n                    {entry}\n                }}"
+                    ),
+                    false => entry,
+                }
+            })
+            .collect();
+        lines.insert(
+            v.tag_at,
+            format!(
+                "object.serialize_entry({}, &{})?;",
+                rust_string(tag),
+                tag_value(&v.value)
+            ),
+        );
+        for line in lines {
+            code.push_str(&format!("                {line}\n"));
+        }
+        code.push_str("            }\n");
+    }
+    code.push_str("        }\n        object.end()\n    }\n}\n");
     code
 }

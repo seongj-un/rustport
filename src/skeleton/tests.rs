@@ -945,16 +945,350 @@ fn python_type_parameters_used_as_keys_are_hashed() {
     );
     let (passed, report) = cargo_check(&s);
     assert!(passed, "{report}");
+}
 
-    // TypeScript's `Map<K, V>` compares keys its own way: as before.
-    let map = json!({"kind": "map", "key": param("K"), "value": {"kind": "number"}});
-    let registry = class("Registry", 1, &["K"], map);
-    let s = generate(&ir_program("typescript", "main.ts", vec![registry]), "demo");
+/// Issue #162: the same in TypeScript, for a `Map`, a `Set` and a `Record`,
+/// in a class, an interface and an alias, itself or handed to another type.
+/// What `Map` compares in a way of its own is refused with the reason: a
+/// number, whose `NaN` and `-0` Rust cannot hash, and an object or a
+/// tuple, which are the same key only when they are the same object.
+#[test]
+fn typescript_type_parameters_used_as_keys_are_hashed() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let number = || ir_kind("number");
+    let string = || ir_kind("string");
+    let map = |key: serde_json::Value, value: serde_json::Value| json!({"kind": "map", "key": key, "value": value});
+    let class = |name: &str, line: usize, field: serde_json::Value| {
+        let field = json!({"name": "held", "ty": field, "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null});
+        ir_generic(ir_class(name, line, vec![field]), &["K"])
+    };
+    let pair = |a, b| json!({"kind": "tuple", "elements": [a, b]});
+    let items = vec![
+        class("Registry", 1, map(param("K"), number())),
+        class("Seen", 2, json!({"kind": "set", "element": param("K")})),
+        class("Plain", 3, ir_array(param("K"))),
+        class(
+            "Totals",
+            4,
+            json!({"kind": "record", "key": param("K"), "value": number()}),
+        ),
+        class("Pairs", 5, map(pair(param("K"), param("K")), number())),
+        ir_generic(
+            ir_interface(
+                "Shelf",
+                6,
+                vec![
+                    ir_field("uses", ir_applied("Registry", vec![param("A")])),
+                    ir_field("rows", ir_applied("Table", vec![string(), param("B")])),
+                ],
+            ),
+            &["A", "B"],
+        ),
+        ir_generic(
+            ir_alias("Table", 7, map(param("R"), ir_array(param("C")))),
+            &["R", "C"],
+        ),
+        ir_generic(
+            ir_alias(
+                "Nest",
+                8,
+                map(param("N"), ir_applied("Nest", vec![param("N")])),
+            ),
+            &["N"],
+        ),
+        ir_generic(
+            ir_alias(
+                "Step",
+                9,
+                ir_union(vec![
+                    ir_object(vec![
+                        ir_field("ok", ir_value(true)),
+                        ir_field("seen", ir_applied("Seen", vec![param("S")])),
+                    ]),
+                    ir_object(vec![
+                        ir_field("ok", ir_value(false)),
+                        ir_field("last", param("T")),
+                    ]),
+                ]),
+            ),
+            &["S", "T"],
+        ),
+        ir_function(
+            "good",
+            10,
+            ir_applied("Shelf", vec![ir_kind("boolean"), number()]),
+        ),
+        ir_function("listed", 11, ir_applied("Plain", vec![number()])),
+        ir_function("numbers", 12, ir_applied("Registry", vec![number()])),
+        ir_function(
+            "tuples",
+            13,
+            ir_applied("Seen", vec![pair(string(), string())]),
+        ),
+        ir_interface("Point", 14, vec![ir_field("x", number())]),
+        ir_function(
+            "objects",
+            15,
+            ir_applied("Shelf", vec![ir_named("a.ts", "Point"), number()]),
+        ),
+        ir_alias("Both", 16, pair(string(), string())),
+        ir_function(
+            "named",
+            17,
+            ir_applied("Registry", vec![ir_named("a.ts", "Both")]),
+        ),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let code = &s.render_alone().files["src/a.rs"];
+    let json = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n";
+    for expect in [
+        format!("{json}pub struct Registry<K: Eq + std::hash::Hash> {{\n    pub held: IndexMap<K, f64>,\n}}"),
+        format!("{json}pub struct Seen<K: Eq + std::hash::Hash> {{\n    pub held: IndexSet<K>,\n}}"),
+        format!("{json}pub struct Totals<K: Eq + std::hash::Hash> {{\n    pub held: IndexMap<K, f64>,\n}}"),
+        format!("{json}pub struct Plain<K> {{\n    pub held: Vec<K>,\n}}"),
+        format!("{json}pub struct Shelf<A: Eq + std::hash::Hash, B> {{\n    pub uses: Registry<A>,\n    pub rows: Table<String, B>,\n}}"),
+        "pub type Table<R, C> = IndexMap<R, Vec<C>>;".to_string(),
+        "pub struct Nest<N: Eq + std::hash::Hash>(pub IndexMap<N, Nest<N>>);".to_string(),
+        "impl<N: Eq + std::hash::Hash> std::ops::Deref for Nest<N> {".to_string(),
+        "pub enum Step<S: Eq + std::hash::Hash, T> {".to_string(),
+        "impl<S: Eq + std::hash::Hash, T> Step<S, T> {".to_string(),
+        "impl<S: Eq + std::hash::Hash + serde::Serialize, T: serde::Serialize> serde::Serialize for Step<S, T> {\n    fn serialize<S2: serde::Serializer>(&self, s: S2) -> Result<S2::Ok, S2::Error> {\n".to_string(),
+        "impl<K: Clone + Eq + std::hash::Hash + std::fmt::Debug> Registry<K> {".to_string(),
+        "impl<K: Clone + PartialEq + std::fmt::Debug> Plain<K> {".to_string(),
+        "pub fn good(a: &Shelf<bool, f64>) {".to_string(),
+        "pub fn listed(a: &Plain<f64>) {".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    let reason = |id: &str| s.slot(id).unwrap().unmapped.clone().unwrap_or_default();
+    for (id, why) in [
+        ("a::numbers", "매개변수 a: Registry의 키 K 자리에 온 f64"),
+        (
+            "a::tuples",
+            "매개변수 a: Seen의 키 K 자리에 온 (String, String)",
+        ),
+        ("a::objects", "매개변수 a: Shelf의 키 A 자리에 온 Point"),
+        ("a::named", "매개변수 a: Registry의 키 K 자리에 온 Both"),
+    ] {
+        assert_eq!(reason(id), why);
+    }
     assert!(
-        s.notes.iter().any(|n| n.contains("키가 K인 Map/Record")),
+        s.notes
+            .contains(&"a.ts: Pairs: 필드 held: 키가 (K, K)인 Map/Record".to_string()),
         "{:?}",
         s.notes
     );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// A literal type of any value.
+fn ir_value(value: impl Into<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"kind": "literal", "value": value.into()})
+}
+
+/// The unions of `tagged_json/expected.rs`.
+fn unions_told_apart_by_a_boolean_or_a_number() -> Vec<serde_json::Value> {
+    let string = || ir_kind("string");
+    let mut note = ir_field("s", string());
+    note["optional"] = true.into();
+    vec![
+        ir_generic(
+            ir_alias(
+                "Result",
+                1,
+                ir_union(vec![
+                    ir_object(vec![
+                        ir_field("ok", ir_value(true)),
+                        ir_field(
+                            "value",
+                            serde_json::json!({"kind": "type_param", "name": "T"}),
+                        ),
+                    ]),
+                    ir_object(vec![
+                        ir_field("ok", ir_value(false)),
+                        ir_field("whyNot", string()),
+                    ]),
+                ]),
+            ),
+            &["T"],
+        ),
+        ir_alias(
+            "Reply",
+            2,
+            ir_union(vec![
+                ir_object(vec![
+                    ir_field("status", ir_value(200)),
+                    ir_field("body", string()),
+                ]),
+                ir_object(vec![
+                    ir_field("status", ir_union(vec![ir_value(301), ir_value(-1)])),
+                    ir_field("body", string()),
+                    ir_field("to", ir_union(vec![string(), ir_kind("null")])),
+                ]),
+                ir_object(vec![
+                    ir_field("status", ir_value(1.5)),
+                    ir_field("body", string()),
+                ]),
+            ]),
+        ),
+        // Interfaces, the tag in the middle, and fields with the names the
+        // code around them could have.
+        ir_interface(
+            "Found",
+            3,
+            vec![
+                ir_field("object", string()),
+                ir_field("found", ir_value(true)),
+                note,
+            ],
+        ),
+        ir_interface("Missing", 4, vec![ir_field("found", ir_value(false))]),
+        ir_alias(
+            "Lookup",
+            5,
+            ir_union(vec![ir_named("a.ts", "Found"), ir_named("a.ts", "Missing")]),
+        ),
+    ]
+}
+
+/// What the rules write for those, as `types_told_apart...` compares it.
+#[allow(clippy::all)]
+mod tagged_json {
+    include!("tagged_json/expected.rs");
+}
+
+/// Issue #162: an object union whose tag is a boolean or a number is an
+/// enum as one with a string tag is. The JSON is written by hand, for a
+/// serde tag is a string only; the code here is the rules' own
+/// ([`tagged_json`], compared whole), and its JSON is what `JSON.stringify`
+/// writes for the same objects.
+#[test]
+fn unions_told_apart_by_a_boolean_or_a_number_write_the_json_of_the_original() {
+    use runtime_js_tests::json_stringify;
+    use tagged_json::{Found, Lookup, Missing, Reply, Result2};
+    let items = unions_told_apart_by_a_boolean_or_a_number();
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let expected = include_str!("tagged_json/expected.rs");
+    let (_, expected) = expected.split_once("\n\n").unwrap();
+    assert_eq!(declarations(&s), expected.trim_end());
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    let text = |s: &str| s.to_string();
+    let results = [
+        Result2::True { value: vec![1.0] },
+        Result2::False {
+            why_not: text("no"),
+        },
+    ];
+    assert_eq!(
+        json_stringify(&results, 0),
+        r#"[{"ok":true,"value":[1]},{"ok":false,"whyNot":"no"}]"#
+    );
+    assert_eq!(results.each_ref().map(Result2::ok), [true, false]);
+    let replies = [
+        Reply::V200 { body: text("b") },
+        Reply::V301 {
+            body: text(""),
+            to: Some(text("/")),
+        },
+        Reply::Minus1 {
+            body: text(""),
+            to: None,
+        },
+        Reply::V1Point5 { body: text("") },
+    ];
+    assert_eq!(
+        json_stringify(&replies, 0),
+        r#"[{"status":200,"body":"b"},{"status":301,"body":"","to":"/"},{"status":-1,"body":"","to":null},{"status":1.5,"body":""}]"#
+    );
+    assert_eq!(
+        replies.each_ref().map(Reply::status),
+        [200.0, 301.0, -1.0, 1.5]
+    );
+    assert_eq!(replies[0].body(), "b");
+    let found = |s| Lookup::True {
+        object: text("o"),
+        s,
+    };
+    let lookups = [found(Some(text("n"))), found(None), Lookup::False];
+    assert_eq!(
+        json_stringify(&lookups, 0),
+        r#"[{"object":"o","found":true,"s":"n"},{"object":"o","found":true},{"found":false}]"#
+    );
+    assert_eq!(lookups.each_ref().map(Lookup::found), [true, true, false]);
+    // The interfaces themselves stay structs, with the JSON of their variant.
+    let alone = Found {
+        object: text("o"),
+        found: true,
+        s: None,
+    };
+    assert_eq!(json_stringify(&alone, 0), json_stringify(&lookups[1], 0));
+    let missing = Missing { found: false };
+    assert_eq!(json_stringify(&missing, 0), json_stringify(&lookups[2], 0));
+}
+
+/// Which field tells a union apart: a string still comes first, wherever
+/// it stands. What tells nothing apart is refused as before: one value in
+/// two members, a tag that can be absent or be both, and values of two
+/// kinds, for which there is no type.
+#[test]
+fn a_boolean_or_a_number_tells_a_union_apart_only_when_each_value_is_one_member() {
+    let member = |tag: serde_json::Value, own: &str| {
+        ir_object(vec![ir_field("tag", tag), ir_field(own, ir_kind("number"))])
+    };
+    let of = |members: Vec<serde_json::Value>| {
+        let alias = ir_alias("Either", 1, ir_union(members));
+        generate(&ir_program("typescript", "a.ts", vec![alias]), "demo")
+    };
+    let refused = ["a.ts: Either: 타입 Either: 유니언 타입 object | object"];
+    let mut maybe = member(ir_value(true), "a");
+    maybe["fields"][0]["optional"] = true.into();
+    for members in [
+        vec![member(ir_value(true), "a"), member(ir_value(true), "b")],
+        vec![maybe, member(ir_value(false), "b")],
+        vec![
+            member(ir_kind("boolean"), "a"),
+            member(ir_value(false), "b"),
+        ],
+        vec![member(ir_value(1), "a"), member(ir_value(true), "b")],
+        vec![member(ir_value("x"), "a"), member(ir_value(1), "b")],
+    ] {
+        assert_eq!(of(members).notes, refused);
+    }
+
+    let both = |ok: bool, kind: &str| {
+        ir_object(vec![
+            ir_field("ok", ir_value(ok)),
+            ir_field("kind", ir_literal(kind)),
+        ])
+    };
+    let s = of(vec![both(true, "done"), both(false, "failed")]);
+    let header = &s.modules[0].header;
+    assert!(
+        header.contains("#[serde(tag = \"kind\")]\npub enum Either {\n    #[serde(rename = \"done\")]\n    Done {\n        ok: bool,\n    },"),
+        "{header}"
+    );
+
+    // A member with a function has no JSON.
+    let call = serde_json::json!({"kind": "function", "params": [], "returns": ir_kind("void")});
+    let later = ir_object(vec![
+        ir_field("tag", ir_value(false)),
+        ir_field("run", call),
+    ]);
+    let s = of(vec![member(ir_value(true), "a"), later]);
+    let header = &s.modules[0].header;
+    assert!(
+        header.contains("#[derive(Clone)]\npub enum Either {\n    True {\n        a: f64,\n    },\n    False {\n        run: Rc<dyn Fn()>,\n    },\n}"),
+        "{header}"
+    );
+    assert!(!header.contains("Serialize"), "{header}");
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
 }
 
 /// A Python class of `params` with these fields, for the tests of PR #172's
@@ -4863,8 +5197,9 @@ fn linked_or_null(name: &str, n: usize, circle: bool) -> Vec<serde_json::Value> 
 /// rustc follows 128 types inside each other and counts an `Option` as
 /// one: 100 interfaces with a field `Next | null` were too many, in a
 /// circle (E0320) and in a chain (their size). The crate's root raises the
-/// limit for such a program, for a library of a partial conversion too,
-/// and only for one that comes near it.
+/// limit for such a program, for a library of a partial conversion too. A
+/// release build gives up much sooner, at 18 with a `Map` of the next (issue
+/// #200), so the limit rises early.
 #[test]
 fn a_program_with_types_deep_inside_each_other_raises_the_limit_of_rustc() {
     let of = |items| generate(&ir_program("typescript", "a.ts", items), "demo");
@@ -4883,13 +5218,13 @@ fn a_program_with_types_deep_inside_each_other_raises_the_limit_of_rustc() {
     };
     for circle in [true, false] {
         // Two per type; the last of a chain has no `Option`.
-        let (most, more) = (of(linked_or_null("E", 48, circle)), 49);
+        let (most, more) = (of(linked_or_null("E", 8, circle)), 9);
         assert_eq!(limit(&most), None, "{circle}");
         let next = limit(&of(linked_or_null("E", more, circle)));
         let depth = 2 * more - usize::from(!circle);
         assert_eq!(
             next,
-            Some(format!("#![recursion_limit = \"{}\"]", 4 * depth)),
+            Some(format!("#![recursion_limit = \"{}\"]", 128 + 4 * depth)),
             "{circle}"
         );
     }
@@ -5011,6 +5346,47 @@ fn a_constant_next_to_an_alias_of_itself_has_a_name_of_its_own() {
     ] {
         assert!(code.contains(expected), "{expected}\n{code}");
     }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    // The alias in one file, the constant in another that imports it, and
+    // both in a third (E0255 and E0252, issue #200).
+    let import = |file: &str, name: &str| {
+        serde_json::json!({"from": format!("./{file}.ts"), "file": format!("{file}.ts"),
+            "names": [{"name": name, "alias": name, "type_only": false}]})
+    };
+    let function = ir_function("size", 2, ir_named("a.ts", "N"));
+    let mut program = serde_json::to_value(ir_program(
+        "typescript",
+        "a.ts",
+        vec![ir_alias("N", 1, ir_array(ir_named("a.ts", "N")))],
+    ))
+    .unwrap();
+    for (file, imports, items) in [
+        (
+            "b.ts",
+            vec![import("a", "N")],
+            vec![constant("n", 3), function.clone()],
+        ),
+        (
+            "third.ts",
+            vec![import("a", "N"), import("b", "n")],
+            vec![function],
+        ),
+    ] {
+        let other = ir_program_unchecked("typescript", file, items);
+        let mut module = serde_json::to_value(&other).unwrap()["modules"][0].clone();
+        module["imports"] = imports.into();
+        program["modules"].as_array_mut().unwrap().push(module);
+    }
+    let s = generate(&serde_json::from_value(program).unwrap(), "demo");
+    let files = &s.render_alone().files;
+    assert!(files["src/b.rs"].contains("pub const N2: f64 = 5.0;"));
+    assert!(
+        files["src/third.rs"].contains("use crate::b::N2;"),
+        "{}",
+        files["src/third.rs"]
+    );
     let (passed, report) = cargo_check(&s);
     assert!(passed, "{report}");
 }

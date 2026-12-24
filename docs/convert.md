@@ -62,7 +62,8 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `T \| null`, `T \| undefined`, 선택 필드 `x?: T` | `Option<T>` |
 | 문자열 리터럴 유니언 `"a" \| "b"` | `enum` (`as_str`, `parse`, `ALL`, `Display`, 문자열 순서 비교). 변형 이름이 같아지는 값은 선언 순서로 번호를 붙입니다(`"+" \| "-"`는 `V`, `V2`) |
 | 숫자 리터럴 유니언, 불리언 리터럴 유니언 | `f64`, `bool` |
-| 공통 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드). 판별 값들이 이름 붙은 문자열 리터럴 유니언의 값들과 같으면(순서는 달라도 됩니다) 판별 필드 메서드는 그 `enum`의 값을 돌려줍니다. 공통 필드는 원본 이름, Rust 이름, 타입이 모든 변형에서 같은 필드입니다 |
+| 문자열 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드). 판별 값들이 이름 붙은 문자열 리터럴 유니언의 값들과 같으면(순서는 달라도 됩니다) 판별 필드 메서드는 그 `enum`의 값을 돌려줍니다. 공통 필드는 원본 이름, Rust 이름, 타입이 모든 변형에서 같은 필드입니다 |
+| 불리언이나 숫자 판별 필드를 가진 객체 유니언 | `enum` (같은 접근 메서드, JSON은 규칙이 쓴 `Serialize`). [아래](#불리언과-숫자-판별-필드) |
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
 | `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
@@ -93,7 +94,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
       | 버리기 | 65,000 | 65,000 | 261,000 | 261,000 |
       | `clone` | 37,000 | 12,000 | 74,000 | 15,000 |
 
-    - rustc는 서로 담는 타입을 128단까지만 따라갑니다. struct와 enum이 한 단이고 `Option`도 한 단이라, 필드가 `Next | null`인 타입이 65개 이상 돌면 크레이트가 E0320으로 거절됩니다(rustc 1.100.0에서 64개까지 통과). 값으로 이어진 사슬도 같은 한계에 걸립니다. 그래서 규칙이 가장 깊은 곳의 단수를 세고, 96단을 넘는 프로그램에서만 크레이트의 `src/main.rs`(부분 변환은 core의 `src/lib.rs`)에 `#![recursion_limit = "..."]`을 넣습니다. 값은 센 단수의 네 배입니다. 순환은 든 타입을 모두 더해 세므로 실제보다 깊게 셀 수 있습니다. 이 속성을 넣으면 rustc가 `| null` 순환 1000개도 빌드합니다. 필드가 다음 타입을 받는 함수(`Rc<dyn Fn(&B) -> R>`)인 순환과 사슬은 이 깊이에 들지 않고 8000개에서도 통과합니다.
+    - rustc는 서로 담는 타입을 128단까지만 따라갑니다. struct와 enum이 한 단이고 `Option`도 한 단이라, 필드가 `Next | null`인 타입이 65개 이상 돌면 크레이트가 E0320으로 거절됩니다(rustc 1.100.0에서 64개까지 통과). 값으로 이어진 사슬도 같은 한계에 걸립니다. 릴리스 빌드는 표준 라이브러리와 `IndexMap`의 타입까지 따라가므로 더 일찍 멈춥니다. 필드가 `Map<string, Next>`인 타입이 18개(센 단수로 36단) 돌면 `cargo check`는 통과하고 `cargo build --release`가 E0275로 거절됩니다(issue #200, 17개까지 통과). 그래서 규칙이 가장 깊은 곳의 단수를 세고, 16단을 넘는 프로그램에서만 크레이트의 `src/main.rs`(부분 변환은 core의 `src/lib.rs`)에 `#![recursion_limit = "..."]`을 넣습니다. 값은 128에 센 단수의 네 배를 더한 것입니다. 샘플과 작은 프로그램은 깊어도 8단이라 이 속성이 없습니다. 순환은 든 타입을 모두 더해 세므로 실제보다 깊게 셀 수 있습니다. 이 속성을 넣으면 rustc가 `| null` 순환 1000개도 빌드합니다. 필드가 다음 타입을 받는 함수(`Rc<dyn Fn(&B) -> R>`)인 순환과 사슬은 이 깊이에 들지 않고 8000개에서도 통과합니다.
   - 자기 자신을 가리키는 별칭은 Rust 별칭이 될 수 없습니다(E0391). 별칭의 타입이 struct나 enum을 거치지 않고 그 별칭을 다시 가리키면(`type Nest = Nest[]`, `type Folder = Map<string, Entries>`와 `type Entries = Folder[]`) 그 타입을 감싼 struct로 선언합니다. 값은 `Nest(vec![])`로 만들고, `Deref`와 `DerefMut`가 있어 감싼 타입의 메서드를 그대로 부르며(`nest.len()`, `folder.get("a")`), `.0`이 감싼 값입니다. JSON은 감싼 값의 것과 같습니다. 이 struct는 같은 이름의 함수이기도 해서, 옆에 있는 상수가 그 이름이 되면(`type N = N[]`와 `const n = 5`) 상수가 `N2`를 받습니다. 순환에 들지 않은 별칭과, 순환에 든 타입의 다른 이름일 뿐인 별칭(`type Again = Nest`)은 `pub type`입니다. 감싼 타입을 규칙이 옮기지 못하면(`type Json = string | number | Json[]`) 전과 같이 그 이유로 거절합니다.
   - 지금도 스택을 단마다 쓰는 것은 읽은 타입 하나를 따라 내려가는 일뿐입니다(이름 없는 타입을 구성으로 가려내려고 출력하는 것이 그 하나입니다). 그 깊이는 중간 표현을 읽는 serde_json이 JSON 128단에서 멈추므로 정해져 있습니다. Python의 `list[list[...]]`는 118단까지 읽고, 119단부터는 "중간 표현 JSON을 읽지 못했습니다"와 종료 코드 1로 끝납니다. TypeScript 프런트엔드는 checker가 준 타입을 24단에서 자릅니다(`MAX_TYPE_DEPTH`). 읽히는 가장 깊은 타입(배열, 맵 값, 함수 반환 119단, 튜플 59단, 이름 없는 객체 39단, 판별 유니언 23단)은 규칙에서 192 KiB 스택이면 끝납니다. issue 전에는 1 MiB, 이 issue의 첫 수정(05212af)에서는 2 MiB가 있어야 했습니다. 단계가 기다리는 타입은 복사하지 않고 빌려 읽습니다. 작업 목록으로 옮긴 수정(a0b9c47)은 단마다 그 아래 타입을 통째로 복사해 쥐고 있어서, `int` 120000개짜리 튜플을 `list` 100겹에 넣은 dataclass 필드 하나에 `suggest`가 987 MiB를 썼습니다(issue 전 214 MiB, 지금 212 MiB). 규칙이 쥐는 바이트를 100겹과 1겹에서 세어 견주는 시험이 있습니다(`tests/skeleton_memory.rs`의 `a_type_inside_a_type_is_read_where_it_is`: `int` 4000개에서 지금 1.02배, 복사하던 때 28.6배이고 2배부터 실패).
   - 풀어 쓰는 양에는 프로그램마다 상한이 있습니다(issue #137). 이름 없는 타입 하나를 구성과 이름의 바이트로 세어 합이 8 MiB(`UNNAMED_BYTES`)를 넘게 되는 타입은 선언하지 않고 "이름 없는 타입이 너무 많습니다"라고 알립니다. 타입에 이름을 지으면 한 번만 쓰므로 세지 않습니다. 공개 코드에서는 date-fns(파일 1,658개)가 2,406개에 1,070,241바이트로 상한의 13%입니다.
@@ -123,6 +124,22 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 남는 함수는 그 안에서 쓰는 매개변수와 `this`의 사본을 담습니다. 사본이 원본과 달라지는 경우에는 모델을 부르지 않고 멈춥니다(아래 "규칙이 옮기지 못하는 것").
 - 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로).
 
+### 불리언과 숫자 판별 필드
+
+`type Result = { ok: true; value: number } | { ok: false; reason: string }`처럼 판별 필드가 불리언이나 숫자 리터럴인 유니언도 `enum`이 됩니다(issue #162).
+
+- 변형의 이름은 값에서 짓습니다: `true`는 `True`, `404`는 `V404`, `-1`은 `Minus1`, `1.5`는 `V1Point5`. 접근 메서드(`result.ok()`, `reply.status()`)는 `bool`과 `f64`를 돌려줍니다.
+- serde의 `tag`는 문자열만 쓸 수 있어서 `impl serde::Serialize`를 규칙이 직접 씁니다. JSON의 판별 필드는 `true`나 `404`이고, 필드 순서는 타입에 적힌 순서이며, 값이 없는 선택 필드는 빠집니다.
+- 문자열로 구분되면 그 필드를 먼저 고릅니다(`ok`와 `kind`가 다 있으면 `kind`). 그다음이 불리언, 숫자입니다.
+- 한 값이 두 멤버에 있거나, 판별 필드가 선택 필드이거나, `boolean`처럼 값이 정해지지 않았거나, 값의 종류가 섞인(`1`과 `true`) 유니언은 전과 같이 거절합니다.
+
+### 키로 쓰는 타입 매개변수
+
+`class Registry<K>`의 `K`를 `Map`과 `Record`의 키나 `Set`의 원소로 쓰면 `struct`와 `impl`의 `K`에 `Eq + std::hash::Hash`가 붙습니다(issue #162). interface와 별칭도 같고, `Registry<A>`를 담은 타입의 `A`도 같습니다. 키로 쓰지 않는 매개변수의 제약은 그대로입니다.
+
+- 그 자리에 해시할 수 없는 타입을 준 시그니처는 이유와 함께 거절합니다: `Registry<number>`는 "Registry의 키 K 자리에 온 f64". `Map`은 `NaN`을 한 키로 보지만 Rust의 `f64`는 키가 될 수 없습니다.
+- 객체와 튜플을 준 것(`Registry<Point>`, `Set<[string, string]>`)도 거절합니다. `Map`은 이것들을 같은 객체일 때만 같은 키로 보는데, Rust의 키는 값이 같으면 같습니다.
+
 ### 규칙이 옮기지 못하는 것
 
 다음은 시그니처를 규칙으로 정하지 못합니다. 그 함수는 모델이 시그니처까지 통째로 쓰고, 이유는 보고서의 `notes`와 함수별 `unmapped`에 남습니다.
@@ -130,7 +147,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - 제네릭 함수(타입 매개변수의 제약이 중간 표현에 없음)
 - `async` 함수
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
-- 키가 해시할 수 없는 타입인 `Map`/`Set`
+- 키가 해시할 수 없는 타입인 `Map`/`Set`. 키로 쓰는 타입 매개변수 자리에 그런 타입을 준 것(`Registry<number>`)도 같습니다. [아래](#키로-쓰는-타입-매개변수)
 - 반환 타입이 `unknown`/`any`인 함수
 - `object` 타입과, 런타임에 대응 타입이 없는 라이브러리 클래스·인터페이스(`Promise`, `Uint8Array` 등). 이유는 "알 수 없는 타입 `object`"처럼 남습니다.
 
@@ -408,6 +425,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `refused-names`, `refused-names-py`, `refused-names-c`, `refused-names-go`: 모듈, 필드, 함수, 메서드, 매개변수의 이름이 `include`, `unsafe`, `extern`, `macro`인 프로그램. `_`가 붙은 이름으로 크레이트 검사를 통과합니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
   - `unused-params`, `unused-params-py`: 필드가 쓰지 않는 타입 매개변수를 가진 클래스, interface, 유니언, 별칭.
+  - `literal-tags`: 불리언과 숫자 판별 필드를 가진 유니언, `Map`의 키와 `Set`의 원소로 쓰는 타입 매개변수(issue #162).
   - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
