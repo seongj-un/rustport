@@ -1105,9 +1105,15 @@ const CALLING_METHODS = new Set([
   "forEach", "map", "flatMap", "filter", "find", "findIndex", "findLast", "findLastIndex", "some", "every",
   "reduce", "reduceRight", "sort", "toSorted",
 ]);
+/** Operators whose value is one of their sides, or was just put in the left
+ * one (`return (made ??= new Store())`). */
 const EITHER_SIDE = new Set([
   ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
 ]);
+/** Methods that give their receiver itself. */
+const SAME_METHODS = new Set(["sort", "reverse", "fill", "copyWithin", "set", "add"]);
 const UNCHANGEABLE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike
   | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined
   | ts.TypeFlags.Void;
@@ -1312,8 +1318,9 @@ function callbackUnit(e) {
  * followed too, but only a change to one of its elements changes `rooms`.
  * Names are compared by symbol, so an import alias is the constant it
  * imports and a local that shadows a constant is not that constant.
- * `body` is one node or a list (a module's top-level code). */
-function scanUnit(body, params) {
+ * `body` is one node or a list (a module's top-level code). `unit` is the
+ * function whose `return` statements say what it gives. */
+function scanUnit(body, params, unit) {
   const facts = {
     throws: false, callees: new Set(), thisMutated: false, thisCallees: new Set(), mutated: new Set(),
     paramCallees: new Map(), constsMutated: new Set(), constCallees: new Map(), argUses: [],
@@ -1324,6 +1331,8 @@ function scanUnit(body, params) {
     // changed outside the program, the module variables it names, and
     // whether it runs a function it does not name (`runsGiven`).
     effects: false, reads: new Set(), given: false,
+    // What its `return` statements give, as `value` has it.
+    gives: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1339,7 +1348,10 @@ function scanUnit(body, params) {
   // being "this", a parameter's name or a module constant's declaration,
   // `copy` marking a new array (or iterator) of the elements of `who`, and
   // `inner` what may be a member or an element of `who`, not `who` itself.
-  // `undefined` for anything else.
+  // `from` is the function, method or getter that gave the value
+  // (`getStore().rows`, where nothing else is known `who` too), `deep` marks
+  // a member or an element of what it gave, and `free` what `who` lost or
+  // never had (`queue.shift()`). `undefined` for anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
@@ -1367,11 +1379,13 @@ function scanUnit(body, params) {
         }
       }
       // A member or an element is part of the same value, also of a copy.
-      return element(value(e.expression));
+      const whole = element(value(e.expression));
+      const getter = getterOf(e);
+      return getter === undefined ? whole : given(whole, getter);
     }
     if (ts.isArrayLiteralExpression(e) && e.elements.length === 1 && ts.isSpreadElement(e.elements[0])) {
       const whole = value(e.elements[0].expression);
-      return whole && { who: whole.who, copy: true };
+      return whole && { ...whole, copy: true };
     }
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
       const callee = e.expression;
@@ -1379,16 +1393,29 @@ function scanUnit(body, params) {
         && ((callee.expression.text === "Object" && ["values", "entries"].includes(callee.name.text))
           || (callee.expression.text === "Array" && callee.name.text === "from"))) {
         const whole = value(e.arguments[0]);
-        return whole && { who: whole.who, copy: true };
+        return whole && { ...whole, copy: true };
       }
       // Other methods (`find`, `get`, `at`, a project method) may give a
       // part of their receiver.
       const whole = value(callee.expression);
-      return whole && { who: whole.who, copy: COPYING_METHODS.has(callee.name.text), inner: true };
+      const copies = COPYING_METHODS.has(callee.name.text);
+      const part = whole && { ...whole, copy: copies, inner: true };
+      const own = resolvedDeclaration(e);
+      if (own !== undefined) return units.get(own).method?.returns_this ? part : given(part, own);
+      return part && {
+        ...part, deep: whole.deep || !(copies || SAME_METHODS.has(callee.name.text)), free: whole.free || !givesPart(e),
+      };
+    }
+    if (ts.isCallExpression(e)) {
+      const own = resolvedDeclaration(e);
+      return own && given(undefined, own);
     }
     return undefined;
   };
-  const element = (v) => v && { who: v.who, copy: false, inner: true };
+  const element = (v) => v && { ...v, copy: false, inner: true, deep: true };
+  const given = (v, from) => ({ who: from, copy: false, ...v, from, deep: false, free: false });
+  // Whom a change of `v` is told of.
+  const owners = (v) => new Set(v.from === undefined ? [v.who] : [v.who, v.from]);
   const bind = (name, v) => {
     if (v === undefined) return;
     if (ts.isIdentifier(name)) {
@@ -1403,11 +1430,13 @@ function scanUnit(body, params) {
   // `v` is changed in place (not when it is a new array of elements).
   const changed = (v) => {
     if (v === undefined || v.copy) return;
-    if (v.who === "this") facts.thisMutated = true;
-    else if (typeof v.who === "string") facts.mutated.add(v.who);
-    else {
-      facts.constsMutated.add(v.who);
-      if (v.inner) facts.constsInside.add(v.who);
+    for (const who of owners(v)) {
+      if (who === "this") facts.thisMutated = true;
+      else if (typeof who === "string") facts.mutated.add(who);
+      else {
+        facts.constsMutated.add(who);
+        if (who === v.from ? v.deep : v.inner) facts.constsInside.add(who);
+      }
     }
   };
   // An assignment target, `++`/`--` operand or `delete` operand changes
@@ -1426,13 +1455,15 @@ function scanUnit(body, params) {
   // `decl`, called on `receiver`, can change what the receiver is part of.
   const calledOn = (receiver, decl) => {
     const v = value(receiver);
-    if (v === undefined || v.copy) {
-      // Not a part of anything the unit changes.
-    } else if (v.who === "this") facts.thisCallees.add(decl);
-    else {
-      const callees = typeof v.who === "string" ? facts.paramCallees : facts.constCallees;
-      if (!callees.has(v.who)) callees.set(v.who, new Set());
-      callees.get(v.who).add(decl);
+    // Not a part of anything the unit changes.
+    if (v === undefined || v.copy) return;
+    for (const who of owners(v)) {
+      if (who === "this") facts.thisCallees.add(decl);
+      else {
+        const callees = typeof who === "string" ? facts.paramCallees : facts.constCallees;
+        if (!callees.has(who)) callees.set(who, new Set());
+        callees.get(who).add(decl);
+      }
     }
   };
   // Reading `box.size` or assigning to it runs the getter or the setter
@@ -1506,7 +1537,8 @@ function scanUnit(body, params) {
           const callback = callbackUnit(argument);
           if (callback !== undefined) {
             callback.parameters.forEach((_, index) => {
-              if (!(index === 0 && accumulating)) facts.argUses.push({ who: elements.who, decl: callback, index });
+              if (index === 0 && accumulating) return;
+              for (const who of owners(elements)) facts.argUses.push({ who, decl: callback, index });
             });
             continue;
           }
@@ -1516,6 +1548,9 @@ function scanUnit(body, params) {
           });
         }
       }
+    }
+    if (ts.isReturnStatement(node) && node.expression && unit !== undefined && ts.findAncestor(node, ts.isFunctionLike) === unit) {
+      gives(node.expression);
     }
     if (ts.isThrowStatement(node) && !caught) facts.throws = true;
     markUmaskValue(node);
@@ -1542,7 +1577,8 @@ function scanUnit(body, params) {
         (node.arguments ?? []).forEach((argument, index) => {
           if (ts.isSpreadElement(argument)) return;
           const v = value(argument);
-          if (v !== undefined && !v.copy) facts.argUses.push({ who: v.who, decl, index });
+          if (v === undefined || v.copy) return;
+          for (const who of owners(v)) facts.argUses.push({ who, decl, index });
         });
       } else if (ts.isCallExpression(node)) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
@@ -1560,8 +1596,28 @@ function scanUnit(body, params) {
     }
     ts.forEachChild(node, (child) => visit(child, caught));
   };
+  const gives = (e) => {
+    const v = value(e);
+    if (v !== undefined && !v.free) facts.gives.push(v);
+  };
   for (const node of [].concat(body ?? [])) visit(node, false);
+  if (unit !== undefined && ts.isArrowFunction(unit) && !ts.isBlock(unit.body)) gives(unit.body);
   return facts;
+}
+
+/** Whether a method of an array, a `Map` or a `Set` gives a part of its
+ * receiver that stays there: not what the array lost, nor what `map` makes. */
+function givesPart(call) {
+  const method = call.expression.name.text;
+  if (["shift", "pop", "splice", "map", "flatMap"].includes(method)) return false;
+  return !ACCUMULATING_METHODS.has(method) || accumulatesElement(call);
+}
+
+/** `rows.reduce((a, b) => (a.n > b.n ? a : b))` gives one of the elements. */
+function accumulatesElement(call) {
+  const element = checker.getIndexTypeOfType(checker.getTypeAtLocation(call.expression.expression), ts.IndexKind.Number);
+  return element !== undefined
+    && checker.getNonNullableType(element) === checker.getNonNullableType(checker.getTypeAtLocation(call));
 }
 
 function paramOf(param, index) {
@@ -2849,7 +2905,7 @@ const modules = files.map(moduleOf);
 // Scanning resolves calls to known units only, so it waits until every
 // module is read: a call to a function declared later in the file, or in
 // a module read later, counts too.
-for (const unit of units.values()) unit.facts = scanUnit(unit.body, unit.params);
+for (const [decl, unit] of units) unit.facts = scanUnit(unit.body, unit.params, ts.isFunctionLike(decl) ? decl : undefined);
 const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
 // A class whose `new` runs only its field initializers runs its parent's
 // construction too: the implicit `super()` (issue #35).
@@ -2915,16 +2971,79 @@ function changesOf(facts, own = facts.constsMutated) {
   }
   return changes;
 }
-for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
-  for (const decl of changesOf(facts)) constItems.get(decl).mutated = true;
+// What each unit gives that is there without it: the top-level values
+// (`values`) and, for a method or a getter, a part of its own object
+// (`self`); `true` where it is a new array of the elements.
+for (let changed = true; changed;) {
+  changed = false;
+  for (const [decl, { facts }] of units) {
+    facts.handsOut ??= { values: new Map(), self: undefined };
+    const { handsOut } = facts;
+    const add = (who, copy) => {
+      if (who === "this") {
+        if (hasModifier(decl, ts.SyntaxKind.StaticKeyword)) return;
+        if (handsOut.self === undefined || (handsOut.self && !copy)) {
+          handsOut.self = copy;
+          changed = true;
+        }
+      } else if (constItems.has(who) && (!handsOut.values.has(who) || (handsOut.values.get(who) && !copy))) {
+        handsOut.values.set(who, copy);
+        changed = true;
+      }
+    };
+    for (const { who, from, copy, deep } of facts.gives) {
+      if (from === undefined) add(who, copy);
+      else {
+        const inner = units.get(from).facts.handsOut;
+        for (const [value, copied] of inner?.values ?? []) add(value, copy || (copied && !deep));
+        if (inner?.self !== undefined) add(who, copy || (inner.self && !deep));
+      }
+    }
+  }
+}
+const allFacts = [...[...units.values()].map((u) => u.facts), ...topLevelFacts];
+for (const facts of allFacts) {
+  for (const decl of changesOf(facts)) if (constItems.has(decl)) constItems.get(decl).mutated = true;
 }
 refuseSecondNames();
+
+/** What a function gives is a value of its own in Rust. Where it is a
+ * top-level value, a static field or a part of its object to JavaScript, a
+ * change of it (`getStore().open = true`, `box.items.push(1)`) would be lost.
+ * A changing method that gives a class instance gives a `&mut` to it. */
+function refuseLostChanges() {
+  const changed = new Set();
+  const inside = new Set();
+  const none = new Set();
+  for (const facts of allFacts) {
+    for (const decl of facts.constsMutated) changed.add(decl);
+    // How deep a method or a function that is given the object goes is not known.
+    for (const decl of [...facts.constsInside, ...changesOf(facts, none)]) inside.add(decl);
+  }
+  for (const [decl, { facts, method }] of units) {
+    if (!changed.has(decl) && !inside.has(decl)) continue;
+    const borrows = method && !method.is_static && method.mutates_this && givesClass(decl);
+    const { values, self } = facts.handsOut;
+    const lost = [...values].filter(([, copy]) => !copy || inside.has(decl));
+    if (lost.length === 0 && (borrows || self === undefined || (self && !inside.has(decl)))) continue;
+    for (const [value] of lost) constItems.get(value).mutated = true;
+    markUnsupported(decl, "returned top-level value or field that the caller changes");
+  }
+}
+refuseLostChanges();
+
+/** Whether a function gives an instance of a project class that is no error,
+ * maybe `null` or `undefined`. */
+function givesClass(decl) {
+  const type = checker.getNonNullableType(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(decl)));
+  const cls = declarationOf((type.isThisType ? checker.getBaseConstraintOfType(type) : type)?.symbol);
+  return cls !== undefined && ts.isClassDeclaration(cls) && isProjectFile(cls.getSourceFile()) && errorChain(cls).length === 0;
+}
 
 /** The top-level values the value of `e` is, or is a part of: `root`, the
  * first property on the way (`null` for one only the running program
  * knows), whether it is a new array of the elements (`copy`) and whether
- * the root lost it (`taken`, `queue.shift()`). A value a project function
- * gives is taken for a new one. */
+ * the root lost it (`taken`, `queue.shift()`). */
 function partsOf(e) {
   e = bare(e);
   if (unchangeable(checker.getTypeAtLocation(e))) return [];
@@ -2932,36 +3051,40 @@ function partsOf(e) {
   if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [...partsOf(e.left), ...partsOf(e.right)];
   const inside = (parts, key) => parts.map((p) => ({ ...p, key: p.key === undefined ? key : p.key, copy: false }));
   const copied = (parts) => inside(parts, null).map((p) => ({ ...p, copy: true }));
+  // What a project function, or a method or a getter of `receiver`, gives.
+  const handedOut = (decl, receiver) => {
+    const { values, self } = units.get(decl)?.facts.handsOut ?? { values: [] };
+    const parts = [...values].map(([value, copy]) => ({ root: value, key: null, copy }));
+    return self === undefined ? parts : [...parts, ...inside(partsOf(receiver), null).map((p) => ({ ...p, copy: self }))];
+  };
   const isAccess = ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e);
   const name = ts.isIdentifier(e) ? e : isAccess ? e.name ?? e.argumentExpression : undefined;
   const symbol = name && targetSymbol(ts.isIdentifier(e) ? namedSymbol(e) : checker.getSymbolAtLocation(name));
   // Also `data.rooms` of `import * as data`.
   if (constItems.has(symbol?.valueDeclaration)) return [{ root: symbol.valueDeclaration, copy: false }];
   if (isAccess) {
-    if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) return [];
+    if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) return handedOut(getterOf(e), e.expression);
     const known = ts.isIdentifier(name) && e.name === name || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name);
     return inside(partsOf(e.expression), known ? name.text : null);
   }
   if (ts.isArrayLiteralExpression(e)) return e.elements.filter(ts.isSpreadElement).flatMap((x) => copied(partsOf(x.expression)));
-  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression)) return [];
+  if (!ts.isCallExpression(e)) return [];
   const own = resolvedDeclaration(e);
   // `const same = table.addRow(1)`, whose method returns `this`.
-  if (own !== undefined) return ts.isMethodDeclaration(own) && returnsThis(own) ? partsOf(e.expression.expression) : [];
+  if (own !== undefined && ts.isMethodDeclaration(own) && returnsThis(own)) return partsOf(e.expression.expression);
+  if (own !== undefined) return handedOut(own, e.expression.expression);
+  if (!ts.isPropertyAccessExpression(e.expression)) return [];
   const { expression: receiver, name: { text: method } } = e.expression;
   if (e.arguments.length > 0 && ((isGlobalName(receiver, "Object") && ["values", "entries"].includes(method))
     || (isGlobalName(receiver, "Array") && method === "from"))) return copied(partsOf(e.arguments[0]));
   if (isGlobalName(receiver, "Object") && method === "assign" && e.arguments.length > 0) return partsOf(e.arguments[0]);
-  if (["sort", "reverse", "fill", "copyWithin"].includes(method)) return partsOf(receiver);
+  if (SAME_METHODS.has(method)) return partsOf(receiver);
   if (["find", "findLast", "at", "get", "next"].includes(method)) return inside(partsOf(receiver), null);
   const taken = (parts) => parts.map((p) => ({ ...p, taken: true }));
   if (method === "shift" || method === "pop") return taken(inside(partsOf(receiver), null));
   if (method === "splice") return taken(copied(partsOf(receiver)));
   // `rows.reduce((a, b) => (a.n > b.n ? a : b))` gives one of them.
-  if (ACCUMULATING_METHODS.has(method)) {
-    const element = checker.getIndexTypeOfType(checker.getTypeAtLocation(receiver), ts.IndexKind.Number);
-    const given = checker.getNonNullableType(checker.getTypeAtLocation(e));
-    return element !== undefined && checker.getNonNullableType(element) === given ? inside(partsOf(receiver), null) : [];
-  }
+  if (ACCUMULATING_METHODS.has(method)) return accumulatesElement(e) ? inside(partsOf(receiver), null) : [];
   return COPYING_METHODS.has(method) && method !== "map" && method !== "flatMap" ? copied(partsOf(receiver)) : [];
 }
 
