@@ -17,7 +17,7 @@
 //! documents do not change (the C and Go additions keep `schema_version` 2
 //! for that reason).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -192,6 +192,17 @@ pub enum Item {
 }
 
 impl Item {
+    /// Whether the item declares a type (a class and an enum are a type
+    /// and a value).
+    pub fn is_type(&self) -> bool {
+        !matches!(self, Item::Function(_) | Item::Const(_))
+    }
+
+    /// Whether the item is a name that expressions use.
+    pub fn is_value(&self) -> bool {
+        !matches!(self, Item::TypeAlias(_) | Item::Interface(_))
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Item::TypeAlias(t) => &t.name,
@@ -868,9 +879,33 @@ impl Program {
         self.modules.iter().find(|m| m.file == file)
     }
 
-    /// The declaration a `Named` type refers to.
+    /// The declaration a `Named` type refers to: the type of that name,
+    /// not the TypeScript value that shares it (issue #144).
     pub fn item(&self, file: &str, name: &str) -> Option<&Item> {
-        self.module(file)?.items.iter().find(|i| i.name() == name)
+        let items = &self.module(file)?.items;
+        let named = |types: bool| {
+            let mut found = items.iter().filter(move |i| i.is_type() == types);
+            found.find(|i| i.name() == name)
+        };
+        named(true).or_else(|| named(false))
+    }
+
+    /// Every item by (file, name) as [`Program::item`] finds it, with the
+    /// file once more as the program holds it. `item` reads a module's
+    /// items from the start; the rules look one up per named type.
+    pub fn items_by_name(&self) -> BTreeMap<(&str, &str), (&str, &Item)> {
+        let mut found = BTreeMap::new();
+        for module in &self.modules {
+            for item in &module.items {
+                let key = (module.file.as_str(), item.name());
+                if item.is_type() {
+                    found.insert(key, (key.0, item));
+                } else {
+                    found.entry(key).or_insert((key.0, item));
+                }
+            }
+        }
+        found
     }
 
     fn validate(&self) -> Result<(), IrError> {
@@ -882,9 +917,16 @@ impl Program {
                     module.file
                 )));
             }
-            let mut names = BTreeSet::new();
+            // TypeScript keeps types and values apart: `const Color` and
+            // `type Color` of one module are two items (issue #144).
+            let apart = self.lang == "typescript";
+            let mut types = BTreeSet::new();
+            let mut values = BTreeSet::new();
             for item in &module.items {
-                if !names.insert(item.name()) {
+                let name = item.name();
+                let twice = (item.is_type() || !apart) && !types.insert(name)
+                    || (item.is_value() || !apart) && !values.insert(name);
+                if twice {
                     return Err(IrError::Invalid(format!(
                         "{}: 이름이 두 번 나옵니다: {}",
                         module.file,
@@ -893,12 +935,13 @@ impl Program {
                 }
             }
         }
+        let declared = self.items_by_name();
         let mut missing = Vec::new();
         for module in &self.modules {
             for item in &module.items {
                 each_type(item, &mut |ty| {
                     if let Type::Named { name, file, .. } = ty
-                        && self.item(file, name).is_none()
+                        && !declared.contains_key(&(file.as_str(), name.as_str()))
                     {
                         missing.push(format!("{file}의 {name}"));
                     }
@@ -1042,11 +1085,42 @@ mod tests {
         let err = Program::from_json(&dangling).unwrap_err().to_string();
         assert!(err.contains("a.ts의 Gone"), "{err}");
         let twice = SMALL.replace("\"name\": \"flip\"", "\"name\": \"Kind\"");
-        assert!(
-            Program::from_json(&twice)
-                .unwrap_err()
-                .to_string()
-                .contains("두 번")
-        );
+        // A type and a value may share a name in TypeScript only
+        // (issue #144).
+        for lang in ["python", "go", "c"] {
+            let one_space = twice.replace("\"typescript\"", &format!("\"{lang}\""));
+            let err = Program::from_json(&one_space).unwrap_err().to_string();
+            assert!(err.contains("a.ts: 이름이 두 번 나옵니다: Kind"), "{err}");
+        }
+    }
+
+    /// `const Color` next to `type Color` (issue #144): two items, and a
+    /// `Named` type is the type wherever the value stands. Two types or
+    /// two values of one name are refused as before.
+    #[test]
+    fn a_type_and_a_value_of_one_name_are_two_items() {
+        let mut json: serde_json::Value = serde_json::from_str(SMALL).unwrap();
+        let read = |json: &serde_json::Value| Program::from_json(&json.to_string());
+        let items = &mut json["modules"][0]["items"];
+        items[1]["name"] = "Kind".into();
+        for _ in 0..2 {
+            let program = read(&json).unwrap();
+            assert!(program.item("a.ts", "Kind").unwrap().is_type());
+            let (file, item) = program.items_by_name()[&("a.ts", "Kind")];
+            assert_eq!(file, "a.ts");
+            assert!(item.is_type());
+            // The second round: the value first.
+            json["modules"][0]["items"]
+                .as_array_mut()
+                .unwrap()
+                .swap(0, 1);
+        }
+        for twice in [0, 1] {
+            let mut json = json.clone();
+            let items = json["modules"][0]["items"].as_array_mut().unwrap();
+            items.push(items[twice].clone());
+            let err = read(&json).unwrap_err().to_string();
+            assert!(err.contains("a.ts: 이름이 두 번 나옵니다: Kind"), "{err}");
+        }
     }
 }
