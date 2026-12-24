@@ -131,6 +131,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드는 상속한 클래스로 부를 때(`NotFound.bump()`) 멈춥니다. `AppError.count += 1`은 표시하지 않습니다.
   - 오류 클래스의 `get name()`과 `get message()`는 메서드로 옮기지만, 잡은 오류의 `name()`과 `message()`는 필드를 읽으므로 `class use outside the v1 range (a getter for the name or message of an error)`로 표시하고 멈춥니다. 그 클래스나 상속한 클래스의 이름이 진입점에서 닿는 코드에 나올 때입니다.
   - 위의 두 경우를 진입점에서 닿는 코드에서 찾지 못하면 노트만 남기고 멈추지 않습니다.
+  - 객체 리터럴의 메서드, 접근자, `function` 식이 `this`를 쓰면(`const own = { n: 0, inc() { return ++this.n; } }`) `class use outside the v1 range (this in a function of an object literal)`로 표시하고 같은 방법으로 멈춥니다(issue #297). Rust에서 그 함수는 struct의 필드에 담긴 클로저라 같은 객체의 다른 필드에 닿을 수 없습니다. 클래스로 바꿔 쓰거나 화살표 함수가 바깥 변수를 쓰게 하면 옮길 수 있습니다. 화살표 함수의 `this`는 바깥의 것이고, `this`를 쓰지 않는 메서드는 전과 같습니다. 리터럴이 진입점에서 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드 안에 있으면 그 클래스의 이름이 닿는 코드에 나올 때 닿는 것으로 봅니다.
   - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
 - 생성자가 없는 오류 클래스의 `name`은 필드로 적은 값입니다(`name = "NotFound"`). 상속한 프로젝트 클래스가 필드로 적거나 생성자에서 정했으면(`this.name = "AppError"`) 그 값이고, 생성자가 `this.constructor.name`이나 `new.target.name`으로 정했으면 만들어지는 클래스의 이름입니다. 생성자가 다른 값으로 정하면(매개변수, 조건) 모델이 씁니다. 아무도 정하지 않았으면 `"Error"`입니다.
 

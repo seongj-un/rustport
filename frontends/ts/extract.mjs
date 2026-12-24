@@ -3503,7 +3503,35 @@ for (const decl of belowOwn) for (const callee of units.get(decl).facts.thisCall
 // one below it, is enough for a getter.
 const named = new Set([...running].flatMap((facts) => [...facts.classes]));
 for (const cls of named) if (parentClass(cls) !== undefined) named.add(parentClass(cls));
+/** The methods, accessors and `function` expressions of object literals that
+ * use `this` (issue #297). Such an object has the fields its functions
+ * change, and in Rust a function in a field cannot reach the others. An
+ * arrow function has the `this` around it. */
+function literalFunctionsWithThis() {
+  const found = new Set();
+  const visit = (node) => {
+    if (node.kind === ts.SyntaxKind.ThisKeyword) {
+      const home = ts.findAncestor(node.parent, (at) => ts.isClassLike(at) || (ts.isFunctionLike(at) && !ts.isArrowFunction(at)));
+      let e = home;
+      while (e !== undefined && ts.isExpression(e.parent) && bare(e.parent) !== e.parent) e = e.parent;
+      const ownObject = home !== undefined && (ts.isObjectLiteralExpression(home.parent)
+        || (ts.isFunctionExpression(home) && ts.isPropertyAssignment(e.parent) && e.parent.initializer === e));
+      if (ownObject) found.add(home);
+    }
+    ts.forEachChild(node, visit);
+  };
+  program.getSourceFiles().filter(isProjectFile).forEach(visit);
+  return [...found];
+}
 const classUses = [
+  ...literalFunctionsWithThis().map((node) => {
+    // A method may be called through an interface: its class is enough.
+    const unit = ts.findAncestor(node.parent, (at) => units.has(at));
+    return {
+      node, why: "this in a function of an object literal", what: "객체 리터럴의 메서드가 this를 쓰는 코드",
+      runs: unit === undefined || reached.has(unit) || named.has(ts.findAncestor(unit, ts.isClassLike)),
+    };
+  }),
   ...allFacts.flatMap((facts) => facts.staticSets.map(({ node, below }) => ({
     node, why: "a static field assigned through a subclass", what: "상속한 클래스로 정적 필드에 대입하는 코드",
     runs: running.has(facts) && (below || ts.findAncestor(node, (n) => belowOwn.has(n)) !== undefined),

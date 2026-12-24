@@ -2214,12 +2214,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end(\\s)*$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
     )
     .unwrap();
-    // Issue #156: a subclass gets a static field of its own.
+    // Issue #156: a subclass gets a static field of its own. Issue #297: a
+    // method of an object literal has no way to the object.
     let classes = dir.path().join("classes");
     fs::create_dir_all(classes.join("src")).unwrap();
     fs::write(
         classes.join("src/main.ts"),
-        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
+        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -2232,6 +2233,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             "class_uses_outside_v1",
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
+                "main.ts:8: class use outside the v1 range (this in a function of an object literal)",
             ],
         ),
         (
