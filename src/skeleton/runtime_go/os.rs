@@ -13,6 +13,7 @@
 
 use std::fs as sfs;
 use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use super::errors::{self, Error, ErrorValue};
@@ -339,6 +340,27 @@ impl File {
     }
 }
 
+// Go reads os.Stdin straight from the system, so a `bufio.Scanner` and a
+// `fmt.Scan` on it take turns at what neither has read yet. `std::io::stdin`
+// has a buffer of its own between them, which ends a read early where Go's
+// does not, so this reads the descriptor itself.
+fn read_stdin(p: &mut [u8]) -> std::io::Result<usize> {
+    static STDIN: std::sync::OnceLock<sfs::File> = std::sync::OnceLock::new();
+    let mut file = match STDIN.get() {
+        Some(file) => file,
+        None => {
+            let own = std::io::stdin().as_fd().try_clone_to_owned()?;
+            STDIN.get_or_init(|| sfs::File::from(own))
+        }
+    };
+    loop {
+        match file.read(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            done => return done,
+        }
+    }
+}
+
 impl Reader for File {
     /// `f.Read(p)`: `(0, io.EOF)` at the end.
     fn read(&mut self, p: &mut [u8]) -> (usize, Option<Error>) {
@@ -346,7 +368,7 @@ impl Reader for File {
             return (0, None);
         }
         let result = match &mut self.handle {
-            Handle::Stdin => std::io::stdin().lock().read(p),
+            Handle::Stdin => read_stdin(p),
             Handle::Disk(Some(f)) => f.read(p),
             Handle::Disk(None) => return (0, Some(self.closed("read"))),
             Handle::Stdout | Handle::Stderr => {
