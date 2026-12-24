@@ -2518,9 +2518,13 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
         "Write these functions of src/pack.rs, converted from `pack.c`:",
         "- `pub fn rle_encode(mut src: &[u8], mut src_len: usize, mut dst: &mut [std::mem::MaybeUninit<u8>], mut dst_size: usize) -> usize` (free function, C `rle_encode`).",
         "- `fn put_le32(mut at: &mut [u8], mut at_size: usize, mut v: u32)` (free function, C `put_le32`).",
-        // The two totals are `pack_account`'s, which stays in C: no
-        // function of the core reads them, so they are not asked for.
-        "Not part of this conversion, because no function of the core reads them: `pack::G_TOTAL_RAW` (C `g_total_raw`), `pack::G_TOTAL_PACKED` (C `g_total_packed`). Do not write them and do not use them.\n\n",
+        // The two totals are `pack_account`'s, which stays in C. The
+        // rules write the type and the first value of a C global, so
+        // the outline has the thread-local of each and the function it
+        // starts from.
+        "    pub static G_TOTAL_RAW_STATE: std::cell::RefCell<usize> = std::cell::RefCell::new(G_TOTAL_RAW());",
+        "pub fn G_TOTAL_RAW() -> usize { ... }",
+        "pub fn G_TOTAL_PACKED() -> usize { ... }",
         "- C function `pack_block` of `pack.c` calls `partial_core::pack::pack_block`: `src` (`const unsigned char *`): the `src_len` items it points to, a slice of `u8` to read; `src_len` (`size_t`): `usize` by value; `dst` (`unsigned char *`): the program's buffer of `dst_size` items, `std::mem::MaybeUninit<u8>` each, to write and never read; `dst_size` (`size_t`): `usize` by value; the result is `usize` (C `size_t`).",
     ] {
         assert!(
@@ -2530,16 +2534,19 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
         );
     }
     // No other function of the file, nothing of the header but its
-    // `#define`s, and neither the original of a total nor a request for
-    // one.
+    // `#define`s, and of a total neither the original nor a line that
+    // asks for it or says it is left out: a request names a value as
+    // "C `g_total_raw`" in each of those lines, and the totals are the
+    // rules' alone.
     for hidden in [
         "count_fields",
         "pack_account",
         "packed_bound",
         "cached_checksum",
         "static size_t g_total_raw",
-        "free function `G_TOTAL_RAW`",
-        "free function `G_TOTAL_PACKED`",
+        "C `g_total_raw`",
+        "C `g_total_packed`",
+        "Not part of this conversion",
     ] {
         assert!(
             !request.prompt.contains(hidden),
@@ -2570,10 +2577,9 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
         .map(|f| f["signature_by"].as_str().unwrap())
         .collect();
     assert_eq!(by, ["rules"; 7]);
-    assert_eq!(
-        report["not_asked"],
-        serde_json::json!(["pack::G_TOTAL_RAW", "pack::G_TOTAL_PACKED"])
-    );
+    // Nothing is left out: every body the rules left open is one of the
+    // seven functions.
+    assert_eq!(report["not_asked"], serde_json::json!([]));
     let compared = run.json("rustport-partial-report.json");
     assert_eq!(compared["passed"], 14);
     assert_eq!(compared["unchecked_functions"], serde_json::json!([]));
@@ -2582,12 +2588,18 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
         core.contains("fn run_end(") && !core.contains("todo!()"),
         "{core}"
     );
-    // The totals have no signature of the rules, so the core holds
-    // neither a function for one nor its thread-local.
-    assert!(
-        !core.contains("fn G_TOTAL_RAW(") && !core.contains("G_TOTAL_RAW_STATE"),
-        "{core}"
-    );
+    // The totals are in the core as the rules wrote them, though the
+    // answer holds neither: the thread-local of each and the function it
+    // starts from.
+    assert!(!blockpack_answer().contains("G_TOTAL"));
+    for written in [
+        "    pub static G_TOTAL_RAW_STATE: std::cell::RefCell<usize> = std::cell::RefCell::new(G_TOTAL_RAW());",
+        "    pub static G_TOTAL_PACKED_STATE: std::cell::RefCell<usize> = std::cell::RefCell::new(G_TOTAL_PACKED());",
+        "pub fn G_TOTAL_RAW() -> usize {\n",
+        "pub fn G_TOTAL_PACKED() -> usize {\n",
+    ] {
+        assert!(core.contains(written), "{written}:\n{core}");
+    }
 
     // The recording: its info and the one answer.
     let info = read_json(&recording.join("rustport-recording.json"));
