@@ -1310,7 +1310,10 @@ fn top_level_destructuring_binds_a_constant_for_each_name() {
         ]
     );
     assert_eq!(program.unsupported.len(), 1, "{:?}", program.unsupported);
-    assert_eq!(program.unsupported[0].construct, "overload signature");
+    assert_eq!(
+        program.unsupported[0].construct,
+        "name declared without a value (box)"
+    );
 }
 
 /// Declarations the rules have no place for are listed with their reason.
@@ -1393,6 +1396,20 @@ console.log(banner(), args.length, made, Host.name, new Big().size, own(\"a\"));
     // nothing else, so `args` needs no place in the order.
     let args = &constants(&program)[0];
     assert_eq!((args.0.as_str(), args.3), ("args", false));
+
+    // A pattern declares each of its names.
+    let program = read_main(
+        "declare const { VERSION, at: { day } }: { VERSION: string; at: { day: number } };
+const { own } = { own: 1 };
+console.log(VERSION, day, own);
+",
+    );
+    let names: Vec<&str> = program.modules[0].items.iter().map(Item::name).collect();
+    assert_eq!(names, ["own"]);
+    assert_eq!(
+        listed(&program),
+        [(3, reads("VERSION").as_str()), (3, reads("day").as_str())]
+    );
 }
 
 /// Issue #265: the same for the globals of a `.d.ts` file and of `declare
@@ -1453,6 +1470,31 @@ setTimeout(() => console.log(lib.TAG, lib.ok, ok, kind, seen), 1);
     let lib = program.module("lib.ts").unwrap();
     let names: Vec<&str> = lib.items.iter().map(Item::name).collect();
     assert_eq!(names, ["ok"]);
+
+    // A reference to the file changes nothing.
+    fs::write(
+        dir.path().join("main.ts"),
+        "/// <reference path=\"./globals.d.ts\" />
+console.log(BUILD, LEVEL.toFixed(1), setTimeout);
+export function unused(): void { trace(\"a\"); }
+",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(&str, u32)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.file == "main.ts")
+        .map(|u| (u.construct.as_str(), u.line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("name declared without a value (BUILD)", 2),
+            ("name declared without a value (LEVEL)", 2),
+        ]
+    );
+    assert!(program.notes[0].starts_with("main.ts:3: trace: 선언만 있고"));
 }
 
 /// Issue #155: a first value that reads what the program changes, or does
@@ -1612,12 +1654,21 @@ const args = process.argv.slice(2);
 const x: RustportNode = { mine: "a" };
 "#,
     );
-    // `process` itself is no constant of the project (issue #265).
+    // `process` itself is no constant of the project (issue #265), and
+    // `RustportNode` is the project's own.
     let types: Vec<(String, String)> = constants(&program)
         .into_iter()
         .map(|(name, ty, ..)| (name, shown(&ty)))
         .collect();
-    assert_eq!(types, owned(&[("args", "number[]"), ("x", "named")]));
+    assert_eq!(
+        types,
+        owned(&[("args", "number[]"), ("x", "@RustportNode")])
+    );
+    let x = &constants(&program)[1].1;
+    assert!(
+        matches!(x, Type::Named { file, .. } if file == "main.ts"),
+        "{x:?}"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let types = dir.path().join("node_modules/@types/node");

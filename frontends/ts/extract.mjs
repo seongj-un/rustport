@@ -1020,9 +1020,14 @@ function readsDeclaredOnly(id) {
     return !isMember && declaredGlobals.has(id.text);
   }
   const decl = symbol.valueDeclaration;
-  if (decl === undefined || ts.isSourceFile(decl) || !isProjectFile(decl.getSourceFile())) return false;
+  if (decl === undefined || ts.isSourceFile(decl)) return false;
+  // The checker knows a `.d.ts` file that a `/// <reference path>` names.
+  const file = decl.getSourceFile();
+  if (!isProjectFile(file) && !declarationFiles.includes(file.fileName)) return false;
   // Not `name` of `Host.name`: `Host` is the name that is read.
-  const statement = ts.isVariableDeclaration(decl) ? decl.parent.parent : decl;
+  let statement = decl;
+  while (ts.isBindingElement(statement)) statement = statement.parent.parent;
+  if (ts.isVariableDeclaration(statement)) statement = statement.parent.parent;
   return isAmbient(statement) || (ts.isModuleBlock(statement.parent) && isGlobalBlock(statement.parent.parent));
 }
 const LOCALE_METHODS = new Set([
