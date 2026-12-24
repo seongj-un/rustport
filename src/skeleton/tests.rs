@@ -4812,15 +4812,21 @@ fn a_python_main_runs_the_constants_between_the_statements() {
     );
     let ids: Vec<&str> = s.slots.iter().map(|slot| slot.id.as_str()).collect();
     assert!(ids.contains(&"main_py::module_init_2_"), "{ids:?}");
-    let asked = crate::fill::prompt::describe_slot(s.slot("main_py::init_value_of_name").unwrap());
+    // The prompt of the whole module: `describe_slot` is TypeScript's.
+    let asked = |id: &str| {
+        let slots = [s.slot(id).unwrap()];
+        let nothing = Filled::default();
+        crate::fill::prompt::fill(&s, &nothing, "main_py", &BTreeMap::new(), &slots, &[])
+    };
+    let name = asked("main_py::init_value_of_name");
     assert!(
-        asked.contains("the value of the Python constant `name`: src/main.rs runs it once, at its place among the top-level statements"),
-        "{asked}"
+        name.contains("the value of the Python constant `name`: src/main.rs runs it once, at its place among the top-level statements"),
+        "{name}"
     );
-    let asked = crate::fill::prompt::describe_slot(s.slot("main_py::module_init_2").unwrap());
+    let run = asked("main_py::module_init_2");
     assert!(
-        asked.contains("computed before and after them:\n```python\n"),
-        "{asked}"
+        run.contains("computed before and after them:\n```python\n"),
+        "{run}"
     );
 }
 
