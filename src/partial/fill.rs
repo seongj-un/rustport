@@ -2900,6 +2900,7 @@ Cases whose calls could not be recorded: b
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
@@ -2908,7 +2909,7 @@ Cases whose calls could not be recorded: b
             name: name.to_string(),
             ts_file: format!("{name}.py"),
             header: header.to_string(),
-            has_init: false,
+            inits: Vec::new(),
         }
     }
 

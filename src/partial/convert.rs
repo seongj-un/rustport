@@ -195,6 +195,14 @@ pub fn convert_partial_with(
         say!("cargo check: core와 bind를 확인했습니다");
         return Ok(true);
     }
+    // What the requests say about the core's functions decides which
+    // parts of the runtime the outline shows (`py::pattern`, issue #182):
+    // one outline for every request of the fill, as in a whole conversion.
+    let hints: Vec<&str> = core
+        .slots
+        .iter()
+        .flat_map(|slot| slot.hints.iter().map(String::as_str))
+        .collect();
     fill::run(
         &fill::Job {
             options,
@@ -208,7 +216,7 @@ pub fn convert_partial_with(
             bundle,
             system: fill::python::system(),
             runtime_intro: fill::python::RUNTIME_INTRO,
-            runtime_outline: crate::fill::prompt::runtime_outline_py(),
+            runtime_outline: crate::fill::prompt::runtime_outline_py(&hints),
             boundary: fill::python::boundary(&plan.functions),
             extra: Vec::new(),
             speed: fill::SpeedRule::Faster,
