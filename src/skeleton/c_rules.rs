@@ -168,6 +168,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         c: Some(CEntry {
             module: entry.as_ref().map(|(m, _)| m.clone()),
             argv: entry.is_some_and(|(_, argv)| argv),
+            library_calls: program.library_calls.clone(),
         }),
         references,
         includes,

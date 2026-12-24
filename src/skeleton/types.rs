@@ -17,7 +17,7 @@ use std::task::{Context, Poll, Waker};
 use super::json_reads::JsonTypes;
 use super::names;
 use crate::ir::{self, Item, Program, Type};
-use crate::text::escape_controls;
+use crate::text::{cut, escape_controls};
 
 mod circles;
 mod refused;
@@ -2333,18 +2333,6 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
 /// #151: of a union with 250 members only the last ones were left, not
 /// that it was a union).
 const CAUSE: usize = 300;
-
-/// `text` up to `most` bytes, then `...`.
-fn cut(text: &str, most: usize) -> String {
-    if text.len() <= most {
-        return text.to_string();
-    }
-    let mut to = most;
-    while !text.is_char_boundary(to) {
-        to -= 1;
-    }
-    format!("{}...", &text[..to])
-}
 
 /// The members of a union the rules cannot move: the first ones that fit
 /// in [`CAUSE`], and how many more there are.

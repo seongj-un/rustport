@@ -77,6 +77,26 @@ pub const RUNTIME_C_PATH: &str = "src/c.rs";
 /// whose original changes no file.
 pub const RUNTIME_C_WRITES: &[&str] = &["rt_fopen_write"];
 
+/// The items of [`RUNTIME_C`] the prompts describe only when the program
+/// calls one of the C functions beside them (issue #184): every other
+/// program's prompt stays as it was, and recordings are keyed by the
+/// prompt. `src/c.rs` itself is one file, the same in every crate.
+pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
+    ("In", &["fscanf", "scanf", "sscanf"]),
+    ("sscanf", &["sscanf"]),
+    ("scanf", &["scanf"]),
+    ("fscanf", &["fscanf"]),
+    ("getline", &["getline"]),
+    ("RAND_MAX", &["rand", "srand"]),
+    ("rand", &["rand", "srand"]),
+    ("srand", &["rand", "srand"]),
+    ("strtoll", &["strtoll", "strtoimax"]),
+    ("strtoul", &["strtoul", "strtoull", "strtoumax"]),
+    ("strtof", &["strtof"]),
+    ("atof", &["atof"]),
+    ("atol", &["atol", "atoll"]),
+];
+
 /// The Go runtime every converted Go crate gets, by the path it gets
 /// (stage 4 decision 6): `src/go.rs` and its modules in `src/go/`.
 pub const RUNTIME_GO: &[(&str, &str)] = &[
@@ -220,9 +240,10 @@ pub struct Slot {
     /// `py::re::search`/`py::re::match_` (issue #57, the frontend's
     /// `regex_helper_calls`).
     pub regex_helper: bool,
-    /// Python: what the prompt adds about this slot, a sentence each: the
+    /// What the prompt adds about this slot, a sentence each. Python: the
     /// patterns it uses that the rules wrote as statics of the module, and
-    /// the runtime's `os.makedirs` (issue #182).
+    /// the runtime's `os.makedirs` (issue #182). TypeScript: the changes it
+    /// makes to what a function gave it (issue #156).
     pub hints: Vec<String>,
 }
 
@@ -329,6 +350,9 @@ struct CEntry {
     module: Option<String>,
     /// `main` takes `argc` and `argv`.
     argv: bool,
+    /// The program's calls of the functions in [`RUNTIME_C_ON_USE`]
+    /// ([`Program::library_calls`]).
+    library_calls: Vec<String>,
 }
 
 /// How a Go crate starts (see [`Skeleton::main_rs`]).
@@ -1075,8 +1099,56 @@ impl Gen<'_> {
         )
     }
 
+    /// What the prompt says where the code at `span` of `file` changes
+    /// what a function gave it, a copy in Rust (issue #156).
+    fn copy_hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+        // One sentence for all the changes of what one function gives.
+        let mut found: Vec<(&ir::CopyChange, Vec<String>)> = Vec::new();
+        for change in &self.program.copy_changes {
+            if change.file != file || !(span.line..=span.end_line).contains(&change.line) {
+                continue;
+            }
+            let line = change.line.to_string();
+            let same = found.iter_mut().find(|(first, _)| {
+                (&first.from, &first.values, first.of_object)
+                    == (&change.from, &change.values, change.of_object)
+            });
+            match same {
+                Some((_, lines)) if lines.contains(&line) => {}
+                Some((_, lines)) => lines.push(line),
+                None => found.push((change, vec![line])),
+            }
+        }
+        let sentence = |(change, lines): (&ir::CopyChange, Vec<String>)| {
+            let from = escape_controls(&change.from);
+            let mut places = Vec::new();
+            let mut ways = Vec::new();
+            for value in &change.values {
+                places.push(format!("`{}`", escape_controls(&value.name)));
+                let module = self.modules_by_file.get(&value.file);
+                ways.push(format!(
+                    "`crate::{}::{}.with_borrow_mut(|v| ...)`",
+                    module.map_or("", String::as_str),
+                    shared_state_name(&value.name)
+                ));
+            }
+            if change.of_object {
+                places.push(format!("the object `{from}` is asked of"));
+                ways.push("`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into());
+            }
+            format!(
+                "`{from}` gives a copy here ({} {}); in the original the change stays in {}. Change it in its place ({}), not in what `{from}` gives.",
+                if lines.len() == 1 { "line" } else { "lines" },
+                lines.join(", "),
+                places.join(" or "),
+                ways.join("; ")
+            )
+        };
+        found.into_iter().map(sentence).collect()
+    }
+
     /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses.
+    /// `file` makes or uses, and the copies it changes.
     fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
         let here = |line: &u32| (span.line..=span.end_line).contains(line);
         let calls: BTreeSet<&str> = self
@@ -1106,6 +1178,7 @@ impl Gen<'_> {
                 )
             })
             .chain(folders)
+            .chain(self.copy_hints(file, span))
             .collect()
     }
 
@@ -1203,6 +1276,27 @@ impl Gen<'_> {
             values.push((rust.clone(), local));
             // A constant kept in a thread-local comes with it.
             values.extend(self.shared.get(&key).map(|s| (s.clone(), s.clone())));
+        }
+        // A class brings its static fields, which are constants and
+        // functions of its module (`Id.next`, issue #156).
+        if !name.type_only
+            && let Some(Item::Class(class)) = self.program.item(dep, &name.name)
+        {
+            let of_class = format!("{}.", class.name);
+            let items = self.program.module(dep).map_or(&[][..], |m| &m.items);
+            for item in items {
+                let exported = match item {
+                    Item::Const(c) => c.exported,
+                    Item::Function(f) => f.exported,
+                    _ => false,
+                };
+                if !exported || !item.name().starts_with(&of_class) {
+                    continue;
+                }
+                let key = (dep.to_string(), item.name().to_string());
+                let names = [self.fn_names.get(&key), self.shared.get(&key)];
+                values.extend(names.into_iter().flatten().map(|n| (n.clone(), n.clone())));
+            }
         }
         for (rust, local) in values {
             let from = format!("{dep}:{rust}");
@@ -1452,6 +1546,10 @@ impl Gen<'_> {
         // A literal the program assigns over (Python's `global X`, `X += 1`
         // at the top level, a TypeScript `let`) cannot be a `const`.
         let literal = if c.mutated { None } else { c.literal.as_ref() };
+        // A static field: which class it is of.
+        if literal.is_some() && !self.python && c.name.contains('.') {
+            let _ = writeln!(header, "/// TypeScript `{}`.", escape_controls(&c.name));
+        }
         match literal {
             Some(serde_json::Value::String(s)) => {
                 let _ = writeln!(header, "pub const {name}: &str = {s:?};");
@@ -1648,7 +1746,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
-            hints: Vec::new(),
+            hints: self.hints(&module.file, &c.snippet.span),
         }
     }
 
@@ -1795,17 +1893,42 @@ impl Gen<'_> {
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
         }
+        // A getter is a method of its name, a setter `set_` and its name
+        // (issue #156), which a method written in the source keeps.
+        let is_setter = |m: &ir::Method| m.accessor == Some(ir::Accessor::Set);
         let mut taken: BTreeSet<String> = BTreeSet::from(["new".to_string()]);
-        for method in &class.methods {
-            let name = if self.python {
-                python_method_name(&method.function.name)
-            } else {
-                ts_method_name(&method.function.name)
-            };
-            let name = names::unique(name, |n| taken.contains(n));
-            taken.insert(name.clone());
+        let mut names = vec![String::new(); class.methods.len()];
+        for setters in [false, true] {
+            for (method, name) in class.methods.iter().zip(&mut names) {
+                if is_setter(method) != setters {
+                    continue;
+                }
+                let own = if self.python {
+                    python_method_name(&method.function.name)
+                } else if setters {
+                    names::snake(&format!("set {}", method.function.name))
+                } else {
+                    ts_method_name(&method.function.name)
+                };
+                *name = names::unique(own.clone(), |n| taken.contains(n));
+                if setters && *name != own {
+                    self.notes.push(format!(
+                        "{}: {}.{}의 setter: 메서드 {own}이(가) 이미 있어 {name}으로 씁니다",
+                        module.file, class.name, method.function.name
+                    ));
+                }
+                taken.insert(name.clone());
+            }
+        }
+        for (method, name) in class.methods.iter().zip(names) {
             let mut slot = self.method_slot(module, rust_mod, &owner, &name, method);
             slot.ts_name = format!("{}.{}", class.name, method.function.name);
+            if let Some(accessor) = method.accessor {
+                slot.ts_name.push_str(match accessor {
+                    ir::Accessor::Get => " (getter)",
+                    ir::Accessor::Set => " (setter)",
+                });
+            }
             self.slots.push(slot);
         }
     }
@@ -1920,11 +2043,12 @@ impl Gen<'_> {
             let value = if base.is_some() && i == 0 {
                 // The runtime object it extends, made by the caller.
                 Some(rust_name.clone())
-            } else if error && *builtin {
-                if rust_name == "name" {
-                    Some("\"Error\".to_string()".to_string())
-                } else {
-                    Some("message.to_string()".to_string())
+            } else if error && *builtin && (self.python || init.is_none()) {
+                // `name = "NotFound"` of a class it extends is its name too.
+                match (rust_name.as_str(), inherited_name(self.program, class)) {
+                    ("name", Some(init)) => rule_initializer(ty, Some(&init)),
+                    ("name", None) => Some("\"Error\".to_string()".to_string()),
+                    _ => Some("message.to_string()".to_string()),
                 }
             } else if self.python {
                 rule_initializer_py(ty, init.as_deref())
@@ -2007,9 +2131,12 @@ impl Gen<'_> {
                 format!("{}({receiver}, {rest}", &sig[..open])
             };
             // A changing method that returns a project class instance hands
-            // out the stored one, as JavaScript does (`getOrCreate`).
+            // out the stored one, as JavaScript does (`getOrCreate`), and
+            // one that returns `this` the object itself.
             let class_return = returns_class(self.program, &method.function.returns);
-            slot.signature = Some(if method.mutates_this && class_return {
+            slot.signature = Some(if method.returns_this {
+                borrowed_return(&joined)
+            } else if method.mutates_this && class_return {
                 mutable_return(&joined)
             } else {
                 joined
@@ -2357,6 +2484,35 @@ impl Gen<'_> {
     }
 }
 
+/// The source of the value `name` has in `class` from the nearest class it
+/// extends that gives it one, in its constructor or as a field.
+fn inherited_name(program: &Program, made: &ir::Class) -> Option<String> {
+    let mut class = made;
+    // A class cannot extend itself; the count ends a broken input.
+    for _ in 0..class.error_chain.len() {
+        let Some(Type::Named { name, file, .. }) = &class.extends else {
+            return None;
+        };
+        let Some(Item::Class(parent)) = program.item(file, name) else {
+            return None;
+        };
+        match parent.sets_name.as_deref() {
+            Some("constructor.name") => return Some(format!("\"{}\"", made.name)),
+            Some(set) => return Some(set.to_string()),
+            None => {}
+        }
+        let field = parent
+            .fields
+            .iter()
+            .find(|f| f.name == "name" && !f.is_static);
+        if let Some(init) = field.and_then(|f| f.initializer.as_deref()) {
+            return Some(init.to_string());
+        }
+        class = parent;
+    }
+    None
+}
+
 /// Whether `ty` is a project class (not an error class), maybe with
 /// `null`/`undefined`.
 fn returns_class(program: &Program, ty: &Type) -> bool {
@@ -2375,6 +2531,24 @@ fn returns_class(program: &Program, ty: &Type) -> bool {
             rest.len() == 1 && is_class(rest[0])
         }
         other => is_class(other),
+    }
+}
+
+/// `-> Shelf<T>` of a method that returns `this` becomes `-> &mut Shelf<T>`,
+/// inside `Result` and `Option` too.
+fn borrowed_return(sig: &str) -> String {
+    fn borrowed(ty: &str) -> String {
+        for (open, close) in [("Result<", ", Exception>"), ("Option<", ">")] {
+            let inner = ty.strip_prefix(open).and_then(|t| t.strip_suffix(close));
+            if let Some(inner) = inner {
+                return format!("{open}{}{close}", borrowed(inner));
+            }
+        }
+        format!("&mut {ty}")
+    }
+    match sig.rfind(" -> ") {
+        Some(at) => format!("{}{}", &sig[..at + 4], borrowed(&sig[at + 4..])),
+        None => sig.to_string(),
     }
 }
 
@@ -2483,6 +2657,17 @@ impl Skeleton {
             .filter(|(_, path, _)| !folders_only || path.ends_with('/'))
             .collect();
         self.mode_caps_widened = mode_caps::widen(&mut self.mode_caps, &made);
+    }
+
+    /// C: whether the prompts describe the runtime's `item`: always, but
+    /// for the items of [`RUNTIME_C_ON_USE`] only when the program calls
+    /// a function they are for.
+    pub fn shows_runtime_c(&self, item: &str) -> bool {
+        let calls = self.c.as_ref().map_or(&[][..], |c| &c.library_calls);
+        RUNTIME_C_ON_USE
+            .iter()
+            .find(|(name, _)| *name == item)
+            .is_none_or(|(_, functions)| calls.iter().any(|c| functions.contains(&c.as_str())))
     }
 
     /// Whether the crate is converted from Go.

@@ -2,10 +2,11 @@
 //! skeleton rules on what it reads. Needs clang (`clang-18` or `clang`);
 //! c2rust is used when it is installed (`docs/convert-c.md`).
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use rustport::frontend_c::extract_c;
-use rustport::ir::{Function, Item, Module, Program, Type};
+use rustport::ir::{Function, Item, Module, Program, STD_FUNCTION_OUTSIDE_V1, Type};
 use rustport::skeleton;
 
 fn repo() -> PathBuf {
@@ -101,7 +102,10 @@ fn wordstat_reads_into_modules_structs_and_functions() {
     assert_eq!(program.entry.as_deref(), Some("main.c"));
     assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
     assert!(
-        program.notes.iter().any(|n| n.contains("qsort")),
+        program
+            .notes
+            .iter()
+            .any(|n| n.contains("같은 값끼리 원래 순서를 지키고")),
         "{:?}",
         program.notes
     );
@@ -325,28 +329,143 @@ fn shapes_skeleton_follows_the_c_rules() {
     assert!(files.contains_key("src/c.rs") && !files.contains_key("src/thrown.rs"));
 }
 
+/// What `unsupported` lists of a project of one file, as (line, what the
+/// parentheses name), without the marks of headers.
+fn outside_calls(source: &str) -> (Program, Vec<(u32, String)>) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.c"), source).unwrap();
+    let program = extract_c(dir.path(), None).unwrap();
+    let calls = program
+        .unsupported
+        .iter()
+        .filter_map(|u| {
+            let rest = u.construct.strip_prefix(STD_FUNCTION_OUTSIDE_V1)?;
+            let name = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
+            Some((u.line, name.to_string()))
+        })
+        .collect();
+    (program, calls)
+}
+
+/// Issue #184: the `scanf` formats the runtime reads as glibc does are in
+/// the v1 range; each of the others is listed with what it cannot read,
+/// so no program gets to the model with one.
+#[test]
+fn scanf_formats_the_runtime_lacks_are_outside_v1() {
+    // (arguments of one sscanf, what is listed)
+    let formats: &[(&str, Option<&str>)] = &[
+        (r#""%d %i %u %x %X %o", &i, &i, &u, &u, &u, &u"#, None),
+        (
+            r#""%hhd %hd %ld %lld %zu %jd %td", p, p, p, p, p, p, p"#,
+            None,
+        ),
+        (r#""%f %lf %e %lg %a", p, p, p, p, p"#, None),
+        (
+            r#""%c %5c %s %15s %[^:]:%*s %n%%", s, s, s, s, s, &i"#,
+            None,
+        ),
+        (r#""%[]a-z] %3[^]x]", s, s"#, None),
+        (r#"("%d"), &i"#, None),
+        (r#""%d" "%d", &i, &i"#, None),
+        (r#""%*d""#, None),
+        (r#""%p", p"#, Some("sscanf with %p")),
+        (r#""%d %ms", &i, p"#, Some("sscanf with %ms")),
+        (r#""%Lf", p"#, Some("sscanf with %Lf")),
+        (r#""%hf", p"#, Some("sscanf with %hf")),
+        (r#""%ls", p"#, Some("sscanf with %ls")),
+        (r#""%l[a]", p"#, Some("sscanf with %l[")),
+        (r#""%C", p"#, Some("sscanf with %C")),
+        (r#""%as", p"#, Some("sscanf with %as")),
+        (r#""%b", p"#, Some("sscanf with %b")),
+        (r#""%1$d", &i"#, Some("sscanf with %1$d")),
+        (r#""%'d", &i"#, Some("sscanf with %'d")),
+        (r#""%[abc", s"#, Some("sscanf with %[")),
+        (r#""%[]", s"#, Some("sscanf with %[")),
+        (r#""50%", s"#, Some("sscanf with %")),
+        (
+            r#""\u00b0%d", &i"#,
+            Some("sscanf with a character outside ASCII in its format"),
+        ),
+        ("s, &i", Some("sscanf with a format that is not a literal")),
+        (
+            r#"i ? "%d" : "%x", &i"#,
+            Some("sscanf with a format that is not a literal"),
+        ),
+    ];
+    let mut source = String::from("#include <stdio.h>\n");
+    for (k, (arguments, _)) in formats.iter().enumerate() {
+        source += &format!(
+            "void f{k}(char *s, int i, unsigned u, void *p) {{ (void)s; (void)i; (void)u; (void)p; sscanf(s, {arguments}); }}\n"
+        );
+    }
+    let (program, calls) = outside_calls(&source);
+    let wanted: Vec<(u32, String)> = (2..)
+        .zip(formats)
+        .filter_map(|(line, (_, why))| Some((line, (*why)?.to_string())))
+        .collect();
+    assert_eq!(calls, wanted);
+    assert_eq!(program.library_calls, ["sscanf"]);
+    let no_width = |p: &Program| {
+        p.notes
+            .iter()
+            .filter(|n| n.contains("폭이 없습니다"))
+            .count()
+    };
+    assert_eq!(no_width(&program), 1, "{:?}", program.notes);
+
+    // `scanf` has its format first, `fscanf` second; with a width there is
+    // no note.
+    let (program, calls) = outside_calls(
+        "#include <stdio.h>\nint main(void)\n{\n    char s[8];\n    scanf(\"%7s\", s);\n    fscanf(stdin, \"%*s%7[a-z]\", s);\n    fscanf(stdin, \"%p\", (void **)s);\n    return 0;\n}\n",
+    );
+    assert_eq!(calls, [(7, "fscanf with %p".to_string())]);
+    assert_eq!(program.library_calls, ["fscanf", "scanf"]);
+    assert_eq!(no_width(&program), 0, "{:?}", program.notes);
+}
+
+/// Issue #184: `rand` gives glibc's numbers for a seed the program knows.
+/// Where the seed may change from run to run the call that gives it is
+/// listed: `time` always, `getpid` and its kin only in a program that calls
+/// `srand`. A project's own `srand` is no such program.
+#[test]
+fn a_seed_that_changes_from_run_to_run_is_outside_v1() {
+    const LIBRARY: &str = "#include <stdlib.h>\n#include <time.h>\n";
+    let named = |head: &str, body: &str| {
+        let (program, calls) = outside_calls(&format!(
+            "#include <stdio.h>\n#include <unistd.h>\n{head}int main(void)\n{{\n    {body}\n    return 0;\n}}\n"
+        ));
+        let names: Vec<String> = calls.into_iter().map(|(_, name)| name).collect();
+        (program.library_calls, names)
+    };
+    let none: [&str; 0] = [];
+    let (calls, outside) = named(LIBRARY, "srand(42); printf(\"%d\", rand());");
+    assert_eq!(
+        (calls, outside),
+        (vec!["rand".into(), "srand".into()], vec![])
+    );
+    let (calls, outside) = named(LIBRARY, "printf(\"%d\", rand());");
+    assert_eq!((calls, outside), (vec!["rand".into()], vec![]));
+    let (_, outside) = named(LIBRARY, "srand((unsigned)time(NULL) ^ (unsigned)getpid());");
+    assert_eq!(outside, ["time", "getpid"]);
+    let (_, outside) = named(LIBRARY, "printf(\"%d %d\", rand(), (int)getpid());");
+    assert_eq!(outside, none);
+    let (calls, outside) = named(
+        "static void srand(unsigned s) { (void)s; }\n",
+        "srand((unsigned)getpid());",
+    );
+    assert_eq!((calls.len(), outside.len()), (0, 0));
+}
+
 /// Issue #28: array parameters, a header's static function, a C type
-/// named `arg`, standard functions outside the runtime, and a file name
-/// clang could take for a response file.
+/// named `arg`, a project function named like a standard one (`clock`), and
+/// a file name clang could take for a response file.
 #[test]
 fn review28_shapes_follow_the_c_rules() {
     let program = extract_c(&repo().join("tests/fixtures/c/review28/src"), None).unwrap();
-    let outside: Vec<&str> = program
-        .unsupported
-        .iter()
-        .map(|u| u.construct.as_str())
-        .collect();
-    assert_eq!(
-        outside,
-        [
-            "standard library function outside the v1 runtime (srand)",
-            "standard library function outside the v1 runtime (rand)",
-        ],
-        "{:?}",
-        program.unsupported
-    );
-    let rand = &program.unsupported[1];
-    assert_eq!((rand.file.as_str(), rand.line), ("@main.c", 15));
+    // `clock` is the project's; `rand` and `srand` are in the runtime
+    // since issue #184.
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    assert_eq!(program.library_calls, ["rand", "srand"]);
 
     // The header's static function: one item, in the header's module.
     let clamps: Vec<&Function> = program
@@ -1357,6 +1476,36 @@ int main(void) { struct limit l = {1, 2}; return span(l); }
     }
 }
 
+/// Issue #235: the refused `scanf` format went into the reason whole, once
+/// for each call, so 402 KB of C gave a report of 40 MB.
+#[test]
+fn a_long_text_of_the_program_is_cut_in_a_reason() {
+    let program = program_of(&format!(
+        "#include <stdio.h>
+int main(void) {{
+    int n = 0;
+    scanf(\"%{0}\", &n);
+    return fopen(\"a\", \"r{0}\") == 0;
+}}
+",
+        "#".repeat(4000)
+    ));
+    let reasons: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    for (reason, start) in reasons.iter().zip([
+        "standard library function outside the v1 runtime (scanf with %###",
+        "file operation outside the v1 range (fopen mode r###",
+    ]) {
+        assert!(reason.starts_with(start), "{reason}");
+        assert!(reason.ends_with("#..."), "{reason}");
+        assert_eq!(reason.len(), 303);
+    }
+}
+
 /// Issue #235: a cast to an enum converts to the integer type C keeps the
 /// enum in, `unsigned int` without a negative member; the value went on as
 /// it was. The values are what GCC 14 prints.
@@ -1500,6 +1649,176 @@ int main(void) { struct entry e = {\"b\", 7}; point p = {0.5, 2}; common c = {2}
     }
 }
 
+/// Issue #235: a header that only names a type (`typedef struct node node;`)
+/// leaves open whose it is. A file's own definition wins and is not imported
+/// next to it (`E0255`), one definition in the program is the type, and a
+/// file that sees none of two gets no type but the names of both files.
+#[test]
+fn a_type_a_header_only_names_is_the_one_the_file_defines() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "list.h",
+            "typedef struct node node;
+typedef struct single single;
+typedef struct { int both; } common;
+typedef int num;
+int first(const node *n);
+int make(void);
+",
+        ),
+        (
+            "tree.h",
+            "typedef struct node node;
+struct single;
+typedef int num;
+int depth(const node *n);
+",
+        ),
+        (
+            "list.c",
+            "#include \"list.h\"
+struct node { int value; int weight; };
+struct single { int one; };
+int first(const node *n) { return n->value * n->weight; }
+int make(void) { node n = {2, 3}; return first(&n); }
+",
+        ),
+        (
+            "tree.c",
+            "#include \"list.h\"
+#include \"tree.h\"
+struct node { char name[4]; double depth; };
+int depth(const node *n) { return (int)n->depth; }
+",
+        ),
+        // `main.c` reads the first of these and not the second.
+        ("own.h", "struct leaf { int own; };\n"),
+        (
+            "leaf.c",
+            "struct leaf { double other; };\ndouble other(struct leaf l) { return l.other; }\n",
+        ),
+        (
+            "main.c",
+            "#include \"list.h\"
+#include \"tree.h\"
+#include \"own.h\"
+static int again(const node *n) { return first(n) + depth(n); }
+static int pass(const struct single *s) { return s == s; }
+static int leaf(struct leaf l) { return l.own; }
+static num both(common c) { return c.both; }
+int main(void) { struct leaf l = {1}; common c = {2}; return leaf(l) + both(c) + (make() ? 0 : again(0) + pass(0)); }
+",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "named");
+    let files = skeleton.render_alone().files;
+    // The types a file imports.
+    let types = |file: &str| -> Vec<&str> {
+        let lines = files[file].lines().filter(|l| l.starts_with("use crate::"));
+        let names = lines.filter_map(|l| l.split_once('{')?.1.strip_suffix("};"));
+        names
+            .flat_map(|names| names.split(", "))
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
+            .collect()
+    };
+    let (tree, main) = (&files["src/tree.rs"], &files["src/main_c.rs"]);
+    for (code, want) in [
+        (
+            tree,
+            "pub struct Node {\n    pub name: [u8; 4],\n    pub depth: f64,\n}",
+        ),
+        (tree, "pub fn depth(mut n: &Node) -> i32 {"),
+        (main, "fn pass(mut s: &Single) -> i32 {"),
+        (main, "fn leaf(mut l: Leaf) -> i32 {"),
+        (main, "fn both(mut c: Common) -> Num {"),
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    // `tree.h` has a `Num` of its own.
+    assert_eq!(types("src/tree.rs"), ["Common", "Single"]);
+    // One `Num` of the two headers', and no `Node`.
+    assert_eq!(types("src/main_c.rs"), ["Common", "Num", "Single", "Leaf"]);
+    let again = skeleton.slots.iter().find(|s| s.ts_name == "again");
+    let again = again.unwrap();
+    assert_eq!(again.signature, None);
+    let why = again.unmapped.as_deref().unwrap();
+    assert!(
+        why.contains("node(정의가 list.c, tree.c에 따로 있음)"),
+        "{why}"
+    );
+}
+
+/// Issue #235: two headers may each define a struct of one name; a file has
+/// the one of the header it reads, and imported both (`E0252`).
+#[test]
+fn a_file_has_the_struct_of_the_header_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "list.h",
+            "struct node { int value; int next; };
+enum { MAX = 4 };
+int list_sum(void);
+",
+        ),
+        (
+            "tree.h",
+            "struct node { double weight; int left, right; };
+enum { MAX = 8 };
+double tree_sum(void);
+",
+        ),
+        (
+            "alist.c",
+            "#include \"list.h\"
+static struct node pool[MAX] = {{1, 2}, {3, 4}};
+int list_sum(void) { pool[0].value++; return pool[0].value + pool[1].next; }
+",
+        ),
+        (
+            "btree.c",
+            "#include \"tree.h\"
+static struct node pool[MAX] = {{1.5, 2, 3}, {.weight = 4}};
+double tree_sum(void) { pool[0].weight++; return pool[0].weight + pool[1].left; }
+",
+        ),
+        (
+            "main.c",
+            "#include \"list.h\"
+double tree_sum(void);
+int main(void) { return list_sum() + (int)tree_sum(); }
+",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "headers");
+    let files = skeleton.render_alone().files;
+    for (file, own, other, first) in [
+        ("src/alist.rs", "list", "tree", "Node { value: 1, next: 2 }"),
+        (
+            "src/btree.rs",
+            "tree",
+            "list",
+            "Node { weight: 1.5, left: 2, right: 3 }",
+        ),
+    ] {
+        let code = &files[file];
+        let imported = |module: &str| {
+            code.lines()
+                .filter(|l| l.starts_with(&format!("use crate::{module}::")))
+                .any(|l| l.contains("Node"))
+        };
+        assert!(imported(own) && !imported(other), "{file}\n---\n{code}");
+        assert!(code.contains(first), "{first}\n---\n{code}");
+    }
+}
+
 /// Issue #181: an enum whose values the program combines as bits, or that
 /// has two names for one value, is the integer it is in C, with its
 /// constants; any other stays a Rust enum.
@@ -1608,7 +1927,7 @@ fn a_partly_filled_initializer_is_read_like_a_full_one() {
 static int part(int *p) { int a[4] = {p[0], p[1]}; return a[3]; }
 static int full(int *p) { int a[2] = {p[0], p[1]}; return a[1]; }
 int main(void) {
-    int seed[4] = {rand()};
+    int seed[4] = {rand(), (int)clock()};
     long when[3] = {(long)time(NULL)};
     int two[2] = {1, 2};
     return seed[1] + (int)when[1] + part(two) + full(two);
@@ -1623,7 +1942,9 @@ int main(void) {
             (name.trim_end_matches(')'), u.line)
         })
         .collect();
-    assert_eq!(found, [("rand", 6), ("time", 7)]);
+    assert_eq!(found, [("clock", 6), ("time", 7)]);
+    // `rand` is in the runtime since issue #184.
+    assert_eq!(program.library_calls, ["rand"]);
     assert!(function(&program, "main.c", "full").params[0].indexed);
     assert!(function(&program, "main.c", "part").params[0].indexed);
 }
@@ -1712,6 +2033,18 @@ fn globals_have_their_c_type_and_first_value() {
         // A tentative definition and the one with the value.
         ("static int @; static int @ = 3;", "@++;", State("i32", "3")),
         ("static int @ = 3; static int @;", "@++;", State("i32", "3")),
+        // Filled by the reading functions of issue #184.
+        ("static int @ = 7;", "scanf(\"%d\", &@);", State("i32", "7")),
+        (
+            "static char @[8];",
+            "sscanf(\"ab\", \"%7s\", @);",
+            State("[u8; 8]", "[0; 8]"),
+        ),
+        (
+            "static size_t @;",
+            "fscanf(stdin, \"%zu\", &@);",
+            State("usize", "0"),
+        ),
         // Arrays and structs.
         (
             "static int @[4] = {1, 2};",
@@ -1946,6 +2279,40 @@ static void change(job *j) { j->cost++; }\n",
                 assert!(given.starts_with(why), "{shown}");
             }
         }
+    }
+}
+
+/// Issue #235: a bit field keeps the low bits of its initial value. The
+/// values are what GCC 14 prints.
+#[test]
+fn a_bit_field_starts_with_the_bits_it_holds() {
+    let program = program_of(
+        "#include <stdbool.h>
+typedef enum { OFF, SLOW, FAST, FULL } speed;
+struct flags { unsigned mode : 3; int on : 1; int : 4; int plain; signed char low : 4; bool set : 1; };
+typedef struct flags alias;
+typedef struct { struct flags base; unsigned long long wide : 40; } outer;
+typedef struct { speed at : 2; } lamp;
+static const struct flags one = {9, 1, 300, 0x18, true};
+static const alias two[2] = {{.on = 0, .plain = 7}, {7, -1, 9, 7}};
+static const outer deep = {{8, 2}, 0x10000000001};
+static const lamp dim = {SLOW};
+static const lamp lit = {FULL};
+int main(void) { return one.mode + two[1].on + deep.base.mode + dim.at + lit.at; }
+",
+    );
+    let skeleton = skeleton::generate(&program, "bits");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const ONE: Flags = Flags { mode: 1, on: -1, plain: 300, low: -8, set: true };",
+        "    Flags { mode: 0, on: 0, plain: 7, low: 0, set: false },\n",
+        "    Flags { mode: 7, on: -1, plain: 9, low: 7, set: false },\n",
+        "pub const DEEP: Outer = Outer { base: Flags { mode: 0, on: 0, plain: 0, low: 0, set: false }, wide: 1 };",
+        "pub const DIM: Lamp = Lamp { at: Speed::Slow };",
+        // 3 is -1 where the compiler takes the enum as signed.
+        "pub fn LIT() -> Lamp {",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
     }
 }
 

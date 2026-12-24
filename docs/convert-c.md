@@ -44,7 +44,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
    - C 타입은 `c_int`(폭, 부호, 쓴 이름), `c_float`, `c_pointer`(가리키는 쪽이 `const`인지), `c_array`(크기, `[]`는 `null`)입니다. `FILE`은 `runtime`입니다.
    - `typedef struct { ... } point;`는 구조체 `point` 하나가 됩니다. `typedef struct rect rect;`도 마찬가지입니다.
    - `typedef enum { ... } status;`도 enum `status` 하나가 됩니다(issue #160). 이름이 둘이면(`status, state;`) 앞의 것이 enum이고 뒤의 것은 그 별칭입니다. `enum { LIMIT = 3 };`처럼 typedef가 없는 이름 없는 enum은 상수마다 `const` 하나가 되고, 타입은 C가 주는 타입입니다(issue #181). 값이 모두 `int`에 들어가면 `int`이고, 하나라도 넘으면 상수 모두가 enum의 타입(`enum { ONE = 1, TOP = 0x80000000 };`은 둘 다 `unsigned int`)입니다. 이것은 C23의 규칙이고, GCC 13과 clang 20부터는 `-std`와 상관없이 같습니다. 더 옛 컴파일러는 `ONE`을 `int`로 보아 `ONE - 2 < 0` 같은 식의 결과가 다르므로, 그런 enum이 있으면 안내를 남깁니다. 같은 enum 안에서 앞 상수를 쓰는 식은 그 시점의 타입으로 계산합니다. 값을 적지 않은 상수는 앞 상수의 타입을 이어받고, 그 타입에 들어가지 않으면 부호가 같은 64비트 타입입니다(`enum { BIG = 3000000000, NEXT, TWICE = NEXT * 2 };`의 `TWICE`는 6000000002). enum으로 캐스트한 값은 그 enum의 정수 타입으로 바뀝니다(음수가 없는 enum에 -1을 넣으면 4294967295, issue #235). 여기까지는 rustport가 부르는 clang의 버전이 결과에 영향을 주지 않습니다. `sizeof`나 `? :`처럼 규칙이 계산하지 않는 식은 clang이 계산한 값을 쓰는데, 식 안의 상수를 clang이 위 규칙과 다른 타입으로 보았으면 그 값을 쓰지 않습니다. 이때와, 값을 모두 담는 64비트 정수 타입이 없을 때는(-1과 0x8000000000000000이 함께 있는 enum) 그 enum의 상수를 모두 모델이 정하고 이유를 남깁니다. 구조체 안에 적은 enum도 같고, 함수 안에 적은 것은 그 함수의 원문에만 있습니다.
-   - 같은 이름의 구조체, enum, typedef가 `.c` 파일 둘에 있으면 파일마다 자기 것을 씁니다(issue #181). 자기 파일에 없으면 헤더의 것을 씁니다. 헤더에 이름이 없는 타입은 다른 모듈이 `imports`로 가져오지 않습니다. 구조체나 enum의 태그가 같은 모듈의 함수, 변수, typedef, enum 상수와 이름이 같으면 `limit_struct`, `limit_enum`처럼 끝에 이름을 붙입니다.
+   - 같은 이름의 구조체, enum, typedef가 `.c` 파일 둘에 있으면 파일마다 자기 것을 씁니다(issue #181). 자기 파일에 없으면 그 파일이 읽는 헤더의 것을 씁니다. 헤더가 이름만 알리고(`typedef struct node node;`) 정의는 `.c`에 있으면 프로그램에 하나뿐인 정의를 씁니다. 그런 정의가 두 파일에 따로 있으면 정의가 없는 파일에서는 어느 것인지 정할 수 없으므로, 그 타입을 쓰는 시그니처는 모델이 정하고 이유에 두 파일을 적습니다(issue #235). 헤더에 이름이 없는 타입은 다른 모듈이 `imports`로 가져오지 않습니다. 구조체나 enum의 태그가 같은 모듈의 함수, 변수, typedef, enum 상수와 이름이 같으면 `limit_struct`, `limit_enum`처럼 끝에 이름을 붙입니다.
    - `main`이 있는 파일이 `entry`입니다. 파일별 `#define`(include guard 빼고)은 `macros`에, 프로젝트 헤더 `#include "..."`는 `imports`에 남습니다. 모듈의 파일이 직접 또는 다른 프로젝트 헤더를 거쳐 include하는 프로젝트 파일은 해석한 경로로 `includes`에 처음 만난 순서대로 남습니다(자기 파일 빼고, 모듈당 64개와 합쳐 1MiB까지, 넘으면 안내). 프롬프트가 이 목록의 파일을 보여 줍니다(issue #37).
    - clang은 위치의 파일 이름을 바뀔 때만 출력합니다. 그래서 `clang::Walker`가 트리를 글자 순서대로 따라가며 파일을 기억합니다.
 3. **뼈대(규칙)** `src/skeleton/c_rules.rs`: 아래 "뼈대 규칙"
@@ -68,19 +68,27 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - 스레드(`<threads.h>`, `<stdatomic.h>`), 시그널(`<signal.h>`), `setjmp`(`<setjmp.h>`)
 - 가변 인자 함수 정의(`variadic function definition`). 호출(`printf`)은 범위 안입니다.
 - 함수 포인터 표를 쓰는 동적 디스패치(`function pointer table`: 함수 포인터의 배열)
-- 인라인 어셈블리, 비트필드, 공용체(`union`), 이름 없는 구조체 멤버
+- 인라인 어셈블리, 비트필드, 공용체(`union`), 이름 없는 구조체 멤버. 비트필드가 있는 전역 변수의 처음 값은 그 폭에 남는 비트만 씁니다(`unsigned mode : 3`에 9를 넣으면 1, issue #235)
 - 표준 C 밖의 헤더(`header outside the C standard library (<unistd.h>)`)
 - 로케일(`<locale.h>`): 런타임은 C 로케일만 지원합니다.
 - 런타임에 없는 파일 작업. 표시는 `file operation outside the v1 range (...)`이고, issue #19와 같은 문구입니다. Python·TypeScript처럼 `convert`가 모델 호출 전에 멈춥니다(보고서 `files_outside_v1`).
   - `remove`, `rename`, `tmpfile`, `tmpnam`, `freopen`
   - `fopen`의 다른 모드(`r+`, `w+`, `x` 등)와 리터럴이 아닌 모드
-- 런타임에 없는 표준 함수(issue #28). 표시는 `standard library function outside the v1 runtime (rand)`이고 `ir::STD_FUNCTION_OUTSIDE_V1` 상수 하나로 씁니다. 모델이 흉내 내면 원본과 다른 값을 만들 수 있는 것들이라, 파일 작업처럼 `convert`가 모델 호출 전에 멈춥니다(보고서 `std_functions_outside_v1`, 호출 0회).
-  - 난수와 시각: `rand`, `srand`, `random`, `drand48`, `time`, `clock`, `localtime`, `strftime` 등
-  - 입력 해석: `scanf` 계열, `strtoul`/`strtoll`/`strtof`, `atof`/`atol`
-  - 위치 이동과 버퍼 설정: `fseek`, `ftell`, `rewind`, `ungetc`, `getline`, `setvbuf`, `vprintf` 계열
+- 런타임에 없는 표준 함수(issue #28). 표시는 `standard library function outside the v1 runtime (time)`이고 `ir::STD_FUNCTION_OUTSIDE_V1` 상수 하나로 씁니다. 모델이 흉내 내면 원본과 다른 값을 만들 수 있는 것들이라, 파일 작업처럼 `convert`가 모델 호출 전에 멈춥니다(보고서 `std_functions_outside_v1`, 호출 0회).
+  - 난수와 시각: `random`, `rand_r`, `drand48`, `time`, `clock`, `localtime`, `strftime` 등
+  - 실행마다 달라지는 씨앗(issue #184): 프로그램이 `srand`를 부르면 `getpid`, `getppid`, `gettimeofday`, `clock_gettime`, `getrandom`, `getentropy`, `arc4random`도 표시합니다. `srand(time(NULL))`은 `time` 때문에 멈춥니다.
+  - `scanf`, `fscanf`, `sscanf` 중 런타임이 읽지 못하는 것(issue #184). 괄호 안에 이유를 적습니다.
+    - `(sscanf with %p)`: `%p`, `%ms`, `%as`, `%Lf`, `%ls`, `%lc`, `%C`, `%S`, `%b`, `%'d`, `%1$d`, 닫는 `]`가 없는 `%[`
+    - `(sscanf with a format that is not a literal)`: 형식이 문자열 리터럴이 아님
+    - `(sscanf with a character outside ASCII in its format)`: glibc가 로케일에 따라 다르게 읽음
+  - 위치 이동과 버퍼 설정: `fseek`, `ftell`, `rewind`, `ungetc`, `getdelim`, `setvbuf`, `vprintf`와 `vscanf` 계열
   - 다른 프로그램 실행: `system`, `popen`
   - 같은 이름의 함수를 프로젝트가 직접 선언했으면 표시하지 않습니다. 문자열과 메모리 함수(`strlen`, `memcpy`, `malloc`)는 모델이 Rust 타입으로 옮기므로 범위 안입니다.
-- `qsort`의 같은 값 순서: glibc 2.37부터 `qsort`는 안정 정렬이 아닙니다. 같은 값끼리의 순서에 출력이 기대는 코드는 v1 밖입니다. `qsort`를 쓰면 `frontend_notes`에 이 내용을 남깁니다. wordstat의 `by_count`는 같은 개수를 단어 순서로 가르므로 해당하지 않습니다.
+- `qsort`의 같은 값 순서(issue #219): glibc의 `qsort`는 병합 정렬이라 같은 값끼리 원래 순서가 남습니다. 변환한 코드가 쓰는 `sort_by`도 안정 정렬이므로 결과가 같습니다. 2.35부터 2.42까지는 소스를 읽었고, 2.39와 2.41은 실행해서 확인했습니다. 다음 세 경우는 다를 수 있습니다. `qsort`를 쓰면 앞의 두 가지를 `frontend_notes`에 남깁니다.
+  - 정렬용 임시 버퍼를 얻지 못할 때: glibc가 안정 정렬이 아닌 방법으로 바꿉니다. 2.38까지는 버퍼가 실제 메모리의 4분의 1을 넘거나 `malloc`이 실패하면 퀵 정렬, 2.39부터는 `malloc`이 실패하면 힙 정렬입니다. 1024바이트보다 작은 버퍼는 스택에 두므로 해당하지 않습니다.
+  - 비교 함수가 출력하거나 입력을 읽을 때: 어느 두 값을 어떤 순서로 비교하는지가 `sort_by`와 다릅니다.
+  - 비교 함수의 답이 앞뒤가 맞지 않을 때: 값에 `NaN`이 섞이면 결과가 다릅니다. 작을 때도 0을 돌려주는 `return a > b;`는 glibc에서는 바르게 정렬되지만, 답을 그대로 `Ordering`으로 바꾸면 정렬되지 않습니다. `a.cmp(b)`로 옮겨야 합니다.
+- 폭이 없는 `%s`와 `%[`(issue #184): 배열보다 긴 값은 C에서 정의되지 않은 동작입니다. 변환은 하고 `frontend_notes`에 남깁니다. 변환한 프로그램은 그런 값을 만나면 `outside rustport v1`이라는 말과 함께 멈춥니다.
 
 ## 뼈대 규칙
 
@@ -174,8 +182,21 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **빌드에 따라 다른 것**(issue #35, 알려진 차이): 런타임은 샘플의 빌드(gcc -O2, `_FORTIFY_SOURCE` 켜짐)를 따릅니다. 원본을 다르게 빌드하면 아래 두 가지가 다릅니다.
   - gcc -O0, clang, `-U_FORTIFY_SOURCE`로 빌드하면(`-fno-builtin` 없이) 컴파일러가 `fprintf(f, "%s", s)`를 `fputs`로, `fprintf(f, "글")`을 `fwrite`로 바꿉니다. 그러면 4096바이트가 찬 블록을 다음 바이트를 기다리지 않고 바로 씁니다. 출력 내용은 같고, 같은 파일에 다른 쓰기(`> f 2>&1`의 stderr)가 섞일 때 순서만 다릅니다.
   - `_FORTIFY_SOURCE`를 켜고 빌드하면, 컴파일러가 버퍼 크기와 대조할 수 없는 크기(변수)로 부른 `fgets`는 `__fgets_chk`가 됩니다. 이때 크기 1은 빈 줄이 아니라 `NULL`입니다. 런타임은 빈 줄을 돌려줍니다.
+- **`scanf`, `fscanf`, `sscanf`**(issue #184)
+  - `c::sscanf(s, 형식, &mut [c::In::I32(&mut n), ...])`처럼 씁니다. 형식은 C의 것을 그대로 쓰고, 값을 저장하는 변환마다 `In` 하나를 넘깁니다. `scanf`와 `fscanf`는 `c::stdin` 모듈에 있습니다.
+  - 변환은 `%d %i %u %x %X %o %c %s %[...] %n %%`와 `%f %e %g %a`이고, 폭, `*`, 정수의 `hh h l ll z j t`, 실수의 `l`을 받습니다.
+  - glibc와 같은 것: 공백 건너뛰기, 돌려주는 개수, `EOF`와 0의 구분, 맞지 않은 글자가 읽히지 않고 남는 것, `long`을 넘는 `%d`가 `LONG_MAX`를 `int`로 자른 값(-1)이 되고 `ERANGE`가 남는 것
+  - `char` 배열은 `In::Str(&mut buf)`(NUL까지 씀)나 `In::Text(&mut vec, 배열 크기)`(NUL 없이 담음)로 받습니다.
+  - 다음은 `outside rustport v1`이라는 말과 함께 프로그램을 멈춥니다: 배열보다 긴 값, 변수의 타입이 변환과 다름, 변수가 모자람, `0b`로 시작하는 `%i`(C 표준 버전에 따라 다름), `nan(...)`(glibc 버전에 따라 다름), `float`가 정확히 담지 못하는 16진 실수
+- **`getline`**(issue #184): `c::stdin::getline(&mut line, &mut cap, &f)`. 줄바꿈과 NUL 바이트를 남기고, 줄바꿈 없는 마지막 줄도 줍니다. 입력이 끝나면 -1이고 `line`은 그대로입니다. `cap`은 glibc가 늘리는 크기와 같습니다. `fgets`, `getc`, `fscanf`와 같은 버퍼에서 읽으므로 섞어 불러도 이어집니다.
+- **`rand`, `srand`**(issue #184): glibc의 가산 생성기입니다. 같은 씨앗이면 같은 수가 나오고, `srand` 없이 부르면 씨앗 1입니다.
+- **한 호출의 인자를 계산하는 순서**(issue #184): C는 순서를 정하지 않습니다. x86-64의 gcc는 마지막 인자부터, AArch64의 gcc와 clang은 첫 인자부터 계산합니다. Rust는 첫 인자부터입니다. 그래서 `printf("%d %d", rand(), rand())`를 그대로 옮기면 x86-64의 gcc로 빌드한 원본과 두 수가 뒤바뀝니다. AArch64의 gcc 14.2와 clang 18은 실행해서 확인했고, x86-64의 gcc는 13과 14의 소스를 읽었습니다(`PUSH_ARGS_REVERSED`).
+  - `rand`, `srand`, `scanf`, `fscanf`, `getline`의 설명이 이 순서를 알리고, 값을 먼저 지역 변수에 담게 합니다. 기준은 x86-64의 gcc이고, 케이스의 출력이 다르면 그쪽을 따릅니다.
+  - `t[rand() % n] = rand();`처럼 값이 호출 하나뿐인 대입은 gcc가 첨자를 먼저, clang과 Rust가 값을 먼저 계산합니다. `rand() % m`처럼 값이 식이면 모두 값을 먼저 계산합니다(gcc 14.2와 clang 18로 실행). 이 차이는 프롬프트에 없습니다.
+  - 이 함수들을 부르지 않고 `getchar()`만 한 호출에 두 번 쓰는 프로그램의 프롬프트에는 이 안내가 없습니다(녹화한 프롬프트를 바꾸지 않으려는 것입니다).
+- **쓸 때만 보이는 함수**(issue #184): 위의 `scanf` 계열, `getline`, `rand`, `srand`와 `strtoll`, `strtoul`, `strtof`, `atof`, `atol`은 프로그램이 그 C 함수를 부를 때만 프롬프트에 나옵니다(`skeleton::RUNTIME_C_ON_USE`, IR의 `library_calls`). 다른 프로그램의 프롬프트와 녹화는 그대로입니다. `src/c.rs` 파일은 어느 크레이트에서나 같습니다.
 - **오류**: `errno`/`set_errno`, `strerror`(glibc 영어 문구, `Unknown error 1000`), `perror`
-- **숫자**: `strtol`/`strtod`/`atoi`는 읽은 바이트 수를 함께 돌려줍니다(`end - s`). 잘린 입력, 진법 접두사, 넘침(`ERANGE`와 `LONG_MAX`), `inf`/`nan`, 16진 실수를 다룹니다.
+- **숫자**: `strtol`/`strtoll`/`strtoul`/`strtod`/`strtof`는 읽은 바이트 수를 함께 돌려줍니다(`end - s`). 잘린 입력, 진법 접두사, 넘침(`ERANGE`와 `LONG_MAX`), `inf`/`nan`, 16진 실수를 다룹니다. `atoi`/`atol`/`atof`는 값만 돌려줍니다. `strtoull`과 `strtoumax`는 `strtoul`로, `strtoimax`는 `strtoll`로, `atoll`은 `atol`로 옮깁니다.
   - 16진 실수는 자릿수를 정확히 모은 뒤 한 번만 반올림합니다(가까운 짝수). 그래서 비정규수와 동률이 glibc와 같고, `ERANGE`는 결과가 비정규수나 0이면서 정확하지 않을 때만 납니다(`0x1p-1074`는 정확하므로 나지 않음).
   - `nan(123)`처럼 괄호 안의 글자, 숫자, `_`도 읽습니다.
 - **ctype**: C 로케일입니다. 128~255와 `EOF`는 어느 분류에도 들지 않습니다.
@@ -197,7 +218,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
   - 정수는 C 폭 그대로이고, 부호 없는 연산과 해시는 `wrapping_*`입니다.
   - issue #28의 결정 세 가지를 적었습니다. C가 `char`를 `int`로 넓히는 곳은 `b as i8 as i32`, `%s`·`puts`·`fputs`는 첫 NUL에서 멈춤, 닫지 않은 쓰기 `FILE`은 `exit`에서 써짐입니다.
   - 출력, 파일, `exit`, `errno`는 런타임 `c::` 함수로만 합니다. 쓰기 `fopen`은 `c::rt_fopen_write`입니다.
-  - `qsort`는 안정 정렬이 아니므로 같은 값의 순서에 기대지 않는다는 v1 전제를 적었습니다.
+  - `qsort`는 `sort_by`로 옮기게 합니다. 프롬프트에는 `qsort`가 안정 정렬이 아니라고 적혀 있는데 사실과 다릅니다(위의 issue #219). 녹화한 프롬프트라 고치지 않았고, 시키는 방법은 맞습니다.
 - **사용자 프롬프트**(모듈마다)
   - 런타임 `crate::c`의 공개 시그니처와 문서
   - 크레이트 개요: 모듈마다 타입, 상수, 시그니처. 모델이 앞에서 쓴 시그니처와 타입도 들어갑니다.
@@ -226,12 +247,13 @@ TypeScript·Python과 같은 규칙(시그니처, `todo!` 금지, unsafe·extern
   - wordstat의 모듈, 구조체, 함수 타입, 상수, 매크로, import를 확인합니다. c2rust가 있으면 함수별 기계 번역과 `main_0`도 확인합니다.
   - `tests/fixtures/c/outside`: 범위 밖 구문을 하나씩 넣은 픽스처입니다. 모두 `unsupported`에 위치와 함께 나와야 합니다.
   - `tests/fixtures/c/shapes`: typedef 구조체, enum 값, 상수, 바뀌는 전역, `&[T]`/`&mut T`/`r#move`, `main(void)`의 뼈대를 확인합니다. issue #28로 `reverse(int *a, int n)`(`&mut [i32]`), 길이 없이 첨자를 쓰는 `peek(const int *p)`(모델), `'\xe9'` 상수(`233`)를 더했습니다.
-  - `tests/fixtures/c/review28`(issue #28): 배열 매개변수(`&mut [T]`, 길이 없는 첨자는 모델), 헤더의 `static inline` 함수, C 타입 `arg`, 런타임에 없는 표준 함수, `@`와 `-`로 시작하는 파일 이름(`@main.c`, `-flags.c`)을 확인합니다.
+  - `tests/fixtures/c/review28`(issue #28): 배열 매개변수(`&mut [T]`, 길이 없는 첨자는 모델), 헤더의 `static inline` 함수, C 타입 `arg`, 표준 함수와 이름이 같은 프로젝트 함수(`clock`), `@`와 `-`로 시작하는 파일 이름(`@main.c`, `-flags.c`)을 확인합니다.
+  - `scanf` 형식마다 범위 안인지, 밖이면 어떤 이유로 표시되는지와, 실행마다 달라지는 씨앗의 표시를 확인합니다(issue #184).
   - `tests/fixtures/c/nullcheck`(issue #35): NULL과 비교하는 포인터 매개변수(`==`, `!=`, `!`, `if`, `while`, `&&`, `?:`)는 `null_checked`이고 시그니처를 모델이 정합니다. 비교하지 않는 `const char *`는 `&[u8]`입니다.
   - 시험 안에 적은 C 소스로 이름 없는 typedef enum의 여러 모양과, 문자열 표를 쓰는 방식마다 상수가 되는지 이유가 남는지를 확인합니다(issue #160). `shapes`의 `notes`는 전부 비교합니다. 같은 방식으로 이름 없는 enum의 상수, 두 파일의 같은 이름, 합쳐 쓰는 enum, 일부만 채운 초기값, 전역 변수의 타입과 처음 값, 함수 포인터도 확인합니다(issue #181).
   - 매크로로 구문 트리가 상한을 넘으면 사용법 오류인지 확인합니다.
-- `src/skeleton/runtime_c/tests.rs`: 런타임을 glibc 표와 비교합니다(버퍼링과 stdout·stderr 순서 포함).
+- `src/skeleton/runtime_c/tests.rs`: 런타임을 glibc 표와 비교합니다(버퍼링과 stdout·stderr 순서 포함). `scanf` 계열은 돌려준 값, 변수의 바이트, 읽지 않고 남은 바이트 수, `errno`를 비교합니다(issue #184).
 - `tests/fill_c.rs`: 모델 없이 wordstat의 C 프롬프트(규칙, 런타임, 헤더, 기계 번역 표시, 모델 타입 요청)와 응답 검사의 C 규칙, 모델이 정한 시그니처가 뒤 모듈 프롬프트에 나오는지를 확인합니다. `tests/fixtures/c/headers`(issue #35)로 함수 없는 헤더의 타입 프롬프트와 include한 헤더가 프롬프트에 한 번씩 나오는지도 봅니다.
-- `tests/convert.rs`: 런타임 밖 표준 함수(`srand`, `rand`)를 쓰는 프로젝트가 모델 호출 0회로 멈추는지 확인합니다. `headers` 픽스처를 정해 둔 응답으로 끝까지 변환해, 타입 프롬프트가 먼저 나오고 빠뜨린 타입을 다시 묻고 크레이트가 빌드되는지 확인합니다(issue #35). 녹화 재생 시험은 보고서의 `frontend`(c2rust 사용 여부)도 봅니다.
+- `tests/convert.rs`: 런타임 밖 표준 함수(`time`)를 쓰는 프로젝트가 모델 호출 0회로 멈추는지 확인합니다. `headers` 픽스처를 정해 둔 응답으로 끝까지 변환해, 타입 프롬프트가 먼저 나오고 빠뜨린 타입을 다시 묻고 크레이트가 빌드되는지 확인합니다(issue #35). `tests/fixtures/skeleton/c-scan`은 `scanf`, `sscanf`, `getline`, `rand`를 쓰는 프로그램입니다. 정해 둔 응답으로 변환해 새 함수가 프롬프트에 나오고 원본의 케이스 2개를 통과하는지 확인합니다(issue #184). 녹화 재생 시험은 보고서의 `frontend`(c2rust 사용 여부)도 봅니다.
   `tests/fixtures/skeleton/c-tables`(issue #160)는 이름 없는 typedef enum과 문자열 표를 두 파일에서 쓰는 프로그램입니다. 뼈대가 `cargo check`를 통과하는지와 상수의 타입, 보고서의 이유를 확인합니다. `c-globals`(issue #181)는 enum 상수, 두 파일의 같은 이름, 숫자와 구조체 표, 바뀌는 전역 변수, 함수 포인터를 쓰는 프로그램이고 같은 것을 확인합니다.
 - CI는 wordstat 뼈대를 `--skeleton-only`로 만들어 `cargo check`합니다. CI에는 c2rust가 없으므로 그 경로는 서버에서 확인합니다.
