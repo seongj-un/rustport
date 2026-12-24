@@ -754,6 +754,18 @@ fn the_pr74_reviews_originals_pass_with_the_right_answer() {
         text.contains("umask 0으로 실행해 원본이 요청한 권한이 저장된 기록과 다릅니다: 저장 {out.txt 0666}, 실행 {out.txt 0664}"),
         "{text}"
     );
+    // Issue #146: the stored paths are the sample's, and one of them could
+    // break the line or turn it around.
+    fs::write(
+        expected.join("requested_modes.json"),
+        "{\n  \"a\\nb\\u202ec\": \"0600\",\n  \"out.txt\": \"0664\"\n}\n",
+    )
+    .unwrap();
+    let text = check(Some(1));
+    assert!(
+        text.contains("다릅니다: 저장 {a\\nb\\u{202e}c 0600, out.txt 0664}, 실행 {out.txt 0664}"),
+        "{text}"
+    );
 }
 
 /// Review of PR #74 (Argus) and issue #79: Linux gives a folder made in a

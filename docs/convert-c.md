@@ -43,8 +43,8 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
    - 프로토타입과 시스템 헤더의 선언은 넣지 않습니다.
    - C 타입은 `c_int`(폭, 부호, 쓴 이름), `c_float`, `c_pointer`(가리키는 쪽이 `const`인지), `c_array`(크기, `[]`는 `null`)입니다. `FILE`은 `runtime`입니다.
    - `typedef struct { ... } point;`는 구조체 `point` 하나가 됩니다. `typedef struct rect rect;`도 마찬가지입니다.
-   - `typedef enum { ... } status;`도 enum `status` 하나가 됩니다(issue #160). 이름이 둘이면(`status, state;`) 앞의 것이 enum이고 뒤의 것은 그 별칭입니다. `enum { LIMIT = 3 };`처럼 typedef가 없는 이름 없는 enum은 상수마다 `const` 하나가 되고, 타입은 C가 주는 타입입니다(issue #181). 값이 모두 `int`에 들어가면 `int`이고, 하나라도 넘으면 상수 모두가 enum의 타입(`enum { ONE = 1, TOP = 0x80000000 };`은 둘 다 `unsigned int`)입니다. 이것은 C23의 규칙이고, GCC 13과 clang 20부터는 `-std`와 상관없이 같습니다. 더 옛 컴파일러는 `ONE`을 `int`로 보아 `ONE - 2 < 0` 같은 식의 결과가 다르므로, 그런 enum이 있으면 안내를 남깁니다. rustport가 부르는 clang의 버전은 결과에 영향을 주지 않습니다. 구조체 안에 적은 enum도 같고, 함수 안에 적은 것은 그 함수의 원문에만 있습니다.
-   - 같은 이름의 구조체, enum, typedef가 `.c` 파일 둘에 있으면 파일마다 자기 것을 씁니다(issue #181). 자기 파일에 없으면 헤더의 것을 씁니다. 헤더에 이름이 없는 타입은 다른 모듈이 `imports`로 가져오지 않습니다.
+   - `typedef enum { ... } status;`도 enum `status` 하나가 됩니다(issue #160). 이름이 둘이면(`status, state;`) 앞의 것이 enum이고 뒤의 것은 그 별칭입니다. `enum { LIMIT = 3 };`처럼 typedef가 없는 이름 없는 enum은 상수마다 `const` 하나가 되고, 타입은 C가 주는 타입입니다(issue #181). 값이 모두 `int`에 들어가면 `int`이고, 하나라도 넘으면 상수 모두가 enum의 타입(`enum { ONE = 1, TOP = 0x80000000 };`은 둘 다 `unsigned int`)입니다. 이것은 C23의 규칙이고, GCC 13과 clang 20부터는 `-std`와 상관없이 같습니다. 더 옛 컴파일러는 `ONE`을 `int`로 보아 `ONE - 2 < 0` 같은 식의 결과가 다르므로, 그런 enum이 있으면 안내를 남깁니다. 같은 enum 안에서 앞 상수를 쓰는 식은 그 시점의 타입으로 계산합니다. 값을 적지 않은 상수는 앞 상수의 타입을 이어받고, 그 타입에 들어가지 않으면 부호가 같은 64비트 타입입니다(`enum { BIG = 3000000000, NEXT, TWICE = NEXT * 2 };`의 `TWICE`는 6000000002). enum으로 캐스트한 값은 그 enum의 정수 타입으로 바뀝니다(음수가 없는 enum에 -1을 넣으면 4294967295, issue #235). 여기까지는 rustport가 부르는 clang의 버전이 결과에 영향을 주지 않습니다. `sizeof`나 `? :`처럼 규칙이 계산하지 않는 식은 clang이 계산한 값을 쓰는데, 식 안의 상수를 clang이 위 규칙과 다른 타입으로 보았으면 그 값을 쓰지 않습니다. 이때와, 값을 모두 담는 64비트 정수 타입이 없을 때는(-1과 0x8000000000000000이 함께 있는 enum) 그 enum의 상수를 모두 모델이 정하고 이유를 남깁니다. 구조체 안에 적은 enum도 같고, 함수 안에 적은 것은 그 함수의 원문에만 있습니다.
+   - 같은 이름의 구조체, enum, typedef가 `.c` 파일 둘에 있으면 파일마다 자기 것을 씁니다(issue #181). 자기 파일에 없으면 헤더의 것을 씁니다. 헤더에 이름이 없는 타입은 다른 모듈이 `imports`로 가져오지 않습니다. 구조체나 enum의 태그가 같은 모듈의 함수, 변수, typedef, enum 상수와 이름이 같으면 `limit_struct`, `limit_enum`처럼 끝에 이름을 붙입니다.
    - `main`이 있는 파일이 `entry`입니다. 파일별 `#define`(include guard 빼고)은 `macros`에, 프로젝트 헤더 `#include "..."`는 `imports`에 남습니다. 모듈의 파일이 직접 또는 다른 프로젝트 헤더를 거쳐 include하는 프로젝트 파일은 해석한 경로로 `includes`에 처음 만난 순서대로 남습니다(자기 파일 빼고, 모듈당 64개와 합쳐 1MiB까지, 넘으면 안내). 프롬프트가 이 목록의 파일을 보여 줍니다(issue #37).
    - clang은 위치의 파일 이름을 바뀔 때만 출력합니다. 그래서 `clang::Walker`가 트리를 글자 순서대로 따라가며 파일을 기억합니다.
 3. **뼈대(규칙)** `src/skeleton/c_rules.rs`: 아래 "뼈대 규칙"
@@ -94,7 +94,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 
 결정 3, x86_64 Linux 기준입니다.
 
-- **모듈**: `table.c`는 `src/table.rs`가 됩니다. 뼈대가 쓰는 이름(`main`, `c` 등)은 `_c`를 붙입니다(`main.c`는 `main_c`). 함수는 snake_case이고 Rust 키워드는 `r#move`처럼 씁니다. 타입은 PascalCase, 상수는 SCREAMING_CASE입니다.
+- **모듈**: `table.c`는 `src/table.rs`가 됩니다. ASCII가 아닌 글자는 뺍니다(`계산.c`는 `module`. [convert.md](convert.md)의 "뼈대 규칙"). 뼈대가 쓰는 이름(`main`, `c` 등)은 `_c`를 붙입니다(`main.c`는 `main_c`). 함수는 snake_case이고 Rust 키워드는 `r#move`처럼 씁니다. 타입은 PascalCase, 상수는 SCREAMING_CASE입니다.
 - **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 C 시스템 프롬프트(`SYSTEM_C`)에 있습니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
   - aarch64 Linux의 C는 `char`에 부호가 없습니다. 그대로 두면 원본만 다르게 돌아 맞게 옮긴 코드가 다르다고 나오므로, rustport는 원본을 읽고 빌드할 때 `-fsigned-char`를 줍니다(clang, c2rust, 원본 빌드, 부분 변환의 프로파일과 연결본, issue #163). x86_64에서는 기본값이라 바뀌는 것이 없습니다. aarch64에서 녹화한 `expected/`는 플래그 없이 직접 빌드한 프로그램의 출력과 다를 수 있습니다.
   - 플래그는 `[original] build`가 `cc`, `gcc`, `clang`(`gcc-13`처럼 버전이 붙은 이름 포함)을 바로 부를 때 컴파일러 이름 바로 뒤에 더합니다. `make`나 스크립트에는 더할 수 없으므로, `char`에 부호가 없는 컴퓨터에서는 경고만 하고 그대로 빌드합니다.
