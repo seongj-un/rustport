@@ -5502,6 +5502,173 @@ fn a_kept_function_may_change_what_only_its_maker_has() {
     assert_eq!(found, expected);
 }
 
+/// Parameters whose object the calls, a default value or the function itself
+/// share with others: a copy would not show the change. The last functions
+/// have theirs for themselves.
+const SHARED_PARAMETERS: &str = r#"from dataclasses import dataclass, field
+from typing import Any, Callable, Optional, Protocol
+
+
+class Store:
+    def __init__(self) -> None:
+        self.items: list[int] = []
+
+    def add(self, n: int) -> None:
+        self.items.append(n)
+
+
+@dataclass
+class Row:
+    items: list[int] = field(default_factory=list)
+
+
+class Leaky:
+    def __init__(self) -> None:
+        self.items = common
+
+
+class Common:
+    items: list[int] = []
+
+
+class Told:
+    def __init__(self) -> None:
+        self.items: list[int] = []
+        told.append(self)
+
+
+class Sink(Protocol):
+    def sink(self, store: Store) -> None: ...
+
+
+common: list[int] = []
+shared = Store()
+told: list[Told] = []
+handlers: list[Callable[[int], object]] = []
+
+
+# The default value is an object others have.
+def named(name: str, store: Store = shared) -> None:
+    handlers.append(lambda n: store.add(n))  # refused
+
+
+def later(store: Optional[Store] = None) -> None:
+    store = store or shared
+    handlers.append(lambda n: store.add(n))  # refused
+
+
+def tested(store: Optional[Store] = None) -> None:
+    if store is None:
+        store = shared
+    handlers.append(lambda n: store.add(n))  # refused
+
+
+# A call that is not seen by the name gives one.
+class Given:
+    def __init__(self, store: Store) -> None:
+        handlers.append(lambda n: store.add(n))  # refused
+
+
+class Passing(Given):
+    def __init__(self) -> None:
+        super().__init__(shared)
+
+
+class Kept:
+    def sink(self, store: Store) -> None:
+        handlers.append(lambda n: store.add(n))  # refused
+
+
+def each(store: Store) -> None:
+    handlers.append(lambda n: store.add(n))  # refused
+
+
+# The new object holds one, or is given to someone.
+def leaky(store: Leaky) -> None:
+    handlers.append(lambda n: store.items.append(n))  # refused
+
+
+def of_class(store: Common) -> None:
+    handlers.append(lambda n: store.items.append(n))  # refused
+
+
+def tells(store: Told) -> None:
+    handlers.append(lambda n: store.items.append(n))  # refused
+
+
+def back(store: Store) -> Store:
+    handlers.append(lambda n: store.add(n))  # refused
+    return store
+
+
+def part(store: Store) -> list[int]:
+    handlers.append(lambda n: store.add(n))  # refused
+    return store.items
+
+
+def table(**options: Any) -> Callable[[int], dict[str, Any]]:
+    def run(n: int) -> dict[str, Any]:  # refused
+        options[str(n)] = n
+        return options
+
+    return run
+
+
+# Every call makes it.
+def made(store: Row) -> None:
+    handlers.append(lambda n: store.items.append(n))
+
+
+def made_later(store: Optional[Store] = None) -> None:
+    if store is None:
+        store = Store()
+    handlers.append(lambda n: store.add(n))
+
+
+def shown(store: Store) -> None:
+    handlers.append(lambda n: store.add(n))
+    show(store)
+    print(len(store.items), [*store.items], f"{store.items}")
+
+
+def show(store: Store) -> None:
+    if store.items and store.items[0] > 0:
+        print(sorted(store.items))
+
+
+def drain(sink: Sink) -> None:
+    sink.sink(shared)
+
+
+named("a")
+later()
+tested()
+Given(Store())
+Passing()
+Kept().sink(Store())
+drain(Kept())
+each(Store())
+for _ in map(each, [shared]):
+    pass
+leaky(Leaky())
+of_class(Common())
+tells(Told())
+first, second, options = back(Store()), part(Store()), table(a=1)
+made(Row())
+made_later()
+shown(Store())
+for handler in handlers:
+    handler(2)
+print(shared.items, common, Common.items, told[0].items, first.items, second, options(3), options(4))
+"#;
+
+#[test]
+fn a_kept_function_may_not_change_what_others_have_too() {
+    let (found, expected) = refused_lines(SHARED_PARAMETERS);
+    assert_eq!(expected.len(), 12);
+    assert_eq!(found, expected);
+}
+
 /// Functions over what changes that are called and done with, and properties
 /// with a setter, which are values.
 const ONLY_CALLED: &str = r##"from __future__ import annotations

@@ -2081,6 +2081,71 @@ fn a_kept_function_may_change_what_only_its_maker_has() {
     assert_eq!(found, expected);
 }
 
+/// Parameters whose object the calls, a default value or the function itself
+/// share with others: a copy would not show the change. The last functions
+/// have theirs for themselves.
+const SHARED_PARAMETERS: &str = r#"type Handler = (n: number) => unknown;
+class Store {
+  items: number[] = [];
+  add(n: number): void { this.items.push(n); }
+}
+class Leaky { items = common; }
+class Told { items: number[] = []; constructor() { told.push(this); } }
+interface Sink { sink(store: Store): void }
+const common: number[] = [];
+const shared = new Store();
+const told: Told[] = [];
+const handlers: Handler[] = [];
+const fresh = (): Store => shared;
+
+// The default value is an object others have.
+function named(name: string, store: Store = shared): void { handlers.push((n) => { store.add(n); console.log(name); }); } // refused
+function called(store: Store = fresh()): void { handlers.push((n) => store.add(n)); } // refused
+function inner({ store = shared }: { store?: Store }): void { handlers.push((n) => store.add(n)); } // refused
+function whole({ store }: { store: Store } = { store: shared }): void { handlers.push((n) => store.add(n)); } // refused
+function later(store?: Store): void { store ??= shared; handlers.push((n) => store!.add(n)); } // refused
+class Base { constructor(store: Store = shared) { handlers.push((n) => store.add(n)); } } // refused
+class Derived extends Base { constructor() { super(); } }
+// A call that is not seen by the name gives one.
+class Given { constructor(store: Store) { handlers.push((n) => store.add(n)); } } // refused
+class Passing extends Given { constructor() { super(shared); } }
+class Kept implements Sink { sink(store: Store): void { handlers.push((n) => store.add(n)); } } // refused
+function each(store: Store): void { handlers.push((n) => store.add(n)); } // refused
+function byName(store: Store): void { handlers.push((n) => store.add(n)); } // refused
+// The new object holds one, or is given to someone.
+function leaky(store: Leaky): void { handlers.push((n) => store.items.push(n)); } // refused
+function tells(store: Told): void { handlers.push((n) => store.items.push(n)); } // refused
+function back(store: Store): Store { handlers.push((n) => store.add(n)); return store; } // refused
+function part(store: Store): number[] { handlers.push((n) => store.add(n)); return store.items; } // refused
+const lines = (...all: number[]) => (n: number): number[] => { all.push(n); return all; }; // refused
+// Every call makes it.
+function made(store: Store = new Store()): void { handlers.push((n) => store.add(n)); }
+function madeLater(store?: Store): void { store = store ?? new Store(); handlers.push((n) => store!.add(n)); }
+function madeInside({ store = new Store() }: { store?: Store } = {}): void { handlers.push((n) => store.add(n)); }
+function unused(name: string, store: Store = shared): void { handlers.push((n) => { store.add(n); console.log(name); }); }
+function shown(store: Store): void { handlers.push((n) => store.add(n)); show(store); console.log(JSON.stringify(store), [...store.items]); }
+function show(store: Store): void { if (store.items.length > 0) console.log(store.items.join(",")); }
+
+named("a"); named("b", undefined); called(); inner({}); whole(); later();
+new Derived(); new Given(new Store()); new Passing();
+const sink: Sink = new Kept();
+new Kept().sink(new Store()); sink.sink(shared);
+each(new Store()); [shared].forEach(each);
+byName(new Store()); byName.call(undefined, shared);
+leaky(new Leaky()); tells(new Told());
+const first = back(new Store()), second = part(new Store()), all = lines(1);
+made(); made(new Store()); madeLater(); madeInside(); madeInside({}); unused("c", new Store()); shown(new Store());
+for (const handler of handlers) handler(2);
+console.log(shared.items, common, told[0]!.items, first.items, second, all(3), all(4));
+"#;
+
+#[test]
+fn a_kept_function_may_not_change_what_others_have_too() {
+    let (found, expected) = refused_lines(SHARED_PARAMETERS);
+    assert_eq!(expected.len(), 15);
+    assert_eq!(found, expected);
+}
+
 /// Functions over what changes that are called and done with, or given to a
 /// library function that says nothing about them.
 const ONLY_CALLED: &str = r#"interface Todo { text: string; done: boolean }
