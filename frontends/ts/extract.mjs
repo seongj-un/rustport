@@ -13,6 +13,8 @@ import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
+import { readsDates } from "./date_reads.mjs";
+
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
@@ -704,6 +706,8 @@ function writesStandardStream(fd) {
 /** Local time and the current time, which the runtime's `Date` (UTC only)
  * does not do: `LOCAL_TIME_OUTSIDE_V1 (<what>)`. */
 const LOCAL_TIME_OUTSIDE_V1 = "local time outside the v1 range";
+/** The local time that only makes a `Date` (`new Date(2024, 0, 31)`). */
+const LOCAL_DATE = "new Date(year, month, ...)";
 const LOCAL_DATE_METHODS = new Set([
   "getFullYear", "getYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes", "getSeconds",
   "getMilliseconds", "getTimezoneOffset", "setFullYear", "setYear", "setMonth", "setDate", "setHours",
@@ -767,7 +771,7 @@ function localTimeUse(node) {
   if (ts.isNewExpression(node) && isGlobalDate(node.expression)) {
     const n = node.arguments?.length ?? 0;
     if (n === 0) return "new Date()";
-    if (n >= 2) return "new Date(year, month, ...)";
+    if (n >= 2) return LOCAL_DATE;
     return readsLocalText(node.arguments[0]) ? "new Date(text)" : undefined;
   }
   if (!ts.isCallExpression(node)) return undefined;
@@ -2415,7 +2419,8 @@ for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFact
 // top-level code of every module is where running starts (a module the
 // entry does not import counts too, which only errs toward stopping). A
 // call that follows the machine's locale is converted as `en-US`, with a
-// note where it runs.
+// note where it runs. A local date is a note too when the program reads no
+// `Date` at all (issue #236).
 const reached = new Set();
 const pending = topLevelFacts.flatMap((facts) => [...facts.calls]);
 while (pending.length > 0) {
@@ -2425,6 +2430,10 @@ while (pending.length > 0) {
   pending.push(...units.get(decl).facts.calls);
 }
 const notes = [];
+let datesRead;
+const readsDate = () => (datesRead ??= readsDates({
+  checker, isProjectFile, fsFunctionName, sources: program.getSourceFiles().filter(isProjectFile),
+}));
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
@@ -2432,6 +2441,8 @@ const localUses = [
 for (const { node, name, runs, locale, enUs } of localUses) {
   if (enUs) {
     if (runs) notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 로캘을 적지 않아 en-US로 계산합니다. 원본은 컴퓨터의 로캘을 따르므로 다른 로캘에서는 결과가 다를 수 있습니다`);
+  } else if (runs && name === LOCAL_DATE && !readsDate()) {
+    notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 지역 시각(v1 범위 밖)이지만 프로그램 어디에서도 Date 값을 읽지 않아 멈추지 않습니다. 크레이트에서는 js::Date이고 UTC로만 계산하므로 담긴 시각은 원본과 시간대만큼 다를 수 있습니다`);
   } else if (runs) {
     markUnsupported(node, `${locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
   } else {

@@ -625,6 +625,157 @@ fn locale_calls_the_runtime_has_do_not_stop() {
     assert_eq!(got, want);
 }
 
+/// Issue #236: `new Date(year, month, ...)` needs the local time zone, but a
+/// date nothing in the program reads changes nothing it does. One read
+/// anywhere, or a place that hides a date from its type, stops as before.
+#[test]
+fn a_local_date_stops_only_where_the_program_reads_a_date() {
+    let head = r#"type Row = [Date, string, number];
+interface Named { name: string }
+interface Entry extends Named { at: Date }
+const day = (y: number, m: number, d: number): Date => new Date(y, m - 1, d);
+const rows: Row[] = [[day(2024, 1, 31), "a", 1], [day(2024, 2, 1), "b", 2]];
+const date: Date = day(2024, 3, 1);
+const entry: Entry = { at: date, name: "e" };
+const named: Named = { name: "n" };
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let local = format!(
+        "{} (new Date(year, month, ...))",
+        rustport::ir::LOCAL_TIME_OUTSIDE_V1
+    );
+    // The program's stops at the local date, and its notes.
+    let look = |name: &str, code: &str| {
+        let src = dir.path().join(name);
+        write(&src, "main.ts", &format!("{head}{code}\n"));
+        let program = extract_ts(&src).unwrap_or_else(|e| panic!("{code}: {e:?}"));
+        let stops = program.unsupported.iter();
+        let stops = stops.filter(|u| u.construct == local).count();
+        (stops, program.notes)
+    };
+    let put_away = [
+        r#"for (const row of rows) if (row[1] === "a") console.log(row[2]);"#,
+        "for (const [, name, n] of rows) console.log(name, n);",
+        r#"console.log(rows.filter((r) => r[2] > 1).map((r) => r[1]).join(","));"#,
+        "console.log(entry.name); entry.at = day(1, 2, 3);",
+        "const all: Row[] = []; for (const r of rows) all.push(r); console.log(all.length);",
+        "function total(xs: Row[]): number { let n = 0; for (const x of xs) n += x[2]; return n; }
+console.log(total(rows));",
+        "class Store { constructor(private rows: Row[], public at: Date) {} size(): number { return this.rows.length; } }
+console.log(new Store(rows, date).size());",
+        "const pick: Row = rows.length > 1 ? rows[0]! : rows[1]!; console.log(pick[1]);",
+        "function first<T>(xs: T[]): T { return xs[0]!; }
+console.log(first(rows)[1]);",
+        "const { name } = entry; console.log(name);",
+    ];
+    let blocks: Vec<String> = put_away
+        .iter()
+        .map(|code| format!("{{\n{code}\n}}"))
+        .collect();
+    let (stops, notes) = look("quiet", &blocks.join("\n"));
+    assert_eq!(stops, 0);
+    assert_eq!(
+        notes,
+        [
+            "main.ts:4: new Date(year, month, ...): 지역 시각(v1 범위 밖)이지만 프로그램 어디에서도 Date 값을 읽지 않아 멈추지 않습니다. 크레이트에서는 js::Date이고 UTC로만 계산하므로 담긴 시각은 원본과 시간대만큼 다를 수 있습니다"
+        ]
+    );
+    let reads = [
+        "console.log(date.getTime());",
+        "export function unused(d: Date): number { return d.getTime(); }",
+        "console.log(date.getFullYear());",
+        "console.log(new Date(0).toISOString());",
+        "console.log(rows[0]![0] < rows[1]![0]);",
+        r#"if (date === entry.at) console.log("same");"#,
+        r#"const r = rows.find((x) => x[2] === 1); if (r === undefined) console.log("none");"#,
+        "const ms = Number(rows[0]![0]) - 1;",
+        "const ms = +date;",
+        r#"const s = "at " + date;"#,
+        "const s = `${date}`;",
+        "const s = `${rows[0]}`;",
+        r#"if (date) console.log("yes");"#,
+        "console.log(typeof date);",
+        "console.log(date instanceof Date);",
+        "console.log(rows);",
+        "class Store { static at: Date = date; }
+console.log(Store);",
+        "class Store { at: Date = date; show(): void { console.log(this); } }
+new Store().show();",
+        "const s = JSON.stringify(entry);",
+        "const s = String(date);",
+        "rows.sort((a, b) => a[2] - b[2]);",
+        r#"const s = rows[0]!.join(",");"#,
+        "rows.map(console.log);",
+        "const n = rows.reduce((n, r) => n + r[2], 0);",
+        r#"const m = new Map<string, Date>(); m.set("a", date);"#,
+        "declare function setTimeout(f: (d: Date) => void, ms: number, d: Date): void;
+setTimeout((d) => {}, 0, date);",
+        "class Mine extends Date {}
+const m = new Mine(0);",
+        "const copy = [...rows[0]!];",
+        "const copy = { ...entry };",
+        "const [first, ...rest] = rows[0]!;",
+        "for (const k in entry) console.log(k);",
+        "async function f(): Promise<Date> { return date; }",
+        "function f(): void { throw date; }",
+        // The type of the place the date goes to does not show it.
+        "const a: any = date; console.log(a);",
+        "const a: unknown = date; console.log(a);",
+        "const a: Named = entry; console.log(a);",
+        "function show(x: Named): void { console.log(x); }
+show(entry);",
+        "function get(): Named { return entry; }
+console.log(get());",
+        "const a: Named[] = []; a.push(entry); console.log(a);",
+        "const both = [entry, named]; console.log(both);",
+        "const one = rows.length > 1 ? entry : named; console.log(one);",
+        "const src: { name: string; at?: Date } = named; console.log(src);",
+        "function show<T>(x: T): void { console.log(x); }
+show(entry);",
+        "function each(xs: Row[], f: (r: Row) => void): void { for (const x of xs) f(x); }
+each(rows, (x: any) => console.log(x));",
+        "function each(xs: Row[], f: (r: Row) => void): void { for (const x of xs) f(x); }
+each(rows, console.log);",
+        "interface Shower { show(x: Entry): void }
+class Any implements Shower { show(x: any): void { console.log(x); } }
+const s: Shower = new Any(); s.show(entry);",
+        "function show(x: Entry): void;
+function show(x: any): void { console.log(x); }
+show(entry);",
+        "function isNamed(x: Named | Date): x is Named { return true; }
+if (isNamed(date)) console.log(date);",
+        r#"class Base { name = "b"; show(): void { console.log(this); } }
+class Dated extends Base { at: Date = date; }
+new Dated().show();"#,
+        "let last: Date | null = null;
+function keep(): void { last = date; }
+keep(); console.log(last);",
+        "const xs: (Date | null)[] = [null];
+function keep(): void { xs[0] = date; }
+xs[0] = null; keep(); console.log(xs[0]);",
+        "function f(d: Date): void { console.log(arguments[0]); }
+f(date);",
+        r#"const xs = JSON.parse("[1]").map(() => date); console.log(xs);"#,
+    ];
+    let wrong: Vec<&str> = std::thread::scope(|scope| {
+        let look = &look;
+        let parts: Vec<_> = reads
+            .chunks(reads.len().div_ceil(4))
+            .enumerate()
+            .map(|(part, codes)| {
+                scope.spawn(move || {
+                    let codes = codes.iter().enumerate();
+                    let missed =
+                        codes.filter(|(i, code)| look(&format!("{part}-{i}"), code).0 != 1);
+                    missed.map(|(_, code)| *code).collect::<Vec<&str>>()
+                })
+            })
+            .collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    assert_eq!(wrong, [] as [&str; 0]);
+}
+
 /// The library's `Date` as a parameter, a return and a field is the
 /// runtime's `js::Date` (Copy, passed by value); before, the rules said
 /// "알 수 없는 타입 `Date`" and left the signature to the model. `object`
