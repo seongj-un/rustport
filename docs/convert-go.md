@@ -142,7 +142,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 변환된 크레이트에 `src/go.rs`와 `src/go/*.rs`로 들어갑니다. 허용 크레이트만 쓰고 `unsafe`가 없습니다. 크레이트가 edition 2021이므로 let chain을 쓰지 않습니다.
 
 - `fmt`: `go::printf!`, `go::sprintf!`, `go::fprintf!`, `go::println!`, `go::errorf!`. 인자는 `go::v(&x)`로 넘깁니다. 동사, 플래그, 폭, 정밀도, `%v`/`%+v`/`%#v`/`%T`/`%q`/`%x`, 잘못된 동사(`%!d(string=x)`), 인자 부족과 남음을 Go와 같게 찍습니다. map은 키 순서로 찍습니다.
-- `strconv`: `Itoa`, `Atoi`, `ParseInt`/`ParseUint`/`ParseFloat`/`ParseBool`(Go의 `NumError` 문구), `FormatInt`, `FormatFloat`(최단 표현 포함), `Quote`, `QuoteRune`, `Unquote`, `AppendInt` 등
+- `strconv`: `Itoa`, `Atoi`, `ParseInt`/`ParseUint`/`ParseFloat`/`ParseBool`(Go의 `NumError` 문구), `FormatInt`, `FormatFloat`(최단 표현 포함. 최단 표현 둘이 똑같이 가까우면 끝자리가 짝수인 쪽, issue #196), `Quote`, `QuoteRune`, `Unquote`, `AppendInt` 등
 - `strings`, `unicode`, `unicode/utf8`: Unicode 17.0.0 표(`tables.rs`, `gen_tables.go`로 Go 1.27.5에서 생성)
 - `bufio`: `Scanner`(Go의 버퍼 성장, `ErrTooLong`, 마지막 줄 처리), `Reader`, `Writer`. `Writer`는 drop하거나 exit해도 flush하지 않습니다(Go와 같습니다).
 - `os`: `Args`, `Exit`, `Getenv`, `ReadFile`, `Open`, `Stdin`/`Stdout`/`Stderr`(버퍼링 없음)와 `rt_` 쓰기 함수. 오류 문구는 Go의 `PathError`(`open x: no such file or directory`)와 같습니다.
@@ -152,7 +152,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
   - Go 문서의 사용자 정의 사용법 모양 `fmt.Fprintf(flag.CommandLine.Output(), "Usage of %s:\n", os.Args[0])`이 이것을 씁니다.
   - 출력은 기본이 stderr이고, `SetOutput`이 있으면 그 writer입니다. 기본 사용법, `PrintDefaults`, `Parse`의 오류 문구가 모두 같은 출력으로 나갑니다. `Output()`이 돌려주는 값(`go::flag::Output`)은 `io.Writer`이고, 복제해도 같은 곳에 씁니다.
   - `SetOutput`은 writer를 가져갑니다. 프로그램이 나중에 다시 읽는 버퍼(`&b`)는 `Rc<RefCell<W>>`로 넘깁니다. 런타임의 `io::Writer`가 `Rc<RefCell<W>>`에도 구현되어 있습니다.
-  - `tests/go_flag.rs`가 Go 1.27.5로 기록한 원본과 런타임 답을 케이스 14개로 비교합니다. 기본 출력과 `SetOutput(os.Stdout)` 각각에서 정상 실행, `-h`, `-help`, `--help`, 정의되지 않은 플래그, 잘못된 값, 빠진 인자를 봅니다.
+  - `tests/go_flag.rs`가 Go 1.27.5로 기록한 원본과 런타임 답을 케이스 15개로 비교합니다. 기본 출력과 `SetOutput(os.Stdout)` 각각에서 정상 실행, `-h`, `-help`, `--help`, 정의되지 않은 플래그, 잘못된 값, 빠진 인자를 보고, `flag.Usage`를 바꾸지 않은 기본 사용법도 하나 봅니다.
 - `sort`, `slices`, `maps`, `cmp`, `math`: `math`의 `Log`, `Log10`, `Log2`, `Pow`, `Max`, `Min`은 Go의 알고리즘을 따릅니다(Go의 `Log(3)`은 1.0986122886681096으로, 시스템 `ln`과 마지막 비트가 다릅니다).
 
 ### Go 출력 대조 표

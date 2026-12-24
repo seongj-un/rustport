@@ -86,7 +86,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 
 결정 3, x86_64 Linux 기준입니다.
 
-- **모듈**: `table.c`는 `src/table.rs`가 됩니다. 뼈대가 쓰는 이름(`main`, `c` 등)은 `_c`를 붙입니다(`main.c`는 `main_c`). 함수는 snake_case이고 Rust 키워드는 `r#move`처럼 씁니다. 타입은 PascalCase, 상수는 SCREAMING_CASE입니다.
+- **모듈**: `table.c`는 `src/table.rs`가 됩니다. ASCII가 아닌 글자는 뺍니다(`계산.c`는 `module`. [convert.md](convert.md)의 "뼈대 규칙"). 뼈대가 쓰는 이름(`main`, `c` 등)은 `_c`를 붙입니다(`main.c`는 `main_c`). 함수는 snake_case이고 Rust 키워드는 `r#move`처럼 씁니다. 타입은 PascalCase, 상수는 SCREAMING_CASE입니다.
 - **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 C 시스템 프롬프트(`SYSTEM_C`)에 있습니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
   - aarch64 Linux의 C는 `char`에 부호가 없습니다. 그대로 두면 원본만 다르게 돌아 맞게 옮긴 코드가 다르다고 나오므로, rustport는 원본을 읽고 빌드할 때 `-fsigned-char`를 줍니다(clang, c2rust, 원본 빌드, 부분 변환의 프로파일과 연결본, issue #163). x86_64에서는 기본값이라 바뀌는 것이 없습니다. aarch64에서 녹화한 `expected/`는 플래그 없이 직접 빌드한 프로그램의 출력과 다를 수 있습니다.
   - 플래그는 `[original] build`가 `cc`, `gcc`, `clang`(`gcc-13`처럼 버전이 붙은 이름 포함)을 바로 부를 때 컴파일러 이름 바로 뒤에 더합니다. `make`나 스크립트에는 더할 수 없으므로, `char`에 부호가 없는 컴퓨터에서는 경고만 하고 그대로 빌드합니다.

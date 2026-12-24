@@ -34,7 +34,7 @@ use crate::outcome::{self, Field, Mismatch, Observed};
 use crate::sample::{Case, Sample};
 use crate::sandbox::Isolation;
 use crate::skeleton::{Filled, Rendered, Skeleton, Slot, SlotKind, USE_ID};
-use crate::text::{millis, show_path};
+use crate::text::{escape_controls, millis, show_path};
 
 /// Cases shown to the model in one fixing request.
 const FEEDBACK_CASES: usize = 6;
@@ -907,6 +907,7 @@ pub struct CaseRun {
 /// needs to see of the failing ones.
 fn run_cases(sample: &Sample, binary: &RustBinary) -> Vec<CaseRun> {
     let argv = [binary.path.clone().into_os_string()];
+    let jail = binary.jail.clone().named(&sample.name);
     sample
         .cases
         .iter()
@@ -925,7 +926,7 @@ fn run_cases(sample: &Sample, binary: &RustBinary) -> Vec<CaseRun> {
                     return run;
                 }
             };
-            match exec::run_case(&argv, case, &binary.jail) {
+            match exec::run_case(&argv, case, &jail) {
                 Ok((observed, time)) => {
                     run.time = Some(time);
                     let mismatches = outcome::compare(&expected, &observed, case.stderr);
@@ -1026,7 +1027,7 @@ fn feedback(
             Field::File => {
                 let path = m.path.clone().unwrap_or_default();
                 let kind = m.problem.map(|p| p.as_str()).unwrap_or("");
-                let mut text = format!("- file `{path}` ({kind})");
+                let mut text = format!("- file `{}` ({kind})", escape_controls(&path));
                 let e = expected.files.get(&path);
                 let a = actual.files.get(&path);
                 if let Some(e) = e {
@@ -1440,6 +1441,35 @@ mod tests {
             error: Error::failed("cargo check이(가) 끝나지 않았습니다"),
             messages: messages.as_bytes().to_vec(),
         }
+    }
+
+    /// Issue #146: the name of a file a program made is one line of the
+    /// prompt that asks to fix a case, whatever it holds.
+    #[test]
+    fn a_file_of_a_failing_case_is_named_on_one_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let case = Case {
+            name: "t".into(),
+            dir: tmp.path().into(),
+            args: Vec::new(),
+            stdin: None,
+            env: BTreeMap::new(),
+            stderr: crate::sample::StderrMode::Exact,
+            timeout: Duration::from_secs(1),
+        };
+        let missing = Mismatch {
+            field: Field::File,
+            path: Some("a\u{202e}b\u{2028}c.txt".into()),
+            first_diff_line: None,
+            problem: Some(outcome::FileProblem::Missing),
+            expected: None,
+            actual: None,
+        };
+        let seen = Observed::default();
+        assert_eq!(
+            feedback(&case, &seen, &seen, &[missing]).differences,
+            ["- file `a\\u{202e}b\\u{2028}c.txt` (missing)"]
+        );
     }
 
     /// The input file names of the prompt come from the case's own input

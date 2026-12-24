@@ -17,7 +17,7 @@
 //! documents do not change (the C and Go additions keep `schema_version` 2
 //! for that reason).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +48,8 @@ pub struct Program {
     pub notes: Vec<String>,
     /// Python: the file the program starts from (its `main_guard` runs),
     /// set by `convert` from the sample's `[original] run` (or the only
-    /// module with a `main_guard`); the frontend leaves it out. C and Go:
+    /// module with a `main_guard`); the frontend leaves it out. TypeScript:
+    /// the file `run` gives `node`, set the same way. C and Go:
     /// the file that defines `main` (Go: of the root `package main`), set
     /// by the frontend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +192,17 @@ pub enum Item {
 }
 
 impl Item {
+    /// Whether the item declares a type (a class and an enum are a type
+    /// and a value).
+    pub fn is_type(&self) -> bool {
+        !matches!(self, Item::Function(_) | Item::Const(_))
+    }
+
+    /// Whether the item is a name that expressions use.
+    pub fn is_value(&self) -> bool {
+        !matches!(self, Item::TypeAlias(_) | Item::Interface(_))
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Item::TypeAlias(t) => &t.name,
@@ -530,10 +542,11 @@ pub struct Const {
     pub literal: Option<serde_json::Value>,
     /// Some code changes the value in place (assigns into it, calls a
     /// changing method on it, or passes it where a function changes its
-    /// parameter), also through another name that refers into it. Such a
-    /// constant is shared state in Rust (`docs/convert.md`). C: a variable
-    /// not declared `const`, unless it is a table of string literals the
-    /// program only reads.
+    /// parameter), also through another name that refers into it, or
+    /// assigns another value to it (a TypeScript `let`). Such a constant is
+    /// shared state in Rust (`docs/convert.md`). C: a variable not declared
+    /// `const`, unless it is a table of string literals the program only
+    /// reads.
     #[serde(default)]
     pub mutated: bool,
     pub snippet: Snippet,
@@ -571,6 +584,19 @@ pub struct Const {
     /// write, computed once in a cell (issue #67).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flag_target: bool,
+    /// TypeScript: the names one top-level destructuring binds (`const
+    /// [a, b] = f()`), in source order and the same list on the constant of
+    /// each: one value is computed for them together. Empty for a
+    /// constant of its own, a pattern of one name among them (issue #155).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pattern: Vec<String>,
+    /// TypeScript: the first value depends on when it is computed (it
+    /// calls code that prints, reads a file or throws, or it reads a
+    /// variable the program changes): it is computed once, at its place
+    /// among the module's top-level statements. The default, `false`: the
+    /// value is the same whenever it is computed (issue #155).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_order: bool,
 }
 
 impl Const {
@@ -789,8 +815,9 @@ pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
-/// entry point reaches: `localeCompare`, `normalize`, `toLocale*`, `Intl`.
-/// `convert` stops before any model call; elsewhere it is a note.
+/// entry point reaches: `localeCompare`, `normalize`, `toLocale*`, `Intl`,
+/// but for the `en-US` calls the runtime answers (issue #183). `convert`
+/// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
@@ -852,9 +879,33 @@ impl Program {
         self.modules.iter().find(|m| m.file == file)
     }
 
-    /// The declaration a `Named` type refers to.
+    /// The declaration a `Named` type refers to: the type of that name,
+    /// not the TypeScript value that shares it (issue #144).
     pub fn item(&self, file: &str, name: &str) -> Option<&Item> {
-        self.module(file)?.items.iter().find(|i| i.name() == name)
+        let items = &self.module(file)?.items;
+        let named = |types: bool| {
+            let mut found = items.iter().filter(move |i| i.is_type() == types);
+            found.find(|i| i.name() == name)
+        };
+        named(true).or_else(|| named(false))
+    }
+
+    /// Every item by (file, name) as [`Program::item`] finds it, with the
+    /// file once more as the program holds it. `item` reads a module's
+    /// items from the start; the rules look one up per named type.
+    pub fn items_by_name(&self) -> BTreeMap<(&str, &str), (&str, &Item)> {
+        let mut found = BTreeMap::new();
+        for module in &self.modules {
+            for item in &module.items {
+                let key = (module.file.as_str(), item.name());
+                if item.is_type() {
+                    found.insert(key, (key.0, item));
+                } else {
+                    found.entry(key).or_insert((key.0, item));
+                }
+            }
+        }
+        found
     }
 
     fn validate(&self) -> Result<(), IrError> {
@@ -866,9 +917,16 @@ impl Program {
                     module.file
                 )));
             }
-            let mut names = BTreeSet::new();
+            // TypeScript keeps types and values apart: `const Color` and
+            // `type Color` of one module are two items (issue #144).
+            let apart = self.lang == "typescript";
+            let mut types = BTreeSet::new();
+            let mut values = BTreeSet::new();
             for item in &module.items {
-                if !names.insert(item.name()) {
+                let name = item.name();
+                let twice = (item.is_type() || !apart) && !types.insert(name)
+                    || (item.is_value() || !apart) && !values.insert(name);
+                if twice {
                     return Err(IrError::Invalid(format!(
                         "{}: 이름이 두 번 나옵니다: {}",
                         module.file,
@@ -877,12 +935,13 @@ impl Program {
                 }
             }
         }
+        let declared = self.items_by_name();
         let mut missing = Vec::new();
         for module in &self.modules {
             for item in &module.items {
                 each_type(item, &mut |ty| {
                     if let Type::Named { name, file, .. } = ty
-                        && self.item(file, name).is_none()
+                        && !declared.contains_key(&(file.as_str(), name.as_str()))
                     {
                         missing.push(format!("{file}의 {name}"));
                     }
@@ -1024,11 +1083,42 @@ mod tests {
         let err = Program::from_json(&dangling).unwrap_err().to_string();
         assert!(err.contains("a.ts의 Gone"), "{err}");
         let twice = SMALL.replace("\"name\": \"flip\"", "\"name\": \"Kind\"");
-        assert!(
-            Program::from_json(&twice)
-                .unwrap_err()
-                .to_string()
-                .contains("두 번")
-        );
+        // A type and a value may share a name in TypeScript only
+        // (issue #144).
+        for lang in ["python", "go", "c"] {
+            let one_space = twice.replace("\"typescript\"", &format!("\"{lang}\""));
+            let err = Program::from_json(&one_space).unwrap_err().to_string();
+            assert!(err.contains("a.ts: 이름이 두 번 나옵니다: Kind"), "{err}");
+        }
+    }
+
+    /// `const Color` next to `type Color` (issue #144): two items, and a
+    /// `Named` type is the type wherever the value stands. Two types or
+    /// two values of one name are refused as before.
+    #[test]
+    fn a_type_and_a_value_of_one_name_are_two_items() {
+        let mut json: serde_json::Value = serde_json::from_str(SMALL).unwrap();
+        let read = |json: &serde_json::Value| Program::from_json(&json.to_string());
+        let items = &mut json["modules"][0]["items"];
+        items[1]["name"] = "Kind".into();
+        for _ in 0..2 {
+            let program = read(&json).unwrap();
+            assert!(program.item("a.ts", "Kind").unwrap().is_type());
+            let (file, item) = program.items_by_name()[&("a.ts", "Kind")];
+            assert_eq!(file, "a.ts");
+            assert!(item.is_type());
+            // The second round: the value first.
+            json["modules"][0]["items"]
+                .as_array_mut()
+                .unwrap()
+                .swap(0, 1);
+        }
+        for twice in [0, 1] {
+            let mut json = json.clone();
+            let items = json["modules"][0]["items"].as_array_mut().unwrap();
+            items.push(items[twice].clone());
+            let err = read(&json).unwrap_err().to_string();
+            assert!(err.contains("a.ts: 이름이 두 번 나옵니다: Kind"), "{err}");
+        }
     }
 }
