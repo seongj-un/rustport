@@ -156,6 +156,9 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
   - 다음은 `outside rustport v1`이라는 말과 함께 프로그램을 멈춥니다: 배열보다 긴 값, 변수의 타입이 변환과 다름, 변수가 모자람, `0b`로 시작하는 `%i`(C 표준 버전에 따라 다름), `nan(...)`(glibc 버전에 따라 다름), `float`가 정확히 담지 못하는 16진 실수
 - **`getline`**(issue #184): `c::stdin::getline(&mut line, &mut cap, &f)`. 줄바꿈과 NUL 바이트를 남기고, 줄바꿈 없는 마지막 줄도 줍니다. 입력이 끝나면 -1이고 `line`은 그대로입니다. `cap`은 glibc가 늘리는 크기와 같습니다. `fgets`, `getc`, `fscanf`와 같은 버퍼에서 읽으므로 섞어 불러도 이어집니다.
 - **`rand`, `srand`**(issue #184): glibc의 가산 생성기입니다. 같은 씨앗이면 같은 수가 나오고, `srand` 없이 부르면 씨앗 1입니다.
+- **한 호출의 인자를 계산하는 순서**(issue #184): C는 순서를 정하지 않습니다. x86-64의 gcc는 마지막 인자부터, AArch64의 gcc와 clang은 첫 인자부터 계산합니다. Rust는 첫 인자부터입니다. 그래서 `printf("%d %d", rand(), rand())`를 그대로 옮기면 x86-64의 gcc로 빌드한 원본과 두 수가 뒤바뀝니다.
+  - `rand`, `srand`, `scanf`, `fscanf`, `getline`의 설명이 이 순서를 알리고, 값을 먼저 지역 변수에 담게 합니다. 기준은 x86-64의 gcc이고, 케이스의 출력이 다르면 그쪽을 따릅니다.
+  - 이 함수들을 부르지 않고 `getchar()`만 한 호출에 두 번 쓰는 프로그램의 프롬프트에는 이 안내가 없습니다(녹화한 프롬프트를 바꾸지 않으려는 것입니다).
 - **쓸 때만 보이는 함수**(issue #184): 위의 `scanf` 계열, `getline`, `rand`, `srand`와 `strtoll`, `strtoul`, `strtof`, `atof`, `atol`은 프로그램이 그 C 함수를 부를 때만 프롬프트에 나옵니다(`skeleton::RUNTIME_C_ON_USE`, IR의 `library_calls`). 다른 프로그램의 프롬프트와 녹화는 그대로입니다. `src/c.rs` 파일은 어느 크레이트에서나 같습니다.
 - **오류**: `errno`/`set_errno`, `strerror`(glibc 영어 문구, `Unknown error 1000`), `perror`
 - **숫자**: `strtol`/`strtoll`/`strtoul`/`strtod`/`strtof`는 읽은 바이트 수를 함께 돌려줍니다(`end - s`). 잘린 입력, 진법 접두사, 넘침(`ERANGE`와 `LONG_MAX`), `inf`/`nan`, 16진 실수를 다룹니다. `atoi`/`atol`/`atof`는 값만 돌려줍니다. `strtoull`과 `strtoumax`는 `strtoul`로, `strtoimax`는 `strtoll`로, `atoll`은 `atol`로 옮깁니다.
