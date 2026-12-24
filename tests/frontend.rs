@@ -2182,38 +2182,176 @@ const bank = new Bank();
 
 /// Review of PR #249: assigning to a static field through a class that
 /// extends the field's gives that class a field of its own, and an error's
-/// getter for `name` is not what the code that reports errors reads.
+/// getter for `name` is not what the code that reports errors reads. Both
+/// stop the conversion where they run, and are a note elsewhere.
 #[test]
-fn static_fields_of_subclasses_and_error_getters_are_listed() {
-    const SUBCLASS: &str = "static field assigned through a class that extends its own";
-    const GETTER: &str = "getter for the name or message of an error";
-    let program = read_main(
-        "class AppError extends Error {
+fn static_fields_of_subclasses_and_error_getters_are_listed_where_they_run() {
+    const SUBCLASS: &str =
+        "class use outside the v1 range (a static field assigned through a subclass)";
+    const GETTER: &str =
+        "class use outside the v1 range (a getter for the name or message of an error)";
+    let app = "class AppError extends Error {
   static count = 0;
   static seen: string[] = [];
   static bump() { this.count += 1; }
-  static add() { AppError.count += 1; this.seen.push(\"a\"); }
+  static twice() { this.bump(); AppError.count += 1; this.seen.push(\"a\"); }
 }
 class NotFound extends AppError {}
 class Alone { static n = 0; static bump() { this.n += 1; } }
-NotFound.count = 5;
-NotFound.seen.push(\"b\");
-console.log(AppError.count, NotFound.count, Alone.n);
-",
-    );
-    assert_eq!(listed(&program), [(4, SUBCLASS), (9, SUBCLASS)]);
-    let program = read_main(
-        "class Coded extends Error {
+";
+    let coded = "class Coded extends Error {
   code = 1;
   get name() { return `E${this.code}`; }
   get text() { return `${this.name}: ${this.message}`; }
 }
 class Late extends Coded { get message() { return \"late\"; } }
 class Tag { get name() { return \"tag\"; } }
-console.log(new Late().text, new Tag().name);
-",
+";
+    for (before, more, want, noted) in [
+        (
+            app,
+            "NotFound.count = 5;\nNotFound.seen.push(\"b\");\n",
+            vec![(9, SUBCLASS)],
+            vec![4],
+        ),
+        // `this` is the class the method is called on.
+        (app, "NotFound.twice();\n", vec![(4, SUBCLASS)], vec![]),
+        (app, "AppError.twice();\nAlone.bump();\n", vec![], vec![4]),
+        (
+            app,
+            "function unused() { NotFound.count = 5; }\n",
+            vec![],
+            vec![4, 9],
+        ),
+        (
+            coded,
+            "console.log(new Late().text, new Tag().name);\n",
+            vec![(3, GETTER), (6, GETTER)],
+            vec![],
+        ),
+        (
+            coded,
+            "try { throw new Coded(\"a\"); } catch (e) { console.log(String(e)); }\n",
+            vec![(3, GETTER)],
+            vec![6],
+        ),
+        (
+            coded,
+            "function unused() { throw new Late(); }\nconsole.log(new Tag().name);\n",
+            vec![],
+            vec![3, 6],
+        ),
+    ] {
+        let program = read_main(&format!("{before}{more}"));
+        assert_eq!(listed(&program), want, "{more}");
+        let lines: Vec<u32> = program
+            .notes
+            .iter()
+            .filter(|n| n.contains("진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다"))
+            .map(|n| n.split(':').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(lines, noted, "{more}: {:?}", program.notes);
+    }
+}
+
+/// Review of PR #249: the prompt of the code that changes what a function
+/// gave it says so, and what to change instead. Where the value may be a new
+/// one, or is only read, no prompt says anything.
+#[test]
+fn prompts_say_where_a_copy_is_changed() {
+    let told = |text: &str| -> Vec<(String, String)> {
+        let program = read_main(text);
+        let skeleton = rustport::skeleton::generate(&program, "app");
+        let slots = skeleton.slots.iter().filter(|s| !s.hints.is_empty());
+        slots
+            .map(|s| {
+                let asked = rustport::fill::prompt::describe_slot(s);
+                assert!(asked.contains(&s.hints.join(" ")), "{asked}");
+                (s.id.clone(), s.hints.join(" "))
+            })
+            .collect()
+    };
+    let bank = "class Account { sum = 0; pay(n: number) { this.sum += n; } }
+class Bank {
+  all = new Map<string, Account>();
+  open(id: string): Account { const a = new Account(); this.all.set(id, a); return a; }
+  get(id: string): Account { return this.all.get(id)!; }
+  transfer(a: string, b: string, n: number): void {
+    this.get(a).pay(-n);
+    const to = this.get(b);
+    to.pay(n);
+  }
+  total(): number { return [...this.all.values()].reduce((n, a) => n + a.sum, 0) + this.get(\"a\").sum; }
+}
+const bank = new Bank();
+bank.open(\"a\");
+bank.open(\"b\");
+bank.transfer(\"a\", \"b\", 5);
+console.log(bank.total());
+";
+    let stays = "`get` gives a copy here (lines 7, 9); in the original the change stays in the object `get` is asked of. Change it in its place (`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value), not in what `get` gives.";
+    assert_eq!(
+        told(bank),
+        [("main_ts::Bank::transfer".to_string(), stays.to_string())]
     );
-    assert_eq!(listed(&program), [(3, GETTER), (6, GETTER)]);
+    let config = "class Config {
+  static instance: Config | null = null;
+  mode = \"none\";
+  static getInstance(): Config { if (Config.instance === null) Config.instance = new Config(); return Config.instance; }
+  set(mode: string): void { this.mode = mode; }
+}
+function setup(): void {
+  Config.getInstance().set(\"fast\");
+}
+setup();
+console.log(Config.getInstance().mode);
+";
+    let state = "`getInstance` gives a copy here (line 8); in the original the change stays in `Config.instance`. Change it in its place (`crate::main_ts::CONFIG_INSTANCE_STATE.with_borrow_mut(|v| ...)`), not in what `getInstance` gives.";
+    assert_eq!(
+        told(config),
+        [("main_ts::setup".to_string(), state.to_string())]
+    );
+    // Only read.
+    let read = config.replace("Config.getInstance().set(\"fast\");", "");
+    assert!(told(&read).is_empty());
+    let hints = |text: &str| -> Vec<(u32, String, Vec<String>, bool)> {
+        let program = read_main(text);
+        let changes = program.copy_changes.into_iter();
+        changes
+            .map(|c| {
+                let values = c.values.into_iter().map(|v| v.name).collect();
+                (c.line, c.from, values, c.of_object)
+            })
+            .collect()
+    };
+    let rooms = "const rooms = [{ id: 1, done: false }];
+const open = () => rooms.filter((r) => !r.done);
+function finish(r: { done: boolean }) { r.done = true; }
+function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
+";
+    let open = |line: u32| (line, "open".to_string(), vec!["rooms".to_string()], false);
+    for (text, want) in [
+        // An element, also through a function that is given it.
+        (format!("{rooms}open().forEach(finish);\nfinish(open()[0]!);\n"), vec![open(5), open(6)]),
+        // The new array of them.
+        (format!("{rooms}drain(open());\nopen().reverse();\n"), vec![]),
+        // The second side of `??`, and a getter read by a pattern.
+        (
+            "const DEFAULTS = { n: 1 };\nfunction pick(o?: { n: number }) { return o ?? DEFAULTS; }\npick().n = 5;\n".to_string(),
+            vec![(3, "pick".to_string(), vec!["DEFAULTS".to_string()], false)],
+        ),
+        (
+            "class Box { rows: number[] = []; get items() { return this.rows; } }\nfunction add(b: Box) {\n  const { items } = b;\n  items.push(1);\n}\nadd(new Box());\n".to_string(),
+            vec![(4, "items".to_string(), vec![], true)],
+        ),
+        // The project has only the type of `make`, which may give a new one.
+        (
+            "interface Maker { make(): { n: number } }\nclass Db {\n  maker: Maker;\n  constructor(m: Maker) { this.maker = m; }\n  conn() { return this.maker.make(); }\n}\nnew Db({ make: () => ({ n: 0 }) }).conn().n = 1;\n".to_string(),
+            vec![],
+        ),
+    ] {
+        assert_eq!(hints(&text), want, "{text}");
+    }
 }
 
 /// Review of PR #249: what a constructor gives `name` is the name of the
