@@ -507,6 +507,14 @@ func (x *extractor) computeKeeps() {
 // by itself (see keepsParam); lending it to another parameter is noted by
 // keepsParam meanwhile.
 func (x *extractor) paramKeepsDirectly(v *types.Var, owner funcDecl) bool {
+	return x.keptIn(v, owner, nil)
+}
+
+// keptIn: some use of v, a variable of owner, keeps the address it holds
+// where it may outlive the use. The ones stays tells of are left out: a
+// use, the address of a part (addressOf) or a function literal that reads
+// v, at the top of the stack.
+func (x *extractor) keptIn(v *types.Var, owner funcDecl, stays func(stack []ast.Node) bool) bool {
 	info := owner.p.info
 	kept := false
 	litStays := map[*ast.FuncLit]bool{}
@@ -527,12 +535,12 @@ func (x *extractor) paramKeepsDirectly(v *types.Var, owner funcDecl) bool {
 		uses := false
 		if id, ok := e.(*ast.Ident); ok && info.Uses[id] == v {
 			uses = true
-			if !x.addressStays(info, stack, v) {
+			if !(stays != nil && stays(stack)) && !x.addressStays(info, stack, v) {
 				kept = true
 			}
 		} else if root, method := addressOf(info, e); root == v {
 			uses = true
-			if !x.addressUseStays(info, stack, method) {
+			if !(stays != nil && stays(stack)) && !x.addressUseStays(info, stack, method) {
 				kept = true
 			}
 		}
@@ -545,12 +553,12 @@ func (x *extractor) paramKeepsDirectly(v *types.Var, owner funcDecl) bool {
 			if !ok {
 				continue
 			}
-			stays, seen := litStays[lit]
+			lent, seen := litStays[lit]
 			if !seen {
-				stays = x.addressStays(info, stack[:j+1], nil)
-				litStays[lit] = stays
+				lent = stays != nil && stays(stack[:j+1]) || x.addressStays(info, stack[:j+1], nil)
+				litStays[lit] = lent
 			}
-			if !stays {
+			if !lent {
 				kept = true
 				break
 			}

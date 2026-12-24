@@ -16,7 +16,9 @@ import (
 
 // findShared marks the project's interfaces that a value of some package
 // variable's type may hold: the variable itself, or an element, key, field
-// or pointee of it, however deep.
+// or pointee of it, however deep. So are the ones a value may hold that a
+// function gives back while something else holds it (findKeptResults), and
+// the ones that may hold it.
 func (x *extractor) findShared() {
 	x.shared = map[*types.TypeName]bool{}
 	seen := map[types.Type]bool{}
@@ -58,6 +60,27 @@ func (x *extractor) findShared() {
 		for _, name := range scope.Names() {
 			if v, ok := scope.Lookup(name).(*types.Var); ok {
 				visit(v.Type())
+			}
+		}
+	}
+	if len(x.keptTypes) == 0 {
+		return
+	}
+	for t := range x.keptTypes {
+		visit(t.Type())
+	}
+	for obj := range x.declFile {
+		name, ok := obj.(*types.TypeName)
+		if !ok {
+			continue
+		}
+		iface, ok := name.Type().Underlying().(*types.Interface)
+		if !ok || iface.NumMethods() == 0 {
+			continue
+		}
+		for _, fn := range x.implementers(name, iface.Method(0)) {
+			if x.keptTypes[receiverType(fn)] {
+				x.shared[name] = true
 			}
 		}
 	}
@@ -116,7 +139,7 @@ func (x *extractor) neverNil(e ast.Expr, info *types.Info) bool {
 		}
 		if fn := calleeOf(call, info); fn != nil {
 			if owner, ok := x.declOf[fn.Origin()]; ok {
-				if x.returnsFresh(owner.p, owner.d, fn.Origin().Type().(*types.Signature)) {
+				if _, made := x.returnsNew(owner.p, owner.d, fn.Origin().Type().(*types.Signature)); made {
 					return true
 				}
 			}

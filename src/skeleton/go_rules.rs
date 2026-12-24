@@ -46,6 +46,10 @@
 //!   and borrows it for each use. The variable's cell keeps one `Rc` of
 //!   the whole value. An interface the rules cannot write is an enum the
 //!   model writes, named in the cell all the same.
+//! - A function that gives back a pointer it put somewhere else too (issue
+//!   #245, the frontend's `returns_kept`) returns a `go::Ptr<T>`, not a
+//!   `T`; `T`, the interfaces in it and the ones it implements are held as
+//!   if a package variable were a `*T`.
 //! - A constant with a literal value is written by the rules; `var ErrX =
 //!   errors.New("...")` is a function returning the runtime's sentinel,
 //!   the same value every time, so `errors.Is` finds it; any other
@@ -131,10 +135,13 @@ struct Gen<'p> {
     impls: BTreeMap<Key, Vec<Key>>,
     /// The types that implement a shared interface.
     in_shared: BTreeSet<Key>,
+    /// The types a function gives back a pointer to while something else
+    /// holds it too (`returns_kept` of the IR, issue #245).
+    kept: BTreeSet<Key>,
     /// The types whose methods' receivers follow what the method does:
-    /// those, and the ones that hold a shared interface's values and are a
-    /// package variable themselves (`var commands = &Registry{..}`,
-    /// [`Gen::find_registries`]).
+    /// the ones of `in_shared`, and the ones that hold a shared interface's
+    /// values and are a package variable themselves (`var commands =
+    /// &Registry{..}`, [`Gen::find_registries`]) or in `kept`.
     by_effect: BTreeSet<Key>,
     /// The types of [`Gen::by_effect`] whose methods may be called again
     /// while one runs that reads or writes the value
@@ -451,6 +458,7 @@ impl<'p> Gen<'p> {
             model_methods: BTreeMap::new(),
             impls: BTreeMap::new(),
             in_shared: BTreeSet::new(),
+            kept: BTreeSet::new(),
             by_effect: BTreeSet::new(),
             lent: BTreeSet::new(),
             crowded: BTreeSet::new(),
@@ -708,6 +716,14 @@ impl<'p> Gen<'p> {
         let one = |t: &Type| -> Result<String, String> {
             match t {
                 Type::GoPointer { target } if f.returns_fresh => self.value_ty(target, here),
+                Type::GoPointer { target } if f.returns_kept => self
+                    .value_ty(target, here)
+                    .map(|ty| format!("go::Ptr<{ty}>"))
+                    .map_err(|why| {
+                        format!(
+                            "돌려주는 포인터를 다른 곳도 가지고 있어 `go::Ptr`로 함께 씁니다({why})"
+                        )
+                    }),
                 Type::GoPointer { .. } => {
                     Err("포인터를 돌려주는 함수: 소유권을 모델이 정합니다".into())
                 }
@@ -790,9 +806,10 @@ impl<'p> Gen<'p> {
         Ok(format!("{vis}fn {rust}({}){ret}", params.join(", ")))
     }
 
-    /// A pointer parameter to a type that implements a shared interface,
-    /// when the function gives the pointer on (`registry[name] = h`) or may
-    /// have a method called on the value it points at: the pointer itself,
+    /// A pointer parameter to a type that implements a shared interface or
+    /// is in [`Gen::kept`], when the function gives the pointer on
+    /// (`registry[name] = h`) or may have a method called on the value it
+    /// points at while it runs (see [`Gen::lent`]): the pointer itself,
     /// for a reference to the value would give on a copy of it, or stay
     /// borrowed over the call.
     fn handle_ty(&self, f: &ir::Function, p: &Param, here: &str) -> Option<String> {
@@ -803,8 +820,8 @@ impl<'p> Gen<'p> {
             return None;
         };
         let key = (file.clone(), name.clone());
-        let handle =
-            p.owned && self.in_shared.contains(&key) || f.reentrant && self.lent.contains(&key);
+        let handle = p.owned && (self.in_shared.contains(&key) || self.kept.contains(&key))
+            || f.reentrant && self.lent.contains(&key);
         (handle && !p.null_checked)
             .then(|| self.value_ty(target, here).ok())
             .flatten()
@@ -833,10 +850,45 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// Fills [`Gen::kept`].
+    fn find_kept(&mut self) {
+        for module in &self.program.modules {
+            for item in &module.items {
+                let methods = Self::methods_of(item).iter().map(|m| &m.function);
+                let function = match item {
+                    Item::Function(f) => Some(f),
+                    _ => None,
+                };
+                for f in function.into_iter().chain(methods) {
+                    let result = match &f.returns {
+                        Type::Tuple { elements } => elements.first(),
+                        ty => Some(ty),
+                    };
+                    if f.returns_kept
+                        && let Some(Type::GoPointer { target }) = result
+                        && let Type::Named { name, file, .. } = target.as_ref()
+                    {
+                        self.kept.insert((file.clone(), name.clone()));
+                    }
+                }
+            }
+        }
+    }
+
     /// The types with shared interfaces' values in them that a package
-    /// variable is, and whether by a pointer only.
+    /// variable is, and whether by a pointer only. A type of [`Gen::kept`]
+    /// is one behind a pointer.
     fn find_registries(&self) -> BTreeMap<Key, bool> {
-        let mut found = BTreeMap::new();
+        let mut found: BTreeMap<Key, bool> = self
+            .kept
+            .iter()
+            .filter(|key| {
+                let info = self.types.get(*key);
+                self.holders.contains(*key)
+                    && info.is_some_and(|i| matches!(i.kind, Kind::Struct | Kind::Defined(_)))
+            })
+            .map(|key| (key.clone(), true))
+            .collect();
         for module in &self.program.modules {
             for item in &module.items {
                 let Item::Const(c) = item else { continue };
@@ -1301,6 +1353,7 @@ impl<'p> Gen<'p> {
                 self.crowded.insert(key.clone());
             }
         }
+        self.find_kept();
         let registries = self.find_registries();
         self.by_effect = self.in_shared.clone();
         self.by_effect.extend(registries.keys().cloned());
@@ -1680,15 +1733,25 @@ impl Gen<'_> {
         }
     }
 
+    /// What holds the values of shared interfaces, for the model.
+    fn holders_text(&self) -> &'static str {
+        if self.kept.is_empty() {
+            "Package variables"
+        } else {
+            "Package variables or what a returned pointer points at"
+        }
+    }
+
     /// What the model is told about a type of [`Gen::name_models`] it
     /// writes, after the line that names it.
     fn named_model(&self, rust: &str, item: &Item) -> String {
+        let holders = self.holders_text();
         match item {
             Item::Interface(_) => format!(
-                "// Package variables hold its values: write it as a `pub enum {rust}` that derives\n// `Clone`, a variant for each type that implements the interface, and the interface's\n// methods in `impl {rust}`. A copied Go interface value is the same value: a variant for\n// a pointer (`&T{{..}}`) holds a `go::Ptr<T>`, whose clones share it.\n"
+                "// {holders} hold its values: write it as a `pub enum {rust}` that derives\n// `Clone`, a variant for each type that implements the interface, and the interface's\n// methods in `impl {rust}`. A copied Go interface value is the same value: a variant for\n// a pointer (`&T{{..}}`) holds a `go::Ptr<T>`, whose clones share it.\n"
             ),
             _ => format!(
-                "// Package variables hold its values: write it as `pub struct {rust}` with `pub` fields,\n// deriving `Clone`.\n"
+                "// {holders} hold its values: write it as `pub struct {rust}` with `pub` fields,\n// deriving `Clone`.\n"
             ),
         }
     }
@@ -1864,9 +1927,10 @@ impl Gen<'_> {
             escape_controls(&i.name)
         );
         if self.types[key].shared {
+            let holders = self.holders_text();
             let _ = write!(
                 out.header,
-                "/// Package variables hold its values. A value of it is an `Rc<dyn {rust}>`, whose clones\n/// are the same value, as in Go: `Rc::new(T {{ .. }})` for a Go `T{{..}}`,\n/// `Rc::new(go::Ptr::new(T {{ .. }}))` for a Go `&T{{..}}` and for a `T` with no\n/// `impl {rust} for T` below (a method of it changes what its copies share). Clone it out\n/// of a map or a `_STATE` before calling a method, which may read or change the same\n/// variable. The rules implement it for the types they declare.\n"
+                "/// {holders} hold its values. A value of it is an `Rc<dyn {rust}>`, whose clones\n/// are the same value, as in Go: `Rc::new(T {{ .. }})` for a Go `T{{..}}`,\n/// `Rc::new(go::Ptr::new(T {{ .. }}))` for a Go `&T{{..}}` and for a `T` with no\n/// `impl {rust} for T` below (a method of it changes what its copies share). Clone it out\n/// of a map or a `_STATE` before calling a method, which may read or change the same\n/// variable. The rules implement it for the types they declare.\n"
             );
             for name in self.model_impls.get(key).into_iter().flatten() {
                 let _ = writeln!(

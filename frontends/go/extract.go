@@ -97,6 +97,19 @@ type extractor struct {
 	keepers  map[*types.TypeName]keeper
 	changing map[*types.TypeName]bool
 	sharing  map[*ast.ValueSpec]bool
+	// keptResults are the functions that give back a new value which
+	// something else holds by then, and keptTypes the project's types of
+	// those values (findKeptResults).
+	keptResults map[*types.Func]bool
+	keptTypes   map[*types.TypeName]bool
+	givesBack   map[*types.Var]bool
+	flagsPart   map[*types.Var]bool
+	// funcValues are the types of the functions that a function value may
+	// be, unknownValue that there are some whose type is not in it, and
+	// litOwner the literal a parameter is of (indexValues).
+	funcValues   []*types.Signature
+	unknownValue bool
+	litOwner     map[*types.Var]funcDecl
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -136,6 +149,7 @@ func extract(src, goroot string) (*Program, error) {
 			}
 		}
 	}
+	x.findKeptResults()
 	x.findShared()
 	x.analyzeReceivers()
 	x.initRank = initRanks(m)
@@ -374,7 +388,9 @@ func (x *extractor) function(p *pkg, f *file, d *ast.FuncDecl, obj *types.Func) 
 	}
 	fn.Params = x.params(sig)
 	fn.Returns = x.results(sig.Results())
-	fn.ReturnsFresh = x.returnsFresh(p, d, sig)
+	_, made := x.returnsNew(p, d, sig)
+	fn.ReturnsKept = made && x.keptResults[obj]
+	fn.ReturnsFresh = made && !fn.ReturnsKept
 	fn.MayBeNil = x.mayBeNil(p, d, sig)
 	fn.Reentrant = x.reentrant[obj]
 	return fn

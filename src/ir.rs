@@ -410,6 +410,11 @@ pub struct Function {
     /// next to an error), so the caller owns the value and `*T` is `T`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub returns_fresh: bool,
+    /// Go: the function gives back a pointer to a value it made, which it
+    /// put somewhere else too (`a.Add("help", &help{app: a}); return a`):
+    /// both are one value (issue #245). Not [`Function::returns_fresh`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_kept: bool,
     /// Go: the function returns a value of a [`Interface::shared`]
     /// interface with no error beside it, and some return may give nil
     /// (`h := registry[name]; return h`), which a handle cannot say
