@@ -907,6 +907,7 @@ pub struct CaseRun {
 /// needs to see of the failing ones.
 fn run_cases(sample: &Sample, binary: &RustBinary) -> Vec<CaseRun> {
     let argv = [binary.path.clone().into_os_string()];
+    let jail = binary.jail.clone().named(&sample.name);
     sample
         .cases
         .iter()
@@ -925,7 +926,7 @@ fn run_cases(sample: &Sample, binary: &RustBinary) -> Vec<CaseRun> {
                     return run;
                 }
             };
-            match exec::run_case(&argv, case, &binary.jail) {
+            match exec::run_case(&argv, case, &jail) {
                 Ok((observed, time)) => {
                     run.time = Some(time);
                     let mismatches = outcome::compare(&expected, &observed, case.stderr);

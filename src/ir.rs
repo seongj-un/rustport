@@ -48,7 +48,8 @@ pub struct Program {
     pub notes: Vec<String>,
     /// Python: the file the program starts from (its `main_guard` runs),
     /// set by `convert` from the sample's `[original] run` (or the only
-    /// module with a `main_guard`); the frontend leaves it out. C and Go:
+    /// module with a `main_guard`); the frontend leaves it out. TypeScript:
+    /// the file `run` gives `node`, set the same way. C and Go:
     /// the file that defines `main` (Go: of the root `package main`), set
     /// by the frontend.
     #[serde(default, skip_serializing_if = "Option::is_none")]

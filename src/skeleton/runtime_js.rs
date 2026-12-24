@@ -1965,11 +1965,20 @@ impl std::fmt::Display for JsError {
 
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
+// The entry file's name. Not public: the prompt shows the public items only.
+static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+// `src/main.rs` calls it first when the entry file is not `main.ts`.
+pub(crate) fn set_script(name: &str) {
+    let _ = SCRIPT.set(name.to_string());
+}
+
 /// `process.argv`: `["node", "<script>", ...arguments]`, so `.slice(2)` is
 /// the arguments as in Node. Arguments that are not UTF-8 are converted
 /// lossily.
 pub fn argv() -> Vec<String> {
-    let mut all = vec!["node".to_string(), "main".to_string()];
+    let script = SCRIPT.get().map_or("main.ts", String::as_str);
+    let mut all = vec!["node".to_string(), script.to_string()];
     all.extend(
         std::env::args_os()
             .skip(1)
@@ -2146,6 +2155,13 @@ pub fn exists(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argv_names_the_entry_file_after_node() {
+        assert_eq!(argv()[..2], ["node", "main.ts"]);
+        set_script("todo.ts");
+        assert_eq!(argv()[..2], ["node", "todo.ts"]);
+    }
 
     /// Number keys compare as `Map`'s SameValueZero and keep insertion
     /// order: `-0` is `+0`, `NaN` is one key, integers past 2^53 stay
