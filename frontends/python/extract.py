@@ -892,6 +892,21 @@ FRESH_METHODS = {
 }
 IMMUTABLE_HINTS = {"str", "int", "float", "bool", "bytes", "tuple", "frozenset", "None"}
 
+# `xs += ys` changes a value of these types for every name that it has
+# (issue #292), and gives `xs` another value for the types after them.
+IN_PLACE_OPERATORS = (ast.Add, ast.Sub, ast.Mult, ast.BitOr, ast.BitAnd, ast.BitXor)
+CHANGED_IN_PLACE = {
+    "list", "List", "set", "dict", "Dict", "deque", "Deque", "bytearray", "Counter", "defaultdict", "DefaultDict",
+    "OrderedDict", "MutableSequence", "MutableSet", "MutableMapping", "ndarray", "DataFrame", "Series",
+}
+REPLACED_BY_OPERATORS = IMMUTABLE_HINTS | {
+    "Tuple", "FrozenSet", "complex", "range", "Decimal", "Fraction", "date", "datetime", "time", "timedelta", "Path",
+}
+IN_PLACE_KINDS = {"array", "set", "map", "counter", "default_dict"}
+REPLACED_KINDS = {
+    "int", "float", "num", "string", "boolean", "null", "void", "tuple", "literal", "regexp", "function", "runtime", "named",
+}
+
 # Annotation names of typing and the standard modules, to IR types.
 RUNTIME_TYPES = {
     ("typing", "TextIO"): "typing.TextIO",
@@ -2860,6 +2875,8 @@ class Unit:
         self.const_calls = {}
         self.consts_mutated = set()
         self.arg_uses = []
+        # `xs += ys` on a name whose value something else may hold too.
+        self.in_place = []
         self.raises = {}
         # Of the code that runs with the unit, and of the lambdas and
         # functions inside it, which may run later or never.
@@ -2867,6 +2884,15 @@ class Unit:
         self.later = Timing()
         # Of a module value: the project function whose result it is.
         self.gives = None
+
+    def changes(self, who):
+        """`who` (`Analyzer.value`) gets another content here."""
+        if who == "self":
+            self.mutates_self = True
+        elif isinstance(who, str):
+            self.mutated_params.add(who)
+        else:
+            self.consts_mutated.add(who)
 
 
 class Extractor:
@@ -4809,6 +4835,30 @@ class Extractor:
         units = self.program.units
         return unit.timing.raises or any(units[key].raises for key in unit.timing.calls if key in units)
 
+    def settle_in_place(self, aliases, last=False):
+        """Issue #292: decides for each `xs += ys` whether it changes the
+        value `xs` holds; True when one more does. The types that the hints
+        leave open come from the run, so this is asked before and after
+        them; what stays open is noted at the `last` time."""
+        settled = False
+        for unit in [*self.program.units.values(), *self.program.module_units]:
+            left = []
+            for who, node, changes in unit.in_place:
+                what = changes(aliases)
+                if what:
+                    unit.changes(who)
+                    settled = True
+                elif what is None:
+                    left.append((who, node, changes))
+            unit.in_place = left
+            if last:
+                for who, node, _ in left:
+                    self.program.notes.append(
+                        f"{unit.rel}: {unit.qualname or '최상위'}: {node.target.id}의 타입을 몰라 {node.lineno}줄의 대입 연산자가 "
+                        f"{'부른 쪽의' if isinstance(who, str) and who != 'self' else '객체나 모듈의'} 값을 바꾸는지 정하지 못합니다"
+                    )
+        return settled
+
     def fixpoints(self):
         program = self.program
         units = program.units
@@ -4905,6 +4955,103 @@ def caught(program, exc, handlers):
     return False
 
 
+def says_in_place(node):
+    """Whether `+=` changes a value of the type that a hint, or a type name
+    of the run, writes: None when it does not say."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            node = ast.parse(node.value, mode="eval").body
+        except (SyntaxError, ValueError):
+            return None
+    if isinstance(node, ast.BinOp):
+        parts = [node.left, node.right]
+    elif isinstance(node, ast.Constant):
+        return False if node.value is None else None
+    else:
+        head = node.value if isinstance(node, ast.Subscript) else node
+        name = head.attr if isinstance(head, ast.Attribute) else head.id if isinstance(head, ast.Name) else None
+        if name not in ("Optional", "Union", "Annotated", "Final", "ClassVar"):
+            return True if name in CHANGED_IN_PLACE else False if name in REPLACED_BY_OPERATORS else None
+        inner = node.slice if isinstance(node, ast.Subscript) else None
+        parts = inner.elts if isinstance(inner, ast.Tuple) else [inner]
+        parts = parts[:1] if name == "Annotated" else parts
+    said = [says_in_place(part) for part in parts]
+    return True if True in said else None if None in said else False
+
+
+def kind_in_place(ty):
+    """`says_in_place` of an IR type."""
+    kind = ty.get("kind") if ty is not None else None
+    if kind == "other":
+        return says_in_place(ast.Constant(ty["text"]))
+    if kind == "union":
+        said = [kind_in_place(part) for part in ty["types"]]
+        return True if True in said else None if None in said else False
+    return True if kind in IN_PLACE_KINDS else False if kind in REPLACED_KINDS else None
+
+
+# The kind of what a built-in function gives, for the right side of `+=`.
+BUILTIN_KINDS = {
+    "str": "string", "repr": "string", "input": "string", "format": "string", "chr": "string",
+    "int": "int", "len": "int", "ord": "int", "float": "float", "bool": "boolean",
+    "set": "set", "dict": "map", "range": "array", "zip": "array", "map": "array", "filter": "array",
+    "tuple": "tuple", "frozenset": "tuple",
+}
+
+
+def without_none(ty, aliases):
+    """A type without the `None` of `X | None`, through project aliases."""
+    if ty is None or is_unknown(ty):
+        return None
+    ty = unalias(ty, aliases)
+    if ty.get("kind") == "union":
+        parts = [part for part in ty["types"] if part.get("kind") != "null"]
+        return unalias(parts[0], aliases) if len(parts) == 1 else ty
+    return ty
+
+
+def step_type(program, ty, what, name):
+    """The type one step from a value of type `ty`: a field, `x[i]`, what a
+    loop gives, a part of a tuple, what a method or built-in returns."""
+    kind = ty.get("kind") if ty is not None else None
+    if what == "call" and name in FRESH_METHODS:
+        # `split` and `rsplit` of a text, or of bytes.
+        return {"kind": "array" if "split" in name else "string"}
+    if kind is None:
+        return None
+    if what == "field":
+        seen = set()
+        while ty is not None and ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) not in seen:
+            seen.add((ty.get("file"), ty.get("name")))
+            item = program.classes.get((ty.get("file"), ty.get("name"))) or {}
+            for field in item.get("fields", []):
+                if field["name"] == name:
+                    return field["ty"]
+            ty = item.get("extends")
+        return None
+    pairs = kind in ("map", "default_dict", "counter")
+    each = ty.get("key") if pairs else ty.get("element") if "element" in ty else {"kind": "string"} if kind == "string" else None
+    value = ty.get("value") if pairs else each
+    if what in ("item", "part") or what == "at":
+        if kind == "tuple":
+            parts = ty["elements"]
+            if what == "part":
+                return parts[name] if name < len(parts) else None
+            return parts[0] if parts and all(part == parts[0] for part in parts) else None
+        return value if what == "at" else each
+    if what == "enumerate":
+        return {"kind": "array", "element": {"kind": "tuple", "elements": [{"kind": "int"}, each or dict(UNKNOWN)]}}
+    if what in ("reversed", "sorted", "list", "iter") or what == "call" and name == "keys":
+        return {"kind": "array", "element": each or dict(UNKNOWN)}
+    if name in ("get", "setdefault", "pop", "popleft"):
+        return value
+    if name == "values":
+        return {"kind": "array", "element": value or dict(UNKNOWN)}
+    if name == "items" and pairs:
+        return {"kind": "array", "element": {"kind": "tuple", "elements": [each, value]}}
+    return ty if name == "copy" else None
+
+
 class Analyzer:
     """One unit's raise sites and mutation facts."""
 
@@ -4913,6 +5060,10 @@ class Analyzer:
         self.scope = scope
         self.unit = unit
         self.aliases = {}
+        # Where the value of each name bound here comes from (`source`).
+        self.sources = {}
+        # Those whose value is a new list of the items of another.
+        self.slices = set()
         node = unit.node
         self.self_name = None
         if unit.cls is not None and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -4925,6 +5076,7 @@ class Analyzer:
             a.arg for a in list(node.args.args) + list(node.args.kwonlyargs)
             if a.annotation is not None and ast.unparse(a.annotation).split("[")[0] in IMMUTABLE_HINTS
         } if not isinstance(node, ast.Lambda) else set()
+        self.hints = {a.arg: a.annotation for a in ast.walk(node.args) if isinstance(a, ast.arg) and a.annotation is not None}
         self.locals = self.local_names(node)
         self.reader_vars = self.reader_names(node)
         # Locals whose project class is known: `x = Cls(...)`, `x: Cls`,
@@ -5033,13 +5185,123 @@ class Analyzer:
     def changed(self, v):
         if v is None or v[1]:
             return
-        who = v[0]
-        if who == "self":
-            self.unit.mutates_self = True
-        elif isinstance(who, str):
-            self.unit.mutated_params.add(who)
+        self.unit.changes(v[0])
+
+    def changed_in_place(self, node):
+        """`xs += ys` on a name (issue #292)."""
+        name = node.target.id
+        v = self.value(node.target)
+        if v is None or v[1] or name in self.slices or not isinstance(node.op, IN_PLACE_OPERATORS):
+            return
+        param = None
+        if v[0] == name and name not in self.sources:
+            param = next((p for p in self.unit.fn["params"] if p["name"] == name), None)
+        hint = self.hints.get(name) if param is not None else None
+        held, given = self.source(node.target), self.source(node.value)
+
+        def changes(aliases):
+            what = None
+            if hint is not None:
+                what = says_in_place(hint)
+            elif param is not None and param.get("observed"):
+                seen = {says_in_place(ast.Constant(each)) for each in param["observed"]}
+                what = True if True in seen else None if None in seen else False
+            if what is None:
+                what = kind_in_place(self.type_at(held, aliases))
+            other = self.type_at(given, aliases)
+            if isinstance(node.value, ast.Tuple):
+                # The types do not tell `tuple[int, ...]` from a list.
+                return what if param is not None or what is False else None
+            if what is None and not isinstance(node.op, ast.Mult):
+                what = kind_in_place(other)
+            return what
+
+        self.unit.in_place.append((v[0], node, changes))
+
+    def is_slice(self, e):
+        """`x[1:]`, or a name for one: a new list of the items of `x`."""
+        return isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Slice) or isinstance(e, ast.Name) and e.id in self.slices
+
+    def source(self, e):
+        """Where the value of `e` comes from: a type or an expression that
+        `type_of` knows, and the steps from there. Read by `type_at` when
+        all types are in."""
+        steps = []
+        root = None
+        while root is None:
+            if isinstance(e, ast.Name):
+                known = self.sources.get(e.id)
+                if known is None:
+                    root = e
+                else:
+                    return known[0], known[1] + steps[::-1]
+            elif isinstance(e, ast.Attribute):
+                if isinstance(e.value, ast.Name) and (e.value.id == self.self_name or self.scope.dotted(e)):
+                    root = e
+                else:
+                    steps.append(("field", e.attr))
+                    e = e.value
+            elif isinstance(e, ast.Subscript):
+                if not isinstance(e.slice, ast.Slice):
+                    steps.append(("at", None))
+                e = e.value
+            elif isinstance(e, ast.BinOp):
+                e = e.right if isinstance(e.op, ast.Mult) and isinstance(e.left, ast.Constant) else e.left
+            elif isinstance(e, ast.IfExp):
+                e = e.body
+            elif isinstance(e, ast.BoolOp):
+                e = e.values[-1]
+            elif isinstance(e, ast.Call):
+                func = e.func
+                callee = self.callee(e)
+                if callee is not None or isinstance(func, ast.Name):
+                    found = ("project", *callee) if callee is not None else self.scope.dotted(func)
+                    if found[0] == "builtin" and found[2] in ("enumerate", "reversed", "sorted", "list", "iter") and e.args:
+                        steps.append((found[2], None))
+                        e = e.args[0]
+                    else:
+                        root = found
+                elif isinstance(func, ast.Attribute):
+                    steps.append(("call", func.attr))
+                    e = func.value
+                else:
+                    root = UNKNOWN
+            else:
+                made = self.container_made(e)
+                if isinstance(e, (ast.Set, ast.SetComp)):
+                    made = {"kind": "set", "element": dict(UNKNOWN)}
+                elif isinstance(e, ast.JoinedStr):
+                    made = {"kind": "string"}
+                elif isinstance(e, ast.Tuple):
+                    made = {"kind": "tuple", "elements": []}
+                elif isinstance(e, ast.Constant):
+                    made = {str: {"kind": "string"}, bytes: {"kind": "string"}, type(None): {"kind": "null"}}.get(type(e.value), {"kind": "int"})
+                elif isinstance(e, ast.UnaryOp):
+                    made = {"kind": "int"}
+                root = made or UNKNOWN
+        return root, steps[::-1]
+
+    def type_at(self, source, aliases):
+        """The IR type at the end of a `source`, None when not known."""
+        root, steps = source
+        if isinstance(root, tuple):
+            unit = self.program.units.get(root[1:]) if root[0] == "project" else None
+            if unit is not None:
+                ty = unit.fn["returns"] if not root[2].endswith(".__init__") else {"kind": "named"}
+            else:
+                name = root[2] if root[0] == "builtin" else None
+                ty = {"kind": BUILTIN_KINDS[name]} if name in BUILTIN_KINDS else None
+        elif isinstance(root, ast.AST):
+            ty = self.type_of(root)
+            if ty is None and isinstance(root, ast.Attribute):
+                found = self.scope.dotted(root)
+                const = self.program.consts.get(found[1:]) if found and found[0] == "project" else None
+                ty = const.get("ty") if const else None
         else:
-            self.unit.consts_mutated.add(who)
+            ty = root
+        for what, name in steps:
+            ty = step_type(self.program, without_none(ty, aliases), what, name)
+        return without_none(ty, aliases)
 
     def changed_at(self, target):
         if isinstance(target, (ast.Attribute, ast.Subscript)):
@@ -5047,6 +5309,17 @@ class Analyzer:
         elif isinstance(target, (ast.Tuple, ast.List)):
             for t in target.elts:
                 self.changed_at(t)
+
+    def bind_source(self, target, source):
+        """Where the values that `target` binds come from."""
+        if isinstance(target, ast.Name):
+            self.sources[target.id] = source
+            self.slices.discard(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for i, t in enumerate(target.elts):
+                self.bind_source(t, (source[0], source[1] + [("part", i)]))
+        elif isinstance(target, ast.Starred):
+            self.bind_source(target.value, ({"kind": "array", "element": dict(UNKNOWN)}, []))
 
     def bind(self, target, v):
         if v is None:
@@ -5485,8 +5758,16 @@ class Analyzer:
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for t in targets:
                 self.changed_at(t)
+                if isinstance(node, ast.AugAssign) and isinstance(t, ast.Name):
+                    self.changed_in_place(node)
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    source = self.source(node.value)
+                    if isinstance(node, ast.AnnAssign) and says_in_place(node.annotation) is not None:
+                        source = ({"kind": "array" if says_in_place(node.annotation) else "tuple"}, [])
                     self.bind(t, self.value(node.value))
+                    self.bind_source(t, source)
+                    if isinstance(t, ast.Name) and self.is_slice(node.value):
+                        self.slices.add(t.id)
                 if isinstance(node, (ast.Assign, ast.AnnAssign)):
                     self.note_local(t, node.value, node.annotation if isinstance(node, ast.AnnAssign) else None)
                 if isinstance(t, ast.Name) and t.id not in self.locals:
@@ -5496,7 +5777,9 @@ class Analyzer:
                 self.changed_at(t)
         if isinstance(node, (ast.For, ast.comprehension)):
             iterated = self.value(node.iter)
+            root, steps = self.source(node.iter)
             self.bind(node.target, (iterated[0], False) if iterated else None)
+            self.bind_source(node.target, (root, steps + [("item", None)]))
             # Asked before the target is forgotten (`for d in d.iterdir()`),
             # and a list of paths gives paths (`for log in olds` with
             # `olds: list[Path]`, issue #35).
@@ -5522,6 +5805,7 @@ class Analyzer:
                 self.unit.sites.append((RAISING_ITERATION[kind], f"reading {kind} raises {', '.join(RAISING_ITERATION[kind])} (line {getattr(node, 'lineno', line)})", handlers))
         if isinstance(node, ast.withitem) and node.optional_vars is not None:
             self.bind(node.optional_vars, self.value(node.context_expr))
+            self.bind_source(node.optional_vars, (UNKNOWN, []))
             self.forget_paths(node.optional_vars)
         if isinstance(node, ast.ExceptHandler):
             pass
@@ -6670,6 +6954,7 @@ def main(argv):
                 item["fields"] = [f for f in item["fields"] if f["name"] != pattern["name"]]
     extractor.link_errors()
     extractor.analyze(scopes)
+    extractor.settle_in_place(type_aliases(modules))
     extractor.fixpoints()
     if observed_path is not None:
         try:
@@ -6678,10 +6963,14 @@ def main(argv):
         except (OSError, ValueError) as exc:
             fail(f"cannot read the observed types: {exc}")
         apply_observations(program, Observed(program, data), scopes, modules)
+        if extractor.settle_in_place(type_aliases(modules)):
+            extractor.fixpoints()
     extractor.mark_in_order()
     extractor.keep_together(modules)
     inputs = program.builtin_lines("input")
     # After the observations: they fill the types the hints leave open.
+    if extractor.settle_in_place(type_aliases(modules), last=True):
+        extractor.fixpoints()
     float_sums = FloatSums(program, scopes, type_aliases(modules)).find()
     program.unsupported.sort(key=lambda u: (u["file"], u["line"], u["column"]))
     out = {
