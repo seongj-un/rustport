@@ -20,6 +20,8 @@ use crate::ir::{self, Item, Program, Type};
 use crate::text::escape_controls;
 
 mod circles;
+mod refused;
+mod unused;
 #[cfg(test)]
 pub(super) use circles::OWNED_NOTE;
 
@@ -335,10 +337,7 @@ fn generics(params: &[String]) -> String {
 
 pub struct Types<'p> {
     program: &'p Program,
-    /// Every item by (file, name), the first of a name as
-    /// [`Program::item`] finds it: that one reads a module's items from
-    /// the start, and the rules look an item up once per declaration.
-    /// With the file once more, as the program holds it.
+    /// [`Program::items_by_name`].
     items: BTreeMap<(&'p str, &'p str), (&'p str, &'p Item)>,
     /// Where the chain of aliases an alias starts ends, by (file, name):
     /// filled by [`Pass::alias_end`], one walk for a whole chain.
@@ -365,6 +364,9 @@ pub struct Types<'p> {
     anon: BTreeMap<(String, String), RTy>,
     /// What they and the refused ones took of [`UNNAMED_BYTES`].
     unnamed_bytes: usize,
+    /// A refused declaration named an unnamed type of its own first
+    /// ([`Types::refused_to_take_back`]).
+    left_behind: bool,
     /// Error classes: (module, Rust name), in program order.
     pub error_classes: Vec<(String, String)>,
     /// Fields of every class struct, for constructors written by rules.
@@ -372,6 +374,10 @@ pub struct Types<'p> {
     /// Python classes that extend a runtime class: (module, Rust name) to
     /// the runtime type in their `base` field.
     pub runtime_bases: BTreeMap<(String, String), RTy>,
+    /// The structs with type parameters no field uses: (module, Rust name)
+    /// to the name of the `PhantomData` field for them
+    /// ([`Types::close_unused_params`]).
+    pub phantoms: BTreeMap<(String, String), String>,
     /// Python: the type parameters used as keys ([`keyed_params`]).
     keyed: BTreeSet<TypeParamOf<'p>>,
     /// The type parameters whose Rust name is another one, by (Rust
@@ -603,17 +609,9 @@ enum Wanted<'c> {
 
 impl<'p> Types<'p> {
     pub fn new(program: &'p Program, modules: BTreeMap<String, String>) -> Types<'p> {
-        let mut items = BTreeMap::new();
-        for module in &program.modules {
-            for item in &module.items {
-                items
-                    .entry((module.file.as_str(), item.name()))
-                    .or_insert((module.file.as_str(), item));
-            }
-        }
         let mut types = Types {
             program,
-            items,
+            items: program.items_by_name(),
             alias_ends: BTreeMap::new(),
             of_themselves: circles::aliases_of_themselves(program),
             python: program.lang == "python",
@@ -624,9 +622,11 @@ impl<'p> Types<'p> {
             taken: BTreeSet::new(),
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
+            left_behind: false,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
+            phantoms: BTreeMap::new(),
             keyed: BTreeSet::new(),
             param_names: BTreeMap::new(),
             boxed: Vec::new(),
@@ -638,7 +638,7 @@ impl<'p> Types<'p> {
         for module in &program.modules {
             let rust_mod = types.modules[&module.file].clone();
             for item in &module.items {
-                if matches!(item, Item::Function(_) | Item::Const(_)) {
+                if !item.is_type() {
                     continue;
                 }
                 let name = types.claim(&rust_mod, names::pascal(item.name()));
@@ -684,9 +684,9 @@ impl<'p> Types<'p> {
             .collect();
         for (module, names) in params {
             for &name in &names {
-                // Not a name: the text of an expression, which stays as it
-                // is and stops at the check of the crate.
-                if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                // Not a name: the text of an expression, whose type is
+                // refused.
+                if !names::is_word(name) {
                     continue;
                 }
                 let mut rust = name.to_string();
@@ -745,21 +745,29 @@ impl<'p> Types<'p> {
             .collect()
     }
 
-    /// Declares every interface, class and alias (in program order), then
-    /// puts a `Box` where one would hold itself by value
-    /// ([`Types::close_circles`]).
+    /// Declares every interface, class and alias (in program order), again
+    /// without the refused ones when one of them left something behind
+    /// ([`Types::refused_to_take_back`]), with a use for every type
+    /// parameter ([`Types::close_unused_params`]), then puts a `Box` where
+    /// one would hold itself by value ([`Types::close_circles`]).
     pub fn declare_all(&mut self) {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
             for item in &module.items {
-                let key = (module.file.clone(), item.name().to_string());
-                if self.declared.contains_key(&key) {
-                    ordered.push(key);
+                if item.is_type() {
+                    ordered.push((module.file.clone(), item.name().to_string()));
                 }
             }
         }
-        for key in ordered {
-            let _ = self.resolve(&key.0, &key.1);
+        loop {
+            for key in &ordered {
+                let _ = self.resolve(&key.0, &key.1);
+            }
+            let unused = self.close_unused_params();
+            let Some(refused) = self.refused_to_take_back(unused) else {
+                break;
+            };
+            self.start_over(refused);
         }
         self.close_circles();
     }
@@ -828,6 +836,9 @@ struct Pass<'t, 'p, 'c> {
     /// declaration of a named item in progress, the innermost last. See
     /// [`Pass::unnamed`].
     unnamed: RefCell<Vec<BTreeMap<String, String>>>,
+    /// Per map of `unnamed`, whether a name was claimed for an unnamed
+    /// type there.
+    named_one: RefCell<Vec<bool>>,
 }
 
 impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
@@ -838,6 +849,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             wanted: RefCell::new(None),
             found: RefCell::new(None),
             unnamed: RefCell::new(vec![BTreeMap::new()]),
+            named_one: RefCell::new(vec![false]),
         }
     }
 
@@ -940,19 +952,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     /// went only through what the type is made of, and the second is
     /// read as the first was: it gets to a third, unless a field off
     /// that way stops it before. The caller refuses it like a field of a
-    /// type the rules cannot move: nothing is named or written for the
-    /// second, and what the first wrote and named until here stays.
-    ///
-    /// The rules before issue #91 went on until the stack ran out, or
-    /// until such a field did stop a later round. A field stops a later
-    /// round and not the first when the first took it from a struct
-    /// written earlier under the same name, while a declaration that the
-    /// struct holds was still being read, and that declaration has been
-    /// refused since: the later round reads the field anew under its
-    /// longer name. The declaration with the type that holds itself was
-    /// refused then too, for that field's reason, and what the further
-    /// rounds had written and named stayed in the header
-    /// (`docs/convert.md` has what that changes for a program).
+    /// type the rules cannot move, and the declaration with it, which then
+    /// leaves nothing behind ([`Types::refused_to_take_back`]).
     fn unnamed(&self, parts: &str) -> Option<String> {
         self.unnamed
             .borrow()
@@ -969,6 +970,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             Some(name) => begun.insert(parts.to_string(), name.to_string()),
             None => begun.remove(parts),
         };
+    }
+
+    /// The name of the unnamed type at the place `hint`.
+    fn claim_unnamed(&self, module: &str, hint: &str) -> String {
+        *self.named_one.borrow_mut().last_mut().expect("one per map") = true;
+        self.t().claim(module, names::pascal(hint))
     }
 
     /// Counts the unnamed type made of `parts` at the place `hint` against
@@ -1004,9 +1011,16 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         };
         self.t().declared.get_mut(&key).expect("present").result = Some(Ok(provisional));
         self.unnamed.borrow_mut().push(BTreeMap::new());
+        self.named_one.borrow_mut().push(false);
         let module = declared.module.clone();
         let rust_name = declared.name.clone();
         let (kind, result) = match item {
+            // Its parameters go into the crate as they are read, and
+            // `class A(Generic["a\nb"])` gives the text of any expression.
+            item if !params_are_names(item) => (
+                DeclKind::Struct,
+                Err("Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다".into()),
+            ),
             Item::Interface(i) => {
                 let fields = i
                     .fields
@@ -1041,7 +1055,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
         };
         self.unnamed.borrow_mut().pop();
+        let named_one = self.named_one.borrow_mut().pop() == Some(true);
         let mut types = self.t();
+        types.left_behind |= named_one && result.is_err();
         let entry = types.declared.get_mut(&key).expect("present");
         entry.kind = Some(kind);
         entry.result = Some(result);
@@ -1331,6 +1347,33 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
         }
         Ok(Some(all))
+    }
+
+    /// Whether every value of a TypeScript type is a number: `number`, a
+    /// literal, a union of them (an `enum` too) or an alias of one.
+    fn is_number(&self, ty: &Type) -> bool {
+        let mut parts = vec![ty];
+        let mut seen = BTreeSet::new();
+        let mut found = false;
+        while let Some(part) = parts.pop() {
+            match part {
+                Type::Number => found = true,
+                Type::Literal { value } if value.is_number() => found = true,
+                Type::Union { types } => parts.extend(types),
+                Type::Named { name, file, .. } => match self.item(file, name) {
+                    // An alias met before has been read: `Low | Mid`, where
+                    // `Mid` holds `Low` too.
+                    Some(Item::TypeAlias(alias)) => {
+                        if seen.insert((file, name)) {
+                            parts.push(&alias.ty);
+                        }
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        found
     }
 
     /// The members of a union of object types with a field whose literal
@@ -1889,8 +1932,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             Type::Map { key, value } | Type::Record { key, value } => {
                 // A `Map<number, T>` key is `js::NumKey` (SameValueZero, as
                 // `Map` compares keys); an `f64` has no `Hash`. A `Record`'s
-                // number key is a property name, a string, so it is not.
-                let k = if matches!(ty, Type::Map { .. })
+                // number key (`Record<1 | 2, T>` too) is a property name, a
+                // string.
+                let k = if matches!(ty, Type::Record { .. }) && self.is_number(key) {
+                    RTy::Str
+                } else if matches!(ty, Type::Map { .. })
                     && matches!(**key, Type::Number)
                     && !self.python
                 {
@@ -1972,6 +2018,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     }
                     mapped.push(arg);
                 }
+                if matches!(declared.kind, Some(DeclKind::LiteralEnum(_))) {
+                    mapped.clear();
+                }
                 let args = generics(&mapped.iter().map(RTy::owned).collect::<Vec<_>>());
                 match target {
                     RTy::Named {
@@ -2008,7 +2057,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 hashable: false,
                 stateful: false,
             },
-            Type::Other { text } => return Err(format!("알 수 없는 타입 `{text}`")),
+            Type::Other { text } => {
+                return Err(format!("알 수 없는 타입 `{}`", cut(text, CAUSE)));
+            }
             Type::Int
             | Type::Float
             | Type::Num
@@ -2129,7 +2180,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 return Err(format!("자기 자신을 담는 이름 없는 유니언 {name}"));
             }
             self.count_unnamed(&parts, hint)?;
-            let name = self.t().claim(module, names::pascal(hint));
+            let name = self.claim_unnamed(module, hint);
             self.set_unnamed(&parts, Some(&name));
             let ty = (self.declare_tagged(module, &name, Params::default(), members, file)).await;
             self.set_unnamed(&parts, None);
@@ -2137,8 +2188,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             self.t().anon.insert(key, ty.clone());
             return Ok(ty);
         }
-        let shown: Vec<String> = types.iter().copied().map(describe).collect();
-        Err(format!("유니언 타입 {}", shown.join(" | ")))
+        Err(format!("유니언 타입 {}", members_shown(types)))
     }
 
     async fn anonymous_struct(
@@ -2163,7 +2213,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             return Err(format!("자기 자신을 담는 이름 없는 객체 타입 {name}"));
         }
         self.count_unnamed(&parts, hint)?;
-        let name = self.t().claim(module, names::pascal(hint));
+        let name = self.claim_unnamed(module, hint);
         self.set_unnamed(&parts, Some(&name));
         let ty = (self.declare_struct(module, &name, Params::default(), fields, file)).await;
         self.set_unnamed(&parts, None);
@@ -2171,6 +2221,39 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.t().anon.insert(key, ty.clone());
         Ok(ty)
     }
+}
+
+/// How many bytes of the program's text a reason shows at its end, so that
+/// the cause is whole in what [`on_the_way`] keeps of a long way (issue
+/// #151: of a union with 250 members only the last ones were left, not
+/// that it was a union).
+const CAUSE: usize = 300;
+
+/// `text` up to `most` bytes, then `...`.
+fn cut(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_string();
+    }
+    let mut to = most;
+    while !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    format!("{}...", &text[..to])
+}
+
+/// The members of a union the rules cannot move: the first ones that fit
+/// in [`CAUSE`], and how many more there are.
+fn members_shown(types: &[&Type]) -> String {
+    let mut shown = cut(&describe(types[0]), CAUSE);
+    for (i, ty) in types.iter().enumerate().skip(1) {
+        let member = describe(ty);
+        if shown.len() + " | ".len() + member.len() > CAUSE {
+            return format!("{shown} 외 {}개", types.len() - i);
+        }
+        shown.push_str(" | ");
+        shown.push_str(&member);
+    }
+    shown
 }
 
 /// The type parameters of a class for a reason: the first three and how
@@ -2435,6 +2518,20 @@ fn deref_code(name: &str, (bounded, generics): (&str, &str), field: &str, base: 
 enum EnumValue {
     Str(String),
     Int(i64),
+}
+
+/// Whether every type parameter of `item` is a name, as Rust has them or
+/// one that [`Types::name_params`] changes. The enum of a union of string
+/// literals has no parameters, whatever they are called.
+fn params_are_names(item: &Item) -> bool {
+    let params = match item {
+        Item::Interface(i) => &i.type_params,
+        Item::TypeAlias(a) if string_literals(&a.ty).is_some() => return true,
+        Item::TypeAlias(a) => &a.type_params,
+        Item::Class(c) => &c.type_params,
+        Item::Enum(_) | Item::Function(_) | Item::Const(_) => return true,
+    };
+    params.iter().all(|p| names::is_word(p))
 }
 
 /// The values of an enum's members: literals as written, `auto()` as

@@ -602,8 +602,12 @@ function resolved(identifier) {
 function importedModule(identifier) {
   const symbol = symbolAt(identifier);
   if (!symbol || !(symbol.flags & ts.SymbolFlags.Alias)) return undefined;
-  let decl = symbol.declarations?.[0];
-  while (decl && !ts.isImportDeclaration(decl) && !ts.isImportEqualsDeclaration(decl)) decl = decl.parent;
+  const importOf = (d) => {
+    while (d && !ts.isImportDeclaration(d) && !ts.isImportEqualsDeclaration(d)) d = d.parent;
+    return d;
+  };
+  // Not only the first: a type of the same name may stand before the import.
+  const decl = symbol.declarations?.map(importOf).find((d) => d !== undefined);
   if (!decl) return undefined;
   const spec = ts.isImportDeclaration(decl) ? decl.moduleSpecifier
     : ts.isExternalModuleReference(decl.moduleReference) ? decl.moduleReference.expression : undefined;

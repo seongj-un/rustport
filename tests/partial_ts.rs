@@ -1568,6 +1568,35 @@ export function hidden(cur: number): object { return { cur }; }
     assert_eq!(uses("hidden"), [""; 7]);
 }
 
+/// Review of PR #167: a type of the same name, before the import or after
+/// it, does not hide that a function reads a file.
+#[test]
+fn ts_facts_read_an_import_next_to_a_type_of_its_name() {
+    for text in [
+        "type readFileSync = string;\nimport { readFileSync } from \"node:fs\";\n",
+        "import { readFileSync } from \"node:fs\";\ntype readFileSync = string;\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        let load =
+            "export function load(p: string): string { return readFileSync(p, \"utf8\"); }\n";
+        write(&src.join("lib.ts"), &format!("{text}{load}"));
+        let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        let external: Vec<(&str, &[String])> = facts
+            .facts
+            .functions
+            .iter()
+            .map(|f| (f.id.as_str(), f.external.as_slice()))
+            .collect();
+        assert_eq!(
+            external,
+            [("lib.ts:load", &["fs".to_string()][..])],
+            "{text}"
+        );
+    }
+}
+
 /// What a table holds changes with it: a function reading `API.cache`
 /// reads what `cache.push(1)` changed (PR #132's security review).
 #[test]

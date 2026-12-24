@@ -29,7 +29,7 @@ use crate::fsutil::temp_dir;
 use crate::ir::Program;
 use crate::sample::{self, Sample};
 use crate::sandbox::{self, Isolation, Limits, Policy, Support};
-use crate::text::{show_path, tail_lines};
+use crate::text::{escape_controls, show_path, tail_lines};
 
 /// Time a frontend may take on one project.
 const FRONTEND_TIMEOUT: Duration = Duration::from_secs(300);
@@ -260,7 +260,8 @@ pub struct Observations {
     pub python_path: Option<PathBuf>,
     /// Cases that left a record.
     pub cases: usize,
-    /// Cases that did not, with why.
+    /// Cases that did not, with why: one line each, whatever the original
+    /// wrote to stderr (issue #146).
     pub missing: Vec<String>,
 }
 
@@ -340,7 +341,7 @@ pub fn observe_py(sample: &Sample, isolation: Isolation) -> Result<Observations,
         python,
         python_path,
         cases,
-        missing,
+        missing: missing.iter().map(|why| escape_controls(why)).collect(),
     })
 }
 

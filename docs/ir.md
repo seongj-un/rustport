@@ -9,7 +9,7 @@
 - 짝 없는 서러게이트는 나오지 않습니다. JSON의 `"\ud800"` 이스케이프는 Rust가 읽지 못합니다. Python 프런트엔드는 그런 값을 비우고 `unsupported`에 남기며, 읽는 글(파일 이름, 정규식 오류 문구)에 남은 것은 `\ud800`이라는 글자 여섯 개로 씁니다(issue #135).
 - 모르는 필드가 있으면 읽기를 거절합니다(`deny_unknown_fields`). 두 쪽이 모르게 어긋나지 않게 하기 위해서입니다.
 - `schema_version`이 다르면 거절합니다. 지금은 2입니다(2에서 아래 "Python 필드"를 더했습니다).
-- 읽을 때 검사하는 것: 모듈 파일이 겹치지 않음, 한 모듈 안 이름이 겹치지 않음, `named` 타입이 실제 선언을 가리킴.
+- 읽을 때 검사하는 것: 모듈 파일이 겹치지 않음, 한 모듈 안 이름이 겹치지 않음(TypeScript는 값과 타입의 이름을 따로 셉니다. `const Color`와 `type Color`는 두 항목이고, `named`는 타입 쪽을 가리킵니다. issue #144), `named` 타입이 실제 선언을 가리킴.
 
 ## 구조
 
@@ -38,8 +38,8 @@
 
 ## 선언(`items[]`, `item` 필드로 구분)
 
-- `type_alias`: `name`, `exported`, `type_params`, `ty`(한 단계 펼친 타입).
-- `interface`: `fields`(상속한 속성 포함, 선언 순서). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`.
+- `type_alias`: `name`, `exported`, `type_params`, `ty`(한 단계 펼친 타입). 속성 없이 인덱스, 호출, 생성 시그니처만 있는 interface도 이 항목입니다(`interface Lines { [word: string]: number }`의 `ty`는 `record`).
+- `interface`: `fields`(상속한 속성 포함, 선언 순서). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`.
 - `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`.
   - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다.
 - `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
@@ -49,17 +49,22 @@
 
 ## 타입(`kind` 필드로 구분)
 
+속성의 타입은 소스에 적힌 대로 읽어 별칭의 이름을 지킵니다(TypeScript). 제네릭의 인자나 매핑된 타입이 그 타입을 바꾼 자리(`Box<number>`의 `v: T`)는 검사기가 준 타입을 읽습니다.
+
 - 기본: `number`, `string`, `boolean`, `bigint`, `void`, `undefined`, `null`, `unknown`, `any`, `never`
 - `literal` (`value`: 문자열, 숫자, 불리언)
-- `array` (`element`), `tuple` (`elements`), `map` (`key`, `value`), `set` (`element`), `record` (`key`, `value`)
+- `array` (`element`), `tuple` (`elements`), `map` (`key`, `value`), `set` (`element`), `record` (`key`, `value`. `Record<K, V>`와, 인덱스 시그니처 하나만 있는 타입)
 - `union` (`types`), `intersection` (`types`)
-- `object` (`fields`): 타입 리터럴, `Pick` 같은 유틸리티 타입의 결과, 객체 리터럴의 추론 타입
-- `function` (`params`, `returns`)
-- `named` (`name`, `file`, `args`): 프로젝트에 선언된 interface, class, type alias
+- `object` (`fields`): 타입 리터럴, `Pick` 같은 유틸리티 타입의 결과, 객체 리터럴의 추론 타입, 모듈 최상위가 아닌 곳에 선언한 interface
+- `function` (`params`, `returns`): 호출 시그니처 하나만 있는 타입. 자기 타입 매개변수가 있는 함수(`<T>(x: T) => T`)는 `other`
+- `named` (`name`, `file`, `args`): 프로젝트의 모듈 최상위에 선언된 interface, class, type alias. 함수, 블록, `namespace` 안에 선언한 것은 항목이 아니라서 쓰이는 자리에 내용을 적고, class면 `other`입니다
 - `type_param` (`name`): 둘러싼 선언의 타입 매개변수
 - `generator` (`element`): 제너레이터가 내는 값
 - `regexp`, `error`(런타임 `Error` 클래스)
-- `other` (`text`): 그 밖의 타입, 검사기가 출력한 그대로. TypeScript의 이름 없는 객체 타입도 펼치지 못하면 이렇게 적습니다: 자기 자신 안에서 다시 나올 때(`interface Options { nested?: Partial<Options> }`의 안쪽 `nested`, issue #141), 이름 없는 객체 타입이 24겹을 넘을 때, 프로젝트 전체에서 그 안의 타입을 20만 개 넘게 읽은 뒤
+- `other` (`text`): 그 밖의 타입, 검사기가 출력한 그대로. 출력이 이름뿐이면 옮기지 못하는 이유를 괄호에 붙입니다(`Stats (an index signature beside properties)`).
+  - 한 타입이 두 가지를 겸할 때: 속성과 함께 있는 인덱스 시그니처, 두 개인 인덱스 시그니처, 다른 멤버와 함께 있는 호출 시그니처
+  - 내용을 풀어 쓰는 타입을 다 쓰지 못할 때(TypeScript): 자기 자신 안에서 다시 나올 때(`interface Options { nested?: Partial<Options> }`의 안쪽 `nested`, issue #141. 함수 안에 선언한 `type Step = (next: Step) => Step`도 같음), 이름 없는 객체 타입이 24겹을 넘을 때, 그 자리의 JSON이 110단을 넘을 때, 그리고 전에 풀어 쓴 타입을 다시 풀어 쓰면서 읽은 타입이 프로젝트 전체에서 20만 개를 넘은 뒤에 또 다시 풀어 쓸 때(issue #168. 처음 쓰는 타입은 세지도 자르지도 않습니다)
+  - 프로젝트가 선언한 `Date`는 `Date (of the project)`로 적어 라이브러리의 `Date`와 구분합니다
 
 ## Python 필드
 
