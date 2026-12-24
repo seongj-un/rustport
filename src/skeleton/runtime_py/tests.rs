@@ -990,6 +990,22 @@ fn os_makedirs_matches_cpython() {
     assert_eq!(text, "a path with a NUL character is outside rustport v1");
 }
 
+/// On a terminal Python shows a text with a line end or a `\r` in it at once.
+#[test]
+fn a_text_with_a_carriage_return_does_not_wait() {
+    for (text, waits) in [
+        ("\r10%", true),
+        ("10%\r", true),
+        ("a\nb", true),
+        ("a\r\n", false),
+        ("a\n", false),
+        ("a", false),
+        ("", false),
+    ] {
+        assert_eq!(py::line_waits(text), waits, "{text:?}");
+    }
+}
+
 #[test]
 fn file_errors_and_decoding_match_cpython() {
     let e = py::TextIO::open("/nonexistent/x.csv", None, None).unwrap_err();
