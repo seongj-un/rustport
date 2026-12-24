@@ -4331,6 +4331,50 @@ fn a_shared_object_is_not_borrowed_while_other_code_runs() {
     }
 }
 
+/// Issues #157 and #189: no JSON text gives an object of a trait. Its
+/// methods are not among its fields, which alone would pass.
+#[test]
+fn json_does_not_give_an_object_of_a_trait() {
+    for is_trait in [true, false] {
+        let mut step = ir_interface("Step", 1, vec![]);
+        let mut job = ir_class("Job", 2, vec![]);
+        if is_trait {
+            let method = ir_method("go", vec![], "void", serde_json::json!({}));
+            step["methods"] = serde_json::json!([method]);
+            step["objects"] = serde_json::json!({
+                "classes": [{"name": "Job", "file": "a.ts"}], "changed": []});
+            job["methods"] = serde_json::json!([method]);
+        } else {
+            step["fields"] = serde_json::json!([ir_field("id", ir_kind("number"))]);
+        }
+        let plan = ir_interface("Plan", 3, vec![ir_field("step", ir_named("a.ts", "Step"))]);
+        let row = ir_interface("Row", 4, vec![ir_field("id", ir_kind("number"))]);
+        let mut program = ir_program("typescript", "a.ts", vec![step, job, plan, row]);
+        program.json_reads = ["Step", "Plan", "Row"]
+            .map(|name| crate::ir::JsonRead {
+                file: "a.ts".to_string(),
+                line: 9,
+                ty: serde_json::from_value(ir_named("a.ts", name)).unwrap(),
+                keys_unseen: false,
+            })
+            .to_vec();
+        let s = generate(&program, "demo");
+        let header = &s.modules[0].header;
+        let read: Vec<&str> = s.json_reads.whole.iter().map(String::as_str).collect();
+        if is_trait {
+            assert_eq!(read, ["Row"]);
+            assert!(header.contains("impl Step for Job {"), "{header}");
+        } else {
+            assert_eq!(read, ["Plan", "Row", "Step"]);
+        }
+        assert_eq!(
+            header.matches("serde::Deserialize").count(),
+            read.len(),
+            "{header}"
+        );
+    }
+}
+
 /// Issue #157: a property of the interface is the class's field, given by
 /// value when nothing can be changed in it, to change when the program
 /// does; or a getter that only reads.

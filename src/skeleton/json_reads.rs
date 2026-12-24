@@ -48,6 +48,8 @@ impl<'p> JsonTypes<'p> {
         for (key, item) in &items {
             let mut named = Vec::new();
             let fits = match item {
+                // A trait object; its methods are not among the fields.
+                Item::Interface(i) if i.objects.is_some() => false,
                 Item::Interface(i) => i.fields.iter().all(|f| parts(&f.ty, &mut named)),
                 Item::TypeAlias(a) => parts(&a.ty, &mut named),
                 _ => false,

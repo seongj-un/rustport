@@ -243,6 +243,7 @@ impl<'p> Types<'p> {
                                 type_params: Vec::new(),
                                 bounded: Vec::new(),
                                 plain: true,
+                                reads: false,
                                 body: DeclBody::Text(code),
                             });
                         }
