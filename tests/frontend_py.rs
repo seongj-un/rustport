@@ -4656,6 +4656,129 @@ make(sys.argv[1])
     );
 }
 
+/// Review of PR #216: the runtime's `rt_mkdir`, `rt_makedirs` and
+/// `try_sub_with` give a `Result`, so a function that calls `os.mkdir` or
+/// `os.makedirs` by any name, or hands `re.sub` a function that raises,
+/// throws, and so does its caller; without that its signature has no
+/// `Result` and the handler in `main` no error to take.
+#[test]
+fn what_makedirs_and_a_replacement_raise_reaches_the_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import os
+import re
+import sys
+from os import makedirs as make, mkdir
+
+END = re.compile(r"\w$")
+
+
+def prepare(out: str) -> None:
+    os.makedirs(out, exist_ok=True)
+
+
+def through(out: str) -> None:
+    prepare(out)
+
+
+def one(out: str) -> None:
+    os.mkdir(out)
+
+
+def bare(out: str) -> None:
+    mkdir(out)
+
+
+def renamed(out: str) -> None:
+    make(out)
+
+
+def narrow(out: str) -> None:
+    try:
+        os.makedirs(out)
+    except FileExistsError:
+        print("there")
+
+
+def guarded(out: str) -> None:
+    try:
+        os.makedirs(out)
+    except OSError:
+        print("no")
+
+
+def shout(m: re.Match[str]) -> str:
+    if m.group(0) == "x":
+        raise ValueError("x")
+    return m.group(0).upper()
+
+
+def quiet(m: re.Match[str]) -> str:
+    return m.group(0).lower()
+
+
+def last(text: str) -> str:
+    return re.sub(r"\w$", shout, text)
+
+
+def compiled(text: str) -> str:
+    return END.sub(repl=shout, string=text)
+
+
+def lower(text: str) -> str:
+    return re.sub(r"\w$", quiet, text)
+
+
+def main() -> None:
+    try:
+        through(sys.argv[1])
+    except OSError as err:
+        print(f"error: {err}")
+
+
+if __name__ == "__main__":
+    main()
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let skeleton = rustport::skeleton::generate(&program, "folders");
+    let signature = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        slot.signature.clone().unwrap()
+    };
+    let raising = |name: &str, because: &str, wanted: &str| {
+        let f = function(&program, "main.py", name);
+        assert!(f.throws, "{name}");
+        assert_eq!(f.throws_because, [because], "{name}");
+        assert_eq!(signature(name), wanted, "{name}");
+    };
+    let folder = |name: &str| format!("pub fn {name}(out: &str) -> Result<(), Exception>");
+    for (name, because) in [
+        ("prepare", "os.makedirs() raises OSError (line 10)"),
+        ("through", "calls prepare (line 14)"),
+        ("one", "os.mkdir() raises OSError (line 18)"),
+        ("bare", "mkdir() raises OSError (line 22)"),
+        ("renamed", "make() raises OSError (line 26)"),
+        ("narrow", "os.makedirs() raises OSError (line 31)"),
+    ] {
+        raising(name, because, &folder(name));
+    }
+    for (name, because) in [
+        ("last", "calls shout (line 54)"),
+        ("compiled", "calls shout (line 58)"),
+    ] {
+        let wanted = format!("pub fn {name}(text: &str) -> Result<String, Exception>");
+        raising(name, because, &wanted);
+    }
+    for name in ["guarded", "lower", "main"] {
+        assert!(!function(&program, "main.py", name).throws, "{name}");
+    }
+    assert_eq!(signature("guarded"), "pub fn guarded(out: &str)");
+    assert_eq!(signature("lower"), "pub fn lower(text: &str) -> String");
+}
+
 /// Issue #31: a name annotated `Path` (a parameter, a local, a module
 /// constant) that a comprehension, a lambda or a `for`/`with` target binds
 /// again is not a path there; where nothing binds it again it still is.

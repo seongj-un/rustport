@@ -126,6 +126,8 @@ RAISING_CALLS = {
     ("math", "log10"): ["ValueError"],
     ("math", "acos"): ["ValueError"],
     ("math", "asin"): ["ValueError"],
+    ("os", "mkdir"): ["OSError"],
+    ("os", "makedirs"): ["OSError"],
 }
 # Methods known to raise, by name, on any receiver: file and path access.
 RAISING_METHODS = {
@@ -4610,6 +4612,19 @@ class Analyzer:
             return RAISING_CALLS.get((found[1], found[2]))
         return None
 
+    def replacement_calls(self, call):
+        """`re.sub(pattern, shout, text)` and `compiled.sub(shout, text)` call
+        the project function `shout` for every match, and what it raises
+        comes out of them (`Pattern::try_sub_with`): that call, or nothing
+        when the replacement is no function this analysis can name."""
+        found = self.scope.dotted(call.func)
+        name = found[2] if found and found[:2] == ("std", "re") else getattr(call.func, "attr", None)
+        if name not in ("sub", "subn"):
+            return []
+        given = [*call.args, *(k.value for k in call.keywords)]
+        calls = [ast.Call(func=f, args=[], keywords=[]) for f in given if isinstance(f, (ast.Name, ast.Attribute))]
+        return [c for c in calls if self.callee(c) is not None]
+
     def exception_name(self, node):
         """The class a `raise X(...)` or `except X` names."""
         if isinstance(node, ast.Call):
@@ -4817,8 +4832,10 @@ class Analyzer:
         if raised:
             label = ast.unparse(func)
             unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
+        for given in self.replacement_calls(node):
+            self.call(given, handlers, line)
         if isinstance(func, ast.Attribute):
-            if func.attr in RAISING_METHODS:
+            if func.attr in RAISING_METHODS and not raised:
                 unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
             if func.attr in MUTATING_METHODS:
                 self.changed(self.value(func.value))
