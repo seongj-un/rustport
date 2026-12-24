@@ -1885,7 +1885,11 @@ pub fn srand(seed: u32) {
 }
 
 /// `rand()`: glibc's next number, 0 to [`RAND_MAX`]; without [`srand`], those
-/// of `srand(1)`.
+/// of `srand(1)`. Several `rand()` in the arguments of one C call
+/// (`printf("%d %d", rand(), rand())`): gcc on x86-64 computes the last
+/// argument first, gcc on AArch64 and clang the first one, as Rust does. Take
+/// the values into locals before the call, in the order of gcc on x86-64
+/// unless the cases' output shows the other.
 pub fn rand() -> i32 {
     RANDOM.with(|r| r.borrow_mut().number())
 }
@@ -1959,6 +1963,10 @@ pub mod stdin {
     /// n)])`. The byte that does not match stays unread, as in C. A variable
     /// the input does not reach keeps its value, so start it with one (`let
     /// mut n = 0;`).
+    /// Reads in the arguments of one C call (`getchar()`, this function):
+    /// gcc on x86-64 does the last argument first, gcc on AArch64 and clang
+    /// the first one, as Rust does. Do them before the call, into locals, in
+    /// the order of gcc on x86-64 unless the cases' output shows the other.
     pub fn scanf(fmt: &[u8], places: &mut [In]) -> i32 {
         fscanf(&super::stdin(), fmt, places)
     }
@@ -1970,6 +1978,10 @@ pub mod stdin {
     /// [c::In::I32(&mut n)])`. The byte that does not match stays unread, as
     /// in C. A variable the input does not reach keeps its value, so start
     /// it with one (`let mut n = 0;`).
+    /// Reads in the arguments of one C call (`getchar()`, this function):
+    /// gcc on x86-64 does the last argument first, gcc on AArch64 and clang
+    /// the first one, as Rust does. Do them before the call, into locals, in
+    /// the order of gcc on x86-64 unless the cases' output shows the other.
     pub fn fscanf(f: &File, fmt: &[u8], places: &mut [In]) -> i32 {
         let mut next = || super::getc(f);
         let mut back = || f.put_back();
@@ -1982,6 +1994,10 @@ pub mod stdin {
     /// its length, or -1 at the end of the input, with `line` as it was.
     /// `char *line = NULL; size_t cap = 0;` is `let mut line = Vec::new();
     /// let mut cap = 0;`; `cap` grows as glibc's does.
+    /// Reads in the arguments of one C call (`getchar()`, this function):
+    /// gcc on x86-64 does the last argument first, gcc on AArch64 and clang
+    /// the first one, as Rust does. Do them before the call, into locals, in
+    /// the order of gcc on x86-64 unless the cases' output shows the other.
     pub fn getline(line: &mut Vec<u8>, cap: &mut usize, f: &File) -> isize {
         if *cap == 0 {
             *cap = 120;

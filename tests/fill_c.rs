@@ -172,6 +172,45 @@ fn runtime_functions_on_use_are_described_only_to_programs_that_call_them() {
     assert_eq!(next, None, "a line of the old outline is missing");
 }
 
+/// C leaves the order of a call's arguments open, and Rust's is not that of
+/// gcc on x86-64: a prompt says so where the program calls `rand` or a
+/// reading function of issue #184, and no other prompt changes.
+#[test]
+fn the_order_of_a_calls_arguments_is_told_to_programs_with_rand_or_reads() {
+    let outline = |calls: &[&str]| {
+        let mut program = extract_c(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples/c/wordstat/src"),
+            None,
+        )
+        .unwrap();
+        program.library_calls = calls.iter().map(|c| c.to_string()).collect();
+        let text = prompt::runtime_outline_c(&skeleton::generate(&program, "wordstat"));
+        let words: Vec<&str> = text.split_whitespace().filter(|w| *w != "///").collect();
+        words.join(" ")
+    };
+    for (calls, sentence) in [
+        (
+            &["rand", "srand"][..],
+            "gcc on x86-64 computes the last argument first, gcc on AArch64 and clang the first one, \
+             as Rust does. Take the values into locals before the call",
+        ),
+        (
+            &["scanf", "fscanf", "getline"],
+            "gcc on x86-64 does the last argument first, gcc on AArch64 and clang the first one, \
+             as Rust does. Do them before the call, into locals",
+        ),
+    ] {
+        for call in calls {
+            let text = outline(&[call]);
+            assert_eq!(text.matches(sentence).count(), 1, "{call}: {text}");
+        }
+    }
+    for calls in [&[][..], &["sscanf", "strtoul", "atof"]] {
+        let text = outline(calls);
+        assert!(!text.contains("last argument"), "{calls:?}: {text}");
+    }
+}
+
 /// stdout is buffered by the runtime as glibc does, so output past it
 /// (a printing macro, std::io's streams) would interleave with stderr
 /// otherwise than the original; std::process and std::fs are refused as
