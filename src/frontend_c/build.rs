@@ -183,6 +183,9 @@ struct Builder<'a> {
     /// The values and C types of the enum constants by name, in the unit
     /// being read.
     enum_values: BTreeMap<String, (i128, IntType)>,
+    /// The integer type C keeps each enum in, by its name in clang's types
+    /// (`enum level`, or its typedef), as the enums before give it.
+    enum_types: BTreeMap<String, IntType>,
     /// The integer type of the last enum without a name, for the variable
     /// or field declared with it (`enum { ON, OFF } lamp;`).
     unnamed_enum_type: &'static str,
@@ -921,6 +924,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         enums: Places::default(),
         typedefs: Places::default(),
         enum_values: BTreeMap::new(),
+        enum_types: BTreeMap::new(),
         unnamed_enum_type: "int",
         combined: combined_enums(units),
         changed: changed_globals(units),
@@ -1498,6 +1502,11 @@ impl Builder<'_> {
         if members.is_empty() {
             return Vec::new();
         }
+        if let (Some(name), Some(ty)) = (name, ctype::builtin_int(int)) {
+            let tag = clang::name(node).map(|tag| format!("enum {tag}"));
+            self.enum_types
+                .insert(tag.unwrap_or_else(|| name.to_string()), ty);
+        }
         let small = members.iter().find(|(_, value)| fits_int(*value));
         if let Some((small, _)) = small
             && constant != "int"
@@ -1647,7 +1656,7 @@ impl Builder<'_> {
     fn enum_value(&self, node: &Value) -> Option<(i128, Option<IntType>)> {
         match node.get("value").and_then(Value::as_str) {
             Some(value) => match self.number(node) {
-                Some(Number::Int(value, ty)) => Some((value, ty)),
+                Some(Number::Int(value, ty)) => Some((value, Some(ty))),
                 _ => Some((value.parse().ok()?, None)),
             },
             None if clang::kind(node) == "ImplicitCastExpr" => clang::children(node)
@@ -2205,12 +2214,14 @@ type IntType = (u8, bool);
 /// `int`.
 const INT: IntType = (32, true);
 
+/// `_Bool`, which C computes with as an `int`.
+const BOOL: IntType = (8, false);
+
 /// A number the program's own literals give.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Number {
-    /// With its C type; `None` for an enum and a `_Bool`, which clang casts
-    /// to an integer type before it computes with them.
-    Int(i128, Option<IntType>),
+    /// With its C type.
+    Int(i128, IntType),
     Float(f64),
 }
 
@@ -2233,7 +2244,7 @@ fn common(a: IntType, b: IntType) -> IntType {
 /// overflow has no value.
 fn computed(value: i128, ty: IntType) -> Option<Number> {
     let low = wrapped(value, ty);
-    (!ty.1 || low == value).then_some(Number::Int(low, Some(ty)))
+    (!ty.1 || low == value).then_some(Number::Int(low, ty))
 }
 
 /// The bits and sign of an expression's integer type; `char` is signed on
@@ -2332,16 +2343,16 @@ impl Builder<'_> {
         let text = || node.get("value").and_then(Value::as_str);
         match clang::kind(node) {
             "ParenExpr" | "ConstantExpr" => child(0),
-            "IntegerLiteral" => Some(Int(text()?.parse().ok()?, int_type(node))),
+            "IntegerLiteral" => Some(Int(text()?.parse().ok()?, int_type(node)?)),
             "FloatingLiteral" => rounded(node, text()?.parse().ok()?),
             "CharacterLiteral" => {
                 let value = node.get("value")?.as_i64()?;
-                let ty = int_type(node);
+                let ty = int_type(node)?;
                 // clang prints an `int` character constant as unsigned 32
                 // bits (`'\xe9'` is 4294967273); its C value is -23, x86_64
                 // `char` being signed. Other character types keep theirs.
                 let value = match ty {
-                    Some(INT) => wrapped(value.into(), INT),
+                    INT => wrapped(value.into(), INT),
                     _ => value.into(),
                 };
                 Some(Int(value, ty))
@@ -2352,18 +2363,19 @@ impl Builder<'_> {
                     return None;
                 }
                 let (value, ty) = self.enum_values.get(clang::name(constant)?)?;
-                Some(Int(*value, Some(*ty)))
+                Some(Int(*value, *ty))
             }
             "ImplicitCastExpr" | "CStyleCastExpr" => {
                 match (node.get("castKind")?.as_str()?, child(0)?) {
-                    // To an enum: its constants have their value. `(int)ONE`
-                    // is no conversion for a clang that has `ONE` as an `int`.
+                    // `(int)ONE` is no conversion for a clang that has `ONE`
+                    // as an `int`. An enum of a system header has no type
+                    // here, so no value.
                     ("IntegralCast" | "NoOp", Int(value, _)) => {
-                        let ty = int_type(node);
-                        Some(Int(ty.map_or(value, |ty| wrapped(value, ty)), ty))
+                        let ty = int_type(node).or_else(|| self.enum_type(node))?;
+                        Some(Int(wrapped(value, ty), ty))
                     }
                     ("NoOp", value) => Some(value),
-                    ("IntegralToBoolean", Int(value, _)) => Some(Int(i128::from(value != 0), None)),
+                    ("IntegralToBoolean", Int(value, _)) => Some(Int(i128::from(value != 0), BOOL)),
                     // From the whole number: rounded once, as C does.
                     ("IntegralToFloating", Int(value, _)) => Some(Float(if is_float(node)? {
                         f64::from(value as f32)
@@ -2377,14 +2389,14 @@ impl Builder<'_> {
             "UnaryOperator" => match (opcode, operand(0)?) {
                 ("+", Float(value)) => Some(Float(value)),
                 ("-", Float(value)) => Some(Float(-value)),
-                ("+", Int(value, ty)) => computed(value, promoted(ty?)),
-                ("-", Int(value, ty)) => computed(-value, promoted(ty?)),
-                ("~", Int(value, ty)) => computed(!value, promoted(ty?)),
+                ("+", Int(value, ty)) => computed(value, promoted(ty)),
+                ("-", Int(value, ty)) => computed(-value, promoted(ty)),
+                ("~", Int(value, ty)) => computed(!value, promoted(ty)),
                 _ => None,
             },
             "BinaryOperator" => match (operand(0)?, operand(1)?) {
                 (Int(a, left), Int(b, right)) => {
-                    let (left, right) = (promoted(left?), promoted(right?));
+                    let (left, right) = (promoted(left), promoted(right));
                     if matches!(opcode, "<<" | ">>") {
                         // In the type of what is shifted.
                         if a < 0 || !(0..i128::from(left.0)).contains(&b) {
@@ -2425,16 +2437,40 @@ impl Builder<'_> {
     fn operand(&self, node: &Value) -> Option<Number> {
         let converted = clang::kind(node) == "ImplicitCastExpr"
             && node.get("castKind").and_then(Value::as_str) == Some("IntegralCast");
-        if !converted {
-            return self.number(node);
-        }
-        match self.number(clang::children(node).first()?)? {
-            Number::Int(value, None) => {
-                let ty = int_type(node)?;
-                Some(Number::Int(wrapped(value, ty), Some(ty)))
-            }
-            own => Some(own),
-        }
+        self.number(if converted {
+            clang::children(node).first()?
+        } else {
+            node
+        })
+    }
+
+    /// The integer type C keeps the enum an expression is of in: that of
+    /// its values ([`Builder::enum_members`]), which clang's text of a cast
+    /// (`(level)-1`) does not say.
+    fn enum_type(&self, node: &Value) -> Option<IntType> {
+        let (written, plain) = clang::qual_type(node)?;
+        [Some(written), plain]
+            .into_iter()
+            .flatten()
+            .find_map(|text| {
+                let CType::Base { name, .. } = ctype::parse(text)? else {
+                    return None;
+                };
+                match name {
+                    // clang writes `enum level` for a typedef of the typedef too.
+                    Base::Enum(tag) => self
+                        .enum_types
+                        .get(&format!("enum {tag}"))
+                        .or_else(|| self.enum_types.get(&tag))
+                        .copied(),
+                    Base::Typedef(name) => self.enum_types.get(&name).copied(),
+                    // The enum of the same declaration.
+                    Base::Unnamed(text) if text.contains("unnamed enum") => {
+                        ctype::builtin_int(self.unnamed_enum_type)
+                    }
+                    _ => None,
+                }
+            })
     }
 }
 

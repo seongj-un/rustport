@@ -1209,6 +1209,57 @@ int main(void) {
     );
 }
 
+/// Issue #235: a cast to an enum converts to the integer type C keeps the
+/// enum in, `unsigned int` without a negative member; the value went on as
+/// it was. The values are what GCC 14 prints.
+#[test]
+fn a_cast_to_an_enum_converts_to_its_integer_type() {
+    let program = program_of(
+        "#include <limits.h>
+#include <stdatomic.h>
+typedef enum { ONE = 1, FOUR = 4 } hue_t;
+typedef hue_t shade;
+enum sign { MINUS = -1, PLUS = 1 };
+typedef enum { NEG = -1, TOP = 0x80000000 } both_t;
+enum level : unsigned char { LOW = 1 };
+enum { V = ((long long)SHRT_MIN) + ((hue_t)SCHAR_MIN) };
+enum { ON, OFF } lamp = OFF;
+static const long direct = (hue_t)-1;
+static const long by_alias = (shade)-1;
+static const long with_sign = (enum sign)-1;
+static const long wide = (both_t)-1;
+static const long fixed = (enum level)-1;
+static const long negated = -(hue_t)1;
+static const long truth = (_Bool)5 - 2;
+static const double real = (hue_t)-1;
+static const hue_t member = (hue_t)4;
+static const long outside = (memory_order)-1;
+int main(void) {
+    return V + lamp + direct + by_alias + with_sign + wide + fixed + negated + truth + real + member + outside > 0;
+}
+",
+    );
+    let skeleton = skeleton::generate(&program, "casts");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const V: u32 = 4294934400;",
+        "pub const LAMP: u32 = 1;",
+        "pub const DIRECT: i64 = 4294967295;",
+        "pub const BY_ALIAS: i64 = 4294967295;",
+        "pub const WITH_SIGN: i64 = -1;",
+        "pub const WIDE: i64 = -1;",
+        "pub const FIXED: i64 = 255;",
+        "pub const NEGATED: i64 = 4294967295;",
+        "pub const TRUTH: i64 = -1;",
+        "pub const REAL: f64 = 4294967295.0;",
+        "pub const MEMBER: HueT = HueT::Four;",
+        // The enum of a system header: the value is the model's.
+        "pub fn OUTSIDE() -> i64 {\n    todo!()",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+}
+
 /// Issue #181: a name is the one its own file declares: a `struct entry`, a
 /// typedef struct, or a typedef enum of another `.c` file is another type.
 #[test]
