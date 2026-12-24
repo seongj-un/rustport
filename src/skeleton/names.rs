@@ -2,6 +2,8 @@
 //! modules, `PascalCase` for types and variants, `SCREAMING_CASE` for
 //! constants, with Rust keywords escaped.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// Rust keywords, strict and reserved (2021 edition).
 const KEYWORDS: &[&str] = &[
     "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
@@ -207,6 +209,38 @@ pub fn unique(name: String, taken: impl Fn(&str) -> bool) -> String {
         .expect("an unused name")
 }
 
+/// The names of one scope, given out one after another. Each is what
+/// [`unique`] gives, but a name that many ask for is not counted up from 2
+/// for each of them: 8,192 of one name took 5 s (issue #274).
+#[derive(Default)]
+pub struct Given {
+    names: BTreeSet<String>,
+    /// The number after the last one given to a name.
+    next: BTreeMap<String, usize>,
+}
+
+impl Given {
+    /// Gives `name`, or `name2`, `name3` ..., the first one that is not
+    /// given out.
+    pub fn give(&mut self, name: String) -> String {
+        let free = |n: &str| !self.names.contains(n);
+        let name = if free(&name) {
+            name
+        } else {
+            let plain = bare(&name);
+            let from = self.next.get(plain).copied().unwrap_or(2);
+            let (number, given) = (from..)
+                .map(|n| (n, format!("{plain}{n}")))
+                .find(|(_, candidate)| free(candidate))
+                .expect("an unused name");
+            self.next.insert(plain.to_string(), number + 1);
+            given
+        };
+        self.names.insert(name.clone());
+        name
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +322,22 @@ mod tests {
             out.push(rust);
         }
         assert_eq!(out, ["r#type", "type2", "type22", "type3"]);
+    }
+
+    /// Issue #274: the names are the ones `unique` counts up to, also when
+    /// a number was given before its turn or belongs to another name.
+    #[test]
+    fn names_given_one_after_another_are_the_unique_ones() {
+        let mut given = Given::default();
+        let mut out: Vec<String> = Vec::new();
+        for name in [
+            "a", "a3", "a", "a", "a", "r#type", "type2", "type", "r#type", "a2", "a2", "a",
+        ] {
+            let want = unique(name.into(), |n| out.iter().any(|o| o == n));
+            assert_eq!(given.give(name.into()), want);
+            out.push(want);
+        }
+        assert_eq!(out[..5], ["a", "a3", "a2", "a4", "a5"]);
     }
 
     #[test]

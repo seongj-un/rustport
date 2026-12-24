@@ -889,7 +889,7 @@ impl<'p> Gen<'p> {
     /// more can be added), then which print and default.
     fn declare_types(&mut self) {
         let program = self.program;
-        let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut taken: BTreeMap<String, names::Given> = BTreeMap::new();
         for module in &program.modules {
             let Some(dir) = self.file_pkg.get(&module.file).cloned() else {
                 continue;
@@ -902,8 +902,7 @@ impl<'p> Gen<'p> {
                     continue;
                 }
                 let used = taken.entry(dir.clone()).or_default();
-                let rust = names::unique(names::pascal(item.name()), |n| used.contains(n));
-                used.insert(rust.clone());
+                let rust = used.give(names::pascal(item.name()));
                 let key = (module.file.clone(), item.name().to_string());
                 self.items.insert(key.clone(), item);
                 self.types.insert(
@@ -1368,7 +1367,7 @@ impl<'p> Gen<'p> {
     /// `store.Type`, whose `r#type` is no part of a longer name
     /// (issue #241).
     fn name_values(&mut self) {
-        let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut used: BTreeMap<String, names::Given> = BTreeMap::new();
         for module in &self.program.modules {
             let Some(dir) = self.file_pkg.get(&module.file).cloned() else {
                 continue;
@@ -1386,8 +1385,7 @@ impl<'p> Gen<'p> {
                     Item::Const(c) => (c.name.clone(), names::value(names::snake(&c.name))),
                     _ => continue,
                 };
-                let rust = names::unique(rust, |n| used.contains(n));
-                used.insert(rust.clone());
+                let rust = used.give(rust);
                 self.values.insert((dir.clone(), key), rust);
             }
         }
@@ -1409,9 +1407,7 @@ impl<'p> Gen<'p> {
                 for m in Self::methods_of(item) {
                     let method = names::snake_plain(&m.function.name);
                     let rust = names::value(format!("{ty}_{method}"));
-                    let rust = names::unique(rust, |n| used.contains(n));
-                    used.insert(rust.clone());
-                    methods.push(rust);
+                    methods.push(used.give(rust));
                 }
                 self.model_methods.insert(key, methods);
             }
