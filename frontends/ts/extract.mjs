@@ -1277,8 +1277,10 @@ function handedOnThis(method) {
     if (isNoValue(e)) return true;
     // `this.add(a).add(b)`: `this` when each method of the chain gives it.
     while (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
-      const called = checker.getResolvedSignature(e)?.declaration;
-      if (called === undefined || !ts.isMethodDeclaration(called) || !isProjectFile(called.getSourceFile())) return false;
+      const signature = checker.getResolvedSignature(e)?.declaration;
+      // Of an overloaded method, the one with the body.
+      const called = signature?.symbol?.declarations?.find((d) => ts.isMethodDeclaration(d) && d.body !== undefined);
+      if (called === undefined || !isProjectFile(called.getSourceFile())) return false;
       calls.push(called);
       e = bare(e.expression.expression);
     }
