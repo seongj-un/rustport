@@ -70,18 +70,50 @@ pub struct CallRecord {
 }
 
 /// Whether a backend error is a rate limit (HTTP 429 or the subscription's
-/// usage limit).
+/// usage limit). Only what `claude` said can be one: the error result it
+/// printed, or its standard error when it ended with an error and without
+/// a result. The other errors are sentences of this program (with a path,
+/// a time limit or a column of the JSON parser) or the name of a login
+/// method; the one for a missing recording holds the hash of the request
+/// and a path, where `429` is no status (issue #185).
 pub fn is_rate_limit(error: &LlmError) -> bool {
-    let text = error.to_string().to_lowercase();
+    let said = match error {
+        LlmError::Reported { subtype, message } => format!("{subtype} {message}"),
+        LlmError::Exit { stderr, .. } => stderr.clone(),
+        LlmError::ReplayMissing { .. }
+        | LlmError::ReplayInvalid { .. }
+        | LlmError::Spawn(_)
+        | LlmError::Timeout(_)
+        | LlmError::BadOutput(_)
+        | LlmError::NotSubscription(_) => return false,
+    };
+    let said = said.to_lowercase();
     [
-        "429",
         "rate limit",
         "rate_limit",
         "usage limit",
         "too many requests",
     ]
     .iter()
-    .any(|w| text.contains(w))
+    .any(|w| said.contains(w))
+        || names_status_429(&said)
+}
+
+/// Whether `text` has `429` as a number of its own: no ASCII letter or
+/// digit right before or after it, and no digit joined to it by a `.` or
+/// a `,` (`1,429 tokens`, `0.429 s`). `API Error: 429` and `(429)` have
+/// it, a request id that holds the digits (`req_01h4299x`) does not.
+fn names_status_429(text: &str) -> bool {
+    let joined = |near: Option<char>, beyond: Option<char>| match near {
+        Some(c) if c.is_ascii_alphanumeric() => true,
+        Some('.' | ',') => beyond.is_some_and(|c| c.is_ascii_digit()),
+        _ => false,
+    };
+    text.match_indices("429").any(|(at, found)| {
+        let mut before = text[..at].chars().rev();
+        let mut after = text[at + found.len()..].chars();
+        !joined(before.next(), before.next()) && !joined(after.next(), after.next())
+    })
 }
 
 /// The model, with the call limit, the recorder and the call log.
