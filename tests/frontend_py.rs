@@ -6522,6 +6522,130 @@ fn a_name_set_inside_a_statement_keeps_the_statements_together() {
     }
 }
 
+/// Issue #292: `x += [1]` puts an item into the caller's list, as
+/// `x.append(1)` does, and `x += 1` gives `x` another number. The type
+/// decides: of the hint, of what the name stands for, or of the right side.
+#[test]
+fn an_operator_that_changes_its_value_in_place_is_a_change() {
+    for (hint, body, changed) in [
+        ("list[int]", "x += [1]", true),
+        ("list[int]", "x *= 2", true),
+        ("'list[int]'", "x += [1]", true),
+        ("Items", "x += [1]", true),
+        ("list[int] | None", "x += [1]", true),
+        ("Optional[List[int]]", "x += [1]", true),
+        ("set[int]", "x |= {1}", true),
+        ("set[int]", "x &= {1}", true),
+        ("set[int]", "x -= {1}", true),
+        ("set[int]", "x ^= {1}", true),
+        ("dict[str, int]", "x |= {'a': 1}", true),
+        ("deque[int]", "x += [1]", true),
+        ("bytearray", "x += b'a'", true),
+        ("Counter[str]", "x += Counter('a')", true),
+        ("Any", "x += [1]", true),
+        ("Any", "x += 'a b'.split()", true),
+        ("int", "x += 1", false),
+        ("float", "x *= 2", false),
+        ("str", "x += 'a'", false),
+        ("bytes", "x += b'a'", false),
+        ("bool", "x |= True", false),
+        ("tuple[int, ...]", "x += (1,)", false),
+        ("Optional[Tuple[int, ...]]", "x += (1,)", false),
+        ("frozenset[int]", "x |= {1}", false),
+        ("Decimal", "x += 1", false),
+        ("Any", "x += 1", false),
+        ("Any", "x += len('a')", false),
+        // Another name for the value, or for a part of it.
+        ("list[int]", "y = x\n    y += [1]", true),
+        ("list[int]", "y = x[0]\n    y += 1", false),
+        ("list[int]", "y = x[1:]\n    y += [1]", false),
+        ("list[int]", "y = x.copy()\n    y += [1]", false),
+        ("list[int]", "x = list(x)\n    x += [1]", false),
+        ("list[list[int]]", "y = x[0]\n    y += [1]", true),
+        ("list[list[int]]", "for y in x:\n        y += [1]", true),
+        ("list[int]", "for y in x:\n        y += 1", false),
+        (
+            "list[int]",
+            "for i, y in enumerate(x):\n        y += i",
+            false,
+        ),
+        ("dict[str, list[int]]", "y = x['a']\n    y += [1]", true),
+        (
+            "dict[str, list[int]]",
+            "for k, y in x.items():\n        y += [1]",
+            true,
+        ),
+        (
+            "dict[str, int]",
+            "for k, y in x.items():\n        y += 1\n        k += 'a'",
+            false,
+        ),
+        // The value of a field, and a function that changes its argument.
+        ("Cart", "x.items += [1]", true),
+        ("Cart", "y = x.items\n    y += [1]", true),
+        ("Cart", "y = x.total\n    y += x.total", false),
+        ("list[int]", "extend(x)", true),
+    ] {
+        let head = "from collections import Counter, deque\nfrom decimal import Decimal\nfrom typing import Any, List, Optional, Tuple\n\nItems = list[int]\n\n\nclass Cart:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n        self.total = 0\n\n    def add(self) -> None:\n        items = self.items\n        items += [1]\n\n    def sum(self) -> int:\n        total = self.total\n        total += 1\n        return total\n\n\ndef extend(xs: list[int]) -> None:\n    xs += [1]\n\n\n";
+        let code = format!("{head}def f(x: {hint}) -> None:\n    {body}\n");
+        let program = program_of(&[("main.py", &code)]);
+        let f = function(&program, "main.py", "f");
+        assert_eq!(f.params[0].mutated, changed, "x: {hint}, {body}");
+        assert!(program.notes.is_empty(), "{:?}", program.notes);
+        let Some(Item::Class(cart)) = program.item("main.py", "Cart") else {
+            panic!("no class Cart");
+        };
+        let mutates: Vec<bool> = cart.methods.iter().map(|m| m.mutates_this).collect();
+        assert_eq!(mutates, [true, false]);
+    }
+
+    let program = program_of(&[(
+        "main.py",
+        "ROWS = [[0]]\nNAMES = [\"a\"]\n\n\ndef f() -> None:\n    row = ROWS[0]\n    row += [1]\n    name = NAMES[0]\n    name += \"b\"\n",
+    )]);
+    let mutated: Vec<bool> = constants(&program).iter().map(|c| c.mutated).collect();
+    assert_eq!(mutated, [true, false]);
+}
+
+/// Issue #292: without a hint the types of the run decide, and without a
+/// run a note says what is not known.
+#[test]
+fn the_run_says_what_an_operator_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("main.py"), "def f(x, y):\n    x += y\n").unwrap();
+    let changed = |seen: &[&str]| {
+        let observed = frontend::Observations {
+            json: serde_json::json!({
+                "functions": {
+                    "main.py:f": {"params": {"x": seen, "y": seen}, "returns": ["None"]}
+                },
+                "classes": {}
+            }),
+            python: None,
+            python_path: None,
+            cases: 1,
+            missing: vec![],
+        };
+        let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(program.notes.is_empty(), "{:?}", program.notes);
+        function(&program, "main.py", "f").params[0].mutated
+    };
+    assert!(changed(&["list[int]"]));
+    assert!(changed(&["set[str]"]));
+    assert!(!changed(&["int"]));
+    assert!(!changed(&["str"]));
+    assert!(!changed(&["tuple[int, int]"]));
+
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!function(&program, "main.py", "f").params[0].mutated);
+    assert_eq!(
+        program.notes,
+        ["main.py: f: x의 타입을 몰라 2줄의 대입 연산자가 부른 쪽의 값을 바꾸는지 정하지 못합니다"]
+    );
+}
+
 #[test]
 fn a_number_of_a_constant_raises_only_when_python_does() {
     let calls = [
