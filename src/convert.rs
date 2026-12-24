@@ -504,6 +504,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             ir::CLASS_ATTRIBUTE_SET,
             ir::MODULE_USED_AS_VALUE,
             ir::MODULE_GLOBAL_SET,
+            ir::MODULE_VARIABLE_COPIED,
         ]
         .into_iter()
         .flat_map(not_go)
@@ -576,7 +577,8 @@ struct Outside {
     /// What the rules write as a constant and the program changes, or may
     /// change where the frontend cannot see it:
     /// [`ir::CLASS_ATTRIBUTE_SET`], [`ir::MODULE_USED_AS_VALUE`],
-    /// [`ir::MODULE_GLOBAL_SET`] (Python, issue #120).
+    /// [`ir::MODULE_GLOBAL_SET`], [`ir::MODULE_VARIABLE_COPIED`] (Python,
+    /// issues #120 and #182).
     changed_constants: Vec<String>,
     /// [`ir::UNPAIRED_SURROGATE`] (Python, issue #135).
     surrogates: Vec<String>,
