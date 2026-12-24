@@ -19,6 +19,7 @@
             "AppError",
             "Error"
           ],
+          "sets_name": "\"AppError\"",
           "fields": [],
           "constructor": {
             "name": "constructor",
@@ -591,5 +592,13 @@
       "statements": []
     }
   ],
-  "unsupported": []
+  "unsupported": [
+    {
+      "file": "shop.ts",
+      "line": 35,
+      "column": 3,
+      "construct": "returned top-level value or field that the caller changes",
+      "excerpt": "get(name: string): Item {"
+    }
+  ]
 }

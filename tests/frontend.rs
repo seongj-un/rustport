@@ -67,7 +67,14 @@ fn types_match_their_snapshot() {
 #[test]
 fn classes_match_their_snapshot() {
     let program = check_snapshot("classes");
-    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    // `discount` changes the `Item` that `get` gives (PR #249).
+    assert_eq!(
+        listed(&program),
+        [(
+            35,
+            "returned top-level value or field that the caller changes"
+        )]
+    );
     let Some(Item::Class(not_found)) = program.item("errors.ts", "NotFound") else {
         panic!("no NotFound")
     };
@@ -1169,6 +1176,20 @@ fn read_main(text: &str) -> rustport::ir::Program {
     extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
+/// What the frontend lists of `main.ts`: each line and why.
+fn listed(program: &rustport::ir::Program) -> Vec<(u32, &str)> {
+    let all = program.unsupported.iter();
+    all.map(|u| (u.line, u.construct.as_str())).collect()
+}
+
+/// The class `name` of `main.ts`.
+fn class_of<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Class {
+    let Some(Item::Class(class)) = program.item("main.ts", name) else {
+        panic!("{:?}", program.modules[0].items);
+    };
+    class
+}
+
 /// The constants of `main.ts`: name, type, `mutated`, `in_order`.
 fn constants(program: &rustport::ir::Program) -> Vec<(String, Type, bool, bool)> {
     let consts = program.modules[0].items.iter().filter_map(|i| match i {
@@ -1905,6 +1926,390 @@ console.log(cwd.size, root.size);
             .collect();
         assert_eq!(&computed_once, in_order, "{text}");
     }
+}
+
+/// Security review of PR #249: `this` as a return type is an object of the
+/// same class, not the same object. The `return` statements say which.
+#[test]
+fn the_return_statements_say_whether_a_method_returns_this() {
+    let program = read_main(
+        "class Money {
+  n = 0;
+  plus(m: number): this { const next = new Money() as this; next.n = this.n + m; return next; }
+}
+const a = new Money();
+const b = a.plus(2);
+b.n += 1;
+console.log(a.n, b.n);
+",
+    );
+    assert_eq!(program.unsupported, []);
+    let plus = &class_of(&program, "Money").methods[0];
+    assert!(!plus.returns_this && !plus.mutates_this);
+    let state: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    assert_eq!(state, [("a".to_string(), false), ("b".to_string(), true)]);
+
+    // Each of 60 methods hands on the next one's value twice.
+    let steps: String = (0..60)
+        .map(|i| {
+            let next = i + 1;
+            format!("  step{i}(c: boolean): this {{ return c ? this.step{next}(c) : this.step{next}(!c); }}\n")
+        })
+        .collect();
+    let program = read_main(&format!(
+        "class Base {{
+  xs: number[] = [];
+  push(n: number): this {{ this.xs.push(n); return this; }}
+}}
+class Bag extends Base {{
+  add(n: number): this {{ this.xs.push(n); return this; }}
+  addAll(ns: number[]): this {{ for (const n of ns) this.xs.push(n); return this.add(0); }}
+  twice(n: number) {{ return this.add(n)!.addAll([n]) as Bag; }}
+  above(n: number): this {{ return super.push(n); }}
+  even(n: number): this {{ return n === 0 ? this : this.odd(n - 1); }}
+  odd(n: number): this {{ return n === 0 ? this : this.even(n - 1); }}
+  maybe(n: number) {{ return n > 0 ? this : n < 0 ? null : undefined; }}
+  each(): this {{ this.xs.forEach((n) => {{ return n; }}); return this; }}
+{steps}  step60(c: boolean): this {{ return c ? this : this.step0(!c); }}
+  // Another object, or one that may be.
+  fresh(): this {{ return new Bag() as this; }}
+  copy(): this {{ return this.fresh(); }}
+  copied(): this {{ return this.fresh().add(1); }}
+  pick(ok: boolean, other: Bag) {{ return ok ? this : other; }}
+  ping(n: number): this {{ return n > 0 ? this.pong(n - 1) : this; }}
+  pong(n: number): this {{ return n > 0 ? this.ping(n - 1) : (new Bag() as this); }}
+  of(other: Bag) {{ return other.add(1); }}
+  size() {{ return this.xs.length; }}
+  clear() {{ this.xs = []; }}
+}}
+console.log(new Bag().add(1).size());
+"
+    ));
+    let own: Vec<&str> = class_of(&program, "Bag")
+        .methods
+        .iter()
+        .filter(|m| m.returns_this)
+        .map(|m| m.function.name.as_str())
+        .filter(|name| !name.starts_with("step"))
+        .collect();
+    assert_eq!(
+        own,
+        [
+            "add", "addAll", "twice", "above", "even", "odd", "maybe", "each"
+        ]
+    );
+    let steps = class_of(&program, "Bag").methods.iter();
+    let steps = steps.filter(|m| m.function.name.starts_with("step") && m.returns_this);
+    assert_eq!(steps.count(), 61);
+}
+
+/// Review of PR #249: only a method whose type is its own class hands out a
+/// `&mut` to it. A `Point` of a `Vector` is another type in Rust.
+#[test]
+fn a_method_typed_as_something_else_gives_a_value() {
+    let program = read_main(
+        "interface Point { x: number }
+class Vector<T> implements Point {
+  x = 0;
+  tag: T | undefined;
+  move(n: number): Point { this.x += n; return this; }
+  toJSON(): object { return this; }
+  by(n: number): Vector<T> { this.x += n; return this; }
+  maybe(n: number): this | undefined { this.x += n; return n ? this : undefined; }
+  plain(n: number) { this.x += n; return this; }
+}
+const v = new Vector<string>();
+v.move(1);
+console.log(v.by(2).plain(3).x);
+",
+    );
+    let methods = &class_of(&program, "Vector").methods;
+    let own: Vec<&str> = methods
+        .iter()
+        .filter(|m| m.returns_this)
+        .map(|m| m.function.name.as_str())
+        .collect();
+    assert_eq!(own, ["by", "maybe", "plain"]);
+    assert_eq!(program.unsupported, []);
+}
+
+/// Review of PR #249: what a function, a method or a getter gives is a copy
+/// in Rust. Where it is a top-level value, a static field or a part of the
+/// object to JavaScript, a change of it is lost, and listed.
+#[test]
+fn changes_of_what_a_function_hands_out_are_listed() {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    const SECOND: &str = "second top-level name for an object that changes";
+    let config = "class Config {
+  static instance: Config | null = null;
+  mode = \"none\";
+  static getInstance(): Config { if (Config.instance === null) Config.instance = new Config(); return Config.instance; }
+  set(mode: string): void { this.mode = mode; }
+  get(): string { return this.mode; }
+}
+";
+    let rooms = "const rooms = [{ id: \"a\", booked: false, tags: [\"x\"] }];
+const store = { open: false, rooms };
+";
+    let bank = "class Account { sum = 0; pay(n: number) { this.sum += n; } }
+class Bank {
+  all = new Map<string, Account>();
+  open(id: string): Account { let a = this.all.get(id); if (!a) { a = new Account(); this.all.set(id, a); } return a; }
+  find(id: string) { return this.all.get(id); }
+  get list() { return [...this.all.values()]; }
+  get map() { return this.all; }
+  get first(): Account { this.all.set(\"a\", new Account()); return this.all.get(\"a\")!; }
+}
+const bank = new Bank();
+";
+    for (before, more, want) in [
+        // The singleton.
+        (
+            config,
+            "Config.getInstance().set(\"fast\");\nconsole.log(Config.getInstance().get());\n",
+            vec![(4, LOST)],
+        ),
+        (
+            config,
+            "function main() { const c = Config.getInstance(); c.mode = \"fast\"; }\nmain();\n",
+            vec![(4, LOST)],
+        ),
+        (
+            config,
+            "function change(c: Config) { c.mode = \"fast\"; }\nchange(Config.getInstance());\n",
+            vec![(4, LOST)],
+        ),
+        (
+            config,
+            "const c = Config.getInstance();\nc.set(\"fast\");\nconsole.log(Config.getInstance().get());\n",
+            vec![(8, SECOND)],
+        ),
+        // Only read.
+        (
+            config,
+            "const c = Config.getInstance();\nconsole.log(Config.getInstance().get(), c.get());\n",
+            vec![],
+        ),
+        // A top-level value, a part of it, and one function through another.
+        (
+            rooms,
+            "const getStore = () => store;\ngetStore().open = true;\nconsole.log(store.open);\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "const getRooms = () => getStore().rooms;\nfunction getStore() { return store; }\ngetRooms().sort();\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "function find(id: string) { return rooms.find((r) => r.id === id); }\nfunction book() { const r = find(\"a\"); if (r) r.booked = true; }\nbook();\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "function find(id: string) { return rooms.find((r) => r.id === id); }\nrooms[0]!.booked = true;\nconsole.log(find(\"a\")!.tags.length);\n",
+            vec![],
+        ),
+        // A new array of the elements: its own change is not theirs.
+        (
+            rooms,
+            "const free = () => rooms.filter((r) => !r.booked);\nfree()[0]!.booked = true;\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "const free = () => rooms.filter((r) => !r.booked);\nfree().sort();\nfree().push(rooms[0]!);\n",
+            vec![],
+        ),
+        (
+            rooms,
+            "const free = () => rooms.filter((r) => !r.booked);\nfree().find((r) => r.id === \"a\")!.booked = true;\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "const free = () => rooms.filter((r) => !r.booked);\nfree().sort().push(rooms[0]!);\n",
+            vec![],
+        ),
+        // Made where it is asked for first.
+        (
+            rooms,
+            "let made: { n: number } | undefined;\nfunction make() { return (made ??= { n: 0 }); }\nmake().n = 1;\n",
+            vec![(4, LOST)],
+        ),
+        // Made anew, or no longer there.
+        (
+            rooms,
+            "const views = () => rooms.map((r) => ({ id: r.id }));\nconst next = () => rooms.shift();\nviews()[0]!.id = \"b\";\nfunction take() { const r = next(); if (r) r.booked = true; }\ntake();\n",
+            vec![],
+        ),
+        // A part of its object: `open` and `first` change it and give a
+        // `&mut` of a class, the others a copy.
+        (
+            bank,
+            "bank.open(\"a\").pay(5);\nbank.first.pay(5);\nconsole.log(bank.find(\"a\")!.sum, bank.map.size);\n",
+            vec![],
+        ),
+        (bank, "bank.find(\"a\")!.pay(5);\n", vec![(5, LOST)]),
+        (
+            bank,
+            "bank.list[0]!.pay(5);\nbank.map.clear();\n",
+            vec![(6, LOST), (7, LOST)],
+        ),
+        // Not a part of the desk: it cannot be borrowed from it.
+        (
+            bank,
+            "class Desk { n = 0; main() { this.n += 1; return bank; } }\nconst desk = new Desk();\ndesk.main().open(\"a\");\n",
+            vec![(11, LOST)],
+        ),
+        (bank, "bank.list.pop();\n", vec![]),
+        (
+            bank,
+            "const a = bank.open(\"a\");\na.pay(5);\nconsole.log(bank.open(\"a\").sum);\n",
+            vec![(11, SECOND)],
+        ),
+    ] {
+        let program = read_main(&format!("{before}{more}"));
+        assert_eq!(listed(&program), want, "{more}");
+    }
+}
+
+/// Review of PR #249: assigning to a static field through a class that
+/// extends the field's gives that class a field of its own, and an error's
+/// getter for `name` is not what the code that reports errors reads.
+#[test]
+fn static_fields_of_subclasses_and_error_getters_are_listed() {
+    const SUBCLASS: &str = "static field assigned through a class that extends its own";
+    const GETTER: &str = "getter for the name or message of an error";
+    let program = read_main(
+        "class AppError extends Error {
+  static count = 0;
+  static seen: string[] = [];
+  static bump() { this.count += 1; }
+  static add() { AppError.count += 1; this.seen.push(\"a\"); }
+}
+class NotFound extends AppError {}
+class Alone { static n = 0; static bump() { this.n += 1; } }
+NotFound.count = 5;
+NotFound.seen.push(\"b\");
+console.log(AppError.count, NotFound.count, Alone.n);
+",
+    );
+    assert_eq!(listed(&program), [(4, SUBCLASS), (9, SUBCLASS)]);
+    let program = read_main(
+        "class Coded extends Error {
+  code = 1;
+  get name() { return `E${this.code}`; }
+  get text() { return `${this.name}: ${this.message}`; }
+}
+class Late extends Coded { get message() { return \"late\"; } }
+class Tag { get name() { return \"tag\"; } }
+console.log(new Late().text, new Tag().name);
+",
+    );
+    assert_eq!(listed(&program), [(3, GETTER), (6, GETTER)]);
+}
+
+/// Review of PR #249: what a constructor gives `name` is the name of the
+/// classes that extend its class without a constructor.
+#[test]
+fn the_name_a_constructor_sets_is_read() {
+    let program = read_main(
+        "class Base extends Error { constructor(m: string) { super(m); this.name = this.constructor.name; } }
+class Made extends Error { constructor(m: string) { super(m); this.name = new.target.name; } }
+class Fixed extends Error { constructor(m: string) { super(m); this.name = \"First\"; this.name = 'FixedError'; } }
+class Own extends Error { constructor(m: string) { super(m); this.name = Own.name; } }
+class Some extends Error { constructor(m: string) { super(m); if (m) this.name = \"Some\"; } }
+class Given extends Error { constructor(name: string) { super(\"\"); this.name = name; } }
+class Plain extends Error { constructor(m: string) { super(m); } }
+class A extends Base {}
+class B extends Made {}
+class C extends Fixed {}
+class D extends Own {}
+class E extends Some {}
+class F extends Given {}
+class G extends Plain {}
+class Alone extends Error { constructor(m: string) { super(m); this.name = \"Alone\"; } }
+console.log([new A(\"\"), new B(\"\"), new C(\"\"), new D(\"\"), new E(\"\"), new F(\"\"), new G(\"\")].map((e) => e.name));
+",
+    );
+    let name = |class: &str| class_of(&program, class).sets_name.as_deref();
+    assert_eq!(name("Base"), Some("constructor.name"));
+    assert_eq!(name("Made"), Some("constructor.name"));
+    assert_eq!(name("Fixed"), Some("'FixedError'"));
+    assert_eq!(name("Own"), Some("\"Own\""));
+    assert_eq!(name("Some"), Some("if (m) this.name = \"Some\";"));
+    assert_eq!(name("Given"), Some("name"));
+    assert_eq!(name("Plain"), None);
+    // Nothing extends it.
+    assert_eq!(name("Alone"), None);
+}
+
+/// Review of PR #249: a pattern that takes a getter's value runs the getter
+/// also at the top level and in the parameters.
+#[test]
+fn a_pattern_outside_a_body_runs_the_getters_it_reads() {
+    let id = "class Id {
+  n = 0;
+  get next() { this.n += 1; if (this.n > 9) throw new Error(\"full\"); return this.n; }
+}
+";
+    let program = read_main(&format!(
+        "{id}const id = new Id();
+const still = new Id();
+const {{ next }} = id;
+const {{ n }} = still;
+const f = ({{ next }}: Id) => next;
+function g(box: number, {{ id: {{ next: n = 1 }} }}: {{ id: Id }}) {{ return n + box; }}
+function each(ids: Id[]) {{ return ids.map(({{ next }}) => next); }}
+function loop(ids: Id[]) {{ for (const {{ next }} of ids) console.log(next); }}
+function none({{ n }}: Id) {{ return n; }}
+console.log(next, n, f(id), g(1, {{ id }}), each([id]), none(id));
+"
+    ));
+    let state: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    let state: Vec<(&str, bool)> = state.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+    assert_eq!(
+        state,
+        [
+            ("id", true),
+            ("still", false),
+            ("next", false),
+            ("n", false)
+        ]
+    );
+    let facts = |name: &str| {
+        let f = function_of(&program, name);
+        let mutated: Vec<bool> = f.params.iter().map(|p| p.mutated).collect();
+        (mutated, f.throws)
+    };
+    assert_eq!(facts("f"), (vec![true], true));
+    assert_eq!(facts("g"), (vec![false, true], true));
+    assert_eq!(facts("each"), (vec![true], true));
+    assert_eq!(facts("loop"), (vec![true], true));
+    assert_eq!(facts("none"), (vec![false], false));
+
+    let program = read_main(
+        "class Clock { get hour() { return new Date().getHours(); } }
+const { hour } = new Clock();
+console.log(hour);
+",
+    );
+    let local = "local time outside the v1 range";
+    assert_eq!(
+        listed(&program),
+        [
+            (1, format!("{local} (Date.getHours)").as_str()),
+            (1, format!("{local} (new Date())").as_str())
+        ]
+    );
 }
 
 /// Issue #156: `const same = table.add(1)` is `table` when the method
