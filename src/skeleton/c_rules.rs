@@ -771,6 +771,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
@@ -797,6 +798,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 

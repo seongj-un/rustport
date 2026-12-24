@@ -411,10 +411,19 @@ int 0). Where the original itself adds in a loop (`total += x`), keep the loop.\
 /// Signatures (with their documentation) of the public items of the
 /// Python runtime `crate::py` and its submodules, module by module.
 /// Trait impls are listed by name only, so the model knows which types
-/// `py::str`, `py::format` and the sorting functions take.
-pub fn runtime_outline_py() -> String {
+/// `py::str`, `py::format` and the sorting functions take. `py::pattern`
+/// and `py::folders` are shown only when `hints`, what the prompt says
+/// about the crate's functions, names them (issue #182), so every other
+/// crate's prompt stays as it was.
+pub fn runtime_outline_py(hints: &[&str]) -> String {
+    let named = |module: &str| hints.iter().any(|hint| hint.contains(module));
     let mut out = String::new();
     for (path, text) in RUNTIME_PY {
+        if *path == "src/py/pattern.rs" && !named("py::pattern")
+            || *path == "src/py/folders.rs" && !named("py::folders")
+        {
+            continue;
+        }
         let Ok(mut file) = syn::parse_file(text) else {
             continue;
         };
@@ -819,6 +828,10 @@ fn describe(slot: &Slot, words: &Words) -> String {
     } else {
         what
     };
+    let what = slot
+        .hints
+        .iter()
+        .fold(what, |what, hint| format!("{what} {hint}"));
     let what = match refused_names(&slot.ts_source, words.lang) {
         Some(names) => format!("{what} {names}"),
         None => what,
@@ -858,7 +871,12 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
         // The runtime first: it is the same in every prompt of a
         // conversion, so a prompt cache can keep it.
         out.push_str("The runtime module `crate::py` (src/py.rs and src/py/), imported in every module as `py`:\n\n```rust\n");
-        out.push_str(&runtime_outline_py());
+        let hints: Vec<&str> = skeleton
+            .slots
+            .iter()
+            .flat_map(|slot| slot.hints.iter().map(String::as_str))
+            .collect();
+        out.push_str(&runtime_outline_py(&hints));
         out.push_str("```\n\n");
         if skeleton.sums_floats() {
             out.push_str(PY_FLOAT_SUM);
