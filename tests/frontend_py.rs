@@ -2496,6 +2496,9 @@ fn a_missing_item_raises_by_the_type_of_the_receiver() {
         ),
         ("s: str | None", "s.index('a')", "OSError", &["ValueError"]),
         ("b: bytes", "b.index(b'a')", "OSError", &["ValueError"]),
+        // A parameter named like the module that the file imports.
+        ("os: list[int]", "os.index(1)", "OSError", &["ValueError"]),
+        ("p: str", "import os\n    os.remove(p)", "KeyError", &[]),
         ("xs: list[int]", "xs.index(1)", "OSError", &["ValueError"]),
         ("s: str", "s.index('a', 1)", "OSError", &["ValueError"]),
         ("s: str", "s.rindex('a')", "OSError", &["ValueError"]),

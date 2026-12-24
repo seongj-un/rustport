@@ -5194,7 +5194,12 @@ class Analyzer:
         body without a `Result` would leave the missing value out without a
         word. `pop` counts as `receiver[i]` does (`lookup_errors`)."""
         func = call.func
-        if not isinstance(func, ast.Attribute) or self.scope.dotted(func):
+        if not isinstance(func, ast.Attribute):
+            return []
+        # A parameter or local hides the module it is named like.
+        base = func.value
+        own = isinstance(base, ast.Name) and self.program.bound_here_at(self.scope.rel, base, base.id)
+        if not own and self.scope.dotted(func):
             return []
         ty = self.type_of(func.value)
         # Any other type is one this cannot read: `list[int] | None`, a deque,
