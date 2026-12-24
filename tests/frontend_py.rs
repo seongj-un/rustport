@@ -2425,7 +2425,7 @@ fn input_raises_and_its_lines_are_listed() {
         (
             "def f(input=input) -> str:\n    return input()\n",
             &[1],
-            Some(""),
+            Some("EOFError"),
         ),
         (
             "try:\n    input = raw_input\nexcept NameError:\n    pass\n\n\ndef f() -> str:\n    return input()\n",
@@ -2437,7 +2437,11 @@ fn input_raises_and_its_lines_are_listed() {
             &[],
             Some(""),
         ),
-        ("def f(int) -> str:\n    return int(\"3\")\n", &[], Some("")),
+        (
+            "def f(int) -> str:\n    return int(\"3\")\n",
+            &[],
+            Some("ValueError"),
+        ),
         (
             "open = str\n\n\ndef f() -> str:\n    return open(\"3\")\n",
             &[],
