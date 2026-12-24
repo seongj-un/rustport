@@ -601,6 +601,46 @@ fn stdin_reads_like_cpython() {
     );
 }
 
+/// Issue #280: standard input lives as long as the program, so what was read
+/// to its end does not stay in memory (4 bytes for each character). Linux
+/// says how much a process holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn standard_input_read_to_its_end_is_freed() {
+    const SIZE: usize = 36 << 20;
+    let key = "RUSTPORT_TEST_STDIN_FREED";
+    let Some(how) = std::env::var_os(key) else {
+        for how in ["read", "lines"] {
+            let text = "a".repeat(SIZE - 1) + "\n";
+            again(key, how, text).unwrap_or_else(|out| panic!("{how}: {out}"));
+        }
+        return;
+    };
+    let held = || -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let before = held();
+    let stdin = py::sys::stdin();
+    if how == "read" {
+        assert_eq!(stdin.read().unwrap().len(), SIZE);
+    } else {
+        // The last `readline` frees the text as `read` does.
+        let text = py::TextIO::from_text(&stdin.read().unwrap(), None);
+        assert_eq!(text.lines().unwrap()[0].len(), SIZE);
+        assert_eq!(text.readline().unwrap(), "");
+        assert_eq!(text.read().unwrap(), "");
+        assert!(held() < before + (SIZE >> 9), "{} KiB", held());
+    }
+    assert_eq!(stdin.read().unwrap(), "");
+    assert!(
+        held() < before + (SIZE >> 9),
+        "{before} KiB, then {}",
+        held()
+    );
+}
+
 #[test]
 fn csv_writing_matches_cpython() {
     let dir = tempfile::tempdir().unwrap();
