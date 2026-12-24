@@ -118,7 +118,7 @@ pub fn ascii(name: String) -> String {
 fn leading(ident: String, prefix: &str) -> String {
     match ident.chars().next() {
         None => prefix.to_string(),
-        Some(c) if c.is_ascii_digit() => format!("{prefix}{ident}"),
+        Some(c) if c.is_numeric() => format!("{prefix}{ident}"),
         Some(_) => ident,
     }
 }
@@ -224,6 +224,8 @@ mod tests {
         assert_eq!(pascal("registerEntry"), "RegisterEntry");
         assert_eq!(pascal("deposit"), "Deposit");
         assert_eq!(pascal("2nd"), "V2nd");
+        assert_eq!(pascal("_\u{6f0}a"), "V\u{6f0}a");
+        assert_eq!(snake("_\u{6f0}a"), "n\u{6f0}a");
         assert_eq!(pascal("Self"), "Self_");
         assert_eq!(screaming("maxAmount"), "MAX_AMOUNT");
         assert_eq!(screaming("HELP"), "HELP");

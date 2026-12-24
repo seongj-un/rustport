@@ -1994,6 +1994,7 @@ fn methods_named_like_keywords_are_functions_of_one_name() {
             ("include.Str", "main_go::include_str_"),
             ("Set.Union", "main_go::set_union"),
             ("Set.Len", "main_go::set_len"),
+            ("_۰a.N", "main_go::v۰a_n"),
         ]
     );
     assert!(s.slots.iter().any(|slot| slot.id == "main_go::client_type"));

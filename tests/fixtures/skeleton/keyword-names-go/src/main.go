@@ -61,6 +61,11 @@ func (s Set[T]) Union(other Set[T]) Set[T] {
 
 func (s Set[T]) Len() int { return len(s.items) }
 
+// A digit outside ASCII begins no Rust name either.
+type _۰a struct{ read func() int }
+
+func (x *_۰a) N() int { return x.read() }
+
 var in = flag.String("in", "-", "what to read")
 
 var match = 0
@@ -80,4 +85,6 @@ func main() {
 	fmt.Println(r.Open(), i.Str(), match)
 	one, two := Set[int]{items: map[int]bool{1: true}}, Set[int]{items: map[int]bool{2: true}}
 	fmt.Println(one.Union(two).Len())
+	d := &_۰a{read: func() int { return 7 }}
+	fmt.Println(d.N())
 }
