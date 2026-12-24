@@ -890,7 +890,7 @@ impl<'p> Gen<'p> {
     /// more can be added), then which print and default.
     fn declare_types(&mut self) {
         let program = self.program;
-        let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut taken: BTreeMap<String, names::Given> = BTreeMap::new();
         for module in &program.modules {
             let Some(dir) = self.file_pkg.get(&module.file).cloned() else {
                 continue;
@@ -903,8 +903,7 @@ impl<'p> Gen<'p> {
                     continue;
                 }
                 let used = taken.entry(dir.clone()).or_default();
-                let rust = names::unique(names::pascal(item.name()), |n| used.contains(n));
-                used.insert(rust.clone());
+                let rust = used.give(names::pascal(item.name()), |_| vec![]);
                 let key = (module.file.clone(), item.name().to_string());
                 self.items.insert(key.clone(), item);
                 self.types.insert(
@@ -1367,9 +1366,23 @@ impl<'p> Gen<'p> {
     /// Rust names of functions, constants and variables, per package, then
     /// of the methods that become functions beside them: `store_type` for
     /// `store.Type`, whose `r#type` is no part of a longer name
-    /// (issue #241).
+    /// (issue #241). A variable's cell, the function that gives its first
+    /// value and its state are names of the package as well (issue #274).
     fn name_values(&mut self) {
-        let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut used: BTreeMap<String, names::Given> = BTreeMap::new();
+        for module in &self.program.modules {
+            let Some(dir) = self.file_pkg.get(&module.file) else {
+                continue;
+            };
+            for item in &module.items {
+                if let Item::Const(c) = item
+                    && c.mutated
+                {
+                    let used = used.entry(dir.clone()).or_default();
+                    used.reserve(super::shared_state_name(&c.name));
+                }
+            }
+        }
         for module in &self.program.modules {
             let Some(dir) = self.file_pkg.get(&module.file).cloned() else {
                 continue;
@@ -1387,8 +1400,11 @@ impl<'p> Gen<'p> {
                     Item::Const(c) => (c.name.clone(), names::value(names::snake(&c.name))),
                     _ => continue,
                 };
-                let rust = names::unique(rust, |n| used.contains(n));
-                used.insert(rust.clone());
+                let in_cell = matches!(item, Item::Const(c) if Self::in_cell(c));
+                let rust = used.give(rust, |n| {
+                    let (cell, value) = cell_names(n);
+                    if in_cell { vec![cell, value] } else { vec![] }
+                });
                 self.values.insert((dir.clone(), key), rust);
             }
         }
@@ -1410,9 +1426,7 @@ impl<'p> Gen<'p> {
                 for m in Self::methods_of(item) {
                     let method = names::snake_plain(&m.function.name);
                     let rust = names::value(format!("{ty}_{method}"));
-                    let rust = names::unique(rust, |n| used.contains(n));
-                    used.insert(rust.clone());
-                    methods.push(rust);
+                    methods.push(used.give(rust, |_| vec![]));
                 }
                 self.model_methods.insert(key, methods);
             }
@@ -1423,6 +1437,11 @@ impl<'p> Gen<'p> {
     /// no code changes).
     fn rule_constant(c: &ir::Const) -> bool {
         !c.mutated && !c.flag_target && c.literal.is_some()
+    }
+
+    /// A variable whose value may be kept in a cell ([`cell_names`]).
+    fn in_cell(c: &ir::Const) -> bool {
+        c.flag_target || c.before_main() && !c.mutated && c.error_text.is_none()
     }
 
     /// The Rust type and value of a literal constant.

@@ -2,6 +2,8 @@
 //! modules, `PascalCase` for types and variants, `SCREAMING_CASE` for
 //! constants, with Rust keywords escaped.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// Rust keywords, strict and reserved (2021 edition).
 const KEYWORDS: &[&str] = &[
     "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
@@ -118,7 +120,7 @@ pub fn ascii(name: String) -> String {
 fn leading(ident: String, prefix: &str) -> String {
     match ident.chars().next() {
         None => prefix.to_string(),
-        Some(c) if c.is_ascii_digit() => format!("{prefix}{ident}"),
+        Some(c) if c.is_numeric() => format!("{prefix}{ident}"),
         Some(_) => ident,
     }
 }
@@ -207,6 +209,46 @@ pub fn unique(name: String, taken: impl Fn(&str) -> bool) -> String {
         .expect("an unused name")
 }
 
+/// The names of one scope, given out one after another. Each is what
+/// [`unique`] gives, but a name that many ask for is not counted up from 2
+/// for each of them: 8,192 of one name took 5 s (issue #274).
+#[derive(Default)]
+pub struct Given {
+    names: BTreeSet<String>,
+    /// The number after the last one given to a name.
+    next: BTreeMap<String, usize>,
+}
+
+impl Given {
+    /// Gives `name`, or `name2`, `name3` ..., the first one that is not
+    /// given out and for which what `with` names beside it is not either;
+    /// those are given out too.
+    pub fn give(&mut self, name: String, with: impl Fn(&str) -> Vec<String>) -> String {
+        let free =
+            |n: &str| !self.names.contains(n) && with(n).iter().all(|w| !self.names.contains(w));
+        let name = if free(&name) {
+            name
+        } else {
+            let plain = bare(&name);
+            let from = self.next.get(plain).copied().unwrap_or(2);
+            let (number, given) = (from..)
+                .map(|n| (n, format!("{plain}{n}")))
+                .find(|(_, candidate)| free(candidate))
+                .expect("an unused name");
+            self.next.insert(plain.to_string(), number + 1);
+            given
+        };
+        self.names.extend(with(&name));
+        self.names.insert(name.clone());
+        name
+    }
+
+    /// Keeps `name` from being given.
+    pub fn reserve(&mut self, name: String) {
+        self.names.insert(name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +266,8 @@ mod tests {
         assert_eq!(pascal("registerEntry"), "RegisterEntry");
         assert_eq!(pascal("deposit"), "Deposit");
         assert_eq!(pascal("2nd"), "V2nd");
+        assert_eq!(pascal("_\u{6f0}a"), "V\u{6f0}a");
+        assert_eq!(snake("_\u{6f0}a"), "n\u{6f0}a");
         assert_eq!(pascal("Self"), "Self_");
         assert_eq!(screaming("maxAmount"), "MAX_AMOUNT");
         assert_eq!(screaming("HELP"), "HELP");
@@ -286,6 +330,35 @@ mod tests {
             out.push(rust);
         }
         assert_eq!(out, ["r#type", "type2", "type22", "type3"]);
+    }
+
+    /// Issue #274: the names are the ones `unique` counts up to, also when
+    /// a number was given before its turn or belongs to another name.
+    #[test]
+    fn names_given_one_after_another_are_the_unique_ones() {
+        let mut given = Given::default();
+        let mut out: Vec<String> = Vec::new();
+        for name in [
+            "a", "a3", "a", "a", "a", "r#type", "type2", "type", "r#type", "a2", "a2", "a",
+        ] {
+            let want = unique(name.into(), |n| out.iter().any(|o| o == n));
+            assert_eq!(given.give(name.into(), |_| vec![]), want);
+            out.push(want);
+        }
+        assert_eq!(out[..5], ["a", "a3", "a2", "a4", "a5"]);
+    }
+
+    /// What goes beside a name is given with it, and a name whose own is
+    /// not free gets a number.
+    #[test]
+    fn a_name_is_given_with_the_ones_beside_it() {
+        let beside = |n: &str| vec![format!("first_{n}")];
+        let mut given = Given::default();
+        given.reserve("first_b".into());
+        assert_eq!(given.give("a".into(), beside), "a");
+        assert_eq!(given.give("first_a".into(), |_| vec![]), "first_a2");
+        assert_eq!(given.give("b".into(), beside), "b2");
+        assert_eq!(given.give("b".into(), |_| vec![]), "b");
     }
 
     #[test]
