@@ -112,17 +112,33 @@ serde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 
 /// Module names the skeleton itself uses or Rust reserves.
 const RESERVED_MODULES: &[&str] = &[
-    "main", "thrown", "lib", "std", "core", "alloc", "crate",
+    "main",
+    "thrown",
+    "lib",
+    "std",
+    "core",
+    "alloc",
+    "crate",
     // The safety checks read `process::` anywhere as `std::process`, so
     // `use crate::process::{..}` would stop the whole conversion; `fs::`
     // anywhere is `std::fs`, which model code may not use.
-    "process", "fs",
+    "process",
+    "fs",
+    // Read as the macros wherever they stand (`names::REFUSED_NAMES`; the
+    // others there are keywords, no module's name already).
+    "include",
+    "include_str",
+    "include_bytes",
+    "macro_rules",
     // Every language's runtime module, in every language's crate (issue
     // #99, Momus on PR #100): the crate check knows a runtime file by its
     // path alone, so a project module `c.ts` written as `src/c.rs` was
     // refused in a partial core as another language's runtime, and in a
     // whole conversion was let use `std::fs` as a runtime file.
-    "js", "py", "c", "go",
+    "js",
+    "py",
+    "c",
+    "go",
 ];
 
 /// Python files that would name a module the same as a dependency or a
@@ -485,6 +501,17 @@ fn one_line_each(notes: Vec<String>) -> Vec<String> {
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, false)
+}
+
+/// [`generate`] for a partial conversion (`suggest`, `convert --partial`):
+/// the fields of TypeScript and Python types have ASCII names, the only
+/// ones its plan takes ([`names::ascii`]). A whole conversion keeps `이름`.
+pub fn generate_partial(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, true)
+}
+
+fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     if program.lang == "c" {
         return c_rules::generate(program, package);
     }
@@ -501,8 +528,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
     let mut modules_by_file = BTreeMap::new();
     let mut used = BTreeSet::new();
     for module in &program.modules {
-        let stem = module.file.trim_end_matches(extension).replace('/', "_");
-        let mut name = names::snake_plain(&stem);
+        let mut name = names::module(module.file.trim_end_matches(extension));
         if RESERVED_MODULES.contains(&name.as_str())
             || (python && RESERVED_PY_MODULES.contains(&name.as_str()))
             || core_runtime(python).reserves(&name)
@@ -515,6 +541,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         modules_by_file.insert(module.file.clone(), name);
     }
     let mut types = Types::new(program, modules_by_file.clone());
+    types.ascii_fields = partial;
     types.declare_all();
     let mut notes = Vec::new();
     for ((file, ts_name), declared) in &types.declared {
@@ -738,6 +765,15 @@ struct Gen<'p> {
     /// column of their statement.
     in_order: Vec<((u32, u32), Init)>,
     python: bool,
+}
+
+/// A name of the source inside a `/* ... */` of the outline: on one line,
+/// and with nothing that ends the comment or begins one inside it (a
+/// method `"a*/b"() {}`, issue #146).
+fn in_a_block_comment(name: &str) -> String {
+    escape_controls(name)
+        .replace("*/", "* /")
+        .replace("/*", "/ *")
 }
 
 /// The thread-local that holds a module constant functions change:
@@ -2744,7 +2780,7 @@ impl Skeleton {
                             out,
                             "{place}/* {} ({lang} `{}`): signature not written yet */{close}",
                             slot.name,
-                            escape_controls(&slot.ts_name)
+                            in_a_block_comment(&slot.ts_name)
                         );
                     }
                 }

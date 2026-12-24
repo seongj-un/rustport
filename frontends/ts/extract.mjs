@@ -883,34 +883,37 @@ function isDate(e) {
  * and time without one (`2024-01-31T09:00`), and any other form, is local
  * time. */
 const UTC_DATE_TEXT = /^(\d{4}|[+-]\d{6})(-\d{2}(-\d{2})?)?(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/;
+/** The end of a date text built with a time and no zone (`${day}T09:00`). */
+const LOCAL_TIME_END = /^[-/\d]*[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
 
-/** Whether `new Date(arg)` or `Date.parse(arg)` may read local time: a
- * string that is not UTC text written in the code (a literal, a constant
- * of literal type); text from data could be either (issue #31). Numbers
- * (UTC milliseconds) and `Date` objects (a copy) are not. */
+/** Whether `new Date(arg)` or `Date.parse(arg)` needs the local time zone
+ * on every run: text written in the code (a literal, a constant of literal
+ * type) that is a date (`"none"` is an invalid one everywhere) and not UTC
+ * text, or a template or a `+` that ends in a time without a zone
+ * (`${day}T00:00:00`, `day + " 09:30"`). Other text from data (issue #31) is for the runtime: `js::date_parse`
+ * reads it as Node does and stops the program at text that needs the local
+ * time zone (issue #183). */
 function readsLocalText(arg) {
+  const local = (text) => !UTC_DATE_TEXT.test(text) && !Number.isNaN(Date.parse(text));
   let e = arg;
   while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
-  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return !UTC_DATE_TEXT.test(e.text);
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return local(e.text);
+  const end = ts.isTemplateExpression(e) ? e.templateSpans.at(-1).literal
+    : ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken ? e.right : undefined;
+  if (end !== undefined && LOCAL_TIME_END.test(end.text ?? "")) return true;
   const type = checker.getTypeAtLocation(e);
   const parts = type.isUnion() ? type.types : [type];
   return parts.some((t) => {
-    // A type parameter (`T extends string`) by its constraint, and a
-    // branded string (`string & { __brand: "Iso" }`) by its parts (issue
-    // #35).
+    // A type parameter by its constraint (`T extends "2024-01-01T09:00"`).
     const base = checker.getBaseConstraintOfType(t) ?? t;
-    const pieces = base.isUnionOrIntersection() ? base.types : [base];
-    return pieces.some((p) => {
-      if (p.isStringLiteral()) return !UTC_DATE_TEXT.test(p.value);
-      return (p.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-    });
+    return (base.isUnionOrIntersection() ? base.types : [base]).some((p) => p.isStringLiteral() && local(p.value));
   });
 }
 
 /** What local-time or current-time `Date` use a call is
  * (`Date.getFullYear`, `new Date()`, `Date.now`), or undefined.
  * `new Date(ms)` is UTC; `new Date(text)` and `Date.parse(text)` are
- * local time unless the text is UTC text written in the code. */
+ * local time when the code itself writes such text (`readsLocalText`). */
 function localTimeUse(node) {
   if (ts.isNewExpression(node) && isGlobalDate(node.expression)) {
     const n = node.arguments?.length ?? 0;
@@ -932,22 +935,85 @@ function localTimeUse(node) {
 }
 
 /** Text functions whose result depends on ICU's locale and Unicode data
- * (issue #51): the runtime has none of them, and the model's stand-in
- * differs from Node (`localeCompare` order of accents, compatibility jamo
- * and full-width letters; `normalize("NFKC")` of circled digits, ligatures,
- * conjoining jamo). `LOCALE_OUTSIDE_V1 (<what>)`, read like local time:
- * a stop where the entry point reaches it, a note elsewhere. */
+ * (issue #51): but for the calls `runtimeLocaleCall` names, the runtime has
+ * none of them, and the model's stand-in differs from Node (`localeCompare`
+ * order of accents, compatibility jamo and full-width letters;
+ * `normalize("NFKC")` of circled digits, ligatures, conjoining jamo).
+ * `LOCALE_OUTSIDE_V1 (<what>)`, read like local time: a stop where the entry
+ * point reaches it, a note elsewhere. */
 const LOCALE_OUTSIDE_V1 = "locale or Unicode data function outside the v1 range";
 const LOCALE_METHODS = new Set([
   "localeCompare", "normalize", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
   "toLocaleUpperCase", "toLocaleLowerCase",
 ]);
 
-/** `localeCompare`, `normalize`, `toLocale*` of a library type (not a
- * project method of the same name), or any use of the global `Intl`
- * (`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`); else
- * undefined. `Date`'s `toLocale*String` is local time first. */
+/** What a `localeCompare` option may be: the runtime does these exactly. */
+const COMPARE_OPTIONS = {
+  numeric: (e) => e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword,
+  sensitivity: (e) => ts.isStringLiteral(e) && ["base", "accent", "variant"].includes(e.text),
+};
+/** Fraction digits may be any number: the runtime checks them as Node does. */
+const FORMAT_OPTIONS = { minimumFractionDigits: isNumber, maximumFractionDigits: isNumber };
+
+/** Whether `e` is always a number (or `undefined`, an option left out). */
+function isNumber(e) {
+  const type = checker.getTypeAtLocation(e);
+  return (type.isUnion() ? type.types : [type])
+    .every((t) => (t.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.Undefined)) !== 0);
+}
+
+/** Whether an argument is left out: not there, or `undefined`. */
+const absent = (e) => e === undefined || (ts.isIdentifier(e) && e.text === "undefined");
+
+/** Whether the locale and options arguments `args` are ones the runtime
+ * does: no locale (Node then takes the machine's, `en-US` in the cases'
+ * environment, `docs/convert.md`; `localeUse` has a note on it), `undefined`,
+ * `"en"` or `"en-US"`, and an object written in place with `options` only. */
+function enUsArguments(args, options) {
+  const [locale, opts, ...rest] = args;
+  if (rest.length > 0 || !(absent(locale) || (ts.isStringLiteral(locale) && ["en", "en-US"].includes(locale.text)))) return false;
+  if (absent(opts)) return true;
+  return ts.isObjectLiteralExpression(opts) && opts.properties.every((p) => {
+    if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return false;
+    const allowed = Object.hasOwn(options, p.name.text) ? options[p.name.text] : undefined;
+    return allowed !== undefined && allowed(ts.isPropertyAssignment(p) ? p.initializer : p.name);
+  });
+}
+
+/** Whether the runtime has this call with Node's answer (issue #183):
+ * `a.localeCompare(b)` (`js::locale_compare`), `n.toLocaleString()` of a
+ * number and `new Intl.NumberFormat("en-US", ..).format(n)`
+ * (`js::to_locale_string`), with the arguments `enUsArguments` takes.
+ * `localeCompare` stops the program at a character it does not know. */
+function runtimeLocaleCall(node) {
+  if (!ts.isPropertyAccessExpression(node.expression)) return false;
+  if (ts.isNewExpression(node)) {
+    const format = node.parent;
+    const call = format.parent;
+    return node.expression.name.text === "NumberFormat"
+      && ts.isPropertyAccessExpression(format) && format.name.text === "format"
+      && ts.isCallExpression(call) && call.expression === format && call.arguments.length === 1
+      && isNumber(call.arguments[0]) && enUsArguments(node.arguments ?? [], FORMAT_OPTIONS);
+  }
+  const { name, expression: receiver } = node.expression;
+  if (name.text === "localeCompare") {
+    return node.arguments.length > 0 && !ts.isSpreadElement(node.arguments[0])
+      && enUsArguments(node.arguments.slice(1), COMPARE_OPTIONS);
+  }
+  return name.text === "toLocaleString" && isNumber(receiver) && enUsArguments(node.arguments, FORMAT_OPTIONS);
+}
+
+/** The name of `localeCompare`, `normalize`, `toLocale*` of a library type
+ * (not a project method of the same name), or of any use of the global
+ * `Intl` (`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`), and
+ * whether the call is one the runtime has but names no locale (`enUs`: the
+ * original follows the machine's); else undefined, as for a call the runtime
+ * has that names one. `Date`'s `toLocale*String` is local time first. */
 function localeUse(node) {
+  const use = (name, locale) => {
+    if (!runtimeLocaleCall(node)) return { name };
+    return absent(locale) ? { name, enUs: true } : undefined;
+  };
   if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
   let root = node.expression;
   let first;
@@ -957,21 +1023,25 @@ function localeUse(node) {
   }
   if (ts.isIdentifier(root) && root.text === "Intl") {
     const decl = declarationOf(checker.getSymbolAtLocation(root));
-    if (decl === undefined || !isProjectFile(decl.getSourceFile())) return first ? `Intl.${first}` : "Intl";
+    if (decl === undefined || !isProjectFile(decl.getSourceFile())) {
+      return use(first ? `Intl.${first}` : "Intl", node.arguments?.[0]);
+    }
   }
   const callee = node.expression;
   if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(callee) || !LOCALE_METHODS.has(callee.name.text)) {
     return undefined;
   }
+  const name = callee.name.text;
+  const locale = node.arguments[name === "localeCompare" ? 1 : 0];
   const decls = checker.getSymbolAtLocation(callee.name)?.declarations ?? [];
   if (decls.length === 0) {
     // On an `any` or `unknown` value (`JSON.parse` output) the checker
     // has no declaration: unknown is treated as the library's, as the
     // file-mode rules do (stop rather than let the model approximate).
     const receiver = checker.getTypeAtLocation(callee.expression);
-    return receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? callee.name.text : undefined;
+    return receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? use(name, locale) : undefined;
   }
-  return decls.every((d) => isLibFile(d.getSourceFile())) ? callee.name.text : undefined;
+  return decls.every((d) => isLibFile(d.getSourceFile())) ? use(name, locale) : undefined;
 }
 
 /** The name of the `node:fs` (or `fs`) function `call` calls: imported by
@@ -1430,7 +1500,7 @@ function scanUnit(body, params) {
         facts.localTime.push({ node, name: local });
       } else {
         const locale = localeUse(node);
-        if (locale !== undefined) facts.localTime.push({ node, name: locale, locale: true });
+        if (locale !== undefined) facts.localTime.push({ node, ...locale, locale: true });
       }
     }
     // Names that refer into something, before the code that uses them.
@@ -3059,7 +3129,9 @@ for (let before = -1; before !== left.length;) {
 // Local time where the entry point can reach it stops the conversion
 // before any model call; in code nothing runs, it is only a note. The
 // top-level code of every module is where running starts (a module the
-// entry does not import counts too, which only errs toward stopping).
+// entry does not import counts too, which only errs toward stopping). A
+// call that follows the machine's locale is converted as `en-US`, with a
+// note where it runs.
 const reached = new Set();
 const pending = topLevelFacts.flatMap((facts) => [...facts.calls]);
 while (pending.length > 0) {
@@ -3072,8 +3144,10 @@ const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
 ];
-for (const { node, name, runs, locale } of localUses) {
-  if (runs) {
+for (const { node, name, runs, locale, enUs } of localUses) {
+  if (enUs) {
+    if (runs) notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 로캘을 적지 않아 en-US로 계산합니다. 원본은 컴퓨터의 로캘을 따르므로 다른 로캘에서는 결과가 다를 수 있습니다`);
+  } else if (runs) {
     markUnsupported(node, `${locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
   } else {
     const span = spanOf(node);
