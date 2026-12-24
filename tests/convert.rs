@@ -1096,6 +1096,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
     }
+    // Values from `process` and `node:fs` have types (issue #159).
+    let code = fs::read_to_string(dir.path().join("node-values/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub fn args() -> Vec<String> {",
+        "pub fn command() -> Option<String> {",
+        "pub fn init_values_of_path_others() -> (String, Vec<String>) {",
+        "pub fn init_value_of_lines() -> Vec<String> {",
+        "pub fn init_value_of_there() -> bool {",
+        "pub fn log(line: &str) -> Result<(), Exception> {",
+        "pub fn say(line: &str) -> bool {",
+        "pub fn option(at: f64) -> Option<String> {",
+        "pub fn fail(message: &str) {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Getters, setters, static fields, methods that return `this` and the
     // names of error classes (issue #156).
     let out = dir.path().join("class-members/src");
@@ -1141,6 +1156,49 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "        Plain {\n            name: \"Error\".to_string(),\n",
     ] {
         assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
+    // An interface that stands for objects of classes is a trait, and a
+    // parameter property a field (issue #157).
+    let out = dir.path().join("class-interfaces/src");
+    let sink = fs::read_to_string(out.join("sink.rs")).unwrap();
+    for expect in [
+        "pub trait Sink {\n    fn name(&self) -> String;\n    fn lines(&self) -> &Vec<String>;\n    fn lines_mut(&mut self) -> &mut Vec<String>;\n    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception>;\n    fn flush(&mut self) -> f64;\n}",
+        "impl Sink for Memory {\n    fn name(&self) -> String {\n        self.name.clone()\n    }",
+        "    fn lines_mut(&mut self) -> &mut Vec<String> {\n        &mut self.lines\n    }",
+        "    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception> {\n        Memory::write(self, line);\n        Ok(())\n    }",
+        "impl Sink for Strict {\n    fn name(&self) -> String {\n        Strict::name(self)\n    }",
+        "        Strict::write(self, line, level)\n",
+        "    pub fn write(&mut self, line: &str) {",
+        "pub struct Memory {\n    pub name: String,\n    pub lines: Vec<String>,\n}",
+    ] {
+        assert!(sink.contains(expect), "{expect}\n{sink}");
+    }
+    let logger = fs::read_to_string(out.join("logger.rs")).unwrap();
+    for expect in [
+        "    pub sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>,\n    pub prefix: String,\n    pub count: f64,",
+        "pub fn new(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, prefix: &str) -> Self {",
+        "pub fn log(&mut self, text: &str) -> Result<(), Exception> {",
+        "pub fn both(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, logger: &mut Logger) -> Result<f64, Exception> {",
+        "pub fn report(sink: &dyn crate::sink::Sink) -> String {",
+        "pub fn fill(sink: &mut dyn crate::sink::Sink, n: f64) -> Result<(), Exception> {",
+    ] {
+        assert!(logger.contains(expect), "{expect}\n{logger}");
+    }
+    let shapes = fs::read_to_string(out.join("shapes.rs")).unwrap();
+    for expect in [
+        "    fn kind(&self) -> String;\n    fn corners(&self) -> &Vec<f64>;\n    fn area(&self) -> f64;\n    fn name(&self) -> String;\n}",
+        "pub fn shapes() -> Vec<Rc<dyn Shape>> {\n    SHAPES_CELL.with(",
+        "pub fn largest(all: &[Rc<dyn Shape>]) -> Option<Rc<dyn Shape>> {",
+    ] {
+        assert!(shapes.contains(expect), "{expect}\n{shapes}");
+    }
+    let props = fs::read_to_string(out.join("props.rs")).unwrap();
+    for expect in [
+        "    pub id: f64,\n    pub label: String,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub note: Option<String>,\n    pub tags: Vec<String>,\n    pub count: f64,\n    pub twice: f64,\n}",
+        "pub struct Failure {\n    pub name: String,\n    pub message: String,\n    pub code: f64,\n}",
+        "pub struct Refused {\n    pub name: String,\n    pub message: String,\n    pub retry: bool,\n}",
+    ] {
+        assert!(props.contains(expect), "{expect}\n{props}");
     }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
@@ -3300,6 +3358,142 @@ fn python_conversion_input_and_prompts_leave_out_the_reference_crate() {
     }
 }
 
+/// The stdout and the report of `convert --replay <replay>` on `project`,
+/// with its exit code.
+fn replayed(project: &Path, replay: &Path) -> (Option<i32>, String, serde_json::Value) {
+    let out = project.with_extension("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(project)
+        .args(["--model", "scripted", "--replay"])
+        .arg(replay)
+        .arg("--out")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(shared_target("convert-shout"))
+        .output()
+        .unwrap();
+    let report = fs::read_to_string(out.join("rustport-report.json"))
+        .unwrap_or_else(|e| panic!("{e}: {}{}", stdout_text(&run), stderr_text(&run)));
+    (
+        run.status.code(),
+        stdout_text(&run),
+        serde_json::from_str(&report).unwrap(),
+    )
+}
+
+/// Issue #271: a real conversion shows what the rules could not map before
+/// it asks the model, and its last line counts the notes, also when every
+/// case passes. Without a note nothing is added.
+#[test]
+fn a_conversion_shows_its_notes_before_the_model_and_counts_them_at_the_end() {
+    let _serial = serial();
+    let source =
+        fs::read_to_string(repo().join("tests/fixtures/convert/shout/src/main.ts")).unwrap();
+    let odd = "interface Table { [key: string]: number; total: number }\n";
+    for noted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("shout");
+        copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+        let text = format!("{}{source}", if noted { odd } else { "" });
+        fs::write(project.join("src/main.ts"), text).unwrap();
+        // The answers of a scripted model, recorded for the real command.
+        let options = ConvertOptions {
+            project: project.clone(),
+            out: dir.path().join("recorded"),
+            lang: None,
+            model: "scripted".into(),
+            record_llm: None,
+            replay: None,
+            target_dir: Some(shared_target("convert-shout")),
+            skeleton_only: false,
+        };
+        let isolation = convert::isolation().unwrap();
+        let input = convert::read_input(&project, None).unwrap();
+        convert::prepare_out(&options.out).unwrap();
+        let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+        let fill = format!("```rust\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+        let recordings = dir.path().join("rec");
+        assert!(
+            rustport::verify::run_with(
+                &input,
+                &skeleton,
+                &options,
+                isolation,
+                &Scripted::new(&[&fill]),
+                Some(rustport::llm::ReplayBackend::new(&recordings)),
+                rustport::fill::DEFAULT_LIMITS,
+            )
+            .unwrap()
+        );
+
+        let (code, stdout, report) = replayed(&project, &recordings);
+        assert_eq!(code, Some(0), "{stdout}");
+        assert!(stdout.contains("케이스: 2/2 통과\n"), "{stdout}");
+        let notes: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  참고  "))
+            .collect();
+        assert_eq!(serde_json::json!(notes), report["notes"], "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        let path = project.with_extension("out").join("rustport-report.json");
+        let done = format!("변환 완료: {}", path.display());
+        if noted {
+            let note = "main.ts:1: 지원하지 않는 구문(interface member other than a property): [key: string]: number;";
+            assert_eq!(notes, [note], "{stdout}");
+            let filled = stdout.find("  채움  ").unwrap();
+            assert!(stdout.find(note).unwrap() < filled, "{stdout}");
+            assert_eq!(
+                last,
+                format!("{done} (참고 1개는 이 보고서의 notes에 있습니다)")
+            );
+        } else {
+            assert_eq!(notes, Vec::<&str>::new(), "{stdout}");
+            assert_eq!(last, done);
+        }
+    }
+}
+
+/// Issue #271: the real conversion shows at most 100 notes, as
+/// `--skeleton-only` does, and says how many are left; a conversion that
+/// stops counts them too.
+#[test]
+fn a_conversion_shows_a_hundred_notes_and_the_number_of_the_rest() {
+    let _serial = serial();
+    let source =
+        fs::read_to_string(repo().join("tests/fixtures/convert/shout/src/main.ts")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty-replay");
+    fs::create_dir_all(&empty).unwrap();
+    for (count, rest) in [
+        (100, None),
+        (101, Some("이 밖의 1개는 보고서의 notes에 있습니다")),
+    ] {
+        let project = dir.path().join(format!("p{count}"));
+        copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+        let odd: String = (0..count)
+            .map(|i| format!("interface T{i} {{ [key: string]: number; total: number }}\n"))
+            .collect();
+        fs::write(project.join("src/main.ts"), format!("{odd}{source}")).unwrap();
+        let (code, stdout, report) = replayed(&project, &empty);
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+        assert_eq!(report["notes"].as_array().unwrap().len(), count);
+        let shown: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  참고  "))
+            .collect();
+        assert_eq!(shown.len(), 100 + usize::from(rest.is_some()), "{stdout}");
+        assert_eq!(shown.get(100).copied(), rest, "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        assert!(last.starts_with("변환 미완료: "), "{last}");
+        assert!(
+            last.ends_with(&format!(" (참고 {count}개는 이 보고서의 notes에 있습니다)")),
+            "{last}"
+        );
+    }
+}
+
 /// issue #35 (Momus on PR #34): a C project whose struct with a pointer
 /// field lives in a header with no `.c` of its name. The loop asks for the
 /// type in the header's own prompt, before the modules that include the
@@ -3501,6 +3695,150 @@ pub fn main() -> i32 {
     i32::from(bad > 0)
 }
 ```"#;
+
+/// The bodies of `tests/fixtures/skeleton/asks-input`, written by hand.
+const ASKS_INPUT: &str = r#"```rust
+pub fn ask_count(label: &str) -> Result<i64, Exception> {
+    loop {
+        let text = py::input(&format!("{label}의 개수: "))?;
+        match py::int_parse(&text) {
+            Ok(count) => return Ok(count),
+            Err(e) => py::print(&format!("다시: {}", e.message)),
+        }
+    }
+}
+
+pub fn ask_pair() -> Result<(i64, i64), Exception> {
+    let words = py::split(&py::input("")?, None, -1)?;
+    let mut numbers = Vec::new();
+    for word in &words {
+        numbers.push(py::int_parse(word)?);
+    }
+    match numbers[..] {
+        [a, b] => Ok((a, b)),
+        _ => Err(py::PyErr::value_error(format!(
+            "not enough values to unpack (expected 2, got {})",
+            numbers.len()
+        ))
+        .into()),
+    }
+}
+
+pub fn ask_price() -> Result<f64, Exception> {
+    Ok(py::float_parse(&py::input("가격 → ")?)?)
+}
+
+pub fn read_rest() -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Ok(line) = py::input("") {
+        lines.push(line);
+    }
+    lines
+}
+
+pub fn main() -> Result<(), Exception> {
+    let title = py::rstrip(&py::sys::stdin().readline()?, Some("\n"));
+    py::print(&format!("== {title}"));
+    let count = ask_count(&title)?;
+    let (a, b) = ask_pair()?;
+    let price = ask_price()?;
+    let total = (count * (a + b)) as f64 * price;
+    py::print(&format!("{title}: {}", py::format(&total, ".2f")?));
+    for line in read_rest() {
+        py::print(&py::repr(&line));
+    }
+    Ok(())
+}
+
+pub fn main_guard() {
+    if let Err(e) = main() {
+        py::eprint(&format!("{}: {}", e.class_name(), e.message()));
+        py::sys::exit(1);
+    }
+}
+```"#;
+
+/// Issue #250: a program that calls `input()` with and without a prompt,
+/// next to `sys.stdin.readline()`, writes the same and ends the same as
+/// under CPython: with all it asks for, with a number that is none, and
+/// where the input ends early (`EOFError`, caught and not). The bodies are
+/// written by hand, on the signatures the frontend's `EOFError` gives.
+#[test]
+fn a_program_that_asks_for_input_runs_like_the_original() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = repo().join("tests/fixtures/skeleton/asks-input");
+    let target = shared_target("convert-asks-input");
+    let options = ConvertOptions {
+        project: project.clone(),
+        out: dir.path().join("asks-input-rs"),
+        lang: Some(rustport::lang::Lang::Python),
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(target.clone()),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let backend = Scripted::new(&[ASKS_INPUT]);
+    rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report = fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["build_ok"], true, "{report:#}");
+    assert_eq!(report["counts"]["failed"], 0, "{report:#}");
+    let prompts = backend.prompts.borrow();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
+
+    let program = target.join("release").join(&skeleton.package);
+    let end = "EOFError: EOF when reading a line";
+    for (stdin, code, error) in [
+        ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
+        ("사과\nx3\n\n 4 \r\n1 2\n1e3\n", 0, ""),
+        (
+            "사과\n3\n1 z\n",
+            1,
+            "ValueError: invalid literal for int() with base 10: 'z'",
+        ),
+        (
+            "사과\n3\n1 2\nabc",
+            1,
+            "ValueError: could not convert string to float: 'abc'",
+        ),
+        ("사과\nx", 1, end),
+        ("사과\n3", 1, end),
+        ("사과\n3\n1 2\n", 1, end),
+        ("", 1, end),
+    ] {
+        let run = |program: &mut common::Run| {
+            let mut spec = program
+                .env("LC_ALL", "C.UTF-8")
+                .spec(std::time::Duration::from_secs(60));
+            spec.stdin = rustport::exec::Stdin::Bytes(stdin.as_bytes().to_vec());
+            let out = rustport::exec::run(&spec).unwrap();
+            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+            let last = text(&out.stderr).lines().last().unwrap_or("").to_string();
+            (out.status.code(), text(&out.stdout), last)
+        };
+        let original = run(common::Run::new("python3").arg(project.join("src/main.py")));
+        assert_eq!(original.0, Some(code), "{stdin:?}: {original:?}");
+        assert_eq!(original.2, error, "{stdin:?}");
+        let ours = run(&mut common::Run::new(&program));
+        assert_eq!(ours, original, "{stdin:?}");
+    }
+}
 
 /// Issue #35 (Cassandra): a recording says whether c2rust's translations
 /// were in its prompts (`rustport-recording.json`); `--replay` stops

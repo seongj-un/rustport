@@ -178,7 +178,11 @@ fn read_input_inner(
                     *slot = Some(facts);
                     program
                 }
-                None => frontend_c::extract_c(&src, build)?,
+                None => {
+                    let program = frontend_c::extract_c(&src, build)?;
+                    unread_declarations(&program)?;
+                    program
+                }
             }
         }
         Lang::Ts => {
@@ -403,6 +407,25 @@ fn unresolved_imports(program: &ir::Program) -> Result<(), Error> {
     }
     Err(Error::usage(format!(
         "import한 파일을 소스 폴더에서 찾지 못했습니다(쓴 경로, .ts, /index.ts, .js 자리의 .ts 순으로 찾습니다): {}",
+        found.join("; ")
+    )))
+}
+
+/// A usage error when a C program includes a file the frontend does not read
+/// and that declares something (issue #195): the skeleton would not have it,
+/// and a table only its functions change would be a constant.
+fn unread_declarations(program: &ir::Program) -> Result<(), Error> {
+    let found: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == ir::DECLARATION_NOT_READ)
+        .map(|u| escape_controls(&format!("{}:{}: {}", u.file, u.line, u.excerpt)))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(Error::usage(format!(
+        "#include한 파일에 함수, 변수, 타입이 있지만 읽지 못합니다. src 안의 .c와 .h만 읽고 링크는 따라가지 않습니다. 이름을 .h로 바꾸거나 내용을 .c나 .h로 옮겨 주세요: {}",
         found.join("; ")
     )))
 }
@@ -872,12 +895,7 @@ pub(crate) fn check_skeleton(
         "뼈대: 모듈 {}개, 함수 자리 {slots}개(규칙이 쓴 것 {by_rules}개, 시그니처를 모델이 정할 것 {unmapped}개)",
         skeleton.modules.len()
     );
-    for note in skeleton.notes.iter().take(MAX_SHOWN_NOTES) {
-        say!("  참고  {note}");
-    }
-    if let Some(rest) = notes_not_shown(skeleton.notes.len()) {
-        say!("  참고  이 밖의 {rest}개는 보고서의 notes에 있습니다");
-    }
+    show_notes(&skeleton.notes);
     let target_dir = options
         .target_dir
         .as_deref()
@@ -906,6 +924,18 @@ pub(crate) fn check_skeleton(
             failure.error.print();
             Ok(false)
         }
+    }
+}
+
+/// The rules' notes on the screen, one per line: after the skeleton of
+/// `--skeleton-only`, and in the real conversion before its first model
+/// call (issue #271).
+pub(crate) fn show_notes(notes: &[String]) {
+    for note in notes.iter().take(MAX_SHOWN_NOTES) {
+        say!("  참고  {note}");
+    }
+    if let Some(rest) = notes_not_shown(notes.len()) {
+        say!("  참고  이 밖의 {rest}개는 보고서의 notes에 있습니다");
     }
 }
 
