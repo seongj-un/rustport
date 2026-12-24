@@ -1284,6 +1284,8 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         ("const input = process.stdin;\ninput.on(\"data\", () => {});".to_string(), &["process.stdin"]),
         ("import * as readline from \"readline\";\nconst rl = readline.createInterface({ input: process.stdin });\nrl.close();".to_string(), &[]),
         ("import path from \"path\";\nconsole.log(path.join(__dirname, \"data\"), import.meta.url);".to_string(), &["__dirname", "import.meta"]),
+        ("import path, { posix } from \"node:path\";\nconsole.log(path.join(\"a\", \"b\"), posix.sep, path.posix.win32.sep, path.win32.join(\"a\", \"b\"));".to_string(), &["path.win32", "path.win32"]),
+        ("process.chdir(\"a\");\nconsole.log(process.cwd());".to_string(), &["process.chdir"]),
         ("import chalk from \"chalk\";\nimport type { Command } from \"commander\";\nconsole.log(chalk.red(\"a\"), chalk.blue(\"b\"), null as Command | null);".to_string(), &["chalk"]),
         ("import \"dotenv/config\";\nconsole.log(1);".to_string(), &["dotenv/config"]),
         (caught("try { run(); } catch (e) { console.error(\"bad\", e); }"), &["console.error(error)"]),

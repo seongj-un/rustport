@@ -19,6 +19,7 @@ const MODULES = new Set([
   "fs/promises",
   "child_process", "cluster", "worker_threads", "http", "http2", "https", "net", "dgram", "dns", "dns/promises", "tls",
   "inspector", "repl", "vm", "v8", "perf_hooks", "timers", "timers/promises", "sqlite", "wasi",
+  "path/win32",
 ]);
 /** Members of other modules and of global objects. */
 const MEMBERS = {
@@ -30,7 +31,9 @@ const MEMBERS = {
     "availableParallelism", "cpus", "freemem", "hostname", "loadavg", "machine", "networkInterfaces", "release",
     "totalmem", "uptime", "userInfo", "version",
   ]),
-  process: new Set(["hrtime", "uptime", "memoryUsage", "cpuUsage", "resourceUsage", "pid", "ppid", "version", "versions", "execPath"]),
+  path: new Set(["win32", "matchesGlob", "toNamespacedPath"]),
+  // `chdir`: the runtime opens files in the folder the program started in.
+  process: new Set(["chdir", "hrtime", "uptime", "memoryUsage", "cpuUsage", "resourceUsage", "pid", "ppid", "version", "versions", "execPath"]),
   Math: new Set(["random"]),
   console: new Set(["time", "timeEnd", "timeLog", "trace"]),
 };
@@ -53,7 +56,7 @@ const UNEQUAL = new Set([ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKi
 const MAX_NAMES = 8;
 const TEST_FILE = /(^|\/)(__tests__|__mocks__|tests?)\/|\.(test|spec)\.ts$|(^|\/)(jest|vitest)\.config\.ts$/;
 
-const plain = (name) => name.replace(/^node:/, "");
+const plain = (name) => name.replace(/^node:/, "").replace(/^path\/posix$/, "path");
 /** Whether `name` is neither a file of the program nor a module of Node,
  * which may be written without `node:`. */
 export const isPackage = (name) => !name.startsWith(".") && !name.startsWith("node:") && !isBuiltin(name);
@@ -116,6 +119,7 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
   /** The object that is the member `key` of `object`. */
   const memberObject = (object, key) => {
     if (object === "globalThis") return GLOBAL_OBJECTS.has(key) ? key : undefined;
+    if (object === "path" && key === "posix") return "path";
     return object === "process" && key === "stdin" ? "process.stdin" : undefined;
   };
   /** The object a pattern takes the name `element` from. */
