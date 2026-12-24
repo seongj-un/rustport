@@ -717,7 +717,7 @@ func register(name string, c Command) { commands[name] = c }
 var commands = map[string]Command{}
 ";
     // (declarations, body of `main`, the lines of what stops there)
-    let cases: [(&str, &str, &[&str]); 19] = [
+    let cases: [(&str, &str, &[&str]); 26] = [
         // The program of the review.
         (
             "var items = map[string]int{}\nvar all = []Command{add{items}, &count{items}}",
@@ -777,6 +777,52 @@ var commands = map[string]Command{}
             &[
                 "m := map[string]int{}; show := func() { fmt.Println(len(m)) }; register(\"add\", add{m}); show()",
             ],
+        ),
+        // Used in the branch that does not run when it was given away; then
+        // after both, in the same one, after a fallthrough, in the next turn
+        // of a loop, and before.
+        (
+            "",
+            "m := map[string]int{}; if len(commands) == 0 { register(\"add\", add{m}) } else { m[\"a\"] = 1 }",
+            &[],
+        ),
+        (
+            "",
+            "m := map[string]int{}; switch len(commands) { case 0: register(\"add\", add{m}); default: m[\"a\"] = 1 }",
+            &[],
+        ),
+        (
+            "",
+            "m := map[string]int{}; if len(commands) == 0 { register(\"add\", add{m}) } else { m[\"a\"] = 1 }; m[\"b\"] = 1",
+            &[
+                "m := map[string]int{}; if len(commands) == 0 { register(\"add\", add{m}) } else { m[\"a\"] = 1 }; m[\"b\"] = 1",
+            ],
+        ),
+        (
+            "",
+            "m := map[string]int{}; if len(commands) == 0 { register(\"add\", add{m}); m[\"b\"] = 1 } else { m[\"a\"] = 1 }",
+            &[
+                "m := map[string]int{}; if len(commands) == 0 { register(\"add\", add{m}); m[\"b\"] = 1 } else { m[\"a\"] = 1 }",
+            ],
+        ),
+        (
+            "",
+            "m := map[string]int{}; switch len(commands) { case 0: register(\"add\", add{m}); fallthrough; default: m[\"a\"] = 1 }",
+            &[
+                "m := map[string]int{}; switch len(commands) { case 0: register(\"add\", add{m}); fallthrough; default: m[\"a\"] = 1 }",
+            ],
+        ),
+        (
+            "",
+            "m := map[string]int{}; for i := range 2 { if i == 0 { register(\"add\", add{m}) } else { m[\"a\"] = 1 } }",
+            &[
+                "m := map[string]int{}; for i := range 2 { if i == 0 { register(\"add\", add{m}) } else { m[\"a\"] = 1 } }",
+            ],
+        ),
+        (
+            "",
+            "m := map[string]int{}; switch 0 { case len(m): }; register(\"add\", add{m})",
+            &[],
         ),
         // The map is the command.
         (

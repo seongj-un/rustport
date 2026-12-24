@@ -224,7 +224,12 @@ type localUse struct {
 	loop token.Pos
 	// literal: in a function literal, which may run at any time.
 	literal bool
+	// others are the branches that do not run when this one has: the
+	// `else` of an `if`, the later cases of a `switch`.
+	others []span
 }
+
+type span struct{ from, to token.Pos }
 
 // keptLocals are the places in a function where a slice or map one of its
 // variables holds is given to a value package variables may hold, and is
@@ -252,8 +257,19 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 		}
 		u := localUse{pos: id.Pos()}
 		x.classify(id, stack, info, fd.Body, 0, &u.flags)
-		for _, p := range stack {
+		for k, p := range stack {
 			switch p := p.(type) {
+			case *ast.IfStmt:
+				if p.Else != nil && stack[k+1] == p.Body {
+					u.others = append(u.others, span{p.Else.Pos(), p.Else.End()})
+				}
+			case *ast.CaseClause:
+				if id.Pos() < p.Colon {
+					break // what the case compares with
+				}
+				if b, ok := p.Body[len(p.Body)-1].(*ast.BranchStmt); !ok || b.Tok != token.FALLTHROUGH {
+					u.others = append(u.others, span{p.End(), stack[k-1].End()})
+				}
 			case *ast.ReturnStmt:
 				u.last = true
 			case *ast.ForStmt, *ast.RangeStmt:
@@ -272,38 +288,54 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 	recv, _ := info.Defs[fd.Name].(*types.Func)
 	var found []token.Pos
 	for v, all := range uses {
-		// after[i]: what the uses from the i-th on do.
-		type done struct{ used, changed bool }
-		does := func(u localUse) done {
-			return done{
-				used:    u.flags != useFlags{rebound: true},
-				changed: u.flags.mutated || u.flags.passed || u.flags.addressed || u.flags.keptWritten,
+		// done counts the uses that do something with the value and the
+		// ones that may change it; before[i] is for the ones before the
+		// i-th.
+		type done struct{ used, changed int }
+		before := make([]done, len(all)+1)
+		var anytime done
+		for i, u := range all {
+			var d done
+			if (u.flags != useFlags{rebound: true}) {
+				d.used = 1
+			}
+			if u.flags.mutated || u.flags.passed || u.flags.addressed || u.flags.keptWritten {
+				d.changed = 1
+			}
+			before[i+1] = done{before[i].used + d.used, before[i].changed + d.changed}
+			if u.literal {
+				anytime = done{anytime.used + d.used, anytime.changed + d.changed}
 			}
 		}
-		after := make([]done, len(all)+1)
-		var anytime done
-		for i := len(all) - 1; i >= 0; i-- {
-			d := does(all[i])
-			after[i] = done{d.used || after[i+1].used, d.changed || after[i+1].changed}
-			if all[i].literal {
-				anytime = done{d.used || anytime.used, d.changed || anytime.changed}
-			}
+		between := func(i, k int) done {
+			return done{before[k].used - before[i].used, before[k].changed - before[i].changed}
+		}
+		at := func(pos token.Pos) int {
+			return sort.Search(len(all), func(k int) bool { return all[k].pos >= pos })
 		}
 		for i, u := range all {
 			if !u.flags.kept {
 				continue
 			}
-			later := after[i+1]
+			later := between(i+1, len(all))
 			switch {
 			case recv != nil && v == recv.Type().(*types.Signature).Recv():
 				// The value it is called on still has it after the call.
-				later = done{true, x.changing[receiverType(recv.Origin())]}
+				later = done{used: 1}
+				if x.changing[receiverType(recv.Origin())] {
+					later.changed = 1
+				}
 			case u.last && !u.literal:
 				later = done{}
 			case u.loop.IsValid():
-				later = after[sort.Search(len(all), func(j int) bool { return all[j].pos >= u.loop })]
+				later = between(at(u.loop), len(all))
+			case !u.literal:
+				for _, other := range u.others {
+					not := between(at(other.from), at(other.to))
+					later = done{later.used - not.used, later.changed - not.changed}
+				}
 			}
-			if (later.used || anytime.used) && (u.flags.keptWritten || later.changed || anytime.changed) {
+			if later.used+anytime.used > 0 && (u.flags.keptWritten || later.changed+anytime.changed > 0) {
 				found = append(found, u.pos)
 			}
 		}
