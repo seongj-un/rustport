@@ -1345,7 +1345,7 @@ func main() {
 
 /// Issue #67 (PR #66 review round 3, Momus recommended 1): a package
 /// variable whose address only goes to `flag.StringVar`, `IntVar`,
-/// `BoolVar` or `Float64Var` as the destination is kept in the runtime's
+/// `Int64Var`, `BoolVar` or `Float64Var` as the destination is kept in the runtime's
 /// shared `go::Ptr`, which `go::flag::string_var` and the rest write, so
 /// `flag.Parse` sets what the code reads, as in Go. Its initial value is a
 /// cell computed once; with none the rules write Go's zero value. One
@@ -1376,6 +1376,8 @@ var ratio = half()
 
 var level = 2
 
+var seed int64
+
 func half() float64 { return 0.5 }
 
 func bump(p *int) { *p++ }
@@ -1386,31 +1388,36 @@ func init() {
 	flag.BoolVar(&verbose, "v", false, "talk")
 	flag.Float64Var(&ratio, "r", 0.25, "ratio")
 	flag.IntVar(&level, "l", 1, "level")
+	flag.Int64Var(&seed, "seed", 9, "seed")
 }
 
 func main() {
 	flag.Parse()
 	bump(&level)
 	count++
-	fmt.Println(name, count, verbose, ratio, level)
+	fmt.Println(name, count, verbose, ratio, level, seed)
 }
 "#,
         )],
     );
     assert_eq!(
         go_run_with(&src, &[]).0,
-        "anon 4 false 0.25 2\n",
+        "anon 4 false 0.25 2 9\n",
         "Go 1.27.5"
     );
     assert_eq!(
-        go_run_with(&src, &["-name=y", "-n=7", "-v", "-r=1.5", "-l=4"]).0,
-        "y 8 true 1.5 5\n",
+        go_run_with(
+            &src,
+            &["-name=y", "-n=7", "-v", "-r=1.5", "-l=4", "-seed=3"]
+        )
+        .0,
+        "y 8 true 1.5 5 3\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
     assert_eq!(
         sharing_stops(&program),
-        [("main.go", 27, ADDRESS_KEPT)],
+        [("main.go", 29, ADDRESS_KEPT)],
         "{:?}",
         program.unsupported
     );
@@ -1433,6 +1440,7 @@ func main() {
             ("verbose", true, false, false),
             ("ratio", true, false, false),
             ("level", false, true, true),
+            ("seed", true, false, false),
         ]
     );
     let (skeleton, r) = rendered(&src);
@@ -1442,6 +1450,7 @@ func main() {
         ("count", "i64"),
         ("verbose", "bool"),
         ("ratio", "f64"),
+        ("seed", "i64"),
     ] {
         assert!(
             module.contains(&format!("pub fn {rust}() -> go::Ptr<{ty}> {{")),

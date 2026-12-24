@@ -80,8 +80,9 @@ func indexBody(d *ast.FuncDecl, info *types.Info) *bodyIndex {
 // findRegistered marks the project's types whose values a shared interface
 // may hold: they or pointers to them implement one. x.registries are the
 // types with such values in them that a package variable is, by itself or
-// by a pointer (`var commands = &Registry{..}`). The methods of both have
-// the receiver that what they do asks for (Gen::by_effect in go_rules.rs).
+// by a pointer (`var commands = &Registry{..}`), or that x.keptTypes has.
+// The methods of both have the receiver that what they do asks for
+// (Gen::by_effect in go_rules.rs).
 func (x *extractor) findRegistered() {
 	x.registered = map[*types.TypeName]bool{}
 	x.registries = map[*types.TypeName]bool{}
@@ -99,6 +100,11 @@ func (x *extractor) findRegistered() {
 			if named, ok := t.(*types.Named); ok && !x.registries[named.Obj()] && !types.IsInterface(named) && x.holdsHandles(named) {
 				x.registries[named.Obj()] = true
 			}
+		}
+	}
+	for t := range x.keptTypes {
+		if x.holdsHandles(t.Type()) {
+			x.registries[t] = true
 		}
 	}
 	for obj := range x.shared {

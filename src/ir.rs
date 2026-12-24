@@ -442,6 +442,11 @@ pub struct Method {
     /// does not know counts (issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writes_receiver: bool,
+    /// Go: a call may leave the pointer it is called on somewhere
+    /// (`a.Add("help", &help{app: a})`), and values of the type are shared
+    /// by pointers (issue #245).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_receiver: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,6 +510,11 @@ pub struct Function {
     /// next to an error), so the caller owns the value and `*T` is `T`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub returns_fresh: bool,
+    /// Go: the function gives back a pointer to a value it made, which it
+    /// put somewhere else too (`a.Add("help", &help{app: a}); return a`):
+    /// both are one value (issue #245). Not [`Function::returns_fresh`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_kept: bool,
     /// Go: the function returns a value of a [`Interface::shared`]
     /// interface with no error beside it, and some return may give nil
     /// (`h := registry[name]; return h`), which a handle cannot say

@@ -1034,3 +1034,181 @@ fn values_that_only_read_themselves_match_go() {
     sample.check_skeleton();
     sample.compare(&[("main_go", READS_MAIN_RS)]);
 }
+
+/// Issue #245: the constructor gives the app to a command it holds, then
+/// gives it back, and so does a method it calls: all are one app, which
+/// lists every command and counts the runs.
+const APP_MAIN: &str = r#"package main
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+)
+
+type Command interface {
+	Run(args []string) error
+}
+
+type echo struct{ calls int }
+
+func (e *echo) Run(args []string) error {
+	e.calls++
+	fmt.Println(e.calls, strings.Join(args, " "))
+	return nil
+}
+
+type help struct{ app *App }
+
+func (h *help) Run(args []string) error {
+	fmt.Println(h.app.Names(), h.app.runs)
+	return nil
+}
+
+type App struct {
+	cmds map[string]Command
+	runs int
+}
+
+func (a *App) Add(name string, c Command) { a.cmds[name] = c }
+
+func (a *App) registerDefaults() {
+	a.Add("about", &help{app: a})
+}
+
+func (a *App) Names() []string {
+	names := []string{}
+	for name := range a.cmds {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (a *App) Run(name string, args []string) error {
+	a.runs++
+	c, ok := a.cmds[name]
+	if !ok {
+		return fmt.Errorf("no command %q", name)
+	}
+	return c.Run(args)
+}
+
+func NewApp() *App {
+	a := &App{cmds: map[string]Command{}}
+	a.Add("help", &help{app: a})
+	a.registerDefaults()
+	return a
+}
+
+func main() {
+	app := NewApp()
+	app.Add("echo", &echo{})
+	for _, line := range os.Args[1:] {
+		words := strings.Fields(line)
+		if err := app.Run(words[0], words[1:]); err != nil {
+			fmt.Println("error:", err)
+		}
+	}
+}
+"#;
+
+const APP_MAIN_RS: &str = r#"
+use std::rc::Rc;
+
+impl Echo {
+    pub fn run(&mut self, args: &[String]) -> Result<(), go::Error> {
+        self.calls += 1;
+        go::println!(self.calls, args.join(" "));
+        Ok(())
+    }
+}
+
+pub struct Help {
+    app: go::Ptr<App>,
+}
+
+pub fn help_run(h: &Help, _args: &[String]) -> Result<(), go::Error> {
+    let names = h.app.borrow().names();
+    go::println!(names, h.app.borrow().runs);
+    Ok(())
+}
+
+impl Command for Help {
+    fn run(&self, args: &[String]) -> Result<(), go::Error> {
+        help_run(self, args)
+    }
+}
+
+impl App {
+    pub fn add(&mut self, name: &str, c: Rc<dyn Command>) {
+        self.cmds.insert(name.to_string(), c);
+    }
+
+    pub fn register_defaults(this: &go::Ptr<App>) {
+        let about = Rc::new(Help { app: this.clone() });
+        this.borrow_mut().add("about", about);
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.cmds.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn run(this: &go::Ptr<App>, name: &str, args: &[String]) -> Result<(), go::Error> {
+        this.borrow_mut().runs += 1;
+        let c = this.borrow().cmds.get(name).cloned();
+        let Some(c) = c else {
+            return Err(go::errorf!("no command %q", name));
+        };
+        c.run(args)
+    }
+}
+
+pub fn new_app() -> go::Ptr<App> {
+    let a = go::Ptr::new(App { cmds: HashMap::new(), runs: 0 });
+    let help = Rc::new(Help { app: a.clone() });
+    a.borrow_mut().add("help", help);
+    App::register_defaults(&a);
+    a
+}
+
+pub fn main() {
+    let app = new_app();
+    app.borrow_mut().add("echo", Rc::new(go::Ptr::new(Echo { calls: 0 })));
+    for line in go::os::args().into_iter().skip(1) {
+        let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        if let Err(err) = App::run(&app, &words[0], &words[1..]) {
+            go::println!("error:", err);
+        }
+    }
+}
+"#;
+
+#[test]
+fn a_constructor_that_registers_itself_matches_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = GoSample::record(
+        tmp.path(),
+        "app",
+        &[("main.go", APP_MAIN)],
+        &[
+            ("help", &["help"]),
+            ("many", &["echo a b", "about", "echo c", "help"]),
+            ("unknown", &["nope", "help"]),
+        ],
+    );
+    assert_eq!(sample.expected("help", "stdout"), "[about echo help] 1\n");
+    assert_eq!(
+        sample.expected("many", "stdout"),
+        "1 a b\n[about echo help] 2\n2 c\n[about echo help] 4\n"
+    );
+    assert_eq!(
+        sample.expected("unknown", "stdout"),
+        "error: no command \"nope\"\n[about echo help] 2\n"
+    );
+    sample.check_skeleton();
+    sample.compare(&[("main_go", APP_MAIN_RS)]);
+}

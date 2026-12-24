@@ -139,6 +139,9 @@ type Method struct {
 	// WritesReceiver: a call may change what other holders of the
 	// receiver see (receiverWrites, issue #104).
 	WritesReceiver bool `json:"writes_receiver,omitempty"`
+	// KeepsReceiver: a call may leave the pointer it is called on
+	// somewhere (keepsReceiver, issue #245).
+	KeepsReceiver bool `json:"keeps_receiver,omitempty"`
 }
 
 type Function struct {
@@ -155,6 +158,7 @@ type Function struct {
 	Snippet      Snippet    `json:"snippet"`
 	FileModes    []FileMode `json:"file_modes,omitempty"`
 	ReturnsFresh bool       `json:"returns_fresh,omitempty"`
+	ReturnsKept  bool       `json:"returns_kept,omitempty"`
 	// MayBeNil: a result of a shared interface may be nil with no error
 	// beside it (mayBeNil, issue #104).
 	MayBeNil bool `json:"may_be_nil,omitempty"`

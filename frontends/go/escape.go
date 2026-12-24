@@ -184,7 +184,7 @@ func (x *extractor) checkAddresses(p *pkg, f *file) {
 // set (keepsArgs) and that the runtime has (`go::flag::string_var` and the
 // rest, which take a `&go::Ptr<T>`), by stdKey.
 var flagVars = map[string]bool{
-	"flag.StringVar": true, "flag.IntVar": true,
+	"flag.StringVar": true, "flag.IntVar": true, "flag.Int64Var": true,
 	"flag.BoolVar": true, "flag.Float64Var": true,
 }
 

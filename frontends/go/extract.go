@@ -84,6 +84,8 @@ type extractor struct {
 	reentrant    map[*types.Func]bool
 	declOf       map[*types.Func]funcDecl
 	methodsNamed map[string][]*types.Func
+	// genericNamed are the names of the methods of generic types.
+	genericNamed map[string]bool
 	// ifaceFlags is what the implementing methods together do with each
 	// parameter of an interface's method (linkInterfaces, in ifaceLinks);
 	// lentMut are the parameters of both that one of them changes.
@@ -97,6 +99,20 @@ type extractor struct {
 	keepers  map[*types.TypeName]keeper
 	changing map[*types.TypeName]bool
 	sharing  map[*ast.ValueSpec]bool
+	// keptResults are the functions that give back a new value which
+	// something else holds by then, and keptTypes the project's types of
+	// those values (findKeptResults).
+	keptResults map[*types.Func]bool
+	keptTypes   map[*types.TypeName]bool
+	follower    *follower
+	// parsers are the functions that call `flag.Parse` (callsParse).
+	parsers map[*types.Func]bool
+	// funcValues are the types of the functions that a function value may
+	// be, unknownValues the ones of those whose parameters are not looked
+	// up, and litOwner the literal a parameter is of (indexValues).
+	funcValues    []*types.Signature
+	unknownValues []types.Type
+	litOwner      map[*types.Var]funcDecl
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -123,6 +139,8 @@ func extract(src, goroot string) (*Program, error) {
 		constOf:        map[*types.Var]*Const{},
 		declOf:         map[*types.Func]funcDecl{},
 		methodsNamed:   map[string][]*types.Func{},
+		genericNamed:   map[string]bool{},
+		parsers:        map[*types.Func]bool{},
 		ifaceFlags:     map[*types.Var]useFlags{},
 		lentMut:        map[*types.Var]bool{},
 		sharing:        map[*ast.ValueSpec]bool{},
@@ -133,9 +151,12 @@ func extract(src, goroot string) (*Program, error) {
 			x.declOf[fn] = fd
 			if receiverType(fn) != nil {
 				x.methodsNamed[fn.Name()] = append(x.methodsNamed[fn.Name()], fn)
+			} else if fn.Type().(*types.Signature).Recv() != nil {
+				x.genericNamed[fn.Name()] = true
 			}
 		}
 	}
+	x.findKeptResults()
 	x.findShared()
 	x.analyzeReceivers()
 	x.initRank = initRanks(m)
@@ -262,6 +283,7 @@ func (x *extractor) collectMethods() {
 					Private:        !ast.IsExported(fd.Name.Name),
 					MutatesThis:    ptr,
 					WritesReceiver: x.facts.writes[obj],
+					KeepsReceiver:  x.sharesPointers(nt.Obj()) && x.keepsReceiver(obj),
 				})
 			}
 		}
@@ -374,7 +396,9 @@ func (x *extractor) function(p *pkg, f *file, d *ast.FuncDecl, obj *types.Func) 
 	}
 	fn.Params = x.params(sig)
 	fn.Returns = x.results(sig.Results())
-	fn.ReturnsFresh = x.returnsFresh(p, d, sig)
+	_, made := x.returnsNew(p, d, sig)
+	fn.ReturnsKept = made && x.keptResults[obj]
+	fn.ReturnsFresh = made && !fn.ReturnsKept
 	fn.MayBeNil = x.mayBeNil(p, d, sig)
 	fn.Reentrant = x.reentrant[obj]
 	return fn
