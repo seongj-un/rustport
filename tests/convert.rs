@@ -685,8 +685,8 @@ pub fn module_init() {
 }
 
 /// Runs `answer` as the bodies of the fixture `name`, whose cases Node
-/// recorded, and returns the report once all three cases match.
-fn fills_like_node(name: &'static str, answer: &str) -> serde_json::Value {
+/// recorded: all three must match.
+fn fills_like_node(name: &'static str, answer: &str) {
     let limits = Limits {
         fix_rounds: 0,
         ..rustport::fill::DEFAULT_LIMITS
@@ -704,7 +704,6 @@ fn fills_like_node(name: &'static str, answer: &str) -> serde_json::Value {
         "{}",
         run.prompts[0]
     );
-    run.report
 }
 
 /// Issue #269: `async` functions, `await` and `fs/promises` are plain
@@ -715,12 +714,7 @@ fn async_functions_run_as_plain_ones() {
     let answer = r#"```rust
 pub fn load(path: &str) -> Result<Vec<Task>, Exception> {
     let text = js::read_file_utf8(path).unwrap_or_else(|_| "[]".to_string());
-    let rows = js::json_parse(&text)?;
-    let task = |row: &serde_json::Value| Task {
-        title: row["title"].as_str().unwrap_or_default().to_string(),
-        done: row["done"] == true,
-    };
-    Ok(rows.as_array().into_iter().flatten().map(task).collect())
+    Ok(js::json_as::<Vec<Task>>(js::json_parse(&text)?))
 }
 
 pub fn save(path: &str, tasks: &[Task]) -> Result<(), Exception> {
