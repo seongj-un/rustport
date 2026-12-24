@@ -2299,8 +2299,8 @@ fn sums_that_may_add_floats_are_listed() {
 
 /// Issue #250: the built-in `input` raises `EOFError`, which a function
 /// that catches it does not pass on, and the lines that name it are listed.
-/// A parameter, a local, a class attribute and a project's own function of
-/// that name are not the built-in.
+/// What the module or a scope around the name binds is not the built-in,
+/// here or for another built-in that raises.
 #[test]
 fn input_raises_and_its_lines_are_listed() {
     let src = common::repo().join("tests/fixtures/skeleton/asks-input/src");
@@ -2326,27 +2326,140 @@ fn input_raises_and_its_lines_are_listed() {
     let listed = |p: &Program| p.inputs.iter().map(|l| l.line).collect::<Vec<_>>();
     assert_eq!(listed(&program), calls);
 
-    let dir = tempfile::tempdir().unwrap();
-    for (text, want) in [
-        ("def f(input: str) -> int:\n    return len(input)\n", vec![]),
+    // The lines listed, and what `f` raises where the module has one.
+    let shapes: &[(&str, &[u32], Option<&str>)] = &[
+        (
+            "def f(input: str) -> int:\n    return len(input)\n",
+            &[],
+            Some(""),
+        ),
         (
             "def f() -> str:\n    input = str\n    return input(3)\n",
-            vec![],
+            &[],
+            Some(""),
         ),
-        ("f = lambda input: input\nprint(f(1))\n", vec![]),
+        ("f = lambda input: input\nprint(f(1))\n", &[], None),
         (
             "def input() -> str:\n    return \"\"\n\n\nprint(input())\n",
-            vec![],
+            &[],
+            None,
         ),
+        ("class input:\n    pass\n\n\nprint(input())\n", &[], None),
         (
             "class A:\n    input = 1\n\n    def f(self) -> str:\n        return input()\n",
-            vec![5],
+            &[5],
+            None,
         ),
-        ("ask = input\nprint(ask())\n", vec![1]),
-    ] {
+        (
+            "class A:\n    input = str\n    text = input(1)\n",
+            &[],
+            None,
+        ),
+        ("ask = input\nprint(ask())\n", &[1], None),
+        (
+            "from own import input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "import input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def g() -> str:\n    from own import input\n    return input()\n\n\nprint(input())\n",
+            &[6],
+            None,
+        ),
+        (
+            "def f() -> str:\n    def input() -> str:\n        return \"\"\n    return input()\n\n\nprint(input())\n",
+            &[7],
+            Some(""),
+        ),
+        (
+            "def g(input) -> str:\n    def f() -> str:\n        return input()\n    return f()\n",
+            &[],
+            None,
+        ),
+        (
+            "def g() -> None:\n    global input\n    input = str\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> str:\n    global input\n    return input()\n",
+            &[3],
+            Some("EOFError"),
+        ),
+        (
+            "def f() -> None:\n    for input in [str]:\n        print(input(1))\n\n\nprint(input())\n",
+            &[6],
+            Some(""),
+        ),
+        ("for input in [str]:\n    print(input(1))\n", &[], None),
+        (
+            "with open(\"a\") as input:\n    print(input.read())\n",
+            &[],
+            None,
+        ),
+        (
+            "def f() -> None:\n    try:\n        print(1)\n    except OSError as input:\n        print(input)\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "input = str\ndel input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> list:\n    return [input for input in [str]]\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> list:\n    return [input() for _ in range(2)]\n",
+            &[2],
+            Some("EOFError"),
+        ),
+        (
+            "def f(input=input) -> str:\n    return input()\n",
+            &[1],
+            Some(""),
+        ),
+        (
+            "try:\n    input = raw_input\nexcept NameError:\n    pass\n\n\ndef f() -> str:\n    return input()\n",
+            &[8],
+            Some("EOFError"),
+        ),
+        (
+            "try:\n    input = raw_input\nexcept NameError:\n    input = str\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        ("def f(int) -> str:\n    return int(\"3\")\n", &[], Some("")),
+        (
+            "open = str\n\n\ndef f() -> str:\n    return open(\"3\")\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f(xs) -> list:\n    return [lambda a: int(a), lambda b: float(b)]\n",
+            &[],
+            Some("ValueError"),
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let own = "def input() -> str:\n    return \"\"\n";
+    fs::write(dir.path().join("own.py"), own).unwrap();
+    for (text, lines, raises) in shapes {
         fs::write(dir.path().join("main.py"), text).unwrap();
         let program = extract_py(dir.path(), None).unwrap();
-        assert_eq!(listed(&program), want, "{text}");
+        assert_eq!(&listed(&program), lines, "{text}");
+        if let Some(raises) = raises {
+            let f = function(&program, "main.py", "f");
+            assert_eq!(&f.raises.join(" "), raises, "{text}");
+        }
     }
 }
 
