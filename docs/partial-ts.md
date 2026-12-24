@@ -108,12 +108,12 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
 | `T \| null` | `Option<T>`(None은 `null`) | |
 | `T \| undefined`, `x?: T` | `Option<T>`(None은 `undefined`, 선택 속성은 없음) | |
 | `T[]` | `Vec<T>`(인자는 `&[T]`) | 구멍, 하위 클래스, 프록시. 미리 잡는 자리는 4096개까지라, 길이만 큰 구멍 난 배열(길이 2^32-1)도 프로세스를 멈추지 않고 원본으로 돌아갑니다(`edge`의 `huge` 케이스, issue #94) |
-| 선언된 `interface`, 객체 `type` | core의 구조체(선언 순서) | 다른 프로토타입, 프록시, 선언에 없는 속성, getter·숨은·심벌 속성, 빠진 필수 속성 |
+| 선언된 `interface`, 객체 `type` | core의 구조체(필드 순서는 [convert.md](convert.md)의 `key_order.mjs`) | 다른 프로토타입, 프록시, 선언에 없는 속성, getter·숨은·심벌 속성, 빠진 필수 속성 |
 | `Map<string, T>` | `IndexMap<String, T>`(삽입 순서) | 하위 클래스, 프록시, 문자열이 아닌 키 |
 | `Map<number, T>` | `IndexMap<js::NumKey, T>`(삽입 순서) | 하위 클래스, 프록시, 수가 아닌 키 |
 
 - **number를 정수와 실수로 나누지 않는 이유**: JavaScript의 수 타입은 하나이고, 지금 core 규칙도 TS의 `number`를 언제나 `f64`로 씁니다. 값만 보고 `1`과 `1.0`을 가를 근거가 없고, 2^53 밖 정수는 JS에서도 이미 근삿값이라 정수로 바꾸면 오히려 값이 달라집니다.
-- **객체와 배열은 새로 만들어 돌려줍니다**: core가 돌려준 객체의 속성은 선언 순서로 들어갑니다. 원본이 다른 순서로 객체를 만들면(`{ label, x }`, 만든 뒤에 선택 속성을 더하는 코드) `Object.keys`나 `JSON.stringify`에 차이가 보입니다. 이때 케이스와 함수 대조가 다름으로 잡아 실패로 닫습니다(`edge`의 `order` 케이스). 원본이 인자를 그대로 돌려주는 경우의 객체 동일성(`===`)은 지켜지지 않으므로, `suggest`가 그런 함수를 `returns_argument`로 뺍니다. core의 객체는 프로토타입이 `Object.prototype`입니다. 원본이 null 프로토타입 객체를 돌려주면 함수 대조의 값 기록(`partial_values.mjs`의 `nullobject`)이 둘을 다르게 적어 다름으로 잡습니다.
+- **객체와 배열은 새로 만들어 돌려줍니다**: core가 돌려준 객체의 속성은 구조체의 필드 순서로 들어갑니다. 프로그램 안에서 키가 드러나지 않는 타입은 선언 순서입니다. 원본이 다른 순서로 객체를 만들면(`{ label, x }`, 만든 뒤에 선택 속성을 더하는 코드) `Object.keys`나 `JSON.stringify`에 차이가 보입니다. 이때 케이스와 함수 대조가 다름으로 잡아 실패로 닫습니다(`edge`의 `order` 케이스). 원본이 인자를 그대로 돌려주는 경우의 객체 동일성(`===`)은 지켜지지 않으므로, `suggest`가 그런 함수를 `returns_argument`로 뺍니다. core의 객체는 프로토타입이 `Object.prototype`입니다. 원본이 null 프로토타입 객체를 돌려주면 함수 대조의 값 기록(`partial_values.mjs`의 `nullobject`)이 둘을 다르게 적어 다름으로 잡습니다.
 - **숫자 키 Map**(issue #94): core 규칙이 `Map<number, T>`를 `IndexMap<js::NumKey, T>`로 씁니다. 전체 변환도 같습니다. `f64`에는 `Hash`가 없어서, 런타임의 `js::NumKey`가 JS `Map`처럼 SameValueZero로 키를 비교합니다.
   - -0과 +0은 같은 키이고 +0으로 남습니다(`m.set(-0, v)`가 +0으로 넣는 것과 같음). NaN끼리도 같은 키입니다.
   - 그 밖의 수는 비트 그대로 다른 키입니다. 2^53 밖 정수도 정수 타입으로 바꾸지 않습니다. 그래서 2^53과 2^53+2는 다른 키이고, 2^53+1은 JS에서도 2^53입니다.
