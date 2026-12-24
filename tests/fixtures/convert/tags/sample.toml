@@ -1,0 +1,9 @@
+name = "tags"
+lang = "ts"
+description = "유니언의 판별 값을 출력하는 시험용 CLI(convert 검증 루프 시험용)"
+
+[original]
+run = ["node", "--disable-warning=ExperimentalWarning", "{src}/main.ts"]
+
+[rust]
+bin = "tags"

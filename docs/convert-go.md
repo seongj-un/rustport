@@ -95,6 +95,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 
 - 패키지마다 Rust 모듈 하나입니다. 이름은 패키지 폴더의 마지막 부분이고(`internal/stock`은 `stock`), 루트의 `package main`은 `main_go`입니다. 예약된 이름(`go`, `main` 등)과 겹치면 `_go`를 붙입니다.
 - 타입: `int`는 `i64`, `byte`는 `u8`, `rune`은 `i32`, `float64`는 `f64`, `string`은 `String`, `[]T`는 `Vec<T>`, `[N]T`는 `[T; N]`, `map[K]V`는 `HashMap<K, V>`, `error`는 `go::Error`입니다.
+- 규칙이 옮기지 못해 모델이 쓰는 타입(함수 필드가 있는 구조체, 제네릭 타입 등)의 메서드는 `<타입>_<메서드>`라는 자유 함수입니다. `store.Open`은 `store_open`, `store.Type`은 `store_type`입니다. 이름을 이은 뒤에 예약어와 검사가 거절하는 이름을 피하고(`rt.Open`은 `rt_open_`), 패키지에 같은 이름의 함수나 변수가 있으면 메서드 쪽에 숫자를 붙입니다(`store_type2`, issue #241).
 - 매개변수
   - 함수가 보관하지 않는 문자열은 `&str`입니다.
   - 슬라이스와 map은 읽기만 하면 `&[T]`/`&HashMap`, 원소를 바꾸면 `&mut`, append·반환·저장·재바인딩하면 값으로 받습니다(프런트엔드의 `owned`, `p = p[1:]`는 제외).
@@ -192,7 +193,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 ## 시험
 
 - `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음, UTF-8이 아닌 입력의 안내
-- `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙
+- `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙, 모델이 쓰는 타입의 메서드 이름(`tests/fixtures/skeleton/keyword-names-go`, 뼈대의 `cargo check`는 `tests/convert.rs`)
 - `tests/skeleton_go_shared.rs`: 패키지 변수가 담는 인터페이스의 규칙, 리시버를 바꾸는지의 판정 70가지, 도는 동안 다시 불릴 수 있는 메서드의 시그니처, map을 나눠 갖는 명령 26가지, 여전히 멈추는 모양, n=2000과 타입·인터페이스 400개씩의 시간 시험
 - `tests/go_registry.rs`: 값과 포인터를 섞은 registry, 모델이 쓰는 인터페이스, 도는 동안 자기 자신을 다시 부르는 명령, 읽기만 하는 값 리시버(패키지 변수 없음)를 Go 1.27.5로 기록하고, 뼈대에 손으로 쓴 답을 채워 케이스마다 비교합니다. 답은 모델의 답과 같은 검사로 읽습니다.
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표

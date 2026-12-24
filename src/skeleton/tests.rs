@@ -1416,7 +1416,7 @@ fn c_names_stay_on_their_line() {
             "/// C `LIMIT@`.",
             "/// `total@`, which functions change.",
         ],
-        6,
+        5,
     );
 }
 
@@ -2629,6 +2629,42 @@ fn auto_counts_from_the_largest_value_so_far() {
     assert!(!past.contains("fn value("), "{past}");
 }
 
+/// Issue #201: only a call of `auto` counts on; what a function whose name
+/// ends like it gives is not known, and the enum has no `value()` then.
+#[test]
+fn only_a_call_of_auto_is_auto() {
+    let code = |source: &str| {
+        let item = serde_json::json!({"item": "enum", "name": "Level", "exported": true, "base": "Enum",
+            "members": [
+                {"name": "A", "value": 4, "source": "4"},
+                {"name": "B", "value": null, "source": source},
+            ],
+            "snippet": ir_snippet(1)});
+        let s = generate(&ir_program("python", "a.py", vec![item]), "demo");
+        s.modules[0].header.clone()
+    };
+    for source in ["auto()", "enum.auto()", "e.auto()"] {
+        let code = code(source);
+        assert!(
+            code.contains("            Level::B => 5,\n"),
+            "{source}: {code}"
+        );
+    }
+    for source in [
+        "next_auto()",
+        "enum.next_auto()",
+        "1 + auto()",
+        "-enum.auto()",
+        "Auto()",
+        ".auto()",
+        "auto",
+    ] {
+        let code = code(source);
+        assert!(code.contains("pub enum Level {"), "{source}: {code}");
+        assert!(!code.contains("fn value("), "{source}: {code}");
+    }
+}
+
 /// Review of PR #122, the failure issue #91 names (the process aborted
 /// with a stack overflow instead of stopping with a reason): an unnamed
 /// type that holds itself. `children: (TreeNode & { index: number })[]`
@@ -3185,6 +3221,377 @@ fn a_type_parameter_keeps_its_name_when_declarations_start_over() {
         header.contains("pub struct Ab<AbQ> {\n    pub q: AbQ2,\n    pub v: AbQ,\n}"),
         "{header}"
     );
+}
+
+/// Issue #227: the reason for parameters nothing uses stands at every type
+/// and function that names the alias, so it names the first three. With
+/// all of them a source of 190 KB gave about 108 MB of notes.
+#[test]
+fn the_reason_for_many_unused_type_parameters_is_short() {
+    let params: Vec<String> = (0..4000).map(|i| format!("P{i}")).collect();
+    let params: Vec<&str> = params.iter().map(String::as_str).collect();
+    let items = vec![
+        ir_generic(ir_alias("Wide", 1, ir_kind("string")), &params),
+        ir_interface("User", 2, vec![ir_field("w", ir_applied("Wide", vec![]))]),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert_eq!(
+        s.notes[..2],
+        [
+            "a.ts: User: 필드 w: 쓰지 않는 타입 매개변수 P0, P1, P2 외 3997개",
+            "a.ts: Wide: 쓰지 않는 타입 매개변수 P0, P1, P2 외 3997개",
+        ]
+    );
+}
+
+/// Issue #227: `json.dumps` writes a `NamedTuple` as a list, a generic one
+/// too: it had the derived object. Its `impl` asks for what its fields use
+/// of the parameters, and the field for the ones they do not is no item.
+#[test]
+fn a_generic_named_tuple_is_a_list_in_json() {
+    let field = |name: &str, ty: serde_json::Value| {
+        serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null})
+    };
+    let tuple = |name: &str, line: usize, params: &[&str], fields| {
+        let mut class = ir_generic(ir_class(name, line, fields), params);
+        class["named_tuple"] = true.into();
+        class
+    };
+    let text = || ir_kind("string");
+    let param = |name: &str| serde_json::json!({"kind": "type_param", "name": name});
+    let odd = ["S", "S2", "SerializeTuple", "Result"];
+    let items = vec![
+        tuple(
+            "Entry",
+            1,
+            &["K", "T"],
+            vec![field("name", text()), field("value", param("T"))],
+        ),
+        tuple("Mark", 2, &["T"], vec![field("label", text())]),
+        tuple("Plain", 3, &[], vec![field("label", text())]),
+        // The method's own parameter is called `S` too.
+        tuple(
+            "Pair",
+            4,
+            &["T", "S"],
+            vec![field("first", param("T")), field("second", param("S"))],
+        ),
+        tuple("Only", 5, &["S"], vec![field("value", param("S"))]),
+        tuple(
+            "Odd",
+            6,
+            &odd,
+            (odd.iter())
+                .map(|name| field(&format!("in_{}", name.to_lowercase()), param(name)))
+                .collect(),
+        ),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = declarations(&s);
+    let head = "    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {\n        use serde::ser::SerializeTuple;\n";
+    for expect in [
+        format!(
+            "impl<K, T> serde::Serialize for Entry<K, T> where T: serde::Serialize {{\n{head}        let mut items = s.serialize_tuple(2)?;\n        items.serialize_element(&self.name)?;\n        items.serialize_element(&self.value)?;\n        items.end()\n"
+        ),
+        format!(
+            "impl<T> serde::Serialize for Mark<T> {{\n{head}        let mut items = s.serialize_tuple(1)?;\n        items.serialize_element(&self.label)?;\n        items.end()\n"
+        ),
+        format!(
+            "impl serde::Serialize for Plain {{\n{head}        let mut items = s.serialize_tuple(1)?;\n"
+        ),
+        "#[derive(Debug, Clone, PartialEq)]\npub struct Mark<T> {\n    pub label: String,\n    pub unused_params: std::marker::PhantomData<T>,\n}".to_string(),
+        "impl<T, S> serde::Serialize for Pair<T, S> where T: serde::Serialize, S: serde::Serialize {\n    fn serialize<S2: serde::Serializer>(&self, s: S2) -> Result<S2::Ok, S2::Error> {\n".to_string(),
+        "impl<S> serde::Serialize for Only<S> where S: serde::Serialize {\n    fn serialize<S2: serde::Serializer>(".to_string(),
+        "impl<S, S2, SerializeTuple, Result2> serde::Serialize for Odd<S, S2, SerializeTuple, Result2> ".to_string(),
+        "    fn serialize<S3: serde::Serializer>(&self, s: S3) -> Result<S3::Ok, S3::Error> {\n".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// Issue #227: `İTeam` is `I`, a combining dot and `Team` in Rust. The dot
+/// ended the name where the rules look for who names a refused type, and
+/// `Player` stayed with a type that is nowhere (E0425).
+#[test]
+fn a_refused_type_is_found_by_a_name_with_a_combining_mark() {
+    let items = vec![
+        ir_interface(
+            "\u{130}Team",
+            1,
+            vec![
+                ir_field("players", ir_array(ir_named("a.ts", "Player"))),
+                ir_field("budget", ir_kind("bigint")),
+            ],
+        ),
+        ir_interface(
+            "Player",
+            2,
+            vec![ir_field("team", ir_or_null("\u{130}Team"))],
+        ),
+        ir_interface("Card", 3, vec![ir_field("n", ir_kind("number"))]),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert!(
+        s.notes
+            .contains(&"a.ts: Player: 필드 team: 필드 budget: bigint".to_string()),
+        "{:?}",
+        s.notes
+    );
+    let code = declarations(&s);
+    assert!(
+        !code.contains("Player") && code.contains("pub struct Card {"),
+        "{code}"
+    );
+}
+
+/// Issue #220: an unnamed type in a generic declaration is a struct or an
+/// enum of its own, and one that uses a type parameter of the declaration
+/// named a `T` that is nowhere (E0425). It declares the parameters its
+/// fields use, those and no other (E0392), and every place that names it
+/// hands them on: in a field, in another unnamed type, in the variant of a
+/// union, in a function type, as the value of a dictionary, in an alias,
+/// on a circle, and where the same type is met again. One that uses none
+/// is as it was, one that only names the type `this` too.
+#[test]
+fn an_unnamed_type_declares_the_type_parameters_it_uses() {
+    let param = |name: &str| serde_json::json!({"kind": "type_param", "name": name});
+    let (string, number) = (|| ir_kind("string"), || ir_kind("number"));
+    let object = ir_object;
+    let or_null = |ty| ir_union(vec![ty, ir_kind("null")]);
+    let record =
+        |value| serde_json::json!({"kind": "record", "key": ir_kind("string"), "value": value});
+    let variant = |kind: &str, mut fields: Vec<serde_json::Value>| {
+        fields.insert(0, ir_field("kind", ir_literal(kind)));
+        ir_object(fields)
+    };
+    let of = |name: &str, param_name: &str| ir_applied(name, vec![param(param_name)]);
+    let generic = |params: &[&str], name: &str, line: usize, fields| {
+        ir_generic(ir_interface(name, line, fields), params)
+    };
+    let event = |value| {
+        serde_json::json!({"kind": "function", "params": [{"name": "e", "ty": value,
+            "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+            "returns": object(vec![ir_field("ok", param("T"))])})
+    };
+    let spot = || object(vec![ir_field("at", param("T")), ir_field("n", number())]);
+    let items = vec![
+        // The issue's example, a type that holds itself.
+        generic(
+            &["T"],
+            "Base",
+            1,
+            vec![
+                ir_field("v", param("T")),
+                ir_field("sub", object(vec![ir_field("t", or_null(of("Base", "T")))])),
+            ],
+        ),
+        generic(
+            &["T"],
+            "Deep",
+            2,
+            vec![ir_field(
+                "a",
+                object(vec![
+                    ir_field("s", string()),
+                    ir_field("b", object(vec![ir_field("c", param("T"))])),
+                ]),
+            )],
+        ),
+        ir_generic(
+            ir_alias(
+                "Step",
+                3,
+                ir_union(vec![
+                    variant("go", vec![ir_field("to", spot())]),
+                    variant("stop", vec![ir_field("why", string())]),
+                ]),
+            ),
+            &["T"],
+        ),
+        // An unnamed union: `value` is in every variant.
+        generic(
+            &["T"],
+            "Cell",
+            4,
+            vec![ir_field(
+                "state",
+                ir_union(vec![
+                    variant(
+                        "full",
+                        vec![ir_field("value", param("T")), ir_field("n", number())],
+                    ),
+                    variant(
+                        "half",
+                        vec![ir_field("value", param("T")), ir_field("n", number())],
+                    ),
+                ]),
+            )],
+        ),
+        generic(&["T"], "Hook", 5, vec![ir_field("on", event(spot()))]),
+        generic(
+            &["T"],
+            "Store",
+            6,
+            vec![
+                ir_field("first", param("T")),
+                ir_field("entries", record(spot())),
+            ],
+        ),
+        // `W` before `K`, and no `V`.
+        generic(
+            &["K", "V", "W"],
+            "Trio",
+            7,
+            vec![
+                ir_field("v", param("V")),
+                ir_field(
+                    "pair",
+                    object(vec![ir_field("w", param("W")), ir_field("k", param("K"))]),
+                ),
+            ],
+        ),
+        generic(
+            &["T"],
+            "Plain",
+            8,
+            vec![
+                ir_field("v", param("T")),
+                ir_field("at", object(vec![ir_field("line", number())])),
+            ],
+        ),
+        ir_generic(ir_alias("Spots", 9, ir_array(spot())), &["T"]),
+        // `aB` and `b` of `a` give one name to one shape: one struct, which
+        // the second finds again.
+        generic(
+            &["T"],
+            "Twice",
+            10,
+            vec![
+                ir_field("aB", spot()),
+                ir_field("a", object(vec![ir_field("b", spot())])),
+            ],
+        ),
+        // `Chain` does not use its `T`, so neither does what hands it one.
+        generic(&["T"], "Chain", 11, vec![ir_field("label", string())]),
+        generic(
+            &["T"],
+            "Quiet",
+            12,
+            vec![
+                ir_field("v", param("T")),
+                ir_field("on", object(vec![ir_field("next", of("Chain", "T"))])),
+            ],
+        ),
+        // The one use of the parameter is in the unnamed type (date-fns).
+        ir_generic(
+            ir_alias(
+                "ParseResult",
+                14,
+                or_null(object(vec![
+                    ir_field("value", param("TValue")),
+                    ir_field("rest", string()),
+                ])),
+            ),
+            &["TValue"],
+        ),
+        // A parameter with another name in Rust (issue #161).
+        generic(
+            &["String", "t"],
+            "Renamed",
+            15,
+            vec![
+                ir_field("t", param("t")),
+                ir_field(
+                    "sub",
+                    object(vec![
+                        ir_field("a", param("String")),
+                        ir_field("s", string()),
+                        ir_field("in", object(vec![ir_field("b", param("t"))])),
+                    ]),
+                ),
+            ],
+        ),
+        // The type `this`, by the name of its type.
+        ir_interface(
+            "Owner",
+            13,
+            vec![ir_field(
+                "opts",
+                object(vec![ir_field("by", ir_array(param("Owner")))]),
+            )],
+        ),
+        // An enum of string literals has no parameters: handing it one uses
+        // none, and the unnamed union would be refused for it.
+        ir_generic(
+            ir_alias(
+                "Mode",
+                16,
+                ir_union(vec![ir_literal("on"), ir_literal("off")]),
+            ),
+            &["T"],
+        ),
+        generic(
+            &["T"],
+            "Dial",
+            17,
+            vec![
+                ir_field("v", param("T")),
+                ir_field(
+                    "at",
+                    ir_union(vec![
+                        variant("set", vec![ir_field("mode", of("Mode", "T"))]),
+                        variant("free", vec![ir_field("n", number())]),
+                    ]),
+                ),
+            ],
+        ),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let refused = |note: &&String| note.contains("쓰지 않는 타입 매개변수");
+    assert_eq!(s.notes.iter().find(refused), None);
+    let code = declarations(&s);
+    let mut missing = vec![
+        "pub struct BaseSub<T> {\n    pub t: Option<Box<Base<T>>>,\n}",
+        "pub struct Base<T> {\n    pub v: T,\n    pub sub: Box<BaseSub<T>>,\n}",
+        "pub struct DeepAb<T> {\n    pub c: T,\n}",
+        "pub struct DeepA<T> {\n    pub s: String,\n    pub b: DeepAb<T>,\n}",
+        "pub struct Deep<T> {\n    pub a: DeepA<T>,\n}",
+        "pub struct StepGoTo<T> {\n    pub at: T,\n    pub n: f64,\n}",
+        "pub enum Step<T> {",
+        "        to: StepGoTo<T>,",
+        "pub enum CellState<T> {",
+        "impl<T> CellState<T> {",
+        "    pub fn value(&self) -> T where T: Clone {",
+        "    pub fn n(&self) -> f64 {",
+        "pub struct Cell<T> {\n    pub state: CellState<T>,\n}",
+        "    pub on: Rc<dyn Fn(&HookOnArg<T>) -> HookOnResult<T>>,",
+        "pub struct StoreEntriesValue<T> {",
+        "    pub entries: IndexMap<String, StoreEntriesValue<T>>,",
+        "pub struct TrioPair<W, K> {\n    pub w: W,\n    pub k: K,\n}",
+        "    pub pair: TrioPair<W, K>,",
+        "pub struct PlainAt {\n    pub line: f64,\n}",
+        "    pub at: PlainAt,",
+        "pub type Spots<T> = Vec<SpotsItem<T>>;",
+        "pub struct TwiceA<T> {\n    pub b: TwiceAb<T>,\n}",
+        "pub struct QuietOn<T> {\n    pub next: Chain<T>,\n    #[serde(skip)]\n    pub unused_params: std::marker::PhantomData<T>,\n}",
+        "pub struct ParseResult2<TValue> {\n    pub value: TValue,\n    pub rest: String,\n}",
+        "pub type ParseResult<TValue> = Option<ParseResult2<TValue>>;",
+        "pub struct RenamedSub<String2, T2> {\n    pub a: String2,\n    pub s: String,\n",
+        "    pub r#in: RenamedSubIn<T2>,\n}",
+        "    pub sub: RenamedSub<String2, T2>,",
+        "pub struct OwnerOpts {\n    pub by: Vec<Owner>,\n}",
+        "    pub opts: OwnerOpts,",
+        "pub enum DialAt {",
+        "        mode: Mode,",
+        "    pub at: DialAt,",
+    ];
+    missing.retain(|expect| !code.contains(expect));
+    assert!(missing.is_empty(), "{missing:#?}\n{code}");
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
 }
 
 /// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
@@ -5456,6 +5863,38 @@ fn a_constant_next_to_an_alias_of_itself_has_a_name_of_its_own() {
         "pub const K: f64 = 5.0;",
     ] {
         assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// Issue #244: two fields of one Rust name (`x_` and `x`) are numbered in
+/// the order each variant lists them, so `x` is not the same field in both.
+/// The accessor `x` gave `.x_` of one variant and `.x` of the other; there
+/// is none now, and a field both have under one name keeps its own.
+#[test]
+fn a_union_accessor_reads_one_field_of_the_program() {
+    let variant = |tag: &str, first: &str, second: &str| {
+        ir_object(vec![
+            ir_field("k", ir_literal(tag)),
+            ir_field(first, ir_kind("number")),
+            ir_field(second, ir_kind("number")),
+            ir_field("size", ir_kind("number")),
+        ])
+    };
+    let union = ir_union(vec![variant("a", "x_", "x"), variant("b", "x", "x_")]);
+    let items = vec![ir_alias("Pair", 1, union)];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let code = s.render_alone().files["src/a.rs"].clone();
+    for expected in [
+        "    A {\n        #[serde(rename = \"x_\")]\n        x: f64,\n        #[serde(rename = \"x\")]\n        x2: f64,\n        size: f64,\n    },\n",
+        "    B {\n        x: f64,\n        #[serde(rename = \"x_\")]\n        x2: f64,\n        size: f64,\n    },\n",
+        "    pub fn size(&self) -> f64 {\n        match self {\n            Pair::A { size, .. }\n            | Pair::B { size, .. } => size.clone(),\n",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    for gone in ["pub fn x(", "pub fn x2("] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
     }
     let (passed, report) = cargo_check(&s);
     assert!(passed, "{report}");
