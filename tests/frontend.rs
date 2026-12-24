@@ -2366,20 +2366,62 @@ console.log(next, n, f(id), g(1, {{ id }}), each([id]), none(id));
     assert_eq!(facts("loop"), (vec![true], true));
     assert_eq!(facts("none"), (vec![false], false));
 
-    let program = read_main(
-        "class Clock { get hour() { return new Date().getHours(); } }
-const { hour } = new Clock();
-console.log(hour);
-",
-    );
+    // `({ next } = id)` is one too.
+    let program = read_main(&format!(
+        "{id}const id = new Id();\nlet next = 0;\n({{ next }} = id);\nconsole.log(next);\n"
+    ));
+    let mutated = constants(&program).into_iter().find(|c| c.0 == "id");
+    assert_eq!(mutated.map(|c| c.2), Some(true));
+
+    let clock = "class Clock {
+  get hour() { return new Date().getHours(); }
+  get two() { return 2; }
+}
+const clock = new Clock();
+let hour = 0;
+";
     let local = "local time outside the v1 range";
-    assert_eq!(
-        listed(&program),
-        [
-            (1, format!("{local} (Date.getHours)").as_str()),
-            (1, format!("{local} (new Date())").as_str())
-        ]
-    );
+    let stops = [
+        (2, format!("{local} (Date.getHours)")),
+        (2, format!("{local} (new Date())")),
+    ];
+    for (more, runs) in [
+        ("const { hour: h } = clock;\n", true),
+        // The key is known, or may be the getter's name.
+        ("const { [\"hour\"]: h } = clock;\n", true),
+        ("const key = \"hour\";\nconst { [key]: h } = clock;\n", true),
+        (
+            "function read<K extends \"hour\">(c: Clock, k: K) { return c[k]; }\nread(clock, \"hour\");\n",
+            true,
+        ),
+        (
+            "function read(k: keyof Clock) { return clock[k]; }\nread(\"two\");\n",
+            true,
+        ),
+        ("({ hour } = clock);\n", true),
+        ("[{ hour: hour }] = [clock];\n", true),
+        // Another getter, and code that does not run.
+        (
+            "const { [\"two\"]: h } = clock;\nconsole.log(clock[\"two\"]);\n",
+            false,
+        ),
+        ("({ two: hour } = clock);\n", false),
+        (
+            "export function read(k: keyof Clock) { return clock[k]; }\n",
+            false,
+        ),
+    ] {
+        let program = read_main(&format!("{clock}{more}"));
+        let want: &[(u32, String)] = if runs { &stops } else { &[] };
+        let want: Vec<(u32, &str)> = want.iter().map(|(l, c)| (*l, c.as_str())).collect();
+        assert_eq!(listed(&program), want, "{more}");
+        assert_eq!(
+            program.notes.is_empty(),
+            runs,
+            "{more}: {:?}",
+            program.notes
+        );
+    }
 }
 
 /// Issue #156: `const same = table.add(1)` is `table` when the method

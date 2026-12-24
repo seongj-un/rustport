@@ -1354,25 +1354,29 @@ function staticField(e) {
 /** What `node` assigns to: `x` of `x = 1`, `x += 1`, `x++` and `for (x of
  * ..)`, and each target of a pattern (`[a[i], { b: this.c }] = ..`). */
 function* assignedBy(node) {
-  if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) yield* targetsOf(node.left);
+  if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) yield* targetsOf(node.left, node.right);
   else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
     && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) yield node.operand;
   else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
-    yield* targetsOf(node.initializer);
+    yield* targetsOf(node.initializer, node.expression);
   }
 }
 
-function* targetsOf(target) {
+/** The object patterns among the targets, each with the value taken apart. */
+const patterns = new Map();
+
+function* targetsOf(target, from) {
   const e = bare(target);
-  if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part);
-  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression);
+  if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part, from);
+  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression, from);
   // `[x = 1] = ..`
-  else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left);
+  else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left, from);
   else if (ts.isObjectLiteralExpression(e)) {
+    patterns.set(e, from);
     for (const p of e.properties) {
       if (ts.isShorthandPropertyAssignment(p)) yield p.name;
-      else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer);
-      else if (ts.isSpreadAssignment(p)) yield* targetsOf(p.expression);
+      else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer, from);
+      else if (ts.isSpreadAssignment(p)) yield* targetsOf(p.expression, from);
     }
   } else yield target;
 }
@@ -1391,14 +1395,35 @@ function callbackUnit(e) {
   return fn !== undefined && units.has(fn) && ts.isFunctionLike(fn) ? fn : undefined;
 }
 
-/** The accessor that taking `el` out of an object reads (`const { size } =
- * box`), if it is one. */
-function boundAccessor(el) {
-  if (!ts.isObjectBindingPattern(el.parent) || el.dotDotDotToken) return undefined;
+/** The accessors that reading or setting `e` (`box.items`, `box[key]`) may
+ * run. */
+function accessorsAt(e) {
+  if (ts.isPropertyAccessExpression(e)) return [checker.getSymbolAtLocation(e.name)].filter(isAccessor);
+  return ts.isElementAccessExpression(e) ? accessorsOf(checker.getTypeAtLocation(e.expression), e.argumentExpression) : [];
+}
+
+const isAccessor = (symbol) => symbol !== undefined && (symbol.flags & ts.SymbolFlags.Accessor) !== 0;
+
+/** The accessors of `type` whose name `key`, an expression, may be: all of
+ * them where its type does not tell. */
+function accessorsOf(type, key) {
+  const given = checker.getTypeAtLocation(key);
+  const keys = checker.getBaseConstraintOfType(given) ?? given;
+  if (keys.flags & ts.TypeFlags.NumberLike) return [];
+  const names = keys.isUnion() ? keys.types : [keys];
+  const of = checker.getApparentType(type);
+  return (names.every((t) => t.isStringLiteral()) ? names.map((t) => checker.getPropertyOfType(of, t.value))
+    : checker.getPropertiesOfType(of)).filter(isAccessor);
+}
+
+/** The accessors that taking `el` out of an object may read (`const { size }
+ * = box`). */
+function boundAccessors(el) {
+  if (!ts.isObjectBindingPattern(el.parent) || el.dotDotDotToken) return [];
   const key = el.propertyName ?? el.name;
-  if (!ts.isIdentifier(key) && !ts.isStringLiteralLike(key)) return undefined;
-  const symbol = checker.getPropertyOfType(checker.getTypeAtLocation(el.parent), key.text);
-  return symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor ? symbol : undefined;
+  const type = checker.getTypeAtLocation(el.parent);
+  if (ts.isComputedPropertyName(key)) return accessorsOf(type, key.expression);
+  return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? [checker.getPropertyOfType(type, key.text)].filter(isAccessor) : [];
 }
 
 /** What a unit does directly: throws not caught inside, calls, and
@@ -1561,7 +1586,7 @@ function scanUnit(body, params, unit) {
     } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
       for (const part of name.elements) {
         if (ts.isOmittedExpression(part)) continue;
-        const getter = boundAccessor(part)?.declarations?.find((d) => ts.isGetAccessor(d) && units.has(d));
+        const getter = boundAccessors(part).flatMap((s) => s.declarations ?? []).find((d) => ts.isGetAccessor(d) && units.has(d));
         bind(part.name, getter === undefined ? element(v) : given(element(v), getter));
       }
     }
@@ -1644,16 +1669,17 @@ function scanUnit(body, params, unit) {
   const elementsGiven = new Map();
   const visit = (node, caught) => {
     at = node;
-    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-      const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
-      if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) {
-        if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, value(node.expression));
-        if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression));
-      }
+    for (const symbol of accessorsAt(node)) {
+      if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, value(node.expression), node.expression);
+      if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression), node.expression);
     }
-    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
-      const symbol = boundAccessor(node);
-      if (symbol !== undefined) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent));
+    if (ts.isBindingElement(node)) {
+      for (const symbol of boundAccessors(node)) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent));
+    }
+    // `({ hour } = clock)`
+    if (patterns.has(node.parent) && node.name !== undefined && ts.isIdentifier(node.name)) {
+      const symbol = checker.getPropertySymbolOfDestructuringAssignment(node.name);
+      runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(patterns.get(node.parent)));
     }
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
@@ -2935,7 +2961,7 @@ function topLevelPattern(statement, decl, module, topLevel) {
     pattern.elements.forEach((el, index) => {
       if (ts.isOmittedExpression(el)) return;
       if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) code.push(el.propertyName.expression);
-      if (boundAccessor(el) !== undefined) code.push(el);
+      if (boundAccessors(el).length > 0) code.push(el);
       else if (el.initializer) code.push(el.initializer);
       const name = el.propertyName ?? el.name;
       const key = ts.isArrayBindingPattern(pattern) ? String(index) : ts.isComputedPropertyName(name) ? null : name.text;
