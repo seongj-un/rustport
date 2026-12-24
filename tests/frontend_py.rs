@@ -6922,6 +6922,228 @@ fn a_function_that_changes_an_item_of_its_parameter_is_refused() {
     assert_eq!(found, expected);
 }
 
+/// What a kept function uses against what changes, part by part: another
+/// member of the same object may change, the one it uses may not, by
+/// whatever name.
+const OTHER_PARTS: &str = r#"from __future__ import annotations
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any, Callable, Optional
+
+kept: list[Callable[[], object]] = []
+
+
+@dataclass
+class Row:
+    n: int = 0
+
+
+@dataclass
+class Tool:
+    show: Callable[[], str]
+    n: int = 0
+
+
+@dataclass
+class Config:
+    rows: list[str] = field(default_factory=list)
+    items: list[Row] = field(default_factory=list)
+    name: str = ""
+    n: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.n
+
+    def show(self) -> str:
+        return self.name
+
+
+class Hashes:
+    def __init__(self) -> None:
+        self.known: dict[str, tuple[None, None] | tuple[int, bytes]] = {}
+
+    def add(self, name: str, digest: bytes) -> None:
+        self.known[name] = (len(digest), digest)
+
+    def check(self, name: str) -> None:
+        size, digest = self.known[name]
+        kept.append(lambda: (size, digest))
+
+
+class Door:
+    def __init__(self) -> None:
+        self.open = False
+        self.label = "front"
+
+    def toggle(self) -> None:
+        self.open = not self.open
+
+    def give_label(self) -> None:
+        keep_label(self)
+
+    def give_open(self) -> None:
+        keep_open(self)  # refused
+
+
+def show(*names: object, **options: object) -> object:
+    return names, options
+
+
+def keep(rows: list[str]) -> None:
+    kept.append(lambda: len(rows))
+
+
+def keep_name(cfg: Config) -> None:
+    kept.append(lambda: cfg.name)
+
+
+def keep_deep(cfg: Config) -> None:
+    keep_name(cfg)
+
+
+def keep_label(door: Door) -> None:
+    kept.append(lambda: door.label)
+
+
+def keep_open(door: Door) -> None:
+    kept.append(lambda: door.open)
+
+
+def options_given(show_all: bool, **options: object) -> None:
+    kept.append(partial(show, **options))
+    options["late"] = show_all
+
+
+def names_given(names: list[str]) -> None:
+    kept.append(partial(show, *names))
+    names.append("late")
+
+
+def rows_given(rows: list[Row]) -> None:
+    kept.append(partial(show, *rows))  # refused
+    rows[0].n = 5
+
+
+def popped(**options: Any) -> None:
+    tags = options.pop("tags", [])
+    loop = options.pop("loop", None)
+    last = loop
+    kept.append(lambda: (tags, last))
+    options.pop("unix", None)
+
+
+def other_field(cfg: Config) -> None:
+    kept.append(lambda: cfg.name)
+    cfg.n += 1
+
+
+def same_field(cfg: Config) -> None:
+    kept.append(lambda: cfg.name)  # refused
+    cfg.name = "late"
+
+
+def by_property(cfg: Config) -> None:
+    kept.append(lambda: cfg.total)  # refused
+    cfg.n += 1
+
+
+def by_method(cfg: Config) -> None:
+    kept.append(lambda: cfg.show())  # refused
+    cfg.name = "late"
+
+
+def by_bound(cfg: Config) -> None:
+    kept.append(cfg.show)  # refused
+    cfg.name = "late"
+
+
+def through_loop(cfg: Config) -> None:
+    kept.append(lambda: cfg.items[0].n)  # refused
+    cfg.n += 1
+    for item in cfg.items:
+        item.n = 5
+
+
+def mark(item: Row) -> int:
+    item.n = 5
+    return item.n
+
+
+def by_map(cfg: Config) -> None:
+    kept.append(lambda: cfg.items[0].n)  # refused
+    cfg.n += 1
+    print(list(map(mark, cfg.items)))
+
+
+def runs(show: Callable[[], str]) -> str:
+    return show()
+
+
+def by_function(tool: Tool) -> None:
+    kept.append(lambda: runs(tool.show))  # refused
+    tool.n += 1
+
+
+def by_item(cfg: Config) -> None:
+    first = cfg.items[0]
+    kept.append(lambda: first.n)
+    cfg.name = "late"
+
+
+def by_loop(cfg: Config) -> None:
+    for item in cfg.items:
+        kept.append(lambda item=item: item.n)
+    cfg.name = "late"
+
+
+def rebound(cfg: Config) -> None:
+    rows = cfg.rows
+    kept.append(lambda: len(rows))
+    cfg.rows = []
+
+
+def grown(cfg: Config) -> None:
+    rows = cfg.rows
+    kept.append(lambda: len(rows))  # refused
+    cfg.rows += ["late"]
+
+
+def main() -> None:
+    cfg = Config(["a"], [Row()], "n")
+    keep(cfg.rows)
+    cfg.n = 2
+    two = Config(["a"], [Row()], "n")
+    keep(two.rows)  # refused
+    two.rows.append("late")
+    three = Config(["a"], [Row()], "n")
+    keep(three.rows)
+    three.rows = []
+    four = Config(["a"], [Row()], "n")
+    keep_deep(four)
+    four.n = 3
+    five = Config(["a"], [Row()], "n")
+    keep_deep(five)  # refused
+    five.name = "late"
+    hashes = Hashes()
+    hashes.add("a", b"1")
+    hashes.check("a")
+    door = Door()
+    door.give_label()
+    door.give_open()
+    door.toggle()
+
+
+main()
+"#;
+
+#[test]
+fn a_kept_function_is_refused_only_where_the_part_it_uses_changes() {
+    let (found, expected) = refused_lines(OTHER_PARTS);
+    assert_eq!(expected.len(), 12);
+    assert_eq!(found, expected);
+}
+
 /// A parameter bound to a part of itself is that parameter: what the program
 /// changes elsewhere (`make().size = 1`) is not a change of it.
 const PART_OF_ITSELF: &str = r#"from __future__ import annotations

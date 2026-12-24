@@ -5230,7 +5230,7 @@ CALLS_ONLY = {
 } | {("std", "heapq", name) for name in ("nlargest", "nsmallest", "merge")}
 # Library types that do not change, what makes a list or table of its own and
 # what takes a value out of one.
-FIXED_RUNTIME = {"pathlib.Path", "re.Match"}
+FIXED_TYPES = {"pathlib.Path", "re.Match", "bytes"}
 MAKES_A_COPY = {("builtin", None, name) for name in ("list", "tuple", "set", "frozenset", "dict", "sorted")}
 TAKES_OUT = {"copy", "pop", "popitem", "popleft", "most_common", "elements"}
 # What a table of functions is made with, and the methods that put a value
@@ -5243,7 +5243,22 @@ GIVES = {"get", "pop", "popleft", "setdefault", "values", "items", "copy"}
 NUMBER_KINDS = {"int", "float", "num"}
 UNCHANGEABLE_KINDS = NUMBER_KINDS | {"string", "boolean", "null", "literal", "void", "function", "regexp"}
 CONTAINER_KINDS = {"array", "map", "set", "counter", "default_dict"}
+# How many different parts of one parameter are followed through calls.
+PARTS_FOLLOWED = 8
 FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def touches(change, held, used):
+    """Whether a change (its path from an object and whether it only binds
+    the end of that path anew) can be seen in the value at the path `held` by
+    who reads `used` from there. `*` in a path is any part."""
+    path, anew = change
+    if anew and len(path) <= len(held) and "*" not in (*path, *held):
+        return False  # `cfg.rows = []` leaves the list that was given alone
+    for a, b in zip(path, (*held, *used)):
+        if a != b or a == "*":
+            return "*" in (a, b)
+    return True
 
 
 class Flow:
@@ -5285,25 +5300,33 @@ class FunctionValues:
         # in place. `changed_inside` leaves out what is only assigned anew
         # (`self.rows = []`), which a variable with the old value does not see.
         self.changed_members = set()
-        self.changed_inside = set()
+        self.changed_inside = {}
         self.changed_whole = set()
         self.changing = {}
         self.changed_types = set()
         # Where a variable's object is changed: (module or function, name) ->
-        # nodes; and every call of a unit.
+        # nodes, each with its change (`touches`); and every call of a unit.
         self.changed_places = {}
         self.calls = []
-        # The parameters kept functions hold a copy of: (unit key, place).
+        # The parameters kept functions hold a copy of: (unit key, place, the
+        # path they use of it).
         self.holding = []
         self.copied = []
         self.parents = {}
         self.flows = {}
         # The nodes of a loop, by the loop.
         self.loops = {}
+        # What is changed by way of another name, read when it is asked for.
+        self.changes_read = []
+        self.changed_through = None
+        self.come_from = {}
         for module in modules:
             self.collect(module["items"])
         # Before the types and the unnamed functions join them.
         self.named = list(program.units.items())
+        methods = [(key[1].rsplit(".", 1)[-1], unit.method) for key, unit in self.named if unit.method is not None]
+        self.methods = {name for name, _ in methods}
+        self.properties = {name for name, method in methods if any(d.endswith(("property", "setter")) for d in method.get("decorators", []))}
         for types in self.types.values():
             params = [{**p, "name": f"arg{i}"} for i, p in enumerate(types[0]["params"])]
             unit = Unit("", "", None, {"params": params, "returns": types[0]["returns"], "throws": False})
@@ -5482,6 +5505,9 @@ class FunctionValues:
         if not isinstance(target, (ast.Tuple, ast.List)):
             return None
         ty = self.open(ty)
+        if ty.get("kind") == "union":  # `tuple[None, None] | tuple[int, bytes]`
+            parts = [self.bound(target, each, name) for each in ty["types"]]
+            return None if None in parts else parts[0] if parts.count(parts[0]) == len(parts) else {"kind": "union", "types": parts}
         for i, each in enumerate(target.elts):
             if ty.get("kind") == "tuple" and len(ty["elements"]) == len(target.elts):
                 part = self.bound(each, ty["elements"][i], name)
@@ -6063,18 +6089,20 @@ class FunctionValues:
         """What a unit's code changes after it is made."""
         seen = False
 
-        def changed_at(e, node):
+        def changed_at(e, node, part=(), anew=False):
             nonlocal seen
             members = self.members_of(an, e)
             seen = seen or bool(members)
-            origin = self.origin(an, e)
+            origin, path = self.root(an, e)
             if not (making(node) and origin is not None and origin[0] == "self"):
                 self.changed_members.update(members)
-                self.changed_inside.update(members)
-            self.changed_places.setdefault(origin, []).append((an, node))
+                for member, paths in members.items():
+                    self.changed_inside.setdefault(member, set()).update(((*path, *part), anew) for path in paths)
+            self.changed_places.setdefault(origin, []).append((an, node, ((*path, *part), anew)))
+            self.changes_read.append((an, node, e, part, anew))
 
-        def in_place(e):
-            changed_at(e, e)
+        def in_place(e, part=(), anew=False):
+            changed_at(e, e, part, anew)
             while isinstance(e, (ast.Attribute, ast.Subscript, ast.Name, ast.Call)):
                 ty = self.open(self.type_of(an, e))
                 if ty is not None:
@@ -6088,14 +6116,15 @@ class FunctionValues:
 
         for node in self.inside(an.unit.node):
             if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                in_place(node.value)
+                more = isinstance(self.parents.get(node), ast.AugAssign)  # `self.rows += more`
+                in_place(node.value, (self.step(node),), not more)
                 own = isinstance(node.value, ast.Name) and node.value.id == an.self_name
                 seen = seen or own
                 if isinstance(node, ast.Attribute) and not (own and making(node)):
                     member = self.class_at(an, node.value), node.attr
                     self.changed_members.add(member)
-                    if isinstance(self.parents.get(node), ast.AugAssign):
-                        self.changed_inside.add(member)  # `self.rows += more`
+                    if more:
+                        self.changed_inside.setdefault(member, set()).add(((), False))
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 callee = self.program.units.get(self.callee(an, node))
                 if node.func.attr in MUTATING_METHODS or callee is not None and callee.method and callee.method["mutates_this"]:
@@ -6129,40 +6158,94 @@ class FunctionValues:
 
     def members_of(self, an, e):
         """The attributes an expression is a part of or goes through (`items`
-        and `store` for `self.store.items`), also by way of variables."""
-        out = set()
-        names = set()
-        work = [e]
+        and `store` for `self.store.items`), also by way of variables, each
+        with the paths from there to the expression."""
+        out = {}
+        names = {}
+        work = [(e, ())]
         while work:
-            e = work.pop()
+            e, path = work.pop()
             if isinstance(e, ast.Attribute):
-                out.add((self.class_at(an, e.value), e.attr))
-                work.append(e.value)
+                out.setdefault((self.class_at(an, e.value), e.attr), set()).add(path)
+                work.append((e.value, (self.step(e), *path)))
             elif isinstance(e, (ast.Subscript, ast.Starred)):
-                work.append(e.value)
+                work.append((e.value, ("*", *path)))
             elif isinstance(e, ast.BoolOp):
-                work.append(e.values[0])
+                work.append((e.values[0], path))
             elif isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
-                work.append(e.func.value)
+                work.append((e.func.value, ("*", *path)))
             elif isinstance(e, ast.Call) and e.args and isinstance(e.func, ast.Name) and self.callee(an, e) is None:
-                work.append(e.args[0])  # `next(..)`, `sorted(..)`, `enumerate(..)`
-            elif isinstance(e, ast.Name) and e.id != an.self_name and e.id not in names:
-                names.add(e.id)
-                work += [value for _, value, _ in self.bindings(an).get(e.id, [])]
+                work.append((e.args[0], ("*", *path)))  # `next(..)`, `sorted(..)`, `enumerate(..)`
+            elif isinstance(e, ast.Name) and e.id != an.self_name:
+                path = self.met(names, e.id, path)
+                work += self.bound_to(an, e.id, path) if path is not None else []
         return out
+
+    @staticmethod
+    def met(seen, name, path):
+        """The path to go on with from a variable on the way: one that is met
+        again by another path is any part of it, and then done (None)."""
+        if name in seen:
+            path = None if seen[name] in (path, ("*",)) else ("*",)
+        if path is not None:
+            seen[name] = path
+        return path
+
+    def bound_to(self, an, name, path):
+        """What a local variable is bound to, with the path from there to
+        what is at `path` of the variable."""
+        return [
+            (value, path if isinstance(target, ast.Name) and not element else ("*", *path))
+            for target, value, element in self.bindings(an).get(name, [])
+        ]
+
+    def step(self, node):
+        """What an attribute or an item adds to a path: the attribute's name,
+        or `*`, any part: an item, or a method or property, which may use
+        all of the object."""
+        named = isinstance(node, ast.Attribute)
+        whole = self.methods if named and isinstance(node.ctx, ast.Load) else self.properties
+        return node.attr if named and node.attr not in whole else "*"
+
+    def used_of(self, an, node, at):
+        """The path a function (`node`) uses of a name in it: `rows` for
+        `cfg.rows.append(x)`, nothing for `cfg` alone, `cfg.show()` or a
+        function in a field, which may hold all of `cfg`."""
+        path = []
+        p = self.parents.get(at)
+        while isinstance(p, ast.Attribute) and p is not node and self.step(p) != "*":
+            around = self.parents.get(p)
+            ty = self.open(self.type_of(an, p))
+            if isinstance(around, ast.Call) and around.func is p or ty is not None and ty.get("kind") == "function":
+                break
+            path.append(p.attr)
+            p = around
+        return tuple(path)
 
     def given_at_once(self, an, node):
         """The names a function takes the objects of when it is made: those
         of its default values (`lambda s=store: ..`), and those `partial(f,
-        store)` is given. What a call gives is its own."""
+        store)` is given; and those it takes only the items of, of a type the
+        hints do not say. What a call gives is its own, and so is the tuple
+        or table `partial(f, *rows, **options)` makes: of texts or numbers,
+        that shares nothing."""
         if isinstance(node, FUNCTION_NODES):
             stack = [(e, node) for e in [*node.args.defaults, *node.args.kw_defaults] if e is not None]
+            apart = []
         else:
             stack = [(e, node) for e in [*node.args[1:], *(k.value for k in node.keywords)]]
-        found = []
+            apart = [*(e.value for e in node.args if isinstance(e, ast.Starred)), *(k.value for k in node.keywords if k.arg is None)]
+        found, unsure = [], []
         while stack:
             at, parent = stack.pop()
             self.parents.setdefault(at, parent)
+            if any(at is each for each in apart):
+                ty = self.open(self.type_of(an, at)) or {}
+                items = [self.open(each) for each in ty.get("elements") or [ty.get("element") or ty.get("value")]]
+                if not all(map(self.is_fixed, items)):
+                    known = all(each is not None and not is_unknown(each) and each.get("kind") != "any" for each in items)
+                    (found if known else unsure).extend(n for n in ast.walk(at) if isinstance(n, ast.Name))
+                continue
             ty = self.open(self.type_of(an, at))
             if ty is not None and ty.get("kind") in UNCHANGEABLE_KINDS or isinstance(at, ast.Attribute) and self.function_of(an, at):
                 continue
@@ -6172,7 +6255,7 @@ class FunctionValues:
                 stack.append((at.value, at))
             elif isinstance(at, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.IfExp, ast.BoolOp)):
                 stack += [(e, at) for e in ast.iter_child_nodes(at) if isinstance(e, ast.expr)]
-        return found
+        return found, unsure
 
     def changes_given(self, an, node):
         """The names of the objects a function takes when it is made and
@@ -6214,30 +6297,66 @@ class FunctionValues:
         starred = any(isinstance(a, ast.Starred) for a in call.args[:index + 1])
         return call.args[index] if index < len(call.args) and not starred else None
 
-    def origin(self, an, e):
-        """What an expression is, or is a part of: `self`, a parameter's
-        name, a module's constant as (module, name), a local variable as
-        (function, name), also through `items = store.items`; else None. A
-        name bound to a part of itself (`path = path[1:]`) is that name."""
+    def root(self, an, e):
+        """What an expression is, or is a part of, and the path from there:
+        `self`, a parameter's name, a module's constant as (module, name), a
+        local variable as (function, name), also through `items =
+        store.items`; else None. A name bound to a part of itself (`path =
+        path[1:]`) is that name."""
         seen = set()
+        path = ()
         for _ in range(16):
             while isinstance(e, (ast.Attribute, ast.Subscript)):
+                path = (self.step(e), *path)
                 e = e.value
             if not isinstance(e, ast.Name):
-                return None
+                break
             if e.id == an.self_name:
-                return "self", an.unit.cls
+                return ("self", an.unit.cls), path
             if e.id in an.params and e.id not in self.bindings(an):
-                return an.unit.rel, an.unit.qualname, e.id
-            bound = [value for _, value, element in self.bindings(an).get(e.id, []) if not element]
+                return (an.unit.rel, an.unit.qualname, e.id), path
+            bound = [(target, value) for target, value, element in self.bindings(an).get(e.id, []) if not element]
             inner = e.id in self.bindings(an) and e.id not in an.globals  # a function's in the function
             if an.unit.qualname != "<module>" and e.id not in an.locals and not inner:
-                return an.constant(e.id) or (an.unit.rel, e.id)
-            if e.id in seen or len(bound) != 1 or not isinstance(bound[0], (ast.Name, ast.Attribute, ast.Subscript)):
-                return (an.unit.rel, e.id) if an.unit.qualname == "<module>" else (an.unit.rel, an.unit.qualname, e.id)
+                return an.constant(e.id) or (an.unit.rel, e.id), path
+            if e.id in seen or len(bound) != 1 or not isinstance(bound[0][1], (ast.Name, ast.Attribute, ast.Subscript)):
+                return (an.unit.rel, e.id) if an.unit.qualname == "<module>" else (an.unit.rel, an.unit.qualname, e.id), path
             seen.add(e.id)
-            e = bound[0]
-        return None
+            target, e = bound[0]
+            path = path if isinstance(target, ast.Name) else ("*", *path)
+        return None, path
+
+    def origins(self, an, e, names=None):
+        """Every variable the value of an expression may come from, with the
+        path from there, also by way of loops, of calls and of either side of
+        an `or`."""
+        work = [(e, ())]
+        while work:
+            e, path = work.pop()
+            if isinstance(e, ast.Attribute):
+                work.append((e.value, (self.step(e), *path)))
+            elif isinstance(e, ast.Name) and names is None:
+                for origin, way in self.sources(an, e):
+                    yield origin, (*way, *path)
+            elif isinstance(e, ast.Name):
+                path = self.met(names, e.id, path)
+                if path is not None:
+                    origin, way = self.root(an, e)
+                    yield origin, (*way, *path)
+                    work += self.bound_to(an, e.id, path)
+            elif isinstance(e, (ast.IfExp, ast.BoolOp, ast.NamedExpr)):
+                work += [(each, path) for each in ast.iter_child_nodes(e) if isinstance(each, ast.expr)]
+            else:
+                parts = [each.value if isinstance(each, ast.keyword) else each for each in ast.iter_child_nodes(e)]
+                if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
+                    parts[0] = e.func.value  # any part of `cfg.rows` for `cfg.rows.pop()`
+                work += [(each, ("*", *path)) for each in parts if isinstance(each, ast.expr)]
+
+    def sources(self, an, name):
+        """`origins` of a name, found once."""
+        if (an, name.id) not in self.come_from:
+            self.come_from[(an, name.id)] = list(dict.fromkeys(self.origins(an, name, {})))
+        return self.come_from[(an, name.id)]
 
     def objects_change(self, cls):
         """Whether objects of a class change after they are made."""
@@ -6258,21 +6377,25 @@ class FunctionValues:
         refused = None
         copies = {}
         if bound:
-            used, given = ast.walk(node), []
+            used, given, unsure = ast.walk(node), [], []
         else:
             own = parameter_names(node.args) if isinstance(node, FUNCTION_NODES) else set()
             used = [at for at in self.inside(node) if getattr(at, "id", None) not in own] if isinstance(node, FUNCTION_NODES) else []
-            given = self.given_at_once(an, node)
+            given, unsure = self.given_at_once(an, node)
+        for at in unsure:
+            if params[at.id]["mutated"] if at.id in params else at.id == an.self_name and self.objects_change(unit.cls):
+                copies[f"{rel}:{node.lineno} {at.id}"] = None
         changed = self.changes_given(an, node) if given else set()
         for at in [*used, *given]:
             if not isinstance(at, ast.Name) or not isinstance(at.ctx, ast.Load):
                 continue
+            uses = self.used_of(an, node, at)
             found = an.value(at)
             who = found[0] if found else None
             if who != "self" and at.id in params:
                 who = at.id  # also where it is given a variable of the module
             if at.id != an.self_name and at.id not in params and (who == "self" and unit.cls or who in params):
-                stale = at in changed or self.still_changes(an, node, at, who)
+                stale = at in changed or self.still_changes(an, node, at, who, uses)
                 if stale and unit.cls and who == "self":
                     refused = refused or f"it uses {an.self_name}, which changes"
                 elif stale:
@@ -6280,7 +6403,7 @@ class FunctionValues:
                 elif stale is None:
                     copies[f"{rel}:{node.lineno} {at.id}"] = None
                 elif who in params and self.shared_parts(an, at):
-                    self.holding.append(((rel, unit.qualname), list(params).index(who)))
+                    self.hold(an, at, list(params).index(who), uses)
                 continue
             if who == "self" and unit.cls:
                 parent = self.parents.get(at)
@@ -6305,10 +6428,11 @@ class FunctionValues:
                     continue
                 method = self.program.units.get(self.function_of(an, node)) if bound else None
                 changing = at in changed or bound and (method is None or method.method and method.method["mutates_this"])
-                if changing or self.changes_after(an, node, self.origin(an, at), params[who]["mutated"]):
+                origin, held = self.root(an, at)
+                if changing or self.changes_after(an, node, origin, params[who]["mutated"], held, uses):
                     refused = refused or f"it uses the parameter {who}, which {unit.qualname} changes"
                     continue
-                self.holding.append(((rel, unit.qualname), list(params).index(who)))
+                self.hold(an, at, list(params).index(who), uses)
                 if json.dumps(ty, sort_keys=True) in self.changed_types:
                     copies[f"{rel}:{node.lineno} {who}"] = None
         if refused:
@@ -6316,7 +6440,15 @@ class FunctionValues:
         else:
             self.copied += [place for place in copies if place not in self.copied]
 
-    def still_changes(self, an, node, at, who):
+    def hold(self, an, at, place, uses):
+        """A kept function holds a copy of a parameter and reads `uses` from
+        the name `at`, that parameter or a part of it."""
+        origin, held = self.root(an, at)
+        name = an.unit.fn["params"][place]["name"]
+        path = (*held, *uses) if origin == (an.unit.rel, an.unit.qualname, name) else ()
+        self.holding.append(((an.unit.rel, an.unit.qualname), place, path))
+
+    def still_changes(self, an, node, at, who, uses):
         """Whether what the local variable `at` took out of `self` or of the
         parameter `who` changes after `node`; None where nothing says so and
         nothing rules it out. `rows = self.rows` is the object's own list,
@@ -6333,14 +6465,18 @@ class FunctionValues:
         if all(ty is None for ty in parts) and self.is_taken_by_call(an, at):
             return None
         if own:
-            inside = not members or self.family(an.unit.cls) in self.changed_whole or not self.changed_inside.isdisjoint(members)
+            inside = not members or self.family(an.unit.cls) in self.changed_whole or not self.changed_inside.keys().isdisjoint(members)
             if len(classes) < len(parts) and inside and self.objects_change(an.unit.cls):
                 return True
             unsure = any((None, name) in self.changed_inside for _, name in members)
             return None if unsure or self.may_change([field for cls in classes for field in self.fields_of(cls)]) else False
         given = (an.unit.rel, an.unit.qualname, who)
         mutated = next(p["mutated"] for p in an.unit.fn["params"] if p["name"] == who)
-        return self.changes_after(an, node, given, mutated) or self.changes_after(an, node, self.origin(an, at), False)
+        ways = [way for origin, way in self.sources(an, at) if origin == given]
+        if any(self.changes_after(an, node, given, mutated, held, uses) for held in ways or [()]):
+            return True
+        origin, held = self.root(an, at)
+        return origin != given and self.changes_after(an, node, origin, False, held, uses)
 
     def shared_parts(self, an, at):
         """The types of what a local variable shares with the object it was
@@ -6354,7 +6490,7 @@ class FunctionValues:
             ty, depth = work.pop()
             ty = self.open(ty)
             kind = ty.get("kind") if ty is not None else None
-            if kind in UNCHANGEABLE_KINDS or kind == "named" and (ty["file"], ty["name"]) in self.enums or kind == "runtime" and ty["name"] in FIXED_RUNTIME:
+            if self.is_fixed(ty):
                 continue
             inner = [*ty.get("types", []), *ty.get("elements", []), *(ty[key] for key in ("element", "key", "value") if ty.get(key))] if ty is not None and depth < 8 else []
             work += [(each, depth + 1) for each in inner]
@@ -6362,6 +6498,14 @@ class FunctionValues:
                 continue
             parts.append(None if ty is None or is_unknown(ty) or kind == "any" else ty)
         return parts
+
+    def is_fixed(self, ty):
+        """Whether a value of a type never changes; None is no known type."""
+        kind = ty.get("kind") if ty is not None else None
+        return (
+            kind in UNCHANGEABLE_KINDS or kind == "named" and (ty["file"], ty["name"]) in self.enums
+            or kind == "runtime" and ty["name"] in FIXED_TYPES or kind == "other" and ty.get("text") in FIXED_TYPES
+        )
 
     def is_own(self, an, e):
         """Whether an expression gives a list or table no other name has, or
@@ -6376,9 +6520,15 @@ class FunctionValues:
         return isinstance(e, (ast.Constant, ast.List, ast.Dict, ast.Set, ast.Tuple, ast.ListComp, ast.DictComp, ast.SetComp, ast.JoinedStr))
 
     def is_taken_by_call(self, an, at):
-        """`value = options.get("name")`, of whatever type that is."""
-        values = [value for _, value, _ in self.bindings(an).get(at.id, [])]
-        return bool(values) and all(isinstance(value, ast.Call) or self.is_own(an, value) for value in values)
+        """`value = options.get("name")`, of whatever type that is, also by
+        way of another variable."""
+        names = [at.id]
+        for name in names:
+            values = [value for _, value, _ in self.bindings(an).get(name, [])]
+            names += [value.id for value in values if isinstance(value, ast.Name) and value.id not in names]
+            if not values or not all(isinstance(value, (ast.Call, ast.Name)) or self.is_own(an, value) for value in values):
+                return False
+        return True
 
     def may_be_changed(self, cls):
         """Whether an object the hints call a `cls` may change: one of its
@@ -6402,30 +6552,60 @@ class FunctionValues:
             cls = (extends.get("file"), extends.get("name"))
         return False
 
-    def changes_after(self, an, node, origin, somewhere):
+    def changes_after(self, an, node, origin, somewhere, held=(), uses=()):
         """Whether the object of a variable changes after `node`, a call or a
-        function that takes a copy of it. `somewhere` says that it does
-        change, be it at a place not seen."""
+        function that takes a copy of what is at the path `held` of it and
+        uses `uses` of that. `somewhere` says that it does change, be it at a
+        place not seen."""
         known = self.changed_places.get(origin, []) if origin is not None else []
-        return any(at is not node and self.after(an, node, other, at, origin) for other, at in known) if known else somewhere
+        if not known:
+            return somewhere
+        late = lambda other, at: at is not node and self.after(an, node, other, at, origin)  # noqa: E731
+        seen = lambda places: any(touches(change, held, uses) and late(other, at) for other, at, change in places)  # noqa: E731
+        # Where only another part changes: does this one, by another name?
+        return seen(known) or any(late(other, at) for other, at, _ in known) and seen(self.through().get(origin, []))
+
+    def through(self):
+        """`changed_places` by every variable a changed value may come from
+        (`for row in cfg.rows: row.n = 1`), and of what a library function
+        gives to one of the program that changes it (`map(mark, cfg.rows)`)."""
+        if self.changed_through is None:
+            self.changed_through = {}
+            found = list(self.changes_read)
+            for an in [*self.analyzers.values(), *self.modules_read.values()]:
+                for node in self.inside(an.unit.node):
+                    given = an.function_given(node) if isinstance(node, ast.Call) else None
+                    unit = self.program.units.get(self.callee(an, given)) if given is not None else None
+                    if unit is not None and any(p["mutated"] for p in unit.fn["params"]):
+                        found.append((an, node, node, ("*",), False))
+            for an, node, e, part, anew in found:
+                for origin, path in self.origins(an, e):
+                    self.changed_through.setdefault(origin, []).append((an, node, ((*path, *part), anew)))
+        return self.changed_through
 
     def check_given(self):
         """Stops at a call that gives a parameter a kept function holds a
         copy of an object that changes afterwards. A parameter of the caller
         given on is one more of them."""
-        seen = set()
-        for key, index in self.holding:
-            if (key, index) in seen:
-                continue
-            seen.add((key, index))
+        seen = {}
+        calls = {}
+        for an, call, callee in self.calls:
+            calls.setdefault(callee, []).append((an, call))
+        for key, index, uses in self.holding:
+            known = seen.setdefault((key, index), [])
+            if any(uses[:len(path)] == path for path in known):
+                continue  # looked at, or as a part of what was
+            if len(known) == PARTS_FOLLOWED:
+                uses = ()
+            known.append(uses)
             for kind in self.types:
                 unit = self.program.units[kind]
                 gives = index < len(unit.fn["params"]) and any(names == key for names, _, _ in unit.sites)
                 if gives and self.fits(self.program.units[key].fn, self.types[kind][0], sure=True):
-                    self.holding.append((kind, index))
-            for an, call, callee in self.calls:
-                argument = self.argument(call, self.program.units[key].fn["params"][index], index) if callee == key else None
-                origin = self.origin(an, argument) if argument is not None else None
+                    self.holding.append((kind, index, uses))
+            for an, call in calls.get(key, []):
+                argument = self.argument(call, self.program.units[key].fn["params"][index], index)
+                origin, held = self.root(an, argument) if argument is not None else (None, ())
                 ty = self.open(self.type_of(an, argument)) if origin is not None else None
                 if origin is None or ty is not None and ty.get("kind") in UNCHANGEABLE_KINDS:
                     continue
@@ -6435,17 +6615,21 @@ class FunctionValues:
                 members = []
                 if origin[:2] == caller and origin[-1] in names:
                     place = names.index(origin[-1])
-                    stale = self.changes_after(an, call, origin, an.unit.fn["params"][place]["mutated"])
+                    stale = self.changes_after(an, call, origin, an.unit.fn["params"][place]["mutated"], held, uses)
                     if not stale:
-                        self.holding.append((caller, place))
+                        self.holding.append((caller, place, (*held, *uses)))
                 elif origin[0] == "self" and isinstance(argument, ast.Name) and argument.id == an.self_name:
-                    stale = self.objects_change(origin[1])
-                    members = self.fields_of(origin[1])
+                    alone = uses and self.is_field(origin[1], uses[0])
+                    members = [(self.family(origin[1]), uses[0])] if alone else self.fields_of(origin[1])
+                    stale = self.is_changed(members[0]) or members[0][0] in self.changed_whole if alone else self.objects_change(origin[1])
                 elif origin[0] == "self":
                     members = self.members_of(an, argument)
-                    stale = self.family(origin[1]) in self.changed_whole or any(map(self.is_changed, members))
+                    stale = self.family(origin[1]) in self.changed_whole or any(
+                        touches(change, held, uses) for member, paths in members.items() if member[0] is not None
+                        for held in paths for change in self.changed_inside.get(member, ())
+                    )
                 else:
-                    stale = self.changes_after(an, call, origin, False)
+                    stale = self.changes_after(an, call, origin, False, held, uses)
                 if not stale and self.may_change(members):
                     place = f"{an.unit.rel}:{call.lineno} {shown}"
                     self.copied += [place] if place not in self.copied else []

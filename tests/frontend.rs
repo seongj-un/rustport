@@ -2030,7 +2030,7 @@ keep(still);
 name = "b";
 current.items.push("e");
 later = { items: ["new"], n: 1 };
-function change(): void { old.items.push("p"); right.n += 1; first.items = []; }
+function change(): void { old.items.push("p"); right.items = ["q"]; first.items = []; }
 add(left);
 handler = (s) => { if (s === "") throw new Error("empty"); return s + "2"; };
 change();
@@ -2149,6 +2149,126 @@ const f = app.mk()("n="); app.up(); console.log(f(), Array.from(app.mks()).map((
 fn a_function_that_changes_an_item_of_its_parameter_is_refused() {
     let (found, expected) = refused_lines(CHANGES_AN_ITEM);
     assert_eq!(expected.len(), 8);
+    assert_eq!(found, expected);
+}
+
+/// What a kept function uses against what changes, part by part: another
+/// member of the same object may change, the one it uses may not, by
+/// whatever name.
+const OTHER_PARTS: &str = r#"interface Row { n: number }
+interface Config { rows: string[]; items: Row[]; name: string; n: number }
+interface Head { title: string; n: number }
+interface Page { lines: string[]; head: Head; title: string; n: number }
+interface Tool { show: () => string; n: number }
+interface Named { readonly total: number }
+class Shop implements Named {
+  n = 0;
+  name = "s";
+  page: Page = { lines: ["a"], head: { title: "h", n: 0 }, title: "t", n: 0 };
+  get total(): number { return this.n; }
+  show(): string { return this.name; }
+  giveLines(): void { keepRows(this.page.lines); } // refused
+  giveTitle(): void { keepTitle(this.page); }
+  giveHead(): void { keepHead(this.page.head); }
+  edit(): void {
+    this.page.n = 2;
+    this.page["n"] = 3;
+    this.page.lines.push("late");
+    this.page.head = { title: "", n: 1 };
+  }
+}
+class Door {
+  open = false;
+  label = "front";
+  toggle(): void { this.open = !this.open; }
+  giveLabel(): void { keepLabel(this); }
+  giveOpen(): void { keepOpen(this); } // refused
+}
+const kept: (() => unknown)[] = [];
+function make(): Config { return { rows: ["a"], items: [{ n: 0 }], name: "c", n: 0 }; }
+function flags(argv: string[]): (name: string) => boolean { return (name) => argv.includes(name); }
+function keepRows(rows: string[]): void { kept.push(() => rows.length); }
+function keepName(cfg: Config): void { kept.push(() => cfg.name); }
+function keepOn(cfg: Config): void { keepName(cfg); }
+function keepTaken(cfg: Config): void { kept.push(() => { const { name } = cfg; return name; }); }
+function keepPattern({ name }: Config): void { kept.push(() => name); }
+function keepTitle(page: Page): void { kept.push(() => page.title); }
+function keepHead(head: Head): void { kept.push(() => head.title); }
+function keepLabel(door: Door): void { kept.push(() => door.label); }
+function keepOpen(door: Door): void { kept.push(() => door.open); }
+function keepTotal(item: Named): void { kept.push(() => item.total); }
+
+function otherMember(shop: Shop): void { kept.push(() => shop.name); shop.n += 1; }
+function sameMember(shop: Shop): void { kept.push(() => shop.name); shop.name = "late"; } // refused
+function byAccessor(shop: Shop): void { kept.push(() => shop.total); shop.n += 1; } // refused
+function byMethod(shop: Shop): void { kept.push(() => shop.show()); shop.name = "late"; } // refused
+function byWhole(shop: Shop): void { kept.push(() => shop); shop.n += 1; } // refused
+function byItem(cfg: Config): void { kept.push(() => cfg.items[0].n); cfg.name = "late"; }
+// Another member changes, and the one that is used by another name.
+function byLoop(cfg: Config): void {
+  kept.push(() => cfg.items[0].n); // refused
+  cfg.n += 1;
+  for (const item of cfg.items) item.n = 5;
+}
+function byEach(cfg: Config): void {
+  kept.push(() => cfg.items[0].n); // refused
+  cfg.n += 1;
+  cfg.items.forEach((item) => { item.n = 5; });
+}
+function runs(show: () => string): string { return show(); }
+function mark(item: Row): void { item.n = 5; }
+function byNamed(cfg: Config): void {
+  kept.push(() => cfg.items[0].n); // refused
+  cfg.n += 1;
+  cfg.items.forEach(mark);
+}
+function byFind(cfg: Config): void {
+  kept.push(() => cfg.items[0].n); // refused
+  cfg.n += 1;
+  const found = cfg.items.find((item) => item.n === 0) ?? { n: 0 };
+  found.n = 5;
+}
+function byAssign(cfg: Config): void {
+  kept.push(() => cfg.items[0].n); // refused
+  cfg.n += 1;
+  Object.assign(cfg.items[0], { n: 5 });
+}
+function byTarget(cfg: Config): void {
+  kept.push(() => cfg.items[0].n); // refused
+  cfg.n += 1;
+  [cfg.items[0].n] = [5];
+}
+// A function in a member may hold all of its object.
+function byFunction(tool: Tool): void { kept.push(() => runs(tool.show)); tool.n += 1; } // refused
+// The list that was taken out stays what it is until something is put in.
+function setAnew(cfg: Config): void { const { rows } = cfg; kept.push(() => rows.length); cfg.rows = []; }
+function putInto(cfg: Config): void { const { rows } = cfg; kept.push(() => rows.length); cfg.rows.push("late"); } // refused
+
+const has = flags(process.argv);
+if (has("--fail")) process.exitCode = 1;
+const one = make(); keepRows(one.rows); one.n = 2;
+const two = make(); keepRows(two.rows); two.rows.push("late"); // refused
+const three = make(); keepRows(three.rows); three.rows = [];
+const four = make(); keepOn(four); four.n = 1;
+const five = make(); keepOn(five); five.name = "late"; // refused
+const six = make(); keepTaken(six); six.n = 1;
+const seven = make(); keepTaken(seven); seven.name = "late"; // refused
+const eight = make(); keepPattern(eight); eight.n = 1;
+const nine = new Shop(); keepTotal(nine); nine.n = 3; // refused
+const shop = new Shop();
+shop.giveLines(); shop.giveTitle(); shop.giveHead(); shop.edit();
+const door = new Door();
+door.giveLabel(); door.giveOpen(); door.toggle();
+for (const f of [otherMember, sameMember, byAccessor, byMethod, byWhole]) f(new Shop());
+for (const f of [byItem, byLoop, byEach, byNamed, byFind, byAssign, byTarget, setAnew, putInto]) f(make());
+byFunction({ show: () => "s", n: 0 });
+console.log(kept.map((f) => f()));
+"#;
+
+#[test]
+fn a_kept_function_is_refused_only_where_the_part_it_uses_changes() {
+    let (found, expected) = refused_lines(OTHER_PARTS);
+    assert_eq!(expected.len(), 18);
     assert_eq!(found, expected);
 }
 

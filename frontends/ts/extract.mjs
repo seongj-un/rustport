@@ -2757,7 +2757,7 @@ const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${s
 
 /** The function values of the program (issue #158). */
 const callbacks = functionValues({
-  ts, checker, units, assignments: ASSIGNMENTS, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
+  ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
   resolvedDeclaration, targetSymbol, unchangeable, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
   files: program.getSourceFiles().filter(isProjectFile),
 });
