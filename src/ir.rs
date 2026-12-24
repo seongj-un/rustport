@@ -729,11 +729,11 @@ pub struct Const {
     /// constant of its own, a pattern of one name among them (issue #155).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pattern: Vec<String>,
-    /// TypeScript: the first value depends on when it is computed (it
-    /// calls code that prints, reads a file or throws, or it reads a
-    /// variable the program changes): it is computed once, at its place
-    /// among the module's top-level statements. The default, `false`: the
-    /// value is the same whenever it is computed (issue #155).
+    /// TypeScript and Python: the first value depends on when it is
+    /// computed (it calls code that prints, reads a file or throws, or it
+    /// reads a variable the program changes): it is computed once, at its
+    /// place among the module's top-level statements. The default, `false`:
+    /// the value is the same whenever it is computed (issues #155, #294).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_order: bool,
 }

@@ -375,8 +375,8 @@ struct PythonEntry {
     /// none (nothing runs `main_guard`).
     module: Option<String>,
     script: String,
-    /// Modules with top-level statements that the entry file loads,
-    /// directly or not, imports first.
+    /// Modules that the entry file loads, directly or not, imports first:
+    /// `main` runs what loading them does ([`RustModule::inits`]).
     inits: Vec<String>,
     /// The program may add floats with the built-in `sum` (issue #188).
     float_sums: bool,
@@ -806,7 +806,7 @@ struct Gen<'p> {
     /// (file, TypeScript name) of constants kept in a thread-local, to
     /// the thread-local's name.
     shared: BTreeMap<(String, String), String>,
-    /// TypeScript: the constants of the module being written that are
+    /// The constants of the module being written that are
     /// computed at their place ([`ir::Const::in_order`]), by the line and
     /// column of their statement.
     in_order: Vec<((u32, u32), Init)>,
@@ -1007,14 +1007,13 @@ impl Gen<'_> {
                 let python = self.python;
                 // `module_init_2` with a number after it (`module_init_22`)
                 // is such a name again, a billion times over.
-                if !python && name != "module_init" && is_module_init(&name) {
+                if name != "module_init" && is_module_init(&name) {
                     name.push('_');
                 }
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
                     taken.contains(n)
-                        || n == "module_init"
-                        || (!python && is_module_init(n))
+                        || is_module_init(n)
                         || (python && n == "main_guard")
                         || runtime.reserves(n)
                 });
@@ -1625,8 +1624,9 @@ impl Gen<'_> {
             let cell = format!("{}_CELL", names::bare(&name).to_uppercase());
             let _ = write!(
                 header,
-                "\n{}\n/// TypeScript `{}`, computed at its place among the top-level statements (`src/main.rs`).\npub fn {name}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
+                "\n{}\n/// {} `{}`, computed at its place among the top-level statements (`src/main.rs`).\npub fn {name}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
                 cell_decl(&cell, &value, &ty),
+                if self.python { "Python" } else { "TypeScript" },
                 escape_controls(&c.name),
             );
             self.in_order.push((
@@ -1714,7 +1714,7 @@ impl Gen<'_> {
             signature,
             unmapped,
             ts_source: c.snippet.source.clone(),
-            writes_files: !c.file_modes.is_empty(),
+            writes_files: self.writes_files(&c.snippet.source, &c.file_modes),
             file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
@@ -1722,7 +1722,7 @@ impl Gen<'_> {
         });
     }
 
-    /// The slot that computes a TypeScript constant's cell (`c` alone, or
+    /// The slot that computes a constant's cell (`c` alone, or
     /// the names of its destructuring as a tuple).
     fn value_slot(
         &self,
@@ -1744,10 +1744,10 @@ impl Gen<'_> {
             kind: SlotKind::Constant,
             unmapped: None,
             ts_source: c.snippet.source.clone(),
-            writes_files: !c.file_modes.is_empty(),
+            writes_files: self.writes_files(&c.snippet.source, &c.file_modes),
             file_modes: c.file_modes.clone(),
             rule_body: None,
-            regex_helper: false,
+            regex_helper: self.regex_helper(&module.file, &c.snippet.span),
             hints: self.hints(&module.file, &c.snippet.span),
         }
     }
@@ -2377,7 +2377,8 @@ impl Gen<'_> {
     }
 
     /// Python: what `main` runs: the top-level statements of the modules
-    /// the entry file loads, in load order, then its `main_guard`.
+    /// the entry file loads and the constants computed between them, in
+    /// load order, then its `main_guard`.
     fn python_entry(&self, order: &[String]) -> PythonEntry {
         let entry = self.entry_file();
         let files = match &entry {
@@ -2386,11 +2387,6 @@ impl Gen<'_> {
         };
         let inits = files
             .iter()
-            .filter(|f| {
-                self.program
-                    .module(f)
-                    .is_some_and(|m| !m.statements.is_empty())
-            })
             .filter_map(|f| self.modules_by_file.get(f).cloned())
             .collect();
         let script = entry.as_deref().map(file_name).unwrap_or_default();
@@ -2797,7 +2793,7 @@ impl Skeleton {
                 let _ = writeln!(code, "    py::set_python_minor({minor});");
             }
             for module in &entry.inits {
-                let _ = writeln!(code, "    {module}::module_init();");
+                code.push_str(&self.loading(module, &written));
             }
             if let Some(module) = &entry.module {
                 let _ = writeln!(code, "    {module}::main_guard();");
@@ -2816,14 +2812,21 @@ impl Skeleton {
             let _ = writeln!(code, "    js::set_script({script:?});");
         }
         for module in &self.modules {
-            for init in &module.inits {
-                if init.after.as_deref().is_none_or(&written) {
-                    let _ = writeln!(code, "    {}::{};", module.name, init.code);
-                }
-            }
+            code.push_str(&self.loading(&module.name, &written));
         }
         code.push_str("    js::exit(js::exit_code());\n}\n");
         code
+    }
+
+    /// The lines of `main` that load the Rust module `name`
+    /// ([`RustModule::inits`]).
+    fn loading(&self, name: &str, written: impl Fn(&str) -> bool) -> String {
+        let inits = self.modules.iter().filter(|m| m.name == name);
+        inits
+            .flat_map(|m| &m.inits)
+            .filter(|init| init.after.as_deref().is_none_or(&written))
+            .map(|init| format!("    {name}::{};\n", init.code))
+            .collect()
     }
 
     /// `src/main.rs` of a C crate: the modules, and `main`, which calls the
