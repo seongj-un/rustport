@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use super::refused::named_in;
-use super::{Decl, DeclBody, FieldCode, RTy, Types, names};
+use super::{Decl, DeclBody, FieldCode, RTy, Types, names, params_shown};
 
 /// The field's name, numbered when the type has one of the name.
 const FIELD: &str = "unused_params";
@@ -216,7 +216,7 @@ impl Types<'_> {
         (others.into_iter())
             .map(|((module, i), unused)| {
                 let name = self.decls[&module][i].name.clone();
-                let reason = format!("쓰지 않는 타입 매개변수 {}", unused.join(", "));
+                let reason = format!("쓰지 않는 타입 매개변수 {}", params_shown(&unused));
                 ((module, name), reason)
             })
             .collect()

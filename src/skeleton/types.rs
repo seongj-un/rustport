@@ -2227,10 +2227,10 @@ fn members_shown(types: &[&Type]) -> String {
     shown
 }
 
-/// The type parameters of a class for a reason: the first three and how
-/// many more there are. The reason stands at every hint that leaves them
-/// out, and with all of 4000 names at each of 4000 hints a source of 182
-/// KB gave a report of 108 MB (review of PR #172).
+/// The type parameters of a declaration for a reason: the first three and
+/// how many more there are. The reason stands at every hint that names the
+/// declaration, and with all of 4000 names at each of 4000 hints a source
+/// of 182 KB gave a report of 108 MB (review of PR #172).
 fn params_shown(params: &[String]) -> String {
     let first: Vec<String> = params.iter().take(3).map(|p| param_shown(p)).collect();
     let shown = first.join(", ");

@@ -3186,6 +3186,27 @@ fn a_type_parameter_keeps_its_name_when_declarations_start_over() {
     );
 }
 
+/// Issue #227: the reason for parameters nothing uses stands at every type
+/// and function that names the alias, so it names the first three. With
+/// all of them a source of 190 KB gave about 108 MB of notes.
+#[test]
+fn the_reason_for_many_unused_type_parameters_is_short() {
+    let params: Vec<String> = (0..4000).map(|i| format!("P{i}")).collect();
+    let params: Vec<&str> = params.iter().map(String::as_str).collect();
+    let items = vec![
+        ir_generic(ir_alias("Wide", 1, ir_kind("string")), &params),
+        ir_interface("User", 2, vec![ir_field("w", ir_applied("Wide", vec![]))]),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert_eq!(
+        s.notes[..2],
+        [
+            "a.ts: User: 필드 w: 쓰지 않는 타입 매개변수 P0, P1, P2 외 3997개",
+            "a.ts: Wide: 쓰지 않는 타입 매개변수 P0, P1, P2 외 3997개",
+        ]
+    );
+}
+
 /// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
 /// ... back to `N0`. All but the last name one that is still being read
 /// or was written, and one more round refuses them all: not a round for
