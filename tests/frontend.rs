@@ -2028,6 +2028,42 @@ const bank = new Bank();
     }
 }
 
+/// Review of PR #249: assigning to a static field through a class that
+/// extends the field's gives that class a field of its own, and an error's
+/// getter for `name` is not what the code that reports errors reads.
+#[test]
+fn static_fields_of_subclasses_and_error_getters_are_listed() {
+    const SUBCLASS: &str = "static field assigned through a class that extends its own";
+    const GETTER: &str = "getter for the name or message of an error";
+    let program = read_main(
+        "class AppError extends Error {
+  static count = 0;
+  static seen: string[] = [];
+  static bump() { this.count += 1; }
+  static add() { AppError.count += 1; this.seen.push(\"a\"); }
+}
+class NotFound extends AppError {}
+class Alone { static n = 0; static bump() { this.n += 1; } }
+NotFound.count = 5;
+NotFound.seen.push(\"b\");
+console.log(AppError.count, NotFound.count, Alone.n);
+",
+    );
+    assert_eq!(listed(&program), [(4, SUBCLASS), (9, SUBCLASS)]);
+    let program = read_main(
+        "class Coded extends Error {
+  code = 1;
+  get name() { return `E${this.code}`; }
+  get text() { return `${this.name}: ${this.message}`; }
+}
+class Late extends Coded { get message() { return \"late\"; } }
+class Tag { get name() { return \"tag\"; } }
+console.log(new Late().text, new Tag().name);
+",
+    );
+    assert_eq!(listed(&program), [(3, GETTER), (6, GETTER)]);
+}
+
 /// Issue #156: `const same = table.add(1)` is `table` when the method
 /// returns `this`, and `Table.all` one object whatever its other name.
 #[test]

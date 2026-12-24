@@ -531,6 +531,8 @@ const units = new Map();
 const constItems = new Map();
 /** Whether a method gives back its own object (`returnsThis`), once known. */
 const givesThis = new Map();
+/** The project classes another one extends. */
+const extendedClasses = new Set();
 /** The code that gives constants their first values (an initializer, with
  * the defaults of a pattern), and the constants it is for. */
 const constValues = [];
@@ -1445,8 +1447,15 @@ function scanUnit(body, params, unit) {
     const e = bare(target);
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       const field = staticField(e);
-      if (field !== undefined) facts.constsMutated.add(field);
-      else changed(value(e.expression));
+      if (field !== undefined) {
+        facts.constsMutated.add(field);
+        // `NotFound.count = 1` gives the class that extends the field's one
+        // of its own; `this` in a static method may be such a class.
+        const on = bare(e.expression);
+        if (extendedClasses.has(field.parent) && !(ts.isIdentifier(on) && declarationOf(namedSymbol(on)) === field.parent)) {
+          markOnce(e, "static field assigned through a class that extends its own");
+        }
+      } else changed(value(e.expression));
     }
     // `process.exitCode = 1`
     const root = rootName(e);
@@ -2520,6 +2529,8 @@ function classItem(node, module, topLevel) {
   let constructor = null;
   const methods = [];
   const statics = [];
+  const parent = parentClass(node);
+  if (parent !== undefined) extendedClasses.add(parent);
   for (const member of node.members) {
     if (ts.isPropertyDeclaration(member) && hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
       statics.push(staticItem(node, member, topLevel));
@@ -2539,6 +2550,9 @@ function classItem(node, module, topLevel) {
     } else if (ts.isConstructorDeclaration(member) && member.body) {
       constructor = functionOf(member, "constructor", false);
     } else if ((ts.isMethodDeclaration(member) || ts.isAccessor(member)) && member.body) {
+      // The code that reports an error reads the fields.
+      if (ts.isGetAccessor(member) && ["name", "message"].includes(plainName(member.name)) && errorChain(node).length > 0
+        && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) markUnsupported(member, "getter for the name or message of an error");
       const fn = functionOf(member, plainName(member.name), false);
       const method = {
         function: fn,
