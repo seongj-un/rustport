@@ -299,7 +299,7 @@ export function functionValues({
       const home = ts.findAncestor(p, ts.isFunctionLike);
       const given = home.parent;
       const name = ts.isFunctionDeclaration(home) ? home.name : ts.isVariableDeclaration(given) ? given.name : undefined;
-      if (units.has(home)) flow.stays ||= !isUsedUp(home);
+      if (units.has(home)) flow.stays = true;
       else if (name !== undefined && ts.isIdentifier(name)) givenBack(flow, home, name);
       else if (ts.isCallExpression(given) && ts.isPropertyAccessExpression(given.expression)
         && ["map", "flatMap", "from"].includes(given.expression.name.text)) goesOn(flow, given); // `names.map((n) => () => ..)`
@@ -384,27 +384,7 @@ export function functionValues({
     flow.into.add(home);
   }
 
-  // --------------------------------------------- results used at once
-
-  /** Whether the function a unit gives back is gone when its caller is done
-   * with the call: every place of the unit's name is a call, and hands the
-   * result to a library function that only calls it (`rows.sort(byPrice())`),
-   * calls it, or holds it in a variable for no more than that while the
-   * object of the call and its arguments stay as they are. The unit changes
-   * nothing of its own caller either. Anything else keeps it. */
-  function isUsedUp(home) {
-    if (!usedUp.has(home)) {
-      usedUp.set(home, false); // a function that gives back its own result
-      const name = ts.isVariableDeclaration(home.parent) ? home.parent.name : home.name;
-      const places = name !== undefined && ts.isIdentifier(name) ? textPlaces().get(name.text) ?? [] : [];
-      const calls = places.filter((place) => place !== name && !isImport(place) && !isOtherVariable(place, name)).map((place) => callOf(place, home));
-      usedUp.set(home, calls.length > 0 && !calls.includes(undefined) && !changesWhatItHas(home) && calls.every((call) => isDone(call, call)));
-    }
-    return usedUp.get(home);
-  }
-  const usedUp = new Map();
-
-  /** Every place a name is written, also as a string (`this["add"]`). */
+  /** Every place a name is written, also as a string (`{ "add": .. }`). */
   let namesWritten;
   function textPlaces() {
     if (namesWritten === undefined) {
@@ -419,123 +399,6 @@ export function functionValues({
       files.forEach(visit);
     }
     return namesWritten;
-  }
-  /** `columns` in `const columns = this.columns()`, but not in `const {
-   * columns } = this`, which reads the method. */
-  const isOtherVariable = (place, name) => {
-    const decl = ts.isIdentifier(place) ? checker.getSymbolAtLocation(place)?.valueDeclaration : undefined;
-    if (decl === place.parent && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && decl.propertyName === undefined) {
-      const read = checker.getPropertyOfType(checker.getTypeAtLocation(decl.parent), place.text)?.valueDeclaration;
-      return read === undefined || !(read === name.parent || ts.isMethodDeclaration(read) || ts.isMethodSignature(read));
-    }
-    return decl !== undefined && decl !== name.parent && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl));
-  };
-  const isImport = (node) => (ts.isImportSpecifier(node.parent) || ts.isExportSpecifier(node.parent)) && node.parent.propertyName === undefined;
-  const wrapped = (e) => {
-    while (bare(e.parent) !== e.parent) e = e.parent;
-    return e;
-  };
-
-  /** The call of the unit `home` the name `place` is in, else undefined. */
-  function callOf(place, home) {
-    const p = place.parent;
-    const e = wrapped(ts.isPropertyAccessExpression(p) && p.name === place ? p : place);
-    return ts.isCallExpression(e.parent) && e.parent.expression === e && resolvedDeclaration(e.parent) === home ? e.parent : undefined;
-  }
-
-  /** Whether a unit changes its object, or one it was given in or after a
-   * function it makes. */
-  function changesWhatItHas(home) {
-    if (units.get(home).method?.mutates_this) return true;
-    const given = home.parameters.flatMap((param) => namesOfPattern(param.name)).map((name) => checker.getSymbolAtLocation(name));
-    const changed = given.filter((symbol) => changes().places.has(symbol));
-    const changesAt = (node) => (ts.isFunctionLike(node) && changed.some((symbol) => changesAfter(symbol, node, false)))
-      || (ts.forEachChild(node, changesAt) ?? false);
-    return changed.length > 0 && ts.forEachChild(home, changesAt) === true;
-  }
-
-  /** Whether the value of `e`, which the call `call` gave, is only used at
-   * once. */
-  function isDone(e, call) {
-    e = wrapped(e);
-    const p = e.parent;
-    if (ts.isConditionalExpression(p) && p.condition !== e) return isDone(p, call);
-    if (ts.isBinaryExpression(p)) {
-      const op = p.operatorToken.kind;
-      if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken || ((op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.CommaToken) && p.right === e)) return isDone(p, call);
-    }
-    if (onlyRead(e, p)) {
-      return e !== wrapped(call) || !isDisturbed(call, p) || staysAsItIs(call, ts.findAncestor(call, (at) => units.has(at)));
-    }
-    if (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) {
-      const read = wrapped(p);
-      const asked = ts.isCallExpression(read.parent) && read.parent.expression === read;
-      if (p.expression !== e) return false;
-      if (asked && ts.isPropertyAccessExpression(p) && inLibrary(read.parent)) {
-        const each = read.parent.arguments[0] && bare(read.parent.arguments[0]);
-        if (CALLS_ONLY.has(p.name.text) && each !== undefined && isLiteral(each)) {
-          return each.parameters.every((param) => namesOfPattern(param.name).every((name) => isDoneWith(name, call)));
-        }
-        return ["get", "at", "values", "entries"].includes(p.name.text) && isDone(read.parent, call);
-      }
-      return isDone(p, call);
-    }
-    if (ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) && ts.isIdentifier(p.expression.expression)
-      && p.expression.expression.text === "Object" && ["values", "entries"].includes(p.expression.name.text)) return isDone(p, call);
-    const list = ts.isVariableDeclaration(p) ? p : ts.isForOfStatement(p) && p.expression === e && ts.isVariableDeclarationList(p.initializer) ? p.initializer.declarations[0] : undefined;
-    if (list !== undefined) return namesOfPattern(list.name).every((name) => isDoneWith(name, call));
-    if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === e)) {
-      const home = ts.findAncestor(p, ts.isFunctionLike);
-      return units.has(home) && staysAsItIs(call, home) && isUsedUp(home);
-    }
-    return false;
-  }
-  /** Whether a call next to `call` in `around` may change something before
-   * its result is used: `this.show()(this.bump())`. */
-  function isDisturbed(call, around) {
-    const changing = (node) => {
-      if (ts.isFunctionLike(node)) return false;
-      const unit = ts.isCallExpression(node) && node !== call ? units.get(resolvedDeclaration(node)) : undefined;
-      return unit?.method?.mutates_this || unit?.fn.params.some((param) => param.mutated) || (ts.forEachChild(node, changing) ?? false);
-    };
-    return ts.isCallExpression(around) && around.arguments.some(changing);
-  }
-  const namesOfPattern = (name) => (ts.isIdentifier(name) ? [name]
-    : name.elements.flatMap((part) => (ts.isOmittedExpression(part) ? [] : namesOfPattern(part.name))));
-
-  /** The same for a variable that holds it. The caller of a generator goes
-   * on between two values. */
-  function isDoneWith(name, call) {
-    const symbol = checker.getSymbolAtLocation(name);
-    const home = ts.findAncestor(name, ts.isFunctionLike);
-    const unit = ts.findAncestor(name, (at) => units.has(at));
-    if (unit === undefined || unit.asteriskToken !== undefined || !staysAsItIs(call, unit)) return false;
-    return (namesAt(name)?.get(symbol) ?? []).every((place) => {
-      // `rows.map((row) => columns.price(row))`: the arrow holds it, too.
-      for (let at = ts.findAncestor(place, ts.isFunctionLike); at !== home; at = ts.findAncestor(at.parent, ts.isFunctionLike)) {
-        if (!isDone(at, call)) return false;
-      }
-      return isDone(place, call);
-    });
-  }
-
-  /** Whether the function `home` changes neither the object `call` is made
-   * on nor what it gives it. */
-  function staysAsItIs(call, home) {
-    const callee = bare(call.expression);
-    const given = ts.isPropertyAccessExpression(callee) ? [callee.expression, ...call.arguments] : [...call.arguments];
-    return given.every((e) => {
-      if (unchangeable(checker.getTypeAtLocation(e)) || signatureOf(checker.getTypeAtLocation(e)) !== undefined) return true;
-      const origin = originOf(e);
-      if (origin?.kind === ts.SyntaxKind.ThisKeyword) return !units.get(home).method?.mutates_this;
-      const decl = origin?.valueDeclaration;
-      if (decl === undefined) return false;
-      const index = parameterOf(e, home);
-      const known = changes().places.get(origin) ?? [];
-      if (index >= 0 && known.length === 0) return !units.get(home).fn.params[index].mutated;
-      const own = ts.findAncestor(decl, (at) => at === home) !== undefined;
-      return own ? known.every((change) => change === call || change.end <= call.pos) : known.length === 0;
-    });
   }
 
   /** The function in a function a call calls by its name. */

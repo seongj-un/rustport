@@ -5228,14 +5228,13 @@ CALLS_ONLY = {
     ("std", "itertools", name)
     for name in ("groupby", "takewhile", "dropwhile", "filterfalse", "starmap", "accumulate")
 } | {("std", "heapq", name) for name in ("nlargest", "nsmallest", "merge")}
-# Those that call it only when their result is read, and what reads all of it.
-READS_LATER = {("builtin", None, name) for name in ("map", "filter", "zip", "enumerate", "iter")} | {("std", "heapq", "merge")}
-READS_ALL = {("builtin", None, name) for name in ("list", "tuple", "set", "frozenset", "dict", "sorted", "sum", "min", "max", "any", "all")}
-# What a table of functions is made with, and the methods that put a value
-# into their object or give one, or a part of it, back.
+# Library types that do not change, what makes a list or table of its own and
+# what takes a value out of one.
 FIXED_RUNTIME = {"pathlib.Path", "re.Match"}
 MAKES_A_COPY = {("builtin", None, name) for name in ("list", "tuple", "set", "frozenset", "dict", "sorted")}
 TAKES_OUT = {"copy", "pop", "popitem", "popleft", "most_common", "elements"}
+# What a table of functions is made with, and the methods that put a value
+# into their object or give one, or a part of it, back.
 WRAPS = {("builtin", None, name) for name in ("list", "tuple", "set", "dict", "sorted", "reversed", "enumerate", "zip", "iter")} | {
     ("std", "collections", name) for name in ("deque", "OrderedDict", "ChainMap")
 }
@@ -5299,12 +5298,6 @@ class FunctionValues:
         self.copied = []
         self.parents = {}
         self.flows = {}
-        # The units whose results are used at once; every place a name is
-        # written, and the calls by the node that names what they call.
-        self.used_up = {}
-        self.pauses = {}
-        self.written = None
-        self.calls_at = {}
         # The nodes of a loop, by the loop.
         self.loops = {}
         for module in modules:
@@ -5833,7 +5826,7 @@ class FunctionValues:
                 home = self.home(e)
                 e = self.parents.get(home)
                 if home is an.unit.node:
-                    flow.stays = flow.stays or not self.is_used_up(an)
+                    flow.stays = True
                     return
                 named = home.name if not isinstance(home, ast.Lambda) else e.targets[0].id if (
                     isinstance(e, ast.Assign) and isinstance(e.targets[0], ast.Name)) else None
@@ -5877,7 +5870,7 @@ class FunctionValues:
         if isinstance(call.func, ast.Attribute) and self.is_super(call.func.value):
             flow.stays = True  # of a class the program does not have
         found = an.scope.dotted(call.func)
-        if found == ("builtin", None, "setattr"):
+        if found == ("builtin", None, "setattr") and call.args:
             self.put_into(flow, an, call.args[0])
         if found in WRAPS or found == ("std", "functools", "partial"):
             return name != "key"
@@ -5942,181 +5935,8 @@ class FunctionValues:
             cls = self.parent(cls)
         return None
 
-    # ---- results used at once
-
-    def is_used_up(self, an):
-        """Whether the function a unit gives back is gone when its caller is
-        done with the call: every place of the unit's name is a call, and
-        hands the result to a library function that only calls it
-        (`sorted(rows, key=by_price())`), calls it, or holds it in a variable
-        for no more than that while the object of the call and its arguments
-        stay as they are. The unit changes nothing of its caller's in the
-        function or after making it either. Anything else keeps it."""
-        key = (an.unit.rel, an.unit.qualname)
-        if key not in self.used_up:
-            self.used_up[key] = False  # a function that gives back its own result
-            if self.written is None:
-                self.read_names()
-            # A name alone (`columns = self.columns()`) is never a method.
-            places = [
-                place for place in self.written.get(key[1].rsplit(".", 1)[-1], [])
-                if an.unit.cls is None or not isinstance(place, ast.Name)
-            ]
-            calls = [self.calls_at.get(id(place)) for place in places]
-            self.used_up[key] = (
-                bool(calls) and all(call is not None and self.callee(*call) == key for call in calls)
-                and not getattr(an.unit.node, "decorator_list", None) and not self.changes_what_it_has(an)
-                and all(self.is_done(at, call, call) for at, call in calls)
-            )
-        return self.used_up[key]
-
-    def read_names(self):
-        """Every place a name is written, also as a string (`getattr(self,
-        "add")`) or in an import that renames it, and the calls by the node
-        that names what they call."""
-        self.written = {}
-        self.calls_at = {}
-        for tree in self.program.trees.values():
-            for node in ast.walk(tree):
-                name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
-                if isinstance(node, ast.Constant) and isinstance(node.value, str) or isinstance(node, ast.alias) and node.asname:
-                    name = node.value if isinstance(node, ast.Constant) else node.name
-                if name is not None:
-                    self.written.setdefault(name, []).append(node)
-        for an in [*self.analyzers.values(), *self.modules_read.values()]:
-            for node in self.inside(an.unit.node):
-                if isinstance(node, ast.Call):
-                    self.calls_at[id(node.func)] = (an, node)
-
-    def changes_what_it_has(self, an):
-        """Whether a unit changes its object, or one it was given in or after
-        a function it makes."""
-        rel, unit = an.unit.rel, an.unit
-        if unit.method and unit.method["mutates_this"]:
-            return True
-        origins = [(rel, unit.qualname, p["name"]) for p in unit.fn["params"]]
-        functions = [node for node in self.inside(unit.node) if isinstance(node, FUNCTION_NODES) or self.is_partial(an, node)]
-        for node in self.inside(unit.node):
-            if self.is_bound(an, node):  # `return store.add`
-                method = self.program.units.get(self.function_of(an, node))
-                if method is None or method.method and method.method["mutates_this"]:
-                    return True
-        return any(self.changes_after(an, node, origin, False) for origin in origins if origin in self.changed_places for node in functions)
-
     def is_partial(self, an, node):
         return isinstance(node, ast.Call) and an.scope.dotted(node.func) == ("std", "functools", "partial")
-
-    def is_done(self, an, e, call, seen=None):
-        """Whether the value of `e`, which `call` gave, is only used at once."""
-        seen = set() if seen is None else seen
-        work = [e]
-        for e in work:
-            if e in seen:
-                continue
-            seen.add(e)
-            if not self.is_read_now(an, e, call):
-                return False
-            if self.only_called(an, e):
-                if e is call and self.is_disturbed(an, call) and not self.stays_as_it_is(an, call):
-                    return False
-                continue
-            e, p = self.climb(e)
-            around = self.parents.get(p)
-            names = None
-            if isinstance(p, ast.Subscript) and p.value is e:
-                work.append(p)
-            elif isinstance(p, ast.Attribute) and p.attr in ("get", "values", "items") and isinstance(around, ast.Call) and around.func is p:
-                work.append(around)
-            elif isinstance(p, ast.Call) and e in p.args and an.scope.dotted(p.func) in WRAPS:
-                work.append(p)
-            elif isinstance(p, (ast.For, ast.comprehension)) and p.iter is e:
-                names = p.target
-            elif isinstance(p, ast.Assign) and len(p.targets) == 1:
-                names = p.targets[0]
-            elif isinstance(p, (ast.Return, ast.Lambda)) and self.home(e) is an.unit.node:
-                if not self.stays_as_it_is(an, call) or not self.is_used_up(an):
-                    return False
-            else:
-                return False
-            if names is not None:
-                targets = names.elts if isinstance(names, (ast.Tuple, ast.List)) else [names]
-                if not self.is_held(an, call) or not all(isinstance(t, ast.Name) and t.id not in an.globals for t in targets):
-                    return False
-                for t in targets:
-                    # The functions that read it hold it too.
-                    for place in self.places(an, t.id):
-                        work += self.places(an, place.name) if isinstance(place, (ast.FunctionDef, ast.AsyncFunctionDef)) else [place]
-        return True
-
-    def is_held(self, an, call):
-        """Whether what `call` gave may be used until its unit is done:
-        nothing the unit or its caller does meanwhile changes the objects of
-        the call. The caller of a generator goes on between two values."""
-        if an not in self.pauses:
-            nodes = self.own_nodes(an.unit.node)
-            self.pauses[an] = an.unit.qualname == "<module>" or any(isinstance(n, (ast.Yield, ast.YieldFrom, ast.Await)) for n in nodes)
-        return not self.pauses[an] and self.stays_as_it_is(an, call)
-
-    def own_nodes(self, node):
-        """The nodes of a function without those of the functions in it."""
-        stack = [*node.body] if isinstance(node.body, list) else [node.body]
-        while stack:
-            at = stack.pop()
-            yield at
-            if not isinstance(at, FUNCTION_NODES):
-                stack.extend(self.parts(at))
-
-    def is_disturbed(self, an, call):
-        """Whether a call next to `call` may change something before its
-        result is used: `self.show()(self.bump())`."""
-        node, parent = self.climb(call)
-        parent = self.parents[parent] if isinstance(parent, ast.keyword) else parent
-        around = [*parent.args, *(k.value for k in parent.keywords)] if isinstance(parent, ast.Call) else []
-        for at in [n for e in around for n in ast.walk(e) if isinstance(n, ast.Call) and n is not call]:
-            unit = self.program.units.get(self.callee(an, at) or self.called(an, at))
-            if unit is not None and (unit.method and unit.method["mutates_this"] or any(p["mutated"] for p in unit.fn["params"])):
-                return True
-        return False
-
-    def is_read_now(self, an, e, call):
-        """Whether nothing around `e`, which `call` gave, waits to use it:
-        `map(f, rows)` and `(f(row) for row in rows)` call it when they are
-        read, so they have to be read to the end where they are. A loop over
-        one calls it between two rounds."""
-        at, p = e, self.parents.get(e)
-        while p is not None and p is not an.unit.node and not isinstance(at, ast.stmt):
-            waits = isinstance(at, ast.GeneratorExp)
-            if isinstance(at, ast.Call):
-                found = an.scope.dotted(at.func)
-                waits = found in READS_LATER or found is not None and found[:2] == ("std", "itertools")
-            if waits:
-                all_of_it = isinstance(p, ast.Starred) or isinstance(p, (ast.For, ast.comprehension)) and p.iter is at and self.is_held(an, call)
-                if isinstance(p, ast.Call) and at in p.args:
-                    found = an.scope.dotted(p.func)
-                    all_of_it = found in READS_ALL or found in READS_LATER or isinstance(p.func, ast.Attribute) and p.func.attr in ("join", "extend", "update")
-                if not all_of_it:
-                    return False
-            at, p = p, self.parents.get(p)
-        return True
-
-    def stays_as_it_is(self, an, call):
-        """Whether a unit changes neither the object `call` is made on nor
-        what it gives it."""
-        self.bindings(an)
-        given = [call.func.value] if isinstance(call.func, ast.Attribute) else []
-        for node in [n for e in [*given, *call.args, *(k.value for k in call.keywords)] for n in ast.walk(e) if isinstance(n, ast.Name)]:
-            origin = self.origin(an, node)
-            if origin is None or node.id not in an.params and node.id not in an.locals and an.constant(node.id) is None and origin[0] != "self":
-                continue  # a function, a class or a module
-            if origin[0] == "self":
-                if an.unit.method is None or an.unit.method["mutates_this"]:
-                    return False
-                continue
-            own = origin[:2] == (an.unit.rel, an.unit.qualname)
-            for other, change in self.changed_places.get(origin, []):
-                if change is not call and (not own or self.after(an, call, other, change, origin)):
-                    return False
-        return True
 
     def taken_by(self, flow, an, target):
         """The value is bound to `target`."""
@@ -6410,7 +6230,8 @@ class FunctionValues:
             if e.id in an.params and e.id not in self.bindings(an):
                 return an.unit.rel, an.unit.qualname, e.id
             bound = [value for _, value, element in self.bindings(an).get(e.id, []) if not element]
-            if an.unit.qualname != "<module>" and e.id not in an.locals:
+            inner = e.id in self.bindings(an) and e.id not in an.globals  # a function's in the function
+            if an.unit.qualname != "<module>" and e.id not in an.locals and not inner:
                 return an.constant(e.id) or (an.unit.rel, e.id)
             if e.id in seen or len(bound) != 1 or not isinstance(bound[0], (ast.Name, ast.Attribute, ast.Subscript)):
                 return (an.unit.rel, e.id) if an.unit.qualname == "<module>" else (an.unit.rel, an.unit.qualname, e.id)

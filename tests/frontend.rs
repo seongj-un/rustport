@@ -2107,74 +2107,68 @@ fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
     assert_eq!(found, expected);
 }
 
-/// Results that are used at once, but not before something else runs: the
-/// caller of a generator goes on between two values, the arguments of a call
-/// are made before it, and `const { named } = shop` takes the method out.
-const USED_LATER: &str = r#"class Shop {
+/// Functions given back that change an item of their parameter, or give
+/// back one more function: used at once by their caller, and still refused.
+const CHANGES_AN_ITEM: &str = r#"interface Item { id: number; done: boolean }
+class Store { items: Item[] = []; by = new Map<string, number[]>(); }
+function each(store: Store): (id: number) => void {
+  return () => { store.items.forEach((t) => { t.done = true; }); }; // refused
+}
+function found(store: Store): (id: number) => void {
+  return (id) => { store.items.find((t) => t.id === id)!.done = true; }; // refused
+}
+function got(store: Store): (id: number) => void {
+  return (id) => { store.by.get("a")!.push(id); }; // refused
+}
+function set(store: Store): (id: number) => void {
+  return () => { Object.assign(store, { items: [] }); }; // refused
+}
+function pushed(store: Store): (id: number) => void {
+  return (id) => { store.items.push({ id, done: false }); }; // refused
+}
+function read(store: Store): (id: number) => boolean {
+  return (id) => store.items.some((t) => t.id === id);
+}
+class App {
   n = 0;
-  bump(): number { return ++this.n; }
-  held(): (r: string) => string { return (r) => `${this.n}:${r}`; } // refused
-  beside(): (r: string) => string { return (r) => `${this.n}:${r}`; } // refused
-  named(): () => string { return () => String(this.n); } // refused
-  eachTime(): (r: string) => string { return (r) => `${this.n}:${r}`; }
-  allAtOnce(): (r: string) => string { return (r) => `${this.n}:${r}`; }
-  quiet(): (r: string) => string { return (r) => `${this.n}:${r}`; }
-  *lines(rows: string[]): Generator<string> {
-    const show = this.held();
-    for (const r of rows) yield show(r);
-  }
-  *linesEach(rows: string[]): Generator<string> {
-    yield rows.map(this.allAtOnce()).join();
-    for (const r of rows) yield this.eachTime()(r);
-  }
-  printBeside(): void { console.log(this.beside()(String(this.bump()))); }
-  printQuiet(): void {
-    this.bump();
-    console.log(this.quiet()(String([1].length)));
-  }
-  total(): string { return this.named()(); }
+  up(): void { this.n += 1; }
+  mk(): (s: string) => () => string { return (s) => () => s + this.n; } // refused
+  mks(): (() => string)[] { return [() => String(this.n)]; } // refused
+  fmt(): (s: string) => string { return (s) => s + this.n; } // refused
+  *lines(): Generator<string> { const f = this.fmt(); yield f("a"); yield f("b"); }
 }
-const kept: (() => string)[] = [];
-function keep(shop: Shop): void {
-  const { named } = shop;
-  kept.push(named.call(shop));
-}
-const shop = new Shop();
-for (const lines of [shop.lines(["a", "b"]), shop.linesEach(["a", "b"])]) {
-  for (const line of lines) {
-    console.log(line);
-    shop.bump();
-  }
-}
-shop.printBeside();
-shop.printQuiet();
-keep(shop);
-shop.bump();
-console.log(kept[0](), shop.total());
+const store = new Store();
+const ids = [1, 2];
+ids.forEach(each(store)); ids.forEach(found(store)); ids.forEach(got(store)); ids.forEach(set(store)); ids.forEach(pushed(store));
+console.log(ids.map(read(store)));
+const app = new App();
+const f = app.mk()("n="); app.up(); console.log(f(), Array.from(app.mks()).map((g) => g()), [...app.lines()]);
 "#;
 
 #[test]
-fn a_function_used_between_changes_of_its_object_is_kept() {
-    let (found, expected) = refused_lines(USED_LATER);
-    assert_eq!(expected.len(), 3);
+fn a_function_that_changes_an_item_of_its_parameter_is_refused() {
+    let (found, expected) = refused_lines(CHANGES_AN_ITEM);
+    assert_eq!(expected.len(), 8);
     assert_eq!(found, expected);
 }
 
-/// Functions a method gives back: used at once by every caller, or held
-/// while the object changes.
+/// Functions a method gives back: they stay, whatever the callers do with
+/// them, where what they use changes.
 const GIVEN_BACK: &str = r#"class Shop {
   prices = new Map<string, number>();
   names: string[] = [];
   seen = 0;
+  title = "shop";
   add(name: string, price: number): void { this.prices.set(name, price); this.names.push(name); }
-  byPrice(): (a: string, b: string) => number { return (a, b) => this.prices.get(a)! - this.prices.get(b)!; }
+  byPrice(): (a: string, b: string) => number { return (a, b) => this.prices.get(a)! - this.prices.get(b)!; } // refused
   sorted(): string[] { return this.names.slice().sort(this.byPrice()); }
   columns(): Record<string, (name: string) => string> {
-    return { name: (name) => name, price: (name) => String(this.prices.get(name)) };
+    return { name: (name) => name, price: (name) => String(this.prices.get(name)) }; // refused
   }
   lines(): string[] { const columns = this.columns(); return this.names.map((name) => name + columns.price(name)); }
   line(name: string): string { return Object.values(this.columns()).map((show) => show(name)).join(" "); }
-  size(): () => number { return () => this.names.length; }
+  heading(): () => string { return () => this.title; }
+  size(): () => number { return () => this.names.length; } // refused
   counting(): (name: string) => void { return () => { this.seen += 1; }; } // refused
   count(): number { this.names.forEach(this.counting()); return this.seen; }
   late(): (name: string) => number { return (name) => this.prices.get(name) ?? 0; } // refused
@@ -2189,13 +2183,13 @@ const held = shop.held();
 const passed = shop.passed();
 adder(shop)("milk");
 shop.add("mint", 0);
-console.log(shop.sorted(), shop.lines(), shop.line("milk"), shop.size()(), shop.count(), shop.use(), held(), passed());
+console.log(shop.sorted(), shop.lines(), shop.line("milk"), shop.size()(), shop.heading()(), shop.count(), shop.use(), held(), passed());
 "#;
 
 #[test]
-fn a_function_given_back_and_used_at_once_is_not_kept() {
+fn a_function_given_back_is_kept_whatever_its_caller_does() {
     let (found, expected) = refused_lines(GIVEN_BACK);
-    assert_eq!(expected.len(), 5);
+    assert_eq!(expected.len(), 8);
     assert_eq!(found, expected);
 }
 

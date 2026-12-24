@@ -6424,8 +6424,8 @@ fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
     assert_eq!(found, expected);
 }
 
-/// Functions a method gives back: used at once by every caller, or held
-/// while the object changes.
+/// Functions a method gives back: they stay, whatever the callers do with
+/// them, where what they use changes.
 const GIVEN_BACK: &str = r#"from __future__ import annotations
 from typing import Callable, Iterator
 
@@ -6434,25 +6434,29 @@ class Shop:
     def __init__(self) -> None:
         self.prices: dict[str, int] = {}
         self.seen = 0
+        self.title = "shop"
 
     def add(self, name: str, price: int) -> None:
         self.prices[name] = price
 
     def by_price(self) -> Callable[[str], int]:
-        return lambda name: self.prices[name]
+        return lambda name: self.prices[name]  # refused
 
     def cheapest(self) -> list[str]:
         return sorted(self.prices, key=self.by_price())
 
     def columns(self) -> dict[str, Callable[[str], str]]:
-        return {"name": lambda n: n.upper(), "price": lambda n: str(self.prices[n])}
+        return {"name": lambda n: n.upper(), "price": lambda n: str(self.prices[n])}  # refused
 
     def lines(self) -> list[str]:
         columns = self.columns()
         return [" ".join(show(name) for show in columns.values()) for name in self.prices]
 
+    def heading(self) -> Callable[[], str]:
+        return lambda: self.title
+
     def size(self) -> Callable[[], int]:
-        def count() -> int:
+        def count() -> int:  # refused
             return len(self.prices)
 
         return count
@@ -6468,7 +6472,7 @@ class Shop:
         return list(map(self.counting(), self.prices))
 
     def eager(self) -> Callable[[str], int]:
-        return lambda name: self.prices[name]
+        return lambda name: self.prices[name]  # refused
 
     def total(self) -> int:
         price = self.eager()
@@ -6509,13 +6513,13 @@ adder(shop)("milk")
 lazily = shop.lazily(["milk"])
 shop.add("milk", 2)
 shop.add("mint", 0)
-print(list(lazily), shop.total(), shop.cheapest(), shop.lines(), shop.size()(), shop.count(), shop.use(), held(), passed())
+print(list(lazily), shop.total(), shop.cheapest(), shop.lines(), shop.size()(), shop.heading()(), shop.count(), shop.use(), held(), passed())
 "#;
 
 #[test]
-fn a_function_given_back_and_used_at_once_is_not_kept() {
+fn a_function_given_back_is_kept_whatever_its_caller_does() {
     let (found, expected) = refused_lines(GIVEN_BACK);
-    assert_eq!(expected.len(), 6);
+    assert_eq!(expected.len(), 10);
     assert_eq!(found, expected);
 }
 
@@ -6821,126 +6825,100 @@ fn a_kept_function_over_a_value_taken_out_of_an_object_is_refused_where_that_cha
     );
 }
 
-/// Results that are used at once, but not before something else runs: a loop
-/// over `map` calls the function between two rounds, the caller of a
-/// generator goes on between two values, and the arguments of a call are
-/// made before it.
-const USED_LATER: &str = r#"from __future__ import annotations
-from itertools import groupby
+/// Functions given back that change an item of their parameter, or give
+/// back one more function: used at once by their caller, and still refused.
+const CHANGES_AN_ITEM: &str = r#"from __future__ import annotations
 from typing import Callable, Iterator
 
 
-class Shop:
+class Item:
+    def __init__(self, id: int) -> None:
+        self.id = id
+        self.done = False
+
+
+class Store:
+    def __init__(self) -> None:
+        self.items: list[Item] = []
+        self.by: dict[str, list[int]] = {}
+
+
+def mark_all(store: Store) -> Callable[[int], None]:
+    def run(id: int) -> None:  # refused
+        for t in store.items:
+            t.done = True
+
+    return run
+
+
+def mark_next(store: Store) -> Callable[[int], None]:
+    def run(id: int) -> None:  # refused
+        t = next(t for t in store.items if t.id == id)
+        t.done = True
+
+    return run
+
+
+def add(store: Store) -> Callable[[int], None]:
+    def run(id: int) -> None:  # refused
+        store.by.get("a", []).append(id)
+
+    return run
+
+
+def finish(item: Item) -> None:
+    item.done = True
+
+
+def give(store: Store) -> Callable[[int], None]:
+    def run(id: int) -> None:  # refused
+        finish(store.items[0])
+
+    return run
+
+
+def read(store: Store) -> Callable[[int], bool]:
+    return lambda id: any(t.id == id for t in store.items)
+
+
+class App:
     def __init__(self) -> None:
         self.n = 0
 
-    def bump(self) -> int:
+    def up(self) -> None:
         self.n += 1
-        return self.n
 
-    def loop(self) -> Callable[[str], str]:
+    def mk(self) -> Callable[[str], Callable[[], str]]:
+        return lambda s: lambda: f"{s}{self.n}"  # refused
+
+    def mks(self) -> list[Callable[[], str]]:
+        return [lambda: str(self.n)]  # refused
+
+    def fmt(self) -> Callable[[str], str]:
         return lambda r: f"{self.n}:{r}"  # refused
-
-    def listed(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"  # refused
-
-    def kind(self) -> Callable[[str], int]:
-        return lambda r: len(r) + self.n  # refused
-
-    def outside(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"  # refused
-
-    def held(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"  # refused
-
-    def passed_on(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"  # refused
-
-    def walked(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"  # refused
-
-    def beside(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"  # refused
-
-    def quiet_loop(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"
-
-    def each_time(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"
-
-    def all_at_once(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"
-
-    def quiet_argument(self) -> Callable[[str], str]:
-        return lambda r: f"{self.n}:{r}"
-
-    def print_loop(self, rows: list[str]) -> None:
-        for line in map(self.loop(), rows):
-            print(line)
-            self.bump()
-
-    def print_listed(self, rows: list[str]) -> None:
-        print([f"{line} {self.bump()}" for line in map(self.listed(), rows)])
-
-    def print_groups(self, rows: list[str]) -> None:
-        for key, group in groupby(rows, key=self.kind()):
-            print(key, list(group))
-            self.bump()
 
     def lines(self, rows: list[str]) -> Iterator[str]:
-        show = self.held()
-        for r in rows:
-            yield show(r)
-
-    def lines_from(self, rows: list[str]) -> Iterator[str]:
-        yield from map(self.passed_on(), rows)
-
-    def lines_of(self, rows: list[str]) -> Iterator[str]:
-        for line in map(self.walked(), rows):
-            yield line
-
-    def print_beside(self) -> None:
-        print(self.beside()(str(self.bump())))
-
-    def print_quiet(self, rows: list[str]) -> None:
-        for line in map(self.quiet_loop(), rows):
-            print(line)
-
-    def lines_each(self, rows: list[str]) -> Iterator[str]:
-        yield ",".join(map(self.all_at_once(), rows))
-        for r in rows:
-            yield self.each_time()(r)
-
-    def print_argument(self) -> None:
-        self.bump()
-        print(self.quiet_argument()(str(len("x"))))
+        yield from map(self.fmt(), rows)
 
 
-def main(shop: Shop, rows: list[str]) -> None:
-    for line in map(shop.outside(), rows):
-        print(line)
-        shop.bump()
-
-
-shop = Shop()
-words = ["milk", "tea"]
-shop.print_loop(words)
-shop.print_listed(words)
-shop.print_groups(words)
-main(shop, words)
-for lines in (shop.lines, shop.lines_from, shop.lines_of, shop.lines_each):
-    for text in lines(words):
-        print(text)
-        shop.bump()
-shop.print_beside()
-shop.print_quiet(words)
-shop.print_argument()
+store = Store()
+store.items.append(Item(1))
+mark_all(store)(1)
+mark_next(store)(1)
+add(store)(1)
+give(store)(1)
+print(read(store)(1))
+app = App()
+f = app.mk()("n=")
+app.up()
+print(f(), max(app.mks(), key=lambda g: g())(), list(app.lines(["a"])))
+setattr(name=lambda: 1) if app.n > 9 else None
 "#;
 
 #[test]
-fn a_function_used_between_changes_of_its_object_is_kept() {
-    let (found, expected) = refused_lines(USED_LATER);
-    assert_eq!(expected.len(), 8);
+fn a_function_that_changes_an_item_of_its_parameter_is_refused() {
+    let (found, expected) = refused_lines(CHANGES_AN_ITEM);
+    assert_eq!(expected.len(), 7);
     assert_eq!(found, expected);
 }
 
