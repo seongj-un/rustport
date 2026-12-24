@@ -634,6 +634,9 @@ def write_with(p, mode):
 
 FILE_WRITES = [("a.txt", "a"), ("a.txt", "a"), ("nope/a.txt", "a"), ("d", "a"), ("f/a.txt", "a"),
                ("f", "x"), ("new.txt", "x"), ("w.txt", "w"), ("d", "w")]
+# `os.makedirs` (issue #182) after them: the path as written in the errors.
+MAKEDIRS = [("a//b/", False), ("a//b/", False), ("a//b/", True), ("f", True), ("f//x/y", True), ("./new/.", False), ("d/", False),
+            ("", True), ("a/c/../e", False), ("d/./k", False), ("a/b/c/d", True), ("a/b/c", False), (".", True), (".", False)]
 MKDIRS = [(p, parents, exist_ok)
           for parents in (False, True) for exist_ok in (False, True)
           for p in ["m%d%d" % (parents, exist_ok), "d", "f", "p/q", "f/q", "r%d%d/s/t" % (parents, exist_ok), "f/q/r"]]
@@ -647,11 +650,17 @@ with tempfile.TemporaryDirectory() as tmp:
         appended = Path("a.txt").read_text()
         mkdirs = [f"({rs(p)}, {str(a).lower()}, {str(b).lower()}, {result(lambda p=p, a=a, b=b: Path(p).mkdir(parents=a, exist_ok=b) or '')})"
                   for p, a, b in MKDIRS]
+        makedirs = [f"({rs(p)}, {str(b).lower()}, {result(lambda p=p, b=b: os.makedirs(p, exist_ok=b) or '')})" for p, b in MAKEDIRS]
+        made = sorted(root[2:] for root, _, _ in os.walk(".") if root[2:].split("/")[0] in ("a", "new", "d"))
+        one = [f"({rs(p)}, {result(lambda p=p: os.mkdir(p) or '')})" for p in ("one/", "one", "no/one/", "f/one", "")]
     finally:
         os.chdir(here)
 table("FILE_WRITES", "(&str, &str, Outcome)", writes)
 lines.append(f"pub const APPENDED: &str = {rs(appended)};")
 table("MKDIRS", "(&str, bool, bool, Outcome)", mkdirs)
+table("MAKEDIRS", "(&str, bool, Outcome)", makedirs)
+table("MAKEDIRS_MADE", "&str", [rs(p) for p in made])
+table("OS_MKDIRS", "(&str, Outcome)", one)
 
 # ---- re.search / re.match with a `$` that is not MULTILINE (issue #57):
 # the pattern as Python has it, the function, the text, and the span of
@@ -687,5 +696,62 @@ lines.append("/// The spans of a match and its groups, or None for no match.")
 lines.append("type Spans = Option<&'static [Option<(usize, usize)>]>;")
 lines.append("")
 table("REGEX_DOLLAR", "(&str, &str, &str, Spans)", regex_rows)
+
+# ---- compiled patterns the frontend translates for py::pattern::Pattern
+# (issue #182): the pattern and flags as Python has them, the translation
+# (`carried_regex` of frontends/python/extract.py), its group names and
+# whether it can be looked for again and again, then for each text what
+# every method gives, as one line the Rust test writes too: the spans of
+# the match and its groups in code points (`-` for no match), the texts of
+# split, and sub with a template that names every group.
+import importlib.util
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("extract", Path(__file__).resolve().parents[3] / "frontends/python/extract.py")
+extract = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(extract)
+CARRIED_PATTERNS = [
+    (r"^(\d{2}):(\d{2})\s*(.*)$", 0), (r"\s*$", 0), (r"(\w+)$|(-)", 0), (r"a(?:$|\s)", 0), (r"\s*?$", 0),
+    (r",\s*(?P<rest>.*)$", 0), (r"^(?:(\d+)h)?(?:(\d+)m)?$", 0), (r"i[^k]*$", re.I), (r"(?s)#.*$|\n", 0),
+    (r"\bend\b[.!]?$", 0), (r"\w+\s$", re.A), (r"[^\w,]$", 0), (r"$", 0), (r"x?$\n?", 0), (r"b$\Z", 0),
+    # The regex crate's reverse search ends a line at a newline whatever its
+    # line terminator is.
+    (r"\S{1,2}|[^a-z0-9][a-z]$|x", 0),
+]
+CARRIED_TEXTS = [
+    "", "\n", "\n\n", "12:30 lunch", "12:30\n", "12:30 a b\n", "12:30\n\n", "a\n", "a b, c \n", "x, y,z", "2h30m\n", "30m",
+    "İık", "ISK\n", "# note\n\n", "a # b\nc\n", "the end.\n", "end", "가 나\n", "é \n", "\x1c\n", "\u0661\u0662:30\n", "xx\n", "b\n", "ab",
+    "\nk\n,ia\n",
+]
+
+
+def carried_line(rx, repeats, text):
+    def spans(m):
+        return "-" if m is None else "".join(f"({a},{b})" for a, b in (m.span(i) for i in range(rx.groups + 1)))
+
+    parts = [f"{name} {spans(getattr(rx, name)(text))}" for name in ("search", "match", "fullmatch")]
+    if repeats:
+        template = "<" + "".join(rf"\{i}," for i in range(1, rx.groups + 1)) + "".join(rf"\g<{n}>;" for n in rx.groupindex) + r"\g<0>\t>"
+        parts.append("all " + " ".join(map(spans, rx.finditer(text))))
+        split = rx.split(text)
+        parts.append("split " + ("stops" if None in split else "|".join(split)))
+        parts.append("once " + "|".join(rx.split(text, maxsplit=1)) if None not in rx.split(text, maxsplit=1) else "once stops")
+        parts.append("sub " + rx.sub(template, text))
+        parts.append("first " + rx.sub(template, text, count=1))
+    return " / ".join(parts)
+
+
+rows = []
+for pattern, flags in CARRIED_PATTERNS:
+    rx = re.compile(pattern, flags)
+    rust, names, repeats = extract.carried_regex(pattern, int(flags))
+    cases = ", ".join(f"({rs(t)}, {rs(carried_line(rx, repeats, t))})" for t in CARRIED_TEXTS)
+    named = ", ".join(f"({rs(n)}, {i})" for n, i in names)
+    rows.append(f"({rs(pattern)}, {rs(rust)}, &[{named}], {str(repeats).lower()}, &[{cases}])")
+lines.append("/// A pattern, its translation, group names, whether it repeats, and what")
+lines.append("/// each text gives.")
+lines.append("type Carried = (&'static str, &'static str, &'static [(&'static str, usize)], bool, &'static [(&'static str, &'static str)]);")
+lines.append("")
+table("REGEX_CARRIED", "Carried", rows)
 
 sys.stdout.write("\n".join(lines))
