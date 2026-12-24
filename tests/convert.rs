@@ -669,17 +669,6 @@ fn every_fixture_skeleton_passes_cargo_check() {
             stderr_text(&run)
         );
     }
-    // A module and a field named `process` get other Rust names; the
-    // field keeps its JSON name.
-    let out = dir.path().join("process-names/src");
-    assert!(out.join("process_ts.rs").is_file());
-    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
-    assert!(main.contains("use crate::process_ts::{"), "{main}");
-    let jobs = fs::read_to_string(out.join("process_ts.rs")).unwrap();
-    assert!(
-        jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
-        "{jobs}"
-    );
     // Issue #189: in a program that reads JSON into its types, those JSON
     // can give derive `Deserialize`, which `js::json_as` needs; a class, a
     // `Date` and what holds one do not.
@@ -705,6 +694,17 @@ fn every_fixture_skeleton_passes_cargo_check() {
         assert!(code.contains("serde::Serialize"), "{project}\n{code}");
         assert!(!code.contains("Deserialize"), "{project}\n{code}");
     }
+    // A module and a field named `process` get other Rust names; the
+    // field keeps its JSON name.
+    let out = dir.path().join("process-names/src");
+    assert!(out.join("process_ts.rs").is_file());
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    assert!(main.contains("use crate::process_ts::{"), "{main}");
+    let jobs = fs::read_to_string(out.join("process_ts.rs")).unwrap();
+    assert!(
+        jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
+        "{jobs}"
+    );
     // A const and a type, a function and an interface of one name (issue
     // #144): both come with an import, `import type` brings the type
     // only, and the interface is one struct wherever it is used.
