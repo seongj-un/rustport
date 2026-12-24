@@ -4783,8 +4783,10 @@ class FunctionValues:
             if isinstance(node, ast.ClassDef):
                 yield from self.loose(node.body)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for value in filter(None, [*node.args.defaults, *node.args.kw_defaults]):
-                    yield ast.copy_location(ast.Expr(value=value), value)
+                # In a list: a statement that is a name alone uses no function.
+                values = [v for v in [*node.args.defaults, *node.args.kw_defaults] if v is not None]
+                if values:
+                    yield ast.copy_location(ast.Expr(value=ast.copy_location(ast.List(elts=values, ctx=ast.Load()), node)), node)
             else:
                 yield node
 

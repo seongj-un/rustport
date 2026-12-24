@@ -5574,7 +5574,7 @@ def fail(why: str) -> None:
     raise ValueError(why)
 
 
-def quiet(why: bytes) -> None:
+def quiet(why: int) -> None:
     pass
 
 
@@ -5592,8 +5592,8 @@ def run(told: Callable[[str], None] = fail) -> None:
     told("b")
 
 
-def still(*, told: Callable[[bytes], None] = quiet) -> None:
-    told(b"c")
+def still(*, told: Callable[[int], None] = quiet) -> None:
+    told(1)
 "#,
     )
     .unwrap();
