@@ -565,6 +565,70 @@ fn case_fixes_stop_after_their_rounds() {
     assert_eq!(function(&run.report, "main_ts::shout")["case_fixes"], 1);
 }
 
+/// Issue #189, with `js::json_as` and `js::json_as_declared` in one program:
+/// printing two fields of a package.json works whatever other keys the file
+/// has; writing the todos back stops at a key that would be lost. What a
+/// declared field cannot hold stops both.
+#[test]
+fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
+    const ABOUT: &str = "pub fn about() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"package.json\")?;
+    let pkg = js::json_as_declared::<Package>(js::json_parse(&text)?);
+    Ok(format!(\"{} {}\\n\", pkg.name, pkg.repository.url))
+}";
+    const FINISH: &str = "pub fn finish() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"todos.json\")?;
+    let mut todos = js::json_as::<Vec<Todo>>(js::json_parse(&text)?);
+    for todo in &mut todos {
+        todo.done = true;
+    }
+    js::rt_write_file(\"todos.json\", &(js::json_stringify(&todos, 2) + \"\\n\"), None)?;
+    Ok(format!(\"{} done\\n\", js::number_to_string(todos.len() as f64)))
+}";
+    const INIT: &str = "pub fn module_init() {
+    let about_it = js::argv().get(2).is_some_and(|a| a == \"about\");
+    match if about_it { about() } else { finish() } {
+        Ok(text) => js::stdout_write(&text),
+        Err(e) => panic!(\"{e:?}\"),
+    }
+}";
+    let fill = format!("```rust\n{ABOUT}\n\n{FINISH}\n\n{INIT}\n```");
+    // The case fix changes nothing: its prompt shows how the cases failed.
+    let same = format!("```rust\n// file: src/main_ts.rs\n{ABOUT}\n```");
+    let run = convert_shout_with(
+        &[&fill, &same],
+        Limits {
+            max_calls: 2,
+            compile_retries: 0,
+            fix_rounds: 1,
+        },
+        Setup {
+            fixture: Some("reads"),
+            ..Setup::default()
+        },
+    );
+    assert_eq!(run.prompts.len(), 2, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains(
+            "For `Package` write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is for `Todo[]` and any type not named here."
+        ),
+        "{}",
+        run.prompts[0]
+    );
+    assert_eq!(run.report["compare"]["passed"], 2, "{:#}", run.report);
+    assert_eq!(
+        run.report["compare"]["failing"],
+        serde_json::json!(["about-no-url", "about-null", "finish-note"])
+    );
+    for why in [
+        "missing field `url`",
+        "invalid type: null, expected a string",
+        "$[0].note would not be written back as it was read",
+    ] {
+        assert!(run.prompts[1].contains(why), "{why}\n{}", run.prompts[1]);
+    }
+}
+
 /// Issue #244: the tag of a union is the value its literal enum has for it,
 /// also where values have one name before they are numbered (`+`, `-` and `*`
 /// are `V`, `a` and `A` are `A`) and the union lists them in another order.
@@ -656,6 +720,32 @@ fn every_fixture_skeleton_passes_cargo_check() {
             stdout_text(&run),
             stderr_text(&run)
         );
+    }
+    // Issue #189: in a program that reads JSON into its types, those JSON
+    // can give derive `Deserialize`, which `js::json_as` needs; a class, a
+    // `Date` and what holds one do not.
+    let code = fs::read_to_string(dir.path().join("jsonreads/src/main_ts.rs")).unwrap();
+    let reads = |code: &str, name: &str| {
+        let at = ["pub struct", "pub enum"]
+            .iter()
+            .find_map(|item| code.find(&format!("{item} {name} {{")))
+            .or_else(|| code.find(&format!("pub struct {name}(")))
+            .expect(name);
+        let head = &code[code[..at].rfind("#[derive").expect(name)..at];
+        head.contains("serde::Deserialize")
+    };
+    for name in [
+        "Level", "Todo", "Store", "Shape", "Page<T>", "Tree", "Nest", "Wood",
+    ] {
+        assert!(reads(&code, name), "{name}\n{code}");
+    }
+    for name in ["Cart", "Order", "Dated"] {
+        assert!(!reads(&code, name), "{name}\n{code}");
+    }
+    for project in ["process-names/src/process_ts.rs", "types/src/shapes.rs"] {
+        let code = fs::read_to_string(dir.path().join(project)).unwrap();
+        assert!(code.contains("serde::Serialize"), "{project}\n{code}");
+        assert!(!code.contains("Deserialize"), "{project}\n{code}");
     }
     // A module and a field named `process` get other Rust names; the
     // field keeps its JSON name.
@@ -3182,6 +3272,150 @@ pub fn main() -> i32 {
     i32::from(bad > 0)
 }
 ```"#;
+
+/// The bodies of `tests/fixtures/skeleton/asks-input`, written by hand.
+const ASKS_INPUT: &str = r#"```rust
+pub fn ask_count(label: &str) -> Result<i64, Exception> {
+    loop {
+        let text = py::input(&format!("{label}의 개수: "))?;
+        match py::int_parse(&text) {
+            Ok(count) => return Ok(count),
+            Err(e) => py::print(&format!("다시: {}", e.message)),
+        }
+    }
+}
+
+pub fn ask_pair() -> Result<(i64, i64), Exception> {
+    let words = py::split(&py::input("")?, None, -1)?;
+    let mut numbers = Vec::new();
+    for word in &words {
+        numbers.push(py::int_parse(word)?);
+    }
+    match numbers[..] {
+        [a, b] => Ok((a, b)),
+        _ => Err(py::PyErr::value_error(format!(
+            "not enough values to unpack (expected 2, got {})",
+            numbers.len()
+        ))
+        .into()),
+    }
+}
+
+pub fn ask_price() -> Result<f64, Exception> {
+    Ok(py::float_parse(&py::input("가격 → ")?)?)
+}
+
+pub fn read_rest() -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Ok(line) = py::input("") {
+        lines.push(line);
+    }
+    lines
+}
+
+pub fn main() -> Result<(), Exception> {
+    let title = py::rstrip(&py::sys::stdin().readline()?, Some("\n"));
+    py::print(&format!("== {title}"));
+    let count = ask_count(&title)?;
+    let (a, b) = ask_pair()?;
+    let price = ask_price()?;
+    let total = (count * (a + b)) as f64 * price;
+    py::print(&format!("{title}: {}", py::format(&total, ".2f")?));
+    for line in read_rest() {
+        py::print(&py::repr(&line));
+    }
+    Ok(())
+}
+
+pub fn main_guard() {
+    if let Err(e) = main() {
+        py::eprint(&format!("{}: {}", e.class_name(), e.message()));
+        py::sys::exit(1);
+    }
+}
+```"#;
+
+/// Issue #250: a program that calls `input()` with and without a prompt,
+/// next to `sys.stdin.readline()`, writes the same and ends the same as
+/// under CPython: with all it asks for, with a number that is none, and
+/// where the input ends early (`EOFError`, caught and not). The bodies are
+/// written by hand, on the signatures the frontend's `EOFError` gives.
+#[test]
+fn a_program_that_asks_for_input_runs_like_the_original() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = repo().join("tests/fixtures/skeleton/asks-input");
+    let target = shared_target("convert-asks-input");
+    let options = ConvertOptions {
+        project: project.clone(),
+        out: dir.path().join("asks-input-rs"),
+        lang: Some(rustport::lang::Lang::Python),
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(target.clone()),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let backend = Scripted::new(&[ASKS_INPUT]);
+    rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report = fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["build_ok"], true, "{report:#}");
+    assert_eq!(report["counts"]["failed"], 0, "{report:#}");
+    let prompts = backend.prompts.borrow();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
+
+    let program = target.join("release").join(&skeleton.package);
+    let end = "EOFError: EOF when reading a line";
+    for (stdin, code, error) in [
+        ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
+        ("사과\nx3\n\n 4 \r\n1 2\n1e3\n", 0, ""),
+        (
+            "사과\n3\n1 z\n",
+            1,
+            "ValueError: invalid literal for int() with base 10: 'z'",
+        ),
+        (
+            "사과\n3\n1 2\nabc",
+            1,
+            "ValueError: could not convert string to float: 'abc'",
+        ),
+        ("사과\nx", 1, end),
+        ("사과\n3", 1, end),
+        ("사과\n3\n1 2\n", 1, end),
+        ("", 1, end),
+    ] {
+        let run = |program: &mut common::Run| {
+            let mut spec = program
+                .env("LC_ALL", "C.UTF-8")
+                .spec(std::time::Duration::from_secs(60));
+            spec.stdin = rustport::exec::Stdin::Bytes(stdin.as_bytes().to_vec());
+            let out = rustport::exec::run(&spec).unwrap();
+            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+            let last = text(&out.stderr).lines().last().unwrap_or("").to_string();
+            (out.status.code(), text(&out.stdout), last)
+        };
+        let original = run(common::Run::new("python3").arg(project.join("src/main.py")));
+        assert_eq!(original.0, Some(code), "{stdin:?}: {original:?}");
+        assert_eq!(original.2, error, "{stdin:?}");
+        let ours = run(&mut common::Run::new(&program));
+        assert_eq!(ours, original, "{stdin:?}");
+    }
+}
 
 /// Issue #35 (Cassandra): a recording says whether c2rust's translations
 /// were in its prompts (`rustport-recording.json`); `--replay` stops
