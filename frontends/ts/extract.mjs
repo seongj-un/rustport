@@ -12,6 +12,7 @@
 import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { classObjects } from "./objects.mjs";
 
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
@@ -2574,13 +2575,15 @@ function interfaceItem(node) {
       };
     }
   }
+  const marks = unsupported.length;
   for (const member of node.members) {
     if (!ts.isPropertySignature(member)) markUnsupported(member, "interface member other than a property");
   }
+  const marked = unsupported.slice(marks);
   if (checker.getIndexInfosOfType(type).length > 0 && !node.members.some(ts.isIndexSignatureDeclaration)) {
     markUnsupported(node, "index signature of an extended interface");
   }
-  return {
+  const item = {
     item: "interface",
     name: node.name.text,
     exported: isExported(node),
@@ -2588,6 +2591,55 @@ function interfaceItem(node) {
     fields: checker.getPropertiesOfType(type).map((p) => fieldOf(p, node)),
     snippet: snippetOf(node),
   };
+  interfaceItems.push({ node, item, marked });
+  return item;
+}
+
+/** The interfaces with what was marked for their methods, for
+ * `readObjects`. */
+const interfaceItems = [];
+
+/** The interfaces that stand for objects of classes (issue #157): their
+ * functions are methods, each a unit that runs those of the classes. Read
+ * once every module is, so that nothing before depends on it. */
+function readObjects() {
+  const known = classObjects({
+    ts, checker, sources: files.map((rel) => program.getSourceFile(path.join(root, rel))), bare, targetSymbol, namedSymbol,
+    unchangeable, assignedBy, mutating: MUTATING_METHODS, isItem, isProjectFile, relOf, spanOf, plainName,
+  });
+  for (const { node, item, marked } of interfaceItems) {
+    const own = known.of(node);
+    if (own === undefined) continue;
+    item.objects = {
+      classes: own.classes,
+      changed: own.changed,
+      ...(own.lent ? { lent: own.lent } : {}),
+      ...(own.refused ? { refused: own.refused.place } : {}),
+    };
+    if (own.refused) {
+      markUnsupported(own.refused.node, `object of a class as the interface ${item.name}: ${own.refused.why}`);
+      continue;
+    }
+    for (const mark of marked) unsupported.splice(unsupported.indexOf(mark), 1);
+    item.fields = item.fields.filter((field) => !own.methods.has(field.name));
+    item.methods = [...own.methods].map(([name, signature]) => signatureUnit(name, signature));
+  }
+  for (const [decl, { fn }] of units) {
+    decl.parameters?.forEach((param, index) => {
+      if (known.kept(param)) fn.params[index].kept = true;
+    });
+  }
+  return known;
+}
+
+/** The method an interface's `signature` asks for, one for all the
+ * interfaces that inherit it. */
+function signatureUnit(name, signature) {
+  if (!units.has(signature)) {
+    const fn = functionOf(signature, name, false, ts.findAncestor(signature, ts.isTypeElement));
+    units.get(signature).method = { function: fn, is_static: false, private: false, mutates_this: false };
+  }
+  return units.get(signature).method;
 }
 
 function errorChain(node) {
@@ -3058,12 +3110,21 @@ for (const cls of extendedClasses) {
   const set = item?.error_chain.length > 0 ? nameSetBy(cls.members.find((m) => ts.isConstructorDeclaration(m) && m.body)) : undefined;
   if (set !== undefined) item.sets_name = set;
 }
+const byInterface = readObjects();
 
 // Scanning resolves calls to known units only, so it waits until every
 // module is read: a call to a function declared later in the file, or in
 // a module read later, counts too.
 for (const [decl, unit] of units) unit.facts = scanUnit(unit.body, unit.params, ts.isFunctionLike(decl) ? decl : undefined);
 const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
+// A call through an interface may run the method of any of its classes.
+for (const { signature, methods } of byInterface.implementations()) {
+  const { fn, facts } = units.get(signature);
+  for (const decl of methods) {
+    for (const known of [facts.calls, facts.callees, facts.thisCallees]) known.add(decl);
+    fn.params.forEach((param, index) => facts.argUses.push({ who: param.name, decl, index }));
+  }
+}
 // A class whose `new` runs only its field initializers runs its parent's
 // construction too: the implicit `super()` (issue #35).
 for (const [decl, unit] of units) {
@@ -3350,7 +3411,9 @@ function refuseSecondNames() {
 // A first value that depends on when it is computed (it reads a variable
 // the program changes) or does something besides (it prints, reads stdin,
 // throws) is computed once, at its place among the top-level statements
-// (issue #155). Any other gives the same value whenever it is read.
+// (issue #155), and so is one that holds an object by an interface, which
+// others may hold too (issue #157). Any other gives the same value
+// whenever it is read.
 const timed = (facts) => facts.effects || facts.throws || facts.localTime.length > 0
   || [...facts.reads].some((decl) => constItems.get(decl).mutated);
 const callersOf = new Map();
@@ -3381,7 +3444,7 @@ for (let before = -1; before !== left.length;) {
   const reads = (facts) => [...facts.reads].some((decl) => tied.has(decl));
   const readers = reaching(reads);
   left = left.filter(({ facts, items, names }) => {
-    const own = timed(facts) || calls(facts, timedUnits);
+    const own = timed(facts) || calls(facts, timedUnits) || names.some(({ decl }) => byInterface.holds(checker.getTypeAtLocation(decl.name)));
     if (!own && !reads(facts) && !calls(facts, readers)) return true;
     if (own || facts.given || calls(facts, givenUnits)) for (const item of items) item.in_order = true;
     for (const { decl } of names) tied.add(decl);

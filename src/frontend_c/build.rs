@@ -1425,6 +1425,7 @@ impl Builder<'_> {
             fields,
             snippet: self.snippet(file, node),
             methods: Vec::new(),
+            objects: None,
         })
     }
 
@@ -1650,6 +1651,7 @@ fn param(name: String, ty: Type, mutated: bool) -> Param {
         default: None,
         pattern: None,
         mutated,
+        kept: false,
         observed: Vec::new(),
         keywords: false,
         indexed: false,

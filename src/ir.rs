@@ -266,10 +266,43 @@ pub struct Interface {
     /// Every property, inherited ones included, in declaration order.
     pub fields: Vec<Field>,
     pub snippet: Snippet,
-    /// Go: the methods an interface asks for (a Go interface has no
-    /// fields).
+    /// The methods an interface asks for. Go: all it has. TypeScript: those
+    /// of an interface with `objects`; in any other one a method is a field
+    /// that holds a function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
+    /// TypeScript: the program uses objects of its classes as this
+    /// interface (issue #157).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<ClassObjects>,
+}
+
+/// The objects behind an [`Interface`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassObjects {
+    /// The classes, `implements` or not: an object of each goes where the
+    /// interface is expected.
+    pub classes: Vec<ClassRef>,
+    /// The properties the program may change through the interface.
+    pub changed: Vec<String>,
+    /// Where an object that may have other names goes to a function that
+    /// runs other code of the program and only borrows it, since another
+    /// call has no more than a borrow to give (`main.ts:12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lent: Option<String>,
+    /// Why no trait can stand for the interface, and where (`an object used
+    /// again after it is handed over, main.ts:12`). `methods` is empty then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// A class of the program.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassRef {
+    pub name: String,
+    pub file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -500,6 +533,12 @@ pub struct Param {
     /// The function changes what the parameter refers to (assigns to its
     /// properties or calls a changing method on it).
     pub mutated: bool,
+    /// TypeScript, for the type of an interface with `objects`: the function
+    /// takes an `Rc` of the object and does not borrow it, because it keeps
+    /// the object (in a field or a container, as its result, in a closure)
+    /// or runs other code of the program, which may use the same one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// Python: the types seen for this parameter while running the cases
     /// (type names only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -967,6 +1006,16 @@ impl Program {
                         missing.push(format!("{file}의 {name}"));
                     }
                 });
+                if let Item::Interface(i) = item {
+                    for class in i.objects.iter().flat_map(|o| &o.classes) {
+                        if !matches!(
+                            declared.get(&(class.file.as_str(), class.name.as_str())),
+                            Some((_, Item::Class(_)))
+                        ) {
+                            missing.push(format!("{}의 클래스 {}", class.file, class.name));
+                        }
+                    }
+                }
             }
         }
         if let Some(first) = missing.first() {
