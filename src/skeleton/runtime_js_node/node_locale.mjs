@@ -4,10 +4,10 @@
 //
 //   node src/skeleton/runtime_js_node/node_locale.mjs > src/skeleton/runtime_js_node/expected_locale.rs
 //
-// Run it in the container the samples run in, with its `LC_ALL=C.UTF-8`, then
-// `cargo fmt`, and commit the result. `node node_locale.mjs --more <count>` writes that many
-// further random cases of each kind as JSON lines instead, for a longer
-// comparison by hand.
+// Run it in the container the samples run in, with its `LC_ALL=C.UTF-8`, and
+// commit the result as it is (`cargo fmt` does not read an included file).
+// `node node_locale.mjs --more <count>` writes that many further random cases
+// of each kind as JSON lines instead, for a longer comparison by hand.
 
 const more = process.argv[2] === "--more" ? Number(process.argv[3]) : 0;
 
