@@ -333,10 +333,7 @@ fn generics(params: &[String]) -> String {
 
 pub struct Types<'p> {
     program: &'p Program,
-    /// Every item by (file, name), the first of a name as
-    /// [`Program::item`] finds it: that one reads a module's items from
-    /// the start, and the rules look an item up once per declaration.
-    /// With the file once more, as the program holds it.
+    /// [`Program::items_by_name`].
     items: BTreeMap<(&'p str, &'p str), (&'p str, &'p Item)>,
     /// Where the chain of aliases an alias starts ends, by (file, name):
     /// filled by [`Pass::alias_end`], one walk for a whole chain.
@@ -608,17 +605,9 @@ enum Wanted<'c> {
 
 impl<'p> Types<'p> {
     pub fn new(program: &'p Program, modules: BTreeMap<String, String>) -> Types<'p> {
-        let mut items = BTreeMap::new();
-        for module in &program.modules {
-            for item in &module.items {
-                items
-                    .entry((module.file.as_str(), item.name()))
-                    .or_insert((module.file.as_str(), item));
-            }
-        }
         let mut types = Types {
             program,
-            items,
+            items: program.items_by_name(),
             alias_ends: BTreeMap::new(),
             of_themselves: circles::aliases_of_themselves(program),
             python: program.lang == "python",
@@ -645,7 +634,7 @@ impl<'p> Types<'p> {
         for module in &program.modules {
             let rust_mod = types.modules[&module.file].clone();
             for item in &module.items {
-                if matches!(item, Item::Function(_) | Item::Const(_)) {
+                if !item.is_type() {
                     continue;
                 }
                 let name = types.claim(&rust_mod, names::pascal(item.name()));
@@ -761,9 +750,8 @@ impl<'p> Types<'p> {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
             for item in &module.items {
-                let key = (module.file.clone(), item.name().to_string());
-                if self.declared.contains_key(&key) {
-                    ordered.push(key);
+                if item.is_type() {
+                    ordered.push((module.file.clone(), item.name().to_string()));
                 }
             }
         }
@@ -1339,6 +1327,33 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         Ok(Some(all))
     }
 
+    /// Whether every value of a TypeScript type is a number: `number`, a
+    /// literal, a union of them (an `enum` too) or an alias of one.
+    fn is_number(&self, ty: &Type) -> bool {
+        let mut parts = vec![ty];
+        let mut seen = BTreeSet::new();
+        let mut found = false;
+        while let Some(part) = parts.pop() {
+            match part {
+                Type::Number => found = true,
+                Type::Literal { value } if value.is_number() => found = true,
+                Type::Union { types } => parts.extend(types),
+                Type::Named { name, file, .. } => match self.item(file, name) {
+                    // An alias met before has been read: `Low | Mid`, where
+                    // `Mid` holds `Low` too.
+                    Some(Item::TypeAlias(alias)) => {
+                        if seen.insert((file, name)) {
+                            parts.push(&alias.ty);
+                        }
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        found
+    }
+
     /// The members of a union of object types with a field whose literal
     /// values tell them apart: (field, members as (values, other fields)).
     fn union_members<'a>(
@@ -1888,8 +1903,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             Type::Map { key, value } | Type::Record { key, value } => {
                 // A `Map<number, T>` key is `js::NumKey` (SameValueZero, as
                 // `Map` compares keys); an `f64` has no `Hash`. A `Record`'s
-                // number key is a property name, a string, so it is not.
-                let k = if matches!(ty, Type::Map { .. })
+                // number key (`Record<1 | 2, T>` too) is a property name, a
+                // string.
+                let k = if matches!(ty, Type::Record { .. }) && self.is_number(key) {
+                    RTy::Str
+                } else if matches!(ty, Type::Map { .. })
                     && matches!(**key, Type::Number)
                     && !self.python
                 {

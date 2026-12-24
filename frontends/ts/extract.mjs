@@ -16,10 +16,13 @@ import ts from "typescript";
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
-/** Types read inside unnamed object types, over the whole project: two
- * fields that each hold the next type double the output at every level.
- * zod reads 43,193, the most of three public projects. */
-const MAX_WRITTEN_OUT = 200_000;
+/** Types read again, over the whole project, inside types written out
+ * before: two places that each hold the next type double the output at
+ * every level. zod reads 44,016, the most of three public projects. */
+const MAX_WRITTEN_AGAIN = 200_000;
+/** Levels of JSON a type may take. The reader (serde_json) stops at 128 for
+ * the whole document, of which a method's parameter is inside ten. */
+const MAX_JSON_LEVELS = 110;
 
 /** Methods that change the array, map or set they are called on. */
 const MUTATING_METHODS = new Set([
@@ -142,7 +145,25 @@ function markUnsupported(node, construct) {
 
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
-const plainName = (name) => (ts.isPrivateIdentifier(name) ? name.text.slice(1) : name.getText());
+/** A class member's name as the program sees it, `JSON.stringify`
+ * included: `"content-type"` without its quotes and `0x10` as `16`
+ * (issue #147), `#secret` without the `#`. */
+function plainName(name) {
+  if (ts.isPrivateIdentifier(name)) return name.text.slice(1);
+  const written = ts.isComputedPropertyName(name) ? name.expression : name;
+  const literal = ts.isStringLiteralLike(written) || ts.isNumericLiteral(written);
+  return literal ? readable(written.text, name) : name.getText();
+}
+
+/** The member name `text`, or as the source of `node` writes it when half a
+ * character is in it (`"\uD800"`): JSON with one is refused as a whole. */
+const halfNames = new Set();
+function readable(text, node) {
+  if (text.isWellFormed()) return text;
+  if (!halfNames.has(node)) markUnsupported(node, "member name with half a character");
+  halfNames.add(node);
+  return node.getText();
+}
 
 function typeOfSymbol(symbol, at) {
   if (typeof checker.getTypeOfSymbol === "function") return checker.getTypeOfSymbol(symbol);
@@ -151,9 +172,26 @@ function typeOfSymbol(symbol, at) {
 
 // ---------------------------------------------------------------- types
 
+/** Where a name is declared: the value when a type shares the name
+ * (`const Color` next to `type Color`), which is one symbol to the checker
+ * (issue #144). An import has no value of its own there. */
 function declarationOf(symbol) {
-  return symbol?.declarations?.[0];
+  return symbol?.valueDeclaration ?? symbol?.declarations?.find(importDeclarationOf) ?? symbol?.declarations?.[0];
 }
+
+/** Where the interface `type` is declared, undefined for another type. By
+ * the type, not its symbol: `Point` and `typeof Point` of an `interface
+ * Point` next to a `function Point` have the same one. */
+function interfaceOf(type) {
+  const declared = type.objectFlags & ts.ObjectFlags.Reference ? type.target : type;
+  if (!(declared.objectFlags & ts.ObjectFlags.Interface)) return undefined;
+  return type.symbol?.declarations?.find(ts.isInterfaceDeclaration);
+}
+
+/** Whether `decl` is an item of its module, which a type can name. One
+ * declared in a function, a block or a `namespace` is not (issue #148):
+ * by its name it was a missing item, or another one of that name. */
+const isItem = (decl) => decl !== undefined && isProjectFile(decl.getSourceFile()) && ts.isSourceFile(decl.parent);
 
 function literalValue(type) {
   if (type.flags & ts.TypeFlags.BooleanLiteral) return checker.typeToString(type) === "true";
@@ -164,23 +202,24 @@ function literalValue(type) {
  * being declared, keeps its own definition from collapsing into a reference
  * to itself. */
 function convert(type, depth = 0, expandAlias = undefined) {
-  if (depth > MAX_TYPE_DEPTH) return { kind: "other", text: checker.typeToString(type) };
-  if (writing.size > 0) written += 1;
+  if (depth > MAX_TYPE_DEPTH) return onlyNamed(type);
+  if (again > 0) writtenAgain += 1;
   const next = (t) => convert(t, depth + 1);
   const alias = type.aliasSymbol;
   if (alias && alias !== expandAlias) {
-    const decl = declarationOf(alias);
-    if (decl && isProjectFile(decl.getSourceFile())) {
+    // Not `declarationOf`: a value of the same name is no alias.
+    const decl = alias.declarations?.find(ts.isTypeAliasDeclaration);
+    if (isItem(decl)) {
       return {
         kind: "named",
         name: alias.name,
         file: relOf(decl.getSourceFile()),
-        args: (type.aliasTypeArguments ?? []).map(next),
+        args: deeper(2, () => (type.aliasTypeArguments ?? []).map(next)),
       };
     }
     if (alias.name === "Record" && decl && isLibFile(decl.getSourceFile()) && type.aliasTypeArguments?.length === 2) {
       const [key, value] = type.aliasTypeArguments;
-      return { kind: "record", key: next(key), value: next(value) };
+      return writtenOut(type, 1, () => ({ kind: "record", key: next(key), value: next(value) }));
     }
   }
   const f = type.flags;
@@ -198,10 +237,10 @@ function convert(type, depth = 0, expandAlias = undefined) {
   if (f & ts.TypeFlags.Number) return { kind: "number" };
   if (f & ts.TypeFlags.BigInt) return { kind: "bigint" };
   if (f & ts.TypeFlags.TypeParameter) return { kind: "type_param", name: type.symbol?.name ?? checker.typeToString(type) };
-  if (type.isUnion()) return { kind: "union", types: unionMembers(type.types, next) };
-  if (type.isIntersection()) return { kind: "intersection", types: type.types.map(next) };
+  if (type.isUnion()) return writtenOut(type, 2, () => ({ kind: "union", types: unionMembers(type.types, next) }));
+  if (type.isIntersection()) return writtenOut(type, 2, () => ({ kind: "intersection", types: type.types.map(next) }));
   if (f & ts.TypeFlags.Object) return convertObject(type, depth, next);
-  return { kind: "other", text: checker.typeToString(type) };
+  return onlyNamed(type);
 }
 
 /** Union members, with `true | false` folded back into `boolean`. */
@@ -223,22 +262,29 @@ function unionMembers(types, next) {
 }
 
 function convertObject(type, depth, next) {
-  if (checker.isArrayType(type)) return { kind: "array", element: next(checker.getTypeArguments(type)[0]) };
-  if (checker.isTupleType(type)) return { kind: "tuple", elements: checker.getTypeArguments(type).map(next) };
+  if (checker.isArrayType(type)) {
+    return writtenOut(type, 1, () => ({ kind: "array", element: next(checker.getTypeArguments(type)[0]) }));
+  }
+  if (checker.isTupleType(type)) {
+    return writtenOut(type, 2, () => ({ kind: "tuple", elements: checker.getTypeArguments(type).map(next) }));
+  }
   const symbol = type.symbol;
-  const decl = declarationOf(symbol);
+  const decl = interfaceOf(type) ?? declarationOf(symbol);
   const typeArgs = type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
   if (decl && isProjectFile(decl.getSourceFile()) && (ts.isClassDeclaration(decl) || ts.isInterfaceDeclaration(decl))) {
-    return { kind: "named", name: symbol.name, file: relOf(decl.getSourceFile()), args: typeArgs.map(next) };
+    if (isItem(decl)) {
+      return { kind: "named", name: symbol.name, file: relOf(decl.getSourceFile()), args: deeper(2, () => typeArgs.map(next)) };
+    }
+    if (ts.isClassDeclaration(decl)) return onlyNamed(type);
   }
   if (decl && isLibFile(decl.getSourceFile())) {
     switch (symbol.name) {
       case "Map":
       case "ReadonlyMap":
-        return { kind: "map", key: next(typeArgs[0]), value: next(typeArgs[1]) };
+        return writtenOut(type, 1, () => ({ kind: "map", key: next(typeArgs[0]), value: next(typeArgs[1]) }));
       case "Set":
       case "ReadonlySet":
-        return { kind: "set", element: next(typeArgs[0]) };
+        return writtenOut(type, 1, () => ({ kind: "set", element: next(typeArgs[0]) }));
       case "RegExp":
         return { kind: "regexp" };
       case "Error":
@@ -249,45 +295,104 @@ function convertObject(type, depth, next) {
       case "MapIterator":
       case "SetIterator":
       case "ArrayIterator":
-        return { kind: "generator", element: next(typeArgs[0]) };
+        return writtenOut(type, 1, () => ({ kind: "generator", element: next(typeArgs[0]) }));
       default:
         break;
     }
   }
-  const calls = checker.getSignaturesOfType(type, ts.SignatureKind.Call);
-  const props = checker.getPropertiesOfType(type);
-  if (calls.length === 1 && props.length === 0) return convertSignature(calls[0], depth);
-  // Other library classes and interfaces (Date, Promise, ...); library
-  // mapped types (Pick, Omit, Partial) are plain objects below.
-  if (decl && isLibFile(decl.getSourceFile()) && (ts.isInterfaceDeclaration(decl) || ts.isClassDeclaration(decl))) {
-    return { kind: "other", text: checker.typeToString(type) };
-  }
-  if (calls.length > 0 || checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0) {
-    return { kind: "other", text: checker.typeToString(type) };
-  }
-  return writtenOut(type, () => inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth)));
+  return unnamed(type, decl, depth, next);
 }
 
-/** The unnamed object types being written out, the outermost first. A field
- * with an annotation is read from its node, which starts the depth of
- * `convert` again, so the depth alone ends no type that holds itself
- * (issue #141). */
-const writing = new Set();
-let written = 0;
-
-/** An unnamed object type with the fields `fields()` gives. Inside itself
- * (`interface Options { nested?: Partial<Options> }`), inside
- * MAX_TYPE_DEPTH others and past MAX_WRITTEN_OUT it is `other`, its name
- * only: a use of it is refused with that name, and the rest is read. */
-function writtenOut(type, fields) {
-  if (writing.has(type) || writing.size >= MAX_TYPE_DEPTH || written >= MAX_WRITTEN_OUT) {
-    return { kind: "other", text: checker.typeToString(type) };
+/** An object type by what is in it: a function, a dictionary (`{ [word:
+ * string]: number }` is `Record<string, number>`, issue #149) or its
+ * fields. One of two kinds at once has no Rust type to be, nor has a
+ * function with type parameters of its own: `other`, saying which. */
+function unnamed(type, decl, depth, next) {
+  const calls = checker.getSignaturesOfType(type, ts.SignatureKind.Call);
+  const constructs = checker.getSignaturesOfType(type, ts.SignatureKind.Construct);
+  const props = checker.getPropertiesOfType(type);
+  const keyed = checker.getIndexInfosOfType(type);
+  const kinds = props.length + keyed.length + calls.length + constructs.length;
+  // Other library classes and interfaces (Date, Promise, ...); library
+  // mapped types (Pick, Omit, Partial) are plain objects below.
+  const library = decl && isLibFile(decl.getSourceFile()) && (ts.isInterfaceDeclaration(decl) || ts.isClassDeclaration(decl));
+  if (kinds === 1 && calls.length === 1 && !calls[0].typeParameters?.length) {
+    return writtenOut(type, 3, () => convertSignature(calls[0], depth));
   }
+  if (kinds === 1 && keyed.length === 1) {
+    const [{ keyType, type: value, declaration }] = keyed;
+    return writtenOut(type, 1, () => ({
+      kind: "record", key: next(keyType), value: typeAt(declaration?.type, value, false, () => next(value)),
+    }));
+  }
+  if (library) return onlyNamed(type);
+  if (calls.length > 0 || constructs.length > 0) {
+    return onlyNamed(type, kinds > 1 ? "a call or construct signature beside other members"
+      : calls.length > 0 ? "a call signature with type parameters" : "a construct signature");
+  }
+  if (keyed.length > 0) return onlyNamed(type, `an index signature beside ${props.length > 0 ? "properties" : "another"}`);
+  return writtenOut(type, 3, () => ({ kind: "object", fields: inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth)) }), true);
+}
+
+/** `other` for a type that is not read: how the checker writes it, and `why`
+ * when that is a name, which does not tell. A project's own `Date` (declared
+ * in a function, or not read past a limit) must not look like the library's,
+ * which the rules know by this text. */
+function onlyNamed(type, why = undefined) {
+  const text = checker.typeToString(type);
+  if (why !== undefined && (type.aliasSymbol || interfaceOf(type))) return { kind: "other", text: `${text} (${why})` };
+  const decl = type.aliasSymbol?.declarations?.[0] ?? declarationOf(type.symbol);
+  return { kind: "other", text: text === "Date" && isProjectFile(decl?.getSourceFile()) ? "Date (of the project)" : text };
+}
+
+/** The types being written out, the outermost first, how many of them are
+ * object types, and the levels of JSON they take. What `convert` reads from
+ * a node starts its depth again, so the depth alone ends no type that holds
+ * itself (issue #141). */
+const writing = new Set();
+let objects = 0;
+let levels = 0;
+
+/** What was written out before: the declaration of a type, so that every
+ * `Pair<..>` is one, or a type without one. Each is read freely once, which
+ * the size of the sources bounds; inside one read `again`, `writtenAgain`
+ * counts the types (issue #168). */
+const writtenBefore = new Set();
+let again = 0;
+let writtenAgain = 0;
+
+/** What `read()` gives for `type`, a type its place holds as a whole, not
+ * by a name, taking `cost` levels of JSON. Inside itself (`interface
+ * Options { nested?: Partial<Options> }`, a local `type Step = (next: Step)
+ * => Step`) and past the limits it is only named: a use of it is refused
+ * with that name, and the rest is read. */
+function writtenOut(type, cost, read, object = false) {
+  if (writing.has(type) || (object && objects >= MAX_TYPE_DEPTH) || levels >= MAX_JSON_LEVELS
+    || (again > 0 && writtenAgain >= MAX_WRITTEN_AGAIN)) {
+    return onlyNamed(type);
+  }
+  const what = type.aliasSymbol?.declarations?.[0] ?? declarationOf(type.symbol) ?? type;
+  const before = writtenBefore.has(what);
+  writtenBefore.add(what);
   writing.add(type);
+  if (object) objects += 1;
+  if (before) again += 1;
   try {
-    return { kind: "object", fields: fields() };
+    return deeper(cost, read);
   } finally {
     writing.delete(type);
+    if (object) objects -= 1;
+    if (before) again -= 1;
+  }
+}
+
+/** `read()`, `cost` levels of JSON further in. */
+function deeper(cost, read) {
+  levels += cost;
+  try {
+    return read();
+  } finally {
+    levels -= cost;
   }
 }
 
@@ -329,30 +434,70 @@ function convertSignature(signature, depth) {
  * checker's flattened member list. */
 function convertNode(node, expandAlias = undefined) {
   if (ts.isParenthesizedTypeNode(node)) return convertNode(node.type, expandAlias);
-  if (ts.isUnionTypeNode(node)) {
-    const types = [];
-    let hasTrue = false;
-    let hasFalse = false;
-    for (const member of node.types) {
-      const ty = convertNode(member);
-      if (ty.kind === "literal" && ty.value === true) hasTrue = true;
-      if (ty.kind === "literal" && ty.value === false) hasFalse = true;
-      if (ty.kind === "union") types.push(...ty.types);
-      else types.push(ty);
-    }
-    if (hasTrue && hasFalse) {
-      const rest = types.filter((t) => !(t.kind === "literal" && typeof t.value === "boolean"));
-      return rest.length === 0 ? { kind: "boolean" } : { kind: "union", types: [...rest, { kind: "boolean" }] };
-    }
-    return { kind: "union", types };
+  if (ts.isUnionTypeNode(node)) return deeper(2, () => convertUnionNode(node));
+  if (ts.isIntersectionTypeNode(node)) {
+    return deeper(2, () => ({ kind: "intersection", types: node.types.map((t) => convertNode(t)) }));
   }
-  if (ts.isIntersectionTypeNode(node)) return { kind: "intersection", types: node.types.map((t) => convertNode(t)) };
+  // `type ByKind = Record<Kind, number>`: the checker gives the type the
+  // name `ByKind`, and only the node still says `Record`.
+  if (expandAlias !== undefined && ts.isTypeReferenceNode(node) && node.typeArguments?.length === 2) {
+    const decl = checker.getSymbolAtLocation(node.typeName)?.declarations?.[0];
+    if (decl && isLibFile(decl.getSourceFile()) && node.typeName.getText() === "Record") {
+      const [key, value] = deeper(1, () => node.typeArguments.map((t) => convertNode(t)));
+      return { kind: "record", key, value };
+    }
+  }
   return convert(checker.getTypeFromTypeNode(node), 0, expandAlias);
+}
+
+function convertUnionNode(node) {
+  const types = [];
+  let hasTrue = false;
+  let hasFalse = false;
+  for (const member of node.types) {
+    const ty = convertNode(member);
+    if (ty.kind === "literal" && ty.value === true) hasTrue = true;
+    if (ty.kind === "literal" && ty.value === false) hasFalse = true;
+    if (ty.kind === "union") types.push(...ty.types);
+    else types.push(ty);
+  }
+  if (hasTrue && hasFalse) {
+    const rest = types.filter((t) => !(t.kind === "literal" && typeof t.value === "boolean"));
+    return rest.length === 0 ? { kind: "boolean" } : { kind: "union", types: [...rest, { kind: "boolean" }] };
+  }
+  return { kind: "union", types };
 }
 
 /** The annotation's type when there is one, the checker's otherwise. */
 function annotated(typeNode, fallback) {
   return typeNode ? convertNode(typeNode) : convert(fallback());
+}
+
+/** The type of a member whose annotation is `node`: by the annotation while
+ * it still says what the checker gives. The `v: T` of a `Box<number>` or of
+ * an interface that extends it, and a member of a mapped type, may be
+ * another type, which `read()` reads. */
+function typeAt(node, type, optional, read) {
+  if (node === undefined) return read();
+  const written = checker.getTypeFromTypeNode(node);
+  return written === type || sameMembers(written, type, optional) ? convertNode(node) : read();
+}
+
+/** Whether two types have the same members, `undefined` aside for an
+ * optional property: `?` adds it, and it is all that is left of a `host?:
+ * never`. Each two types are compared once, not once for every field. */
+const compared = { required: new Map(), optional: new Map() };
+function sameMembers(written, type, optional) {
+  const known = compared[optional ? "optional" : "required"];
+  if (!known.has(written)) known.set(written, new Map());
+  const answers = known.get(written);
+  if (!answers.has(type)) {
+    const aside = optional ? ts.TypeFlags.Undefined | ts.TypeFlags.Never : 0;
+    const parts = (t) => (t.isUnion() ? t.types : [t]).filter((m) => !(m.flags & aside));
+    const [says, given] = [new Set(parts(written)), parts(type)];
+    answers.set(type, given.length === says.size && given.every((t) => says.has(t)));
+  }
+  return answers.get(type);
 }
 
 function withoutUndefined(ty) {
@@ -365,10 +510,11 @@ function fieldOf(symbol, at, depth = 0) {
   const decl = symbol.valueDeclaration ?? declarationOf(symbol);
   const optional = (symbol.flags & ts.SymbolFlags.Optional) !== 0;
   const typeNode = decl && (ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl)) ? decl.type : undefined;
-  let ty = typeNode ? convertNode(typeNode) : convert(typeOfSymbol(symbol, decl ?? at), depth + 1);
+  const type = typeOfSymbol(symbol, decl ?? at);
+  let ty = typeAt(typeNode, type, optional, () => convert(type, depth + 1));
   if (optional) ty = withoutUndefined(ty);
   const readonly = decl !== undefined && hasModifier(decl, ts.SyntaxKind.ReadonlyKeyword);
-  return { name: symbol.name, ty, optional, readonly };
+  return { name: decl?.name ? readable(symbol.name, decl.name) : symbol.name, ty, optional, readonly };
 }
 
 // ------------------------------------------------------------ functions
@@ -1223,6 +1369,11 @@ function functionOf(node, name, exported, outer, asItem = false) {
     throws: false,
     snippet: snippetOf(outer ?? node),
   };
+  // `const same: Same = (v) => v` has the type parameters of `Same`.
+  if (!node.typeParameters && ts.isVariableDeclaration(node.parent)) {
+    const [shape] = checker.getTypeAtLocation(node).getCallSignatures();
+    fn.type_params = (shape?.typeParameters ?? []).map((t) => t.symbol.name);
+  }
   for (const p of node.parameters) {
     if (ts.isParameterPropertyDeclaration?.(p, node) || (ts.isConstructorDeclaration(node) && ts.getModifiers(p)?.length)) {
       markUnsupported(p, "constructor parameter property");
@@ -2017,12 +2168,31 @@ function aliasItem(node) {
   };
 }
 
+/** An interface with nothing but call, construct or index signatures
+ * (`interface Compare { (a: number, b: number): number }`) is an alias of
+ * what it is. */
 function interfaceItem(node) {
+  const symbol = checker.getSymbolAtLocation(node.name);
+  const type = checker.getDeclaredTypeOfSymbol(symbol);
+  if (checker.getPropertiesOfType(type).length === 0) {
+    const ty = unnamed(type, node, 0, (t) => convert(t, 1));
+    if (ty.kind !== "object") {
+      return {
+        item: "type_alias",
+        name: node.name.text,
+        exported: isExported(node),
+        type_params: (node.typeParameters ?? []).map((t) => t.name.text),
+        ty,
+        snippet: snippetOf(node),
+      };
+    }
+  }
   for (const member of node.members) {
     if (!ts.isPropertySignature(member)) markUnsupported(member, "interface member other than a property");
   }
-  const symbol = checker.getSymbolAtLocation(node.name);
-  const type = checker.getDeclaredTypeOfSymbol(symbol);
+  if (checker.getIndexInfosOfType(type).length > 0 && !node.members.some(ts.isIndexSignatureDeclaration)) {
+    markUnsupported(node, "index signature of an extended interface");
+  }
   return {
     item: "interface",
     name: node.name.text,
