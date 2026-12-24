@@ -691,9 +691,9 @@ impl<'p> Types<'p> {
             .collect();
         for (module, names) in params {
             for &name in &names {
-                // Not a name: the text of an expression, which stays as it
-                // is and stops at the check of the crate.
-                if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                // Not a name: the text of an expression, whose type is
+                // refused.
+                if !names::is_word(name) {
                     continue;
                 }
                 let mut rust = name.to_string();
@@ -1023,6 +1023,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let module = declared.module.clone();
         let rust_name = declared.name.clone();
         let (kind, result) = match item {
+            // Its parameters go into the crate as they are read, and
+            // `class A(Generic["a\nb"])` gives the text of any expression.
+            item if !params_are_names(item) => (
+                DeclKind::Struct,
+                Err("Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다".into()),
+            ),
             Item::Interface(i) => {
                 let fields = i
                     .fields
@@ -1965,6 +1971,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     }
                     mapped.push(arg);
                 }
+                if matches!(declared.kind, Some(DeclKind::LiteralEnum(_))) {
+                    mapped.clear();
+                }
                 let args = generics(&mapped.iter().map(RTy::owned).collect::<Vec<_>>());
                 match target {
                     RTy::Named {
@@ -2458,6 +2467,20 @@ fn deref_code(name: &str, (bounded, generics): (&str, &str), field: &str, base: 
 enum EnumValue {
     Str(String),
     Int(i64),
+}
+
+/// Whether every type parameter of `item` is a name, as Rust has them or
+/// one that [`Types::name_params`] changes. The enum of a union of string
+/// literals has no parameters, whatever they are called.
+fn params_are_names(item: &Item) -> bool {
+    let params = match item {
+        Item::Interface(i) => &i.type_params,
+        Item::TypeAlias(a) if string_literals(&a.ty).is_some() => return true,
+        Item::TypeAlias(a) => &a.type_params,
+        Item::Class(c) => &c.type_params,
+        Item::Enum(_) | Item::Function(_) | Item::Const(_) => return true,
+    };
+    params.iter().all(|p| names::is_word(p))
 }
 
 /// The values of an enum's members: literals as written, `auto()` as

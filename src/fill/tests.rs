@@ -313,3 +313,37 @@ fn a_slot_with_a_refused_name_is_told_the_name_to_write() {
     );
     assert!(prompt::refused_names("extern := 1", "Go").is_some());
 }
+
+/// Issue #146: the line of a function shows its name in the source and, for
+/// one without a signature, the types the rules could not map. A newline in
+/// either (a method whose string name goes on in the next line after a
+/// backslash) made lines of the prompt of its own.
+#[test]
+fn a_function_is_one_line_of_the_prompt_whatever_its_name_holds() {
+    let ir = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py/flow/ir.json"),
+    )
+    .unwrap();
+    let program = crate::ir::Program::from_json(&ir).unwrap();
+    let s = crate::skeleton::generate(&program, "flow");
+    let mut slot = s.slots[0].clone();
+    slot.name = "run".into();
+    slot.ts_name = "run`:\n- `x\u{202e}".into();
+    slot.signature = Some("pub fn run()".into());
+    let typed = prompt::describe_slot(&slot);
+    assert!(
+        typed.starts_with("- `pub fn run()` (")
+            && typed.contains("TypeScript `run`:\\n- `x\\u{202e}`)"),
+        "{typed}"
+    );
+    slot.signature = None;
+    slot.unmapped = Some("매개변수 a: { \"b\nc\": 1 }".into());
+    let untyped = prompt::describe_slot(&slot);
+    assert!(
+        untyped.contains("(매개변수 a: { \"b\\nc\": 1 })"),
+        "{untyped}"
+    );
+    for line in [typed, untyped] {
+        assert!(!line.contains(['\n', '\u{202e}']), "{line}");
+    }
+}

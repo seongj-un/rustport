@@ -163,6 +163,14 @@ pub fn is_plain_ident(name: &str) -> bool {
         && !KEYWORDS.contains(&name)
 }
 
+/// Whether `name` is one word as Rust's identifiers are, letters outside
+/// ASCII (`종류`) included, a keyword too. `_` alone names nothing.
+pub fn is_word(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_numeric())
+        && !matches!(name, "" | "_")
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 /// The name without a `r#` prefix or `_` keyword suffix, for display.
 pub fn bare(ident: &str) -> &str {
     ident.strip_prefix("r#").unwrap_or(ident)
@@ -206,6 +214,12 @@ mod tests {
         assert!(is_plain_ident("abc_1"));
         assert!(!is_plain_ident("1abc"));
         assert!(!is_plain_ident("type"));
+        for name in ["T", "_T1", "종류", "caf\u{e9}", "type", "Self"] {
+            assert!(is_word(name), "{name}");
+        }
+        for name in ["", "_", "1T", "*Ts", "a.T", "'T'", "T\n", "$T"] {
+            assert!(!is_word(name), "{name}");
+        }
         assert_eq!(unique("a".into(), |n| n == "a" || n == "a2"), "a3");
         assert_eq!(value(snake("process")), "process_");
         assert_eq!(value(snake("processLine")), "process_line");

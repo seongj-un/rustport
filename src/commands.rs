@@ -22,7 +22,7 @@ use crate::outcome::{self, ExpectedError, Field, FileProblem, Mismatch};
 use crate::partial::c::suggest::compiler;
 use crate::sample::{self, Case, Sample};
 use crate::sandbox::{self, Confinement, Isolation, Limits, Policy, Support};
-use crate::text::{format_millis, millis, show_path, tail_lines};
+use crate::text::{escape_controls, format_millis, millis, show_path, tail_lines};
 
 /// Time limit of an original's `[original] build` command.
 const ORIGINAL_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -990,7 +990,9 @@ fn requested_modes_differ(case: &Case, original: &Original) -> Option<String> {
             let show = |modes: &BTreeMap<String, u32>| -> String {
                 modes
                     .iter()
-                    .map(|(path, mode)| format!("{path} {}", outcome::show_mode(*mode)))
+                    .map(|(path, mode)| {
+                        format!("{} {}", escape_controls(path), outcome::show_mode(*mode))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             };

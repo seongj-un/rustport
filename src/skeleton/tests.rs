@@ -2017,6 +2017,107 @@ fn chains_cycles_and_fans_of_thousands_of_types_are_declared_in_time() {
     }
 }
 
+/// Issue #146: a method name with `*/` ended the comment the outline of
+/// the prompts shows it in, and the rest of it read as code of the crate.
+#[test]
+fn a_name_cannot_end_the_comment_of_the_outline() {
+    let other = serde_json::json!({"kind": "other", "text": "bigint"});
+    for (name, shown) in [
+        ("a*/b", "a* /b"),
+        ("a/*b", "a/ *b"),
+        ("a/*/b\n", "a/ * /b\\n"),
+        ("run", "run"),
+    ] {
+        let run = ir_function(name, 1, other.clone());
+        let s = generate(&ir_program_unchecked("typescript", "a.ts", vec![run]), "a");
+        let outline = s.outline(&Filled::default());
+        assert!(
+            outline.contains(&format!(
+                "(TypeScript `{shown}`): signature not written yet */\n"
+            )),
+            "{name}: {outline}"
+        );
+    }
+}
+
+/// Issue #146: the parameters of `Generic[...]` are the text of any
+/// expression, and one that is not a name (`Generic["a\nb"]`, `*Ts`) went
+/// into the crate as it was read. The class is left to the model with the
+/// reason; one with names, in Hangul too, is written as before.
+#[test]
+fn a_type_parameter_that_is_no_name_is_not_written() {
+    let class = |params: &[&str]| {
+        let mut class = ir_class("Shelf", 1, Vec::new());
+        class["type_params"] = serde_json::json!(params);
+        let s = generate(&ir_program("python", "a.py", vec![class]), "a");
+        (s.modules[0].header.clone(), s.notes.join("\n"))
+    };
+    for param in ["'x\npub const INJECTED: u8 = 7;'", "*Ts", "mod.T", "_"] {
+        let (header, notes) = class(&["K", param]);
+        assert!(!header.contains("struct Shelf"), "{header}");
+        assert!(!header.contains("INJECTED"), "{header}");
+        assert!(
+            notes.contains("a.py: Shelf: Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다"),
+            "{notes}"
+        );
+    }
+    let (header, notes) = class(&["K", "종류"]);
+    assert!(header.contains("pub struct Shelf<K, 종류>"), "{header}");
+    assert_eq!(notes, "");
+    // A keyword is a name in Python and gets another one.
+    let (header, notes) = class(&["K", "type"]);
+    assert!(header.contains("pub struct Shelf<K, Type>"), "{header}");
+    assert_eq!(notes, "");
+}
+
+/// PR #199 and #172 together: a type parameter named like a keyword is a
+/// name, so its type is written with another one and not refused. An alias
+/// of string literals is an enum without parameters: a `_` there does no
+/// harm, and the arguments it is used with are left out.
+#[test]
+fn a_type_parameter_named_like_a_keyword_is_renamed() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let held = |name: &str, line, of: &str| {
+        ir_generic(
+            ir_interface(name, line, vec![ir_field("held", param(of))]),
+            &[of],
+        )
+    };
+    let kind = ir_union(vec![ir_literal("x"), ir_literal("y")]);
+    let uses = vec![
+        ir_field("none", ir_applied("Kind", vec![ir_kind("string")])),
+        ir_field("some", ir_applied("Side", vec![ir_kind("number")])),
+    ];
+    let items = vec![
+        held("Shelf", 1, "type"),
+        held("Join", 2, "union"),
+        held("Next", 3, "gen"),
+        ir_generic(ir_alias("Kind", 4, kind.clone()), &["_"]),
+        ir_generic(ir_alias("Side", 5, kind), &["T"]),
+        ir_interface("Uses", 6, uses),
+        held("Blank", 7, "_"),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "a");
+    let code = &s.render_alone().files["src/a.rs"];
+    for expect in [
+        "pub struct Shelf<Type> {\n    pub held: Type,\n}",
+        "pub struct Join<Union> {\n    pub held: Union,\n}",
+        "pub struct Next<Gen> {\n    pub held: Gen,\n}",
+        "pub enum Kind {",
+        "pub struct Uses {\n    pub none: Kind,\n    pub some: Side,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    assert!(!code.contains("struct Blank"), "{code}");
+    assert_eq!(
+        s.notes,
+        ["a.ts: Blank: Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다"]
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// Runs `work` on a thread of its own whose stack is `kib` KiB.
 fn on_a_stack_of<T: Send>(kib: usize, work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| {
