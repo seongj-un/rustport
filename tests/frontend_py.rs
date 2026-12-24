@@ -6597,6 +6597,62 @@ fn an_assignment_through_an_unknown_type_is_noted_and_not_refused() {
     assert!(notes[0].ends_with(": main.py:13 self"), "{notes:?}");
 }
 
+/// A parameter bound to a part of itself is that parameter: what the program
+/// changes elsewhere (`make().size = 1`) is not a change of it.
+const PART_OF_ITSELF: &str = r#"from __future__ import annotations
+from typing import Callable
+
+shown: list[Callable[[], object]] = []
+
+
+class Box:
+    def __init__(self) -> None:
+        self.size = 0
+
+
+def make() -> Box:
+    return Box()
+
+
+def named(path) -> None:
+    make().size = 1
+    path = path[1:]
+    shown.append(lambda: path)
+    make().size = 2
+
+
+def swapped(first: list[str], second: list[str]) -> None:
+    first = second
+    second = first
+    shown.append(lambda: first + second)
+
+
+def changed(names: list[str]) -> None:
+    names = names[1:]
+    shown.append(lambda: ",".join(names))  # refused
+    names.append("late")
+
+
+def before(names: list[str]) -> None:
+    names = names[1:]
+    names.append("early")
+    shown.append(lambda: ",".join(names))
+
+
+named(["a", "b"])
+swapped(["a"], ["b"])
+changed(["a", "b"])
+before(["a", "b"])
+print([f() for f in shown])
+"#;
+
+#[test]
+fn a_parameter_bound_to_a_part_of_itself_changes_where_its_name_says() {
+    let (found, expected) = refused_lines(PART_OF_ITSELF);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(found, expected);
+}
+
 /// Functions over what changes that are called and done with, and properties
 /// with a setter, which are values.
 const ONLY_CALLED: &str = r##"from __future__ import annotations

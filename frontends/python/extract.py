@@ -6344,7 +6344,9 @@ class FunctionValues:
     def origin(self, an, e):
         """What an expression is, or is a part of: `self`, a parameter's
         name, a module's constant as (module, name), a local variable as
-        (function, name), also through `items = store.items`; else None."""
+        (function, name), also through `items = store.items`; else None. A
+        name bound to a part of itself (`path = path[1:]`) is that name."""
+        seen = set()
         for _ in range(16):
             while isinstance(e, (ast.Attribute, ast.Subscript)):
                 e = e.value
@@ -6357,8 +6359,9 @@ class FunctionValues:
             bound = [value for _, value, element in self.bindings(an).get(e.id, []) if not element]
             if an.unit.qualname != "<module>" and e.id not in an.locals:
                 return an.constant(e.id) or (an.unit.rel, e.id)
-            if len(bound) != 1 or not isinstance(bound[0], (ast.Name, ast.Attribute, ast.Subscript)):
+            if e.id in seen or len(bound) != 1 or not isinstance(bound[0], (ast.Name, ast.Attribute, ast.Subscript)):
                 return (an.unit.rel, e.id) if an.unit.qualname == "<module>" else (an.unit.rel, an.unit.qualname, e.id)
+            seen.add(e.id)
             e = bound[0]
         return None
 
@@ -6444,7 +6447,7 @@ class FunctionValues:
         """Whether the object of a variable changes after `node`, a call or a
         function that takes a copy of it. `somewhere` says that it does
         change, be it at a place not seen."""
-        known = self.changed_places.get(origin, [])
+        known = self.changed_places.get(origin, []) if origin is not None else []
         return any(at is not node and self.after(an, node, other, at, origin) for other, at in known) if known else somewhere
 
     def check_given(self):
