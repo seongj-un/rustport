@@ -101,7 +101,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 
 TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰고, 다음이 다릅니다.
 
-- **모듈 이름**: `a/b.py`는 `src/a_b.rs`입니다. Rust나 뼈대가 쓰는 이름(`main`, `thrown`, `lib`, `std` 등)과 런타임·의존성 이름(`py`, `indexmap`, `serde`, `serde_json`, `regex`)에는 `_py`를 붙입니다(`main.py`는 `main_py`). 모듈 머리에는 `use crate::py;`가 들어갑니다.
+- **모듈 이름**: `a/b.py`는 `src/a_b.rs`입니다. ASCII가 아닌 글자는 뺍니다(`도구/계산.py`는 `module`. [convert.md](convert.md)의 "뼈대 규칙"). Rust나 뼈대가 쓰는 이름(`main`, `thrown`, `lib`, `std` 등)과 런타임·의존성 이름(`py`, `indexmap`, `serde`, `serde_json`, `regex`)에는 `_py`를 붙입니다(`main.py`는 `main_py`). 모듈 머리에는 `use crate::py;`가 들어갑니다.
 - **메서드 이름**: snake_case로 옮기고, 앞의 `_`는 뗍니다. 던더 메서드는 `py_`를 붙입니다(`__str__`은 `py_str`, `__len__`은 `py_len`).
 - **상수**: 정수 리터럴은 `i64`, 실수 리터럴은 `f64`인 `pub const`입니다. 그 밖의 상수는 TypeScript와 같이 값을 돌려주는 함수이고, 바뀌는 상수는 스레드 로컬입니다. 프로그램이 다시 대입하는 리터럴 상수(`global VERBOSE; VERBOSE = True`, 최상위 `COUNT += 1`)도 바뀌는 상수입니다. `VERBOSE_STATE` 스레드 로컬에 두고, 처음 값을 돌려주는 함수 `verbose()`의 본문은 규칙이 씁니다.
   - 다른 모듈이 최상위에서 `from state import total`로 가져온 이름을 나중에 함수가 다시 묶으면(`state.py`의 `global total`, 다른 모듈의 `state.total = 5`) `module variable imported by name and set later`로 멈춥니다(issue #182). Python에서 가져온 이름은 그때 값의 사본이라 바뀌지 않는데, 뼈대는 값을 하나만 두기 때문입니다. 함수 안의 `from state import total`(부를 때의 값)과, 제자리에서만 바뀌는 값(`names.append(..)`)은 멈추지 않습니다.

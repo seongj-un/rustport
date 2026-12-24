@@ -1644,7 +1644,7 @@ pub fn read_python(
             &format!("  분석  {}", escape_controls(error)),
         );
     }
-    let skeleton = skeleton::generate(&input.program, &input.package);
+    let skeleton = skeleton::generate_partial(&input.program, &input.package);
     Ok((input, facts, skeleton))
 }
 

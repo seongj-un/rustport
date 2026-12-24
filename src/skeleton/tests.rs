@@ -1559,7 +1559,37 @@ fn typescript_method_names_are_renamed_like_values() {
     assert_eq!(ts_method_name("fs"), "fs_");
     assert_eq!(ts_method_name("rtMkdir"), "rt_mkdir_");
     assert_eq!(ts_method_name("process"), "process_");
+    assert_eq!(ts_method_name("include"), "include_");
     assert_eq!(ts_method_name("addEntry"), "add_entry");
+}
+
+/// Issue #169: a field whose name the checks refuse, two that differ only
+/// in case and one outside ASCII. A partial conversion's core has ASCII
+/// names only, which its plan takes; a whole conversion keeps the letters.
+/// The source's name stays in the JSON either way.
+#[test]
+fn field_names_the_checks_refuse_are_renamed_and_kept_in_the_json() {
+    let number = serde_json::json!({"kind": "number"});
+    let names = ["include", "unsafe", "type", "Type", "type2", "이름"];
+    let fields = names.map(|name| ir_field(name, number.clone())).to_vec();
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![ir_interface("Config", 1, fields)],
+    );
+    let head = "    #[serde(rename = \"include\")]\n    pub include_: f64,\n    #[serde(rename = \"unsafe\")]\n    pub unsafe_: f64,\n    pub r#type: f64,\n    #[serde(rename = \"Type\")]\n    pub type2: f64,\n    #[serde(rename = \"type2\")]\n    pub type22: f64,\n";
+    let whole = declarations(&generate(&program, "a"));
+    assert!(
+        whole.contains(&format!("{head}    pub 이름: f64,\n")),
+        "{whole}"
+    );
+    let core = declarations(&generate_partial(&program, "a"));
+    assert!(
+        core.contains(&format!(
+            "{head}    #[serde(rename = \"이름\")]\n    pub uc774_ub984: f64,\n"
+        )),
+        "{core}"
+    );
 }
 
 /// Every runtime function that changes files (its body opens for writing,
@@ -1657,6 +1687,81 @@ fn modules_named_like_a_runtime_take_another_name() {
                 "{lang}: {names:?}"
             );
         }
+    }
+}
+
+/// Issue #213: a module's name is ASCII whatever the file or folder is
+/// called (rustc's E0754), no two files share one, and the head of the
+/// module says which file it was.
+#[test]
+fn modules_of_files_with_korean_names_are_ascii_and_apart() {
+    let paths = [
+        "main",
+        "도구/계산",
+        "도구/출력",
+        "도구/main",
+        "세금 v2",
+        "v2",
+    ];
+    for (lang, frontend, ext, want) in [
+        (
+            "typescript",
+            "typescript 6.0.3",
+            "ts",
+            "main_ts module module2 main_ts2 v2 v22",
+        ),
+        (
+            "python",
+            "python 3.12.3",
+            "py",
+            "main_py module module2 main_py2 v2 v22",
+        ),
+        (
+            "c",
+            "clang 18.1.3, c2rust 0.22.1",
+            "c",
+            "main_c module module2 main_c2 v2 v22",
+        ),
+        (
+            "go",
+            "go 1.27.5",
+            "go",
+            "main_go module module2 main_go2 v2 v22",
+        ),
+    ] {
+        let modules: Vec<serde_json::Value> = paths
+            .iter()
+            .map(|path| {
+                let mut m = serde_json::json!({
+                    "file": format!("{path}.{ext}"), "imports": [], "statements": [], "items": []
+                });
+                // A Go module is a package, named after the last folder.
+                if lang == "go" {
+                    m["file"] = format!("{path}/a.go").into();
+                    m["package"] =
+                        serde_json::json!({"dir": path, "name": "a", "path": format!("demo/{path}")});
+                }
+                m
+            })
+            .collect();
+        let program = serde_json::json!({
+            "schema_version": 2, "lang": lang, "frontend": frontend,
+            "modules": modules, "unsupported": []
+        });
+        let s = generate(&Program::from_json(&program.to_string()).unwrap(), "demo");
+        let of = |path: &str| {
+            let source = match lang {
+                "go" => format!("`demo/{path}`"),
+                _ => format!("`{path}.{ext}`"),
+            };
+            let module = s.modules.iter().find(|m| m.header.contains(&source));
+            module
+                .unwrap_or_else(|| panic!("no {source}"))
+                .name
+                .as_str()
+        };
+        let names: Vec<&str> = paths.iter().map(|path| of(path)).collect();
+        assert_eq!(names.join(" "), want, "{lang}");
     }
 }
 

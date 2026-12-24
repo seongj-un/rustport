@@ -56,9 +56,8 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             .file
             .strip_suffix(".c")
             .or_else(|| module.file.strip_suffix(".h"))
-            .unwrap_or(&module.file)
-            .replace('/', "_");
-        let mut name = names::snake_plain(&stem);
+            .unwrap_or(&module.file);
+        let mut name = names::module(stem);
         if RESERVED_MODULES.contains(&name.as_str())
             || crate::crate_check::CoreRuntime::C.reserves(&name)
             || !names::is_plain_ident(&name)

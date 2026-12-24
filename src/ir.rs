@@ -864,8 +864,9 @@ pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and s
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
-/// entry point reaches: `localeCompare`, `normalize`, `toLocale*`, `Intl`.
-/// `convert` stops before any model call; elsewhere it is a note.
+/// entry point reaches: `localeCompare`, `normalize`, `toLocale*`, `Intl`,
+/// but for the `en-US` calls the runtime answers (issue #183). `convert`
+/// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
