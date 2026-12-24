@@ -2234,14 +2234,14 @@ class Log {
             ],
         ),
         // What a function took out is no longer in the object.
-        (format!("{log}  f() { const all = this.rows; this.rows = []; return all; }\n}\nnew Log().f().push(row());\n"), vec![]),
-        (format!("{log}  f() { const r = this.byId.get(\"a\")!; this.byId.delete(\"a\"); return r; }\n}\nnew Log().f().n = 1;\n"), vec![]),
-        (format!("{log}  f() { const r = this.rows[0]!; const last = this.rows.pop()!; if (this.rows.length > 0) this.rows[0] = last; return r; }\n}\nnew Log().f().n = 1;\n"), vec![]),
+        ([log, "  f() { const all = this.rows; this.rows = []; return all; }\n}\nnew Log().f().push(row());\n"].concat(), vec![]),
+        ([log, "  f() { const r = this.byId.get(\"a\")!; this.byId.delete(\"a\"); return r; }\n}\nnew Log().f().n = 1;\n"].concat(), vec![]),
+        ([log, "  f() { const r = this.rows[0]!; const last = this.rows.pop()!; if (this.rows.length > 0) this.rows[0] = last; return r; }\n}\nnew Log().f().n = 1;\n"].concat(), vec![]),
         ("let rows: { n: number }[] = [];\nfunction drain() { const all = rows; rows = []; return all; }\ndrain().push({ n: 1 });\n".to_string(), vec![]),
         // It is again, or it was another field, or before the value was read.
-        (format!("{log}  f() { const r = this.byId.get(\"a\")!; this.byId.delete(\"a\"); this.byId.set(\"a\", r); return r; }\n}\nnew Log().f().n = 1;\n"), vec![f(9)]),
-        (format!("{log}  f() { const r = this.byId.get(\"a\")!; this.rows = []; return r; }\n}\nnew Log().f().n = 1;\n"), vec![f(9)]),
-        (format!("{log}  f() { while (this.rows.length > 1) this.rows.pop(); return this.rows[0]!; }\n}\nnew Log().f().n = 1;\n"), vec![f(9)]),
+        ([log, "  f() { const r = this.byId.get(\"a\")!; this.byId.delete(\"a\"); this.byId.set(\"a\", r); return r; }\n}\nnew Log().f().n = 1;\n"].concat(), vec![f(9)]),
+        ([log, "  f() { const r = this.byId.get(\"a\")!; this.rows = []; return r; }\n}\nnew Log().f().n = 1;\n"].concat(), vec![f(9)]),
+        ([log, "  f() { while (this.rows.length > 1) this.rows.pop(); return this.rows[0]!; }\n}\nnew Log().f().n = 1;\n"].concat(), vec![f(9)]),
         // The project has only the type of `make`, which may give a new one.
         (
             "interface Maker { make(): { n: number } }\nclass Db {\n  maker: Maker;\n  constructor(m: Maker) { this.maker = m; }\n  conn() { return this.maker.make(); }\n}\nnew Db({ make: () => ({ n: 0 }) }).conn().n = 1;\n".to_string(),
