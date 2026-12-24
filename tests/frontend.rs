@@ -3063,6 +3063,33 @@ touch();
     assert_eq!(signature, "pub fn mark(&mut self)");
 }
 
+/// Issue #278, for a method called through an interface (issue #157): told
+/// only where the method of each class gives a part of the argument.
+#[test]
+fn a_part_of_an_argument_that_a_method_of_an_interface_gave() {
+    let before = "interface Row { n: number }
+interface Finder { find(rows: Row[]): Row }
+class First implements Finder { find(rows: Row[]): Row { return rows[0]!; } }
+class Last implements Finder { find(rows: Row[]): Row { return rows[rows.length - 1]!; } }
+class Made implements Finder { find(rows: Row[]): Row { return { n: rows.length }; } }
+function go(finder: Finder, todos: Row[]): void { finder.find(todos).n = 2; }
+";
+    let told = vec![(6, "find", vec!["rows"], true)];
+    for (second, want) in [("Last", told), ("Made", vec![])] {
+        let program = read_main(&format!(
+            "{before}go(new First(), [{{ n: 1 }}]);\ngo(new {second}(), [{{ n: 1 }}]);\n"
+        ));
+        assert_eq!(listed(&program), []);
+        let found: Vec<_> = (program.copy_changes.iter())
+            .map(|c| {
+                let params: Vec<_> = c.of_params.iter().map(|p| p.as_str()).collect();
+                (c.line, c.from.as_str(), params, c.by_interface)
+            })
+            .collect();
+        assert_eq!(found, want, "{second}");
+    }
+}
+
 /// Review of PR #249: a prompt names the first few values and functions and
 /// tells the number of the others, however many the program has.
 #[test]
