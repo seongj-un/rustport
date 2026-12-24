@@ -2290,11 +2290,12 @@ class Log {
 /// tells the number of the others, however many the program has.
 #[test]
 fn a_prompt_names_a_few_of_the_copies_it_changes() {
-    let hints = |text: &str| -> Vec<String> {
+    let hints_of = |id: &str, text: &str| -> Vec<String> {
         let skeleton = rustport::skeleton::generate(&read_main(text), "app");
-        let slot = skeleton.slots.iter().find(|s| s.id == "main_ts::go");
+        let slot = skeleton.slots.iter().find(|s| s.id == id);
         slot.unwrap().hints.clone()
     };
+    let hints = |text: &str| hints_of("main_ts::go", text);
     // `pick` gives one of `n` values.
     let pick = |n: usize| {
         let values: String = (0..n)
@@ -2313,11 +2314,15 @@ fn a_prompt_names_a_few_of_the_copies_it_changes() {
     assert!(six.contains(" or 1 more, as long as"), "{six}");
     assert!(six.contains("; the 1 more the same way), not in"), "{six}");
     // `go` changes what `n` functions give, from line `2 * n + 2` on.
-    let functions = |n: usize| {
+    let parts = |n: usize| {
         let gives: String = (0..n)
             .map(|i| format!("const v{i} = {{ n: 0 }};\nconst f{i} = () => v{i};\n"))
             .collect();
         let changes: String = (0..n).map(|i| format!("  f{i}().n = 1;\n")).collect();
+        (gives, changes)
+    };
+    let functions = |n: usize| {
+        let (gives, changes) = parts(n);
         format!("{gives}function go() {{\n{changes}}}\ngo();\n")
     };
     assert_eq!(hints(&functions(8)).len(), 8);
@@ -2336,6 +2341,22 @@ fn a_prompt_names_a_few_of_the_copies_it_changes() {
         assert!(told[7].starts_with("`f7` gives a copy here"), "{}", told[7]);
         assert_eq!(told[8], last);
     }
+    // All the statements at the top of a module are one slot.
+    let (gives, changes) = parts(9);
+    let told = hints_of(
+        "main_ts::module_init",
+        &format!("{gives}{changes}f0().n = 2;\n"),
+    );
+    assert_eq!(told.len(), 9, "{told:?}");
+    assert!(
+        told[0].starts_with("`f0` gives a copy here (lines 19, 28);"),
+        "{}",
+        told[0]
+    );
+    assert_eq!(
+        told[8],
+        "The same holds here for what 1 other function gives (line 27)."
+    );
 }
 
 /// Review of PR #249: what a constructor gives `name` is the name of the

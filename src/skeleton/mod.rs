@@ -1075,17 +1075,17 @@ impl Gen<'_> {
         )
     }
 
-    /// What the prompt says where the code at `span` of `file` changes
+    /// What the prompt says where the code at the lines `here` of `file` changes
     /// what a function gave it, a copy in Rust (issue #156). The code can
     /// reach what it names from any module: the thread-locals and all
     /// fields are `pub`, `#name` ones too, and the frontend counts such a
     /// change as one of the object, so the code has it as `&mut`. A long
     /// program may name many: past the first few only their number is told.
-    fn copy_hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+    fn copy_hints(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
         // One sentence for all the changes of what one function gives.
         let mut found: Vec<(&ir::CopyChange, Vec<u32>)> = Vec::new();
         for change in &self.program.copy_changes {
-            if change.file != file || !(span.line..=span.end_line).contains(&change.line) {
+            if change.file != file || !here(&change.line) {
                 continue;
             }
             let line = change.line;
@@ -1150,10 +1150,14 @@ impl Gen<'_> {
         sentences
     }
 
-    /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses, and the copies it changes.
-    fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
-        let here = |line: &u32| (span.line..=span.end_line).contains(line);
+    /// What the prompt says about the patterns the code at `spans` of
+    /// `file`, one slot's, makes or uses, and the copies it changes.
+    fn hints<'s>(&self, file: &str, spans: impl IntoIterator<Item = &'s ir::Span>) -> Vec<String> {
+        let spans: Vec<&ir::Span> = spans.into_iter().collect();
+        let here = |line: &u32| {
+            let mut spans = spans.iter();
+            spans.any(|s| (s.line..=s.end_line).contains(line))
+        };
         let calls: BTreeSet<&str> = self
             .program
             .modules
@@ -1181,7 +1185,7 @@ impl Gen<'_> {
                 )
             })
             .chain(folders)
-            .chain(self.copy_hints(file, span))
+            .chain(self.copy_hints(file, here))
             .collect()
     }
 
@@ -1419,7 +1423,7 @@ impl Gen<'_> {
                 writes_files: writes_files(&guard.source),
                 file_modes: Vec::new(),
                 regex_helper: self.regex_helper(&module.file, &guard.span),
-                hints: self.hints(&module.file, &guard.span),
+                hints: self.hints(&module.file, [&guard.span]),
                 ts_source: guard.source.clone(),
                 rule_body: None,
             });
@@ -1500,10 +1504,7 @@ impl Gen<'_> {
                 writes_files: self.writes_files(&source, &file_modes),
                 file_modes,
                 regex_helper: run.iter().any(|s| self.regex_helper(&module.file, &s.span)),
-                hints: run
-                    .iter()
-                    .flat_map(|s| self.hints(&module.file, &s.span))
-                    .collect(),
+                hints: self.hints(&module.file, run.iter().map(|s| &s.span)),
                 ts_source: source,
                 rule_body: None,
             });
@@ -1719,7 +1720,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
-            hints: self.hints(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, [&c.snippet.span]),
         });
     }
 
@@ -1749,7 +1750,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
-            hints: self.hints(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, [&c.snippet.span]),
         }
     }
 
@@ -2186,7 +2187,7 @@ impl Gen<'_> {
             writes_files: self.writes_files(&f.snippet.source, &f.file_modes),
             file_modes: f.file_modes.clone(),
             regex_helper: self.regex_helper(&module.file, &f.snippet.span),
-            hints: self.hints(&module.file, &f.snippet.span),
+            hints: self.hints(&module.file, [&f.snippet.span]),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }
