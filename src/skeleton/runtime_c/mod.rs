@@ -17,7 +17,7 @@
 #![allow(dead_code)]
 
 use std::cell::RefCell;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
 // ------------------------------------------------------------------- main
@@ -95,14 +95,29 @@ enum Inner {
     Closed,
 }
 
+impl Inner {
+    /// Another handle on the open file, which shares its position.
+    fn handle(&self) -> std::io::Result<std::fs::File> {
+        use std::os::fd::AsFd;
+        let fd = match self {
+            Inner::Stdin => std::io::stdin().as_fd().try_clone_to_owned(),
+            Inner::Stdout => std::io::stdout().as_fd().try_clone_to_owned(),
+            Inner::Stderr => std::io::stderr().as_fd().try_clone_to_owned(),
+            Inner::Reader(file) | Inner::Writer(file) => file.as_fd().try_clone_to_owned(),
+            Inner::Closed => Err(std::io::Error::from_raw_os_error(9)), // EBADF
+        };
+        fd.map(std::fs::File::from)
+    }
+}
+
 struct Stream {
     inner: Inner,
     /// Read side: bytes read ahead and not yet given out.
     ahead: Vec<u8>,
     at: usize,
     /// Read side: how many bytes of the input were given out (what was
-    /// put back is not): where glibc's 4096-byte blocks end
-    /// ([`stdin::getline`]).
+    /// put back is not), or after a move where in the file the stream is:
+    /// where glibc's 4096-byte blocks end ([`stdin::getline`]).
     given: usize,
     eof: bool,
     error: bool,
@@ -110,8 +125,11 @@ struct Stream {
     /// buffered, as glibc buffers them when they are not a terminal).
     out: Vec<u8>,
     /// glibc has made the stream's buffer: at its first write. Before
-    /// that, `fwrite` and `fputs` of 4096 bytes or more write at once.
+    /// that, `fwrite` and `fputs` of 4096 bytes or more write at once, and
+    /// after `fseek` again.
     buffered: bool,
+    /// Opened with `a`: whatever waits goes to the end of the file.
+    append: bool,
 }
 
 /// How a call adds bytes to a fully buffered stream, as glibc 2.39 does
@@ -160,6 +178,7 @@ impl File {
             error: false,
             out: Vec::new(),
             buffered: false,
+            append: false,
         })))
     }
 
@@ -306,6 +325,91 @@ impl File {
         s.given -= 1;
     }
 
+    /// `ungetc`: the next read gives `byte` first.
+    fn unget(&self, byte: u8) {
+        let mut s = self.0.borrow_mut();
+        if s.at == 0 {
+            s.ahead.insert(0, byte);
+        } else {
+            s.at -= 1;
+            let at = s.at;
+            s.ahead[at] = byte;
+        }
+        s.given = s.given.saturating_sub(1);
+        s.eof = false;
+    }
+
+    /// `fseek`: whether it moved. What waits is written out first; then the
+    /// file moves, and what was read ahead or put back is dropped. Without a
+    /// move the stream stays as it was.
+    fn seek_to(&self, offset: i64, whence: i32) -> bool {
+        if !(0..=2).contains(&whence) {
+            set_errno(EINVAL);
+            return false;
+        }
+        if !self.0.borrow().out.is_empty() && !self.write_out() {
+            return false;
+        }
+        let mut s = self.0.borrow_mut();
+        let unread = (s.ahead.len() - s.at) as i64;
+        let moved = s.inner.handle().and_then(|mut file| {
+            // A pipe fails here (`ESPIPE`), whatever the offset.
+            let here = file.stream_position()? as i64;
+            let from = match whence {
+                0 => 0,
+                1 => here - unread,
+                _ => {
+                    let about = file.metadata()?;
+                    if !about.is_file() {
+                        return file.seek(SeekFrom::End(offset));
+                    }
+                    about.len() as i64
+                }
+            };
+            let to = u64::try_from(from.wrapping_add(offset))
+                .map_err(|_| std::io::Error::from_raw_os_error(EINVAL))?;
+            file.seek(SeekFrom::Start(to))
+        });
+        match moved {
+            Ok(at) => {
+                s.ahead.clear();
+                s.at = 0;
+                s.given = at as usize;
+                s.eof = false;
+                s.buffered = false;
+                true
+            }
+            Err(e) => {
+                set_errno(errno_of(&e));
+                false
+            }
+        }
+    }
+
+    /// `ftell`: where the next byte is read or written.
+    fn tell(&self) -> i64 {
+        let s = self.0.borrow();
+        let here = s.inner.handle().and_then(|mut file| {
+            if s.append && !s.out.is_empty() {
+                file.seek(SeekFrom::End(0))
+            } else {
+                file.stream_position()
+            }
+        });
+        let at = here.map(|at| at as i64 - (s.ahead.len() - s.at) as i64 + s.out.len() as i64);
+        match at {
+            Ok(at) if at >= 0 => at,
+            Ok(_) => {
+                set_errno(EINVAL); // more put back than was read
+                -1
+            }
+            Err(e) => {
+                set_errno(errno_of(&e));
+                -1
+            }
+        }
+    }
+
     /// The next byte, left unread. An end of the input found here is not
     /// one the program has met ([`feof`]).
     fn peek(&self) -> Option<u8> {
@@ -400,8 +504,14 @@ pub fn rt_fopen_write(path: &[u8], mode: &[u8]) -> Option<File> {
         }
     };
     match options.open(path_of(path)) {
-        Ok(file) => {
+        Ok(mut file) => {
+            let append = mode[0] == b'a';
+            if append {
+                // Where glibc starts: `ftell` gives the size.
+                let _ = file.seek(SeekFrom::End(0));
+            }
             let f = File::new(Inner::Writer(file));
+            f.0.borrow_mut().append = append;
             OPEN.with(|open| open.borrow_mut().push(f.clone()));
             Some(f)
         }
@@ -1949,12 +2059,57 @@ pub fn tolower(c: i32) -> i32 {
     }
 }
 
-// ------------------------------------------------- scanf, getline on a FILE
+// ------------------------------- scanf, getline and the position of a FILE
 
+// `fseek`, `ftell`, `rewind` and `ungetc` move in the same buffer (issue
+// #318). Not said below: prompts have those lines, and stay as they were.
 /// `scanf`, `fscanf` and `getline`: they take their bytes from the same
 /// buffer as `fgets`, `getc` and `fread` of that `File`.
 pub mod stdin {
     use super::{EOF, File, In};
+
+    /// The start of the file, for [`fseek`].
+    pub const SEEK_SET: i32 = 0;
+
+    /// Where the stream is, for [`fseek`].
+    pub const SEEK_CUR: i32 = 1;
+
+    /// The end of the file, for [`fseek`].
+    pub const SEEK_END: i32 = 2;
+
+    /// `fseek(f, offset, whence)`, `fseeko`: 0, or -1 with `errno` set (a
+    /// position before the start of the file, a pipe), and then the stream
+    /// stays where it was. Past the end is no error. A move clears what
+    /// `feof` says and drops what `ungetc` put back. `fseek(f, 0, SEEK_END)`
+    /// is `c::stdin::fseek(&f, 0, c::stdin::SEEK_END)`.
+    pub fn fseek(f: &File, offset: i64, whence: i32) -> i32 {
+        if f.seek_to(offset, whence) { 0 } else { EOF }
+    }
+
+    /// `ftell(f)`, `ftello`: where the stream is, in bytes from the start of
+    /// the file, or -1 with `errno` set (a pipe).
+    pub fn ftell(f: &File) -> i64 {
+        f.tell()
+    }
+
+    /// `rewind(f)`: back to the start; clears what `feof` and `ferror` say.
+    pub fn rewind(f: &File) {
+        f.seek_to(0, SEEK_SET);
+        let mut s = f.0.borrow_mut();
+        s.eof = false;
+        s.error = false;
+    }
+
+    /// `ungetc(byte, f)`: the next read of `f` gives `byte` first; the file
+    /// does not change. Gives `byte` as an `unsigned char`, or `EOF` for
+    /// `EOF`, which changes nothing. Clears what `feof` says.
+    pub fn ungetc(byte: i32, f: &File) -> i32 {
+        if byte == EOF {
+            return EOF;
+        }
+        f.unget(byte as u8);
+        i32::from(byte as u8)
+    }
 
     /// `scanf(fmt, ...)`: how many values it stored, or `EOF` (-1) when the
     /// input ends before the first one. The C format unchanged, and one

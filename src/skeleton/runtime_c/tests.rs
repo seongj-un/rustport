@@ -445,6 +445,198 @@ fn getline_and_fscanf_fail_on_a_folder() {
     assert_eq!(n, 3);
 }
 
+/// The bytes `c_positions.c` writes into its file: lines of 37 bytes with
+/// short numbers, and bytes a `char` sees as `EOF`.
+fn position_text(len: usize) -> Vec<u8> {
+    let byte = |i: usize| match i {
+        _ if i % 37 == 36 => b'\n',
+        _ if i % 41 == 40 => 0xff,
+        _ if i % 5 == 4 => b' ',
+        _ => b'0' + (i % 10) as u8,
+    };
+    (0..len).map(byte).collect()
+}
+
+/// The hash `c_positions.c` prints instead of the bytes.
+fn position_hash(bytes: &[u8]) -> u32 {
+    let mix = |h: u32, b: &u8| (h ^ u32::from(*b)).wrapping_mul(16_777_619);
+    bytes.iter().fold(2_166_136_261, mix)
+}
+
+/// Issue #318: `fseek`, `ftell`, `rewind` and `ungetc` among the other calls
+/// on a file give what the C library of this machine gives: 600 random
+/// cases of 16 calls, made here on the runtime and by `c_positions.c`, built
+/// with `cc`. The numbers are the same in every run.
+#[test]
+fn positions_match_the_c_library() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ours");
+    let name = path.to_str().unwrap().as_bytes();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut roll = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n) as i64
+    };
+    let mut script = String::new();
+    // What each call gave, and where in the script its case starts.
+    let mut ours: Vec<(usize, String)> = Vec::new();
+    for _ in 0..600 {
+        let start = script.len();
+        let size = [0, 1, 40, 4095, 4096, 4100, 9000][roll(7) as usize];
+        let mode = ["r", "r", "w", "a"][roll(4) as usize];
+        script += &format!("o {size} 0 {mode}\n");
+        std::fs::write(&path, position_text(size)).unwrap();
+        let (f, calls) = if mode == "r" {
+            (c::fopen(name, b"r").unwrap(), "sssttwggllrrniuuue")
+        } else {
+            let f = c::rt_fopen_write(name, mode.as_bytes()).unwrap();
+            (f, "sssttwccbbbfzzze")
+        };
+        let (mut line, mut cap) = (Vec::new(), 0);
+        for _ in 0..16 {
+            let call = char::from(calls.as_bytes()[roll(calls.len() as u64) as usize]);
+            let some = [1, 5, 60, 4095, 4096, 4097, 5000][roll(7) as usize];
+            let (a, b) = match call {
+                's' => match roll(8) {
+                    0..=2 => (roll(12000) - 200, 0),
+                    3 | 4 => (roll(400) - 200, 1),
+                    5 => (roll(9000) - 4500, 1),
+                    6 => (200 - roll(9000), 2),
+                    // 3 is none of the three.
+                    _ => (0, roll(4)),
+                },
+                'l' => (some + 1, 0),
+                'r' => (some, 0),
+                'u' if roll(6) == 0 => (i64::from(c::EOF), 0),
+                'u' if roll(2) == 0 => (48 + roll(10), 0),
+                'u' => (1 + roll(255), 0),
+                'c' | 'b' => (some, 65 + roll(26)),
+                _ => (0, 0),
+            };
+            // C does not say where a stream is before its first byte.
+            if call == 'u' && c::stdin::ftell(&f) < 1 {
+                continue;
+            }
+            script += &format!("{call} {a} {b}\n");
+            c::set_errno(0);
+            let (got, seen) = match call {
+                'g' => (i64::from(c::getc(&f)), 0),
+                'l' => c::fgets(a as usize, &f)
+                    .map_or((-1, 0), |text| (text.len() as i64, position_hash(&text))),
+                'r' => {
+                    let text = c::fread(a as usize, &f);
+                    (text.len() as i64, position_hash(&text))
+                }
+                'n' => match c::stdin::getline(&mut line, &mut cap, &f) {
+                    n if n > 0 => (n as i64, position_hash(&line)),
+                    n => (n as i64, 0),
+                },
+                'i' => {
+                    let mut n = 0;
+                    let got = c::stdin::fscanf(&f, b"%d", &mut [c::In::I32(&mut n)]);
+                    (i64::from(got), n as u32)
+                }
+                's' => (i64::from(c::stdin::fseek(&f, a, b as i32)), 0),
+                't' => (c::stdin::ftell(&f), 0),
+                'w' => {
+                    c::stdin::rewind(&f);
+                    (0, 0)
+                }
+                'u' => (i64::from(c::stdin::ungetc(a as i32, &f)), 0),
+                'e' => (i64::from(c::feof(&f)) + 2 * i64::from(c::ferror(&f)), 0),
+                'c' => {
+                    let put = (0..a).map(|_| c::fputc(b as i32, &f)).last();
+                    (i64::from(put.unwrap()), 0)
+                }
+                'b' => (c::fwrite(&vec![b as u8; a as usize], &f) as i64, 0),
+                'f' => (i64::from(c::fflush(&f)), 0),
+                _ => (std::fs::metadata(&path).unwrap().len() as i64, 0),
+            };
+            ours.push((start, format!("{call} {got} {seen} {}", c::errno())));
+        }
+        let closed = c::fclose(f);
+        let all = std::fs::read(&path).unwrap();
+        let end = format!("end {closed} {} {}", all.len(), position_hash(&all));
+        ours.push((start, end));
+    }
+
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("script"), &script).unwrap();
+    std::fs::write(at("positions.c"), include_str!("c_positions.c")).unwrap();
+    let built = Command::new("cc")
+        .args(["-O2", "-o"])
+        .args([at("positions"), at("positions.c")])
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "{errors}");
+    let run = Command::new(at("positions"))
+        .args([at("theirs"), at("script")])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{:?}", run.status);
+    let theirs = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(theirs.lines().count(), ours.len());
+    let mut before = Vec::new();
+    for ((start, ours), theirs) in ours.iter().zip(theirs.lines()) {
+        let case: Vec<&str> = script[*start..].lines().take(17).collect();
+        assert_eq!(ours, theirs, "after {before:?} of the case {case:?}");
+        before.push(theirs);
+        if theirs.starts_with("end") {
+            before.clear();
+        }
+    }
+}
+
+/// Issue #318: the size of a file by its end, positions the file does not
+/// have, and a pipe, which has none.
+#[test]
+fn a_move_that_fails_leaves_the_stream_where_it_was() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "one 1\ntwo\n").unwrap();
+    let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+    assert_eq!(c::fgets(100, &f).unwrap(), b"one 1\n");
+    assert_eq!(c::stdin::ftell(&f), 6);
+    assert_eq!(c::stdin::fseek(&f, 0, c::stdin::SEEK_END), 0);
+    assert_eq!((c::stdin::ftell(&f), c::feof(&f)), (10, false));
+    assert_eq!((c::getc(&f), c::feof(&f)), (c::EOF, true));
+    for (offset, whence) in [
+        (-1, c::stdin::SEEK_SET),
+        (-11, c::stdin::SEEK_CUR),
+        (-11, c::stdin::SEEK_END),
+        (0, 3),
+    ] {
+        c::set_errno(0);
+        assert_eq!(c::stdin::fseek(&f, offset, whence), -1, "{offset} {whence}");
+        assert_eq!(c::errno(), c::EINVAL, "{offset} {whence}");
+        assert_eq!((c::stdin::ftell(&f), c::feof(&f)), (10, true));
+    }
+    c::stdin::rewind(&f);
+    assert_eq!((c::stdin::ftell(&f), c::feof(&f)), (0, false));
+    assert_eq!(c::fread(100, &f), b"one 1\ntwo\n");
+
+    let (read, mut write) = std::io::pipe().unwrap();
+    let pipe = format!("/proc/self/fd/{}", read.as_raw_fd());
+    let f = c::fopen(pipe.as_bytes(), b"r").unwrap();
+    write.write_all(b"ab").unwrap();
+    drop(write);
+    assert_eq!(c::getc(&f), i32::from(b'a'));
+    c::set_errno(0);
+    assert_eq!(c::stdin::fseek(&f, 0, c::stdin::SEEK_SET), -1);
+    assert_eq!(c::strerror(c::errno()), b"Illegal seek");
+    assert_eq!(c::stdin::ftell(&f), -1);
+    assert_eq!(c::stdin::ungetc(i32::from(b'x'), &f), i32::from(b'x'));
+    assert_eq!((c::fread(100, &f), c::feof(&f)), (b"xb".to_vec(), true));
+    c::stdin::rewind(&f);
+    assert!(!c::feof(&f));
+}
+
 /// `rand` gives glibc's numbers for a seed, and those of seed 1 without
 /// `srand` (issue #184). Each test has its own thread, so its own state.
 #[test]
