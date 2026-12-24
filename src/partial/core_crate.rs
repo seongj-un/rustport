@@ -144,7 +144,7 @@ fn source(item: &Item) -> &str {
 /// What of an item of the core can read a constant: its source, or for a
 /// function of a Python file the source without the type hints of its
 /// signature ([`python::without_hints`]), which is how a fill reads a
-/// function for the values it asks for (`fill::unread_values`). To the
+/// function for the values it asks for (`fill::unreached`). To the
 /// Python frontend `UserId = NewType("UserId", int)` and `Names =
 /// Sequence[str]` are constants. A function that names one of another
 /// module only in a hint would bring that module into the core, and the
@@ -299,7 +299,7 @@ fn constants_read<'a>(
 /// The module of such a constant stays as well, with its constants and
 /// types and none of its functions, so the constant is a value of the
 /// core like one of the function's own module: shown, asked for when it
-/// is read (`fill::unread_values`) and compiled.
+/// is read (`fill::unreached`) and compiled.
 ///
 /// A value that another module imports is asked for whatever reads it
 /// (a core whose `use` names a value nobody wrote does not compile). So
@@ -730,7 +730,7 @@ mod tests {
         let cut = prune_with_constants(&program, &keep, &none, &none);
         assert_eq!(files(&cut), ["consts.py", "calc.py"]);
         // The module stays with its constants; which of them the model is
-        // asked for is `fill::unread_values`' to say.
+        // asked for is `fill::unreached`' to say.
         assert_eq!(
             items(&cut, "consts.py"),
             ["RATES", "STEP", "UNUSED", "TABLE"]
@@ -911,7 +911,7 @@ mod tests {
     /// function that names one of another module only in the hints of its
     /// signature reads none of it: its module does not come for that, and
     /// beside a constant that is read it is not imported, which is what
-    /// has a value asked for (`fill::unread_values`).
+    /// has a value asked for (`fill::unreached`).
     #[test]
     fn a_constant_only_the_hints_of_a_signature_name_is_not_read() {
         let kinds = module(

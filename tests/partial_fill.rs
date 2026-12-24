@@ -977,6 +977,83 @@ impl EmptyName {
     );
 }
 
+/// A record class in a chosen Python file (one the test adds to a copy of
+/// dupfind's `textcore.py`) whose constructor the rules leave to the
+/// model, because a default is no literal, and that no function of the
+/// core builds: the constructor is not asked for. Asked for, it stayed
+/// without a body after the answer here (the functions alone), and a core
+/// with a body missing is not accepted (second re-review of PR #179). The
+/// request names it in a sentence and shows nothing of the class; the
+/// note on the screen and the report name it too.
+#[test]
+fn the_constructor_of_a_record_class_the_core_does_not_build_is_not_asked_for() {
+    let _serial = serial();
+    const CLASS: &str = "\
+from dataclasses import dataclass
+
+
+@dataclass
+class Tally:
+    name: str
+    weight: int = 2 * 3
+";
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let file = project.join("src/textcore.py");
+    let original = fs::read_to_string(&file).unwrap();
+    write(&file, &format!("{original}\n\n{CLASS}"));
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        vec![Ok(block(&dupfind_answer()))],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_one_request_was_enough(
+        &run,
+        "python",
+        &[
+            "textcore::normalize",
+            "textcore::edit_distance",
+            "textcore::near_pairs",
+            "textcore::group_pairs",
+        ],
+        "faster",
+    );
+    let prompt = &run.requests[0].prompt;
+    assert!(
+        prompt.contains(
+            "Not written in this conversion, because no function of the core makes a value of their class: `textcore::Tally::new`. Do not write them and do not call them.\n\n"
+        ),
+        "{prompt}"
+    );
+    for hidden in ["weight: int = 2 * 3", "method of `Tally`"] {
+        assert!(!prompt.contains(hidden), "{hidden}:\n{prompt}");
+    }
+
+    let report = run.report();
+    let mut not_asked: Vec<&str> = report["not_asked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    not_asked.sort_unstable();
+    assert_eq!(not_asked, ["textcore::Tally::new", "textcore::normalized"]);
+    let notes = report["notes"].as_array().unwrap();
+    assert!(
+        notes.contains(&serde_json::json!(
+            "core의 어떤 함수도 만들지 않는 클래스의 생성자 1개는 모델에 묻지 않습니다(core에는 뼈대대로 남습니다): textcore::Tally::new"
+        )),
+        "{notes:?}"
+    );
+    // The class is in the core as the rules wrote it.
+    let core = run.file("core/src/textcore.rs");
+    assert!(core.contains("pub struct Tally {"), "{core}");
+}
+
 /// The feedback: a core whose `edit_distance` is wrong compiles, the
 /// comparison finds the differences, and the next request shows them
 /// (counts and calls, no times). The corrected function is accepted.

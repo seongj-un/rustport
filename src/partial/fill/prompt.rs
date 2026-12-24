@@ -75,8 +75,9 @@ pub struct Shown<'a> {
     /// The classes the core holds whole, shown in place of their members
     /// alone.
     pub classes: &'a [ClassSource],
-    /// The module values the model is not asked for, because no function
-    /// of the core reads them.
+    /// What the model is not asked for: the module values no function of
+    /// the core reads, and the constructors of the record classes none
+    /// builds.
     pub left_out: &'a [&'a Slot],
 }
 
@@ -174,11 +175,12 @@ fn push_block(out: &mut String, fence: &str, text: &str) {
     let _ = write!(out, "{ticks}\n\n");
 }
 
-/// The module values the model is not asked for (`left_out`), in one
-/// sentence after the crate's outline. The outline is the skeleton's own
-/// and still lists them; without the sentence a model would write them or
-/// call them, and the core has them as the skeleton left them (a
-/// `todo!()` body under a signature of the rules, nothing without one).
+/// What the model is not asked for (`left_out`), after the crate's
+/// outline: the module values in one sentence, then the constructors in
+/// one. The outline is the skeleton's own and still lists them; without
+/// the sentence a model would write them or call them, and the core has
+/// them as the skeleton left them (a `todo!()` body under a signature of
+/// the rules, nothing without one).
 ///
 /// A value that is left out although the original of a function of the
 /// core (`slots`) names it is named in the hints of a Python signature
@@ -186,38 +188,56 @@ fn push_block(out: &mut String, fence: &str, text: &str) {
 /// type (`UserId = NewType("UserId", int)`). Its original is shown as
 /// well: the model may have to write that signature, and the name alone
 /// does not say what the type is.
+///
+/// A constructor is left out when nothing of the core builds its class
+/// (`unreached` in the parent module). The outline shows the class's
+/// struct, which is all a function that only reads such a value needs.
 fn push_left_out(out: &mut String, lang: &str, fence: &str, slots: &[Slot], left_out: &[&Slot]) {
-    if left_out.is_empty() {
-        return;
-    }
-    let names: Vec<String> = left_out
+    let (values, constructors): (Vec<&Slot>, Vec<&Slot>) = left_out
         .iter()
-        .map(|slot| format!("`{}` ({lang} `{}`)", slot.id, slot.ts_name))
-        .collect();
-    let _ = write!(
-        out,
-        "Not part of this conversion, because no function of the core reads them: {}. Do not write them and do not use them.\n\n",
-        names.join(", ")
-    );
-    let named = |value: &Slot| {
-        let name = super::original_name(value);
-        slots
+        .copied()
+        .partition(|slot| super::is_value(slot));
+    if !values.is_empty() {
+        let names: Vec<String> = values
             .iter()
-            .any(|slot| !super::is_value(slot) && super::has_name(&slot.ts_source, name))
-    };
-    let mut types = String::new();
-    for value in left_out.iter().filter(|value| named(value)) {
-        let text = value.ts_source.trim_end();
-        if !text.trim().is_empty() {
-            types.push_str(text);
-            types.push('\n');
+            .map(|slot| format!("`{}` ({lang} `{}`)", slot.id, slot.ts_name))
+            .collect();
+        let _ = write!(
+            out,
+            "Not part of this conversion, because no function of the core reads them: {}. Do not write them and do not use them.\n\n",
+            names.join(", ")
+        );
+        let named = |value: &Slot| {
+            let name = super::original_name(value);
+            slots
+                .iter()
+                .any(|slot| !super::is_value(slot) && super::has_name(&slot.ts_source, name))
+        };
+        let mut types = String::new();
+        for value in values.iter().filter(|value| named(value)) {
+            let text = value.ts_source.trim_end();
+            if !text.trim().is_empty() {
+                types.push_str(text);
+                types.push('\n');
+            }
+        }
+        if !types.is_empty() {
+            out.push_str(
+                "The type hints of the original still name some of them. This is how the original defines those names:\n\n",
+            );
+            push_block(out, fence, &types);
         }
     }
-    if !types.is_empty() {
-        out.push_str(
-            "The type hints of the original still name some of them. This is how the original defines those names:\n\n",
+    if !constructors.is_empty() {
+        let names: Vec<String> = constructors
+            .iter()
+            .map(|slot| format!("`{}`", slot.id))
+            .collect();
+        let _ = write!(
+            out,
+            "Not written in this conversion, because no function of the core makes a value of their class: {}. Do not write them and do not call them.\n\n",
+            names.join(", ")
         );
-        push_block(out, fence, &types);
     }
 }
 
@@ -785,6 +805,41 @@ mod tests {
         assert_eq!(
             out,
             "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`), `textcore::table` (Python `TABLE`). Do not write them and do not use them.\n\n"
+        );
+    }
+
+    /// A constructor that is left out is no value: it gets a sentence of
+    /// its own, after what is said of the values, and its original (the
+    /// class) is not shown.
+    #[test]
+    fn the_constructors_that_are_not_asked_for_are_named_after_the_values() {
+        let cache = value("textcore::normalized", "_NORMALIZED");
+        let mut tally = slot(
+            "textcore.py",
+            Some("Tally"),
+            "new",
+            "class Tally:\n    name: str\n    weight: int = 2 * 3\n",
+        );
+        tally.id = "textcore::Tally::new".to_string();
+        tally.module = "textcore".to_string();
+        tally.ts_name = "constructor".to_string();
+        tally.kind = SlotKind::Constructor;
+        let mut pair = tally.clone();
+        pair.id = "textcore::Pair::new".to_string();
+        pair.owner = Some("Pair".to_string());
+
+        let mut out = String::new();
+        push_left_out(&mut out, "Python", "python", &[], &[&tally]);
+        assert_eq!(
+            out,
+            "Not written in this conversion, because no function of the core makes a value of their class: `textcore::Tally::new`. Do not write them and do not call them.\n\n"
+        );
+        // In whatever order they come, the values first.
+        out.clear();
+        push_left_out(&mut out, "Python", "python", &[], &[&tally, &cache, &pair]);
+        assert_eq!(
+            out,
+            "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`). Do not write them and do not use them.\n\nNot written in this conversion, because no function of the core makes a value of their class: `textcore::Tally::new`, `textcore::Pair::new`. Do not write them and do not call them.\n\n"
         );
     }
 
