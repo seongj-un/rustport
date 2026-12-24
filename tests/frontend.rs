@@ -2215,6 +2215,58 @@ function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
     }
 }
 
+/// Review of PR #249: a prompt names the first few values and functions and
+/// tells the number of the others, however many the program has.
+#[test]
+fn a_prompt_names_a_few_of_the_copies_it_changes() {
+    let hints = |text: &str| -> Vec<String> {
+        let skeleton = rustport::skeleton::generate(&read_main(text), "app");
+        let slot = skeleton.slots.iter().find(|s| s.id == "main_ts::go");
+        slot.unwrap().hints.clone()
+    };
+    // `pick` gives one of `n` values.
+    let pick = |n: usize| {
+        let values: String = (0..n)
+            .map(|i| format!("const v{i} = {{ n: 0 }};\n"))
+            .collect();
+        let either: String = (1..n).map(|i| format!("i === {i} ? v{i} : ")).collect();
+        format!(
+            "{values}const pick = (i: number) => {either}v0;\nfunction go() {{\n  pick(1).n = 1;\n}}\ngo();\n"
+        )
+    };
+    let five = hints(&pick(5)).remove(0);
+    assert!(!five.contains("more"), "{five}");
+    assert_eq!(five.matches("with_borrow_mut").count(), 5, "{five}");
+    let six = hints(&pick(6)).remove(0);
+    assert_eq!(six.matches("with_borrow_mut").count(), 5, "{six}");
+    assert!(six.contains(" or 1 more. Change it"), "{six}");
+    assert!(six.contains("; the 1 more the same way), not in"), "{six}");
+    // `go` changes what `n` functions give, from line `2 * n + 2` on.
+    let functions = |n: usize| {
+        let gives: String = (0..n)
+            .map(|i| format!("const v{i} = {{ n: 0 }};\nconst f{i} = () => v{i};\n"))
+            .collect();
+        let changes: String = (0..n).map(|i| format!("  f{i}().n = 1;\n")).collect();
+        format!("{gives}function go() {{\n{changes}}}\ngo();\n")
+    };
+    assert_eq!(hints(&functions(8)).len(), 8);
+    for (n, last) in [
+        (
+            9,
+            "The same holds here for what 1 other function gives (line 28).",
+        ),
+        (
+            11,
+            "The same holds here for what 3 other functions give (lines 32, 33, 34).",
+        ),
+    ] {
+        let told = hints(&functions(n));
+        assert_eq!(told.len(), 9);
+        assert!(told[7].starts_with("`f7` gives a copy here"), "{}", told[7]);
+        assert_eq!(told[8], last);
+    }
+}
+
 /// Review of PR #249: what a constructor gives `name` is the name of the
 /// classes that extend its class without a constructor.
 #[test]
