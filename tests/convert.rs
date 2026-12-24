@@ -712,6 +712,14 @@ fn every_fixture_skeleton_passes_cargo_check() {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
     assert!(!main.contains("fn floor"), "{main}");
+    let order = fs::read_to_string(out.join("order.rs")).unwrap();
+    for expect in [
+        "pub static DECK_STATE: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(deck());",
+        "pub fn swap(xs: &mut Vec<f64>, i: f64, j: f64) {",
+        "pub fn init_value_of_code() -> f64 {",
+    ] {
+        assert!(order.contains(expect), "{expect}\n{order}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();

@@ -1368,6 +1368,51 @@ console.log(names, sorted, copy, made);
     }
 }
 
+/// Review of PR #215: a function the code does not name (held by a
+/// parameter or a local name, passed on as a value) is held by a constant.
+/// One that prints is computed in order, so what runs a function of it is
+/// too, once; a value that runs none, or none such, is not.
+#[test]
+fn values_a_given_function_computes_are_computed_in_order() {
+    let program = read_main(
+        r#"const handlers: Record<string, () => number> = { list: () => { console.log("list"); return 2; } };
+function dispatch(table: Record<string, () => number>, name: string): number {
+  const handler = table[name];
+  return handler === undefined ? 1 : handler();
+}
+const code = dispatch(handlers, "list");
+const steps = [{ run: () => { console.log("run"); return 1; } }];
+const ran = steps.map((step) => step.run());
+const printer = { print: (n: number) => { console.log(n); return n; } };
+const { print } = printer;
+const passed = [1].map(printer.print);
+const taken = [1].map(print);
+let hits = 0;
+const hooks = { hit: (n: number) => { hits += n; return hits; } };
+const hit = [1].map(hooks.hit);
+const after = code + 1;
+const pure = { twice: (n: number) => n * 2 };
+const doubled = [1].map(pure.twice);
+const order = ["b", "a"].sort((a, b) => (a < b ? -1 : 1));
+function digits(text: string): number[] { return text.split("").map(Number); }
+const split = digits(String(code));
+const shown = ["a"].forEach(console.log);
+"#,
+    );
+    let in_order: Vec<String> = constants(&program)
+        .into_iter()
+        .filter(|(.., in_order)| *in_order)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(
+        in_order,
+        [
+            "handlers", "code", "steps", "ran", "printer", "passed", "taken", "hooks", "hit",
+            "shown"
+        ]
+    );
+}
+
 /// Review of PR #215: the files a destructuring's first value and defaults
 /// write are recorded with its names, whose value one function computes.
 #[test]

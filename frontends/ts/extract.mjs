@@ -1129,8 +1129,8 @@ function rootName(e) {
 /** Whether a call or `new` that runs no unit does nothing but give a value
  * (issue #155): the language's own functions but `Math.random`, a project
  * class with nothing to run, and a function held by a parameter or a local
- * name (its code was read where it was written). Anything else (`console`,
- * `process`, `node:fs`) may read or change what is outside the program. */
+ * name (`runsGiven` tells of those). Anything else (`console`, `process`,
+ * `node:fs`) may read or change what is outside the program. */
 function onlyGivesValue(call) {
   const callee = bare(call.expression);
   if (ts.isNewExpression(call)) {
@@ -1138,14 +1138,33 @@ function onlyGivesValue(call) {
     if (cls && ts.isClassDeclaration(cls) && isProjectFile(cls.getSourceFile())) return true;
   }
   if (callee.kind === ts.SyntaxKind.SuperKeyword) return true;
+  // `xs.forEach(console.log)`
+  if ((call.arguments ?? []).some((a) => ts.isPropertyAccessExpression(a) && isGlobalName(a.expression, "console"))) return false;
   const made = checker.getResolvedSignature(call)?.declaration;
   if (made === undefined) return false;
   if (isLibFile(made.getSourceFile())) {
     return !(ts.isPropertyAccessExpression(callee) && callee.name.text === "random" && isGlobalName(callee.expression, "Math"));
   }
+  return callsLocalName(callee);
+}
+
+/** Whether `callee` starts at a parameter or a local name of a function. */
+function callsLocalName(callee) {
   const root = rootName(callee);
   const decl = root && declarationOf(namedSymbol(root));
   return decl !== undefined && isProjectFile(decl.getSourceFile()) && ts.findAncestor(decl, ts.isFunctionLike) !== undefined;
+}
+
+/** Whether a call that runs no unit runs a function that was written
+ * elsewhere, which the call does not name: one held by a parameter or a
+ * local name (`h()` of `const h = table[name]`), or one passed on as a value
+ * (`xs.map(printer.print)`). */
+function runsGiven(call) {
+  // `text.split(..)` and `xs.map(Number)` run the language's own.
+  const isOwn = (signature) => !isLibFile(signature?.declaration?.getSourceFile());
+  const isFunction = (e) => checker.getNonNullableType(checker.getTypeAtLocation(e)).getCallSignatures().some(isOwn);
+  return (callsLocalName(bare(call.expression)) && isOwn(checker.getResolvedSignature(call)))
+    || (call.arguments ?? []).some((a) => !ts.isArrowFunction(a) && !ts.isFunctionExpression(a) && !ts.isSpreadElement(a) && isFunction(a));
 }
 
 /** What `node` assigns to: `x` of `x = 1`, `x += 1`, `x++` and `for (x of
@@ -1208,8 +1227,9 @@ function scanUnit(body, params) {
     paramCallees: new Map(), constsMutated: new Set(), constCallees: new Map(), argUses: [],
     calls: new Set(), localTime: [],
     // For what depends on when it runs (issue #155): something read or
-    // changed outside the program, and the module variables it names.
-    effects: false, reads: new Set(),
+    // changed outside the program, the module variables it names, and
+    // whether it runs a function it does not name (`runsGiven`).
+    effects: false, reads: new Set(), given: false,
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1310,7 +1330,10 @@ function scanUnit(body, params) {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) facts.calls.add(decl);
-      else if (!onlyGivesValue(node)) facts.effects = true;
+      else {
+        if (!onlyGivesValue(node)) facts.effects = true;
+        if (runsGiven(node)) facts.given = true;
+      }
       const local = localTimeUse(node);
       if (local !== undefined) {
         facts.localTime.push({ node, name: local });
@@ -2826,11 +2849,33 @@ for (const [decl, unit] of units) {
     callersOf.get(callee).push(decl);
   }
 }
-const timedUnits = new Set([...units].filter(([, unit]) => timed(unit.facts)).map(([decl]) => decl));
-for (const decl of timedUnits) for (const caller of callersOf.get(decl) ?? []) timedUnits.add(caller);
-for (const { code, items } of constValues) {
-  const facts = scanUnit(code, []);
-  if (timed(facts) || [...facts.calls].some((decl) => timedUnits.has(decl))) for (const item of items) item.in_order = true;
+/** The units with `is` true of their facts, and those that reach one. */
+function reaching(is) {
+  const found = new Set([...units].filter(([, unit]) => is(unit.facts)).map(([decl]) => decl));
+  for (const decl of found) for (const caller of callersOf.get(decl) ?? []) found.add(caller);
+  return found;
+}
+const calls = (facts, found) => [...facts.calls].some((decl) => found.has(decl));
+const timedUnits = reaching(timed);
+const givenUnits = reaching((facts) => facts.given);
+// A function the code does not name (`dispatch(handlers, "list")`) is held
+// by a constant, and one holding a function that prints is computed in
+// order itself. So a value that runs such a function and reads a constant
+// `tied` to one computed in order (it is one, or its first value reads one)
+// is computed in order too.
+const tied = new Set();
+let left = constValues.map((value) => ({ ...value, facts: scanUnit(value.code, []) }));
+for (let before = -1; before !== left.length;) {
+  before = left.length;
+  const reads = (facts) => [...facts.reads].some((decl) => tied.has(decl));
+  const readers = reaching(reads);
+  left = left.filter(({ facts, items, names }) => {
+    const own = timed(facts) || calls(facts, timedUnits);
+    if (!own && !reads(facts) && !calls(facts, readers)) return true;
+    if (own || facts.given || calls(facts, givenUnits)) for (const item of items) item.in_order = true;
+    for (const { decl } of names) tied.add(decl);
+    return false;
+  });
 }
 
 // Local time where the entry point can reach it stops the conversion

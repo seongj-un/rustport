@@ -1,6 +1,7 @@
 // Issue #155: `let` and destructuring at the top of a module, and first
 // values that must be computed once, at their place.
 import { count, total } from "./counter.ts";
+import { code, cut, deck } from "./order.ts";
 
 interface Point {
   x: number;
@@ -54,3 +55,5 @@ unset = `set ${count(2)}`;
 count(3);
 show();
 console.log(total);
+cut();
+console.log(deck.join(" "), code, code);
