@@ -663,6 +663,23 @@ fn every_fixture_skeleton_passes_cargo_check() {
             assert!(code.contains(expect), "{expect}\n{code}");
         }
     }
+    // Issue #220: an unnamed type declares the type parameters it uses, and
+    // every place that names it hands them on.
+    let code = fs::read_to_string(dir.path().join("generic-unnamed/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct BaseSub<T> {\n    pub t: Option<Box<Base<T>>>,\n}",
+        "pub struct PageMeta<T> {\n    pub first: T,\n    pub total: f64,\n}",
+        "    pub entries: IndexMap<String, StoreEntriesValue<T>>,",
+        "        to: StepGoTo<T>,",
+        "    pub state: CellState<T>,",
+        "    pub pair: TrioPair<W, K>,",
+        "    pub on: Rc<dyn Fn(&HookOnArg<T>) -> HookOnResult>,",
+        "pub struct PlainAt {\n    pub line: f64,\n}",
+        "    pub last: Option<ShelfLast<T>>,",
+        "    pub fn put(&mut self, entry: &PutEntry<T>) -> String {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // A const and a type, a function and an interface of one name (issue
     // #144): both come with an import, `import type` brings the type
     // only, and the interface is one struct wherever it is used.
