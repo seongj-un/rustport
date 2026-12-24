@@ -853,6 +853,15 @@ function hands(n: number): Promise<number> { return f(n); }
             "import { createInterface } from \"node:readline\";\nasync function g() {\n  const lines = createInterface({ input: process.stdin });\n  for await (const line of lines) console.log(line);\n}\ng();\n",
             vec![(6, "for await over the lines of readline")],
         ),
+        // Without `@types/node` nothing tells that these give a promise.
+        (
+            "import { promises as fs } from \"node:fs\";\nimport { writeFile } from \"node:fs/promises\";\nwriteFile(\"a.txt\", \"x\");\nfs.mkdir(\"d\");\nhands(1);\nf(1);\n",
+            vec![
+                (5, "a call that nothing waits for"),
+                (6, "a call that nothing waits for"),
+                (7, "a call that nothing waits for"),
+            ],
+        ),
     ] {
         let program = read_main(&format!("{base}{text}"));
         let mut others: Vec<(u32, &str)> = program

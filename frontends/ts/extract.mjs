@@ -958,7 +958,7 @@ function localTimeUse(node) {
 const ASYNC_OUTSIDE_V1 = "asynchronous code outside the v1 range";
 const PROMISE_METHODS = new Set(["then", "catch", "finally"]);
 /** Without one of these words nothing is asked of the checker. */
-const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|then)\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
+const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|promises|then)\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
 
 /** Whether `type` is a `Promise`, or may be one. */
 function isPromise(type) {
@@ -993,7 +993,16 @@ function asyncUse(node) {
     if (PROMISE_METHODS.has(callee.name.text) && isPromise(checker.getTypeAtLocation(callee.expression))) return handledPromise(node, callee);
   }
   if ((node.arguments ?? []).some((a) => !ts.isSpreadElement(a) && givesPromise(a))) return "a callback that gives a promise";
-  return isPromise(checker.getTypeAtLocation(node)) ? unawaited(node) : undefined;
+  return isPromise(checker.getTypeAtLocation(node)) || isPromised(callee) ? unawaited(node) : undefined;
+}
+
+/** Whether `callee` is of `fs/promises` or of `promises` of `fs`: a project
+ * without `@types/node` does not know that it gives a promise. */
+function isPromised(callee) {
+  if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "promises" || isPromised(bare(callee.expression));
+  const decl = ts.isIdentifier(callee) ? declarationOf(checker.getSymbolAtLocation(callee)) : undefined;
+  const from = decl && ts.findAncestor(decl, ts.isImportDeclaration);
+  return from !== undefined && (from.moduleSpecifier.text.endsWith("/promises") || (ts.isImportSpecifier(decl) && (decl.propertyName ?? decl.name).text === "promises"));
 }
 
 /** Whether `e` is an interface of `node:readline`, or the name of one. */
