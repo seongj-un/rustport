@@ -1607,7 +1607,7 @@ impl Builder<'_> {
             let tag = clang::name(node).map(|tag| format!("enum {tag}"));
             self.enum_types.insert(
                 tag.unwrap_or_else(|| name.to_string()),
-                types.and_then(|(int, _)| ctype::builtin_int(int)),
+                types.and_then(|types| ctype::builtin_int(types.int)),
             );
         }
         // Without its types the enum is the model's, which the notes say
@@ -1619,7 +1619,7 @@ impl Builder<'_> {
             },
         };
         let small = members.iter().find(|(_, value)| fits_int(*value));
-        if let (Some((small, _)), Some((_, constant))) = (small, types)
+        if let (Some((small, _)), Some(EnumIntTypes { constant, .. })) = (small, types)
             && constant != "int"
             && node.get("fixedUnderlyingType").is_none()
         {
@@ -1670,7 +1670,7 @@ impl Builder<'_> {
                 name: item,
                 exported,
                 type_params: Vec::new(),
-                ty: ty(types.map(|(int, _)| int)),
+                ty: ty(types.map(|types| types.int)),
                 snippet: self.snippet(file, node),
                 defined: false,
                 methods: Vec::new(),
@@ -1680,7 +1680,7 @@ impl Builder<'_> {
             out.push(Item::Const(crate::ir::Const {
                 name: clang::name(member).unwrap_or("").to_string(),
                 exported: file.ends_with(".h"),
-                ty: ty(types.map(|(_, constant)| constant)),
+                ty: ty(types.map(|types| types.constant)),
                 literal: types.and_then(|_| int_value(value)),
                 mutated: false,
                 snippet: self.snippet(file, types.map_or(node, |_| member)),
@@ -1697,17 +1697,16 @@ impl Builder<'_> {
         out
     }
 
-    /// The constants of an enum with their values, and the integer type C
-    /// keeps the enum in (clang's and gcc's choice) with the type of its
-    /// constants.
+    /// The constants of an enum with their values, and its types.
     ///
-    /// That is `int` when every value fits one, else the enum's type for all
-    /// of them: the rule of C23, which GCC follows since 13 and clang since
-    /// 20, whatever `-std` says. The type clang prints is not used: before 20
-    /// it is `int` for each value that fits, also where the compiler that
-    /// builds the original is a newer one. `None` when a value is not certain
-    /// ([`Builder::enum_value`]), which the type of all of them depends on,
-    /// or does not fit 64 bits with the others, where gcc and clang differ.
+    /// The type of the constants is `int` when every value fits one, else the
+    /// enum's type for all of them: the rule of C23, which GCC follows since
+    /// 13 and clang since 20, whatever `-std` says. The type clang prints is
+    /// not used: before 20 it is `int` for each value that fits, also where
+    /// the compiler that builds the original is a newer one. No types when a
+    /// value is not certain ([`Builder::enum_value`]), which the type of all
+    /// of them depends on, or does not fit 64 bits with the others, where gcc
+    /// and clang differ.
     ///
     /// Up to the end of its enum a constant has another type, which counts
     /// where the enum uses it (C23 6.7.3.3, and both compilers before): an
@@ -1716,7 +1715,7 @@ impl Builder<'_> {
     fn enum_members<'a>(
         &mut self,
         node: &'a Value,
-    ) -> (Vec<(&'a Value, i128)>, Option<(&'static str, &'static str)>) {
+    ) -> (Vec<(&'a Value, i128)>, Option<EnumIntTypes>) {
         // `enum level : unsigned char` (C23): the type of all of it.
         let fixed = node
             .get("fixedUnderlyingType")
@@ -1759,8 +1758,11 @@ impl Builder<'_> {
         let types = fixed
             .or_else(|| enum_int(&values))
             .filter(|_| certain)
-            .map(|int| (int, if small { "int" } else { int }));
-        let ty = types.and_then(|(_, constant)| ctype::builtin_int(constant));
+            .map(|int| EnumIntTypes {
+                int,
+                constant: if small { "int" } else { int },
+            });
+        let ty = types.and_then(|types| ctype::builtin_int(types.constant));
         for (member, value) in &members {
             if let Some(name) = clang::name(member) {
                 self.enum_values.insert(name.to_string(), (*value, ty));
@@ -1768,7 +1770,7 @@ impl Builder<'_> {
         }
         if clang::name(node).is_none() {
             // `enum` is no type of the rules.
-            self.unnamed_enum_type = types.map_or("enum", |(int, _)| int);
+            self.unnamed_enum_type = types.map_or("enum", |types| types.int);
         }
         (members, types)
     }
@@ -2395,6 +2397,16 @@ fn int_value(value: i128) -> Option<Value> {
         .map(Value::from)
         .or_else(|_| u64::try_from(value).map(Value::from))
         .ok()
+}
+
+/// The types of an enum, by their C names.
+#[derive(Debug, Clone, Copy)]
+struct EnumIntTypes {
+    /// The integer type C keeps the enum in, which is clang's and gcc's
+    /// choice.
+    int: &'static str,
+    /// The type of its constants.
+    constant: &'static str,
 }
 
 /// The bits and sign of an integer type.
