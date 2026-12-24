@@ -6,6 +6,9 @@
 //!   other such structs, enums) is declared by the rules; a struct with a
 //!   pointer or flexible array field is the model's to write (who owns
 //!   what is not in the types). An enum gets its C values.
+//! - A table of string literals the program only reads is a constant:
+//!   `&[&[u8]]` for `char *T[]` (`&[Option<&[u8]>]` when an entry is
+//!   `NULL`), `&[[u8; m]]` for `char T[n][m]` (issue #160).
 //! - Parameters: values as values, `const char *` as `&[u8]` (no NUL),
 //!   `FILE *` as `&c::File`, `const T *` as `&T` (or `&[T]` when a length
 //!   follows), `T *` as `&mut T` for a rules type `T`. Any other pointer,
@@ -19,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use super::types::RESERVED_TYPE_NAMES;
 use super::{CEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, module_order, names};
 use crate::ir::{self, Item, Param, Program, Type, is_length_name};
 use crate::text::escape_controls;
@@ -131,6 +135,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         thrown: String::new(),
         impl_generics: BTreeMap::new(),
         python: None,
+        script: None,
         go: None,
         c: Some(CEntry {
             module: entry.as_ref().map(|(m, _)| m.clone()),
@@ -155,6 +160,11 @@ fn int_name(bits: u8, signed: bool, name: &str) -> String {
         _ => {}
     }
     format!("{}{bits}", if signed { "i" } else { "u" })
+}
+
+/// The note for a type the model writes.
+fn model_type_note(file: &str, name: &str, rust: &str, why: &str) -> String {
+    format!("{file}: {name} (Rust {rust})는 모델이 정합니다: {why}")
 }
 
 /// Whether a type is a C byte (`char`, `unsigned char`, `uint8_t`).
@@ -186,10 +196,19 @@ fn c_text(ty: &Type) -> String {
             };
             format!("{qualifier}{inner}{sep}*")
         }
-        Type::CArray { element, len } => match len {
-            Some(n) => format!("{}[{n}]", c_text(element)),
-            None => format!("{}[]", c_text(element)),
-        },
+        Type::CArray { .. } => {
+            // `char[3][6]` is three rows of six: outer length first.
+            let mut lengths = String::new();
+            let mut inner = ty;
+            while let Type::CArray { element, len } = inner {
+                let _ = match len {
+                    Some(n) => write!(lengths, "[{n}]"),
+                    None => write!(lengths, "[]"),
+                };
+                inner = element;
+            }
+            format!("{}{lengths}", c_text(inner))
+        }
         Type::Function { .. } => "function".into(),
         Type::Other { text } => text.clone(),
         other => format!("{other:?}"),
@@ -214,6 +233,77 @@ fn byte_literal(bytes: &[u8]) -> String {
     }
     out.push('"');
     out
+}
+
+/// Whether a type is one [`string_table`] can write: `char *T[]` or
+/// `char T[][m]`.
+fn is_string_table(ty: &Type) -> bool {
+    matches!(ty, Type::CArray { element, .. } if match element.as_ref() {
+        Type::CPointer { target, .. } => is_byte(target),
+        Type::CArray { element, .. } => is_byte(element),
+        _ => false,
+    })
+}
+
+/// A constant the rules write.
+struct Constant {
+    /// What its comment adds to the C name.
+    about: &'static str,
+    ty: String,
+    value: String,
+}
+
+/// The constant of a table of string literals (`entries`, as the frontend
+/// reads them: a text or `null` for each element). A `char *` is its text
+/// without the NUL, as everywhere, so `NULL` needs an `Option`; a row of
+/// `char T[n][m]` is an array and keeps every byte.
+fn string_table(element: &Type, entries: &[serde_json::Value]) -> Option<Constant> {
+    let texts: Vec<Option<&str>> = entries.iter().map(serde_json::Value::as_str).collect();
+    let (about, ty, lines): (_, String, Vec<String>) = match element {
+        Type::CPointer { target, .. } if is_byte(target) => {
+            if texts.iter().all(Option::is_some) {
+                let line = |t: &Option<&str>| byte_literal(t.unwrap_or_default().as_bytes());
+                ("", "&[&[u8]]".into(), texts.iter().map(line).collect())
+            } else {
+                let line = |t: &Option<&str>| match t {
+                    Some(t) => format!("Some({})", byte_literal(t.as_bytes())),
+                    None => "None".to_string(),
+                };
+                (
+                    ": `None` is NULL",
+                    "&[Option<&[u8]>]".into(),
+                    texts.iter().map(line).collect(),
+                )
+            }
+        }
+        Type::CArray {
+            element,
+            len: Some(width),
+        } if is_byte(element) => {
+            let width = usize::try_from(*width).ok()?;
+            let mut lines = Vec::new();
+            for text in &texts {
+                let mut row = text.as_ref()?.as_bytes().to_vec();
+                if row.len() > width {
+                    return None;
+                }
+                row.resize(width, 0);
+                lines.push(format!("*{}", byte_literal(&row)));
+            }
+            (
+                ": each row whole, with the NULs after its text",
+                format!("&[[u8; {width}]]"),
+                lines,
+            )
+        }
+        _ => return None,
+    };
+    let lines: String = lines.iter().map(|l| format!("    {l},\n")).collect();
+    Some(Constant {
+        about,
+        ty,
+        value: format!("&[\n{lines}]"),
+    })
 }
 
 /// Whether C code opens a file for writing (`fopen(p, "w")`, `"a"`): such
@@ -264,18 +354,23 @@ impl Gen<'_> {
     }
 
     /// Which structs, enums and typedefs the rules declare: enums with
-    /// distinct values, then structs and typedefs whose types the rules
+    /// distinct values, not combined, then structs and typedefs whose types the rules
     /// can write, until nothing more can be added.
     fn declare_types(&mut self) {
         let program = self.program;
         let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut rust_name = |file: &str, name: &str| {
             // Every module imports `crate::c::Arg`: a C type `arg` must not
-            // take that name (issue #28).
+            // take that name (issue #28). Nor may `option`, `vec` or
+            // `string` hide Rust's: a table with `NULL` is of `Option`,
+            // `main` takes a `Vec`, and bodies use the rest of the prelude
+            // (PR #174 review).
             let used = taken
                 .entry(file.to_string())
                 .or_insert_with(|| BTreeSet::from(["Arg".to_string()]));
-            let n = names::unique(names::pascal(name), |n| used.contains(n));
+            let n = names::unique(names::pascal(name), |n| {
+                RESERVED_TYPE_NAMES.contains(&n) || used.contains(n)
+            });
             used.insert(n.clone());
             n
         };
@@ -289,14 +384,19 @@ impl Gen<'_> {
                         .collect();
                     let distinct: BTreeSet<i64> = values.iter().copied().collect();
                     let key = (module.file.clone(), e.name.clone());
-                    if e.members.is_empty() || distinct.len() != e.members.len() {
-                        self.model_types.insert(
-                            key,
-                            (
-                                rust_name(&module.file, &e.name),
-                                "값이 겹치거나 비어 있는 enum".into(),
-                            ),
-                        );
+                    // A Rust enum holds one of its values and nothing else.
+                    let why = if e.base == "flags" {
+                        "값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum: Rust enum에는 합친 값이 없습니다"
+                    } else if e.members.is_empty() || distinct.len() != e.members.len() {
+                        "값이 겹치거나 비어 있거나 i64를 넘는 enum"
+                    } else {
+                        ""
+                    };
+                    if !why.is_empty() {
+                        let rust = rust_name(&module.file, &e.name);
+                        self.notes
+                            .push(model_type_note(&module.file, &e.name, &rust, why));
+                        self.model_types.insert(key, (rust, why.into()));
                     } else {
                         self.declared.insert(
                             key,
@@ -378,11 +478,11 @@ impl Gen<'_> {
                     Item::TypeAlias(t) => format!("규칙으로 옮기지 못하는 타입({})", c_text(&t.ty)),
                     _ => continue,
                 };
-                self.notes.push(format!(
-                    "{}: {} (Rust {})는 모델이 정합니다: {why}",
-                    module.file,
+                self.notes.push(model_type_note(
+                    &module.file,
                     item.name(),
-                    names_of[&key]
+                    &names_of[&key],
+                    &why,
                 ));
                 self.model_types
                     .insert(key.clone(), (names_of[&key].clone(), why));
@@ -537,17 +637,35 @@ impl Gen<'_> {
                     );
                 }
                 Item::Const(c) => match self.constant(c) {
-                    Some((ty, value)) => {
+                    Some(Constant { about, ty, value }) => {
                         let rust = &self.values[&key];
                         let _ = write!(
                             header,
-                            "\n/// C `{}`.\npub const {rust}: {ty} = {value};\n",
+                            "\n/// C `{}`{about}.\npub const {rust}: {ty} = {value};\n",
                             escape_controls(&c.name)
                         );
                     }
-                    None => slots.push(self.constant_slot(module, &rust_mod, c)),
+                    None => {
+                        let slot = self.constant_slot(module, &rust_mod, c);
+                        if let Some(why) = &slot.unmapped {
+                            self.notes.push(format!(
+                                "{}: 전역 변수 {}의 타입과 초기값은 모델이 정합니다: {why}",
+                                module.file, c.name
+                            ));
+                        }
+                        slots.push(slot);
+                    }
                 },
-                Item::Function(f) => slots.push(self.function_slot(module, &rust_mod, f)),
+                Item::Function(f) => {
+                    let slot = self.function_slot(module, &rust_mod, f);
+                    if let Some(why) = &slot.unmapped {
+                        self.notes.push(format!(
+                            "{}: {}의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: {why}",
+                            module.file, f.name
+                        ));
+                    }
+                    slots.push(slot);
+                }
                 Item::Class(_) => {}
             }
         }
@@ -563,25 +681,30 @@ impl Gen<'_> {
     }
 
     /// A constant the rules write: its Rust type and value, for an
-    /// unchanged string, integer or floating literal.
-    fn constant(&self, c: &ir::Const) -> Option<(String, String)> {
+    /// unchanged string, integer or floating literal, or an unchanged
+    /// table of string literals.
+    fn constant(&self, c: &ir::Const) -> Option<Constant> {
         if c.mutated {
             return None;
         }
         let literal = c.literal.as_ref()?;
-        match (&c.ty, literal) {
+        if let (Type::CArray { element, .. }, serde_json::Value::Array(entries)) = (&c.ty, literal)
+        {
+            return string_table(element, entries);
+        }
+        let (ty, value) = match (&c.ty, literal) {
             (
                 Type::CArray { element, .. }
                 | Type::CPointer {
                     target: element, ..
                 },
                 serde_json::Value::String(s),
-            ) if is_byte(element) => Some(("&[u8]".into(), byte_literal(s.as_bytes()))),
+            ) if is_byte(element) => ("&[u8]".into(), byte_literal(s.as_bytes())),
             (ty, serde_json::Value::Number(n)) => {
                 let rust = self.value_ty(ty)?;
                 if rust.starts_with('f') {
                     let v = n.as_f64()?;
-                    Some((rust, format!("{v:?}")))
+                    (rust, format!("{v:?}"))
                 } else {
                     let mut v = n.as_i64()?;
                     // x86_64 `char` is signed: clang gives `'\xe9'` as -23,
@@ -600,11 +723,19 @@ impl Gen<'_> {
                         "i64" | "isize" => true,
                         _ => false,
                     };
-                    fits.then(|| (rust, v.to_string()))
+                    if !fits {
+                        return None;
+                    }
+                    (rust, v.to_string())
                 }
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(Constant {
+            about: "",
+            ty,
+            value,
+        })
     }
 
     fn constant_slot(&self, module: &ir::Module, rust_mod: &str, c: &ir::Const) -> Slot {
@@ -613,6 +744,18 @@ impl Gen<'_> {
             (SlotKind::SharedConstant, "바뀌는 전역 변수")
         } else {
             (SlotKind::Constant, "리터럴이 아닌 초기값")
+        };
+        // What keeps a string table from being a constant: a table of
+        // literals is `mutated` for what the code does with it, not for a
+        // missing `const`.
+        let why = match (c.mutated, &c.literal) {
+            (true, Some(_)) if is_string_table(&c.ty) => {
+                "코드가 바꾸거나 바꿀 수 있는 포인터로 넘기는 문자열 표"
+            }
+            (false, _) if is_string_table(&c.ty) => {
+                "문자열 리터럴과 NULL로만 된 표가 아니거나, 문자열 안에 NUL이나 UTF-8이 아닌 바이트가 있거나, 너무 큰 표"
+            }
+            _ => why,
         };
         Slot {
             id: format!("{rust_mod}::{rust}"),
@@ -823,5 +966,24 @@ mod tests {
         assert_eq!(int_name(64, false, "size_t"), "usize");
         assert_eq!(int_name(64, true, "long"), "i64");
         assert_eq!(int_name(8, false, "char"), "u8");
+    }
+
+    #[test]
+    fn array_lengths_are_shown_outer_first() {
+        let array = |element: Type, len| Type::CArray {
+            element: Box::new(element),
+            len,
+        };
+        let char = Type::CInt {
+            bits: 8,
+            signed: false,
+            name: "char".into(),
+        };
+        let pointer = Type::CPointer {
+            target: Box::new(char.clone()),
+            const_target: true,
+        };
+        assert_eq!(c_text(&array(array(char, Some(6)), Some(3))), "char[3][6]");
+        assert_eq!(c_text(&array(pointer, None)), "const char *[]");
     }
 }

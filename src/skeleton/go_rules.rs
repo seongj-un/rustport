@@ -246,6 +246,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         thrown: String::new(),
         impl_generics: BTreeMap::new(),
         python: None,
+        script: None,
         c: None,
         go: Some(GoEntry {
             module: entry,
