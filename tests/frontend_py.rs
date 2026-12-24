@@ -2452,6 +2452,23 @@ fn input_raises_and_its_lines_are_listed() {
             &[],
             Some("ValueError"),
         ),
+        // A comprehension beside the call, `:=` in one, and a class body
+        // that binds the name later (issue #280).
+        (
+            "def f(xs) -> list:\n    return [input for input in xs] + [input() for _ in xs]\n",
+            &[2],
+            Some("EOFError"),
+        ),
+        (
+            "def f(xs) -> str:\n    ys = [input := x for x in xs]\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "class A:\n    text = input()\n    input = 1\n    texts = [input() for _ in range(2)]\n",
+            &[2, 4],
+            None,
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let own = "def input() -> str:\n    return \"\"\n";
@@ -2465,6 +2482,12 @@ fn input_raises_and_its_lines_are_listed() {
             assert_eq!(&f.raises.join(" "), raises, "{text}");
         }
     }
+
+    // As deep as the frontend reads anywhere else.
+    let sum = vec!["1"; 900].join(" + ");
+    let text = format!("{own}\n\nx = {sum}\nprint(input())\n");
+    fs::write(dir.path().join("main.py"), text).unwrap();
+    assert!(listed(&extract_py(dir.path(), None).unwrap()).is_empty());
 }
 
 /// Issue #253: taking or finding an item that is not there raises, by the
@@ -2500,6 +2523,9 @@ fn a_missing_item_raises_by_the_type_of_the_receiver() {
         ),
         ("s: str | None", "s.index('a')", "OSError", &["ValueError"]),
         ("b: bytes", "b.index(b'a')", "OSError", &["ValueError"]),
+        // A parameter named like the module that the file imports.
+        ("os: list[int]", "os.index(1)", "OSError", &["ValueError"]),
+        ("p: str", "import os\n    os.remove(p)", "KeyError", &[]),
         ("xs: list[int]", "xs.index(1)", "OSError", &["ValueError"]),
         ("s: str", "s.index('a', 1)", "OSError", &["ValueError"]),
         ("s: str", "s.rindex('a')", "OSError", &["ValueError"]),
@@ -2557,6 +2583,84 @@ fn sums_of_values_put_in_later_are_listed() {
     assert_eq!(want.len(), 19);
     assert_eq!(got, want);
     assert_eq!(lines(&["  # ints"]).len(), 7);
+}
+
+/// Issue #280: a list, set or dict that one statement gives two names may be
+/// given floats through either, `:=` in a comprehension binds a name of the
+/// function around it, and a field may be reached by the text of its name.
+/// A sum is listed there, and not where only ints go in.
+#[test]
+fn sums_of_what_is_reached_another_way_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = |text: &str| fs::write(dir.path().join("main.py"), text).unwrap();
+    let listed = |rel: &str| {
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        program.float_sums.iter().any(|l| l.file == rel)
+    };
+    for (body, want) in [
+        ("a = b = [0, 0]; b[0] += ps[0]; return sum(a)", true),
+        ("a = b = [0, 0]; a[0] = ps[0]; return sum(b)", true),
+        ("a = b = {1, 2}; a.add(ps[0]); return sum(b)", true),
+        ("a = b = {1: 1}; a[1] = ps[0]; return sum(b.values())", true),
+        (
+            "a, b = c = ([0], [0]); c[0][0] = ps[0]; return sum(a)",
+            true,
+        ),
+        ("a = (b := [0, 0]); a[0] = ps[0]; return sum(b)", true),
+        ("g(a := [0, 0], ps); return sum(a)", true),
+        ("(a := [0, 0]).append(ps[0]); return sum(a)", true),
+        (
+            "a = 0; b = [a := a + p for p in ps]; return sum([a, 1])",
+            true,
+        ),
+        (
+            "a = 0; b = [[a := p for p in ps] for _ in ps]; return sum([a, 1])",
+            true,
+        ),
+        (
+            "a = 0; return (lambda p: [a := p, sum([a, 1])])(ps[0])",
+            true,
+        ),
+        ("a = [0, 0]; a[0] += 1; return sum(a)", false),
+        ("a = b = 0; a += 1; return sum([a, b])", false),
+        ("return sum(a) if (a := [1, 2]) else 0", false),
+        (
+            "a = 0; b = [a := n for n in range(3)]; return sum([a, 1])",
+            false,
+        ),
+    ] {
+        main(&format!("def f(ps: list[float]) -> float:\n    {body}\n"));
+        assert_eq!(listed("main.py"), want, "{body}");
+    }
+    for (store, sum, want) in [
+        ("self.xs = xs = [0]; xs[0] = p", "sum(c.xs)", true),
+        ("self.xs = self.ys = [0]; self.ys[0] = p", "sum(c.xs)", true),
+        ("getattr(self, 'xs')[0] = p", "sum(c.xs)", true),
+        ("getattr(self, name)[0] = p", "sum(c.xs)", true),
+        ("getattr(self, 'xs')[0] = 3", "sum(c.xs)", false),
+        ("getattr(self, 'ys')[0] = p", "sum(c.xs)", false),
+        ("self.__dict__['n'] = p", "sum([c.n, 1])", true),
+        ("self.__dict__['n'] += p", "sum([c.n, 1])", true),
+        ("self.__dict__[name] = p", "sum([c.n, 1])", true),
+        ("self.__dict__['xs'][0] = p", "sum(c.xs)", true),
+        ("self.__dict__.update(n=p)", "sum([c.n, 1])", true),
+        ("self.__dict__['m'] = p", "sum([c.n, 1])", false),
+        ("print(self.__dict__['n'])", "sum([c.n, 1])", false),
+    ] {
+        main(&format!(
+            "class C:\n    def __init__(self) -> None:\n        self.xs = [0]\n        self.n = 0\n\n    def put(self, p: float, name: str) -> None:\n        {store}\n\n\ndef f(c: C) -> float:\n    return {sum}\n"
+        ));
+        assert_eq!(listed("main.py"), want, "{store}");
+    }
+    fs::write(
+        dir.path().join("rates.py"),
+        "HELD = [0]\nprint(sum(HELD))\n",
+    )
+    .unwrap();
+    for (import, want) in [("rates", true), ("math", false)] {
+        main(&format!("from {import} import *\n\nHELD[0] += 0.5\n"));
+        assert_eq!(listed("rates.py"), want, "{import}");
+    }
 }
 
 /// Issue #212: the type of a name is worked out once, not once for each
@@ -2656,28 +2760,104 @@ fn a_field_that_starts_as_an_int_and_took_floats_is_a_number() {
     );
 }
 
-/// Issue #201: Python takes no name that starts with two underscores as a
-/// member of an enum (checked with CPython 3.12.13 and 3.14.6): `A` is 1
-/// here, not 101. In a class whose own name starts with an underscore it
-/// does take `__base`.
+/// Issue #280: `rate = 0` in a class body stays the constant `0` that the
+/// rules write, also when an object got a float of that name. The report
+/// says so, where it said that the attribute took the number type.
 #[test]
-fn enum_names_with_two_underscores_are_no_members() {
+fn a_class_attribute_that_took_floats_is_noted_as_a_constant() {
     let dir = tempfile::tempdir().unwrap();
-    let body = "    __base = 100\n    __doc__ = \"levels\"\n    A = auto()\n    _B = auto()\n";
     fs::write(
         dir.path().join("main.py"),
-        format!("from enum import Enum, auto\n\n\nclass Level(Enum):\n{body}\n\nclass _Level(Enum):\n{body}"),
+        "class Rate:
+    rate = 0
+    seen = 0
+
+    def put(self, rate: float) -> None:
+        self.rate = rate
+",
     )
     .unwrap();
-    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
-    let members = |name: &str| -> Vec<String> {
-        match program.item("main.py", name) {
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {},
+            "classes": {"main.py:Rate": {"rate": ["float", "int"], "seen": ["int"]}}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    match program.item("main.py", "Rate") {
+        Some(Item::Class(c)) => assert!(c.fields.iter().all(|f| f.ty == Type::Int)),
+        other => panic!("{other:?}"),
+    }
+    let about = |name: &str| -> Vec<&String> {
+        program.notes.iter().filter(|n| n.contains(name)).collect()
+    };
+    assert_eq!(
+        about("Rate.rate"),
+        ["main.py: Rate.rate: 실행 중 int와 float이 모두 왔지만 클래스 속성은 상수로 남습니다"]
+    );
+    assert!(about("Rate.seen").is_empty());
+}
+
+/// Issues #201 and #280: which names of an enum are members, and under which
+/// name (checked with CPython 3.12.13, 3.13.15 and 3.14.7). `A` is 1 in
+/// `Level`, not 101. A class whose own name starts with an underscore does
+/// take `__base`, under its private name.
+#[test]
+fn enum_names_with_two_underscores_are_members_as_in_python() {
+    let dir = tempfile::tempdir().unwrap();
+    let members = |name: &str, body: &[&str]| -> (Vec<String>, Vec<u32>) {
+        let body: String = body.iter().map(|l| format!("    {l}\n")).collect();
+        let text = format!("from enum import Enum, auto\n\nclass {name}(Enum):\n{body}");
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let names = match program.item("main.py", name) {
             Some(Item::Enum(e)) => e.members.iter().map(|m| m.name.clone()).collect(),
             other => panic!("{other:?}"),
+        };
+        for u in &program.unsupported {
+            assert_eq!(u.construct, "enum member other than NAME = value");
         }
+        (names, program.unsupported.iter().map(|u| u.line).collect())
     };
-    assert_eq!(members("Level"), ["A", "_B"]);
-    assert_eq!(members("_Level"), ["__base", "A", "_B"]);
+    let base = [
+        "__base = 100",
+        "__doc__ = 'levels'",
+        "A = auto()",
+        "_B = auto()",
+        "__ = 50",
+        "___ = 60",
+    ];
+    for (class, want) in [
+        ("Level", &["A", "_B", "__", "___"][..]),
+        ("_Level", &["_Level__base", "A", "_B", "__", "___"]),
+        ("__Level", &["_Level__base", "A", "_B", "__", "___"]),
+        ("_", &["__base", "A", "_B", "__", "___"]),
+    ] {
+        assert_eq!(
+            members(class, &base),
+            (want.iter().map(|w| w.to_string()).collect(), vec![]),
+            "{class}"
+        );
+    }
+    // What changes how the enum behaves stops, as `def __str__` does.
+    let stops = [
+        "A = 1",
+        "__str__ = lambda self: 'a'",
+        "__hash__ = None",
+        "_ignore_ = ['T']",
+        "_order_ = 'A'",
+        "__order__ = 'A'",
+        "shown = lambda self: 'a'",
+        "__slots__ = ()",
+    ];
+    assert_eq!(
+        members("Level", &stops),
+        (vec!["A".to_string()], (5..=10).collect())
+    );
 }
 
 /// Commands (`tests/fixtures/py/commands`): the subparsers object is typed

@@ -2477,6 +2477,15 @@ struct Stream0 {
     strip_bom: bool,
 }
 
+impl Stream0 {
+    /// Frees the text that was read to its end: standard input, which lives
+    /// as long as the program, would keep four bytes for each character.
+    fn clear(&mut self) {
+        self.text = Some(Vec::new());
+        self.at = 0;
+    }
+}
+
 impl fmt::Debug for TextIO {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "TextIO({})", self.inner.borrow().name)
@@ -2660,7 +2669,7 @@ impl TextIO {
         let at = s.at;
         let text = s.text.as_ref().expect("loaded");
         let rest: String = text[at..].iter().collect();
-        s.at = text.len();
+        s.clear();
         Ok(rest)
     }
 
@@ -2697,7 +2706,11 @@ impl TextIO {
                 break;
             }
         }
+        let last = end == text.len();
         s.at = end;
+        if last {
+            s.clear();
+        }
         Ok(line)
     }
 

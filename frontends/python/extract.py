@@ -1040,13 +1040,22 @@ def folder_mode_of(call, name):
 COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
 
 
-def is_enum_member(cls, name):
-    """Whether `name = value` in the body of the enum `cls` is a member.
-    `__base` is not one, nor is `__doc__` (issue #201). In a class whose own
-    name starts with `_`, CPython (3.12 to 3.14) does take `__base` as one."""
-    if not name.startswith("__"):
-        return True
-    return cls.startswith("_") and not name.endswith("__")
+def enum_member(cls, name):
+    """The name of the member that `name = value` in the body of the enum
+    `cls` makes, None when it makes none, and whether the assignment says
+    how the enum behaves (`__str__ = ..`, `_ignore_ = ..`), as CPython (3.12
+    to 3.14) reads it. `__base` is no member (issue #201), except in a class
+    whose own name starts with `_`: there it is one, under the name that
+    Python gives a private name (`_Level__base` in `_Level`)."""
+    if name.startswith("__") and not name.endswith("__") and cls.strip("_"):
+        name = f"_{cls.lstrip('_')}{name}"
+    if len(name) > 4 and name[:2] == name[-2:] == "__" and "_" not in (name[2], name[-3]):
+        return None, name not in ("__doc__", "__module__", "__qualname__", "__slots__")
+    if len(name) > 2 and name[0] == name[-1] == "_" and "_" not in (name[1], name[-2]):
+        return None, True
+    if name.startswith(f"_{cls}__") and not name.endswith("__"):
+        return None, False
+    return name, False
 
 
 def parameter_names(args):
@@ -1776,7 +1785,8 @@ class Program:
         if rel not in cache:
             for_python2 = [
                 n for n in ast.walk(self.trees[rel])
-                if isinstance(n, ast.Assign) and ast.unparse(n) == "input = raw_input" and self.global_at(rel, n, name)
+                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id == "raw_input"
+                and len(n.targets) == 1 and binds(n.targets[0], name) and self.global_at(rel, n, name)
             ]
             cache[rel] = bindings[name] > len(for_python2)
         return cache[rel]
@@ -1794,28 +1804,39 @@ class Program:
     def builtin_at(self, rel, node, name):
         """Whether `name`, read at `node`, is the built-in: neither the
         module nor a function, lambda, class body or comprehension around
-        `node` binds it (symtable). A block that cannot be told apart from
-        another (two lambdas on one line) counts as binding nothing."""
-        if self.module_binds(rel, name):
+        `node` binds it. A block that cannot be told apart from another
+        (two lambdas on one line) counts as binding nothing."""
+        if self.module_binds(rel, name) or self.bound_here_at(rel, node, name):
             return False
-        inner = None
-        for each, _, _ in self.around(rel, node):
-            if not isinstance(each, COMPREHENSIONS):
-                inner = each
-            elif not spans(each.generators[0].iter, node) and any(
-                isinstance(n, ast.Name) and n.id == name for gen in each.generators for n in ast.walk(gen.target)
-            ):
-                return False
-        if inner is None:
+        blocks = [each for each, _, _ in self.around(rel, node) if not isinstance(each, COMPREHENSIONS)]
+        if not blocks:
             return True
-        kind = "class" if isinstance(inner, ast.ClassDef) else "function"
-        label = "lambda" if isinstance(inner, ast.Lambda) else inner.name
-        found = self.scope_index(rel).get((kind, inner.lineno, label), [])
+        kind = "class" if isinstance(blocks[-1], ast.ClassDef) else "function"
+        label = "lambda" if isinstance(blocks[-1], ast.Lambda) else blocks[-1].name
+        found = self.scope_index(rel).get((kind, blocks[-1].lineno, label), [])
         try:
             symbol = found[0].lookup(name) if len(found) == 1 else None
         except KeyError:
             symbol = None
-        return symbol is None or not (symbol.is_local() or symbol.is_parameter() or symbol.is_free())
+        return symbol is None or not (symbol.is_imported() or symbol.is_free())
+
+    def names_of(self, block):
+        """The names that the code of a function or lambda binds itself,
+        without its parameters: since Python 3.12 (PEP 709) its symtable may
+        hold the targets of the comprehensions in it too."""
+        cache = self.__dict__.setdefault("_names_of", {})
+        if id(block) not in cache:
+            names = cache[id(block)] = set()
+            stack = list(block.body) if isinstance(block.body, list) else [block.body]
+            while stack:
+                n = stack.pop()
+                if isinstance(n, COMPREHENSIONS):
+                    names.update(w.target.id for w in ast.walk(n) if isinstance(w, ast.NamedExpr))
+                    continue
+                names.add(bound_name(n))
+                if not isinstance(n, SCOPE_KINDS):
+                    stack.extend(ast.iter_child_nodes(n))
+        return cache[id(block)]
 
     def around(self, rel, node):
         """The functions, lambdas, classes and comprehensions of module
@@ -2194,7 +2215,7 @@ class Program:
             return False
         if kind == "class":
             return symbol.is_local() and not hidden and self.class_binds_before(inner, node, name)
-        return symbol.is_parameter() or symbol.is_local()
+        return symbol.is_parameter() or symbol.is_local() and name in self.names_of(inner)
 
     def class_binds_before(self, klass, node, name):
         """Whether class body `klass` binds `name` in a statement of its
@@ -4457,11 +4478,15 @@ class Extractor:
         members = []
         for member in node.body:
             if isinstance(member, ast.Assign) and len(member.targets) == 1 and isinstance(member.targets[0], ast.Name):
-                if not is_enum_member(node.name, member.targets[0].id):
+                name, behaves = enum_member(node.name, member.targets[0].id)
+                if behaves or isinstance(member.value, ast.Lambda):
+                    self.program.mark_unsupported(rel, member, "enum member other than NAME = value")
+                    continue
+                if name is None:
                     continue
                 value = literal_of(member.value)
                 members.append({
-                    "name": member.targets[0].id,
+                    "name": name,
                     "value": json_literal(value) if value is not None else None,
                     "source": ast.unparse(member.value),
                 })
@@ -5186,7 +5211,12 @@ class Analyzer:
         body without a `Result` would leave the missing value out without a
         word. `pop` counts as `receiver[i]` does (`lookup_errors`)."""
         func = call.func
-        if not isinstance(func, ast.Attribute) or self.scope.dotted(func):
+        if not isinstance(func, ast.Attribute):
+            return []
+        # A parameter or local hides the module it is named like.
+        base = func.value
+        own = isinstance(base, ast.Name) and self.program.bound_here_at(self.scope.rel, base, base.id)
+        if not own and self.scope.dotted(func):
             return []
         ty = self.type_of(func.value)
         # Any other type is one this cannot read: `list[int] | None`, a deque,
@@ -5556,6 +5586,10 @@ def apply_observations(program, observed, scopes, modules):
                 if words := alias_words(field["ty"], filled, aliases):
                     notes.append(f"{rel}: {name}.{field['name']}의 힌트에 빠진 원소 타입을 실행 중 관찰로 채웁니다{words}")
                 field["ty"] = filled
+            elif field["is_static"] and not field.get("mutated") and field["ty"].get("kind") in ("int", "float"):
+                # `rate = 0` in the class body, `self.rate = 0.5` in a method.
+                if widened(field["ty"], ty, aliases, ints=True) is not None:
+                    notes.append(f"{rel}: {name}.{field['name']}: 실행 중 int와 float이 모두 왔지만 클래스 속성은 상수로 남습니다")
             elif (rel, name, field["name"]) in program.unstated_fields and (wide := widened(field["ty"], ty, aliases, ints=True)) is not None:
                 field["ty"] = wide
                 notes.append(f"{rel}: {name}.{field['name']}: 힌트가 없고 실행 중 int와 float이 모두 와서 수 타입(num)으로 둡니다")
@@ -5749,7 +5783,7 @@ class Names:
             self.known[name] = None
             ty = one_type([get() for get in self.bindings[name]])
             if ty is not None and name not in self.stated:
-                shared = self.outer is None and self.sums.is_shared(name)
+                shared = self.outer is None and self.sums.is_shared(self.rel, name)
                 ty = ty if self.sums.keeps(ty, self.uses.get(name, []), shared) else None
             self.known[name] = ty
         return self.known[name]
@@ -5771,6 +5805,11 @@ def part_of(ty, i):
     if ty.get("kind") == "tuple":
         return ty["elements"][i] if i < len(ty["elements"]) else None
     return ty["element"] if ty.get("kind") == "array" else None
+
+
+def text_of(node):
+    """The text a string literal writes, None for any other expression."""
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
 class FloatSums:
@@ -5802,6 +5841,7 @@ class FloatSums:
         self.reads = {}
         self.writes = {}
         self.imported = set()
+        self.starred = set()
 
     def find(self):
         # Every file first: what one puts into a field counts in all.
@@ -5819,16 +5859,18 @@ class FloatSums:
 
     # ---- names
 
-    def collect(self, body, names):
-        """The bindings of the statements in `body`, not of the functions,
-        lambdas and comprehensions inside them."""
+    def collect(self, body, names, into=None):
+        """The bindings of the statements in `body`, not of the functions and
+        lambdas inside them. A `:=` in a comprehension binds a name of the
+        code around it (`into`), to what it is in the comprehension."""
+        into = into or names
         imported = set()
         stack = list(body)
         while stack:
             node = stack.pop()
             if isinstance(node, ast.Assign):
                 for t in node.targets:
-                    names.bind(t, lambda v=node.value: self.type_of(v, names))
+                    names.bind(t, lambda node=node: self.assigned(node, names))
             elif isinstance(node, ast.AnnAssign):
                 names.bind(node.target, lambda a=node.annotation: self.hint(a, names))
                 if isinstance(node.target, ast.Name):
@@ -5838,8 +5880,10 @@ class FloatSums:
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 imported |= {a.asname or a.name.split(".")[0] for a in node.names}
                 self.imported |= {a.name for a in node.names}
+                if any(a.name == "*" for a in node.names):
+                    self.starred.add(self.program.resolve_module(node.module, names.rel, node.level))
             elif isinstance(node, ast.NamedExpr):
-                names.bind(node.target, lambda v=node.value: self.type_of(v, names))
+                into.bind(node.target, lambda node=node: self.assigned(node, names))
             elif isinstance(node, (ast.For, ast.AsyncFor)):
                 names.bind(node.target, lambda v=node.iter: self.item_of(v, names))
             elif isinstance(node, ast.withitem) and node.optional_vars is not None:
@@ -5851,7 +5895,10 @@ class FloatSums:
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 names.bindings.setdefault(node.name, []).append(lambda: None)
                 continue
-            elif isinstance(node, (ast.Lambda, *COMPREHENSIONS)):
+            elif isinstance(node, COMPREHENSIONS):
+                self.collect(ast.iter_child_nodes(node), self.comprehension(node, names), into)
+                continue
+            elif isinstance(node, ast.Lambda):
                 continue
             stack.extend(ast.iter_child_nodes(node))
         # `try: from rates import STEP`, `except ImportError: STEP = 1`: an
@@ -5869,6 +5916,7 @@ class FloatSums:
             inner.bindings[name] = [lambda ty=types.get(name): ty]
         inner.stated |= {a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg) and a.annotation is not None}
         if isinstance(node, ast.Lambda):
+            self.collect([node.body], inner)
             return inner
         args = node.args.posonlyargs + node.args.args
         if unit is not None and unit.cls and args and args[0].arg not in types:
@@ -5890,9 +5938,20 @@ class FloatSums:
 
     # ---- values put in later
 
-    def is_shared(self, name):
-        """Whether another file may reach the module's variable `name`."""
-        return name in self.imported or name in self.reads
+    def is_shared(self, rel, name):
+        """Whether another file may reach the variable `name` of module `rel`."""
+        return name in self.imported or name in self.reads or rel in self.starred
+
+    def assigned(self, node, names):
+        """The type of what an assignment or `:=` binds. A list, set or dict
+        that `a = b = [0]` gives two names, or that `f(a := [0])` hands on,
+        may get anything through the other one."""
+        ty = self.type_of(node.value, names)
+        if ty is None or isinstance(node, ast.Assign) and len(node.targets) == 1:
+            return ty
+        if isinstance(node, ast.NamedExpr):
+            return ty if self.keeps(ty, [(node, names)]) else None
+        return ty if ty.get("kind") not in CONTAINERS else None
 
     def put(self, target, names):
         """The type of the value a statement puts into `target` (for `+=`
@@ -5900,9 +5959,9 @@ class FloatSums:
         node = self.parents[target]
         if isinstance(node, ast.AugAssign):
             return self.type_of(ast.BinOp(left=ast.Constant(value=0), op=node.op, right=node.value), names)
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            return self.type_of(node.value, names)
-        return None
+        if isinstance(node, ast.Assign):
+            return self.assigned(node, names)
+        return self.type_of(node.value, names) if isinstance(node, ast.AnnAssign) and node.value is not None else None
 
     def keeps(self, ty, uses, shared=False):
         """Whether a list, set or dict of the type `ty` still has it after
@@ -6051,8 +6110,10 @@ class FloatSums:
         key = (name, json.dumps(ty, sort_keys=True))
         if key not in self.fields:
             self.fields[key] = None
-            puts = all(one_type([ty, self.put(node, names)]) is not None for node, names in self.writes.get(name, []))
-            self.fields[key] = ty if puts and self.keeps(ty, self.reads.get(name, [])) else None
+            # None: under a name that is only known when the program runs.
+            writes, reads = (places.get(name, []) + places.get(None, []) for places in (self.writes, self.reads))
+            puts = all(one_type([ty, self.put(node, names)]) is not None for node, names in writes)
+            self.fields[key] = ty if puts and self.keeps(ty, reads) else None
         return self.fields[key]
 
     def item_of(self, e, names):
@@ -6085,6 +6146,16 @@ class FloatSums:
         if start is not None and start.get("kind") in ("array", "tuple"):
             return "other"
         return "int" if self.is_int(start) and self.is_int(self.item_of(call.args[0], names)) else "float"
+
+    def by_text(self, node, names):
+        """`x.__dict__["total"] = v` puts into `x.total`, and
+        `x.__dict__.update(..)` into any field."""
+        up = self.parents[node]
+        if isinstance(up, ast.Subscript) and up.value is node:
+            places = self.reads if isinstance(up.ctx, ast.Load) else self.writes
+            places.setdefault(text_of(up.slice), []).append((up, names))
+        elif isinstance(up, ast.Attribute) and up.attr in ("update", "setdefault"):
+            self.writes.setdefault(None, []).append((up, names))
 
     def is_sum(self, node, names):
         """The built-in by its name, or as `builtins.sum`."""
@@ -6121,7 +6192,11 @@ class FloatSums:
         if isinstance(node, ast.Attribute):
             places = self.reads if isinstance(node.ctx, ast.Load) else self.writes
             places.setdefault(node.attr, []).append((node, names))
+            if node.attr == "__dict__":
+                self.by_text(node, names)
         if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) > 1:
+                self.reads.setdefault(text_of(node.args[1]), []).append((node, names))
             if self.is_sum(node.func, names):
                 self.calls.append((node, names))
             self.walk(node.func, names, called=True)
