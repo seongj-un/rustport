@@ -797,7 +797,8 @@
               "end_line": 92
             },
             "source": "const store: Store = JSON.parse(STORE);"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -818,7 +819,8 @@
               "end_line": 93
             },
             "source": "const shape = JSON.parse('{\"kind\":\"box\",\"w\":2,\"h\":3}') as Shape;"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -846,7 +848,8 @@
               "end_line": 94
             },
             "source": "const page = JSON.parse(`{\"items\":${TODOS}}`) as Page<Todo>;"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -885,7 +888,8 @@
               "end_line": 95
             },
             "source": "const inline = JSON.parse('{\"a\":1}') as { a: number; b?: Level };"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -906,7 +910,8 @@
               "end_line": 96
             },
             "source": "const wood = JSON.parse('{\"tree\":{\"value\":1,\"left\":null},\"nest\":[[]]}') as Wood;"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -927,7 +932,8 @@
               "end_line": 97
             },
             "source": "const words = JSON.parse('[\"x\",\"y\"]') as string[];"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -962,7 +968,8 @@
               "end_line": 98
             },
             "source": "const table = JSON.parse('{\"a\":[1,null]}') as Record<string, (number | null)[]>;"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -983,7 +990,8 @@
               "end_line": 99
             },
             "source": "const cart = JSON.parse('{\"items\":[]}') as Cart;"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -1004,7 +1012,8 @@
               "end_line": 100
             },
             "source": "const order = JSON.parse('{\"cart\":{\"items\":[]}}') as Order;"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -1025,7 +1034,8 @@
               "end_line": 101
             },
             "source": "const dated = JSON.parse('{\"at\":\"2026-01-02\"}') as Dated;"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
@@ -1043,7 +1053,8 @@
               "end_line": 102
             },
             "source": "const loose: unknown = JSON.parse(TODOS);"
-          }
+          },
+          "in_order": true
         },
         {
           "item": "const",
