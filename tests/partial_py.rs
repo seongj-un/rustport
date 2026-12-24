@@ -7617,6 +7617,73 @@ fn convert_partial_plans_keyword_only_parameters() {
     );
 }
 
+/// Issue #169: the fields, the function and the parameter of a record
+/// conversion whose names the core check refuses wherever they stand
+/// (`include`, `unsafe`), names that differ only in case and one outside
+/// ASCII, which the check of the plan refused: each stopped the
+/// conversion. The rules write other Rust names, and the values cross
+/// under the source's.
+#[test]
+fn names_the_checks_refuse_cross_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = py_sample(
+        dir.path(),
+        "words",
+        &[
+            (
+                "rules.py",
+                "from dataclasses import dataclass\n\n\n@dataclass\nclass Rule:\n    include: str\n    unsafe: bool\n    이름: str\n    type: int\n    Type: int\n    type2: int\n\n\ndef include(rule: Rule, unsafe: int) -> Rule:\n    return Rule(rule.include + \"!\", not rule.unsafe, rule.이름 + rule.include, rule.Type, rule.type2, rule.type + unsafe)\n",
+            ),
+            (
+                "main.py",
+                "from rules import Rule, include\n\nprint(include(Rule(\"a\", False, \"나\", 1, 2, 3), 4))\n",
+            ),
+        ],
+        &[("basic", "[]")],
+    );
+    let out = rustport().arg("record").arg(&project).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--partial")
+        .arg("rules.py:include")
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let core = out_dir.join("core/src/rules.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert!(
+        skeleton.contains("pub fn include_(rule: &Rule, unsafe_: i64) -> Rule"),
+        "{skeleton}"
+    );
+    let from = skeleton.find("pub fn include_(").unwrap();
+    let (before, function) = skeleton.split_at(from);
+    let body = "Rule {\n        include_: format!(\"{}!\", rule.include_),\n        unsafe_: !rule.unsafe_,\n        uc774_ub984: format!(\"{}{}\", rule.uc774_ub984, rule.include_),\n        r#type: rule.type2,\n        type2: rule.type22,\n        type22: rule.r#type + unsafe_,\n    }";
+    assert!(function.contains("todo!()"), "{skeleton}");
+    let filled = format!("{before}{}", function.replacen("todo!()", body, 1));
+    fs::write(&core, filled).unwrap();
+    let report = run_json(
+        &compare_partial_on(&project, &out_dir),
+        "compare --partial include",
+    );
+    assert_eq!(report["passed"], 1, "{report}");
+    let f = &report["functions"]["rules.py:include"];
+    assert_eq!((&f["calls"], &f["same"]), (&1.into(), &1.into()), "{f}");
+}
+
 /// A module or a function named like a name the partial core check refuses
 /// (issue #99, Momus's envpy probe on PR #100): `env.py` made the rules
 /// write `use crate::env::{..}` into the core, which the check refused

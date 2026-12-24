@@ -143,7 +143,7 @@ fn circles(edges: &[Vec<usize>]) -> Vec<usize> {
 
 impl Decl {
     /// The types it holds, in the order [`Decl::held_mut`] gives them.
-    fn held(&self) -> Vec<&RTy> {
+    pub(super) fn held(&self) -> Vec<&RTy> {
         match &self.body {
             DeclBody::Text(_) => Vec::new(),
             DeclBody::Alias(ty) | DeclBody::Wrapper { ty, .. } => vec![ty],
