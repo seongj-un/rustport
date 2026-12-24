@@ -27,11 +27,11 @@ impl<T: serde::Serialize> serde::Serialize for Result2<T> {
         use serde::ser::SerializeMap;
         let mut object = s.serialize_map(None)?;
         match self {
-            Result2::True { value: f0 } => {
+            Self::True { value: f0 } => {
                 object.serialize_entry("ok", &true)?;
                 object.serialize_entry("value", f0)?;
             }
-            Result2::False { why_not: f0 } => {
+            Self::False { why_not: f0 } => {
                 object.serialize_entry("ok", &false)?;
                 object.serialize_entry("whyNot", f0)?;
             }
@@ -86,21 +86,21 @@ impl serde::Serialize for Reply {
         use serde::ser::SerializeMap;
         let mut object = s.serialize_map(None)?;
         match self {
-            Reply::V200 { body: f0 } => {
+            Self::V200 { body: f0 } => {
                 object.serialize_entry("status", &200.0)?;
                 object.serialize_entry("body", f0)?;
             }
-            Reply::V301 { body: f0, to: f1 } => {
+            Self::V301 { body: f0, to: f1 } => {
                 object.serialize_entry("status", &301.0)?;
                 object.serialize_entry("body", f0)?;
                 object.serialize_entry("to", f1)?;
             }
-            Reply::Minus1 { body: f0, to: f1 } => {
+            Self::Minus1 { body: f0, to: f1 } => {
                 object.serialize_entry("status", &-1.0)?;
                 object.serialize_entry("body", f0)?;
                 object.serialize_entry("to", f1)?;
             }
-            Reply::V1Point5 { body: f0 } => {
+            Self::V1Point5 { body: f0 } => {
                 object.serialize_entry("status", &1.5)?;
                 object.serialize_entry("body", f0)?;
             }
@@ -147,14 +147,14 @@ impl serde::Serialize for Lookup {
         use serde::ser::SerializeMap;
         let mut object = s.serialize_map(None)?;
         match self {
-            Lookup::True { object: f0, s: f1 } => {
+            Self::True { object: f0, s: f1 } => {
                 object.serialize_entry("object", f0)?;
                 object.serialize_entry("found", &true)?;
                 if f1.is_some() {
                     object.serialize_entry("s", f1)?;
                 }
             }
-            Lookup::False => {
+            Self::False => {
                 object.serialize_entry("found", &false)?;
             }
         }

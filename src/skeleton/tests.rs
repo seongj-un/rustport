@@ -4225,6 +4225,37 @@ fn a_union_told_apart_by_a_boolean_or_a_number_is_not_read_from_json() {
     assert!(!declarations(&s).contains("Deserialize"));
 }
 
+/// Review of PR #291: what writes the JSON has a type parameter `S` and the
+/// trait `SerializeMap`, which hid a union of either name in its own code.
+#[test]
+fn a_union_may_have_the_names_what_writes_its_json_uses() {
+    let items = ["S", "SerializeMap"].iter().enumerate();
+    let items = items.map(|(i, name)| {
+        let member = |ok: bool, own: &str| {
+            ir_object(vec![
+                ir_field("ok", ir_value(ok)),
+                ir_field(own, ir_kind("number")),
+            ])
+        };
+        ir_alias(
+            name,
+            i + 1,
+            ir_union(vec![member(true, "a"), member(false, "b")]),
+        )
+    });
+    let s = generate(&ir_program("typescript", "a.ts", items.collect()), "demo");
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+    let code = declarations(&s);
+    for expect in [
+        "impl serde::Serialize for S {",
+        "impl serde::Serialize for SerializeMap {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
 /// ... back to `N0`. All but the last name one that is still being read
 /// or was written, and one more round refuses them all: not a round for

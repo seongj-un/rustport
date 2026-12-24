@@ -3173,7 +3173,8 @@ fn tagged_json(
         escape_controls(tag)
     );
     for v in variants {
-        // Names of their own: a field can have the name `object` or `s`.
+        // Names of their own: a field can have the name `object` or `s`,
+        // and the enum that of `S` or `SerializeMap`.
         let held: Vec<String> = (v.fields.iter().enumerate())
             .map(|(i, f)| format!("{}: f{i}", f.rust_name))
             .collect();
@@ -3181,7 +3182,7 @@ fn tagged_json(
             [] => String::new(),
             held => format!(" {{ {} }}", held.join(", ")),
         };
-        code.push_str(&format!("            {name}::{}{held} => {{\n", v.name));
+        code.push_str(&format!("            Self::{}{held} => {{\n", v.name));
         let mut lines: Vec<String> = (v.fields.iter().enumerate())
             .map(|(i, f)| {
                 let entry = format!(
