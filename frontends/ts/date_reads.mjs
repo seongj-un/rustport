@@ -303,7 +303,10 @@ export function readsDates({ checker, sources, isOwnFile, fsFunctionName }) {
     if (to === undefined) return false;
     if (!isElementMethod(call.expression)) return isKnownCall(call) && goes(argument, to);
     if (call.expression.name.text === "push") return goes(argument, to);
-    return argument === call.arguments[0] && isSameCall(calls(typeOf(argument)), calls(to), isFunction(inner(argument)), true);
+    const from = calls(typeOf(argument));
+    // `map` keeps the results, as what `map<Named>(..)` says they are.
+    return argument === call.arguments[0] && isSameCall(from, calls(to), isFunction(inner(argument)), true)
+      && (call.expression.name.text !== "map" || fits(from[0].getReturnType(), checker.getTypeArguments(typeOf(call))[0]));
   };
   /** The type of a pattern may be taken apart by it. */
   const comesApart = (pattern) => {
@@ -356,14 +359,21 @@ export function readsDates({ checker, sources, isOwnFile, fsFunctionName }) {
     return callOf(p) === undefined || isKnownCall(callOf(p));
   };
 
-  /** Whether the parent of a class shows other types for its members: its
-   * methods run on objects of the class. */
+  /** Whether `e` names a class of the program: a variable of the type
+   * `typeof Base` may hold a class with more members. */
+  const isClassName = (e) => {
+    let symbol = ts.isIdentifier(e) ? checker.getSymbolAtLocation(e) : undefined;
+    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
+    return isOwn(symbol) && symbol.valueDeclaration !== undefined && ts.isClassDeclaration(symbol.valueDeclaration);
+  };
+  /** Whether the parent of a class shows other types for its members, or is
+   * not known: its methods run on objects of the class. */
   const isHiddenByParent = (cls) => {
     const parent = cls.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
     if (parent === undefined) return false;
     const type = checker.getDeclaredTypeOfSymbol(cls.symbol);
     const base = typeOf(parent);
-    if ((base.flags & ts.TypeFlags.Object) === 0 || isList(base) || !isOwn(base.symbol) || infos(base).length > 0) return mentions(type);
+    if (!isClassName(inner(parent.expression)) || infos(base).length > 0) return mentions(type);
     const own = propertiesOf(type);
     return [...propertiesOf(base)].some(([name, inBase]) => !own.has(name) || !isSameMember(own.get(name), inBase));
   };
@@ -442,11 +452,17 @@ export function readsDates({ checker, sources, isOwnFile, fsFunctionName }) {
    * without a `this`. */
   const callsWithoutThis = (call) => call.arguments.length === 1
     && (isElementMethod(call.expression) ? call.expression.name.text !== "push" : madeOfText(call) === "array");
+  /** Whether only the presence of `e` counts: `if (o.log)`, `!o.log`. */
+  const isAsked = (e) => {
+    const p = e.parent;
+    return (ts.isIfStatement(p) && p.expression === e) || (ts.isConditionalExpression(p) && p.condition === e) || ts.isPrefixUnaryExpression(p)
+      || (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && p.left === e);
+  };
   /** Whether `node` takes a function out of an object without calling it:
    * another object may call it, with itself as `this`. */
   const takesMethod = (node) => {
     if (ts.isBindingElement(node)) return ts.isObjectBindingPattern(node.parent) && mayBeCalled(typeOf(node.name));
-    if (!isAccess(node) || callOf(node) !== undefined || !mayBeCalled(typeOf(node))) return false;
+    if (!isAccess(node) || callOf(node) !== undefined || isAsked(node) || !mayBeCalled(typeOf(node))) return false;
     // `this.value: T` is a field of the class, `items[0]: T` an element.
     if (calls(typeOf(node)).length === 0 && (ts.isPropertyAccessExpression(node) ? node.expression.kind === ts.SyntaxKind.ThisKeyword
       && !ts.isMethodDeclaration(checker.getSymbolAtLocation(node.name)?.valueDeclaration ?? node) : isList(typeOf(node.expression)))) return false;

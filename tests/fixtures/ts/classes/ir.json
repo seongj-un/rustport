@@ -19,6 +19,7 @@
             "AppError",
             "Error"
           ],
+          "sets_name": "\"AppError\"",
           "fields": [],
           "constructor": {
             "name": "constructor",
@@ -72,12 +73,7 @@
             "kind": "named",
             "name": "AppError",
             "file": "errors.ts",
-            "args": [
-              {
-                "kind": "type_param",
-                "name": "NotFound"
-              }
-            ]
+            "args": []
           },
           "error_chain": [
             "NotFound",
@@ -291,18 +287,6 @@
           "extends": null,
           "error_chain": [],
           "fields": [
-            {
-              "name": "CURRENCY",
-              "ty": {
-                "kind": "literal",
-                "value": "KRW"
-              },
-              "optional": false,
-              "readonly": true,
-              "is_static": true,
-              "private": false,
-              "initializer": "\"KRW\""
-            },
             {
               "name": "items",
               "ty": {
@@ -584,10 +568,46 @@
             },
             "source": "export class Shop {\n  static readonly CURRENCY = \"KRW\";\n  #items = new Map<string, Item>();\n  private log: string[] = [];\n  count = 0;\n\n  add(item: Item): void {\n    this.#items.set(item.name, item);\n    this.#note(\"add\");\n  }\n\n  #note(what: string): void {\n    this.log.push(what);\n  }\n\n  get(name: string): Item {\n    const item = this.#items.get(name);\n    if (item === undefined) throw new NotFound(name);\n    return item;\n  }\n\n  discount(name: string, rate: number): void {\n    this.get(name).applyDiscount(rate);\n  }\n\n  total(): number {\n    let sum = 0;\n    for (const item of this.#items.values()) sum += item.price;\n    return sum;\n  }\n\n  static empty(): Shop {\n    return new Shop();\n  }\n}"
           }
+        },
+        {
+          "item": "const",
+          "name": "Shop.CURRENCY",
+          "exported": true,
+          "ty": {
+            "kind": "literal",
+            "value": "KRW"
+          },
+          "literal": "KRW",
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 21,
+              "column": 3,
+              "end_line": 21
+            },
+            "source": "static readonly CURRENCY = \"KRW\";"
+          }
         }
       ],
       "statements": []
     }
   ],
-  "unsupported": []
+  "unsupported": [
+    {
+      "file": "shop.ts",
+      "line": 35,
+      "column": 3,
+      "construct": "returned top-level value or field that the caller changes",
+      "excerpt": "get(name: string): Item {"
+    }
+  ],
+  "copy_changes": [
+    {
+      "file": "shop.ts",
+      "line": 42,
+      "from": "get",
+      "values": [],
+      "of_object": true
+    }
+  ]
 }
