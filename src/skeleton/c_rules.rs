@@ -175,6 +175,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         // C's file functions take no permission records: no caps.
         mode_caps: super::ModeCaps::default(),
         mode_caps_widened: Vec::new(),
+        model_types: Vec::new(),
         classes: Default::default(),
         recursion_limit: String::new(),
     }
@@ -1244,6 +1245,7 @@ impl Gen<'_> {
                 file_modes: Vec::new(),
                 rule_body: value.map(|value| format!("{{\n    {value}\n}}")),
                 regex_helper: false,
+                hints: Vec::new(),
             };
         }
         // What keeps a string table from being a constant: a table of
@@ -1275,6 +1277,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
@@ -1301,6 +1304,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 

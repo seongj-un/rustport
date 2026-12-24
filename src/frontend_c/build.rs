@@ -1261,6 +1261,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         entry,
         regex_helper_calls: Vec::new(),
         library_calls: b.library_calls.into_iter().collect(),
+        regex_patterns: Vec::new(),
         float_sums: Vec::new(),
         python: None,
     }
@@ -1556,6 +1557,8 @@ impl Builder<'_> {
                     machine_translation: None,
                     file_modes: Vec::new(),
                     returns_fresh: false,
+                    may_be_nil: false,
+                    reentrant: false,
                 }))
             }
             "VarDecl" => {
@@ -1718,14 +1721,21 @@ impl Builder<'_> {
                 methods: Vec::new(),
             }));
         }
-        for (member, value) in members {
+        for (at, (member, value)) in members.into_iter().enumerate() {
+            // The model reads the values off the whole enum. It has it once:
+            // in every constant it would grow with their square.
+            let source = if types.is_none() && at == 0 {
+                node
+            } else {
+                member
+            };
             out.push(Item::Const(crate::ir::Const {
                 name: clang::name(member).unwrap_or("").to_string(),
                 exported: file.ends_with(".h"),
                 ty: ty(types.map(|types| types.constant)),
                 literal: types.and_then(|_| int_value(value)),
                 mutated: false,
-                snippet: self.snippet(file, types.map_or(node, |_| member)),
+                snippet: self.snippet(file, source),
                 file_modes: Vec::new(),
                 variable: false,
                 init_order: None,
@@ -1918,6 +1928,7 @@ impl Builder<'_> {
             fields,
             snippet: self.snippet(file, node),
             methods: Vec::new(),
+            shared: false,
         })
     }
 
