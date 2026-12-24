@@ -152,6 +152,91 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
     }
 }
 
+/// Issue #189: only a program where a JSON.parse result becomes one of its
+/// object types gets the line on the reader that applies, and with both
+/// kinds which type takes which; the runtime's outline never names them, so
+/// every other prompt stays as it was.
+#[test]
+fn typescript_prompts_name_the_json_reader_only_where_json_gets_a_type() {
+    use crate::skeleton::{self, Filled};
+    let sources = std::collections::BTreeMap::new();
+    let first_prompt = |fixture: &str, unseen: Option<bool>| {
+        let path = format!("tests/fixtures/ts/{fixture}/ir.json");
+        let ir =
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+                .unwrap();
+        let mut program = crate::ir::Program::from_json(&ir).unwrap();
+        for read in &mut program.json_reads {
+            read.keys_unseen = unseen.unwrap_or(read.keys_unseen);
+        }
+        let s = skeleton::generate(&program, fixture);
+        let slot = &s.slots[0];
+        prompt::fill(&s, &Filled::default(), &slot.module, &sources, &[slot], &[])
+    };
+    let rule = |unseen: Option<bool>| {
+        let prompt = first_prompt("jsonreads", unseen);
+        let lines: Vec<&str> = prompt
+            .lines()
+            .filter(|l| l.contains("js::json_as"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{prompt}");
+        lines[0].to_string()
+    };
+    let whole = rule(Some(false));
+    assert!(
+        whole.contains("js::json_as::<T>(js::json_parse(&text)?)"),
+        "{whole}"
+    );
+    assert!(!whole.contains("json_as_declared"), "{whole}");
+    let declared = rule(Some(true));
+    assert!(
+        declared.contains("js::json_as_declared::<T>(js::json_parse(&text)?)"),
+        "{declared}"
+    );
+    assert!(
+        !declared.contains("json_as::") && !declared.contains("json_as ends"),
+        "{declared}"
+    );
+    // The types JSON cannot give (`Cart`, `Order`, `Dated`) are in neither.
+    let both = rule(None);
+    assert!(
+        both.contains(
+            " For `Page<Todo>`, `Store`, `Todo`, `Todo[]`, `Wood` write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is for `Shape`, `T`, `{ a, b }` and any type not named here. "
+        ),
+        "{both}"
+    );
+    // A text type of the program neither ends the code it is in nor turns
+    // the line around.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ir = std::fs::read_to_string(path.join("tests/fixtures/ts/jsonreads/ir.json")).unwrap();
+    let mut program = crate::ir::Program::from_json(&ir).unwrap();
+    let text = crate::ir::Type::Literal {
+        value: serde_json::json!("a` b\n\u{202e}c"),
+    };
+    let ty = crate::ir::Type::Record {
+        key: Box::new(text),
+        value: Box::new(program.json_reads[0].ty.clone()),
+    };
+    program.json_reads[0].ty = ty;
+    program.json_reads[0].keys_unseen = true;
+    let s = skeleton::generate(&program, "jsonreads");
+    let slot = &s.slots[0];
+    let prompt = prompt::fill(&s, &Filled::default(), &slot.module, &sources, &[slot], &[]);
+    assert!(
+        prompt.contains(r#"`Record<"a\u{60} b\n\u{202e}c", "#),
+        "{prompt}"
+    );
+    // `flow` calls `JSON.parse` and gives the result no type.
+    for fixture in ["flow", "types"] {
+        assert!(
+            !first_prompt(fixture, None).contains("json_as"),
+            "{fixture}"
+        );
+    }
+    let outline = prompt::runtime_outline("", "");
+    assert!(!outline.contains("json_as") && !outline.contains("json_given"));
+}
+
 /// The runtime's locale and date-text functions show only in the prompts
 /// whose TypeScript calls what they stand for (issue #183): every other
 /// prompt, and the recordings keyed by it, stay as they were.

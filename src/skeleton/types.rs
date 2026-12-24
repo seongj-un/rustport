@@ -14,6 +14,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+use super::json_reads::JsonTypes;
 use super::names;
 use crate::ir::{self, Item, Program, Type};
 use crate::text::{cut, escape_controls};
@@ -245,6 +246,8 @@ pub struct Decl {
     bounded: Vec<String>,
     /// Debug, PartialEq and Serialize are derived.
     plain: bool,
+    /// Deserialize is derived with them: JSON can give it ([`JsonTypes`]).
+    reads: bool,
     body: DeclBody,
 }
 
@@ -285,13 +288,14 @@ impl Decl {
     pub fn code(&self, python: bool) -> String {
         let (bounded, generics) = (generics(&self.bounded), generics(&self.type_params));
         let params = (bounded.as_str(), generics.as_str());
+        let derived = (self.plain, self.reads);
         match &self.body {
             DeclBody::Text(code) => code.clone(),
             DeclBody::Alias(target) => {
                 format!("pub type {}{generics} = {};\n", self.name, target.owned())
             }
             DeclBody::Wrapper { of, ty } => {
-                wrapper_code(&self.name, params, of, ty, self.plain, python)
+                wrapper_code(&self.name, params, of, ty, derived, python)
             }
             DeclBody::Struct {
                 fields,
@@ -302,7 +306,7 @@ impl Decl {
                 params,
                 &self.type_params,
                 fields,
-                self.plain,
+                derived,
                 python || *error,
                 *sequence,
             ),
@@ -316,7 +320,7 @@ impl Decl {
                 &self.type_params,
                 tag,
                 variants,
-                self.plain,
+                derived,
                 tag_enum.as_ref(),
             ),
         }
@@ -353,6 +357,9 @@ pub struct Types<'p> {
     of_themselves: BTreeSet<(&'p str, &'p str)>,
     /// The program is Python (`py::` runtime types, `int` as `i64`).
     pub python: bool,
+    /// A `JSON.parse` result becomes one of the program's types: which of
+    /// them derive `Deserialize` (issue #189).
+    pub(super) json: Option<JsonTypes<'p>>,
     /// TypeScript file to Rust module.
     pub modules: BTreeMap<String, String>,
     /// (file, TypeScript name) of every interface, class and type alias.
@@ -622,6 +629,7 @@ impl<'p> Types<'p> {
             alias_ends: BTreeMap::new(),
             of_themselves: circles::aliases_of_themselves(program),
             python: program.lang == "python",
+            json: JsonTypes::of(program),
             modules,
             declared: BTreeMap::new(),
             decls: BTreeMap::new(),
@@ -1121,7 +1129,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     }
 
     /// Adds a declaration to the header of `module`.
-    fn push_decl(&self, module: &str, name: &str, params: &Params, plain: bool, body: DeclBody) {
+    fn push_decl(
+        &self,
+        module: &str,
+        name: &str,
+        params: &Params,
+        plain: bool,
+        reads: bool,
+        body: DeclBody,
+    ) {
         self.t()
             .decls
             .entry(module.to_string())
@@ -1131,6 +1147,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 type_params: params.names.clone(),
                 bounded: params.bounded.clone(),
                 plain,
+                reads,
                 body,
             });
     }
@@ -1155,7 +1172,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     /// blocks of a class.
     fn push_text(&self, module: &str, code: String) {
         let none = Params::default();
-        self.push_decl(module, "", &none, true, DeclBody::Text(code));
+        self.push_decl(module, "", &none, true, false, DeclBody::Text(code));
     }
 
     async fn declare_alias(
@@ -1170,7 +1187,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let path = format!("{rust_name}{generics}");
         // A union of string literals is an enum.
         if let Some(values) = string_literals(&alias.ty) {
-            let code = literal_enum_code(rust_name, &values, self.python);
+            let reads = self.t().json.is_some();
+            let code = literal_enum_code(rust_name, &values, self.python, reads);
             self.push_text(module, code);
             return (
                 DeclKind::LiteralEnum(values),
@@ -1226,7 +1244,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                         of: alias.name.clone(),
                         ty: target,
                     };
-                    self.push_decl(module, rust_name, &params, plain, body);
+                    let reads = self.t().json.as_ref().is_some_and(|j| j.holds(&alias.ty));
+                    self.push_decl(module, rust_name, &params, plain, reads, body);
                     let wrapper = RTy::Named {
                         path,
                         args: Vec::new(),
@@ -1260,7 +1279,14 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                         class: false,
                     },
                 };
-                self.push_decl(module, rust_name, &params, plain, DeclBody::Alias(target));
+                self.push_decl(
+                    module,
+                    rust_name,
+                    &params,
+                    plain,
+                    false,
+                    DeclBody::Alias(target),
+                );
                 (DeclKind::Alias, Ok(named))
             }
             Err(reason) => refused(reason),
@@ -1517,6 +1543,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         fields: Vec<FlatField<'c>>,
         file: &str,
     ) -> Result<RTy, String> {
+        let reads = self.json_gives(&fields);
         let fields = self.fields_code(&fields, file, module, rust_name).await?;
         let plain = fields.iter().all(|f| f.ty.is_plain());
         let body = DeclBody::Struct {
@@ -1525,7 +1552,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             error: false,
         };
         let params = params.unwrap_or_else(|| self.params_met());
-        self.push_decl(module, rust_name, &params, plain, body);
+        self.push_decl(module, rust_name, &params, plain, reads, body);
         Ok(RTy::Named {
             path: format!("{rust_name}{}", generics(&params.names)),
             args: self.as_args(params),
@@ -1561,6 +1588,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let plain = variants
             .iter()
             .all(|(_, _, fs)| fs.iter().all(|f| f.ty.is_plain()));
+        let reads = members.iter().all(|(_, fields)| self.json_gives(fields));
         // The tag's type: a declared string-literal enum with exactly these
         // values, else a string.
         let tag_enum = self.literal_enum_with(&all_values, module);
@@ -1570,7 +1598,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             tag_enum,
         };
         let params = params.unwrap_or_else(|| self.params_met());
-        self.push_decl(module, rust_name, &params, plain, body);
+        self.push_decl(module, rust_name, &params, plain, reads, body);
         Ok(RTy::Named {
             path: format!("{rust_name}{}", generics(&params.names)),
             args: self.as_args(params),
@@ -1579,6 +1607,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             hashable: false,
             class: false,
         })
+    }
+
+    /// Whether a struct with these fields derives `Deserialize`: the
+    /// program reads JSON into its types, and JSON can give each field.
+    fn json_gives(&self, fields: &[FlatField]) -> bool {
+        self.t()
+            .json
+            .as_ref()
+            .is_some_and(|json| fields.iter().all(|f| json.holds(f.ty)))
     }
 
     /// A declared string-literal enum with exactly `values`, in any order.
@@ -1742,7 +1779,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             sequence: class.named_tuple,
             error: !class.error_chain.is_empty(),
         };
-        self.push_decl(module, rust_name, &params, plain, body);
+        self.push_decl(module, rust_name, &params, plain, false, body);
         if !consts.is_empty() {
             self.push_text(
                 module,
@@ -2459,10 +2496,13 @@ fn literal_variants(values: &[String]) -> Vec<String> {
     variants
 }
 
-fn literal_enum_code(name: &str, values: &[String], python: bool) -> String {
+fn literal_enum_code(name: &str, values: &[String], python: bool, reads: bool) -> String {
     let variants = literal_variants(values);
     let mut code = String::new();
-    code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]\n");
+    code.push_str(&format!(
+        "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize{})]\n",
+        if reads { ", serde::Deserialize" } else { "" }
+    ));
     code.push_str(&format!("pub enum {name} {{\n"));
     for (variant, value) in variants.iter().zip(values) {
         code.push_str(&format!(
@@ -2526,15 +2566,16 @@ fn wrapper_code(
     (bounded, generics): (&str, &str),
     of: &str,
     ty: &RTy,
-    plain: bool,
+    (plain, reads): (bool, bool),
     debug: bool,
 ) -> String {
     let mut code = format!(
         "/// `{}`, a type that names itself, which a Rust alias cannot: a struct\n\
          /// around that type. `{name}(value)` makes one, `.0` is the value, and the\n\
-         /// value's methods work on the struct itself. JSON shows the value alone.\n{}",
+         /// value's methods work on the struct itself. JSON shows the value alone.\n{}{}",
         escape_controls(of),
-        derives(plain)
+        derives(plain, reads),
+        json_bound(generics, (plain, reads))
     );
     if plain {
         code.push_str("#[serde(transparent)]\n");
@@ -2705,15 +2746,39 @@ fn enum_code(name: &str, e: &ir::EnumDecl, variants: &[String]) -> String {
     code
 }
 
-fn derives(plain: bool) -> &'static str {
-    if plain {
-        "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n"
-    } else {
-        "#[derive(Clone)]\n"
+/// `reads`: the runtime makes the type from JSON too (issue #189).
+fn derives(plain: bool, reads: bool) -> &'static str {
+    match (plain, reads) {
+        (true, true) => {
+            "#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\n"
+        }
+        (true, false) => "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n",
+        (false, _) => "#[derive(Clone)]\n",
     }
 }
 
-fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) -> String {
+/// The `Deserialize` bound of a generic type that JSON gives: serde finds
+/// none for a field with a function of its own ([`field_lines`]).
+fn json_bound(generics: &str, (plain, reads): (bool, bool)) -> String {
+    if !plain || !reads || generics.is_empty() {
+        return String::new();
+    }
+    let bounds: Vec<String> = generics
+        .trim_matches(['<', '>'])
+        .split(", ")
+        .map(|t| format!("{t}: serde::Deserialize<'de>"))
+        .collect();
+    format!("#[serde(bound(deserialize = \"{}\"))]\n", bounds.join(", "))
+}
+
+/// `reads`: a field the text leaves out is `None`; one that is `null` is a
+/// value of its own type or none at all (`js::json_given`).
+fn field_lines(
+    fields: &[FieldCode],
+    indent: &str,
+    public: bool,
+    (plain, reads): (bool, bool),
+) -> String {
     let mut code = String::new();
     for f in fields {
         if plain {
@@ -2726,8 +2791,13 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
                 ));
             }
             if f.skip_none && !f.skip {
+                let read = if reads {
+                    ", default, deserialize_with = \"crate::js::json_given\""
+                } else {
+                    ""
+                };
                 code.push_str(&format!(
-                    "{indent}#[serde(skip_serializing_if = \"Option::is_none\")]\n"
+                    "{indent}#[serde(skip_serializing_if = \"Option::is_none\"{read})]\n"
                 ));
             }
         }
@@ -2773,7 +2843,7 @@ fn struct_code(
     (bounded, generics): (&str, &str),
     type_params: &[String],
     fields: &[FieldCode],
-    plain: bool,
+    (plain, reads): (bool, bool),
     debug: bool,
     sequence: bool,
 ) -> String {
@@ -2781,13 +2851,21 @@ fn struct_code(
     let mut code = String::from(if sequence {
         "#[derive(Debug, Clone, PartialEq)]\n"
     } else {
-        derives(plain)
+        derives(plain, reads)
     });
+    if !sequence {
+        code.push_str(&json_bound(generics, (plain, reads)));
+    }
     if fields.is_empty() {
         code.push_str(&format!("pub struct {name}{bounded} {{}}\n"));
     } else {
         code.push_str(&format!("pub struct {name}{bounded} {{\n"));
-        code.push_str(&field_lines(fields, "    ", true, plain && !sequence));
+        code.push_str(&field_lines(
+            fields,
+            "    ",
+            true,
+            (plain && !sequence, reads),
+        ));
         code.push_str("}\n");
     }
     if sequence {
@@ -2827,10 +2905,11 @@ fn tagged_code(
     type_params: &[String],
     tag: &str,
     variants: &[(String, String, Vec<FieldCode>)],
-    plain: bool,
+    (plain, reads): (bool, bool),
     tag_enum: Option<&LiteralEnum>,
 ) -> String {
-    let mut code = String::from(derives(plain));
+    let mut code = String::from(derives(plain, reads));
+    code.push_str(&json_bound(generics, (plain, reads)));
     if plain {
         code.push_str(&format!("#[serde(tag = {})]\n", rust_string(tag)));
     }
@@ -2843,7 +2922,7 @@ fn tagged_code(
             code.push_str(&format!("    {variant},\n"));
         } else {
             code.push_str(&format!("    {variant} {{\n"));
-            code.push_str(&field_lines(fields, "        ", false, plain));
+            code.push_str(&field_lines(fields, "        ", false, (plain, reads)));
             code.push_str("    },\n");
         }
     }
