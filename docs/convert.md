@@ -254,12 +254,25 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - `fs/promises`(`fs.promises`). `await`를 옮기는 규칙(issue #269)이 생길 때까지 이유를 남기고 멈춥니다.
     - 원본 파일의 위치: `__dirname`, `__filename`, `import.meta`
     - `path.win32`, `path.matchesGlob`, 작업 폴더를 바꾸는 `process.chdir`
-    - 오류를 통째로 찍는 출력: `console.error(err)`, `util.inspect(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다.
+    - 오류를 통째로 찍는 출력: `console.error(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다.
   - 이름은 부르는 자리만이 아니라 나오는 자리에서 봅니다. import(별칭, `import x = require(..)`, 다른 파일을 거친 것), `require`, `globalThis`, 별칭(`const m = Math`), 구조 분해(`const { random } = Math`)를 따라갑니다. `Math`나 `process.stdin`을 함수에 넘기거나 필드에 담으면 따라갈 수 없어서 그 자리에서 멈춥니다.
   - 오류인지는 타입으로 봅니다. `Error`가 든 객체와 배열도 오류로 봅니다. 잡은 오류는 타입이 `unknown`이나 `any`이므로, 그 값을 받은 매개변수(인터페이스와 콜백을 거친 것 포함), 변수, 필드를 따라갑니다. `if (e instanceof Error)`의 `else`에서는 오류로 보지 않습니다.
   - "이 파일을 직접 실행했는가"를 묻는 식은 답이 정해져 있으면 옮깁니다. `require.main === module`, `import.meta.main`, `import.meta.url === pathToFileURL(process.argv[1]).href`, `fileURLToPath(import.meta.url) === process.argv[1]`, `__filename === process.argv[1]` 같은 식이고, 다른 파일이 불러오지 않는 파일이 하나뿐이면 프로그램은 그 파일에서 시작하므로 모델이 보는 소스에 식 대신 `true`(`!==`이면 `false`)를 씁니다. 노트를 남깁니다. 시작하는 파일이 확실하지 않으면 `import.meta`, `__filename`, `require.main`으로 멈춥니다.
   - 파일을 바꾸는 함수는 `import fs = require("fs")`와 `require("fs")`를 거쳐도 위의 파일 작업 규칙으로 봅니다.
   - 남는 한계: `for await (.. of process.stdin)`, `process.on("SIGINT", ..)`은 표시하지 않습니다. 이름으로 넘긴 함수(`run({ onError: report })`)가 받은 오류를 찍는 것은 찾지 못합니다. `.catch(report)`, `.then(.., report)`, `.on("error", report)`는 찾습니다.
+- `console.log`가 문자열 하나가 아닌 것을 찍는 자리(issue #268): `console.log(a, b)`, 객체, 배열, 숫자, `undefined`를 Node의 `util.inspect`와 같은 모양으로 찍습니다. `info`, `debug`, `error`, `warn`도 같습니다.
+  - Rust 구조체에는 키를 만든 순서, 클래스 이름, 없는 키와 `undefined`인 키의 차이가 없습니다. 그래서 프런트엔드(`print_values.mjs`)가 찍는 값마다 모양을 정해 IR `prints`에 적고, 프롬프트는 그 줄이 있는 함수에만 모양을 알려 줍니다. 예: `` `task` as `Task { id: number, note?: string }` ``
+    - 키 순서는 프로그램의 객체 리터럴에서 읽습니다. 클래스는 부모의 필드, 생성자 매개변수로 만든 필드, 선언한 필드 순서입니다. `?`는 값이 없으면 키도 찍지 않는다는 뜻입니다.
+    - `JSON.parse`로 읽은 값은 `any`로 적고, 크레이트가 담은 `serde_json::Value`를 그대로 찍습니다.
+    - 이런 출력이 없는 프로그램의 프롬프트에는 `js::Shown`과 `js::format_log`도 나오지 않습니다.
+  - 모양이 확실하지 않으면 위의 `node_outside_v1`로 멈추고 이유를 이름에 적습니다. 예: `console.log of an object whose keys main.ts:7 writes in another order`
+    - 종류: `Map`, `Set`과 그 밖의 라이브러리 객체, 함수, `bigint`, 심볼, 정규식 결과, `import * as x`의 `x`, 자기와 같은 것을 담을 수 있는 객체, 객체 타입 둘 이상의 유니언
+    - 어디서 왔는지 모르는 `any`, `unknown`과 타입 매개변수. `function log(x: unknown) { console.log(x); }`도 멈춥니다.
+    - 키: 리터럴마다 순서가 다르거나, 선언보다 키가 많은 객체일 수 있거나, 선택 키를 나중에 넣거나, 없는 것과 `undefined`가 섞이는 객체. `Object.create`, `Object.defineProperty`, 새 키를 넣는 `Object.assign`이 있는 프로그램의 객체
+    - 클래스: 하위 클래스가 있거나, `JSON.parse`가 만들었거나, 같은 모양의 다른 클래스나 리터럴일 수 있는 것
+    - 빈자리가 있을 수 있는 배열(`new Array(3)`, `delete xs[0]`, `xs.length = n`)
+  - 다른 출력 방법도 멈춥니다. `console.table`, `dir`, `group`, `count`, `assert`와 `util.inspect`, `util.format`, 첫 문자열의 `%s`·`%d` 같은 지시자, 함수로 넘긴 `console.log`(`xs.forEach(console.log)`. 문자열 하나만 받는 자리는 됩니다)
+  - 남는 한계: 객체를 키가 더 많은 다른 타입의 이름으로 받아 키를 넣는 것(`const u: { a: number; z?: number } = t; u.z = 1`)은 찾지 못합니다. 이때 `t`를 찍으면 `z`가 빠집니다.
 - 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
 - 모듈의 최상위 문장은 `pub fn module_init()`(사이에 그 자리에서 계산할 상수가 있으면 `module_init_2()`부터 이어짐)이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
 - 생성 크레이트 루트에는 `#![forbid(unsafe_code)]`가 있습니다.
@@ -305,6 +318,10 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - `cwd`는 `process.cwd()`, `homedir`은 `os.homedir()`입니다. 케이스는 원본과 변환한 프로그램을 서로 다른 임시 폴더에서 돌리므로, 작업 폴더의 절대 경로를 찍는 케이스는 비교에서 늘 다르다고 나옵니다.
   - 이 함수들의 설명은 쓰는 프로그램의 프롬프트에만 들어갑니다. `path`를 불러오는 파일이 하나라도 있거나 소스에 `cwd`, `homedir`이라는 글자가 있으면 넣습니다.
   - Node 24.14.0의 출력 표 `src/skeleton/runtime_js_node/expected_path.rs`와 대조합니다. 표는 `node_path.mjs`가 만듭니다.
+- 출력하는 값(issue #268): `format_log(&[Shown])`은 `console.log(a, b, ..)`가 찍는 글을 줄바꿈 없이 줍니다. 값은 `Shown::from(x)`, `Shown::array(..)`, `Shown::object(..)`, `Shown::class("Task", ..)`, `Shown::undefined()`, `Shown::null()`로 만듭니다.
+  - Node와 같게 하는 것: 안에 든 문자열의 따옴표와 이스케이프, `-0`, 72자에서 줄바꿈, 7개부터의 배열 열 맞춤, 100개까지만 찍는 배열, 세 단계보다 깊은 `[Object]`와 `[Array]`
+  - 첫 문자열에 `%s` 같은 지시자가 있거나, 안에 든 문자열이 10,000자를 넘거나, 열을 맞출 배열에 너비를 모르는 글자(타이 문자, 아랍 문자 등)가 있으면 위의 로캘 함수처럼 종료 코드 101로 멈춥니다.
+  - Node 24.14.0의 출력 표 `src/skeleton/runtime_js_node/expected_log.rs`와 대조합니다. 표는 `node_log.mjs`가 만듭니다.
 - 프로세스: `argv`, `stdout_write`, `stderr_write`, `console_log`, `console_error`, `set_exit_code`, `exit_code`, `exit`
 - 파일: 읽기는 `read_file_utf8`, `read_stdin_utf8`, `exists`입니다. 파일을 바꾸는 함수는 이름이 `rt_`로 시작합니다: `rt_write_file(path, data, mode)`(`writeFileSync`), `rt_append_file(path, data, mode)`(`appendFileSync`), `rt_mkdir(path, recursive, mode)`(`mkdirSync`, `{ recursive: true }`). `mode`는 원본의 `{ mode: 0o600 }`(또는 `mkdirSync(p, 0o700)`의 숫자)를 `Some(0o600)`으로 옮긴 것이고, 원본에 없으면 `None`(Node 기본값 0o666, 0o777)입니다. Node처럼 umask가 적용되고, 이미 있는 파일은 권한을 그대로 두며, `recursive`면 새로 만든 폴더 모두가 그 권한을 받습니다(Node 26.12.1에서 확인, issue #21). 오류 문구는 Node 26의 실제 출력과 같습니다(`EEXIST: file already exists, mkdir 'd'`, `ENOTDIR: not a directory, open 'f/a.txt'`). `recursive`일 때 Node가 돌려주는 값(처음 만든 폴더)은 v1 범위 밖입니다.
 
