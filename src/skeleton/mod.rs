@@ -112,17 +112,33 @@ serde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 
 /// Module names the skeleton itself uses or Rust reserves.
 const RESERVED_MODULES: &[&str] = &[
-    "main", "thrown", "lib", "std", "core", "alloc", "crate",
+    "main",
+    "thrown",
+    "lib",
+    "std",
+    "core",
+    "alloc",
+    "crate",
     // The safety checks read `process::` anywhere as `std::process`, so
     // `use crate::process::{..}` would stop the whole conversion; `fs::`
     // anywhere is `std::fs`, which model code may not use.
-    "process", "fs",
+    "process",
+    "fs",
+    // Read as the macros wherever they stand (`names::REFUSED_NAMES`; the
+    // others there are keywords, no module's name already).
+    "include",
+    "include_str",
+    "include_bytes",
+    "macro_rules",
     // Every language's runtime module, in every language's crate (issue
     // #99, Momus on PR #100): the crate check knows a runtime file by its
     // path alone, so a project module `c.ts` written as `src/c.rs` was
     // refused in a partial core as another language's runtime, and in a
     // whole conversion was let use `std::fs` as a runtime file.
-    "js", "py", "c", "go",
+    "js",
+    "py",
+    "c",
+    "go",
 ];
 
 /// Python files that would name a module the same as a dependency or a
@@ -475,6 +491,17 @@ fn one_line_each(notes: Vec<String>) -> Vec<String> {
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, false)
+}
+
+/// [`generate`] for a partial conversion (`suggest`, `convert --partial`):
+/// the fields of TypeScript and Python types have ASCII names, the only
+/// ones its plan takes ([`names::ascii`]). A whole conversion keeps `이름`.
+pub fn generate_partial(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, true)
+}
+
+fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     if program.lang == "c" {
         return c_rules::generate(program, package);
     }
@@ -505,6 +532,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         modules_by_file.insert(module.file.clone(), name);
     }
     let mut types = Types::new(program, modules_by_file.clone());
+    types.ascii_fields = partial;
     types.declare_all();
     let mut notes = Vec::new();
     for ((file, ts_name), declared) in &types.declared {

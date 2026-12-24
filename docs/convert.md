@@ -39,6 +39,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
 - 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import, 매개변수, 필드 이름 `process`도 `process_`가 됩니다. 필드는 `#[serde(rename = "process")]`로 JSON 이름을 지킵니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
+  - `include`, `include_str`, `include_bytes`, `macro_rules`, `unsafe`, `extern`, `macro`도 같은 자리에서 `_`가 붙습니다(`include_`, issue #169). 응답 검사와 크레이트 검사는 이 낱말을 매크로나 예약어로 보고 어디에 있든 거절하며, `r#unsafe`도 같게 읽습니다. 검사는 그대로 두고 규칙이 이름을 바꿉니다. 이런 이름의 모듈은 `include_ts`, `include_py`처럼 언어가 붙습니다. 네 언어에 모두 적용됩니다.
+  - 지역 변수의 이름은 모델이 정합니다. 함수의 원문에 이런 이름이 있으면 그 함수의 요청에 `include_`로 쓰라는 문장이 하나 붙고, 없으면 요청은 전과 같습니다(C의 `#include`와 `extern`은 세지 않습니다).
+  - 한 struct에서 이름이 겹치면 숫자를 붙입니다. `type`, `Type`, `type2`는 `r#type`, `type2`, `type22`입니다(숫자가 붙은 이름은 예약어가 아니므로 `r#`를 쓰지 않습니다).
 - import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. 한 이름이 값과 타입 둘 다이면(`const Color`와 `type Color`) 둘을 함께 가져오고(`{Color, color}`), `import type`이면 타입만 가져옵니다(issue #144). TypeScript의 `Color`와 `color`는 Rust에서 한 이름이라, 그 모듈에 이미 있는 이름의 값은 `color as color2`로 가져오고 `notes`에 적습니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
 - 규칙이 쓰는 주석과 알림(보고서의 `notes`와 `frontend_notes`, 화면의 `참고`, `프런트엔드`, `범위 밖` 줄)에 나오는 원문의 이름, 파일 경로, 타입은 줄을 끊거나 글의 방향을 바꾸는 문자(줄바꿈과 ESC 같은 제어 문자, U+2028, U+2029, U+202A~U+202E, U+2066~U+2069)를 `\n`, `\u{1b}` 같은 표기로 바꿔 적습니다. 그런 이름이 주석을 끊고 크레이트의 코드가 되거나 알림을 여러 줄로 나누지 않게 하기 위해서이고(issue #136), 그런 문자가 없는 이름은 그대로 나옵니다.
   - 다음 자리도 같은 표기로 적습니다(issue #146): 모델에 보내는 요청의 함수 목록과 소스 제목에 나오는 이름과 파일 경로, 타입을 관찰하지 못한 케이스의 이유(`기록 없음`, 원본의 stderr 끝부분), `suggest`의 `프로파일 없음` 줄, `compare`가 보여 주는 다른 줄의 발췌, `record --check`가 원본이 요청한 권한을 견줄 때 보여 주는 경로, 실패한 케이스를 고쳐 달라는 요청의 파일 경로, C 부분 변환의 바인더 주석. 요청의 개요에서 `/* */` 안에 적는 이름은 `*/`와 `/*`도 띄어 적어서 주석이 이름에서 끝나지 않습니다.
@@ -345,6 +348,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
+  - `refused-names`, `refused-names-py`, `refused-names-c`, `refused-names-go`: 모듈, 필드, 함수, 메서드, 매개변수의 이름이 `include`, `unsafe`, `extern`, `macro`인 프로그램. `_`가 붙은 이름으로 크레이트 검사를 통과합니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
   - `unused-params`, `unused-params-py`: 필드가 쓰지 않는 타입 매개변수를 가진 클래스, interface, 유니언, 별칭.
   - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
