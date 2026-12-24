@@ -1037,9 +1037,11 @@ pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
-/// outside the v1 runtime (time)`, issue #28): `convert` stops before any
-/// model call, as for files, instead of leaving the model to invent it. A
-/// project function of the same name is not marked.
+/// outside the v1 runtime (time)`, issue #28), or where `main` reaches it of
+/// a POSIX one it cannot imitate (`fork`, `sigaction`, issue #317):
+/// `convert` stops before any model call, as for files, instead of leaving
+/// the model to invent it. A function the project defines under the same
+/// name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
 
 /// The `construct` of an [`Unsupported`] entry for the first declaration of
