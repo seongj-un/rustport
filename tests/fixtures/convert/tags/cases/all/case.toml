@@ -1,0 +1,2 @@
+# Every tag once: five lines on stdout, exit 0.
+args = []
