@@ -1493,10 +1493,12 @@ const args = process.argv.slice(2);
 const x: RustportNode = { mine: "a" };
 "#,
     );
-    let first = &constants(&program)[0];
+    // The `process` of the project is a constant too.
+    let all = constants(&program);
+    let args = all.iter().find(|(name, ..)| name == "args");
     assert_eq!(
-        (first.0.as_str(), shown(&first.1).as_str()),
-        ("args", "number[]")
+        args.map(|(_, ty, ..)| shown(ty)).as_deref(),
+        Some("number[]")
     );
 
     let dir = tempfile::tempdir().unwrap();
