@@ -689,7 +689,9 @@ fn shown(ty: &Type) -> String {
         Type::Array { element } => format!("{}[]", shown(element)),
         Type::Record { key, value } => format!("Record<{}, {}>", shown(key), shown(value)),
         Type::Map { key, value } => format!("Map<{}, {}>", shown(key), shown(value)),
-        Type::Function { params, returns } => {
+        Type::Function {
+            params, returns, ..
+        } => {
             let params: Vec<String> = params.iter().map(|p| shown(&p.ty)).collect();
             format!("({}) => {}", params.join(", "), shown(returns))
         }
