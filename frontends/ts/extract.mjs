@@ -2422,7 +2422,7 @@ function topLevelVariable(statement, decl, module, topLevel) {
   module.items.push(item);
   if (init) {
     topLevel.push(init);
-    constValues.push({ code: [init], items: [item] });
+    constValues.push({ statement, code: [init], items: [item], names: [{ decl, sources: [{ from: init }] }] });
   }
 }
 
@@ -2432,16 +2432,27 @@ function topLevelVariable(statement, decl, module, topLevel) {
 function topLevelPattern(statement, decl, module, topLevel) {
   const code = [decl.initializer];
   const bound = [];
-  const walk = (pattern) => {
-    for (const el of pattern.elements) {
-      if (ts.isOmittedExpression(el)) continue;
+  // `sources`: the expressions the pattern's value may come from, each with
+  // the first property on the way to it.
+  const names = new Map();
+  const walk = (pattern, sources) => {
+    pattern.elements.forEach((el, index) => {
+      if (ts.isOmittedExpression(el)) return;
       if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) code.push(el.propertyName.expression);
       if (el.initializer) code.push(el.initializer);
-      if (ts.isIdentifier(el.name)) bound.push(el);
-      else walk(el.name);
-    }
+      const name = el.propertyName ?? el.name;
+      const key = ts.isArrayBindingPattern(pattern) ? String(index) : ts.isComputedPropertyName(name) ? null : name.text;
+      const from = sources.map((source) => ({ from: source.from, key: source.key === undefined ? key : source.key }));
+      if (el.initializer) from.push({ from: el.initializer });
+      // `...rest` is a new value.
+      if (el.dotDotDotToken) from.length = 0;
+      if (ts.isIdentifier(el.name)) {
+        bound.push(el);
+        names.set(el, from);
+      } else walk(el.name, from);
+    });
   };
-  walk(decl.name);
+  walk(decl.name, [{ from: decl.initializer }]);
   topLevel.push(...code);
   // `const { floor } = Math`, `const { readFileSync } = fs`: another name
   // for the runtime's function, as an import gives it. Its calls are read
@@ -2464,7 +2475,7 @@ function topLevelPattern(statement, decl, module, topLevel) {
     return item;
   });
   module.items.push(...items);
-  if (items.length > 0) constValues.push({ code, items });
+  if (items.length > 0) constValues.push({ statement, code, items, names: kept.map((el) => ({ decl: el, sources: names.get(el) })) });
 }
 
 /** Whether the name `el` takes a function out of a runtime object: a
@@ -2682,10 +2693,10 @@ for (let changed = true; changed;) {
   }
 }
 
-// A module constant is changed when some code (a function, a method or
-// the top level) changes it directly, calls a method on it that changes
-// `this`, or passes it where a callee changes its parameter.
-for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
+/** The module constants some code changes in place: directly, by calling a
+ * method on one that changes `this`, or by passing one where a callee
+ * changes its parameter. */
+function changesOf(facts) {
   const changes = new Set(facts.constsMutated);
   for (const [decl, callees] of facts.constCallees) {
     if ([...callees].some((d) => units.get(d).method?.mutates_this)) changes.add(decl);
@@ -2693,9 +2704,112 @@ for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFact
   for (const use of facts.argUses) {
     if (typeof use.who !== "string" && changesArgument(use.decl, use.index)) changes.add(use.who);
   }
-  for (const decl of changes) {
-    const item = constItems.get(decl);
-    if (item !== undefined) item.mutated = true;
+  return changes;
+}
+for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
+  for (const decl of changesOf(facts)) constItems.get(decl).mutated = true;
+}
+refuseSecondNames();
+
+/** The top-level values the value of `e` is, or is a part of: `root`, the
+ * first property on the way (`null` for one only the running program knows)
+ * and whether it is a new array of the elements. A value a project function
+ * gives is taken for a new one. */
+function partsOf(e) {
+  e = bare(e);
+  if (unchangeable(checker.getTypeAtLocation(e))) return [];
+  if (ts.isConditionalExpression(e)) return [...partsOf(e.whenTrue), ...partsOf(e.whenFalse)];
+  if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [...partsOf(e.left), ...partsOf(e.right)];
+  const inside = (parts, key) => parts.map((p) => ({ root: p.root, key: p.key === undefined ? key : p.key, copy: false }));
+  const copied = (parts) => inside(parts, null).map((p) => ({ ...p, copy: true }));
+  const isAccess = ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e);
+  const name = ts.isIdentifier(e) ? e : isAccess ? e.name ?? e.argumentExpression : undefined;
+  const symbol = name && targetSymbol(ts.isIdentifier(e) ? namedSymbol(e) : checker.getSymbolAtLocation(name));
+  // Also `data.rooms` of `import * as data`.
+  if (constItems.has(symbol?.valueDeclaration)) return [{ root: symbol.valueDeclaration, copy: false }];
+  if (isAccess) {
+    if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) return [];
+    const known = ts.isIdentifier(name) && e.name === name || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name);
+    return inside(partsOf(e.expression), known ? name.text : null);
+  }
+  if (ts.isArrayLiteralExpression(e)) return e.elements.filter(ts.isSpreadElement).flatMap((x) => copied(partsOf(x.expression)));
+  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression) || resolvedDeclaration(e) !== undefined) return [];
+  const { expression: receiver, name: { text: method } } = e.expression;
+  if (e.arguments.length > 0 && ((isGlobalName(receiver, "Object") && ["values", "entries"].includes(method))
+    || (isGlobalName(receiver, "Array") && method === "from"))) return copied(partsOf(e.arguments[0]));
+  if (["sort", "reverse", "fill", "copyWithin"].includes(method)) return partsOf(receiver);
+  if (["find", "findLast", "at", "get"].includes(method)) return inside(partsOf(receiver), null);
+  return COPYING_METHODS.has(method) && method !== "map" && method !== "flatMap" ? copied(partsOf(receiver)) : [];
+}
+
+/** Two top-level names for one object (`let tail = head`, `const { todos }
+ * = store`) are two values in Rust. That is the same while nothing changes
+ * the object, or while only one of them is used; else the second name is
+ * refused, and the first is state. A change made while the first value is
+ * computed (`const sorted = names.sort()`) comes before there are two. */
+function refuseSecondNames() {
+  const links = [];
+  const roots = new Map();
+  for (const value of constValues) {
+    for (const { decl, sources } of value.names) {
+      const type = checker.getTypeAtLocation(decl.name);
+      if (unchangeable(type) || type.getCallSignatures().length > 0) continue;
+      for (const { from, key } of sources) {
+        for (const part of partsOf(from)) {
+          if ((part.copy && key === undefined) || part.root === decl) continue;
+          links.push({ decl, value, root: part.root, key: part.key ?? (part.key === null || part.copy ? null : key) });
+          if (!roots.has(from)) roots.set(from, new Set());
+          roots.get(from).add(part.root);
+        }
+      }
+    }
+  }
+  if (links.length === 0) return;
+  const used = new Set();
+  const changed = new Set();
+  const look = (facts, own) => {
+    for (const decl of facts.reads) if (!own?.has(decl)) used.add(decl);
+    for (const decl of changesOf(facts)) if (!own?.has(decl)) changed.add(decl);
+  };
+  for (const { facts } of units.values()) look(facts);
+  for (const code of topLevelBodies.flat()) look(scanUnit(code, []), roots.get(code));
+  // Names of one object, joined. `data.rows` and `data.cols` are two when
+  // nothing uses `data` itself.
+  const second = new Set(links.map((l) => l.decl));
+  const whole = new Set(links.filter((l) => typeof l.key !== "string" || used.has(l.root) || second.has(l.root)).map((l) => l.root));
+  const joined = new Map();
+  const first = (x) => {
+    while (joined.has(x)) x = joined.get(x);
+    return x;
+  };
+  const parts = new Map();
+  for (const { decl, root, key } of links) {
+    let to = root;
+    if (!whole.has(root)) {
+      if (!parts.has(root)) parts.set(root, new Map());
+      if (!parts.get(root).has(key)) parts.get(root).set(key, {});
+      to = parts.get(root).get(key);
+    }
+    const [a, b] = [first(decl), first(to)];
+    if (a !== b) joined.set(a, b);
+  }
+  const groups = new Map();
+  for (const decl of new Set(links.flatMap((l) => [l.decl, l.root]))) {
+    if (!groups.has(first(decl))) groups.set(first(decl), []);
+    groups.get(first(decl)).push(decl);
+  }
+  const refused = new Set();
+  for (const group of groups.values()) {
+    if (group.filter((decl) => used.has(decl)).length < 2 || !group.some((decl) => changed.has(decl))) continue;
+    for (const { decl, value, root } of links) {
+      if (!group.includes(decl)) continue;
+      refused.add(value);
+      constItems.get(root).mutated = true;
+    }
+  }
+  for (const { statement, items } of refused) {
+    markUnsupported(statement, "second top-level name for an object that changes");
+    for (const module of modules) module.items = module.items.filter((item) => !items.includes(item));
   }
 }
 

@@ -1263,6 +1263,111 @@ function deep(xs: number[][]): void { [[nested[0].n[0] = 1]] = xs; }
     assert_eq!(changed("local"), [false]);
 }
 
+/// Review of PR #215: two top-level names for one object are two values in
+/// Rust. When the object changes and both are used, the second is listed
+/// and the first is state. Else both stay: nothing changes the object,
+/// only one name of it is used, the names are of two of its parts, or the
+/// change comes before there are two names.
+#[test]
+fn a_second_name_for_an_object_that_changes_is_refused() {
+    for (text, kept, refused) in [
+        (
+            "interface Item { v: number; next: Item | null }
+let head: Item = { v: 1, next: null };
+let tail = head;
+function push(v: number): void { const item: Item = { v, next: null }; tail.next = item; tail = item; }
+function count(): number { let n = 0; for (let p: Item | null = head; p; p = p.next) n++; return n; }
+push(2);
+console.log(count());
+",
+            vec![("head", true)],
+            vec![3],
+        ),
+        (
+            "const store = { todos: [] as string[], name: \"s\" };
+const { todos, name } = store;
+function add(t: string): void { todos.push(t); }
+add(name);
+console.log(store.todos.length);
+",
+            vec![("store", true)],
+            vec![2],
+        ),
+        // The first is the one that changes.
+        (
+            "const rooms = [{ n: 1 }];
+const best = rooms.find((r) => r.n > 0) ?? rooms[0];
+const last = [...rooms][0];
+rooms[0].n = 2;
+console.log(best.n, last.n);
+",
+            vec![("rooms", true)],
+            vec![2, 3],
+        ),
+        // The same part of a value nothing else uses, through another name.
+        (
+            "const data = { rows: [1], cols: [1] };
+const a = data.rows;
+const b = a;
+b.push(2);
+console.log(a);
+",
+            vec![("data", true)],
+            vec![2, 3],
+        ),
+        (
+            "const base = { a: [1], n: 1 };
+const same = base.a;
+const n = base.n;
+console.log(base, same, n);
+",
+            vec![("base", false), ("same", false), ("n", false)],
+            vec![],
+        ),
+        (
+            "const data = { rows: [1], cols: [1] };
+const rows = data.rows;
+const { cols } = data;
+rows.push(2);
+console.log(rows, cols);
+",
+            vec![("data", false), ("rows", true), ("cols", false)],
+            vec![],
+        ),
+        (
+            "const names = [\"b\", \"a\"];
+const sorted = names.sort();
+const copy = [...names];
+const made = names.map((n) => ({ n }))[0];
+copy.push(\"c\");
+made.n = \"d\";
+console.log(names, sorted, copy, made);
+",
+            vec![
+                ("names", true),
+                ("sorted", false),
+                ("copy", true),
+                ("made", true),
+            ],
+            vec![],
+        ),
+    ] {
+        let program = read_main(text);
+        let found = constants(&program);
+        let names: Vec<(&str, bool)> = found
+            .iter()
+            .map(|(name, _, mutated, _)| (name.as_str(), *mutated))
+            .collect();
+        assert_eq!(names, kept, "{text}");
+        let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+        assert_eq!(lines, refused, "{text}");
+        for u in &program.unsupported {
+            let construct = "second top-level name for an object that changes";
+            assert_eq!(u.construct, construct, "{text}");
+        }
+    }
+}
+
 /// Review of PR #215: the files a destructuring's first value and defaults
 /// write are recorded with its names, whose value one function computes.
 #[test]
