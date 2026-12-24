@@ -1452,6 +1452,36 @@ int main(void) { struct limit l = {1, 2}; return span(l); }
     }
 }
 
+/// Issue #235: the refused `scanf` format went into the reason whole, once
+/// for each call, so 402 KB of C gave a report of 40 MB.
+#[test]
+fn a_long_text_of_the_program_is_cut_in_a_reason() {
+    let program = program_of(&format!(
+        "#include <stdio.h>
+int main(void) {{
+    int n = 0;
+    scanf(\"%{0}\", &n);
+    return fopen(\"a\", \"r{0}\") == 0;
+}}
+",
+        "#".repeat(4000)
+    ));
+    let reasons: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    for (reason, start) in reasons.iter().zip([
+        "standard library function outside the v1 runtime (scanf with %###",
+        "file operation outside the v1 range (fopen mode r###",
+    ]) {
+        assert!(reason.starts_with(start), "{reason}");
+        assert!(reason.ends_with("#..."), "{reason}");
+        assert_eq!(reason.len(), 303);
+    }
+}
+
 /// Issue #235: a cast to an enum converts to the integer type C keeps the
 /// enum in, `unsigned int` without a negative member; the value went on as
 /// it was. The values are what GCC 14 prints.

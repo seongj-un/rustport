@@ -37,6 +37,7 @@ use crate::ir::{
     Span, Type, TypeAlias, Unsupported,
 };
 use crate::skeleton::RUNTIME_C_ON_USE;
+use crate::text::cut;
 
 /// One `.c` file's syntax tree, cut down to what the program needs: its
 /// top-level declarations from project files (`.c` and `.h` in `src`),
@@ -97,6 +98,10 @@ const HEADERS_OUTSIDE_V1: &[(&str, &str)] = &[
 
 /// Longest excerpt of a source line.
 const EXCERPT_CHARS: usize = 120;
+
+/// Most bytes of a reason, which may have a text of the program in it (a
+/// `scanf` format, an `fopen` mode): the report has one for each call.
+const REASON_BYTES: usize = 300;
 
 /// A top-level declaration of a project file.
 struct Decl<'a> {
@@ -2198,7 +2203,7 @@ impl Builder<'_> {
             file: file.to_string(),
             line,
             column,
-            construct,
+            construct: cut(&construct, REASON_BYTES),
             excerpt: excerpt.trim().chars().take(EXCERPT_CHARS).collect(),
         };
         if !self.unsupported.contains(&entry) {
