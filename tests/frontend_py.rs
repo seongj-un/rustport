@@ -2297,6 +2297,239 @@ fn sums_that_may_add_floats_are_listed() {
     assert!(extract_py(&src, None).unwrap().float_sums.is_empty());
 }
 
+/// Issue #250: the built-in `input` raises `EOFError`, which a function
+/// that catches it does not pass on, and the lines that name it are listed.
+/// What the module or a scope around the name binds is not the built-in,
+/// here or for another built-in that raises.
+#[test]
+fn input_raises_and_its_lines_are_listed() {
+    let src = common::repo().join("tests/fixtures/skeleton/asks-input/src");
+    let program = extract_py(&src, None).unwrap();
+    for (name, throws) in [
+        ("ask_count", true),
+        ("ask_pair", true),
+        ("ask_price", true),
+        ("read_rest", false),
+        ("main", true),
+    ] {
+        let f = function(&program, "main.py", name);
+        let raises = f.raises.iter().any(|r| r == "EOFError");
+        assert_eq!((f.throws, raises), (throws, throws), "{name}: {f:?}");
+    }
+    let source = fs::read_to_string(src.join("main.py")).unwrap();
+    let calls: Vec<u32> = (1..)
+        .zip(source.lines())
+        .filter(|(_, l)| l.contains("input(") && !l.contains("`input()`"))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(calls.len(), 4);
+    let listed = |p: &Program| p.inputs.iter().map(|l| l.line).collect::<Vec<_>>();
+    assert_eq!(listed(&program), calls);
+
+    // The lines listed, and what `f` raises where the module has one.
+    let shapes: &[(&str, &[u32], Option<&str>)] = &[
+        (
+            "def f(input: str) -> int:\n    return len(input)\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> str:\n    input = str\n    return input(3)\n",
+            &[],
+            Some(""),
+        ),
+        ("f = lambda input: input\nprint(f(1))\n", &[], None),
+        (
+            "def input() -> str:\n    return \"\"\n\n\nprint(input())\n",
+            &[],
+            None,
+        ),
+        ("class input:\n    pass\n\n\nprint(input())\n", &[], None),
+        (
+            "class A:\n    input = 1\n\n    def f(self) -> str:\n        return input()\n",
+            &[5],
+            None,
+        ),
+        (
+            "class A:\n    input = str\n    text = input(1)\n",
+            &[],
+            None,
+        ),
+        ("ask = input\nprint(ask())\n", &[1], None),
+        (
+            "from own import input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "import input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def g() -> str:\n    from own import input\n    return input()\n\n\nprint(input())\n",
+            &[6],
+            None,
+        ),
+        (
+            "def f() -> str:\n    def input() -> str:\n        return \"\"\n    return input()\n\n\nprint(input())\n",
+            &[7],
+            Some(""),
+        ),
+        (
+            "def g(input) -> str:\n    def f() -> str:\n        return input()\n    return f()\n",
+            &[],
+            None,
+        ),
+        (
+            "def g() -> None:\n    global input\n    input = str\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> str:\n    global input\n    return input()\n",
+            &[3],
+            Some("EOFError"),
+        ),
+        (
+            "def f() -> None:\n    for input in [str]:\n        print(input(1))\n\n\nprint(input())\n",
+            &[6],
+            Some(""),
+        ),
+        ("for input in [str]:\n    print(input(1))\n", &[], None),
+        (
+            "with open(\"a\") as input:\n    print(input.read())\n",
+            &[],
+            None,
+        ),
+        (
+            "def f() -> None:\n    try:\n        print(1)\n    except OSError as input:\n        print(input)\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "input = str\ndel input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> list:\n    return [input for input in [str]]\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> list:\n    return [input() for _ in range(2)]\n",
+            &[2],
+            Some("EOFError"),
+        ),
+        (
+            "def f(input=input) -> str:\n    return input()\n",
+            &[1],
+            Some(""),
+        ),
+        (
+            "try:\n    input = raw_input\nexcept NameError:\n    pass\n\n\ndef f() -> str:\n    return input()\n",
+            &[8],
+            Some("EOFError"),
+        ),
+        (
+            "try:\n    input = raw_input\nexcept NameError:\n    input = str\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        ("def f(int) -> str:\n    return int(\"3\")\n", &[], Some("")),
+        (
+            "open = str\n\n\ndef f() -> str:\n    return open(\"3\")\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f(xs) -> list:\n    return [lambda a: int(a), lambda b: float(b)]\n",
+            &[],
+            Some("ValueError"),
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let own = "def input() -> str:\n    return \"\"\n";
+    fs::write(dir.path().join("own.py"), own).unwrap();
+    for (text, lines, raises) in shapes {
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap();
+        assert_eq!(&listed(&program), lines, "{text}");
+        if let Some(raises) = raises {
+            let f = function(&program, "main.py", "f");
+            assert_eq!(&f.raises.join(" "), raises, "{text}");
+        }
+    }
+}
+
+/// Issue #253: taking or finding an item that is not there raises, by the
+/// type of the receiver, and by either type where it is not known. `pop`
+/// counts as `d[k]` and `xs[i]` do, only where some handler names its error.
+#[test]
+fn a_missing_item_raises_by_the_type_of_the_receiver() {
+    let head = "import os\n\nBOOKS: list[str] = []\n\n\n";
+    let handler = |name: &str| {
+        format!(
+            "\n\ndef safe() -> None:\n    try:\n        print(1)\n    except {name}:\n        pass\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let either = ["KeyError", "ValueError"];
+    for (params, body, caught, want) in [
+        (
+            "xs: list[int]",
+            "xs.remove(1)",
+            "OSError",
+            &["ValueError"][..],
+        ),
+        ("xs: set[int]", "xs.remove(1)", "OSError", &["KeyError"]),
+        ("xs", "xs.remove(1)", "OSError", &either),
+        ("", "BOOKS.remove('a')", "OSError", &["ValueError"]),
+        // A type that is not one of these counts as an unknown one.
+        ("xs: list[int] | None", "xs.remove(1)", "OSError", &either),
+        (
+            "xs: list[int] | None",
+            "if xs is not None:\n        xs.remove(1)",
+            "OSError",
+            &either,
+        ),
+        ("s: str | None", "s.index('a')", "OSError", &["ValueError"]),
+        ("b: bytes", "b.index(b'a')", "OSError", &["ValueError"]),
+        ("xs: list[int]", "xs.index(1)", "OSError", &["ValueError"]),
+        ("s: str", "s.index('a', 1)", "OSError", &["ValueError"]),
+        ("s: str", "s.rindex('a')", "OSError", &["ValueError"]),
+        ("xs: list[int]", "xs.pop()", "IndexError", &["IndexError"]),
+        ("xs: list[int]", "xs.pop(0)", "LookupError", &["IndexError"]),
+        ("xs: set[int]", "xs.pop()", "KeyError", &["KeyError"]),
+        ("d: dict[str, int]", "d.pop('a')", "KeyError", &["KeyError"]),
+        ("it", "next(it)", "OSError", &["StopIteration"]),
+        // Nothing here can raise, or nothing names what it raises.
+        ("xs: list[int]", "xs.pop()", "KeyError", &[]),
+        ("d: dict[str, int]", "d.pop('a')", "IndexError", &[]),
+        ("d: dict[str, int]", "d.pop('a', 0)", "KeyError", &[]),
+        ("xs: set[int]", "xs.discard(1)", "KeyError", &[]),
+        ("s: str", "s.find('a')", "ValueError", &[]),
+        ("p: str", "os.remove(p)", "KeyError", &[]),
+        (
+            "xs: list[int]",
+            "try:\n        xs.remove(1)\n    except ValueError:\n        pass",
+            "OSError",
+            &[],
+        ),
+    ] {
+        let text = format!(
+            "{head}def f({params}) -> None:\n    {body}\n{}",
+            handler(caught)
+        );
+        fs::write(dir.path().join("main.py"), &text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap();
+        let f = function(&program, "main.py", "f");
+        assert_eq!(f.raises, want, "{text}");
+        assert_eq!(f.throws, !want.is_empty(), "{text}");
+    }
+}
+
 /// Issue #212 (`tests/fixtures/py-sums-later`): a list, set, dict or field
 /// that starts with ints may be given floats later (`totals = [0, 0]`,
 /// `totals[i] += price`), and only the ones that never are count as ints.

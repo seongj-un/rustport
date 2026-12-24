@@ -78,6 +78,7 @@ pub const PARTIAL_REFUSED_PY: &[&str] = &[
     "print_to",
     "print",
     "eprint",
+    "input",
     "sys",
     "open",
     "read_text",

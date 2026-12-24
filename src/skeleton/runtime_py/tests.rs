@@ -469,6 +469,138 @@ fn csv_reading_matches_cpython() {
     }
 }
 
+/// Each text as its length and its last nine characters.
+fn shown(texts: &[String]) -> String {
+    let texts = texts.iter().map(|t| {
+        let tail = py::slice(t, Some(-9), None);
+        format!("{}:{}", py::len(t), py::repr(&tail))
+    });
+    texts.collect::<Vec<_>>().join("; ")
+}
+
+/// `open(path, newline=...)`: `None` makes every line break a `\n`, `""`
+/// ends a line at each and changes none, any other ends it only there.
+#[test]
+fn the_lines_of_a_file_end_as_newline_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.txt");
+    let path = path.to_str().unwrap();
+    for (text, newline, want) in FILE_LINES {
+        std::fs::write(path, text).unwrap();
+        let file = py::TextIO::open(path, None, *newline).unwrap();
+        let lines = file.lines().unwrap();
+        assert_eq!(shown(&lines), *want, "{text:?} with {newline:?}");
+    }
+}
+
+/// `input(prompt)`: what it gives, or the message of its `EOFError`. The
+/// prompt is all it writes, also where nothing is left to read.
+fn input(prompt: &str) -> String {
+    let mut line = Ok(String::new());
+    let written = py::captured(|| line = py::input(prompt));
+    assert_eq!(written, prompt);
+    line.unwrap_or_else(|e| {
+        assert_eq!(e.class, "EOFError");
+        e.message
+    })
+}
+
+/// Runs the running test again with `key` set to `value` and `stdin` as its
+/// standard input, of which a process has one. The error is its output.
+fn again(key: &str, value: &str, stdin: String) -> Result<(), String> {
+    let name = std::thread::current().name().unwrap().to_string();
+    let run = crate::exec::run(&crate::exec::Spec {
+        argv: vec![
+            std::env::current_exe().unwrap().into(),
+            "--exact".into(),
+            name.into(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: crate::exec::Env::Clean(vec![(key.into(), value.into())]),
+        stdin: crate::exec::Stdin::Bytes(stdin.into_bytes()),
+        timeout: std::time::Duration::from_secs(60),
+        output_cap: 64 * 1024,
+        limits: None,
+        confine: None,
+    })
+    .unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    if run.status.success() && out.contains("1 passed") {
+        return Ok(());
+    }
+    Err(out.into_owned())
+}
+
+/// Issue #250: `input()` and `readline()` take no more than their line. At a
+/// terminal the next one is typed after the answer to this one, so a runtime
+/// that reads to the end would wait for the end first.
+#[test]
+fn a_line_is_read_no_further_than_its_end() {
+    let key = "RUSTPORT_TEST_LINE";
+    if std::env::var_os(key).is_none() {
+        again(key, "1", "a\nb\nc\nd".into()).unwrap_or_else(|out| panic!("{out}"));
+        return;
+    }
+    assert_eq!(input("이름? "), "a");
+    assert_eq!(py::sys::stdin().readline().unwrap(), "b\n");
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut rest).unwrap();
+    assert_eq!(rest, "c\nd");
+    assert_eq!(input(""), "EOF when reading a line");
+}
+
+/// Issue #247: CPython changes no line break of `sys.stdin` on Linux and
+/// macOS and ends a line at `\n` only, and all that read it share one
+/// stream. The test runs itself again for each text, as a process has one
+/// standard input.
+#[test]
+fn stdin_reads_like_cpython() {
+    let key = "RUSTPORT_TEST_STDIN";
+    if let Some(row) = std::env::var_os(key) {
+        let row: usize = row.to_str().unwrap().parse().unwrap();
+        let (how, n, rest, want) = STDIN[row];
+        let mut out = Vec::new();
+        for step in how.split('+') {
+            // `sys.stdin` by its name each time, as the original writes it.
+            let stdin = py::sys::stdin();
+            match step {
+                "for" | "readlines" => out.extend(stdin.lines().unwrap()),
+                "readline" => out.push(stdin.readline().unwrap()),
+                "read" => out.push(stdin.read().unwrap()),
+                "splitlines" => out.extend(py::splitlines(&stdin.read().unwrap(), false)),
+                "csv" => {
+                    for row in py::csv::Reader::new(stdin) {
+                        match row {
+                            Ok(row) => out.push(row.join("|")),
+                            Err(e) => {
+                                out.push(e.message);
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => out.push(input("> ")),
+            }
+        }
+        assert_eq!(shown(&out), want, "{how}: {n} `a` and {rest:?}");
+        return;
+    }
+    let mut failed = Vec::new();
+    for (row, (_, n, rest, _)) in STDIN.iter().enumerate() {
+        let text = "a".repeat(*n) + rest;
+        if let Err(out) = again(key, &row.to_string(), text) {
+            failed.push(out);
+        }
+    }
+    let count = failed.len();
+    assert!(
+        failed.is_empty(),
+        "{count} of {}: {}",
+        STDIN.len(),
+        failed.concat()
+    );
+}
+
 #[test]
 fn csv_writing_matches_cpython() {
     let dir = tempfile::tempdir().unwrap();

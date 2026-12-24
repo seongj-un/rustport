@@ -990,6 +990,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         regex_helper_calls: Vec::new(),
         regex_patterns: Vec::new(),
         float_sums: Vec::new(),
+        inputs: Vec::new(),
         python: None,
     }
 }

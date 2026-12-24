@@ -269,8 +269,15 @@ enum DeclBody {
     Tagged {
         tag: String,
         variants: Vec<(String, String, Vec<FieldCode>)>,
-        tag_enum: Option<String>,
+        tag_enum: Option<LiteralEnum>,
     },
+}
+
+/// A declared string-literal enum, as another declaration names it.
+struct LiteralEnum {
+    path: String,
+    /// The variant of each value (see [`literal_variants`]).
+    variants: BTreeMap<String, String>,
 }
 
 impl Decl {
@@ -308,7 +315,7 @@ impl Decl {
                 tag,
                 variants,
                 self.plain,
-                tag_enum.as_deref(),
+                tag_enum.as_ref(),
             ),
         }
     }
@@ -1508,8 +1515,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         })
     }
 
-    /// The path of a declared string-literal enum with exactly `values`.
-    fn literal_enum_with(&self, values: &[String], from_module: &str) -> Option<String> {
+    /// A declared string-literal enum with exactly `values`, in any order.
+    fn literal_enum_with(&self, values: &[String], from_module: &str) -> Option<LiteralEnum> {
         let wanted: BTreeSet<&String> = values.iter().collect();
         let types = self.t();
         for ((file, name), declared) in &types.declared {
@@ -1524,10 +1531,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             if alias.type_params.is_empty()
                 && alias_values.iter().collect::<BTreeSet<_>>() == wanted
             {
-                return Some(if declared.module == from_module {
+                let path = if declared.module == from_module {
                     declared.name.clone()
                 } else {
                     format!("crate::{}::{}", declared.module, declared.name)
+                };
+                let variants = literal_variants(&alias_values);
+                return Some(LiteralEnum {
+                    path,
+                    variants: alias_values.into_iter().zip(variants).collect(),
                 });
             }
         }
@@ -2116,8 +2128,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 })
                 .collect();
             return Ok(match self.literal_enum_with(&values, module) {
-                Some(path) => RTy::Named {
-                    path,
+                Some(declared) => RTy::Named {
+                    path: declared.path,
                     args: Vec::new(),
                     copy: true,
                     plain: true,
@@ -2363,12 +2375,20 @@ fn rust_string(s: &str) -> String {
     format!("{s:?}")
 }
 
-fn literal_enum_code(name: &str, values: &[String], python: bool) -> String {
+/// The variant of each value of a string-literal enum, given its values in
+/// declaration order: `"+" | "-"` is `V` and `V2`. The name alone does not
+/// tell a variant, so whatever writes one takes it from here (issue #244).
+fn literal_variants(values: &[String]) -> Vec<String> {
     let mut variants: Vec<String> = Vec::new();
     for v in values {
         let variant = names::unique(names::pascal(v), |n| variants.iter().any(|x| x == n));
         variants.push(variant);
     }
+    variants
+}
+
+fn literal_enum_code(name: &str, values: &[String], python: bool) -> String {
+    let variants = literal_variants(values);
     let mut code = String::new();
     code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]\n");
     code.push_str(&format!("pub enum {name} {{\n"));
@@ -2701,7 +2721,7 @@ fn tagged_code(
     tag: &str,
     variants: &[(String, String, Vec<FieldCode>)],
     plain: bool,
-    tag_enum: Option<&str>,
+    tag_enum: Option<&LiteralEnum>,
 ) -> String {
     let mut code = String::from(derives(plain));
     if plain {
@@ -2723,14 +2743,14 @@ fn tagged_code(
     code.push_str("}\n\n");
     code.push_str(&format!("impl{generics} {name}{generics} {{\n"));
     let tag_fn = names::value(names::snake(tag));
-    let tag_ty = tag_enum.unwrap_or("&'static str");
+    let tag_ty = tag_enum.map_or("&'static str", |e| e.path.as_str());
     code.push_str(&format!(
         "    /// `.{}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n",
         escape_controls(tag)
     ));
     for (variant, value, _) in variants {
         let result = match tag_enum {
-            Some(path) => format!("{path}::{}", names::pascal(value)),
+            Some(e) => format!("{}::{}", e.path, e.variants[value]),
             None => rust_string(value),
         };
         code.push_str(&format!(
@@ -2738,12 +2758,15 @@ fn tagged_code(
         ));
     }
     code.push_str("        }\n    }\n");
-    // Fields every variant has, with the same type: an accessor each.
+    // Fields every variant has, with the same type: an accessor each. The
+    // Rust name alone may stand for another field: `x_` and `x` are `x` and
+    // `x2` in the order each variant lists them (issue #244).
     if let Some((_, _, first)) = variants.first() {
         for field in first {
             let everywhere = variants.iter().all(|(_, _, fs)| {
-                fs.iter()
-                    .any(|f| f.rust_name == field.rust_name && f.ty == field.ty)
+                fs.iter().any(|f| {
+                    f.ts_name == field.ts_name && f.rust_name == field.rust_name && f.ty == field.ty
+                })
             });
             if !everywhere || field.rust_name == tag_fn {
                 continue;

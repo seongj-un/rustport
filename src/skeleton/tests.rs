@@ -4947,6 +4947,38 @@ fn a_constant_next_to_an_alias_of_itself_has_a_name_of_its_own() {
     assert!(passed, "{report}");
 }
 
+/// Issue #244: two fields of one Rust name (`x_` and `x`) are numbered in
+/// the order each variant lists them, so `x` is not the same field in both.
+/// The accessor `x` gave `.x_` of one variant and `.x` of the other; there
+/// is none now, and a field both have under one name keeps its own.
+#[test]
+fn a_union_accessor_reads_one_field_of_the_program() {
+    let variant = |tag: &str, first: &str, second: &str| {
+        ir_object(vec![
+            ir_field("k", ir_literal(tag)),
+            ir_field(first, ir_kind("number")),
+            ir_field(second, ir_kind("number")),
+            ir_field("size", ir_kind("number")),
+        ])
+    };
+    let union = ir_union(vec![variant("a", "x_", "x"), variant("b", "x", "x_")]);
+    let items = vec![ir_alias("Pair", 1, union)];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let code = s.render_alone().files["src/a.rs"].clone();
+    for expected in [
+        "    A {\n        #[serde(rename = \"x_\")]\n        x: f64,\n        #[serde(rename = \"x\")]\n        x2: f64,\n        size: f64,\n    },\n",
+        "    B {\n        x: f64,\n        #[serde(rename = \"x_\")]\n        x2: f64,\n        size: f64,\n    },\n",
+        "    pub fn size(&self) -> f64 {\n        match self {\n            Pair::A { size, .. }\n            | Pair::B { size, .. } => size.clone(),\n",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    for gone in ["pub fn x(", "pub fn x2("] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// The note on a circle names six fields and counts the rest.
 #[test]
 fn the_note_of_a_large_circle_counts_its_fields() {

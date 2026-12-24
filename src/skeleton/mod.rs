@@ -351,6 +351,8 @@ struct PythonEntry {
     inits: Vec<String>,
     /// The program may add floats with the built-in `sum` (issue #188).
     float_sums: bool,
+    /// The program names the built-in `input` (issue #250).
+    inputs: bool,
     /// The minor version of the Python 3 the original runs with.
     minor: Option<u32>,
 }
@@ -2271,6 +2273,7 @@ impl Gen<'_> {
             script,
             inits,
             float_sums: !self.program.float_sums.is_empty(),
+            inputs: !self.program.inputs.is_empty(),
             minor: python_minor(self.program),
         }
     }
@@ -2446,6 +2449,11 @@ impl Skeleton {
     /// (issue #188).
     pub fn sums_floats(&self) -> bool {
         self.python.as_ref().is_some_and(|p| p.float_sums)
+    }
+
+    /// Python: whether the program names the built-in `input` (issue #250).
+    pub fn asks_input(&self) -> bool {
+        self.python.as_ref().is_some_and(|p| p.inputs)
     }
 
     /// Whether the crate is converted from Python (its prompts, runtime
