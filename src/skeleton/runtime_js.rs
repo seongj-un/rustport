@@ -2,8 +2,9 @@
 //! (the same file for every TypeScript conversion). Strings are measured,
 //! padded, trimmed and compared the way JavaScript does it (UTF-16 code
 //! units, the JavaScript whitespace set); numbers print like `String(n)`;
-//! JSON prints like `JSON.stringify`; the process functions stand in for
-//! `process.argv`, `process.stdout.write` and `process.exitCode`.
+//! JSON prints like `JSON.stringify`; the `path_` functions are those of
+//! `node:path`; the process functions stand in for `process.argv`,
+//! `process.stdout.write` and `process.exitCode`.
 
 #![allow(dead_code)]
 
@@ -2090,6 +2091,213 @@ impl std::fmt::Display for JsError {
     }
 }
 
+// ------------------------------------------------------------------- path
+
+/// The parts of a path without `.` and empty ones, and without `x/..`: what
+/// is left of `..` at the start stays only where `above_root` allows it.
+fn normal_parts(path: &str, above_root: bool) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(&last) if last != ".." => {
+                    parts.pop();
+                }
+                _ if above_root => parts.push(part),
+                _ => {}
+            },
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// `path.join(...parts)` of `node:path` (`path_join(&["a", "../b"])` is
+/// `"b"`). Use this and the other `path_` functions for `node:path`, not
+/// `std::path`: `Path::join` keeps `..` and drops the first part before an
+/// absolute one. `path.sep` is `"/"`, `path.delimiter` is `":"`, and
+/// `path.posix` is `path`.
+pub fn path_join(parts: &[&str]) -> String {
+    let given: Vec<&str> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
+    path_normalize(&given.join("/"))
+}
+
+/// `path.normalize(path)`.
+pub fn path_normalize(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_string();
+    }
+    let absolute = path.starts_with('/');
+    let mut text = normal_parts(path, !absolute);
+    if text.is_empty() {
+        if absolute {
+            return "/".to_string();
+        }
+        text.push('.');
+    }
+    if path.ends_with('/') {
+        text.push('/');
+    }
+    if absolute {
+        text.insert(0, '/');
+    }
+    text
+}
+
+/// `path.resolve(...parts)`: an absolute path, from `process.cwd()` when no
+/// part is absolute.
+pub fn path_resolve(parts: &[&str]) -> String {
+    path_resolve_from(cwd, parts)
+}
+
+pub(crate) fn path_resolve_from(cwd: impl Fn() -> String, parts: &[&str]) -> String {
+    let mut text = String::new();
+    for part in parts.iter().rev().filter(|p| !p.is_empty()) {
+        text = format!("{part}/{text}");
+        if part.starts_with('/') {
+            break;
+        }
+    }
+    if !text.starts_with('/') {
+        text = format!("{}/{text}", cwd());
+    }
+    format!("/{}", normal_parts(&text, false))
+}
+
+/// `path.relative(from, to)`.
+pub fn path_relative(from: &str, to: &str) -> String {
+    path_relative_from(cwd, from, to)
+}
+
+pub(crate) fn path_relative_from(cwd: impl Fn() -> String, from: &str, to: &str) -> String {
+    let from = path_resolve_from(&cwd, &[from]);
+    let to = path_resolve_from(&cwd, &[to]);
+    let parts = |path: &str| -> Vec<String> {
+        let named = path.split('/').filter(|p| !p.is_empty());
+        named.map(str::to_string).collect()
+    };
+    let (from, to) = (parts(&from), parts(&to));
+    let same = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut out = vec![".."; from.len() - same];
+    out.extend(to[same..].iter().map(String::as_str));
+    out.join("/")
+}
+
+/// `path.isAbsolute(path)`.
+pub fn path_is_absolute(path: &str) -> bool {
+    path.starts_with('/')
+}
+
+/// `path.dirname(path)`.
+pub fn path_dirname(path: &str) -> String {
+    let named = path.trim_end_matches('/');
+    match named.rfind('/') {
+        _ if path.is_empty() => ".".to_string(),
+        // Only slashes, or one name below the root.
+        _ if named.is_empty() => "/".to_string(),
+        None => ".".to_string(),
+        Some(0) => "/".to_string(),
+        // `//a` is below `//`.
+        Some(1) if path.starts_with('/') => "//".to_string(),
+        Some(at) => path[..at].to_string(),
+    }
+}
+
+/// `path.basename(path)`.
+pub fn path_basename(path: &str) -> String {
+    let named = path.trim_end_matches('/');
+    named[named.rfind('/').map_or(0, |at| at + 1)..].to_string()
+}
+
+/// `path.basename(path, suffix)`: without `suffix` where the name ends with
+/// it and is not all of it.
+pub fn path_basename_without(path: &str, suffix: &str) -> String {
+    let base = path_basename(path);
+    if suffix.is_empty() || len(suffix) > len(path) {
+        return base;
+    }
+    if suffix == path {
+        return String::new();
+    }
+    if base == suffix {
+        return base;
+    }
+    if let Some(name) = base.strip_suffix(suffix) {
+        return name.to_string();
+    }
+    // Node keeps the slashes at the end where the name is the end of
+    // `suffix`: `basename("a/b/", "xb")` is `"b/"`.
+    if suffix.ends_with(&base) {
+        let named = path.trim_end_matches('/').len();
+        return path[named - base.len()..].to_string();
+    }
+    base
+}
+
+/// `path.extname(path)`: `".gz"` of `"a.tar.gz"`, `""` of `".env"`.
+pub fn path_extname(path: &str) -> String {
+    let base = path_basename(path);
+    match base.rfind('.') {
+        Some(at) if at > 0 && base != ".." => base[at..].to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `path.parse(path)` (`ParsedPath`), and what `path.format` takes: an empty
+/// field is one that is not given (`..Default::default()`).
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+pub struct PathParts {
+    pub root: String,
+    pub dir: String,
+    pub base: String,
+    pub ext: String,
+    pub name: String,
+}
+
+/// `path.parse(path)`.
+pub fn path_parse(path: &str) -> PathParts {
+    let root = if path.starts_with('/') { "/" } else { "" };
+    let base = path_basename(path);
+    let named = path.trim_end_matches('/');
+    let dir = match named.rfind('/') {
+        Some(at) if at > 0 => &path[..at],
+        _ => root,
+    };
+    // Node finds an extension in `/..`, unlike `extname`.
+    let ext = if named == "/.." {
+        ".".to_string()
+    } else {
+        path_extname(path)
+    };
+    PathParts {
+        root: root.to_string(),
+        dir: dir.to_string(),
+        name: base[..base.len() - ext.len()].to_string(),
+        base,
+        ext,
+    }
+}
+
+/// `path.format(parts)`: `dir` goes before `root`, `base` before `name` and
+/// `ext`.
+pub fn path_format(parts: &PathParts) -> String {
+    let base = if !parts.base.is_empty() {
+        parts.base.clone()
+    } else if parts.ext.is_empty() || parts.ext.starts_with('.') {
+        format!("{}{}", parts.name, parts.ext)
+    } else {
+        format!("{}.{}", parts.name, parts.ext)
+    };
+    if parts.dir.is_empty() {
+        format!("{}{base}", parts.root)
+    } else if parts.dir == parts.root {
+        format!("{}{base}", parts.dir)
+    } else {
+        format!("{}/{base}", parts.dir)
+    }
+}
+
 // ---------------------------------------------------------------- process
 
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
@@ -2114,6 +2322,28 @@ pub fn argv() -> Vec<String> {
             .map(|a| a.to_string_lossy().into_owned()),
     );
     all
+}
+
+/// `process.cwd()`.
+pub fn cwd() -> String {
+    match std::env::current_dir() {
+        Ok(dir) => dir.to_string_lossy().into_owned(),
+        Err(_) => outside_v1("process.cwd() in a folder that is gone"),
+    }
+}
+
+/// `os.homedir()`: `HOME`, also an empty one, or else the folder the system
+/// has for the user.
+#[allow(deprecated)]
+pub fn homedir() -> String {
+    let home = match std::env::var_os("HOME") {
+        Some(home) => Some(home),
+        None => std::env::home_dir().map(std::path::PathBuf::into_os_string),
+    };
+    match home {
+        Some(home) => home.to_string_lossy().into_owned(),
+        None => outside_v1("os.homedir() of a user without a home folder"),
+    }
 }
 
 /// `process.stdout.write(s)`. A closed stdout is ignored.

@@ -668,8 +668,11 @@ fn names_number_map(ts: &str) -> bool {
 /// `new Date(text)`, issue #183), and `ts` does not: every other prompt,
 /// and the recordings keyed by it, stay as they were. `new Date()` and
 /// `new Date(0)` read no text.
-fn hidden_without_use(name: &str, ts: &str) -> bool {
+fn hidden_without_use(name: &str, ts: &str, node: NodeUse) -> bool {
     match name {
+        "cwd" => !node.cwd,
+        "homedir" => !node.homedir,
+        _ if name.starts_with("path_") => !node.path,
         "locale_compare" | "locale_compare_with" => !ts.contains("localeCompare"),
         "to_locale_string" | "to_locale_string_with" => {
             !ts.contains("toLocaleString") && !ts.contains("NumberFormat")
@@ -688,11 +691,51 @@ fn hidden_without_use(name: &str, ts: &str) -> bool {
     }
 }
 
+/// What a TypeScript program uses of Node whose runtime functions only its
+/// prompts show (`node:path`, `process.cwd()`, `os.homedir()`, issue #266).
+/// Asked of the whole program: a function that calls `join(dir, name)` does
+/// not show where `join` is from.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NodeUse {
+    path: bool,
+    cwd: bool,
+    homedir: bool,
+}
+
+impl NodeUse {
+    pub fn of<'a>(sources: impl Iterator<Item = &'a str>) -> NodeUse {
+        sources.fold(NodeUse::default(), |found, ts| NodeUse {
+            path: found.path || names_path_module(ts),
+            cwd: found.cwd || ts.contains("cwd"),
+            homedir: found.homedir || ts.contains("homedir"),
+        })
+    }
+}
+
+/// Whether `ts` loads `path`, with or without `node:` and `/posix`
+/// (`from "path"`, `require("node:path")`).
+fn names_path_module(ts: &str) -> bool {
+    ["path", "path/posix"].iter().any(|name| {
+        ts.match_indices(name).any(|(at, _)| {
+            let before = &ts[..at];
+            let before = before.strip_suffix("node:").unwrap_or(before);
+            let after = &ts[at + name.len()..];
+            ['"', '\'', '`'].iter().any(|&quote| {
+                let loads = |b: &str| b.ends_with("from") || b.ends_with('(');
+                after.starts_with(quote)
+                    && before
+                        .strip_suffix(quote)
+                        .is_some_and(|b| loads(b.trim_end()))
+            })
+        })
+    })
+}
+
 /// Signatures (with their documentation) of the public items of the
 /// runtime `crate::js`, for a crate whose outline is `crate_outline`, in a
 /// prompt that shows the TypeScript `ts_shown` (the functions to write or
-/// the modules shown).
-pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
+/// the modules shown), of a program that uses `node`.
+pub fn runtime_outline(crate_outline: &str, ts_shown: &str, node: NodeUse) -> String {
     let Ok(file) = syn::parse_file(RUNTIME_JS) else {
         return String::new();
     };
@@ -709,7 +752,10 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
                 continue;
             }
             syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
-            syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown) => continue,
+            syn::Item::Struct(s) if s.ident == "PathParts" && !node.path => continue,
+            syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown, node) => {
+                continue;
+            }
             syn::Item::Impl(imp) if hidden(&squash(&imp.self_ty.to_token_stream().to_string())) => {
                 continue;
             }
@@ -918,8 +964,15 @@ fn describe(slot: &Slot, words: &Words) -> String {
     }
 }
 
-/// `ts_shown`: the TypeScript the prompt shows (see `runtime_outline`).
-fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown: &str) {
+/// `ts_shown`: the TypeScript the prompt shows, of the program `sources`
+/// (see `runtime_outline`).
+fn push_context(
+    out: &mut String,
+    skeleton: &Skeleton,
+    filled: &Filled,
+    ts_shown: &str,
+    sources: &BTreeMap<String, String>,
+) {
     if skeleton.is_c() {
         // The runtime first: the same in every prompt of a conversion.
         out.push_str("The runtime module `crate::c` (src/c.rs), imported in every module as `c` (and its `Arg` as `Arg`):\n\n```rust\n");
@@ -961,7 +1014,8 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
     let outline = skeleton.outline(filled);
     out.push_str(&outline);
     out.push_str("```\n\nThe runtime module `crate::js` (src/js.rs), imported in every module as `js`:\n\n```rust\n");
-    out.push_str(&runtime_outline(&outline, ts_shown));
+    let node = NodeUse::of(sources.values().map(String::as_str));
+    out.push_str(&runtime_outline(&outline, ts_shown, node));
     out.push_str("```\n\n");
     out.push_str(&json_rule(&skeleton.json_reads));
 }
@@ -1074,7 +1128,7 @@ pub fn fill(
     let mut out = String::new();
     // The functions to write.
     let shown: String = slots.iter().map(|s| s.ts_source.as_str()).collect();
-    push_context(&mut out, skeleton, filled, &shown);
+    push_context(&mut out, skeleton, filled, &shown, sources);
     let ts_file = skeleton
         .modules
         .iter()
@@ -1183,7 +1237,7 @@ pub fn compile_fix(
         .unwrap_or_default();
     // The module's source, which the prompt shows.
     let shown = sources.get(ts_file).map_or("", String::as_str);
-    push_context(&mut out, skeleton, filled, shown);
+    push_context(&mut out, skeleton, filled, shown, sources);
     push_module_source(&mut out, skeleton, sources, module, ts_file);
     let _ = write!(
         out,
@@ -1232,7 +1286,7 @@ pub fn case_fix(
     let mut out = String::new();
     // Every source, which the prompt shows.
     let shown: String = sources.values().map(String::as_str).collect();
-    push_context(&mut out, skeleton, filled, &shown);
+    push_context(&mut out, skeleton, filled, &shown, sources);
     for (file, source) in sources {
         push_source(&mut out, words(skeleton), file, source);
     }

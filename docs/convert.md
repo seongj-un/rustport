@@ -232,6 +232,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - npm 패키지. 파일마다 이름 하나에 한 번만 적습니다. `import type`은 해당하지 않습니다. `node:`를 붙이지 않은 Node 모듈(`import fs from "fs"`)은 패키지가 아니라 붙인 것과 같게 봅니다.
     - `fs/promises`(`fs.promises`). `await`를 옮기는 규칙(issue #269)이 생길 때까지 이유를 남기고 멈춥니다.
     - 원본 파일의 위치: `__dirname`, `__filename`, `import.meta`
+    - `path.win32`, `path.matchesGlob`, 작업 폴더를 바꾸는 `process.chdir`
     - 오류를 통째로 찍는 출력: `console.error(err)`, `util.inspect(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다.
   - 이름은 부르는 자리만이 아니라 나오는 자리에서 봅니다. import(별칭, `import x = require(..)`, 다른 파일을 거친 것), `require`, `globalThis`, 별칭(`const m = Math`), 구조 분해(`const { random } = Math`)를 따라갑니다. `Math`나 `process.stdin`을 함수에 넘기거나 필드에 담으면 따라갈 수 없어서 그 자리에서 멈춥니다.
   - 오류인지는 타입으로 봅니다. `Error`가 든 객체와 배열도 오류로 봅니다. 잡은 오류는 타입이 `unknown`이나 `any`이므로, 그 값을 받은 매개변수(인터페이스와 콜백을 거친 것 포함), 변수, 필드를 따라갑니다. `if (e instanceof Error)`의 `else`에서는 오류로 보지 않습니다.
@@ -279,6 +280,10 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 - 날짜(UTC): `Date::from_ms`(`new Date(ms)`, TimeClip), `get_time`, `get_utc_full_year`/`month`/`date`/`day`/`hours`/`minutes`/`seconds`/`milliseconds`, `to_iso_string`(`+010000`, `-000001` 형식, 잘못된 날짜는 `RangeError: Invalid time value`), `date_utc`(`Date.UTC`, 인자 7개, 0~99년은 1900년대, ±8.64e15 ms 밖이면 `NaN`). Node 26.12.1의 출력 표와 대조합니다.
   - `date_parse`(`Date.parse(text)`, `new Date(text)`, issue #183): V8의 날짜 읽기를 그대로 옮긴 것이라, ISO 형식과 옛 형식(`Fri, 05 Jan 2024 10:00:00 GMT`)에서 날짜로 읽는 글자와 읽지 않는 글자가 같습니다. 읽지 못하는 글자는 `NaN`입니다. 시간대가 없는 글자(`2024-01-05T10:00`, `Jan 5 2024`, `2024/01/05`)는 지역 시각이 필요하므로 "outside rustport v1" 문구로 멈춥니다. 날짜만 있는 ISO 글자(`2024-01-05`)는 UTC입니다. 위의 Node 24.24.0 표와 대조합니다.
   - `date_parse`와 위 `en-US` 함수 넷은 프롬프트에 보이는 TypeScript가 그 호출을 쓸 때만 런타임 개요에 나옵니다. 다른 프로그램의 프롬프트는 바뀌지 않습니다.
+- 경로(issue #266): `path_join`, `path_resolve`, `path_relative`, `path_normalize`, `path_dirname`, `path_basename`, `path_basename_without`(확장자 인자), `path_extname`, `path_is_absolute`, `path_parse`, `path_format`은 `node:path`와 같은 결과를 냅니다. `std::path::Path::join`은 `..`을 정리하지 않고, 둘째 인자가 `/`로 시작하면 앞을 버려서 결과가 다릅니다.
+  - `cwd`는 `process.cwd()`, `homedir`은 `os.homedir()`입니다. 케이스는 원본과 변환한 프로그램을 서로 다른 임시 폴더에서 돌리므로, 작업 폴더의 절대 경로를 찍는 케이스는 비교에서 늘 다르다고 나옵니다.
+  - 이 함수들의 설명은 쓰는 프로그램의 프롬프트에만 들어갑니다. `path`를 불러오는 파일이 하나라도 있거나 소스에 `cwd`, `homedir`이라는 글자가 있으면 넣습니다.
+  - Node 24.14.0의 출력 표 `src/skeleton/runtime_js_node/expected_path.rs`와 대조합니다. 표는 `node_path.mjs`가 만듭니다.
 - 프로세스: `argv`, `stdout_write`, `stderr_write`, `console_log`, `console_error`, `set_exit_code`, `exit_code`, `exit`
 - 파일: 읽기는 `read_file_utf8`, `read_stdin_utf8`, `exists`입니다. 파일을 바꾸는 함수는 이름이 `rt_`로 시작합니다: `rt_write_file(path, data, mode)`(`writeFileSync`), `rt_append_file(path, data, mode)`(`appendFileSync`), `rt_mkdir(path, recursive, mode)`(`mkdirSync`, `{ recursive: true }`). `mode`는 원본의 `{ mode: 0o600 }`(또는 `mkdirSync(p, 0o700)`의 숫자)를 `Some(0o600)`으로 옮긴 것이고, 원본에 없으면 `None`(Node 기본값 0o666, 0o777)입니다. Node처럼 umask가 적용되고, 이미 있는 파일은 권한을 그대로 두며, `recursive`면 새로 만든 폴더 모두가 그 권한을 받습니다(Node 26.12.1에서 확인, issue #21). 오류 문구는 Node 26의 실제 출력과 같습니다(`EEXIST: file already exists, mkdir 'd'`, `ENOTDIR: not a directory, open 'f/a.txt'`). `recursive`일 때 Node가 돌려주는 값(처음 만든 폴더)은 v1 범위 밖입니다.
 

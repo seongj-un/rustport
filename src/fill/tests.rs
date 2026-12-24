@@ -112,8 +112,11 @@ fn answers_are_recorded_for_replay() {
 fn the_system_prompt_has_the_include_rule_and_no_code() {
     assert!(prompt::SYSTEM.contains("include_str!"));
     assert!(prompt::SYSTEM.contains("relative string literals"));
-    let outline =
-        prompt::runtime_outline("", "export function f(m: Map<string, number>): number {}");
+    let outline = prompt::runtime_outline(
+        "",
+        "export function f(m: Map<string, number>): number {}",
+        prompt::NodeUse::default(),
+    );
     for name in [
         "pub fn number_to_string(n: f64) -> String;",
         "pub fn console_log(s: &str);",
@@ -125,7 +128,11 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
     // `NumKey` shows only where the crate uses it: the other prompts, and
     // the recordings keyed by them, stay as they were (issue #94).
     assert!(!outline.contains("NumKey"), "{outline}");
-    let keyed = prompt::runtime_outline("pub fn tally(m: &IndexMap<js::NumKey, f64>) -> f64;", "");
+    let keyed = prompt::runtime_outline(
+        "pub fn tally(m: &IndexMap<js::NumKey, f64>) -> f64;",
+        "",
+        prompt::NodeUse::default(),
+    );
     assert!(keyed.contains("pub struct NumKey"), "{keyed}");
     assert!(
         keyed.contains("impl NumKey { pub fn new(n: f64) -> NumKey; }"),
@@ -138,7 +145,11 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
         "function count(xs: number[]): number {\n  const seen = new Map<number, number>();\n  return seen.size;\n}",
         "let byId: ReadonlyMap< number , string>;",
     ] {
-        let shown = prompt::runtime_outline("pub fn count(xs: &[f64]) -> f64;", ts);
+        let shown = prompt::runtime_outline(
+            "pub fn count(xs: &[f64]) -> f64;",
+            ts,
+            prompt::NodeUse::default(),
+        );
         assert_eq!(shown, keyed, "{ts}");
     }
     for ts in [
@@ -148,7 +159,11 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
         "const r: XReadonlyMap<number, T>;",
         "// Map\n",
     ] {
-        assert_eq!(prompt::runtime_outline("", ts), outline, "{ts}");
+        assert_eq!(
+            prompt::runtime_outline("", ts, prompt::NodeUse::default()),
+            outline,
+            "{ts}"
+        );
     }
 }
 
@@ -233,7 +248,7 @@ fn typescript_prompts_name_the_json_reader_only_where_json_gets_a_type() {
             "{fixture}"
         );
     }
-    let outline = prompt::runtime_outline("", "");
+    let outline = prompt::runtime_outline("", "", prompt::NodeUse::default());
     assert!(!outline.contains("json_as") && !outline.contains("json_given"));
 }
 
@@ -242,9 +257,9 @@ fn typescript_prompts_name_the_json_reader_only_where_json_gets_a_type() {
 /// prompt, and the recordings keyed by it, stay as they were.
 #[test]
 fn locale_and_date_text_functions_show_where_they_are_used() {
-    let plain = prompt::runtime_outline("", "const d = new Date(0);");
+    let plain = prompt::runtime_outline("", "const d = new Date(0);", prompt::NodeUse::default());
     let shown = |ts: &str| -> Vec<&str> {
-        let outline = prompt::runtime_outline("", ts);
+        let outline = prompt::runtime_outline("", ts, prompt::NodeUse::default());
         let found: Vec<&str> = [
             "locale_compare",
             "locale_compare_with",
@@ -274,11 +289,78 @@ fn locale_and_date_text_functions_show_where_they_are_used() {
     assert_eq!(shown("new Intl.NumberFormat(\"en-US\").format(n)"), format);
     assert_eq!(shown("new Date( text )"), ["date_parse"]);
     assert_eq!(shown("Date.parse(text)"), ["date_parse"]);
-    let outline = prompt::runtime_outline("", "a.localeCompare(b)");
+    let outline = prompt::runtime_outline("", "a.localeCompare(b)", prompt::NodeUse::default());
     assert!(
         outline.contains("js::ordering(js::locale_compare(a, b))"),
         "{outline}"
     );
+}
+
+/// The runtime's `node:path` functions, `cwd` and `homedir` show in every
+/// prompt of a program that uses them (issue #266), also for a function that
+/// does not say where its `join` is from; all other prompts, and the
+/// recordings keyed by them, stay as they were.
+#[test]
+fn node_paths_show_in_the_prompts_of_a_program_that_uses_them() {
+    let body = "function file(name: string): string {\n  return join(dir, name);\n}";
+    let plain = prompt::runtime_outline("", body, prompt::NodeUse::default());
+    let paths = [
+        "path_join",
+        "path_normalize",
+        "path_resolve",
+        "path_relative",
+        "path_is_absolute",
+        "path_dirname",
+        "path_basename",
+        "path_basename_without",
+        "path_extname",
+        "path_parse",
+        "path_format",
+    ];
+    let shown = |sources: &[&str]| -> Vec<&str> {
+        let node = prompt::NodeUse::of(sources.iter().copied());
+        let outline = prompt::runtime_outline("", body, node);
+        let mut found: Vec<&str> = ["cwd", "homedir"]
+            .into_iter()
+            .chain(paths)
+            .filter(|name| outline.contains(&format!("pub fn {name}(")))
+            .collect();
+        assert_eq!(found.is_empty(), outline == plain, "{sources:?}");
+        let has_parts = outline.contains("pub struct PathParts");
+        assert_eq!(has_parts, found.contains(&"path_parse"), "{sources:?}");
+        assert!(!outline.contains("path_resolve_from"), "{outline}");
+        if found.ends_with(&paths) {
+            found.truncate(found.len() - paths.len());
+            found.push("path");
+        }
+        found
+    };
+    for source in [
+        "import path from \"node:path\";",
+        "import * as path from 'path';",
+        "import { join, posix } from \"node:path/posix\";",
+        "const path = require(\"path\");",
+        "const { join } = await import( 'path' );",
+    ] {
+        assert_eq!(shown(&["let a = 1;", source]), ["path"], "{source}");
+    }
+    assert_eq!(shown(&["console.log(process.cwd());"]), ["cwd"]);
+    assert_eq!(
+        shown(&["import { homedir as home } from \"os\";"]),
+        ["homedir"]
+    );
+    for source in [
+        "",
+        "function save(path: string): void {}",
+        "const o = { \"path\": 1 }; o[\"path\"];",
+        "import { x } from \"./path\";",
+        "// the \"path\" of a file",
+    ] {
+        assert!(shown(&[source]).is_empty(), "{source}");
+    }
+    let outline =
+        prompt::runtime_outline("", body, prompt::NodeUse::of(["from \"path\""].into_iter()));
+    assert!(outline.contains("`Path::join` keeps `..`"), "{outline}");
 }
 
 /// The number-keyed Map lookup over the TypeScript a prompt shows (issue
@@ -297,7 +379,7 @@ fn the_number_map_lookup_of_2000_functions_runs_in_time() {
         }
         ts.push_str("const last = new Map<number, string>();\n");
         let started = std::time::Instant::now();
-        let shown = prompt::runtime_outline("", &ts);
+        let shown = prompt::runtime_outline("", &ts, prompt::NodeUse::default());
         took.push(started.elapsed().as_secs_f64());
         assert!(shown.contains("pub struct NumKey"));
     }
