@@ -1613,3 +1613,61 @@ func main() {
         &["pub cmds: HashMap<String, std::rc::Rc<dyn Command>>,"],
     );
 }
+
+/// `a, b = b, a` gives each of two names the other one: neither is a new
+/// value, and the search for one that is ends.
+#[test]
+fn functions_that_swap_what_they_return_are_read() {
+    let program = extract(&[(
+        "main.go",
+        r#"package main
+
+import "fmt"
+
+type node struct {
+	v    int
+	next *node
+}
+
+func smaller(a, b *node) *node {
+	if b.v < a.v {
+		a, b = b, a
+	}
+	a.next = b
+	return a
+}
+
+func merge(a, b *node) *node {
+	if a == nil {
+		return b
+	}
+	if b != nil && b.v < a.v {
+		a, b = b, a
+	}
+	a.next = merge(a.next, b)
+	return a
+}
+
+func fresh() *node {
+	n := &node{}
+	m := n
+	return m
+}
+
+func main() { fmt.Println(smaller(fresh(), merge(fresh(), fresh())).v) }
+"#,
+    )]);
+    let of = |name: &str| {
+        let items = program.modules.iter().flat_map(|m| &m.items);
+        items
+            .filter_map(|i| match i {
+                Item::Function(f) if f.name == name => Some((f.returns_fresh, f.returns_kept)),
+                _ => None,
+            })
+            .next()
+            .unwrap()
+    };
+    assert_eq!(of("smaller"), (false, false));
+    assert_eq!(of("merge"), (false, false));
+    assert_eq!(of("fresh"), (true, false));
+}

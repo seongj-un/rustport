@@ -722,7 +722,8 @@ func (x *extractor) returnsNew(p *pkg, d *ast.FuncDecl, sig *types.Signature) (m
 }
 
 // newValue: e is `&T{...}`, `new(T)` or a local bound once to one of
-// those, which is noted in locals.
+// those, which is noted in locals; one that is read for the second time
+// (`a, b = b, a`) is not.
 func (x *extractor) newValue(e ast.Expr, info *types.Info, body ast.Node, locals map[*types.Var]bool) bool {
 	switch e := unparen(e).(type) {
 	case *ast.UnaryExpr:
@@ -740,9 +741,10 @@ func (x *extractor) newValue(e ast.Expr, info *types.Info, body ast.Node, locals
 		if !ok || v.Parent() == v.Pkg().Scope() {
 			return false
 		}
-		if locals[v] {
-			return true
+		if made, read := locals[v]; read {
+			return made
 		}
+		locals[v] = false
 		var def ast.Expr
 		defs := 0
 		ast.Inspect(body, func(n ast.Node) bool {
