@@ -2253,6 +2253,44 @@ fn review_shapes_match_their_snapshot() {
     assert_eq!(params, ["both"]);
 }
 
+/// Issue #188 (`tests/fixtures/py/sums`): the calls of the built-in `sum`
+/// that may add floats are listed by line, and the comment at the end of
+/// each line says what it adds. Sums of ints and of lists, a project's own
+/// `sum` and a variable of that name are not listed.
+#[test]
+fn sums_that_may_add_floats_are_listed() {
+    let program = check_snapshot("sums");
+    let source = fs::read_to_string(fixture("sums").join("src/ledger.py")).unwrap();
+    let listed = |word: &str| -> Vec<u32> {
+        (1..)
+            .zip(source.lines())
+            .filter(|(_, l)| l.contains("sum") && l.contains(word))
+            .map(|(n, _)| n)
+            .collect()
+    };
+    let mut want = [listed("  # floats"), listed("  # not known")].concat();
+    want.sort();
+    assert_eq!(want.len(), 10, "{want:?}");
+    let got: Vec<u32> = program.float_sums.iter().map(|l| l.line).collect();
+    assert_eq!(got, want);
+    assert_eq!(listed("  # ints").len(), 4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("own.py"),
+        "def sum(xs):\n    return xs[0]\n\n\nprint(sum([0.1, 0.2]))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.py"),
+        "from own import sum\n\nprint(sum([0.1, 0.2]))\n",
+    )
+    .unwrap();
+    assert!(extract_py(&src, None).unwrap().float_sums.is_empty());
+}
+
 /// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
 /// as the parser it belongs to (the runtime adds commands on the parser),
 /// and a function that adds arguments or commands changes its parameter.
@@ -2520,6 +2558,14 @@ fn types_without_hints_come_from_the_cases_and_values_do_not() {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py-observe");
     let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
     let observed = input.observed.expect("a Python sample is observed");
+    // The version the runtime follows is the one that ran the cases.
+    assert!(
+        observed
+            .python
+            .as_deref()
+            .is_some_and(|v| v.starts_with("3."))
+    );
+    assert_eq!(input.program.python, observed.python);
     assert_eq!(observed.cases, 2, "{:?}", observed.missing);
     assert!(observed.missing.is_empty(), "{:?}", observed.missing);
     assert!(

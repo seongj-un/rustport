@@ -513,7 +513,7 @@ pub type ClassField = (String, RTy, Option<String>, bool);
 /// Type names a declaration may not take: Rust's prelude (types, variants
 /// and traits), the names every module header imports (`Rc`, `IndexMap`,
 /// `IndexSet`, `Exception`) and the runtime's error type.
-const RESERVED_TYPE_NAMES: &[&str] = &[
+pub(super) const RESERVED_TYPE_NAMES: &[&str] = &[
     "Self",
     "Option",
     "Some",

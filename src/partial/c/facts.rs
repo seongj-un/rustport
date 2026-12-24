@@ -672,10 +672,11 @@ enum Taker {
 /// `va_list` anywhere in it (one of a parameter's own type counts too),
 /// without a prototype (`int (*)()`: the function may be variadic), and
 /// where clang prints a `typedef`'s name (`printer *`) or a `typeof`
-/// (`typeof (printf) *`) for the function type.
+/// (`typeof (printf) *`) for the function type. A `typeof` anywhere in it
+/// is enough: a cast in its expression has a `(*)(` of its own.
 fn fixed_arguments(ty: &str) -> bool {
     ty.contains("(*)(")
-        && !["...", "()", "va_list"]
+        && !["...", "()", "va_list", "typeof"]
             .iter()
             .any(|open| ty.contains(open))
 }
@@ -1253,6 +1254,9 @@ mod tests {
             "printer *",
             "typeof (printf) *",
             "typeof (printer) *",
+            // The list is that of a cast inside the `typeof`.
+            "typeof (*((struct ops *(*)(int))pick)(1)->log) *",
+            "int (*)(typeof (printf) *, const char *)",
         ] {
             assert!(!fixed_arguments(ty), "{ty}");
         }

@@ -592,3 +592,541 @@ fn build_flags_must_stay_in_src() {
     .unwrap_err();
     assert!(err.message().contains("include 경로"), "{}", err.message());
 }
+
+/// The program of one `main.c`.
+fn program_of(source: &str) -> Program {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.c"), source).unwrap();
+    extract_c(dir.path(), None).unwrap()
+}
+
+/// Issue #160: `typedef enum {...} status;` is the enum `status`, as
+/// `typedef struct {...} point;` is the struct `point`; a second name is an
+/// alias of it. An unnamed enum no typedef names directly makes no type,
+/// and the typedef after it keeps its own.
+#[test]
+fn an_unnamed_enum_takes_the_name_of_its_typedef() {
+    let program = program_of(
+        "typedef enum { OK, BAD = 5, WORSE } status, state;
+struct status { int code; };
+typedef enum { ON, OFF } *lamp_list, lamp;
+typedef const enum { SMALL, BIG } size;
+enum unit { MM, CM };
+enum { LIMIT = 3 };
+typedef enum unit unit_t;
+typedef enum { X, Y } pair[2];
+typedef enum { ONE = 1, FIRST = 1 } twice;
+status check(state s) { return s == OK ? BAD : OK; }
+int code(struct status s) { return s.code; }
+lamp flip(lamp l) { return l == ON ? OFF : ON; }
+int big(size s) { return s == BIG; }
+unit_t to_cm(unit_t u) { return u == MM ? CM : u; }
+int both(twice t) { return t; }
+int main(void) { return check(OK) == BAD ? LIMIT : 0; }
+",
+    );
+    let enums: Vec<(&str, Vec<i64>)> = module(&program, "main.c")
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Enum(e) => {
+                let value = |m: &rustport::ir::EnumMember| m.value.as_ref().unwrap().as_i64();
+                Some((
+                    e.name.as_str(),
+                    e.members.iter().map(|m| value(m).unwrap()).collect(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        enums,
+        [
+            ("status", vec![0, 5, 6]),
+            ("lamp", vec![0, 1]),
+            ("size", vec![0, 1]),
+            ("unit", vec![0, 1]),
+            ("twice", vec![1, 1]),
+        ]
+    );
+
+    let skeleton = skeleton::generate(&program, "enums");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "/// C `enum status`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n#[repr(i32)]\npub enum Status {\n    /// C `OK`.\n    Ok = 0,\n    /// C `BAD`.\n    Bad = 5,\n    /// C `WORSE`.\n    Worse = 6,\n}",
+        "pub type State = Status;",
+        "pub struct StatusStruct {",
+        "pub type UnitT = Unit;",
+        "pub fn check(mut s: State) -> Status {",
+        "pub fn code(mut s: StatusStruct) -> i32 {",
+        "pub fn flip(mut l: Lamp) -> Lamp {",
+        "pub fn big(mut s: Size) -> i32 {",
+        "pub fn to_cm(mut u: UnitT) -> UnitT {",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    // What stays the model's, and the function it takes with it.
+    assert_eq!(
+        skeleton.notes,
+        [
+            "main.c: twice (Rust Twice)는 모델이 정합니다: 값이 겹치거나 비어 있거나 i64를 넘는 enum",
+            "main.c: lamp_list (Rust LampList)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(lamp *)",
+            "main.c: pair (Rust Pair)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(unnamed enum at ./main.c:8:9[2])",
+            "main.c: both의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 t(twice): 모델이 정하는 타입 Twice(C twice)를 가리킵니다",
+        ]
+    );
+}
+
+/// PR #174 review: an enum whose values the program combines as bits is the
+/// model's: a Rust enum has no `READ | WRITE`. Any other is a Rust enum.
+#[test]
+fn an_enum_whose_values_are_combined_is_left_to_the_model() {
+    // `@` numbers the names. Its declaration, what a function does with it,
+    // and whether the values are combined.
+    let perm = "typedef enum { R@ = 1, W@ = 2, X@ = 4 } perm@;";
+    let mode = "enum perm@ { R@ = 1 << 0, W@ = 1 << 1 };";
+    let cases = [
+        (perm, "return R@ | W@;", true),
+        (perm, "perm@ p = 0; p |= n; return p;", true),
+        (perm, "perm@ p = n; return p & 1;", true),
+        (perm, "return n & W@;", true),
+        (perm, "return n & ~(X@);", true),
+        (perm, "return n ^ (n ? R@ : 0);", true),
+        (perm, "return (int)R@ | n;", true),
+        (mode, "return R@ | W@;", true),
+        (mode, "enum perm@ m = R@; return m & 1;", true),
+        // Compared, counted, shifted by, or combined after a comparison.
+        (perm, "perm@ p = R@; return p == R@ || p == W@;", false),
+        (perm, "return (n == R@) | (n == W@);", false),
+        (perm, "return W@ + 1 + (1 << R@);", false),
+        (mode, "enum perm@ m = n ? R@ : W@; return m;", false),
+    ];
+    let mut source = String::new();
+    for (i, (declared, used, _)) in cases.iter().enumerate() {
+        let n = i.to_string();
+        source.push_str(&format!(
+            "{}\nint use{i}(int n) {{ {} }}\n",
+            declared.replace('@', &n),
+            used.replace('@', &n)
+        ));
+    }
+    source.push_str("int main(void) { return use0(1); }\n");
+    let skeleton = skeleton::generate(&program_of(&source), "flags");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for (i, (declared, used, combined)) in cases.iter().enumerate() {
+        let shown = format!("{i}: {declared} {used}\n{:#?}\n{code}", skeleton.notes);
+        let enumerated = code.contains(&format!("pub enum Perm{i} {{"));
+        assert_eq!(enumerated, !combined, "{shown}");
+        let note = format!(
+            "main.c: perm{i} (Rust Perm{i})는 모델이 정합니다: 값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum: Rust enum에는 합친 값이 없습니다"
+        );
+        assert_eq!(skeleton.notes.contains(&note), *combined, "{shown}");
+    }
+}
+
+/// PR #174 review: a C type named like one of Rust's hid it: `Option` in
+/// the type of a table with `NULL`, `Vec` in the arguments of `main`.
+#[test]
+fn a_c_type_does_not_take_a_name_rust_code_uses() {
+    let cases = [
+        (
+            r#"typedef enum { OFF, ON } option;
+static const char *LIST[] = {"a", "b", NULL};
+static option flip(option o) { return o == ON ? OFF : ON; }
+int main(void) { return LIST[flip(ON)] == NULL; }
+"#,
+            vec![
+                "pub enum Option2 {",
+                "pub const LIST: &[Option<&[u8]>] = &[",
+                "fn flip(mut o: Option2) -> Option2 {",
+            ],
+        ),
+        (
+            r#"typedef struct { double x, y; } vec;
+typedef struct { char text[8]; } string;
+typedef struct { int code; } result;
+typedef int box;
+static result len(vec v, string s, box b) { result r = {(int)v.x + s.text[0] + b}; return r; }
+int main(int argc, char **argv) { vec v = {1, 2}; string s = {"a"}; return len(v, s, argc).code + argv[0][0]; }
+"#,
+            vec![
+                "pub struct Vec2 {",
+                "pub type Box2 = i32;",
+                "fn len(mut v: Vec2, mut s: String2, mut b: Box2) -> Result2 {",
+                "pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32 {",
+            ],
+        ),
+    ];
+    for (source, wanted) in cases {
+        let source = format!("#include <stddef.h>\n{source}");
+        let skeleton = skeleton::generate(&program_of(&source), "names");
+        let code = &skeleton.render_alone().files["src/main_c.rs"];
+        for want in wanted {
+            assert!(code.contains(want), "{want}\n---\n{code}");
+        }
+    }
+}
+
+/// PR #174 review: a value past an `i64` took the one after the constant
+/// before it (`B = 6`), and so did any that is no `int`.
+#[test]
+fn an_enum_value_is_the_one_c_gives_or_none() {
+    let program = program_of(
+        "typedef enum { A = 5, B = 0xFFFFFFFFFFFFFFFFull, C = 0x8000000000000000ull, D = 7, E } past;
+typedef enum { F = 5, G = 3000000000, H, I = -1 } wide;
+past last(past p) { return p == E ? A : p; }
+wide next(wide w) { return w == F ? G : w; }
+int main(void) { return last(A) == A && next(F) == G; }
+",
+    );
+    let values: Vec<Vec<Option<i64>>> = module(&program, "main.c")
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Enum(e) => Some(
+                e.members
+                    .iter()
+                    .map(|m| m.value.as_ref().and_then(|v| v.as_i64()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            vec![Some(5), None, None, Some(7), Some(8)],
+            vec![Some(5), Some(3000000000), Some(3000000001), Some(-1)],
+        ]
+    );
+    let skeleton = skeleton::generate(&program, "wide");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    assert!(!code.contains("pub enum Past"), "{code}");
+    assert!(code.contains("#[repr(i64)]\npub enum Wide {"), "{code}");
+    assert!(
+        skeleton.notes.iter().any(|n| n.starts_with(
+            "main.c: past (Rust Past)는 모델이 정합니다: 값이 겹치거나 비어 있거나 i64를 넘는 enum"
+        )),
+        "{:#?}",
+        skeleton.notes
+    );
+}
+
+/// Issue #160: a table of string literals the program only reads is a
+/// constant whether or not it is declared `const`; one the program may
+/// change is shared state, and one that is more than literals the model's,
+/// each with its reason.
+#[test]
+fn string_tables_are_constants_unless_the_program_may_change_them() {
+    const CHANGED: &str = "코드가 바꾸거나 바꿀 수 있는 포인터로 넘기는 문자열 표";
+    const NO_LITERALS: &str = "문자열 리터럴과 NULL로만 된 표가 아니거나, 문자열 안에 NUL이나 UTF-8이 아닌 바이트가 있거나, 너무 큰 표";
+    let two = "&[&[u8]] = &[\n    b\"a\",\n    b\"bc\",\n]";
+    let rows = "&[[u8; 3]] = &[\n    *b\"a\\x00\\x00\",\n    *b\"bcd\",\n]";
+    // `@` is the table's name. Its declaration, what a function does with
+    // it, and the constant or why there is none.
+    let plain = "static const char *@[] = {\"a\", \"bc\"};";
+    let grid = "static char @[2][3] = {\"a\", \"bcd\"};";
+    let cases: Vec<(&str, &str, Result<&str, &str>)> = vec![
+        (plain, "", Ok(two)),
+        (plain, "puts(@[1]); putchar(@[0][0]);", Ok(two)),
+        (plain, "puts(*@); puts(*(@ + 1)); puts((@)[1]);", Ok(two)),
+        (
+            plain,
+            "size_t n = sizeof @ / sizeof @[0]; putchar(n);",
+            Ok(two),
+        ),
+        (plain, "const char *const *p = @; puts(*p);", Ok(two)),
+        (plain, "read_all(@); read_all(&@[1]);", Ok(two)),
+        (plain, "memcpy(out, @, sizeof @);", Ok(two)),
+        (plain, "const char *s = @[0]; s = @[1]; puts(s);", Ok(two)),
+        // Other variables of the same name.
+        (plain, "int @ = 1; @++; putchar(@);", Ok(two)),
+        (
+            "static char *@[] = {\"a\", \"bc\"};",
+            "puts(@[1]);",
+            Ok(two),
+        ),
+        ("const char *@[] = {\"a\", \"bc\"};", "puts(@[1]);", Ok(two)),
+        (
+            "static const char *const @[] = {\"a\", \"bc\"};",
+            "puts(@[1]);",
+            Ok(two),
+        ),
+        (
+            "static const char *@[2] = {[1] = \"b\" \"c\", [0] = (\"a\")};",
+            "puts(@[1]);",
+            Ok(two),
+        ),
+        // NULL, written, left out at the end and between.
+        (
+            "static const char *@[] = {\"a\", NULL};",
+            "for (int i = 0; @[i]; i++) puts(@[i]);",
+            Ok("&[Option<&[u8]>] = &[\n    Some(b\"a\"),\n    None,\n]"),
+        ),
+        (
+            "static const char *const @[4] = {[1] = \"a\", 0};",
+            "puts(@[1]);",
+            Ok("&[Option<&[u8]>] = &[\n    None,\n    Some(b\"a\"),\n    None,\n    None,\n]"),
+        ),
+        (grid, "puts(@[0]); putchar(@[1][2]);", Ok(rows)),
+        // An argument with no parameter type; the buffer has one.
+        (grid, "printf(\"%s\\n\", @[0]);", Ok(rows)),
+        (
+            grid,
+            "snprintf(out, 9, \"%s\", @[0]); fprintf(stderr, \"%s\", @[1]);",
+            Ok(rows),
+        ),
+        (
+            "static const char @[][3] = {\"a\", \"bcd\"};",
+            "puts(@[0]);",
+            Ok(rows),
+        ),
+        (
+            "static const char @[2][3] = {\"\\0b\"};",
+            "putchar(@[0][1]);",
+            Ok("&[[u8; 3]] = &[\n    *b\"\\x00b\\x00\",\n    *b\"\\x00\\x00\\x00\",\n]"),
+        ),
+        (plain, "@[0] = \"z\";", Err(CHANGED)),
+        (plain, "@[0]++;", Err(CHANGED)),
+        (plain, "*(@ + 1) = @[0];", Err(CHANGED)),
+        (
+            plain,
+            "for (const char **p = @; p < @ + 2; p++) puts(*p);",
+            Err(CHANGED),
+        ),
+        (plain, "const char **p = &@[1]; puts(*p);", Err(CHANGED)),
+        (plain, "rotate(@);", Err(CHANGED)),
+        (plain, "qsort(@, 2, sizeof *@, by_text);", Err(CHANGED)),
+        (plain, "memcpy(@, out, sizeof @);", Err(CHANGED)),
+        // The pointer `strchr` and the like return is into the table.
+        (grid, "char *b = strchr(@[1], 'b'); *b = 'x';", Err(CHANGED)),
+        (
+            grid,
+            "char *end; strtol(@[1], &end, 10); *end = 'x';",
+            Err(CHANGED),
+        ),
+        (
+            grid,
+            "char *end; strtod(@[0], &end); *end = 'x';",
+            Err(CHANGED),
+        ),
+        (grid, "printf(\"%ld\", strtol(@[1], NULL, 10));", Ok(rows)),
+        (
+            grid,
+            "char *b = memchr(@, 'b', sizeof @); *b = 'x';",
+            Err(CHANGED),
+        ),
+        (
+            plain,
+            "const char **hit = bsearch(out, @, 2, sizeof *@, by_text); *hit = other;",
+            Err(CHANGED),
+        ),
+        (plain, "puts(strchr(@[1], 'c'));", Ok(two)),
+        (grid, "puts(strstr(\"abcd\", @[1]));", Ok(rows)),
+        (grid, "putchar(strlen(@[0]));", Ok(rows)),
+        // The list clang prints apart from the other children.
+        (
+            plain,
+            "const char **all[3] = {@}; puts(all[0][0]);",
+            Err(CHANGED),
+        ),
+        (
+            "const char *@[] = {\"a\", \"bc\"};",
+            "extern const char *@[]; @[0] = \"z\";",
+            Err(CHANGED),
+        ),
+        (
+            "static const char *@[] = {\"a\", \"bc\"}; const char **@_at = @;",
+            "puts(@[0]);",
+            Err(CHANGED),
+        ),
+        (grid, "@[0][0] = 'x';", Err(CHANGED)),
+        (grid, "snprintf(@[0], 3, \"%s\", @[1]);", Err(CHANGED)),
+        (grid, "sprintf(@[0], \"x\");", Err(CHANGED)),
+        (grid, "strcpy(@[0], \"x\");", Err(CHANGED)),
+        (grid, "char *row = @[0]; row[0] = 'x';", Err(CHANGED)),
+        // A pointer to other data, a NUL inside, a byte that is no UTF-8.
+        (
+            "static const char *const @[] = {\"a\", other};",
+            "puts(@[1]);",
+            Err(NO_LITERALS),
+        ),
+        (
+            "static const char *const @[] = {\"a\\0b\"};",
+            "puts(@[0]);",
+            Err(NO_LITERALS),
+        ),
+        (
+            "static const char *const @[] = {\"\\xff\"};",
+            "puts(@[0]);",
+            Err(NO_LITERALS),
+        ),
+        // Not `const` and not literals alone, and not such tables at all:
+        // the reasons they had.
+        (
+            "static const char *@[] = {\"a\", other};",
+            "puts(@[1]);",
+            Err("바뀌는 전역 변수"),
+        ),
+        (
+            "static char *@[4] = {0};",
+            "@[0] = out;",
+            Err("바뀌는 전역 변수"),
+        ),
+        (
+            "static char @[2][3];",
+            "@[0][0] = 'x';",
+            Err("바뀌는 전역 변수"),
+        ),
+        (
+            "static int *@[2] = {0};",
+            "puts(@[0] ? \"a\" : \"b\");",
+            Err("바뀌는 전역 변수"),
+        ),
+        (
+            "static const char *const @[1][2] = {{\"a\", \"b\"}};",
+            "puts(@[0][0]);",
+            Err("리터럴이 아닌 초기값"),
+        ),
+        (
+            "static const struct { const char *name; } @[] = {{\"a\"}};",
+            "puts(@[0].name);",
+            Err("리터럴이 아닌 초기값"),
+        ),
+    ];
+    let mut source = String::from(
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n
+static char out[64];
+static const char other[] = \"other\";
+static void read_all(const char *const *t) { puts(t[0]); }
+static void rotate(const char **t) { t[0] = t[1]; }
+static int by_text(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }\n",
+    );
+    for (i, (declared, used, _)) in cases.iter().enumerate() {
+        let name = format!("T{i}");
+        source.push_str(&format!(
+            "{}\nvoid use{i}(void) {{ {} }}\n",
+            declared.replace('@', &name),
+            used.replace('@', &name)
+        ));
+    }
+    source.push_str("int main(void) { read_all(0); rotate(0); return by_text(0, 0) + out[0]; }\n");
+    let program = program_of(&source);
+    let skeleton = skeleton::generate(&program, "tables");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for (i, (declared, used, want)) in cases.iter().enumerate() {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == format!("T{i}"));
+        let shown = format!("T{i}: {declared} {used}\n{slot:?}");
+        match want {
+            Ok(value) => {
+                assert!(slot.is_none(), "{shown}");
+                let want = format!("\npub const T{i}: {value};\n");
+                assert!(code.contains(&want), "{shown}\n{want}\n---\n{code}");
+            }
+            Err(why) => {
+                let given = slot.and_then(|s| s.unmapped.as_deref()).unwrap_or("");
+                assert!(given.starts_with(&format!("{why}(")), "{shown}");
+                let note =
+                    format!("main.c: 전역 변수 T{i}의 타입과 초기값은 모델이 정합니다: {given}");
+                assert!(
+                    skeleton.notes.contains(&note),
+                    "{shown}\n{:?}",
+                    skeleton.notes
+                );
+            }
+        }
+    }
+}
+
+/// Issue #160: `const char *T[1000000] = {"a"}` is one line of C: up to
+/// 16384 entries (or bytes of rows) are written out. A row of no bytes
+/// counts as one (PR #174 review): `T[50000000][0]` counted as nothing.
+#[test]
+fn a_string_table_past_the_limit_is_left_to_the_model() {
+    let program = program_of(
+        "static const char *AT[16384] = {\"a\"};
+static const char *PAST[16385] = {\"a\"};
+static const char ROWS_AT[4096][4] = {\"a\"};
+static const char ROWS_PAST[4097][4] = {\"a\"};
+static const char NO_WIDTH[65537][0] = {\"\"};
+typedef char row[0];
+static const row NO_WIDTH_ROWS[65537] = {\"\"};
+int main(void) {
+    return AT[0][0] + PAST[0][0] + ROWS_AT[0][0] + ROWS_PAST[0][0] + (int)sizeof NO_WIDTH[0]
+        + (int)sizeof NO_WIDTH_ROWS[0];
+}
+",
+    );
+    let skeleton = skeleton::generate(&program, "tables");
+    let left: Vec<&str> = skeleton
+        .slots
+        .iter()
+        .map(|s| s.ts_name.as_str())
+        .filter(|name| *name != "main")
+        .collect();
+    assert_eq!(left, ["PAST", "ROWS_PAST", "NO_WIDTH", "NO_WIDTH_ROWS"]);
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    assert_eq!(code.matches("    None,\n").count(), 16383);
+    assert_eq!(code.matches("    *b\"").count(), 4096);
+}
+
+/// PR #174 review: the limit held for one table only, so 400 lines of C
+/// took rustport's memory. The tables of all files count together, one of a
+/// header once.
+#[test]
+fn string_tables_past_the_limit_of_a_program_are_left_to_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = |name: &str| format!("static const char *const {name}[16384] = {{\"a\"}};\n");
+    for (name, source) in [
+        ("names.h", format!("{}int other(void);\n", table("SHARED"))),
+        (
+            "a.c",
+            format!(
+                "#include \"names.h\"\n{}int other(void) {{ return SHARED[0][0] + A[0][0]; }}\n",
+                table("A")
+            ),
+        ),
+        (
+            "main.c",
+            format!(
+                "#include \"names.h\"\n{}{}{}static const char *const SMALL[] = {{\"a\"}};\nint main(void) {{ return other() + SHARED[0][0] + B[0][0] + C[0][0] + D[0][0] + SMALL[0][0]; }}\n",
+                table("B"),
+                table("C"),
+                table("D")
+            ),
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let skeleton = skeleton::generate(&extract_c(dir.path(), None).unwrap(), "tables");
+    let left: Vec<&str> = skeleton
+        .slots
+        .iter()
+        .filter(|s| s.unmapped.is_some())
+        .map(|s| s.ts_name.as_str())
+        .collect();
+    assert_eq!(left, ["D", "SMALL"]);
+    let files = skeleton.render_alone().files;
+    let written: usize = files
+        .values()
+        .map(|code| code.matches("    None,\n").count())
+        .sum();
+    assert_eq!(written, 4 * 16383);
+}
+
+/// Issue #160: every function and global the model types is on the screen
+/// and in the report with its reason, as for Python and TypeScript; one the
+/// rules typed is not.
+#[test]
+fn the_notes_say_why_the_model_writes_a_signature() {
+    let program = extract_c(&repo().join("tests/fixtures/c/shapes/src"), None).unwrap();
+    let skeleton = skeleton::generate(&program, "shapes");
+    assert_eq!(
+        skeleton.notes,
+        [
+            "shapes.c: 전역 변수 moves의 타입과 초기값은 모델이 정합니다: 바뀌는 전역 변수(int)",
+            "shapes.c: upper의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 s(char *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
+            "shapes.c: peek의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 p(const int *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
+        ]
+    );
+}

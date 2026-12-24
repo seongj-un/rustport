@@ -373,6 +373,15 @@ func calls() {
 		p("    (%s, b'b', -1, 64, %s),\n", rf(v), rs(strconv.FormatFloat(v, 'b', -1, 64)))
 		p("    (%s, b'g', -1, 32, %s),\n", rf(v), rs(strconv.FormatFloat(v, 'g', -1, 32)))
 	}
+	// Two shortest forms are equally near (issue #196), 2^-24 with only one
+	// that reads back; the last two are not halfway.
+	for _, v := range []float64{992800745259014.25, -992800745259014.25, 992800745259014.75, 100000000000000.125,
+		100000000000000.375, 0x1p-25, 0x1p-24, 0x1p-23, 0x1p-44} {
+		p("    (%s, b'g', -1, 64, %s),\n", rf(v), rs(strconv.FormatFloat(v, 'g', -1, 64)))
+	}
+	for _, v := range []float32{1048576.25, 1048576.75, -1048576.25, 131072.125, 131072.375, 0x1p-12, 65536.125, 0x1p-11} {
+		p("    (%s, b'g', -1, 32, %s),\n", rf32(v), rs(strconv.FormatFloat(float64(v), 'g', -1, 32)))
+	}
 	p("];\n\n")
 
 	p("/// (rune, strconv.QuoteRune, strconv.QuoteRuneToASCII).\n")

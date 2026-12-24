@@ -941,5 +941,11 @@
       "statements": []
     }
   ],
-  "unsupported": []
+  "unsupported": [],
+  "float_sums": [
+    {
+      "file": "shapes.py",
+      "line": 47
+    }
+  ]
 }
