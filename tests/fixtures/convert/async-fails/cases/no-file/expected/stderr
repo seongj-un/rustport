@@ -1,0 +1,16 @@
+node:internal/fs/promises:637
+  return new FileHandle(await PromisePrototypeThen(
+                        ^
+
+Error: ENOENT: no such file or directory, open 'none.txt'
+    at async open (node:internal/fs/promises:637:25)
+    at async readFile (node:internal/fs/promises:1269:14)
+    at async total (file://main.ts:5:23)
+    at async main (file://main.ts:14:29) {
+  errno: -2,
+  code: 'ENOENT',
+  syscall: 'open',
+  path: 'none.txt'
+}
+
+Node.js v24.14.0

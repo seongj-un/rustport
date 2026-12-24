@@ -45,6 +45,433 @@ fn function<'a>(
     }
 }
 
+/// Issue #189 (`tests/fixtures/ts/jsonreads`): the lines where a value of
+/// unknown type gets a declared one, in a program that uses `JSON.parse`,
+/// each with the type; the comment at the end of a line says so, and where
+/// a key the type does not declare could be seen.
+#[test]
+fn json_reads_match_their_snapshot() {
+    let program = check_snapshot("jsonreads");
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let source = fs::read_to_string(fixture("jsonreads").join("src/main.ts")).unwrap();
+    let want: Vec<(u32, bool)> = (1..)
+        .zip(source.lines())
+        .filter(|(_, l)| l.contains(" // read"))
+        .map(|(n, l)| (n, !l.contains(" // read, whole")))
+        .collect();
+    assert_eq!(want.len(), 15, "{want:?}");
+    assert_eq!(want.iter().filter(|(_, unseen)| !unseen).count(), 3);
+    let mut got: Vec<(u32, bool)> = program
+        .json_reads
+        .iter()
+        .map(|r| (r.line, r.keys_unseen))
+        .collect();
+    got.dedup();
+    assert_eq!(got, want);
+    let ty = |line: &str| {
+        let at = source.lines().position(|l| l.contains(line)).unwrap() as u32 + 1;
+        let read = program.json_reads.iter().find(|r| r.line == at).unwrap();
+        serde_json::to_value(&read.ty).unwrap()
+    };
+    let todo = serde_json::json!({"kind": "named", "name": "Todo", "file": "main.ts", "args": []});
+    assert_eq!(
+        ty("as Todo[]"),
+        serde_json::json!({"kind": "array", "element": todo})
+    );
+    assert_eq!(ty("x is Todo"), todo);
+    assert_eq!(
+        ty("as T;"),
+        serde_json::json!({"kind": "type_param", "name": "T"})
+    );
+
+    // The same casts without `JSON.parse` are not reads of JSON.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.ts"),
+        "interface Todo { id: number }\nconst raw: unknown = { id: 1 };\nconsole.log(JSON.stringify(raw as Todo));\n",
+    )
+    .unwrap();
+    assert!(extract_ts(&src).unwrap().json_reads.is_empty());
+}
+
+/// Issue #189: which reads count as `keys_unseen`. One module per rule, each
+/// with types of its own; `true`: the module only reads declared fields.
+#[test]
+fn json_keys_count_as_seen_where_the_object_is_written_or_listed() {
+    const TYPES: &str = "
+interface Server { host: string; port: number }
+interface Task { cmd: string }
+interface Config { name: string; server: Server; tasks: Record<string, Task>; note?: string }
+interface Named { name: string }
+declare const text: string;
+declare const key: string;
+const cfg = JSON.parse(text) as Config;
+";
+    let cases: &[(&str, bool, &str)] = &[
+        (
+            "fields",
+            true,
+            "console.log(cfg.name, cfg.server.port, cfg['note']);",
+        ),
+        (
+            "destructured",
+            true,
+            "const { name, server: { port } } = cfg; console.log(name, port);",
+        ),
+        (
+            "passed",
+            true,
+            "function f(c: Config) { return c.name; } console.log([cfg].map(f).join());",
+        ),
+        (
+            "sorted",
+            true,
+            "const all = [cfg]; all.sort((a, b) => a.server.port - b.server.port); console.log(all[0].name);",
+        ),
+        (
+            "record",
+            true,
+            "for (const [n, t] of Object.entries(cfg.tasks)) console.log(n, t.cmd, cfg.tasks[key].cmd);",
+        ),
+        (
+            "new_object",
+            true,
+            "console.log(JSON.stringify({ name: cfg.name, port: cfg.server.port }));",
+        ),
+        (
+            "quiet_calls",
+            true,
+            "console.log(Array.isArray(cfg), Object.freeze(cfg).name);",
+        ),
+        (
+            "spread_unseen",
+            true,
+            "const c = { ...cfg, name: 'x' }; console.log(c.name);",
+        ),
+        (
+            "mapped",
+            true,
+            "console.log(new Map(Object.entries(cfg.tasks)).get(key)?.cmd);",
+        ),
+        (
+            "fewer_fields",
+            true,
+            "const n: Named = cfg; const c: Config | null = cfg; console.log(n.name, c?.note);",
+        ),
+        (
+            "rest_unseen",
+            true,
+            "const { name, ...rest } = cfg; console.log(name, rest.server.port);",
+        ),
+        (
+            "assigned_to_new",
+            true,
+            "const c = Object.assign({}, { note: '' }, cfg); console.log(c.name, c.note);",
+        ),
+        (
+            "spread_and_more",
+            true,
+            "const c = { ...cfg, at: 1, server: { ...cfg.server, up: true } }; console.log(c.name, c.at, c.server.up);",
+        ),
+        ("stringify", false, "console.log(JSON.stringify(cfg));"),
+        (
+            "stringify_part",
+            false,
+            "console.log(JSON.stringify(cfg.server));",
+        ),
+        (
+            "stringify_holder",
+            false,
+            "console.log(JSON.stringify({ at: 1, items: [cfg] }));",
+        ),
+        ("printed", false, "console.log(cfg);"),
+        ("keys", false, "console.log(Object.keys(cfg).length);"),
+        (
+            "entries",
+            false,
+            "for (const [k, v] of Object.entries(cfg)) console.log(k, v);",
+        ),
+        ("for_in", false, "for (const k in cfg) console.log(k);"),
+        ("in_operator", false, "console.log('extra' in cfg);"),
+        (
+            "own_key_call",
+            false,
+            "console.log(Object.prototype.hasOwnProperty.call(cfg, key));",
+        ),
+        (
+            "own_key_call_of_another",
+            true,
+            "console.log(Object.prototype.hasOwnProperty.call({ a: 1 }, key), cfg.name);",
+        ),
+        // What `Object.fromEntries` gives has a type without a name, declared
+        // in the library.
+        (
+            "from_entries",
+            false,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(JSON.stringify(g));",
+        ),
+        (
+            "from_entries_printed",
+            false,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(g);",
+        ),
+        (
+            "from_entries_returned",
+            false,
+            "function f() { return Object.fromEntries([cfg].map((c) => [c.name, c])); } console.log(JSON.stringify(f()));",
+        ),
+        (
+            "from_entries_filtered",
+            false,
+            "const g = Object.fromEntries(Object.entries({ a: cfg }).filter(([k]) => k !== key)); console.log(JSON.stringify(g));",
+        ),
+        (
+            "from_entries_fields",
+            true,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(g[key].name);",
+        ),
+        (
+            "has_own",
+            false,
+            "console.log(cfg.hasOwnProperty('extra'), Object.hasOwn(cfg, key));",
+        ),
+        (
+            "computed_key",
+            false,
+            "console.log(cfg[key as keyof Config]);",
+        ),
+        ("undeclared_key", false, "console.log(cfg.extra);"),
+        (
+            "as_unknown",
+            false,
+            "function f(x: unknown) { console.log(JSON.stringify(x)); } f(cfg);",
+        ),
+        ("as_any", false, "console.log((cfg as any).extra);"),
+        // A type with more fields: `extra` is a key the read type does not
+        // declare.
+        (
+            "as_wider",
+            false,
+            "console.log((cfg as Config & { extra?: string }).extra);",
+        ),
+        (
+            "wider_type",
+            false,
+            "interface Nick { name: string; nick?: string } const n: Nick = cfg; console.log(n.nick);",
+        ),
+        (
+            "wider_part",
+            false,
+            "const s: { host: string; path?: string } = cfg.server; console.log(s.path);",
+        ),
+        (
+            "spread_wider",
+            false,
+            "const n: { name: string; nick?: string } = { ...cfg }; console.log(n.nick);",
+        ),
+        // The other way round `at` in the file would win.
+        (
+            "spread_over",
+            false,
+            "const c = { at: 1, ...cfg }; console.log(c.name, c.at);",
+        ),
+        (
+            "assigned_over",
+            false,
+            "const c = Object.assign({}, { at: 1 }, cfg); console.log(c.name, c.at);",
+        ),
+        // Two reads of one line with types that look the same.
+        (
+            "same_line",
+            false,
+            "const a = JSON.parse(text) as { q: 1 }, b = JSON.stringify(a), c = (JSON.parse(text) as { q: 1 }).q; console.log(b, c);",
+        ),
+        ("callback", false, "[cfg].forEach(console.log);"),
+        (
+            "callback_type",
+            false,
+            "function f(x: Named) { console.log(JSON.stringify(x)); } [cfg].forEach(f);",
+        ),
+        (
+            "spread",
+            false,
+            "const a = { ...cfg, at: 1 }; const b = { ...a, by: 2 }; console.log(JSON.stringify(b));",
+        ),
+        (
+            "rest",
+            false,
+            "const { name, ...rest } = cfg; console.log(name, JSON.stringify(rest));",
+        ),
+        (
+            "assigned",
+            false,
+            "const c: Named = { name: '' }; Object.assign(c, cfg); console.log(JSON.stringify(c));",
+        ),
+        (
+            "other_type",
+            false,
+            "const all: Named[] = [cfg]; console.log(JSON.stringify(all));",
+        ),
+        (
+            "frozen",
+            false,
+            "console.log(JSON.stringify(Object.freeze(cfg)));",
+        ),
+        (
+            "conditional",
+            false,
+            "const n: Named = { name: 'x' }; console.log(JSON.stringify(key ? cfg : n));",
+        ),
+        (
+            "of_this",
+            false,
+            "class S { c = cfg; dump() { return JSON.stringify(this); } } console.log(new S().dump());",
+        ),
+        ("thrown", false, "throw cfg;"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let reads = |name: &str, modules: &[(&str, bool, &str)]| {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        for (file, _, body) in modules {
+            let text = format!("{TYPES}{body}\nexport {{}};\n");
+            fs::write(src.join(format!("{file}.ts")), text).unwrap();
+        }
+        let program = extract_ts(&src).unwrap();
+        let reads = program.json_reads.into_iter();
+        reads
+            .map(|r| (r.file.trim_end_matches(".ts").to_string(), r.keys_unseen))
+            .collect::<std::collections::BTreeMap<String, bool>>()
+    };
+    let want = |modules: &[(&str, bool, &str)]| {
+        let kinds = modules
+            .iter()
+            .map(|(n, unseen, _)| (n.to_string(), *unseen));
+        kinds.collect::<std::collections::BTreeMap<String, bool>>()
+    };
+    assert_eq!(reads("rules", cases), want(cases));
+
+    // What a type parameter stands for is not followed: every type of the
+    // program counts as seen.
+    let generic = [
+        ("fields", false, "console.log(cfg.name);"),
+        (
+            "save",
+            false,
+            "function save<T>(x: T) { console.log(JSON.stringify(x)); } save(1);",
+        ),
+    ];
+    assert_eq!(reads("generic", &generic), want(&generic));
+
+    // The walk over the types is bounded (review of PR #217): 2,000 object
+    // types in one value, and 100 of them inside each other where a value is
+    // used as another type. Past either every key counts as seen.
+    let chain = |name: &str, n: usize| -> String {
+        let field = |i: usize| match i + 1 < n {
+            true => format!("next?: {name}{}", i + 1),
+            false => "last: number".to_string(),
+        };
+        (0..n)
+            .map(|i| format!("interface {name}{i} {{ {} }}\n", field(i)))
+            .collect()
+    };
+    let held = |n: usize| {
+        let types = chain("A", n);
+        format!("{types}const a = JSON.parse(text) as A0; console.log(a.next === undefined);")
+    };
+    let used_as = |n: usize| {
+        let types = chain("A", n) + &chain("B", n);
+        format!(
+            "{types}const a = JSON.parse(text) as A0; const b: B0 = a; console.log(b.next === undefined);"
+        )
+    };
+    // A new type at every depth, without end.
+    let grows = "interface G<T> { v: T; a?: G<T[]>; b?: G<{ of: T }> } interface H<T> { v: T; a?: H<T[]>; b?: H<{ of: T }> }
+const g = JSON.parse(text) as G<number>; const h: H<number> = g; console.log(h.v);";
+    for (name, unseen, body) in [
+        ("held_2000", true, held(2000)),
+        ("held_2001", false, held(2001)),
+        ("deep_100", true, used_as(100)),
+        ("deep_101", false, used_as(101)),
+        ("grows", false, grows.to_string()),
+    ] {
+        let module = [(name, unseen, body.as_str())];
+        assert_eq!(reads(name, &module), want(&module));
+    }
+}
+
+/// Review of PR #217: a check leaves a type that says a little more than
+/// `unknown` (`any[]` after `Array.isArray`, `object` after `typeof`). Such
+/// a value is a read when it comes from `JSON.parse`, not when the program
+/// made it. Each program with the names of the types it reads.
+#[test]
+fn a_checked_json_value_is_still_a_read() {
+    const HEAD: &str = "
+interface Todo { id: number; title: string }
+interface Config { todos: Todo[]; name: string }
+declare const text: string;
+declare const lines: string[];
+";
+    let array =
+        "const p: unknown = JSON.parse(text); if (!Array.isArray(p)) throw new Error('no array');";
+    let object = "const p: unknown = JSON.parse(text); if (typeof p !== 'object' || p === null) throw new Error('no object');";
+    // More items than a JavaScript call takes arguments.
+    let items = "1,".repeat(150_000);
+    let cases: &[(&str, &str, String)] = &[
+        ("array_cast", "Todo[]", format!("function f(): Todo[] {{ {array} return p as Todo[]; }}")),
+        ("array_returned", "Todo[]", format!("function f(): Todo[] {{ {array} return p; }}")),
+        ("object_part", "Config", format!("function f(): Todo[] {{ {object} return (p as Config).todos; }}")),
+        ("object_or_null", "Config", "const p: unknown = JSON.parse(text); if (typeof p === 'object') console.log((p as Config).name);".into()),
+        ("key_checked", "Config", format!("{object} if ('todos' in p) console.log((p as Config).name);")),
+        ("or_empty", "Todo[]", "const p: unknown = JSON.parse(text); const all = Array.isArray(p) ? p : []; console.log((all as Todo[]).length);".into()),
+        ("declared", "Config", "const p: object = JSON.parse(text); console.log((p as Config).name);".into()),
+        ("filtered", "Todo[]", format!("{array} console.log((p.filter((x) => x) as Todo[]).length);")),
+        ("callback", "Todo", format!("{array} console.log(p.map((t: Todo) => t.title).join());")),
+        ("callback_by_name", "Todo", "function title(t: Todo): string { return t.title; } const p = JSON.parse(text); console.log(p.map(title).join());".into()),
+        ("lines", "Todo[]", "console.log((lines.map((l) => JSON.parse(l)) as Todo[]).length);".into()),
+        ("pushed", "Todo[]", "const all: unknown[] = []; for (const l of lines) all.push(JSON.parse(l)); console.log((all as Todo[]).length);".into()),
+        ("parameter", "Todo[]", "function f(p: unknown[]): number { return (p as Todo[]).length; } console.log(f(JSON.parse(text)));".into()),
+        ("result", "Todo[]", "function f(): unknown[] { return JSON.parse(text); } console.log((f() as Todo[]).length);".into()),
+        ("field", "Todo[]", "class S { rows: unknown[] = []; load() { this.rows = JSON.parse(text); } get() { return this.rows as Todo[]; } } console.log(new S().get().length);".into()),
+        ("long_array", "Todo[]", format!("const all: unknown[] = [{items} JSON.parse(text)]; console.log((all as Todo[]).length);")),
+        // The program made these values.
+        ("own_array", "", "const all: any[] = [{ id: 1, title: text }]; console.log((all as Todo[]).length, JSON.parse(text));".into()),
+        ("own_pushed", "", "const all: unknown[] = []; all.push({ id: 1, title: text }); console.log((all as Todo[]).length, JSON.parse(text));".into()),
+        ("own_object", "", "const o: unknown = { todos: [], name: text }; if (typeof o === 'object' && o !== null) console.log((o as Config).name, JSON.parse(text));".into()),
+        ("own_parameter", "", "function f(p: object): string { return (p as Config).name; } console.log(f({ todos: [], name: text }), JSON.parse(text));".into()),
+        ("caught", "", "try { console.log(JSON.parse(text)); } catch (e) { if (typeof e === 'object' && e !== null) console.log((e as { code: string }).code); }".into()),
+        // A module as a value (`zod` does so): the frontend ended here.
+        (
+            "module",
+            "",
+            "import * as own from './main.ts'; console.log(own as object === null, JSON.parse(text));".into(),
+        ),
+        // No type of the program is asked for.
+        ("still_loose", "", format!("{array} console.log(Object.keys(p as object).length, (p as string[]).length, Array.from(p).length, p.concat([1]).length);")),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, want, body) in cases {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.ts"), format!("{HEAD}{body}\nexport {{}};\n")).unwrap();
+        let program = extract_ts(&src).unwrap();
+        let got: std::collections::BTreeSet<String> = (program.json_reads.iter())
+            .map(|r| match &r.ty {
+                Type::Array { element } => match &**element {
+                    Type::Named { name, .. } => format!("{name}[]"),
+                    other => format!("{other:?}[]"),
+                },
+                Type::Named { name, .. } => name.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let got: Vec<String> = got.into_iter().collect();
+        assert_eq!(got.join(" "), *want, "{name}");
+    }
+}
+
 #[test]
 fn types_match_their_snapshot() {
     let program = check_snapshot("types");
@@ -323,19 +750,20 @@ fn unsupported_constructs_are_listed_not_dropped() {
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
     }
-    assert!(program.notes[0].starts_with("odd.ts:16: async function: 비동기 코드"));
+    // An `async` function is a plain one (issue #269).
+    assert_eq!((program.waits.len(), program.waits[0].line), (1, 16));
 }
 
 /// Issue #269: code that may go on after what follows it is listed where the
-/// entry point reaches it, by its form, and is a note elsewhere.
+/// entry point reaches it, by its form, and is a note elsewhere. A promise
+/// that is waited for where it is made is not: that code runs in order.
 #[test]
 fn asynchronous_code_is_listed_by_its_form() {
     let base = "async function f(n: number): Promise<number> { if (n < 0) throw new Error(\"below\"); return n; }
 function hands(n: number): Promise<number> { return f(n); }
 ";
     for (text, want) in [
-        // Awaited, handed on, or the last thing the program does: only the
-        // functions themselves.
+        // Awaited, handed on, or the last thing the program does.
         (
             "async function main() { console.log(await f(1), await (f(2)), await hands(3)); }\nmain();\n",
             vec![],
@@ -350,6 +778,18 @@ function hands(n: number): Promise<number> { return f(n); }
         ),
         (
             "(async () => { await f(1); })().catch(console.error);\n",
+            vec![],
+        ),
+        (
+            "export {};\nconsole.log(await f(1));\nconsole.log(await hands(2));\n",
+            vec![],
+        ),
+        (
+            "async function twice<T>(work: () => Promise<T>) { await work(); return await work(); }\ntwice(async () => { await f(1); });\n",
+            vec![],
+        ),
+        (
+            "const run: Record<string, () => void | Promise<void>> = { a: async () => { await f(1); }, b() {} };\nawait run.a!();\nexport {};\n",
             vec![],
         ),
         // A `try` does not catch what is returned out of it.
@@ -415,10 +855,6 @@ function hands(n: number): Promise<number> { return f(n); }
             vec![(3, "a callback that gives a promise")],
         ),
         (
-            "export {};\nconsole.log(await f(1));\n",
-            vec![(4, "await at the top level")],
-        ),
-        (
             "async function* g() { yield 1; }\nasync function h() { for await (const n of g()) console.log(n); }\nh();\n",
             vec![(3, "async generator"), (4, "for await")],
         ),
@@ -426,9 +862,44 @@ function hands(n: number): Promise<number> { return f(n); }
             "import { createInterface } from \"node:readline\";\nasync function g() {\n  const lines = createInterface({ input: process.stdin });\n  for await (const line of lines) console.log(line);\n}\ng();\n",
             vec![(6, "for await over the lines of readline")],
         ),
+        // What calls it does not know that it gives a promise.
+        (
+            "function now(work: () => void) { work(); }\nnow(async () => { await f(1); });\n",
+            vec![(4, "a callback that gives a promise")],
+        ),
+        (
+            "const run: Record<string, () => void> = { a: async () => { await f(1); } };\nrun.a!();\n",
+            vec![(3, "an async function where a plain one is expected")],
+        ),
+        (
+            "class Shape { draw(): void {} }\nclass Dot extends Shape { async draw(): Promise<void> { await f(1); } }\nconst s: Shape = new Dot();\ns.draw();\nnew Dot().draw();\n",
+            vec![(4, "an async function where a plain one is expected")],
+        ),
+        (
+            "async function g(x: any) { await x; }\ng(1);\n",
+            vec![(3, "await of a value whose type is not known")],
+        ),
+        // Node tells of `\"text\"` in other words than of a thrown one, but
+        // not where it is caught or thrown by an `await` at the top level.
+        (
+            "async function g() { throw \"text\"; }\ng();\n",
+            vec![(3, "a rejection that is not an Error")],
+        ),
+        (
+            "async function g() { throw \"text\"; }\ng().catch(console.error);\n",
+            vec![],
+        ),
+        (
+            "async function g() { throw \"text\"; }\nawait g();\nexport {};\n",
+            vec![],
+        ),
+        (
+            "async function g() { try { await f(1); } catch (e) { throw e; } }\ng();\n",
+            vec![],
+        ),
     ] {
         let program = read_main(&format!("{base}{text}"));
-        let mut others: Vec<(u32, &str)> = program
+        let found: Vec<(u32, &str)> = program
             .unsupported
             .iter()
             .filter_map(|u| {
@@ -436,35 +907,119 @@ function hands(n: number): Promise<number> { return f(n); }
                 Some((u.line, form.strip_prefix(" (")?.strip_suffix(')')?))
             })
             .collect();
-        let all = others.len();
-        others.retain(|(_, form)| *form != "async function");
-        assert!(others.len() < all, "{text}: no async function listed");
-        assert_eq!(others, want, "{text}");
+        assert_eq!(found, want, "{text}");
     }
     // Nothing calls it.
     let program = read_main(&format!(
         "{base}export function g() {{ f(1); }}\nconsole.log(1);\n"
     ));
     assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
-    let lines: Vec<&str> = program
-        .notes
-        .iter()
-        .map(|n| n.split(": 비동기 코드(v1 범위 밖)").next().unwrap())
-        .collect();
-    assert_eq!(
-        lines,
-        [
-            "main.ts:1: async function",
-            "main.ts:3: a call that nothing waits for"
-        ]
+    assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
+    assert!(
+        program.notes[0]
+            .starts_with("main.ts:3: a call that nothing waits for: 비동기 코드(v1 범위 밖)"),
+        "{:?}",
+        program.notes
     );
     // A program without any.
     let program = read_main("const then = [1].map((n) => n + 1);\nconsole.log(then);\n");
     assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
+    assert!(program.waits.is_empty());
 }
 
-/// Issue #269: only the entry file does its last call last. What a file
-/// waits for nothing before is over goes on while its importer runs.
+/// Issue #269: what waits for a promise has its value, so a function that
+/// gives one returns the value, and throws where it rejects. The functions of
+/// `fs/promises` that the runtime has are those of their `Sync` forms.
+#[test]
+fn a_function_that_gives_a_promise_returns_its_value() {
+    let program = read_main(
+        "import { readFile, writeFile as save } from \"node:fs/promises\";
+import { promises as fs } from \"node:fs\";
+type Row = { n: number };
+async function load(path: string): Promise<Row[]> {
+  return JSON.parse(await readFile(path, \"utf8\")) as Row[];
+}
+async function quiet(path: string) {
+  try { await load(path); return true; } catch { return false; }
+}
+function hands(path: string): Promise<Row[]> { return load(path); }
+class Log {
+  rows: Row[] = [];
+  async add(row: Row): Promise<void> { this.rows.push(row); }
+  write(path: string) { return save(path, String(this.rows.length), { mode: 0o600 }); }
+}
+async function main(run: () => void | Promise<void>): Promise<void> {
+  const log = new Log();
+  await log.add({ n: 1 });
+  await log.write(\"n.txt\");
+  await fs.mkdir(\"d\");
+  await run();
+}
+main(() => {});
+function plain(n: number): number { return n + 1; }
+",
+    );
+    assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
+    let facts = |f: &rustport::ir::Function| (shown(&f.returns), f.throws, f.is_async);
+    let of = |name: &str| facts(function_of(&program, name));
+    assert_eq!(of("load"), ("@Row[]".to_string(), true, true));
+    assert_eq!(of("quiet"), ("boolean".to_string(), false, true));
+    assert_eq!(of("hands"), ("@Row[]".to_string(), true, false));
+    assert_eq!(of("main"), ("void".to_string(), true, true));
+    let main = function_of(&program, "main");
+    assert_eq!(shown(&main.params[0].ty), "() => void");
+    let modes = |f: &rustport::ir::Function| {
+        let calls = f.file_modes.iter();
+        calls.map(|m| m.call.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(modes(main), ["mkdirSync"]);
+    let log = class_of(&program, "Log");
+    let method = |name: &str| {
+        log.methods
+            .iter()
+            .find(|m| m.function.name == name)
+            .unwrap()
+    };
+    assert!(method("add").mutates_this && !method("add").function.throws);
+    assert!(!method("write").mutates_this && method("write").function.throws);
+    assert_eq!(modes(&method("write").function), ["writeFileSync"]);
+    let lines: Vec<u32> = program.waits.iter().map(|at| at.line).collect();
+    assert_eq!(lines, [4, 5, 7, 8, 13, 16, 18, 19, 20, 21, 23]);
+
+    // The skeleton has plain functions, and the prompts say so.
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let slot = |id: &str| skeleton.slots.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(
+        slot("main_ts::load").signature.as_deref(),
+        Some("pub fn load(path: &str) -> Result<Vec<Row>, Exception>")
+    );
+    assert_eq!(
+        slot("main_ts::quiet").signature.as_deref(),
+        Some("pub fn quiet(path: &str) -> bool")
+    );
+    for (id, waits) in [
+        ("main_ts::load", true),
+        ("main_ts::main", true),
+        ("main_ts::module_init", true),
+        ("main_ts::hands", false),
+        ("main_ts::plain", false),
+    ] {
+        let hints = &slot(id).hints;
+        let told = hints
+            .iter()
+            .any(|h| h.starts_with("Everything here runs in order"));
+        assert_eq!(told, waits, "{id}: {hints:?}");
+    }
+    // Once, however many statements wait.
+    let text = "export {};\nasync function f() {}\nawait f();\nawait f();\nawait f();\n";
+    let skeleton = rustport::skeleton::generate(&read_main(text), "app");
+    let mut slots = skeleton.slots.iter();
+    let init = slots.find(|s| s.id == "main_ts::module_init").unwrap();
+    assert_eq!(init.hints.len(), 1, "{:?}", init.hints);
+}
+
+/// Issue #269: only the entry file does its last call last. What another
+/// file waits for at its top level may go on while a third one runs.
 #[test]
 fn only_the_entry_file_may_end_with_an_unawaited_call() {
     let dir = tempfile::tempdir().unwrap();
@@ -488,6 +1043,21 @@ fn only_the_entry_file_may_end_with_an_unawaited_call() {
             .collect();
         assert_eq!(listed, lines, "{import}");
     }
+    fs::write(
+        dir.path().join("lib.ts"),
+        "async function load(): Promise<number> { return 1; }\nexport const n = await load();\n",
+    )
+    .unwrap();
+    let main = "import { n } from \"./lib.ts\";\nconsole.log(n);\n";
+    fs::write(dir.path().join("main.ts"), main).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        listed(&program),
+        [(
+            2,
+            "asynchronous code outside the v1 range (await at the top level of an imported file)"
+        )]
+    );
 }
 
 /// Issue #156: a getter and a setter are methods, reading or assigning the
@@ -1571,6 +2141,185 @@ fn first_values_of_lets_and_patterns_reach_the_functions_they_call() {
     assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
 }
 
+/// Issue #159: what `process` and `node:fs` give has the type the runtime
+/// gives it. The rest of Node, and `process` and `fs` as values, stay
+/// unknown, and what the project declares itself goes first.
+#[test]
+fn values_from_node_have_the_types_the_runtime_gives_them() {
+    let program = read_main(
+        r#"import * as fs from "node:fs";
+import def, { appendFileSync, existsSync, readFileSync, statSync } from "fs";
+import { argv as given } from "node:process";
+const args = process.argv.slice(2);
+const [, , first] = given;
+const lines = readFileSync(0, "utf8").split("\n");
+const text = fs.readFileSync("a", { encoding: "utf-8" });
+const there = def.existsSync("a");
+const bytes = readFileSync("a");
+const named: string = "utf8";
+const dynamic = readFileSync("a", named);
+const size = statSync("a").size;
+const home = process.env.HOME;
+const own = process;
+const out = process.stdout.write;
+const path = process.argv[2];
+const sure = process.argv[2]!;
+const command = args[0];
+const next = process.argv.shift();
+const add = (line: string) => appendFileSync("log", line);
+const stop = () => process.exit(1);
+const say = (line: string) => process.stdout.write(line);
+export { existsSync };
+"#,
+    );
+    let types: Vec<(String, String)> = constants(&program)
+        .into_iter()
+        .map(|(name, ty, ..)| (name, shown(&ty)))
+        .collect();
+    let any = "any";
+    assert_eq!(
+        types,
+        owned(&[
+            ("args", "string[]"),
+            ("first", "undefined | string"),
+            ("lines", "string[]"),
+            ("text", "string"),
+            ("there", "boolean"),
+            ("bytes", any),
+            ("named", "string"),
+            ("dynamic", any),
+            ("size", any),
+            ("home", any),
+            ("own", any),
+            ("out", any),
+            // Past the end of the arguments; the checker says `string`.
+            ("path", "undefined | string"),
+            ("sure", "string"),
+            ("command", "undefined | string"),
+            ("next", "undefined | string"),
+        ])
+    );
+    // Reading a file and taking an argument away depend on when they run.
+    let in_order: Vec<String> = constants(&program)
+        .into_iter()
+        .filter(|(.., in_order)| *in_order)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(
+        in_order,
+        ["lines", "text", "there", "bytes", "dynamic", "size", "next"]
+    );
+    let returns: Vec<String> = ["add", "stop", "say"]
+        .iter()
+        .map(|name| shown(&function_of(&program, name).returns))
+        .collect();
+    assert_eq!(returns, ["void", "never", "boolean"]);
+}
+
+/// Review of PR #251: a function that writes through a name of its own does
+/// so when it runs, so the constant made with it is computed at its place.
+#[test]
+fn a_constant_made_by_a_function_that_writes_is_computed_in_order() {
+    for (save, in_order) in [
+        ("const { stdout } = process; stdout.write(text);", true),
+        ("const out = process.stdout; out.write(text);", true),
+        ("const f = fs; f.appendFileSync(\"log\", text);", true),
+        ("process.stdout.write(text);", true),
+        ("const { argv } = process; argv.slice(2);", false),
+    ] {
+        let program = read_main(&format!(
+            "import fs from \"node:fs\";\nfunction save(text: string): number {{ {save} return text.length; }}\nconst size = save(\"abc\");\nconsole.log(size, size);\n"
+        ));
+        let sizes: Vec<bool> = constants(&program).iter().map(|c| c.3).collect();
+        assert_eq!(sizes, [in_order], "{save}");
+    }
+    let program = read_main(
+        "function save(text: string, out = process.stdout): number { out.write(text); return text.length; }
+const size = save(\"abc\");
+console.log(size, size);
+",
+    );
+    let sizes: Vec<bool> = constants(&program).iter().map(|c| c.3).collect();
+    assert_eq!(sizes, [true]);
+}
+
+/// Issue #159: declarations the project brings go before the frontend's:
+/// its own `process`, and `@types/node` where it is in the source folder.
+#[test]
+fn node_declarations_of_the_project_go_first() {
+    let program = read_main(
+        r#"declare const process: { argv: number[] };
+interface RustportNode { mine: string }
+const args = process.argv.slice(2);
+const x: RustportNode = { mine: "a" };
+"#,
+    );
+    // The `process` of the project is a constant too.
+    let all = constants(&program);
+    let args = all.iter().find(|(name, ..)| name == "args");
+    assert_eq!(
+        args.map(|(_, ty, ..)| shown(ty)).as_deref(),
+        Some("number[]")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let types = dir.path().join("node_modules/@types/node");
+    fs::create_dir_all(&types).unwrap();
+    fs::write(
+        types.join("package.json"),
+        r#"{"name": "@types/node", "types": "index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        types.join("index.d.ts"),
+        r#"declare namespace NodeJS { interface Process { argv: string[]; uptime(): number } }
+declare var process: NodeJS.Process;
+declare module "node:process" { export = process; }
+declare module "node:fs" { export function readFileSync(p: any, o?: any): number; }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.ts"),
+        r#"/// <reference types="node" />
+import { readFileSync } from "node:fs";
+import p from "node:process";
+const up = process.uptime();
+const read = readFileSync("a", "utf8");
+const args = p.argv;
+"#,
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let types: Vec<(String, String)> = constants(&program)
+        .into_iter()
+        .map(|(name, ty, ..)| (name, shown(&ty)))
+        .collect();
+    assert_eq!(
+        types,
+        owned(&[("up", "number"), ("read", "number"), ("args", "string[]")])
+    );
+
+    // A declaration file about something else changes nothing.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("globals.d.ts"),
+        "declare const VERSION: string;\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.ts"),
+        "/// <reference path=\"globals.d.ts\" />\nconst args = process.argv.slice(2);\nconst version = VERSION;\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let types: Vec<(String, String)> = constants(&program)
+        .into_iter()
+        .map(|(name, ty, ..)| (name, shown(&ty)))
+        .collect();
+    assert_eq!(types, owned(&[("args", "string[]"), ("version", "string")]));
+}
+
 /// Review of PR #215: a pattern on the left of an assignment changes what
 /// its targets are members of, as `xs[0] = 1` does: swapped elements,
 /// nested targets, defaults and the rest, and the variable of a loop.
@@ -1987,6 +2736,10 @@ class Bag extends Base {{
   odd(n: number): this {{ return n === 0 ? this : this.even(n - 1); }}
   maybe(n: number) {{ return n > 0 ? this : n < 0 ? null : undefined; }}
   each(): this {{ this.xs.forEach((n) => {{ return n; }}); return this; }}
+  over(n: number): this;
+  over(n: string): this;
+  over(n: number | string): this {{ this.xs.push(Number(n)); return this; }}
+  both(n: number): this {{ return this.over(n).over(\"1\"); }}
 {steps}  step60(c: boolean): this {{ return c ? this : this.step0(!c); }}
   // Another object, or one that may be.
   fresh(): this {{ return new Bag() as this; }}
@@ -2012,7 +2765,7 @@ console.log(new Bag().add(1).size());
     assert_eq!(
         own,
         [
-            "add", "addAll", "twice", "above", "even", "odd", "maybe", "each"
+            "add", "addAll", "twice", "above", "even", "odd", "maybe", "each", "over", "both"
         ]
     );
     let steps = class_of(&program, "Bag").methods.iter();
@@ -2211,6 +2964,12 @@ fn static_fields_of_subclasses_and_error_getters_are_listed_where_they_run() {
 class NotFound extends AppError {}
 class Alone { static n = 0; static bump() { this.n += 1; } }
 ";
+    let total = "class Total {
+  static n = 0;
+  static set all(n: number) { this.n = n; }
+}
+class Sub extends Total {}
+";
     let coded = "class Coded extends Error {
   code = 1;
   get name() { return `E${this.code}`; }
@@ -2229,6 +2988,39 @@ class Tag { get name() { return \"tag\"; } }
         // `this` is the class the method is called on.
         (app, "NotFound.twice();\n", vec![(4, SUBCLASS)], vec![]),
         (app, "AppError.twice();\nAlone.bump();\n", vec![], vec![4]),
+        (
+            app,
+            "class Low extends AppError { static go() { this.bump(); } static own() {} }\nLow.go();\n",
+            vec![(4, SUBCLASS)],
+            vec![],
+        ),
+        (
+            app,
+            "class Low extends AppError { static go() { this.bump(); } static own() {} }\nLow.own();\n",
+            vec![],
+            vec![4],
+        ),
+        (total, "Sub.all = 5;\n", vec![(3, SUBCLASS)], vec![]),
+        (total, "Total.all = 5;\n", vec![], vec![3]),
+        // A getter read by a pattern.
+        (
+            total,
+            "class Count { static n = 0; static get next() { return ++this.n; } }\nclass Low extends Count {}\nconst { next } = Low;\nconsole.log(next);\n",
+            vec![(6, SUBCLASS)],
+            vec![3],
+        ),
+        (
+            total,
+            "class Count { static n = 0; static get next() { return ++this.n; } }\nclass Low extends Count {}\nlet next = 0;\n({ next } = Low);\nconsole.log(next);\n",
+            vec![(6, SUBCLASS)],
+            vec![3],
+        ),
+        (
+            total,
+            "class Count { static n = 0; static get next() { return ++this.n; } }\nclass Low extends Count {}\nconst { next } = Count;\nconsole.log(next);\n",
+            vec![],
+            vec![3, 6],
+        ),
         (
             app,
             "function unused() { NotFound.count = 5; }\n",
@@ -2301,7 +3093,7 @@ bank.open(\"b\");
 bank.transfer(\"a\", \"b\", 5);
 console.log(bank.total());
 ";
-    let stays = "`get` gives a copy here (lines 7, 9); in the original the change stays in the object `get` is asked of. Change it in its place (`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value), not in what `get` gives.";
+    let stays = "`get` gives a copy here (lines 7, 9); in the original the change stays in the object `get` is asked of, as long as the value is still in there. Change it in its place (`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value), not in what `get` gives.";
     assert_eq!(
         told(bank),
         [("main_ts::Bank::transfer".to_string(), stays.to_string())]
@@ -2318,7 +3110,7 @@ function setup(): void {
 setup();
 console.log(Config.getInstance().mode);
 ";
-    let state = "`getInstance` gives a copy here (line 8); in the original the change stays in `Config.instance`. Change it in its place (`crate::main_ts::CONFIG_INSTANCE_STATE.with_borrow_mut(|v| ...)`), not in what `getInstance` gives.";
+    let state = "`getInstance` gives a copy here (line 8); in the original the change stays in `Config.instance`, as long as the value is still in there. Change it in its place (`crate::main_ts::CONFIG_INSTANCE_STATE.with_borrow_mut(|v| ...)`), not in what `getInstance` gives.";
     assert_eq!(
         told(config),
         [("main_ts::setup".to_string(), state.to_string())]
@@ -2342,6 +3134,15 @@ function finish(r: { done: boolean }) { r.done = true; }
 function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
 ";
     let open = |line: u32| (line, "open".to_string(), vec!["rooms".to_string()], false);
+    let log = "type Row = { n: number };
+const row = (): Row => ({ n: 0 });
+class Log {
+  rows: Row[] = [row()];
+  byId = new Map<string, Row>([[\"a\", row()]]);
+
+";
+    let in_log = |f: &str, use_of: &str| format!("{log}  f() {{ {f} }}\n}}\nnew Log().{use_of};\n");
+    let f = |line: u32| (line, "f".to_string(), vec![], true);
     for (text, want) in [
         // An element, also through a function that is given it.
         (format!("{rooms}open().forEach(finish);\nfinish(open()[0]!);\n"), vec![open(5), open(6)]),
@@ -2356,6 +3157,38 @@ function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
             "class Box { rows: number[] = []; get items() { return this.rows; } }\nfunction add(b: Box) {\n  const { items } = b;\n  items.push(1);\n}\nadd(new Box());\n".to_string(),
             vec![(4, "items".to_string(), vec![], true)],
         ),
+        // What the first of two gave is a copy too, but not a new object.
+        (
+            "class Row { n = 0; }\nclass Table { rows = [new Row()]; first() { return this.rows[0]!; } }\nconst table = new Table();\nconst it = () => table;\nconst made = () => new Table();\nit().first().n = 1;\nmade().first().n = 2;\n".to_string(),
+            vec![
+                (6, "first".to_string(), vec![], true),
+                (6, "it".to_string(), vec!["table".to_string()], false),
+                (7, "first".to_string(), vec![], true),
+            ],
+        ),
+        // What a function took out is no longer in the object.
+        (in_log("const all = this.rows; this.rows = []; return all;", "f().push(row())"), vec![]),
+        (in_log("const r = this.byId.get(\"a\")!; this.byId.delete(\"a\"); return r;", "f().n = 1"), vec![]),
+        (in_log("const r = this.rows[0]!; const last = this.rows.pop()!; if (this.rows.length > 0) this.rows[0] = last; return r;", "f().n = 1"), vec![]),
+        (in_log("const r = this.rows[0]!; this.rows.shift(); return r;", "f().n = 1"), vec![]),
+        (in_log("const r = this.rows[this.rows.length - 1]!; this.rows.pop(); return r;", "f().n = 1"), vec![]),
+        (in_log("const r = this.rows.find((x) => x.n > 0)!; this.rows.splice(this.rows.indexOf(r), 1); return r;", "f().n = 1"), vec![]),
+        (in_log("const r = this.rows.find((x) => x.n > 0)!; this.rows = this.rows.filter((x) => x !== r); return r;", "f().n = 1"), vec![]),
+        ("let rows: { n: number }[] = [];\nfunction drain() { const all = rows; rows = []; return all; }\ndrain().push({ n: 1 });\n".to_string(), vec![]),
+        // It is again, or it was another field, or before the value was read.
+        (in_log("const r = this.byId.get(\"a\")!; this.byId.delete(\"a\"); this.byId.set(\"a\", r); return r;", "f().n = 1"), vec![f(9)]),
+        (in_log("const r = this.byId.get(\"a\")!; this.rows = []; return r;", "f().n = 1"), vec![f(9)]),
+        (in_log("while (this.rows.length > 1) this.rows.pop(); return this.rows[0]!;", "f().n = 1"), vec![f(9)]),
+        // Another element was taken out, or this one on a way that ends
+        // before the `return`.
+        (in_log("const r = this.byId.get(\"a\")!; if (r.n > 3) { this.byId.delete(\"a\"); return row(); } return r;", "f().n = 1"), vec![f(9)]),
+        (in_log("const r = this.byId.get(\"a\")!; if (r.n > 3) { this.byId.delete(\"a\"); throw new Error(\"old\"); } return r;", "f().n = 1"), vec![f(9)]),
+        (in_log("const r = this.byId.get(\"a\")!; if (r.n > 3) this.byId.delete(\"a\"); else return r; return row();", "f().n = 1"), vec![f(9)]),
+        (in_log("const r = this.byId.get(\"a\")!; this.byId.delete(\"b\"); return r;", "f().n = 1"), vec![f(9)]),
+        (in_log("const r = this.rows[0]!; this.rows[1] = row(); return r;", "f().n = 1"), vec![f(9)]),
+        (in_log("const r = this.rows[0]!; while (this.rows.length > 2) this.rows.pop(); return r;", "f().n = 1"), vec![f(9)]),
+        (in_log("const r = this.rows[0]!; this.rows = this.rows.filter((x) => x.n < 9); return r;", "f().n = 1"), vec![f(9)]),
+        (in_log("const all = this.rows; this.rows.pop(); return all;", "f().push(row())"), vec![f(9)]),
         // The project has only the type of `make`, which may give a new one.
         (
             "interface Maker { make(): { n: number } }\nclass Db {\n  maker: Maker;\n  constructor(m: Maker) { this.maker = m; }\n  conn() { return this.maker.make(); }\n}\nnew Db({ make: () => ({ n: 0 }) }).conn().n = 1;\n".to_string(),
@@ -2364,6 +3197,79 @@ function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
     ] {
         assert_eq!(hints(&text), want, "{text}");
     }
+}
+
+/// Review of PR #249: a prompt names the first few values and functions and
+/// tells the number of the others, however many the program has.
+#[test]
+fn a_prompt_names_a_few_of_the_copies_it_changes() {
+    let hints_of = |id: &str, text: &str| -> Vec<String> {
+        let skeleton = rustport::skeleton::generate(&read_main(text), "app");
+        let slot = skeleton.slots.iter().find(|s| s.id == id);
+        slot.unwrap().hints.clone()
+    };
+    let hints = |text: &str| hints_of("main_ts::go", text);
+    // `pick` gives one of `n` values.
+    let pick = |n: usize| {
+        let values: String = (0..n)
+            .map(|i| format!("const v{i} = {{ n: 0 }};\n"))
+            .collect();
+        let either: String = (1..n).map(|i| format!("i === {i} ? v{i} : ")).collect();
+        format!(
+            "{values}const pick = (i: number) => {either}v0;\nfunction go() {{\n  pick(1).n = 1;\n}}\ngo();\n"
+        )
+    };
+    let five = hints(&pick(5)).remove(0);
+    assert!(!five.contains("more"), "{five}");
+    assert_eq!(five.matches("with_borrow_mut").count(), 5, "{five}");
+    let six = hints(&pick(6)).remove(0);
+    assert_eq!(six.matches("with_borrow_mut").count(), 5, "{six}");
+    assert!(six.contains(" or 1 more, as long as"), "{six}");
+    assert!(six.contains("; the 1 more the same way), not in"), "{six}");
+    // `go` changes what `n` functions give, from line `2 * n + 2` on.
+    let parts = |n: usize| {
+        let gives: String = (0..n)
+            .map(|i| format!("const v{i} = {{ n: 0 }};\nconst f{i} = () => v{i};\n"))
+            .collect();
+        let changes: String = (0..n).map(|i| format!("  f{i}().n = 1;\n")).collect();
+        (gives, changes)
+    };
+    let functions = |n: usize| {
+        let (gives, changes) = parts(n);
+        format!("{gives}function go() {{\n{changes}}}\ngo();\n")
+    };
+    assert_eq!(hints(&functions(8)).len(), 8);
+    for (n, last) in [
+        (
+            9,
+            "The same holds here for what 1 other function gives (line 28).",
+        ),
+        (
+            11,
+            "The same holds here for what 3 other functions give (lines 32, 33, 34).",
+        ),
+    ] {
+        let told = hints(&functions(n));
+        assert_eq!(told.len(), 9);
+        assert!(told[7].starts_with("`f7` gives a copy here"), "{}", told[7]);
+        assert_eq!(told[8], last);
+    }
+    // All the statements at the top of a module are one slot.
+    let (gives, changes) = parts(9);
+    let told = hints_of(
+        "main_ts::module_init",
+        &format!("{gives}{changes}f0().n = 2;\n"),
+    );
+    assert_eq!(told.len(), 9, "{told:?}");
+    assert!(
+        told[0].starts_with("`f0` gives a copy here (lines 19, 28);"),
+        "{}",
+        told[0]
+    );
+    assert_eq!(
+        told[8],
+        "The same holds here for what 1 other function gives (line 27)."
+    );
 }
 
 /// Review of PR #249: what a constructor gives `name` is the name of the
@@ -2448,20 +3354,62 @@ console.log(next, n, f(id), g(1, {{ id }}), each([id]), none(id));
     assert_eq!(facts("loop"), (vec![true], true));
     assert_eq!(facts("none"), (vec![false], false));
 
-    let program = read_main(
-        "class Clock { get hour() { return new Date().getHours(); } }
-const { hour } = new Clock();
-console.log(hour);
-",
-    );
+    // `({ next } = id)` is one too.
+    let program = read_main(&format!(
+        "{id}const id = new Id();\nlet next = 0;\n({{ next }} = id);\nconsole.log(next);\n"
+    ));
+    let mutated = constants(&program).into_iter().find(|c| c.0 == "id");
+    assert_eq!(mutated.map(|c| c.2), Some(true));
+
+    let clock = "class Clock {
+  get hour() { return new Date().getHours(); }
+  get two() { return 2; }
+}
+const clock = new Clock();
+let hour = 0;
+";
     let local = "local time outside the v1 range";
-    assert_eq!(
-        listed(&program),
-        [
-            (1, format!("{local} (Date.getHours)").as_str()),
-            (1, format!("{local} (new Date())").as_str())
-        ]
-    );
+    let stops = [
+        (2, format!("{local} (Date.getHours)")),
+        (2, format!("{local} (new Date())")),
+    ];
+    for (more, runs) in [
+        ("const { hour: h } = clock;\n", true),
+        // The key is known, or may be the getter's name.
+        ("const { [\"hour\"]: h } = clock;\n", true),
+        ("const key = \"hour\";\nconst { [key]: h } = clock;\n", true),
+        (
+            "function read<K extends \"hour\">(c: Clock, k: K) { return c[k]; }\nread(clock, \"hour\");\n",
+            true,
+        ),
+        (
+            "function read(k: keyof Clock) { return clock[k]; }\nread(\"two\");\n",
+            true,
+        ),
+        ("({ hour } = clock);\n", true),
+        ("[{ hour: hour }] = [clock];\n", true),
+        // Another getter, and code that does not run.
+        (
+            "const { [\"two\"]: h } = clock;\nconsole.log(clock[\"two\"]);\n",
+            false,
+        ),
+        ("({ two: hour } = clock);\n", false),
+        (
+            "export function read(k: keyof Clock) { return clock[k]; }\n",
+            false,
+        ),
+    ] {
+        let program = read_main(&format!("{clock}{more}"));
+        let want: &[(u32, String)] = if runs { &stops } else { &[] };
+        let want: Vec<(u32, &str)> = want.iter().map(|(l, c)| (*l, c.as_str())).collect();
+        assert_eq!(listed(&program), want, "{more}");
+        assert_eq!(
+            program.notes.is_empty(),
+            runs,
+            "{more}: {:?}",
+            program.notes
+        );
+    }
 }
 
 /// Issue #156: `const same = table.add(1)` is `table` when the method

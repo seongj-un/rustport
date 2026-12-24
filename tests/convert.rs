@@ -565,6 +565,70 @@ fn case_fixes_stop_after_their_rounds() {
     assert_eq!(function(&run.report, "main_ts::shout")["case_fixes"], 1);
 }
 
+/// Issue #189, with `js::json_as` and `js::json_as_declared` in one program:
+/// printing two fields of a package.json works whatever other keys the file
+/// has; writing the todos back stops at a key that would be lost. What a
+/// declared field cannot hold stops both.
+#[test]
+fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
+    const ABOUT: &str = "pub fn about() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"package.json\")?;
+    let pkg = js::json_as_declared::<Package>(js::json_parse(&text)?);
+    Ok(format!(\"{} {}\\n\", pkg.name, pkg.repository.url))
+}";
+    const FINISH: &str = "pub fn finish() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"todos.json\")?;
+    let mut todos = js::json_as::<Vec<Todo>>(js::json_parse(&text)?);
+    for todo in &mut todos {
+        todo.done = true;
+    }
+    js::rt_write_file(\"todos.json\", &(js::json_stringify(&todos, 2) + \"\\n\"), None)?;
+    Ok(format!(\"{} done\\n\", js::number_to_string(todos.len() as f64)))
+}";
+    const INIT: &str = "pub fn module_init() {
+    let about_it = js::argv().get(2).is_some_and(|a| a == \"about\");
+    match if about_it { about() } else { finish() } {
+        Ok(text) => js::stdout_write(&text),
+        Err(e) => panic!(\"{e:?}\"),
+    }
+}";
+    let fill = format!("```rust\n{ABOUT}\n\n{FINISH}\n\n{INIT}\n```");
+    // The case fix changes nothing: its prompt shows how the cases failed.
+    let same = format!("```rust\n// file: src/main_ts.rs\n{ABOUT}\n```");
+    let run = convert_shout_with(
+        &[&fill, &same],
+        Limits {
+            max_calls: 2,
+            compile_retries: 0,
+            fix_rounds: 1,
+        },
+        Setup {
+            fixture: Some("reads"),
+            ..Setup::default()
+        },
+    );
+    assert_eq!(run.prompts.len(), 2, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains(
+            "For `Package` write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is for `Todo[]` and any type not named here."
+        ),
+        "{}",
+        run.prompts[0]
+    );
+    assert_eq!(run.report["compare"]["passed"], 2, "{:#}", run.report);
+    assert_eq!(
+        run.report["compare"]["failing"],
+        serde_json::json!(["about-no-url", "about-null", "finish-note"])
+    );
+    for why in [
+        "missing field `url`",
+        "invalid type: null, expected a string",
+        "$[0].note would not be written back as it was read",
+    ] {
+        assert!(run.prompts[1].contains(why), "{why}\n{}", run.prompts[1]);
+    }
+}
+
 /// Issue #244: the tag of a union is the value its literal enum has for it,
 /// also where values have one name before they are numbered (`+`, `-` and `*`
 /// are `V`, `a` and `A` are `A`) and the union lists them in another order.
@@ -620,6 +684,118 @@ pub fn module_init() {
     assert!(run.complete, "{:#}", run.report);
 }
 
+/// Runs `answer` as the bodies of the fixture `name`, whose cases Node
+/// recorded: all three must match.
+fn fills_like_node(name: &'static str, answer: &str) {
+    let limits = Limits {
+        fix_rounds: 0,
+        ..rustport::fill::DEFAULT_LIMITS
+    };
+    let setup = Setup {
+        fixture: Some(name),
+        ..Setup::default()
+    };
+    let run = convert_shout_with(&[answer], limits, setup);
+    assert_eq!(run.report["build_ok"], true, "{:#}", run.report);
+    assert_eq!(run.report["compare"]["passed"], 3, "{:#}", run.report);
+    assert!(run.complete, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains("Everything here runs in order, without promises"),
+        "{}",
+        run.prompts[0]
+    );
+}
+
+/// Issue #269: `async` functions, `await` and `fs/promises` are plain
+/// functions and calls. The file is read, changed and written, and the
+/// `.catch` of the last call gets what a function below it threw.
+#[test]
+fn async_functions_run_as_plain_ones() {
+    let answer = r#"```rust
+pub fn load(path: &str) -> Result<Vec<Task>, Exception> {
+    let text = js::read_file_utf8(path).unwrap_or_else(|_| "[]".to_string());
+    Ok(js::json_as::<Vec<Task>>(js::json_parse(&text)?))
+}
+
+pub fn save(path: &str, tasks: &[Task]) -> Result<(), Exception> {
+    let text = format!("{}\n", js::json_stringify(tasks, 0));
+    js::rt_write_file(path, &text, None)?;
+    Ok(())
+}
+
+pub fn finish(tasks: &mut Vec<Task>, title: &str) -> Result<(), Exception> {
+    match tasks.iter_mut().find(|t| t.title == title) {
+        Some(task) => {
+            task.done = true;
+            Ok(())
+        }
+        None => Err(js::JsError::new("Error", &format!("no task {title}")).into()),
+    }
+}
+
+pub fn main(command: &str, title: &str) -> Result<(), Exception> {
+    let mut tasks = load("tasks.json")?;
+    if command == "add" {
+        tasks.push(Task { title: title.to_string(), done: false });
+    } else if command == "done" {
+        finish(&mut tasks, title)?;
+    } else {
+        return Err(js::JsError::new("Error", &format!("unknown command {command}")).into());
+    }
+    save("tasks.json", &tasks)?;
+    for task in &tasks {
+        js::console_log(&format!("{} {}", if task.done { "x" } else { "-" }, task.title));
+    }
+    Ok(())
+}
+
+pub fn module_init() {
+    let args = js::argv();
+    let at = |i: usize| args.get(i).map_or("", String::as_str);
+    if let Err(error) = main(at(2), at(3)) {
+        js::console_error(&format!("error: {}", error.message()));
+        js::set_exit_code(1);
+    }
+}
+```"#;
+    fills_like_node("async-tasks", answer);
+}
+
+/// Issue #269: a last call that nothing catches ends the program with exit
+/// code 1, after what it printed before it failed.
+#[test]
+fn an_uncaught_rejection_ends_with_exit_code_1() {
+    let answer = r#"```rust
+pub fn total(path: &str) -> Result<f64, Exception> {
+    let text = js::read_file_utf8(path)?;
+    let mut sum = 0.0;
+    for line in js::trim(&text).split('\n') {
+        let n = js::parse_number(line);
+        if n.is_nan() {
+            return Err(js::JsError::new("Error", &format!("not a number: {line}")).into());
+        }
+        sum += n;
+    }
+    Ok(sum)
+}
+
+pub fn main() -> Result<(), Exception> {
+    for path in &js::argv()[2..] {
+        js::console_log(&format!("{path}: {}", js::number_to_string(total(path)?)));
+    }
+    Ok(())
+}
+
+pub fn module_init() {
+    if let Err(error) = main() {
+        js::console_error(&format!("{}: {}", error.name(), error.message()));
+        js::set_exit_code(1);
+    }
+}
+```"#;
+    fills_like_node("async-fails", answer);
+}
+
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,
@@ -656,6 +832,32 @@ fn every_fixture_skeleton_passes_cargo_check() {
             stdout_text(&run),
             stderr_text(&run)
         );
+    }
+    // Issue #189: in a program that reads JSON into its types, those JSON
+    // can give derive `Deserialize`, which `js::json_as` needs; a class, a
+    // `Date` and what holds one do not.
+    let code = fs::read_to_string(dir.path().join("jsonreads/src/main_ts.rs")).unwrap();
+    let reads = |code: &str, name: &str| {
+        let at = ["pub struct", "pub enum"]
+            .iter()
+            .find_map(|item| code.find(&format!("{item} {name} {{")))
+            .or_else(|| code.find(&format!("pub struct {name}(")))
+            .expect(name);
+        let head = &code[code[..at].rfind("#[derive").expect(name)..at];
+        head.contains("serde::Deserialize")
+    };
+    for name in [
+        "Level", "Todo", "Store", "Shape", "Page<T>", "Tree", "Nest", "Wood",
+    ] {
+        assert!(reads(&code, name), "{name}\n{code}");
+    }
+    for name in ["Cart", "Order", "Dated"] {
+        assert!(!reads(&code, name), "{name}\n{code}");
+    }
+    for project in ["process-names/src/process_ts.rs", "types/src/shapes.rs"] {
+        let code = fs::read_to_string(dir.path().join(project)).unwrap();
+        assert!(code.contains("serde::Serialize"), "{project}\n{code}");
+        assert!(!code.contains("Deserialize"), "{project}\n{code}");
     }
     // A module and a field named `process` get other Rust names; the
     // field keeps its JSON name.
@@ -977,6 +1179,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
     for name in ["k", "v", "n", "t"] {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
+    }
+    // Values from `process` and `node:fs` have types (issue #159).
+    let code = fs::read_to_string(dir.path().join("node-values/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub fn args() -> Vec<String> {",
+        "pub fn command() -> Option<String> {",
+        "pub fn init_values_of_path_others() -> (String, Vec<String>) {",
+        "pub fn init_value_of_lines() -> Vec<String> {",
+        "pub fn init_value_of_there() -> bool {",
+        "pub fn log(line: &str) -> Result<(), Exception> {",
+        "pub fn say(line: &str) -> bool {",
+        "pub fn option(at: f64) -> Option<String> {",
+        "pub fn fail(message: &str) {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
     }
     // Getters, setters, static fields, methods that return `this` and the
     // names of error classes (issue #156).
@@ -2309,7 +2526,7 @@ fn asynchronous_typescript_stops_before_any_model_call() {
     fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("src/main.ts"),
-        "async function twice(n: number): Promise<number> {\n  return n * 2;\n}\nexport async function unused(): Promise<number> {\n  return twice(1);\n}\ntwice(2).then((n) => console.log(n));\nconsole.log(1);\n",
+        "async function twice(n: number): Promise<number> {\n  return n * 2;\n}\nexport function unused(): void {\n  twice(1);\n}\ntwice(2).then((n) => console.log(n));\nconsole.log(await twice(3));\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -2334,12 +2551,12 @@ fn asynchronous_typescript_stops_before_any_model_call() {
     );
     assert!(
         stdout.contains(
-            "비동기 코드(async 함수, await, Promise)가 있어 모델을 부르지 않고 멈췄습니다"
+            "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다"
         ),
         "{stdout}"
     );
     assert!(
-        stdout.contains("main.ts:4: async function: 비동기 코드(v1 범위 밖)이지만"),
+        stdout.contains("main.ts:5: a call that nothing waits for: 비동기 코드(v1 범위 밖)이지만"),
         "{stdout}"
     );
     let report: serde_json::Value =
@@ -2347,10 +2564,7 @@ fn asynchronous_typescript_stops_before_any_model_call() {
             .unwrap();
     assert_eq!(report["llm"]["calls"], 0);
     let listed = report["async_outside_v1"].as_array().unwrap();
-    let starts = [
-        "main.ts:1: asynchronous code outside the v1 range (async function)",
-        "main.ts:7: asynchronous code outside the v1 range (Promise.prototype.then)",
-    ];
+    let starts = ["main.ts:7: asynchronous code outside the v1 range (Promise.prototype.then)"];
     assert_eq!(listed.len(), starts.len(), "{listed:?}");
     for (line, start) in listed.iter().zip(starts) {
         assert!(line.as_str().unwrap().starts_with(start), "{line}");
@@ -3037,6 +3251,142 @@ fn python_conversion_input_and_prompts_leave_out_the_reference_crate() {
         assert!(!prompt.contains(MARKER), "{}", module.name);
         assert!(!prompt.contains("reference-rust"), "{}", module.name);
         assert!(!prompt.contains("TypeScript"), "{}", module.name);
+    }
+}
+
+/// The stdout and the report of `convert --replay <replay>` on `project`,
+/// with its exit code.
+fn replayed(project: &Path, replay: &Path) -> (Option<i32>, String, serde_json::Value) {
+    let out = project.with_extension("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(project)
+        .args(["--model", "scripted", "--replay"])
+        .arg(replay)
+        .arg("--out")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(shared_target("convert-shout"))
+        .output()
+        .unwrap();
+    let report = fs::read_to_string(out.join("rustport-report.json"))
+        .unwrap_or_else(|e| panic!("{e}: {}{}", stdout_text(&run), stderr_text(&run)));
+    (
+        run.status.code(),
+        stdout_text(&run),
+        serde_json::from_str(&report).unwrap(),
+    )
+}
+
+/// Issue #271: a real conversion shows what the rules could not map before
+/// it asks the model, and its last line counts the notes, also when every
+/// case passes. Without a note nothing is added.
+#[test]
+fn a_conversion_shows_its_notes_before_the_model_and_counts_them_at_the_end() {
+    let _serial = serial();
+    let source =
+        fs::read_to_string(repo().join("tests/fixtures/convert/shout/src/main.ts")).unwrap();
+    let odd = "interface Table { [key: string]: number; total: number }\n";
+    for noted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("shout");
+        copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+        let text = format!("{}{source}", if noted { odd } else { "" });
+        fs::write(project.join("src/main.ts"), text).unwrap();
+        // The answers of a scripted model, recorded for the real command.
+        let options = ConvertOptions {
+            project: project.clone(),
+            out: dir.path().join("recorded"),
+            lang: None,
+            model: "scripted".into(),
+            record_llm: None,
+            replay: None,
+            target_dir: Some(shared_target("convert-shout")),
+            skeleton_only: false,
+        };
+        let isolation = convert::isolation().unwrap();
+        let input = convert::read_input(&project, None).unwrap();
+        convert::prepare_out(&options.out).unwrap();
+        let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+        let fill = format!("```rust\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+        let recordings = dir.path().join("rec");
+        assert!(
+            rustport::verify::run_with(
+                &input,
+                &skeleton,
+                &options,
+                isolation,
+                &Scripted::new(&[&fill]),
+                Some(rustport::llm::ReplayBackend::new(&recordings)),
+                rustport::fill::DEFAULT_LIMITS,
+            )
+            .unwrap()
+        );
+
+        let (code, stdout, report) = replayed(&project, &recordings);
+        assert_eq!(code, Some(0), "{stdout}");
+        assert!(stdout.contains("케이스: 2/2 통과\n"), "{stdout}");
+        let notes: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  참고  "))
+            .collect();
+        assert_eq!(serde_json::json!(notes), report["notes"], "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        let path = project.with_extension("out").join("rustport-report.json");
+        let done = format!("변환 완료: {}", path.display());
+        if noted {
+            let note = "main.ts:1: 지원하지 않는 구문(interface member other than a property): [key: string]: number;";
+            assert_eq!(notes, [note], "{stdout}");
+            let filled = stdout.find("  채움  ").unwrap();
+            assert!(stdout.find(note).unwrap() < filled, "{stdout}");
+            assert_eq!(
+                last,
+                format!("{done} (참고 1개는 이 보고서의 notes에 있습니다)")
+            );
+        } else {
+            assert_eq!(notes, Vec::<&str>::new(), "{stdout}");
+            assert_eq!(last, done);
+        }
+    }
+}
+
+/// Issue #271: the real conversion shows at most 100 notes, as
+/// `--skeleton-only` does, and says how many are left; a conversion that
+/// stops counts them too.
+#[test]
+fn a_conversion_shows_a_hundred_notes_and_the_number_of_the_rest() {
+    let _serial = serial();
+    let source =
+        fs::read_to_string(repo().join("tests/fixtures/convert/shout/src/main.ts")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty-replay");
+    fs::create_dir_all(&empty).unwrap();
+    for (count, rest) in [
+        (100, None),
+        (101, Some("이 밖의 1개는 보고서의 notes에 있습니다")),
+    ] {
+        let project = dir.path().join(format!("p{count}"));
+        copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+        let odd: String = (0..count)
+            .map(|i| format!("interface T{i} {{ [key: string]: number; total: number }}\n"))
+            .collect();
+        fs::write(project.join("src/main.ts"), format!("{odd}{source}")).unwrap();
+        let (code, stdout, report) = replayed(&project, &empty);
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+        assert_eq!(report["notes"].as_array().unwrap().len(), count);
+        let shown: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  참고  "))
+            .collect();
+        assert_eq!(shown.len(), 100 + usize::from(rest.is_some()), "{stdout}");
+        assert_eq!(shown.get(100).copied(), rest, "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        assert!(last.starts_with("변환 미완료: "), "{last}");
+        assert!(
+            last.ends_with(&format!(" (참고 {count}개는 이 보고서의 notes에 있습니다)")),
+            "{last}"
+        );
     }
 }
 

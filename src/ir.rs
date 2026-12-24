@@ -60,6 +60,11 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// TypeScript, in a program that uses `JSON.parse`: where a value whose
+    /// type the checker does not know (`any`, `unknown`) gets a declared
+    /// one (`JSON.parse(text) as Todo[]`), with that type (issue #189).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_reads: Vec<JsonRead>,
     /// C: the standard functions the program calls whose runtime functions
     /// the prompts describe only to programs that call them (`sscanf`,
     /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
@@ -76,6 +81,11 @@ pub struct Program {
     /// only `py::sum` does (issue #188).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float_sums: Vec<SourceLine>,
+    /// TypeScript: where an `async` function starts and where a promise is
+    /// waited for (issue #269), sorted by file and line. All of it runs in
+    /// order, so the skeleton has plain functions and calls there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<SourceLine>,
     /// TypeScript: where the program changes what a function gave it, which
     /// Rust gives as a copy (issue #156), sorted by file and line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -84,6 +94,19 @@ pub struct Program {
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+}
+
+/// A value of unknown type that gets a declared type ([`Program::json_reads`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonRead {
+    pub file: String,
+    pub line: u32,
+    pub ty: Type,
+    /// No code of the program could show a key that `ty`, or an object type
+    /// in it, does not declare. Not set when the frontend cannot tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keys_unseen: bool,
 }
 
 /// Python: a pattern the frontend translated for the runtime's
@@ -462,7 +485,7 @@ pub struct Function {
     pub returns: Type,
     /// `function*`.
     pub generator: bool,
-    /// TypeScript: such a function is outside v1 ([`ASYNC_OUTSIDE_V1`]).
+    /// TypeScript: `returns` is what its promise gives ([`Program::waits`]).
     pub is_async: bool,
     /// Defined as `const name = (...) => ...` or `const name = function`.
     pub arrow: bool,
@@ -898,11 +921,12 @@ pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
 
 /// The start of the `construct` of an [`Unsupported`] entry for asynchronous
 /// TypeScript that the entry point reaches (`asynchronous code outside the
-/// v1 range (async function)`, issue #269): `async`, `await` at the top
-/// level, `for await`, `Promise` and its methods, and a promise that nothing
-/// waits for where it is made. The program may do things in another order
-/// than its text, so `convert` stops before any model call. In code nothing
-/// reaches, the frontend writes a note instead.
+/// v1 range (Promise.all)`, issue #269): `for await`, `Promise` and its
+/// methods, async generators, and a promise that nothing waits for where it
+/// is made. The program may do things in another order than its text, so
+/// `convert` stops before any model call. In code nothing reaches, the
+/// frontend writes a note instead. `async` functions that are waited for
+/// are none of it ([`Program::waits`]).
 pub const ASYNC_OUTSIDE_V1: &str = "asynchronous code outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a Python `re` call the

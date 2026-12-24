@@ -13,6 +13,8 @@ import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
+import { shownShapes, untypedValues } from "./json_shapes.mjs";
+
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
@@ -30,8 +32,16 @@ const MUTATING_METHODS = new Set([
   "set", "delete", "clear", "add",
 ]);
 
+/** Those of them that take out what they are not given. */
+const REMOVING_METHODS = new Set(["pop", "shift", "splice", "delete", "clear"]);
+
 /** Runtime modules whose synchronous calls throw on failure. */
-const THROWING_MODULES = new Set(["node:fs", "fs"]);
+const PROMISING_MODULES = new Set(["node:fs/promises", "fs/promises"]);
+const THROWING_MODULES = new Set(["node:fs", "fs", ...PROMISING_MODULES]);
+/** The functions of `fs/promises` that the runtime has: awaited, they do what
+ * their `Sync` forms do (issue #269), which is the name they are known by. */
+const PROMISED = new Set(["readFile", "writeFile", "appendFile", "mkdir"]);
+const promisedName = (name, promised) => (promised && PROMISED.has(name) ? `${name}Sync` : name);
 
 function fail(message) {
   process.stderr.write(`extract: ${message}\n`);
@@ -86,13 +96,18 @@ const options = {
   skipLibCheck: true,
 };
 
-// Only the source folder and the compiler's library folder are visible.
+// The types of the Node APIs the runtime has (issue #159). Nothing else of
+// Node is known: the program's own `@types/node` need not be installed.
+const nodeTypes = path.join(import.meta.dirname, "node.d.ts");
+
+// Only the source folder, the compiler's library folder and `nodeTypes` are
+// visible.
 const libDir = path.dirname(ts.getDefaultLibFilePath(options));
 const inside = (p, dir) => {
   const rel = path.relative(dir, path.resolve(p));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 };
-const visible = (p) => inside(p, root) || inside(p, libDir);
+const visible = (p) => inside(p, root) || inside(p, libDir) || path.resolve(p) === nodeTypes;
 const host = ts.createCompilerHost(options, true);
 const baseHost = { ...host };
 host.fileExists = (p) => visible(p) && baseHost.fileExists(p);
@@ -103,7 +118,16 @@ host.realpath = (p) => p;
 const getSourceFile = host.getSourceFile;
 host.getSourceFile = (p, ...rest) => (visible(p) ? getSourceFile(p, ...rest) : undefined);
 
-const program = ts.createProgram(files.map((f) => path.join(root, f)), options, host);
+const projectFiles = files.map((f) => path.join(root, f));
+// After the project's files: what they declare themselves goes first.
+let program = ts.createProgram([...projectFiles, nodeTypes], options, host);
+// The project brings declarations of Node of its own (`@types/node` in the
+// source folder), which would stand beside these.
+const DECLARES_NODE = /\bdeclare\s+(module\s+["'](node:)?(fs|process)["']|(var|let|const)\s+process\b)/;
+if (program.getSourceFiles().some((f) => f.isDeclarationFile && !inside(f.fileName, libDir) && f.fileName !== nodeTypes
+  && DECLARES_NODE.test(f.text))) {
+  program = ts.createProgram(projectFiles, options, host);
+}
 const checker = program.getTypeChecker();
 
 const syntax = program.getSyntacticDiagnostics();
@@ -121,6 +145,7 @@ function relOf(sourceFile) {
 
 const isProjectFile = (sf) => sf !== undefined && !sf.isDeclarationFile && inside(sf.fileName, root);
 const isLibFile = (sf) => sf !== undefined && inside(sf.fileName, libDir);
+const isNodeFile = (sf) => sf !== undefined && sf.fileName === nodeTypes;
 
 function spanOf(node) {
   const sf = node.getSourceFile();
@@ -239,10 +264,22 @@ function convert(type, depth = 0, expandAlias = undefined) {
   // `this` as a type (`add(n: number): this`): the class it is written in.
   if (f & ts.TypeFlags.TypeParameter && type.isThisType) return next(checker.getBaseConstraintOfType(type));
   if (f & ts.TypeFlags.TypeParameter) return { kind: "type_param", name: type.symbol?.name ?? checker.typeToString(type) };
-  if (type.isUnion()) return writtenOut(type, 2, () => ({ kind: "union", types: unionMembers(type.types, next) }));
+  if (type.isUnion()) {
+    const types = waitedFor(type.types);
+    if (types.length === 1) return next(types[0]);
+    return writtenOut(type, 2, () => ({ kind: "union", types: unionMembers(types, next) }));
+  }
   if (type.isIntersection()) return writtenOut(type, 2, () => ({ kind: "intersection", types: type.types.map(next) }));
   if (f & ts.TypeFlags.Object) return convertObject(type, depth, next);
   return onlyNamed(type);
+}
+
+/** The members of a union once its promises are waited for: `void |
+ * Promise<void>` is `void` (issue #269). */
+function waitedFor(types) {
+  if (!namesAsync || !types.some(isPromise)) return types;
+  const values = types.map((t) => (isPromise(t) ? checker.getTypeArguments(t)[0] ?? t : t));
+  return values.filter((t, i) => values.indexOf(t) === i);
 }
 
 /** Union members, with `true | false` folded back into `boolean`. */
@@ -281,8 +318,17 @@ function convertObject(type, depth, next) {
     }
     if (ts.isClassDeclaration(decl)) return onlyNamed(type);
   }
+  // `process`, `fs`, `process.stdout.write` as a value: only what they give
+  // has a type.
+  if (decl && isNodeFile(decl.getSourceFile())) {
+    return symbol.name === "Argv" ? { kind: "array", element: { kind: "string" } } : { kind: "any" };
+  }
   if (decl && isLibFile(decl.getSourceFile())) {
     switch (symbol.name) {
+      // What waits for it gets its value.
+      case "Promise":
+      case "PromiseLike":
+        return next(typeArgs[0]);
       case "Map":
       case "ReadonlyMap":
         return writtenOut(type, 1, () => ({ kind: "map", key: next(typeArgs[0]), value: next(typeArgs[1]) }));
@@ -455,6 +501,7 @@ function convertNode(node, expandAlias = undefined) {
 }
 
 function convertUnionNode(node) {
+  if (namesAsync && node.types.some((t) => isPromise(checker.getTypeFromTypeNode(t)))) return convert(checker.getTypeFromTypeNode(node));
   const types = [];
   let hasTrue = false;
   let hasFalse = false;
@@ -947,6 +994,10 @@ function localTimeUse(node) {
  * `ASYNC_OUTSIDE_V1 (<form>)`. */
 const ASYNC_OUTSIDE_V1 = "asynchronous code outside the v1 range";
 const PROMISE_METHODS = new Set(["then", "catch", "finally"]);
+/** Where a promise is waited for (`settled`), by `file:line`. */
+const waits = new Map();
+/** Whether the program ends with a call whose error nothing catches. */
+let unhandled = false;
 /** Without one of these words nothing is asked of the checker. */
 const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|then)\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
 
@@ -957,34 +1008,96 @@ function isPromise(type) {
   return (symbol?.name === "Promise" || symbol?.name === "PromiseLike") && isLibFile(declarationOf(symbol)?.getSourceFile());
 }
 
+/** Whether `e` has a stack to report, or nothing tells what it is. */
+function isError(e) {
+  const type = checker.getTypeAtLocation(e);
+  return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || checker.getPropertyOfType(type, "stack") !== undefined;
+}
+
 /** Whether calling `e`, a function, gives a promise. */
 function givesPromise(e) {
   return checker.getTypeAtLocation(e).getCallSignatures().some((signature) => isPromise(checker.getReturnTypeOfSignature(signature)));
 }
 
-/** The form in which `node` is asynchronous, if it is. */
+/** The form in which `node` may do things in another order than the text, if
+ * it does. `async` functions whose promise is waited for where it is made do
+ * not: they are plain functions (`settled`). */
 function asyncUse(node) {
   if (!namesAsync) return undefined;
   if (ts.isFunctionLike(node)) {
     if (!hasModifier(node, ts.SyntaxKind.AsyncKeyword)) return undefined;
-    return node.asteriskToken ? "async generator" : "async function";
+    if (node.asteriskToken) return "async generator";
+    return takenAsPlain(node) ? "an async function where a plain one is expected" : settled(node);
   }
   if (ts.isForOfStatement(node)) {
     if (!node.awaitModifier) return undefined;
     return readsLines(node.expression) ? "for await over the lines of readline" : "for await";
   }
-  // One in a function is told by the function.
-  if (ts.isAwaitExpression(node)) return ts.findAncestor(node, ts.isFunctionLike) === undefined ? "await at the top level" : undefined;
+  if (ts.isAwaitExpression(node)) {
+    const waited = bare(node.expression);
+    if (checker.getTypeAtLocation(waited).flags & ts.TypeFlags.Any && !(ts.isCallExpression(waited) && promisedFile(waited))) {
+      return "await of a value whose type is not known";
+    }
+    if (ts.findAncestor(node, ts.isFunctionLike) !== undefined || !isImported(node.getSourceFile())) return settled(node);
+    return "await at the top level of an imported file";
+  }
   if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
   const callee = bare(node.expression);
   if (isGlobalName(callee, "Promise")) return "new Promise";
   if (ts.isPropertyAccessExpression(callee)) {
     if (isGlobalName(callee.expression, "Promise")) return `Promise.${callee.name.text}`;
-    if (PROMISE_METHODS.has(callee.name.text) && isPromise(checker.getTypeAtLocation(callee.expression))) return handledPromise(node, callee);
+    if (PROMISE_METHODS.has(callee.name.text) && makesPromise(callee.expression)) return handledPromise(node, callee) ?? settled(node);
   }
-  if ((node.arguments ?? []).some((a) => !ts.isSpreadElement(a) && givesPromise(a))) return "a callback that gives a promise";
-  return isPromise(checker.getTypeAtLocation(node)) ? unawaited(node) : undefined;
+  const own = resolvedDeclaration(node) !== undefined;
+  if ((node.arguments ?? []).some((a) => !ts.isSpreadElement(a) && givesPromise(a) && !(own && expectsPromise(a)))) {
+    return "a callback that gives a promise";
+  }
+  return makesPromise(node) ? unawaited(node) : undefined;
 }
+
+/** Notes that `node` waits, or is waited for: the prompt says there that this
+ * is a plain call. */
+function settled(node) {
+  const file = relOf(node.getSourceFile());
+  const { line } = spanOf(node);
+  waits.set(`${file}:${line}`, { file, line });
+  return undefined;
+}
+
+/** Whether `call` is one of a function of `fs/promises` that the runtime has. */
+const promisedFile = (call) => callsPromisedFs(call) && fsFunctionName(call)?.endsWith("Sync") === true;
+
+/** Whether the value of `e` is a promise, or may be one. */
+const makesPromise = (e) => isPromise(checker.getTypeAtLocation(e)) || (ts.isCallExpression(bare(e)) && callsPromisedFs(bare(e)));
+
+/** Whether what `e`, a function, is given to waits for what it gives. */
+function expectsPromise(e) {
+  const type = checker.getContextualType(e);
+  return type !== undefined && checker.getNonNullableType(type).getCallSignatures().some((s) => isPromise(checker.getReturnTypeOfSignature(s)));
+}
+
+/** Whether `fn`, an `async` function, stands where nothing knows of its
+ * promise: `const run: () => void = async () => ..`, or a method of an
+ * interface that gives `void`. A callback is told of by its call. */
+function takenAsPlain(fn) {
+  const plain = (type) => {
+    const calls = type === undefined ? [] : checker.getNonNullableType(type).getCallSignatures();
+    return calls.length > 0 && !calls.some((s) => isPromise(checker.getReturnTypeOfSignature(s)));
+  };
+  if (ts.isMethodDeclaration(fn) && ts.isClassLike(fn.parent)) {
+    const name = checker.getSymbolAtLocation(fn.name)?.name;
+    return (fn.parent.heritageClauses ?? []).flatMap((c) => [...c.types]).some((t) => {
+      const member = name === undefined ? undefined : checker.getPropertyOfType(checker.getTypeAtLocation(t), name);
+      return member !== undefined && plain(checker.getTypeOfSymbolAtLocation(member, fn));
+    });
+  }
+  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false;
+  return !ts.isCallExpression(fn.parent) && plain(checker.getContextualType(fn));
+}
+
+/** Whether another file runs `file` before itself. */
+const isImported = (file) => modules.some((m) => m.imports.some((i) => i.file === relOf(file)
+  && !(i.names.length > 0 && i.names.every((n) => n.type_only))));
 
 /** Whether `e` is an interface of `node:readline`, or the name of one. */
 function readsLines(e) {
@@ -1007,6 +1120,7 @@ function handledPromise(call, callee) {
   if (callee.name.text !== "catch" || call.arguments.length !== 1 || !ts.isCallExpression(from)
     || givesPromise(call.arguments[0]) || unawaited(call) !== undefined) return name;
   const direct = bare(from.expression);
+  if (promisedFile(from)) return undefined;
   const called = ts.isFunctionLike(direct) ? direct : resolvedDeclaration(from);
   if (called === undefined || !ts.isFunctionLike(called)) return name;
   return hasModifier(called, ts.SyntaxKind.AsyncKeyword) ? undefined : `${name} of a function that is not async`;
@@ -1036,7 +1150,10 @@ function unawaited(call) {
   if (ts.isCallExpression(given) && ts.isPropertyAccessExpression(given.expression)
     && isGlobalName(given.expression.expression, "Promise")) return undefined;
   if (!ts.isExpressionStatement(parent)) return "a promise kept for later";
-  return endsProgram(parent) ? undefined : "a call that nothing waits for";
+  if (!endsProgram(parent)) return "a call that nothing waits for";
+  // `f().catch(h)` handles what `f` rejects.
+  if (!(ts.isPropertyAccessExpression(call.expression) && PROMISE_METHODS.has(call.expression.name.text))) unhandled = true;
+  return settled(call);
 }
 
 /** Whether nothing of the program runs after `statement`: it is the last one
@@ -1054,8 +1171,7 @@ function endsProgram(statement) {
   const file = at.parent;
   const runs = (s) => !(ts.isFunctionDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)
     || ts.isExportDeclaration(s) || ts.isImportDeclaration(s) || s.kind === ts.SyntaxKind.EmptyStatement);
-  return !file.statements.slice(file.statements.indexOf(at) + 1).some(runs)
-    && !modules.some((m) => m.imports.some((i) => i.file === relOf(file) && !(i.names.length > 0 && i.names.every((n) => n.type_only))));
+  return !file.statements.slice(file.statements.indexOf(at) + 1).some(runs) && !isImported(file);
 }
 
 /** Text functions whose result depends on ICU's locale and Unicode data
@@ -1210,13 +1326,15 @@ function fsFunctionOf(callee) {
  * function (or nothing), `{ next, decl }` where it is a `const` alias. */
 function fsFunctionStep(callee) {
   callee = bare(callee);
-  if (ts.isPropertyAccessExpression(callee)) return { name: fsModule(callee.expression) ? callee.name.text : undefined };
+  if (ts.isPropertyAccessExpression(callee)) {
+    return { name: fsModule(callee.expression) ? promisedName(callee.name.text, givesPromises(callee.expression)) : undefined };
+  }
   if (!ts.isIdentifier(callee)) return {};
   const symbol = checker.getSymbolAtLocation(callee);
   const decl = declarationOf(symbol);
   if (!decl) return {};
   if (ts.isImportSpecifier(decl)) {
-    if (fsImport(decl)) return { name: (decl.propertyName ?? decl.name).text };
+    if (fsImport(decl)) return { name: promisedName((decl.propertyName ?? decl.name).text, givesPromises(decl)) };
     // From a project module (issue #47): what it re-exports from fs
     // (`export { writeFileSync as save } from "node:fs"`), or the `const`
     // it exports (`export const save = fs.writeFileSync`).
@@ -1229,7 +1347,7 @@ function fsFunctionStep(callee) {
   if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && ts.isVariableDeclaration(decl.parent.parent)) {
     const key = decl.propertyName ?? decl.name;
     const from = decl.parent.parent.initializer;
-    return { name: ts.isIdentifier(key) && from !== undefined && fsModule(from) ? key.text : undefined };
+    return { name: ts.isIdentifier(key) && from !== undefined && fsModule(from) ? promisedName(key.text, givesPromises(from)) : undefined };
   }
   if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined && ts.isVariableDeclarationList(decl.parent)
     && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
@@ -1244,9 +1362,9 @@ function fsFunctionStep(callee) {
 function reexportedFsName(symbol) {
   for (let i = 0; symbol !== undefined && i < FS_ALIAS_DEPTH; i++) {
     for (const d of symbol.declarations ?? []) {
-      if (ts.isImportSpecifier(d) && fsImport(d)) return (d.propertyName ?? d.name).text;
+      if (ts.isImportSpecifier(d) && fsImport(d)) return promisedName((d.propertyName ?? d.name).text, givesPromises(d));
       const from = ts.isExportSpecifier(d) ? d.parent.parent.moduleSpecifier : undefined;
-      if (from !== undefined && ts.isStringLiteral(from) && THROWING_MODULES.has(from.text)) return (d.propertyName ?? d.name).text;
+      if (from !== undefined && ts.isStringLiteral(from) && THROWING_MODULES.has(from.text)) return promisedName((d.propertyName ?? d.name).text, PROMISING_MODULES.has(from.text));
     }
     if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return undefined;
     symbol = checker.getImmediateAliasedSymbol(symbol);
@@ -1265,9 +1383,32 @@ function fsImport(decl) {
  * import, `fs` in `fs.mkdirSync`). */
 function fsModule(e) {
   e = bare(e);
+  // `fs.promises`
+  if (ts.isPropertyAccessExpression(e)) return e.name.text === "promises" && fsModule(e.expression);
   if (!ts.isIdentifier(e)) return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
   return decl !== undefined && fsImport(decl);
+}
+
+/** Whether `of`, an fs module or a name imported from one, is of
+ * `fs/promises`: that module, or `promises` of `fs`. */
+function givesPromises(of) {
+  if (!ts.isImportSpecifier(of)) {
+    of = bare(of);
+    if (ts.isPropertyAccessExpression(of)) return of.name.text === "promises";
+    of = declarationOf(checker.getSymbolAtLocation(of));
+  }
+  if (ts.isImportSpecifier(of) && (of.propertyName ?? of.name).text === "promises") return true;
+  return PROMISING_MODULES.has(ts.findAncestor(of, ts.isImportDeclaration)?.moduleSpecifier.text);
+}
+
+/** Whether `call` is one of a function of `fs/promises`, whose type a project
+ * without `@types/node` does not have. */
+function callsPromisedFs(call) {
+  const callee = bare(call.expression);
+  if (ts.isPropertyAccessExpression(callee)) return fsModule(callee.expression) && givesPromises(callee.expression);
+  const decl = ts.isIdentifier(callee) ? declarationOf(checker.getSymbolAtLocation(callee)) : undefined;
+  return decl !== undefined && ts.isImportSpecifier(decl) && fsImport(decl) && givesPromises(decl);
 }
 
 /** A `const` at the top of a module whose value is not a function. */
@@ -1354,6 +1495,9 @@ function onlyGivesValue(call) {
   if ((call.arguments ?? []).some((a) => ts.isPropertyAccessExpression(a) && isGlobalName(a.expression, "console"))) return false;
   const made = checker.getResolvedSignature(call)?.declaration;
   if (made === undefined) return false;
+  // Of what the runtime has of Node only `process.argv.slice(..)`, whatever
+  // name it is called through (`const { stdout } = process; stdout.write(..)`).
+  if (isNodeFile(made.getSourceFile())) return made.name.text === "slice";
   if (isLibFile(made.getSourceFile())) {
     return !(ts.isPropertyAccessExpression(callee) && callee.name.text === "random" && isGlobalName(callee.expression, "Math"));
   }
@@ -1393,8 +1537,10 @@ function handedOnThis(method) {
     if (isNoValue(e)) return true;
     // `this.add(a).add(b)`: `this` when each method of the chain gives it.
     while (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
-      const called = checker.getResolvedSignature(e)?.declaration;
-      if (called === undefined || !ts.isMethodDeclaration(called) || !isProjectFile(called.getSourceFile())) return false;
+      const signature = checker.getResolvedSignature(e)?.declaration;
+      // Of an overloaded method, the one with the body.
+      const called = signature?.symbol?.declarations?.find((d) => ts.isMethodDeclaration(d) && d.body !== undefined);
+      if (called === undefined || !isProjectFile(called.getSourceFile())) return false;
       calls.push(called);
       e = bare(e.expression.expression);
     }
@@ -1465,25 +1611,29 @@ function staticField(e) {
 /** What `node` assigns to: `x` of `x = 1`, `x += 1`, `x++` and `for (x of
  * ..)`, and each target of a pattern (`[a[i], { b: this.c }] = ..`). */
 function* assignedBy(node) {
-  if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) yield* targetsOf(node.left);
+  if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) yield* targetsOf(node.left, node.right);
   else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
     && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) yield node.operand;
   else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
-    yield* targetsOf(node.initializer);
+    yield* targetsOf(node.initializer, node.expression);
   }
 }
 
-function* targetsOf(target) {
+/** The object patterns among the targets, each with the value taken apart. */
+const patterns = new Map();
+
+function* targetsOf(target, from) {
   const e = bare(target);
-  if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part);
-  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression);
+  if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part, from);
+  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression, from);
   // `[x = 1] = ..`
-  else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left);
+  else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left, from);
   else if (ts.isObjectLiteralExpression(e)) {
+    patterns.set(e, from);
     for (const p of e.properties) {
       if (ts.isShorthandPropertyAssignment(p)) yield p.name;
-      else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer);
-      else if (ts.isSpreadAssignment(p)) yield* targetsOf(p.expression);
+      else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer, from);
+      else if (ts.isSpreadAssignment(p)) yield* targetsOf(p.expression, from);
     }
   } else yield target;
 }
@@ -1502,14 +1652,35 @@ function callbackUnit(e) {
   return fn !== undefined && units.has(fn) && ts.isFunctionLike(fn) ? fn : undefined;
 }
 
-/** The accessor that taking `el` out of an object reads (`const { size } =
- * box`), if it is one. */
-function boundAccessor(el) {
-  if (!ts.isObjectBindingPattern(el.parent) || el.dotDotDotToken) return undefined;
+/** The accessors that reading or setting `e` (`box.items`, `box[key]`) may
+ * run. */
+function accessorsAt(e) {
+  if (ts.isPropertyAccessExpression(e)) return [checker.getSymbolAtLocation(e.name)].filter(isAccessor);
+  return ts.isElementAccessExpression(e) ? accessorsOf(checker.getTypeAtLocation(e.expression), e.argumentExpression) : [];
+}
+
+const isAccessor = (symbol) => symbol !== undefined && (symbol.flags & ts.SymbolFlags.Accessor) !== 0;
+
+/** The accessors of `type` whose name `key`, an expression, may be: all of
+ * them where its type does not tell. */
+function accessorsOf(type, key) {
+  const given = checker.getTypeAtLocation(key);
+  const keys = checker.getBaseConstraintOfType(given) ?? given;
+  if (keys.flags & ts.TypeFlags.NumberLike) return [];
+  const names = keys.isUnion() ? keys.types : [keys];
+  const of = checker.getApparentType(type);
+  return (names.every((t) => t.isStringLiteral()) ? names.map((t) => checker.getPropertyOfType(of, t.value))
+    : checker.getPropertiesOfType(of)).filter(isAccessor);
+}
+
+/** The accessors that taking `el` out of an object may read (`const { size }
+ * = box`). */
+function boundAccessors(el) {
+  if (!ts.isObjectBindingPattern(el.parent) || el.dotDotDotToken) return [];
   const key = el.propertyName ?? el.name;
-  if (!ts.isIdentifier(key) && !ts.isStringLiteralLike(key)) return undefined;
-  const symbol = checker.getPropertyOfType(checker.getTypeAtLocation(el.parent), key.text);
-  return symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor ? symbol : undefined;
+  const type = checker.getTypeAtLocation(el.parent);
+  if (ts.isComputedPropertyName(key)) return accessorsOf(type, key.expression);
+  return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? [checker.getPropertyOfType(type, key.text)].filter(isAccessor) : [];
 }
 
 /** What a unit does directly: throws not caught inside, calls, and
@@ -1540,20 +1711,75 @@ function scanUnit(body, params, unit) {
     effects: false, reads: new Set(), given: false,
     // What its `return` statements give, as `value` has it.
     gives: [],
-    // Where it changes, passes or calls a method on what a function gave it
-    // (`from`): `inside` for a member or an element of that.
+    // Where (`at`) it changes, passes or calls a method on what a function
+    // gave it (`v`, as `value` has it).
     givenUses: [],
-    // The project classes it names, the static methods it calls on a class
-    // below their own, and the static fields it may give such a class.
+    // The project classes it names, the static methods and accessors it runs
+    // on a class below their own, and the static fields it may give such a
+    // class.
     classes: new Set(), subclassCalls: new Set(), staticSets: [],
     // What of it is asynchronous, as `asyncUse` has it.
     asyncUses: [],
+    // The `throw` statements of a value that is no error.
+    throwsOther: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
   const aliases = new Map();
   // Assignment targets, and whether they are read too (`x += 1`).
   const targets = new Map();
+  // Where it takes something out of a field or a constant (`place`), and the
+  // names of what it puts in one.
+  const takenOut = [];
+  const putIn = new Set();
+  const place = (e) => {
+    e = bare(e);
+    if (ts.isIdentifier(e)) return constant(checker.getSymbolAtLocation(e))?.who;
+    if (!ts.isPropertyAccessExpression(e)) return undefined;
+    return staticField(e) ?? (bare(e.expression).kind === ts.SyntaxKind.ThisKeyword ? e.name.text : undefined);
+  };
+  // `this.lines = []` takes out all; `this.rows[0] = last` and
+  // `this.byId.delete(id)` what is read by `keys`, or names it there.
+  const takesOut = (e, keys) => {
+    e = bare(e);
+    if (place(e) === undefined && (ts.isElementAccessExpression(e) || ts.isPropertyAccessExpression(e))) {
+      [e, keys] = [bare(e.expression), [e.argumentExpression ?? e.name]];
+    }
+    const from = place(e);
+    if (from !== undefined) takenOut.push({ from, node: e, keys });
+  };
+  // What `call`, of a method that removes elements, takes out of its array,
+  // map or set.
+  const removedBy = (call) => {
+    switch (call.expression.name.text) {
+      case "clear": return [];
+      case "shift": return ["0"];
+      case "pop": return ["last"];
+      default: return call.arguments.slice(0, 1);
+    }
+  };
+  const putsIn = (parts) => {
+    for (const part of parts) if (ts.isIdentifier(bare(part))) putIn.add(checker.getSymbolAtLocation(bare(part)));
+  };
+  // `const all = this.lines; this.lines = []; return all;`: `v`, named by
+  // `e`, is no longer a part of what it was read from. Not where that is
+  // unsure: the hint says "as long as the value is in there".
+  const isTakenOut = (e, v) => {
+    const symbol = ts.isIdentifier(e) ? checker.getSymbolAtLocation(e) : undefined;
+    if (symbol !== undefined && putIn.has(symbol)) return false;
+    return takenOut.some(({ from, node, keys }) => {
+      if (node.pos <= v.read || from !== (v.who === "this" ? v.field : v.who) || !goesOnTo(node, e)) return false;
+      const names = (key) => symbol !== undefined && mentions(key, symbol);
+      if (keys === undefined) {
+        // `this.rows = this.rows.filter((r) => r !== found)`
+        const now = ts.isBinaryExpression(node.parent) ? node.parent.right : undefined;
+        return now === undefined || !readsPlace(now, from) || names(now);
+      }
+      if (v.key === undefined) return false;
+      return keys.length === 0 || keys.some((key) => (typeof key === "string" ? key === placeOfKey(v.key) : sameText(key, v.key) || names(key)));
+    });
+  };
+  const readsPlace = (node, from) => place(node) === from || ts.forEachChild(node, (child) => readsPlace(child, from) || undefined) === true;
   const constant = (symbol) => {
     const target = targetSymbol(symbol);
     const decl = target?.valueDeclaration ?? target?.declarations?.[0];
@@ -1568,7 +1794,10 @@ function scanUnit(body, params, unit) {
   // a member or an element of what it gave, and `free` what `who` lost or
   // never had (`queue.shift()`). `unsure`: a method of which the project has
   // only the type (`driver.open()`) gave it, maybe anew; `loose`: `from` was
-  // called on such a value. `undefined` for anything else.
+  // called on such a value; `before`: the given value `from` was called on
+  // (`theBank().get(id)`); `read`: where `who` is read, and of "this" the
+  // `field`; `key`: what the element of it was read by. `undefined` for
+  // anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
@@ -1576,17 +1805,18 @@ function scanUnit(body, params, unit) {
       || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
     if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
     if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
-    if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false };
+    if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false, read: e.pos };
     if (ts.isIdentifier(e)) {
       const symbol = checker.getSymbolAtLocation(e);
       if (symbol === undefined) return undefined;
       if (aliases.has(symbol)) return aliases.get(symbol);
       if (paramSymbols.has(symbol)) return { who: paramSymbols.get(symbol), copy: false };
-      return constant(symbol);
+      const read = constant(symbol);
+      return read && { ...read, read: e.pos };
     }
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       const field = staticField(e);
-      if (field !== undefined) return { who: field, copy: false };
+      if (field !== undefined) return { who: field, copy: false, read: e.pos };
       // `data.rooms` on a namespace import `data` is the constant `rooms`.
       if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
         const ns = targetSymbol(checker.getSymbolAtLocation(e.expression));
@@ -1596,7 +1826,9 @@ function scanUnit(body, params, unit) {
         }
       }
       // A member or an element is part of the same value, also of a copy.
-      const whole = element(value(e.expression));
+      const of = value(e.expression);
+      const whole = element(of, e.argumentExpression ?? e.name);
+      if (whole?.who === "this" && whole.field === undefined && whole.from === undefined) whole.field = place(e);
       const getter = getterOf(e);
       return getter === undefined ? whole : given(whole, getter);
     }
@@ -1616,7 +1848,7 @@ function scanUnit(body, params, unit) {
       // part of their receiver.
       const whole = value(callee.expression);
       const copies = COPYING_METHODS.has(callee.name.text);
-      const part = whole && { ...whole, copy: copies, inner: true };
+      const part = whole && { ...whole, copy: copies, inner: true, key: keyIn(whole, e.arguments[0] ?? e) };
       const own = resolvedDeclaration(e);
       if (own !== undefined) return units.get(own).method?.returns_this ? part : given(part, own);
       return part && {
@@ -1630,9 +1862,13 @@ function scanUnit(body, params, unit) {
     }
     return undefined;
   };
-  const element = (v) => v && { ...v, copy: false, inner: true, deep: true };
+  const element = (v, key) => v && { ...v, copy: false, inner: true, deep: true, key: keyIn(v, key) };
+  // What reads the element of the field or constant that `v` is in, `key`
+  // when `v` is the field itself.
+  const keyIn = (v, key) => (v.who === "this" && v.field === undefined ? undefined : v.key ?? key);
   const given = (v, from) => ({
     who: from, copy: false, ...v, from, deep: false, free: false, unsure: false, loose: v?.unsure || v?.loose,
+    before: v?.from !== undefined && !v.unsure ? v : undefined,
   });
   // Whom a change of `v` is told of.
   const owners = (v) => new Set(v.from === undefined ? [v.who] : [v.who, v.from]);
@@ -1646,15 +1882,15 @@ function scanUnit(body, params, unit) {
     } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
       for (const part of name.elements) {
         if (ts.isOmittedExpression(part)) continue;
-        const getter = boundAccessor(part)?.declarations?.find((d) => ts.isGetAccessor(d) && units.has(d));
-        bind(part.name, getter === undefined ? element(v) : given(element(v), getter));
+        const getter = boundAccessors(part).flatMap((s) => s.declarations ?? []).find((d) => ts.isGetAccessor(d) && units.has(d));
+        bind(part.name, getter === undefined ? element(v, part) : given(element(v, part), getter));
       }
     }
   };
   // The node being read, for where a use of a given value is.
   let at;
   const usesGiven = (v, how) => {
-    if (v.from !== undefined && !v.unsure) facts.givenUses.push({ from: v.from, inside: v.deep, at, ...how });
+    if (v.from !== undefined && !v.unsure) facts.givenUses.push({ v, at, ...how });
   };
   // `v` is changed in place (not when it is a new array of elements).
   const changed = (v) => {
@@ -1706,9 +1942,17 @@ function scanUnit(body, params, unit) {
   };
   // Reading `box.size` or assigning to it runs the getter or the setter
   // (issue #156), as a call does; `const { size } = box` runs the getter.
-  const runsAccessor = (symbol, kind, caught, on) => {
+  // `decl`, of `on`, may be static and run with `this` a class below its own.
+  const mayRunBelow = (on, decl) => {
+    if (!hasModifier(decl, ts.SyntaxKind.StaticKeyword)) return;
+    const cls = on.kind === ts.SyntaxKind.ThisKeyword ? ts.findAncestor(on, ts.isClassLike)
+      : ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
+    if (on.kind === ts.SyntaxKind.SuperKeyword || (cls !== undefined && ts.isClassLike(cls) && cls !== decl.parent)) facts.subclassCalls.add(decl);
+  };
+  const runsAccessor = (symbol, kind, caught, on, through) => {
     for (const decl of symbol?.declarations ?? []) {
       if (decl.kind !== kind || !units.has(decl)) continue;
+      if (through !== undefined) mayRunBelow(bare(through), decl);
       facts.calls.add(decl);
       if (!caught) facts.callees.add(decl);
       calledOn(on, decl);
@@ -1723,22 +1967,25 @@ function scanUnit(body, params, unit) {
     }
     if (of.initializer) return value(of.initializer);
     const loop = of.parent.parent;
-    return ts.isForOfStatement(loop) ? element(value(loop.expression)) : undefined;
+    return ts.isForOfStatement(loop) ? element(value(loop.expression), loop) : undefined;
   };
   // The parameters of callbacks, and what they are given.
   const elementsGiven = new Map();
   const visit = (node, caught) => {
     at = node;
-    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-      const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
-      if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) {
-        if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, value(node.expression));
-        if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression));
-      }
+    for (const symbol of accessorsAt(node)) {
+      if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, value(node.expression), node.expression);
+      if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression), node.expression);
     }
-    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
-      const symbol = boundAccessor(node);
-      if (symbol !== undefined) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent));
+    if (ts.isBindingElement(node)) {
+      const from = ts.isVariableDeclaration(node.parent.parent) ? node.parent.parent.initializer : undefined;
+      for (const symbol of boundAccessors(node)) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent), from);
+    }
+    // `({ hour } = clock)`
+    if (patterns.has(node.parent) && node.name !== undefined && ts.isIdentifier(node.name)) {
+      const symbol = checker.getPropertySymbolOfDestructuringAssignment(node.name);
+      const from = patterns.get(node.parent);
+      runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(from), from);
     }
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
@@ -1769,7 +2016,7 @@ function scanUnit(body, params, unit) {
     }
     // Names that refer into something, before the code that uses them.
     if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
-      for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression)));
+      for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression), node));
     }
     if (ts.isVariableDeclaration(node) && node.initializer) {
       bind(node.name, value(node.initializer));
@@ -1778,7 +2025,7 @@ function scanUnit(body, params, unit) {
       bind(node.left, value(node.right));
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && resolvedDeclaration(node) === undefined) {
-      const elements = element(value(node.expression.expression));
+      const elements = element(value(node.expression.expression), node);
       if (elements !== undefined) {
         const accumulating = ACCUMULATING_METHODS.has(node.expression.name.text);
         for (const argument of node.arguments) {
@@ -1805,7 +2052,10 @@ function scanUnit(body, params, unit) {
     if (ts.isReturnStatement(node) && node.expression && unit !== undefined && ts.findAncestor(node, ts.isFunctionLike) === unit) {
       gives(node.expression);
     }
-    if (ts.isThrowStatement(node) && !caught) facts.throws = true;
+    if (ts.isThrowStatement(node)) {
+      if (!caught) facts.throws = true;
+      if (!isError(node.expression)) facts.throwsOther.push(node);
+    }
     markUmaskValue(node);
     const later = asyncUse(node);
     if (later !== undefined) facts.asyncUses.push({ node, name: later });
@@ -1820,7 +2070,14 @@ function scanUnit(body, params, unit) {
       targets.set(bare(target), !ts.isForOfStatement(node)
         && !(ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken));
     }
-    if (ts.isDeleteExpression(node)) changedAt(node.expression);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      takesOut(node.left);
+      if (!ts.isIdentifier(node.left)) putsIn(ts.isArrayLiteralExpression(node.right) ? node.right.elements : [node.right]);
+    }
+    if (ts.isDeleteExpression(node)) {
+      changedAt(node.expression);
+      takesOut(node.expression);
+    }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) {
@@ -1828,9 +2085,7 @@ function scanUnit(body, params, unit) {
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
           const on = bare(node.expression.expression);
           calledOn(value(on), decl);
-          const cls = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
-          if (hasModifier(decl, ts.SyntaxKind.StaticKeyword) && (on.kind === ts.SyntaxKind.SuperKeyword
-            || (cls !== undefined && ts.isClassDeclaration(cls) && cls !== decl.parent))) facts.subclassCalls.add(decl);
+          mayRunBelow(on, decl);
         }
         // Passed where the callee changes its parameter (worked out below).
         (node.arguments ?? []).forEach((argument, index) => {
@@ -1845,6 +2100,11 @@ function scanUnit(body, params, unit) {
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
           changed(value(node.expression.expression));
+          // `process.argv.shift()`
+          const root = rootName(node.expression.expression);
+          if (root !== undefined && isNodeFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
+          if (REMOVING_METHODS.has(node.expression.name.text)) takesOut(node.expression.expression, removedBy(node));
+          else putsIn(node.arguments);
         }
         // `Object.assign(target, ...)` changes its first argument.
         if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
@@ -1863,11 +2123,40 @@ function scanUnit(body, params, unit) {
       : ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) ? [e.left, e.right] : undefined;
     if (sides !== undefined) return sides.forEach(gives);
     const v = value(e);
-    if (v !== undefined && !v.free) facts.gives.push(v);
+    if (v !== undefined && !v.free) facts.gives.push(isTakenOut(e, v) ? { ...v, unsure: true } : v);
   };
   for (const node of [].concat(body ?? [])) visit(node, false);
   if (unit !== undefined && ts.isArrowFunction(unit) && !ts.isBlock(unit.body)) gives(unit.body);
   return facts;
+}
+
+/** Whether what follows `node` may be `end`: not where the block `node` is in
+ * leaves before it (`if (old) { this.byId.delete(id); return undefined; }`),
+ * nor from another function. */
+function goesOnTo(node, end) {
+  if (ts.findAncestor(node, ts.isFunctionLike) !== ts.findAncestor(end, ts.isFunctionLike)) return false;
+  for (let at = node.parent; at !== undefined && !ts.isFunctionLike(at); at = at.parent) {
+    if (holds(at, end)) return !(ts.isIfStatement(at) && holds(at.thenStatement, node) && at.elseStatement && holds(at.elseStatement, end));
+    const last = ts.isBlock(at) || ts.isCaseOrDefaultClause(at) ? at.statements.at(-1) : undefined;
+    if (last !== undefined && (ts.isReturnStatement(last) || ts.isThrowStatement(last))) return false;
+  }
+  return true;
+}
+
+const holds = (whole, part) => whole.pos <= part.pos && part.end <= whole.end;
+
+/** Whether `node` names `symbol`. */
+function mentions(node, symbol) {
+  if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) return true;
+  return ts.forEachChild(node, (child) => mentions(child, symbol) || undefined) === true;
+}
+
+const sameText = (a, b) => a.getText().replace(/\s/g, "") === b.getText().replace(/\s/g, "");
+
+/** `"0"` for the key of an array's first element, `"last"` for its last. */
+function placeOfKey(key) {
+  const text = key.getText().replace(/\s/g, "");
+  return text === "-1" || text.endsWith(".length-1") ? "last" : text;
 }
 
 /** Whether the method `name` is one of an array, a `Map`, a `Set` or an
@@ -3012,7 +3301,7 @@ function topLevelPattern(statement, decl, module, topLevel) {
     pattern.elements.forEach((el, index) => {
       if (ts.isOmittedExpression(el)) return;
       if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) code.push(el.propertyName.expression);
-      if (boundAccessor(el) !== undefined) code.push(el);
+      if (boundAccessors(el).length > 0) code.push(el);
       else if (el.initializer) code.push(el.initializer);
       const name = el.propertyName ?? el.name;
       const key = ts.isArrayBindingPattern(pattern) ? String(index) : ts.isComputedPropertyName(name) ? null : name.text;
@@ -3053,7 +3342,7 @@ function topLevelPattern(statement, decl, module, topLevel) {
 }
 
 /** Whether the name `el` takes a function out of a runtime object: a
- * module of Node's (whose types the frontend does not have) or a global. */
+ * module of Node's (`any`, but for what `node.d.ts` declares) or a global. */
 function namesRuntimeFunction(from, el) {
   from = bare(from);
   if (!ts.isIdentifier(from)) return false;
@@ -3369,15 +3658,19 @@ function lostOf(decl, handedOut, inside) {
 function copyChanges() {
   const surely = handOuts(true);
   const found = new Map();
-  for (const { from, inside, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
+  for (const { v, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
     if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
-    const { values, self } = lostOf(from, surely, inside);
-    if (values.length === 0 && !self) continue;
-    const change = {
-      file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(from).fn.name,
-      values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
-    };
-    found.set(JSON.stringify(change), change);
+    // `theBank().get(id).pay(5)`: what `theBank` gave is a copy too.
+    for (let given = v, whole = true; given !== undefined && whole; given = given.before) {
+      const { values, self } = lostOf(given.from, surely, given !== v || v.deep);
+      whole = self;
+      if (values.length === 0 && !self) continue;
+      const change = {
+        file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(given.from).fn.name,
+        values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
+      };
+      found.set(JSON.stringify(change), change);
+    }
   }
   return [...found.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 }
@@ -3601,6 +3894,11 @@ for (const [decl, { facts }] of units) {
   const form = asyncUse(decl);
   if (form !== undefined) facts.asyncUses.push({ node: decl, name: form });
 }
+// Node tells of a rejected value that is no error in other words than of the
+// same value thrown.
+if (unhandled) {
+  for (const facts of allFacts) for (const node of facts.throwsOther) facts.asyncUses.push({ node, name: "a rejection that is not an Error" });
+}
 const asyncUses = [
   ...topLevelFacts.flatMap((facts) => facts.asyncUses.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.asyncUses.map((use) => ({ ...use, runs: reached.has(decl) }))),
@@ -3624,6 +3922,94 @@ for (const { node, name, runs, locale, enUs } of localUses) {
     notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
   }
 }
+
+// ------------------------------------------ JSON.parse results with a type
+
+/** Whether no object type of the program can be in `ty`: text, numbers,
+ * unknown values, and arrays and records of those. A function is no value
+ * JSON gives. */
+function holdsNoObject(ty) {
+  switch (ty.kind) {
+    case "string": case "number": case "boolean": case "literal": case "null": case "undefined": case "void":
+    case "any": case "unknown": case "function":
+      return true;
+    case "object": return ty.fields.length === 0;
+    case "other": return ty.text === "object";
+    case "array": return holdsNoObject(ty.element);
+    case "record": return holdsNoObject(ty.value);
+    case "tuple": return ty.elements.every(holdsNoObject);
+    case "union": return ty.types.every(holdsNoObject);
+    default: return false;
+  }
+}
+
+/** Where a value whose type the checker does not know gets a declared one:
+ * `raw as Todo[]`, `const rows: Row[] = JSON.parse(text)`, `return
+ * JSON.parse(text)` in a function that declares its result, an argument, a
+ * type guard (`x is Row`), a typed callback called on such a value. Only
+ * for a program that uses `JSON.parse`, and only types that may hold an
+ * object (issue #189). An `any` or `unknown` value is not followed to the
+ * `JSON.parse`: any other one counts too, which only shows the model a rule
+ * it does not need. One that a check made `any[]` or `object` is followed
+ * (`untypedValues`). `keys_unseen`: no code of the program could show a key
+ * the type does not declare (json_shapes.mjs). */
+function jsonReads() {
+  const sources = files.map((file) => program.getSourceFile(path.join(root, file)));
+  if (!sources.some((sf) => sf.text.includes("JSON"))) return [];
+  const found = new Map();
+  const converted = new Map();
+  let parses = false;
+  const unknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+  const { isLoose, isUntypedValue } = untypedValues(ts, checker, sources, isProjectFile);
+  const typeAt = (node) => checker.getTypeAtLocation(node);
+  /** `Iterable<any>`: a library type that asks for nothing of the program. */
+  const asksNothing = (type) => (type.isUnion() ? type.types.every((t) => (t.flags & ts.TypeFlags.Object) === 0 || asksNothing(t))
+    : type.symbol?.declarations?.length > 0 && !isProjectFile(type.symbol.declarations[0].getSourceFile())
+      && checker.getTypeArguments(type).every((t) => (t.flags & unknown) !== 0));
+  const add = (node, ty, type) => {
+    if (holdsNoObject(ty)) return;
+    const read = { file: relOf(node.getSourceFile()), line: spanOf(node).line, ty };
+    const key = JSON.stringify(read);
+    if (!found.has(key)) found.set(key, { read, types: [] });
+    found.get(key).types.push(type);
+  };
+  const declared = (typeNode) => [convertNode(typeNode), checker.getTypeFromTypeNode(typeNode)];
+  const visit = (node) => {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "parse" && ts.isIdentifier(node.expression)
+      && node.expression.text === "JSON") parses = true;
+    if (ts.isAsExpression(node) && !ts.isConstTypeReference(node.type)) {
+      if (isUntypedValue(node.expression)) add(node, ...declared(node.type));
+    } else if (ts.isTypePredicateNode(node) && node.type && ts.isIdentifier(node.parameterName)) {
+      if (isUntypedValue(node.parameterName)) add(node, ...declared(node.type));
+    } else if (ts.isCallExpression(node)) {
+      // `raw.map((todo: Todo) => ..)`, `raw.map(titleOf)`
+      const callee = node.expression;
+      const owner = ts.isPropertyAccessExpression(callee) ? callee.expression : callee;
+      for (const arg of node.arguments) {
+        const own = typeAt(arg).getCallSignatures()[0]?.declaration;
+        if (!own?.parameters || !isProjectFile(own.getSourceFile()) || !isUntypedValue(owner)) continue;
+        for (const param of own.parameters) if (param.type) add(arg, ...declared(param.type));
+      }
+    }
+    const isAny = ts.isExpression(node) && (typeAt(node).flags & ts.TypeFlags.Any) !== 0;
+    if (isAny || (ts.isExpression(node) && !ts.isSpreadElement(node) && isLoose(typeAt(node)))) {
+      const type = checker.getContextualType(node);
+      if (type && (type.flags & unknown) === 0 && (isAny || (!isLoose(type) && !asksNothing(type) && isUntypedValue(node)))) {
+        if (!converted.has(type)) converted.set(type, convert(type));
+        const ty = converted.get(type);
+        // A generic function called with the value takes anything.
+        const passed = ts.isCallOrNewExpression(node.parent) && node.parent.expression !== node;
+        if (!(passed && ty.kind === "type_param")) add(node, ty, type);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const sf of sources) visit(sf);
+  if (!parses || found.size === 0) return [];
+  const isShown = shownShapes(ts, checker, sources, isProjectFile);
+  return [...found.values()].map(({ read, types }) => (types.some(isShown) ? read : { ...read, keys_unseen: true }));
+}
+const reads = jsonReads();
 
 // The uses of classes that go another way, as local time.
 const running = new Set([...topLevelFacts, ...[...reached].map((decl) => units.get(decl).facts)]);
@@ -3657,6 +4043,8 @@ const out = {
   modules,
   unsupported,
   ...(notes.length > 0 ? { notes } : {}),
+  ...(waits.size > 0 ? { waits: [...waits.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line)) } : {}),
+  ...(reads.length > 0 ? { json_reads: reads } : {}),
   ...(changedCopies.length > 0 ? { copy_changes: changedCopies } : {}),
 };
 process.stdout.write(JSON.stringify(out) + "\n");

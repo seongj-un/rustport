@@ -9,6 +9,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - 종료 코드: 0 변환 완료(빌드 성공, 실패한 함수 0개, 샘플이면 케이스 전부 통과), 1 미완료(보고서에 이유), 2 사용법 오류(Landlock을 쓸 수 없는 경우 포함)
 - 출력: `--out` 폴더의 크레이트(`Cargo.toml`, `src/`)와 보고서 `rustport-report.json`, stdout의 요약
+- 참고: 규칙이 옮기지 못했거나 원본과 다를 수 있다고 적은 것(보고서의 `notes`)은 모델을 부르기 전에 화면에 `참고` 줄로 100개까지 나옵니다. `--skeleton-only`와 같은 형식입니다. 마지막 줄에는 보고서의 `notes`가 모두 몇 개인지 적습니다(`변환 완료: <보고서> (참고 3개는 이 보고서의 notes에 있습니다)`). 케이스를 모두 통과해도 적습니다. 케이스가 지나지 않는 코드에 대한 참고일 수 있기 때문입니다(issue #271). 이 수에는 채우는 동안 더해진 참고도 들어가므로 앞에 나온 줄보다 많을 수 있습니다.
 - `--out`은 새 폴더, 빈 폴더, 또는 이전 변환 결과(`rustport-report.json`이 있는 폴더)만 받습니다. 이전 결과면 `Cargo.toml`, `src/`, 보고서만 지우고 다시 씁니다.
 
 ## 옵션
@@ -73,6 +74,11 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `RegExp` | `regex::Regex` |
 | `unknown`, `any` | 매개변수에서는 `&impl serde::Serialize`, 다른 자리에서는 옮기지 못함 |
 
+- `process`와 `node:fs`가 주는 값에는 타입이 있습니다(issue #159). 런타임에 있는 API만 `frontends/ts/node.d.ts`에 선언해 두었고, 프로젝트에 `@types/node`가 없어도 됩니다.
+  - `process.argv`와 `process.argv.slice(..)`는 문자열 배열, `readFileSync(path, "utf8")`(`"utf-8"`, `{ encoding: "utf8" }`도 같음)은 문자열, `existsSync(..)`는 불리언, `process.stdout.write(..)`는 불리언, `writeFileSync`·`appendFileSync`는 값이 없습니다. `const lines = readFileSync(0, "utf8").split("\n")`은 `Vec<String>`입니다.
+  - 인자 하나(`process.argv[2]`, `const args = process.argv.slice(2)`의 `args[0]`)는 없을 수 있으므로 `Option<String>`입니다. `process.argv[2]!`와 `process.argv[2] ?? "x"`는 `String`입니다. 소스가 타입을 적었으면(`const out: string = process.argv[3]`) 적은 타입을 따릅니다.
+  - 그 밖의 Node API(`process.env`, `statSync`, `readdirSync`, 인코딩 없는 `readFileSync`, 인코딩이 변수인 것)가 주는 값은 `any`이고, `process`나 `fs` 자체를 담은 이름도 `any`입니다.
+  - 프로젝트가 `process`를 직접 선언했으면(`declare const process`, `.d.ts` 파일) 그 선언을 따릅니다. 소스 폴더의 `@types/node`는 `/// <reference types="node" />`로 불러올 때만 읽습니다. `.ts` 파일 안의 `declare global { var process: .. }`보다는 `node.d.ts`가 앞섭니다.
 - 속성 없이 인덱스 시그니처 하나만 있는 타입은 `Record`와 같이 옮깁니다(`interface Lines { [word: string]: number[] }`는 `pub type Lines = IndexMap<String, Vec<f64>>;`). 호출 시그니처만 있는 interface는 함수 타입입니다. 자기 자신을 담는 사전(`interface Tree { [name: string]: Tree }`)과 함수 타입은 아래의 자기 자신을 가리키는 별칭처럼 그 타입을 감싼 struct가 됩니다(`pub struct Tree(pub IndexMap<String, Tree>);`). 속성과 함께 있는 인덱스 시그니처(`type Stats = { total: number; [key: string]: number }`)와 두 개인 인덱스 시그니처는 담을 Rust 타입이 없어, 그 타입을 이유와 함께 거절하고 쓰는 함수의 시그니처는 모델이 정합니다. 모듈 최상위의 interface에 적은 것은 속성만 옮기고 "지원하지 않는 구문"으로 알립니다(issue #149). 자기 타입 매개변수가 있는 호출 시그니처(`interface Mapper { <T>(x: T): T }`)도 이유와 함께 거절합니다.
   - `Record`의 키가 숫자면(`Record<number, V>`, `Record<1 | 2, V>`) 속성 이름이므로 `String`입니다.
   - 한계: JavaScript 객체는 `10`처럼 정수로 읽히는 키를 작은 수부터 앞에 두는데, `IndexMap`은 넣은 순서입니다. 그런 키를 담은 객체를 도는 순서나 `JSON.stringify`의 순서가 원본과 다를 수 있습니다.
@@ -128,7 +134,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - `get size()`는 `pub fn size(&self) -> f64`, `set size(v)`는 `pub fn set_size(&mut self, v: f64)`처럼 메서드입니다. 접근자가 `this`를 바꾸지 않으면 `&self`입니다. 읽기만 해도 값을 바꾸는 getter는 `&mut self`이고, 그 속성을 읽는 함수의 매개변수도 `&mut`가 됩니다. `setSize` 메서드가 이미 있으면 setter가 `set_size2`가 되고 `notes`에 적습니다.
   - 접근자는 struct의 필드가 아니라서 `JSON.stringify`에 나오지 않습니다(JavaScript와 같음).
   - 정적 필드는 모듈의 상수나 상태입니다: `Id.PREFIX`는 `pub const ID_PREFIX`, `Id.next`는 함수 `id_next()`와 스레드 로컬 `ID_NEXT_STATE`. 나머지는 아래의 모듈 상수와 같습니다(프로그램이 바꾸면 상태, 그 자리에서 계산할 값이면 셀). 함수를 담은 정적 필드는 함수 `id_label(..)`입니다. 클래스를 가져오는 모듈은 `private`이 아닌 정적 필드도 함께 가져옵니다.
-  - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드는 상속한 클래스로 부를 때(`NotFound.bump()`) 멈춥니다. `AppError.count += 1`은 표시하지 않습니다.
+  - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드와 정적 setter는 상속한 클래스로 부를 때(`NotFound.bump()`, `NotFound.total = 5`, `NotFound`의 정적 메서드 안의 `this.bump()`) 멈춥니다. 클래스를 변수나 매개변수에 담아 부르는 것(`const K = NotFound; K.bump()`)은 찾지 못합니다. `AppError.count += 1`은 표시하지 않습니다.
   - 오류 클래스의 `get name()`과 `get message()`는 메서드로 옮기지만, 잡은 오류의 `name()`과 `message()`는 필드를 읽으므로 `class use outside the v1 range (a getter for the name or message of an error)`로 표시하고 멈춥니다. 그 클래스나 상속한 클래스의 이름이 진입점에서 닿는 코드에 나올 때입니다.
   - 위의 두 경우를 진입점에서 닿는 코드에서 찾지 못하면 노트만 남기고 멈추지 않습니다.
   - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
@@ -139,7 +145,6 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 다음은 시그니처를 규칙으로 정하지 못합니다. 그 함수는 모델이 시그니처까지 통째로 쓰고, 이유는 보고서의 `notes`와 함수별 `unmapped`에 남습니다.
 
 - 제네릭 함수(타입 매개변수의 제약이 중간 표현에 없음)
-- `async` 함수(진입점에서 닿으면 아래 "비동기 코드"처럼 멈춤)
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
 - 키가 해시할 수 없는 타입인 `Map`/`Set`
 - 반환 타입이 `unknown`/`any`인 함수
@@ -147,7 +152,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 라이브러리의 `Date`는 런타임의 `js::Date`(UTC, `Copy`)로 옮깁니다. 매개변수는 값으로 받고 반환과 필드도 `js::Date`입니다. `js::Date`에는 `Serialize`가 없으므로 `Date` 필드가 있는 타입은 `Clone`만 붙고, 그 값을 `JSON.stringify`로 쓰는 코드는 모델이 씁니다.
 
-중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 남습니다.
+중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`와 화면의 `참고`에 남습니다.
 
 ### 함수 자리
 
@@ -200,11 +205,18 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 필드 초기값만 있는 클래스를 값으로 넘겨도(`KINDS.push(Circle)`) 콜백으로 보지 않습니다. 전에는 함수로 여겨 프런트엔드가 `TypeError`로 멈췄습니다(issue #35).
     - 아무도 부르지 않는 함수에만 있으면 멈추지 않고 `notes`에 남깁니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
-- 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
-  - 형태: `async` 함수와 async 제너레이터, 최상위 `await`, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`.
-  - 만든 자리에서 기다리지 않는 약속도 표시합니다: 뒤에 다른 코드가 이어지는 호출(`save();`), 변수나 배열에 담아 둔 약속, 약속을 돌려주는 콜백(`rows.forEach(async (r) => ..)`). 진입 파일이 마지막으로 하는 `main()`은 뒤에 이어지는 코드가 없으므로 여기에 들지 않습니다(`main` 자체가 `async`면 위의 형태로 멈춥니다).
-  - `try { return f(); }`는 `f`가 거부한 오류를 그 `try`가 잡지 못하므로 표시합니다. `async`가 아닌 함수에 붙인 `.catch(..)`도 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못하므로 표시합니다.
-  - 남는 한계: 타입이 `any`인 값이 준 약속(`@types/node`가 없는 프로젝트의 `fs/promises`)을 기다리지 않는 것은 찾지 못합니다. 인터페이스를 거쳐 부르는 메서드는 닿지 않는 것으로 볼 수 있습니다.
+- 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 약속을 만든 자리에서 기다리는 코드는 원본도 적힌 순서대로 실행하므로 그대로 옮깁니다.
+  - `async` 함수는 보통 함수입니다. `Promise<T>`를 돌려주는 함수의 시그니처는 `T`(던질 수 있으면 `Result<T, Exception>`)를 돌려주고, `await f()`는 그 함수를 부르는 것입니다. 이런 자리가 있는 함수와 최상위 문장의 프롬프트에 그렇게 적습니다(중간 표현의 `waits`).
+  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈춥니다.
+  - 진입 파일이 마지막으로 하는 `main()`, `main().catch(..)`, `(async () => { .. })()`와 진입 파일의 최상위 `await`는 뒤에 이어지는 코드가 없거나 기다리므로 옮깁니다. 아무도 잡지 않은 오류로 끝나면 종료 코드는 1입니다.
+  - 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
+    - 형태: async 제너레이터, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`.
+    - 만든 자리에서 기다리지 않는 약속: 뒤에 다른 코드가 이어지는 호출(`save();`), 변수나 배열에 담아 둔 약속, 배열 메서드에 넘긴 콜백(`rows.forEach(async (r) => ..)`). 프로젝트 함수에 넘긴 콜백은 매개변수의 타입이 약속을 돌려주면(`work: () => Promise<T>`) 옮깁니다.
+    - 약속을 모르는 자리에 넣은 `async` 함수(`const run: () => void = async () => ..`, `draw(): void`를 `async draw()`로 구현한 메서드).
+    - `try { return f(); }`: `f`가 거부한 오류를 그 `try`가 잡지 못합니다. `async`가 아닌 함수에 붙인 `.catch(..)`: 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못합니다.
+    - 타입을 알 수 없는 값을 기다리는 `await`(패키지가 준 값)와, 다른 파일이 가져오는 파일의 최상위 `await`.
+    - 마지막 `main()`의 오류를 아무도 잡지 않는 프로그램에서 `Error`가 아닌 값을 던지는 `throw "text"`: Node가 stderr에 쓰는 글이 `throw`와 다릅니다.
+  - 남는 한계: 타입이 `any`인 값이 준 약속을 기다리지 않는 것은 찾지 못합니다. 인터페이스를 거쳐 부르는 메서드는 닿지 않는 것으로 볼 수 있습니다.
 - 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 아래 "런타임이 계산하는 호출" 말고는 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
   - 런타임이 계산하는 호출(issue #183)은 표시하지 않습니다. 로캘은 없거나 `undefined`, `"en"`, `"en-US"`여야 하고, 옵션은 그 자리에 쓴 객체여야 합니다(변수에 담은 옵션과 전개는 멈춤).
     - `a.localeCompare(b)`: 옵션은 `numeric`(`true`/`false`)과 `sensitivity`(`"base"`, `"accent"`, `"variant"`)만 됩니다.
@@ -232,7 +244,14 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
     - `numeric`에서는 254자리를 넘는 수와 `¹²³¼½¾`도 멈춥니다.
   - `to_locale_string(n)`, `to_locale_string_with(n, min, max)`: 세 자리마다 쉼표를 찍고, 출력되는 가장 짧은 십진수를 기준으로 반을 0에서 먼 쪽으로 올립니다. 그래서 `1.005`를 두 자리로 쓰면 `1.01`이고, `toFixed(2)`는 `1.00`입니다. 자릿수가 0~100 밖이거나 최소가 최대보다 크면 Node와 같은 `RangeError`입니다.
   - Node 24.24.0(ICU 78.3)의 출력 표 `src/skeleton/runtime_js_node/expected_locale.rs`와 대조합니다. 표는 `node_locale.mjs`가 만듭니다. 같은 스크립트로 만든 무작위 입력도 종류마다 300,000개씩 한 번 대조했습니다.
-- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치)
+- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치), `json_as`와 `json_as_declared`(읽은 값을 프로그램의 타입으로)
+  - 타입이 붙은 읽기(issue #189): `JSON.parse(text) as Todo[]`에서 JavaScript는 선언에 없는 키도 그대로 들고 있다가 `JSON.stringify`로 다시 씁니다. 구조체는 선언한 필드만 담으므로, 그대로 옮기면 파일을 읽고 다시 쓸 때 그 키가 알림 없이 사라졌습니다. `js::json_as::<T>(value)`는 `T`를 만든 뒤 다시 JSON으로 바꿔 읽은 값과 비교하고, 다르면 프로그램을 끝냅니다. 비교하는 것은 키, 키 순서, 값입니다.
+    - 문구는 `a JSON value does not fit its declared type (outside rustport v1): $[0].note would not be written back as it was read`처럼 처음 다른 자리를 알려 줍니다. 필드가 없거나 다른 타입의 값이 있으면 그 이유가 나옵니다(`missing field ...`). 잡을 수 있는 예외가 아니라 `panic`입니다(종료 코드 101).
+    - 선언에 없는 키가 결과에 드러날 자리가 없는 타입은 `js::json_as_declared::<T>(value)`로 읽습니다. 선언에 없는 키와 키 순서를 따지지 않으므로, `package.json`에서 이름과 주소만 출력하는 프로그램은 다른 키가 있어도 멈추지 않습니다. 필드가 없거나 다른 타입의 값이면 똑같이 멈춥니다. 두 함수 모두 선택 필드(`note?: string`)의 `null`을 없는 값으로 읽지 않고 멈춥니다(타입에 `null`이 있으면 `None`으로 읽습니다).
+    - 어느 쪽인지는 프런트엔드(`json_shapes.mjs`)가 TypeScript 타입으로 정합니다. 그 타입이나 그 안의 객체 타입의 값이 다음 자리에 닿을 수 있으면 `js::json_as`입니다: `JSON.stringify`와 `console.log`처럼 `any`나 `unknown`을 받는 자리, `Object.keys`, `Object.entries`, `Object.values`, `for..in`, `in`, `hasOwnProperty`(`Object.prototype.hasOwnProperty.call(..)` 포함), 타입에 없는 키로 꺼내기, `throw`. 스프레드, 대입, 인자, 반환으로 다른 타입이 되는 것도 따라갑니다. 옮겨 간 타입에 필드가 더 있으면(`nick?: string`) 파일에 있던 그 이름의 키가 드러나므로 역시 `js::json_as`입니다. `{ ...item, total: 1 }`처럼 스프레드 뒤에 적어 덮어쓰는 필드는 드러나지 않는 것으로 봅니다.
+    - 판정 단위는 값이 아니라 타입입니다. 같은 타입의 값이 한 곳에서라도 그런 자리에 닿으면 그 타입의 읽기는 모두 `js::json_as`입니다. 그런 자리에 타입 매개변수가 있거나 검사가 상한(단계 50만, 값 하나에 든 객체 타입 2,000개, 다른 타입과 견주는 깊이 100)을 넘으면 프로그램의 모든 타입이 `js::json_as`입니다. 타입 검사기가 말하는 타입만 보므로, `@ts-ignore`로 타입을 어긴 코드는 놓칠 수 있습니다.
+    - 프런트엔드는 `JSON.parse`가 있는 프로그램에서 `any`나 `unknown` 값에 선언한 타입이 붙는 자리(`as T`, 타입을 적은 변수와 반환과 인자, `x is T`, 콜백 매개변수)를 IR `json_reads`에 적습니다. `Array.isArray`나 `typeof`로 검사해 `any[]`나 `object`가 된 값도 변수, 필드, 매개변수, 반환을 거슬러 올라가 `JSON.parse`에 닿으면 적습니다. 거슬러 올라가지 못하는 모양도 있습니다: 객체에 넣었다가 다시 꺼낸 값, 매개변수의 기본값, 반환한 함수를 부른 결과, `Map`의 `set`과 `get`, `Object.assign(config, JSON.parse(..))`, 자기 자신을 담는 `Json` 타입. 이런 읽기는 적히지 않으므로 프롬프트에 규칙이 들어가지 않을 수 있습니다. 그 타입에 필드가 있는 객체나 타입 매개변수가 있으면 프로그램의 구조체, 판별 유니언, 문자열 유니언에 `serde::Deserialize`가 붙고, 프롬프트에 어느 함수를 쓰라는 한 줄이 들어갑니다. 두 가지가 다 있는 프로그램이면 그 줄이 `js::json_as_declared`로 읽을 타입의 이름을 적고, 나머지는 `js::json_as`입니다. 다른 프로그램의 뼈대와 프롬프트는 그대로입니다.
+    - class, `Map`, `Set`, `Date`, 함수가 든 타입은 JSON에서 만들 수 없어 `Deserialize`가 붙지 않습니다. 그런 타입으로의 변환과, 필드를 하나씩 꺼내 객체를 만드는 코드는 모델이 씁니다. 응답이 두 함수 가운데 맞는 것을 실제로 불렀는지는 검사하지 않습니다.
   - 깊이 상한(issue #31): 배열과 객체는 `JSON_MAX_DEPTH`(5000)단까지 읽고, 더 깊으면 `RangeError: Maximum call stack size exceeded`를 돌려줍니다. 프로그램이 `catch`로 잡을 수 있는 오류입니다. 전에는 5만 단쯤에서 스택이 넘쳐 프로세스가 abort로 끝났습니다. Node 26.12.1은 100만 단도 읽으므로 이것은 알려진 차이입니다. 읽기, 출력(`json_stringify`, 들여쓰기 포함), 해제는 재귀입니다. 5000단에서 이 셋을 합쳐 release 빌드 스택 2~4 MiB를 써서, 생성 프로그램의 주 스레드(8 MiB)에 들어갑니다(서버에서 잰 값).
   - V8은 위치 10부터 문맥 앞에 `...`를 붙입니다. 위치 10은 앞이 잘리지 않는데도 붙습니다(issue #31, 위치 9·10·11을 Node 표와 대조).
 - 객체: `Object`는 모양이 정해지지 않은 객체입니다. 전개 `{ ...p, start, end }`, 나중에 키를 더하거나 지우는 객체, 데이터에서 온 키가 해당합니다(issue #27).
@@ -414,6 +433,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
 - 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
+- 비동기 코드: `tests/fixtures/convert/async-tasks`(파일을 읽고 고쳐 쓰며 마지막 `main()`의 오류를 잡음)와 `async-fails`(잡지 않은 오류로 종료 코드 1)를 손으로 채운 답과 가짜 백엔드로 변환해, Node로 기록한 케이스와 비교합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청
   - 받지 않은 컴파일 수정·케이스 수정 응답의 이유가 다음 요청에 들어가고, 그 단락 말고는 앞 프롬프트와 바이트까지 같은 것. 같은 이유로 다시 거절되면 같은 프롬프트를 다시 묻지 않는 것(issue #82)

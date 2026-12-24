@@ -28,7 +28,9 @@ use crate::text::escape_controls;
 
 mod c_rules;
 mod go_rules;
+mod json_reads;
 mod mode_caps;
+pub use json_reads::JsonReads;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -317,6 +319,9 @@ pub struct Skeleton {
     /// package after its first (`RustModule::ts_file`), which one module
     /// holds. Empty for TypeScript and Python.
     pub includes: BTreeMap<String, Vec<String>>,
+    /// TypeScript: the object types a `JSON.parse` result becomes, so the
+    /// prompt names `js::json_as` or `js::json_as_declared` (issue #189).
+    pub json_reads: JsonReads,
     /// The caps on the permission bits of what the program makes, which
     /// `main` hands the runtime first (issue #71, [`mode_caps`]). Unused
     /// for C.
@@ -634,6 +639,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     Skeleton {
         package: package.to_string(),
         modules,
+        json_reads: builder.types.json.map(|j| j.reads).unwrap_or_default(),
         slots: builder.slots,
         notes: one_line_each(builder.notes),
         thrown,
@@ -784,6 +790,11 @@ fn module_order(program: &Program) -> Vec<String> {
     }
     done
 }
+
+/// How many values one sentence of [`Gen::copy_hints`] names, and how many
+/// sentences a slot has.
+const COPY_VALUES: usize = 5;
+const COPY_SENTENCES: usize = 8;
 
 struct Gen<'p> {
     program: &'p Program,
@@ -1093,16 +1104,29 @@ impl Gen<'_> {
         )
     }
 
-    /// What the prompt says where the code at `span` of `file` changes
-    /// what a function gave it, a copy in Rust (issue #156).
-    fn copy_hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+    /// What the prompt says where the code at the lines `here` of `file` waits
+    /// for a promise or gives one (issue #269).
+    fn wait_hint(&self, file: &str, here: impl Fn(&u32) -> bool) -> Option<String> {
+        let mut waits = self.program.waits.iter();
+        waits.any(|at| at.file == file && here(&at.line)).then(|| {
+            "Everything here runs in order, without promises: an `async` function is a plain function that returns its value, `await f()`, `return f()` and `f()` are plain calls, and `f().catch(h)` handles the `Err` of that call. `readFile`, `writeFile`, `appendFile` and `mkdir` of `fs/promises` are the runtime functions of `readFileSync`, `writeFileSync`, `appendFileSync` and `mkdirSync`. An error of the last call that nothing catches ends the program with exit code 1.".to_string()
+        })
+    }
+
+    /// What the prompt says where the code at the lines `here` of `file` changes
+    /// what a function gave it, a copy in Rust (issue #156). The code can
+    /// reach what it names from any module: the thread-locals and all
+    /// fields are `pub`, `#name` ones too, and the frontend counts such a
+    /// change as one of the object, so the code has it as `&mut`. A long
+    /// program may name many: past the first few only their number is told.
+    fn copy_hints(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
         // One sentence for all the changes of what one function gives.
-        let mut found: Vec<(&ir::CopyChange, Vec<String>)> = Vec::new();
+        let mut found: Vec<(&ir::CopyChange, Vec<u32>)> = Vec::new();
         for change in &self.program.copy_changes {
-            if change.file != file || !(span.line..=span.end_line).contains(&change.line) {
+            if change.file != file || !here(&change.line) {
                 continue;
             }
-            let line = change.line.to_string();
+            let line = change.line;
             let same = found.iter_mut().find(|(first, _)| {
                 (&first.from, &first.values, first.of_object)
                     == (&change.from, &change.values, change.of_object)
@@ -1113,11 +1137,16 @@ impl Gen<'_> {
                 None => found.push((change, vec![line])),
             }
         }
-        let sentence = |(change, lines): (&ir::CopyChange, Vec<String>)| {
+        let at = |lines: &[u32]| {
+            let list: Vec<String> = lines.iter().map(u32::to_string).collect();
+            let lines = if list.len() == 1 { "line" } else { "lines" };
+            format!("{lines} {}", list.join(", "))
+        };
+        let sentence = |(change, lines): (&ir::CopyChange, Vec<u32>)| {
             let from = escape_controls(&change.from);
             let mut places = Vec::new();
             let mut ways = Vec::new();
-            for value in &change.values {
+            for value in change.values.iter().take(COPY_VALUES) {
                 places.push(format!("`{}`", escape_controls(&value.name)));
                 let module = self.modules_by_file.get(&value.file);
                 ways.push(format!(
@@ -1126,25 +1155,47 @@ impl Gen<'_> {
                     shared_state_name(&value.name)
                 ));
             }
+            if let Some(more @ 1..) = change.values.len().checked_sub(COPY_VALUES) {
+                places.push(format!("{more} more"));
+                ways.push(format!("the {more} more the same way"));
+            }
             if change.of_object {
                 places.push(format!("the object `{from}` is asked of"));
                 ways.push("`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into());
             }
             format!(
-                "`{from}` gives a copy here ({} {}); in the original the change stays in {}. Change it in its place ({}), not in what `{from}` gives.",
-                if lines.len() == 1 { "line" } else { "lines" },
-                lines.join(", "),
+                "`{from}` gives a copy here ({}); in the original the change stays in {}, as long as the value is still in there. Change it in its place ({}), not in what `{from}` gives.",
+                at(&lines),
                 places.join(" or "),
                 ways.join("; ")
             )
         };
-        found.into_iter().map(sentence).collect()
+        let rest = found.split_off(found.len().min(COPY_SENTENCES));
+        let mut sentences: Vec<String> = found.into_iter().map(sentence).collect();
+        if !rest.is_empty() {
+            let mut lines: Vec<u32> = rest.iter().flat_map(|(_, lines)| lines).copied().collect();
+            lines.sort_unstable();
+            lines.dedup();
+            let functions = match rest.len() {
+                1 => "1 other function gives".to_string(),
+                n => format!("{n} other functions give"),
+            };
+            sentences.push(format!(
+                "The same holds here for what {functions} ({}).",
+                at(&lines)
+            ));
+        }
+        sentences
     }
 
-    /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses, and the copies it changes.
-    fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
-        let here = |line: &u32| (span.line..=span.end_line).contains(line);
+    /// What the prompt says about the patterns the code at `spans` of
+    /// `file`, one slot's, makes or uses, and the copies it changes.
+    fn hints<'s>(&self, file: &str, spans: impl IntoIterator<Item = &'s ir::Span>) -> Vec<String> {
+        let spans: Vec<&ir::Span> = spans.into_iter().collect();
+        let here = |line: &u32| {
+            let mut spans = spans.iter();
+            spans.any(|s| (s.line..=s.end_line).contains(line))
+        };
         let calls: BTreeSet<&str> = self
             .program
             .modules
@@ -1172,7 +1223,8 @@ impl Gen<'_> {
                 )
             })
             .chain(folders)
-            .chain(self.copy_hints(file, span))
+            .chain(self.wait_hint(file, here))
+            .chain(self.copy_hints(file, here))
             .collect()
     }
 
@@ -1410,7 +1462,7 @@ impl Gen<'_> {
                 writes_files: writes_files(&guard.source),
                 file_modes: Vec::new(),
                 regex_helper: self.regex_helper(&module.file, &guard.span),
-                hints: self.hints(&module.file, &guard.span),
+                hints: self.hints(&module.file, [&guard.span]),
                 ts_source: guard.source.clone(),
                 rule_body: None,
             });
@@ -1491,10 +1543,7 @@ impl Gen<'_> {
                 writes_files: self.writes_files(&source, &file_modes),
                 file_modes,
                 regex_helper: run.iter().any(|s| self.regex_helper(&module.file, &s.span)),
-                hints: run
-                    .iter()
-                    .flat_map(|s| self.hints(&module.file, &s.span))
-                    .collect(),
+                hints: self.hints(&module.file, run.iter().map(|s| &s.span)),
                 ts_source: source,
                 rule_body: None,
             });
@@ -1710,7 +1759,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
-            hints: self.hints(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, [&c.snippet.span]),
         });
     }
 
@@ -1740,7 +1789,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
-            hints: self.hints(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, [&c.snippet.span]),
         }
     }
 
@@ -2177,7 +2226,7 @@ impl Gen<'_> {
             writes_files: self.writes_files(&f.snippet.source, &f.file_modes),
             file_modes: f.file_modes.clone(),
             regex_helper: self.regex_helper(&module.file, &f.snippet.span),
-            hints: self.hints(&module.file, &f.snippet.span),
+            hints: self.hints(&module.file, [&f.snippet.span]),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }
@@ -2231,7 +2280,9 @@ impl Gen<'_> {
                 f.type_params.join(", ")
             ));
         }
-        if f.is_async {
+        // An `async` function of TypeScript is a plain one (issue #269): the
+        // frontend stops where something would go on beside it.
+        if f.is_async && self.python {
             return Err("async 함수".into());
         }
         let hint = names::pascal(&f.name);

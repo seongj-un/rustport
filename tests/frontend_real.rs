@@ -175,9 +175,8 @@ export class Holder {
         .collect();
     marked.sort();
     let local = |what: &str| format!("local time outside the v1 range ({what})");
-    // `process.argv[2]` (line 6) is `any` without @types/node and `text:
-    // string` (line 12) the plain string from data: `js::date_parse` reads
-    // them.
+    // `process.argv[2]` (line 6) and `text: string` (line 12) are plain
+    // strings from data: `js::date_parse` reads them.
     let want = [
         ("main.ts", 7, local("new Date(text)")),
         ("main.ts", 8, local("new Date(text)")),

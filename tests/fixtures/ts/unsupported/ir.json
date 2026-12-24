@@ -44,8 +44,7 @@
           "type_params": [],
           "params": [],
           "returns": {
-            "kind": "other",
-            "text": "Promise<number>"
+            "kind": "number"
           },
           "generator": false,
           "is_async": true,
@@ -209,7 +208,10 @@
       "excerpt": "export { counter as count };"
     }
   ],
-  "notes": [
-    "odd.ts:16: async function: 비동기 코드(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다"
+  "waits": [
+    {
+      "file": "odd.ts",
+      "line": 16
+    }
   ]
 }
