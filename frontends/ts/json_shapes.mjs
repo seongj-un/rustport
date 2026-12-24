@@ -599,10 +599,8 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     return false;
   }
 
-  function isUntypedValue(node) {
-    const type = at(node);
-    if (isUntyped(type)) return true;
-    if (!isLoose(type)) return false;
+  /** Whether the value may be one that `JSON.parse` gave, or a part of one. */
+  function comesFromJson(node) {
     if (given === undefined) {
       given = new Map();
       const visit = (n) => {
@@ -613,5 +611,10 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     }
     return isRead(node);
   }
-  return { isLoose, isUntypedValue };
+
+  function isUntypedValue(node) {
+    const type = at(node);
+    return isUntyped(type) || (isLoose(type) && comesFromJson(node));
+  }
+  return { isLoose, isUntypedValue, comesFromJson };
 }

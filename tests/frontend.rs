@@ -489,7 +489,7 @@ declare const lines: string[];
 /// Issue #224: a struct shows its fields in the order they are written in it,
 /// a JavaScript object its keys in the order they were put in. The fields of
 /// `Todo` in one module per rule, and the note: `3 4` are the lines of two
-/// places that do not agree, `k 2` a key that tells the members of a union
+/// places that do not agree (`2`: both in one), `k 2` a key that tells the members of a union
 /// apart and the line that puts it in later.
 #[test]
 fn fields_stand_in_the_order_the_program_makes_the_object() {
@@ -500,223 +500,89 @@ declare const title: string; declare const next: number;
     const DECLARED: &str = "id title done due tags";
     const MADE: &str = "title id done due tags";
     let cases: &[(&str, &str, &str, &str)] = &[
-        (
-            "annotated",
-            MADE,
-            "",
-            "const t: Todo = { title, id: next, done: false }; console.log(JSON.stringify(t));",
-        ),
-        (
-            "declared_order",
-            DECLARED,
-            "",
-            "const t: Todo = { id: next, title, done: false }; console.log(JSON.stringify(t));",
-        ),
-        (
-            "no_literal",
-            DECLARED,
-            "",
-            "const t = JSON.parse(title) as Todo; console.log(JSON.stringify(t));",
-        ),
-        (
-            "returned",
-            MADE,
-            "",
-            "function make(): Todo { return { title, id: next, done: false }; } console.log(make());",
-        ),
-        (
-            "pushed",
-            MADE,
-            "",
-            "const all: Todo[] = []; all.push({ title, id: next, done: false }); console.log(all);",
-        ),
-        (
-            "mapped",
-            MADE,
-            "",
-            "const all: Todo[] = [title].map((t) => ({ title: t, id: next, done: false })); console.log(all);",
-        ),
-        (
-            "awaited",
-            MADE,
-            "",
-            "async function make() { return { title, id: next, done: false }; } async function f(): Promise<Todo> { return make(); } f().then(console.log);",
-        ),
-        (
-            "in_a_map",
-            MADE,
-            "",
-            "const m = new Map<string, Todo>(); m.set(title, { title, id: next, done: false }); console.log(m);",
-        ),
+        ("annotated", MADE, "", "const t: Todo = { title, id: next, done: false }; console.log(JSON.stringify(t));"),
+        ("declared_order", DECLARED, "", "const t: Todo = { id: next, title, done: false }; console.log(JSON.stringify(t));"),
+        ("no_literal", DECLARED, "", "const t = JSON.parse(title) as Todo; console.log(JSON.stringify(t));"),
+        ("returned", MADE, "", "function make(): Todo { return { title, id: next, done: false }; } console.log(make());"),
+        ("pushed", MADE, "", "const all: Todo[] = []; all.push({ title, id: next, done: false }); console.log(all);"),
+        ("mapped", MADE, "", "const all: Todo[] = [title].map((t) => ({ title: t, id: next, done: false })); console.log(all);"),
+        ("awaited", MADE, "", "async function make() { return { title, id: next, done: false }; } async function f(): Promise<Todo> { return make(); } f().then(console.log);"),
+        ("in_a_map", MADE, "", "const m = new Map<string, Todo>(); m.set(title, { title, id: next, done: false }); console.log(m);"),
         // Made without the name of the type.
-        (
-            "variable_first",
-            MADE,
-            "",
-            "const t = { title, id: next, done: false }; const all: Todo[] = []; all.push(t); console.log(all);",
-        ),
-        (
-            "function_first",
-            MADE,
-            "",
-            "function make() { return { title, id: next, done: false }; } const all: Todo[] = [make()]; console.log(all);",
-        ),
+        ("variable_first", MADE, "", "const t = { title, id: next, done: false }; const all: Todo[] = []; all.push(t); console.log(all);"),
+        ("function_first", MADE, "", "function make() { return { title, id: next, done: false }; } const all: Todo[] = [make()]; console.log(all);"),
         // No key of these objects is seen.
-        (
-            "not_shown",
-            DECLARED,
-            "",
-            "const t: Todo = { title, id: next, done: false }; console.log(t.title, t.id);",
-        ),
-        (
-            "mixed_not_shown",
-            DECLARED,
-            "",
-            "const t: Todo = { title, id: next, done: false }; const u: Todo = { id: next, title, done: false }; console.log(t.id + u.id);",
-        ),
+        ("not_shown", DECLARED, "", "const t: Todo = { title, id: next, done: false }; console.log(t.title, t.id);"),
+        ("mixed_not_shown", DECLARED, "", "const t: Todo = { title, id: next, done: false }; const u: Todo = { id: next, title, done: false }; console.log(t.id + u.id);"),
         // Two orders.
-        (
-            "mixed",
-            DECLARED,
-            "3 4",
-            "const t: Todo = { title, id: next, done: false };\nconst u: Todo = { id: next, title, done: false }; console.log(t, u);",
-        ),
-        (
-            "against_two",
-            DECLARED,
-            "3 5",
-            "const t: Todo = { title, id: next, done: false };\nconst u: Todo = { title, id: next, done: false, tags: [] };\nconst v: Todo = { id: next, done: false, title }; console.log(t, u, v);",
-        ),
-        (
-            "agree_together",
-            "title id done tags due",
-            "",
-            "const t: Todo = { title, id: next, done: false }; const u: Todo = { title, id: next, done: false, tags: [], due: title }; console.log(t, u);",
-        ),
+        ("mixed", DECLARED, "3 4", "const t: Todo = { title, id: next, done: false };\nconst u: Todo = { id: next, title, done: false }; console.log(t, u);"),
+        ("against_two", DECLARED, "3 5", "const t: Todo = { title, id: next, done: false };\nconst u: Todo = { title, id: next, done: false, tags: [] };\nconst v: Todo = { id: next, done: false, title }; console.log(t, u, v);"),
+        ("agree_together", "title id done tags due", "", "const t: Todo = { title, id: next, done: false }; const u: Todo = { title, id: next, done: false, tags: [], due: title }; console.log(t, u);"),
         // A key put in later stands at the end.
-        (
-            "added_later",
-            DECLARED,
-            "3 4",
-            "const t: Todo = { title, id: next, done: false };\nt.due = title; console.log(t);",
-        ),
-        (
-            "added_in_place",
-            DECLARED,
-            "",
-            "const t: Todo = { id: next, title, done: false }; t.due = title; console.log(t);",
-        ),
-        (
-            "two_added",
-            DECLARED,
-            "3 5",
-            "const t: Todo = { id: next, title, done: false };\nt.tags = [];\nt.due = title; console.log(t);",
-        ),
-        (
-            "added_before_last",
-            DECLARED,
-            "4 5",
-            "const t: Todo = { id: next, title, done: false };\nconst u: Todo = { id: next, title, done: false, tags: [] };\nu.due = title; console.log(t, u);",
-        ),
-        (
-            "changed_later",
-            MADE,
-            "",
-            "const t: Todo = { title, id: next, done: false }; t.id = 3; console.log(t);",
-        ),
+        ("added_later", DECLARED, "3 4", "const t: Todo = { title, id: next, done: false };\nt.due = title; console.log(t);"),
+        ("added_in_place", DECLARED, "", "const t: Todo = { id: next, title, done: false }; t.due = title; console.log(t);"),
+        ("two_added", DECLARED, "3 5", "const t: Todo = { id: next, title, done: false };\nt.tags = [];\nt.due = title; console.log(t);"),
+        ("added_before_last", DECLARED, "4 5", "const t: Todo = { id: next, title, done: false };\nconst u: Todo = { id: next, title, done: false, tags: [] };\nu.due = title; console.log(t, u);"),
+        ("changed_later", MADE, "", "const t: Todo = { title, id: next, done: false }; t.id = 3; console.log(t);"),
         // What is spread in brings the order in which it was made.
-        (
-            "spread_same",
-            MADE,
-            "",
-            "const t: Todo = { title, id: next, done: false }; const u: Todo = { ...t, done: true }; console.log(u);",
-        ),
-        (
-            "spread_after",
-            "done id title due tags",
-            "",
-            "const t = JSON.parse(title) as Todo; const u: Todo = { done: true, ...t }; console.log(u);",
-        ),
-        (
-            "spread_other",
-            "title done id due tags",
-            "",
-            "interface Draft { done: boolean; title: string } const d: Draft = { title, done: false }; const t: Todo = { ...d, id: next }; console.log(t);",
-        ),
-        (
-            "spread_literal",
-            "done title id due tags",
-            "",
-            "const inner = { done: false }; const base = { ...inner, title }; const t: Todo = { ...base, id: next }; console.log(t);",
-        ),
-        (
-            "spread_maybe",
-            MADE,
-            "",
-            "declare const due: string | undefined; const t: Todo = { title, id: next, done: false, ...(due ? { due } : {}) }; console.log(t);",
-        ),
+        ("spread_same", MADE, "", "const t: Todo = { title, id: next, done: false }; const u: Todo = { ...t, done: true }; console.log(u);"),
+        ("spread_after", "done id title due tags", "", "const t = JSON.parse(title) as Todo; const u: Todo = { done: true, ...t }; console.log(u);"),
+        ("spread_other", "title done id due tags", "", "interface Draft { done: boolean; title: string } const d: Draft = { title, done: false }; const t: Todo = { ...d, id: next }; console.log(t);"),
+        ("spread_literal", "done title id due tags", "", "const inner = { done: false }; const base = { ...inner, title }; const t: Todo = { ...base, id: next }; console.log(t);"),
+        ("spread_added", DECLARED, "3 4", "const t: Todo = { id: next, title, done: false, tags: [] };\nconst u: Todo = { ...t, due: title }; console.log(u);"),
+        ("spread_added_last", MADE, "", "const t: Todo = { title, id: next, done: false, due: title }; const u: Todo = { ...t, tags: [] }; console.log(u);"),
+        ("spread_maybe", MADE, "", "declare const due: string | undefined; const t: Todo = { title, id: next, done: false, ...(due ? { due } : {}) }; console.log(t);"),
+    ];
+    // What is spread in may have been made in any order: the rest of a value,
+    // an `Omit`, a `Pick`.
+    const LETTERS: &str = "type Key = 'c' | 'b'; interface Todo { a: number; b: number; c: number; d: number } ";
+    let letters: &[(&str, &str, &str, &str)] = &[
+        ("omit", "a b c d", "", "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); console.log(add({ b: 2, c: 3 }));"),
+        ("omit_made", "a c b d", "", "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); console.log(add({ c: 3, b: 2 }));"),
+        ("omit_of_json", "a b c d", "", "declare const s: string; const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); console.log(add(JSON.parse(s)));"),
+        ("omit_unknown", "a b c d", "", "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Omit<Todo, 'a' | 'd'>; console.log(add(some));"),
+        ("omit_two_orders", "a b c d", "2 3", "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 });\nconsole.log(add({ b: 2, c: 3 }));\nconsole.log(add({ c: 3, b: 2 }));"),
+        ("omit_other_way", "a b c d", "2", "\nconst add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ d: 4, ...o, a: 1 }); declare const some: Omit<Todo, 'a' | 'd'>; console.log(add(some));"),
+        ("pick", "a b c d", "", "const add = (o: Pick<Todo, Key>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Pick<Todo, Key>; console.log(add(some));"),
+        ("record", "a b c d", "", "const add = (o: Record<'b' | 'c', number>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Record<'b' | 'c', number>; console.log(add(some));"),
+        ("required", "a b c d", "", "interface Part { c?: number; b?: number } const add = (o: Required<Part>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Required<Part>; console.log(add(some));"),
+        ("intersection", "a b c d", "", "const add = (o: { c: number } & { b: number }): Todo => ({ a: 1, ...o, d: 4 }); declare const some: { c: number } & { b: number }; console.log(add(some));"),
+        ("intersection_made", "a c b d", "", "const add = (o: { b: number } & { c: number }): Todo => ({ a: 1, ...o, d: 4 }); console.log(add({ c: 3, b: 2 }));"),
+        ("partial", "d a c b", "", "const make = (o: Partial<Todo>): Todo => ({ d: 4, a: 1, c: 3, b: 2, ...o }); console.log(make({ b: 5, c: 6 }));"),
+        ("partial_of_itself", "d a c b", "", "const t: Todo = { d: 4, a: 1, c: 3, b: 2 }; const change = (o: Partial<Todo>): Todo => ({ ...t, ...o }); console.log(change({ b: 5, a: 6 }));"),
+        ("partial_filled", "a b c d", "1 2", "const p: Partial<Todo> = {};\np.c = 3; p.b = 2; const q = p as Required<Todo>; const t: Todo = { a: 1, d: 4, ...p, b: 0, c: 0 };\nconsole.log(t, q);"),
+        ("readonly_of_itself", "a b c d", "1", "const t: Todo = { d: 4, a: 1, c: 3, b: 2 }; const copy = (o: Readonly<Todo>): Todo => ({ ...o, a: 9 }); console.log(copy(t));"),
+        ("no_literal_of_it", "a b c d", "", "interface Draft { c: number; b: number } const add = (o: Draft): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Draft; console.log(add(some));"),
+        ("rest_of_a_value", "a b c d", "", "const again = (t: Todo): Todo => { const { a, d, ...o } = t; return { a, ...o, d }; }; declare const some: Todo; console.log(again(some));"),
+        ("one_key_left", "a b d c", "", "const add = (o: Omit<Todo, 'a' | 'b' | 'd'>): Todo => ({ a: 1, b: 2, d: 4, ...o }); declare const some: Omit<Todo, 'a' | 'b' | 'd'>; console.log(add(some));"),
+        ("either_of_two", "a b c d", "1", "const add = (x: boolean): Todo => ({ a: 1, ...(x ? { b: 2, c: 3 } : { c: 3, b: 2 }), d: 4 }); console.log(add(true));"),
+        ("computed_key", "a b c d", "", "const add = (k: Key): Todo => ({ a: 1, b: 2, c: 3, [k]: 4, d: 4 }); console.log(add('b'));"),
+        ("spread_unknown", "a b c d", "1", "declare const o: object; const t = { c: 1, ...o, a: 1, b: 2, d: 3 } as Todo; console.log(t);"),
+        ("spread_unknown_last", "d c b a", "", "declare const o: object; const t: Todo = { d: 1, c: 1, b: 2, a: 3, ...o }; console.log(t);"),
+        ("spread_index", "a b c d", "1", "declare const o: Record<string, number>; const t: Todo = { ...o, b: 1, a: 1, c: 2, d: 3 }; console.log(t);"),
+        ("from_a_class", "a b c d", "1 2", "class Made implements Todo { a = 1; b = 2; c = 3; d = 4; } const t: Todo = { d: 1, c: 1, b: 2, a: 3 };\nconst u: Todo = new Made(); console.log(t, u);"),
+        ("from_json", "d c b a", "", "const t: Todo = { d: 1, c: 1, b: 2, a: 3 }; const u: Todo = JSON.parse('{}'); console.log(t, u);"),
+        ("assign_function", "a b c d", "1 2", "const t: Todo = { d: 1, c: 1, b: 2, a: 3 };\nconsole.log(Object.assign(t, { a: 1 }));"),
     ];
     let own: &[(&str, &str, &str, &str)] = &[
-        (
-            "alias",
-            "b a",
-            "",
-            "type Todo = { a: number; b: number }; const t: Todo = { b: 1, a: 2 }; console.log(t);",
-        ),
-        (
-            "generic",
-            "b a",
-            "",
-            "interface Todo<T> { a: T; b: T } const t: Todo<number> = { b: 1, a: 2 }; console.log(t);",
-        ),
-        (
-            "inherited",
-            "b a",
-            "",
-            "interface Base { a: number } interface Todo extends Base { b: number } const t: Todo = { b: 1, a: 2 }; console.log(t);",
-        ),
-        (
-            "const_of_its_name",
-            "b a",
-            "",
-            "const Todo = (a: number): Todo => ({ b: 1, a }); interface Todo { a: number; b: number } console.log(Todo(2));",
-        ),
-        (
-            "inside_itself",
-            "b a",
-            "",
-            "interface Todo { a?: Todo; b: number } const t: Todo = { b: 1, a: { b: 2 } }; console.log(t);",
-        ),
+        ("alias", "b a", "", "type Todo = { a: number; b: number }; const t: Todo = { b: 1, a: 2 }; console.log(t);"),
+        ("generic", "b a", "", "interface Todo<T> { a: T; b: T } const t: Todo<number> = { b: 1, a: 2 }; console.log(t);"),
+        ("inherited", "b a", "", "interface Base { a: number } interface Todo extends Base { b: number } const t: Todo = { b: 1, a: 2 }; console.log(t);"),
+        ("const_of_its_name", "b a", "", "const Todo = (a: number): Todo => ({ b: 1, a }); interface Todo { a: number; b: number } console.log(Todo(2));"),
+        ("inside_itself", "b a", "", "interface Todo { a?: Todo; b: number } const t: Todo = { b: 1, a: { b: 2 } }; console.log(t);"),
         // The Rust enum of a union writes that key first.
-        (
-            "tag_later",
-            "x k w",
-            "k 2",
-            "interface Todo { k: 'a'; x: number; w: number } interface Other { k: 'b'; y: number }\nconst t: Todo | Other = { x: 1, k: 'a', w: 2 }; console.log(t);",
-        ),
-        (
-            "tag_first",
-            "k w x",
-            "",
-            "interface Todo { k: 'a'; x: number; w: number } interface Other { k: 'b'; y: number } const t: Todo | Other = { k: 'a', w: 2, x: 1 }; console.log(t);",
-        ),
-        (
-            "tag_is_second_text",
-            "v x k",
-            "k 2",
-            "interface Todo { v: '1'; k: 'a'; x: number } interface Other { v: '1'; k: 'b'; y: number }\nconst t: Todo | Other = { v: '1', x: 1, k: 'a' }; console.log(t);",
-        ),
-        (
-            "no_union",
-            "x k",
-            "",
-            "interface Todo { k: 'a'; x: number } const t: Todo = { x: 1, k: 'a' }; console.log(t);",
-        ),
+        ("tag_later", "x k w", "k 2", "interface Todo { k: 'a'; x: number; w: number } interface Other { k: 'b'; y: number }\nconst t: Todo | Other = { x: 1, k: 'a', w: 2 }; console.log(t);"),
+        ("tag_first", "k w x", "", "interface Todo { k: 'a'; x: number; w: number } interface Other { k: 'b'; y: number } const t: Todo | Other = { k: 'a', w: 2, x: 1 }; console.log(t);"),
+        ("tag_is_second_text", "v x k", "k 2", "interface Todo { v: '1'; k: 'a'; x: number } interface Other { v: '1'; k: 'b'; y: number }\nconst t: Todo | Other = { v: '1', x: 1, k: 'a' }; console.log(t);"),
+        ("no_union", "x k", "", "interface Todo { k: 'a'; x: number } const t: Todo = { x: 1, k: 'a' }; console.log(t);"),
     ];
     let dir = tempfile::tempdir().unwrap();
     let all = || {
         let cases = cases.iter().map(|case| (HEAD.trim_start(), case));
-        cases.chain(own.iter().map(|case| ("", case)))
+        let letters = letters.iter().map(|case| (LETTERS, case));
+        cases
+            .chain(letters)
+            .chain(own.iter().map(|case| ("", case)))
     };
     for (head, (name, _, _, body)) in all() {
         let text = format!("{head}{body}\nexport {{}};\n");
@@ -728,17 +594,17 @@ declare const title: string; declare const next: number;
         let file = format!("{name}.ts");
         let module = program.modules.iter().find(|m| m.file == file).unwrap();
         assert_eq!(fields_of(module, "Todo").join(" "), *order, "{name}");
-        let Some((a, b)) = note.split_once(' ') else {
-            continue;
-        };
-        let why = if a.parse::<u32>().is_ok() {
-            format!(
-                "객체의 키 순서가 하나로 정해지지 않아({file}:{a}, {file}:{b}) 선언 순서로 둡니다"
-            )
-        } else {
-            format!(
-                "유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다({a}, {file}:{b})"
-            )
+        let words: Vec<&str> = note.split_whitespace().collect();
+        let why = match words[..] {
+            [] => continue,
+            [key, line] if key.parse::<u32>().is_err() => format!(
+                "유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다({key}, {file}:{line})"
+            ),
+            _ => {
+                let places: Vec<String> = words.iter().map(|n| format!("{file}:{n}")).collect();
+                let places = places.join(", ");
+                format!("객체의 키 순서가 하나로 정해지지 않아({places}) 선언 순서로 둡니다")
+            }
         };
         notes.push(format!(
             "{file}:1: Todo: {why}. JSON과 console.log에 나오는 키 순서가 원본과 다를 수 있습니다"
@@ -748,6 +614,49 @@ declare const title: string; declare const next: number;
     let mut got = program.notes.clone();
     got.sort();
     assert_eq!(got, notes);
+}
+
+/// Issue #224, one program each: a value nobody knows the literals of leaves
+/// the declared order, and so does a chain of spreads that is too long to
+/// follow. A value that is spread in twice is looked at once.
+#[test]
+fn an_order_that_no_literal_shows_is_left_as_declared() {
+    let order = |body: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("interface Todo {{ a: number; b: number; c?: number }}
+{body}
+");
+        fs::write(dir.path().join("main.ts"), text).unwrap();
+        let program = extract_ts(dir.path()).unwrap();
+        let fields = fields_of(&program.modules[0], "Todo").join(" ");
+        (fields, program.notes.len())
+    };
+    let is = |fields: &str, notes: usize| (fields.to_string(), notes);
+    let made = "const t: Todo = { b: 1, a: 2 }; console.log(t);";
+    assert_eq!(order(made), is("b a c", 0));
+    let from_any = format!("{made} declare const o: any; const u: Todo = o; console.log(u);");
+    assert_eq!(order(&from_any), is("a b c", 1));
+    let from_json = format!("{made} const u: Todo = JSON.parse('{{}}'); console.log(u);");
+    assert_eq!(order(&from_json), is("b a c", 0));
+    let parameter = "const make = <T extends object>(o: T): Todo => ({ ...o, b: 1, a: 1 });
+console.log(make({ a: 1 }));";
+    assert_eq!(order(parameter), is("a b c", 1));
+
+    let chain = |values: usize, spread: &dyn Fn(usize) -> String| {
+        let next = |i: usize| format!("const v{i} = {{ {} }};
+", spread(i - 1));
+        let rest: String = (1..values).map(next).collect();
+        let last = values - 1;
+        format!(
+            "const v0 = {{ b: 1, a: 2 }};
+{rest}const t: Todo = {{ ...v{last}, c: 1 }}; console.log(t);"
+        )
+    };
+    let once = |i: usize| format!("...v{i}");
+    assert_eq!(order(&chain(100, &once)), is("b a c", 0));
+    assert_eq!(order(&chain(101, &once)), is("a b c", 0));
+    let twice = |i: usize| format!("...v{i}, ...v{i}");
+    assert_eq!(order(&chain(60, &twice)), is("b a c", 0));
 }
 
 /// The recorded `ledger` sample makes a `Posting` in another order than

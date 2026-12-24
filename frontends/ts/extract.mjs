@@ -2584,9 +2584,9 @@ function jsonReads() {
   if (!sources.some((sf) => sf.text.includes("JSON"))) return [];
   const found = new Map();
   const converted = new Map();
-  let parses = false;
   const unknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
-  const { isLoose, isUntypedValue } = untypedValues(ts, checker, sources, isProjectFile);
+  const { isLoose, isUntypedValue, comesFromJson } = untypedValues(ts, checker, sources, isProjectFile);
+  isRead = (node) => parses && comesFromJson(node);
   const typeAt = (node) => checker.getTypeAtLocation(node);
   /** `Iterable<any>`: a library type that asks for nothing of the program. */
   const asksNothing = (type) => (type.isUnion() ? type.types.every((t) => (t.flags & ts.TypeFlags.Object) === 0 || asksNothing(t))
@@ -2636,6 +2636,8 @@ function jsonReads() {
   return [...found.values()].map(({ read, types }) => (types.some((t) => isShown(t)) ? read : { ...read, keys_unseen: true }));
 }
 
+let parses = false; // whether the program calls JSON.parse
+let isRead = () => false; // whether an expression may give a value it read, set by `jsonReads`
 let shown;
 const sourceFiles = () => files.map((file) => program.getSourceFile(path.join(root, file)));
 const keysShown = () => (shown ??= shownShapes(ts, checker, sourceFiles(), isProjectFile));
@@ -2646,7 +2648,7 @@ const keysShown = () => (shown ??= shownShapes(ts, checker, sourceFiles(), isPro
 function orderFields() {
   const seen = layouts.filter(({ type }) => keysShown()(type, false));
   if (seen.length === 0) return;
-  const inOrder = createdOrder(ts, checker, sourceFiles(), isProjectFile);
+  const inOrder = createdOrder(ts, checker, sourceFiles(), isProjectFile, isRead);
   const place = (node) => `${relOf(node.getSourceFile())}:${spanOf(node).line}`;
   const said = new Map();
   for (const { type, fields } of seen) {
@@ -2657,7 +2659,7 @@ function orderFields() {
     const tagLater = tag !== undefined && (keys ?? names)[0] !== tag;
     if (!places && !tagLater) continue;
     said.set(node, places
-      ? `객체의 키 순서가 하나로 정해지지 않아(${places.map(place).join(", ")}) 선언 순서로 둡니다`
+      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(places.map(place))].join(", ")}) 선언 순서로 둡니다`
       : `유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다(${tag}, ${place(made)})`);
   }
   for (const [node, why] of said) {
