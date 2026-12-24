@@ -2,7 +2,10 @@
 
 /// A path with its `normalize`, `dirname`, `basename`, `extname`, `parse`
 /// (`root`, `dir`, `base`, `ext`, `name`) and `isAbsolute`.
-pub const PATHS: &[(&str, &str, &str, &str, &str, [&str; 5], bool)] = &[
+pub type PathRow = (&'static str, &'static str, &'static str, &'static str, &'static str, [&'static str; 5], bool);
+
+/// Written by hand and at random.
+pub const PATHS: &[PathRow] = &[
     ("", ".", ".", "", "", ["", "", "", "", ""], false),
     ("/", "/", "/", "", "", ["/", "/", "", "", ""], true),
     ("//", "/", "/", "", "", ["/", "/", "", "", ""], true),

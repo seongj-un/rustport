@@ -36,8 +36,12 @@ const PATHS = [
   ".env", "/.env", ".env.local", "a.", "a..", "a.b.", "..a", "a.txt", "a.tar.gz", "a.txt/", "a.txt//", ".a/b", "a.b/c", "한글/파일.txt", "/자료/😀.md", " a / b ",
   ...many(200, () => word()),
 ];
-table("PATHS", "(&str, &str, &str, &str, &str, [&str; 5], bool)",
-  "A path with its `normalize`, `dirname`, `basename`, `extname`, `parse`\n/// (`root`, `dir`, `base`, `ext`, `name`) and `isAbsolute`.",
+console.log(`
+/// A path with its \`normalize\`, \`dirname\`, \`basename\`, \`extname\`, \`parse\`
+/// (\`root\`, \`dir\`, \`base\`, \`ext\`, \`name\`) and \`isAbsolute\`.
+pub type PathRow = (&'static str, &'static str, &'static str, &'static str, &'static str, [&'static str; 5], bool);`);
+table("PATHS", "PathRow",
+  "Written by hand and at random.",
   PATHS.map((p) => {
     const { root, dir, base, ext, name } = posix.parse(p);
     return `(${[p, posix.normalize(p), posix.dirname(p), posix.basename(p), posix.extname(p)].map(rs).join(", ")}, [${[root, dir, base, ext, name].map(rs).join(", ")}], ${posix.isAbsolute(p)})`;
