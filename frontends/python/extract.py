@@ -5970,7 +5970,7 @@ class SystemCalls:
         outside = {local: set() for local in meaning}
         bound = self.program.module_bindings(rel)
         for local, whats in meaning.items():
-            statements = sum(1 for node, name, _ in imports if name == local and node in tree.body)
+            statements = sum(1 for node, name, _ in imports if name == local and self.in_module_code(rel, node))
             if len(whats) > 1 or bound.get(local, 0) > statements or local in self.program.rebound_outside.get(rel, ()):
                 # Bound to something else too: which one a use reads is not
                 # known.
@@ -5990,6 +5990,14 @@ class SystemCalls:
                 shown = sorted(names)
                 shown = ", ".join(shown[:5]) + (", ..." if len(shown) > 5 else "")
                 self.program.mark_unsupported(rel, node, f"import of a standard module outside the v1 range ({shown})")
+
+    def in_module_code(self, rel, node):
+        """Whether `node` stands in no function or class: also in an `if`
+        or a `try` of the module (`if __name__ == "__main__":`)."""
+        parents = self.program.parents(rel)
+        while node is not None and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            node = parents.get(id(node))
+        return node is None
 
     def read_elsewhere(self, rel):
         """The names other files of the project take from module `rel`

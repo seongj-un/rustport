@@ -4842,6 +4842,54 @@ fn other_uses_of_os_and_time_are_marked() {
     assert_eq!(marks(), Vec::<String>::new());
 }
 
+/// An import in the main guard, an `if` or a `try` of the module binds the
+/// name once, as one at the top does: it was taken for a second binding, so
+/// every use was marked. A real second binding there still is.
+#[test]
+fn an_import_in_the_main_guard_is_one_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |text: &str| {
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let marks: Vec<String> = program
+            .unsupported
+            .iter()
+            .map(|u| format!("{} {}", u.line, u.construct))
+            .collect();
+        let calls: Vec<String> = program
+            .system_calls
+            .iter()
+            .map(|c| format!("{} {}", c.line, c.call))
+            .collect();
+        (marks, calls)
+    };
+    for (text, calls) in [
+        (
+            "if __name__ == \"__main__\":\n    import os\n    print(os.getcwd())\n",
+            &["3 os.getcwd"][..],
+        ),
+        (
+            "import os\nif __name__ == \"__main__\":\n    import os\n    print(os.path.exists('a'))\n",
+            &["4 os.path.exists"],
+        ),
+        (
+            "try:\n    from time import sleep\nexcept ImportError:\n    raise SystemExit(1)\nsleep(0)\n",
+            &["5 time.sleep"],
+        ),
+    ] {
+        let (marks, found) = read(text);
+        assert_eq!(marks, Vec::<String>::new(), "{text}");
+        assert_eq!(found, calls, "{text}");
+    }
+    let (marks, _) = read(
+        "if __name__ == \"__main__\":\n    import os\n    print(os.getcwd())\n    os = None\n",
+    );
+    assert_eq!(
+        marks,
+        ["2 import of a standard module outside the v1 range (os)"]
+    );
+}
+
 /// Issue #182: `os.makedirs` and `os.mkdir`, by any name the imports give
 /// them, are the runtime's: each call is recorded with the most bits it
 /// can give (`makedirs` makes parents with 0o777), and the skeleton tells
