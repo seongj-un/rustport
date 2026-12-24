@@ -2007,3 +2007,63 @@ fn methods_named_like_keywords_are_functions_of_one_name() {
         assert!(module.contains(want), "lacks {want:?}:\n{module}");
     }
 }
+
+/// `frontends/go/supported.go` says which names of the standard library a
+/// program may use, `src/skeleton/runtime_go` stands in for them: each name
+/// of the one is an item of the other, by the names the prompts give
+/// (`strconv.Atoi` is `go::strconv::atoi`).
+#[test]
+fn every_supported_go_name_has_its_runtime_item() {
+    // Counterparts by another name.
+    const OTHER: &[(&str, &str)] = &[
+        // An `int` is an i64 as well.
+        ("flag.Int64", "int"),
+        ("flag.Int64Var", "int_var"),
+        // The rules write `go::Value` for a type with a `String` method.
+        ("fmt.Stringer.String", "value"),
+        // On `go::os::stdin()`, as Go's own.
+        ("fmt.Scan", "fscan"),
+        ("fmt.Scanf", "fscanf"),
+        ("fmt.Scanln", "fscanln"),
+        ("math.IsNaN", "is_nan"),
+        ("math.Mod", "mod_"),
+        ("math.NaN", "nan"),
+    ];
+    let list = include_str!("../frontends/go/supported.go");
+    let list = &list[list.find("var supportedStd").unwrap()..];
+    let list = &list[..list.find("\n}\n").unwrap()];
+    let quoted = regex::Regex::new(r#""([^"]+)"(:)?"#).unwrap();
+    let (mut package, mut checked, mut missing) = ("", 0, Vec::new());
+    for line in list.lines() {
+        let line = line.split("//").next().unwrap();
+        for found in quoted.captures_iter(line) {
+            let name = found.get(1).unwrap().as_str();
+            if found.get(2).is_some() {
+                package = name;
+                continue;
+            }
+            let module = package.rsplit('/').next().unwrap();
+            let path = format!("src/go/{module}.rs");
+            let (_, text) = skeleton::RUNTIME_GO
+                .iter()
+                .find(|(p, _)| *p == path)
+                .unwrap_or_else(|| panic!("no {path}"));
+            let full = format!("{module}.{name}");
+            let last = name.rsplit('.').next().unwrap();
+            let snake = skeleton::names::snake_plain(last);
+            let other = OTHER.iter().find(|(go, _)| *go == full);
+            let snake = other.map_or(snake.as_str(), |(_, rust)| rust);
+            let item = regex::Regex::new(&format!(
+                r"\bfn (rt_)?{snake}\b|\b(struct|enum|trait|type) {last}\b|\bconst {}\b|\bpub {snake}: |\buse super::scan::\{{[^}}]*\b{snake}\b",
+                snake.to_uppercase()
+            ))
+            .unwrap();
+            checked += 1;
+            if !item.is_match(text) {
+                missing.push(full);
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+    assert!(checked > 250, "{checked}");
+}
