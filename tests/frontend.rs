@@ -890,6 +890,42 @@ function hands(n: number): Promise<number> { return f(n); }
     assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
 }
 
+/// Issue #269: a method may run where the code does not name it, so its
+/// asynchronous code is a stop and no note.
+#[test]
+fn an_asynchronous_method_is_listed_whoever_calls_it() {
+    let form = "asynchronous code outside the v1 range (async function)";
+    for (text, line) in [
+        (
+            "type Command = { run: () => void };\nclass Add {\n  async run() { await null; }\n}\nfunction go(c: Command) { c.run(); console.log(\"after\"); }\ngo(new Add());\n",
+            3,
+        ),
+        (
+            "class Shape { draw(): void {} paint() { this.draw(); } }\nclass Dot extends Shape { async draw() { await null; } }\nnew Dot().paint();\n",
+            2,
+        ),
+        (
+            "class Job { async run() { await null; } }\nfunction go(job: any) { job.run(); }\ngo(new Job());\n",
+            1,
+        ),
+        (
+            "async function save() { await null; }\nclass Box { get saved(): Promise<void> { return save(); } }\nnew Box().saved;\n",
+            1,
+        ),
+        (
+            "class Jobs {\n  *[Symbol.iterator](): Generator<() => void> { yield async () => { await null; }; }\n}\nfor (const job of new Jobs()) job();\n",
+            2,
+        ),
+    ] {
+        let program = read_main(text);
+        assert_eq!(listed(&program), [(line, form)], "{text}");
+        assert!(program.notes.is_empty(), "{:?}", program.notes);
+    }
+    let text = "class Job { run() { return 1; } }\nfunction go(job: Job) { return job.run(); }\nconsole.log(go(new Job()));\n";
+    let program = read_main(text);
+    assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
+}
+
 /// Issue #269: only the entry file does its last call last. What a file
 /// waits for nothing before is over goes on while its importer runs.
 #[test]
