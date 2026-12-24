@@ -2298,6 +2298,65 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     }
 }
 
+/// Issue #269: asynchronous TypeScript that the entry point reaches stops
+/// before any model call (an empty replay folder: a call would fail). In a
+/// function nothing calls it is a note.
+#[test]
+fn asynchronous_typescript_stops_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/main.ts"),
+        "async function twice(n: number): Promise<number> {\n  return n * 2;\n}\nexport async function unused(): Promise<number> {\n  return twice(1);\n}\ntwice(2).then((n) => console.log(n));\nconsole.log(1);\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&project)
+        .args(["--lang", "ts", "--out"])
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains(
+            "비동기 코드(async 함수, await, Promise)가 있어 모델을 부르지 않고 멈췄습니다"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("main.ts:4: async function: 비동기 코드(v1 범위 밖)이지만"),
+        "{stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let listed = report["async_outside_v1"].as_array().unwrap();
+    let starts = [
+        "main.ts:1: asynchronous code outside the v1 range (async function)",
+        "main.ts:7: asynchronous code outside the v1 range (Promise.prototype.then)",
+    ];
+    assert_eq!(listed.len(), starts.len(), "{listed:?}");
+    for (line, start) in listed.iter().zip(starts) {
+        assert!(line.as_str().unwrap().starts_with(start), "{line}");
+    }
+}
+
 /// `convert` on the Python project `files` with `args`: the exit code,
 /// stdout and the report.
 fn convert_python(

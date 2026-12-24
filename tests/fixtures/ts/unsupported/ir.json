@@ -196,13 +196,6 @@
     },
     {
       "file": "odd.ts",
-      "line": 16,
-      "column": 1,
-      "construct": "async function",
-      "excerpt": "export async function fetchIt(): Promise<number> {"
-    },
-    {
-      "file": "odd.ts",
       "line": 21,
       "column": 15,
       "construct": "constructor parameter property",
@@ -215,5 +208,8 @@
       "construct": "export list",
       "excerpt": "export { counter as count };"
     }
+  ],
+  "notes": [
+    "odd.ts:16: async function: 비동기 코드(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다"
   ]
 }

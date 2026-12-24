@@ -318,11 +318,175 @@ fn unsupported_constructs_are_listed_not_dropped() {
         "import from a package",
         "enum",
         "namespace",
-        "async function",
         "constructor parameter property",
         "export list",
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
+    }
+    assert!(program.notes[0].starts_with("odd.ts:16: async function: 비동기 코드"));
+}
+
+/// Issue #269: code that may go on after what follows it is listed where the
+/// entry point reaches it, by its form, and is a note elsewhere.
+#[test]
+fn asynchronous_code_is_listed_by_its_form() {
+    let base = "async function f(n: number): Promise<number> { if (n < 0) throw new Error(\"below\"); return n; }
+function hands(n: number): Promise<number> { return f(n); }
+";
+    for (text, want) in [
+        // Awaited, handed on, or the last thing the program does: only the
+        // functions themselves.
+        (
+            "async function main() { console.log(await f(1), await (f(2)), await hands(3)); }\nmain();\n",
+            vec![],
+        ),
+        (
+            "async function main() { console.log(await f(1).catch(() => 0)); }\nif (process.argv.length > 2) main();\nelse { void main(); }\n",
+            vec![],
+        ),
+        (
+            "f(1).catch((e: Error) => { console.error(e.message); process.exitCode = 1; });\nfunction below() {}\n",
+            vec![],
+        ),
+        (
+            "(async () => { await f(1); })().catch(console.error);\n",
+            vec![],
+        ),
+        // A `try` does not catch what is returned out of it.
+        (
+            "async function g() { try { return f(-1); } catch { return 0; } }\ng();\n",
+            vec![(3, "a promise returned out of a try")],
+        ),
+        (
+            "async function g() { try { return f(-1); } finally { console.log(1); } }\ng();\n",
+            vec![(3, "a promise returned out of a try")],
+        ),
+        (
+            "async function g() { try { return await f(-1); } catch { return f(1); } }\ng();\n",
+            vec![],
+        ),
+        (
+            "hands(1).catch(() => 0);\n",
+            vec![(3, "Promise.prototype.catch of a function that is not async")],
+        ),
+        // Something runs before it is over.
+        (
+            "f(1);\nconsole.log(2);\n",
+            vec![(3, "a call that nothing waits for")],
+        ),
+        (
+            "function g() { void f(1); }\ng();\n",
+            vec![(3, "a call that nothing waits for")],
+        ),
+        (
+            "try { f(-1); } catch { console.log(1); }\n",
+            vec![(3, "a call that nothing waits for")],
+        ),
+        (
+            "for (const n of [1, 2]) f(n);\n",
+            vec![(3, "a call that nothing waits for")],
+        ),
+        (
+            "async function g() { const p = f(1); console.log(2); return await p; }\ng();\n",
+            vec![(3, "a promise kept for later")],
+        ),
+        (
+            "f(1).catch(() => 0);\nconsole.log(2);\n",
+            vec![(3, "Promise.prototype.catch")],
+        ),
+        (
+            "f(1).then((n) => console.log(n));\n",
+            vec![(3, "Promise.prototype.then")],
+        ),
+        (
+            "async function g() { await Promise.all([f(1), f(2)]); }\ng();\n",
+            vec![(3, "Promise.all")],
+        ),
+        (
+            "async function g() { await new Promise<void>((done) => done()); }\ng();\n",
+            vec![(3, "new Promise")],
+        ),
+        (
+            "[1, 2].forEach(async (n) => { await f(n); });\n",
+            vec![(3, "a callback that gives a promise")],
+        ),
+        (
+            "console.log([1, 2].map(f).length);\n",
+            vec![(3, "a callback that gives a promise")],
+        ),
+        (
+            "export {};\nconsole.log(await f(1));\n",
+            vec![(4, "await at the top level")],
+        ),
+        (
+            "async function* g() { yield 1; }\nasync function h() { for await (const n of g()) console.log(n); }\nh();\n",
+            vec![(3, "async generator"), (4, "for await")],
+        ),
+        (
+            "import { createInterface } from \"node:readline\";\nasync function g() {\n  const lines = createInterface({ input: process.stdin });\n  for await (const line of lines) console.log(line);\n}\ng();\n",
+            vec![(6, "for await over the lines of readline")],
+        ),
+    ] {
+        let program = read_main(&format!("{base}{text}"));
+        let mut others: Vec<(u32, &str)> = program
+            .unsupported
+            .iter()
+            .filter_map(|u| {
+                let form = u.construct.strip_prefix(rustport::ir::ASYNC_OUTSIDE_V1)?;
+                Some((u.line, form.strip_prefix(" (")?.strip_suffix(')')?))
+            })
+            .collect();
+        let all = others.len();
+        others.retain(|(_, form)| *form != "async function");
+        assert!(others.len() < all, "{text}: no async function listed");
+        assert_eq!(others, want, "{text}");
+    }
+    // Nothing calls it.
+    let program = read_main(&format!(
+        "{base}export function g() {{ f(1); }}\nconsole.log(1);\n"
+    ));
+    assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
+    let lines: Vec<&str> = program
+        .notes
+        .iter()
+        .map(|n| n.split(": 비동기 코드(v1 범위 밖)").next().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "main.ts:1: async function",
+            "main.ts:3: a call that nothing waits for"
+        ]
+    );
+    // A program without any.
+    let program = read_main("const then = [1].map((n) => n + 1);\nconsole.log(then);\n");
+    assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
+}
+
+/// Issue #269: only the entry file does its last call last. What a file
+/// waits for nothing before is over goes on while its importer runs.
+#[test]
+fn only_the_entry_file_may_end_with_an_unawaited_call() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("lib.ts"),
+        "export type Row = { n: number };\nexport async function load(): Promise<number> { return 1; }\nload();\n",
+    )
+    .unwrap();
+    for (import, lines) in [
+        ("import { load } from \"./lib.ts\";", vec![("lib.ts", 3)]),
+        ("import type { Row } from \"./lib.ts\";", vec![]),
+    ] {
+        let main = format!("{import}\nconsole.log(1);\n");
+        fs::write(dir.path().join("main.ts"), main).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let listed: Vec<(&str, u32)> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.ends_with("(a call that nothing waits for)"))
+            .map(|u| (u.file.as_str(), u.line))
+            .collect();
+        assert_eq!(listed, lines, "{import}");
     }
 }
 

@@ -497,6 +497,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         files: listed(ir::FILE_OPERATION_OUTSIDE_V1),
         file_modes: listed(ir::FILE_MODE_UNKNOWN),
         local_time: not_go(ir::LOCAL_TIME_OUTSIDE_V1),
+        asynchronous: not_go(ir::ASYNC_OUTSIDE_V1),
         std_functions: not_go(ir::STD_FUNCTION_OUTSIDE_V1),
         regex: not_go(ir::REGEX_OUTSIDE_V1),
         locale: not_go(ir::LOCALE_OUTSIDE_V1),
@@ -569,6 +570,8 @@ struct Outside {
     file_modes: Vec<String>,
     /// [`ir::LOCAL_TIME_OUTSIDE_V1`] (TypeScript).
     local_time: Vec<String>,
+    /// [`ir::ASYNC_OUTSIDE_V1`] (TypeScript, issue #269).
+    asynchronous: Vec<String>,
     /// [`ir::STD_FUNCTION_OUTSIDE_V1`] (C).
     std_functions: Vec<String>,
     /// [`ir::REGEX_OUTSIDE_V1`] (Python, issue #50).
@@ -595,6 +598,7 @@ impl Outside {
         self.files.is_empty()
             && self.file_modes.is_empty()
             && self.local_time.is_empty()
+            && self.asynchronous.is_empty()
             && self.std_functions.is_empty()
             && self.regex.is_empty()
             && self.locale.is_empty()
@@ -619,6 +623,7 @@ fn stop_outside_v1(
 ) -> Result<bool, Error> {
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
+    let asynchronous = "비동기 코드(async 함수, await, Promise)가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 적힌 순서대로만 실행합니다, docs/convert.md)";
     let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(rand, scanf, time 등은 v1 범위 밖, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
@@ -631,6 +636,7 @@ fn stop_outside_v1(
         (files, &outside.files),
         (modes, &outside.file_modes),
         (time, &outside.local_time),
+        (asynchronous, &outside.asynchronous),
         (std, &outside.std_functions),
         (regex, &outside.regex),
         (locale, &outside.locale),
@@ -653,6 +659,10 @@ fn stop_outside_v1(
         "local_time_outside_v1": outside.local_time,
         "llm": { "calls": 0 },
     });
+    // Only when there are some, as below (issue #269).
+    if !outside.asynchronous.is_empty() {
+        report["async_outside_v1"] = serde_json::json!(outside.asynchronous);
+    }
     // Only C has these; the TypeScript and Python reports stay as they were.
     if !outside.std_functions.is_empty() {
         report["std_functions_outside_v1"] = serde_json::json!(outside.std_functions);
@@ -702,6 +712,7 @@ fn stop_outside_v1(
         .iter()
         .chain(&outside.file_modes)
         .chain(&outside.local_time)
+        .chain(&outside.asynchronous)
         .chain(&outside.std_functions)
         .chain(&outside.regex)
         .chain(&outside.locale)
