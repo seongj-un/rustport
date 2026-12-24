@@ -3254,6 +3254,41 @@ fn a_generic_named_tuple_is_a_list_in_json() {
     assert!(passed, "{report}");
 }
 
+/// Issue #227: `İTeam` is `I`, a combining dot and `Team` in Rust. The dot
+/// ended the name where the rules look for who names a refused type, and
+/// `Player` stayed with a type that is nowhere (E0425).
+#[test]
+fn a_refused_type_is_found_by_a_name_with_a_combining_mark() {
+    let items = vec![
+        ir_interface(
+            "\u{130}Team",
+            1,
+            vec![
+                ir_field("players", ir_array(ir_named("a.ts", "Player"))),
+                ir_field("budget", ir_kind("bigint")),
+            ],
+        ),
+        ir_interface(
+            "Player",
+            2,
+            vec![ir_field("team", ir_or_null("\u{130}Team"))],
+        ),
+        ir_interface("Card", 3, vec![ir_field("n", ir_kind("number"))]),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert!(
+        s.notes
+            .contains(&"a.ts: Player: 필드 team: 필드 budget: bigint".to_string()),
+        "{:?}",
+        s.notes
+    );
+    let code = declarations(&s);
+    assert!(
+        !code.contains("Player") && code.contains("pub struct Card {"),
+        "{code}"
+    );
+}
+
 /// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
 /// ... back to `N0`. All but the last name one that is still being read
 /// or was written, and one more round refuses them all: not a round for

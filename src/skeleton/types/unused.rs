@@ -83,7 +83,7 @@ impl<'d> Uses<'d> {
                 RTy::Param(name, _) => vec![name],
                 // Text already: every name in it.
                 RTy::Fn(args, ret) => (args.iter().chain([ret]))
-                    .flat_map(|text| text.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+                    .flat_map(|text| named_in(text, module).map(|(_, name)| name))
                     .collect(),
                 RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) | RTy::Boxed(t) => {
                     open.push((t, way));
