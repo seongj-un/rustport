@@ -36,6 +36,7 @@ use crate::ir::{
     Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1, Snippet,
     Span, Type, TypeAlias, Unsupported,
 };
+use crate::skeleton::RUNTIME_C_ON_USE;
 
 /// One `.c` file's syntax tree, cut down to what the program needs: its
 /// top-level declarations from project files (`.c` and `.h` in `src`),
@@ -203,6 +204,12 @@ struct Builder<'a> {
     table_cells: u64,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
+    /// The program calls the library's `srand` ([`SEED_SOURCES`]).
+    uses_srand: bool,
+    /// A `scanf` format has a `%s` or `%[` without a width.
+    scanf_no_width: bool,
+    /// [`Program::library_calls`].
+    library_calls: BTreeSet<String>,
     /// A note for each enum whose constants have another type before GCC 13
     /// ([`Builder::enum_members`]).
     enum_notes: BTreeSet<String>,
@@ -224,28 +231,14 @@ struct Builder<'a> {
 /// String and memory functions (`strlen`, `memcpy`, `malloc`) are not here:
 /// the model writes them with Rust's own types.
 const STD_OUTSIDE_V1: &[&str] = &[
-    "rand",
-    "srand",
     "rand_r",
     "random",
     "srandom",
     "drand48",
-    "scanf",
-    "fscanf",
-    "sscanf",
     "vscanf",
     "vfscanf",
     "vsscanf",
-    "strtoul",
-    "strtoll",
-    "strtoull",
-    "strtof",
     "strtold",
-    "strtoimax",
-    "strtoumax",
-    "atof",
-    "atol",
-    "atoll",
     "time",
     "clock",
     "difftime",
@@ -266,7 +259,6 @@ const STD_OUTSIDE_V1: &[&str] = &[
     "fgetpos",
     "fsetpos",
     "ungetc",
-    "getline",
     "getdelim",
     "gets",
     "setvbuf",
@@ -279,6 +271,99 @@ const STD_OUTSIDE_V1: &[&str] = &[
     "popen",
     "pclose",
 ];
+
+/// Functions whose result changes from run to run, besides those of
+/// [`STD_OUTSIDE_V1`]: in a program that calls `srand` they are where its
+/// seed comes from, and then `rand` gives other numbers on every run.
+const SEED_SOURCES: &[&str] = &[
+    "getpid",
+    "getppid",
+    "gettimeofday",
+    "clock_gettime",
+    "getrandom",
+    "getentropy",
+    "arc4random",
+];
+
+/// Reads a `scanf` format: whether a `%s` or `%[` in it has no width, or
+/// the first conversion the runtime's `scan` does not have (`%p`, `%ms`,
+/// `%Lf`, a `%[` without its `]`).
+fn scanf_format(fmt: &[u8]) -> Result<bool, String> {
+    let mut no_width = false;
+    let mut i = 0;
+    while i < fmt.len() {
+        i += 1;
+        if !fmt[i - 1].is_ascii() {
+            // glibc reads it by the locale.
+            return Err("a character outside ASCII in its format".to_string());
+        }
+        if fmt[i - 1] != b'%' {
+            continue;
+        }
+        let from = i;
+        let skip = |mut at: usize, bytes: &[u8]| {
+            while fmt.get(at).is_some_and(|b| bytes.contains(b)) {
+                at += 1;
+            }
+            at
+        };
+        let width = from + usize::from(fmt.get(from) == Some(&b'*'));
+        let length = skip(width, b"0123456789");
+        let at = skip(length, b"hlzjt");
+        let known = match (fmt.get(at), &fmt[length..at]) {
+            (Some(b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'n'), length) => {
+                matches!(
+                    length,
+                    b"" | b"h" | b"hh" | b"l" | b"ll" | b"z" | b"j" | b"t"
+                )
+            }
+            // `%as`, `%a[`: an allocated string in old GNU C.
+            (Some(b'a'), _) if matches!(fmt.get(at + 1), Some(b's' | b'S' | b'[')) => false,
+            (Some(b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A'), length) => {
+                matches!(length, b"" | b"l")
+            }
+            (Some(b'c' | b's' | b'[' | b'%'), length) => length.is_empty(),
+            _ => false,
+        };
+        // Past a `%[...]`: a first `]` (after `^`) is one of its bytes.
+        let end = if known && fmt[at] == b'[' {
+            let first = at + 1 + usize::from(fmt.get(at + 1) == Some(&b'^'));
+            let rest = fmt.get(first + 1..).unwrap_or_default();
+            rest.iter().position(|b| *b == b']').map(|n| first + n + 2)
+        } else {
+            known.then_some(at + 1)
+        };
+        let Some(end) = end else {
+            let letters = b"diouxXeEfFgGaAcsCSpnb[%";
+            let len = fmt[from..]
+                .iter()
+                .position(|b| letters.contains(b))
+                .map_or(fmt.len() - from, |n| {
+                    n + 1 + usize::from(fmt[from + n] == b'a')
+                });
+            return Err(format!(
+                "%{}",
+                String::from_utf8_lossy(&fmt[from..from + len])
+            ));
+        };
+        no_width |= matches!(fmt[at], b's' | b'[') && width == length && width == from;
+        i = end;
+    }
+    Ok(no_width)
+}
+
+/// Whether a declaration's code calls the function `name`.
+fn calls(node: &Value, name: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        let inner = clang::children(node);
+        if clang::kind(node) == "CallExpr" && inner.first().and_then(callee_name) == Some(name) {
+            return true;
+        }
+        stack.extend(inner);
+    }
+    false
+}
 
 /// Standard functions that take arrays, with the argument positions that
 /// are arrays: a pointer parameter passed there is a slice (Momus on
@@ -916,6 +1001,11 @@ fn has_a_typedef(decls: &[Decl], at: usize) -> bool {
 /// file of `src`; `c_files` are the files the units are of.
 pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[String]) -> Program {
     let decls = project_decls(units);
+    let project_functions: BTreeSet<String> = decls
+        .iter()
+        .filter(|d| clang::kind(d.node) == "FunctionDecl")
+        .filter_map(|d| clang::name(d.node).map(str::to_string))
+        .collect();
     let mut b = Builder {
         sources,
         c_files,
@@ -941,11 +1031,11 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         unsupported: Vec::new(),
         uses_qsort: false,
         enum_notes: BTreeSet::new(),
-        project_functions: decls
-            .iter()
-            .filter(|d| clang::kind(d.node) == "FunctionDecl")
-            .filter_map(|d| clang::name(d.node).map(str::to_string))
-            .collect(),
+        uses_srand: !project_functions.contains("srand")
+            && decls.iter().any(|d| calls(d.node, "srand")),
+        scanf_no_width: false,
+        library_calls: BTreeSet::new(),
+        project_functions,
         indexed: BTreeSet::new(),
         deref_only: BTreeSet::new(),
         null_checked: BTreeSet::new(),
@@ -1106,6 +1196,12 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
                 .to_string(),
         );
     }
+    if b.scanf_no_width {
+        notes.push(
+            "scanf 계열의 %s나 %[에 폭이 없습니다: 배열보다 긴 값은 C에서 정의되지 않은 동작이고, 변환한 프로그램은 그때 멈춥니다(docs/convert-c.md)"
+                .to_string(),
+        );
+    }
     notes.extend(b.enum_notes);
     for file in cut {
         notes.push(format!(
@@ -1122,6 +1218,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         notes,
         entry,
         regex_helper_calls: Vec::new(),
+        library_calls: b.library_calls.into_iter().collect(),
         regex_patterns: Vec::new(),
         float_sums: Vec::new(),
         copy_changes: Vec::new(),
@@ -1881,6 +1978,14 @@ impl Builder<'_> {
             "CallExpr" => {
                 let inner = clang::children(node);
                 if let Some(callee) = inner.first().and_then(callee_name) {
+                    let library = !self.project_functions.contains(callee);
+                    if library
+                        && RUNTIME_C_ON_USE
+                            .iter()
+                            .any(|(_, functions)| functions.contains(&callee))
+                    {
+                        self.library_calls.insert(callee.to_string());
+                    }
                     match callee {
                         "remove" | "rename" | "tmpfile" | "tmpnam" | "freopen" => self.mark(
                             file,
@@ -1907,8 +2012,28 @@ impl Builder<'_> {
                             ),
                         },
                         "qsort" => self.uses_qsort = true,
-                        name if STD_OUTSIDE_V1.contains(&name)
-                            && !self.project_functions.contains(name) =>
+                        "scanf" | "fscanf" | "sscanf" if library => {
+                            let at = if callee == "scanf" { 1 } else { 2 };
+                            let format = inner.get(at).and_then(string_literal);
+                            let why = match format.as_deref().map(scanf_format) {
+                                Some(Ok(no_width)) => {
+                                    self.scanf_no_width |= no_width;
+                                    None
+                                }
+                                Some(Err(conversion)) => Some(conversion),
+                                None => Some("a format that is not a literal".to_string()),
+                            };
+                            if let Some(why) = why {
+                                self.mark(
+                                    file,
+                                    node,
+                                    format!("{STD_FUNCTION_OUTSIDE_V1} ({callee} with {why})"),
+                                );
+                            }
+                        }
+                        name if library
+                            && (STD_OUTSIDE_V1.contains(&name)
+                                || (self.uses_srand && SEED_SOURCES.contains(&name))) =>
                         {
                             self.mark(
                                 file,

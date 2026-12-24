@@ -455,7 +455,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     // No runtime function does these, and model code may not use std::fs:
     // every function with one would fail after its calls. Local time is
     // the same for the runtime's UTC-only `Date`, and a standard C function
-    // the runtime lacks (`rand`) for C.
+    // the runtime lacks (`time`) for C.
     let listed = |prefix: &str| -> Vec<String> {
         input
             .program
@@ -608,7 +608,7 @@ impl Outside {
 /// Stops before any model call: the program changes files in a way v1
 /// cannot convert (`unlinkSync`, `Path.unlink`, `remove`), uses local time
 /// where the entry point reaches it (`getFullYear`, `new Date()`), calls
-/// a standard C function the runtime does not have (`rand`, `scanf`), or
+/// a standard C function the runtime does not have (`time`, `fseek`), or
 /// has another kind of [`Outside`].
 /// Writes a report with the calls and returns `false` (the conversion is
 /// not complete).
@@ -619,7 +619,7 @@ fn stop_outside_v1(
 ) -> Result<bool, Error> {
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
-    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(rand, scanf, time 등은 v1 범위 밖, docs/convert-c.md)";
+    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, fseek 등은 v1 범위 밖, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
