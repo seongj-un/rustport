@@ -86,13 +86,18 @@ const options = {
   skipLibCheck: true,
 };
 
-// Only the source folder and the compiler's library folder are visible.
+// The types of the Node APIs the runtime has (issue #159). Nothing else of
+// Node is known: the program's own `@types/node` need not be installed.
+const nodeTypes = path.join(import.meta.dirname, "node.d.ts");
+
+// Only the source folder, the compiler's library folder and `nodeTypes` are
+// visible.
 const libDir = path.dirname(ts.getDefaultLibFilePath(options));
 const inside = (p, dir) => {
   const rel = path.relative(dir, path.resolve(p));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 };
-const visible = (p) => inside(p, root) || inside(p, libDir);
+const visible = (p) => inside(p, root) || inside(p, libDir) || path.resolve(p) === nodeTypes;
 const host = ts.createCompilerHost(options, true);
 const baseHost = { ...host };
 host.fileExists = (p) => visible(p) && baseHost.fileExists(p);
@@ -103,7 +108,16 @@ host.realpath = (p) => p;
 const getSourceFile = host.getSourceFile;
 host.getSourceFile = (p, ...rest) => (visible(p) ? getSourceFile(p, ...rest) : undefined);
 
-const program = ts.createProgram(files.map((f) => path.join(root, f)), options, host);
+const projectFiles = files.map((f) => path.join(root, f));
+// After the project's files: what they declare themselves goes first.
+let program = ts.createProgram([...projectFiles, nodeTypes], options, host);
+// The project brings declarations of Node of its own (`@types/node` in the
+// source folder), which would stand beside these.
+const DECLARES_NODE = /\bdeclare\s+(module\s+["'](node:)?(fs|process)["']|(var|let|const)\s+process\b)/;
+if (program.getSourceFiles().some((f) => f.isDeclarationFile && !inside(f.fileName, libDir) && f.fileName !== nodeTypes
+  && DECLARES_NODE.test(f.text))) {
+  program = ts.createProgram(projectFiles, options, host);
+}
 const checker = program.getTypeChecker();
 
 const syntax = program.getSyntacticDiagnostics();
@@ -121,6 +135,7 @@ function relOf(sourceFile) {
 
 const isProjectFile = (sf) => sf !== undefined && !sf.isDeclarationFile && inside(sf.fileName, root);
 const isLibFile = (sf) => sf !== undefined && inside(sf.fileName, libDir);
+const isNodeFile = (sf) => sf !== undefined && sf.fileName === nodeTypes;
 
 function spanOf(node) {
   const sf = node.getSourceFile();
@@ -280,6 +295,11 @@ function convertObject(type, depth, next) {
       return { kind: "named", name: symbol.name, file: relOf(decl.getSourceFile()), args: deeper(2, () => own.map(next)) };
     }
     if (ts.isClassDeclaration(decl)) return onlyNamed(type);
+  }
+  // `process`, `fs`, `process.stdout.write` as a value: only what they give
+  // has a type.
+  if (decl && isNodeFile(decl.getSourceFile())) {
+    return symbol.name === "Argv" ? { kind: "array", element: { kind: "string" } } : { kind: "any" };
   }
   if (decl && isLibFile(decl.getSourceFile())) {
     switch (symbol.name) {
@@ -1354,7 +1374,7 @@ function onlyGivesValue(call) {
   if ((call.arguments ?? []).some((a) => ts.isPropertyAccessExpression(a) && isGlobalName(a.expression, "console"))) return false;
   const made = checker.getResolvedSignature(call)?.declaration;
   if (made === undefined) return false;
-  if (isLibFile(made.getSourceFile())) {
+  if (isLibFile(made.getSourceFile()) || (isNodeFile(made.getSourceFile()) && made.name.text === "slice")) {
     return !(ts.isPropertyAccessExpression(callee) && callee.name.text === "random" && isGlobalName(callee.expression, "Math"));
   }
   return callsLocalName(callee);
@@ -1845,6 +1865,9 @@ function scanUnit(body, params, unit) {
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
           changed(value(node.expression.expression));
+          // `process.argv.shift()`
+          const root = rootName(node.expression.expression);
+          if (root !== undefined && isNodeFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
         }
         // `Object.assign(target, ...)` changes its first argument.
         if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
@@ -3053,7 +3076,7 @@ function topLevelPattern(statement, decl, module, topLevel) {
 }
 
 /** Whether the name `el` takes a function out of a runtime object: a
- * module of Node's (whose types the frontend does not have) or a global. */
+ * module of Node's (`any`, but for what `node.d.ts` declares) or a global. */
 function namesRuntimeFunction(from, el) {
   from = bare(from);
   if (!ts.isIdentifier(from)) return false;

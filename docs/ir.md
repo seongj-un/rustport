@@ -63,6 +63,7 @@
 속성의 타입은 소스에 적힌 대로 읽어 별칭의 이름을 지킵니다(TypeScript). 제네릭의 인자나 매핑된 타입이 그 타입을 바꾼 자리(`Box<number>`의 `v: T`)는 검사기가 준 타입을 읽습니다.
 
 - 기본: `number`, `string`, `boolean`, `bigint`, `void`, `undefined`, `null`, `unknown`, `any`, `never`
+  - TypeScript에서 Node API가 주는 값은 런타임에 있는 것(`frontends/ts/node.d.ts`에 선언한 것)만 타입이 있고, 나머지는 `any`입니다(issue #159).
 - `literal` (`value`: 문자열, 숫자, 불리언)
 - `array` (`element`), `tuple` (`elements`), `map` (`key`, `value`), `set` (`element`), `record` (`key`, `value`. `Record<K, V>`와, 인덱스 시그니처 하나만 있는 타입)
 - `union` (`types`), `intersection` (`types`)

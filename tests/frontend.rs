@@ -1571,6 +1571,158 @@ fn first_values_of_lets_and_patterns_reach_the_functions_they_call() {
     assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
 }
 
+/// Issue #159: what `process` and `node:fs` give has the type the runtime
+/// gives it. The rest of Node, and `process` and `fs` as values, stay
+/// unknown, and what the project declares itself goes first.
+#[test]
+fn values_from_node_have_the_types_the_runtime_gives_them() {
+    let program = read_main(
+        r#"import * as fs from "node:fs";
+import def, { appendFileSync, existsSync, readFileSync, statSync } from "fs";
+import { argv as given } from "node:process";
+const args = process.argv.slice(2);
+const [, , first] = given;
+const lines = readFileSync(0, "utf8").split("\n");
+const text = fs.readFileSync("a", { encoding: "utf-8" });
+const there = def.existsSync("a");
+const bytes = readFileSync("a");
+const named: string = "utf8";
+const dynamic = readFileSync("a", named);
+const size = statSync("a").size;
+const home = process.env.HOME;
+const own = process;
+const out = process.stdout.write;
+const path = process.argv[2];
+const sure = process.argv[2]!;
+const command = args[0];
+const next = process.argv.shift();
+const add = (line: string) => appendFileSync("log", line);
+const stop = () => process.exit(1);
+const say = (line: string) => process.stdout.write(line);
+export { existsSync };
+"#,
+    );
+    let types: Vec<(String, String)> = constants(&program)
+        .into_iter()
+        .map(|(name, ty, ..)| (name, shown(&ty)))
+        .collect();
+    let any = "any";
+    assert_eq!(
+        types,
+        owned(&[
+            ("args", "string[]"),
+            ("first", "undefined | string"),
+            ("lines", "string[]"),
+            ("text", "string"),
+            ("there", "boolean"),
+            ("bytes", any),
+            ("named", "string"),
+            ("dynamic", any),
+            ("size", any),
+            ("home", any),
+            ("own", any),
+            ("out", any),
+            // Past the end of the arguments; the checker says `string`.
+            ("path", "undefined | string"),
+            ("sure", "string"),
+            ("command", "undefined | string"),
+            ("next", "undefined | string"),
+        ])
+    );
+    // Reading a file and taking an argument away depend on when they run.
+    let in_order: Vec<String> = constants(&program)
+        .into_iter()
+        .filter(|(.., in_order)| *in_order)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(
+        in_order,
+        ["lines", "text", "there", "bytes", "dynamic", "size", "next"]
+    );
+    let returns: Vec<String> = ["add", "stop", "say"]
+        .iter()
+        .map(|name| shown(&function_of(&program, name).returns))
+        .collect();
+    assert_eq!(returns, ["void", "never", "boolean"]);
+}
+
+/// Issue #159: declarations the project brings go before the frontend's:
+/// its own `process`, and `@types/node` where it is in the source folder.
+#[test]
+fn node_declarations_of_the_project_go_first() {
+    let program = read_main(
+        r#"declare const process: { argv: number[] };
+interface RustportNode { mine: string }
+const args = process.argv.slice(2);
+const x: RustportNode = { mine: "a" };
+"#,
+    );
+    // The `process` of the project is a constant too.
+    let all = constants(&program);
+    let args = all.iter().find(|(name, ..)| name == "args");
+    assert_eq!(
+        args.map(|(_, ty, ..)| shown(ty)).as_deref(),
+        Some("number[]")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let types = dir.path().join("node_modules/@types/node");
+    fs::create_dir_all(&types).unwrap();
+    fs::write(
+        types.join("package.json"),
+        r#"{"name": "@types/node", "types": "index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        types.join("index.d.ts"),
+        r#"declare namespace NodeJS { interface Process { argv: string[]; uptime(): number } }
+declare var process: NodeJS.Process;
+declare module "node:process" { export = process; }
+declare module "node:fs" { export function readFileSync(p: any, o?: any): number; }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.ts"),
+        r#"/// <reference types="node" />
+import { readFileSync } from "node:fs";
+import p from "node:process";
+const up = process.uptime();
+const read = readFileSync("a", "utf8");
+const args = p.argv;
+"#,
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let types: Vec<(String, String)> = constants(&program)
+        .into_iter()
+        .map(|(name, ty, ..)| (name, shown(&ty)))
+        .collect();
+    assert_eq!(
+        types,
+        owned(&[("up", "number"), ("read", "number"), ("args", "string[]")])
+    );
+
+    // A declaration file about something else changes nothing.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("globals.d.ts"),
+        "declare const VERSION: string;\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.ts"),
+        "/// <reference path=\"globals.d.ts\" />\nconst args = process.argv.slice(2);\nconst version = VERSION;\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let types: Vec<(String, String)> = constants(&program)
+        .into_iter()
+        .map(|(name, ty, ..)| (name, shown(&ty)))
+        .collect();
+    assert_eq!(types, owned(&[("args", "string[]"), ("version", "string")]));
+}
+
 /// Review of PR #215: a pattern on the left of an assignment changes what
 /// its targets are members of, as `xs[0] = 1` does: swapped elements,
 /// nested targets, defaults and the rest, and the variable of a loop.
