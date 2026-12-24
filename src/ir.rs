@@ -60,6 +60,12 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// C: the standard functions the program calls whose runtime functions
+    /// the prompts describe only to programs that call them (`sscanf`,
+    /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
+    /// #184).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_calls: Vec<String>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -957,7 +963,7 @@ pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
-/// outside the v1 runtime (rand)`, issue #28): `convert` stops before any
+/// outside the v1 runtime (time)`, issue #28): `convert` stops before any
 /// model call, as for files, instead of leaving the model to invent it. A
 /// project function of the same name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";

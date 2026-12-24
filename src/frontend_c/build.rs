@@ -36,6 +36,8 @@ use crate::ir::{
     Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1, Snippet,
     Span, Type, TypeAlias, Unsupported,
 };
+use crate::skeleton::RUNTIME_C_ON_USE;
+use crate::text::cut;
 
 /// One `.c` file's syntax tree, cut down to what the program needs: its
 /// top-level declarations from project files (`.c` and `.h` in `src`),
@@ -97,6 +99,10 @@ const HEADERS_OUTSIDE_V1: &[(&str, &str)] = &[
 /// Longest excerpt of a source line.
 const EXCERPT_CHARS: usize = 120;
 
+/// Most bytes of a reason, which may have a text of the program in it (a
+/// `scanf` format, an `fopen` mode): the report has one for each call.
+const REASON_BYTES: usize = 300;
+
 /// A top-level declaration of a project file.
 struct Decl<'a> {
     file: String,
@@ -120,8 +126,9 @@ struct Place {
     kind: Kind,
     /// A header declares it: the files that include the header see it.
     header: bool,
-    /// Defined there, not only named (`struct entry;`).
-    complete: bool,
+    /// The file that defines it; `None` when it is only named there
+    /// (`struct entry;`).
+    defined: Option<String>,
 }
 
 /// The tags or typedefs of the program by name. Two files may each declare
@@ -136,25 +143,18 @@ impl Places {
         match places.iter_mut().find(|p| p.module == place.module) {
             Some(known) => {
                 known.header |= place.header;
-                known.complete |= place.complete;
+                known.defined = known.defined.take().or(place.defined);
             }
             None => places.push(place),
         }
     }
 
-    /// What `name` is in the files of `module`: its own definition, else
-    /// one in a header, else any.
-    fn seen_from(&self, name: &str, module: &str) -> Option<&Place> {
-        let places = self.0.get(name)?;
-        places
-            .iter()
-            .min_by_key(|p| (!p.complete, p.module != module, !p.header))
-    }
-
     /// The definition of `name` in `module` itself.
     fn own(&self, name: &str, module: &str) -> Option<&Place> {
         let places = self.0.get(name)?;
-        places.iter().find(|p| p.complete && p.module == module)
+        places
+            .iter()
+            .find(|p| p.defined.is_some() && p.module == module)
     }
 
     /// Whether other files see the definition of `name` in `module`: a
@@ -163,7 +163,7 @@ impl Places {
         let places = self.0.get(name).into_iter().flatten();
         places
             .filter(|p| p.header)
-            .any(|p| p.module == module || !p.complete)
+            .any(|p| p.module == module || p.defined.is_none())
     }
 }
 
@@ -173,6 +173,8 @@ struct Builder<'a> {
     /// The module whose declarations are being read: names are looked up
     /// from there.
     module: String,
+    /// The `.c` files clang read each project file with.
+    readers: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// By tag; also by the typedef that names a struct without a tag.
     structs: Places,
     enums: Places,
@@ -186,6 +188,9 @@ struct Builder<'a> {
     /// The integer type C keeps each enum in, by its name in clang's types
     /// (`enum level`, or its typedef), as the enums before give it.
     enum_types: BTreeMap<String, Option<IntType>>,
+    /// The width of each field of the structs that have bit fields, by module
+    /// and item: `None` for any other field.
+    bit_fields: BTreeMap<(String, String), Vec<Option<BitField>>>,
     /// The integer type of the last enum without a name, for the variable
     /// or field declared with it (`enum { ON, OFF } lamp;`).
     unnamed_enum_type: &'static str,
@@ -203,6 +208,12 @@ struct Builder<'a> {
     table_cells: u64,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
+    /// The program calls the library's `srand` ([`SEED_SOURCES`]).
+    uses_srand: bool,
+    /// A `scanf` format has a `%s` or `%[` without a width.
+    scanf_no_width: bool,
+    /// [`Program::library_calls`].
+    library_calls: BTreeSet<String>,
     /// A note for each enum whose constants have another type before GCC 13
     /// ([`Builder::enum_members`]).
     enum_notes: BTreeSet<String>,
@@ -224,28 +235,14 @@ struct Builder<'a> {
 /// String and memory functions (`strlen`, `memcpy`, `malloc`) are not here:
 /// the model writes them with Rust's own types.
 const STD_OUTSIDE_V1: &[&str] = &[
-    "rand",
-    "srand",
     "rand_r",
     "random",
     "srandom",
     "drand48",
-    "scanf",
-    "fscanf",
-    "sscanf",
     "vscanf",
     "vfscanf",
     "vsscanf",
-    "strtoul",
-    "strtoll",
-    "strtoull",
-    "strtof",
     "strtold",
-    "strtoimax",
-    "strtoumax",
-    "atof",
-    "atol",
-    "atoll",
     "time",
     "clock",
     "difftime",
@@ -266,7 +263,6 @@ const STD_OUTSIDE_V1: &[&str] = &[
     "fgetpos",
     "fsetpos",
     "ungetc",
-    "getline",
     "getdelim",
     "gets",
     "setvbuf",
@@ -279,6 +275,99 @@ const STD_OUTSIDE_V1: &[&str] = &[
     "popen",
     "pclose",
 ];
+
+/// Functions whose result changes from run to run, besides those of
+/// [`STD_OUTSIDE_V1`]: in a program that calls `srand` they are where its
+/// seed comes from, and then `rand` gives other numbers on every run.
+const SEED_SOURCES: &[&str] = &[
+    "getpid",
+    "getppid",
+    "gettimeofday",
+    "clock_gettime",
+    "getrandom",
+    "getentropy",
+    "arc4random",
+];
+
+/// Reads a `scanf` format: whether a `%s` or `%[` in it has no width, or
+/// the first conversion the runtime's `scan` does not have (`%p`, `%ms`,
+/// `%Lf`, a `%[` without its `]`).
+fn scanf_format(fmt: &[u8]) -> Result<bool, String> {
+    let mut no_width = false;
+    let mut i = 0;
+    while i < fmt.len() {
+        i += 1;
+        if !fmt[i - 1].is_ascii() {
+            // glibc reads it by the locale.
+            return Err("a character outside ASCII in its format".to_string());
+        }
+        if fmt[i - 1] != b'%' {
+            continue;
+        }
+        let from = i;
+        let skip = |mut at: usize, bytes: &[u8]| {
+            while fmt.get(at).is_some_and(|b| bytes.contains(b)) {
+                at += 1;
+            }
+            at
+        };
+        let width = from + usize::from(fmt.get(from) == Some(&b'*'));
+        let length = skip(width, b"0123456789");
+        let at = skip(length, b"hlzjt");
+        let known = match (fmt.get(at), &fmt[length..at]) {
+            (Some(b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'n'), length) => {
+                matches!(
+                    length,
+                    b"" | b"h" | b"hh" | b"l" | b"ll" | b"z" | b"j" | b"t"
+                )
+            }
+            // `%as`, `%a[`: an allocated string in old GNU C.
+            (Some(b'a'), _) if matches!(fmt.get(at + 1), Some(b's' | b'S' | b'[')) => false,
+            (Some(b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A'), length) => {
+                matches!(length, b"" | b"l")
+            }
+            (Some(b'c' | b's' | b'[' | b'%'), length) => length.is_empty(),
+            _ => false,
+        };
+        // Past a `%[...]`: a first `]` (after `^`) is one of its bytes.
+        let end = if known && fmt[at] == b'[' {
+            let first = at + 1 + usize::from(fmt.get(at + 1) == Some(&b'^'));
+            let rest = fmt.get(first + 1..).unwrap_or_default();
+            rest.iter().position(|b| *b == b']').map(|n| first + n + 2)
+        } else {
+            known.then_some(at + 1)
+        };
+        let Some(end) = end else {
+            let letters = b"diouxXeEfFgGaAcsCSpnb[%";
+            let len = fmt[from..]
+                .iter()
+                .position(|b| letters.contains(b))
+                .map_or(fmt.len() - from, |n| {
+                    n + 1 + usize::from(fmt[from + n] == b'a')
+                });
+            return Err(format!(
+                "%{}",
+                String::from_utf8_lossy(&fmt[from..from + len])
+            ));
+        };
+        no_width |= matches!(fmt[at], b's' | b'[') && width == length && width == from;
+        i = end;
+    }
+    Ok(no_width)
+}
+
+/// Whether a declaration's code calls the function `name`.
+fn calls(node: &Value, name: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        let inner = clang::children(node);
+        if clang::kind(node) == "CallExpr" && inner.first().and_then(callee_name) == Some(name) {
+            return true;
+        }
+        stack.extend(inner);
+    }
+    false
+}
 
 /// Standard functions that take arrays, with the argument positions that
 /// are arrays: a pointer parameter passed there is a slice (Momus on
@@ -862,6 +951,32 @@ fn project_includes(
     (found, false)
 }
 
+/// The declarations with their C name, and whether they are typedefs, behind
+/// each type item, by module and item.
+type TypesByItem<'a> = BTreeMap<(&'a str, &'a str), Vec<(&'a Places, &'a str, bool)>>;
+
+/// Files named in the reason for a type with several definitions.
+const MAX_NAMED_FILES: usize = 3;
+
+/// A type C calls `text` that is no item, or one of several: then with the
+/// files that define one each, for the reason the model gets.
+fn undecided(text: &str, places: &[&Place]) -> Type {
+    let mut files: Vec<&str> = places.iter().filter_map(|p| p.defined.as_deref()).collect();
+    let more = if files.len() > MAX_NAMED_FILES {
+        " 등"
+    } else {
+        ""
+    };
+    files.truncate(MAX_NAMED_FILES);
+    Type::Other {
+        text: if files.is_empty() {
+            text.to_string()
+        } else {
+            format!("{text}(정의가 {}{more}에 따로 있음)", files.join(", "))
+        },
+    }
+}
+
 /// The module a file's declarations go to.
 pub fn module_of(file: &str, c_files: &[String]) -> String {
     if let Some(stem) = file.strip_suffix(".h") {
@@ -916,15 +1031,28 @@ fn has_a_typedef(decls: &[Decl], at: usize) -> bool {
 /// file of `src`; `c_files` are the files the units are of.
 pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[String]) -> Program {
     let decls = project_decls(units);
+    let mut readers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for unit in units {
+        for file in unit.decls.iter().map(|(file, _)| file).chain([&unit.file]) {
+            readers.entry(file).or_default().insert(&unit.file);
+        }
+    }
+    let project_functions: BTreeSet<String> = decls
+        .iter()
+        .filter(|d| clang::kind(d.node) == "FunctionDecl")
+        .filter_map(|d| clang::name(d.node).map(str::to_string))
+        .collect();
     let mut b = Builder {
         sources,
         c_files,
         module: String::new(),
+        readers,
         structs: Places::default(),
         enums: Places::default(),
         typedefs: Places::default(),
         enum_values: BTreeMap::new(),
         enum_types: BTreeMap::new(),
+        bit_fields: BTreeMap::new(),
         unnamed_enum_type: "int",
         combined: combined_enums(units),
         changed: changed_globals(units),
@@ -941,11 +1069,11 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         unsupported: Vec::new(),
         uses_qsort: false,
         enum_notes: BTreeSet::new(),
-        project_functions: decls
-            .iter()
-            .filter(|d| clang::kind(d.node) == "FunctionDecl")
-            .filter_map(|d| clang::name(d.node).map(str::to_string))
-            .collect(),
+        uses_srand: !project_functions.contains("srand")
+            && decls.iter().any(|d| calls(d.node, "srand")),
+        scanf_no_width: false,
+        library_calls: BTreeSet::new(),
+        project_functions,
         indexed: BTreeSet::new(),
         deref_only: BTreeSet::new(),
         null_checked: BTreeSet::new(),
@@ -1042,6 +1170,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             (file.clone(), names)
         })
         .collect();
+    let types = b.types_by_item();
     let mut cut = Vec::new();
     for (file, list) in items {
         let (includes, was_cut) = project_includes(&read, &file, c_files, sources);
@@ -1064,6 +1193,9 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
                     .map(|names| {
                         names
                             .iter()
+                            .filter(|(name, type_only)| {
+                                !type_only || b.means_item(&types, &file, &target, name)
+                            })
                             .map(|(name, type_only)| ImportedName {
                                 name: name.clone(),
                                 alias: name.clone(),
@@ -1102,7 +1234,13 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
     let mut notes = Vec::new();
     if b.uses_qsort {
         notes.push(
-            "qsort를 씁니다: glibc 2.37부터 안정 정렬이 아니므로, 같은 값끼리의 순서에 출력이 기대는 코드는 v1 범위 밖입니다(docs/convert-c.md)"
+            "qsort를 씁니다: glibc의 qsort는 같은 값끼리 원래 순서를 지키고 변환한 정렬(sort_by)도 같습니다. 정렬용 임시 버퍼를 얻지 못할 만큼 메모리가 모자라거나, 비교 함수가 출력하거나 입력을 읽으면 결과가 다를 수 있습니다(docs/convert-c.md)"
+                .to_string(),
+        );
+    }
+    if b.scanf_no_width {
+        notes.push(
+            "scanf 계열의 %s나 %[에 폭이 없습니다: 배열보다 긴 값은 C에서 정의되지 않은 동작이고, 변환한 프로그램은 그때 멈춥니다(docs/convert-c.md)"
                 .to_string(),
         );
     }
@@ -1122,6 +1260,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         notes,
         entry,
         regex_helper_calls: Vec::new(),
+        library_calls: b.library_calls.into_iter().collect(),
         regex_patterns: Vec::new(),
         float_sums: Vec::new(),
         copy_changes: Vec::new(),
@@ -1213,7 +1352,7 @@ impl Builder<'_> {
                 item,
                 kind,
                 header: decl.file.ends_with(".h"),
-                complete,
+                defined: complete.then(|| decl.file.clone()),
             };
             // A tag that is also an ordinary name of the module.
             let tagged = |tag: &str, suffix: &str| {
@@ -1735,6 +1874,7 @@ impl Builder<'_> {
     /// `tag`: the name [`Builder::structs`] has it under.
     fn struct_item(&mut self, file: &str, node: &Value, name: &str, tag: &str) -> Item {
         let mut fields = Vec::new();
+        let mut widths = Vec::new();
         for field in clang::children(node) {
             if clang::kind(field) == "EnumDecl" {
                 // The type of the field after it (`enum { NUM, OP } kind;`).
@@ -1743,11 +1883,8 @@ impl Builder<'_> {
             if clang::kind(field) != "FieldDecl" {
                 continue;
             }
-            if field
-                .get("isBitfield")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            let is_bit_field = field.get("isBitfield").and_then(Value::as_bool) == Some(true);
+            if is_bit_field {
                 self.mark(file, field, "bitfield".into());
             }
             let text = clang::qual_type(field).map(|(q, _)| q).unwrap_or("");
@@ -1761,12 +1898,29 @@ impl Builder<'_> {
                 self.mark(file, field, "anonymous struct member".into());
                 continue;
             };
+            let ty = self.ty_text(text);
+            widths.push(is_bit_field.then(|| {
+                BitField {
+                    bits: clang::children(field)
+                        .iter()
+                        .find_map(|width| self.enum_value(width))
+                        .and_then(|(bits, ty)| ty.and(u8::try_from(bits).ok())),
+                    signed: match ty {
+                        Type::Boolean => Some(false),
+                        _ => int_type(field).map(|(_, signed)| signed),
+                    },
+                }
+            }));
             fields.push(Field {
                 name: field_name.to_string(),
-                ty: self.ty_text(text),
+                ty,
                 optional: false,
                 readonly: parsed.as_ref().is_some_and(CType::is_const),
             });
+        }
+        if widths.iter().any(Option::is_some) {
+            self.bit_fields
+                .insert((self.module.clone(), name.to_string()), widths);
         }
         Item::Interface(Interface {
             name: name.to_string(),
@@ -1791,11 +1945,9 @@ impl Builder<'_> {
         match t {
             CType::Base { name, .. } => match name {
                 Base::Builtin(b) => builtin_type(b),
-                Base::Struct(tag) => match self.structs.seen_from(tag, &self.module) {
-                    Some(place) => named(place),
-                    None => Type::Other {
-                        text: format!("struct {tag}"),
-                    },
+                Base::Struct(tag) => match self.seen_from(&self.structs, tag, &self.module)[..] {
+                    [place] => named(place),
+                    ref places => undecided(&format!("struct {tag}"), places),
                 },
                 Base::Union(tag) => Type::Other {
                     text: format!("union {tag}"),
@@ -1803,16 +1955,14 @@ impl Builder<'_> {
                 // clang calls an unnamed enum by its typedef (`enum
                 // status`) where another typedef names it again.
                 Base::Enum(tag) => {
-                    let by_typedef = || {
-                        self.typedefs
-                            .seen_from(tag, &self.module)
-                            .filter(|p| p.kind == Kind::Enum)
-                    };
-                    match self.enums.seen_from(tag, &self.module).or_else(by_typedef) {
-                        Some(place) => named(place),
-                        None => Type::Other {
-                            text: format!("enum {tag}"),
-                        },
+                    let mut places = self.seen_from(&self.enums, tag, &self.module);
+                    if places.is_empty() {
+                        places = self.seen_from(&self.typedefs, tag, &self.module);
+                        places.retain(|p| p.kind == Kind::Enum);
+                    }
+                    match places[..] {
+                        [place] => named(place),
+                        ref places => undecided(&format!("enum {tag}"), places),
                     }
                 }
                 Base::Typedef(n) => self.typedef_type(n),
@@ -1863,14 +2013,83 @@ impl Builder<'_> {
         if name == "bool" {
             return Type::Boolean;
         }
-        let Some(place) = self.typedefs.seen_from(name, &self.module) else {
+        // Two headers may name one type twice (`typedef struct node node;`):
+        // where a file reads both, C has them the same.
+        let typedefs = self.seen_from(&self.typedefs, name, &self.module);
+        let Some(place) = typedefs.first() else {
             return Type::Other { text: name.into() };
         };
-        // A typedef of a struct is the struct, wherever it is defined.
-        match self.structs.seen_from(name, &self.module) {
-            Some(tag) if place.kind == Kind::Struct => named(tag),
-            _ => named(place),
+        if place.kind != Kind::Struct {
+            return named(place);
         }
+        // A typedef of a struct is the struct, wherever it is defined.
+        match self.seen_from(&self.structs, name, &self.module)[..] {
+            [] => named(place),
+            [tag] => named(tag),
+            ref places => undecided(name, places),
+        }
+    }
+
+    /// What `name` is in the files of `module`: its own definition, else
+    /// the one it reads (a header's), else any of the program, as a header
+    /// that only names a type (`struct node;`) leaves open. More than one
+    /// when two files have such a definition each.
+    fn seen_from<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
+        let Some(places) = places.0.get(name) else {
+            return Vec::new();
+        };
+        let defined: Vec<&Place> = places.iter().filter(|p| p.defined.is_some()).collect();
+        if let Some(own) = defined.iter().find(|p| p.module == module) {
+            return vec![*own];
+        }
+        let with = |file: &str| self.readers.get(file);
+        let read_with = |p: &Place| {
+            let theirs = p.defined.as_deref().and_then(with);
+            theirs
+                .zip(with(module))
+                .is_some_and(|(theirs, own)| !theirs.is_disjoint(own))
+        };
+        let read: Vec<&Place> = defined.iter().copied().filter(|p| read_with(p)).collect();
+        if !read.is_empty() {
+            read
+        } else if !defined.is_empty() {
+            defined
+        } else {
+            places.iter().take(1).collect()
+        }
+    }
+
+    /// The C names behind each type item, by module and item. A typedef of
+    /// a struct goes by the struct.
+    fn types_by_item(&self) -> TypesByItem<'_> {
+        let mut out = TypesByItem::new();
+        for (places, typedefs) in [
+            (&self.structs, false),
+            (&self.enums, false),
+            (&self.typedefs, true),
+        ] {
+            for (name, declared) in &places.0 {
+                for p in declared {
+                    if !(typedefs && p.kind == Kind::Struct) {
+                        let key = (p.module.as_str(), p.item.as_str());
+                        out.entry(key).or_default().push((places, name, typedefs));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the type item `name` of the module `target` is what the
+    /// files of `module` mean by its C name. They may have a type of their
+    /// own under it, or read it from a third file, and two of a name cannot
+    /// be imported.
+    fn means_item(&self, types: &TypesByItem, module: &str, target: &str, name: &str) -> bool {
+        let behind = types.get(&(target, name)).into_iter().flatten();
+        behind.into_iter().all(|(places, c_name, typedefs)| {
+            let seen = self.seen_from(places, c_name, module);
+            (*typedefs || seen.len() == 1) && seen.first().is_some_and(|p| p.module == target)
+        })
     }
 
     /// Calls in a function body that v1 does not convert, and the facts
@@ -1881,6 +2100,14 @@ impl Builder<'_> {
             "CallExpr" => {
                 let inner = clang::children(node);
                 if let Some(callee) = inner.first().and_then(callee_name) {
+                    let library = !self.project_functions.contains(callee);
+                    if library
+                        && RUNTIME_C_ON_USE
+                            .iter()
+                            .any(|(_, functions)| functions.contains(&callee))
+                    {
+                        self.library_calls.insert(callee.to_string());
+                    }
                     match callee {
                         "remove" | "rename" | "tmpfile" | "tmpnam" | "freopen" => self.mark(
                             file,
@@ -1907,8 +2134,28 @@ impl Builder<'_> {
                             ),
                         },
                         "qsort" => self.uses_qsort = true,
-                        name if STD_OUTSIDE_V1.contains(&name)
-                            && !self.project_functions.contains(name) =>
+                        "scanf" | "fscanf" | "sscanf" if library => {
+                            let at = if callee == "scanf" { 1 } else { 2 };
+                            let format = inner.get(at).and_then(string_literal);
+                            let why = match format.as_deref().map(scanf_format) {
+                                Some(Ok(no_width)) => {
+                                    self.scanf_no_width |= no_width;
+                                    None
+                                }
+                                Some(Err(conversion)) => Some(conversion),
+                                None => Some("a format that is not a literal".to_string()),
+                            };
+                            if let Some(why) = why {
+                                self.mark(
+                                    file,
+                                    node,
+                                    format!("{STD_FUNCTION_OUTSIDE_V1} ({callee} with {why})"),
+                                );
+                            }
+                        }
+                        name if library
+                            && (STD_OUTSIDE_V1.contains(&name)
+                                || (self.uses_srand && SEED_SOURCES.contains(&name))) =>
                         {
                             self.mark(
                                 file,
@@ -1970,7 +2217,7 @@ impl Builder<'_> {
             file: file.to_string(),
             line,
             column,
-            construct,
+            construct: cut(&construct, REASON_BYTES),
             excerpt: excerpt.trim().chars().take(EXCERPT_CHARS).collect(),
         };
         if !self.unsupported.contains(&entry) {
@@ -2305,6 +2552,36 @@ const INT: IntType = (32, true);
 /// `_Bool`, which C computes with as an `int`.
 const BOOL: IntType = (8, false);
 
+/// A bit field (`unsigned mode : 3;`).
+#[derive(Debug, Clone, Copy)]
+struct BitField {
+    bits: Option<u8>,
+    /// Of its integer type; `None` for an enum's.
+    signed: Option<bool>,
+}
+
+impl BitField {
+    /// `value` as the field keeps it: its low bits (`9` in three bits is 1,
+    /// `1` in a signed one is -1). `None` when that is not known.
+    fn kept(self, value: Value) -> Option<Value> {
+        let Some(number) = value
+            .as_i64()
+            .map(i128::from)
+            .or(value.as_u64().map(i128::from))
+        else {
+            // Left out: zero.
+            return value.is_null().then_some(value);
+        };
+        let bits = self.bits.filter(|bits| (1..=64).contains(bits))?;
+        match self.signed {
+            Some(signed) => int_value(wrapped(number, (bits, signed))),
+            // An enum's sign is the compiler's choice: a value that is the
+            // same with both.
+            None => (0..1 << (bits - 1)).contains(&number).then_some(value),
+        }
+    }
+}
+
 /// A number the program's own literals give.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Number {
@@ -2391,11 +2668,21 @@ impl Builder<'_> {
     fn initial_value(&self, node: &Value) -> Option<Value> {
         match clang::kind(node) {
             "ImplicitValueInitExpr" => Some(Value::Null),
-            "InitListExpr" => list_elements(node)?
-                .iter()
-                .map(|element| self.initial_value(element))
-                .collect::<Option<Vec<Value>>>()
-                .map(Value::Array),
+            "InitListExpr" => {
+                let widths = self.widths_in(node).unwrap_or_default();
+                list_elements(node)?
+                    .iter()
+                    .enumerate()
+                    .map(|(at, element)| {
+                        let value = self.initial_value(element)?;
+                        match widths.get(at) {
+                            Some(Some(field)) => field.kept(value),
+                            _ => Some(value),
+                        }
+                    })
+                    .collect::<Option<Vec<Value>>>()
+                    .map(Value::Array)
+            }
             "StringLiteral" => {
                 let bytes = c_string(node.get("value")?.as_str()?)?;
                 String::from_utf8(bytes).ok().map(Value::String)
@@ -2412,6 +2699,19 @@ impl Builder<'_> {
                 }
                 Number::Float(value) => serde_json::Number::from_f64(value).map(Value::Number),
             },
+        }
+    }
+
+    /// The widths of the fields a list gives values to, of a struct with bit
+    /// fields.
+    fn widths_in(&self, list: &Value) -> Option<&[Option<BitField>]> {
+        if self.bit_fields.is_empty() {
+            return None;
+        }
+        let (written, plain) = clang::qual_type(list)?;
+        match self.ty_text(plain.unwrap_or(written)) {
+            Type::Named { name, file, .. } => self.bit_fields.get(&(file, name)).map(Vec::as_slice),
+            _ => None,
         }
     }
 
