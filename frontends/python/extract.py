@@ -4396,6 +4396,30 @@ class Analyzer:
             return sorted(caught & {"IndexError"})
         return sorted(caught)
 
+    def item_errors(self, call):
+        """What `xs.remove(x)`, `xs.index(x)` and `xs.pop()` of a list, set,
+        dict or str can raise (issue #253). The first two always count: a
+        body without a `Result` would leave the missing value out without a
+        word. `pop` counts as `receiver[i]` does (`lookup_errors`)."""
+        func = call.func
+        if not isinstance(func, ast.Attribute) or self.scope.dotted(func):
+            return []
+        ty = self.type_of(func.value)
+        kind = ty.get("kind") if ty else None
+        given = len(call.args) + len(call.keywords)
+        if func.attr == "remove" and given == 1:
+            return {None: ["KeyError", "ValueError"], "array": ["ValueError"], "set": ["KeyError"]}.get(kind, [])
+        if func.attr in ("index", "rindex") and given:
+            return ["ValueError"] if kind in (None, "array", "tuple", "string") else []
+        if func.attr == "pop" and given < 2:
+            caught = self.program.caught_names() & LOOKUP_ERRORS
+            if kind == "set" or kind in ("map", "counter", "default_dict") and given:
+                return sorted(caught & {"KeyError"})
+            if kind == "array":
+                return sorted(caught & {"IndexError"})
+            return sorted(caught) if kind is None else []
+        return []
+
     @property
     def aliases_exc(self):
         return getattr(self, "_aliases_exc", {})
@@ -4450,6 +4474,9 @@ class Analyzer:
         if raised:
             label = ast.unparse(func)
             unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
+        raised = self.item_errors(node)
+        if raised:
+            unit.sites.append((raised, f".{func.attr}() raises {', '.join(raised)} (line {line})", handlers))
         if isinstance(func, ast.Attribute):
             if func.attr in RAISING_METHODS:
                 unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
