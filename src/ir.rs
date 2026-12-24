@@ -48,7 +48,8 @@ pub struct Program {
     pub notes: Vec<String>,
     /// Python: the file the program starts from (its `main_guard` runs),
     /// set by `convert` from the sample's `[original] run` (or the only
-    /// module with a `main_guard`); the frontend leaves it out. C and Go:
+    /// module with a `main_guard`); the frontend leaves it out. TypeScript:
+    /// the file `run` gives `node`, set the same way. C and Go:
     /// the file that defines `main` (Go: of the root `package main`), set
     /// by the frontend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,7 +209,8 @@ impl Item {
 pub struct EnumDecl {
     pub name: String,
     pub exported: bool,
-    /// `Enum`, `IntEnum` or `StrEnum`.
+    /// `Enum`, `IntEnum` or `StrEnum`; for C `int`, or `flags` when the
+    /// program combines the values as bits (`READ | WRITE`).
     pub base: String,
     /// Members in source order.
     pub members: Vec<EnumMember>,
@@ -525,11 +527,15 @@ pub struct Const {
     pub ty: Type,
     /// The value when the initializer is a plain literal (string, number,
     /// boolean, or a template without substitutions), in its evaluated form.
+    /// C: also a table of string literals, an array with an entry for each
+    /// element: the text, or `null` for `NULL` (issue #160).
     pub literal: Option<serde_json::Value>,
     /// Some code changes the value in place (assigns into it, calls a
     /// changing method on it, or passes it where a function changes its
     /// parameter), also through another name that refers into it. Such a
-    /// constant is shared state in Rust (`docs/convert.md`).
+    /// constant is shared state in Rust (`docs/convert.md`). C: a variable
+    /// not declared `const`, unless it is a table of string literals the
+    /// program only reads.
     #[serde(default)]
     pub mutated: bool,
     pub snippet: Snippet,

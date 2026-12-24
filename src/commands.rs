@@ -104,6 +104,17 @@ fn is_own_reference(sample_dir: &Path, krate: &Path) -> bool {
 /// installation, the sample `src/`, and the built binary's folder. The
 /// Python type observer runs the same way and also reads its own folder
 /// (`extra_read`).
+/// The script `[original] run` hands its interpreter, with `{src}` at
+/// `src`: the first word below `{src}/`. `None` when `run` starts what the
+/// build made: a source file it is given then is an argument.
+pub(crate) fn run_script(run: &[String], src: &Path) -> Option<PathBuf> {
+    if run.first().is_some_and(|word| word == "{bin}") {
+        return None;
+    }
+    let script = run.iter().find_map(|word| word.strip_prefix("{src}/"))?;
+    Some(src.join(script))
+}
+
 pub(crate) fn original_jail(
     isolation: Isolation,
     argv: &[OsString],
@@ -160,7 +171,8 @@ pub fn build_original(
     let Some(build) = &sample.build else {
         let argv = sample::expand(&sample.run, &src, None);
         return Ok(Original {
-            jail: original_jail(isolation, &argv, &src, None, None),
+            jail: original_jail(isolation, &argv, &src, None, None)
+                .script(run_script(&sample.run, &src)),
             argv,
             _build: None,
         });
@@ -213,8 +225,14 @@ pub fn build_original(
         .with_log(tail_lines(&log, BUILD_LOG_LINES)));
     }
     let argv = sample::expand(&sample.run, &src, Some(&bin));
+    let mut jail = original_jail(isolation, &argv, &src, Some(&bin_dir), None)
+        .script(run_script(&sample.run, &src));
+    // An interpreter or another tool that `run` starts keeps its own name.
+    if sample.run.first().is_some_and(|word| word == "{bin}") {
+        jail = jail.named(&sample.name);
+    }
     Ok(Original {
-        jail: original_jail(isolation, &argv, &src, Some(&bin_dir), None),
+        jail,
         argv,
         _build: Some(dir),
     })
@@ -228,6 +246,15 @@ pub struct RustBinary {
     _copy: TempDir,
     _target: Option<TempDir>,
     _lock: Option<File>,
+}
+
+impl RustBinary {
+    /// Its cases run with `name` as `argv[0]`, as the original's do
+    /// ([`Jail::named`]).
+    pub fn named(mut self, name: &str) -> RustBinary {
+        self.jail = self.jail.named(name);
+        self
+    }
 }
 
 fn check_crate_dir(dir: &Path) -> Result<(), Error> {
@@ -1234,10 +1261,12 @@ pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
         &sample.rust_bin,
         isolation,
     );
-    let rust = built.map_err(|failure| {
-        failure.error.print();
-        failure.reason
-    });
+    let rust = built
+        .map(|binary| binary.named(&sample.name))
+        .map_err(|failure| {
+            failure.error.print();
+            failure.reason
+        });
     let mut reports = Vec::with_capacity(sample.cases.len());
     for case in &sample.cases {
         let report = compare_case(case, &original, rust.as_ref().map_err(|r| *r));

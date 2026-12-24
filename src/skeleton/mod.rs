@@ -240,6 +240,9 @@ pub struct Skeleton {
     /// (`argparse`'s `prog`), and the modules Python loads for it in load
     /// order. `None` for TypeScript.
     python: Option<PythonEntry>,
+    /// TypeScript: the name of the file `node` is given, when it is not
+    /// `main.ts`, for `process.argv[1]`.
+    script: Option<String>,
     /// C: the module with `main`. `None` for TypeScript and Python.
     c: Option<CEntry>,
     /// Go: the module of `package main` and the `init` functions.
@@ -556,6 +559,10 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         notes: one_line_each(builder.notes),
         thrown,
         impl_generics: builder.impl_generics,
+        script: match &program.entry {
+            Some(entry) if python.is_none() => Some(file_name(entry)).filter(|f| f != "main.ts"),
+            _ => None,
+        },
         python,
         c: None,
         go: None,
@@ -639,6 +646,11 @@ fn rule_initializer_py(ty: &RTy, init: Option<&str>) -> Option<String> {
         (RTy::Str, Some(_)) => rule_initializer(ty, init),
         _ => None,
     }
+}
+
+/// `main.py` of `app/main.py`.
+fn file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
 /// Files `entry` loads, directly or not, in the order Python runs their
@@ -1692,10 +1704,7 @@ impl Gen<'_> {
             })
             .filter_map(|f| self.modules_by_file.get(f).cloned())
             .collect();
-        let script = entry
-            .as_deref()
-            .map(|e| e.rsplit('/').next().unwrap_or(e).to_string())
-            .unwrap_or_default();
+        let script = entry.as_deref().map(file_name).unwrap_or_default();
         let module = entry
             .filter(|e| {
                 self.program
@@ -2044,6 +2053,9 @@ impl Skeleton {
             mode_caps::show(self.mode_caps.file),
             mode_caps::show(self.mode_caps.folder)
         );
+        if let Some(script) = &self.script {
+            let _ = writeln!(code, "    js::set_script({script:?});");
+        }
         for module in self.modules.iter().filter(|m| m.has_init) {
             let _ = writeln!(code, "    {}::module_init();", module.name);
         }

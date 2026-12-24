@@ -516,12 +516,36 @@ fn decimal_from_fixed(text: &str) -> Decimal {
     }
 }
 
+/// The shortest digits that read back as `v`. When two such forms are
+/// equally near, Go takes the even last digit and Rust the larger one:
+/// 992800745259014.25 ends in `.2`, not `.3` (issue #196).
 fn shortest(v: f64, bit_size: u32) -> Decimal {
-    if bit_size == 32 {
+    let near = if bit_size == 32 {
         decimal_from_exp(&format!("{:e}", v as f32))
     } else {
         decimal_from_exp(&format!("{v:e}"))
+    };
+    let v = if bit_size == 32 { v as f32 as f64 } else { v };
+    // A float with p binary places has exactly p decimals, the last one a
+    // 5. So it lies halfway when p is one more than the decimals of `near`.
+    let places = near.digits.len() as i64 - near.dp + 1;
+    if (1..64).contains(&places) && (v * (1_u64 << places) as f64) % 2.0 == 1.0 {
+        let mut even = significant(v, near.digits.len() + 1, 64);
+        even.digits.pop();
+        let digits = String::from_utf8_lossy(&even.digits);
+        let written = format!("0.{digits}e{}", even.dp);
+        // Below a power of two the smaller form can read back as another
+        // number (2^-24).
+        let reads_back = if bit_size == 32 {
+            written.parse() == Ok(v as f32)
+        } else {
+            written.parse() == Ok(v)
+        };
+        if digits.ends_with(['0', '2', '4', '6', '8']) && reads_back {
+            return even;
+        }
     }
+    near
 }
 
 /// `n` significant digits, correctly rounded.

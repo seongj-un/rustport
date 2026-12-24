@@ -99,7 +99,11 @@ def table(name, ty, rows):
 
 # ---- float repr
 FLOATS = [1.0, 1e16, 1e-5, 0.1, 1e15, 123456789012345678.0, 1.5e300, -0.0, 2.5e-7,
-          0.0001, 1 / 3, 2.675, 100.0, -1234.5, 5e-324, 1.7976931348623157e308]
+          0.0001, 1 / 3, 2.675, 100.0, -1234.5, 5e-324, 1.7976931348623157e308,
+          # Two shortest forms are equally near (issue #196), 2**-24 with only
+          # one that reads back; the last two are not halfway.
+          992800745259014.25, -992800745259014.25, 992800745259014.75, 100000000000000.125,
+          100000000000000.375, 2.0**-25, 2.0**-24, 2.0**-23, 2.0**-44]
 table("FLOAT_REPR", "(f64, &str)", [f"({f64(x)}, {rs(repr(x))})" for x in FLOATS])
 
 # ---- format specs

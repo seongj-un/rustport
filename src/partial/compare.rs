@@ -829,7 +829,8 @@ fn run_case(
     let hooked = |dir: &Path, linked: Option<&Path>| {
         let argv = sample::expand(&sample.run, dir, None);
         hooks_argv(&argv, dir, "run", &record, "-").map(|full| {
-            let jail = commands::original_jail(isolation, &full, dir, linked, Some(hooks_dir));
+            let jail = commands::original_jail(isolation, &full, dir, linked, Some(hooks_dir))
+                .script(commands::run_script(&sample.run, dir));
             (full, jail)
         })
     };
