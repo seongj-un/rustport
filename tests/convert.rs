@@ -3071,6 +3071,142 @@ fn python_conversion_input_and_prompts_leave_out_the_reference_crate() {
     }
 }
 
+/// The stdout and the report of `convert --replay <replay>` on `project`,
+/// with its exit code.
+fn replayed(project: &Path, replay: &Path) -> (Option<i32>, String, serde_json::Value) {
+    let out = project.with_extension("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(project)
+        .args(["--model", "scripted", "--replay"])
+        .arg(replay)
+        .arg("--out")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(shared_target("convert-shout"))
+        .output()
+        .unwrap();
+    let report = fs::read_to_string(out.join("rustport-report.json"))
+        .unwrap_or_else(|e| panic!("{e}: {}{}", stdout_text(&run), stderr_text(&run)));
+    (
+        run.status.code(),
+        stdout_text(&run),
+        serde_json::from_str(&report).unwrap(),
+    )
+}
+
+/// Issue #271: a real conversion shows what the rules could not map before
+/// it asks the model, and its last line counts the notes, also when every
+/// case passes. Without a note nothing is added.
+#[test]
+fn a_conversion_shows_its_notes_before_the_model_and_counts_them_at_the_end() {
+    let _serial = serial();
+    let source =
+        fs::read_to_string(repo().join("tests/fixtures/convert/shout/src/main.ts")).unwrap();
+    let odd = "interface Table { [key: string]: number; total: number }\n";
+    for noted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("shout");
+        copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+        let text = format!("{}{source}", if noted { odd } else { "" });
+        fs::write(project.join("src/main.ts"), text).unwrap();
+        // The answers of a scripted model, recorded for the real command.
+        let options = ConvertOptions {
+            project: project.clone(),
+            out: dir.path().join("recorded"),
+            lang: None,
+            model: "scripted".into(),
+            record_llm: None,
+            replay: None,
+            target_dir: Some(shared_target("convert-shout")),
+            skeleton_only: false,
+        };
+        let isolation = convert::isolation().unwrap();
+        let input = convert::read_input(&project, None).unwrap();
+        convert::prepare_out(&options.out).unwrap();
+        let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+        let fill = format!("```rust\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+        let recordings = dir.path().join("rec");
+        assert!(
+            rustport::verify::run_with(
+                &input,
+                &skeleton,
+                &options,
+                isolation,
+                &Scripted::new(&[&fill]),
+                Some(rustport::llm::ReplayBackend::new(&recordings)),
+                rustport::fill::DEFAULT_LIMITS,
+            )
+            .unwrap()
+        );
+
+        let (code, stdout, report) = replayed(&project, &recordings);
+        assert_eq!(code, Some(0), "{stdout}");
+        assert!(stdout.contains("케이스: 2/2 통과\n"), "{stdout}");
+        let notes: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  참고  "))
+            .collect();
+        assert_eq!(serde_json::json!(notes), report["notes"], "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        let path = project.with_extension("out").join("rustport-report.json");
+        let done = format!("변환 완료: {}", path.display());
+        if noted {
+            let note = "main.ts:1: 지원하지 않는 구문(interface member other than a property): [key: string]: number;";
+            assert_eq!(notes, [note], "{stdout}");
+            let filled = stdout.find("  채움  ").unwrap();
+            assert!(stdout.find(note).unwrap() < filled, "{stdout}");
+            assert_eq!(
+                last,
+                format!("{done} (참고 1개는 이 보고서의 notes에 있습니다)")
+            );
+        } else {
+            assert_eq!(notes, Vec::<&str>::new(), "{stdout}");
+            assert_eq!(last, done);
+        }
+    }
+}
+
+/// Issue #271: the real conversion shows at most 100 notes, as
+/// `--skeleton-only` does, and says how many are left; a conversion that
+/// stops counts them too.
+#[test]
+fn a_conversion_shows_a_hundred_notes_and_the_number_of_the_rest() {
+    let _serial = serial();
+    let source =
+        fs::read_to_string(repo().join("tests/fixtures/convert/shout/src/main.ts")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty-replay");
+    fs::create_dir_all(&empty).unwrap();
+    for (count, rest) in [
+        (100, None),
+        (101, Some("이 밖의 1개는 보고서의 notes에 있습니다")),
+    ] {
+        let project = dir.path().join(format!("p{count}"));
+        copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+        let odd: String = (0..count)
+            .map(|i| format!("interface T{i} {{ [key: string]: number; total: number }}\n"))
+            .collect();
+        fs::write(project.join("src/main.ts"), format!("{odd}{source}")).unwrap();
+        let (code, stdout, report) = replayed(&project, &empty);
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+        assert_eq!(report["notes"].as_array().unwrap().len(), count);
+        let shown: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  참고  "))
+            .collect();
+        assert_eq!(shown.len(), 100 + usize::from(rest.is_some()), "{stdout}");
+        assert_eq!(shown.get(100).copied(), rest, "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        assert!(last.starts_with("변환 미완료: "), "{last}");
+        assert!(
+            last.ends_with(&format!(" (참고 {count}개는 이 보고서의 notes에 있습니다)")),
+            "{last}"
+        );
+    }
+}
+
 /// issue #35 (Momus on PR #34): a C project whose struct with a pointer
 /// field lives in a header with no `.c` of its name. The loop asks for the
 /// type in the header's own prompt, before the modules that include the
