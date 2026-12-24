@@ -5383,7 +5383,7 @@ fn a_constant_next_to_an_alias_of_itself_has_a_name_of_its_own() {
     let files = &s.render_alone().files;
     assert!(files["src/b.rs"].contains("pub const N2: f64 = 5.0;"));
     assert!(
-        files["src/third.rs"].contains("use crate::b::N2;"),
+        files["src/third.rs"].contains("use crate::b::{N2};"),
         "{}",
         files["src/third.rs"]
     );
