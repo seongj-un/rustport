@@ -192,7 +192,7 @@ fn tuple(parts: impl Iterator<Item = String>) -> String {
     }
 }
 
-fn arrow(ret: &str) -> String {
+pub(super) fn arrow(ret: &str) -> String {
     if ret == "()" {
         String::new()
     } else {

@@ -778,6 +778,17 @@ fn describe(slot: &Slot, words: &Words) -> String {
             " It returns the values the top-level destructuring gives the names {}, as a tuple in that order, defaults applied and None where the original has undefined. src/main.rs or the first read runs it once; code reads each name through the function of that name the rules wrote.",
             slot.ts_name
         ),
+        // One that a call makes (issue #239): an alias of a function type is
+        // read as a value.
+        SlotKind::Constant
+            if slot.name.starts_with("init_value_of_")
+                && slot.signature.as_ref().is_some_and(|s| s.contains("() -> Rc<dyn Fn(")) =>
+        {
+            format!(
+                " It makes the function the {lang} constant `{}` holds: src/main.rs runs it once, at its place among the top-level statements, and what the function keeps between its calls (a cache, a counter) lives in the value it returns; code calls the function of that name the rules wrote.",
+                slot.ts_name
+            )
+        }
         SlotKind::Constant if slot.name.starts_with("init_value_of_") => format!(
             " It returns the value of the {lang} constant `{}`: src/main.rs runs it once, at its place among the top-level statements, and the function the rules wrote for that constant keeps it; code reads the constant through that function.",
             slot.ts_name

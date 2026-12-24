@@ -855,6 +855,31 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(order.contains(expect), "{expect}\n{order}");
     }
+    // A function made by a call that prints, or that keeps something
+    // between its calls, is made once (issue #239).
+    let out = dir.path().join("made-functions/src");
+    let main = fs::read_to_string(out.join("main.rs")).unwrap();
+    assert!(
+        main.contains("    counter::shared();\n    main_ts::SAY_CELL.with(|_| ());\n    main_ts::module_init();\n    main_ts::FIB_CELL.with(|_| ());\n    main_ts::next();\n    main_ts::ticks();\n    main_ts::CHECK_CELL.with(|_| ());\n    main_ts::module_init_2();\n"),
+        "{main}"
+    );
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "pub static FIB_CELL: Rc<dyn Fn(f64) -> f64> = init_value_of_fib();",
+        "pub fn fib(n: f64) -> f64 {\n    FIB_CELL.with(|made| made.clone())(n)\n}",
+        "pub fn init_value_of_fib() -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn say(text: &str) {\n    SAY_CELL.with(|made| made.clone())(text)\n}",
+        // One that throws, with a name Rust reserves.
+        "pub fn check(r#type: &str, sizes: &[f64]) -> Result<String, Exception> {\n    CHECK_CELL.with(|made| made.clone())(r#type, sizes)\n}",
+        // Through an alias of its type it is a value.
+        "pub fn next() -> crate::counter::Step {\n    NEXT_CELL.with(|cell| cell.get_or_init(init_value_of_next).clone())\n}",
+        "pub fn ticks() -> Clock {\n    TICKS_CELL.with(",
+        // Nothing is kept here: the function as ever.
+        "pub fn add_two(n: f64) -> f64 {\n    todo!()\n}",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("ADD_TWO"), "{main}");
     // A type parameter no field uses has a field of its own, which the
     // constructors the rules write set.
     let code = fs::read_to_string(dir.path().join("unused-params/src/main_ts.rs")).unwrap();

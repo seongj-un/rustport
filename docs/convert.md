@@ -155,7 +155,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 ### 함수 자리
 
 - 함수, 메서드, 생성자, 리터럴이 아닌 상수, 모듈의 최상위 문장이 각각 자리 하나입니다.
-- 문자열, 숫자, 불리언 리터럴 상수는 `pub const`입니다. 그 밖의 상수는 값을 돌려주는 함수(`COMMANDS`는 `commands()`)이고, 읽힐 때마다 다시 계산됩니다. 함수를 담은 상수(`const isCommand = oneOf(...)`)는 그 함수 자체입니다.
+- 문자열, 숫자, 불리언 리터럴 상수는 `pub const`입니다. 그 밖의 상수는 값을 돌려주는 함수(`COMMANDS`는 `commands()`)이고, 읽힐 때마다 다시 계산됩니다. 함수를 담은 상수(`const isCommand = oneOf(...)`)는 그 함수 자체입니다. 한 번만 만들어야 하는 함수는 아래에서 설명하는 셀에 둡니다.
 - 모듈 최상위의 `let`·`var`와 구조 분해도 상수와 같은 길로 옮깁니다(issue #155).
   - `let`과 `var`: 파일 안 어디서도 다시 대입하지 않으면 `const`와 같습니다(`let indent = "  "`은 `pub const INDENT`). 다시 대입하면(`=`, `+=`, `++`, `[a, b] = ..`, `for (x of ..)`) 아래의 바뀌는 상수와 같은 스레드 로컬 상태입니다. 처음 값이 리터럴이고 Rust 타입이 `String`, `f64`, `bool`이면 그 함수의 본문은 규칙이 씁니다. 처음 값이 없으면(`let path: string;`) 대입하기 전의 `undefined`를 담도록 `Option<String>`입니다.
   - 구조 분해(`const [first = "x", second] = process.argv.slice(2)`, `const { dist, prev } = dijkstra(..)`): 묶은 이름마다 함수가 하나씩 있습니다. 기본값, 나머지(`...rest`), 중첩한 패턴, 이름 바꾸기도 같습니다. 초기값은 한 번만 계산해야 하므로, 모델은 이름 전부를 튜플로 돌려주는 함수 `init_values_of_first_second()` 하나를 쓰고, 규칙이 그 튜플을 셀에 두고 이름별 함수(`first()`, `second()`)를 씁니다.
@@ -172,6 +172,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - 언제 계산하느냐에 따라 달라지는 처음 값은 원본과 같은 자리에서 한 번만 계산합니다(issue #155, 중간 표현의 `in_order`).
   - 대상: 처음 값(부르는 프로젝트 함수까지 따라감)이 프로그램이 바꾸는 변수를 읽거나, 던질 수 있거나, 언어 자체의 함수가 아닌 것(`console.log`, `readFileSync`, `process.cwd()`)이나 `Math.random`을 부를 때입니다. 예: `const lines = readFileSync(0, "utf8").split("\n")`, `const start = counter`. `const`, `let`, 구조 분해가 모두 같습니다. 코드에 이름이 없는 함수(매개변수나 지역 이름이 담은 것 `const h = table[name]; h()`, 값으로 넘긴 것 `xs.map(printer.print)`)를 부르면서 제자리에서 계산하는 상수를 읽는 처음 값도 같습니다. 그 함수는 상수가 담고 있고, 출력하는 함수를 담은 상수는 제자리에서 계산하기 때문입니다. 그 밖의 처음 값은 언제 계산해도 같으므로 앞에서처럼 읽을 때 계산합니다.
   - 값은 셀(`LINES_CELL`)에 두고 규칙이 쓴 `lines()`가 돌려줍니다. 모델은 값을 만드는 `init_value_of_lines()`를 씁니다. 바뀌는 상수는 `LINES_STATE`에 둡니다.
+  - 호출이 만든 함수가 부를 때마다 이어지는 것을 담고 있어도 같은 자리에서 한 번만 만듭니다(issue #239). 캐시를 담은 `const fib = memoize(..)`, 변수를 담은 `const next = counter()`, 그런 함수를 필드나 배열, 맵에 담은 `const ticks = clock()`이 그렇습니다. 타입을 `Record<string, F>`나 `Readonly<Api>`로 적은 상수와 `Object.freeze(..)`가 준 값도 같습니다. 전에는 읽거나 부를 때마다 새로 만들어서 캐시가 비고 숫자가 처음부터 시작했습니다.
+    - 대상: 만드는 코드(부르는 프로젝트 함수까지 따라감) 안의 나중에 불릴 함수가 바깥 지역 변수에 대입하거나, 거기서 만든 객체를 쓰거나, 매개변수로 받은 객체를 바꿀 때입니다. 만든 객체를 읽기만 해도 대상이 되지만, 한 번 만든 것을 계속 쓰므로 결과는 같습니다. `const addTwo = twice((n) => n + 1)`처럼 담은 것이 없는 함수는 전과 같습니다.
+    - 함수 타입인 상수는 규칙이 `fib(n)`을 쓰고 그 안에서 `FIB_CELL`의 함수를 부릅니다. 모델은 함수를 만드는 `init_value_of_fib()`를 씁니다. 타입에 별칭이 있으면(`const next: Step`) 다른 값처럼 `next()`가 함수를 돌려줍니다.
   - `src/main.rs`가 소스 순서대로 부릅니다. 그런 상수가 최상위 문장 사이에 있으면 문장을 그 앞뒤로 나눠 `module_init()`, `module_init_2()`처럼 자리를 여러 개 둡니다. 각 자리의 요청에는 그 문장들의 원문이 들어갑니다.
   - 실제로는 부르지 않는 함수 안의 호출(`const steps = [() => console.log("a")]`)도 셉니다. 자리가 늘 뿐 값은 같습니다.
 - 어떤 코드가 상수를 그 자리에서 바꾸면(`seen.add(x)`, `push`, `set`, `delete`, `sort` 같은 메서드 호출, `totals[k] = v`, `stats.n += 1`) 읽을 때마다 새로 계산해서는 안 됩니다. 이런 상수는 스레드 로컬 `thread_local! { pub static SEEN_STATE: RefCell<T> = RefCell::new(seen()); }`에 두고, 함수 `seen()`은 처음 값만 만듭니다. 모델은 이 상수를 `SEEN_STATE.with_borrow(..)`와 `with_borrow_mut(..)`로만 읽고 바꿉니다. 이 상수를 가져오는 다른 모듈도 `SEEN_STATE`를 함께 가져옵니다. 바꾸는지는 프런트엔드가 TypeScript 심볼로 판단해 중간 표현의 상수에 `mutated`로 적습니다(`frontends/ts/extract.mjs`의 `scanUnit`). 함수, 메서드, 생성자 본문과 모듈 최상위 코드(문장, 상수 초기값)를 모두 봅니다.
@@ -400,6 +403,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `top-level-names`: 최상위 `let`과 구조 분해, 문장 사이에서 한 번 계산해야 하는 상수(issue #155).
+  - `made-functions`: 호출이 만든 함수를 담은 최상위 상수. 만들 때 출력하는 것, 캐시와 숫자를 담은 것, 아무것도 담지 않은 것(issue #239).
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
   - `refused-names`, `refused-names-py`, `refused-names-c`, `refused-names-go`: 모듈, 필드, 함수, 메서드, 매개변수의 이름이 `include`, `unsafe`, `extern`, `macro`인 프로그램. `_`가 붙은 이름으로 크레이트 검사를 통과합니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
