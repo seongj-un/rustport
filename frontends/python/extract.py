@@ -1344,6 +1344,10 @@ class Program:
         self.units = {}
         # (file, name) -> const item, for the mutation pass.
         self.consts = {}
+        # file -> (node, const item or None) of the code that loading the
+        # module runs, and the units ModuleCode makes of it.
+        self.module_code = {}
+        self.module_units = []
         # file -> names another module rebinds through it (`consts.MODE =
         # 0o775` in main.py), from Extractor.outside_rebinds.
         self.rebound_outside = {}
@@ -2972,6 +2976,9 @@ class Extractor:
         if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
             body = body[1:]
         assigned = {}
+        # The code that loading the module runs, in order: each statement,
+        # and each value with its constant.
+        code = []
         for node in body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
@@ -2991,6 +2998,7 @@ class Extractor:
                 module["items"].append(self.alias_item(rel, node, name, node.value, types, lines, []))
             elif self.is_main_guard(node):
                 module["main_guard"] = snippet(rel, lines, node)
+                code.append((node, None))
                 if node.orelse:
                     program.mark_unsupported(rel, node.orelse[0], "else of the main guard")
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and self.const_target(node) and self.const_target(node) not in assigned:
@@ -2998,6 +3006,8 @@ class Extractor:
                 item = self.const_item(rel, node, name, scope, types, lines)
                 assigned[name] = item
                 module["items"].append(item)
+                if item["item"] == "const":
+                    code.append((node, item))
             else:
                 if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -3007,6 +3017,8 @@ class Extractor:
                         elif isinstance(t, ast.Tuple):
                             program.mark_unsupported(rel, node, "top-level destructuring")
                 module["statements"].append(snippet(rel, lines, node))
+                code.append((node, None))
+        program.module_code[rel] = code
         self.top_level_file_operations(rel, body, scope)
         program.check_regex_outside_units(rel, scope)
         # Issue #71: for the rules' cap on `rt_mkdir`, the whole module's
@@ -4528,6 +4540,8 @@ class Extractor:
         for key, unit in self.program.units.items():
             if unit.node is not None:
                 Analyzer(self.program, scopes[unit.rel], unit).run()
+        for rel, code in self.program.module_code.items():
+            ModuleCode(self.program, scopes[rel], rel).run(code)
 
     def fixpoints(self):
         program = self.program
@@ -4583,7 +4597,7 @@ class Extractor:
             if unit.raises:
                 unit.fn["raises"] = sorted(unit.raises)
                 unit.fn["throws_because"] = sorted(set(unit.raises.values()), key=lambda r: (int(r.rsplit("line ", 1)[-1].rstrip(")")), r))
-        for unit in units.values():
+        for unit in [*units.values(), *program.module_units]:
             for const in unit.consts_mutated:
                 if const in program.consts:
                     program.consts[const]["mutated"] = True
@@ -4739,6 +4753,11 @@ class Analyzer:
         if found and found[0] == "project" and found[2] is not None and (found[1], found[2]) in self.program.consts:
             return (found[1], found[2])
         return None
+
+    def stored_global(self, name):
+        const = self.constant(name)
+        if const:
+            self.unit.consts_mutated.add(const)
 
     def changed(self, v):
         if v is None or v[1]:
@@ -5117,9 +5136,7 @@ class Analyzer:
                 if isinstance(node, (ast.Assign, ast.AnnAssign)):
                     self.note_local(t, node.value, node.annotation if isinstance(node, ast.AnnAssign) else None)
                 if isinstance(t, ast.Name) and t.id not in self.locals:
-                    const = self.constant(t.id)
-                    if const:
-                        self.unit.consts_mutated.add(const)
+                    self.stored_global(t.id)
         if isinstance(node, ast.Delete):
             for t in node.targets:
                 self.changed_at(t)
@@ -5319,6 +5336,48 @@ class Analyzer:
             unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
         elif isinstance(func, ast.Attribute) and func.attr in RAISING_METHODS:
             unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
+
+
+class ModuleCode(Analyzer):
+    """What a module's own code changes (issue #294): its statements, the
+    body of the main guard and the first values of its constants, whose
+    names are all the module's."""
+
+    def __init__(self, program, scope, rel):
+        nothing = ast.parse("def nothing(): pass").body[0]
+        super().__init__(program, scope, Unit(rel, "", nothing, {"params": []}))
+
+    def local_names(self, node):
+        return set()
+
+    def file_operation(self, node, func):
+        """`Extractor.top_level_file_operations` reads these."""
+
+    def stored_global(self, name):
+        """`stored` finds these: a name imported from another module is
+        bound in this one only."""
+
+    def run(self, code):
+        rel = self.unit.rel
+        for node, item in code:
+            self.unit = Unit(rel, item["name"] if item is not None else "", node, {"params": []})
+            self.program.module_units.append(self.unit)
+            if item is not None:
+                self.visit(node.value, [])
+                continue
+            self.visit(node, [])
+            self.unit.consts_mutated.update((rel, name) for name in self.stored(node))
+
+    def stored(self, node):
+        """The names that a statement binds in the module: not those of the
+        functions, classes and comprehensions in it."""
+        todo = [node]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                yield node.id
+            elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *COMPREHENSIONS)):
+                todo.extend(ast.iter_child_nodes(node))
 
 
 # ---------------------------------------------------------------- observations

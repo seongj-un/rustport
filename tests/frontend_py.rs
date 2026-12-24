@@ -6257,6 +6257,50 @@ def outer(a: OrderedDict[str, int]) -> bool:
     );
 }
 
+/// The constants of `main.py`, by name.
+fn constants(program: &Program) -> Vec<&rustport::ir::Const> {
+    let items = &program.module("main.py").unwrap().items;
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #294: what a module's own code changes is changed as well: inside
+/// its statements, in the main guard and by a first value. Read through a
+/// function that gives the first value, `items` was empty at every read.
+#[test]
+fn a_modules_own_code_changes_its_values() {
+    for (code, changed) in [
+        ("A = []\nA.append(1)\n", true),
+        ("A = []\nfor i in range(3):\n    A.append(i)\n", true),
+        ("A = 0\nwhile A < 3:\n    A += 1\n", true),
+        ("A = 0\nB = 1\nwhile A < 3:\n    A, B = B, A + B\n", true),
+        (
+            "A = {}\nif __name__ == \"__main__\":\n    A[\"x\"] = 1\n",
+            true,
+        ),
+        ("A = [[1]]\nfor row in A:\n    row.append(2)\n", true),
+        ("A = [1]\nB = A.pop()\n", true),
+        ("A = Bag()\nif len(\"a\"):\n    A.put(1)\n", true),
+        ("A = []\nput_in(A, 1)\n", true),
+        ("A = []\nB = sorted(A)\nB.append(1)\n", false),
+        ("A = 1\nprint([A for A in range(3)])\n", false),
+        (
+            "A = 1\n\n\ndef f(A):\n    A += 1\n    return A\n\n\nprint(f(2))\n",
+            false,
+        ),
+        ("A = Bag()\nprint(A.items)\n", false),
+    ] {
+        let head = "class Bag:\n    def __init__(self) -> None:\n        self.items = []\n\n    def put(self, x: int) -> None:\n        self.items.append(x)\n\n\ndef put_in(xs: list[int], x: int) -> None:\n    xs.append(x)\n\n\n";
+        let program = program_of(&[("main.py", &format!("{head}{code}"))]);
+        assert_eq!(constants(&program)[0].mutated, changed, "{code}");
+    }
+}
+
 #[test]
 fn a_number_of_a_constant_raises_only_when_python_does() {
     let calls = [
