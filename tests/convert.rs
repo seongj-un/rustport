@@ -811,6 +811,23 @@ fn every_fixture_skeleton_passes_cargo_check() {
             assert!(code.contains(expect), "{expect}\n{code}");
         }
     }
+    // Issue #220: an unnamed type declares the type parameters it uses, and
+    // every place that names it hands them on.
+    let code = fs::read_to_string(dir.path().join("generic-unnamed/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct BaseSub<T> {\n    pub t: Option<Box<Base<T>>>,\n}",
+        "pub struct PageMeta<T> {\n    pub first: T,\n    pub total: f64,\n}",
+        "    pub entries: IndexMap<String, StoreEntriesValue<T>>,",
+        "        to: StepGoTo<T>,",
+        "    pub state: CellState<T>,",
+        "    pub pair: TrioPair<W, K>,",
+        "    pub on: Rc<dyn Fn(&HookOnArg<T>) -> HookOnResult>,",
+        "pub struct PlainAt {\n    pub line: f64,\n}",
+        "    pub last: Option<ShelfLast<T>>,",
+        "    pub fn put(&mut self, entry: &PutEntry<T>) -> String {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // A const and a type, a function and an interface of one name (issue
     // #144): both come with an import, `import type` brings the type
     // only, and the interface is one struct wherever it is used.
@@ -1101,6 +1118,11 @@ fn every_fixture_skeleton_passes_cargo_check() {
         ),
         (&main, "pub const MARKS: &[[u8; 3]] = &["),
         (&main, "pub const STEPS: &[&[u8]] = &["),
+        // Rows that change have a type of their own (issue #181).
+        (
+            &main,
+            "pub static BUF_STATE: std::cell::RefCell<[[u8; 4]; 2]>",
+        ),
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
@@ -1114,7 +1136,6 @@ fn every_fixture_skeleton_passes_cargo_check() {
         .collect();
     let left = [
         ("main.c: 전역 변수 SWAP의", "바꿀 수 있는 포인터로"),
-        ("main.c: 전역 변수 BUF의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 ORDER의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 AGAIN의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 MIXED의", "문자열 리터럴과 NULL로만"),
@@ -1135,6 +1156,100 @@ fn every_fixture_skeleton_passes_cargo_check() {
         );
     }
     assert_eq!(report["signature_by_model"], left.len(), "{notes:#?}");
+    // Issue #181, C: enum constants, types of one name in two files, an
+    // enum used as bits, tables of numbers and structs, changed globals of
+    // both files, and function pointers.
+    let out = dir.path().join("c-globals");
+    let shop = fs::read_to_string(out.join("src/shop.rs")).unwrap();
+    let main = fs::read_to_string(out.join("src/main_c.rs")).unwrap();
+    for (code, expect) in [
+        (&shop, "pub const MAX_ITEMS: u32 = 6;"),
+        (&shop, "pub const HALF: u32 = 3;"),
+        (&shop, "pub const TOP_BIT: u32 = 2147483648;"),
+        (&shop, "pub type Marks = u32;"),
+        (&shop, "pub const PAID: i32 = 2;"),
+        (&shop, "    pub state: Marks,\n    pub shelf: Shelf,\n}"),
+        (
+            &shop,
+            "pub type ItemOrder = Option<fn(&Item, &Item) -> i32>;",
+        ),
+        (&shop, "pub fn list(mut order: ItemOrder) {"),
+        (&shop, "    Empty = 0,"),
+        (&shop, "fn cost(mut e: Entry) -> f64 {"),
+        (
+            &shop,
+            "pub static NSOLD_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(NSOLD());",
+        ),
+        (&shop, "pub fn NSOLD() -> i32 {\n    0\n}"),
+        (
+            &shop,
+            "pub static SOLD_STATE: std::cell::RefCell<[Item; 6]>",
+        ),
+        (
+            &shop,
+            "pub fn LAST() -> Entry {\n    Entry { id: -1, cost: 0.5 }\n}",
+        ),
+        (&shop, "pub fn NOW() -> Status {\n    Status::Empty\n}"),
+        (&shop, "pub fn RATE() -> f32 {\n    0.1\n}"),
+        (&main, "NSOLD_STATE"),
+        (&main, "TAKINGS_STATE"),
+        (&main, "TOP_BIT"),
+        (&main, "pub type Status = u32;"),
+        (&main, "pub const TOP: i32 = 2;"),
+        (&main, "fn height(mut p: Point) -> f64 {"),
+        (
+            &main,
+            "pub const DAYS: &[i32] = &[\n    31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,\n];",
+        ),
+        (
+            &main,
+            "    Item { name: *b\"chair\\x00\\x00\\x00\", price: 90, state: 0, shelf: Shelf::Front },\n",
+        ),
+        (
+            &main,
+            "    Item { name: *b\"desk\\x00\\x00\\x00\\x00\", price: 199, state: 0, shelf: Shelf::Front },\n",
+        ),
+        (
+            &main,
+            "pub const STEPS: &[[f64; 3]] = &[\n    [0.5, 1.0, 0.0],\n    [0.001, 0.0, 0.0],\n];",
+        ),
+        (
+            &main,
+            "pub const NONE: Item = Item { name: [0; 8], price: 0, state: 0, shelf: Shelf::Front };",
+        ),
+        (&main, "pub const WIDTH: i32 = 8;"),
+        (&main, "pub const MARK: u8 = 233;"),
+        (
+            &main,
+            "pub fn GRID() -> [[i32; 3]; 2] {\n    [[1, 2, 3], [4, 0, 0]]\n}",
+        ),
+        (&main, "pub fn EARLY() -> i32 {\n    3\n}"),
+        (
+            &main,
+            "pub static CURRENT_STATE: std::cell::RefCell<ItemOrder>",
+        ),
+        (&main, "pub fn SIZES() -> [usize; 2] {\n    todo!()\n}"),
+        (
+            &main,
+            "fn apply(mut op: fn(i32, i32) -> i32, mut a: i32, mut b: i32) -> i32 {",
+        ),
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("rustport-report.json")).unwrap()).unwrap();
+    let notes = report["notes"].to_string();
+    for (name, why) in [
+        ("전역 변수 pool의", "64KiB가 넘어"),
+        ("fold의 시그니처를", "타입이 같은 함수 sum의 매개변수가"),
+        ("twice의 시그니처를", "길이 매개변수가 뒤따르지 않습니다"),
+        ("count의 시그니처를", "모델이 정하는 타입 Entry"),
+    ] {
+        assert!(
+            notes.contains(name) && notes.contains(why),
+            "{name} {why}\n{notes}"
+        );
+    }
     // Changes through a project method called from two functions, one
     // level inside, through a function that changes its parameter, and
     // through other names (a `for ... of` variable, `forEach` and
