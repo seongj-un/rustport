@@ -610,6 +610,59 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // Issue #169: names the checks of the crate refuse wherever they
+    // stand get a `_` in every language, and fields keep their JSON names.
+    for (file, expected) in [
+        (
+            "refused-names/src/include_ts.rs",
+            &[
+                "    #[serde(rename = \"include\")]\n    pub include_: Vec<String>,",
+                "    #[serde(rename = \"unsafe\")]\n    pub unsafe_: bool,",
+                "    #[serde(rename = \"extern\")]\n    pub extern_: f64,",
+                "    pub r#type: String,\n    #[serde(rename = \"Type\")]\n    pub type2: String,\n    #[serde(rename = \"type2\")]\n    pub type22: String,",
+                "pub fn include_(config: &Config, unsafe_: &str) -> Config",
+                "pub fn macro_(&self) -> &'static str",
+            ][..],
+        ),
+        (
+            "refused-names/src/main_ts.rs",
+            &[
+                "use crate::include_ts::{",
+                "pub fn include_(&mut self, macro_: &crate::include_ts::Part) -> String",
+            ],
+        ),
+        (
+            "refused-names-py/src/include_py.rs",
+            &[
+                "    pub unsafe_: bool,",
+                "    pub include_: Vec<String>,",
+                "pub fn macro_(&self, include_: &str) -> String",
+                "pub fn include_(config: &mut Config, unsafe_: &str) -> i64",
+            ],
+        ),
+        (
+            "refused-names-c/src/main_c.rs",
+            &[
+                "    pub include_: i32,\n    pub unsafe_: i32,\n    pub macro_: i32,",
+                "\nfn include_(mut config: &mut Config, mut unsafe_: i32) -> i32",
+            ],
+        ),
+        (
+            "refused-names-go/src/main_go.rs",
+            &[
+                "    pub include_: Vec<String>,",
+                "    pub unsafe_: bool,",
+                "    pub extern_: i64,",
+                "pub fn include_(",
+                "macro_(",
+            ],
+        ),
+    ] {
+        let code = fs::read_to_string(dir.path().join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // A const and a type, a function and an interface of one name (issue
     // #144): both come with an import, `import type` brings the type
     // only, and the interface is one struct wherever it is used.

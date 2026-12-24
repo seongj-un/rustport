@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 use quote::ToTokens;
 
+use crate::skeleton::names;
 use crate::skeleton::{
     Filled, RUNTIME_C, RUNTIME_GO, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind, squash,
 };
@@ -668,6 +669,40 @@ pub fn describe_slot(slot: &Slot) -> String {
     describe(slot, &TS)
 }
 
+/// The rule for the names in `source` that the checks refuse wherever they
+/// stand ([`names::REFUSED_NAMES`], issue #169), or `None` without one. The
+/// skeleton's own names have the `_` already; a local is the model's to
+/// name, and one called `include` stopped the whole crate.
+pub(super) fn refused_names(source: &str, lang: &str) -> Option<String> {
+    let used: Vec<&str> = names::REFUSED_NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            // C: `extern` is the keyword there, `#include` no name.
+            (lang != C.lang || *name != "extern")
+                && source.match_indices(name).any(|(at, _)| {
+                    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                    let (before, after) = (&source[..at], &source[at + name.len()..]);
+                    !before.trim_end_matches([' ', '\t']).ends_with('#')
+                        && !before.ends_with(part)
+                        && !after.starts_with(part)
+                })
+        })
+        .collect();
+    if used.is_empty() {
+        return None;
+    }
+    let list = |suffix: &str| {
+        let quoted: Vec<String> = used.iter().map(|n| format!("`{n}{suffix}`")).collect();
+        quoted.join(", ")
+    };
+    Some(format!(
+        "No variable, parameter, field or function may be named {} in the Rust code: write {}, as the crate's own names do.",
+        list(""),
+        list("_")
+    ))
+}
+
 /// What the model is asked to write for one slot, in the words of the
 /// source language (the TypeScript text is unchanged from 1B).
 fn describe(slot: &Slot, words: &Words) -> String {
@@ -739,6 +774,10 @@ fn describe(slot: &Slot, words: &Words) -> String {
         )
     } else {
         what
+    };
+    let what = match refused_names(&slot.ts_source, words.lang) {
+        Some(names) => format!("{what} {names}"),
+        None => what,
     };
     match &slot.signature {
         Some(sig) => format!("- `{sig}` ({place}, {lang} `{ts_name}`).{what}"),
