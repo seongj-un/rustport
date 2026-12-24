@@ -124,8 +124,8 @@ struct Place {
     module: String,
     item: String,
     kind: Kind,
-    /// A header declares it: the files that include the header see it.
-    header: bool,
+    /// The headers that declare it: the files that include one see it.
+    headers: BTreeSet<String>,
     /// The file that defines it; `None` when it is only named there
     /// (`struct entry;`).
     defined: Option<String>,
@@ -142,7 +142,7 @@ impl Places {
         let places = self.0.entry(name.to_string()).or_default();
         match places.iter_mut().find(|p| p.module == place.module) {
             Some(known) => {
-                known.header |= place.header;
+                known.headers.extend(place.headers);
                 known.defined = known.defined.take().or(place.defined);
             }
             None => places.push(place),
@@ -162,7 +162,7 @@ impl Places {
     fn is_exported(&self, name: &str, module: &str) -> bool {
         let places = self.0.get(name).into_iter().flatten();
         places
-            .filter(|p| p.header)
+            .filter(|p| !p.headers.is_empty())
             .any(|p| p.module == module || p.defined.is_none())
     }
 }
@@ -1350,7 +1350,10 @@ impl Builder<'_> {
                 module: module.clone(),
                 item,
                 kind,
-                header: decl.file.ends_with(".h"),
+                headers: Some(decl.file.clone())
+                    .filter(|file| file.ends_with(".h"))
+                    .into_iter()
+                    .collect(),
                 defined: complete.then(|| decl.file.clone()),
             };
             // A tag that is also an ordinary name of the module.
@@ -2035,9 +2038,9 @@ impl Builder<'_> {
     }
 
     /// What `name` is in the files of `module`: its own definition, else
-    /// the one it reads (a header's), else any of the program, as a header
-    /// that only names a type (`struct node;`) leaves open. More than one
-    /// when two files have such a definition each.
+    /// the one it reads (a header's), else the one of a file that reads the
+    /// same header, which only names the type (`struct node;`), else any of
+    /// the program. More than one when two files have such a definition each.
     fn seen_from<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
         let Some(places) = places.0.get(name) else {
             return Vec::new();
@@ -2047,15 +2050,30 @@ impl Builder<'_> {
             return vec![*own];
         }
         let with = |file: &str| self.readers.get(file);
-        let read_with = |p: &Place| {
-            let theirs = p.defined.as_deref().and_then(with);
-            theirs
-                .zip(with(module))
-                .is_some_and(|(theirs, own)| !theirs.is_disjoint(own))
+        let nobody = BTreeSet::new();
+        let own = with(module).unwrap_or(&nobody);
+        // The definitions of files read together with one of `these`.
+        let near = |these: &[&BTreeSet<&str>]| -> Vec<&'p Place> {
+            let theirs = |p: &Place| p.defined.as_deref().and_then(with);
+            let together = |p: &&Place| {
+                theirs(p).is_some_and(|theirs| these.iter().any(|t| !t.is_disjoint(theirs)))
+            };
+            defined.iter().copied().filter(together).collect()
         };
-        let read: Vec<&Place> = defined.iter().copied().filter(|p| read_with(p)).collect();
+        let read = near(&[own]);
         if !read.is_empty() {
-            read
+            return read;
+        }
+        // `list.c` and `main.c` read `list.h`; `tree.c`, with a type of that
+        // name to itself, does not.
+        let headers = places.iter().flat_map(|p| &p.headers);
+        let shared: Vec<&BTreeSet<&str>> = headers
+            .filter_map(|header| with(header))
+            .filter(|readers| !readers.is_disjoint(own))
+            .collect();
+        let named = near(&shared);
+        if !named.is_empty() {
+            named
         } else if !defined.is_empty() {
             defined
         } else {

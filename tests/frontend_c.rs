@@ -1752,6 +1752,59 @@ int main(void) { struct leaf l = {1}; common c = {2}; return leaf(l) + both(c) +
     );
 }
 
+/// Review of PR #264: `main.c` reads the header that names `struct node`,
+/// and so does the file that defines it. A `struct node` that a third file
+/// keeps to itself is another type, not a second answer.
+#[test]
+fn a_type_a_header_names_is_the_one_of_the_file_that_reads_the_header() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "types.h",
+            "typedef struct node node;\nstruct edge;\nint first(const node *n);\nint last(const struct edge *e);\n",
+        ),
+        (
+            "list.c",
+            "#include \"types.h\"
+struct node { int value; };
+struct edge { int to; };
+int first(const node *n) { return n->value; }
+int last(const struct edge *e) { return e->to; }
+",
+        ),
+        (
+            "tree.c",
+            "struct node { double depth; };
+struct edge { double weight; };
+double depth(struct node n, struct edge e) { return n.depth + e.weight; }
+",
+        ),
+        (
+            "main.c",
+            "#include \"types.h\"
+static int again(const node *n) { return first(n); }
+static int twice(const struct edge *e) { return last(e); }
+int main(void) { return again(0) + twice(0); }
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "announced");
+    let files = skeleton.render_alone().files;
+    let main = &files["src/main_c.rs"];
+    for want in [
+        "use crate::list::{Edge, Node};",
+        "fn again(mut n: &Node) -> i32",
+        "fn twice(mut e: &Edge) -> i32",
+    ] {
+        assert!(main.contains(want), "{want}\n{main}");
+    }
+    let tree = &files["src/tree.rs"];
+    assert!(tree.contains("pub depth: f64"), "{tree}");
+}
+
 /// Issue #235: two headers may each define a struct of one name; a file has
 /// the one of the header it reads, and imported both (`E0252`).
 #[test]
