@@ -1,0 +1,8 @@
+seats = 40,seed = 2024
+ada: 12
+  grace  :  7
+no weight here
+bob:3 x
+a-very-long-name-indeed: 5
+linus: 4294967295
+ken: 1

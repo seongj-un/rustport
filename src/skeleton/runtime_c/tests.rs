@@ -137,6 +137,328 @@ fn files_read_and_write_like_stdio() {
     assert_eq!(c::strerror(c::errno()), b"Is a directory");
 }
 
+/// `strtoul`, `strtof` and their kin against glibc (issue #184); `atol` and
+/// `atof` are `strtol` in base 10 and `strtod` in C too.
+#[test]
+fn strtoul_strtof_atol_and_atof_match_glibc() {
+    for (s, base, value, read, errno) in STRTOUL {
+        c::set_errno(0);
+        let shown = String::from_utf8_lossy(s);
+        assert_eq!(c::strtoul(s, *base), (*value, *read), "{shown}");
+        assert_eq!(c::errno(), *errno, "{shown}");
+    }
+    for (s, bits, read, errno) in STRTOF {
+        c::set_errno(0);
+        let shown = String::from_utf8_lossy(s);
+        let (v, n) = c::strtof(s);
+        assert_eq!(n, *read, "{shown}");
+        // A NaN's payload is not kept: nothing prints it.
+        let want = f32::from_bits(*bits);
+        if want.is_nan() {
+            assert!(v.is_nan() && v.is_sign_negative() == want.is_sign_negative());
+        } else {
+            assert_eq!(v.to_bits(), *bits, "{shown}: {v}");
+        }
+        assert_eq!(c::errno(), *errno, "{shown}");
+    }
+    for (s, _, value, read, _) in STRTOL.iter().filter(|row| row.1 == 10) {
+        assert_eq!(c::atol(s), *value, "{}", String::from_utf8_lossy(s));
+        assert_eq!(c::strtoll(s, 10), (*value, *read));
+    }
+    for (s, value, ..) in STRTOD.iter().filter(|row| !row.1.is_nan()) {
+        assert_eq!(c::atof(s), *value, "{}", String::from_utf8_lossy(s));
+    }
+}
+
+/// A `float` keeps 24 bits: a hexadecimal number with more is refused, not
+/// rounded twice.
+#[test]
+#[should_panic(expected = "outside rustport v1")]
+fn strtof_refuses_a_hexadecimal_number_past_a_float() {
+    c::strtof(b"0x1.0000011p0");
+}
+
+/// The variables of one scan, each filled with 0x5a, by the kinds of
+/// `c_expected.c`; `scan` runs on them and their bytes come back.
+fn scan_into(kinds: &[u8], scan: impl FnOnce(&mut [c::In]) -> i32) -> (i32, Vec<Vec<u8>>) {
+    let mut bytes = vec![[0x5au8; 24]; kinds.len()];
+    let mut texts = bytes.clone();
+    let mut i8s = vec![0x5ai8; kinds.len()];
+    let mut i16s = vec![0x5a5ai16; kinds.len()];
+    let mut i32s = vec![0x5a5a_5a5ai32; kinds.len()];
+    let mut i64s = vec![0x5a5a_5a5a_5a5a_5a5ai64; kinds.len()];
+    let mut f32s = vec![f32::from_bits(0x5a5a_5a5a); kinds.len()];
+    let mut f64s = vec![f64::from_bits(0x5a5a_5a5a_5a5a_5a5a); kinds.len()];
+    let got = {
+        let mut places = Vec::new();
+        let (mut a, mut b, mut c4, mut d, mut e, mut f, mut g) = (
+            i8s.iter_mut(),
+            i16s.iter_mut(),
+            i32s.iter_mut(),
+            i64s.iter_mut(),
+            f32s.iter_mut(),
+            f64s.iter_mut(),
+            texts.iter_mut(),
+        );
+        for kind in kinds {
+            places.push(match kind {
+                b'b' => c::In::I8(a.next().unwrap()),
+                b'h' => c::In::I16(b.next().unwrap()),
+                b'i' => c::In::I32(c4.next().unwrap()),
+                b'l' => c::In::I64(d.next().unwrap()),
+                b'f' => c::In::F32(e.next().unwrap()),
+                b'd' => c::In::F64(f.next().unwrap()),
+                _ => c::In::Str(g.next().unwrap()),
+            });
+        }
+        scan(&mut places)
+    };
+    let mut at = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for (kind, all) in kinds.iter().zip(&mut bytes) {
+        let k = at.entry(kind).or_insert(0usize);
+        let value: Vec<u8> = match kind {
+            b'b' => i8s[*k].to_le_bytes().to_vec(),
+            b'h' => i16s[*k].to_le_bytes().to_vec(),
+            b'i' => i32s[*k].to_le_bytes().to_vec(),
+            b'l' => i64s[*k].to_le_bytes().to_vec(),
+            b'f' => f32s[*k].to_le_bytes().to_vec(),
+            b'd' => f64s[*k].to_le_bytes().to_vec(),
+            _ => {
+                *all = texts[*k];
+                all.to_vec()
+            }
+        };
+        *k += 1;
+        out.push(value);
+    }
+    (got, out)
+}
+
+/// `fscanf` and `sscanf` against glibc (issue #184): what they return, what
+/// they store and leave alone, what stays unread, `errno`.
+#[test]
+fn scanf_conversions_match_glibc() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in");
+    for (fmt, kinds, input, returned, stored, left, errno) in SCANF {
+        let shown = format!(
+            "{:?} of {:?}",
+            String::from_utf8_lossy(fmt),
+            String::from_utf8_lossy(input)
+        );
+        std::fs::write(&path, input).unwrap();
+        let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+        c::set_errno(0);
+        let (got, values) = scan_into(kinds, |places| c::stdin::fscanf(&f, fmt, places));
+        assert_eq!(c::errno(), *errno, "{shown}");
+        assert_eq!(
+            (got, &values[..]),
+            (*returned, &to_vecs(stored)[..]),
+            "{shown}"
+        );
+        assert_eq!(c::fread(1000, &f).len(), *left, "{shown}");
+        if !input.contains(&0) {
+            let (got, values) = scan_into(kinds, |places| c::sscanf(input, fmt, places));
+            assert_eq!(
+                (got, &values[..]),
+                (*returned, &to_vecs(stored)[..]),
+                "{shown}"
+            );
+        }
+    }
+}
+
+fn to_vecs(rows: &[&[u8]]) -> Vec<Vec<u8>> {
+    rows.iter().map(|r| r.to_vec()).collect()
+}
+
+/// Text into a `Vec<u8>`: without the NUL, up to the C array's size, which
+/// needs room for the NUL (`%c` has none).
+#[test]
+fn scanf_text_goes_into_a_vec_without_its_nul() {
+    let mut name = b"old".to_vec();
+    let mut n = 7u32;
+    let got = c::sscanf(
+        b"abcd 5",
+        b"%s %u",
+        &mut [c::In::Text(&mut name, 5), c::In::U32(&mut n)],
+    );
+    assert_eq!((got, &name[..], n), (2, &b"abcd"[..], 5));
+    assert_eq!(
+        c::sscanf(b"  ", b"%s", &mut [c::In::Text(&mut name, 5)]),
+        c::EOF
+    );
+    assert_eq!(name, b"abcd");
+    assert_eq!(
+        c::sscanf(b"xyz", b"%3c", &mut [c::In::Text(&mut name, 3)]),
+        1
+    );
+    assert_eq!(name, b"xyz");
+}
+
+/// What C leaves undefined stops the program with the reason: a text one
+/// byte too long for its array (the longest that fits passes), a variable
+/// of another width, a missing variable, `%i` of `0b1`, a conversion the
+/// frontend refuses.
+#[test]
+fn scanf_stops_where_c_is_undefined() {
+    let stops = |s: &[u8], fmt: &[u8], places: &mut [c::In]| {
+        let run = std::panic::AssertUnwindSafe(|| c::sscanf(s, fmt, places));
+        let why = std::panic::catch_unwind(run).unwrap_err();
+        let why = why.downcast::<String>().map_or_else(
+            |why| why.downcast::<&str>().unwrap().to_string(),
+            |why| *why,
+        );
+        assert!(why.contains("outside rustport v1"), "{why}");
+        why
+    };
+    let mut buf = [0u8; 4];
+    assert_eq!(c::sscanf(b"abc", b"%s", &mut [c::In::Str(&mut buf)]), 1);
+    assert_eq!(&buf, b"abc\0");
+    let why = stops(b"abcd", b"%s", &mut [c::In::Str(&mut buf)]);
+    assert!(why.contains("longer than its array"), "{why}");
+    let mut text = Vec::new();
+    stops(b"abcd", b"%[a-z]", &mut [c::In::Text(&mut text, 4)]);
+    let mut byte = 0u8;
+    stops(b"ab", b"%2c", &mut [c::In::U8(&mut byte)]);
+    let mut wide = 0i64;
+    let why = stops(b"5", b"%d", &mut [c::In::I64(&mut wide)]);
+    assert!(why.contains("another type"), "{why}");
+    stops(b"5", b"%f", &mut [c::In::I32(&mut 0)]);
+    stops(b"5 6", b"%d %d", &mut [c::In::I32(&mut 0)]);
+    stops(b"0b1", b"%i", &mut [c::In::I32(&mut 0)]);
+    stops(b"nan(1)", b"%lf", &mut [c::In::F64(&mut 0.0)]);
+    stops(b"5", b"\xc3\xa9%d", &mut [c::In::I32(&mut 0)]);
+    stops(b"5", b"%p", &mut [c::In::I64(&mut wide)]);
+    stops(b"5", b"%Lf", &mut [c::In::F64(&mut 0.0)]);
+}
+
+/// `getline` against glibc (issue #184): the length, the size `cap` grows
+/// to and the line itself, over lines longer than a 4096-byte block, with
+/// NUL bytes and with no newline at the end; at the end of the input the
+/// line stays as it was.
+#[test]
+fn getline_matches_glibc() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in");
+    for (k, (skip, cap, runs, calls)) in GETLINE.iter().enumerate() {
+        let text: Vec<u8> = runs.iter().flat_map(|&(b, n)| vec![b; n]).collect();
+        std::fs::write(&path, &text).unwrap();
+        let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+        for _ in 0..*skip {
+            c::getc(&f);
+        }
+        let mut rest = text[*skip..].split_inclusive(|&b| b == b'\n');
+        let (mut line, mut cap) = (b"before".to_vec(), *cap);
+        let mut last = line.clone();
+        for (returned, grown) in *calls {
+            let got = c::stdin::getline(&mut line, &mut cap, &f);
+            assert_eq!((got, cap), (*returned, *grown), "case {k}");
+            if got >= 0 {
+                last = rest.next().unwrap().to_vec();
+                assert_eq!(line.len() as isize, got);
+            }
+            assert_eq!(line, last, "case {k}");
+        }
+        assert!(rest.next().is_none() && c::feof(&f), "case {k}");
+    }
+}
+
+/// `fscanf`, `getc`, `fgets` and `getline` take their bytes from one
+/// buffer: a byte that did not match is the next one read (issue #184).
+#[test]
+fn reads_by_turns_share_one_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in");
+    std::fs::write(&path, BY_TURNS_TEXT).unwrap();
+    let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+    let (mut a, mut b, mut line, mut cap) = (0, 0, Vec::new(), 0);
+    let mut got: Vec<Vec<u8>> = Vec::new();
+    let n = c::stdin::fscanf(&f, b"%d", &mut [c::In::I32(&mut a)]);
+    got.push(format!("{n} {a}").into());
+    got.push(c::getc(&f).to_string().into());
+    let mut next_line = |got: &mut Vec<Vec<u8>>| {
+        let n = c::stdin::getline(&mut line, &mut cap, &f);
+        let text = if n < 0 {
+            Vec::new()
+        } else {
+            [b" ", &line[..]].concat()
+        };
+        got.push([n.to_string().as_bytes(), &text].concat());
+    };
+    next_line(&mut got);
+    let n = c::stdin::fscanf(&f, b"%d", &mut [c::In::I32(&mut a)]);
+    got.push(format!("{n} {a}").into());
+    got.push(c::fgets(5, &f).unwrap());
+    next_line(&mut got);
+    let n = c::stdin::fscanf(
+        &f,
+        b"x=%d;y=%d",
+        &mut [c::In::I32(&mut a), c::In::I32(&mut b)],
+    );
+    got.push(format!("{n} {a} {b}").into());
+    next_line(&mut got);
+    next_line(&mut got);
+    got.push(i32::from(c::feof(&f)).to_string().into());
+    next_line(&mut got);
+    let n = c::stdin::fscanf(&f, b"%d", &mut [c::In::I32(&mut a)]);
+    got.push(n.to_string().into());
+    assert_eq!(got, to_vecs(BY_TURNS));
+}
+
+/// glibc 2.39 ends a `nan` at its last letter without looking further, so
+/// `feof` is not set yet; it looks past every other number.
+#[test]
+fn fscanf_meets_the_end_of_the_input_where_glibc_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in");
+    for (text, met) in [
+        ("nan", false),
+        ("inf", true),
+        ("1.5", true),
+        ("1.5 ", false),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+        let mut v = 0.0;
+        assert_eq!(c::stdin::fscanf(&f, b"%lf", &mut [c::In::F64(&mut v)]), 1);
+        assert_eq!((v.is_nan(), c::feof(&f)), (text == "nan", met), "{text}");
+        assert_eq!(c::stdin::fscanf(&f, b"%lf", &mut [c::In::F64(&mut v)]), -1);
+        assert!(c::feof(&f), "{text}");
+    }
+}
+
+/// Reading from a folder fails as in glibc: -1 or `EOF`, `EISDIR`.
+#[test]
+fn getline_and_fscanf_fail_on_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = c::fopen(dir.path().to_str().unwrap().as_bytes(), b"r").unwrap();
+    let (mut line, mut cap) = (Vec::new(), 0);
+    assert_eq!(c::stdin::getline(&mut line, &mut cap, &f), -1);
+    assert_eq!((c::errno(), c::ferror(&f)), (c::EISDIR, true));
+    let mut n = 3;
+    assert_eq!(
+        c::stdin::fscanf(&f, b"%d", &mut [c::In::I32(&mut n)]),
+        c::EOF
+    );
+    assert_eq!(n, 3);
+}
+
+/// `rand` gives glibc's numbers for a seed, and those of seed 1 without
+/// `srand` (issue #184). Each test has its own thread, so its own state.
+#[test]
+fn rand_matches_glibc() {
+    assert_eq!([c::rand(), c::rand(), c::rand()], RAND_UNSEEDED);
+    for (seed, first, thousandth) in RAND {
+        c::srand(*seed);
+        let numbers: Vec<i32> = (0..1000).map(|_| c::rand()).collect();
+        assert_eq!(numbers[..5], first[..], "{seed}");
+        assert_eq!(numbers[999], *thousandth, "{seed}");
+        assert!(numbers.iter().all(|n| (0..=c::RAND_MAX).contains(n)));
+    }
+}
+
 /// `fgets` sizes as glibc reads them (issue #28): 0 gives NULL, 1 an
 /// empty line, then up to `size - 1` bytes.
 #[test]

@@ -455,7 +455,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     // No runtime function does these, and model code may not use std::fs:
     // every function with one would fail after its calls. Local time is
     // the same for the runtime's UTC-only `Date`, and a standard C function
-    // the runtime lacks (`rand`) for C.
+    // the runtime lacks (`time`) for C.
     let listed = |prefix: &str| -> Vec<String> {
         input
             .program
@@ -500,10 +500,12 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         std_functions: not_go(ir::STD_FUNCTION_OUTSIDE_V1),
         regex: not_go(ir::REGEX_OUTSIDE_V1),
         locale: not_go(ir::LOCALE_OUTSIDE_V1),
+        class_uses: not_go(ir::CLASS_USE_OUTSIDE_V1),
         changed_constants: [
             ir::CLASS_ATTRIBUTE_SET,
             ir::MODULE_USED_AS_VALUE,
             ir::MODULE_GLOBAL_SET,
+            ir::MODULE_VARIABLE_COPIED,
         ]
         .into_iter()
         .flat_map(not_go)
@@ -511,7 +513,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
         go: go_constructs,
     };
-    // The frontend's notes (c2rust missing, `qsort` not stable) on every
+    // The frontend's notes (c2rust missing, what `qsort` keeps) on every
     // path, the real conversion too (issue #35).
     for note in &input.program.notes {
         say!("  프런트엔드  {}", escape_controls(note));
@@ -573,10 +575,13 @@ struct Outside {
     regex: Vec<String>,
     /// [`ir::LOCALE_OUTSIDE_V1`] (TypeScript, issue #51).
     locale: Vec<String>,
+    /// [`ir::CLASS_USE_OUTSIDE_V1`] (TypeScript, issue #156).
+    class_uses: Vec<String>,
     /// What the rules write as a constant and the program changes, or may
     /// change where the frontend cannot see it:
     /// [`ir::CLASS_ATTRIBUTE_SET`], [`ir::MODULE_USED_AS_VALUE`],
-    /// [`ir::MODULE_GLOBAL_SET`] (Python, issue #120).
+    /// [`ir::MODULE_GLOBAL_SET`], [`ir::MODULE_VARIABLE_COPIED`] (Python,
+    /// issues #120 and #182).
     changed_constants: Vec<String>,
     /// [`ir::UNPAIRED_SURROGATE`] (Python, issue #135).
     surrogates: Vec<String>,
@@ -593,6 +598,7 @@ impl Outside {
             && self.std_functions.is_empty()
             && self.regex.is_empty()
             && self.locale.is_empty()
+            && self.class_uses.is_empty()
             && self.changed_constants.is_empty()
             && self.surrogates.is_empty()
             && self.go.is_empty()
@@ -602,7 +608,7 @@ impl Outside {
 /// Stops before any model call: the program changes files in a way v1
 /// cannot convert (`unlinkSync`, `Path.unlink`, `remove`), uses local time
 /// where the entry point reaches it (`getFullYear`, `new Date()`), calls
-/// a standard C function the runtime does not have (`rand`, `scanf`), or
+/// a standard C function the runtime does not have (`time`, `fseek`), or
 /// has another kind of [`Outside`].
 /// Writes a report with the calls and returns `false` (the conversion is
 /// not complete).
@@ -613,10 +619,11 @@ fn stop_outside_v1(
 ) -> Result<bool, Error> {
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
-    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(rand, scanf, time 등은 v1 범위 밖, docs/convert-c.md)";
+    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, fseek 등은 v1 범위 밖, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
+    let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
     let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
@@ -627,6 +634,7 @@ fn stop_outside_v1(
         (std, &outside.std_functions),
         (regex, &outside.regex),
         (locale, &outside.locale),
+        (class_uses, &outside.class_uses),
         (changed_constants, &outside.changed_constants),
         (surrogates, &outside.surrogates),
         (go, &outside.go),
@@ -659,6 +667,10 @@ fn stop_outside_v1(
     }
     if !outside.locale.is_empty() {
         report["locale_outside_v1"] = serde_json::json!(outside.locale);
+    }
+    // Only when there are some, as above (issue #156).
+    if !outside.class_uses.is_empty() {
+        report["class_uses_outside_v1"] = serde_json::json!(outside.class_uses);
     }
     // Only when there are some, as above (issues #120, #135).
     if !outside.changed_constants.is_empty() {
@@ -693,6 +705,7 @@ fn stop_outside_v1(
         .chain(&outside.std_functions)
         .chain(&outside.regex)
         .chain(&outside.locale)
+        .chain(&outside.class_uses)
         .chain(&outside.changed_constants)
         .chain(&outside.surrogates)
         .chain(&outside.go)
@@ -789,12 +802,7 @@ pub(crate) fn check_skeleton(
         "뼈대: 모듈 {}개, 함수 자리 {slots}개(규칙이 쓴 것 {by_rules}개, 시그니처를 모델이 정할 것 {unmapped}개)",
         skeleton.modules.len()
     );
-    for note in skeleton.notes.iter().take(MAX_SHOWN_NOTES) {
-        say!("  참고  {note}");
-    }
-    if let Some(rest) = notes_not_shown(skeleton.notes.len()) {
-        say!("  참고  이 밖의 {rest}개는 보고서의 notes에 있습니다");
-    }
+    show_notes(&skeleton.notes);
     let target_dir = options
         .target_dir
         .as_deref()
@@ -823,6 +831,18 @@ pub(crate) fn check_skeleton(
             failure.error.print();
             Ok(false)
         }
+    }
+}
+
+/// The rules' notes on the screen, one per line: after the skeleton of
+/// `--skeleton-only`, and in the real conversion before its first model
+/// call (issue #271).
+pub(crate) fn show_notes(notes: &[String]) {
+    for note in notes.iter().take(MAX_SHOWN_NOTES) {
+        say!("  참고  {note}");
+    }
+    if let Some(rest) = notes_not_shown(notes.len()) {
+        say!("  참고  이 밖의 {rest}개는 보고서의 notes에 있습니다");
     }
 }
 
