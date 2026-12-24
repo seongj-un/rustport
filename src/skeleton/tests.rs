@@ -5014,6 +5014,47 @@ fn a_constant_next_to_an_alias_of_itself_has_a_name_of_its_own() {
     }
     let (passed, report) = cargo_check(&s);
     assert!(passed, "{report}");
+
+    // The alias in one file, the constant in another that imports it, and
+    // both in a third (E0255 and E0252, issue #200).
+    let import = |file: &str, name: &str| {
+        serde_json::json!({"from": format!("./{file}.ts"), "file": format!("{file}.ts"),
+            "names": [{"name": name, "alias": name, "type_only": false}]})
+    };
+    let function = ir_function("size", 2, ir_named("a.ts", "N"));
+    let mut program = serde_json::to_value(ir_program(
+        "typescript",
+        "a.ts",
+        vec![ir_alias("N", 1, ir_array(ir_named("a.ts", "N")))],
+    ))
+    .unwrap();
+    for (file, imports, items) in [
+        (
+            "b.ts",
+            vec![import("a", "N")],
+            vec![constant("n", 3), function.clone()],
+        ),
+        (
+            "third.ts",
+            vec![import("a", "N"), import("b", "n")],
+            vec![function],
+        ),
+    ] {
+        let other = ir_program_unchecked("typescript", file, items);
+        let mut module = serde_json::to_value(&other).unwrap()["modules"][0].clone();
+        module["imports"] = imports.into();
+        program["modules"].as_array_mut().unwrap().push(module);
+    }
+    let s = generate(&serde_json::from_value(program).unwrap(), "demo");
+    let files = &s.render_alone().files;
+    assert!(files["src/b.rs"].contains("pub const N2: f64 = 5.0;"));
+    assert!(
+        files["src/third.rs"].contains("use crate::b::N2;"),
+        "{}",
+        files["src/third.rs"]
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
 }
 
 /// Issue #244: two fields of one Rust name (`x_` and `x`) are numbered in

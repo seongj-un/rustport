@@ -753,10 +753,9 @@ impl<'p> Types<'p> {
         self.keyed.contains(&(file, name, param))
     }
 
-    /// The names of the module's aliases that became a struct around their
-    /// type.
-    pub fn wrappers(&self, module: &str) -> BTreeSet<String> {
-        (self.decls.get(module).into_iter().flatten())
+    /// The names of the aliases that became a struct around their type.
+    pub fn wrappers(&self) -> BTreeSet<String> {
+        (self.decls.values().flatten())
             .filter(|decl| matches!(decl.body, DeclBody::Wrapper { .. }))
             .map(|decl| decl.name.clone())
             .collect()

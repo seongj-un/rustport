@@ -968,9 +968,11 @@ impl Gen<'_> {
     /// Rust names of every function and constant, so imports and other
     /// modules can refer to them.
     fn name_values(&mut self) {
+        // `struct N(..)` is a function `N` as well: `const n` is `N2`, in
+        // every module, for one can import them both.
+        let wrappers = self.types.wrappers();
         for module in &self.program.modules {
-            // `struct N(..)` is a function `N` as well: `const n` is `N2`.
-            let mut taken = self.types.wrappers(&self.modules_by_file[&module.file]);
+            let mut taken: BTreeSet<String> = BTreeSet::new();
             for item in &module.items {
                 let mut name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
@@ -991,6 +993,7 @@ impl Gen<'_> {
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
                     taken.contains(n)
+                        || wrappers.contains(n)
                         || n == "module_init"
                         || (!python && is_module_init(n))
                         || (python && n == "main_guard")
