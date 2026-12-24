@@ -124,6 +124,9 @@ struct Gen<'p> {
     /// (package folder, Go name) to the Rust name of functions and
     /// package-level constants and variables.
     values: BTreeMap<Key, String>,
+    /// The Rust names of the methods of a type the model writes, which are
+    /// free functions, in the order of its methods.
+    model_methods: BTreeMap<Key, Vec<String>>,
     /// Type to the interfaces it implements.
     impls: BTreeMap<Key, Vec<Key>>,
     /// The types that implement a shared interface.
@@ -445,6 +448,7 @@ impl<'p> Gen<'p> {
             items: BTreeMap::new(),
             holders: BTreeSet::new(),
             values: BTreeMap::new(),
+            model_methods: BTreeMap::new(),
             impls: BTreeMap::new(),
             in_shared: BTreeSet::new(),
             by_effect: BTreeSet::new(),
@@ -1359,7 +1363,10 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// Rust names of functions, constants and variables, per package.
+    /// Rust names of functions, constants and variables, per package, then
+    /// of the methods that become functions beside them: `store_type` for
+    /// `store.Type`, whose `r#type` is no part of a longer name
+    /// (issue #241).
     fn name_values(&mut self) {
         let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for module in &self.program.modules {
@@ -1382,6 +1389,31 @@ impl<'p> Gen<'p> {
                 let rust = names::unique(rust, |n| used.contains(n));
                 used.insert(rust.clone());
                 self.values.insert((dir.clone(), key), rust);
+            }
+        }
+        for module in &self.program.modules {
+            let Some(used) = (self.file_pkg.get(&module.file)).and_then(|dir| used.get_mut(dir))
+            else {
+                continue;
+            };
+            for item in &module.items {
+                let key = (module.file.clone(), item.name().to_string());
+                let Some(info) = self.types.get(&key) else {
+                    continue;
+                };
+                if !matches!(info.kind, Kind::Model(_)) {
+                    continue;
+                }
+                let ty = names::snake_plain(&info.rust);
+                let mut methods = Vec::new();
+                for m in Self::methods_of(item) {
+                    let method = names::snake_plain(&m.function.name);
+                    let rust = names::value(format!("{ty}_{method}"));
+                    let rust = names::unique(rust, |n| used.contains(n));
+                    used.insert(rust.clone());
+                    methods.push(rust);
+                }
+                self.model_methods.insert(key, methods);
             }
         }
     }
@@ -1566,17 +1598,14 @@ impl Gen<'_> {
                             out.header.push_str(&self.named_model(&info.rust, item));
                         }
                         // Its methods are the model's too, as free slots.
-                        for m in Self::methods_of(item) {
-                            let rust = format!(
-                                "{}_{}",
-                                names::snake(&info.rust),
-                                names::snake(&m.function.name)
-                            );
+                        for (m, rust) in
+                            Self::methods_of(item).iter().zip(&self.model_methods[&key])
+                        {
                             out.slots.push(self.slot(
                                 &rust_mod,
                                 module,
                                 None,
-                                rust,
+                                rust.clone(),
                                 format!("{}.{}", item.name(), m.function.name),
                                 SlotKind::Method,
                                 Err(format!("모델이 정하는 타입 {}의 메서드", item.name())),
