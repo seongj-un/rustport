@@ -1477,19 +1477,48 @@ function scanUnit(body, params, unit) {
     if (!ts.isPropertyAccessExpression(e)) return undefined;
     return staticField(e) ?? (bare(e.expression).kind === ts.SyntaxKind.ThisKeyword ? e.name.text : undefined);
   };
-  // `this.lines = []`, `this.rows[0] = last`, `this.byId.delete(id)`
-  const takesOut = (e) => {
+  // `this.lines = []` takes out all; `this.rows[0] = last` and
+  // `this.byId.delete(id)` what is read by `keys`, or names it there.
+  const takesOut = (e, keys) => {
     e = bare(e);
-    const from = place(e) ?? (ts.isElementAccessExpression(e) ? place(e.expression) : undefined);
-    if (from !== undefined) takenOut.push({ from, pos: e.pos });
+    if (place(e) === undefined && (ts.isElementAccessExpression(e) || ts.isPropertyAccessExpression(e))) {
+      [e, keys] = [bare(e.expression), [e.argumentExpression ?? e.name]];
+    }
+    const from = place(e);
+    if (from !== undefined) takenOut.push({ from, node: e, keys });
+  };
+  // What `call`, of a method that removes elements, takes out of its array,
+  // map or set.
+  const removedBy = (call) => {
+    switch (call.expression.name.text) {
+      case "clear": return [];
+      case "shift": return ["0"];
+      case "pop": return ["last"];
+      default: return call.arguments.slice(0, 1);
+    }
   };
   const putsIn = (parts) => {
     for (const part of parts) if (ts.isIdentifier(bare(part))) putIn.add(checker.getSymbolAtLocation(bare(part)));
   };
   // `const all = this.lines; this.lines = []; return all;`: `v`, named by
-  // `e`, is no longer a part of what it was read from.
-  const isTakenOut = (e, v) => !(ts.isIdentifier(e) && putIn.has(checker.getSymbolAtLocation(e)))
-    && takenOut.some(({ from, pos }) => pos > v.read && (from === (v.who === "this" ? v.field ?? from : v.who)));
+  // `e`, is no longer a part of what it was read from. Not where that is
+  // unsure: the hint says "as long as the value is in there".
+  const isTakenOut = (e, v) => {
+    const symbol = ts.isIdentifier(e) ? checker.getSymbolAtLocation(e) : undefined;
+    if (symbol !== undefined && putIn.has(symbol)) return false;
+    return takenOut.some(({ from, node, keys }) => {
+      if (node.pos <= v.read || from !== (v.who === "this" ? v.field : v.who) || !goesOnTo(node, e)) return false;
+      const names = (key) => symbol !== undefined && mentions(key, symbol);
+      if (keys === undefined) {
+        // `this.rows = this.rows.filter((r) => r !== found)`
+        const now = ts.isBinaryExpression(node.parent) ? node.parent.right : undefined;
+        return now === undefined || !readsPlace(now, from) || names(now);
+      }
+      if (v.key === undefined) return false;
+      return keys.length === 0 || keys.some((key) => (typeof key === "string" ? key === placeOfKey(v.key) : sameText(key, v.key) || names(key)));
+    });
+  };
+  const readsPlace = (node, from) => place(node) === from || ts.forEachChild(node, (child) => readsPlace(child, from) || undefined) === true;
   const constant = (symbol) => {
     const target = targetSymbol(symbol);
     const decl = target?.valueDeclaration ?? target?.declarations?.[0];
@@ -1506,7 +1535,8 @@ function scanUnit(body, params, unit) {
   // only the type (`driver.open()`) gave it, maybe anew; `loose`: `from` was
   // called on such a value; `before`: the given value `from` was called on
   // (`theBank().get(id)`); `read`: where `who` is read, and of "this" the
-  // `field`. `undefined` for anything else.
+  // `field`; `key`: what the element of it was read by. `undefined` for
+  // anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
@@ -1535,7 +1565,8 @@ function scanUnit(body, params, unit) {
         }
       }
       // A member or an element is part of the same value, also of a copy.
-      const whole = element(value(e.expression));
+      const of = value(e.expression);
+      const whole = element(of, e.argumentExpression ?? e.name);
       if (whole?.who === "this" && whole.field === undefined && whole.from === undefined) whole.field = place(e);
       const getter = getterOf(e);
       return getter === undefined ? whole : given(whole, getter);
@@ -1556,7 +1587,7 @@ function scanUnit(body, params, unit) {
       // part of their receiver.
       const whole = value(callee.expression);
       const copies = COPYING_METHODS.has(callee.name.text);
-      const part = whole && { ...whole, copy: copies, inner: true };
+      const part = whole && { ...whole, copy: copies, inner: true, key: keyIn(whole, e.arguments[0] ?? e) };
       const own = resolvedDeclaration(e);
       if (own !== undefined) return units.get(own).method?.returns_this ? part : given(part, own);
       return part && {
@@ -1570,7 +1601,10 @@ function scanUnit(body, params, unit) {
     }
     return undefined;
   };
-  const element = (v) => v && { ...v, copy: false, inner: true, deep: true };
+  const element = (v, key) => v && { ...v, copy: false, inner: true, deep: true, key: keyIn(v, key) };
+  // What reads the element of the field or constant that `v` is in, `key`
+  // when `v` is the field itself.
+  const keyIn = (v, key) => (v.who === "this" && v.field === undefined ? undefined : v.key ?? key);
   const given = (v, from) => ({
     who: from, copy: false, ...v, from, deep: false, free: false, unsure: false, loose: v?.unsure || v?.loose,
     before: v?.from !== undefined && !v.unsure ? v : undefined,
@@ -1588,7 +1622,7 @@ function scanUnit(body, params, unit) {
       for (const part of name.elements) {
         if (ts.isOmittedExpression(part)) continue;
         const getter = boundAccessors(part).flatMap((s) => s.declarations ?? []).find((d) => ts.isGetAccessor(d) && units.has(d));
-        bind(part.name, getter === undefined ? element(v) : given(element(v), getter));
+        bind(part.name, getter === undefined ? element(v, part) : given(element(v, part), getter));
       }
     }
   };
@@ -1672,7 +1706,7 @@ function scanUnit(body, params, unit) {
     }
     if (of.initializer) return value(of.initializer);
     const loop = of.parent.parent;
-    return ts.isForOfStatement(loop) ? element(value(loop.expression)) : undefined;
+    return ts.isForOfStatement(loop) ? element(value(loop.expression), loop) : undefined;
   };
   // The parameters of callbacks, and what they are given.
   const elementsGiven = new Map();
@@ -1719,7 +1753,7 @@ function scanUnit(body, params, unit) {
     }
     // Names that refer into something, before the code that uses them.
     if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
-      for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression)));
+      for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression), node));
     }
     if (ts.isVariableDeclaration(node) && node.initializer) {
       bind(node.name, value(node.initializer));
@@ -1728,7 +1762,7 @@ function scanUnit(body, params, unit) {
       bind(node.left, value(node.right));
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && resolvedDeclaration(node) === undefined) {
-      const elements = element(value(node.expression.expression));
+      const elements = element(value(node.expression.expression), node);
       if (elements !== undefined) {
         const accumulating = ACCUMULATING_METHODS.has(node.expression.name.text);
         for (const argument of node.arguments) {
@@ -1774,7 +1808,7 @@ function scanUnit(body, params, unit) {
     }
     if (ts.isDeleteExpression(node)) {
       changedAt(node.expression);
-      takesOut(bare(node.expression).expression);
+      takesOut(node.expression);
     }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
@@ -1798,7 +1832,7 @@ function scanUnit(body, params, unit) {
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
           changed(value(node.expression.expression));
-          if (REMOVING_METHODS.has(node.expression.name.text)) takesOut(node.expression.expression);
+          if (REMOVING_METHODS.has(node.expression.name.text)) takesOut(node.expression.expression, removedBy(node));
           else putsIn(node.arguments);
         }
         // `Object.assign(target, ...)` changes its first argument.
@@ -1823,6 +1857,35 @@ function scanUnit(body, params, unit) {
   for (const node of [].concat(body ?? [])) visit(node, false);
   if (unit !== undefined && ts.isArrowFunction(unit) && !ts.isBlock(unit.body)) gives(unit.body);
   return facts;
+}
+
+/** Whether what follows `node` may be `end`: not where the block `node` is in
+ * leaves before it (`if (old) { this.byId.delete(id); return undefined; }`),
+ * nor from another function. */
+function goesOnTo(node, end) {
+  if (ts.findAncestor(node, ts.isFunctionLike) !== ts.findAncestor(end, ts.isFunctionLike)) return false;
+  for (let at = node.parent; at !== undefined && !ts.isFunctionLike(at); at = at.parent) {
+    if (holds(at, end)) return !(ts.isIfStatement(at) && holds(at.thenStatement, node) && at.elseStatement && holds(at.elseStatement, end));
+    const last = ts.isBlock(at) || ts.isCaseOrDefaultClause(at) ? at.statements.at(-1) : undefined;
+    if (last !== undefined && (ts.isReturnStatement(last) || ts.isThrowStatement(last))) return false;
+  }
+  return true;
+}
+
+const holds = (whole, part) => whole.pos <= part.pos && part.end <= whole.end;
+
+/** Whether `node` names `symbol`. */
+function mentions(node, symbol) {
+  if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) return true;
+  return ts.forEachChild(node, (child) => mentions(child, symbol) || undefined) === true;
+}
+
+const sameText = (a, b) => a.getText().replace(/\s/g, "") === b.getText().replace(/\s/g, "");
+
+/** `"0"` for the key of an array's first element, `"last"` for its last. */
+function placeOfKey(key) {
+  const text = key.getText().replace(/\s/g, "");
+  return text === "-1" || text.endsWith(".length-1") ? "last" : text;
 }
 
 /** Whether the method `name` is one of an array, a `Map`, a `Set` or an

@@ -1126,7 +1126,7 @@ impl Gen<'_> {
                 ways.push("`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into());
             }
             format!(
-                "`{from}` gives a copy here ({}); in the original the change stays in {}. Change it in its place ({}), not in what `{from}` gives.",
+                "`{from}` gives a copy here ({}); in the original the change stays in {}, as long as the value is still in there. Change it in its place ({}), not in what `{from}` gives.",
                 at(&lines),
                 places.join(" or "),
                 ways.join("; ")
