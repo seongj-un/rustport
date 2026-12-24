@@ -2322,6 +2322,84 @@ fn sums_of_values_put_in_later_are_listed() {
     assert_eq!(lines(&["  # ints"]).len(), 7);
 }
 
+/// Issue #280: a list, set or dict that one statement gives two names may be
+/// given floats through either, `:=` in a comprehension binds a name of the
+/// function around it, and a field may be reached by the text of its name.
+/// A sum is listed there, and not where only ints go in.
+#[test]
+fn sums_of_what_is_reached_another_way_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = |text: &str| fs::write(dir.path().join("main.py"), text).unwrap();
+    let listed = |rel: &str| {
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        program.float_sums.iter().any(|l| l.file == rel)
+    };
+    for (body, want) in [
+        ("a = b = [0, 0]; b[0] += ps[0]; return sum(a)", true),
+        ("a = b = [0, 0]; a[0] = ps[0]; return sum(b)", true),
+        ("a = b = {1, 2}; a.add(ps[0]); return sum(b)", true),
+        ("a = b = {1: 1}; a[1] = ps[0]; return sum(b.values())", true),
+        (
+            "a, b = c = ([0], [0]); c[0][0] = ps[0]; return sum(a)",
+            true,
+        ),
+        ("a = (b := [0, 0]); a[0] = ps[0]; return sum(b)", true),
+        ("g(a := [0, 0], ps); return sum(a)", true),
+        ("(a := [0, 0]).append(ps[0]); return sum(a)", true),
+        (
+            "a = 0; b = [a := a + p for p in ps]; return sum([a, 1])",
+            true,
+        ),
+        (
+            "a = 0; b = [[a := p for p in ps] for _ in ps]; return sum([a, 1])",
+            true,
+        ),
+        (
+            "a = 0; return (lambda p: [a := p, sum([a, 1])])(ps[0])",
+            true,
+        ),
+        ("a = [0, 0]; a[0] += 1; return sum(a)", false),
+        ("a = b = 0; a += 1; return sum([a, b])", false),
+        ("return sum(a) if (a := [1, 2]) else 0", false),
+        (
+            "a = 0; b = [a := n for n in range(3)]; return sum([a, 1])",
+            false,
+        ),
+    ] {
+        main(&format!("def f(ps: list[float]) -> float:\n    {body}\n"));
+        assert_eq!(listed("main.py"), want, "{body}");
+    }
+    for (store, sum, want) in [
+        ("self.xs = xs = [0]; xs[0] = p", "sum(c.xs)", true),
+        ("self.xs = self.ys = [0]; self.ys[0] = p", "sum(c.xs)", true),
+        ("getattr(self, 'xs')[0] = p", "sum(c.xs)", true),
+        ("getattr(self, name)[0] = p", "sum(c.xs)", true),
+        ("getattr(self, 'xs')[0] = 3", "sum(c.xs)", false),
+        ("getattr(self, 'ys')[0] = p", "sum(c.xs)", false),
+        ("self.__dict__['n'] = p", "sum([c.n, 1])", true),
+        ("self.__dict__['n'] += p", "sum([c.n, 1])", true),
+        ("self.__dict__[name] = p", "sum([c.n, 1])", true),
+        ("self.__dict__['xs'][0] = p", "sum(c.xs)", true),
+        ("self.__dict__.update(n=p)", "sum([c.n, 1])", true),
+        ("self.__dict__['m'] = p", "sum([c.n, 1])", false),
+        ("print(self.__dict__['n'])", "sum([c.n, 1])", false),
+    ] {
+        main(&format!(
+            "class C:\n    def __init__(self) -> None:\n        self.xs = [0]\n        self.n = 0\n\n    def put(self, p: float, name: str) -> None:\n        {store}\n\n\ndef f(c: C) -> float:\n    return {sum}\n"
+        ));
+        assert_eq!(listed("main.py"), want, "{store}");
+    }
+    fs::write(
+        dir.path().join("rates.py"),
+        "HELD = [0]\nprint(sum(HELD))\n",
+    )
+    .unwrap();
+    for (import, want) in [("rates", true), ("math", false)] {
+        main(&format!("from {import} import *\n\nHELD[0] += 0.5\n"));
+        assert_eq!(listed("rates.py"), want, "{import}");
+    }
+}
+
 /// Issue #212: the type of a name is worked out once, not once for each
 /// name that is made from it. Comprehensions inside each other that unpack
 /// five names each took minutes at twelve levels, and as many classes with

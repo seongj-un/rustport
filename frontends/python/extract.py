@@ -5672,7 +5672,7 @@ class Names:
             self.known[name] = None
             ty = one_type([get() for get in self.bindings[name]])
             if ty is not None and name not in self.stated:
-                shared = self.outer is None and self.sums.is_shared(name)
+                shared = self.outer is None and self.sums.is_shared(self.rel, name)
                 ty = ty if self.sums.keeps(ty, self.uses.get(name, []), shared) else None
             self.known[name] = ty
         return self.known[name]
@@ -5694,6 +5694,11 @@ def part_of(ty, i):
     if ty.get("kind") == "tuple":
         return ty["elements"][i] if i < len(ty["elements"]) else None
     return ty["element"] if ty.get("kind") == "array" else None
+
+
+def text_of(node):
+    """The text a string literal writes, None for any other expression."""
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
 class FloatSums:
@@ -5725,6 +5730,7 @@ class FloatSums:
         self.reads = {}
         self.writes = {}
         self.imported = set()
+        self.starred = set()
 
     def find(self):
         # Every file first: what one puts into a field counts in all.
@@ -5742,16 +5748,18 @@ class FloatSums:
 
     # ---- names
 
-    def collect(self, body, names):
-        """The bindings of the statements in `body`, not of the functions,
-        lambdas and comprehensions inside them."""
+    def collect(self, body, names, into=None):
+        """The bindings of the statements in `body`, not of the functions and
+        lambdas inside them. A `:=` in a comprehension binds a name of the
+        code around it (`into`), to what it is in the comprehension."""
+        into = into or names
         imported = set()
         stack = list(body)
         while stack:
             node = stack.pop()
             if isinstance(node, ast.Assign):
                 for t in node.targets:
-                    names.bind(t, lambda v=node.value: self.type_of(v, names))
+                    names.bind(t, lambda node=node: self.assigned(node, names))
             elif isinstance(node, ast.AnnAssign):
                 names.bind(node.target, lambda a=node.annotation: self.hint(a, names))
                 if isinstance(node.target, ast.Name):
@@ -5761,8 +5769,10 @@ class FloatSums:
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 imported |= {a.asname or a.name.split(".")[0] for a in node.names}
                 self.imported |= {a.name for a in node.names}
+                if any(a.name == "*" for a in node.names):
+                    self.starred.add(self.program.resolve_module(node.module, names.rel, node.level))
             elif isinstance(node, ast.NamedExpr):
-                names.bind(node.target, lambda v=node.value: self.type_of(v, names))
+                into.bind(node.target, lambda node=node: self.assigned(node, names))
             elif isinstance(node, (ast.For, ast.AsyncFor)):
                 names.bind(node.target, lambda v=node.iter: self.item_of(v, names))
             elif isinstance(node, ast.withitem) and node.optional_vars is not None:
@@ -5774,7 +5784,10 @@ class FloatSums:
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 names.bindings.setdefault(node.name, []).append(lambda: None)
                 continue
-            elif isinstance(node, (ast.Lambda, *COMPREHENSIONS)):
+            elif isinstance(node, COMPREHENSIONS):
+                self.collect(ast.iter_child_nodes(node), self.comprehension(node, names), into)
+                continue
+            elif isinstance(node, ast.Lambda):
                 continue
             stack.extend(ast.iter_child_nodes(node))
         # `try: from rates import STEP`, `except ImportError: STEP = 1`: an
@@ -5792,6 +5805,7 @@ class FloatSums:
             inner.bindings[name] = [lambda ty=types.get(name): ty]
         inner.stated |= {a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg) and a.annotation is not None}
         if isinstance(node, ast.Lambda):
+            self.collect([node.body], inner)
             return inner
         args = node.args.posonlyargs + node.args.args
         if unit is not None and unit.cls and args and args[0].arg not in types:
@@ -5813,9 +5827,20 @@ class FloatSums:
 
     # ---- values put in later
 
-    def is_shared(self, name):
-        """Whether another file may reach the module's variable `name`."""
-        return name in self.imported or name in self.reads
+    def is_shared(self, rel, name):
+        """Whether another file may reach the variable `name` of module `rel`."""
+        return name in self.imported or name in self.reads or rel in self.starred
+
+    def assigned(self, node, names):
+        """The type of what an assignment or `:=` binds. A list, set or dict
+        that `a = b = [0]` gives two names, or that `f(a := [0])` hands on,
+        may get anything through the other one."""
+        ty = self.type_of(node.value, names)
+        if ty is None or isinstance(node, ast.Assign) and len(node.targets) == 1:
+            return ty
+        if isinstance(node, ast.NamedExpr):
+            return ty if self.keeps(ty, [(node, names)]) else None
+        return ty if ty.get("kind") not in CONTAINERS else None
 
     def put(self, target, names):
         """The type of the value a statement puts into `target` (for `+=`
@@ -5823,9 +5848,9 @@ class FloatSums:
         node = self.parents[target]
         if isinstance(node, ast.AugAssign):
             return self.type_of(ast.BinOp(left=ast.Constant(value=0), op=node.op, right=node.value), names)
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            return self.type_of(node.value, names)
-        return None
+        if isinstance(node, ast.Assign):
+            return self.assigned(node, names)
+        return self.type_of(node.value, names) if isinstance(node, ast.AnnAssign) and node.value is not None else None
 
     def keeps(self, ty, uses, shared=False):
         """Whether a list, set or dict of the type `ty` still has it after
@@ -5974,8 +5999,10 @@ class FloatSums:
         key = (name, json.dumps(ty, sort_keys=True))
         if key not in self.fields:
             self.fields[key] = None
-            puts = all(one_type([ty, self.put(node, names)]) is not None for node, names in self.writes.get(name, []))
-            self.fields[key] = ty if puts and self.keeps(ty, self.reads.get(name, [])) else None
+            # None: under a name that is only known when the program runs.
+            writes, reads = (places.get(name, []) + places.get(None, []) for places in (self.writes, self.reads))
+            puts = all(one_type([ty, self.put(node, names)]) is not None for node, names in writes)
+            self.fields[key] = ty if puts and self.keeps(ty, reads) else None
         return self.fields[key]
 
     def item_of(self, e, names):
@@ -6008,6 +6035,16 @@ class FloatSums:
         if start is not None and start.get("kind") in ("array", "tuple"):
             return "other"
         return "int" if self.is_int(start) and self.is_int(self.item_of(call.args[0], names)) else "float"
+
+    def by_text(self, node, names):
+        """`x.__dict__["total"] = v` puts into `x.total`, and
+        `x.__dict__.update(..)` into any field."""
+        up = self.parents[node]
+        if isinstance(up, ast.Subscript) and up.value is node:
+            places = self.reads if isinstance(up.ctx, ast.Load) else self.writes
+            places.setdefault(text_of(up.slice), []).append((up, names))
+        elif isinstance(up, ast.Attribute) and up.attr in ("update", "setdefault"):
+            self.writes.setdefault(None, []).append((up, names))
 
     def is_sum(self, node, names):
         """The built-in by its name, or as `builtins.sum`."""
@@ -6044,7 +6081,11 @@ class FloatSums:
         if isinstance(node, ast.Attribute):
             places = self.reads if isinstance(node.ctx, ast.Load) else self.writes
             places.setdefault(node.attr, []).append((node, names))
+            if node.attr == "__dict__":
+                self.by_text(node, names)
         if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) > 1:
+                self.reads.setdefault(text_of(node.args[1]), []).append((node, names))
             if self.is_sum(node.func, names):
                 self.calls.append((node, names))
             self.walk(node.func, names, called=True)
