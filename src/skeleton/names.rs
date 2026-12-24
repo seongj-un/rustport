@@ -221,9 +221,11 @@ pub struct Given {
 
 impl Given {
     /// Gives `name`, or `name2`, `name3` ..., the first one that is not
-    /// given out.
-    pub fn give(&mut self, name: String) -> String {
-        let free = |n: &str| !self.names.contains(n);
+    /// given out and for which what `with` names beside it is not either;
+    /// those are given out too.
+    pub fn give(&mut self, name: String, with: impl Fn(&str) -> Vec<String>) -> String {
+        let free =
+            |n: &str| !self.names.contains(n) && with(n).iter().all(|w| !self.names.contains(w));
         let name = if free(&name) {
             name
         } else {
@@ -236,8 +238,14 @@ impl Given {
             self.next.insert(plain.to_string(), number + 1);
             given
         };
+        self.names.extend(with(&name));
         self.names.insert(name.clone());
         name
+    }
+
+    /// Keeps `name` from being given.
+    pub fn reserve(&mut self, name: String) {
+        self.names.insert(name);
     }
 }
 
@@ -334,10 +342,23 @@ mod tests {
             "a", "a3", "a", "a", "a", "r#type", "type2", "type", "r#type", "a2", "a2", "a",
         ] {
             let want = unique(name.into(), |n| out.iter().any(|o| o == n));
-            assert_eq!(given.give(name.into()), want);
+            assert_eq!(given.give(name.into(), |_| vec![]), want);
             out.push(want);
         }
         assert_eq!(out[..5], ["a", "a3", "a2", "a4", "a5"]);
+    }
+
+    /// What goes beside a name is given with it, and a name whose own is
+    /// not free gets a number.
+    #[test]
+    fn a_name_is_given_with_the_ones_beside_it() {
+        let beside = |n: &str| vec![format!("first_{n}")];
+        let mut given = Given::default();
+        given.reserve("first_b".into());
+        assert_eq!(given.give("a".into(), beside), "a");
+        assert_eq!(given.give("first_a".into(), |_| vec![]), "first_a2");
+        assert_eq!(given.give("b".into(), beside), "b2");
+        assert_eq!(given.give("b".into(), |_| vec![]), "b");
     }
 
     #[test]

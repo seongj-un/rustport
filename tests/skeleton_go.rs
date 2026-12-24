@@ -1995,6 +1995,8 @@ fn methods_named_like_keywords_are_functions_of_one_name() {
             ("include.Str", "main_go::include_str_"),
             ("Set.Union", "main_go::set_union"),
             ("Set.Len", "main_go::set_len"),
+            // `table` has a function of this name for its first value.
+            ("initValue.OfTable", "main_go::init_value_of_table2"),
             ("_۰a.N", "main_go::v۰a_n"),
         ]
     );
@@ -2005,6 +2007,11 @@ fn methods_named_like_keywords_are_functions_of_one_name() {
         "pub fn r#in() -> go::Ptr<String> {",
         "pub fn init_value_of_in() -> go::Ptr<String>",
         "pub static MATCH_STATE: ",
+        // Names beside the variables' own ones (issue #274).
+        "static TABLE_CELL: ",
+        "pub fn init_value_of_table() -> go::Ptr<String>",
+        "pub const TABLE_CELL2: i64 = 3;",
+        "pub const MATCH_STATE2: i64 = 4;",
     ] {
         assert!(module.contains(want), "lacks {want:?}:\n{module}");
     }

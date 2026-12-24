@@ -61,6 +61,19 @@ func (s Set[T]) Union(other Set[T]) Set[T] {
 
 func (s Set[T]) Len() int { return len(s.items) }
 
+// The rules write functions, cells and states for package variables, whose
+// names the package may use (issue #274): `init_value_of_table`,
+// `TABLE_CELL` and `MATCH_STATE`.
+type initValue struct{ read func() string }
+
+func (i *initValue) OfTable() string { return i.read() }
+
+var table = flag.String("table", "-", "what to print")
+
+const tableCell = 3
+
+const matchState = 4
+
 // A digit outside ASCII begins no Rust name either.
 type _۰a struct{ read func() int }
 
@@ -87,4 +100,6 @@ func main() {
 	fmt.Println(one.Union(two).Len())
 	d := &_۰a{read: func() int { return 7 }}
 	fmt.Println(d.N())
+	v := &initValue{read: func() string { return *table }}
+	fmt.Println(v.OfTable(), tableCell+matchState)
 }
