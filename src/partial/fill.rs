@@ -25,6 +25,7 @@ pub mod prompt;
 pub mod python;
 pub mod ts;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -306,16 +307,37 @@ fn has_name(text: &str, name: &str) -> bool {
     })
 }
 
+/// The name a module value has in the original: the part after the last
+/// dot of what the frontend calls it. Empty when it is not known.
+fn original_name(slot: &Slot) -> &str {
+    slot.ts_name.rsplit('.').next().unwrap_or_default()
+}
+
+/// What of a function's original can read a module value: all of it, or
+/// for a function of a Python file the text without the type hints of
+/// its signature ([`python::without_hints`]). A hint names types, and in
+/// the Python frontend `UserId = NewType("UserId", int)` and `Names =
+/// Sequence[str]` stay module values: asked for, such a value has no
+/// Rust form to write, and left unwritten it stood in the way of
+/// acceptance (re-review of PR #179).
+fn reading(slot: &Slot) -> Cow<'_, str> {
+    if slot.ts_file.ends_with(".py") {
+        python::without_hints(&slot.ts_source)
+    } else {
+        Cow::Borrowed(slot.ts_source.as_str())
+    }
+}
+
 /// The ids of the module values among `slots` that nothing of the core
 /// reads: no function of the core (one the rules wrote too) names the
-/// value in its original, no value that is read does, no other part of
-/// the original the model is shown (`extra`) does, and no other module
-/// imports it. A partial core keeps every value of its modules
-/// (`core_crate::prune`), also the ones only code left in the original
-/// uses. Such a value is not asked for: its answer would be compiled and
-/// reported for nothing, a missing one would stand in the way of
-/// acceptance, and `K = TypeVar("K")` has no Rust form at all (review of
-/// PR #179).
+/// value in its original ([`reading`]), no value that is read does, no
+/// other part of the original the model is shown (`extra`) does, and no
+/// other module imports it. A partial core keeps every value of its
+/// modules (`core_crate::prune`), also the ones only code left in the
+/// original uses. Such a value is not asked for: its answer would be
+/// compiled and reported for nothing, a missing one would stand in the
+/// way of acceptance, and `K = TypeVar("K")` has no Rust form at all
+/// (review of PR #179).
 ///
 /// The names are looked for as text. A value named only in a comment, in
 /// a string or by a local variable of the same name still counts as read,
@@ -328,11 +350,11 @@ fn unread_values<'a>(
     extra: &[(String, String)],
 ) -> BTreeSet<&'a str> {
     let values: Vec<&Slot> = slots.iter().filter(|s| is_value(s)).collect();
-    let mut texts: Vec<&str> = slots
+    let mut texts: Vec<Cow<'_, str>> = slots
         .iter()
         .filter(|s| !is_value(s))
-        .map(|s| s.ts_source.as_str())
-        .chain(extra.iter().map(|(_, text)| text.as_str()))
+        .map(reading)
+        .chain(extra.iter().map(|(_, text)| Cow::Borrowed(text.as_str())))
         .collect();
     let imported = |slot: &Slot| {
         let from = format!("use crate::{}::", slot.module);
@@ -350,10 +372,10 @@ fn unread_values<'a>(
                 continue;
             }
             // Without a name to look for, nothing shows it is unread.
-            let name = slot.ts_name.rsplit('.').next().unwrap_or_default();
+            let name = original_name(slot);
             if name.is_empty() || imported(slot) || texts.iter().any(|text| has_name(text, name)) {
                 read.insert(&slot.id);
-                texts.push(&slot.ts_source);
+                texts.push(Cow::Borrowed(slot.ts_source.as_str()));
             }
         }
         if read.len() == before {
@@ -3039,6 +3061,64 @@ Cases whose calls could not be recorded: b
         // A value whose original name is not known is never left out.
         let unnamed = [slot("x", "", SlotKind::Constant, "")];
         assert!(unread(&unnamed).is_empty());
+    }
+
+    /// `UserId = NewType("UserId", int)` and `Names = Sequence[str]` stay
+    /// module values in the Python frontend. A signature that names one
+    /// in a hint reads no value: asked for, such a value had no Rust form
+    /// to write, and left unwritten it stood in the way of acceptance
+    /// (re-review of PR #179).
+    #[test]
+    fn a_value_only_the_hints_of_a_python_signature_name_is_not_asked_for() {
+        let user = slot(
+            "user_id",
+            "UserId",
+            SlotKind::Constant,
+            "UserId = NewType(\"UserId\", int)\n",
+        );
+        let names = slot(
+            "names",
+            "Names",
+            SlotKind::Constant,
+            "Names = Sequence[str]\n",
+        );
+        let limit = slot("limit", "LIMIT", SlotKind::Constant, "LIMIT = load()\n");
+        let label = slot(
+            "label",
+            "label",
+            SlotKind::Function,
+            "def label(user: UserId, most: int = LIMIT) -> Names:\n    return [str(user)] * most\n",
+        );
+        // The hints name two of them; the default value reads the third.
+        assert_eq!(
+            unread(&[user.clone(), names.clone(), limit, label]),
+            ["m::names", "m::user_id"]
+        );
+        // Code that names one reads it: a call in the body, and the hint
+        // of a local variable, which is left as it is.
+        let make = slot(
+            "make",
+            "make",
+            SlotKind::Function,
+            "def make(raw: int) -> UserId:\n    return UserId(raw)\n",
+        );
+        assert_eq!(unread(&[user.clone(), make]), [] as [&str; 0]);
+        let local = slot(
+            "found",
+            "found",
+            SlotKind::Function,
+            "def found(raw: list) -> Names:\n    kept: Names = list(raw)\n    return kept\n",
+        );
+        assert_eq!(unread(&[names.clone(), local]), [] as [&str; 0]);
+        // The original of another language is read whole.
+        let mut typed = slot(
+            "f",
+            "f",
+            SlotKind::Function,
+            "function f(user: UserId): Names { return []; }\n",
+        );
+        typed.ts_file = "m.ts".to_string();
+        assert_eq!(unread(&[user, names, typed]), [] as [&str; 0]);
     }
 
     #[test]

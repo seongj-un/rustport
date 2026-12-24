@@ -1,6 +1,7 @@
 //! What a Python partial conversion adds to the fill (stage 5B): the
 //! system prompt's Python part and how the boundary calls the core.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
@@ -141,6 +142,216 @@ pub fn boundary(functions: &[BoundFn]) -> String {
     out
 }
 
+/// A function's original without the type hints of its own signature:
+/// what follows a parameter's `:` up to its `=` or its end, and `->` with
+/// what follows it. A hint names types. The Rust signature holds them
+/// already, and a module value named only there (`UserId =
+/// NewType("UserId", int)` and `Names = Sequence[str]` stay values in the
+/// frontend) is read by no code. Default values stay: they are computed.
+///
+/// The text is cut by its brackets, strings and comments, not parsed.
+/// What this does not make out is given back whole, which counts a hint
+/// as reading: a signature with a `lambda` or with type parameters, a
+/// string or a bracket that does not end. Everything after the signature
+/// stays too, so the hints of local variables and of functions inside
+/// the function count as reading.
+pub fn without_hints(source: &str) -> Cow<'_, str> {
+    let hints = signature_hints(source.as_bytes()).unwrap_or_default();
+    if hints.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    // Every range starts and ends at an ASCII character, so the pieces
+    // are whole characters.
+    let mut out = String::with_capacity(source.len());
+    let mut at = 0;
+    for (start, end) in hints {
+        out.push_str(&source[at..start]);
+        at = end;
+    }
+    out.push_str(&source[at..]);
+    Cow::Owned(out)
+}
+
+/// Whether `c` can be part of a Python name. Every byte of a character
+/// outside ASCII counts as one: no keyword has such a character.
+fn name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+}
+
+/// Whether the word `word` stands at `at`, not as a part of a longer
+/// name.
+fn word_at(b: &[u8], at: usize, word: &[u8]) -> bool {
+    b[at..].starts_with(word)
+        && !b.get(at + word.len()).is_some_and(|c| name_byte(*c))
+        && !(at > 0 && name_byte(b[at - 1]))
+}
+
+/// The index after the string whose first quote is at `at`: one line
+/// between single quotes, any text between triple ones. A backslash takes
+/// the next character with it, in a raw string as well. `None` when the
+/// string does not end.
+fn string_end(b: &[u8], at: usize) -> Option<usize> {
+    let quote = b[at];
+    let triple = b.get(at + 1) == Some(&quote) && b.get(at + 2) == Some(&quote);
+    let mut i = at + if triple { 3 } else { 1 };
+    loop {
+        let c = *b.get(i)?;
+        if c == b'\\' {
+            i += 2;
+        } else if c == quote && !triple {
+            return Some(i + 1);
+        } else if c == quote && b.get(i + 1) == Some(&quote) && b.get(i + 2) == Some(&quote) {
+            return Some(i + 3);
+        } else if c == b'\n' && !triple {
+            return None;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The index of the line break that ends the comment starting at `at`,
+/// or the end of the text.
+fn comment_end(b: &[u8], at: usize) -> usize {
+    b[at..]
+        .iter()
+        .position(|c| *c == b'\n')
+        .map_or(b.len(), |n| at + n)
+}
+
+/// The index of the `(` that opens the parameters of the first `def` of
+/// the text, which stands at the start of a line after any decorators.
+/// `None` without one, or when something else than the parameters comes
+/// after the name (type parameters).
+fn parameters_open(b: &[u8]) -> Option<usize> {
+    let blank = |at: usize| b.get(at).is_some_and(|c| *c == b' ' || *c == b'\t');
+    let (mut i, mut depth, mut line_start) = (0usize, 0usize, true);
+    while let Some(&c) = b.get(i) {
+        if line_start && depth == 0 && !c.is_ascii_whitespace() {
+            let mut at = i;
+            if word_at(b, at, b"async") {
+                at += b"async".len();
+                while blank(at) {
+                    at += 1;
+                }
+            }
+            if word_at(b, at, b"def") {
+                at += b"def".len();
+                while blank(at) {
+                    at += 1;
+                }
+                while b.get(at).is_some_and(|c| name_byte(*c)) {
+                    at += 1;
+                }
+                while blank(at) {
+                    at += 1;
+                }
+                return (b.get(at) == Some(&b'(')).then_some(at);
+            }
+        }
+        match c {
+            b'\'' | b'"' => {
+                i = string_end(b, i)?;
+                line_start = false;
+                continue;
+            }
+            b'#' => {
+                i = comment_end(b, i);
+                continue;
+            }
+            b'\n' => line_start = true,
+            b' ' | b'\t' | b'\r' => {}
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                line_start = false;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                line_start = false;
+            }
+            _ => line_start = false,
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the hints stand in the signature of the first `def` of the
+/// text: byte ranges, in order. `None` when the signature is not made
+/// out ([`without_hints`]).
+fn signature_hints(b: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let open = parameters_open(b)?;
+    let mut hints = Vec::new();
+    // Among the parameters: the brackets open inside them, the `:` of the
+    // hint being read, and whether the `=` of this parameter has come.
+    let (mut depth, mut hint, mut default) = (0usize, None::<usize>, false);
+    let mut i = open + 1;
+    let close = loop {
+        let c = *b.get(i)?;
+        match c {
+            b'\'' | b'"' => {
+                i = string_end(b, i)?;
+                continue;
+            }
+            b'#' => {
+                i = comment_end(b, i);
+                continue;
+            }
+            // A default value `lambda a, b: a` has a `,` and a `:` of
+            // its own.
+            b'l' if word_at(b, i, b"lambda") => return None,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' if depth == 0 => {
+                hints.extend(hint.take().map(|start| (start, i)));
+                break i;
+            }
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                hints.extend(hint.take().map(|start| (start, i)));
+                default = false;
+            }
+            b'=' if depth == 0 => {
+                hints.extend(hint.take().map(|start| (start, i)));
+                default = true;
+            }
+            b':' if depth == 0 && hint.is_none() && !default => hint = Some(i),
+            _ => {}
+        }
+        i += 1;
+    };
+    // `-> hint`, up to the colon that ends the signature.
+    let mut i = close + 1;
+    while b.get(i).is_some_and(|c| *c == b' ' || *c == b'\t') {
+        i += 1;
+    }
+    if b[i..].starts_with(b"->") {
+        let start = i;
+        let mut depth = 0usize;
+        i += 2;
+        loop {
+            let c = *b.get(i)?;
+            match c {
+                b'\'' | b'"' => {
+                    i = string_end(b, i)?;
+                    continue;
+                }
+                b'#' => {
+                    i = comment_end(b, i);
+                    continue;
+                }
+                b'l' if word_at(b, i, b"lambda") => return None,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+                b':' if depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        hints.push((start, i));
+    }
+    Some(hints)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +489,66 @@ How the Python program calls the core (through the boundary crate rustport wrote
         let text = system();
         assert!(text.contains("`(1i64 << 62) << 2` is 0"));
         assert!(text.contains("`i64::try_from((x as i128) << n)` for a count below 64"));
+    }
+
+    #[test]
+    fn the_hints_of_a_signature_are_taken_out_and_nothing_else() {
+        let cut = |source: &str| without_hints(source).into_owned();
+        // Parameters, a default value after a hint, and the result.
+        assert_eq!(
+            cut(
+                "def f(a: UserId, b: Names = DEFAULT, *rest: int, **more) -> Names:\n    return wrap(a)\n"
+            ),
+            "def f(a, b= DEFAULT, *rest, **more) :\n    return wrap(a)\n"
+        );
+        // Decorators and `async`, a signature over several lines with a
+        // comment, hints that hold brackets, a string and a colon.
+        assert_eq!(
+            cut(
+                "@cached(TABLE)\nasync def f(\n    a: Dict[str, \"Na:mes\"],  # the key: a name\n    b: Callable[[int], str] = len,\n) -> Optional[Names]:\n    pass\n"
+            ),
+            "@cached(TABLE)\nasync def f(\n    a,  # the key: a name\n    b= len,\n) :\n    pass\n"
+        );
+        // A method, indented as in its file; a default value that is a
+        // string with a parenthesis and a colon, and one that compares.
+        assert_eq!(
+            cut("    def m(self, a: Names = \"):\", b=X == 1):\n        pass\n"),
+            "    def m(self, a= \"):\", b=X == 1):\n        pass\n"
+        );
+        // A text outside ASCII is cut between whole characters.
+        assert_eq!(
+            cut("def 이름(값: 이름들 = 기본) -> 이름들:\n    return 값\n"),
+            "def 이름(값= 기본) :\n    return 값\n"
+        );
+    }
+
+    #[test]
+    fn a_text_whose_signature_has_no_hint_or_is_not_made_out_stays_whole() {
+        for whole in [
+            // Nothing to take out. What the body annotates stays: a local
+            // variable, a function inside the function.
+            "def f(x, y=LIMIT):\n    return x\n",
+            "def f(x):\n    total: Names = []\n    def g(y: Names) -> int:\n        return 1\n    return g(x)\n",
+            // A lambda among the default values has a `,` and a `:` of
+            // its own; type parameters come before the parameters.
+            "def f(a: Names, key=lambda a, b: TABLE[a]) -> int:\n    pass\n",
+            "def f[T: Names](a: T) -> T:\n    return a\n",
+            // No `def`.
+            "f = lambda a: Names\n",
+            "class C:\n    x: Names = 1\n",
+            "",
+            // A string or a bracket that does not end, a text cut short.
+            "def f(a: \"Names) -> int:\n    pass\n",
+            "def f(a: Dict[str, int) -> int:\n    pass\n",
+            "def f(a: int",
+            "def f(a: int) -> Dict[str",
+        ] {
+            assert!(matches!(without_hints(whole), Cow::Borrowed(_)), "{whole}");
+        }
+        // A longer name that only starts with `lambda` or `def` is a name.
+        assert_eq!(
+            without_hints("def f(lambdas: Names = defs):\n    pass\n"),
+            "def f(lambdas= defs):\n    pass\n"
+        );
     }
 }

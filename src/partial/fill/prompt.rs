@@ -179,7 +179,14 @@ fn push_block(out: &mut String, fence: &str, text: &str) {
 /// and still lists them; without the sentence a model would write them or
 /// call them, and the core has them as the skeleton left them (a
 /// `todo!()` body under a signature of the rules, nothing without one).
-fn push_left_out(out: &mut String, lang: &str, left_out: &[&Slot]) {
+///
+/// A value that is left out although the original of a function of the
+/// core (`slots`) names it is named in the hints of a Python signature
+/// only (`reading` in the parent module): there the name stands for a
+/// type (`UserId = NewType("UserId", int)`). Its original is shown as
+/// well: the model may have to write that signature, and the name alone
+/// does not say what the type is.
+fn push_left_out(out: &mut String, lang: &str, fence: &str, slots: &[Slot], left_out: &[&Slot]) {
     if left_out.is_empty() {
         return;
     }
@@ -192,6 +199,26 @@ fn push_left_out(out: &mut String, lang: &str, left_out: &[&Slot]) {
         "Not part of this conversion, because no function of the core reads them: {}. Do not write them and do not use them.\n\n",
         names.join(", ")
     );
+    let named = |value: &Slot| {
+        let name = super::original_name(value);
+        slots
+            .iter()
+            .any(|slot| !super::is_value(slot) && super::has_name(&slot.ts_source, name))
+    };
+    let mut types = String::new();
+    for value in left_out.iter().filter(|value| named(value)) {
+        let text = value.ts_source.trim_end();
+        if !text.trim().is_empty() {
+            types.push_str(text);
+            types.push('\n');
+        }
+    }
+    if !types.is_empty() {
+        out.push_str(
+            "The type hints of the original still name some of them. This is how the original defines those names:\n\n",
+        );
+        push_block(out, fence, &types);
+    }
 }
 
 /// What comes first in every prompt: the runtime (the same in the whole
@@ -203,7 +230,13 @@ fn push_context(out: &mut String, shown: &Shown<'_>, filled: &Filled) {
         "The core crate: every module with its types, constants and function signatures (bodies left out).\n\n",
     );
     push_block(out, "rust", &shown.core.outline(filled));
-    push_left_out(out, shown.lang, shown.left_out);
+    push_left_out(
+        out,
+        shown.lang,
+        shown.fence,
+        &shown.core.slots,
+        shown.left_out,
+    );
     if !shown.boundary.is_empty() {
         out.push_str(shown.boundary);
         if !shown.boundary.ends_with('\n') {
@@ -699,22 +732,65 @@ mod tests {
     #[test]
     fn the_values_that_are_not_asked_for_are_named_once_after_the_outline() {
         let mut out = String::new();
-        push_left_out(&mut out, "Python", &[]);
+        push_left_out(&mut out, "Python", "python", &[], &[]);
         assert_eq!(out, "");
         let (cache, table) = (
             value("textcore::normalized", "_NORMALIZED"),
             value("textcore::table", "TABLE"),
         );
-        push_left_out(&mut out, "Python", &[&cache]);
+        push_left_out(&mut out, "Python", "python", &[], &[&cache]);
         assert_eq!(
             out,
             "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`). Do not write them and do not use them.\n\n"
         );
         out.clear();
-        push_left_out(&mut out, "Python", &[&cache, &table]);
+        push_left_out(&mut out, "Python", "python", &[], &[&cache, &table]);
         assert_eq!(
             out,
             "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`), `textcore::table` (Python `TABLE`). Do not write them and do not use them.\n\n"
+        );
+    }
+
+    /// A value is left out although a function names it when only the
+    /// hints of the function's signature do: the model may have to write
+    /// that signature, so it is shown what the name stands for.
+    #[test]
+    fn a_value_left_out_that_a_signature_names_is_shown_as_the_original_defines_it() {
+        let mut user = value("users::user_id", "UserId");
+        user.ts_source = "UserId = NewType(\"UserId\", int)\n".to_string();
+        let mut names = value("users::names", "Names");
+        names.ts_source = "Names = Sequence[\n    str\n]".to_string();
+        let cache = value("users::cache", "_CACHE");
+        // Another value's original that names one is no signature.
+        let mut other = value("users::other", "_OTHER");
+        other.ts_source = "_OTHER = dict(_CACHE)\n".to_string();
+        let functions = [
+            slot(
+                "users.py",
+                None,
+                "label",
+                "def label(user: UserId) -> Names:\n    return [str(user)]\n",
+            ),
+            other,
+        ];
+        let mut out = String::new();
+        push_left_out(
+            &mut out,
+            "Python",
+            "python",
+            &functions,
+            &[&user, &cache, &names],
+        );
+        assert_eq!(
+            out,
+            "Not part of this conversion, because no function of the core reads them: `users::user_id` (Python `UserId`), `users::cache` (Python `_CACHE`), `users::names` (Python `Names`). Do not write them and do not use them.\n\nThe type hints of the original still name some of them. This is how the original defines those names:\n\n```python\nUserId = NewType(\"UserId\", int)\nNames = Sequence[\n    str\n]\n```\n\n"
+        );
+        // No function names any of them: the sentence alone.
+        out.clear();
+        push_left_out(&mut out, "Python", "python", &functions[1..], &[&user]);
+        assert_eq!(
+            out,
+            "Not part of this conversion, because no function of the core reads them: `users::user_id` (Python `UserId`). Do not write them and do not use them.\n\n"
         );
     }
 
