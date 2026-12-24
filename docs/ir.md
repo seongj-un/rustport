@@ -31,7 +31,7 @@
 ```
 
 - `modules`: 파일 이름순. `file`은 소스 폴더 기준 `/` 경로입니다.
-- `json_reads`(TypeScript, 비어 있으면 빠짐): 타입을 모르는 값(`any`, `unknown`)에 선언한 타입이 붙는 자리. `file`, `line`, `ty`, 그리고 선언에 없는 키가 드러날 자리를 프로그램에서 찾지 못했으면 `keys_unseen: true`(아니면 빠짐). `JSON.parse`를 쓰는 프로그램만 채우고, `string[]`이나 `Record<string, number>`처럼 객체가 들 수 없는 타입은 적지 않습니다. 값이 정말 `JSON.parse`에서 왔는지는 따지지 않습니다(issue #189).
+- `json_reads`(TypeScript, 비어 있으면 빠짐): 타입을 모르는 값(`any`, `unknown`)에 선언한 타입이 붙는 자리. `file`, `line`, `ty`, 그리고 선언에 없는 키가 드러날 자리를 프로그램에서 찾지 못했으면 `keys_unseen: true`(아니면 빠짐). `JSON.parse`를 쓰는 프로그램만 채우고, `string[]`이나 `Record<string, number>`처럼 객체가 들 수 없는 타입은 적지 않습니다. `any`나 `unknown`인 값이 정말 `JSON.parse`에서 왔는지는 따지지 않습니다. 검사를 거쳐 `any[]`나 `object`가 된 값은 프로그램 안에서 거슬러 올라가 `JSON.parse`나 `any`, `unknown` 값에 닿을 때만 적습니다(issue #189).
 - `imports[].file`: 프로젝트 안 파일이면 그 경로, `node:fs` 같은 런타임 모듈이면 `null`. `names[].name`은 내보낸 이름이고 기본 import는 `default`, 네임스페이스 import는 `*`입니다.
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
 - 모든 선언과 함수에는 `snippet`(`span`과 원문 `source`)이 있습니다. 모델에게 보내는 원문이 이것입니다.
