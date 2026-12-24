@@ -2497,6 +2497,48 @@ fn a_field_that_starts_as_an_int_and_took_floats_is_a_number() {
     );
 }
 
+/// Issue #280: `rate = 0` in a class body stays the constant `0` that the
+/// rules write, also when an object got a float of that name. The report
+/// says so, where it said that the attribute took the number type.
+#[test]
+fn a_class_attribute_that_took_floats_is_noted_as_a_constant() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "class Rate:
+    rate = 0
+    seen = 0
+
+    def put(self, rate: float) -> None:
+        self.rate = rate
+",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {},
+            "classes": {"main.py:Rate": {"rate": ["float", "int"], "seen": ["int"]}}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    match program.item("main.py", "Rate") {
+        Some(Item::Class(c)) => assert!(c.fields.iter().all(|f| f.ty == Type::Int)),
+        other => panic!("{other:?}"),
+    }
+    let about = |name: &str| -> Vec<&String> {
+        program.notes.iter().filter(|n| n.contains(name)).collect()
+    };
+    assert_eq!(
+        about("Rate.rate"),
+        ["main.py: Rate.rate: 실행 중 int와 float이 모두 왔지만 클래스 속성은 상수로 남습니다"]
+    );
+    assert!(about("Rate.seen").is_empty());
+}
+
 /// Issues #201 and #280: which names of an enum are members, and under which
 /// name (checked with CPython 3.12.13, 3.13.15 and 3.14.7). `A` is 1 in
 /// `Level`, not 101. A class whose own name starts with an underscore does

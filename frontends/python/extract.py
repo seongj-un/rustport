@@ -5479,6 +5479,10 @@ def apply_observations(program, observed, scopes, modules):
                 if words := alias_words(field["ty"], filled, aliases):
                     notes.append(f"{rel}: {name}.{field['name']}의 힌트에 빠진 원소 타입을 실행 중 관찰로 채웁니다{words}")
                 field["ty"] = filled
+            elif field["is_static"] and not field.get("mutated") and field["ty"].get("kind") in ("int", "float"):
+                # `rate = 0` in the class body, `self.rate = 0.5` in a method.
+                if widened(field["ty"], ty, aliases, ints=True) is not None:
+                    notes.append(f"{rel}: {name}.{field['name']}: 실행 중 int와 float이 모두 왔지만 클래스 속성은 상수로 남습니다")
             elif (rel, name, field["name"]) in program.unstated_fields and (wide := widened(field["ty"], ty, aliases, ints=True)) is not None:
                 field["ty"] = wide
                 notes.append(f"{rel}: {name}.{field['name']}: 힌트가 없고 실행 중 int와 float이 모두 와서 수 타입(num)으로 둡니다")
