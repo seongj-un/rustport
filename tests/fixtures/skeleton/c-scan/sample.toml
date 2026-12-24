@@ -1,0 +1,10 @@
+name = "c-scan"
+lang = "c"
+description = "scanf, sscanf, getline로 읽고 srand로 정한 난수로 자리를 뽑는 시험용 CLI(issue #184)"
+
+[original]
+build = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-o", "{bin}", "{src}/main.c"]
+run = ["{bin}"]
+
+[rust]
+bin = "c-scan"
