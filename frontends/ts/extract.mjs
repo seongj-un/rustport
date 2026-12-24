@@ -536,6 +536,8 @@ const givesThis = new Map();
 const classItems = new Map();
 /** The project classes another one extends. */
 const extendedClasses = new Set();
+/** The getters for `name` and `message` in error classes. */
+const errorGetters = [];
 /** The code that gives constants their first values (an initializer, with
  * the defaults of a pattern), and the constants it is for. */
 const constValues = [];
@@ -949,6 +951,11 @@ function localTimeUse(node) {
  * `LOCALE_OUTSIDE_V1 (<what>)`, read like local time: a stop where the entry
  * point reaches it, a note elsewhere. */
 const LOCALE_OUTSIDE_V1 = "locale or Unicode data function outside the v1 range";
+
+/** A use of a class that would go another way in Rust without a word (issue
+ * #156), read like local time: a stop where the entry point reaches it, a
+ * note elsewhere. `CLASS_USE_OUTSIDE_V1 (<why>)`. */
+const CLASS_USE_OUTSIDE_V1 = "class use outside the v1 range";
 const LOCALE_METHODS = new Set([
   "localeCompare", "normalize", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
   "toLocaleUpperCase", "toLocaleLowerCase",
@@ -1418,6 +1425,12 @@ function scanUnit(body, params, unit) {
     effects: false, reads: new Set(), given: false,
     // What its `return` statements give, as `value` has it.
     gives: [],
+    // Where it changes, passes or calls a method on what a function gave it
+    // (`from`): `inside` for a member or an element of that.
+    givenUses: [],
+    // The project classes it names, the static methods it calls on a class
+    // below their own, and the static fields it may give such a class.
+    classes: new Set(), subclassCalls: new Set(), staticSets: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1436,7 +1449,9 @@ function scanUnit(body, params, unit) {
   // `from` is the function, method or getter that gave the value
   // (`getStore().rows`, where nothing else is known `who` too), `deep` marks
   // a member or an element of what it gave, and `free` what `who` lost or
-  // never had (`queue.shift()`). `undefined` for anything else.
+  // never had (`queue.shift()`). `unsure`: a method of which the project has
+  // only the type (`driver.open()`) gave it, maybe anew; `loose`: `from` was
+  // called on such a value. `undefined` for anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
@@ -1489,6 +1504,7 @@ function scanUnit(body, params, unit) {
       if (own !== undefined) return units.get(own).method?.returns_this ? part : given(part, own);
       return part && {
         ...part, deep: whole.deep || !(copies || SAME_METHODS.has(callee.name.text)), free: whole.free || !givesPart(e),
+        unsure: whole.unsure || !isCollectionMethod(callee.name),
       };
     }
     if (ts.isCallExpression(e)) {
@@ -1498,23 +1514,35 @@ function scanUnit(body, params, unit) {
     return undefined;
   };
   const element = (v) => v && { ...v, copy: false, inner: true, deep: true };
-  const given = (v, from) => ({ who: from, copy: false, ...v, from, deep: false, free: false });
+  const given = (v, from) => ({
+    who: from, copy: false, ...v, from, deep: false, free: false, unsure: false, loose: v?.unsure || v?.loose,
+  });
   // Whom a change of `v` is told of.
   const owners = (v) => new Set(v.from === undefined ? [v.who] : [v.who, v.from]);
   const bind = (name, v) => {
-    if (v === undefined) return;
     if (ts.isIdentifier(name)) {
+      if (v === undefined) return;
       const symbol = checker.getSymbolAtLocation(name);
       // `let p = head; while (p) { p.n = 1; p = p.next; }`
       const moves = assignedIn(name.getSourceFile()).has(symbol);
       if (symbol !== undefined) aliases.set(symbol, moves ? { ...v, inner: true } : v);
     } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
-      for (const part of name.elements) if (!ts.isOmittedExpression(part)) bind(part.name, element(v));
+      for (const part of name.elements) {
+        if (ts.isOmittedExpression(part)) continue;
+        const getter = boundAccessor(part)?.declarations?.find((d) => ts.isGetAccessor(d) && units.has(d));
+        bind(part.name, getter === undefined ? element(v) : given(element(v), getter));
+      }
     }
+  };
+  // The node being read, for where a use of a given value is.
+  let at;
+  const usesGiven = (v, how) => {
+    if (v.from !== undefined && !v.unsure) facts.givenUses.push({ from: v.from, inside: v.deep, at, ...how });
   };
   // `v` is changed in place (not when it is a new array of elements).
   const changed = (v) => {
     if (v === undefined || v.copy) return;
+    usesGiven(v, {});
     for (const who of owners(v)) {
       if (who === "this") facts.thisMutated = true;
       else if (typeof who === "string") facts.mutated.add(who);
@@ -1535,8 +1563,9 @@ function scanUnit(body, params, unit) {
         // `NotFound.count = 1` gives the class that extends the field's one
         // of its own; `this` in a static method may be such a class.
         const on = bare(e.expression);
-        if (extendedClasses.has(field.parent) && !(ts.isIdentifier(on) && declarationOf(namedSymbol(on)) === field.parent)) {
-          markOnce(e, "static field assigned through a class that extends its own");
+        const named = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
+        if (extendedClasses.has(field.parent) && named !== field.parent) {
+          facts.staticSets.push({ node: e, below: named !== undefined && ts.isClassDeclaration(named) });
         }
       } else changed(value(e.expression));
     }
@@ -1548,6 +1577,7 @@ function scanUnit(body, params, unit) {
   const calledOn = (v, decl) => {
     // Not a part of anything the unit changes.
     if (v === undefined || v.copy) return;
+    usesGiven(v, { callee: decl });
     for (const who of owners(v)) {
       if (who === "this") facts.thisCallees.add(decl);
       else {
@@ -1581,6 +1611,7 @@ function scanUnit(body, params, unit) {
   // The parameters of callbacks, and what they are given.
   const elementsGiven = new Map();
   const visit = (node, caught) => {
+    at = node;
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
       if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) {
@@ -1599,6 +1630,7 @@ function scanUnit(body, params, unit) {
       let d = namedSymbol(node)?.valueDeclaration;
       if (d && ts.isAccessor(d)) d = undefined;
       if (constItems.has(d)) facts.reads.add(d);
+      if (d && ts.isClassDeclaration(d)) facts.classes.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
       if (d && units.has(d)) facts.calls.add(d);
     }
@@ -1639,6 +1671,7 @@ function scanUnit(body, params, unit) {
           if (callback !== undefined) {
             callback.parameters.forEach((_, index) => {
               if (index === 0 && accumulating) return;
+              usesGiven(elements, { callee: callback, index });
               for (const who of owners(elements)) facts.argUses.push({ who, decl: callback, index });
             });
             continue;
@@ -1674,13 +1707,18 @@ function scanUnit(body, params, unit) {
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-          calledOn(value(node.expression.expression), decl);
+          const on = bare(node.expression.expression);
+          calledOn(value(on), decl);
+          const cls = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
+          if (hasModifier(decl, ts.SyntaxKind.StaticKeyword) && (on.kind === ts.SyntaxKind.SuperKeyword
+            || (cls !== undefined && ts.isClassDeclaration(cls) && cls !== decl.parent))) facts.subclassCalls.add(decl);
         }
         // Passed where the callee changes its parameter (worked out below).
         (node.arguments ?? []).forEach((argument, index) => {
           if (ts.isSpreadElement(argument)) return;
           const v = value(argument);
           if (v === undefined || v.copy) return;
+          usesGiven(v, { callee: decl, index });
           for (const who of owners(v)) facts.argUses.push({ who, decl, index });
         });
       } else if (ts.isCallExpression(node)) {
@@ -1700,12 +1738,25 @@ function scanUnit(body, params, unit) {
     ts.forEachChild(node, (child) => visit(child, caught));
   };
   const gives = (e) => {
+    e = bare(e);
+    // Each side of `return options ?? DEFAULTS`.
+    const sides = ts.isConditionalExpression(e) ? [e.whenTrue, e.whenFalse]
+      : ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) ? [e.left, e.right] : undefined;
+    if (sides !== undefined) return sides.forEach(gives);
     const v = value(e);
     if (v !== undefined && !v.free) facts.gives.push(v);
   };
   for (const node of [].concat(body ?? [])) visit(node, false);
   if (unit !== undefined && ts.isArrowFunction(unit) && !ts.isBlock(unit.body)) gives(unit.body);
   return facts;
+}
+
+/** Whether the method `name` is one of an array, a `Map`, a `Set` or an
+ * iterator, which give what they hold. */
+function isCollectionMethod(name) {
+  const decl = checker.getSymbolAtLocation(name)?.valueDeclaration;
+  return decl !== undefined && isLibFile(decl.getSourceFile()) && ts.isInterfaceDeclaration(decl.parent)
+    && /^(Readonly|Weak)?(Array|Map|Set)$|Iterator|^Generator$/.test(decl.parent.name.text);
 }
 
 /** Whether a method of an array, a `Map` or a `Set` gives a part of its
@@ -2738,7 +2789,7 @@ function classItem(node, module, topLevel) {
     } else if ((ts.isMethodDeclaration(member) || ts.isAccessor(member)) && member.body) {
       // The code that reports an error reads the fields.
       if (ts.isGetAccessor(member) && ["name", "message"].includes(plainName(member.name)) && errorChain(node).length > 0
-        && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) markUnsupported(member, "getter for the name or message of an error");
+        && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) errorGetters.push(member);
       const fn = functionOf(member, plainName(member.name), false);
       const method = {
         function: fn,
@@ -3189,36 +3240,42 @@ function changesOf(facts, own = facts.constsMutated) {
   }
   return changes;
 }
-// What each unit gives that is there without it: the top-level values
-// (`values`) and, for a method or a getter, a part of its own object
-// (`self`); `true` where it is a new array of the elements.
-for (let changed = true; changed;) {
-  changed = false;
-  for (const [decl, { facts }] of units) {
-    facts.handsOut ??= { values: new Map(), self: undefined };
-    const { handsOut } = facts;
-    const add = (who, copy) => {
-      if (who === "this") {
-        if (hasModifier(decl, ts.SyntaxKind.StaticKeyword)) return;
-        if (handsOut.self === undefined || (handsOut.self && !copy)) {
-          handsOut.self = copy;
+/** What each unit gives that is there without it: the top-level values
+ * (`values`) and, for a method or a getter, a part of its own object
+ * (`self`); `true` where it is a new array of the elements. `sure`: without
+ * what is not known to be there (`unsure`). */
+function handOuts(sure) {
+  const out = new Map([...units.keys()].map((decl) => [decl, { values: new Map(), self: undefined }]));
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [decl, { facts }] of units) {
+      const handsOut = out.get(decl);
+      const add = (who, copy) => {
+        if (who === "this") {
+          if (hasModifier(decl, ts.SyntaxKind.StaticKeyword)) return;
+          if (handsOut.self === undefined || (handsOut.self && !copy)) {
+            handsOut.self = copy;
+            changed = true;
+          }
+        } else if (constItems.has(who) && (!handsOut.values.has(who) || (handsOut.values.get(who) && !copy))) {
+          handsOut.values.set(who, copy);
           changed = true;
         }
-      } else if (constItems.has(who) && (!handsOut.values.has(who) || (handsOut.values.get(who) && !copy))) {
-        handsOut.values.set(who, copy);
-        changed = true;
-      }
-    };
-    for (const { who, from, copy, deep } of facts.gives) {
-      if (from === undefined) add(who, copy);
-      else {
-        const inner = units.get(from).facts.handsOut;
-        for (const [value, copied] of inner?.values ?? []) add(value, copy || (copied && !deep));
-        if (inner?.self !== undefined) add(who, copy || (inner.self && !deep));
+      };
+      for (const { who, from, copy, deep, unsure, loose } of facts.gives) {
+        if (sure && unsure) continue;
+        if (from === undefined) add(who, copy);
+        else {
+          const { values, self } = out.get(from);
+          for (const [value, copied] of values) add(value, copy || (copied && !deep));
+          if (self !== undefined && !(sure && loose)) add(who, copy || (self && !deep));
+        }
       }
     }
   }
+  return out;
 }
+const handedOutBy = handOuts(false);
 const allFacts = [...[...units.values()].map((u) => u.facts), ...topLevelFacts];
 for (const facts of allFacts) {
   for (const decl of changesOf(facts)) if (constItems.has(decl)) constItems.get(decl).mutated = true;
@@ -3238,17 +3295,46 @@ function refuseLostChanges() {
     // How deep a method or a function that is given the object goes is not known.
     for (const decl of [...facts.constsInside, ...changesOf(facts, none)]) inside.add(decl);
   }
-  for (const [decl, { facts, method }] of units) {
+  for (const decl of units.keys()) {
     if (!changed.has(decl) && !inside.has(decl)) continue;
-    const borrows = method && !method.is_static && method.mutates_this && givesClass(decl);
-    const { values, self } = facts.handsOut;
-    const lost = [...values].filter(([, copy]) => !copy || inside.has(decl));
-    if (lost.length === 0 && (borrows || self === undefined || (self && !inside.has(decl)))) continue;
-    for (const [value] of lost) constItems.get(value).mutated = true;
+    const { values, self } = lostOf(decl, handedOutBy, inside.has(decl));
+    if (values.length === 0 && !self) continue;
+    for (const value of values) constItems.get(value).mutated = true;
     markUnsupported(decl, "returned top-level value or field that the caller changes");
   }
 }
 refuseLostChanges();
+
+/** Of what `decl` gives, by `handedOut`, what loses a change its caller
+ * makes (`inside`: to an element of it too). */
+function lostOf(decl, handedOut, inside) {
+  const { method } = units.get(decl);
+  const borrows = method && !method.is_static && method.mutates_this && givesClass(decl);
+  const { values, self } = handedOut.get(decl);
+  return {
+    values: [...values].filter(([, copy]) => !copy || inside).map(([value]) => value),
+    self: !borrows && self !== undefined && (!self || inside),
+  };
+}
+
+/** The changes of `refuseLostChanges` that are sure, each where it is made:
+ * the prompt says there what to change instead. */
+function copyChanges() {
+  const surely = handOuts(true);
+  const found = new Map();
+  for (const { from, inside, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
+    if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
+    const { values, self } = lostOf(from, surely, inside);
+    if (values.length === 0 && !self) continue;
+    const change = {
+      file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(from).fn.name,
+      values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
+    };
+    found.set(JSON.stringify(change), change);
+  }
+  return [...found.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
+}
+const changedCopies = copyChanges();
 
 /** Whether a function gives an instance of a project class that is no error,
  * maybe `null` or `undefined`. */
@@ -3271,7 +3357,7 @@ function partsOf(e) {
   const copied = (parts) => inside(parts, null).map((p) => ({ ...p, copy: true }));
   // What a project function, or a method or a getter of `receiver`, gives.
   const handedOut = (decl, receiver) => {
-    const { values, self } = units.get(decl)?.facts.handsOut ?? { values: [] };
+    const { values, self } = handedOutBy.get(decl) ?? { values: [] };
     const parts = [...values].map(([value, copy]) => ({ root: value, key: null, copy }));
     return self === undefined ? parts : [...parts, ...inside(partsOf(receiver), null).map((p) => ({ ...p, copy: self }))];
   };
@@ -3482,6 +3568,30 @@ for (const { node, name, runs, locale, enUs } of localUses) {
   }
 }
 
+// The uses of classes that go another way, as local time.
+const running = new Set([...topLevelFacts, ...[...reached].map((decl) => units.get(decl).facts)]);
+// The static methods that run with `this` a class below their own.
+const belowOwn = new Set([...running].flatMap((facts) => [...facts.subclassCalls]));
+for (const decl of belowOwn) for (const callee of units.get(decl).facts.thisCallees) belowOwn.add(callee);
+// The code that reports an error reads its fields, so naming the class, or
+// one below it, is enough for a getter.
+const named = new Set([...running].flatMap((facts) => [...facts.classes]));
+for (const cls of named) if (parentClass(cls) !== undefined) named.add(parentClass(cls));
+const classUses = [
+  ...allFacts.flatMap((facts) => facts.staticSets.map(({ node, below }) => ({
+    node, why: "a static field assigned through a subclass", what: "상속한 클래스로 정적 필드에 대입하는 코드",
+    runs: running.has(facts) && (below || ts.findAncestor(node, (n) => belowOwn.has(n)) !== undefined),
+  }))),
+  ...errorGetters.map((node) => ({
+    node, why: "a getter for the name or message of an error", what: "오류 클래스의 name이나 message를 정하는 getter",
+    runs: named.has(node.parent),
+  })),
+];
+for (const { node, why, what, runs } of classUses) {
+  if (runs) markUnsupported(node, `${CLASS_USE_OUTSIDE_V1} (${why})`);
+  else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${what}(v1 범위 밖)이지만 진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다`);
+}
+
 unsupported.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.column - b.column));
 const out = {
   schema_version: SCHEMA_VERSION,
@@ -3490,5 +3600,6 @@ const out = {
   modules,
   unsupported,
   ...(notes.length > 0 ? { notes } : {}),
+  ...(changedCopies.length > 0 ? { copy_changes: changedCopies } : {}),
 };
 process.stdout.write(JSON.stringify(out) + "\n");
