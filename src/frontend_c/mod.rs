@@ -107,7 +107,8 @@ pub struct Flags {
 /// folders inside `src` are kept, the `.c` files under `{src}/` are the
 /// files; warnings, optimization, `-o` and link flags do not change the
 /// syntax tree and are left out, and a flag that takes the sign of `char`
-/// away is refused. Without a build command every `.c` file in `src` is
+/// away is refused, as is a response file (`@flags.txt`), whose flags are
+/// not in the command. Without a build command every `.c` file in `src` is
 /// read with `-std=c11`.
 pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
     let Some(build) = build else {
@@ -125,6 +126,13 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
             files,
         });
     };
+    // The compiler puts the words of the file in its place wherever it
+    // stands, after `-o` too.
+    if let Some(word) = build.iter().skip(1).find(|word| word.starts_with('@')) {
+        return Err(Error::usage(format!(
+            "build 명령의 응답 파일은 v1에서 받지 않습니다. 그 안의 플래그와 파일을 볼 수 없기 때문입니다. 내용을 build 명령에 직접 적으세요(docs/convert-c.md): {word}"
+        )));
+    }
     let mut args = vec![SIGNED_CHAR.to_string()];
     let mut files = Vec::new();
     let mut words = build.iter().skip(1).peekable();
@@ -170,7 +178,10 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
             return Err(Error::usage(format!(
                 "build 명령의 {word} 플래그는 v1에서 받지 않습니다(docs/convert-c.md)"
             )));
-        } else if matches!(word, "-funsigned-char" | "-fno-signed-char") {
+        } else if matches!(
+            word,
+            "-funsigned-char" | "-fno-signed-char" | "--unsigned-char" | "--no-signed-char"
+        ) {
             return Err(Error::usage(format!(
                 "build 명령의 {word} 플래그는 받지 않습니다. char에 부호가 있는 것으로 보고 옮기기 때문입니다(docs/convert-c.md)"
             )));
@@ -412,6 +423,9 @@ fn extract(
         ))
     };
     let mut units = Vec::new();
+    // The first declaration of each file the program includes and that is
+    // not in `sources`.
+    let mut unread: BTreeMap<String, ir::Unsupported> = BTreeMap::new();
     let mut total = 0usize;
     for file in &flags.files {
         let mut argv: Vec<OsString> = vec![
@@ -441,11 +455,27 @@ fn extract(
             return Err(too_large(file, AST_TOTAL_CAP));
         }
         // Only the project's declarations are kept, each as it is read.
-        let decls =
-            clang::top_level_decls(&ran.stdout, &|raw| build::project_file_of(raw, &sources))
-                .map_err(|e| {
-                    Error::failed(format!("clang의 구문 트리를 읽지 못했습니다({file}): {e}"))
-                })?;
+        let kept = clang::top_level_decls(&ran.stdout, &|raw| build::file_of(raw, &sources))
+            .map_err(|e| {
+                Error::failed(format!("clang의 구문 트리를 읽지 못했습니다({file}): {e}"))
+            })?;
+        let (decls, others): (Vec<_>, Vec<_>) = kept
+            .into_iter()
+            .partition(|(file, _)| sources.contains_key(file));
+        let mut texts: BTreeMap<String, String> = BTreeMap::new();
+        for (file, node) in others {
+            if unread.contains_key(&file) {
+                continue;
+            }
+            let text = texts.entry(file.clone()).or_insert_with(|| {
+                fsutil::read_capped_below(&src, &file, MAX_SOURCE_BYTES)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default()
+            });
+            if let Some(entry) = build::unread(&file, &node, text) {
+                unread.insert(file, entry);
+            }
+        }
         units.push(build::Unit {
             file: file.clone(),
             decls,
@@ -453,6 +483,7 @@ fn extract(
     }
     let clang_version = runner.version(&clang, &src).unwrap_or_else(|| "?".into());
     let mut program = build::program(&units, &sources, &flags.files);
+    program.unsupported.extend(unread.into_values());
     if !translate {
         let facts = crate::partial::c::facts::facts(&units, &sources, &flags.files);
         drop(units);
@@ -648,6 +679,40 @@ mod tests {
         ] {
             let bad: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(flags_of(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Issue #192: gcc and clang read `--unsigned-char` as
+    /// `-funsigned-char`, and a response file may hold it.
+    #[test]
+    fn every_spelling_of_an_unsigned_char_is_refused_with_its_reason() {
+        for (flag, reason) in [
+            ("--unsigned-char", "char에 부호가 있는 것으로 보고"),
+            ("--no-signed-char", "char에 부호가 있는 것으로 보고"),
+            ("@{src}/flags.txt", "응답 파일은 v1에서 받지 않습니다"),
+            ("@flags", "응답 파일은 v1에서 받지 않습니다"),
+        ] {
+            for at in 1..=4 {
+                let mut build = ["cc", "-o", "{bin}", "{src}/a.c"]
+                    .map(String::from)
+                    .to_vec();
+                build.insert(at, flag.to_string());
+                // After `-o` the word is a file name, but a response file is
+                // read there too.
+                if at == 2 && !flag.starts_with('@') {
+                    continue;
+                }
+                let error = flags_of(&build).unwrap_err();
+                assert_eq!(error.kind(), crate::error::ErrorKind::Usage, "{build:?}");
+                let text = error.to_string();
+                assert!(text.contains(reason) && text.contains(flag), "{text}");
+            }
+        }
+        // The sign rustport gives `char` itself, and a file that only looks
+        // like a response file.
+        for fine in ["--signed-char", "{src}/@args.c"] {
+            let build = ["cc", fine, "{src}/a.c"].map(String::from);
+            assert!(flags_of(&build).is_ok(), "{fine}");
         }
     }
 
