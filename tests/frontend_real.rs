@@ -667,6 +667,15 @@ console.log(new Store(rows, date).size());",
         "function first<T>(xs: T[]): T { return xs[0]!; }
 console.log(first(rows)[1]);",
         "const { name } = entry; console.log(name);",
+        "interface Lines { run(rows: Row[]): string }
+class Count implements Lines { constructor(public team: string) {} run(all: Row[]): string { return this.team + all.length; } }
+class Report { constructor(public lines: Lines) {} print(all: Row[]): void { console.log(this.lines.run(all)); } }
+new Report(new Count(\"n\")).print(rows);",
+        "abstract class Reader<T> { data: T[] = []; abstract toRow(s: string): T; read(): void { this.data = [\"a\"].map(this.toRow); } }
+class Rows extends Reader<Row> { toRow(s: string): Row { return [date, s, 1]; } }
+const reader = new Rows(); reader.read(); console.log(reader.data.length);",
+        "const some: { name: string; at?: Date } = { name: \"n\" }; console.log(some.name);",
+        "rows.forEach((r) => { console.log(r[1]); });",
     ];
     let blocks: Vec<String> = put_away
         .iter()
@@ -674,7 +683,8 @@ console.log(first(rows)[1]);",
         .collect();
     // A top-level `let` and a destructured name (issue #155) as well.
     let top = "let start = new Date(2024, 0, 1);\nconst [at, label] = [new Date(2024, 1, 1), \"a\"];\nconsole.log(label);\n";
-    let (stops, notes) = look("quiet", &format!("{top}{}", blocks.join("\n")));
+    let sum = format!("console.log(1{});", " + 1".repeat(1000));
+    let (stops, notes) = look("quiet", &format!("{top}{}\n{sum}", blocks.join("\n")));
     assert_eq!(stops, 0);
     assert_eq!(
         notes,
@@ -780,6 +790,117 @@ f(date);",
         parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
     });
     assert_eq!(wrong, [] as [&str; 0]);
+}
+
+/// The reviews of PR #257: ways to a date that the types of the values do
+/// not show. A method runs on another object, a literal takes in a function
+/// that hides a date, a type is the project's though it looks like the
+/// library's, and what takes too long to look at counts as read.
+#[test]
+fn a_date_the_types_do_not_show_counts_as_read() {
+    let head = r#"interface Named { name: string }
+interface Entry extends Named { at: Date }
+const date: Date = new Date(2024, 0, 1);
+const entry: Entry = { at: date, name: "e" };
+const quiet = (e: Entry): void => { console.log(e.name); };
+const loud = (e: Named): void => { console.log(JSON.stringify(e)); };
+"#;
+    let types = "export interface Entry { name: string; at?: Date }\n";
+    let nested = format!("const all = {}date{};", "[".repeat(100), "]".repeat(100));
+    let many: String = (0..100)
+        .map(|i| format!("interface K{i} {{ k: {i} }}\nfunction f{i}(b: Box<K{i}>): number {{ const c = b; return c.v.k; }}\n"))
+        .collect();
+    let many = format!("interface Box<T> {{ v: T; next: Box<Box<T>> | null }}\n{many}");
+    let cases = [
+        (
+            "this of an object spread into another",
+            r#"const printable = { text(): string { return JSON.stringify(this); } };
+const row = { ...printable, at: date }; console.log(row.text());"#,
+        ),
+        (
+            "this of a borrowed method",
+            r#"class Plain { name = "p"; at: unknown = 0; show(): void { console.log(this.at); } }
+const row = { name: "r", at: date, show: new Plain().show }; row.show();"#,
+        ),
+        (
+            "this as a parameter",
+            r#"function show(this: Named): void { console.log(JSON.stringify(this)); }
+const row = { name: "r", at: date, show }; row.show();"#,
+        ),
+        (
+            "static this of the parent",
+            r#"class Base { static show(): void { console.log(this); } }
+class Dated extends Base { static at: Date = date; }
+Dated.show();"#,
+        ),
+        (
+            "functions in an array literal",
+            "for (const f of [quiet, loud]) f(entry);",
+        ),
+        (
+            "functions deeper in a literal",
+            "const all = { list: [quiet, loud] }; for (const f of all.list) f(entry);",
+        ),
+        (
+            "a method of a union",
+            r#"class Quiet { log(e: Entry): void { console.log(e.name); } }
+class Loud { log(e: Named): void { console.log(e); } }
+function run(l: Quiet | Loud): void { l.log(entry); }
+run(new Loud());"#,
+        ),
+        (
+            "a member behind a type parameter",
+            r#"function show<T extends { e: Named }>(x: T): void { console.log(x.e); }
+show({ e: entry });"#,
+        ),
+        (
+            "a parameter the type leaves out",
+            r#"const f = (e: Entry, i?: number, all?: unknown): void => { console.log(e.name, all); };
+const g: (e: Entry) => void = f; [entry].forEach(g);"#,
+        ),
+        (
+            "a type of a declaration file",
+            r#"import type { Entry as Kept } from "./types";
+const kept: Kept = { name: "k" }; kept.at = date; console.log(JSON.stringify(kept));"#,
+        ),
+        (
+            "a library type with a field of the program",
+            r#"interface Error { at?: Date }
+const e = new Error("x"); e.at = date; console.log(JSON.stringify(e));"#,
+        ),
+        (
+            "a call with type arguments left open",
+            r#"function tagger(tag: string) { return <T>(x: T): string => `${tag}`; }
+const f = tagger(date.toISOString())<string>; console.log(f("x"));"#,
+        ),
+        (
+            "a module loaded by a name",
+            r#"const name = "./main.ts"; const all = await import(name); console.log(all.date);"#,
+        ),
+        ("100 array literals in one another", &nested),
+        ("types that make new types", &many),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let local = format!(
+        "{} (new Date(year, month, ...))",
+        rustport::ir::LOCAL_TIME_OUTSIDE_V1
+    );
+    let missed: Vec<&str> = (0..)
+        .zip(cases)
+        .filter(|(i, (name, code))| {
+            let src = dir.path().join(i.to_string());
+            write(&src, "types.d.ts", types);
+            let (imports, code) = match code.split_once('\n') {
+                Some((first, rest)) if first.starts_with("import") => (first, rest),
+                _ => ("", *code),
+            };
+            write(&src, "main.ts", &format!("{imports}\n{head}{code}\n"));
+            let program = extract_ts(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            !program.unsupported.iter().any(|u| u.construct == local)
+        })
+        .map(|(_, (name, _))| name)
+        .collect();
+    assert_eq!(missed, [] as [&str; 0]);
 }
 
 /// The library's `Date` as a parameter, a return and a field is the

@@ -3025,7 +3025,7 @@ while (pending.length > 0) {
 }
 let datesRead;
 const readsDate = () => (datesRead ??= readsDates({
-  checker, isProjectFile, fsFunctionName, sources: program.getSourceFiles().filter(isProjectFile),
+  checker, isLibFile, fsFunctionName, sources: program.getSourceFiles().filter((sf) => !isLibFile(sf)),
 }));
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
