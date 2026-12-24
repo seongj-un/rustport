@@ -60,6 +60,11 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// TypeScript, in a program that uses `JSON.parse`: where a value whose
+    /// type the checker does not know (`any`, `unknown`) gets a declared
+    /// one (`JSON.parse(text) as Todo[]`), with that type (issue #189).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_reads: Vec<JsonRead>,
     /// C: the standard functions the program calls whose runtime functions
     /// the prompts describe only to programs that call them (`sscanf`,
     /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
@@ -89,6 +94,19 @@ pub struct Program {
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+}
+
+/// A value of unknown type that gets a declared type ([`Program::json_reads`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonRead {
+    pub file: String,
+    pub line: u32,
+    pub ty: Type,
+    /// No code of the program could show a key that `ty`, or an object type
+    /// in it, does not declare. Not set when the frontend cannot tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keys_unseen: bool,
 }
 
 /// Python: a pattern the frontend translated for the runtime's
