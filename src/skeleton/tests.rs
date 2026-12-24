@@ -3973,6 +3973,53 @@ fn one_run_of_statements_keeps_its_name_and_its_words() {
     );
 }
 
+/// Security review of PR #215: `function module_init_2()` has the name of a
+/// slot for top-level statements. Every number after it made such a name
+/// again, and the rules tried them all: a billion.
+#[test]
+fn names_like_the_slots_for_statements_are_given_others_in_time() {
+    let number = || serde_json::json!({"kind": "number"});
+    let program = ir_program(
+        "typescript",
+        "main.ts",
+        vec![
+            ir_function("module_init_2", 1, number()),
+            ir_function("module_init", 2, number()),
+            ir_const("module_init_3", 3, number(), "{}"),
+            ir_function("module_Init_2", 4, number()),
+            ir_function("module_init_2_", 5, number()),
+            ir_function("module_init_x", 6, number()),
+            ir_function("module_init_4294967296", 7, number()),
+        ],
+    );
+    let (done, names) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let s = generate(&program, "demo");
+        let names: Vec<(String, String)> = s
+            .slots
+            .iter()
+            .map(|slot| (slot.ts_name.clone(), slot.name.clone()))
+            .collect();
+        let _ = done.send(names);
+    });
+    let names = names
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the names in 20 seconds");
+    let name = |ts: &str| -> &str {
+        let slot = names.iter().find(|(name, _)| name == ts);
+        &slot.unwrap_or_else(|| panic!("{ts}: {names:?}")).1
+    };
+    assert_eq!(name("module_init_2"), "module_init_2_");
+    assert_eq!(name("module_init"), "module_init2");
+    assert_eq!(name("module_init_3"), "module_init_3_");
+    assert_eq!(name("module_Init_2"), "module_init_2_2");
+    assert_eq!(name("module_init_x"), "module_init_x");
+    // More than a slot's number can be.
+    assert_eq!(name("module_init_4294967296"), "module_init_4294967296");
+    let all: BTreeSet<&String> = names.iter().map(|(_, name)| name).collect();
+    assert_eq!(all.len(), names.len(), "{names:?}");
+}
+
 /// Issue #155: without a Rust type for one name of a destructuring there is
 /// no value to keep for them together: none is declared, and the report
 /// says why, also where another module imports one.

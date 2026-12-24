@@ -894,13 +894,18 @@ impl Gen<'_> {
             // `struct N(..)` is a function `N` as well: `const n` is `N2`.
             let mut taken = self.types.wrappers(&self.modules_by_file[&module.file]);
             for item in &module.items {
-                let name = match item {
+                let mut name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
                     Item::Const(c) if is_literal_const(c) => names::screaming(&c.name),
                     Item::Const(c) => names::value(names::snake(&c.name)),
                     _ => continue,
                 };
                 let python = self.python;
+                // `module_init_2` with a number after it (`module_init_22`)
+                // is such a name again, a billion times over.
+                if !python && name != "module_init" && is_module_init(&name) {
+                    name.push('_');
+                }
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
                     taken.contains(n)
