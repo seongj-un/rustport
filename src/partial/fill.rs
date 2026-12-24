@@ -495,6 +495,35 @@ fn give_up(core: &Skeleton, state: &mut State, id: &str, messages: &[String]) ->
     true
 }
 
+/// Compiler errors of a failed check that an error's log shows.
+const SHOWN_ERRORS: usize = 5;
+
+/// The error of a failed `cargo check` with the compiler's errors in the
+/// core's files as its log. The check asks cargo for JSON messages, so
+/// cargo's own text ends at "could not compile" and says nothing of why
+/// (review of PR #179).
+fn with_compile_errors(failure: CheckFailure) -> Error {
+    let errors = verify::compile_errors(&failure.messages);
+    if errors.is_empty() {
+        return failure.error;
+    }
+    let mut log = String::new();
+    for error in errors.iter().take(SHOWN_ERRORS) {
+        log.push_str(error.text.trim_end());
+        log.push('\n');
+    }
+    if errors.len() > SHOWN_ERRORS {
+        log.push_str(&format!(
+            "(컴파일 오류 {}개 더)\n",
+            errors.len() - SHOWN_ERRORS
+        ));
+    }
+    if let Some(cargo) = failure.error.log() {
+        log.push_str(cargo);
+    }
+    failure.error.with_log(log)
+}
+
 /// How the compile loop ended.
 enum Compiled {
     /// The core in the folder passes `cargo check` with the bind crate.
@@ -1399,7 +1428,7 @@ fn drive(
     // The skeleton as written must pass on its own: an error there is
     // the rules', and no call is spent on it.
     if let Some(failure) = (job.check_core)(out, Some(target), job.isolation)? {
-        return Err(failure.error);
+        return Err(with_compile_errors(failure));
     }
     say!("cargo check: 뼈대 core와 bind를 확인했습니다");
     let mut compiled: Option<Filled> = None;
@@ -2438,5 +2467,56 @@ Cases whose calls could not be recorded: b
             "{:?}",
             error.message()
         );
+    }
+
+    #[test]
+    fn a_skeleton_that_does_not_compile_shows_the_compiler_s_errors() {
+        let line = |n: usize| {
+            json!({"reason": "compiler-message", "message": {
+                "level": "error",
+                "message": format!("cannot find type `T{n}` in this scope"),
+                "code": {"code": "E0412"},
+                "spans": [{
+                    "file_name": "src/m.rs", "line_start": n, "column_start": 9,
+                    "is_primary": true, "label": "not found in this scope",
+                    "text": [{"text": format!("    pub x: T{n},")}],
+                }],
+                "children": [],
+            }})
+            .to_string()
+        };
+        let cargo = "error: could not compile `partial_core` (lib) due to 1 previous error";
+        let failure = |errors: usize| CheckFailure {
+            error: Error::failed("cargo check가 실패했습니다").with_log(cargo),
+            messages: (1..=errors)
+                .map(line)
+                .chain(["{\"reason\":\"build-finished\",\"success\":false}".to_string()])
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+        };
+        // One error: its text, then what cargo said itself.
+        let one = with_compile_errors(failure(1));
+        assert_eq!(one.message(), "cargo check가 실패했습니다");
+        assert_eq!(
+            one.log(),
+            Some(
+                "error[E0412]: cannot find type `T1` in this scope\n  --> src/m.rs:1:9: not found in this scope\n     |     pub x: T1,\nerror: could not compile `partial_core` (lib) due to 1 previous error"
+            )
+        );
+        // Five are shown whole; a sixth is counted.
+        let five = with_compile_errors(failure(5));
+        let log = five.log().unwrap();
+        assert!(log.contains("`T5`") && !log.contains("개 더"), "{log}");
+        let six = with_compile_errors(failure(6));
+        let log = six.log().unwrap();
+        assert!(log.contains("`T5`") && !log.contains("`T6`"), "{log}");
+        assert!(
+            log.contains("     |     pub x: T5,\n(컴파일 오류 1개 더)\nerror: could not compile"),
+            "{log}"
+        );
+        // No compiler error in the core's files: the error as it was.
+        let none = with_compile_errors(failure(0));
+        assert_eq!(none.log(), Some(cargo));
     }
 }
