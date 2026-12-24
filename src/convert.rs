@@ -500,6 +500,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         std_functions: not_go(ir::STD_FUNCTION_OUTSIDE_V1),
         regex: not_go(ir::REGEX_OUTSIDE_V1),
         locale: not_go(ir::LOCALE_OUTSIDE_V1),
+        node: not_go(ir::NODE_OUTSIDE_V1),
         class_uses: not_go(ir::CLASS_USE_OUTSIDE_V1),
         changed_constants: [
             ir::CLASS_ATTRIBUTE_SET,
@@ -575,6 +576,8 @@ struct Outside {
     regex: Vec<String>,
     /// [`ir::LOCALE_OUTSIDE_V1`] (TypeScript, issue #51).
     locale: Vec<String>,
+    /// [`ir::NODE_OUTSIDE_V1`] (TypeScript, issue #267).
+    node: Vec<String>,
     /// [`ir::CLASS_USE_OUTSIDE_V1`] (TypeScript, issue #156).
     class_uses: Vec<String>,
     /// What the rules write as a constant and the program changes, or may
@@ -598,6 +601,7 @@ impl Outside {
             && self.std_functions.is_empty()
             && self.regex.is_empty()
             && self.locale.is_empty()
+            && self.node.is_empty()
             && self.class_uses.is_empty()
             && self.changed_constants.is_empty()
             && self.surrogates.is_empty()
@@ -623,6 +627,7 @@ fn stop_outside_v1(
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
+    let node = "변환한 프로그램이 Node와 똑같이 할 수 없는 것이 있어 모델을 부르지 않고 멈췄습니다(난수, 타이머, 다른 프로세스, 네트워크, npm 패키지, 소스 파일의 위치, 오류를 통째로 찍는 출력, docs/convert.md)";
     let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
@@ -634,6 +639,7 @@ fn stop_outside_v1(
         (std, &outside.std_functions),
         (regex, &outside.regex),
         (locale, &outside.locale),
+        (node, &outside.node),
         (class_uses, &outside.class_uses),
         (changed_constants, &outside.changed_constants),
         (surrogates, &outside.surrogates),
@@ -667,6 +673,10 @@ fn stop_outside_v1(
     }
     if !outside.locale.is_empty() {
         report["locale_outside_v1"] = serde_json::json!(outside.locale);
+    }
+    // Only when there are some, as above (issue #267).
+    if !outside.node.is_empty() {
+        report["node_outside_v1"] = serde_json::json!(outside.node);
     }
     // Only when there are some, as above (issue #156).
     if !outside.class_uses.is_empty() {
@@ -705,6 +715,7 @@ fn stop_outside_v1(
         .chain(&outside.std_functions)
         .chain(&outside.regex)
         .chain(&outside.locale)
+        .chain(&outside.node)
         .chain(&outside.class_uses)
         .chain(&outside.changed_constants)
         .chain(&outside.surrogates)

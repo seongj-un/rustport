@@ -2282,7 +2282,8 @@ fn ordinary_locale_calls_and_date_text_reach_the_model() {
 /// like Python and a TypeScript `localeCompare`/`normalize`/`Intl` call the
 /// entry point reaches stop before any model call (an empty replay folder:
 /// a call would fail), each listed under its own report key; the TS one in
-/// a function nothing calls is a note only.
+/// a function nothing calls is a note only. So does what only Node can do
+/// (issue #267).
 #[test]
 fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     let _serial = serial();
@@ -2312,9 +2313,27 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
     )
     .unwrap();
+    let node = dir.path().join("node");
+    fs::create_dir_all(node.join("src")).unwrap();
+    fs::write(
+        node.join("src/main.ts"),
+        "import { randomUUID } from \"crypto\";\nimport chalk from \"chalk\";\n\nexport function add(name: string): string {\n  return `${randomUUID()} ${name}`;\n}\n\ntry {\n  console.log(chalk.red(add(\"a\")));\n} catch (error) {\n  console.error(\"failed\", error);\n}\n",
+    )
+    .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
+        (
+            &node,
+            "ts",
+            "변환한 프로그램이 Node와 똑같이 할 수 없는 것이 있어 모델을 부르지 않고 멈췄습니다",
+            "node_outside_v1",
+            vec![
+                "main.ts:5: Node feature outside the v1 range (crypto.randomUUID)",
+                "main.ts:9: Node feature outside the v1 range (chalk)",
+                "main.ts:11: Node feature outside the v1 range (console.error(error))",
+            ],
+        ),
         (
             &classes,
             "ts",
@@ -2379,7 +2398,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         for (line, want) in listed.iter().zip(&calls) {
             assert!(line.starts_with(want), "{lang}: {line} vs {want}");
         }
-        if lang == "ts" {
+        if key == "locale_outside_v1" {
             assert!(
                 stdout.contains("main.ts:6: normalize: 로캘·유니코드 데이터 함수(v1 범위 밖)이지만 진입점에서 닿지 않는"),
                 "{stdout}"
