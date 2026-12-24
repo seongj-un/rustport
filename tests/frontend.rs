@@ -1983,8 +1983,9 @@ function after(store: Store): Command { const show = (): string => store.items.j
 part.store.items.push("z");
 for (const o of [app, given, part, still, fixed]) o.start();
 const shell = new Shell();
+const named: Store = { items: [] };
 shell.late("a"); shell.own();
-console.log(shell.up(), shell.all(), shell.table(), shell.each(["a"]).length, before({ items: [] })(), after({ items: [] })());
+console.log(shell.up(), shell.all(), shell.table(), shell.each(["a"]).length, before({ items: [] })(), after(named)());
 console.log(shown.map((f) => f()).join(";"));
 "#;
 
@@ -2038,6 +2039,42 @@ console.log(shown.map((f) => f()).join(" | "), later.n);
 #[test]
 fn kept_functions_read_top_level_variables_and_hold_what_they_were_given() {
     let (found, expected) = refused_lines(OVER_TOP_LEVEL_NAMES);
+    assert_eq!(expected.len(), 5);
+    assert_eq!(found, expected);
+}
+
+/// Functions that change a parameter of the function around them. Where every
+/// call makes the object for it, no one else sees the change.
+const CHANGING_PARAMETERS: &str = r#"type Num = (n: number) => number;
+interface Store { items: string[] }
+const memoize = (f: Num, cache: Map<number, number> = new Map()): Num => (n) => {
+  if (!cache.has(n)) cache.set(n, f(n));
+  return cache.get(n)!;
+};
+const adder = (store: Store): ((x: string) => number) => (x) => store.items.push(x);
+const logged = (...lines: string[]) => (x: string): string => { lines.push(x); return lines.join(","); };
+const named = (store: Store) => (x: string): number => store.items.push(x); // refused
+const inner = (stores: Store[]) => (x: string): number => stores[0].items.push(x); // refused
+const value = (store: Store): (() => number) => () => store.items.push("v"); // refused
+const spread = (n: number, store: Store): (() => number) => () => store.items.push("s" + n); // refused
+const uncalled = (store: Store): (() => number) => () => store.items.push("u"); // refused
+
+const store: Store = { items: [] };
+const twice = memoize((n) => n * 2);
+const thrice = memoize((n) => n * 3, new Map([[1, 0]]));
+const add = adder({ items: ["a"] });
+const log = logged("a", "b");
+const one = named(store);
+const two = named({ items: [] });
+const three = inner([store]);
+const four = [{ items: ["x"] }].map(value);
+const five = spread(...([1, store] as const));
+console.log(twice(2), thrice(1), add("b"), log("c"), one("c"), two("d"), three("e"), four[0](), five(), store.items.join(","));
+"#;
+
+#[test]
+fn a_kept_function_may_change_what_only_its_maker_has() {
+    let (found, expected) = refused_lines(CHANGING_PARAMETERS);
     assert_eq!(expected.len(), 5);
     assert_eq!(found, expected);
 }

@@ -639,6 +639,32 @@ export function functionValues({
     return owner?.parameters?.indexOf(decl) ?? -1;
   }
 
+  /** Whether nothing else has the object `e` gives, nor one in it: a value
+   * that is made where it stands. */
+  function isAlone(e) {
+    e = bare(e);
+    if (ts.isSpreadElement(e)) return false;
+    if (unchangeable(checker.getTypeAtLocation(e))) return true;
+    if (ts.isNewExpression(e)) return (e.arguments ?? []).every(isAlone);
+    if (ts.isArrayLiteralExpression(e)) return e.elements.every(isAlone);
+    return ts.isObjectLiteralExpression(e) && e.properties.every((p) => ts.isPropertyAssignment(p) && isAlone(p.initializer));
+  }
+
+  /** Whether only `unit` has the object of its parameter: every call makes
+   * it for this one (`bind(new Store())`), or leaves it to the default value
+   * (`cache = new Map()`). It is like a variable of the unit then. */
+  function hasAlone(unit, index) {
+    const param = unit.fn.params[index];
+    if (!owned.has(param)) {
+      const calls = changes().calls.filter((call) => call.unit === unit).map((call) => call.node.arguments ?? []);
+      owned.set(param, calls.length > 0 && ![...kinds.values()].some((kind) => kind.sources.has(unit))
+        && calls.every((given) => !given.slice(0, index).some(ts.isSpreadElement)
+          && given.slice(index, param.rest ? undefined : index + 1).every(isAlone)));
+    }
+    return owned.get(param);
+  }
+  const owned = new Map();
+
   /** A function that stays after `owner` has returned holds what it uses. In
    * Rust that is a copy: of a parameter `owner` borrowed, of the object a
    * method runs on. Where `owner` changes the parameter later, or the class
@@ -665,7 +691,7 @@ export function functionValues({
         const { fn } = units.get(owner);
         const index = parameterOf(at, owner);
         const param = fn.params[index];
-        if (param !== undefined && !unchangeable(type) && signatureOf(type) === undefined) {
+        if (param !== undefined && !unchangeable(type) && signatureOf(type) === undefined && !hasAlone(units.get(owner), index)) {
           if (changesAfter(originOf(at), node, param.mutated)) refused ??= `it uses the parameter ${param.name}, which ${fn.name} changes`;
           else holding.push({ unit: units.get(owner), index });
           if (changes().types.has(checker.typeToString(type))) copies.add(param.pattern ?? param.name);

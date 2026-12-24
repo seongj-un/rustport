@@ -4544,6 +4544,7 @@ class FunctionValues:
         # nodes; and every call of a unit.
         self.changed_places = {}
         self.calls = []
+        self.owned = {}
         # The parameters kept functions hold a copy of: (unit key, place).
         self.holding = []
         self.copied = []
@@ -5379,7 +5380,7 @@ class FunctionValues:
                     refused = refused or f"it uses {an.self_name}, which changes"
             elif who in params:
                 ty = self.open(params[who]["ty"])
-                if ty.get("kind") in UNCHANGEABLE_KINDS:
+                if ty.get("kind") in UNCHANGEABLE_KINDS or self.has_alone((rel, unit.qualname), list(params).index(who)):
                     continue
                 method = self.program.units.get(self.function_of(an, node)) if bound else None
                 changing = bound and (method is None or method.method and method.method["mutates_this"])
@@ -5393,6 +5394,43 @@ class FunctionValues:
             self.program.mark_unsupported(rel, node, f"{CALLBACK_OUTSIDE_V1} ({refused})")
         else:
             self.copied += copies
+
+    def has_alone(self, key, index):
+        """Whether only the unit has the object of its parameter: a table of
+        the arguments by name (`**options`), or one every call makes for it
+        (`bind(Store())`). It is like a variable of the unit then."""
+        if (key, index) not in self.owned:
+            self.owned[key, index] = self.gets_alone(key, index)
+        return self.owned[key, index]
+
+    def gets_alone(self, key, index):
+        unit = self.program.units[key]
+        param = unit.fn["params"][index]
+        if param.get("keywords") or param["rest"]:
+            inner = param["ty"].get("value") or param["ty"].get("element")
+            return inner["kind"] in ("any", "unknown") or inner["kind"] in UNCHANGEABLE_KINDS
+        if any(names == key for kind in self.types for names, _, _ in self.program.units[kind].sites):
+            return False
+        made = {id(call): callee for _, call, callee in self.calls if str(callee[1]).endswith(".__init__")}
+
+        def alone(e):
+            if isinstance(e, (ast.Constant, ast.JoinedStr)):
+                return True
+            if isinstance(e, (ast.List, ast.Tuple, ast.Set)):
+                return all(map(alone, e.elts))
+            if isinstance(e, ast.Dict):
+                return all(map(alone, [*e.keys, *e.values]))
+            return id(e) in made and all(map(alone, [*e.args, *(k.value for k in e.keywords)]))
+
+        def given(call):
+            unclear = any(k.arg is None for k in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args)
+            argument = None if unclear else self.argument(call, param, index)
+            # A default value is one object for every call.
+            left = argument is None and not unclear and param["default"] is not None
+            return left and isinstance(ast.parse(param["default"], mode="eval").body, ast.Constant) or alone(argument)
+
+        calls = [call for _, call, callee in self.calls if callee == key]
+        return bool(calls) and all(map(given, calls))
 
     def is_field(self, cls, name):
         """Whether `name` is a field of a class or of one it comes from."""

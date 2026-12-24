@@ -5289,7 +5289,8 @@ def main() -> None:
     fill(shared)
     local(shared)
     app = App()
-    print(changed(Store())["add"](), through(Store())(), bound(Store())("w"), prefixed("a", 1)(), app.list()())
+    mine = Store()
+    print(changed(mine)["add"](), through(mine)(), bound(mine)("w"), prefixed("a", 1)(), app.list()())
     print(app.commands["name"](), Greeter("a").maker()("b"), Greeter("a").taken()("c"))
     print(after(), given(), looped(), typed(lister), before(), made(), fresh(), show())
 
@@ -5413,7 +5414,8 @@ def main() -> None:
     shell.late("a")
     shell.own()
     print(shell.all()["n"](), shell.table()[0](), shell.each(["a"])[0](), shell.runs["a"][0]())
-    print(before(Store())(), after(Store())())
+    mine = Store()
+    print(before(Store())(), after(mine)())
     renamed(Store(), Store())
     earlier()
     print(";".join(f() for f in shown))
@@ -5427,6 +5429,76 @@ if __name__ == "__main__":
 fn functions_seen_to_stay_are_refused_where_what_they_use_changes_later() {
     let (found, expected) = refused_lines(SEEN_TO_STAY);
     assert_eq!(expected.len(), 8);
+    assert_eq!(found, expected);
+}
+
+/// Functions that change a parameter of the function around them. Where every
+/// call makes the object for it, no one else sees the change.
+const CHANGING_PARAMETERS: &str = r#"from typing import Any, Callable
+
+
+class Store:
+    def __init__(self, items: list[str]) -> None:
+        self.items = items
+
+
+def command(name: str, **options: Any) -> Callable[[str], str]:
+    def run(x: str) -> str:
+        options.setdefault("name", name)
+        return x + str(options)
+
+    return run
+
+
+def adder(store: Store) -> Callable[[str], None]:
+    return lambda x: store.items.append(x)
+
+
+def cached(f: Callable[[int], int], cache: dict[int, int] | None = None, sizes: list[int] = []) -> Callable[[int], int]:
+    def run(n: int) -> int:
+        if n not in cache:
+            cache[n] = f(n)
+        return cache[n]
+
+    return run
+
+
+def named(store: Store) -> Callable[[str], None]:
+    return lambda x: store.items.append(x)  # refused
+
+
+def inner(stores: list[Store]) -> Callable[[str], None]:
+    return lambda x: stores[0].items.append(x)  # refused
+
+
+def shared(n: int, seen: list[int] = []) -> Callable[[int], int]:
+    def run(x: int) -> int:  # refused
+        seen.append(x)
+        return len(seen) + n
+
+    return run
+
+
+def value(store: Store) -> Callable[[], None]:
+    return lambda: store.items.append("v")  # refused
+
+
+store = Store([])
+add = adder(Store(["a"]))
+add("b")
+print(command("run", size=1)("x"), cached(lambda n: n + 1, {})(2), cached(lambda n: n + 1, cache={3: 1})(3))
+named(store)("n")
+named(Store([]))("n")
+inner([store])("i")
+print(shared(1)(1), shared(1)(1), store.items)
+for f in map(value, [Store([])]):
+    f()
+"#;
+
+#[test]
+fn a_kept_function_may_change_what_only_its_maker_has() {
+    let (found, expected) = refused_lines(CHANGING_PARAMETERS);
+    assert_eq!(expected.len(), 4);
     assert_eq!(found, expected);
 }
 
