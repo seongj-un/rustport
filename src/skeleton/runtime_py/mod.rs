@@ -16,8 +16,10 @@ pub mod argparse;
 pub mod csv;
 pub mod folders;
 pub mod json;
+pub mod ospath;
 pub mod pattern;
 pub mod re;
+pub mod time;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -2359,6 +2361,14 @@ pub(crate) fn captured(f: impl FnOnce()) -> String {
     CAPTURED.with_borrow_mut(|c| c.take()).unwrap_or_default()
 }
 
+/// Whether Rust would keep the end of `text` that Python shows at once on a
+/// terminal: Python does so for a whole text with a `\n` or `\r` in it, Rust
+/// only up to the last `\n`. A count in place (`\r10%`) before each
+/// `time.sleep` would not be seen.
+pub(crate) fn line_waits(text: &str) -> bool {
+    !text.ends_with('\n') && text.contains(['\n', '\r'])
+}
+
 fn write_stream(stream: Stream, text: &str) {
     #[cfg(test)]
     if CAPTURED.with_borrow_mut(|c| c.as_mut().map(|c| c.push_str(text)).is_some()) {
@@ -2367,7 +2377,16 @@ fn write_stream(stream: Stream, text: &str) {
     // A closed pipe ends the program quietly, as Python's would with
     // BrokenPipeError at exit.
     let result = match stream {
-        Stream::Stdout => std::io::stdout().write_all(text.as_bytes()),
+        Stream::Stdout => {
+            let mut out = std::io::stdout();
+            out.write_all(text.as_bytes()).and_then(|()| {
+                if line_waits(text) && std::io::IsTerminal::is_terminal(&out) {
+                    out.flush()
+                } else {
+                    Ok(())
+                }
+            })
+        }
         Stream::Stderr => std::io::stderr().write_all(text.as_bytes()),
     };
     if result.is_err() {
@@ -2475,6 +2494,15 @@ struct Stream0 {
     /// ends a line at each and changes none, any other ends it only there.
     newline: Option<String>,
     strip_bom: bool,
+}
+
+impl Stream0 {
+    /// Frees the text that was read to its end: standard input, which lives
+    /// as long as the program, would keep four bytes for each character.
+    fn clear(&mut self) {
+        self.text = Some(Vec::new());
+        self.at = 0;
+    }
 }
 
 impl fmt::Debug for TextIO {
@@ -2660,7 +2688,7 @@ impl TextIO {
         let at = s.at;
         let text = s.text.as_ref().expect("loaded");
         let rest: String = text[at..].iter().collect();
-        s.at = text.len();
+        s.clear();
         Ok(rest)
     }
 
@@ -2697,7 +2725,11 @@ impl TextIO {
                 break;
             }
         }
+        let last = end == text.len();
         s.at = end;
+        if last {
+            s.clear();
+        }
         Ok(line)
     }
 
