@@ -194,5 +194,8 @@
       "construct": "export list",
       "excerpt": "export { counter as count };"
     }
+  ],
+  "notes": [
+    "odd.ts:31: chalk: Node에서만 되는 것(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다"
   ]
 }

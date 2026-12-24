@@ -14,6 +14,7 @@ import path from "node:path";
 import ts from "typescript";
 
 import { readsDates } from "./date_reads.mjs";
+import { isPackage, nodeOnly, requiredBy } from "./node_only.mjs";
 import { reachedUnits } from "./reach.mjs";
 
 const SCHEMA_VERSION = 2;
@@ -132,7 +133,21 @@ function spanOf(node) {
   return { line: start.line + 1, column: start.character + 1, end_line: end.line + 1 };
 }
 
-const snippetOf = (node) => ({ span: spanOf(node), source: node.getText(node.getSourceFile()) });
+/** What only Node can do, and the questions "was this file started
+ * directly?" the entry point answers (issue #267). */
+const onlyInNode = nodeOnly({ checker, sources: program.getSourceFiles().filter(isProjectFile), isProjectFile, relOf });
+
+/** The source of `node`, with `true` or `false` for the questions answered
+ * above: the converted program has no file to compare. */
+function snippetOf(node) {
+  const start = node.getStart(node.getSourceFile());
+  let source = node.getText(node.getSourceFile());
+  for (const { node: asked, answer } of onlyInNode.answers.toReversed()) {
+    if (asked.getSourceFile() !== node.getSourceFile() || asked.getStart() < start || asked.end > node.end) continue;
+    source = `${source.slice(0, asked.getStart() - start)}${answer}${source.slice(asked.end - start)}`;
+  }
+  return { span: spanOf(node), source };
+}
 
 function markUnsupported(node, construct) {
   const span = spanOf(node);
@@ -617,6 +632,10 @@ const FILE_CHANGES_OUTSIDE_V1 = new Set([
 ]);
 const FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range";
 
+/** What only Node can do ([`nodeOnly`]): `NODE_OUTSIDE_V1 (<what>)`, read
+ * like local time. */
+const NODE_OUTSIDE_V1 = "Node feature outside the v1 range";
+
 /** Marks `call` when it changes files in a way v1 cannot (once per call).
  * `fs.writeSync(1 | 2 | process.stdout.fd | process.stderr.fd, s)` is
  * output (`js::stdout_write`/`js::stderr_write`), not a file change.
@@ -666,7 +685,9 @@ function markUmaskValue(node) {
   markFileOperationOnce(node, "process.umask");
 }
 
-/** Marks a `node:fs` function that makes a file or folder where it is not
+const changesFiles = (name) => MODE_CALLS.has(name) || FILE_CHANGES_OUTSIDE_V1.has(name);
+
+/** Marks a `node:fs` function that changes files where it is not
  * called by a name the frontend follows (issue #45): `fs["mkdirSync"](..)`,
  * `(0, fs.mkdirSync)(..)`, passed or stored as a value (outside a `const`
  * alias), or the declared type of a value (`mk: typeof fs.mkdirSync`). The
@@ -687,7 +708,7 @@ function markFsWriteValue(node) {
   if (ts.isElementAccessExpression(node) && fsModule(node.expression)) {
     const key = node.argumentExpression;
     if (!ts.isStringLiteralLike(key)) markFileOperationOnce(node, "fs[...]");
-    else if (MODE_CALLS.has(key.text)) markFileOperationOnce(node, `fs["${key.text}"]`);
+    else if (changesFiles(key.text)) markFileOperationOnce(node, `fs["${key.text}"]`);
     return;
   }
   if (!ts.isPropertyAccessExpression(node) && !ts.isIdentifier(node)) return;
@@ -700,7 +721,7 @@ function markFsWriteValue(node) {
       if (decl === undefined || !fsImport(decl)) return;
       if (ts.isImportSpecifier(decl)) {
         const name = (decl.propertyName ?? decl.name).text;
-        if (MODE_CALLS.has(name)) markFileOperationOnce(node, `${name} as a value`);
+        if (changesFiles(name)) markFileOperationOnce(node, `${name} as a value`);
       } else {
         markFileOperationOnce(node, "fs as a value");
       }
@@ -713,13 +734,13 @@ function markFsWriteValue(node) {
     // The module object (a namespace or default import), not a function
     // imported by name (`[readFileSync]` is no write).
     const decl = declarationOf(checker.getSymbolAtLocation(node));
-    if (decl !== undefined && (ts.isNamespaceImport(decl) || ts.isImportClause(decl)) && fsImport(decl)) {
+    if (decl !== undefined && (ts.isNamespaceImport(decl) || ts.isImportClause(decl) || ts.isImportEqualsDeclaration(decl)) && fsImport(decl)) {
       if (moduleAsValue(node)) markFileOperationOnce(node, "fs as a value");
       return;
     }
   }
   const name = fsFunctionOf(node);
-  if (name === undefined || !MODE_CALLS.has(name)) return;
+  if (name === undefined || !changesFiles(name)) return;
   let outer = node;
   while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
   const p = outer.parent;
@@ -1129,20 +1150,30 @@ function reexportedFsName(symbol) {
   return undefined;
 }
 
-/** `decl` is part of an import of `node:fs` or `fs`. */
+/** `decl` is part of an import of `node:fs` or `fs`, also `import fs =
+ * require("fs")`. */
 function fsImport(decl) {
-  let importDecl = decl.parent;
-  while (importDecl && !ts.isImportDeclaration(importDecl)) importDecl = importDecl.parent;
-  return importDecl !== undefined && THROWING_MODULES.has(importDecl.moduleSpecifier.text);
+  let importDecl = decl;
+  while (importDecl && !ts.isImportDeclaration(importDecl) && !ts.isImportEqualsDeclaration(importDecl)) importDecl = importDecl.parent;
+  const from = importDecl && (importDecl.moduleSpecifier ?? requiredBy(importDecl));
+  return from !== undefined && THROWING_MODULES.has(from.text);
 }
 
 /** `e` names an import of `node:fs` or `fs` (its default or namespace
- * import, `fs` in `fs.mkdirSync`). */
+ * import, `fs` in `fs.mkdirSync`), or is `require("fs")` or a `const` set
+ * to it. */
 function fsModule(e) {
   e = bare(e);
+  if (ts.isCallExpression(e)) {
+    const [from] = e.arguments;
+    return isGlobalName(e.expression, "require") && from !== undefined && ts.isStringLiteralLike(from) && THROWING_MODULES.has(from.text);
+  }
   if (!ts.isIdentifier(e)) return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
-  return decl !== undefined && fsImport(decl);
+  if (decl === undefined) return false;
+  const value = ts.isVariableDeclaration(decl) && (decl.parent.flags & ts.NodeFlags.Const) !== 0 && decl.initializer !== undefined
+    ? bare(decl.initializer) : undefined;
+  return fsImport(decl) || (value !== undefined && ts.isCallExpression(value) && fsModule(value));
 }
 
 /** A `const` at the top of a module whose value is not a function. */
@@ -2658,7 +2689,7 @@ function resolveImport(rel) {
 }
 
 function importOf(node, fromFile) {
-  const from = node.moduleSpecifier.text;
+  const from = (node.moduleSpecifier ?? requiredBy(node)).text;
   let file = null;
   if (from.startsWith(".")) {
     const target = path.resolve(path.dirname(path.join(root, fromFile)), from);
@@ -2672,12 +2703,14 @@ function importOf(node, fromFile) {
       if (found === undefined) markUnsupported(node, "import of a file that is not a .ts source");
       else file = found;
     }
-  } else if (!from.startsWith("node:")) {
+  } else if (isPackage(from)) {
     markUnsupported(node, "import from a package");
   }
   const clause = node.importClause;
   const typeOnly = clause?.isTypeOnly ?? false;
   const names = [];
+  // `import fs = require("fs")`
+  if (ts.isImportEqualsDeclaration(node)) names.push({ name: "*", alias: node.name.text, type_only: node.isTypeOnly });
   if (clause?.name) names.push({ name: "default", alias: clause.name.text, type_only: typeOnly });
   const bindings = clause?.namedBindings;
   if (bindings && ts.isNamespaceImport(bindings)) names.push({ name: "*", alias: bindings.name.text, type_only: typeOnly });
@@ -2697,7 +2730,7 @@ function moduleOf(rel) {
   const topLevel = [];
   const statements = [];
   for (const statement of sf.statements) {
-    if (ts.isImportDeclaration(statement)) {
+    if (ts.isImportDeclaration(statement) || requiredBy(statement)) {
       module.imports.push(importOf(statement, rel));
     } else if (ts.isTypeAliasDeclaration(statement)) {
       module.items.push(aliasItem(statement));
@@ -3039,6 +3072,35 @@ for (const { node, name, runs, locale, enUs } of localUses) {
     const what = locale ? "로캘·유니코드 데이터 함수" : "지역 시각·현재 시각";
     notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
   }
+}
+
+/** Whether the program runs `node`: code outside every function runs by
+ * itself, and so does what a class needs to exist. */
+function runs(node) {
+  for (let at = node; at !== undefined; at = at.parent) {
+    if (ts.isAccessor(at) && !units.has(at)) return true;
+    if (units.has(at)) return reached.has(at);
+    if (ts.isHeritageClause(at) || ts.isDecorator(at) || ts.isClassStaticBlockDeclaration(at)
+      || (ts.isPropertyDeclaration(at) && hasModifier(at, ts.SyntaxKind.StaticKeyword))) return true;
+  }
+  return true;
+}
+// What only Node can do stops the conversion where the program runs it,
+// like local time. Of a package the first use in each file is enough.
+const packagesNamed = new Set();
+for (const { node, name, isTest } of onlyInNode.uses) {
+  const file = relOf(node.getSourceFile());
+  const isRun = !isTest && runs(node);
+  if (onlyInNode.packages.has(name)) {
+    const use = `${file} ${name} ${isRun}`;
+    if (packagesNamed.has(use)) continue;
+    packagesNamed.add(use);
+  }
+  if (isRun) markUnsupported(node, `${NODE_OUTSIDE_V1} (${name})`);
+  else notes.push(`${file}:${spanOf(node).line}: ${name}: Node에서만 되는 것(v1 범위 밖)이지만 ${isTest ? "시험 파일에만" : "진입점에서 닿지 않는 함수에만"} 있어 멈추지 않습니다`);
+}
+for (const { node, answer } of onlyInNode.answers) {
+  notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: 이 파일을 직접 실행했는지 묻는 식을 ${answer}로 옮깁니다. 다른 파일이 불러오지 않는 유일한 파일이라 프로그램은 늘 이 파일에서 시작합니다`);
 }
 
 unsupported.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.column - b.column));
