@@ -60,6 +60,17 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// TypeScript, in a program that uses `JSON.parse`: where a value whose
+    /// type the checker does not know (`any`, `unknown`) gets a declared
+    /// one (`JSON.parse(text) as Todo[]`), with that type (issue #189).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_reads: Vec<JsonRead>,
+    /// C: the standard functions the program calls whose runtime functions
+    /// the prompts describe only to programs that call them (`sscanf`,
+    /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
+    /// #184).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_calls: Vec<String>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -73,10 +84,27 @@ pub struct Program {
     /// Python: the lines that name the built-in `input` (issue #250).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<SourceLine>,
+    /// TypeScript: where the program changes what a function gave it, which
+    /// Rust gives as a copy (issue #156), sorted by file and line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_changes: Vec<CopyChange>,
     /// Python: the version that ran the sample's cases (`3.12.3`), set by
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+}
+
+/// A value of unknown type that gets a declared type ([`Program::json_reads`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonRead {
+    pub file: String,
+    pub line: u32,
+    pub ty: Type,
+    /// No code of the program could show a key that `ty`, or an object type
+    /// in it, does not declare. Not set when the frontend cannot tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keys_unseen: bool,
 }
 
 /// Python: a pattern the frontend translated for the runtime's
@@ -108,6 +136,30 @@ pub struct RegexPattern {
     pub repeats: bool,
     /// The lines of the calls that use it.
     pub uses: Vec<u32>,
+}
+
+/// TypeScript: a change of what a function, a method or a getter gave
+/// (`Config.getInstance().set("fast")`, `bank.get("ann").deposit(5)`), which
+/// is still a top-level value or a part of its object there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyChange {
+    pub file: String,
+    pub line: u32,
+    /// The function, method or getter that gave the value.
+    pub from: String,
+    /// The module constants ([`Item::Const`]) it may be, or be a part of.
+    pub values: Vec<ConstRef>,
+    /// It is a part of the object that `from` was called on.
+    pub of_object: bool,
+}
+
+/// A constant of a module, by the name of its item (`Config.instance`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConstRef {
+    pub file: String,
+    pub name: String,
 }
 
 /// A line of a source file.
@@ -259,8 +311,7 @@ impl Item {
 pub struct EnumDecl {
     pub name: String,
     pub exported: bool,
-    /// `Enum`, `IntEnum` or `StrEnum`; for C `int`, or `flags` when the
-    /// program combines the values as bits (`READ | WRITE`).
+    /// `Enum`, `IntEnum` or `StrEnum`; for C `int`.
     pub base: String,
     /// Members in source order.
     pub members: Vec<EnumMember>,
@@ -339,6 +390,12 @@ pub struct Class {
     /// first, when it is an error class (`extends Error`, directly or not):
     /// `["UsageError", "Error"]`. Empty otherwise.
     pub error_chain: Vec<String>,
+    /// TypeScript: what the constructor of an error class gives its `name`
+    /// (issue #156): the source of the value (`"AppError"`), or
+    /// `constructor.name` for the name of the class that is made
+    /// (`this.constructor.name`, `new.target.name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sets_name: Option<String>,
     pub fields: Vec<ClassField>,
     pub constructor: Option<Function>,
     pub methods: Vec<Method>,
@@ -393,12 +450,26 @@ pub struct Method {
     /// `classmethod`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
+    /// TypeScript: the method gives back the object it is called on
+    /// (`return this`, issue #156), so that calls can be chained.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_this: bool,
+    /// TypeScript: `get size()` or `set size(v)` (issue #156).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessor: Option<Accessor>,
     /// Go: a call may change what other holders of the receiver see:
     /// anything a pointer receiver points at, or what the copy a value
     /// receiver gets still shares (a map's entries); a use the frontend
     /// does not know counts (issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writes_receiver: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accessor {
+    Get,
+    Set,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -894,9 +965,18 @@ pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and s
 /// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
+/// use of a class that would go another way in Rust (issue #156): `class use
+/// outside the v1 range (a static field assigned through a subclass)`, which
+/// gives the subclass a field of its own there, and `(a getter for the name
+/// or message of an error)`, which the code that reports errors does not
+/// call. `convert` stops before any model call where the entry point reaches
+/// it; elsewhere it is a note.
+pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
+
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
-/// outside the v1 runtime (rand)`, issue #28): `convert` stops before any
+/// outside the v1 runtime (time)`, issue #28): `convert` stops before any
 /// model call, as for files, instead of leaving the model to invent it. A
 /// project function of the same name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
