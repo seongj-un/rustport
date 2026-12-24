@@ -1753,7 +1753,7 @@ impl Gen<'_> {
             } else if error && *builtin && (self.python || init.is_none()) {
                 // `name = "NotFound"` of a class it extends is its name too.
                 match (rust_name.as_str(), inherited_name(self.program, class)) {
-                    ("name", Some(init)) => rule_initializer(ty, Some(init)),
+                    ("name", Some(init)) => rule_initializer(ty, Some(&init)),
                     ("name", None) => Some("\"Error\".to_string()".to_string()),
                     _ => Some("message.to_string()".to_string()),
                 }
@@ -2189,10 +2189,10 @@ impl Gen<'_> {
     }
 }
 
-/// The first value of `name` in the nearest class `class` extends that gives
-/// it one.
-fn inherited_name<'p>(program: &'p Program, class: &'p ir::Class) -> Option<&'p str> {
-    let mut class = class;
+/// The source of the value `name` has in `class` from the nearest class it
+/// extends that gives it one, in its constructor or as a field.
+fn inherited_name(program: &Program, made: &ir::Class) -> Option<String> {
+    let mut class = made;
     // A class cannot extend itself; the count ends a broken input.
     for _ in 0..class.error_chain.len() {
         let Some(Type::Named { name, file, .. }) = &class.extends else {
@@ -2201,12 +2201,17 @@ fn inherited_name<'p>(program: &'p Program, class: &'p ir::Class) -> Option<&'p 
         let Some(Item::Class(parent)) = program.item(file, name) else {
             return None;
         };
+        match parent.sets_name.as_deref() {
+            Some("constructor.name") => return Some(format!("\"{}\"", made.name)),
+            Some(set) => return Some(set.to_string()),
+            None => {}
+        }
         let field = parent
             .fields
             .iter()
             .find(|f| f.name == "name" && !f.is_static);
         if let Some(init) = field.and_then(|f| f.initializer.as_deref()) {
-            return Some(init);
+            return Some(init.to_string());
         }
         class = parent;
     }
