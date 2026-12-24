@@ -207,6 +207,124 @@ fn record_writes_expected_results_of_the_original() {
     assert!(text.contains("stdout: 2번째 줄부터 다릅니다"), "{text}");
 }
 
+/// Issue #190: a C program that prints `argv[0]` in its usage. Both sides
+/// run under the sample's name, whatever the binary is called, so the case
+/// is recorded and compared with its stderr; a tool that `run` starts
+/// itself keeps its own name.
+#[test]
+fn a_usage_with_the_program_name_is_recorded_and_compared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("named");
+    let toml = |run: &str| {
+        format!(
+            "name = \"wc-lite\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nbuild = [\"cc\", \"-o\", \"{{bin}}\", \"{{src}}/main.c\"]\nrun = {run}\n\n[rust]\nbin = \"mini\"\n"
+        )
+    };
+    write(&sample.join("sample.toml"), &toml("[\"{bin}\"]"));
+    write(
+        &sample.join("src/main.c"),
+        "#include <stdio.h>\nint main(int argc, char **argv) {\n  if (argc < 2) { fprintf(stderr, \"usage: %s <file>\\n\", argv[0]); return 2; }\n  printf(\"%s: %s\\n\", argv[0], argv[1]);\n  return 0;\n}\n",
+    );
+    write(&sample.join("cases/usage/case.toml"), "args = []\n");
+    write(&sample.join("cases/file/case.toml"), "args = [\"a.txt\"]\n");
+    record_ok(&sample);
+    let expected = |case: &str, file: &str| {
+        fs::read_to_string(sample.join("cases").join(case).join("expected").join(file)).unwrap()
+    };
+    assert_eq!(expected("usage", "stderr"), "usage: wc-lite <file>\n");
+    assert_eq!(expected("usage", "exit_code"), "2\n");
+    assert_eq!(expected("file", "stdout"), "wc-lite: a.txt\n");
+
+    let krate = |dir: &str, name: &str| {
+        mini_crate(
+            tmp.path(),
+            dir,
+            &format!(
+                "fn main() {{\n    let argv: Vec<String> = std::env::args().collect();\n    if argv.len() < 2 {{\n        eprintln!(\"usage: {{}} <file>\", {name});\n        std::process::exit(2);\n    }}\n    println!(\"{{}}: {{}}\", {name}, argv[1]);\n}}\n"
+            ),
+        )
+    };
+    let out = compare_json(&sample, &krate("good", "argv[0]"));
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    // stderr is still compared: another name is a difference.
+    let report = parse_report(&compare_json(&sample, &krate("bad", "\"mini\"")));
+    assert_eq!(report["summary"]["passed"], 0, "{report}");
+
+    write(
+        &sample.join("sample.toml"),
+        &toml("[\"sh\", \"-c\", \"echo $0; exec {bin}\"]"),
+    );
+    fs::remove_dir_all(sample.join("cases/file")).unwrap();
+    write(
+        &sample.join("cases/usage/case.toml"),
+        "args = []\nstderr = \"ignore\"\n",
+    );
+    record_ok(&sample);
+    assert_eq!(expected("usage", "stdout"), "sh\n");
+}
+
+/// Issue #190: `sys.argv[0]` and `process.argv[1]` are the script's path,
+/// another one on every machine. The recording has the file's name, which
+/// is what the converted program prints; the original still finds the file
+/// next to it.
+#[test]
+fn a_usage_with_the_script_name_is_recorded_and_compared() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (lang, run, script, source) in [
+        (
+            "python",
+            "\"python3\", \"-B\"",
+            "main.py",
+            "import os, sys\nhere = os.path.dirname(sys.argv[0])\nif len(sys.argv) < 2:\n    print('usage: %s <file>' % sys.argv[0], file=sys.stderr)\n    sys.exit(2)\nwith open(os.path.join(here, 'greeting.txt')) as f:\n    print(os.path.basename(sys.argv[0]), f.read(), sys.argv[1])\n",
+        ),
+        (
+            "ts",
+            "\"node\", \"--disable-warning=ExperimentalWarning\"",
+            "todo.ts",
+            "import { readFileSync } from \"node:fs\";\nimport path from \"node:path\";\nconst script: string = process.argv[1]!;\nif (process.argv.length < 3) {\n  console.error(`usage: ${script} <file>`);\n  process.exitCode = 2;\n} else {\n  const text = readFileSync(path.join(path.dirname(script), \"greeting.txt\"), \"utf8\");\n  console.log(path.basename(script), text, process.argv[2]);\n}\n",
+        ),
+    ] {
+        let sample = tmp.path().join(lang);
+        write(
+            &sample.join("sample.toml"),
+            &format!(
+                "name = \"greet\"\nlang = \"{lang}\"\ndescription = \"test sample\"\n\n[original]\nrun = [{run}, \"{{src}}/{script}\"]\n\n[rust]\nbin = \"mini\"\n"
+            ),
+        );
+        write(&sample.join("src").join(script), source);
+        write(&sample.join("src/greeting.txt"), "hello");
+        write(&sample.join("cases/usage/case.toml"), "args = []\n");
+        write(&sample.join("cases/file/case.toml"), "args = [\"a.txt\"]\n");
+        record_ok(&sample);
+        let expected = |case: &str, file: &str| {
+            let dir = sample.join("cases").join(case).join("expected");
+            fs::read_to_string(dir.join(file)).unwrap()
+        };
+        assert_eq!(
+            expected("usage", "stderr"),
+            format!("usage: {script} <file>\n")
+        );
+        assert_eq!(
+            expected("file", "stdout"),
+            format!("{script} hello a.txt\n")
+        );
+
+        let krate = |dir: &str, name: &str| {
+            mini_crate(
+                tmp.path(),
+                &format!("{lang}-{dir}"),
+                &format!(
+                    "fn main() {{\n    let Some(file) = std::env::args().nth(1) else {{\n        eprintln!(\"usage: {name} <file>\");\n        std::process::exit(2);\n    }};\n    println!(\"{name} hello {{file}}\");\n}}\n"
+                ),
+            )
+        };
+        let out = compare_json(&sample, &krate("good", script));
+        assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+        let report = parse_report(&compare_json(&sample, &krate("bad", "main")));
+        assert_eq!(report["summary"]["passed"], 0, "{report}");
+    }
+}
+
 #[test]
 fn record_warns_when_the_sandbox_may_have_shaped_the_original() {
     let tmp = tempfile::tempdir().unwrap();
