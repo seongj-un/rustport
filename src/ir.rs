@@ -86,6 +86,9 @@ pub struct Program {
     /// order, so the skeleton has plain functions and calls there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits: Vec<SourceLine>,
+    /// Python: the lines that name the built-in `input` (issue #250).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<SourceLine>,
     /// TypeScript: where the program changes what a function gave it, which
     /// Rust gives as a copy (issue #156), sorted by file and line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

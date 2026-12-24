@@ -1265,6 +1265,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         regex_patterns: Vec::new(),
         float_sums: Vec::new(),
         waits: Vec::new(),
+        inputs: Vec::new(),
         copy_changes: Vec::new(),
         python: None,
     }

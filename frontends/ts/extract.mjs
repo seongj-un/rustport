@@ -601,6 +601,14 @@ const ASSIGNMENTS = new Set([
   ts.SyntaxKind.QuestionQuestionEqualsToken,
 ]);
 
+/** The declaration of an overloaded function, method or constructor that has
+ * the body, given any of them (issue #281): for a call and for a name the
+ * checker gives a signature, which is no unit. */
+function withBody(decl) {
+  if (decl === undefined || !ts.isFunctionLike(decl) || decl.body !== undefined) return decl;
+  return decl.symbol?.declarations?.find((d) => d.kind === decl.kind && d.body !== undefined) ?? decl;
+}
+
 function resolvedDeclaration(call) {
   // `new` of a project class and `super(...)` go to what that class's own
   // construction runs first. The checker's signature of a class with no
@@ -620,7 +628,7 @@ function resolvedDeclaration(call) {
     const unit = parent ? constructionUnit(parent) : undefined;
     if (unit) return unit;
   }
-  const decl = checker.getResolvedSignature(call)?.declaration;
+  const decl = withBody(checker.getResolvedSignature(call)?.declaration);
   if (decl && units.has(decl)) return decl;
   return undefined;
 }
@@ -999,7 +1007,7 @@ const waits = new Map();
 /** Whether the program ends with a call whose error nothing catches. */
 let unhandled = false;
 /** Without one of these words nothing is asked of the checker. */
-const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|then)\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
+const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|promises|then)\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
 
 /** Whether `type` is a `Promise`, or may be one. */
 function isPromise(type) {
@@ -1537,10 +1545,8 @@ function handedOnThis(method) {
     if (isNoValue(e)) return true;
     // `this.add(a).add(b)`: `this` when each method of the chain gives it.
     while (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
-      const signature = checker.getResolvedSignature(e)?.declaration;
-      // Of an overloaded method, the one with the body.
-      const called = signature?.symbol?.declarations?.find((d) => ts.isMethodDeclaration(d) && d.body !== undefined);
-      if (called === undefined || !isProjectFile(called.getSourceFile())) return false;
+      const called = withBody(checker.getResolvedSignature(e)?.declaration);
+      if (called === undefined || !ts.isMethodDeclaration(called) || !isProjectFile(called.getSourceFile())) return false;
       calls.push(called);
       e = bare(e.expression.expression);
     }
@@ -1643,7 +1649,7 @@ function* targetsOf(target, from) {
  * holding an arrow or function expression, also through an import. */
 function callbackUnit(e) {
   if (!ts.isIdentifier(e)) return undefined;
-  const decl = declarationOf(targetSymbol(checker.getSymbolAtLocation(e)));
+  const decl = withBody(declarationOf(targetSymbol(checker.getSymbolAtLocation(e))));
   if (decl === undefined) return undefined;
   // A class is a unit too (its field initializers, issue #31) but no
   // callback: passed as a value (`KINDS.push(Circle)`) it has no
@@ -1991,7 +1997,7 @@ function scanUnit(body, params, unit) {
     // as a value (`items.map(format)`), for what the entry point reaches.
     // A name in a type (`e: Event`) runs nothing (issue #35).
     if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
-      let d = namedSymbol(node)?.valueDeclaration;
+      let d = withBody(namedSymbol(node)?.valueDeclaration);
       if (d && ts.isAccessor(d)) d = undefined;
       if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isClassDeclaration(d)) facts.classes.add(d);
@@ -3882,14 +3888,18 @@ for (let before = -1; before !== left.length;) {
 // entry does not import counts too, which only errs toward stopping). A
 // call that follows the machine's locale is converted as `en-US`, with a
 // note where it runs.
-const reached = new Set();
-const pending = topLevelFacts.flatMap((facts) => [...facts.calls]);
-while (pending.length > 0) {
-  const decl = pending.pop();
-  if (reached.has(decl) || !units.has(decl)) continue;
-  reached.add(decl);
-  pending.push(...units.get(decl).facts.calls);
+function reachedFrom(pending) {
+  const found = new Set();
+  while (pending.length > 0) {
+    const decl = pending.pop();
+    if (found.has(decl) || !units.has(decl)) continue;
+    found.add(decl);
+    pending.push(...units.get(decl).facts.calls);
+  }
+  return found;
 }
+const startsAt = topLevelFacts.flatMap((facts) => [...facts.calls]);
+const reached = reachedFrom([...startsAt]);
 for (const [decl, { facts }] of units) {
   const form = asyncUse(decl);
   if (form !== undefined) facts.asyncUses.push({ node: decl, name: form });
@@ -3899,9 +3909,12 @@ for (const [decl, { facts }] of units) {
 if (unhandled) {
   for (const facts of allFacts) for (const node of facts.throwsOther) facts.asyncUses.push({ node, name: "a rejection that is not an Error" });
 }
+// What runs a method without its name (an interface, a parent class, `any`, a
+// `for..of` over `[Symbol.iterator]`) is not known to reach it.
+const mayRun = reachedFrom([...startsAt, ...[...units.keys()].filter(ts.isClassElement)]);
 const asyncUses = [
   ...topLevelFacts.flatMap((facts) => facts.asyncUses.map((use) => ({ ...use, runs: true }))),
-  ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.asyncUses.map((use) => ({ ...use, runs: reached.has(decl) }))),
+  ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.asyncUses.map((use) => ({ ...use, runs: mayRun.has(decl) }))),
 ];
 for (const { node, name, runs } of asyncUses) {
   if (runs) markUnsupported(node, `${ASYNC_OUTSIDE_V1} (${name})`);
