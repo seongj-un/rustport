@@ -36,6 +36,11 @@ comparison also checks that the arguments are as they were.
 concatenation), never with format!(\"{}\") on an f64. toFixed is js::to_fixed; Number(s), parseInt \
 and parseFloat are js::parse_number, js::parse_int and js::parse_float. Math.round is \
 js::math_round; `x | 0` and the other 32-bit operators work on js::to_int32(x).
+- A shift uses only the low five bits of its count, and `>>>` reads its left side as unsigned: \
+with `let n = (js::to_int32(count) & 31) as u32;`, `a << count` is `(js::to_int32(a) << n) as f64`, \
+`a >> count` is `(js::to_int32(a) >> n) as f64` and `a >>> count` is `((js::to_int32(a) as u32) >> \
+n) as f64`. So `-1 >>> 0` is 4294967295 and `1 << 32` is 1; a count of 32 or more that is not cut \
+to five bits panics in Rust.
 - String length, indexes, slice and padding count UTF-16 code units: use js::len, js::slice, \
 js::pad_start, js::pad_end. s.charCodeAt(i) is the i-th unit of s.encode_utf16(). \
 String.prototype.trim is js::trim.
@@ -199,5 +204,29 @@ How the TypeScript program calls the core (through the boundary crate rustport w
         assert!(text.ends_with("return that value and no Err.\n"));
         // The same text every time: a recording is keyed on it.
         assert!(std::ptr::eq(system(), text));
+    }
+
+    /// `js::to_int32` alone gives `-1 >>> 0` as -1, and a count of 32 or
+    /// more panics in a Rust shift (review of PR #180).
+    #[test]
+    fn the_system_prompt_says_how_a_shift_counts_and_that_one_is_unsigned() {
+        let text = system();
+        for said in [
+            "A shift uses only the low five bits of its count, and `>>>` reads its left side as unsigned:",
+            "`let n = (js::to_int32(count) & 31) as u32;`",
+            "`a << count` is `(js::to_int32(a) << n) as f64`",
+            "`a >> count` is `(js::to_int32(a) >> n) as f64`",
+            "`a >>> count` is `((js::to_int32(a) as u32) >> n) as f64`",
+            "So `-1 >>> 0` is 4294967295 and `1 << 32` is 1;",
+        ] {
+            assert!(text.contains(said), "{said}");
+        }
+        // What the note says, worked out the way it says to.
+        let to_int32 = |x: f64| x as i64 as i32;
+        let count = |c: f64| (to_int32(c) & 31) as u32;
+        assert_eq!(((to_int32(-1.0) as u32) >> count(0.0)) as f64, 4294967295.0);
+        assert_eq!((to_int32(1.0) << count(32.0)) as f64, 1.0);
+        assert_eq!((to_int32(-8.0) >> count(33.0)) as f64, -4.0);
+        assert_eq!((to_int32(1.0) << count(31.0)) as f64, -2147483648.0);
     }
 }
