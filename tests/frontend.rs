@@ -1368,6 +1368,181 @@ console.log(names, sorted, copy, made);
     }
 }
 
+/// Review of PR #215: `const best = rows[0]` is a value of its own while
+/// only `rows` changes (`rows.push(..)`), or what changed `rows[0]` ran
+/// before there was a `best`; a change of the element itself is refused, by
+/// whatever way it is reached.
+#[test]
+fn a_part_of_an_object_is_refused_only_when_the_part_changes() {
+    let rows = "export interface Row { id: number; done: boolean; tags: string[]; next?: Row }
+const rows: Row[] = [{ id: 1, done: false, tags: [] }, { id: 2, done: false, tags: [] }];
+";
+    let list = "export interface Row { id: number; done: boolean; next?: Row }
+const head: Row = { id: 1, done: false, next: { id: 2, done: false } };
+const second = head.next!;
+";
+    let changes_the_part = [
+        "rows[0]!.done = true;",
+        "for (const r of rows) r.done = true;",
+        "rows.forEach((r) => { r.done = true; });",
+        "Object.assign(rows[0]!, { done: true });",
+        "rows.filter((r) => r.id > 0).forEach((r) => { r.done = true; });",
+        "rows.map((r) => r).forEach((r) => { r.done = true; });",
+        "for (const [, r] of rows.entries()) r.done = true;",
+        "for (let i = 0; i < rows.length; i++) rows[i]!.done = true;",
+        r#"rows[0]!.tags.push("x");"#,
+        "const f = () => { const r = rows.find((x) => x.id === 1)!; r.done = true; }; f();",
+        "function mark(r: Row): void { r.done = true; } mark(rows[0]!);",
+        "function markAll(rs: Row[]): void { for (const r of rs) r.done = true; } markAll(rows);",
+        "rows.forEach(finish); function finish(r: Row): void { r.done = true; }",
+        r#"for (const { tags } of rows) tags.push("x");"#,
+        "[rows[0]!.done] = [true];",
+        "function g(): void { const [r] = rows; r!.done = true; } g();",
+        "function h(): void { const all = rows; all[0]!.done = true; } h();",
+        "function k(): void { const { [0]: r } = rows; r!.done = true; } k();",
+        "rows.reduce((n, r) => { r.done = true; return n + 1; }, 0);",
+        "rows.sort((a, b) => b.id - a.id)[0]!.done = true;",
+        "rows.some((r) => (r.done = true));",
+        "delete (rows[0] as Partial<Row>).done;",
+    ];
+    let changes_the_rows = [
+        "rows.push({ id: 3, done: false, tags: [] });",
+        "rows.length = 1;",
+        "rows[0] = { id: 9, done: true, tags: [] };",
+        "[rows[0], rows[1]] = [rows[1]!, rows[0]!];",
+    ];
+    let mut cases: Vec<(String, Vec<u32>, Vec<&str>)> = Vec::new();
+    for change in changes_the_part {
+        let text = format!(
+            "{rows}const best = rows[0]!;\n{change}\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![3], vec![]));
+    }
+    for change in changes_the_rows {
+        let text = format!(
+            "{rows}const best = rows[0]!;\n{change}\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![], vec!["best"]));
+    }
+    // A name that moves along the object, or may be either.
+    for change in [
+        "function go(): void { let p: Row | undefined = head; while (p) { p.done = true; p = p.next; } } go();",
+        "for (let p: Row | undefined = head; p; p = p.next) p.done = true;",
+        "(process.argv.length > 2 ? head : head.next!).done = true;",
+        "function go(): void { const p = head.next ?? head; p.done = true; } go();",
+    ] {
+        let text = format!("{list}{change}\nconsole.log(second.done, head.done);\n");
+        cases.push((text, vec![3], vec![]));
+    }
+    for (text, refused, in_order) in [
+        // Before there is a second name; the loop at the top level is over.
+        (
+            r#"export const nodes = new Map<string, { name: string; to: string[] }>();
+for (const name of ["AA", "BB"]) nodes.set(name, { name, to: [] });
+nodes.forEach((node) => { node.to.push("BB"); });
+const start = nodes.get("AA")!;
+function walk(at: { to: string[] }): number { return at.to.length + nodes.size; }
+console.log(walk(start));
+"#,
+            vec![],
+            vec!["start"],
+        ),
+        (
+            "export const rows: { id: number }[] = [];
+for (const id of [1, 2]) rows.push({ id });
+rows.sort((a, b) => b.id - a.id);
+const best = rows[0]!;
+console.log(best.id, rows.length);
+",
+            vec![],
+            vec!["best"],
+        ),
+        (
+            "export const tasks = [{ id: 1 }];
+const first = tasks[0]!;
+function add(id: number): void { tasks.push({ id }); }
+add(2);
+console.log(first.id, tasks.length);
+",
+            vec![],
+            vec!["first"],
+        ),
+        (
+            r#"export const person = { age: 1, tags: ["a"] };
+const tags = person.tags;
+person.age += 1;
+console.log(tags, person);
+"#,
+            vec![],
+            vec!["tags"],
+        ),
+        (
+            "export const root = { kids: [] as number[] };
+root.kids.push(1);
+const cwd = root;
+console.log(root, cwd);
+",
+            vec![],
+            vec!["cwd"],
+        ),
+        // Written above, run below.
+        (
+            "export const rows = [{ done: false }];
+const finish = [() => { rows[0]!.done = true; }];
+const best = rows[0]!;
+finish[0]!();
+console.log(best.done, rows.length);
+",
+            vec![3],
+            vec!["finish"],
+        ),
+        (
+            "export const rows = [{ done: false }];
+function later(row: { done: boolean }): () => void { return () => { row.done = true; }; }
+const run = later(rows[0]!);
+const best = rows[0]!;
+run();
+console.log(best.done, rows.length);
+",
+            vec![4],
+            vec!["run"],
+        ),
+        // Two names for the whole of it: any change is one of both.
+        (
+            "export const root = { size: 0 };
+let cwd = root;
+root.size = 1;
+console.log(cwd.size, root.size);
+",
+            vec![2],
+            vec![],
+        ),
+    ] {
+        cases.push((text.to_string(), refused, in_order));
+    }
+    // One program: every case is a module of its own.
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (text, ..)) in cases.iter().enumerate() {
+        fs::write(dir.path().join(format!("case{i}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, (text, refused, in_order)) in cases.iter().enumerate() {
+        let file = format!("case{i}.ts");
+        let found = program.unsupported.iter().filter(|u| u.file == file);
+        let lines: Vec<u32> = found.map(|u| u.line).collect();
+        assert_eq!(&lines, refused, "{text}");
+        let items = &program.module(&file).unwrap().items;
+        let computed_once: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Const(c) if c.in_order => Some(c.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(&computed_once, in_order, "{text}");
+    }
+}
+
 /// Review of PR #215: a function the code does not name (held by a
 /// parameter or a local name, passed on as a value) is held by a constant.
 /// One that prints is computed in order, so what runs a function of it is

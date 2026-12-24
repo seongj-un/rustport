@@ -1225,6 +1225,8 @@ function scanUnit(body, params) {
   const facts = {
     throws: false, callees: new Set(), thisMutated: false, thisCallees: new Set(), mutated: new Set(),
     paramCallees: new Map(), constsMutated: new Set(), constCallees: new Map(), argUses: [],
+    // Those of `constsMutated` changed in a member or an element.
+    constsInside: new Set(),
     calls: new Set(), localTime: [],
     // For what depends on when it runs (issue #155): something read or
     // changed outside the program, the module variables it names, and
@@ -1239,16 +1241,18 @@ function scanUnit(body, params) {
     const decl = target?.valueDeclaration ?? target?.declarations?.[0];
     return constItems.has(decl) ? { who: decl, copy: false } : undefined;
   };
-  // What an expression's value is part of: `{ who, copy }`, `who` being
-  // "this", a parameter's name or a module constant's declaration, and
-  // `copy` marking a new array (or iterator) of the elements of `who`.
+  // What an expression's value is part of: `{ who, copy, inner }`, `who`
+  // being "this", a parameter's name or a module constant's declaration,
+  // `copy` marking a new array (or iterator) of the elements of `who`, and
+  // `inner` what may be a member or an element of `who`, not `who` itself.
   // `undefined` for anything else.
+  const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
     if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
       || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
-    if (ts.isConditionalExpression(e)) return value(e.whenTrue) ?? value(e.whenFalse);
-    if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return value(e.left) ?? value(e.right);
+    if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
+    if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
     if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false };
     if (ts.isIdentifier(e)) {
       const symbol = checker.getSymbolAtLocation(e);
@@ -1267,8 +1271,7 @@ function scanUnit(body, params) {
         }
       }
       // A member or an element is part of the same value, also of a copy.
-      const whole = value(e.expression);
-      return whole && { who: whole.who, copy: false };
+      return element(value(e.expression));
     }
     if (ts.isArrayLiteralExpression(e) && e.elements.length === 1 && ts.isSpreadElement(e.elements[0])) {
       const whole = value(e.elements[0].expression);
@@ -1285,16 +1288,18 @@ function scanUnit(body, params) {
       // Other methods (`find`, `get`, `at`, a project method) may give a
       // part of their receiver.
       const whole = value(callee.expression);
-      return whole && { who: whole.who, copy: COPYING_METHODS.has(callee.name.text) };
+      return whole && { who: whole.who, copy: COPYING_METHODS.has(callee.name.text), inner: true };
     }
     return undefined;
   };
-  const element = (v) => v && { who: v.who, copy: false };
+  const element = (v) => v && { who: v.who, copy: false, inner: true };
   const bind = (name, v) => {
     if (v === undefined) return;
     if (ts.isIdentifier(name)) {
       const symbol = checker.getSymbolAtLocation(name);
-      if (symbol !== undefined) aliases.set(symbol, v);
+      // `let p = head; while (p) { p.n = 1; p = p.next; }`
+      const moves = assignedIn(name.getSourceFile()).has(symbol);
+      if (symbol !== undefined) aliases.set(symbol, moves ? { ...v, inner: true } : v);
     } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
       for (const part of name.elements) if (!ts.isOmittedExpression(part)) bind(part.name, element(v));
     }
@@ -1304,7 +1309,10 @@ function scanUnit(body, params) {
     if (v === undefined || v.copy) return;
     if (v.who === "this") facts.thisMutated = true;
     else if (typeof v.who === "string") facts.mutated.add(v.who);
-    else facts.constsMutated.add(v.who);
+    else {
+      facts.constsMutated.add(v.who);
+      if (v.inner) facts.constsInside.add(v.who);
+    }
   };
   // An assignment target, `++`/`--` operand or `delete` operand changes
   // the object it is a member or element of.
@@ -2716,11 +2724,11 @@ for (let changed = true; changed;) {
   }
 }
 
-/** The module constants some code changes in place: directly, by calling a
- * method on one that changes `this`, or by passing one where a callee
- * changes its parameter. */
-function changesOf(facts) {
-  const changes = new Set(facts.constsMutated);
+/** The module constants some code changes in place: directly (`own`), by
+ * calling a method on one that changes `this`, or by passing one where a
+ * callee changes its parameter. */
+function changesOf(facts, own = facts.constsMutated) {
+  const changes = new Set(own);
   for (const [decl, callees] of facts.constCallees) {
     if ([...callees].some((d) => units.get(d).method?.mutates_this)) changes.add(decl);
   }
@@ -2765,11 +2773,26 @@ function partsOf(e) {
   return COPYING_METHODS.has(method) && method !== "map" && method !== "flatMap" ? copied(partsOf(receiver)) : [];
 }
 
+/** Whether a function in `node` may run after `node` did: any but the
+ * callback of a method of an array, a `Map` or a `Set`. */
+function holdsLater(node) {
+  if (ts.isFunctionLike(node)) {
+    const call = node.parent;
+    if (!ts.isCallExpression(call) || !call.arguments.includes(node) || !ts.isPropertyAccessExpression(call.expression)) return true;
+    const receiver = checker.getTypeAtLocation(call.expression.expression);
+    const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
+    if (!collection && !checker.isArrayType(receiver) && !checker.isTupleType(receiver)) return true;
+  }
+  return ts.forEachChild(node, holdsLater) ?? false;
+}
+
 /** Two top-level names for one object (`let tail = head`, `const { todos }
  * = store`) are two values in Rust. That is the same while nothing changes
  * the object, or while only one of them is used; else the second name is
- * refused, and the first is state. A change made while the first value is
- * computed (`const sorted = names.sort()`) comes before there are two. */
+ * refused, and the first is state. A change of the container alone leaves
+ * its parts as they are (`rows.push(..)` beside `const best = rows[0]`). So
+ * does a change made before there are two names: while the first value is
+ * computed (`const sorted = names.sort()`), or by top-level code above. */
 function refuseSecondNames() {
   const links = [];
   const roots = new Map();
@@ -2789,13 +2812,19 @@ function refuseSecondNames() {
   }
   if (links.length === 0) return;
   const used = new Set();
-  const changed = new Set();
-  const look = (facts, own) => {
-    for (const decl of facts.reads) if (!own?.has(decl)) used.add(decl);
-    for (const decl of changesOf(facts)) if (!own?.has(decl)) changed.add(decl);
+  // What code changes, `inside` in a member or an element; how deep a
+  // method or a function that is given the object goes is not known.
+  // `code` is the top-level code that does it, where it does it at once.
+  const changes = [];
+  const look = (facts, own, code) => {
+    const others = (decls) => new Set([...decls].filter((decl) => !own?.has(decl)));
+    for (const decl of others(facts.reads)) used.add(decl);
+    const none = new Set();
+    changes.push({ changed: others(changesOf(facts, none)), inside: others(changesOf(facts, none)) });
+    changes.push({ changed: others(facts.constsMutated), inside: others(facts.constsInside), code });
   };
   for (const { facts } of units.values()) look(facts);
-  for (const code of topLevelBodies.flat()) look(scanUnit(code, []), roots.get(code));
+  for (const code of topLevelBodies.flat()) look(scanUnit(code, []), roots.get(code), holdsLater(code) ? undefined : code);
   // Names of one object, joined. `data.rows` and `data.cols` are two when
   // nothing uses `data` itself.
   const second = new Set(links.map((l) => l.decl));
@@ -2821,11 +2850,17 @@ function refuseSecondNames() {
     if (!groups.has(first(decl))) groups.set(first(decl), []);
     groups.get(first(decl)).push(decl);
   }
+  // The second names, and what one of them stands for as a whole.
+  const named = new Set(links.flatMap((l) => (l.key === undefined ? [l.decl, l.root] : [l.decl])));
   const refused = new Set();
   for (const group of groups.values()) {
-    if (group.filter((decl) => used.has(decl)).length < 2 || !group.some((decl) => changed.has(decl))) continue;
-    for (const { decl, value, root } of links) {
-      if (!group.includes(decl)) continue;
+    if (group.filter((decl) => used.has(decl)).length < 2) continue;
+    const own = links.filter((l) => group.includes(l.decl));
+    const above = (code) => code !== undefined && own.every(({ value: { statement } }) =>
+      statement.getSourceFile() === code.getSourceFile() && code.end <= statement.getStart());
+    if (!changes.some(({ changed, inside, code }) => !above(code)
+      && group.some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))) continue;
+    for (const { value, root } of own) {
       refused.add(value);
       constItems.get(root).mutated = true;
     }
