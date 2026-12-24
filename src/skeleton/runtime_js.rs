@@ -25,14 +25,9 @@ pub fn number_to_string(n: f64) -> String {
         return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
     let sign = if n < 0.0 { "-" } else { "" };
-    // Shortest digits that read back as `n`, as JavaScript picks them.
-    let scientific = format!("{:e}", n.abs());
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("`{:e}` always writes an exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let (digits, exponent) = shortest_digits(n.abs());
     let k = digits.len() as i32;
-    let point = exponent.parse::<i32>().expect("a decimal exponent") + 1;
+    let point = exponent + 1;
     let body = if k <= point && point <= 21 {
         format!("{digits}{}", "0".repeat((point - k) as usize))
     } else if 0 < point && point <= 21 {
@@ -55,6 +50,35 @@ pub fn number_to_string(n: f64) -> String {
         }
     };
     format!("{sign}{body}")
+}
+
+/// The shortest digits that read back as a positive finite `x` and the
+/// decimal exponent of the first one. When two such forms are equally near,
+/// JavaScript takes the even last digit and Rust the larger one:
+/// 992800745259014.25 ends in `.2`, not `.3` (issue #196).
+fn shortest_digits(x: f64) -> (String, i32) {
+    let parts = |scientific: String| {
+        let (mantissa, exponent) = scientific
+            .split_once('e')
+            .expect("`{:e}` always writes an exponent");
+        let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+        (digits, exponent.parse::<i32>().expect("a decimal exponent"))
+    };
+    let near = parts(format!("{x:e}"));
+    // A double with p binary places has exactly p decimals, the last one a
+    // 5. So it lies halfway when p is one more than the decimals of `near`.
+    let places = near.0.len() as i32 - near.1;
+    if (1..64).contains(&places) && (x * (1_u64 << places) as f64) % 2.0 == 1.0 {
+        let (mut digits, exponent) = parts(format!("{x:.*e}", near.0.len()));
+        digits.pop();
+        // Below a power of two the smaller form can read back as another
+        // number (2^-24).
+        let written = format!("{digits}e{}", exponent + 1 - digits.len() as i32);
+        if digits.ends_with(['0', '2', '4', '6', '8']) && written.parse() == Ok(x) {
+            return (digits, exponent);
+        }
+    }
+    near
 }
 
 /// `n.toFixed(digits)` for `|n| < 1e21`. Halves round away from zero, as in
@@ -1877,6 +1901,21 @@ mod tests {
             (f64::INFINITY, "Infinity"),
             (f64::NEG_INFINITY, "-Infinity"),
             (123456789012345680000.0, "123456789012345680000"),
+            // Issue #196: two shortest forms are equally near, and the last
+            // digit is the even one, below or above the number.
+            (992800745259014.0 + 0.25, "992800745259014.2"),
+            (-992800745259014.0 - 0.25, "-992800745259014.2"),
+            (992800745259014.0 + 0.75, "992800745259014.8"),
+            (100000000000000.0 + 0.125, "100000000000000.12"),
+            (100000000000000.0 + 0.375, "100000000000000.38"),
+            (2_f64.powi(-25), "2.9802322387695312e-8"),
+            // The even form of 2^-24 reads back as another number.
+            (2_f64.powi(-24), "5.960464477539063e-8"),
+            // Not halfway: one digit more is needed or the forms differ.
+            (992800745259014.4, "992800745259014.4"),
+            (2_f64.powi(-23), "1.1920928955078125e-7"),
+            (2_f64.powi(-44), "5.684341886080802e-14"),
+            (5e-324, "5e-324"),
         ] {
             assert_eq!(number_to_string(n), text, "{n:?}");
         }

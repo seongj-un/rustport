@@ -742,6 +742,315 @@ fn python_named_tuples_and_record_methods() {
     }
 }
 
+/// Issue #161: a type parameter a Python class uses as a key is hashed:
+/// itself (in a field or only in what a method gives back), through an
+/// alias, and through a class declared after it. A hint that puts a type
+/// without a hash there, or leaves the arguments out, is the model's.
+#[test]
+fn python_type_parameters_used_as_keys_are_hashed() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let of = |name: &str, args: Vec<serde_json::Value>| json!({"kind": "named", "name": name, "file": "main.py", "args": args});
+    let int = || json!({"kind": "int"});
+    let list = |element: serde_json::Value| json!({"kind": "array", "element": element});
+    let generic = |mut item: serde_json::Value, params: &[&str]| {
+        item["type_params"] = json!(params);
+        item
+    };
+    let class = |name: &str, line: usize, params: &[&str], field: serde_json::Value| {
+        let field = json!({"name": "held", "ty": field, "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null});
+        generic(ir_class(name, line, vec![field]), params)
+    };
+    let mut counts = class("Counts", 5, &["T"], list(param("T")));
+    let mut tally = ir_function("tally", 5, int());
+    tally.as_object_mut().unwrap().remove("item");
+    tally["returns"] = json!({"kind": "counter", "key": param("T"), "value": int()});
+    counts["methods"] =
+        json!([{"function": tally, "is_static": false, "private": false, "mutates_this": false}]);
+    let key = json!({"kind": "tuple", "elements": [param("X"), int()]});
+    let index = json!({"kind": "map", "key": key, "value": int()});
+    let string = || json!({"kind": "string"});
+    let float = || json!({"kind": "float"});
+    let mut items = vec![
+        class(
+            "Outer",
+            1,
+            &["V", "K"],
+            of("Inner", vec![param("K"), param("V")]),
+        ),
+        class("Inner", 2, &["A", "B"], of("Index", vec![param("A")])),
+        generic(ir_alias("Index", 3, index), &["X"]),
+        class("Plain", 4, &["T"], list(param("T"))),
+        counts,
+        ir_function("good", 6, of("Outer", vec![float(), string()])),
+        ir_function("unhashed", 7, of("Outer", vec![string(), float()])),
+        ir_function("listed", 8, of("Plain", vec![float()])),
+        ir_function("bare", 9, of("Plain", vec![])),
+    ];
+    // `B` of `Inner` is in none of its fields, which Rust refuses.
+    items[1]["fields"].as_array_mut().unwrap().push(json!({"name": "other", "ty": param("B"),
+        "optional": false, "readonly": false, "is_static": false, "private": false, "initializer": null}));
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = &s.render_alone().files["src/main_py.rs"];
+    let hashed = "Clone + Eq + std::hash::Hash + std::fmt::Debug";
+    let plain = "Clone + PartialEq + std::fmt::Debug";
+    for expect in [
+        "pub struct Outer<V, K: Eq + std::hash::Hash> {".to_string(),
+        "pub struct Inner<A: Eq + std::hash::Hash, B> {".to_string(),
+        "pub type Index<X> = IndexMap<(X, i64), i64>;".to_string(),
+        "pub struct Plain<T> {".to_string(),
+        "pub struct Counts<T: Eq + std::hash::Hash> {".to_string(),
+        format!("impl<V: {plain}, K: {hashed}> Outer<V, K> {{"),
+        format!("impl<T: {plain}> Plain<T> {{"),
+        format!("impl<T: {hashed}> Counts<T> {{"),
+        "pub fn tally(&self, a: i64) -> py::Counter<T, i64> {".to_string(),
+        "pub fn good(a: &Outer<f64, String>) {".to_string(),
+        "pub fn listed(a: &Plain<f64>) {".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    let reason = |id: &str| s.slot(id).unwrap().unmapped.clone().unwrap_or_default();
+    assert_eq!(
+        reason("main_py::unhashed"),
+        "매개변수 a: Outer의 키 K 자리에 온 f64"
+    );
+    assert_eq!(
+        reason("main_py::bare"),
+        "매개변수 a: 타입 인자를 다 적지 않은 제네릭 Plain[T]"
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    // TypeScript's `Map<K, V>` compares keys its own way: as before.
+    let map = json!({"kind": "map", "key": param("K"), "value": {"kind": "number"}});
+    let registry = class("Registry", 1, &["K"], map);
+    let s = generate(&ir_program("typescript", "main.ts", vec![registry]), "demo");
+    assert!(
+        s.notes.iter().any(|n| n.contains("키가 K인 Map/Record")),
+        "{:?}",
+        s.notes
+    );
+}
+
+/// A Python class of `params` with these fields, for the tests of PR #172's
+/// review.
+fn ir_generic_class(
+    name: &str,
+    line: usize,
+    params: &[&str],
+    fields: &[(&str, serde_json::Value)],
+) -> serde_json::Value {
+    let fields = fields.iter().map(|(name, ty)| {
+        serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null})
+    });
+    let mut class = ir_class(name, line, fields.collect());
+    class["type_params"] = serde_json::json!(params);
+    class
+}
+
+/// Review of PR #172: each level of `Cell[Cell[Cell[T]]]` was read twice,
+/// so 24 levels took four seconds and 50 would have taken years.
+#[test]
+fn type_arguments_fifty_deep_are_read_in_time() {
+    use serde_json::json;
+    let param = json!({"kind": "type_param", "name": "T"});
+    let of = |name: &str, arg: serde_json::Value| json!({"kind": "named", "name": name, "file": "main.py", "args": [arg]});
+    let mut held = of("Keys", param.clone());
+    for _ in 0..50 {
+        held = of("Cell", held);
+    }
+    let keys = json!({"kind": "set", "element": param});
+    let list = json!({"kind": "array", "element": param});
+    let items = vec![
+        ir_generic_class("Keys", 1, &["T"], &[("held", keys)]),
+        ir_generic_class("Cell", 2, &["T"], &[("held", list)]),
+        ir_generic_class("Holder", 3, &["T"], &[("held", held)]),
+    ];
+    let program = ir_program("python", "main.py", items);
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(declarations(&generate(&program, "demo"))));
+    let code = wait
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the types are read within a minute");
+    let held = format!("{}Keys<T>{}", "Cell<".repeat(50), ">".repeat(50));
+    // What `Keys` asks of its parameter reaches the outermost class.
+    for expect in [
+        format!("pub struct Holder<T: Eq + std::hash::Hash> {{\n    pub held: {held},\n}}"),
+        "pub struct Cell<T> {\n    pub held: Vec<T>,\n}".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+}
+
+/// Review of PR #172: a type parameter was written with its name as it is.
+/// `String` made every text field of the class the parameter, `T` hid the
+/// class `_T` (`T` in Rust), both without a word, and `type` did not build.
+#[test]
+fn a_type_parameter_hides_no_other_type() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let named = |name: &str| json!({"kind": "named", "name": name, "file": "main.py", "args": []});
+    let string = || json!({"kind": "string"});
+    let index = json!({"kind": "map", "key": param("type"), "value": param("Type")});
+    let mut keyed = ir_generic_class("Keyed", 4, &["type", "Type"], &[("held", index)]);
+    let mut get = ir_function("get", 4, param("type"));
+    get.as_object_mut().unwrap().remove("item");
+    get["returns"] = param("Type");
+    keyed["methods"] =
+        json!([{"function": get, "is_static": false, "private": false, "mutates_this": false}]);
+    let items = vec![
+        ir_generic_class("_T", 1, &[], &[("n", json!({"kind": "int"}))]),
+        ir_generic_class("Mix", 2, &["T"], &[("a", param("T")), ("b", named("_T"))]),
+        ir_generic_class(
+            "Tag",
+            3,
+            &["String"],
+            &[("held", param("String")), ("name", string())],
+        ),
+        keyed,
+        ir_generic_class("Plain", 5, &["K_co"], &[("held", param("K_co"))]),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = &s.render_alone().files["src/main_py.rs"];
+    for expect in [
+        "pub struct Mix<T2> {\n    pub a: T2,\n    pub b: T,\n}",
+        "pub struct Tag<String2> {\n    pub held: String2,\n    pub name: String,\n}",
+        "pub struct Keyed<Type2: Eq + std::hash::Hash, Type> {\n    pub held: IndexMap<Type2, Type>,\n}",
+        "> Keyed<Type2, Type> {",
+        "pub fn get(&self, a: &Type2) -> Type {",
+        "pub struct Plain<K_co> {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    // A type of the source with the parameter's name is hidden there too.
+    let number = || json!({"kind": "number"});
+    let mut client = ir_interface("Client", 2, vec![ir_field("o", param("Options"))]);
+    client["type_params"] = json!(["Options"]);
+    let options = ir_interface("Options", 1, vec![ir_field("n", number())]);
+    let program = ir_program("typescript", "a.ts", vec![options, client]);
+    let code = declarations(&generate(&program, "demo"));
+    assert!(
+        code.contains("pub struct Client<Options> {\n    pub o: Options,\n}"),
+        "{code}"
+    );
+}
+
+/// Review of PR #172: a generic type that holds itself gets its `Box` and,
+/// where its parameter is a key, the bound too, an alias made a struct as
+/// well; a parameter with another name in Rust is found by that one.
+#[test]
+fn a_generic_type_that_holds_itself_keeps_its_bounds() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let of = |name: &str, args: Vec<serde_json::Value>| json!({"kind": "named", "name": name, "file": "a.py", "args": args});
+    let or_none = |ty: serde_json::Value| json!({"kind": "union", "types": [ty, {"kind": "null"}]});
+    let dict = |key, value| json!({"kind": "map", "key": key, "value": value});
+    let scope = or_none(of("Scope", vec![param("K"), param("V")]));
+    let mut tree = ir_alias("Tree", 3, dict(param("K"), of("Tree", vec![param("K")])));
+    tree["type_params"] = json!(["K"]);
+    let items = vec![
+        ir_generic_class(
+            "Node",
+            1,
+            &["T"],
+            &[
+                ("data", param("T")),
+                ("next", or_none(of("Node", vec![param("T")]))),
+            ],
+        ),
+        ir_generic_class(
+            "Scope",
+            2,
+            &["K", "V"],
+            &[("values", dict(param("K"), param("V"))), ("outer", scope)],
+        ),
+        tree,
+        ir_generic_class("Link", 4, &["type"], &[("held", or_none(param("type")))]),
+        ir_generic_class(
+            "Chain",
+            5,
+            &[],
+            &[("link", of("Link", vec![of("Chain", vec![])]))],
+        ),
+    ];
+    let s = generate(&ir_program("python", "a.py", items), "demo");
+    let code = &s.modules[0].header;
+    for expected in [
+        "pub struct Node<T> {\n    pub data: T,\n    pub next: Option<Box<Node<T>>>,\n}",
+        "pub struct Scope<K: Eq + std::hash::Hash, V> {\n    pub values: IndexMap<K, V>,\n    pub outer: Option<Box<Scope<K, V>>>,\n}",
+        "pub struct Tree<K: Eq + std::hash::Hash>(pub IndexMap<K, Tree<K>>);",
+        "impl<K: Eq + std::hash::Hash> std::ops::Deref for Tree<K> {",
+        "pub struct Link<Type> {\n    pub held: Option<Type>,\n}",
+        "pub struct Chain {\n    pub link: Box<Link<Chain>>,\n}",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passes, log) = cargo_check(&s);
+    assert!(passes, "{log}");
+
+    // The same with parameters that have another name in Rust.
+    let mut deep = ir_alias(
+        "Deep",
+        2,
+        dict(param("type"), of("Deep", vec![param("type")])),
+    );
+    deep["type_params"] = json!(["type"]);
+    let next = or_none(of("Named", vec![param("String")]));
+    let fields = [
+        ("name", json!({"kind": "string"})),
+        ("value", param("String")),
+        ("next", next),
+    ];
+    let items = vec![ir_generic_class("Named", 1, &["String"], &fields), deep];
+    let s = generate(&ir_program("python", "a.py", items), "demo");
+    let code = &s.modules[0].header;
+    for expected in [
+        "pub struct Named<String2> {\n    pub name: String,\n    pub value: String2,\n    pub next: Option<Box<Named<String2>>>,\n}",
+        "pub struct Deep<Type: Eq + std::hash::Hash>(pub IndexMap<Type, Deep<Type>>);",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passes, log) = cargo_check(&s);
+    assert!(passes, "{log}");
+}
+
+/// Review of PR #172: the reason of a hint without type arguments named all
+/// parameters of the class at every such hint, so a source of 182 KB gave
+/// a report of 108 MB.
+#[test]
+fn a_reason_names_the_first_type_parameters() {
+    use serde_json::json;
+    let long = "L".repeat(41);
+    let params: Vec<String> = (0..4000).map(|i| format!("T{i}")).collect();
+    let many: Vec<&str> = params.iter().map(String::as_str).collect();
+    let held = |name: &str| [("held", json!({"kind": "type_param", "name": name}))];
+    let bare = |name: &str| json!({"kind": "named", "name": name, "file": "main.py", "args": []});
+    let items = vec![
+        ir_generic_class("Many", 1, &many, &held("T0")),
+        ir_generic_class("Three", 2, &["A", "B", &long], &held("A")),
+        ir_function("many", 3, bare("Many")),
+        ir_function("three", 4, bare("Three")),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let reason = |id: &str| s.slot(id).unwrap().unmapped.clone().unwrap_or_default();
+    assert_eq!(
+        reason("main_py::many"),
+        "매개변수 a: 타입 인자를 다 적지 않은 제네릭 Many[T0, T1, T2 외 3997개]"
+    );
+    assert_eq!(
+        reason("main_py::three"),
+        format!(
+            "매개변수 a: 타입 인자를 다 적지 않은 제네릭 Three[A, B, {}...]",
+            "L".repeat(40)
+        )
+    );
+}
+
 #[test]
 fn python_main_runs_loaded_modules_then_the_main_guard() {
     let s = generate(&python_fixture("flow"), "demo");
@@ -804,6 +1113,11 @@ fn python_rule_helpers() {
     assert_eq!(
         rule_initializer_py(&counter, Some("field(default_factory=Counter)")).as_deref(),
         Some("py::Counter::new()")
+    );
+    let map = types::RTy::Map(Box::new(types::RTy::Str), Box::new(types::RTy::I64));
+    assert_eq!(
+        rule_initializer_py(&map, Some("field(default_factory=OrderedDict)")).as_deref(),
+        Some("IndexMap::new()")
     );
     assert_eq!(
         rule_initializer_py(&types::RTy::I64, Some("1_000")).as_deref(),
@@ -1082,7 +1396,7 @@ fn c_names_stay_on_their_line() {
             "/// C `LIMIT@`.",
             "/// `total@`, which functions change.",
         ],
-        4,
+        6,
     );
 }
 
