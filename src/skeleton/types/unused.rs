@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use super::refused::named_in;
-use super::{Decl, DeclBody, FieldCode, RTy, Types, names};
+use super::{Decl, DeclBody, FieldCode, RTy, Types, names, params_shown};
 
 /// The field's name, numbered when the type has one of the name.
 const FIELD: &str = "unused_params";
@@ -83,7 +83,7 @@ impl<'d> Uses<'d> {
                 RTy::Param(name, _) => vec![name],
                 // Text already: every name in it.
                 RTy::Fn(args, ret) => (args.iter().chain([ret]))
-                    .flat_map(|text| text.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+                    .flat_map(|text| named_in(text, module).map(|(_, name)| name))
                     .collect(),
                 RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) | RTy::Boxed(t) => {
                     open.push((t, way));
@@ -216,7 +216,7 @@ impl Types<'_> {
         (others.into_iter())
             .map(|((module, i), unused)| {
                 let name = self.decls[&module][i].name.clone();
-                let reason = format!("쓰지 않는 타입 매개변수 {}", unused.join(", "));
+                let reason = format!("쓰지 않는 타입 매개변수 {}", params_shown(&unused));
                 ((module, name), reason)
             })
             .collect()

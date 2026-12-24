@@ -2297,6 +2297,389 @@ fn sums_that_may_add_floats_are_listed() {
     assert!(extract_py(&src, None).unwrap().float_sums.is_empty());
 }
 
+/// Issue #250: the built-in `input` raises `EOFError`, which a function
+/// that catches it does not pass on, and the lines that name it are listed.
+/// What the module or a scope around the name binds is not the built-in,
+/// here or for another built-in that raises.
+#[test]
+fn input_raises_and_its_lines_are_listed() {
+    let src = common::repo().join("tests/fixtures/skeleton/asks-input/src");
+    let program = extract_py(&src, None).unwrap();
+    for (name, throws) in [
+        ("ask_count", true),
+        ("ask_pair", true),
+        ("ask_price", true),
+        ("read_rest", false),
+        ("main", true),
+    ] {
+        let f = function(&program, "main.py", name);
+        let raises = f.raises.iter().any(|r| r == "EOFError");
+        assert_eq!((f.throws, raises), (throws, throws), "{name}: {f:?}");
+    }
+    let source = fs::read_to_string(src.join("main.py")).unwrap();
+    let calls: Vec<u32> = (1..)
+        .zip(source.lines())
+        .filter(|(_, l)| l.contains("input(") && !l.contains("`input()`"))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(calls.len(), 4);
+    let listed = |p: &Program| p.inputs.iter().map(|l| l.line).collect::<Vec<_>>();
+    assert_eq!(listed(&program), calls);
+
+    // The lines listed, and what `f` raises where the module has one.
+    let shapes: &[(&str, &[u32], Option<&str>)] = &[
+        (
+            "def f(input: str) -> int:\n    return len(input)\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> str:\n    input = str\n    return input(3)\n",
+            &[],
+            Some(""),
+        ),
+        ("f = lambda input: input\nprint(f(1))\n", &[], None),
+        (
+            "def input() -> str:\n    return \"\"\n\n\nprint(input())\n",
+            &[],
+            None,
+        ),
+        ("class input:\n    pass\n\n\nprint(input())\n", &[], None),
+        (
+            "class A:\n    input = 1\n\n    def f(self) -> str:\n        return input()\n",
+            &[5],
+            None,
+        ),
+        (
+            "class A:\n    input = str\n    text = input(1)\n",
+            &[],
+            None,
+        ),
+        ("ask = input\nprint(ask())\n", &[1], None),
+        (
+            "from own import input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "import input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def g() -> str:\n    from own import input\n    return input()\n\n\nprint(input())\n",
+            &[6],
+            None,
+        ),
+        (
+            "def f() -> str:\n    def input() -> str:\n        return \"\"\n    return input()\n\n\nprint(input())\n",
+            &[7],
+            Some(""),
+        ),
+        (
+            "def g(input) -> str:\n    def f() -> str:\n        return input()\n    return f()\n",
+            &[],
+            None,
+        ),
+        (
+            "def g() -> None:\n    global input\n    input = str\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> str:\n    global input\n    return input()\n",
+            &[3],
+            Some("EOFError"),
+        ),
+        (
+            "def f() -> None:\n    for input in [str]:\n        print(input(1))\n\n\nprint(input())\n",
+            &[6],
+            Some(""),
+        ),
+        ("for input in [str]:\n    print(input(1))\n", &[], None),
+        (
+            "with open(\"a\") as input:\n    print(input.read())\n",
+            &[],
+            None,
+        ),
+        (
+            "def f() -> None:\n    try:\n        print(1)\n    except OSError as input:\n        print(input)\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "input = str\ndel input\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> list:\n    return [input for input in [str]]\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f() -> list:\n    return [input() for _ in range(2)]\n",
+            &[2],
+            Some("EOFError"),
+        ),
+        (
+            "def f(input=input) -> str:\n    return input()\n",
+            &[1],
+            Some("EOFError"),
+        ),
+        (
+            "try:\n    input = raw_input\nexcept NameError:\n    pass\n\n\ndef f() -> str:\n    return input()\n",
+            &[8],
+            Some("EOFError"),
+        ),
+        (
+            "try:\n    input = raw_input\nexcept NameError:\n    input = str\n\n\ndef f() -> str:\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f(int) -> str:\n    return int(\"3\")\n",
+            &[],
+            Some("ValueError"),
+        ),
+        (
+            "open = str\n\n\ndef f() -> str:\n    return open(\"3\")\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "def f(xs) -> list:\n    return [lambda a: int(a), lambda b: float(b)]\n",
+            &[],
+            Some("ValueError"),
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let own = "def input() -> str:\n    return \"\"\n";
+    fs::write(dir.path().join("own.py"), own).unwrap();
+    for (text, lines, raises) in shapes {
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap();
+        assert_eq!(&listed(&program), lines, "{text}");
+        if let Some(raises) = raises {
+            let f = function(&program, "main.py", "f");
+            assert_eq!(&f.raises.join(" "), raises, "{text}");
+        }
+    }
+}
+
+/// Issue #253: taking or finding an item that is not there raises, by the
+/// type of the receiver, and by either type where it is not known. `pop`
+/// counts as `d[k]` and `xs[i]` do, only where some handler names its error.
+#[test]
+fn a_missing_item_raises_by_the_type_of_the_receiver() {
+    let head = "import os\n\nBOOKS: list[str] = []\n\n\n";
+    let handler = |name: &str| {
+        format!(
+            "\n\ndef safe() -> None:\n    try:\n        print(1)\n    except {name}:\n        pass\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let either = ["KeyError", "ValueError"];
+    for (params, body, caught, want) in [
+        (
+            "xs: list[int]",
+            "xs.remove(1)",
+            "OSError",
+            &["ValueError"][..],
+        ),
+        ("xs: set[int]", "xs.remove(1)", "OSError", &["KeyError"]),
+        ("xs", "xs.remove(1)", "OSError", &either),
+        ("", "BOOKS.remove('a')", "OSError", &["ValueError"]),
+        // A type that is not one of these counts as an unknown one.
+        ("xs: list[int] | None", "xs.remove(1)", "OSError", &either),
+        (
+            "xs: list[int] | None",
+            "if xs is not None:\n        xs.remove(1)",
+            "OSError",
+            &either,
+        ),
+        ("s: str | None", "s.index('a')", "OSError", &["ValueError"]),
+        ("b: bytes", "b.index(b'a')", "OSError", &["ValueError"]),
+        ("xs: list[int]", "xs.index(1)", "OSError", &["ValueError"]),
+        ("s: str", "s.index('a', 1)", "OSError", &["ValueError"]),
+        ("s: str", "s.rindex('a')", "OSError", &["ValueError"]),
+        ("xs: list[int]", "xs.pop()", "IndexError", &["IndexError"]),
+        ("xs: list[int]", "xs.pop(0)", "LookupError", &["IndexError"]),
+        ("xs: set[int]", "xs.pop()", "KeyError", &["KeyError"]),
+        ("d: dict[str, int]", "d.pop('a')", "KeyError", &["KeyError"]),
+        ("it", "next(it)", "OSError", &["StopIteration"]),
+        // Nothing here can raise, or nothing names what it raises.
+        ("xs: list[int]", "xs.pop()", "KeyError", &[]),
+        ("d: dict[str, int]", "d.pop('a')", "IndexError", &[]),
+        ("d: dict[str, int]", "d.pop('a', 0)", "KeyError", &[]),
+        ("xs: set[int]", "xs.discard(1)", "KeyError", &[]),
+        ("s: str", "s.find('a')", "ValueError", &[]),
+        ("p: str", "os.remove(p)", "KeyError", &[]),
+        (
+            "xs: list[int]",
+            "try:\n        xs.remove(1)\n    except ValueError:\n        pass",
+            "OSError",
+            &[],
+        ),
+    ] {
+        let text = format!(
+            "{head}def f({params}) -> None:\n    {body}\n{}",
+            handler(caught)
+        );
+        fs::write(dir.path().join("main.py"), &text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap();
+        let f = function(&program, "main.py", "f");
+        assert_eq!(f.raises, want, "{text}");
+        assert_eq!(f.throws, !want.is_empty(), "{text}");
+    }
+}
+
+/// Issue #212 (`tests/fixtures/py-sums-later`): a list, set, dict or field
+/// that starts with ints may be given floats later (`totals = [0, 0]`,
+/// `totals[i] += price`), and only the ones that never are count as ints.
+/// The comment at the end of each line says what its `sum` adds; "not
+/// known" counts as floats.
+#[test]
+fn sums_of_values_put_in_later_are_listed() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py-sums-later");
+    let source = fs::read_to_string(src.join("main.py")).unwrap();
+    let lines = |words: &[&str]| -> Vec<u32> {
+        (1..)
+            .zip(source.lines())
+            .filter(|(_, l)| words.iter().any(|w| l.contains(w)))
+            .map(|(n, _)| n)
+            .collect()
+    };
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(program.float_sums.iter().all(|l| l.file == "main.py"));
+    let got: Vec<u32> = program.float_sums.iter().map(|l| l.line).collect();
+    let want = lines(&["  # floats", "  # not known"]);
+    assert_eq!(want.len(), 19);
+    assert_eq!(got, want);
+    assert_eq!(lines(&["  # ints"]).len(), 7);
+}
+
+/// Issue #212: the type of a name is worked out once, not once for each
+/// name that is made from it. Comprehensions inside each other that unpack
+/// five names each took minutes at twelve levels, and as many classes with
+/// a field of the same name are read in a time that grows with their
+/// number. A type is followed 40 steps: past them the sum of ints is listed
+/// too, which never makes a result wrong.
+#[test]
+fn sums_over_nested_comprehensions_and_2000_fields_read_in_time() {
+    const LAST: usize = 10;
+    let nested = |levels: usize, first: &str| {
+        let mut rows = format!("[({first}, 2, 3, 4, 5)]");
+        for i in 0..levels {
+            let names = ["a", "b", "c", "d", "e"].map(|n| format!("{n}{i}"));
+            let names = names.join(", ");
+            rows = format!("[({names}) for {names} in {rows}]");
+        }
+        format!("print(sum(a + b + c + d + e for a, b, c, d, e in {rows}))\n")
+    };
+    let fields: String = (0..2000)
+        .map(|i| {
+            format!(
+                "class C{i}:\n    def __init__(self) -> None:\n        self.total = 0\n\n    def add(self, n: int) -> None:\n        self.total += n\n\n\ndef f{i}(cs: list[C{i}]) -> int:\n    return sum(c.total for c in cs)\n\n\n"
+            )
+        })
+        .collect();
+    for (name, source, listed) in [
+        ("nested ints", nested(LAST, "1"), 0),
+        ("nested floats", nested(LAST, "1.5"), 1),
+        ("one level more", nested(LAST + 1, "1"), 1),
+        ("fields", fields, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), source).unwrap();
+        let started = std::time::Instant::now();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(program.float_sums.len(), listed, "{name}");
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 20, "{name}: {elapsed:?}");
+    }
+}
+
+/// Issue #212: a field without a hint has the type of the first value put
+/// in it. When the run saw floats there too, it is a number of either kind;
+/// a hint `int` stays, and so does a field that held only ints.
+#[test]
+fn a_field_that_starts_as_an_int_and_took_floats_is_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "class Cart:
+    def __init__(self) -> None:
+        self.total = 0
+        self.parts = [0]
+        self.count = 0
+        self.stated: int = 0
+
+    def put(self, price: float) -> None:
+        self.total += price
+        self.parts.append(price)
+        self.count += 1
+        self.stated += price
+",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {},
+            "classes": {"main.py:Cart": {
+                "total": ["float", "int"],
+                "parts": ["list[float | int]"],
+                "count": ["int"],
+                "stated": ["float", "int"],
+            }}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let fields = |observed: Option<&frontend::Observations>| -> Vec<Type> {
+        let program = extract_py(dir.path(), observed).unwrap_or_else(|e| panic!("{e:?}"));
+        match program.item("main.py", "Cart") {
+            Some(Item::Class(c)) => c.fields.iter().map(|f| f.ty.clone()).collect(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let list = |element: Type| Type::Array {
+        element: Box::new(element),
+    };
+    let ints = [Type::Int, list(Type::Int), Type::Int, Type::Int];
+    assert_eq!(fields(None), ints);
+    assert_eq!(
+        fields(Some(&observed)),
+        [Type::Num, list(Type::Num), Type::Int, Type::Int]
+    );
+}
+
+/// Issue #201: Python takes no name that starts with two underscores as a
+/// member of an enum (checked with CPython 3.12.13 and 3.14.6): `A` is 1
+/// here, not 101. In a class whose own name starts with an underscore it
+/// does take `__base`.
+#[test]
+fn enum_names_with_two_underscores_are_no_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "    __base = 100\n    __doc__ = \"levels\"\n    A = auto()\n    _B = auto()\n";
+    fs::write(
+        dir.path().join("main.py"),
+        format!("from enum import Enum, auto\n\n\nclass Level(Enum):\n{body}\n\nclass _Level(Enum):\n{body}"),
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let members = |name: &str| -> Vec<String> {
+        match program.item("main.py", name) {
+            Some(Item::Enum(e)) => e.members.iter().map(|m| m.name.clone()).collect(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(members("Level"), ["A", "_B"]);
+    assert_eq!(members("_Level"), ["__base", "A", "_B"]);
+}
+
 /// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
 /// as the parser it belongs to (the runtime adds commands on the parser),
 /// and a function that adds arguments or commands changes its parameter.
