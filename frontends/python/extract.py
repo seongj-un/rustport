@@ -1785,7 +1785,8 @@ class Program:
         if rel not in cache:
             for_python2 = [
                 n for n in ast.walk(self.trees[rel])
-                if isinstance(n, ast.Assign) and ast.unparse(n) == "input = raw_input" and self.global_at(rel, n, name)
+                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id == "raw_input"
+                and len(n.targets) == 1 and binds(n.targets[0], name) and self.global_at(rel, n, name)
             ]
             cache[rel] = bindings[name] > len(for_python2)
         return cache[rel]
@@ -1803,28 +1804,39 @@ class Program:
     def builtin_at(self, rel, node, name):
         """Whether `name`, read at `node`, is the built-in: neither the
         module nor a function, lambda, class body or comprehension around
-        `node` binds it (symtable). A block that cannot be told apart from
-        another (two lambdas on one line) counts as binding nothing."""
-        if self.module_binds(rel, name):
+        `node` binds it. A block that cannot be told apart from another
+        (two lambdas on one line) counts as binding nothing."""
+        if self.module_binds(rel, name) or self.bound_here_at(rel, node, name):
             return False
-        inner = None
-        for each, _, _ in self.around(rel, node):
-            if not isinstance(each, COMPREHENSIONS):
-                inner = each
-            elif not spans(each.generators[0].iter, node) and any(
-                isinstance(n, ast.Name) and n.id == name for gen in each.generators for n in ast.walk(gen.target)
-            ):
-                return False
-        if inner is None:
+        blocks = [each for each, _, _ in self.around(rel, node) if not isinstance(each, COMPREHENSIONS)]
+        if not blocks:
             return True
-        kind = "class" if isinstance(inner, ast.ClassDef) else "function"
-        label = "lambda" if isinstance(inner, ast.Lambda) else inner.name
-        found = self.scope_index(rel).get((kind, inner.lineno, label), [])
+        kind = "class" if isinstance(blocks[-1], ast.ClassDef) else "function"
+        label = "lambda" if isinstance(blocks[-1], ast.Lambda) else blocks[-1].name
+        found = self.scope_index(rel).get((kind, blocks[-1].lineno, label), [])
         try:
             symbol = found[0].lookup(name) if len(found) == 1 else None
         except KeyError:
             symbol = None
-        return symbol is None or not (symbol.is_local() or symbol.is_parameter() or symbol.is_free())
+        return symbol is None or not (symbol.is_imported() or symbol.is_free())
+
+    def names_of(self, block):
+        """The names that the code of a function or lambda binds itself,
+        without its parameters: since Python 3.12 (PEP 709) its symtable may
+        hold the targets of the comprehensions in it too."""
+        cache = self.__dict__.setdefault("_names_of", {})
+        if id(block) not in cache:
+            names = cache[id(block)] = set()
+            stack = list(block.body) if isinstance(block.body, list) else [block.body]
+            while stack:
+                n = stack.pop()
+                if isinstance(n, COMPREHENSIONS):
+                    names.update(w.target.id for w in ast.walk(n) if isinstance(w, ast.NamedExpr))
+                    continue
+                names.add(bound_name(n))
+                if not isinstance(n, SCOPE_KINDS):
+                    stack.extend(ast.iter_child_nodes(n))
+        return cache[id(block)]
 
     def around(self, rel, node):
         """The functions, lambdas, classes and comprehensions of module
@@ -2203,7 +2215,7 @@ class Program:
             return False
         if kind == "class":
             return symbol.is_local() and not hidden and self.class_binds_before(inner, node, name)
-        return symbol.is_parameter() or symbol.is_local()
+        return symbol.is_parameter() or symbol.is_local() and name in self.names_of(inner)
 
     def class_binds_before(self, klass, node, name):
         """Whether class body `klass` binds `name` in a statement of its
@@ -5004,11 +5016,10 @@ class Analyzer:
         func = call.func
         found = self.scope.dotted(func)
         if found and found[0] == "builtin":
-            if self.program.constant_number(self.scope.rel, call, found) is not None:
+            raised = RAISING_CALLS.get((None, found[2]))
+            if not raised or self.program.constant_number(self.scope.rel, call, found) is not None:
                 return None
-            if not self.program.builtin_at(self.scope.rel, func, found[2]):
-                return None
-            return RAISING_CALLS.get((None, found[2]))
+            return raised if self.program.builtin_at(self.scope.rel, func, found[2]) else None
         if found and found[0] == "std":
             return RAISING_CALLS.get((found[1], found[2]))
         return None

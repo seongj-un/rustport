@@ -2448,6 +2448,23 @@ fn input_raises_and_its_lines_are_listed() {
             &[],
             Some("ValueError"),
         ),
+        // A comprehension beside the call, `:=` in one, and a class body
+        // that binds the name later (issue #280).
+        (
+            "def f(xs) -> list:\n    return [input for input in xs] + [input() for _ in xs]\n",
+            &[2],
+            Some("EOFError"),
+        ),
+        (
+            "def f(xs) -> str:\n    ys = [input := x for x in xs]\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "class A:\n    text = input()\n    input = 1\n    texts = [input() for _ in range(2)]\n",
+            &[2, 4],
+            None,
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let own = "def input() -> str:\n    return \"\"\n";
@@ -2461,6 +2478,12 @@ fn input_raises_and_its_lines_are_listed() {
             assert_eq!(&f.raises.join(" "), raises, "{text}");
         }
     }
+
+    // As deep as the frontend reads anywhere else.
+    let sum = vec!["1"; 900].join(" + ");
+    let text = format!("{own}\n\nx = {sum}\nprint(input())\n");
+    fs::write(dir.path().join("main.py"), text).unwrap();
+    assert!(listed(&extract_py(dir.path(), None).unwrap()).is_empty());
 }
 
 /// Issue #253: taking or finding an item that is not there raises, by the
