@@ -516,6 +516,7 @@ fn millis(d: Option<Duration>) -> Value {
 /// `rustport compare <sample> --partial <folder>`.
 pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let sample = sample::load(&options.sample)?;
+    crate::partial::check_lang(sample.lang)?;
     let (isolation, warning) =
         commands::choose_isolation(sandbox::support(), options.no_sandbox, Trust::Untrusted)?;
     if let Some(warning) = warning {
