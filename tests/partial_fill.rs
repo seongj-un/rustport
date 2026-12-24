@@ -505,6 +505,9 @@ fn assert_one_request_was_enough(run: &Run, lang: &str, ids: &[&str], speed_rule
         assert_eq!(function["compile_fixes"], 0, "{function}");
         assert!(function.get("failure").is_none(), "{function}");
     }
+    // The folder holds the accepted core, with every body asked for.
+    assert_eq!(report["core_left"], "accepted");
+    assert_eq!(report["missing"], serde_json::json!([]));
     assert_eq!(report["llm"]["model"], MODEL);
     assert_eq!(report["llm"]["calls"], 1);
     assert_eq!(report["llm"]["replay"], false);
@@ -730,7 +733,8 @@ fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() 
 /// Each answer lands in its module's file, and the recording of the two
 /// replays. (`textcore.py` brings its module value `_NORMALIZED` along:
 /// the skeleton keeps a module's values whether or not a chosen function
-/// uses them, and the fill asks every slot the skeleton has.)
+/// uses them. No function of this core reads it, so both requests say it
+/// is left out and neither asks for it.)
 #[test]
 fn a_selection_over_two_files_is_asked_one_module_at_a_time() {
     let _serial = serial();
@@ -741,12 +745,7 @@ fn a_selection_over_two_files_is_asked_one_module_at_a_time() {
     let project = dir.path().join("dupfind");
     copy_sample("samples/python/dupfind", &project);
     let recording = dir.path().join("recording");
-    let whole = dupfind_answer();
-    let textcore_answer = format!(
-        "{}\n{}",
-        function_of(&whole, "normalized"),
-        function_of(&whole, "edit_distance")
-    );
+    let textcore_answer = function_of(&dupfind_answer(), "edit_distance");
     let run = fill_of(
         TWO_FILES,
         &project,
@@ -775,9 +774,8 @@ fn a_selection_over_two_files_is_asked_one_module_at_a_time() {
         ),
         (
             &[
-                "Python `textcore.py`, only the declarations to convert:\n\n```python\n_NORMALIZED = {}\n\ndef edit_distance(a: str, b: str) -> int:\n",
-                "Write these functions of src/textcore.rs, converted from `textcore.py`:\n- free function `normalized` (Python `_NORMALIZED`): write the signature too;",
-                "\n- `pub fn edit_distance(a: &str, b: &str) -> i64` (free function, Python `edit_distance`).\n\nReply with",
+                "Python `textcore.py`, only the declarations to convert:\n\n```python\ndef edit_distance(a: str, b: str) -> int:\n",
+                "Write these functions of src/textcore.rs, converted from `textcore.py`:\n- `pub fn edit_distance(a: &str, b: &str) -> i64` (free function, Python `edit_distance`).\n\nReply with",
             ],
             &[
                 "def read_names",
@@ -796,14 +794,19 @@ fn a_selection_over_two_files_is_asked_one_module_at_a_time() {
         for &text in hidden {
             assert!(!prompt.contains(text), "{text}:\n{prompt}");
         }
-        // Both see the whole core's outline and how the boundary calls
-        // each chosen function.
+        // Both see the whole core's outline, the value that is left out
+        // of it, and how the boundary calls each chosen function. Neither
+        // shows that value's original or asks for it.
         for text in [
             "pub fn read_names(body: &str) -> Vec<String>",
             "pub fn edit_distance(a: &str, b: &str) -> i64",
+            "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`). Do not write them and do not use them.\n\n",
             BOUNDARY,
         ] {
             assert!(prompt.contains(text), "{text}:\n{prompt}");
+        }
+        for text in ["_NORMALIZED = {}", "free function `normalized`"] {
+            assert!(!prompt.contains(text), "{text}:\n{prompt}");
         }
     }
 
@@ -823,7 +826,6 @@ fn a_selection_over_two_files_is_asked_one_module_at_a_time() {
         written,
         [
             ("handlers::read_names", "rules"),
-            ("textcore::normalized", "model"),
             ("textcore::edit_distance", "rules"),
         ]
     );
@@ -833,6 +835,12 @@ fn a_selection_over_two_files_is_asked_one_module_at_a_time() {
         assert_eq!(function["compile_fixes"], 0, "{function}");
         assert!(function.get("failure").is_none(), "{function}");
     }
+    assert_eq!(report["core_left"], "accepted");
+    assert_eq!(report["missing"], serde_json::json!([]));
+    assert_eq!(
+        report["not_asked"],
+        serde_json::json!(["textcore::normalized"])
+    );
     assert_eq!(report["llm"]["calls"], 2);
     let modules: Vec<&str> = report["llm"]["log"]
         .as_array()
@@ -946,7 +954,6 @@ impl EmptyName {
         &run,
         "python",
         &[
-            "textcore::normalized",
             "textcore::normalize",
             "textcore::edit_distance",
             "textcore::near_pairs",
@@ -955,7 +962,7 @@ impl EmptyName {
         ],
         "faster",
     );
-    let constructor = &run.report()["functions"][5];
+    let constructor = &run.report()["functions"][4];
     assert_eq!(constructor["kind"], "constructor", "{constructor}");
     // The frontend names a class's `__init__` as TypeScript's constructor.
     assert_eq!(constructor["original"], "constructor", "{constructor}");
@@ -2351,7 +2358,7 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
     );
     assert!(run.accepted(), "{}", run.report());
 
-    // One request: the nine functions of the one module.
+    // One request: the seven functions of the one module.
     assert_eq!(run.requests.len(), 1);
     let request = &run.requests[0];
     assert_eq!(request.model, MODEL);
@@ -2381,7 +2388,9 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
         "Write these functions of src/pack.rs, converted from `pack.c`:",
         "- `pub fn rle_encode(mut src: &[u8], mut src_len: usize, mut dst: &mut [std::mem::MaybeUninit<u8>], mut dst_size: usize) -> usize` (free function, C `rle_encode`).",
         "- `fn put_le32(mut at: &mut [u8], mut at_size: usize, mut v: u32)` (free function, C `put_le32`).",
-        "- free function `G_TOTAL_RAW` (C `g_total_raw`): write the signature too;",
+        // The two totals are `pack_account`'s, which stays in C: no
+        // function of the core reads them, so they are not asked for.
+        "Not part of this conversion, because no function of the core reads them: `pack::G_TOTAL_RAW` (C `g_total_raw`), `pack::G_TOTAL_PACKED` (C `g_total_packed`). Do not write them and do not use them.\n\n",
         "- C function `pack_block` of `pack.c` calls `partial_core::pack::pack_block`: `src` (`const unsigned char *`): the `src_len` items it points to, a slice of `u8` to read; `src_len` (`size_t`): `usize` by value; `dst` (`unsigned char *`): the program's buffer of `dst_size` items, `std::mem::MaybeUninit<u8>` each, to write and never read; `dst_size` (`size_t`): `usize` by value; the result is `usize` (C `size_t`).",
     ] {
         assert!(
@@ -2390,13 +2399,17 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
             request.prompt
         );
     }
-    // No other function of the file, and nothing of the header but its
-    // `#define`s.
+    // No other function of the file, nothing of the header but its
+    // `#define`s, and neither the original of a total nor a request for
+    // one.
     for hidden in [
         "count_fields",
         "pack_account",
         "packed_bound",
         "cached_checksum",
+        "static size_t g_total_raw",
+        "free function `G_TOTAL_RAW`",
+        "free function `G_TOTAL_PACKED`",
     ] {
         assert!(
             !request.prompt.contains(hidden),
@@ -2409,8 +2422,6 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
         &run,
         "c",
         &[
-            "pack::G_TOTAL_RAW",
-            "pack::G_TOTAL_PACKED",
             "pack::adler32",
             "pack::rle_encode",
             "pack::rle_decode",
@@ -2428,11 +2439,10 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
         .iter()
         .map(|f| f["signature_by"].as_str().unwrap())
         .collect();
+    assert_eq!(by, ["rules"; 7]);
     assert_eq!(
-        by,
-        [
-            "model", "model", "rules", "rules", "rules", "rules", "rules", "rules", "rules"
-        ]
+        report["not_asked"],
+        serde_json::json!(["pack::G_TOTAL_RAW", "pack::G_TOTAL_PACKED"])
     );
     let compared = run.json("rustport-partial-report.json");
     assert_eq!(compared["passed"], 14);
@@ -2442,8 +2452,10 @@ fn a_c_fill_is_accepted_and_its_recording_replays() {
         core.contains("fn run_end(") && !core.contains("todo!()"),
         "{core}"
     );
+    // The totals have no signature of the rules, so the core holds
+    // neither a function for one nor its thread-local.
     assert!(
-        core.contains("pub static G_TOTAL_RAW_STATE: std::cell::RefCell<usize>"),
+        !core.contains("fn G_TOTAL_RAW(") && !core.contains("G_TOTAL_RAW_STATE"),
         "{core}"
     );
 

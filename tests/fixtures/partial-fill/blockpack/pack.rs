@@ -9,14 +9,6 @@ const ADLER_MOD: u32 = 65521;
 const PACK_HEADER: usize = 12;
 const PACK_FAILED: usize = usize::MAX;
 
-pub fn G_TOTAL_RAW() -> usize {
-    0
-}
-
-pub fn G_TOTAL_PACKED() -> usize {
-    0
-}
-
 pub fn adler32(mut buf: &[u8], mut len: usize) -> u32 {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
