@@ -1434,8 +1434,62 @@ const second = head.next!;
         let text = format!("{list}{change}\nconsole.log(second.done, head.done);\n");
         cases.push((text, vec![3], vec![]));
     }
+    // Above the second name, but kept to be run below it.
+    for above in [
+        "const hooks: (() => void)[] = []; hooks.push(() => { rows[0]!.done = true; });",
+        r#"const commands = new Map<string, () => void>(); commands.set("done", () => { rows[0]!.done = true; });"#,
+        "const seen = new Set<() => void>(); seen.add(() => { rows[0]!.done = true; });",
+        "const hooks: (() => void)[] = []; hooks.unshift(() => { rows[0]!.done = true; });",
+        "const hooks: (() => void)[] = [() => {}]; hooks.splice(0, 1, () => { rows[0]!.done = true; });",
+        "const undo: (() => void)[] = []; for (const r of rows) undo.push(() => { r.done = true; });",
+        "const undo: (() => void)[] = []; rows.forEach((r) => undo.push(() => { r.done = true; }));",
+        "const undo: (() => void)[] = []; undo.push(...rows.map((r) => () => { r.done = true; }));",
+        "rows.forEach(async (r) => { await null; r.done = true; });",
+        "rows.reduce((run, r) => (r.id > 1 ? run : run), () => { rows[0]!.done = true; })();",
+    ] {
+        let text = format!(
+            "{rows}{above}\nconst best = rows[0]!;\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![4], vec![]));
+    }
+    // What a method gives may be `best`, and it changes.
+    for given in [
+        "rows.shift()!",
+        "rows.pop()!",
+        "rows.splice(0, 1)[0]!",
+        "rows.at(-1)!",
+        "rows.values().next().value!",
+        "rows.reduce((a, b) => (a.id > b.id ? a : b))",
+        "rows.reduce((a: Row | null, b) => a ?? b, null)!",
+    ] {
+        let text = format!(
+            "{rows}const best = rows[0]!;\nconst given = {given};\ngiven.done = true;\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![3, 4], vec![]));
+    }
     for (text, refused, in_order) in [
         // Before there is a second name; the loop at the top level is over.
+        // Taken out of the array, each has one name.
+        (
+            "export const queue = [{ id: 1, done: false }, { id: 2, done: false }];
+const a = queue.shift()!;
+const [b] = queue.splice(0, 1);
+a.done = true;
+queue.push({ id: 3, done: true });
+console.log(a.done, b!.done, queue.length);
+",
+            vec![],
+            vec!["a", "b"],
+        ),
+        (
+            "export const base = { size: 1 };
+const all = Object.assign(base, { size: 2 });
+all.size += 1;
+console.log(base.size, all.size);
+",
+            vec![2],
+            vec![],
+        ),
         (
             r#"export const nodes = new Map<string, { name: string; to: string[] }>();
 for (const name of ["AA", "BB"]) nodes.set(name, { name, to: [] });

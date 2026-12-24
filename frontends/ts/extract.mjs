@@ -1096,6 +1096,12 @@ const COPYING_METHODS = new Set([
   "filter", "map", "flatMap", "flat", "slice", "concat", "toSorted", "toReversed", "toSpliced", "with",
   "keys", "values", "entries",
 ]);
+/** Methods of arrays, `Map` and `Set` that call their first argument before
+ * they return. Others (`push`, `set`, `add`) keep it for later. */
+const CALLING_METHODS = new Set([
+  "forEach", "map", "flatMap", "filter", "find", "findIndex", "findLast", "findLastIndex", "some", "every",
+  "reduce", "reduceRight", "sort", "toSorted",
+]);
 const EITHER_SIDE = new Set([
   ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken,
 ]);
@@ -2743,15 +2749,16 @@ for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFact
 refuseSecondNames();
 
 /** The top-level values the value of `e` is, or is a part of: `root`, the
- * first property on the way (`null` for one only the running program knows)
- * and whether it is a new array of the elements. A value a project function
+ * first property on the way (`null` for one only the running program
+ * knows), whether it is a new array of the elements (`copy`) and whether
+ * the root lost it (`taken`, `queue.shift()`). A value a project function
  * gives is taken for a new one. */
 function partsOf(e) {
   e = bare(e);
   if (unchangeable(checker.getTypeAtLocation(e))) return [];
   if (ts.isConditionalExpression(e)) return [...partsOf(e.whenTrue), ...partsOf(e.whenFalse)];
   if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [...partsOf(e.left), ...partsOf(e.right)];
-  const inside = (parts, key) => parts.map((p) => ({ root: p.root, key: p.key === undefined ? key : p.key, copy: false }));
+  const inside = (parts, key) => parts.map((p) => ({ ...p, key: p.key === undefined ? key : p.key, copy: false }));
   const copied = (parts) => inside(parts, null).map((p) => ({ ...p, copy: true }));
   const isAccess = ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e);
   const name = ts.isIdentifier(e) ? e : isAccess ? e.name ?? e.argumentExpression : undefined;
@@ -2768,17 +2775,28 @@ function partsOf(e) {
   const { expression: receiver, name: { text: method } } = e.expression;
   if (e.arguments.length > 0 && ((isGlobalName(receiver, "Object") && ["values", "entries"].includes(method))
     || (isGlobalName(receiver, "Array") && method === "from"))) return copied(partsOf(e.arguments[0]));
+  if (isGlobalName(receiver, "Object") && method === "assign" && e.arguments.length > 0) return partsOf(e.arguments[0]);
   if (["sort", "reverse", "fill", "copyWithin"].includes(method)) return partsOf(receiver);
-  if (["find", "findLast", "at", "get"].includes(method)) return inside(partsOf(receiver), null);
+  if (["find", "findLast", "at", "get", "next"].includes(method)) return inside(partsOf(receiver), null);
+  const taken = (parts) => parts.map((p) => ({ ...p, taken: true }));
+  if (method === "shift" || method === "pop") return taken(inside(partsOf(receiver), null));
+  if (method === "splice") return taken(copied(partsOf(receiver)));
+  // `rows.reduce((a, b) => (a.n > b.n ? a : b))` gives one of them.
+  if (ACCUMULATING_METHODS.has(method)) {
+    const element = checker.getIndexTypeOfType(checker.getTypeAtLocation(receiver), ts.IndexKind.Number);
+    const given = checker.getNonNullableType(checker.getTypeAtLocation(e));
+    return element !== undefined && checker.getNonNullableType(element) === given ? inside(partsOf(receiver), null) : [];
+  }
   return COPYING_METHODS.has(method) && method !== "map" && method !== "flatMap" ? copied(partsOf(receiver)) : [];
 }
 
 /** Whether a function in `node` may run after `node` did: any but the
- * callback of a method of an array, a `Map` or a `Set`. */
+ * callback of one of `CALLING_METHODS`. An `async` one goes on later. */
 function holdsLater(node) {
   if (ts.isFunctionLike(node)) {
     const call = node.parent;
-    if (!ts.isCallExpression(call) || !call.arguments.includes(node) || !ts.isPropertyAccessExpression(call.expression)) return true;
+    if (hasModifier(node, ts.SyntaxKind.AsyncKeyword) || !ts.isCallExpression(call) || call.arguments[0] !== node
+      || !ts.isPropertyAccessExpression(call.expression) || !CALLING_METHODS.has(call.expression.name.text)) return true;
     const receiver = checker.getTypeAtLocation(call.expression.expression);
     const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
     if (!collection && !checker.isArrayType(receiver) && !checker.isTupleType(receiver)) return true;
@@ -2794,7 +2812,7 @@ function holdsLater(node) {
  * does a change made before there are two names: while the first value is
  * computed (`const sorted = names.sort()`), or by top-level code above. */
 function refuseSecondNames() {
-  const links = [];
+  let links = [];
   const roots = new Map();
   for (const value of constValues) {
     for (const { decl, sources } of value.names) {
@@ -2803,13 +2821,16 @@ function refuseSecondNames() {
       for (const { from, key } of sources) {
         for (const part of partsOf(from)) {
           if ((part.copy && key === undefined) || part.root === decl) continue;
-          links.push({ decl, value, root: part.root, key: part.key ?? (part.key === null || part.copy ? null : key) });
+          links.push({ decl, value, root: part.root, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) });
           if (!roots.has(from)) roots.set(from, new Set());
           roots.get(from).add(part.root);
         }
       }
     }
   }
+  // What the root lost has one name, unless another was there before.
+  const shared = links.filter((l) => !l.taken);
+  links = links.filter((l) => !l.taken || shared.some((s) => s.root === l.root || s.decl === l.root));
   if (links.length === 0) return;
   const used = new Set();
   // What code changes, `inside` in a member or an element; how deep a
