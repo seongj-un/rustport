@@ -469,8 +469,128 @@ fn the_c_bind_checks_pointers_and_lengths_before_the_core() {
         json!(["edge.c:never"]),
         "{report}"
     );
+    assert_eq!(
+        report["unchecked_reasons"],
+        json!({"edge.c:never": "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)"}),
+        "{report}"
+    );
     let sum = &report["functions"]["edge.c:sum_some"];
     assert_eq!(sum["calls"], 4, "{sum}");
+}
+
+const CHAR_SIGNS_C: &str = r#"#include "signs.h"
+
+int is_high(char c)
+{
+    return c < 0;
+}
+
+char flip(char c)
+{
+    return (char)-c;
+}
+
+int widen(char c)
+{
+    return c;
+}
+
+char lowest(const char *s)
+{
+    char low = 127;
+    for (; *s != '\0'; s++) {
+        if (*s < low)
+            low = *s;
+    }
+    return low;
+}
+"#;
+const CHAR_SIGNS_MAIN: &str = r#"#include <stdio.h>
+#include "signs.h"
+
+int main(void)
+{
+    char line[16];
+    size_t n = 0;
+    int high = 0;
+    char c;
+
+    while (n + 1 < sizeof line && (c = getchar()) != EOF) {
+        line[n++] = c;
+        high += is_high(c);
+        printf("%d %d\n", widen(c), flip(c));
+    }
+    line[n] = '\0';
+    printf("read %zu high %d lowest %d\n", n, high, lowest(line));
+    return 0;
+}
+"#;
+/// The functions as the C prompt asks for them: a `char` C widens is
+/// `b as i8 as i32`.
+const CHAR_SIGNS_CORE: &str = r#"pub fn is_high(c: u8) -> i32 {
+    i32::from((c as i8 as i32) < 0)
+}
+
+pub fn flip(c: u8) -> u8 {
+    (c as i8 as i32).wrapping_neg() as u8
+}
+
+pub fn widen(c: u8) -> i32 {
+    c as i8 as i32
+}
+
+pub fn lowest(s: &[u8]) -> u8 {
+    s.iter().fold(127, |low, &b| if (b as i8) < (low as i8) { b } else { low })
+}
+"#;
+
+/// Issue #163: `char` has a sign in the original and in the linked copy
+/// whatever the machine (aarch64 gives it none by itself): bytes from 0x80
+/// up are negative, and `getchar()` kept in a `char` still equals EOF. The
+/// expected lines are what the program prints on x86_64.
+#[test]
+fn char_has_a_sign_in_every_c_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("signs");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"signs\"\nlang = \"c\"\ndescription = \"char 부호 시험\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\", \"{src}/signs.c\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"signs\"\n",
+    );
+    write(
+        &sample.join("cases/bytes/case.toml"),
+        "stdin = \"stdin.bin\"\n",
+    );
+    fs::write(sample.join("cases/bytes/stdin.bin"), b"a\xc3\xa9\n").unwrap();
+    write(
+        &sample.join("src/signs.h"),
+        "int is_high(char c);\nchar flip(char c);\nint widen(char c);\nchar lowest(const char *s);\n",
+    );
+    write(&sample.join("src/signs.c"), CHAR_SIGNS_C);
+    write(&sample.join("src/main.c"), CHAR_SIGNS_MAIN);
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(
+        fs::read_to_string(sample.join("cases/bytes/expected/stdout")).unwrap(),
+        "97 -97\n-61 61\n-87 87\n10 -10\nread 4 high 2 lowest -87\n"
+    );
+    let selection = dir.path().join("rustport-partial.toml");
+    write(
+        &selection,
+        "functions = [\"signs.c:is_high\", \"signs.c:flip\", \"signs.c:widen\", \"signs.c:lowest\"]\n",
+    );
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    fs::write(out_dir.join("core/src/signs.rs"), CHAR_SIGNS_CORE).unwrap();
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial signs");
+    assert_eq!(report["passed"], 1, "{report}");
+    for (id, calls) in [("is_high", 4), ("flip", 4), ("widen", 4), ("lowest", 1)] {
+        let f = &report["functions"][format!("signs.c:{id}")];
+        assert_eq!(f["calls"], calls, "{id}: {f}");
+        assert_eq!(f["same"], calls, "{id}: {f}");
+        assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["fallbacks"], json!({}), "{id}: {f}");
+    }
 }
 
 const USES_H: &str = r#"#ifndef USES_H
@@ -3082,6 +3202,12 @@ void count_filled(unsigned char *dst, size_t n, const unsigned char *head);
 void count_moved(unsigned char *dst, size_t n, size_t m);
 void count_through(unsigned char *dst, size_t n);
 void count_part(unsigned char *dst, size_t n);
+size_t frame_builtin(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+size_t frame_builtin_move(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+size_t frame_bcopy(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+int same_bcmp(const unsigned char *a, size_t a_len, const unsigned char *b, size_t b_len);
+void count_bcopied(unsigned char *dst, size_t n, const unsigned char *head);
+void count_builtin(unsigned char *dst, size_t n, const unsigned char *head);
 unsigned len_hashed(const unsigned char *src, size_t src_len);
 long text_kept(const char *s);
 #endif
@@ -3090,7 +3216,9 @@ long text_kept(const char *s);
 /// A count written in front of the bytes it counts, or compared, by the
 /// library function that only reads it there; then the same call beside a
 /// change of the count, or with the count where the function writes.
-const LENS_C: &str = r#"#include <string.h>
+const LENS_C: &str = r#"#define _DEFAULT_SOURCE
+#include <string.h>
+#include <strings.h>
 #include "lens.h"
 
 static void grow(size_t *n)
@@ -3179,6 +3307,52 @@ void count_part(unsigned char *dst, size_t n)
     memset(dst, head[0], n);
 }
 
+size_t frame_builtin(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    __builtin_memcpy(dst, &src_len, sizeof src_len);
+    __builtin_memcpy(dst + 8, src, src_len);
+    return src_len + 8;
+}
+
+size_t frame_builtin_move(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    __builtin_memmove(dst + 8, src, src_len);
+    __builtin_memmove(dst, &src_len, sizeof src_len);
+    return src_len + 8;
+}
+
+size_t frame_bcopy(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    bcopy(&src_len, dst, sizeof src_len);
+    bcopy(src, dst + 8, src_len);
+    return src_len + 8;
+}
+
+int same_bcmp(const unsigned char *a, size_t a_len, const unsigned char *b, size_t b_len)
+{
+    if (bcmp(&a_len, &b_len, sizeof a_len) != 0)
+        return 0;
+    return bcmp(a, b, a_len) == 0 && bcmp(a, b, b_len) == 0;
+}
+
+void count_bcopied(unsigned char *dst, size_t n, const unsigned char *head)
+{
+    bcopy(head, &n, sizeof n);
+    memset(dst, 0, n);
+}
+
+void count_builtin(unsigned char *dst, size_t n, const unsigned char *head)
+{
+    __builtin_memcpy(&n, head, sizeof n);
+    memset(dst, 0, n);
+}
+
 unsigned len_hashed(const unsigned char *src, size_t src_len)
 {
     unsigned h = mix(7, (const unsigned char *)&src_len, sizeof src_len);
@@ -3218,6 +3392,11 @@ int main(void)
     count_through(big + 32, 4);
     count_part(big + 48, 4);
     printf("%d %d %d %d\n", big[2], big[21], big[35], big[51]);
+    printf("%zu %zu %zu %d\n", frame_builtin(big, 64, from, 9), frame_builtin_move(big, 64, from, 9), frame_bcopy(big, 64, from, 9),
+           same_bcmp(big, 8, from, 8));
+    count_bcopied(big + 64, 4, (const unsigned char *)&three);
+    count_builtin(big + 80, 4, (const unsigned char *)&three);
+    printf("%d %d\n", big[66], big[82]);
     return 0;
 }
 "#;
@@ -3245,8 +3424,9 @@ int own_same(const unsigned char *p, size_t n, size_t m)
 /// (`memcpy(dst, &src_len, sizeof src_len)`), moved there or compared
 /// with another is no change, so the function's sizes still count. This
 /// holds for the argument the library's `memcpy`, `memmove` and `memcmp`
-/// only read, handed `&n` as it is (through casts), and for an index
-/// (`len_kept`). It takes nothing from the shapes of issue #121's item 6:
+/// only read, for those of `bcopy` (its first), `bcmp`, `__builtin_memcpy`
+/// and `__builtin_memmove` (the second code review), handed `&n` as it is
+/// (through casts), and for an index (`len_kept`). It takes nothing from the shapes of issue #121's item 6:
 /// a change beside such a read, `&n` where the function writes, and a
 /// function of the project under one of those names still make it count
 /// nothing. So do, as before, an address inside the count, a project
@@ -3274,10 +3454,21 @@ fn a_c_count_only_read_through_its_address_still_counts() {
             ("count_moved", "매개변수 n을"),
             ("count_through", "매개변수 n을"),
             ("count_part", "매개변수 n을"),
+            ("count_bcopied", "매개변수 n을"),
+            ("count_builtin", "매개변수 n을"),
             ("len_hashed", "매개변수 src_len을"),
             ("text_kept", "char 포인터"),
         ],
-        &["frame_copy", "frame_move", "same_bytes", "len_kept"],
+        &[
+            "frame_copy",
+            "frame_move",
+            "same_bytes",
+            "len_kept",
+            "frame_builtin",
+            "frame_builtin_move",
+            "frame_bcopy",
+            "same_bcmp",
+        ],
     );
     let own = probe_sample(
         dir.path(),
@@ -3965,6 +4156,371 @@ fn a_c_nul_loop_started_right_before_it_is_a_string() {
     }
 }
 
+const BETWEEN_H: &str = r#"#ifndef BETWEEN_H
+#define BETWEEN_H
+#include <stddef.h>
+size_t gap_one(const char *s);
+size_t gap_more(const char *s);
+size_t gap_call(const char *s, int from);
+size_t gap_table(const char *s);
+size_t gap_for(const char *s, int from);
+size_t gap_param(const char *s, int at);
+size_t gap_from(const char *s, int from);
+size_t gap_store(const char *s, int from);
+size_t gap_step(const char *s);
+size_t gap_named(const char *s);
+size_t gap_statement(const char *s);
+size_t gap_size(const char *s, int from);
+size_t gap_sizeof(const char *s, int from);
+size_t gap_cast(const char *s, int from);
+size_t gap_typeof(const char *s, int from);
+size_t gap_block(const char *s, int from);
+size_t gap_label(const char *s, int from, int flag);
+size_t gap_case(const char *s, int from, int flag);
+size_t gap_addr(const char *s, int from);
+size_t gap_outer(const char *s);
+size_t gap_narrow(const char *s);
+#endif
+"#;
+
+/// NUL loops with declarations between the statement that starts their
+/// index at a literal and the loop, the index lowered after it. Then the
+/// shapes where what stands between may change the index, or the start is
+/// no literal.
+const BETWEEN_C: &str = r#"#include "between.h"
+
+static int twice(int x)
+{
+    return x * 2;
+}
+
+static int poke(int *ip, int v)
+{
+    *ip = v;
+    return v;
+}
+
+size_t gap_one(const char *s)
+{
+    int i = 0;
+    size_t k = 0;
+    while (s[i]) {
+        i++;
+        k++;
+    }
+    i--;
+    return k + (size_t)i;
+}
+
+size_t gap_more(const char *s)
+{
+    int i = 0;
+    int a = 1, b = a + 2;
+    const char *p = s;
+    static const int step = 4;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + a + b + step) + (size_t)(p - s);
+}
+
+size_t gap_call(const char *s, int from)
+{
+    int i;
+    i = 2;
+    int k = twice(from);
+    double d = (double)from;
+    do {
+        i++;
+    } while (s[i]);
+    i--;
+    return (size_t)(i + k) + (size_t)d;
+}
+
+size_t gap_table(const char *s)
+{
+    int i = 0;
+    unsigned char seen[4] = {0};
+    char word[] = "ab";
+    size_t room = sizeof(int[4]);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i + seen[0] + (size_t)word[0] + room;
+}
+
+size_t gap_for(const char *s, int from)
+{
+    int i = from;
+    i = 0;
+    size_t k = 1;
+    for (; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t gap_param(const char *s, int at)
+{
+    at = 0;
+    size_t k = 0;
+    while (s[at])
+        at++;
+    at--;
+    return k + (size_t)at;
+}
+
+size_t gap_from(const char *s, int from)
+{
+    int i = from;
+    size_t k = 0;
+    while (s[i])
+        i++;
+    i--;
+    return k + (size_t)i;
+}
+
+size_t gap_store(const char *s, int from)
+{
+    int i = 0;
+    int k = (i = from);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_step(const char *s)
+{
+    int i = 0;
+    int k = i--;
+    while (s[i])
+        i++;
+    return (size_t)(i + k);
+}
+
+size_t gap_named(const char *s)
+{
+    int i = 0;
+    int k = i;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_statement(const char *s)
+{
+    int i = 0;
+    int k;
+    k = 1;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_size(const char *s, int from)
+{
+    int i = 0;
+    int v[((i = from) & 7) + 1];
+    while (s[i])
+        i++;
+    i--;
+    v[0] = i;
+    return (size_t)v[0];
+}
+
+size_t gap_sizeof(const char *s, int from)
+{
+    int i = 0;
+    size_t k = sizeof(int[((i = from) & 7) + 1]);
+    while (s[i])
+        i++;
+    i--;
+    return k + (size_t)i;
+}
+
+size_t gap_cast(const char *s, int from)
+{
+    int i = 0;
+    void *v = (int (*)[((i = from) & 7) + 1])0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i + (v != NULL);
+}
+
+size_t gap_typeof(const char *s, int from)
+{
+    int i = 0;
+    __typeof__(int[((i = from) & 7) + 1]) v;
+    while (s[i])
+        i++;
+    i--;
+    v[0] = i;
+    return (size_t)v[0];
+}
+
+size_t gap_block(const char *s, int from)
+{
+    int i = 0;
+    int k = ({ int j = 1; if (from) i = from; j; });
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_label(const char *s, int from, int flag)
+{
+    int i = from;
+    if (flag)
+        goto in;
+    i = 0;
+in:;
+    int k = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_case(const char *s, int from, int flag)
+{
+    int i = from;
+    switch (flag) {
+    default:
+        i = 0;
+    case 1:;
+        int k = 2;
+        while (s[i])
+            i++;
+        i += k;
+    }
+    i--;
+    return (size_t)i;
+}
+
+size_t gap_addr(const char *s, int from)
+{
+    int i = 0;
+    int *ip = &i;
+    int k = poke(ip, from);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_outer(const char *s)
+{
+    int i = 0;
+    size_t k = 0;
+    for (int r = 0; r < 2; r++) {
+        int j = r;
+        while (s[i])
+            i++;
+        k += (size_t)(i + j);
+        i -= 5;
+    }
+    return k;
+}
+
+size_t gap_narrow(const char *s)
+{
+    signed char i = 0;
+    size_t k = 0;
+    while (s[i])
+        i++;
+    i--;
+    return k + (size_t)i;
+}
+"#;
+
+/// Every call takes the path C allows: the dangerous shapes get the value
+/// that keeps them at the pointer, and `gap_step`'s text has a character
+/// before it. `gap_outer` needs a text longer than five.
+const BETWEEN_MAIN: &str = r#"#include <stdio.h>
+#include "between.h"
+
+int main(void)
+{
+    const char line[] = "+level one.c";
+    const char *text = line + 1;
+    printf("%zu %zu %zu %zu %zu %zu\n", gap_one(text), gap_more(text), gap_call(text, 1), gap_table(text), gap_for(text, -4), gap_param(text, -4));
+    printf("%zu %zu %zu %zu %zu\n", gap_from(text, 0), gap_store(text, 0), gap_step(text), gap_named(text), gap_statement(text));
+    printf("%zu %zu %zu %zu %zu\n", gap_size(text, 0), gap_sizeof(text, 0), gap_cast(text, 0), gap_typeof(text, 0), gap_block(text, 0));
+    printf("%zu %zu %zu %zu %zu\n", gap_label(text, 0, 0), gap_case(text, 0, 0), gap_addr(text, 0), gap_outer(text), gap_narrow(text));
+    return 0;
+}
+"#;
+
+/// Declarations between the start of an index and its loop change nothing
+/// the loop enters with (issue #121, the code review of PR #127: `int n =
+/// 0; size_t k = 0; while (s[n]) ..` lost the string once the index was
+/// lowered later). They are passed over when each declares variables only
+/// and leaves the index alone: any other statement between, one that
+/// names the index (a store in an initial value, `i--`, and a mere read
+/// too), a statement expression, and an array size or a `typeof`, whose
+/// code clang's tree does not show, leave the whole body to decide, as
+/// before. So does a label or a `case` on a declaration between, which
+/// lets a jump skip the start.
+#[test]
+fn a_c_start_with_declarations_before_its_loop_is_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "between",
+        &[
+            ("between.h", BETWEEN_H),
+            ("between.c", BETWEEN_C),
+            ("main.c", BETWEEN_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "between.c",
+        &[
+            ("gap_from", "char 포인터"),
+            ("gap_store", "char 포인터"),
+            ("gap_step", "char 포인터"),
+            ("gap_named", "char 포인터"),
+            ("gap_statement", "char 포인터"),
+            ("gap_size", "char 포인터"),
+            ("gap_sizeof", "char 포인터"),
+            ("gap_cast", "char 포인터"),
+            ("gap_typeof", "char 포인터"),
+            ("gap_block", "char 포인터"),
+            ("gap_label", "char 포인터"),
+            ("gap_case", "char 포인터"),
+            ("gap_addr", "char 포인터"),
+            ("gap_outer", "char 포인터"),
+            ("gap_narrow", "char 포인터"),
+        ],
+        &[
+            "gap_one",
+            "gap_more",
+            "gap_call",
+            "gap_table",
+            "gap_for",
+            "gap_param",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["between.c:gap_size", "between.c:gap_label"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
 const SIGNS_H: &str = r#"#ifndef SIGNS_H
 #define SIGNS_H
 #include <stddef.h>
@@ -3992,6 +4548,11 @@ size_t typedef_zero(const char *s);
 size_t narrow_on_the_way(const char *s);
 size_t uchar_chain(const char *s);
 size_t int_add_chain(const char *s);
+size_t schar_added(const char *s);
+size_t short_added(const char *s);
+size_t schar_added_twice(const char *s);
+size_t uchar_added(const char *s);
+size_t int_added(const char *s);
 #endif
 "#;
 
@@ -4238,10 +4799,55 @@ size_t int_add_chain(const char *s)
     i += j = 1;
     return (size_t)(i + j);
 }
+
+size_t schar_added(const char *s)
+{
+    signed char i = 0;
+    i += 200;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t short_added(const char *s)
+{
+    short i = 0;
+    i += 40000;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t schar_added_twice(const char *s)
+{
+    signed char i = 100;
+    i += 100;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t uchar_added(const char *s)
+{
+    unsigned char i = 0;
+    i += 200;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t int_added(const char *s)
+{
+    int i = 0;
+    i += 40000;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
 "#;
 
-/// `literal_lowered` and `call_lowered` start before their pointer
-/// whatever they are given: never called.
+/// `literal_lowered`, `call_lowered` and the `_added` ones start before
+/// their pointer, or far behind it, whatever they are given: never called.
 const SIGNS_MAIN: &str = r#"#include <stdio.h>
 #include "signs.h"
 
@@ -4257,6 +4863,8 @@ int main(void)
     printf("%zu %zu %zu %zu\n", schar_for_chain(text), short_chain(text), schar_gap_chain(text), schar_add_chain(text));
     printf("%zu %zu %zu %zu %zu %zu %zu\n", size_zero(text), unsigned_zero(text), long_five(text), typedef_zero(text), narrow_on_the_way(text),
            uchar_chain(text), int_add_chain(text));
+    if (never)
+        printf("%zu %zu %zu %zu %zu\n", schar_added(text), short_added(text), schar_added_twice(text), uchar_added(text), int_added(text));
     return 0;
 }
 "#;
@@ -4269,8 +4877,9 @@ int main(void)
 /// `int from`, an unsigned local, `off - 1`, `-1UL`, a function's
 /// result, an unsigned parameter as the caller made it), and a `signed
 /// char` or `short` index comes round below zero. A literal through a
-/// chain counts for an unsigned index or one of `int` or wider. Main
-/// keeps every function of the first list in C for its index.
+/// chain counts for an unsigned index or one of `int` or wider, and so
+/// does one added to the index (`signed char i = 0; i += 200;` starts at
+/// -56: the second security review of PR #127).
 #[test]
 fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -4305,6 +4914,9 @@ fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
             ("short_chain", "char 포인터"),
             ("schar_gap_chain", "char 포인터"),
             ("schar_add_chain", "char 포인터"),
+            ("schar_added", "char 포인터"),
+            ("short_added", "char 포인터"),
+            ("schar_added_twice", "char 포인터"),
         ],
         &[
             "size_zero",
@@ -4314,6 +4926,8 @@ fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
             "narrow_on_the_way",
             "uchar_chain",
             "int_add_chain",
+            "uchar_added",
+            "int_added",
         ],
     );
     assert!(
@@ -4326,6 +4940,787 @@ fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
     for id in ["signs.c:sum_lowered", "signs.c:schar_for_chain"] {
         refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
+const WRAPS_H: &str = r#"#ifndef WRAPS_H
+#define WRAPS_H
+#include <stddef.h>
+struct place {
+    size_t at;
+};
+size_t wrap_sum(const char *s, size_t base, int from);
+size_t wrap_local(const char *s, int from);
+size_t wrap_zero(const char *s, int from);
+size_t wrap_choice(const char *s, int from, int flag);
+size_t wrap_minus(const char *s, size_t off);
+size_t wrap_literal(const char *s);
+size_t wrap_ones(const char *s);
+size_t wrap_call(const char *s);
+size_t wrap_added(const char *s, int from);
+size_t wrap_param(const char *s, size_t at, int from);
+size_t wrap_for_sum(const char *s, size_t base, int from);
+size_t wrap_for_zero(const char *s, int from);
+size_t wrap_for_local(const char *s, int from);
+size_t wrap_negated(const char *s, size_t skip);
+size_t wrap_flipped(const char *s, size_t skip);
+size_t wrap_less(const char *s, size_t skip);
+size_t wrap_back(const char *s, size_t back);
+size_t wrap_overwritten(const char *s, size_t from);
+size_t wrap_lowered(const char *s, size_t from);
+size_t wrap_taken(const char *s, int from);
+size_t wrap_twice(const char *s, size_t base, int from);
+size_t wrap_added_local(const char *s, int from);
+size_t wrap_added_to(const char *s, size_t base, int from);
+size_t wrap_field(const char *s, const struct place *at);
+size_t lost_length(const char *s, const char *prefix);
+size_t lost_next(const char *s, size_t from);
+size_t lost_sum(const char *s, unsigned a, unsigned b);
+size_t kept_for(const char *s, size_t from);
+size_t kept_for_cast(const char *s, unsigned from);
+size_t kept_local(const char *s, size_t from);
+size_t kept_added(const char *s, size_t from, unsigned more);
+size_t kept_param(const char *s, size_t at, size_t more);
+size_t kept_words(const char *s);
+size_t kept_truth(const char *s, _Bool quoted);
+size_t kept_truth_for(const char *s, _Bool quoted);
+size_t kept_other(const char *s, size_t base, int from);
+#endif
+"#;
+
+/// NUL loops whose index starts at an unsigned value a negative number may
+/// have gone into (`wrap_`), at one that is right and cannot be told from
+/// those (`lost_`), and at an unsigned parameter as it is, by itself or
+/// through locals (`kept_`).
+const WRAPS_C: &str = r#"#include <string.h>
+#include "wraps.h"
+
+static size_t last_space(const char *s)
+{
+    const char *at = strrchr(s, ' ');
+    return at ? (size_t)(at - s) : (size_t)-1;
+}
+
+static void set_at(size_t *at, int from)
+{
+    *at = (size_t)from;
+}
+
+size_t wrap_sum(const char *s, size_t base, int from)
+{
+    size_t i = base + from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_local(const char *s, int from)
+{
+    size_t k = (size_t)from;
+    size_t i = k;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_zero(const char *s, int from)
+{
+    size_t i = (size_t)from + 0u;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_choice(const char *s, int from, int flag)
+{
+    size_t i = flag ? (size_t)from : 0;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_minus(const char *s, size_t off)
+{
+    size_t i = off - 1;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_literal(const char *s)
+{
+    size_t i = -1UL;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_ones(const char *s)
+{
+    unsigned i = ~0u;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_call(const char *s)
+{
+    size_t i = last_space(s);
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_added(const char *s, int from)
+{
+    size_t i = 0;
+    i += (size_t)from + 0u;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_param(const char *s, size_t at, int from)
+{
+    at += (size_t)from + 0u;
+    while (s[at])
+        at++;
+    return at;
+}
+
+size_t wrap_for_sum(const char *s, size_t base, int from)
+{
+    size_t k = 0;
+    for (size_t i = base + from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_for_zero(const char *s, int from)
+{
+    size_t i, k = 0;
+    for (i = (size_t)from + 0u; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_for_local(const char *s, int from)
+{
+    size_t b = (size_t)from;
+    size_t k = 0;
+    for (size_t i = b; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_negated(const char *s, size_t skip)
+{
+    size_t i = -skip;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_flipped(const char *s, size_t skip)
+{
+    size_t i = ~skip;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_less(const char *s, size_t skip)
+{
+    size_t i = 0;
+    i += skip - 1;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_back(const char *s, size_t back)
+{
+    size_t i = 2;
+    i = i - back;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_overwritten(const char *s, size_t from)
+{
+    size_t k = 0;
+    from = from - 1;
+    for (size_t i = from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_lowered(const char *s, size_t from)
+{
+    size_t k = 0;
+    from--;
+    for (size_t i = from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_taken(const char *s, int from)
+{
+    size_t b = 0;
+    set_at(&b, from);
+    size_t i = b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_twice(const char *s, size_t base, int from)
+{
+    size_t a = base + from;
+    size_t b = a;
+    size_t c;
+    size_t i;
+    c = b;
+    i = c;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_added_local(const char *s, int from)
+{
+    size_t b = (size_t)from;
+    size_t i = 0;
+    i += b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_added_to(const char *s, size_t base, int from)
+{
+    size_t b = base;
+    b += (size_t)from + 0u;
+    size_t i = b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_field(const char *s, const struct place *at)
+{
+    size_t i = at->at;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t lost_length(const char *s, const char *prefix)
+{
+    size_t i = strlen(prefix);
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t lost_next(const char *s, size_t from)
+{
+    size_t i = from + 1;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t lost_sum(const char *s, unsigned a, unsigned b)
+{
+    unsigned i = a + b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t kept_for(const char *s, size_t from)
+{
+    size_t k = 0;
+    for (size_t i = from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t kept_for_cast(const char *s, unsigned from)
+{
+    size_t i, k = 0;
+    for (i = (size_t)from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t kept_local(const char *s, size_t from)
+{
+    size_t b = from;
+    size_t i = b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t kept_added(const char *s, size_t from, unsigned more)
+{
+    size_t i = 1;
+    i += from;
+    i += more;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t kept_param(const char *s, size_t at, size_t more)
+{
+    at += more;
+    while (s[at])
+        at++;
+    return at;
+}
+
+size_t kept_words(const char *s)
+{
+    size_t k = 0, from = 0, i;
+    do {
+        for (i = from; s[i]; i++)
+            k++;
+        from = i;
+    } while (k == 1);
+    return k;
+}
+
+size_t kept_truth(const char *s, _Bool quoted)
+{
+    size_t i = quoted;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t kept_truth_for(const char *s, _Bool quoted)
+{
+    size_t k = 0;
+    for (size_t i = quoted; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t kept_other(const char *s, size_t base, int from)
+{
+    size_t b = base + from;
+    size_t i = 0;
+    while (s[i])
+        i++;
+    return i + b;
+}
+"#;
+
+/// Every call is one C allows; the ones that start far behind the text
+/// whatever they are given are never made.
+const WRAPS_MAIN: &str = r#"#include <stdio.h>
+#include "wraps.h"
+
+/* Never set: the calls under it are for the profile build only. */
+static int never;
+
+int main(void)
+{
+    const char text[] = "level one";
+    const struct place place = {2};
+    printf("%zu %zu %zu %zu\n", wrap_sum(text, 2, -1), wrap_local(text, 2), wrap_zero(text, 2), wrap_choice(text, 2, 1));
+    printf("%zu %zu %zu %zu\n", wrap_minus(text, 2), wrap_call(text), wrap_added(text, 2), wrap_param(text, 2, -1));
+    printf("%zu %zu %zu %zu\n", wrap_for_sum(text, 2, -1), wrap_for_zero(text, 2), wrap_for_local(text, 2), wrap_negated(text, 0));
+    printf("%zu %zu %zu %zu\n", wrap_flipped(text, ~(size_t)0), wrap_less(text, 2), wrap_back(text, 1), wrap_overwritten(text, 2));
+    printf("%zu %zu %zu %zu\n", wrap_lowered(text, 2), wrap_taken(text, 2), wrap_twice(text, 2, -1), wrap_added_local(text, 2));
+    printf("%zu %zu %zu %zu\n", wrap_added_to(text, 2, -1), wrap_field(text, &place), lost_length(text, "tw"), lost_next(text, 1));
+    printf("%zu %zu %zu %zu\n", lost_sum(text, 1, 1), kept_for(text, 2), kept_for_cast(text, 2), kept_local(text, 2));
+    printf("%zu %zu %zu %zu\n", kept_added(text, 1, 1), kept_param(text, 1, 1), kept_words(text), kept_truth(text, 1));
+    printf("%zu %zu\n", kept_truth_for(text, 1), kept_other(text, 2, -1));
+    if (never) {
+        printf("%zu %zu\n", wrap_literal(text), wrap_ones(text));
+    }
+    return 0;
+}
+"#;
+
+/// An unsigned type does not make the start of a NUL loop zero or above
+/// (issue #121, both reviews of PR #119): in `size_t i = base + from` for
+/// an `int from`, `(size_t)from` kept in a local, `off - 1`, `-1UL` or a
+/// function's result, a negative number is a large one, `s[i]` lies before
+/// the pointer, and the NUL the loop ends at may too. What starts one is a
+/// literal, a truth value or an unsigned variable as it is, and the
+/// variable has to hold nothing else anywhere in the body: a parameter as
+/// the caller made it, or a local given such values only. Three right
+/// shapes go with the wrong ones (`lost_`: a length just measured,
+/// `from + 1`, the sum of two unsigned parameters), which the issue
+/// measured and the docs name.
+#[test]
+fn a_c_unsigned_start_a_negative_went_into_is_no_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "wraps",
+        &[
+            ("wraps.h", WRAPS_H),
+            ("wraps.c", WRAPS_C),
+            ("main.c", WRAPS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "wraps.c",
+        &[
+            ("wrap_sum", "char 포인터"),
+            ("wrap_local", "char 포인터"),
+            ("wrap_zero", "char 포인터"),
+            ("wrap_choice", "char 포인터"),
+            ("wrap_minus", "char 포인터"),
+            ("wrap_literal", "char 포인터"),
+            ("wrap_ones", "char 포인터"),
+            ("wrap_call", "char 포인터"),
+            ("wrap_added", "char 포인터"),
+            ("wrap_param", "char 포인터"),
+            ("wrap_for_sum", "char 포인터"),
+            ("wrap_for_zero", "char 포인터"),
+            ("wrap_for_local", "char 포인터"),
+            ("wrap_negated", "char 포인터"),
+            ("wrap_flipped", "char 포인터"),
+            ("wrap_less", "char 포인터"),
+            ("wrap_back", "char 포인터"),
+            ("wrap_overwritten", "char 포인터"),
+            ("wrap_lowered", "char 포인터"),
+            ("wrap_taken", "char 포인터"),
+            ("wrap_twice", "char 포인터"),
+            ("wrap_added_local", "char 포인터"),
+            ("wrap_added_to", "char 포인터"),
+            ("wrap_field", "char 포인터"),
+            ("lost_length", "char 포인터"),
+            ("lost_next", "char 포인터"),
+            ("lost_sum", "char 포인터"),
+        ],
+        &[
+            "kept_for",
+            "kept_for_cast",
+            "kept_local",
+            "kept_added",
+            "kept_param",
+            "kept_words",
+            "kept_truth",
+            "kept_truth_for",
+            "kept_other",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["wraps.c:wrap_sum", "wraps.c:wrap_for_local"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
+const BOOLS_H: &str = r#"#ifndef BOOLS_H
+#define BOOLS_H
+#include <stdbool.h>
+#include <stddef.h>
+size_t quoted_step(const char *s, bool quoted);
+size_t quoted_sum(const char *s, bool quoted);
+size_t quoted_const(const char *s, const bool quoted);
+size_t quoted_for(const char *s, bool quoted);
+size_t quoted_cast(const char *s);
+size_t quoted_added(const char *s, bool quoted);
+size_t quoted_local(const char *s);
+size_t quoted_int(const char *s, bool quoted);
+size_t quoted_named(const char *s, bool quoted);
+size_t quoted_back(const char *s, bool quoted);
+#endif
+"#;
+
+/// Strings started one item on when a quote or a sign comes first, `bool`
+/// being what `<stdbool.h>` makes it.
+const BOOLS_C: &str = r#"#include "bools.h"
+
+typedef bool flag_t;
+
+/* clang has a (silent) remark on the empty array. */
+struct tail {
+    int n;
+    char text[0];
+};
+
+size_t quoted_step(const char *s, bool quoted)
+{
+    size_t k = 0;
+    s += quoted;
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k;
+}
+
+size_t quoted_sum(const char *s, bool quoted)
+{
+    const char *p = s + quoted;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t quoted_const(const char *s, const bool quoted)
+{
+    const char *p = s + quoted;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t quoted_for(const char *s, bool quoted)
+{
+    size_t i, k = 0;
+    for (i = quoted; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t quoted_cast(const char *s)
+{
+    size_t i, k = 0;
+    for (i = (bool)1; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t quoted_added(const char *s, bool quoted)
+{
+    size_t i = 0;
+    i += quoted;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t quoted_local(const char *s)
+{
+    bool quoted = s[0] == '"';
+    size_t i = quoted;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t quoted_int(const char *s, bool quoted)
+{
+    int i;
+    size_t k = 0;
+    for (i = quoted; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t quoted_named(const char *s, bool quoted)
+{
+    flag_t by = quoted;
+    const char *p = s + by;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t quoted_back(const char *s, bool quoted)
+{
+    const char *p = s - quoted;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+"#;
+
+const OWN_H: &str = r#"#ifndef OWN_H
+#define OWN_H
+#include <stddef.h>
+size_t own_sum(const char *s, int from);
+size_t own_step(const char *s, int from);
+size_t own_for(const char *s, int from);
+size_t own_cast(const char *s);
+#endif
+"#;
+
+/// The same where the program makes `bool` a type of its own, which holds
+/// a negative number.
+const OWN_C: &str = r#"#include "own.h"
+
+typedef enum __attribute__((packed)) { below = -1, false, true } bool;
+
+size_t own_sum(const char *s, int from)
+{
+    bool by = (bool)from;
+    const char *p = s + by;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t own_step(const char *s, int from)
+{
+    bool by = (bool)from;
+    const char *p = s;
+    size_t k = 0;
+    p += by;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t own_for(const char *s, int from)
+{
+    bool by = (bool)from;
+    size_t k = 0;
+    for (size_t i = by; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t own_cast(const char *s)
+{
+    size_t i, k = 0;
+    for (i = (bool)200; s[i]; i++)
+        k++;
+    return k;
+}
+"#;
+
+const BOOLS_MAIN: &str = r#"#include <stdio.h>
+#include "bools.h"
+
+int main(void)
+{
+    const char text[] = "\"quoted";
+    printf("%zu %zu %zu %zu\n", quoted_step(text, true), quoted_sum(text, true), quoted_const(text, false), quoted_for(text, true));
+    printf("%zu %zu %zu %zu\n", quoted_cast(text), quoted_added(text, true), quoted_local(text), quoted_int(text, true));
+    printf("%zu %zu\n", quoted_named(text, true), quoted_back(text, false));
+    return 0;
+}
+"#;
+
+/// Every call is one C allows; `own_cast` starts far from the text
+/// whatever it is given and is never called.
+const OWN_MAIN: &str = r#"#include <stdio.h>
+#include "own.h"
+
+/* Never set: the call under it is for the profile build only. */
+static int never;
+
+int main(void)
+{
+    const char text[] = "'quoted";
+    printf("%zu %zu %zu\n", own_sum(text, 1), own_step(text, 1), own_for(text, 1));
+    if (never) {
+        printf("%zu\n", own_cast(text));
+    }
+    return 0;
+}
+"#;
+
+/// `bool` is `_Bool`, 0 or 1, where it is C's own (issue #121, the code
+/// review of PR #127): clang writes `bool` for `_Bool` in C23, and with
+/// `<stdbool.h>` once it has a remark to make on the file, so a pointer
+/// moved by a `bool quoted` and an index started at one, or at a literal
+/// cast to one, lost their evidence there. It is still no start for a
+/// signed index, as no unsigned value is. A type the program itself names `bool` is written with the same
+/// word and may hold a negative number (an enum), so it says nothing, and
+/// another name for `bool` (`flag_t`), which clang shows no differently
+/// from a name for that enum, is left out with it.
+#[test]
+fn a_c_bool_is_a_truth_value_only_when_it_is_cs_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        ("bools.h", BOOLS_H),
+        ("bools.c", BOOLS_C),
+        ("main.c", BOOLS_MAIN),
+    ];
+    let sample = probe_sample(dir.path(), "bools", &files);
+    let c23 = probe_sample(&dir.path().join("c23"), "bools", &files);
+    let build = std::fs::read_to_string(c23.join("sample.toml")).unwrap();
+    assert!(build.contains("-std=c11"), "{build}");
+    write(
+        &c23.join("sample.toml"),
+        &build.replace("-std=c11", "-std=c2x"),
+    );
+    let own = probe_sample(
+        dir.path(),
+        "own",
+        &[("own.h", OWN_H), ("own.c", OWN_C), ("main.c", OWN_MAIN)],
+    );
+    let mut wrong = Vec::new();
+    for sample in [&sample, &c23] {
+        wrong.extend(not_as_expected(
+            &suggest(sample, dir.path()),
+            "bools.c",
+            &[
+                ("quoted_int", "char 포인터"),
+                ("quoted_named", "char 포인터"),
+                ("quoted_back", "char 포인터"),
+            ],
+            &[
+                "quoted_step",
+                "quoted_sum",
+                "quoted_const",
+                "quoted_for",
+                "quoted_cast",
+                "quoted_added",
+                "quoted_local",
+            ],
+        ));
+    }
+    wrong.extend(not_as_expected(
+        &suggest(&own, dir.path()),
+        "own.c",
+        &[
+            ("own_sum", "char 포인터"),
+            ("own_step", "char 포인터"),
+            ("own_for", "char 포인터"),
+            ("own_cast", "char 포인터"),
+        ],
+        &[],
+    ));
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    for (sample, id) in [(&sample, "bools.c:quoted_back"), (&own, "own.c:own_sum")] {
+        let out = rustport().arg("record").arg(sample).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        refused(sample, dir.path(), id, "char 포인터");
     }
 }
 
@@ -4713,7 +6108,10 @@ fn a_c_date_format_that_may_be_printed_reads_errno() {
 /// of arguments (the security review of PR #127): the parentheses are
 /// `typeof`'s own. A local, a file-scope one and a field may all print
 /// the date format they are handed. One with a list, through `typeof` of
-/// a pointer (clang resolves it) or written out, is read by its list.
+/// a pointer (clang resolves it) or written out, is read by its list. A
+/// cast in the `typeof`'s own expression shows a list that is not the
+/// callee's (the second security review of PR #127), and a function that
+/// takes a `typeof (printf) *` may print through it.
 #[test]
 fn a_c_callee_behind_a_typeof_may_print_a_date_format() {
     let dir = tempfile::tempdir().unwrap();
@@ -4734,6 +6132,17 @@ fn a_c_callee_behind_a_typeof_may_print_a_date_format() {
             (
                 "struct ops {\n    __typeof__(printf) *log;\n};\n",
                 "    struct ops ops = {printf};\n    ops.log(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            // The `(*)(` of a cast inside the `typeof`.
+            (
+                "struct ops {\n    int (*log)(const char *, ...);\n};\nstatic struct ops OPS = {printf};\nstatic struct ops *pick(int n)\n{\n    return n ? &OPS : NULL;\n}\n",
+                "    __typeof__(*((struct ops *(*)(int))pick)(1)->log) *say = printf;\n    say(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "static void apply(__typeof__(printf) *say, const char *fmt)\n{\n    say(fmt);\n}\n",
+                "    apply(printf, \"%Y-%m-%d\\n\");\n",
                 "main",
             ),
         ],
@@ -4856,6 +6265,2687 @@ fn a_c_errno_behind_a_z_or_a_bit_width_is_a_read() {
 /// files of 250, and what grows with n is the project-wide part (calls
 /// resolved across files, structs merged, every boundary read).
 const PER_FILE: usize = 250;
+
+const FLAGS_H: &str = r#"#ifndef FLAGS_H
+#define FLAGS_H
+#include <stddef.h>
+size_t flag_len(const char *s, size_t maxlen);
+size_t flag_and(const char *s, size_t maxlen);
+size_t flag_choice(const char *s, size_t maxlen);
+size_t flag_field(const char *s, size_t maxlen);
+size_t flag_pointer(const char *s, size_t maxlen);
+size_t flag_part(const char *s, size_t maxlen);
+size_t flag_call(const char *s, size_t maxlen);
+size_t flag_array(const char *s, size_t maxlen);
+size_t flag_local(const char *s, size_t maxlen);
+size_t flag_for(const char *s, size_t maxlen);
+size_t flag_while(const char *s, size_t maxlen);
+size_t flag_break(const char *s, size_t maxlen);
+size_t flag_inner_continue(const char *s, size_t maxlen);
+size_t flag_switch(const char *s, size_t maxlen);
+size_t flag_switch_break(const char *s, size_t maxlen, int mode);
+size_t flag_count(const char *s, size_t maxlen);
+size_t flag_room(const char *s, size_t n);
+void min_max(const int *v, size_t n, int *lo, int *hi);
+long sum_from_skip(const int *v, size_t n, size_t skip);
+long sum_mode(const int *v, size_t n, int mode);
+long sum_masked(const int *v, size_t n);
+int count_bits(const unsigned char *p, size_t n);
+int count_bits_old(const unsigned char *p, size_t n);
+int count_words(const char *s, size_t n);
+long sum_switch(const int *v, size_t n, int mode);
+long sum_local(const int *v, size_t n, size_t skip);
+long sum_after(const int *v, size_t n, int mode);
+long sum_part(const int *v, size_t n, int mode);
+#endif
+"#;
+
+/// `strnlen` without its `break`, the flag that ends the reading kept in
+/// every place C keeps one: these stop at a NUL before `maxlen`, so a
+/// caller may give a `maxlen` larger than the buffer. Then loops whose
+/// items lie under conditions that no turn changes for the next, or that
+/// reach each item before any such condition.
+const FLAGS_C: &str = r#"#include "flags.h"
+
+struct state {
+    int done;
+    int turns;
+};
+
+static const int MASK[4] = {1, 0, 1, 1};
+
+static void mark(int *flag)
+{
+    *flag = 1;
+}
+
+size_t flag_len(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done) {
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_and(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int more = 1;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (more && s[i] != 0)
+            len++;
+        else
+            more = 0;
+    }
+    return len;
+}
+
+size_t flag_choice(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int more = 1;
+    for (size_t i = 0; i < maxlen; i++) {
+        more = more ? s[i] != 0 : 0;
+        len += (size_t)more;
+    }
+    return len;
+}
+
+size_t flag_field(const char *s, size_t maxlen)
+{
+    struct state st = {0, 0};
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!st.done) {
+            if (s[i] == 0)
+                st.done = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_pointer(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    int *flag = &done;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done) {
+            if (s[i] == 0)
+                *flag = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_part(const char *s, size_t maxlen)
+{
+    struct state st = {0, 0};
+    int *flag = &st.done;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!st.done) {
+            if (s[i] == 0)
+                *flag = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_call(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    int *flag = &done;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done) {
+            if (s[i] == 0)
+                mark(flag);
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_array(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done[1] = {0};
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done[0]) {
+            if (s[i] == 0)
+                mark(done);
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_local(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        int more = !done;
+        const int go = more;
+        if (go) {
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t flag_for(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (int j = done; j < 1; j++) {
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_while(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        size_t before = len;
+        while (!done && len == before) {
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t flag_break(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (int j = 0; j < 1; j++) {
+            if (done)
+                break;
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_inner_continue(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        int j = 0;
+        do {
+            if (done)
+                continue;
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        } while (j++ < 0);
+    }
+    return len;
+}
+
+size_t flag_switch(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        switch (done) {
+        case 0:
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+            break;
+        default:
+            break;
+        }
+    }
+    return len;
+}
+
+size_t flag_switch_break(const char *s, size_t maxlen, int mode)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        switch (mode) {
+        default:
+            if (done)
+                break;
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t flag_count(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (len == i && s[i] != 0)
+            len++;
+    return len;
+}
+
+size_t flag_room(const char *s, size_t n)
+{
+    char head[4] = {0};
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++)
+        if (used < sizeof head)
+            head[used++] = s[i];
+    return used + (head[0] == ' ');
+}
+
+void min_max(const int *v, size_t n, int *lo, int *hi)
+{
+    int a = 0, b = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i == 0 || v[i] < a)
+            a = v[i];
+        if (i == 0 || v[i] > b)
+            b = v[i];
+    }
+    *lo = a;
+    *hi = b;
+}
+
+long sum_from_skip(const int *v, size_t n, size_t skip)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        if (i >= skip)
+            sum += v[i];
+    return sum;
+}
+
+long sum_mode(const int *v, size_t n, int mode)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (mode)
+            sum += v[i];
+        else
+            sum -= v[i];
+    }
+    return sum;
+}
+
+long sum_masked(const int *v, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        sum += MASK[i & 3] ? v[i] : 0;
+    return sum;
+}
+
+int count_bits(const unsigned char *p, size_t n)
+{
+    int k = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int b = 0; b < 8; b++)
+            k += (p[i] >> b) & 1;
+    return k;
+}
+
+int count_bits_old(const unsigned char *p, size_t n)
+{
+    size_t i;
+    int b, k = 0;
+    for (i = 0; i < n; i++)
+        for (b = 0; b < 8; b++)
+            k += (p[i] >> b) & 1;
+    return k;
+}
+
+int count_words(const char *s, size_t n)
+{
+    int in_word = 0, k = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == ' ')
+            in_word = 0;
+        else if (!in_word) {
+            in_word = 1;
+            k++;
+        }
+    }
+    return k;
+}
+
+long sum_switch(const int *v, size_t n, int mode)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        switch (mode) {
+        case 0:
+            sum++;
+            break;
+        case 1:
+            sum += v[i];
+            break;
+        default:
+            sum -= v[i];
+        }
+    }
+    return sum;
+}
+
+long sum_local(const int *v, size_t n, size_t skip)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        int past = i >= skip;
+        if (past)
+            sum += v[i];
+    }
+    return sum;
+}
+
+long sum_after(const int *v, size_t n, int mode)
+{
+    long sum = 0;
+    int left = 3;
+    for (size_t i = 0; i < n; i++) {
+        for (int j = 0; j < 2; j++) {
+            if (left == 0)
+                break;
+            left--;
+        }
+        if (mode)
+            sum += v[i];
+    }
+    return sum + left;
+}
+
+long sum_part(const int *v, size_t n, int mode)
+{
+    struct state st = {0, 0};
+    int *turns = &st.turns;
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (mode)
+            sum += v[i];
+        (*turns)++;
+    }
+    return sum + st.turns;
+}
+"#;
+
+/// Every call is one C allows: the flags end the reading at the NUL, long
+/// before `maxlen`.
+const FLAGS_MAIN: &str = r#"#include <stdio.h>
+#include "flags.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const int v[4] = {3, -1, 4, 1};
+    int lo, hi;
+    printf("%zu %zu %zu %zu %zu %zu\n", flag_len(text, 99), flag_and(text, 99), flag_choice(text, 99), flag_field(text, 99),
+           flag_pointer(text, 99), flag_part(text, 99));
+    printf("%zu %zu %zu %zu %zu %zu\n", flag_call(text, 99), flag_array(text, 99), flag_local(text, 99), flag_for(text, 99),
+           flag_while(text, 99), flag_break(text, 99));
+    printf("%zu %zu %zu %zu %zu\n", flag_inner_continue(text, 99), flag_switch(text, 99), flag_switch_break(text, 99, 1), flag_count(text, 99),
+           flag_room(text, 99));
+    min_max(v, 4, &lo, &hi);
+    printf("%d %d %ld %ld %ld %d %d %d\n", lo, hi, sum_from_skip(v, 4, 1), sum_mode(v, 4, 1), sum_masked(v, 4),
+           count_bits((const unsigned char *)text, 9), count_bits_old((const unsigned char *)text, 9), count_words(text, 9));
+    printf("%ld %ld %ld %ld\n", sum_switch(v, 4, 1), sum_local(v, 4, 2), sum_after(v, 4, 1), sum_part(v, 4, 1));
+    return 0;
+}
+"#;
+
+/// An item a bounded loop reaches under a condition shows the n-th one
+/// only when no turn decides it for the next (issue #113, Argus's
+/// `flag_len` on PR #102's third review): with a flag set at the NUL the
+/// loop runs to `maxlen` and stops reading long before, as the `break` it
+/// stands for does, and the bind would make a slice of `maxlen` items.
+/// The flag may be a variable, a field, an array, a store through its
+/// address or by a function handed it, a count, a local or a start taken
+/// from it, and it may stand in a condition around the item or in one
+/// around a `break` or a `continue` before it. A condition on the index,
+/// on what the function came with or on a table (blockpack's `minmax`:
+/// `i == 0 || v[i] < a`), an inner loop started anew every turn and a flag
+/// read after the item take nothing away.
+#[test]
+fn a_c_item_under_a_flag_the_loop_sets_is_no_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "flags",
+        &[
+            ("flags.h", FLAGS_H),
+            ("flags.c", FLAGS_C),
+            ("main.c", FLAGS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "flags.c",
+        &[
+            ("flag_len", "매개변수 maxlen을"),
+            ("flag_and", "매개변수 maxlen을"),
+            ("flag_choice", "매개변수 maxlen을"),
+            ("flag_field", "매개변수 maxlen을"),
+            ("flag_pointer", "매개변수 maxlen을"),
+            ("flag_part", "매개변수 maxlen을"),
+            ("flag_call", "매개변수 maxlen을"),
+            ("flag_array", "매개변수 maxlen을"),
+            ("flag_local", "매개변수 maxlen을"),
+            ("flag_for", "매개변수 maxlen을"),
+            ("flag_while", "매개변수 maxlen을"),
+            ("flag_break", "매개변수 maxlen을"),
+            ("flag_inner_continue", "매개변수 maxlen을"),
+            ("flag_switch", "매개변수 maxlen을"),
+            ("flag_switch_break", "매개변수 maxlen을"),
+            ("flag_count", "매개변수 maxlen을"),
+            ("flag_room", "매개변수 n을"),
+        ],
+        &[
+            "min_max",
+            "sum_from_skip",
+            "sum_mode",
+            "sum_masked",
+            "count_bits",
+            "count_bits_old",
+            "count_words",
+            "sum_switch",
+            "sum_local",
+            "sum_after",
+            "sum_part",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("flags.c:flag_len", "매개변수 maxlen을"),
+        ("flags.c:flag_room", "매개변수 n을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const TURNS_H: &str = r#"#ifndef TURNS_H
+#define TURNS_H
+#include <stddef.h>
+long sum_pos(const int *p, size_t n);
+long sum_past(const int *p, size_t n, size_t skip);
+int count_kept(const char *s);
+int count_kept_walk(const char *s);
+int count_kept_read(const char *s);
+int count_kept_do(const char *s);
+size_t len_with_rests(const char *s, int rests);
+long sum_while_skip(const int *p, size_t n, int rests);
+long sum_body_step(const int *p, size_t n, int rests);
+long sum_down_skip(const int *p, size_t n);
+long sum_down_for(const int *p, size_t n);
+size_t flag_skip(const char *s, size_t maxlen);
+size_t flag_skip_later(const char *s, size_t maxlen, int mode);
+int count_words(const char *s);
+int find_kept(const char *s, char c);
+#endif
+"#;
+
+/// Loops a `continue` takes the rest of a turn from: those it cannot make
+/// reach less (a step in the `for`, a walk to a NUL), then those it can.
+const TURNS_C: &str = r#"#include "turns.h"
+
+long sum_pos(const int *p, size_t n)
+{
+    long s = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] < 0)
+            continue;
+        s += p[i];
+    }
+    return s;
+}
+
+long sum_past(const int *p, size_t n, size_t skip)
+{
+    long s = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i < skip)
+            continue;
+        s += p[i];
+    }
+    return s;
+}
+
+int count_kept(const char *s)
+{
+    int k = 0;
+    for (int i = 0; s[i]; i++) {
+        if (s[i] == ' ')
+            continue;
+        k++;
+    }
+    return k;
+}
+
+int count_kept_walk(const char *s)
+{
+    int k = 0;
+    while (*s) {
+        char c = *s;
+        s++;
+        if (c == ' ')
+            continue;
+        k++;
+    }
+    return k;
+}
+
+int count_kept_read(const char *s)
+{
+    int k = 0;
+    char c;
+    while ((c = *s++) != '\0') {
+        if (c == ' ')
+            continue;
+        k++;
+    }
+    return k;
+}
+
+int count_kept_do(const char *s)
+{
+    int k = 0;
+    int i = 0;
+    if (!s[0])
+        return 0;
+    do {
+        i++;
+        if (s[i] == ' ')
+            continue;
+        k++;
+    } while (s[i]);
+    return k;
+}
+
+size_t len_with_rests(const char *s, int rests)
+{
+    size_t i = 0;
+    while (s[i]) {
+        if (rests > 0) {
+            rests--;
+            continue;
+        }
+        i++;
+    }
+    return i;
+}
+
+long sum_while_skip(const int *p, size_t n, int rests)
+{
+    long s = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (rests > 0) {
+            rests--;
+            continue;
+        }
+        s += p[i];
+        i++;
+    }
+    return s;
+}
+
+long sum_body_step(const int *p, size_t n, int rests)
+{
+    long s = 0;
+    for (size_t i = 0; i < n;) {
+        s += p[i];
+        if (rests > 0) {
+            rests--;
+            continue;
+        }
+        i++;
+    }
+    return s;
+}
+
+long sum_down_skip(const int *p, size_t n)
+{
+    long s = 0;
+    while (n--) {
+        if (n & 1)
+            continue;
+        s += *p++;
+    }
+    return s;
+}
+
+long sum_down_for(const int *p, size_t n)
+{
+    long s = 0;
+    for (; n--; p++) {
+        if (*p < 0)
+            continue;
+        s += *p;
+    }
+    return s;
+}
+
+size_t flag_skip(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (done)
+            continue;
+        if (s[i] == 0)
+            done = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t flag_skip_later(const char *s, size_t maxlen, int mode)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        for (int j = 0; j < 2; j++) {
+            if (done)
+                break;
+            if (mode)
+                continue;
+            len += 2;
+        }
+        if (done)
+            continue;
+        if (mode)
+            continue;
+        if (s[i] == 0)
+            done = 1;
+    }
+    return len;
+}
+
+int count_words(const char *s)
+{
+    int k = 0;
+    while (*s) {
+        if (*s == ' ') {
+            s++;
+            continue;
+        }
+        k += s[1] == ' ' || s[1] == 0;
+        s++;
+    }
+    return k;
+}
+
+int find_kept(const char *s, char c)
+{
+    for (int i = 0; s[i]; i++) {
+        if (s[i] == ' ')
+            continue;
+        if (s[i] == c)
+            return i;
+    }
+    return -1;
+}
+"#;
+
+/// Every call is one C allows: `flag_skip` stops at the NUL, long before
+/// its `maxlen`.
+const TURNS_MAIN: &str = r#"#include <stdio.h>
+#include "turns.h"
+
+int main(void)
+{
+    const char text[] = "two  words";
+    const int v[4] = {3, -1, 4, 1};
+    printf("%ld %ld %d %d %d %d %zu\n", sum_pos(v, 4), sum_past(v, 4, 1), count_kept(text), count_kept_walk(text), count_kept_read(text),
+           count_kept_do(text), len_with_rests(text, 2));
+    printf("%ld %ld %ld %ld\n", sum_while_skip(v, 4, 1), sum_body_step(v, 4, 1), sum_down_skip(v, 4), sum_down_for(v, 4));
+    printf("%zu %zu %d %d\n", flag_skip(text, 99), flag_skip_later(text, 9, 0), count_words(text), find_kept(text, 'w'));
+    return 0;
+}
+"#;
+
+/// A `continue` ends no loop (issue #113, Momus on PR #102's third
+/// review: `sum_pos` skips the negative items and lost its length). The
+/// evidence stays where the `continue` cannot make C reach less: a loop to
+/// a NUL, whose item moves by one or stays, and a bound whose index the
+/// `for` loop's step moves. It goes where the `continue` skips the step
+/// itself (an index stepped in the body, a pointer stepped beside a count
+/// going down) and, in a bounded loop, for the items after a `continue`
+/// under a flag the loop sets. `count_words` steps its pointer in two
+/// places, which is no single `++` a turn whatever the `continue` does,
+/// and a `return` still ends a loop early.
+#[test]
+fn a_c_continue_takes_no_evidence_it_cannot_shorten() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "turns",
+        &[
+            ("turns.h", TURNS_H),
+            ("turns.c", TURNS_C),
+            ("main.c", TURNS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "turns.c",
+        &[
+            ("sum_while_skip", "매개변수 n을"),
+            ("sum_body_step", "매개변수 n을"),
+            ("sum_down_skip", "매개변수 n을"),
+            ("sum_down_for", "매개변수 n을"),
+            ("flag_skip", "매개변수 maxlen을"),
+            ("flag_skip_later", "매개변수 maxlen을"),
+            ("count_words", "char 포인터"),
+            ("find_kept", "char 포인터"),
+        ],
+        &[
+            "sum_pos",
+            "sum_past",
+            "count_kept",
+            "count_kept_walk",
+            "count_kept_read",
+            "count_kept_do",
+            "len_with_rests",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("turns.c:flag_skip", "매개변수 maxlen을"),
+        ("turns.c:sum_down_skip", "매개변수 n을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const MARKS_H: &str = r#"#ifndef MARKS_H
+#define MARKS_H
+#include <stddef.h>
+size_t arrow_skip(const char *s, size_t maxlen);
+size_t arrow_if(const char *s, size_t maxlen);
+size_t star_skip(const char *s, size_t maxlen);
+size_t star_if(const char *s, size_t maxlen);
+size_t item_skip(const char *s, size_t maxlen);
+size_t item_if(const char *s, size_t maxlen);
+size_t seen_skip(const char *s, size_t maxlen);
+size_t other_skip(const char *s, size_t maxlen);
+size_t array_skip(const char *s, size_t maxlen);
+size_t field_skip(const char *s, size_t maxlen);
+int last_of(const int *v, size_t n, int mode);
+long sum_beside(const int *v, size_t n, int mode);
+long sum_through(const int *v, size_t n, int mode);
+#endif
+"#;
+
+/// `strnlen` without its `break` again, the flag set or read where a
+/// pointer leads: in a field of what it points to however the C writes it,
+/// or under another name. Then conditions a store through a pointer does
+/// not change.
+const MARKS_C: &str = r#"#include "marks.h"
+
+struct part {
+    int done;
+};
+
+struct state {
+    struct part part;
+    int turns;
+};
+
+struct ref {
+    int *flag;
+};
+
+size_t arrow_skip(const char *s, size_t maxlen)
+{
+    struct state st = {{0}, 0};
+    struct state *at = &st;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (st.part.done)
+            continue;
+        if (s[i] == 0)
+            at->part.done = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t arrow_if(const char *s, size_t maxlen)
+{
+    struct state st = {{0}, 0};
+    struct state *at = &st;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (!st.part.done) {
+            if (s[i] == 0)
+                at->part.done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t star_skip(const char *s, size_t maxlen)
+{
+    struct state st = {{0}, 0};
+    struct part *q = &st.part;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (st.part.done)
+            continue;
+        if (s[i] == 0)
+            (*q).done = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t star_if(const char *s, size_t maxlen)
+{
+    struct state st = {{0}, 0};
+    struct part *q = &st.part;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (!st.part.done) {
+            if (s[i] == 0)
+                (*q).done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t item_skip(const char *s, size_t maxlen)
+{
+    struct state st = {{0}, 0};
+    struct part *q = &st.part;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (st.part.done)
+            continue;
+        if (s[i] == 0)
+            q[0].done = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t item_if(const char *s, size_t maxlen)
+{
+    struct state st = {{0}, 0};
+    struct part *q = &st.part;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (!st.part.done) {
+            if (s[i] == 0)
+                q[0].done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t seen_skip(const char *s, size_t maxlen)
+{
+    struct state st = {{0}, 0};
+    const struct state *at = &st;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (at->part.done)
+            continue;
+        if (s[i] == 0)
+            st.part.done = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t other_skip(const char *s, size_t maxlen)
+{
+    int done = 0;
+    int *flag = &done;
+    int *other = flag;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*flag)
+            continue;
+        if (s[i] == 0)
+            *other = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t array_skip(const char *s, size_t maxlen)
+{
+    int done[1] = {0};
+    int *flag = done;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (done[0])
+            continue;
+        if (s[i] == 0)
+            *flag = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t field_skip(const char *s, size_t maxlen)
+{
+    int done = 0;
+    struct ref r;
+    int *flag = &done;
+    r.flag = flag;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*r.flag)
+            continue;
+        if (s[i] == 0)
+            *flag = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+int last_of(const int *v, size_t n, int mode)
+{
+    int last = 0;
+    int *to = mode ? &last : 0;
+    for (size_t i = 0; i < n; i++)
+        if (to)
+            *to = v[i];
+    return last;
+}
+
+long sum_beside(const int *v, size_t n, int mode)
+{
+    struct state st = {{0}, mode}, other = {{0}, 0};
+    struct state *at = &other;
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (st.turns)
+            sum += v[i];
+        at->part.done++;
+    }
+    return sum + other.part.done;
+}
+
+long sum_through(const int *v, size_t n, int mode)
+{
+    int on = mode, turns = 0;
+    const int *at = &on;
+    int *to = &turns;
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (*at)
+            sum += v[i];
+        *to += 1;
+    }
+    return sum + turns;
+}
+"#;
+
+const MARKS_MAIN: &str = r#"#include <stdio.h>
+#include "marks.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const int v[4] = {3, -1, 4, 1};
+    printf("%zu\n", arrow_skip(text, 99));
+    printf("%zu\n", arrow_if(text, 99));
+    printf("%zu\n", star_skip(text, 99));
+    printf("%zu\n", star_if(text, 99));
+    printf("%zu\n", item_skip(text, 99));
+    printf("%zu\n", item_if(text, 99));
+    printf("%zu\n", seen_skip(text, 99));
+    printf("%zu\n", other_skip(text, 99));
+    printf("%zu\n", array_skip(text, 99));
+    printf("%zu\n", field_skip(text, 99));
+    printf("%d %ld %ld\n", last_of(v, 4, 1), sum_beside(v, 4, 1), sum_through(v, 4, 1));
+    return 0;
+}
+"#;
+
+/// A store that goes through a pointer at any depth of its left side
+/// changes what the pointer may point to (PR #164's first code review:
+/// `at->part.done = 1`, `(*q).done = 1` and `q[0].done = 1` passed for
+/// stores to a variable, and the loop's `maxlen` for a length). So does a
+/// store by name change what a pointer to the variable reads. A pointer
+/// stored through is not itself changed (`if (to) *to = v[i]`), nor is
+/// a variable it does not point to.
+#[test]
+fn a_c_flag_set_through_a_pointer_ends_the_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "marks",
+        &[
+            ("marks.h", MARKS_H),
+            ("marks.c", MARKS_C),
+            ("main.c", MARKS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "marks.c",
+        &[
+            ("arrow_skip", "매개변수 maxlen을"),
+            ("arrow_if", "매개변수 maxlen을"),
+            ("star_skip", "매개변수 maxlen을"),
+            ("star_if", "매개변수 maxlen을"),
+            ("item_skip", "매개변수 maxlen을"),
+            ("item_if", "매개변수 maxlen을"),
+            ("seen_skip", "매개변수 maxlen을"),
+            ("other_skip", "매개변수 maxlen을"),
+            ("array_skip", "매개변수 maxlen을"),
+            ("field_skip", "매개변수 maxlen을"),
+        ],
+        &["last_of", "sum_beside", "sum_through"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("marks.c:arrow_skip", "매개변수 maxlen을"),
+        ("marks.c:item_if", "매개변수 maxlen을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const HANDS_H: &str = r#"#ifndef HANDS_H
+#define HANDS_H
+#include <stddef.h>
+size_t where_skip(const char *s, size_t maxlen);
+size_t where_if(const char *s, size_t maxlen);
+size_t end_call(const char *s, size_t maxlen);
+size_t ends_call(const char *s, size_t maxlen);
+size_t by_value(const char *s, size_t maxlen);
+size_t by_const(const char *s, size_t maxlen);
+size_t by_atomic(const char *s, size_t maxlen);
+size_t by_store(const char *s, size_t maxlen);
+long sum_weighed(const int *v, size_t n, int mode);
+long sum_scaled(const int *v, size_t n, int mode);
+long sum_tagged(const int *v, size_t n, int mode);
+#endif
+"#;
+
+/// `strnlen` without its `break`, the flag changed by what is handed over
+/// or through a pointer to a pointer to `const`. Then values handed over
+/// that no function can change through what it gets.
+const HANDS_C: &str = r#"#include "hands.h"
+#include <stdatomic.h>
+#include <string.h>
+
+struct span {
+    const char *end;
+    int turns;
+};
+
+struct ref {
+    int *flag;
+};
+
+struct opts {
+    int on;
+    int times;
+};
+
+static void stop_at(const char **end, const char *at)
+{
+    *end = at;
+}
+
+static void set(struct ref r)
+{
+    *r.flag = 1;
+}
+
+static void set_at(const struct ref *r)
+{
+    *r->flag = 1;
+}
+
+static int weigh(struct opts o, int v)
+{
+    return v * o.times;
+}
+
+static int scale(const struct opts *o, int v)
+{
+    return v * o->times;
+}
+
+size_t where_skip(const char *s, size_t maxlen)
+{
+    const char *stop = 0;
+    const char **where = &stop;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (stop)
+            continue;
+        if (s[i] == 0)
+            *where = "end";
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t where_if(const char *s, size_t maxlen)
+{
+    const char *stop = 0;
+    const char **where = &stop;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (!stop) {
+            if (s[i] == 0)
+                *where = "end";
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t end_call(const char *s, size_t maxlen)
+{
+    struct span st = {0, 0};
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (st.end)
+            continue;
+        if (s[i] == 0)
+            stop_at(&st.end, s + i);
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t ends_call(const char *s, size_t maxlen)
+{
+    const char *ends[1] = {0};
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (ends[0])
+            continue;
+        if (s[i] == 0)
+            stop_at(ends, s + i);
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t by_value(const char *s, size_t maxlen)
+{
+    int done = 0;
+    struct ref r = {&done};
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*r.flag)
+            continue;
+        if (s[i] == 0)
+            set(r);
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t by_const(const char *s, size_t maxlen)
+{
+    int done = 0;
+    struct ref r = {&done};
+    const struct ref *at = &r;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*at->flag)
+            continue;
+        if (s[i] == 0)
+            set_at(at);
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t by_atomic(const char *s, size_t maxlen)
+{
+    int done = 0;
+    int *flag = &done;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (done)
+            continue;
+        if (s[i] == 0)
+            __atomic_store_n(flag, 1, __ATOMIC_SEQ_CST);
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t by_store(const char *s, size_t maxlen)
+{
+    atomic_int done = 0;
+    atomic_int *flag = &done;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (atomic_load(flag))
+            continue;
+        if (s[i] == 0)
+            atomic_store(flag, 1);
+        else
+            len++;
+    }
+    return len;
+}
+
+long sum_weighed(const int *v, size_t n, int mode)
+{
+    struct opts o = {mode, 3};
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        if (o.on)
+            sum += weigh(o, v[i]);
+    return sum;
+}
+
+long sum_scaled(const int *v, size_t n, int mode)
+{
+    const struct opts o = {mode, 3};
+    const struct opts *at = &o;
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        if (at->on)
+            sum += scale(at, v[i]);
+    return sum;
+}
+
+long sum_tagged(const int *v, size_t n, int mode)
+{
+    char tag[4] = {(char)('a' + (mode & 1)), 0};
+    int turns = 0;
+    int *to = &turns;
+    long sum = (long)strlen(tag);
+    for (size_t i = 0; i < n; i++) {
+        if (tag[0] == 'b')
+            sum += v[i];
+        *to += 1;
+    }
+    return sum + turns;
+}
+"#;
+
+const HANDS_MAIN: &str = r#"#include <stdio.h>
+#include "hands.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const int v[4] = {3, -1, 4, 1};
+    printf("%zu\n", where_skip(text, 99));
+    printf("%zu\n", where_if(text, 99));
+    printf("%zu\n", end_call(text, 99));
+    printf("%zu\n", ends_call(text, 99));
+    printf("%zu\n", by_value(text, 99));
+    printf("%zu\n", by_const(text, 99));
+    printf("%zu\n", by_atomic(text, 99));
+    printf("%zu\n", by_store(text, 99));
+    printf("%ld %ld %ld\n", sum_weighed(v, 4, 1), sum_scaled(v, 4, 1), sum_tagged(v, 4, 1));
+    return 0;
+}
+"#;
+
+/// What may be stored to is judged where the pointer points (PR #164's
+/// first reviews): a `const char **` points to a pointer that is not
+/// `const`, a struct handed over whole takes the pointers in it along, a
+/// pointer to a `const` struct leads to what those point to, and an atomic
+/// built-in is no call to clang. A struct's own numbers stay as they were
+/// either way, and so does an array read through a `const char *`.
+#[test]
+fn a_c_flag_changed_by_what_is_handed_over_ends_the_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "hands",
+        &[
+            ("hands.h", HANDS_H),
+            ("hands.c", HANDS_C),
+            ("main.c", HANDS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "hands.c",
+        &[
+            ("where_skip", "매개변수 maxlen을"),
+            ("where_if", "매개변수 maxlen을"),
+            ("end_call", "매개변수 maxlen을"),
+            ("ends_call", "매개변수 maxlen을"),
+            ("by_value", "매개변수 maxlen을"),
+            ("by_const", "매개변수 maxlen을"),
+            ("by_atomic", "매개변수 maxlen을"),
+            ("by_store", "매개변수 maxlen을"),
+        ],
+        &["sum_weighed", "sum_scaled", "sum_tagged"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("hands.c:where_skip", "매개변수 maxlen을"),
+        ("hands.c:by_value", "매개변수 maxlen을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const PASSES_H: &str = r#"#ifndef PASSES_H
+#define PASSES_H
+#include <stddef.h>
+long sum_if(const int *p, size_t n);
+long sum_and(const int *p, size_t n);
+long sum_test(const int *p, size_t n);
+long sum_low(const int *p, size_t n);
+long sum_two(const int *p, size_t n);
+long sum_key(const int *p, size_t n);
+size_t pass_break(const char *s, size_t maxlen);
+size_t pass_set(const char *s, size_t maxlen);
+size_t pass_step(const char *s, size_t maxlen);
+size_t pass_pointer(const char *s, size_t maxlen);
+size_t pass_left(const char *s, size_t maxlen, int mode);
+#endif
+"#;
+
+/// Items read in some passes of an inner `for` loop: passes that go the
+/// same way every turn, then passes an earlier turn ends or skips (each
+/// reads no item more once the NUL is seen).
+const PASSES_C: &str = r#"#include "passes.h"
+
+static const char KEY[] = "key";
+
+long sum_if(const int *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int j = 0; j < 3; j++)
+            if (j)
+                sum += p[i];
+    return sum;
+}
+
+long sum_and(const int *p, size_t n)
+{
+    long k = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int j = 0; j < 3; j++)
+            k += j > 0 && p[i] > j;
+    return k;
+}
+
+long sum_test(const int *p, size_t n)
+{
+    long k = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int j = 0; j < 8 && p[i] > j; j++)
+            k++;
+    return k;
+}
+
+long sum_low(const int *p, size_t n)
+{
+    size_t i, j;
+    long sum = 0;
+    for (i = 0; i < n; i++)
+        for (j = 0; j < n; j++) {
+            if (i < j)
+                sum += p[i];
+            else if (i == j || j == 0)
+                sum += 1;
+        }
+    return sum;
+}
+
+long sum_two(const int *p, size_t n)
+{
+    long sum = 0;
+    int j, k;
+    for (size_t i = 0; i < n; i++)
+        for (j = 0, k = 3; j < k; j++, k--) {
+            int far = k - j;
+            if (far > 1)
+                sum += p[i];
+        }
+    return sum;
+}
+
+long sum_key(const int *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        for (const char *q = KEY; *q; q++)
+            if (*q != 'e')
+                sum += p[i] ^ *q;
+    return sum;
+}
+
+size_t pass_break(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (size_t j = 0; j < 2; j++) {
+            if (j == 1) {
+                if (s[i] == 0)
+                    done = 1;
+                else
+                    len++;
+            }
+            if (done)
+                break;
+        }
+    return len;
+}
+
+size_t pass_set(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (size_t j = 0; j < 2; j++) {
+            if (j == 1) {
+                if (s[i] == 0)
+                    done = 1;
+                else
+                    len++;
+            }
+            if (done)
+                j = 2;
+        }
+    return len;
+}
+
+size_t pass_step(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (size_t j = 0; j < 2; j += 1 + (size_t)done) {
+            if (j == 1) {
+                if (s[i] == 0)
+                    done = 1;
+                else
+                    len++;
+            }
+        }
+    return len;
+}
+
+size_t pass_pointer(const char *s, size_t maxlen)
+{
+    size_t j;
+    size_t *to = &j;
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (j = 0; j < 2; j++) {
+            if (j == 1) {
+                if (s[i] == 0)
+                    done = 1;
+                else
+                    len++;
+            }
+            if (done)
+                *to = 2;
+        }
+    return len;
+}
+
+size_t pass_left(const char *s, size_t maxlen, int mode)
+{
+    size_t len = 0;
+    int j = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (mode)
+            for (j = 0; j < 1; j++)
+                len += 0;
+        if (j == 3)
+            continue;
+        if (s[i] == 0)
+            j = 3;
+        else
+            len++;
+    }
+    return len;
+}
+"#;
+
+const PASSES_MAIN: &str = r#"#include <stdio.h>
+#include "passes.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const int v[4] = {3, -1, 4, 1};
+    printf("%ld %ld %ld\n", sum_if(v, 4), sum_and(v, 4), sum_test(v, 4));
+    printf("%ld %ld %ld\n", sum_low(v, 4), sum_two(v, 4), sum_key(v, 4));
+    printf("%zu %zu %zu %zu %zu\n", pass_break(text, 99), pass_set(text, 99), pass_step(text, 99), pass_pointer(text, 99), pass_left(text, 99, 0));
+    return 0;
+}
+"#;
+
+/// The variable an inner `for` starts anew says nothing of an earlier turn
+/// all through that loop, not in its test alone (PR #164's first code
+/// review: `if (j)`, `j > 0 && p[i] > j` and `if (i < j)` in the body took
+/// the evidence of p, three functions of public code), as long as only the
+/// step moves it, from nothing carried, and no `break` ends the passes.
+/// After the loop it is carried again.
+#[test]
+fn a_c_inner_index_started_anew_decides_no_later_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "passes",
+        &[
+            ("passes.h", PASSES_H),
+            ("passes.c", PASSES_C),
+            ("main.c", PASSES_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "passes.c",
+        &[
+            ("pass_break", "매개변수 maxlen을"),
+            ("pass_set", "매개변수 maxlen을"),
+            ("pass_step", "매개변수 maxlen을"),
+            ("pass_pointer", "매개변수 maxlen을"),
+            ("pass_left", "매개변수 maxlen을"),
+        ],
+        &[
+            "sum_if", "sum_and", "sum_test", "sum_low", "sum_two", "sum_key",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("passes.c:pass_break", "매개변수 maxlen을"),
+        ("passes.c:pass_left", "매개변수 maxlen을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const JUMPS_H: &str = r#"#ifndef JUMPS_H
+#define JUMPS_H
+#include <stddef.h>
+size_t jump_skip(const char *s, size_t n);
+size_t jump_else(const char *s, size_t n);
+size_t jump_while(const char *s, size_t n);
+size_t jump_call(const char *s, size_t n);
+int jump_back(const char *s);
+long sum_watched(const int *p, size_t n);
+int len_watched(const char *s);
+long sum_told(const int *p, size_t n);
+#endif
+"#;
+
+/// Loops whose index moves through its address: to the end of a bound at
+/// the NUL, or back before the pointer. Then indexes whose address only
+/// reads them, and one beside another address.
+const JUMPS_C: &str = r#"#include "jumps.h"
+
+size_t jump_skip(const char *s, size_t n)
+{
+    size_t len = 0, i;
+    size_t *ip = &i;
+    for (i = 0; i < n; i++) {
+        if (s[i]) {
+            len++;
+            continue;
+        }
+        *ip = n - 1;
+    }
+    return len;
+}
+
+size_t jump_else(const char *s, size_t n)
+{
+    size_t len = 0, i;
+    size_t *ip = &i;
+    for (i = 0; i < n; i++) {
+        if (s[i])
+            len++;
+        else
+            *ip = n - 1;
+    }
+    return len;
+}
+
+size_t jump_while(const char *s, size_t n)
+{
+    size_t len = 0, i = 0;
+    size_t *ip = &i;
+    while (i < n) {
+        if (s[i])
+            len++;
+        else
+            *ip = n - 1;
+        i++;
+    }
+    return len;
+}
+
+static void end_at(size_t *at, size_t last)
+{
+    *at = last;
+}
+
+size_t jump_call(const char *s, size_t n)
+{
+    size_t len = 0, i;
+    size_t *ip = &i;
+    for (i = 0; i < n; i++) {
+        if (s[i])
+            len++;
+        else
+            end_at(ip, n - 1);
+    }
+    return len;
+}
+
+int jump_back(const char *s)
+{
+    int k = 0, i;
+    int *ip = &i;
+    for (i = 0; s[i]; i++) {
+        k++;
+        if (s[i] == '<')
+            *ip -= 3;
+    }
+    return k;
+}
+
+long sum_watched(const int *p, size_t n)
+{
+    size_t i;
+    const size_t *at = &i;
+    long sum = 0;
+    for (i = 0; i < n; i++)
+        sum += p[i];
+    return sum + (long)*at;
+}
+
+int len_watched(const char *s)
+{
+    int k = 0, i;
+    int *at = &i;
+    for (i = 0; s[i]; i++)
+        k++;
+    return k + *at;
+}
+
+long sum_told(const int *p, size_t n)
+{
+    size_t i;
+    int turns = 0;
+    int *to = &turns;
+    long sum = 0;
+    for (i = 0; i < n; i++) {
+        sum += p[i];
+        *to += 1;
+    }
+    return sum + turns;
+}
+"#;
+
+const JUMPS_MAIN: &str = r#"#include <stdio.h>
+#include "jumps.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const char mid[] = {'a', 0, 'b', '<'};
+    const int v[4] = {3, -1, 4, 1};
+    printf("%zu %zu %zu %zu\n", jump_skip(text, 99), jump_else(text, 99), jump_while(text, 99), jump_call(text, 99));
+    printf("%d\n", jump_back(mid + 2));
+    printf("%ld %d %ld\n", sum_watched(v, 4), len_watched(text), sum_told(v, 4));
+    return 0;
+}
+"#;
+
+/// An index the loop may move through its address shows no n-th item and
+/// no NUL (PR #164's first security review: `*ip = n - 1` at the NUL ends
+/// a loop to n as a `break` does): its address taken anywhere, and the
+/// loop storing through a pointer or calling a function.
+#[test]
+fn a_c_index_moved_through_its_address_is_no_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "jumps",
+        &[
+            ("jumps.h", JUMPS_H),
+            ("jumps.c", JUMPS_C),
+            ("main.c", JUMPS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "jumps.c",
+        &[
+            ("jump_skip", "매개변수 n을"),
+            ("jump_else", "매개변수 n을"),
+            ("jump_while", "매개변수 n을"),
+            ("jump_call", "매개변수 n을"),
+            ("jump_back", "char 포인터"),
+        ],
+        &["sum_watched", "len_watched", "sum_told"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("jumps.c:jump_skip", "매개변수 n을"),
+        ("jumps.c:jump_back", "char 포인터"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const SHORT_H: &str = r#"#ifndef SHORT_H
+#define SHORT_H
+#include <stddef.h>
+long short_bound(const int *p, size_t n);
+long short_local(const int *p, size_t n);
+long short_index(const int *p, size_t n);
+unsigned short_copy(const unsigned char *p, size_t n);
+size_t size_only(const int *p, size_t n);
+long int_bound(const int *p, size_t n);
+long wide_bound(const int *p, unsigned char n);
+size_t size_beside(const int *p, size_t n);
+#endif
+"#;
+
+/// Loops and a copy that reach fewer items than n says: a count or an index
+/// cut to a byte, an item only measured. Then casts that keep the number.
+const SHORT_C: &str = r#"#include "short.h"
+#include <string.h>
+
+long short_bound(const int *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < (unsigned char)n; i++)
+        sum += p[i];
+    return sum;
+}
+
+long short_local(const int *p, size_t n)
+{
+    unsigned char m = n;
+    long sum = 0;
+    for (size_t i = 0; i < m; i++)
+        sum += p[i];
+    return sum;
+}
+
+long short_index(const int *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        sum += p[(unsigned char)i];
+    return sum;
+}
+
+unsigned short_copy(const unsigned char *p, size_t n)
+{
+    unsigned char head[256] = {0};
+    memcpy(head, p, (unsigned char)n);
+    return head[0];
+}
+
+size_t size_only(const int *p, size_t n)
+{
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        k += sizeof(p[i]);
+    return k + (size_t)p[0];
+}
+
+long int_bound(const int *p, size_t n)
+{
+    long sum = 0;
+    for (int i = 0; i < (int)n; i++)
+        sum += p[i];
+    return sum;
+}
+
+long wide_bound(const int *p, unsigned char n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < (size_t)n; i++)
+        sum += p[i];
+    return sum;
+}
+
+size_t size_beside(const int *p, size_t n)
+{
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        k += sizeof(p[i]) + (size_t)p[i];
+    return k;
+}
+"#;
+
+const SHORT_MAIN: &str = r#"#include <stdio.h>
+#include "short.h"
+
+int main(void)
+{
+    const int v[4] = {3, 1, 4, 1};
+    const unsigned char b[4] = {3, 1, 4, 1};
+    printf("%ld %ld %ld %u\n", short_bound(v, 260), short_local(v, 260), short_index(v, 4), short_copy(b, 260));
+    printf("%zu %ld %ld %zu\n", size_only(v, 99), int_bound(v, 4), wide_bound(v, 4), size_beside(v, 4));
+    return 0;
+}
+"#;
+
+/// A cast to a type narrower than `int` leaves no count and no index as it
+/// is, and `sizeof` reads no item (PR #164's first reviews): 260 items are
+/// 4 to `(unsigned char)n`, so a caller may have 4. `(int)n`, which C
+/// programs write to compare with an `int`, still stands for n.
+#[test]
+fn a_c_count_cut_short_and_an_item_only_measured_are_no_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "short",
+        &[
+            ("short.h", SHORT_H),
+            ("short.c", SHORT_C),
+            ("main.c", SHORT_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "short.c",
+        &[
+            ("short_bound", "매개변수 n을"),
+            ("short_local", "매개변수 n을"),
+            ("short_index", "매개변수 n을"),
+            ("short_copy", "매개변수 n을"),
+            ("size_only", "매개변수 n을"),
+        ],
+        &["int_bound", "wide_bound", "size_beside"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("short.c:short_bound", "매개변수 n을"),
+        ("short.c:size_only", "매개변수 n을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const VIEWS_H: &str = r#"#ifndef VIEWS_H
+#define VIEWS_H
+#include <stddef.h>
+struct state {
+    int done;
+    int turns;
+};
+size_t view_skip(const char *s, size_t maxlen);
+size_t two_skip(const char *s, size_t maxlen);
+size_t holder_skip(const char *s, size_t maxlen);
+size_t second_skip(const char *s, size_t maxlen);
+size_t wrap_skip(const char *s, size_t maxlen);
+size_t wrap_store(const char *s, size_t maxlen);
+size_t table_skip(const char *s, size_t maxlen);
+size_t hidden_skip(const char *s, size_t maxlen);
+size_t cleanup_skip(const char *s, size_t maxlen);
+size_t pick_local(const char *s, size_t maxlen);
+size_t pick_skip(const char *s, size_t maxlen);
+size_t copy_past(const char *s, size_t maxlen);
+#endif
+"#;
+
+/// Loops that stop reading at the NUL by a flag the condition reads
+/// through a pointer and the body changes under another name: no store
+/// here and no `const` says that the two are one.
+const VIEWS_C: &str = r#"#include "views.h"
+#include <stdlib.h>
+
+struct holder {
+    int *done;
+};
+
+struct ctx {
+    struct state *st;
+    int depth;
+};
+
+#define TEN "          "
+#define BLANKS TEN TEN TEN TEN TEN TEN TEN TEN TEN TEN
+
+static int more;
+static const struct holder table[1] = {{&more}};
+
+static void mark_holder(struct holder *k)
+{
+    *k->done = 1;
+}
+
+static void finish(struct ctx *c)
+{
+    c->st->done = 1;
+}
+
+static void set_more(void)
+{
+    *table[0].done = 1;
+}
+
+size_t view_skip(const char *s, size_t maxlen)
+{
+    int done = 0;
+    const int *view = &done;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*view)
+            continue;
+        if (s[i] == 0)
+            done = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t two_skip(const char *s, size_t maxlen)
+{
+    int done = 0;
+    int *a = &done, *b = &done;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*a)
+            continue;
+        if (s[i] == 0)
+            *b = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t holder_skip(const char *s, size_t maxlen)
+{
+    int *flag = malloc(sizeof *flag);
+    struct holder k = {flag};
+    size_t len = 0;
+    if (!flag)
+        return 0;
+    *flag = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*flag)
+            continue;
+        if (s[i] == 0)
+            mark_holder(&k);
+        else
+            len++;
+    }
+    free(flag);
+    return len;
+}
+
+size_t second_skip(const char *s, size_t maxlen)
+{
+    int done = 0;
+    int *flag = &done;
+    int *seen = flag;
+    int **pp = &flag;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*seen)
+            continue;
+        if (s[i] == 0)
+            **pp = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t wrap_skip(const char *s, size_t maxlen)
+{
+    struct state *st = calloc(1, sizeof *st);
+    struct ctx c = {st, 0};
+    size_t len = 0;
+    if (!st)
+        return 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (st->done)
+            continue;
+        if (s[i] == 0)
+            finish(&c);
+        else
+            len++;
+    }
+    free(st);
+    return len;
+}
+
+size_t wrap_store(const char *s, size_t maxlen)
+{
+    struct state *st = calloc(1, sizeof *st);
+    struct ctx c = {st, 0};
+    struct ctx *at = &c;
+    size_t len = 0;
+    if (!st)
+        return 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (st->done)
+            continue;
+        if (s[i] == 0)
+            at->st->done = 1;
+        else
+            len++;
+    }
+    free(st);
+    return len;
+}
+
+size_t table_skip(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    *table[0].done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (*table[0].done)
+            continue;
+        if (s[i] == 0)
+            set_more();
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t hidden_skip(const char *s, size_t maxlen)
+{
+    int done = 0;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (done)
+            continue;
+        if (s[i] == 0)
+            len += sizeof(char[(done = 1)]) - 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+struct guard {
+    int *done;
+    char c;
+};
+
+static void seal(struct guard *g)
+{
+    if (g->c == 0)
+        *g->done = 1;
+}
+
+size_t cleanup_skip(const char *s, size_t maxlen)
+{
+    int done = 0;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (done)
+            continue;
+        struct guard g __attribute__((cleanup(seal))) = {&done, s[i]};
+        len += g.c != 0;
+    }
+    return len;
+}
+
+size_t pick_local(const char *s, size_t maxlen)
+{
+    int done = 0;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        const char *q = done ? BLANKS : s;
+        if (q[i] == 0)
+            done = 1;
+        else if (!done)
+            len++;
+    }
+    return len;
+}
+
+size_t pick_skip(const char *s, size_t maxlen)
+{
+    int done = 0;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if ((done ? BLANKS : s)[i] == 0) {
+            done = 1;
+            continue;
+        }
+        len += !done;
+    }
+    return len;
+}
+
+size_t copy_past(const char *s, size_t maxlen)
+{
+    char *to = malloc(maxlen + 1);
+    size_t len = 0;
+    if (!to)
+        return 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (i == 0 || to[i - 1] != 0)
+            to[i] = s[i];
+        else
+            to[i] = 0;
+        len += to[i] != 0;
+    }
+    free(to);
+    return len;
+}
+"#;
+
+const VIEWS_MAIN: &str = r#"#include <stdio.h>
+#include "views.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    printf("%zu %zu %zu %zu\n", view_skip(text, 99), two_skip(text, 99), holder_skip(text, 99), second_skip(text, 99));
+    printf("%zu %zu %zu %zu\n", wrap_skip(text, 99), wrap_store(text, 99), table_skip(text, 99), hidden_skip(text, 99));
+    printf("%zu %zu\n", pick_local(text, 99), pick_skip(text, 99));
+    printf("%zu %zu\n", copy_past(text, 99), cleanup_skip(text, 99));
+    return 0;
+}
+"#;
+
+/// A loop whose `continue` skips the rest of a turn gives a length only
+/// when it is easy to see that nothing its conditions read changes
+/// (PR #164's second reviews: a flag read as `*view` and set as `done`,
+/// one behind a struct the loop hands over, one behind a constant table).
+/// No name is followed to another: what lies behind a pointer may be
+/// anything the loop stores through a pointer, by the name of a variable
+/// whose address is taken, or in a function it calls. The same for the
+/// buffer an item is read from, picked by a flag, whatever the loop.
+#[test]
+fn a_c_flag_read_through_a_pointer_may_be_what_the_loop_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "views",
+        &[
+            ("views.h", VIEWS_H),
+            ("views.c", VIEWS_C),
+            ("main.c", VIEWS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "views.c",
+        &[
+            ("view_skip", "매개변수 maxlen을"),
+            ("two_skip", "매개변수 maxlen을"),
+            ("holder_skip", "매개변수 maxlen을"),
+            ("second_skip", "매개변수 maxlen을"),
+            ("wrap_skip", "매개변수 maxlen을"),
+            ("wrap_store", "매개변수 maxlen을"),
+            ("table_skip", "매개변수 maxlen을"),
+            ("hidden_skip", "매개변수 maxlen을"),
+            ("cleanup_skip", "매개변수 maxlen을"),
+            ("pick_local", "매개변수 maxlen을"),
+            ("pick_skip", "매개변수 maxlen을"),
+            ("copy_past", "매개변수 maxlen을"),
+        ],
+        &[],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("views.c:view_skip", "매개변수 maxlen을"),
+        ("views.c:wrap_skip", "매개변수 maxlen을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const CONSTS_H: &str = r#"#ifndef CONSTS_H
+#define CONSTS_H
+#include <stddef.h>
+size_t chr_skip(const char *s, size_t maxlen);
+size_t chr_if(const char *s, size_t maxlen);
+size_t mem_skip(const char *s, size_t maxlen);
+size_t cast_index(const char *s, size_t maxlen);
+size_t cast_call(const char *s, size_t maxlen);
+long sum_named(const int *v, size_t n, int mode);
+#endif
+"#;
+
+/// Flags and indexes changed through an address handed on as a pointer to
+/// `const`: one a library function gives back without it, one cast away.
+const CONSTS_C: &str = r#"#include "consts.h"
+#include <string.h>
+
+size_t chr_skip(const char *s, size_t maxlen)
+{
+    char on[2] = "+";
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (on[0] == 0)
+            continue;
+        if (s[i] == 0) {
+            char *end = strchr(on, '+');
+            *end = 0;
+        } else {
+            len++;
+        }
+    }
+    return len;
+}
+
+size_t chr_if(const char *s, size_t maxlen)
+{
+    char on[2] = "+";
+    char *end = strchr(on, '+');
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (on[0]) {
+            if (s[i] == 0)
+                *end = 0;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t mem_skip(const char *s, size_t maxlen)
+{
+    char on[2] = "+";
+    char *end = memchr(on, '+', 1);
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (!on[0])
+            continue;
+        if (s[i] == 0)
+            *end = 0;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t cast_index(const char *s, size_t maxlen)
+{
+    size_t len = 0, i;
+    const size_t *at = &i;
+    for (i = 0; i < maxlen; i++) {
+        if (s[i]) {
+            len++;
+            continue;
+        }
+        *(size_t *)at = maxlen - 1;
+    }
+    return len;
+}
+
+static void move(const size_t *at, size_t to)
+{
+    *(size_t *)at = to;
+}
+
+size_t cast_call(const char *s, size_t maxlen)
+{
+    size_t len = 0, i;
+    for (i = 0; i < maxlen; i++) {
+        if (s[i]) {
+            len++;
+            continue;
+        }
+        move(&i, maxlen - 1);
+    }
+    return len;
+}
+
+long sum_named(const int *v, size_t n, int mode)
+{
+    char name[4] = {(char)('a' + (mode & 1)), 0};
+    int turns = 0;
+    int *to = &turns;
+    long sum = (long)strlen(name) + strcmp(name, "b");
+    for (size_t i = 0; i < n; i++) {
+        if (name[0] == 'b')
+            sum += v[i];
+        *to += 1;
+    }
+    return sum + turns;
+}
+"#;
+
+const CONSTS_MAIN: &str = r#"#include <stdio.h>
+#include "consts.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const int v[4] = {3, -1, 4, 1};
+    printf("%zu %zu %zu\n", chr_skip(text, 99), chr_if(text, 99), mem_skip(text, 99));
+    printf("%zu %zu %ld\n", cast_index(text, 99), cast_call(text, 99), sum_named(v, 4, 1));
+    return 0;
+}
+"#;
+
+/// An address handed on as a pointer to `const` may still be stored
+/// through (PR #164's second security review: `strchr(on, '+')` gives a
+/// `char *` into the flag back, a cast takes the `const` of the index's
+/// address away), but for a library function known only to read it
+/// (`strlen(name)`).
+#[test]
+fn a_c_address_handed_on_as_const_may_still_be_stored_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "consts",
+        &[
+            ("consts.h", CONSTS_H),
+            ("consts.c", CONSTS_C),
+            ("main.c", CONSTS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "consts.c",
+        &[
+            ("chr_skip", "매개변수 maxlen을"),
+            ("chr_if", "매개변수 maxlen을"),
+            ("mem_skip", "매개변수 maxlen을"),
+            ("cast_index", "매개변수 maxlen을"),
+            ("cast_call", "매개변수 maxlen을"),
+        ],
+        &["sum_named"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("consts.c:chr_if", "매개변수 maxlen을"),
+        ("consts.c:cast_index", "매개변수 maxlen을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const STEADY_H: &str = r#"#ifndef STEADY_H
+#define STEADY_H
+#include <stddef.h>
+struct conf {
+    int on;
+    int times;
+};
+long sum_rows(const int *p, size_t n);
+long sum_filled(const int *v, size_t n);
+long sum_when(const struct conf *cf, const int *v, size_t n);
+long sum_unmasked(const int *mask, size_t mask_len, const int *v, size_t n);
+long sum_but(const int *v, size_t n, size_t but);
+long sum_odd(const int *v, size_t n);
+#endif
+"#;
+
+/// Loops that reach every item the values they came with allow, some
+/// under a condition read through a pointer.
+const STEADY_C: &str = r#"#include "steady.h"
+#include <stdlib.h>
+
+static int odd(int v)
+{
+    return v & 1;
+}
+
+long sum_rows(const int *p, size_t n)
+{
+    int tmp[4] = {0};
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        for (int *q = tmp; q < tmp + 4; q++)
+            *q = p[i];
+        sum += tmp[0] + tmp[3];
+    }
+    return sum;
+}
+
+long sum_filled(const int *v, size_t n)
+{
+    int *to = calloc(n + 1, sizeof *to);
+    long sum = 0;
+    if (!to)
+        return 0;
+    to[0] = 7;
+    for (size_t i = 0; i < n; i++)
+        if (to[i] == 0)
+            to[i] = v[i];
+    for (size_t i = 0; i < n; i++)
+        sum += to[i];
+    free(to);
+    return sum;
+}
+
+long sum_when(const struct conf *cf, const int *v, size_t n)
+{
+    long sum = 0;
+    long *to = &sum;
+    for (size_t i = 0; i < n; i++)
+        if (cf->on)
+            *to += v[i] * cf->times;
+    return sum;
+}
+
+long sum_unmasked(const int *mask, size_t mask_len, const int *v, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < mask_len; i++)
+        sum += mask[i];
+    for (size_t i = 0; i < n; i++) {
+        if (mask[i])
+            continue;
+        sum += v[i];
+    }
+    return sum;
+}
+
+long sum_but(const int *v, size_t n, size_t but)
+{
+    int turns = 0;
+    int *to = &turns;
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        *to += 1;
+        if (i == but)
+            continue;
+        sum += v[i];
+    }
+    return sum + turns;
+}
+
+long sum_odd(const int *v, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        if (odd((int)i))
+            sum += v[i];
+    return sum;
+}
+"#;
+
+const STEADY_MAIN: &str = r#"#include <stdio.h>
+#include "steady.h"
+
+int main(void)
+{
+    const int v[4] = {3, -1, 4, 1}, mask[4] = {0, 1, 0, 1};
+    const struct conf cf = {1, 2};
+    printf("%ld %ld %ld\n", sum_rows(v, 4), sum_filled(v, 4), sum_when(&cf, v, 4));
+    printf("%ld %ld %ld\n", sum_unmasked(mask, 4, v, 4), sum_but(v, 4, 2), sum_odd(v, 4));
+    return 0;
+}
+"#;
+
+/// What was a length before a condition was looked at stays one unless the
+/// loop visibly changes what the condition reads: an inner loop's pointer
+/// started in a local array (PR #164's second code review), an item at the
+/// index the loop stores to in the same turn, a setting behind a pointer
+/// beside a store through another one. And a `continue` under what nothing
+/// in the loop can change keeps it.
+#[test]
+fn a_c_condition_the_loop_leaves_alone_keeps_the_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "steady",
+        &[
+            ("steady.h", STEADY_H),
+            ("steady.c", STEADY_C),
+            ("main.c", STEADY_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "steady.c",
+        &[],
+        &[
+            "sum_rows",
+            "sum_filled",
+            "sum_when",
+            "sum_unmasked",
+            "sum_but",
+            "sum_odd",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
 
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
@@ -5172,6 +9262,240 @@ fn c_formats_of_2000_functions_read_in_time() {
             "{:?}",
             root.reasons
         );
+    });
+}
+
+/// Times `read` on two programs of the same size, made with `true` for the
+/// shape a lookup does its most work on and with `false` for a control
+/// that needs little of it, in turn, the fastest of three each: the shape
+/// takes at most twice the control's time plus a second. clang and the
+/// rest of the reading cost both the same, so what is left is the
+/// lookup's own work, which one that looks through everything for each
+/// place would show.
+fn in_time_of_control(what: &str, make: impl Fn(&Path, bool), read: impl Fn(&Path, bool)) {
+    let dirs = [true, false].map(|worst| {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path(), worst);
+        (worst, dir)
+    });
+    let mut fastest = [f64::MAX; 2];
+    for _ in 0..3 {
+        for (at, (worst, dir)) in dirs.iter().enumerate() {
+            let started = Instant::now();
+            read(dir.path(), *worst);
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "{what} worst={worst}: {elapsed:.2}s");
+            fastest[at] = fastest[at].min(elapsed);
+        }
+    }
+    println!(
+        "{what}: worst {:.2}s, control {:.2}s",
+        fastest[0], fastest[1]
+    );
+    assert!(
+        fastest[0] < 2.0 * fastest[1] + 1.0,
+        "{what}: worst {:.2}s, control {:.2}s",
+        fastest[0],
+        fastest[1]
+    );
+}
+
+/// One function of 2000 NUL loops over the first parameter, each index
+/// started at a literal and lowered after the loop, and at the end a run
+/// of 2000 declarations before a loop over the second. In the worst shape
+/// the declarations stand between start and loop, in the control before
+/// the start.
+fn between_shapes(dir: &Path, worst: bool) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nsize_t walk(const char *s, const char *t)\n{\n    size_t k = 0;\n    int i;\n",
+    );
+    let around = |text: &mut String, declarations: &str| {
+        let start = "    i = 0;\n";
+        let (first, second) = if worst {
+            (start, declarations)
+        } else {
+            (declarations, start)
+        };
+        text.push_str(first);
+        text.push_str(second);
+    };
+    for n in 0..2000 {
+        around(
+            &mut text,
+            &format!("    int a{n} = {n};\n    size_t b{n} = k;\n"),
+        );
+        text.push_str("    while (s[i])\n        i++;\n    i--;\n");
+    }
+    let run: String = (0..2000)
+        .map(|n| format!("    int c{n} = {n};\n"))
+        .collect();
+    around(&mut text, &run);
+    text.push_str("    while (t[i])\n        i++;\n    i--;\n    return k + (size_t)i;\n}\n");
+    write(&dir.join("src/between.c"), &text);
+}
+
+/// The declarations between 2000 starts and their loops, and 2000 between
+/// one start and its loop, cost little beside reading them: both
+/// parameters are strings in either shape.
+#[test]
+fn c_declarations_before_2000_loops_read_in_time() {
+    in_time_of_control("between", between_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert!(walk.params[1].string, "{:?}", walk.params);
+    });
+}
+
+/// One function of 2000 NUL loops over the first parameter, each index
+/// started at a local of its own, and one over the second, started at the
+/// last of 2000 other locals. In the worst shape each local is given the
+/// one before it, the first of each row an unsigned parameter, and the
+/// second row's parameter is lowered in the end; in the control each is
+/// given a literal.
+fn wrap_shapes(dir: &Path, worst: bool) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nsize_t walk(const char *s, const char *t, size_t from, size_t at)\n{\n    size_t k = 0;\n    size_t a0 = from;\n    size_t b0 = at;\n",
+    );
+    for n in 1..=2000 {
+        let given = |name: &str| {
+            if worst {
+                format!("{name}{}", n - 1)
+            } else {
+                "1".to_string()
+            }
+        };
+        text.push_str(&format!(
+            "    size_t a{n} = {};\n    size_t b{n} = {};\n    for (size_t i = a{n}; s[i]; i++)\n        k++;\n",
+            given("a"),
+            given("b")
+        ));
+    }
+    text.push_str(
+        "    for (size_t i = b2000; t[i]; i++)\n        k++;\n    at--;\n    return k;\n}\n",
+    );
+    write(&dir.join("src/wraps.c"), &text);
+}
+
+/// Following 2000 variables from one to the next costs little beside
+/// reading them: the first parameter is a string in either shape, and the
+/// second only where its index comes from no lowered parameter.
+#[test]
+fn c_starts_through_2000_variables_read_in_time() {
+    in_time_of_control("wraps", wrap_shapes, |dir, worst| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert_eq!(walk.params[1].string, !worst, "{:?}", walk.params);
+    });
+}
+
+/// One function of 2000 loops bounded by the second parameter over the
+/// first and one more by the fourth over the third, 2000 locals with
+/// their address taken, and a store through a pointer in every loop. In
+/// the worst shape each item is under a condition, whose variable is
+/// looked up among what the loop and the stores through an address may
+/// change; in the control the item is in the condition, with nothing over
+/// it. The last loop's item is under a flag in both. The loops are as
+/// short as they get, to keep the tree of the file under 48 MB.
+fn guard_shapes(dir: &Path, worst: bool) {
+    let locals = |of: &str| {
+        (0..2000)
+            .map(|v| format!("{of}v{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut text = format!(
+        "void walk(const int *p, int n, const int *q, int m, int mode)\n{{\n    int i = 0, last = 0;\n    int {};\n    int *all[] = {{{}}};\n    int *a = all[0];\n",
+        locals(""),
+        locals("&")
+    );
+    let turn = if worst {
+        "    for (; i < n; i++)\n        if (mode)\n            *a = p[i];\n"
+    } else {
+        "    for (; i < n; i++)\n        if (p[i])\n            *a = mode;\n"
+    };
+    text.push_str(&turn.repeat(2000));
+    text.push_str("    for (i = 0; i < m; i++)\n        if (!last)\n            last = q[i];\n}\n");
+    write(&dir.join("src/guards.c"), &text);
+}
+
+/// The conditions over the items of 2000 loops cost little beside reading
+/// them, with 2000 variables something may change unnamed: the first
+/// pointer has its length in either shape, the one under a flag none.
+#[test]
+fn c_conditions_over_items_of_2000_loops_read_in_time() {
+    in_time_of_control("guards", guard_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].length, "{:?}", walk.params);
+        assert!(!walk.params[2].length, "{:?}", walk.params);
+    });
+}
+
+/// One function of 60 nests of 25 `for` loops, 2000 pointers before them
+/// and three loops after. In the worst shape every loop starts its index
+/// anew, which its step alone changes, with an item read under a condition
+/// on the innermost, and every pointer is bound to one variable; in the
+/// other no inner loop starts its index, and the pointers are bound to
+/// nothing.
+fn inner_shapes(dir: &Path, worst: bool) {
+    let mut text = String::from(
+        "void walk(const int *p, int n, const int *q, int m, const int *r, int k)\n{\n    int first = 0, last = 0;\n",
+    );
+    for v in 0..2000 {
+        let bound = if worst { "&first" } else { "0" };
+        text.push_str(&format!("    int *a{v} = {bound};\n"));
+    }
+    let indexes: Vec<String> = (0..25).map(|j| format!("j{j} = 0")).collect();
+    text.push_str(&format!("    int {};\n", indexes.join(", ")));
+    let mut nest = String::from("    for (j0 = 0; j0 < n; j0++)\n");
+    for j in 1..25 {
+        nest.push_str(&if worst {
+            format!("    for (j{j} = 0; j{j} < n; j{j}++)\n")
+        } else {
+            format!("    for (; j{j} < n; j{j}++)\n")
+        });
+    }
+    nest.push_str("        if (j24)\n            *a1 = p[j0];\n");
+    text.push_str(&nest.repeat(60));
+    for (count, turn) in [
+        ("m", "if (!last)\n            last = q[j0]"),
+        ("k", "if (!first)\n            *a1999 = r[j0]"),
+        ("n", "last += p[j0]"),
+    ] {
+        text.push_str(&format!(
+            "    for (j0 = 0; j0 < {count}; j0++)\n        {turn};\n"
+        ));
+    }
+    text.push_str("}\n");
+    write(&dir.join("src/inner.c"), &text);
+}
+
+/// The variables that inner loops start anew and the addresses taken all
+/// over the function cost little beside reading them: the first pointer has
+/// its length in either shape, the one under a flag none, and the one under
+/// a variable 2000 pointers may lead to only where they do not.
+#[test]
+fn c_inner_loops_and_2000_addresses_read_in_time() {
+    in_time_of_control("inner", inner_shapes, |dir, worst| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].length, "{:?}", walk.params);
+        assert!(!walk.params[2].length, "{:?}", walk.params);
+        assert_eq!(walk.params[4].length, !worst, "{:?}", walk.params);
     });
 }
 

@@ -38,7 +38,6 @@ use crate::partial::compare::{
 use crate::partial::suggest::record_name;
 use crate::sample::Sample;
 use crate::sandbox::Isolation;
-use crate::text::escape_controls;
 
 /// Why a case whose linking-code record is missing fails.
 const UNJUDGED: &str = "판정하지 못함: 연결 코드의 판정 기록이 없습니다. 프로그램이 atexit 없이 끝났을 수 있습니다(_exit, 시그널, exec, abort). 원본으로 되돌아간 호출을 판정할 수 없어 실패로 셉니다";
@@ -328,33 +327,17 @@ pub fn compare_partial(
             unrecorded.push(case.name.clone());
         }
     }
-    // A chosen function no call compared (none made, or every one refused
-    // by the bind's checks) was never judged.
-    let unchecked: Vec<String> = plan
-        .selected
-        .iter()
-        .filter(|id| checked.get(*id).is_none_or(|c| c.compared() == 0))
-        .cloned()
-        .collect();
     let functions: BTreeMap<String, Value> = checked
         .iter()
         .map(|(id, c)| (id.clone(), c.value()))
         .collect();
-    if !options.json {
-        for id in &unchecked {
-            say!(
-                "함수 {}: 원본과 Rust를 함께 돌린 호출이 없습니다",
-                escape_controls(id)
-            );
-        }
-    }
     report(
         options,
         sample,
         &results,
         &functions,
         &unrecorded,
-        &unchecked,
+        &plan.selected,
         ENDED_WITHOUT,
         None,
     )

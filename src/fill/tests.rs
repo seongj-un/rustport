@@ -224,6 +224,39 @@ fn the_number_map_lookup_of_2000_functions_runs_in_time() {
     );
 }
 
+/// Issue #188: only a program that may add floats with the built-in `sum`
+/// gets the line on `py::sum`; the runtime's outline names neither it nor
+/// what `main` calls, so every other prompt stays as it was.
+#[test]
+fn python_prompts_name_the_sum_helper_only_for_float_sums() {
+    use crate::skeleton::{self, Filled};
+    let sources = std::collections::BTreeMap::new();
+    let first_prompt = |fixture: &str| {
+        let path = format!("tests/fixtures/py/{fixture}/ir.json");
+        let ir =
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+                .unwrap();
+        let s = skeleton::generate(&crate::ir::Program::from_json(&ir).unwrap(), fixture);
+        let slot = &s.slots[0];
+        prompt::fill(&s, &Filled::default(), &slot.module, &sources, &[slot], &[])
+    };
+    let with = first_prompt("sums");
+    let lines: Vec<usize> = (0..)
+        .zip(with.lines())
+        .filter(|(_, l)| l.contains("py::sum("))
+        .map(|(n, _)| n)
+        .collect();
+    let at = |text: &str| with.lines().position(|l| l.starts_with(text)).unwrap();
+    assert_eq!(lines.len(), 1, "{with}");
+    assert!(at("The runtime module `crate::py`") < lines[0]);
+    assert!(lines[0] < at("The crate: every module"));
+    let without = first_prompt("commands");
+    for name in ["py::sum", "fn sum<", "set_python_minor"] {
+        assert!(!without.contains(name), "{name}");
+        assert!(!prompt::runtime_outline_py().contains(name), "{name}");
+    }
+}
+
 #[test]
 fn python_prompts_speak_python_and_show_the_py_runtime() {
     use crate::skeleton::{self, Filled};

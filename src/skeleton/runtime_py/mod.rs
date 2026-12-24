@@ -23,6 +23,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::io::{Read, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use indexmap::IndexMap;
 
@@ -367,15 +368,33 @@ pub fn float_repr(x: f64) -> String {
     format!("{sign}{body}")
 }
 
-/// The shortest round-trip digits of a positive finite `x` and the decimal
-/// exponent of the first digit.
+/// The shortest digits that read back as a positive finite `x` and the
+/// decimal exponent of the first one. When two such forms are equally near,
+/// CPython takes the even last digit and Rust the larger one:
+/// 992800745259014.25 ends in `.2`, not `.3` (issue #196).
 fn shortest_digits(x: f64) -> (String, i32) {
-    let scientific = format!("{x:e}");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("`{:e}` always writes an exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    (digits, exponent.parse().expect("a decimal exponent"))
+    let parts = |scientific: String| {
+        let (mantissa, exponent) = scientific
+            .split_once('e')
+            .expect("`{:e}` always writes an exponent");
+        let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+        (digits, exponent.parse::<i32>().expect("a decimal exponent"))
+    };
+    let near = parts(format!("{x:e}"));
+    // A double with p binary places has exactly p decimals, the last one a
+    // 5. So it lies halfway when p is one more than the decimals of `near`.
+    let places = near.0.len() as i32 - near.1;
+    if (1..64).contains(&places) && (x * (1_u64 << places) as f64) % 2.0 == 1.0 {
+        let (mut digits, exponent) = parts(format!("{x:.*e}", near.0.len()));
+        digits.pop();
+        // Below a power of two the smaller form can read back as another
+        // number (2^-24).
+        let written = format!("{digits}e{}", exponent + 1 - digits.len() as i32);
+        if digits.ends_with(['0', '2', '4', '6', '8']) && written.parse() == Ok(x) {
+            return (digits, exponent);
+        }
+    }
+    near
 }
 
 /// `a / b` for floats.
@@ -463,6 +482,50 @@ pub fn round(x: f64, ndigits: u32) -> f64 {
     let y: f64 = text.parse().expect("a formatted float reads back");
     // `round(-0.001, 2)` is `-0.0`.
     if y == 0.0 { 0.0_f64.copysign(x) } else { y }
+}
+
+/// The minor version of the Python 3 the original ran with. Only what
+/// `sum` does with ints among floats depends on it.
+static PYTHON_MINOR: AtomicU32 = AtomicU32::new(14);
+
+/// Says the original ran with Python 3.`minor`. `main` calls it first when
+/// the program adds floats with `sum` and `minor` is below 14.
+pub fn set_python_minor(minor: u32) {
+    PYTHON_MINOR.store(minor, AtomicOrdering::Relaxed);
+}
+
+/// `sum(items, start)`, with `start` 0 when the original gives none. ints
+/// add up exactly until the first float; from there CPython keeps the part
+/// each addition rounds away and adds it at the end (Neumaier's sum, since
+/// 3.12), so `sum([0.1, 0.2, 0.3])` is `0.6` where `0.1 + 0.2 + 0.3` is
+/// `0.6000000000000001`. No items give `start` itself: the int `0`.
+pub fn sum<T: Into<Num>>(items: impl IntoIterator<Item = T>, start: impl Into<Num>) -> Num {
+    // 3.12 and 3.13 add an int to a float sum without keeping that part.
+    let keeps_ints = PYTHON_MINOR.load(AtomicOrdering::Relaxed) >= 14;
+    let mut total = start.into();
+    let mut low = 0.0;
+    for item in items {
+        let item = item.into();
+        if let Num::Float(high) = total {
+            let x = item.as_f64();
+            let sum = high + x;
+            if keeps_ints || !item.is_int() {
+                low += if high.abs() >= x.abs() {
+                    (high - sum) + x
+                } else {
+                    (x - sum) + high
+                };
+            }
+            total = Num::Float(sum);
+        } else {
+            total += item;
+        }
+    }
+    match total {
+        // An infinite or NaN sum stays what it is.
+        Num::Float(high) if low != 0.0 && low.is_finite() => Num::Float(high + low),
+        _ => total,
+    }
 }
 
 /// `round(x)` for a float: the nearest int, halves to even.
@@ -2533,7 +2596,8 @@ impl TextIO {
         self.inner.borrow().name.clone()
     }
 
-    fn load(&self) -> Result<(), PyErr> {
+    /// Reads the whole file or standard input, once.
+    fn read_source(&self) -> Result<(), PyErr> {
         let mut s = self.inner.borrow_mut();
         if s.text.is_some() {
             return Ok(());
@@ -2563,7 +2627,7 @@ impl TextIO {
 
     /// `f.read()`: the rest of the stream.
     pub fn read(&self) -> Result<String, PyErr> {
-        self.load()?;
+        self.read_source()?;
         let mut s = self.inner.borrow_mut();
         let at = s.at;
         let text = s.text.as_ref().expect("loaded");
@@ -2575,7 +2639,7 @@ impl TextIO {
     /// `f.readline()`: the next line with its line break, `""` at the end.
     /// With `newline=""`, `\r`, `\n` and `\r\n` all end a line.
     pub fn readline(&self) -> Result<String, PyErr> {
-        self.load()?;
+        self.read_source()?;
         let mut s = self.inner.borrow_mut();
         let text = s.text.as_ref().expect("loaded");
         let mut end = s.at;

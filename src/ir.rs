@@ -59,6 +59,15 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// Python: the calls of the built-in `sum` whose items are not known
+    /// to be all ints. CPython adds floats there with a correction, which
+    /// only `py::sum` does (issue #188).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_sums: Vec<SourceLine>,
+    /// Python: the version that ran the sample's cases (`3.12.3`), set by
+    /// `convert`. The frontend may run with another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<String>,
 }
 
 /// A line of a source file.
@@ -199,7 +208,8 @@ impl Item {
 pub struct EnumDecl {
     pub name: String,
     pub exported: bool,
-    /// `Enum`, `IntEnum` or `StrEnum`.
+    /// `Enum`, `IntEnum` or `StrEnum`; for C `int`, or `flags` when the
+    /// program combines the values as bits (`READ | WRITE`).
     pub base: String,
     /// Members in source order.
     pub members: Vec<EnumMember>,
@@ -516,11 +526,15 @@ pub struct Const {
     pub ty: Type,
     /// The value when the initializer is a plain literal (string, number,
     /// boolean, or a template without substitutions), in its evaluated form.
+    /// C: also a table of string literals, an array with an entry for each
+    /// element: the text, or `null` for `NULL` (issue #160).
     pub literal: Option<serde_json::Value>,
     /// Some code changes the value in place (assigns into it, calls a
     /// changing method on it, or passes it where a function changes its
     /// parameter), also through another name that refers into it. Such a
-    /// constant is shared state in Rust (`docs/convert.md`).
+    /// constant is shared state in Rust (`docs/convert.md`). C: a variable
+    /// not declared `const`, unless it is a table of string literals the
+    /// program only reads.
     #[serde(default)]
     pub mutated: bool,
     pub snippet: Snippet,
@@ -747,6 +761,31 @@ pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
 /// MULTILINE, a pattern Python refuses. `convert` stops before any model
 /// call.
 pub const REGEX_OUTSIDE_V1: &str = "regular expression outside the v1 range";
+
+/// The start of the `construct` of an [`Unsupported`] entry for a Python
+/// string constant that holds a surrogate code point (`unpaired surrogate
+/// in a string (..)`, `"\ud800"`, issue #135), and for a source file whose
+/// name is not UTF-8 (`unpaired surrogate in a file name (..)`; the file is
+/// not read). No Rust `String` holds the value and no JSON text its escape,
+/// so the frontend leaves it out and `convert` stops, with
+/// `--skeleton-only` too: the skeleton would lack the value.
+pub const UNPAIRED_SURROGATE: &str = "unpaired surrogate";
+
+/// The start of the `construct` of an [`Unsupported`] entry for a Python
+/// class attribute stored or deleted outside its class body (`class
+/// attribute set outside its class body (..)`, `class attribute set through
+/// type(..) or __class__ (..)`): the rules write class attributes as
+/// constants, so the converted program would keep the first value, and
+/// `convert` stops before any model call (issue #120).
+pub const CLASS_ATTRIBUTE_SET: &str = "class attribute set";
+
+/// The same for a Python project module used as a value (`m = consts`,
+/// `f(app.consts)`): `m.MODE = 5` then changes a module constant where the
+/// frontend cannot see it, and the rules still write `pub const MODE`.
+pub const MODULE_USED_AS_VALUE: &str = "project module used as a value";
+
+/// The same for Python's `globals()["MODE"] = 5`.
+pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
 
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data

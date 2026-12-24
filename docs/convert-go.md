@@ -142,7 +142,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 변환된 크레이트에 `src/go.rs`와 `src/go/*.rs`로 들어갑니다. 허용 크레이트만 쓰고 `unsafe`가 없습니다. 크레이트가 edition 2021이므로 let chain을 쓰지 않습니다.
 
 - `fmt`: `go::printf!`, `go::sprintf!`, `go::fprintf!`, `go::println!`, `go::errorf!`. 인자는 `go::v(&x)`로 넘깁니다. 동사, 플래그, 폭, 정밀도, `%v`/`%+v`/`%#v`/`%T`/`%q`/`%x`, 잘못된 동사(`%!d(string=x)`), 인자 부족과 남음을 Go와 같게 찍습니다. map은 키 순서로 찍습니다.
-- `strconv`: `Itoa`, `Atoi`, `ParseInt`/`ParseUint`/`ParseFloat`/`ParseBool`(Go의 `NumError` 문구), `FormatInt`, `FormatFloat`(최단 표현 포함), `Quote`, `QuoteRune`, `Unquote`, `AppendInt` 등
+- `strconv`: `Itoa`, `Atoi`, `ParseInt`/`ParseUint`/`ParseFloat`/`ParseBool`(Go의 `NumError` 문구), `FormatInt`, `FormatFloat`(최단 표현 포함. 최단 표현 둘이 똑같이 가까우면 끝자리가 짝수인 쪽, issue #196), `Quote`, `QuoteRune`, `Unquote`, `AppendInt` 등
 - `strings`, `unicode`, `unicode/utf8`: Unicode 17.0.0 표(`tables.rs`, `gen_tables.go`로 Go 1.27.5에서 생성)
 - `bufio`: `Scanner`(Go의 버퍼 성장, `ErrTooLong`, 마지막 줄 처리), `Reader`, `Writer`. `Writer`는 drop하거나 exit해도 flush하지 않습니다(Go와 같습니다).
 - `os`: `Args`, `Exit`, `Getenv`, `ReadFile`, `Open`, `Stdin`/`Stdout`/`Stderr`(버퍼링 없음)와 `rt_` 쓰기 함수. 오류 문구는 Go의 `PathError`(`open x: no such file or directory`)와 같습니다.
