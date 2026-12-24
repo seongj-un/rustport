@@ -345,6 +345,15 @@ def short(value, limit=300):
     return text if len(text) <= limit else text[:limit] + "..."
 
 
+def keep(shown, call):
+    """Adds `call` to the calls a report shows of one kind: the first
+    SHOWN, each once. A program that makes one call again and again would
+    fill every place with it, and a later call that goes wrong another
+    way would not be shown."""
+    if len(shown) < SHOWN and call not in shown:
+        shown.append(call)
+
+
 def timed(function, calls, keywords, seconds):
     """Seconds per call of `function` over `calls`, repeated for about
     `seconds` (at least once)."""
@@ -432,9 +441,8 @@ def main(argv):
             # as it was (compare counts it as a failure).
             if entry.get("mutated"):
                 report["args_changed"] += 1
-                if len(report["args_changed_shown"]) < SHOWN:
-                    report["args_changed_shown"].append({"args": short(entry["args"]),
-                                                         "changed": entry["mutated"]})
+                keep(report["args_changed_shown"], {"args": short(entry["args"]),
+                                                    "changed": entry["mutated"]})
             expected = ({"result": canonical(entry["result"])} if "result" in entry
                         else {"raised": entry["raised"]})
             args = [decode(a) for a in entry["args"]]
@@ -457,9 +465,8 @@ def main(argv):
             else:
                 report["different"] += 1
                 report["compared"] += 1
-                if len(report["shown"]) < SHOWN:
-                    report["shown"].append({"args": short(entry["args"]), "expected": short(expected),
-                                            "linked": short(got)})
+                keep(report["shown"], {"args": short(entry["args"]), "expected": short(expected),
+                                       "linked": short(got)})
                 continue
             # The core alone, judged against the recorded outcome (a value
             # too: a core that answers otherwise on a second call is caught
@@ -469,9 +476,8 @@ def main(argv):
             core = rust_outcome(rust, [decode(a) for a in entry["args"]])
             if core.get("fallback") == "int-range":
                 report["core_int_range"] += 1
-                if len(report["core_int_range_shown"]) < SHOWN:
-                    report["core_int_range_shown"].append({"args": short(entry["args"]),
-                                                           "expected": short(expected)})
+                keep(report["core_int_range_shown"], {"args": short(entry["args"]),
+                                                      "expected": short(expected)})
             kinds = sorted(set(judged.get(key, {})) | {k for k in [core_failure(core, expected, entry)] if k})
             # The call says something of the core: it returned a value
             # (the one just judged) or it failed. One that only went back
@@ -483,9 +489,8 @@ def main(argv):
                 report["core_failed"] += 1
                 for kind in kinds:
                     report["core_failed_kinds"][kind] = report["core_failed_kinds"].get(kind, 0) + 1
-                if len(report["core_failed_shown"]) < SHOWN:
-                    report["core_failed_shown"].append({"args": short(entry["args"]), "expected": short(expected),
-                                                        "rust": short(core), "kinds": kinds})
+                keep(report["core_failed_shown"], {"args": short(entry["args"]), "expected": short(expected),
+                                                   "rust": short(core), "kinds": kinds})
         if usable and seconds > 0:
             original_s, original_rounds = timed(original, usable, keywords, seconds)
             linked_s, linked_rounds = timed(linked, usable, keywords, seconds)

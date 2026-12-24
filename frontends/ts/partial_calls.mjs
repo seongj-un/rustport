@@ -88,6 +88,16 @@ function shownOutcome(o) {
   return o.value.length > 200 ? `${o.value.slice(0, 200)}...` : o.value;
 }
 
+/** Adds `call` to the calls a report shows of one kind: the first SHOWN,
+ * each once. A program that makes one call again and again would fill
+ * every place with it, and a later call that goes wrong another way would
+ * not be shown. */
+function keep(shown, call) {
+  if (shown.length >= SHOWN) return;
+  const text = JSONStringify(call);
+  if (!shown.some((kept) => JSONStringify(kept) === text)) shown.push(call);
+}
+
 /** Sum of a judge table's counts for `key`. */
 function counts(table, key) {
   return { ...(table[key] ?? {}) };
@@ -208,7 +218,7 @@ for (const [id, { found, core }] of Object.entries(reached)) {
     }
     if (call.mutated) {
       stats.args_changed += 1;
-      if (stats.args_changed_shown.length < SHOWN) stats.args_changed_shown.push({ changed: call.mutated });
+      keep(stats.args_changed_shown, { changed: call.mutated });
     }
     const recorded = call.raised ? { raised: call.raised } : { value: canonical(call.result) };
     const answered = asOriginal(() => outcome(found.original, call.args.map(decode)));
@@ -229,9 +239,7 @@ for (const [id, { found, core }] of Object.entries(reached)) {
       stats.same += 1;
     } else {
       stats.different += 1;
-      if (stats.shown.length < SHOWN) {
-        stats.shown.push({ args: call.args.map((a) => canonical(a)).join(", ").slice(0, 300), expected: shownOutcome(recorded), got: shownOutcome(got) });
-      }
+      keep(stats.shown, { args: call.args.map((a) => canonical(a)).join(", ").slice(0, 300), expected: shownOutcome(recorded), got: shownOutcome(got) });
     }
     let kind = Object.keys(judged)[0];
     let answer;
@@ -248,9 +256,7 @@ for (const [id, { found, core }] of Object.entries(reached)) {
     if (kind !== undefined) {
       stats.core_failed += 1;
       stats.core_failed_kinds[kind] = (stats.core_failed_kinds[kind] ?? 0) + 1;
-      if (stats.core_failed_shown.length < SHOWN) {
-        stats.core_failed_shown.push({ kind, args: call.args.map((a) => canonical(a)).join(", ").slice(0, 300), expected: shownOutcome(recorded) });
-      }
+      keep(stats.core_failed_shown, { kind, args: call.args.map((a) => canonical(a)).join(", ").slice(0, 300), expected: shownOutcome(recorded) });
     }
     if (!call.mutated) benchArgs.push(call.args.map(decode));
   }

@@ -53,7 +53,7 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
                             Python, C를 받습니다. --skeleton-only를 주면 뼈대만 쓰고,
                             주지 않으면 모델이 고른 함수의 본문을 채운 뒤
                             compare --partial과 같은 비교로 확인합니다(케이스가 있는
-                            샘플이어야 하고, 아직 Python 프로젝트만 됩니다).
+                            샘플이어야 합니다).
            격리를 쓸 수 없으면 변환하지 않습니다(--no-sandbox 없음).
   suggest  Rust로 옮길 만한 함수를 점수 순으로 추천하고, 나머지 함수는 빼는
            이유를 붙입니다(docs/partial.md). 샘플이면 케이스를 격리 안에서

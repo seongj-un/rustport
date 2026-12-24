@@ -135,21 +135,23 @@ pub fn convert_partial_with(
     let lang = crate::partial::ts::suggest::project_lang(&options.project, options.lang)?;
     let selected = read_selection(partial)?;
     if !options.skeleton_only {
-        if matches!(lang, Lang::Ts | Lang::C) {
-            return Err(Error::usage(
-                "--partial로 본문을 채우는 것은 아직 Python 프로젝트만 됩니다. TypeScript와 C는 --skeleton-only와 함께 쓰세요",
-            ));
-        }
         // Before anything is written: a fill needs cases to judge with.
         fill::precheck(options)?;
     }
     match lang {
-        Lang::Ts => return crate::partial::ts::convert::convert_partial(options, selected),
-        Lang::C => return crate::partial::c::convert::convert_partial(options, selected),
+        Lang::Ts => {
+            return crate::partial::ts::convert::convert_partial(options, selected, model);
+        }
+        Lang::C => return crate::partial::c::convert::convert_partial(options, selected, model),
         _ => {}
     }
     let isolation = convert::isolation()?;
-    let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;
+    let Planned {
+        plan,
+        core,
+        others,
+        classes,
+    } = plan_for(&options.project, options.lang, selected, false)?;
     let (selected, bundle) = (&plan.selected, &plan.bundle);
     if !options.skeleton_only
         && let Some(dir) = &options.replay
@@ -219,6 +221,7 @@ pub fn convert_partial_with(
             runtime_outline: crate::fill::prompt::runtime_outline_py(&hints),
             boundary: fill::python::boundary(&plan.functions),
             extra: Vec::new(),
+            classes,
             speed: fill::SpeedRule::Faster,
             check_core: crate::partial::compare::check_core,
         },
@@ -226,12 +229,14 @@ pub fn convert_partial_with(
     )
 }
 
-/// What the rules make of a selection: the plan, the core skeleton and
-/// the bundle's functions beyond the selection.
+/// What the rules make of a selection: the plan, the core skeleton, the
+/// bundle's functions beyond the selection, and the exception classes the
+/// core holds whole, for a fill's prompts.
 pub struct Planned {
     pub plan: Plan,
     pub core: Skeleton,
     pub others: Vec<String>,
+    pub classes: Vec<fill::prompt::ClassSource>,
 }
 
 /// The rules' plan for `selected` in `project` (`convert --partial`
@@ -434,7 +439,13 @@ pub fn plan_for(
         functions,
         records: records.records.into_values().collect(),
     };
-    Ok(Planned { plan, core, others })
+    let classes = fill::prompt::exception_classes(&pruned, &core);
+    Ok(Planned {
+        plan,
+        core,
+        others,
+        classes,
+    })
 }
 
 /// Runs `partial_link.py` on the copy, confined, writing only there.

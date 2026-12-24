@@ -19,8 +19,8 @@ use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::partial::PLAN_FILE;
 use crate::partial::compare::{
-    BENCH_SECONDS, BindTemplate, Built, PartialCompareOptions, build_with, capture_with, report,
-    run_calls, run_linked,
+    BENCH_SECONDS, BindTemplate, Built, CheckFailure, PartialCompareOptions, build_with,
+    capture_with, check_messages, report, run_calls, run_linked,
 };
 use crate::partial::suggest::record_name;
 use crate::partial::ts::convert::plan_for;
@@ -45,7 +45,12 @@ pub fn build(
     check: bool,
 ) -> Result<Built, Error> {
     let plan = tsp::read_plan(partial)?;
-    let template = BindTemplate {
+    build_with(partial, &template(&plan), target_dir, isolation, check)
+}
+
+/// What the rules give the bind crate of a TypeScript plan.
+fn template(plan: &tsp::TsPlan) -> BindTemplate<'static> {
+    BindTemplate {
         files: bind::files(&plan.functions),
         env: &[],
         build_rs_sha256: Some(bind::BUILD_RS_SHA256),
@@ -53,8 +58,17 @@ pub fn build(
         records: &[],
         runtime: crate::crate_check::CoreRuntime::Js,
         library: "librustport_bind.so",
-    };
-    build_with(partial, &template, target_dir, isolation, check)
+    }
+}
+
+/// [`check_messages`] on a TypeScript partial folder.
+pub(crate) fn check_core(
+    partial: &Path,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+) -> Result<Option<CheckFailure>, Error> {
+    let plan = tsp::read_plan(partial)?;
+    check_messages(partial, &template(&plan), target_dir, isolation)
 }
 
 /// A copy of `src` in `parent`, linked by `json`.

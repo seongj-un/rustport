@@ -1,6 +1,6 @@
 # 부분 변환: TypeScript(5A-ts)
 
-[docs/partial.md](partial.md)의 부분 변환을 TypeScript 프로젝트에 씁니다. 후보 판정, `core` 크레이트, 계획, 판정 구조는 Python과 같고, 도구가 Node의 것으로 바뀝니다. `bind` 크레이트는 napi-rs 네이티브 애드온이고, 연결된 원본 복사본이 `require("./rustport.node")`로 그 애드온을 부릅니다. 모델은 부르지 않습니다(`--skeleton-only`).
+[docs/partial.md](partial.md)의 부분 변환을 TypeScript 프로젝트에 씁니다. 후보 판정, `core` 크레이트, 계획, 판정 구조는 Python과 같고, 도구가 Node의 것으로 바뀝니다. `bind` 크레이트는 napi-rs 네이티브 애드온이고, 연결된 원본 복사본이 `require("./rustport.node")`로 그 애드온을 부릅니다. 아래 절들은 뼈대만 쓰는 5A(`--skeleton-only`, 모델을 부르지 않음)이고, 모델이 core 본문을 채우는 5B는 끝의 "모델이 core를 채움(5B)"에 적습니다.
 
 ```sh
 target/debug/rustport suggest samples/ts/namematch
@@ -169,6 +169,47 @@ Python과 같은 판정입니다.
 - `reference-partial/`: `matchAll`, `rank`, `summarize`를 고르고(함께 옮길 함수 `distance`, `fold`, `similarity`), 손으로 쓴 core `matchcore.rs`를 둡니다.
 
 서버(2 vCPU, Node 26)에서 reference로 잰 값: 14/14 통과, 함수 대조 차이 0, core 실패 0, 되돌아간 호출 `exception 3`, 경계 1회 0.46µs. 벤치 케이스는 원본 423.9ms, 부분 변환 204.1ms입니다. 호출당 `matchAll` 2.8배, `rank` 2.3배 빨라졌습니다(실행마다 조금씩 다릅니다). `summarize`는 원본이 짧은 반복문(0.3µs)이라, 인자의 Match 객체 약 60개를 값 성질까지 확인하며 읽는 비용(약 100µs) 때문에 느려집니다. `suggest`도 이 함수를 6위로 둡니다. 샘플에 넣은 것은 Map, 객체, 선택 속성, `null` 경계를 실제로 지나게 하려는 것입니다. `suggest`의 상위 3개는 `matchAll`, `rank`, `distance`입니다.
+
+## 모델이 core를 채움(5B)
+
+`--skeleton-only`를 빼면 모델이 core 본문을 채웁니다. 순서, 답 검사, 수락 조건, 되먹임, 채우기 보고서, 녹화와 재생은 [docs/partial.md](partial.md)의 "모델이 core를 채움(5B)" 그대로이고, TypeScript에서 다른 것만 여기 적습니다.
+
+```sh
+target/debug/rustport convert samples/ts/namematch \
+    --partial matchcore.ts:matchAll,matchcore.ts:rank,matchcore.ts:distance \
+    --out /tmp/namematch-filled --record-llm /tmp/namematch-rec --target-dir target/partial-ts   # 실제 모델 호출(구독 한도 사용)
+```
+
+- 시스템 프롬프트의 주의점(`src/partial/fill/ts.rs`)은 다음과 같습니다.
+  - 경계: 인자가 시그니처가 선언한 그대로일 때만 호출이 core에 닿고, 나머지는 원본 함수가 답합니다.
+  - `number`는 항상 f64입니다. 경계에 정수 타입이 없고 -0, NaN, 무한대가 비트 그대로 넘어옵니다.
+  - 인자는 바꾸지 않고, 돌려주는 값은 새로 만듭니다(비교가 인자도 확인함).
+  - 수의 글자 표기(`js::number_to_string`, `js::to_fixed`), UTF-16 단위로 세는 문자열, 안정 정렬과 UTF-16 단위 문자열 비교, 넣은 순서를 지키는 Map·Set(`IndexMap`, `IndexSet`), 정규식의 차이
+  - 예외: throw할 수 있는 함수는 `Result<_, Exception>`이고, 원본이 throw하는 자리에서 이름과 메시지가 글자까지 같은 `Err`를 돌려줘야 합니다.
+- `js` 런타임의 이름은 전체 변환의 프롬프트가 쓰는 것 가운데 부분 변환 core가 쓸 수 있는 것만 주의점에 적습니다(출력, 파일, 프로세스는 뺌). 런타임 개요는 전체 변환이 같은 core에 보여 주는 `js` 개요 그대로입니다.
+- 경계 줄은 고른 함수마다 TypeScript 함수가 core의 어느 함수를 부르는지, 인자를 어떤 Rust 타입으로 어떻게 넘기는지(값, 참조, `.as_deref()`, `.as_ref()`), 무엇이 돌아오는지, `Err`가 TypeScript에서 throw되는지를 계획에서 읽어 적습니다.
+- core에 남는 클래스는 core에 남는 파일의 예외 클래스뿐입니다(TypeScript 부분 변환은 다른 클래스를 옮기지 않음). 그 생성자와 메서드를 물을 때 요청은 멤버 대신 클래스 전체를 보여 줍니다([docs/partial.md](partial.md)의 "프롬프트에 들어가는 것").
+- core를 빌드하기 전 검사는 `compare --partial`이 TypeScript core에 하는 검사와 같은 함수입니다(`partial::ts::compare`의 bind 템플릿).
+- 속도 기준은 Python과 같은 `faster`입니다.
+
+**시험**(`tests/partial_fill.rs`). `claude`는 실행하지 않습니다. 가짜 백엔드가 손으로 쓴 답(`tests/fixtures/partial-fill/namematch/matchcore.rs`. `matchcore.ts`만 보고 쓴 것)을 돌려주고, 샘플은 `reference-partial/` 없이 복사해 씁니다. 고른 함수는 `matchAll`, `rank`, `distance`로 고정합니다(함께 옮기는 함수 `fold`, `similarity`).
+
+- 수락과 재생: 요청 한 번으로 14/14, 다섯 조건을 채웁니다. `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청과 녹화 파일에 표식, 두 폴더의 이름, 이 머신의 경로가 없는지 봅니다. 요청에는 묶음의 다섯 함수만 있고 `summarize`는 없습니다. 그 녹화를 참조 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다.
+- 예외 클래스가 있는 파일: 시험이 `matchcore.ts` 사본의 끝에 어느 함수도 쓰지 않는 예외 클래스(`EmptyQuery extends Error`) 하나를 더합니다. 요청에는 그 클래스가 통째로 한 번 들어가고(생성자만 따로 들어가지 않음), 생성자를 다른 다섯 함수와 함께 묻습니다. 손으로 쓴 생성자를 더한 답으로 14/14 수락합니다.
+- 두 파일에 걸친 선택: 이 시험만 `matchAll`, `rank`와 `minihttp.ts`의 `text`를 고릅니다(이 글을 쓸 때 `suggest`가 namematch에서 앞세운 세 함수입니다. 시험은 선택을 적어 주고 `suggest`를 부르지 않습니다). 손으로 쓴 답이 하나 더 있습니다(`tests/fixtures/partial-fill/namematch/minihttp.rs`. `minihttp.ts`만 보고 쓴 것).
+  - 모듈마다 요청이 하나씩 나갑니다. 두 번째 요청은 `minihttp.ts`에서 `HttpError` 클래스 전체와 `text`만 보여 주고, `text`가 쓰지 않아도 뼈대가 남긴 그 생성자를 `text`와 함께 묻습니다. 라우터(`Router`)와 다른 파일의 함수는 그 요청에 없습니다.
+  - `text`가 돌려주는 객체에는 Rust 예약어와 이름이 같은 필드가 있습니다(`type`, core에서는 `r#type`).
+  - 답 두 개로 14/14 수락하고, 답 두 개가 든 녹화를 같은 방식으로 재생합니다.
+- 되먹임: 틀린 `distance`(바꾸기 비용을 2로 셈)를 먼저 주면 다음 요청에 차이 난 호출의 인자, 원본의 결과(`expected`), 연결된 함수의 결과(`got`)가 들어가고 시간 값은 없습니다. 고친 답으로 수락합니다.
+- `sample.toml`이 없는 프로젝트와 다른 언어의 녹화는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
+
+손으로 쓴 답으로 잰 속도는 [docs/partial.md](partial.md)의 "속도"에 적은 이유로 합계와 벤치 케이스가 갈립니다. macOS의 Docker(2코어, Node 24)에서 위 수락 시험이 한 번 잰 값은 다음과 같습니다(실행마다 조금씩 다릅니다).
+
+- 14/14 통과, 되돌아간 호출 `exception 3`, 경계 1회 0.13µs
+- 벤치 케이스(`bench-generated`)는 원본 108.6ms, 부분 변환 72.8ms입니다. 호출당 `matchAll` 1.8배, `rank` 1.6배 빨라졌고 `distance`는 0.98배로 같은 수준입니다.
+- 나머지 케이스 13개는 실행 하나가 40ms쯤인 짧은 실행이고, 부분 변환 쪽이 케이스마다 1.7~5.6ms(평균 3.5ms) 더 걸렸습니다. 옵션 오류로 core를 부르기 전에 끝나는 `unknown-option`도 40.3ms에서 44.4ms로 4.1ms 더 걸렸습니다. core가 일하지 않는 실행에서도 같은 크기의 차이가 나므로 프로세스마다 드는 시간으로 봅니다(애드온을 읽어 들이는 시간으로 보이며, 그 안을 나눠 재지는 않았습니다).
+- 그래서 케이스 합계는 원본 646.9ms, 부분 변환 656.5ms로 `faster`를 채우지 못합니다(`speed.met`은 `false`, `speed.heaviest_case.met`은 `true`). 짧은 케이스가 많은 샘플에서는 `speed.heaviest_case`를 함께 봐야 합니다.
+- 두 파일에 걸친 선택(`matchAll`, `rank`, `text`)에서 `text`는 호출당 0.03배였습니다(원본 0.015~0.016µs, 부분 변환 0.48~0.52µs. 같은 환경에서 두 번 잰 값). 객체 하나를 만들어 돌려주는 한 줄짜리 함수라, 경계를 넘는 비용이 함수가 하는 일보다 큽니다. `suggest`는 이 함수를 세 번째로 추천했으므로, 추천을 그대로 고른 뒤에는 `speed.functions`의 함수별 값을 함께 봐야 합니다. 이 선택에서도 `matchAll`은 1.9배, `rank`는 1.7배였고, 케이스 합계는 `faster`를 채우지 못했으며 벤치 케이스는 채웠습니다.
 
 ## 시간 상한 시험
 

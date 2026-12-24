@@ -175,6 +175,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         // C's file functions take no permission records: no caps.
         mode_caps: super::ModeCaps::default(),
         mode_caps_widened: Vec::new(),
+        json_reads: Default::default(),
         model_types: Vec::new(),
         classes: Default::default(),
         recursion_limit: String::new(),

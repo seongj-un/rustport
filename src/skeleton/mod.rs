@@ -28,7 +28,9 @@ use crate::text::escape_controls;
 
 mod c_rules;
 mod go_rules;
+mod json_reads;
 mod mode_caps;
+pub use json_reads::JsonReads;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -317,6 +319,9 @@ pub struct Skeleton {
     /// package after its first (`RustModule::ts_file`), which one module
     /// holds. Empty for TypeScript and Python.
     pub includes: BTreeMap<String, Vec<String>>,
+    /// TypeScript: the object types a `JSON.parse` result becomes, so the
+    /// prompt names `js::json_as` or `js::json_as_declared` (issue #189).
+    pub json_reads: JsonReads,
     /// The caps on the permission bits of what the program makes, which
     /// `main` hands the runtime first (issue #71, [`mode_caps`]). Unused
     /// for C.
@@ -634,6 +639,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     Skeleton {
         package: package.to_string(),
         modules,
+        json_reads: builder.types.json.map(|j| j.reads).unwrap_or_default(),
         slots: builder.slots,
         notes: one_line_each(builder.notes),
         thrown,
