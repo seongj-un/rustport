@@ -54,8 +54,8 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
     seen.get(a).add(b);
     return true;
   };
-  const step = () => {
-    steps += 1;
+  const step = (count = 1) => {
+    steps += count;
     if (steps > MAX_STEPS) everyType = true;
     return !everyType;
   };
@@ -132,7 +132,7 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
       if (shown.has(next)) continue;
       shown.add(next);
       if (next.flags !== undefined && next.isTypeParameter?.()) everyType = true;
-      pending.push(...(becomes.get(next) ?? []));
+      for (const key of becomes.get(next) ?? []) pending.push(key);
     }
   }
 
@@ -173,22 +173,35 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
    * (`{ ...item, total: 1 }`), so what the value has there is not seen. */
   function flow(from, to, written = NOTHING) {
     if (from === to || (written === NOTHING && !firstTime(flowed, from, to))) return;
-    const choices = members(to).filter((choice) => pieces(choice).length > 0);
+    const choices = new Set(members(to).filter((choice) => pieces(choice).length > 0));
+    if (!step(choices.size)) return;
+    // The choices that hold a type, by its key: two unions of many types
+    // are not compared member by member.
+    const holding = new Map();
+    for (const choice of choices) {
+      for (const b of pieces(choice)) {
+        if (!holding.has(keyOf(b))) holding.set(keyOf(b), new Map());
+        const same = holding.get(keyOf(b));
+        if (!same.has(choice)) same.set(choice, []);
+        same.get(choice).push(b);
+      }
+    }
     for (const value of members(from)) {
-      if (choices.includes(value)) continue;
+      if (choices.has(value)) continue;
       for (const a of pieces(value)) {
+        if (!step()) return;
         if (isUntyped(a)) {
           // `rows.forEach(console.log)`: a callback of unknown type gets the
           // values.
-          for (const given of choices.flatMap(pieces).flatMap((b) => b.getCallSignatures())) {
+          for (const given of [...choices].flatMap(pieces).flatMap((b) => b.getCallSignatures())) {
             given.parameters.forEach((symbol) => show(typeOf(symbol)));
           }
           continue;
         }
-        const same = (choice) => pieces(choice).filter((b) => keyOf(b) === keyOf(a));
-        const fitting = choices.filter((choice) => same(choice).length > 0);
-        for (const choice of fitting.length > 0 ? fitting : choices) {
-          for (const b of fitting.length > 0 ? same(choice) : pieces(choice)) pair(a, b, written);
+        const fitting = holding.get(keyOf(a));
+        for (const choice of fitting?.keys() ?? choices) {
+          if (!step()) return;
+          for (const b of fitting?.get(choice) ?? pieces(choice)) pair(a, b, written);
           // A field only the new type declares shows what the value has
           // under that key.
           if (isRecord(a) && pieces(choice).some((b) => isRecord(b) && declaresMore(b, value, written))) list(a);
@@ -199,7 +212,7 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
   const members = (type) => (type.isUnion() ? type.types : [type]);
   const isRecord = (piece) => (piece.flags & TypeFlags.Object) !== 0 && !isLibrary(piece) && !isOpen(piece);
   const declaresMore = (type, than, written) => checker.getIndexInfosOfType(than).length === 0
-    && checker.getPropertiesOfType(type).some((p) => !written.has(p.name) && !checker.getPropertyOfType(than, p.name));
+    && checker.getPropertiesOfType(type).some((p) => step() && !written.has(p.name) && !checker.getPropertyOfType(than, p.name));
 
   let depth = 0;
   function pair(a, b, written) {
@@ -246,6 +259,7 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
     link(a, b);
     const indexes = checker.getIndexInfosOfType(b).map((info) => info.type);
     for (const property of checker.getPropertiesOfType(a)) {
+      if (!step()) return;
       const other = checker.getPropertyOfType(b, property.name);
       if (other === property || written.has(property.name)) continue;
       for (const wanted of other ? [typeOf(other)] : indexes) flow(typeOf(property), wanted);
@@ -578,7 +592,7 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
       seen.add(node);
       const from = origins(node);
       if (from === true) return true;
-      pending.push(...from);
+      for (const next of from) pending.push(next); // an array literal may hold more than a call takes
     }
     for (const node of seen) notRead.add(node);
     return false;

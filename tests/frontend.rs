@@ -417,6 +417,8 @@ declare const lines: string[];
     let array =
         "const p: unknown = JSON.parse(text); if (!Array.isArray(p)) throw new Error('no array');";
     let object = "const p: unknown = JSON.parse(text); if (typeof p !== 'object' || p === null) throw new Error('no object');";
+    // More items than a JavaScript call takes arguments.
+    let items = "1,".repeat(150_000);
     let cases: &[(&str, &str, String)] = &[
         ("array_cast", "Todo[]", format!("function f(): Todo[] {{ {array} return p as Todo[]; }}")),
         ("array_returned", "Todo[]", format!("function f(): Todo[] {{ {array} return p; }}")),
@@ -433,6 +435,7 @@ declare const lines: string[];
         ("parameter", "Todo[]", "function f(p: unknown[]): number { return (p as Todo[]).length; } console.log(f(JSON.parse(text)));".into()),
         ("result", "Todo[]", "function f(): unknown[] { return JSON.parse(text); } console.log((f() as Todo[]).length);".into()),
         ("field", "Todo[]", "class S { rows: unknown[] = []; load() { this.rows = JSON.parse(text); } get() { return this.rows as Todo[]; } } console.log(new S().get().length);".into()),
+        ("long_array", "Todo[]", format!("const all: unknown[] = [{items} JSON.parse(text)]; console.log((all as Todo[]).length);")),
         // The program made these values.
         ("own_array", "", "const all: any[] = [{ id: 1, title: text }]; console.log((all as Todo[]).length, JSON.parse(text));".into()),
         ("own_pushed", "", "const all: unknown[] = []; all.push({ id: 1, title: text }); console.log((all as Todo[]).length, JSON.parse(text));".into()),

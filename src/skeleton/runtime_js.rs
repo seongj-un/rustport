@@ -425,6 +425,7 @@ fn js_entries(
 pub fn json_as<T: serde::de::DeserializeOwned + serde::Serialize>(value: serde_json::Value) -> T {
     let (typed, difference) = json_typed(&value, false);
     if let Some(at) = difference {
+        let at = json_shown(&at);
         panic!(
             "a JSON value does not fit its declared type (outside rustport v1): ${at} would not be written back as it was read"
         );
@@ -441,6 +442,7 @@ pub fn json_as_declared<T: serde::de::DeserializeOwned + serde::Serialize>(
 ) -> T {
     let (typed, difference) = json_typed(&value, true);
     if let Some(at) = difference {
+        let at = json_shown(&at);
         panic!(
             "a JSON value does not fit its declared type (outside rustport v1): ${at} is not as the type declares it"
         );
@@ -464,11 +466,35 @@ fn json_typed<T: serde::de::DeserializeOwned + serde::Serialize>(
     declared_only: bool,
 ) -> (T, Option<String>) {
     let typed = T::deserialize(value).unwrap_or_else(|e| {
-        panic!("a JSON value does not fit its declared type (outside rustport v1): {e}")
+        let why = json_shown(&e.to_string());
+        panic!("a JSON value does not fit its declared type (outside rustport v1): {why}")
     });
     let back = serde_json::to_value(&typed).expect("the value converts to JSON");
     let difference = json_difference(value, &back, declared_only);
     (typed, difference)
+}
+
+/// Text with keys and values of the data in it, for a message: characters
+/// that control a terminal, end a line or turn its direction as visible
+/// escapes, and of more than 200 characters the first and the last 100.
+fn json_shown(text: &str) -> String {
+    const ENDS: usize = 100;
+    let count = text.chars().count();
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if count > 2 * ENDS && (ENDS..count - ENDS).contains(&i) {
+            if i == ENDS {
+                out.push_str(" ... ");
+            }
+        } else if c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Where `read` and `back` first differ as JSON text, as a path
@@ -1630,6 +1656,44 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// A key or a value of the data in the message does not reach the
+    /// terminal as it is, nor at any length.
+    #[test]
+    fn json_as_shows_keys_of_the_data_escaped_and_cut() {
+        let message = |shown: &str| {
+            format!("a JSON value does not fit its declared type (outside rustport v1): {shown}")
+        };
+        let differs = |at: &str| message(&format!("$.{at} would not be written back as it was read"));
+        let with_key = |key: &str| {
+            let text = format!(r#"{{"kind":"circle","r":2,"{key}":1}}"#);
+            read_as::<Shape>(&text)
+        };
+        assert_eq!(
+            with_key(r"\u001b[2J\n\u202ex\u2066\u2028"),
+            differs(r"\u{1b}[2J\n\u{202e}x\u{2066}\u{2028}")
+        );
+        assert_eq!(with_key("키 é `x`"), differs("키 é `x`"));
+        // The path is the key and the dot before it: 200 characters, 201.
+        let long = "가".repeat(199);
+        assert_eq!(with_key(&long), differs(&long));
+        let longer = "가".repeat(200);
+        let (start, end) = ("가".repeat(99), "가".repeat(100));
+        assert_eq!(with_key(&longer), differs(&format!("{start} ... {end}")));
+        assert_eq!(
+            read_with(json_as_declared::<Shape>, r#"{"kind":"\u001b[2J\u202e"}"#),
+            message(r"unknown variant `\u{1b}[2J\u{202e}`, expected `circle` or `dot`")
+        );
+        let kind = "k".repeat(300);
+        assert_eq!(
+            read_as::<Shape>(&format!(r#"{{"kind":"{kind}"}}"#)),
+            message(&format!(
+                "unknown variant `{} ... {}`, expected `circle` or `dot`",
+                "k".repeat(83),
+                "k".repeat(71)
+            ))
+        );
     }
 
     /// Issue #189: where only declared fields are read, other keys and the

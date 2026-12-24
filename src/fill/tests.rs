@@ -205,6 +205,27 @@ fn typescript_prompts_name_the_json_reader_only_where_json_gets_a_type() {
         ),
         "{both}"
     );
+    // A text type of the program neither ends the code it is in nor turns
+    // the line around.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ir = std::fs::read_to_string(path.join("tests/fixtures/ts/jsonreads/ir.json")).unwrap();
+    let mut program = crate::ir::Program::from_json(&ir).unwrap();
+    let text = crate::ir::Type::Literal {
+        value: serde_json::json!("a` b\n\u{202e}c"),
+    };
+    let ty = crate::ir::Type::Record {
+        key: Box::new(text),
+        value: Box::new(program.json_reads[0].ty.clone()),
+    };
+    program.json_reads[0].ty = ty;
+    program.json_reads[0].keys_unseen = true;
+    let s = skeleton::generate(&program, "jsonreads");
+    let slot = &s.slots[0];
+    let prompt = prompt::fill(&s, &Filled::default(), &slot.module, &sources, &[slot], &[]);
+    assert!(
+        prompt.contains(r#"`Record<"a\u{60} b\n\u{202e}c", "#),
+        "{prompt}"
+    );
     // `flow` calls `JSON.parse` and gives the result no type.
     for fixture in ["flow", "types"] {
         assert!(
