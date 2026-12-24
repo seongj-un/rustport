@@ -5272,24 +5272,411 @@ if __name__ == "__main__":
 /// change (in the function that makes it, in the class, or after the call
 /// that gives them), the copy would not show it, so each is marked as
 /// outside v1; where they do not, nothing is (issue #158).
-#[test]
-fn kept_functions_over_what_changes_are_refused() {
+/// The lines of `source` with a stored callback outside the v1 range, and
+/// those it marks with `# refused`.
+fn refused_lines(source: &str) -> (Vec<usize>, Vec<usize>) {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("main.py"), KEPT_OVER_CHANGES).unwrap();
+    fs::write(dir.path().join("main.py"), source).unwrap();
     let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
-    let found: Vec<usize> = program
+    let found = program
         .unsupported
         .iter()
         .filter(|u| u.construct.starts_with(CALLBACK_OUTSIDE_V1))
         .map(|u| u.line as usize)
         .collect();
-    let expected: Vec<usize> = (1..)
-        .zip(KEPT_OVER_CHANGES.lines())
+    let expected = (1..)
+        .zip(source.lines())
         .filter(|(_, line)| line.contains("# refused"))
         .map(|(n, _)| n)
         .collect();
+    (found, expected)
+}
+
+#[test]
+fn kept_functions_over_what_changes_are_refused() {
+    let (found, expected) = refused_lines(KEPT_OVER_CHANGES);
     assert_eq!(expected.len(), 12);
-    assert_eq!(found, expected, "{:#?}", program.unsupported);
+    assert_eq!(found, expected);
+}
+
+/// Functions seen to stay by other ways than a field or the result alone,
+/// and changes further down or in a function written further up.
+const SEEN_TO_STAY: &str = r#"from __future__ import annotations
+from functools import partial
+from typing import Callable
+
+Command = Callable[[], str]
+shown: list[Command] = []
+
+
+class Store:
+    def __init__(self) -> None:
+        self.items: list[str] = []
+        self.name = "s"
+
+
+def keep(store: Store) -> None:
+    shown.append(lambda: ",".join(store.items))
+
+
+class Shell:
+    def __init__(self, store: Store) -> None:
+        self.n = 0
+        self.title = ["t"]
+        self.title.append("u")
+        self.runs: dict[str, list[Command]] = {}
+        self.count: Callable[[int], None] = partial(self.add, 1)  # refused
+
+    def add(self, by: int, more: int = 0) -> None:
+        self.n += by + more
+
+    def all(self) -> dict[str, Command]:
+        return {"n": lambda: str(self.n)}  # refused
+
+    def table(self) -> list[Command]:
+        table = []
+        table.append(lambda: str(self.n))  # refused
+        return table
+
+    def each(self, names: list[str]) -> list[Command]:
+        return [lambda: str(self.n) for _ in names]  # refused
+
+    def late(self, name: str) -> None:
+        every = self.runs.setdefault(name, [])
+        every.append(lambda: str(self.n))  # refused
+
+    def own(self) -> None:
+        shown.append(lambda: "".join(self.title))
+
+
+def before(store: Store) -> Command:
+    store.items.append("x")
+    return lambda: ",".join(store.items)
+
+
+def after(store: Store) -> Command:
+    show = lambda: ",".join(store.items)  # refused
+    store.items.append("x")
+    return show
+
+
+def renamed(store: Store, other: Store) -> None:
+    store.name = other.name
+    keep(store)  # refused
+    store.items.append("y")
+
+
+def earlier() -> None:
+    store = Store()
+
+    def fill() -> None:
+        store.items.append("z")
+
+    keep(store)  # refused
+    fill()
+
+
+def main() -> None:
+    shell = Shell(Store())
+    shell.count(2)
+    shell.late("a")
+    shell.own()
+    print(shell.all()["n"](), shell.table()[0](), shell.each(["a"])[0](), shell.runs["a"][0]())
+    print(before(Store())(), after(Store())())
+    renamed(Store(), Store())
+    earlier()
+    print(";".join(f() for f in shown))
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+#[test]
+fn functions_seen_to_stay_are_refused_where_what_they_use_changes_later() {
+    let (found, expected) = refused_lines(SEEN_TO_STAY);
+    assert_eq!(expected.len(), 8);
+    assert_eq!(found, expected);
+}
+
+/// Functions over what changes that are called and done with, and properties
+/// with a setter, which are values.
+const ONLY_CALLED: &str = r##"from __future__ import annotations
+import heapq
+import itertools
+import re
+import sys
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Callable
+
+WORD = re.compile(r"[a-z]+")
+Visitor = Callable[["Tree", int], None]
+
+
+@dataclass
+class Tree:
+    value: int
+    children: list[Tree] = field(default_factory=list)
+
+
+class Meter:
+    def __init__(self) -> None:
+        self._celsius = 0.0
+        self.count = 0
+        self.items: list[str] = []
+        self.weights: dict[str, int] = {"b": 2}
+
+    @property
+    def celsius(self) -> float:
+        return self._celsius
+
+    @celsius.setter
+    def celsius(self, value: float) -> None:
+        self._celsius = value
+
+    def report(self) -> str:
+        return f"{self.celsius:.1f} C"
+
+    def shown(self) -> list[float]:
+        return [self.celsius, self.celsius]
+
+    def collect(self, root: Tree) -> None:
+        def visit(node: Tree, depth: int) -> None:
+            self.count += node.value
+        walk(root, visit)
+        walk(root, lambda node, depth: self.items.append(str(depth)))
+
+    def total(self) -> int:
+        return self.count
+
+    def size(self) -> int:
+        return len(self.items)
+
+    def rank(self, name: str) -> int:
+        return self.weights.get(name, 0)
+
+    def masked(self, m: re.Match[str]) -> str:
+        self.count += 1
+        return "*" * len(m.group(0))
+
+    def run(self, what: str) -> int:
+        table = {"total": self.total, "size": self.size}
+        return table[what]()
+
+    def menu(self, what: str) -> str:
+        table = {"add": lambda: self.items.append(what), "clear": lambda: self.items.clear()}
+        action = table.get(what)
+        if action is not None:
+            action()
+        for name, each in table.items():
+            if name == what:
+                each()
+        steps = []
+        steps.append(lambda: self.items.append("s"))
+        for step in steps:
+            step()
+        return ",".join(self.items)
+
+    def top(self, names: list[str]) -> list[str]:
+        return heapq.nlargest(1, names, key=self.rank) + [k for k, _ in itertools.groupby(names, key=self.rank)][:0]
+
+    def mask(self, text: str) -> str:
+        return WORD.sub(self.masked, text) + re.sub("[0-9]", self.masked, text)
+
+
+def walk(node: Tree, visit: Visitor, depth: int = 0) -> None:
+    visit(node, depth)
+    for child in node.children:
+        walk(child, visit, depth + 1)
+
+
+def prepared(rows: list[int]) -> Callable[[], int]:
+    rows.append(3)
+    return lambda: len(rows)
+
+
+def pick(rows: list[int], what: str) -> int:
+    table = {"push": lambda: rows.append(1), "drop": lambda: rows.clear()}
+    table[what]()
+    return len(rows)
+
+
+def main() -> None:
+    m = Meter()
+    m.celsius = 21.5
+    m.collect(Tree(1, [Tree(2)]))
+    print(m.report(), m.shown(), m.run("total"), m.run("size"), m.menu("add"))
+    print(m.top(["a", "b"]), m.mask("ab 12"), pick([1, 2], "push"), prepared([1])())
+    print(sorted(["b", "a"], key=partial(str.upper)), file=sys.stdout)
+
+
+if __name__ == "__main__":
+    main()
+"##;
+
+#[test]
+fn functions_that_are_only_called_stop_nothing() {
+    let (found, _) = refused_lines(ONLY_CALLED);
+    assert_eq!(found, Vec::<usize>::new());
+}
+
+#[test]
+fn functions_in_class_bodies_and_default_values_are_of_their_type() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from typing import Callable
+
+
+def add(a: int, b: int) -> int:
+    return a + b
+
+
+def divide(a: int, b: int) -> int:
+    if b == 0:
+        raise ValueError("zero")
+    return a // b
+
+
+def fail(why: str) -> None:
+    raise ValueError(why)
+
+
+def quiet(why: bytes) -> None:
+    pass
+
+
+class Calc:
+    OPS: dict[str, Callable[[int, int], int]] = {"+": add, "/": divide}
+
+    def go(self, op: str) -> int:
+        return self.OPS[op](1, 0)
+
+    def told(self, told: Callable[[str], None] = fail) -> None:
+        told("a")
+
+
+def run(told: Callable[[str], None] = fail) -> None:
+    told("b")
+
+
+def still(*, told: Callable[[bytes], None] = quiet) -> None:
+    told(b"c")
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let throws = |ty: &Type| matches!(ty, Type::Function { throws: true, .. });
+    let run = function(&program, "main.py", "run");
+    assert!(run.throws && throws(&run.params[0].ty));
+    let still = function(&program, "main.py", "still");
+    assert!(!still.throws && !throws(&still.params[0].ty));
+    let Some(Item::Class(calc)) = program.item("main.py", "Calc") else {
+        panic!("no Calc")
+    };
+    for method in &calc.methods {
+        assert!(method.function.throws, "{}", method.function.name);
+    }
+    assert_eq!(calc.methods.len(), 2);
+}
+
+#[test]
+fn the_reason_of_a_stored_callback_shows_an_argument_in_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!(
+        r#"shown = []
+every: dict[str, list[int]] = {{}}
+
+
+def keep(s: list[int]) -> None:
+    shown.append(lambda: len(s))
+
+
+def run() -> None:
+    keep(every["{}"])
+    every["b"].append(1)
+"#,
+        "long".repeat(20_000)
+    );
+    fs::write(dir.path().join("main.py"), source).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let reasons: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .filter(|c| c.starts_with(CALLBACK_OUTSIDE_V1))
+        .collect();
+    let shown = format!("every['{}", "long".repeat(30));
+    assert_eq!(
+        reasons,
+        [format!(
+            "{CALLBACK_OUTSIDE_V1} (a function that stays uses {}, which changes)",
+            &shown[..120]
+        )]
+    );
+}
+
+/// Every shape took minutes, or seconds in the square or cube of its size,
+/// when each name, loop or function was read again for every use.
+#[test]
+fn names_loops_and_callbacks_of_a_function_read_in_time() {
+    const KEEP: &str = "from typing import Callable\n\nkept = []\n\n\nclass Store:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n\n\ndef keep(s: Store) -> None:\n    kept.append(lambda: len(s.items))\n\n\n";
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    let shapes = [
+        (
+            "replace",
+            format!(
+                "def slug(line: str) -> str:\n    s = line.strip()\n{}    return s\n",
+                "    s = s.replace('a', '-')\n".repeat(26)
+            ),
+        ),
+        (
+            "members",
+            format!(
+                "def init(ctx):\n{}",
+                lines(500, &|i| format!("    ctx.a{i} = ctx.make({i})\n"))
+            ),
+        ),
+        (
+            "loop",
+            format!(
+                "{KEEP}def run() -> None:\n    for i in range(3):\n        t = Store()\n{}{}",
+                "        t.items.append(1)\n".repeat(200),
+                "        keep(t)\n".repeat(200)
+            ),
+        ),
+        (
+            "parameters",
+            format!(
+                "from typing import Callable\n\n\ndef run({}) -> int:\n    n = 0\n{}    return n\n",
+                lines(3_000, &|i| format!("f{i}: Callable[[int], int], ")),
+                lines(3_000, &|i| format!("    n += f{i}(1)\n"))
+            ),
+        ),
+        (
+            "variables",
+            format!(
+                "from typing import Callable\n\n\ndef run(g0: Callable[[int], int]) -> int:\n{}    return g3000(1)\n",
+                lines(3_000, &|i| format!("    g{} = g{i}\n", i + 1))
+            ),
+        ),
+        (
+            "tables",
+            format!(
+                "class A:\n    def go(self) -> None:\n        a = b = c = d = self.x\n{}",
+                "        a = b.p(c, d)\n        b = a.p(c, d)\n        c = a.p(b, d)\n        d = a.p(b, c)\n        a.x.append(1)\n".repeat(40)
+            ),
+        ),
+    ];
+    for (name, source) in shapes {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), source).unwrap();
+        let started = std::time::Instant::now();
+        extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let took = started.elapsed();
+        assert!(took.as_secs() < 10, "{name}: {took:?}");
+    }
 }
 
 /// `Callable[..., R]` is a function of any arguments, which has no Rust
