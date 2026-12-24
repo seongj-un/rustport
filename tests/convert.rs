@@ -1171,6 +1171,23 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
+    // Unions told apart by a boolean or a number, and type parameters that
+    // are keys (issue #162).
+    let code = fs::read_to_string(dir.path().join("literal-tags/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub enum Result2<T> {\n    True {\n        value: T,\n    },\n    False {\n        reason: String,\n    },\n}",
+        "    pub fn ok(&self) -> bool {\n",
+        "pub enum Reply {\n    V200 {\n        body: String,\n    },\n    V301 {\n        to: String,\n    },\n    V302 {\n        to: String,\n    },\n    V404,\n}",
+        "                object.serialize_entry(\"status\", &404.0)?;\n",
+        "pub struct Registry<K: Eq + std::hash::Hash> {\n    pub counts: IndexMap<K, f64>,\n    pub seen: IndexSet<K>,\n}",
+        "impl<K: Clone + Eq + std::hash::Hash + std::fmt::Debug> Registry<K> {\n",
+        "pub struct Shelf<K: Eq + std::hash::Hash, V> {\n",
+        "pub fn parse(text: &str) -> Result2<f64> {\n",
+        "pub fn describe(reply: &Reply) -> String {\n",
+        "pub fn put(shelf: &mut Shelf<String, f64>, key: &str, value: f64) -> f64 {\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Types that hold themselves (issue #154): a `Box` on the fields of the
     // circle and none on the holder outside it, an alias of itself as a
     // struct, and constructors that take what the fields hold.
