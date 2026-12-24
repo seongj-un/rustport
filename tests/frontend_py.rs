@@ -2467,6 +2467,73 @@ fn input_raises_and_its_lines_are_listed() {
     }
 }
 
+/// Issue #253: taking or finding an item that is not there raises, by the
+/// type of the receiver, and by either type where it is not known. `pop`
+/// counts as `d[k]` and `xs[i]` do, only where some handler names its error.
+#[test]
+fn a_missing_item_raises_by_the_type_of_the_receiver() {
+    let head = "import os\n\nBOOKS: list[str] = []\n\n\n";
+    let handler = |name: &str| {
+        format!(
+            "\n\ndef safe() -> None:\n    try:\n        print(1)\n    except {name}:\n        pass\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let either = ["KeyError", "ValueError"];
+    for (params, body, caught, want) in [
+        (
+            "xs: list[int]",
+            "xs.remove(1)",
+            "OSError",
+            &["ValueError"][..],
+        ),
+        ("xs: set[int]", "xs.remove(1)", "OSError", &["KeyError"]),
+        ("xs", "xs.remove(1)", "OSError", &either),
+        ("", "BOOKS.remove('a')", "OSError", &["ValueError"]),
+        // A type that is not one of these counts as an unknown one.
+        ("xs: list[int] | None", "xs.remove(1)", "OSError", &either),
+        (
+            "xs: list[int] | None",
+            "if xs is not None:\n        xs.remove(1)",
+            "OSError",
+            &either,
+        ),
+        ("s: str | None", "s.index('a')", "OSError", &["ValueError"]),
+        ("b: bytes", "b.index(b'a')", "OSError", &["ValueError"]),
+        ("xs: list[int]", "xs.index(1)", "OSError", &["ValueError"]),
+        ("s: str", "s.index('a', 1)", "OSError", &["ValueError"]),
+        ("s: str", "s.rindex('a')", "OSError", &["ValueError"]),
+        ("xs: list[int]", "xs.pop()", "IndexError", &["IndexError"]),
+        ("xs: list[int]", "xs.pop(0)", "LookupError", &["IndexError"]),
+        ("xs: set[int]", "xs.pop()", "KeyError", &["KeyError"]),
+        ("d: dict[str, int]", "d.pop('a')", "KeyError", &["KeyError"]),
+        ("it", "next(it)", "OSError", &["StopIteration"]),
+        // Nothing here can raise, or nothing names what it raises.
+        ("xs: list[int]", "xs.pop()", "KeyError", &[]),
+        ("d: dict[str, int]", "d.pop('a')", "IndexError", &[]),
+        ("d: dict[str, int]", "d.pop('a', 0)", "KeyError", &[]),
+        ("xs: set[int]", "xs.discard(1)", "KeyError", &[]),
+        ("s: str", "s.find('a')", "ValueError", &[]),
+        ("p: str", "os.remove(p)", "KeyError", &[]),
+        (
+            "xs: list[int]",
+            "try:\n        xs.remove(1)\n    except ValueError:\n        pass",
+            "OSError",
+            &[],
+        ),
+    ] {
+        let text = format!(
+            "{head}def f({params}) -> None:\n    {body}\n{}",
+            handler(caught)
+        );
+        fs::write(dir.path().join("main.py"), &text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap();
+        let f = function(&program, "main.py", "f");
+        assert_eq!(f.raises, want, "{text}");
+        assert_eq!(f.throws, !want.is_empty(), "{text}");
+    }
+}
+
 /// Issue #212 (`tests/fixtures/py-sums-later`): a list, set, dict or field
 /// that starts with ints may be given floats later (`totals = [0, 0]`,
 /// `totals[i] += price`), and only the ones that never are count as ints.

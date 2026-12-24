@@ -5180,6 +5180,33 @@ class Analyzer:
             return sorted(caught & {"IndexError"})
         return sorted(caught)
 
+    def item_errors(self, call):
+        """What `xs.remove(x)`, `xs.index(x)` and `xs.pop()` of a list, set,
+        dict or str can raise (issue #253). The first two always count: a
+        body without a `Result` would leave the missing value out without a
+        word. `pop` counts as `receiver[i]` does (`lookup_errors`)."""
+        func = call.func
+        if not isinstance(func, ast.Attribute) or self.scope.dotted(func):
+            return []
+        ty = self.type_of(func.value)
+        # Any other type is one this cannot read: `list[int] | None`, a deque,
+        # an alias, a class that inherits from list.
+        known = ("array", "tuple", "string", "set", "map", "counter", "default_dict")
+        kind = ty["kind"] if ty and ty["kind"] in known else None
+        given = len(call.args) + len(call.keywords)
+        if func.attr == "remove" and given == 1:
+            return {None: ["KeyError", "ValueError"], "array": ["ValueError"], "set": ["KeyError"]}.get(kind, [])
+        if func.attr in ("index", "rindex") and given:
+            return ["ValueError"] if kind in (None, "array", "tuple", "string") else []
+        if func.attr == "pop" and given < 2:
+            caught = self.program.caught_names() & LOOKUP_ERRORS
+            if kind == "set" or kind in ("map", "counter", "default_dict") and given:
+                return sorted(caught & {"KeyError"})
+            if kind == "array":
+                return sorted(caught & {"IndexError"})
+            return sorted(caught) if kind is None else []
+        return []
+
     @property
     def aliases_exc(self):
         return getattr(self, "_aliases_exc", {})
@@ -5253,6 +5280,9 @@ class Analyzer:
             # missing, which the model could not add.
             for key in self.methods_named(func.attr):
                 unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+        raised = self.item_errors(node)
+        if raised:
+            unit.sites.append((raised, f".{func.attr}() raises {', '.join(raised)} (line {line})", handlers))
         raised = self.std_call(node)
         if raised:
             label = ast.unparse(func)
