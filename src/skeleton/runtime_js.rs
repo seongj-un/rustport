@@ -1665,7 +1665,8 @@ mod tests {
         let message = |shown: &str| {
             format!("a JSON value does not fit its declared type (outside rustport v1): {shown}")
         };
-        let differs = |at: &str| message(&format!("$.{at} would not be written back as it was read"));
+        let differs =
+            |at: &str| message(&format!("$.{at} would not be written back as it was read"));
         let with_key = |key: &str| {
             let text = format!(r#"{{"kind":"circle","r":2,"{key}":1}}"#);
             read_as::<Shape>(&text)
