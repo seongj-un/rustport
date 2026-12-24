@@ -70,6 +70,10 @@ pub struct Program {
     /// only `py::sum` does (issue #188).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float_sums: Vec<SourceLine>,
+    /// TypeScript: where the program changes what a function gave it, which
+    /// Rust gives as a copy (issue #156), sorted by file and line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_changes: Vec<CopyChange>,
     /// Python: the version that ran the sample's cases (`3.12.3`), set by
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +109,30 @@ pub struct RegexPattern {
     pub repeats: bool,
     /// The lines of the calls that use it.
     pub uses: Vec<u32>,
+}
+
+/// TypeScript: a change of what a function, a method or a getter gave
+/// (`Config.getInstance().set("fast")`, `bank.get("ann").deposit(5)`), which
+/// is still a top-level value or a part of its object there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyChange {
+    pub file: String,
+    pub line: u32,
+    /// The function, method or getter that gave the value.
+    pub from: String,
+    /// The module constants ([`Item::Const`]) it may be, or be a part of.
+    pub values: Vec<ConstRef>,
+    /// It is a part of the object that `from` was called on.
+    pub of_object: bool,
+}
+
+/// A constant of a module, by the name of its item (`Config.instance`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConstRef {
+    pub file: String,
+    pub name: String,
 }
 
 /// A line of a source file.

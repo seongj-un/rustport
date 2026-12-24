@@ -600,5 +600,14 @@
       "construct": "returned top-level value or field that the caller changes",
       "excerpt": "get(name: string): Item {"
     }
+  ],
+  "copy_changes": [
+    {
+      "file": "shop.ts",
+      "line": 42,
+      "from": "get",
+      "values": [],
+      "of_object": true
+    }
   ]
 }

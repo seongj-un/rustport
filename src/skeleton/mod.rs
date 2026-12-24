@@ -218,9 +218,10 @@ pub struct Slot {
     /// `py::re::search`/`py::re::match_` (issue #57, the frontend's
     /// `regex_helper_calls`).
     pub regex_helper: bool,
-    /// Python: what the prompt adds about this slot, a sentence each: the
+    /// What the prompt adds about this slot, a sentence each. Python: the
     /// patterns it uses that the rules wrote as statics of the module, and
-    /// the runtime's `os.makedirs` (issue #182).
+    /// the runtime's `os.makedirs` (issue #182). TypeScript: the changes it
+    /// makes to what a function gave it (issue #156).
     pub hints: Vec<String>,
 }
 
@@ -1069,8 +1070,56 @@ impl Gen<'_> {
         )
     }
 
+    /// What the prompt says where the code at `span` of `file` changes
+    /// what a function gave it, a copy in Rust (issue #156).
+    fn copy_hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+        // One sentence for all the changes of what one function gives.
+        let mut found: Vec<(&ir::CopyChange, Vec<String>)> = Vec::new();
+        for change in &self.program.copy_changes {
+            if change.file != file || !(span.line..=span.end_line).contains(&change.line) {
+                continue;
+            }
+            let line = change.line.to_string();
+            let same = found.iter_mut().find(|(first, _)| {
+                (&first.from, &first.values, first.of_object)
+                    == (&change.from, &change.values, change.of_object)
+            });
+            match same {
+                Some((_, lines)) if lines.contains(&line) => {}
+                Some((_, lines)) => lines.push(line),
+                None => found.push((change, vec![line])),
+            }
+        }
+        let sentence = |(change, lines): (&ir::CopyChange, Vec<String>)| {
+            let from = escape_controls(&change.from);
+            let mut places = Vec::new();
+            let mut ways = Vec::new();
+            for value in &change.values {
+                places.push(format!("`{}`", escape_controls(&value.name)));
+                let module = self.modules_by_file.get(&value.file);
+                ways.push(format!(
+                    "`crate::{}::{}.with_borrow_mut(|v| ...)`",
+                    module.map_or("", String::as_str),
+                    shared_state_name(&value.name)
+                ));
+            }
+            if change.of_object {
+                places.push(format!("the object `{from}` is asked of"));
+                ways.push("`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into());
+            }
+            format!(
+                "`{from}` gives a copy here ({} {}); in the original the change stays in {}. Change it in its place ({}), not in what `{from}` gives.",
+                if lines.len() == 1 { "line" } else { "lines" },
+                lines.join(", "),
+                places.join(" or "),
+                ways.join("; ")
+            )
+        };
+        found.into_iter().map(sentence).collect()
+    }
+
     /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses.
+    /// `file` makes or uses, and the copies it changes.
     fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
         let here = |line: &u32| (span.line..=span.end_line).contains(line);
         let calls: BTreeSet<&str> = self
@@ -1100,6 +1149,7 @@ impl Gen<'_> {
                 )
             })
             .chain(folders)
+            .chain(self.copy_hints(file, span))
             .collect()
     }
 
@@ -1667,7 +1717,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
-            hints: Vec::new(),
+            hints: self.hints(&module.file, &c.snippet.span),
         }
     }
 
