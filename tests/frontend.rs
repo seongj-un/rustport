@@ -1482,6 +1482,33 @@ export { existsSync };
     assert_eq!(returns, ["void", "never", "boolean"]);
 }
 
+/// Review of PR #251: a function that writes through a name of its own does
+/// so when it runs, so the constant made with it is computed at its place.
+#[test]
+fn a_constant_made_by_a_function_that_writes_is_computed_in_order() {
+    for (save, in_order) in [
+        ("const { stdout } = process; stdout.write(text);", true),
+        ("const out = process.stdout; out.write(text);", true),
+        ("const f = fs; f.appendFileSync(\"log\", text);", true),
+        ("process.stdout.write(text);", true),
+        ("const { argv } = process; argv.slice(2);", false),
+    ] {
+        let program = read_main(&format!(
+            "import fs from \"node:fs\";\nfunction save(text: string): number {{ {save} return text.length; }}\nconst size = save(\"abc\");\nconsole.log(size, size);\n"
+        ));
+        let sizes: Vec<bool> = constants(&program).iter().map(|c| c.3).collect();
+        assert_eq!(sizes, [in_order], "{save}");
+    }
+    let program = read_main(
+        "function save(text: string, out = process.stdout): number { out.write(text); return text.length; }
+const size = save(\"abc\");
+console.log(size, size);
+",
+    );
+    let sizes: Vec<bool> = constants(&program).iter().map(|c| c.3).collect();
+    assert_eq!(sizes, [true]);
+}
+
 /// Issue #159: declarations the project brings go before the frontend's:
 /// its own `process`, and `@types/node` where it is in the source folder.
 #[test]

@@ -1258,7 +1258,10 @@ function onlyGivesValue(call) {
   if ((call.arguments ?? []).some((a) => ts.isPropertyAccessExpression(a) && isGlobalName(a.expression, "console"))) return false;
   const made = checker.getResolvedSignature(call)?.declaration;
   if (made === undefined) return false;
-  if (isLibFile(made.getSourceFile()) || (isNodeFile(made.getSourceFile()) && made.name.text === "slice")) {
+  // Of what the runtime has of Node only `process.argv.slice(..)`, whatever
+  // name it is called through (`const { stdout } = process; stdout.write(..)`).
+  if (isNodeFile(made.getSourceFile())) return made.name.text === "slice";
+  if (isLibFile(made.getSourceFile())) {
     return !(ts.isPropertyAccessExpression(callee) && callee.name.text === "random" && isGlobalName(callee.expression, "Math"));
   }
   return callsLocalName(callee);
