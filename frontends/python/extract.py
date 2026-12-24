@@ -12,6 +12,7 @@ reported in `notes`. Constructs outside the v1 range are listed in
 """
 
 import ast
+import builtins
 import itertools
 import json
 import keyword
@@ -1039,6 +1040,99 @@ def folder_mode_of(call, name):
 
 COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
 
+# What decides that a module value is computed once, at its place (issue
+# #294): calls that read or write outside the program, or take the next
+# value of something. Every function of the standard library counts but
+# those of these modules, and in them only the names after them.
+TIMED_BUILTINS = {"input", "print", "open", "next", "exec", "eval", "__import__", "setattr", "delattr", "exit", "quit", "help", "breakpoint"}
+UNTIMED_MODULES = {
+    "__future__", "abc", "argparse", "bisect", "collections", "copy", "csv", "dataclasses", "datetime", "decimal", "enum",
+    "fractions", "functools", "heapq", "itertools", "json", "math", "operator", "pathlib", "re", "statistics", "string",
+    "textwrap", "types", "typing", "unicodedata",
+}
+UNTIMED_FUNCTIONS = {("os", "getenv"), ("os", "getcwd"), ("os", "fspath"), ("sys", "intern"), ("sys", "getsizeof")}
+# Values of these modules, whose methods only read them.
+UNTIMED_VALUES = {"sys.argv", "sys.version", "sys.platform", "sys.executable", "sys.path", "os.environ", "os.sep"}
+TIMED_NAMES = {
+    "load", "dump", "now", "today", "utcnow",
+    "read", "readline", "readlines", "write", "writelines", "close", "flush", "seek", "truncate", "writerow", "writerows",
+    "writeheader", "read_text", "read_bytes", "write_text", "write_bytes", "open", "exists", "is_file", "is_dir", "stat",
+    "iterdir", "glob", "rglob", "mkdir", "touch", "samefile", "isfile", "isdir", "islink", "lexists", "getsize", "getmtime",
+    "getctime", "getatime", "realpath", "parse_args", "parse_known_args", "print_help", "print_usage", "exit", "error",
+}
+
+
+# Methods of a text that give a text.
+TEXT_FROM_TEXT = {
+    "strip", "lstrip", "rstrip", "lower", "upper", "title", "capitalize", "casefold", "swapcase", "replace", "zfill",
+    "ljust", "rjust", "center", "expandtabs", "removeprefix", "removesuffix",
+}
+
+
+def names_in_order(node):
+    """(name, whether it is set) for the names of the module's code in the
+    order it runs, a branch after the other; None for one that is imported.
+    Those of the scopes inside are left out, but for what these read from
+    outside."""
+    todo = [node]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, tuple):
+            yield node
+        elif isinstance(node, ast.Name):
+            yield node.id, not isinstance(node.ctx, ast.Load)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *COMPREHENSIONS)):
+            every = list(ast.walk(node))
+            own = {n.id for n in every if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)} | {n.arg for n in every if isinstance(n, ast.arg)}
+            yield from ((n.id, False) for n in every if isinstance(n, ast.Name) and n.id not in own)
+            if hasattr(node, "name"):
+                yield node.name, True
+        else:
+            parts = [part for _, part in ast.iter_fields(node)]
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+                # The value before the target.
+                first = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
+                parts = [first, *(part for part in parts if part is not first)]
+            nodes = [child for part in parts for child in (part if isinstance(part, list) else [part]) if isinstance(child, ast.AST)]
+            if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                nodes.insert(0, (node.target.id, False))
+            elif isinstance(node, ast.alias):
+                nodes.append(((node.asname or node.name).split(".")[0], None))
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                nodes.insert(0, (node.name, True))
+            todo.extend(reversed(nodes))
+
+
+def run_at_definition(node):
+    """The code that a `def` or `class` statement runs itself: class
+    bodies, default values and decorators, not function bodies."""
+    todo = [node]
+    while todo:
+        node = todo.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            todo.extend([node.args, *getattr(node, "decorator_list", [])])
+        else:
+            todo.extend(ast.iter_child_nodes(node))
+
+
+class Timing:
+    """What the value of some code depends on besides its own text."""
+
+    def __init__(self):
+        # It reads or writes outside, or takes the next value of something.
+        self.timed = False
+        # The module values and attributes it reads.
+        self.reads = set()
+        self.attrs = set()
+        # The project functions it may call, and those it only names.
+        self.calls = set()
+        self.names = set()
+        # It calls a function that a variable holds.
+        self.given = False
+        # A call to the standard library in it can raise.
+        self.raises = False
+
 
 def enum_member(cls, name):
     """The name of the member that `name = value` in the body of the enum
@@ -1344,6 +1438,10 @@ class Program:
         self.units = {}
         # (file, name) -> const item, for the mutation pass.
         self.consts = {}
+        # file -> (node, const item or None) of the code that loading the
+        # module runs, and the units ModuleCode makes of it.
+        self.module_code = {}
+        self.module_units = []
         # file -> names another module rebinds through it (`consts.MODE =
         # 0o775` in main.py), from Extractor.outside_rebinds.
         self.rebound_outside = {}
@@ -2286,6 +2384,12 @@ class Program:
             return None
         return number
 
+    def field_names(self):
+        """The names of the fields of the project's classes."""
+        if "_field_names" not in self.__dict__:
+            self._field_names = {field["name"] for item in self.classes.values() for field in item.get("fields", [])}
+        return self._field_names
+
     def module_bindings(self, rel):
         """How many places bind each module global of `rel`, counted once
         per module: assignments, `for`/`with` targets, `except ... as`,
@@ -2757,6 +2861,12 @@ class Unit:
         self.consts_mutated = set()
         self.arg_uses = []
         self.raises = {}
+        # Of the code that runs with the unit, and of the lambdas and
+        # functions inside it, which may run later or never.
+        self.timing = Timing()
+        self.later = Timing()
+        # Of a module value: the project function whose result it is.
+        self.gives = None
 
 
 class Extractor:
@@ -2972,6 +3082,9 @@ class Extractor:
         if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
             body = body[1:]
         assigned = {}
+        # The code that loading the module runs, in order: each statement,
+        # and each value with its constant.
+        code = []
         for node in body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
@@ -2991,6 +3104,7 @@ class Extractor:
                 module["items"].append(self.alias_item(rel, node, name, node.value, types, lines, []))
             elif self.is_main_guard(node):
                 module["main_guard"] = snippet(rel, lines, node)
+                code.append((node, None))
                 if node.orelse:
                     program.mark_unsupported(rel, node.orelse[0], "else of the main guard")
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and self.const_target(node) and self.const_target(node) not in assigned:
@@ -2998,6 +3112,8 @@ class Extractor:
                 item = self.const_item(rel, node, name, scope, types, lines)
                 assigned[name] = item
                 module["items"].append(item)
+                if item["item"] == "const":
+                    code.append((node, item))
             else:
                 if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -3007,6 +3123,8 @@ class Extractor:
                         elif isinstance(t, ast.Tuple):
                             program.mark_unsupported(rel, node, "top-level destructuring")
                 module["statements"].append(snippet(rel, lines, node))
+                code.append((node, None))
+        program.module_code[rel] = code
         self.top_level_file_operations(rel, body, scope)
         program.check_regex_outside_units(rel, scope)
         # Issue #71: for the rules' cap on `rt_mkdir`, the whole module's
@@ -3731,7 +3849,9 @@ class Extractor:
             named = value.func.id
             if program.module_bindings(rel).get(named) or program.bound_here_at(rel, value.func, named):
                 return None
-            return {"len": "int", "int": "int", "float": "float", "str": "string"}.get(named)
+            return {"len": "int", "int": "int", "float": "float", "str": "string", "input": "string"}.get(named)
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr in TEXT_FROM_TEXT:
+            return "string" if self.simple_kind(rel, value.func.value, reads_own, own) == "string" else None
         if isinstance(value, ast.Name):
             inner = [each for each, _, _ in program.around(rel, value)][-1:]
             if inner and isinstance(inner[0], (ast.FunctionDef, ast.AsyncFunctionDef)) and not program.names_in(rel, inner[0])[0].get(value.id):
@@ -3756,7 +3876,8 @@ class Extractor:
                     changed.setdefault(node.id, []).append(node)
             for name, nodes in changed.items():
                 item = program.consts.get((rel, name))
-                if item is None or item["literal"] is None or item["ty"].get("kind") not in ("int", "float", "string", "boolean"):
+                if (item is None or item["literal"] is None and not item.get("in_order")
+                        or item["ty"].get("kind") not in ("int", "float", "string", "boolean")):
                     continue
                 own = item["ty"]["kind"]
                 for node in nodes:
@@ -4528,6 +4649,165 @@ class Extractor:
         for key, unit in self.program.units.items():
             if unit.node is not None:
                 Analyzer(self.program, scopes[unit.rel], unit).run()
+        for rel, code in self.program.module_code.items():
+            ModuleCode(self.program, scopes[rel], rel).run(code)
+
+    def mark_in_order(self):
+        """Issue #294: a value of a module that depends on when it is
+        computed is computed once, at its place among the statements, as
+        TypeScript's are (issue #155): it reads or writes outside the
+        program (`input()`, `open(p).read()`, a function that prints), it
+        reads a value that the program changes, or one computed so, or it
+        can raise. Any other gives the same value at every read."""
+        program = self.program
+        units = program.units
+        states = {field["name"] for item in program.classes.values() for field in item.get("fields", []) if field.get("mutated")}
+        firsts = {}
+        for unit in program.module_units:
+            item = program.consts.get((unit.rel, unit.qualname))
+            if item is not None and item["literal"] is None:
+                firsts[(unit.rel, unit.qualname)] = unit
+        # What makes a function timed, a value computed at its place, or a
+        # call of a function in a variable timed: who waits for which.
+        waiting = {}
+        found = []
+
+        def wait(who, timing):
+            if timing.timed or not timing.attrs.isdisjoint(states):
+                found.append(who)
+                return
+            for cause in [("value", key) for key in timing.reads] + [("function", key) for key in timing.calls] + [("given", None)] * timing.given:
+                waiting.setdefault(cause, []).append(who)
+
+        for key, unit in units.items():
+            wait(("function", key), unit.timing)
+        for key, unit in firsts.items():
+            wait(("value", key), unit.timing)
+            if self.can_raise(unit):
+                found.append(("value", key))
+        for unit in [*units.values(), *program.module_units]:
+            wait(("given", None), unit.later)
+            for key in unit.timing.names | unit.later.names:
+                waiting.setdefault(("function", key), []).append(("given", None))
+        found.extend(("value", key) for key, item in program.consts.items() if item["mutated"] and key not in firsts)
+        # A value that changes is one that others wait for; that alone does
+        # not say when its first value is computed.
+        for key in firsts:
+            if program.consts[key]["mutated"]:
+                found.extend(waiting.pop(("value", key), []))
+        done = set()
+        while found:
+            cause = found.pop()
+            if cause in done:
+                continue
+            done.add(cause)
+            found.extend(waiting.pop(cause, []))
+            if cause[0] == "value" and cause[1] in firsts:
+                program.consts[cause[1]]["in_order"] = True
+        for key, unit in firsts.items():
+            item = program.consts[key]
+            if item.get("in_order") and is_unknown(item["ty"]):
+                item["ty"] = self.type_in_order(unit) or item["ty"]
+        self.loosen_globals()
+
+    def keep_together(self, modules):
+        """The statements between two values that are computed at their
+        place are one Rust function. A name that a statement sets inside
+        (`while True: rounds = int(input()) ..`) is a local of that
+        function: a value that reads it, or that stands between it and a
+        statement that reads it, stays a statement (issue #294). One that
+        other functions read cannot, and stops the conversion."""
+        program = self.program
+        used = set()
+        for unit in program.units.values():
+            used |= unit.timing.reads | unit.later.reads | unit.consts_mutated
+        for unit in program.module_units:
+            reads = unit.timing.reads | unit.later.reads | unit.consts_mutated
+            used |= reads if self.is_main_guard(unit.node) else {key for key in reads if key[0] != unit.rel}
+        for module in modules:
+            rel = module["file"]
+            code = program.module_code[rel]
+            for each in module["imports"]:
+                used |= {(each["file"], name["name"]) for name in each["names"]}
+            # What a class body or a default value reads.
+            for node in program.trees[rel].body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    used |= {(rel, n.id) for n in run_at_definition(node) if isinstance(n, ast.Name)}
+            stay = set()
+            for at, name in sorted(self.cut_off(rel, code).items()):
+                node, item = code[at]
+                key = (rel, item["name"])
+                if key in used:
+                    program.mark_unsupported(rel, node, f"module value between a name set inside a statement and its use ({name})")
+                    continue
+                code[at] = (node, None)
+                stay.add(id(item))
+                module["statements"].append(item["snippet"])
+                del program.consts[key]
+            module["items"] = [item for item in module["items"] if id(item) not in stay]
+            module["statements"].sort(key=lambda s: (s["span"]["line"], s["span"]["column"]))
+
+    def cut_off(self, rel, code):
+        """The places in a module's `code` of the values that must stay
+        statements (`keep_together`), with a name that is the reason."""
+        consts = self.program.consts
+        # Where each name of a statement is set, and the values computed at
+        # their place so far that do not stay statements.
+        inside = {}
+        between = []
+        left = {}
+        # `try: import tomllib`: no local.
+        imported = set()
+        for at, (node, item) in enumerate(code):
+            if item is None and self.is_main_guard(node):
+                continue
+            own = set()
+            for name, stored in names_in_order(node.value if item is not None else node):
+                if stored is None:
+                    imported.add(name)
+                elif stored:
+                    own.add(name)
+                elif name in inside and name not in own:
+                    if item is not None:
+                        left.setdefault(at, name)
+                    while item is None and between and between[-1] > inside[name]:
+                        place = between.pop()
+                        left[place] = name
+                        inside[code[place][1]["name"]] = place
+            if item is None:
+                inside.update((name, at) for name in own - imported if (rel, name) not in consts)
+            elif at in left:
+                inside[item["name"]] = at
+            elif item.get("in_order"):
+                between.append(at)
+        return left
+
+    def type_in_order(self, unit):
+        """The type of a value computed at its place that has no hint:
+        plain numbers and texts (`int(input())`, `input().strip()`), and
+        what a project function returns by its hint. It has a place of its
+        own to keep it, so the rules can write that."""
+        rel, value = unit.rel, unit.node.value
+        callee = self.program.units.get(unit.gives)
+        if callee is not None and not callee.fn["generator"] and not callee.fn["is_async"]:
+            ty = callee.fn["returns"]
+            return ty if not is_unknown(ty) and ty.get("kind") not in ("void", "null", "function") else None
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr in ("split", "splitlines"):
+            return {"kind": "array", "element": {"kind": "string"}} if self.simple_kind(rel, value.func.value, lambda e: False, None) == "string" else None
+
+        def known(node):
+            return isinstance(node, ast.Name) and self.program.consts.get((rel, node.id), {}).get("ty", {}).get("kind") in ("int", "float", "string")
+
+        # The numbers and texts of other values (`width * height`).
+        kinds = {self.program.consts[(rel, n.id)]["ty"]["kind"] for n in ast.walk(value) if known(n)}
+        kind = self.simple_kind(rel, value, known, *kinds) if len(kinds) == 1 else self.simple_kind(rel, value, lambda e: False, None)
+        return {"kind": kind} if kind not in (None, "null") else None
+
+    def can_raise(self, unit):
+        """Whether computing a module value can end the program. A look-up
+        (`TABLE["a"]`) and a division are not counted."""
+        units = self.program.units
+        return unit.timing.raises or any(units[key].raises for key in unit.timing.calls if key in units)
 
     def fixpoints(self):
         program = self.program
@@ -4583,7 +4863,7 @@ class Extractor:
             if unit.raises:
                 unit.fn["raises"] = sorted(unit.raises)
                 unit.fn["throws_because"] = sorted(set(unit.raises.values()), key=lambda r: (int(r.rsplit("line ", 1)[-1].rstrip(")")), r))
-        for unit in units.values():
+        for unit in [*units.values(), *program.module_units]:
             for const in unit.consts_mutated:
                 if const in program.consts:
                     program.consts[const]["mutated"] = True
@@ -4660,6 +4940,11 @@ class Analyzer:
         # lambda parameter, a comprehension target): never the module's
         # path constants of the same name.
         self.scoped_out = set()
+        # The functions and lambdas inside that `unit.later` describes, and
+        # the nodes that a call names or is given.
+        self.inside = 0
+        self.called = set()
+        self.passed = set()
 
     def local_names(self, node):
         """Names the function binds itself (symtable), so a module constant
@@ -4739,6 +5024,11 @@ class Analyzer:
         if found and found[0] == "project" and found[2] is not None and (found[1], found[2]) in self.program.consts:
             return (found[1], found[2])
         return None
+
+    def stored_global(self, name):
+        const = self.constant(name)
+        if const:
+            self.unit.consts_mutated.add(const)
 
     def changed(self, v):
         if v is None or v[1]:
@@ -4895,9 +5185,82 @@ class Analyzer:
             names = parameter_names(node.args)
             self.path_locals.difference_update(names)
             self.scoped_out.update(names)
+            later = id(node) not in self.called | self.passed
+            self.inside += later
             for child in node.body if isinstance(node.body, list) else [node.body]:
                 self.visit(child, handlers)
+            self.inside -= later
         self.path_locals, self.scoped_out = saved
+
+    @property
+    def timing(self):
+        return self.unit.later if self.inside else self.unit.timing
+
+    def names_value(self, node):
+        """A name or attribute that is read: what it says about the time
+        (`Timing`)."""
+        timing = self.timing
+        found = self.scope.dotted(node)
+        if found == ("std", "sys", "stdin"):
+            timing.timed = True
+        if isinstance(node, ast.Attribute):
+            timing.attrs.add(node.attr)
+            const = found[1:] if found and found[0] == "project" else None
+        else:
+            const = None if node.id in self.locals or node.id in self.params else self.constant(node.id)
+        if const in self.program.consts:
+            timing.reads.add(const)
+        if id(node) in self.called:
+            return
+        # A function as a value: a call that is given it may run it.
+        callee = self.callee(ast.Call(func=node, args=[], keywords=[]))
+        if callee is not None:
+            (timing.calls if id(node) in self.passed else timing.names).add(callee)
+        elif self.is_timed_builtin(node, found):
+            (timing if id(node) in self.passed else self.unit.later).timed = True
+
+    def is_timed_builtin(self, node, found):
+        return (isinstance(node, ast.Name) and found == ("builtin", None, node.id) and node.id in TIMED_BUILTINS
+                and self.program.builtin_at(self.scope.rel, node, node.id))
+
+    def fails_by_argument(self, node, raised):
+        """Whether what a standard call is given decides if it raises: not
+        in `math.sqrt(2)`. An empty `next(..)` is left out like a look-up."""
+        raised = raised or isinstance(node.func, ast.Attribute) and RAISING_METHODS.get(node.func.attr)
+        if not raised or raised == ["StopIteration"]:
+            return False
+        read = [self.scope.dotted(n) for n in ast.walk(node) if isinstance(n, ast.Name) and n is not node.func]
+        return any(found[0] != "std" or found[1] in ("sys", "os") for found in read)
+
+    def note_time(self, node):
+        """What a call that goes to no project function this analysis can
+        name says about the time."""
+        timing = self.timing
+        func = node.func
+        found = self.scope.dotted(func)
+        if found and found[0] == "std":
+            module, name = found[1:]
+            if module in UNTIMED_VALUES:
+                timing.timed = timing.timed or name in MUTATING_METHODS
+            elif found[1:] not in UNTIMED_FUNCTIONS and (
+                    name in TIMED_NAMES or module != "os.path" and module.split(".")[0] not in UNTIMED_MODULES):
+                timing.timed = True
+        elif isinstance(func, ast.Name):
+            if self.is_timed_builtin(func, found):
+                # The first item of a sequence made in the call itself.
+                first = node.args[0] if func.id == "next" and node.args else None
+                fresh = isinstance(first, ast.GeneratorExp) or isinstance(first, ast.Call) and (
+                    self.scope.dotted(first.func) or ("",))[0] == "builtin"
+                timing.timed = timing.timed or not fresh
+            elif found[0] != "builtin" or func.id in self.locals or func.id in self.params or not hasattr(builtins, func.id):
+                timing.given = timing.given or found[1:] not in self.program.classes
+        elif isinstance(func, ast.Attribute):
+            if func.attr in TIMED_NAMES and self.class_of(func.value) is None:
+                timing.timed = True
+            elif func.attr in self.program.field_names():
+                timing.given = True
+        elif not isinstance(func, ast.Lambda):
+            timing.given = True
 
     def file_operation(self, node, func):
         """Marks a call that changes files in a way no runtime function
@@ -5099,6 +5462,16 @@ class Analyzer:
                 self.visit(stmt, handlers, caught_here)
             return
         line = getattr(node, "lineno", 0)
+        if isinstance(node, ast.Call):
+            self.called.add(id(node.func))
+            self.passed.update(id(a) for a in [*node.args, *(k.value for k in node.keywords)])
+        elif isinstance(node, ast.Attribute):
+            # The class of `Shop.count` is no function that is handed on.
+            self.called.add(id(node.value))
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            self.names_value(node)
+        elif isinstance(node, ast.Attribute):
+            self.timing.attrs.add(node.attr)
         if isinstance(node, ast.Raise):
             if node.exc is None:
                 for name in caught_here or ["Exception"]:
@@ -5117,9 +5490,7 @@ class Analyzer:
                 if isinstance(node, (ast.Assign, ast.AnnAssign)):
                     self.note_local(t, node.value, node.annotation if isinstance(node, ast.AnnAssign) else None)
                 if isinstance(t, ast.Name) and t.id not in self.locals:
-                    const = self.constant(t.id)
-                    if const:
-                        self.unit.consts_mutated.add(const)
+                    self.stored_global(t.id)
         if isinstance(node, ast.Delete):
             for t in node.targets:
                 self.changed_at(t)
@@ -5263,6 +5634,7 @@ class Analyzer:
         if callee is not None:
             name = callee[1].removesuffix(".__init__")
             unit.sites.append((callee, f"calls {name} (line {line})", handlers))
+            self.timing.calls.add(callee)
             if isinstance(func, ast.Attribute):
                 v = self.value(func.value)
                 if v is not None and not v[1]:
@@ -5310,15 +5682,62 @@ class Analyzer:
             # missing, which the model could not add.
             for key in self.methods_named(func.attr):
                 unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+                self.timing.calls.add(key)
+        self.note_time(node)
         raised = self.item_errors(node)
+        self.timing.raises |= bool(raised)
         if raised:
             unit.sites.append((raised, f".{func.attr}() raises {', '.join(raised)} (line {line})", handlers))
         raised = self.std_call(node)
+        self.timing.raises |= self.fails_by_argument(node, raised)
         if raised:
             label = ast.unparse(func)
             unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
         elif isinstance(func, ast.Attribute) and func.attr in RAISING_METHODS:
             unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
+
+
+class ModuleCode(Analyzer):
+    """What a module's own code changes (issue #294): its statements, the
+    body of the main guard and the first values of its constants, whose
+    names are all the module's."""
+
+    def __init__(self, program, scope, rel):
+        nothing = ast.parse("def nothing(): pass").body[0]
+        super().__init__(program, scope, Unit(rel, "", nothing, {"params": []}))
+
+    def local_names(self, node):
+        return set()
+
+    def file_operation(self, node, func):
+        """`Extractor.top_level_file_operations` reads these."""
+
+    def stored_global(self, name):
+        """`stored` finds these: a name imported from another module is
+        bound in this one only."""
+
+    def run(self, code):
+        rel = self.unit.rel
+        for node, item in code:
+            self.unit = Unit(rel, item["name"] if item is not None else "", node, {"params": []})
+            self.program.module_units.append(self.unit)
+            if item is not None:
+                self.visit(node.value, [])
+                self.unit.gives = self.callee(node.value) if isinstance(node.value, ast.Call) else None
+                continue
+            self.visit(node, [])
+            self.unit.consts_mutated.update((rel, name) for name in self.stored(node))
+
+    def stored(self, node):
+        """The names that a statement binds in the module: not those of the
+        functions, classes and comprehensions in it."""
+        todo = [node]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                yield node.id
+            elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *COMPREHENSIONS)):
+                todo.extend(ast.iter_child_nodes(node))
 
 
 # ---------------------------------------------------------------- observations
@@ -6259,6 +6678,8 @@ def main(argv):
         except (OSError, ValueError) as exc:
             fail(f"cannot read the observed types: {exc}")
         apply_observations(program, Observed(program, data), scopes, modules)
+    extractor.mark_in_order()
+    extractor.keep_together(modules)
     inputs = program.builtin_lines("input")
     # After the observations: they fill the types the hints leave open.
     float_sums = FloatSums(program, scopes, type_aliases(modules)).find()

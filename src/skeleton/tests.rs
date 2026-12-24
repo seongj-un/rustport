@@ -4745,6 +4745,85 @@ fn main_runs_statements_and_the_constants_between_them_in_source_order() {
     );
 }
 
+/// Issue #294: Python's `main` runs the constants computed at their place
+/// between the statements as well, in each module that the entry file
+/// loads, and the name of a slot for statements is no function's.
+#[test]
+fn a_python_main_runs_the_constants_between_the_statements() {
+    let string = || serde_json::json!({"kind": "string"});
+    let unknown = || serde_json::json!({"kind": "unknown"});
+    let in_order = r#"{"in_order": true}"#;
+    let both = r#"{"in_order": true, "mutated": true}"#;
+    let import = |file: &str, name: &str| {
+        serde_json::json!({"from": file, "file": format!("{file}.py"), "names": [
+            {"name": name, "alias": name, "type_only": false}]})
+    };
+    let value = serde_json::json!({
+        "schema_version": 2, "lang": "python", "frontend": "python 3.13.5", "unsupported": [],
+        "modules": [
+            {"file": "config.py", "imports": [], "statements": [],
+             "items": [ir_const("token", 1, string(), in_order)]},
+            {"file": "main.py", "imports": [import("config", "token")],
+             "statements": [ir_snippet(3), ir_snippet(6), ir_snippet(7)],
+             "main_guard": ir_snippet(9),
+             "items": [
+                ir_const("name", 4, string(), in_order),
+                ir_const("plain", 4, string(), "{}"),
+                ir_const("cart", 5, string(), both),
+                ir_const("odd", 8, unknown(), in_order),
+                ir_function("module_init_2", 2, string())]},
+            {"file": "other.py", "imports": [], "statements": [ir_snippet(2)],
+             "items": [ir_const("late", 1, string(), in_order)]},
+        ],
+    });
+    let program = Program::from_json(&value.to_string()).unwrap();
+    let s = generate(&program, "app");
+    let steps = |main: &str| -> Vec<String> {
+        let lines = main.lines().map(str::trim);
+        lines
+            .filter(|l| l.contains("::") && l.ends_with(';') && !l.starts_with("py::"))
+            .map(str::to_string)
+            .collect()
+    };
+    let expected = [
+        "config::token();",
+        "main_py::module_init();",
+        "main_py::name();",
+        "main_py::CART_STATE.with(|_| ());",
+        "main_py::module_init_2();",
+        "main_py::ODD_STATE.with(|_| ());",
+        "main_py::main_guard();",
+    ];
+    assert_eq!(steps(&s.render_alone().files["src/main.rs"]), expected);
+    // Before the model has written `odd`, whose type is not known.
+    let unwritten = s.render(&Filled::default());
+    let without: Vec<&str> = expected
+        .into_iter()
+        .filter(|l| !l.contains("ODD_STATE"))
+        .collect();
+    assert_eq!(steps(&unwritten.files["src/main.rs"]), without);
+    let module = s.modules.iter().find(|m| m.name == "main_py").unwrap();
+    assert!(
+        module
+            .header
+            .contains("/// Python `name`, computed at its place among the top-level statements"),
+        "{}",
+        module.header
+    );
+    let ids: Vec<&str> = s.slots.iter().map(|slot| slot.id.as_str()).collect();
+    assert!(ids.contains(&"main_py::module_init_2_"), "{ids:?}");
+    let asked = crate::fill::prompt::describe_slot(s.slot("main_py::init_value_of_name").unwrap());
+    assert!(
+        asked.contains("the value of the Python constant `name`: src/main.rs runs it once, at its place among the top-level statements"),
+        "{asked}"
+    );
+    let asked = crate::fill::prompt::describe_slot(s.slot("main_py::module_init_2").unwrap());
+    assert!(
+        asked.contains("computed before and after them:\n```python\n"),
+        "{asked}"
+    );
+}
+
 /// One run of statements is `module_init` as it was, also with constants
 /// computed before or after all of it.
 #[test]
