@@ -1180,12 +1180,16 @@ impl Builder<'_> {
     /// First pass: where every struct, enum and typedef goes, so types can
     /// point at them before their item is built.
     fn register(&mut self, decls: &[Decl]) {
-        // Ordinary names per module (functions, variables, typedefs): a tag
-        // with the same name gets `_struct` / `_enum` (item names must be
-        // unique in a module).
+        // Ordinary names per module (functions, variables, typedefs, enum
+        // constants): a tag with the same name gets `_struct` / `_enum`
+        // (item names must be unique in a module).
         let mut ordinary: BTreeSet<(String, String)> = BTreeSet::new();
         for decl in decls {
             let module = module_of(&decl.file, self.c_files);
+            if clang::kind(decl.node) == "EnumDecl" {
+                let constants = clang::children(decl.node).iter().filter_map(clang::name);
+                ordinary.extend(constants.map(|name| (module.clone(), name.to_string())));
+            }
             if matches!(
                 clang::kind(decl.node),
                 "FunctionDecl" | "VarDecl" | "TypedefDecl"

@@ -1311,6 +1311,28 @@ int main(void) { return used + cast + both + LATER + MAYBE > 0; }
     assert!(!code.contains("pub const MAYBE: i32"), "{code}");
 }
 
+/// Issue #181: the constants of an enum are items of their module, so a
+/// struct of the same name takes another; it was left out.
+#[test]
+fn a_struct_may_have_the_name_of_an_enum_constant() {
+    let program = program_of(
+        "enum { limit = 6, Tag };
+struct limit { int lo, hi; };
+static int span(struct limit l) { return l.hi - l.lo + limit + Tag; }
+int main(void) { struct limit l = {1, 2}; return span(l); }
+",
+    );
+    let skeleton = skeleton::generate(&program, "tags");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const LIMIT: i32 = 6;",
+        "pub struct LimitStruct {\n    pub lo: i32,\n    pub hi: i32,\n}",
+        "fn span(mut l: LimitStruct) -> i32 {",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+}
+
 /// Issue #235: a cast to an enum converts to the integer type C keeps the
 /// enum in, `unsigned int` without a negative member; the value went on as
 /// it was. The values are what GCC 14 prints.
