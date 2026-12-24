@@ -65,6 +65,12 @@ const MISMATCH_CHARS: usize = 1200;
 const SHOWN_CALLS: usize = 3;
 /// Characters of one call shown.
 const CALL_CHARS: usize = 1500;
+/// Entries shown of one map of counts (by reason, by kind, by function).
+const SHOWN_ENTRIES: usize = 12;
+/// Names shown of one list (functions not compared, cases not recorded).
+const SHOWN_NAMES: usize = 12;
+/// Characters of one such name shown.
+const NAME_CHARS: usize = 200;
 
 /// The model of a fill: `convert --partial` builds it from its options;
 /// a test gives its own backend.
@@ -1006,6 +1012,7 @@ fn capped(text: &str, max: usize) -> String {
 /// The counts of a function entry the model is shown, in this order.
 const COUNT_KEYS: &[&str] = &[
     "calls",
+    "compared",
     "same",
     "different",
     "core_failed",
@@ -1029,12 +1036,39 @@ const CALL_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+/// A map of the report (counts by reason, by kind, by function) as the
+/// model is shown it: at most [`SHOWN_ENTRIES`] entries and
+/// [`MISMATCH_CHARS`] characters, with how much was left out. The keys of
+/// such a map come from the program that was run, so neither their number
+/// nor their length is known.
+fn capped_map(map: &serde_json::Map<String, Value>) -> String {
+    let kept: serde_json::Map<String, Value> = map
+        .iter()
+        .take(SHOWN_ENTRIES)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut text = capped(&Value::Object(kept).to_string(), MISMATCH_CHARS);
+    if map.len() > SHOWN_ENTRIES {
+        text.push_str(&format!(
+            " ...[cut: {} more entries]",
+            map.len() - SHOWN_ENTRIES
+        ));
+    }
+    text
+}
+
 /// What `compare --partial` reported, as the model is shown it: the
 /// cases that differ with their differences, every function's counts and
 /// the calls the report shows, and what was not compared. Only the keys
 /// listed here are read, so no time measured in this run gets into a
-/// prompt (a recording is keyed on the prompt). The text is not yet
-/// cleaned of this machine's paths ([`Scrub`]).
+/// prompt (a recording is keyed on the prompt). What the program that was
+/// run decides the size of is cut at a length: the cases that differ and
+/// their differences, the calls, the maps by reason, kind or function,
+/// and the names of cases and of functions not compared. The list of
+/// function entries is not cut; it holds the chosen functions. The paths
+/// of this machine must be out of `report` already ([`Scrub::findings`]):
+/// a value is cut by its length, and a path left in it would move the
+/// cut.
 pub fn findings(report: &Value) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1053,8 +1087,8 @@ pub fn findings(report: &Value) -> String {
         let _ = writeln!(
             out,
             "- case `{}` ({}):",
-            case["name"].as_str().unwrap_or("?"),
-            case["status"].as_str().unwrap_or("?")
+            capped(case["name"].as_str().unwrap_or("?"), NAME_CHARS),
+            capped(case["status"].as_str().unwrap_or("?"), NAME_CHARS)
         );
         if let Some(error) = case["error"].as_str() {
             let _ = writeln!(out, "  {}", capped(error, MISMATCH_CHARS));
@@ -1078,7 +1112,7 @@ pub fn findings(report: &Value) -> String {
             let _ = writeln!(
                 out,
                 "  calls that failed in the core, by function and kind: {}",
-                Value::Object(failed.clone())
+                capped_map(failed)
             );
         }
     }
@@ -1096,7 +1130,7 @@ pub fn findings(report: &Value) -> String {
         let _ = writeln!(
             out,
             "Calls that went back to the original function, by reason: {}",
-            Value::Object(reasons.clone())
+            capped_map(reasons)
         );
     }
     out.push_str(
@@ -1116,43 +1150,69 @@ pub fn findings(report: &Value) -> String {
         }
         for key in ["core_failed_kinds", "fallbacks"] {
             if let Some(map) = entry[key].as_object().filter(|m| !m.is_empty()) {
-                let _ = writeln!(out, "  {key}: {}", Value::Object(map.clone()));
+                let _ = writeln!(out, "  {key}: {}", capped_map(map));
             }
         }
         for (key, what) in CALL_KEYS {
-            let calls: &[Value] = entry[*key].as_array().map_or(&[], Vec::as_slice);
+            // Each different call once, the short ones first: a call
+            // repeated says nothing new, and a long one is cut before the
+            // place that differs shows (review of PR #180).
+            let mut calls: Vec<String> = entry[*key]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(Value::to_string)
+                .collect();
+            calls.sort_by(|a, b| {
+                (a.chars().count(), a.as_str()).cmp(&(b.chars().count(), b.as_str()))
+            });
+            calls.dedup();
             if calls.is_empty() {
                 continue;
             }
             let _ = writeln!(out, "  {what}:");
             for call in calls.iter().take(SHOWN_CALLS) {
-                let _ = writeln!(out, "    {}", capped(&call.to_string(), CALL_CHARS));
+                let _ = writeln!(out, "    {}", capped(call, CALL_CHARS));
             }
         }
     }
     // What was not compared. A function no call of which was recorded has
-    // no entry above, or one with no call; of one that has calls, the
-    // counts above say what became of them.
+    // no entry above, or one with no call; one that has calls gave no
+    // value of the core on any of them (each went back to the original or
+    // could not be recorded), and the counts above say what became of
+    // them.
     let unchecked = listed(report, "unchecked_functions");
     if !unchecked.is_empty() {
         out.push_str("Functions no call of which was compared:\n");
-        for id in unchecked {
-            let calls = report["functions"][id]["calls"].as_u64().unwrap_or(0);
+        for id in unchecked.iter().take(SHOWN_NAMES) {
+            let calls = report["functions"][*id]["calls"].as_u64().unwrap_or(0);
             let why = if calls == 0 {
                 "no call of it was recorded in any case (changing its code cannot alter that)"
             } else {
-                "no call of it could be compared (its counts are above)"
+                "the core returned a value on none of its calls (its counts and `fallbacks` are above)"
             };
-            let _ = writeln!(out, "- `{id}`: {why}");
+            let _ = writeln!(out, "- `{}`: {why}", capped(id, NAME_CHARS));
+        }
+        if unchecked.len() > SHOWN_NAMES {
+            let _ = writeln!(out, "- ({} more functions)", unchecked.len() - SHOWN_NAMES);
         }
     }
     let unrecorded = listed(report, "unrecorded_cases");
     if !unrecorded.is_empty() {
-        let _ = writeln!(
+        let shown: Vec<String> = unrecorded
+            .iter()
+            .take(SHOWN_NAMES)
+            .map(|name| capped(name, NAME_CHARS))
+            .collect();
+        let _ = write!(
             out,
             "Cases whose calls could not be recorded: {}",
-            unrecorded.join(", ")
+            shown.join(", ")
         );
+        if unrecorded.len() > SHOWN_NAMES {
+            let _ = write!(out, " ({} more cases)", unrecorded.len() - SHOWN_NAMES);
+        }
+        out.push('\n');
     }
     out
 }
@@ -2175,8 +2235,10 @@ mod tests {
             json!([{"args": [1, 2], "expected": 3, "linked": 4}]);
         report["functions"]["m.py:f"]["core_failed_shown"] =
             json!([{"args": [9], "expected": 1, "rust": null, "kinds": ["panic"]}]);
-        report["functions"]["m.py:g"] =
-            json!({"calls": 2, "same": 0, "different": 0, "core_failed": 0, "unusable": 2});
+        report["functions"]["m.py:g"] = json!({
+            "calls": 2, "compared": 0, "same": 2, "different": 0, "core_failed": 0,
+            "fallbacks": {"type": 2},
+        });
         report["unchecked_functions"] = json!(["m.py:g"]);
         assert_eq!(
             findings(&report),
@@ -2194,9 +2256,10 @@ Functions, each call compared with the original (`expected` is what the original
     {\"args\":[1,2],\"expected\":3,\"linked\":4}
   calls that failed in the core:
     {\"args\":[9],\"expected\":1,\"rust\":null,\"kinds\":[\"panic\"]}
-- `m.py:g`: calls 2, same 0, different 0, core_failed 0, unusable 2
+- `m.py:g`: calls 2, compared 0, same 2, different 0, core_failed 0
+  fallbacks: {\"type\":2}
 Functions no call of which was compared:
-- `m.py:g`: no call of it could be compared (its counts are above)
+- `m.py:g`: the core returned a value on none of its calls (its counts and `fallbacks` are above)
 "
         );
     }
@@ -2289,10 +2352,10 @@ Functions no call of which was compared:
         assert!(
             text.ends_with(
                 "\
-- `m.py:g`: calls 3, same 0, different 0, core_failed 0, args_changed 0, unusable 3, original_differs 2
+- `m.py:g`: calls 3, compared 0, same 0, different 0, core_failed 0, args_changed 0, unusable 3, original_differs 2
 - `m.py:h`: calls 0, same 0, different 0, core_failed 0
 Functions no call of which was compared:
-- `m.py:g`: no call of it could be compared (its counts are above)
+- `m.py:g`: the core returned a value on none of its calls (its counts and `fallbacks` are above)
 - `m.py:h`: no call of it was recorded in any case (changing its code cannot alter that)
 - `m.py:k`: no call of it was recorded in any case (changing its code cannot alter that)
 Cases whose calls could not be recorded: b
@@ -2518,5 +2581,141 @@ Cases whose calls could not be recorded: b
         // No compiler error in the core's files: the error as it was.
         let none = with_compile_errors(failure(0));
         assert_eq!(none.log(), Some(cargo));
+    }
+
+    #[test]
+    fn a_call_shown_twice_is_shown_once_and_the_short_calls_come_first() {
+        let mut report = clean();
+        let long =
+            json!({"args": ["a much longer argument than the others"], "expected": 1, "linked": 2});
+        let short = json!({"args": [1], "expected": 1, "linked": 2});
+        let mid = json!({"args": [10, 20], "expected": 1, "linked": 2});
+        let other = json!({"args": [2], "expected": 1, "linked": 2});
+        report["functions"]["m.py:f"]["different"] = json!(6);
+        report["functions"]["m.py:f"]["shown"] = json!([long, short, short, mid, short, other]);
+        let text = findings(&report);
+        // Three different calls, the shortest first and equal lengths in
+        // the order of their text; the long one is the fourth and not
+        // shown.
+        assert!(
+            text.contains(
+                "  calls whose result differs from the original's:\n    {\"args\":[1],\"expected\":1,\"linked\":2}\n    {\"args\":[2],\"expected\":1,\"linked\":2}\n    {\"args\":[10,20],\"expected\":1,\"linked\":2}\n- `m.py:g`"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("{\"args\":[1],").count(), 1, "{text}");
+        assert!(!text.contains("a much longer argument"), "{text}");
+    }
+
+    #[test]
+    fn the_findings_cut_the_maps_and_the_lists_of_names_too() {
+        let reasons = |n: usize| -> Value {
+            Value::Object(
+                (0..n)
+                    .map(|i| (format!("reason{i:02}"), json!(1)))
+                    .collect(),
+            )
+        };
+        // Twelve entries are shown whole, a thirteenth is counted.
+        let mut report = clean();
+        report["fallback_reasons"] = reasons(12);
+        let text = findings(&report);
+        assert!(
+            text.contains("\"reason11\":1}\n") && !text.contains("more entries"),
+            "{text}"
+        );
+        report["fallback_reasons"] = reasons(13);
+        report["functions"]["m.py:f"]["fallbacks"] = reasons(14);
+        report["functions"]["m.py:f"]["core_failed_kinds"] = reasons(15);
+        report["cases"][1]["status"] = json!("fail");
+        report["cases"][1]["core_failed"] = reasons(16);
+        report["passed"] = json!(1);
+        let text = findings(&report);
+        assert!(
+            text.contains("by reason: {\"reason00\":1,")
+                && text.contains("\"reason11\":1} ...[cut: 1 more entries]\n"),
+            "{text}"
+        );
+        assert!(!text.contains("reason12"), "{text}");
+        assert!(text.contains("  fallbacks: {\"reason00\":1,"), "{text}");
+        assert!(
+            text.contains("\"reason11\":1} ...[cut: 2 more entries]\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  core_failed_kinds: {\"reason00\":1,"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"reason11\":1} ...[cut: 3 more entries]\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("by function and kind: {\"reason00\":1,")
+                && text.contains("\"reason11\":1} ...[cut: 4 more entries]\n"),
+            "{text}"
+        );
+        // A map of few entries and long keys is cut by its length.
+        let mut report = clean();
+        report["fallback_reasons"] = json!({"k".repeat(1300): 1});
+        let text = findings(&report);
+        assert!(
+            text.contains(&format!(
+                "by reason: {{\"{} ...[cut: 106 more characters]\n",
+                "k".repeat(1198)
+            )),
+            "{text}"
+        );
+        // Names: twelve functions and cases are listed, the rest counted,
+        // and a name of 201 characters is cut where one of 200 is not.
+        let mut report = clean();
+        let ids: Vec<String> = (0..13).map(|i| format!("m.py:f{i:02}")).collect();
+        report["unchecked_functions"] = json!(ids);
+        report["unrecorded_cases"] =
+            json!((0..14).map(|i| format!("case{i:02}")).collect::<Vec<_>>());
+        let text = findings(&report);
+        assert!(
+            text.contains("- `m.py:f11`: no call of it was recorded"),
+            "{text}"
+        );
+        assert!(!text.contains("m.py:f12"), "{text}");
+        assert!(text.contains("- (1 more functions)\n"), "{text}");
+        assert!(
+            text.ends_with("case10, case11 (2 more cases)\n") && !text.contains("case12"),
+            "{text}"
+        );
+        let mut report = clean();
+        report["unchecked_functions"] = json!(["f".repeat(200), "g".repeat(201)]);
+        report["unrecorded_cases"] = json!(["c".repeat(200), "d".repeat(201)]);
+        report["cases"][0]["name"] = json!("n".repeat(201));
+        report["cases"][0]["status"] = json!("fail");
+        report["passed"] = json!(1);
+        let text = findings(&report);
+        assert!(
+            text.contains(&format!("- `{}`: no call", "f".repeat(200))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "- `{} ...[cut: 1 more characters]`: no call",
+                "g".repeat(200)
+            )),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                "recorded: {}, {} ...[cut: 1 more characters]\n",
+                "c".repeat(200),
+                "d".repeat(200)
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "- case `{} ...[cut: 1 more characters]` (fail):\n",
+                "n".repeat(200)
+            )),
+            "{text}"
+        );
     }
 }
