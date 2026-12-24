@@ -23,7 +23,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 입력
 
-변환이 읽는 것은 `sample.toml`의 언어와 `<프로젝트>/src`뿐입니다. `src` 폴더 자체가 링크이면 사용법 오류(종료 코드 2)로 멈춥니다. 링크를 따라가면 프런트엔드가 링크가 가리키는 폴더를 읽고(격리도 그 폴더 읽기를 허용), 그 파일이 프롬프트와 녹화로 가기 때문입니다. `src` 안의 링크도 프런트엔드가 멈춥니다(TypeScript와 Python 모두). 샘플의 `reference-rust/`는 읽지 않고, 프로젝트 폴더의 다른 파일도 훑지 않습니다. 검증 단계는 `cases/`의 케이스 정의와 기대 결과를 `compare`와 같은 엔진으로만 씁니다. 그래서 모델이 보는 정답 정보는 실패한 케이스의 차이뿐입니다.
+변환이 읽는 것은 `sample.toml`의 언어와 `<프로젝트>/src`뿐입니다. `src` 폴더 자체가 링크이면 사용법 오류(종료 코드 2)로 멈춥니다. 링크를 따라가면 프런트엔드가 링크가 가리키는 폴더를 읽고(격리도 그 폴더 읽기를 허용), 그 파일이 프롬프트와 녹화로 가기 때문입니다. `src` 안의 링크도 프런트엔드가 멈춥니다(TypeScript와 Python 모두). 읽을 권한이 없는 폴더가 `src`나 그 아래에 있으면 그 모듈만 빼고 옮기지 않고, 폴더 이름을 적고 종료 코드 1로 멈춥니다. 읽은 소스 파일이 0개이면 네 언어 모두 사용법 오류(종료 코드 2)이고 아무것도 쓰지 않습니다. `suggest`와 `convert --partial`도 같습니다(issue #145). 샘플의 `reference-rust/`는 읽지 않고, 프로젝트 폴더의 다른 파일도 훑지 않습니다. 검증 단계는 `cases/`의 케이스 정의와 기대 결과를 `compare`와 같은 엔진으로만 씁니다. 그래서 모델이 보는 정답 정보는 실패한 케이스의 차이뿐입니다.
 
 ## 단계
 
@@ -335,6 +335,8 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
+  - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
+  - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청

@@ -141,5 +141,7 @@ impl Types<'_> {
                 None => (None, None),
             };
         }
+        // The parameters' names are taken again.
+        self.name_params();
     }
 }
