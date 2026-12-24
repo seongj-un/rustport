@@ -9,6 +9,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - 종료 코드: 0 변환 완료(빌드 성공, 실패한 함수 0개, 샘플이면 케이스 전부 통과), 1 미완료(보고서에 이유), 2 사용법 오류(Landlock을 쓸 수 없는 경우 포함)
 - 출력: `--out` 폴더의 크레이트(`Cargo.toml`, `src/`)와 보고서 `rustport-report.json`, stdout의 요약
+- 참고: 규칙이 옮기지 못했거나 원본과 다를 수 있다고 적은 것(보고서의 `notes`)은 모델을 부르기 전에 화면에 `참고` 줄로 100개까지 나옵니다. `--skeleton-only`와 같은 형식입니다. 마지막 줄에는 보고서의 `notes`가 모두 몇 개인지 적습니다(`변환 완료: <보고서> (참고 3개는 이 보고서의 notes에 있습니다)`). 케이스를 모두 통과해도 적습니다. 케이스가 지나지 않는 코드에 대한 참고일 수 있기 때문입니다(issue #271). 이 수에는 채우는 동안 더해진 참고도 들어가므로 앞에 나온 줄보다 많을 수 있습니다.
 - `--out`은 새 폴더, 빈 폴더, 또는 이전 변환 결과(`rustport-report.json`이 있는 폴더)만 받습니다. 이전 결과면 `Cargo.toml`, `src/`, 보고서만 지우고 다시 씁니다.
 
 ## 옵션
@@ -60,9 +61,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `Map<K, V>`, `Record<K, V>`, `{ [key: string]: V }` | `IndexMap<K, V>` (넣은 순서 유지. `Record<number, V>`와 `{ [id: number]: V }`의 키는 속성 이름이라 `String`) |
 | `Set<T>` | `IndexSet<T>` |
 | `T \| null`, `T \| undefined`, 선택 필드 `x?: T` | `Option<T>` |
-| 문자열 리터럴 유니언 `"a" \| "b"` | `enum` (`as_str`, `parse`, `ALL`, `Display`, 문자열 순서 비교) |
+| 문자열 리터럴 유니언 `"a" \| "b"` | `enum` (`as_str`, `parse`, `ALL`, `Display`, 문자열 순서 비교). 변형 이름이 같아지는 값은 선언 순서로 번호를 붙입니다(`"+" \| "-"`는 `V`, `V2`) |
 | 숫자 리터럴 유니언, 불리언 리터럴 유니언 | `f64`, `bool` |
-| 공통 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드) |
+| 공통 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드). 판별 값들이 이름 붙은 문자열 리터럴 유니언의 값들과 같으면(순서는 달라도 됩니다) 판별 필드 메서드는 그 `enum`의 값을 돌려줍니다. 공통 필드는 원본 이름, Rust 이름, 타입이 모든 변형에서 같은 필드입니다 |
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
 | `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
@@ -110,9 +111,11 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 상한은 프로그램에 나온 순서로 채웁니다. 남은 양에 들어가지 않는 타입만 빠지므로, 뒤에 나온 더 작은 타입은 선언될 수 있습니다. 두 상한은 시험이 양쪽 끝에서 고정합니다(`the_unnamed_types_of_a_program_have_a_limit`, `an_intersection_reads_a_limited_number_of_parts`, `unnamed_types_that_double_stop_at_the_limit`).
   - 자기 자신을 담는 이름 없는 타입은 풀어 쓰기가 끝나지 않습니다. `children: (TreeNode & { index: number })[]`의 원소는 `TreeNode`의 필드와 `index`를 가진 이름 없는 struct인데, 그 필드 `children`의 원소가 다시 같은 struct입니다. `next: { kind: "end" } | Step`도 같습니다. 지금은 그 타입을 선언하지 않고 "자기 자신을 담는 이름 없는 객체 타입 TreeNodeChildrenItem"(유니언이면 "이름 없는 유니언 StepNext")이라고 알립니다(`an_unnamed_type_that_holds_itself_stops_with_the_reason`. 실행 파일로는 `types_that_hold_themselves_end_with_the_reason_not_a_signal`). 거절은 규칙이 못 옮기는 타입의 필드를 만났을 때와 같습니다: 이름도 struct도 남지 않습니다(아래 "거절된 선언"). 기준은 같은 구성의 이름 없는 타입을, 그것을 풀어 쓰는 도중에, 사이에 다른 선언을 시작하지 않고 다시 만나는 것입니다. 사이에 선언이 있으면 그 선언의 이름으로 닫혀서 끝나므로 전과 똑같이 씁니다(`interface X { f: { a: X } }`를 다른 `{ a: X }` 안에서 만나는 경우. `unnamed_types_that_come_back_to_a_declared_type_are_written_once`). 타입에 이름을 지으면 선언됩니다: `type Child = TreeNode & { index: number }`와 `children: Child[]`는 `struct Child { name, children: Vec<Child>, index }`입니다.
     - 되돌아가는 길을 끊은 프로그램과 결과가 같습니다. 교차 타입이나 유니언에 든 자기 interface를 그 필드들로 풀어 적고, 그 필드에서 자기를 다시 만나는 자리의 타입을 규칙이 못 옮기는 `bigint`로 바꾸면, 그 선언의 이유 문구만 다릅니다(`the_way_back_is_cut_where_a_type_meets_itself_again`). 뒤에 오는 다른 선언의 결과는 그 선언이 프로그램에 있든 없든 같습니다(`a_type_that_holds_itself_changes_no_other_declaration`).
+  - 제네릭 선언 안의 이름 없는 타입은 자기 필드가 쓰는 타입 매개변수만 받습니다(issue #220). `interface Trio<K, V, W> { v: V; pair: { w: W; k: K } }`의 `pair`는 `struct TrioPair<W, K>`이고, 순서는 필드에 나온 순서입니다. 그 타입을 쓰는 자리는 모두 같은 인자를 적습니다: 필드, 유니언의 변형, 함수 타입의 매개변수와 반환 타입, 사전의 값, 다른 이름 없는 타입 안, 별칭(`type ParseResult<T> = { value: T; rest: string } | null`은 `Option<ParseResult2<T>>`). 매개변수를 쓰지 않으면 전과 같이 `struct PlainAt`이고, `this` 타입과 문자열 리터럴 유니언의 enum에 넘긴 인자(`type Mode<T> = "on" | "off"`의 `Mode<T>`는 `Mode`)는 매개변수를 쓴 것으로 세지 않습니다(`an_unnamed_type_declares_the_type_parameters_it_uses`).
+    - 공통 판별 필드를 가진 유니언에서 모든 변형에 있는 필드의 접근 메서드는, 그 필드의 타입이 매개변수를 쓰면 `where T: Clone`을 받습니다. 값을 복제해 돌려주기 때문입니다.
   - 필드가 쓰지 않는 타입 매개변수가 있으면 Rust는 그 struct와 enum(E0392), 별칭(E0091)을 거절합니다. 메서드에서만 쓰는 매개변수(`class Parser<T> { source: string; parse(): T }`)와 Python의 `class Event(Generic[T])`가 흔한 경우입니다.
     - struct에는 그 매개변수들을 담은 `unused_params: std::marker::PhantomData<T>`를 마지막 필드로 둡니다(둘 이상이면 `PhantomData<(K, T)>`, 같은 이름의 필드가 있으면 `unused_params2`). 크기가 없고 `#[serde(skip)]`이라 JSON에 나오지 않으며, 규칙이 쓰는 생성자가 함께 채웁니다. 매개변수를 지우지 않는 이유는 메서드의 `impl<T>`가 E0207로 막히기 때문입니다.
-    - enum(공통 판별 필드를 가진 유니언)과 별칭에는 필드를 둘 자리가 없어서 "쓰지 않는 타입 매개변수 E"라는 이유로 거절하고, 그 이름을 담은 선언도 함께 거절합니다. struct에 넘긴 매개변수는 쓴 것으로 봅니다. struct는 위의 필드로 자기 매개변수를 모두 쓰기 때문입니다(`type Again<T> = Event<T>`는 그대로 별칭).
+    - enum(공통 판별 필드를 가진 유니언)과 별칭에는 필드를 둘 자리가 없어서 "쓰지 않는 타입 매개변수 E"라는 이유로 거절하고, 그 이름을 담은 선언도 함께 거절합니다. 매개변수가 넷 이상이면 이유에는 앞의 셋과 남은 수만 적습니다(`P0, P1, P2 외 3997개`). struct에 넘긴 매개변수는 쓴 것으로 봅니다. struct는 위의 필드로 자기 매개변수를 모두 쓰기 때문입니다(`type Again<T> = Event<T>`는 그대로 별칭).
     - 쓰는지는 rustc처럼 봅니다. 다른 타입의 인자로 넘긴 매개변수는 그 타입이 자기 매개변수를 쓸 때만 쓴 것이라, `interface Chain<T> { next: Chain<T> | null }`의 `T`는 쓰지 않은 것입니다(`a_type_parameter_no_field_uses_gets_a_field_or_the_reason`).
   - 거절된 선언은 아무것도 남기지 않습니다(issue #150). 필드를 앞에서부터 읽다가 못 옮기는 필드를 만나면 선언을 거절하는데, 그때까지 쓴 것이 둘 있습니다. 하나는 앞 필드의 이름 없는 타입이 쓴 struct와 그 이름이고(`interface Bad { q: { k: number }; b: bigint }`의 `BadQ`), 다른 하나는 읽는 도중에 그 선언의 이름을 필드로 받은 다른 선언입니다(`interface Team { players: Player[]; budget: bigint }`를 읽다가 쓴 `struct Player { team: Option<Team> }`). 전에는 둘 다 헤더에 남아서, 쓰는 곳 없는 struct가 생기고, 뒤에 오는 선언의 판정이 이름에 따라 갈리고, 없는 `Team`을 가리키는 `Player` 때문에 `cargo check`가 E0425로 멈췄습니다.
     - 지금은 남은 것이 있으면 선언을 처음부터 다시 합니다. 거절된 선언과, Rust 코드가 그 이름을 직접 또는 다른 타입을 거쳐 담는 선언은 이번에는 처음부터 거절된 것으로 두므로 아무것도 쓰지 않습니다. 담는 쪽의 이유는 원인까지 가는 길입니다: "main.ts: Player: 필드 team: 필드 budget: bigint". 함수 타입의 매개변수와 반환 타입에 나온 이름도 담은 것으로 봅니다(`a_refused_declaration_takes_back_what_it_wrote`, `what_names_a_refused_declaration_is_refused_with_the_way_to_it`).
@@ -150,7 +153,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 라이브러리의 `Date`는 런타임의 `js::Date`(UTC, `Copy`)로 옮깁니다. 매개변수는 값으로 받고 반환과 필드도 `js::Date`입니다. `js::Date`에는 `Serialize`가 없으므로 `Date` 필드가 있는 타입은 `Clone`만 붙고, 그 값을 `JSON.stringify`로 쓰는 코드는 모델이 씁니다.
 
-중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 남습니다.
+중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`와 화면의 `참고`에 남습니다.
 
 ### 함수 자리
 
@@ -230,7 +233,14 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
     - `numeric`에서는 254자리를 넘는 수와 `¹²³¼½¾`도 멈춥니다.
   - `to_locale_string(n)`, `to_locale_string_with(n, min, max)`: 세 자리마다 쉼표를 찍고, 출력되는 가장 짧은 십진수를 기준으로 반을 0에서 먼 쪽으로 올립니다. 그래서 `1.005`를 두 자리로 쓰면 `1.01`이고, `toFixed(2)`는 `1.00`입니다. 자릿수가 0~100 밖이거나 최소가 최대보다 크면 Node와 같은 `RangeError`입니다.
   - Node 24.24.0(ICU 78.3)의 출력 표 `src/skeleton/runtime_js_node/expected_locale.rs`와 대조합니다. 표는 `node_locale.mjs`가 만듭니다. 같은 스크립트로 만든 무작위 입력도 종류마다 300,000개씩 한 번 대조했습니다.
-- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치)
+- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치), `json_as`와 `json_as_declared`(읽은 값을 프로그램의 타입으로)
+  - 타입이 붙은 읽기(issue #189): `JSON.parse(text) as Todo[]`에서 JavaScript는 선언에 없는 키도 그대로 들고 있다가 `JSON.stringify`로 다시 씁니다. 구조체는 선언한 필드만 담으므로, 그대로 옮기면 파일을 읽고 다시 쓸 때 그 키가 알림 없이 사라졌습니다. `js::json_as::<T>(value)`는 `T`를 만든 뒤 다시 JSON으로 바꿔 읽은 값과 비교하고, 다르면 프로그램을 끝냅니다. 비교하는 것은 키, 키 순서, 값입니다.
+    - 문구는 `a JSON value does not fit its declared type (outside rustport v1): $[0].note would not be written back as it was read`처럼 처음 다른 자리를 알려 줍니다. 필드가 없거나 다른 타입의 값이 있으면 그 이유가 나옵니다(`missing field ...`). 잡을 수 있는 예외가 아니라 `panic`입니다(종료 코드 101).
+    - 선언에 없는 키가 결과에 드러날 자리가 없는 타입은 `js::json_as_declared::<T>(value)`로 읽습니다. 선언에 없는 키와 키 순서를 따지지 않으므로, `package.json`에서 이름과 주소만 출력하는 프로그램은 다른 키가 있어도 멈추지 않습니다. 필드가 없거나 다른 타입의 값이면 똑같이 멈춥니다. 두 함수 모두 선택 필드(`note?: string`)의 `null`을 없는 값으로 읽지 않고 멈춥니다(타입에 `null`이 있으면 `None`으로 읽습니다).
+    - 어느 쪽인지는 프런트엔드(`json_shapes.mjs`)가 TypeScript 타입으로 정합니다. 그 타입이나 그 안의 객체 타입의 값이 다음 자리에 닿을 수 있으면 `js::json_as`입니다: `JSON.stringify`와 `console.log`처럼 `any`나 `unknown`을 받는 자리, `Object.keys`, `Object.entries`, `Object.values`, `for..in`, `in`, `hasOwnProperty`(`Object.prototype.hasOwnProperty.call(..)` 포함), 타입에 없는 키로 꺼내기, `throw`. 스프레드, 대입, 인자, 반환으로 다른 타입이 되는 것도 따라갑니다. 옮겨 간 타입에 필드가 더 있으면(`nick?: string`) 파일에 있던 그 이름의 키가 드러나므로 역시 `js::json_as`입니다. `{ ...item, total: 1 }`처럼 스프레드 뒤에 적어 덮어쓰는 필드는 드러나지 않는 것으로 봅니다.
+    - 판정 단위는 값이 아니라 타입입니다. 같은 타입의 값이 한 곳에서라도 그런 자리에 닿으면 그 타입의 읽기는 모두 `js::json_as`입니다. 그런 자리에 타입 매개변수가 있거나 검사가 상한(단계 50만, 값 하나에 든 객체 타입 2,000개, 다른 타입과 견주는 깊이 100)을 넘으면 프로그램의 모든 타입이 `js::json_as`입니다. 타입 검사기가 말하는 타입만 보므로, `@ts-ignore`로 타입을 어긴 코드는 놓칠 수 있습니다.
+    - 프런트엔드는 `JSON.parse`가 있는 프로그램에서 `any`나 `unknown` 값에 선언한 타입이 붙는 자리(`as T`, 타입을 적은 변수와 반환과 인자, `x is T`, 콜백 매개변수)를 IR `json_reads`에 적습니다. `Array.isArray`나 `typeof`로 검사해 `any[]`나 `object`가 된 값도 변수, 필드, 매개변수, 반환을 거슬러 올라가 `JSON.parse`에 닿으면 적습니다. 거슬러 올라가지 못하는 모양도 있습니다: 객체에 넣었다가 다시 꺼낸 값, 매개변수의 기본값, 반환한 함수를 부른 결과, `Map`의 `set`과 `get`, `Object.assign(config, JSON.parse(..))`, 자기 자신을 담는 `Json` 타입. 이런 읽기는 적히지 않으므로 프롬프트에 규칙이 들어가지 않을 수 있습니다. 그 타입에 필드가 있는 객체나 타입 매개변수가 있으면 프로그램의 구조체, 판별 유니언, 문자열 유니언에 `serde::Deserialize`가 붙고, 프롬프트에 어느 함수를 쓰라는 한 줄이 들어갑니다. 두 가지가 다 있는 프로그램이면 그 줄이 `js::json_as_declared`로 읽을 타입의 이름을 적고, 나머지는 `js::json_as`입니다. 다른 프로그램의 뼈대와 프롬프트는 그대로입니다.
+    - class, `Map`, `Set`, `Date`, 함수가 든 타입은 JSON에서 만들 수 없어 `Deserialize`가 붙지 않습니다. 그런 타입으로의 변환과, 필드를 하나씩 꺼내 객체를 만드는 코드는 모델이 씁니다. 응답이 두 함수 가운데 맞는 것을 실제로 불렀는지는 검사하지 않습니다.
   - 깊이 상한(issue #31): 배열과 객체는 `JSON_MAX_DEPTH`(5000)단까지 읽고, 더 깊으면 `RangeError: Maximum call stack size exceeded`를 돌려줍니다. 프로그램이 `catch`로 잡을 수 있는 오류입니다. 전에는 5만 단쯤에서 스택이 넘쳐 프로세스가 abort로 끝났습니다. Node 26.12.1은 100만 단도 읽으므로 이것은 알려진 차이입니다. 읽기, 출력(`json_stringify`, 들여쓰기 포함), 해제는 재귀입니다. 5000단에서 이 셋을 합쳐 release 빌드 스택 2~4 MiB를 써서, 생성 프로그램의 주 스레드(8 MiB)에 들어갑니다(서버에서 잰 값).
   - V8은 위치 10부터 문맥 앞에 `...`를 붙입니다. 위치 10은 앞이 잘리지 않는데도 붙습니다(issue #31, 위치 9·10·11을 Node 표와 대조).
 - 객체: `Object`는 모양이 정해지지 않은 객체입니다. 전개 `{ ...p, start, end }`, 나중에 키를 더하거나 지우는 객체, 데이터에서 온 키가 해당합니다(issue #27).
@@ -406,9 +416,12 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `refused-names`, `refused-names-py`, `refused-names-c`, `refused-names-go`: 모듈, 필드, 함수, 메서드, 매개변수의 이름이 `include`, `unsafe`, `extern`, `macro`인 프로그램. `_`가 붙은 이름으로 크레이트 검사를 통과합니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
   - `unused-params`, `unused-params-py`: 필드가 쓰지 않는 타입 매개변수를 가진 클래스, interface, 유니언, 별칭.
+  - `generic-unnamed`: 제네릭 선언의 매개변수를 쓰는 이름 없는 타입(필드, 유니언, 사전의 값, 함수 타입, 메서드의 매개변수, 자기 자신을 담는 타입).
+  - `generic-tuples-py`: 제네릭 `NamedTuple`. `json.dumps`는 매개변수가 없을 때와 같이 목록을 씁니다.
   - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
+- 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청
   - 받지 않은 컴파일 수정·케이스 수정 응답의 이유가 다음 요청에 들어가고, 그 단락 말고는 앞 프롬프트와 바이트까지 같은 것. 같은 이유로 다시 거절되면 같은 프롬프트를 다시 묻지 않는 것(issue #82)

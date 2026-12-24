@@ -13,6 +13,8 @@ import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
+import { shownShapes, untypedValues } from "./json_shapes.mjs";
+
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
@@ -3520,6 +3522,94 @@ for (const { node, name, runs, locale, enUs } of localUses) {
   }
 }
 
+// ------------------------------------------ JSON.parse results with a type
+
+/** Whether no object type of the program can be in `ty`: text, numbers,
+ * unknown values, and arrays and records of those. A function is no value
+ * JSON gives. */
+function holdsNoObject(ty) {
+  switch (ty.kind) {
+    case "string": case "number": case "boolean": case "literal": case "null": case "undefined": case "void":
+    case "any": case "unknown": case "function":
+      return true;
+    case "object": return ty.fields.length === 0;
+    case "other": return ty.text === "object";
+    case "array": return holdsNoObject(ty.element);
+    case "record": return holdsNoObject(ty.value);
+    case "tuple": return ty.elements.every(holdsNoObject);
+    case "union": return ty.types.every(holdsNoObject);
+    default: return false;
+  }
+}
+
+/** Where a value whose type the checker does not know gets a declared one:
+ * `raw as Todo[]`, `const rows: Row[] = JSON.parse(text)`, `return
+ * JSON.parse(text)` in a function that declares its result, an argument, a
+ * type guard (`x is Row`), a typed callback called on such a value. Only
+ * for a program that uses `JSON.parse`, and only types that may hold an
+ * object (issue #189). An `any` or `unknown` value is not followed to the
+ * `JSON.parse`: any other one counts too, which only shows the model a rule
+ * it does not need. One that a check made `any[]` or `object` is followed
+ * (`untypedValues`). `keys_unseen`: no code of the program could show a key
+ * the type does not declare (json_shapes.mjs). */
+function jsonReads() {
+  const sources = files.map((file) => program.getSourceFile(path.join(root, file)));
+  if (!sources.some((sf) => sf.text.includes("JSON"))) return [];
+  const found = new Map();
+  const converted = new Map();
+  let parses = false;
+  const unknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+  const { isLoose, isUntypedValue } = untypedValues(ts, checker, sources, isProjectFile);
+  const typeAt = (node) => checker.getTypeAtLocation(node);
+  /** `Iterable<any>`: a library type that asks for nothing of the program. */
+  const asksNothing = (type) => (type.isUnion() ? type.types.every((t) => (t.flags & ts.TypeFlags.Object) === 0 || asksNothing(t))
+    : type.symbol?.declarations?.length > 0 && !isProjectFile(type.symbol.declarations[0].getSourceFile())
+      && checker.getTypeArguments(type).every((t) => (t.flags & unknown) !== 0));
+  const add = (node, ty, type) => {
+    if (holdsNoObject(ty)) return;
+    const read = { file: relOf(node.getSourceFile()), line: spanOf(node).line, ty };
+    const key = JSON.stringify(read);
+    if (!found.has(key)) found.set(key, { read, types: [] });
+    found.get(key).types.push(type);
+  };
+  const declared = (typeNode) => [convertNode(typeNode), checker.getTypeFromTypeNode(typeNode)];
+  const visit = (node) => {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "parse" && ts.isIdentifier(node.expression)
+      && node.expression.text === "JSON") parses = true;
+    if (ts.isAsExpression(node) && !ts.isConstTypeReference(node.type)) {
+      if (isUntypedValue(node.expression)) add(node, ...declared(node.type));
+    } else if (ts.isTypePredicateNode(node) && node.type && ts.isIdentifier(node.parameterName)) {
+      if (isUntypedValue(node.parameterName)) add(node, ...declared(node.type));
+    } else if (ts.isCallExpression(node)) {
+      // `raw.map((todo: Todo) => ..)`, `raw.map(titleOf)`
+      const callee = node.expression;
+      const owner = ts.isPropertyAccessExpression(callee) ? callee.expression : callee;
+      for (const arg of node.arguments) {
+        const own = typeAt(arg).getCallSignatures()[0]?.declaration;
+        if (!own?.parameters || !isProjectFile(own.getSourceFile()) || !isUntypedValue(owner)) continue;
+        for (const param of own.parameters) if (param.type) add(arg, ...declared(param.type));
+      }
+    }
+    const isAny = ts.isExpression(node) && (typeAt(node).flags & ts.TypeFlags.Any) !== 0;
+    if (isAny || (ts.isExpression(node) && !ts.isSpreadElement(node) && isLoose(typeAt(node)))) {
+      const type = checker.getContextualType(node);
+      if (type && (type.flags & unknown) === 0 && (isAny || (!isLoose(type) && !asksNothing(type) && isUntypedValue(node)))) {
+        if (!converted.has(type)) converted.set(type, convert(type));
+        const ty = converted.get(type);
+        // A generic function called with the value takes anything.
+        const passed = ts.isCallOrNewExpression(node.parent) && node.parent.expression !== node;
+        if (!(passed && ty.kind === "type_param")) add(node, ty, type);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const sf of sources) visit(sf);
+  if (!parses || found.size === 0) return [];
+  const isShown = shownShapes(ts, checker, sources, isProjectFile);
+  return [...found.values()].map(({ read, types }) => (types.some(isShown) ? read : { ...read, keys_unseen: true }));
+}
+const reads = jsonReads();
+
 // The uses of classes that go another way, as local time.
 const running = new Set([...topLevelFacts, ...[...reached].map((decl) => units.get(decl).facts)]);
 // The static methods that run with `this` a class below their own.
@@ -3552,6 +3642,7 @@ const out = {
   modules,
   unsupported,
   ...(notes.length > 0 ? { notes } : {}),
+  ...(reads.length > 0 ? { json_reads: reads } : {}),
   ...(changedCopies.length > 0 ? { copy_changes: changedCopies } : {}),
 };
 process.stdout.write(JSON.stringify(out) + "\n");
