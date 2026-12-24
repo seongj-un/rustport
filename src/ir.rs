@@ -59,6 +59,15 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// Python: the calls of the built-in `sum` whose items are not known
+    /// to be all ints. CPython adds floats there with a correction, which
+    /// only `py::sum` does (issue #188).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_sums: Vec<SourceLine>,
+    /// Python: the version that ran the sample's cases (`3.12.3`), set by
+    /// `convert`. The frontend may run with another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<String>,
 }
 
 /// A line of a source file.
@@ -210,7 +219,8 @@ impl Item {
 pub struct EnumDecl {
     pub name: String,
     pub exported: bool,
-    /// `Enum`, `IntEnum` or `StrEnum`.
+    /// `Enum`, `IntEnum` or `StrEnum`; for C `int`, or `flags` when the
+    /// program combines the values as bits (`READ | WRITE`).
     pub base: String,
     /// Members in source order.
     pub members: Vec<EnumMember>,
@@ -527,11 +537,15 @@ pub struct Const {
     pub ty: Type,
     /// The value when the initializer is a plain literal (string, number,
     /// boolean, or a template without substitutions), in its evaluated form.
+    /// C: also a table of string literals, an array with an entry for each
+    /// element: the text, or `null` for `NULL` (issue #160).
     pub literal: Option<serde_json::Value>,
     /// Some code changes the value in place (assigns into it, calls a
     /// changing method on it, or passes it where a function changes its
     /// parameter), also through another name that refers into it. Such a
-    /// constant is shared state in Rust (`docs/convert.md`).
+    /// constant is shared state in Rust (`docs/convert.md`). C: a variable
+    /// not declared `const`, unless it is a table of string literals the
+    /// program only reads.
     #[serde(default)]
     pub mutated: bool,
     pub snippet: Snippet,

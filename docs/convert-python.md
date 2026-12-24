@@ -23,7 +23,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 
 ## 기준 Python
 
-원본의 기준은 `record`와 `compare`가 실제로 부르는 `python3`(`PATH`에서 찾음)입니다. 보고서의 `frontend` 항목과 관찰 단계 출력에 그 버전이 남습니다. 판정에 쓰는 동작은 3.12와 3.14에서 같아야 하므로, `samples/python/csvsum`은 두 버전 모두 `record --check`를 통과합니다(CI도 3.12로 한 번 더 확인합니다). 런타임의 기대값은 서버의 python3(3.14.9)로 뽑았습니다.
+원본의 기준은 `record`와 `compare`가 실제로 부르는 `python3`(`PATH`에서 찾음)입니다. 보고서의 `frontend` 항목과 관찰 단계 출력에 그 버전이 남습니다. 판정에 쓰는 동작은 3.12와 3.14에서 같아야 하므로, `samples/python/csvsum`은 두 버전 모두 `record --check`를 통과합니다(CI도 3.12로 한 번 더 확인합니다). 런타임의 기대값은 서버의 python3(3.14.9)로 뽑았습니다. 프런트엔드와 관찰 단계는 Python 3.12 이상이 있어야 돕니다.
 
 ## 채우기
 
@@ -75,6 +75,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 | `X \| None`, `Optional[X]` | `Option<X>` |
 | `list[T]`, `Sequence[T]`, `Iterable[T]` | `Vec<T>` (매개변수는 `&[T]`, 함수가 바꾸면 `&mut Vec<T>`) |
 | `dict[K, V]` | `IndexMap<K, V>` (넣은 순서 유지) |
+| `OrderedDict[K, V]` | `IndexMap<K, V>`. `move_to_end`는 받는 쪽을 바꾸는 호출로 봅니다(아래 "OrderedDict") |
 | `tuple[A, B]` | `(A, B)` |
 | `tuple[T, ...]` | `Vec<T>` |
 | `set[T]` | `IndexSet<T>` (Python의 `set` 순회 순서와 다를 수 있음. 순서에 출력이 기대는 코드는 범위 밖) |
@@ -91,6 +92,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 | `pathlib.Path` | `py::Path` |
 | `range` | `py::Range` |
 | `@dataclass`, 일반 class | `struct` + `impl` |
+| `TypeVar`, `class Stack(Generic[T])`, `class Stack[T]` | 타입 매개변수, `struct Stack<T>` + `impl<T: ..> Stack<T>` (아래 "제네릭 클래스") |
 | `Enum`, `IntEnum`, `StrEnum` | `Copy`인 `enum` (`name()`, 값을 알 수 있으면 `value()`) |
 | `Exception`을 상속한 class | `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
 | 힌트도 관찰도 없는 타입 | 규칙이 정하지 않음(모델이 시그니처까지 씀) |
@@ -105,6 +107,15 @@ TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰�
 - **dataclass**: 생성된 `__init__`은 규칙이 씁니다. 필드마다 매개변수 하나를 소유한 값으로 받고, 기본값이 있는 필드는 `Option<T>`로 받아 `None`이면 기본값을 넣습니다(`stock: Option<i64>`이면 `stock.unwrap_or_else(|| 0)`). 기본값이 `None`인 `T | None` 필드는 `Option<T>` 그대로입니다. 규칙이 쓰는 기본값은 숫자, 문자열, `True`/`False`, `None`, `[]`/`list()`, `{}`/`dict()`, `set()`, `Counter()`와 `field(default_factory=list)` 같은 팩토리입니다. 그 밖의 기본값이 있으면 생성자는 모델이 씁니다. `field(init=False)` 필드는 매개변수가 아닙니다. `__post_init__`이 있으면 생성자는 모델이 씁니다(규칙이 정한 시그니처로, `__post_init__`이 내는 예외는 생성자의 예외입니다). `__post_init__`이나 다른 메서드가 `self`에 대입하는 속성도 필드이지만 생성자 매개변수는 아닙니다. 생성된 `__init__`의 매개변수는 CPython처럼 클래스 본문에 선언한 필드뿐입니다. dataclass에 직접 쓴 `__init__`이 있으면 CPython처럼 그것을 그대로 쓰고, 일반 클래스의 생성자와 같습니다.
   - 자기 자신을 담는 dataclass(`left: "Node | None" = None`)의 필드는 `Option<Box<Node>>`이고, 규칙이 쓴 `new`도 그 타입을 그대로 받습니다(`Node::new(1, Some(Box::new(child)), None)`). 일반 클래스의 `__init__`은 전과 같이 `next: Option<&Node>`로 빌려 받습니다. `Box`를 넣는 규칙과 원본과의 차이, 자기 자신을 가리키는 별칭(`Nest: TypeAlias = "dict[str, Nest]"`)은 [convert.md](convert.md)의 "타입"에 있습니다.
 - **일반 class**: `__init__`이 있으면 그것이 `new`이고 모델이 씁니다. 메서드는 `self`를 바꾸면 `&mut self`, 아니면 `&self`, `@staticmethod`와 `@classmethod`는 받는 값이 없습니다. `@property`는 `&self` 메서드입니다.
+- **제네릭 클래스**(issue #161): 모듈 최상위의 `T = TypeVar("T")`는 힌트에만 쓰는 이름이라 상수로 옮기지 않고, 다른 모듈이 `from kinds import T`로 가져와도 `use` 줄을 만들지 않습니다. 인자에 호출이 들어 있거나(`TypeVar(say("T"))`는 실행하면서 다른 일을 할 수 있음), `typing`이 프로젝트의 파일이거나, 그 이름을 다른 값에 다시 묶으면 전과 같이 상수로 봅니다. `class Stack(Generic[T])`와 `class Stack[T]`의 메서드는 시그니처의 `T`를 클래스의 타입 매개변수로 읽으므로 `push(self, x: T)`가 `pub fn push(&mut self, x: &T)`가 됩니다.
+  - `impl`의 제약은 `T: Clone + PartialEq + std::fmt::Debug`입니다. 필드나 메서드 시그니처에서 `dict`의 키, `set`의 원소, `Counter`의 키로 쓴 매개변수는 해시해야 하므로 `K: Clone + Eq + std::hash::Hash + std::fmt::Debug`이고, `struct`에도 `K: Eq + std::hash::Hash`가 붙습니다. 그런 클래스를 `Cache[K, int]`처럼 담은 클래스의 `K`도 같습니다. 그 자리에 해시할 수 없는 타입을 준 힌트(`Cache[float, int]`)는 규칙이 옮기지 않습니다.
+  - 모델이 시그니처를 정하는 것(이유는 `notes`): `Hashable`과 `object` 말고 다른 `bound`가 있거나 타입을 고르는 `TypeVar("N", int, float)`가 시그니처에 나오는 메서드(`impl`의 제약으로는 더하기나 비교를 할 수 없음), 클래스의 것이 아닌 `TypeVar`를 쓰는 함수와 메서드(제네릭 함수), 타입 인자를 적지 않은 힌트(`def size(s: Stack)`)를 가진 함수. 이 이유에는 매개변수 이름을 앞의 3개만 적습니다(`Many[T0, T1, T2 외 3997개]`).
+  - 매개변수의 이름은 원본의 것을 그대로 쓰되, Rust에서 다른 것을 가리키는 이름이면 바꿉니다. 뼈대가 쓰는 이름(`String`은 `String2`), 원본에서 이름이 다른 타입의 Rust 이름(`class _T`가 `T`가 되는 모듈의 `T`는 `T2`), 소문자로 시작하는 이름(예약어 `type`은 `Type`)입니다. 이 규칙은 TypeScript에도 적용합니다.
+  - 한계: `impl`의 제약에는 `py::PyStr`과 `py::PyRepr`이 없습니다. 제네릭 클래스의 메서드가 `T` 값을 `str()`, `repr()`, f-string으로 찍으면 본문을 채우지 못할 수 있습니다.
+  - `class IntStack(Stack[int])`처럼 인자를 붙인 상위 클래스도 상속으로 봅니다(예외 클래스나 런타임 클래스가 아니면 그 클래스를 옮기지 않고 이유를 남김). 전에는 상속이 표시 없이 빠졌습니다. 호출이나 점이 두 개 이상인 이름으로 쓴 상위 클래스(`class A(made())`, `class A(app.models.Base)`)도 같습니다.
+- **`namedtuple(..)`를 상속한 클래스**: `class P(namedtuple("P", ["x", "y"], defaults=[0]))`와 `class P(NamedTuple("P", [("x", int)]))`는 그 필드를 가진 `NamedTuple` 클래스로 옮깁니다. `namedtuple`의 필드에는 힌트가 없으므로 타입은 실행 중 관찰에서 오고, 관찰도 없으면 "필드 x: 타입 힌트도 실행 중 관찰한 타입도 없음"이라고 알리고 옮기지 않습니다. 본문의 `__slots__ = ()`는 버립니다. 다음 클래스는 위의 상속으로 보고 옮기지 않습니다: 필드 이름이나 기본값이 상수가 아닌 것, `rename=True`처럼 다른 인자가 있는 것, `__new__`나 `__init__`을 직접 쓴 것, 본문이 필드 이름을 다시 쓰거나 힌트를 붙인 이름을 더한 것, 메서드가 `self`에 속성을 대입하는 것.
+- **OrderedDict**: `dict`와 같은 `IndexMap`입니다. `move_to_end(key)`는 `shift_remove`한 뒤 다시 넣기, `popitem(last=False)`는 `shift_remove_index(0)`으로 쓸 수 있습니다. 원본과 다른 점이 두 가지 있습니다. `OrderedDict`끼리의 `==`는 순서까지 비교하지만 `IndexMap`의 `==`는 순서를 보지 않고, `print(d)`와 `repr(d)`의 `OrderedDict(..)` 표기는 런타임에 없습니다. 앞의 비교는 `notes`에 줄 번호와 함께 남깁니다. 힌트나 `OrderedDict(...)` 대입으로 타입을 아는 이름끼리의 `==`와 `!=`만 찾으므로, `OrderedDict` 필드를 가진 dataclass끼리의 `==`나 함수가 돌려준 값의 비교는 알리지 않습니다.
+- **상수를 읽는 `float()`와 `int()`**: 인자가 모두 리터럴이고 키워드 인자가 없으면(`float("-inf")`, `int("ff", 16)`) 프런트엔드가 Python으로 직접 계산해 보고, 실패하지 않는 호출은 예외를 내는 호출로 세지 않습니다. 그래서 `self.best: float = float("-inf")`만 있는 `__init__`은 `Result`가 아니라 `Self`를 돌려줍니다. 힌트가 없으면 그 값의 타입(`float`, `int`)도 쓰되, `i64`에 들어가지 않는 정수(`int("99999999999999999999")`)의 타입은 모르는 것으로 둡니다. 모듈이나 함수가 `float`나 `int`라는 이름을 다른 것에 묶었으면 계산하지 않습니다. 실패하는 호출(`float("1,5")`)과 키워드 인자가 있는 호출(`int("ff", base=16)`), 변수가 든 호출은 그대로 `ValueError`를 낼 수 있는 호출입니다.
 - **클래스 속성**: 리터럴 값(`currency = "EUR"`)은 연관 상수(`Shop::CURRENCY`)입니다. 다른 값을 가진 클래스 속성이 있으면 그 클래스를 옮기지 못합니다(이유는 `notes`).
   - 클래스 본문 밖에서 프로젝트 클래스의 속성에 대입하거나 지우면(`Config.MODE = ..`, `from app.klass import Config` 뒤 같은 대입, `app.klass.Config.MODE = ..`, classmethod 안의 `cls.COUNT += 1`, 데코레이터 없이 클래스를 받는 `__new__`·`__init_subclass__`·`__class_getitem__`의 첫 매개변수에 쓰는 것) 상수로 굳으면 바뀐 값을 읽을 수 없으므로 `class attribute set outside its class body`로 멈춥니다(issue #83). 다른 모듈이 다시 내보낸 클래스도 따라갑니다. 클래스 이름과 같은 매개변수나 지역 변수는 클래스가 아닙니다. `self.x = ..`는 인스턴스 속성이라 해당하지 않습니다.
     - 클래스 이름을 쓰지 않는 쓰기도 멈춥니다(issue #86). 객체의 클래스를 거치는 `type(self).count += 1`, `obj.__class__.MODE = 3`은 어느 클래스인지와 상관없이 `class attribute set through type(..) or __class__`로 멈춥니다(클래스가 없는 파일도). 프로젝트 클래스를 대입받은 이름(`alias = Config` 뒤 `alias.MODE = 4`, 그 이름을 다시 받은 이름, 안쪽 함수에서 읽는 바깥 함수의 이름)도 그 클래스로 봅니다. 별칭은 묶인 함수(또는 모듈)별로 따지고, 대입 사슬을 소스 순서와 상관없이 한 번씩 따라가므로 시간은 대입 수에 비례합니다. 인자로 받은 클래스(`def bump(k): k.MODE = 4`에 `bump(Config)`)는 아직 따라가지 않습니다.
@@ -137,7 +148,11 @@ TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰�
 
 Python과 Rust가 다르게 동작하는 곳을 모은 고정 파일입니다. 생성 코드는 이 동작이 필요할 때 직접 구현하지 않고 런타임을 부릅니다. `std::process::exit`은 런타임 안(`py::sys::exit`)에서만 씁니다.
 
-- 수: `str()`/`repr()`의 float 표기(`1.0`, `1e+16`, `1e-05`), 형식 지정(`format`, f-string의 `:,.2f`, `%` 형식), `round`(은행가 반올림, 십진 정확성, 정수의 음수 자릿수 `round(1234, -2)`), `//`와 `%`(부호, 0으로 나누기 `ZeroDivisionError`), `int()`/`float()` 파싱과 오류 문구
+- 수: `str()`/`repr()`의 float 표기(`1.0`, `1e+16`, `1e-05`. 가장 짧은 표기 둘이 똑같이 가까우면 끝자리가 짝수인 쪽: `992800745259014.25` → `992800745259014.2`, issue #196), 형식 지정(`format`, f-string의 `:,.2f`, `%` 형식), `round`(은행가 반올림, 십진 정확성, 정수의 음수 자릿수 `round(1234, -2)`), `//`와 `%`(부호, 0으로 나누기 `ZeroDivisionError`), `int()`/`float()` 파싱과 오류 문구
+- `sum`(`py::sum(items, start)`, issue #188): CPython은 3.12부터 float를 더할 때 반올림으로 잃은 몫을 모았다가 끝에 더합니다. 그래서 `sum([0.1, 0.2, 0.3])`은 `0.6`이고, 차례로 더하면 `0.6000000000000001`입니다. 런타임은 `int`와 `float`가 섞인 경우, `start`, 빈 목록(`0`), `inf`와 `nan`까지 CPython과 같습니다.
+  - 프런트엔드가 내장 `sum` 호출 가운데 더하는 값이 모두 `int`라고 확인하지 못한 줄을 IR `float_sums`에 적습니다. 이 목록이 비어 있지 않은 프로그램의 프롬프트에만 `py::sum`을 쓰라는 한 줄이 붙습니다. 타입을 알 수 없는 호출도 목록에 들어갑니다(빠뜨리면 값이 알림 없이 달라지기 때문입니다).
+  - 3.12와 3.13은 float 합에 더하는 `int`를 보정하지 않고, 3.14는 보정합니다(`sum([98.81, 63, 437, 48.35, 6.66])`은 3.13에서 `653.8199999999999`, 3.14에서 `653.82`). 케이스를 실행한 Python이 3.14보다 낮으면 `src/main.rs`가 `py::set_python_minor(13)`처럼 그 버전을 런타임에 알립니다. 프롬프트는 버전과 관계없이 같습니다.
+  - 응답이 `py::sum`을 실제로 불렀는지는 검사하지 않습니다. 케이스 비교가 차이를 잡습니다.
 - 문자열: 길이, 인덱스, 슬라이스, `ljust`/`rjust`/`center`/`zfill`(코드 포인트 기준), `split`/`strip`/`splitlines`(Python의 공백과 줄바꿈 정의), `repr`의 따옴표와 이스케이프
 - 정렬: `sorted`/`sort`/`min`/`max`의 `key`, `reverse=True`도 안정 정렬, `Counter.most_common`
 - 출력과 종료: `print`(`sep`, `end`, `file=sys.stderr`), `sys.exit`(정수와 문자열, 종료 전 stdout 비움), `sys.argv`, `sys.stdin`, 넘겨줄 스트림 객체로서의 `sys.stdout`과 `sys.stderr`(`csv.writer(sys.stdout)`, `print`와 같은 경로로 써서 순서가 같습니다)
@@ -236,10 +251,10 @@ Cassandra의 보지 않은 샘플은 이 범위 안에서 만듭니다.
 | `json` | `dumps`, `dump`, `loads`, `load` | 런타임 `py::json` |
 | `csv` | `reader`, `writer`, `DictReader`, `DictWriter` (`excel` 방언) | 런타임 `py::csv` |
 | `pathlib` | `Path`와 읽기·쓰기, 이름 연산 | 런타임 `py::Path` |
-| `collections` | `Counter`, `defaultdict` | 런타임 `py::Counter`, `py::DefaultDict` |
+| `collections` | `Counter`, `defaultdict`, `OrderedDict` | 런타임 `py::Counter`, `py::DefaultDict`, `IndexMap` |
 | `dataclasses` | `@dataclass`, `field(default_factory=...)`, `field(init=False)`, `__post_init__` | 생성된 생성자는 규칙이 씀(`__post_init__`이 있으면 모델) |
 | `enum` | `Enum`, `IntEnum`, `StrEnum`, `auto()` | 규칙이 `enum`으로 |
-| `typing`, `collections.abc` | 타입 힌트(`Optional`, `Literal`, `TextIO`, `Callable`, `Iterable`, `Sequence`, `Mapping` 등) | |
+| `typing`, `collections.abc` | 타입 힌트(`Optional`, `Literal`, `TextIO`, `Callable`, `Iterable`, `Sequence`, `Mapping`, `TypeVar`, `Generic` 등) | |
 | `math` | 일부 | 모델이 Rust `f64` 연산으로 씀 |
 | `re` | 일부 | 모델이 `regex`로 씀. MULTILINE이 아닌 `$`의 search·match는 `py::re` |
 | `itertools`, `functools` | 일부 | 모델이 Rust 반복자로 씀 |
