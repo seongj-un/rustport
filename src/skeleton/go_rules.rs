@@ -1092,7 +1092,7 @@ impl Gen<'_> {
                 name: pkg.module.clone(),
                 ts_file: files.first().map(|m| m.file.clone()).unwrap_or_default(),
                 header: out.header,
-                has_init: false,
+                inits: Vec::new(),
             },
             out.slots,
         )

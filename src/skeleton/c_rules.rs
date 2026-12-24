@@ -672,7 +672,7 @@ impl Gen<'_> {
                 name: rust_mod,
                 ts_file: module.file.clone(),
                 header,
-                has_init: false,
+                inits: Vec::new(),
             },
             slots,
         )

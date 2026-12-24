@@ -138,9 +138,27 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - 함수, 메서드, 생성자, 리터럴이 아닌 상수, 모듈의 최상위 문장이 각각 자리 하나입니다.
 - 문자열, 숫자, 불리언 리터럴 상수는 `pub const`입니다. 그 밖의 상수는 값을 돌려주는 함수(`COMMANDS`는 `commands()`)이고, 읽힐 때마다 다시 계산됩니다. 함수를 담은 상수(`const isCommand = oneOf(...)`)는 그 함수 자체입니다.
+- 모듈 최상위의 `let`·`var`와 구조 분해도 상수와 같은 길로 옮깁니다(issue #155).
+  - `let`과 `var`: 파일 안 어디서도 다시 대입하지 않으면 `const`와 같습니다(`let indent = "  "`은 `pub const INDENT`). 다시 대입하면(`=`, `+=`, `++`, `[a, b] = ..`, `for (x of ..)`) 아래의 바뀌는 상수와 같은 스레드 로컬 상태입니다. 처음 값이 리터럴이고 Rust 타입이 `String`, `f64`, `bool`이면 그 함수의 본문은 규칙이 씁니다. 처음 값이 없으면(`let path: string;`) 대입하기 전의 `undefined`를 담도록 `Option<String>`입니다.
+  - 구조 분해(`const [first = "x", second] = process.argv.slice(2)`, `const { dist, prev } = dijkstra(..)`): 묶은 이름마다 함수가 하나씩 있습니다. 기본값, 나머지(`...rest`), 중첩한 패턴, 이름 바꾸기도 같습니다. 초기값은 한 번만 계산해야 하므로, 모델은 이름 전부를 튜플로 돌려주는 함수 `init_values_of_first_second()` 하나를 쓰고, 규칙이 그 튜플을 셀에 두고 이름별 함수(`first()`, `second()`)를 씁니다.
+    - 배열 끝을 넘을 수 있는 자리(튜플이 아닌 배열)와 사전에 없을 수 있는 키는 타입 검사기가 `string`이라고 해도 `Option<String>`입니다. 기본값이 있으면 `String`입니다.
+    - `const { floor } = Math`, `const { readFileSync } = fs`처럼 런타임 함수를 꺼낸 이름은 import와 같으므로 자리를 두지 않고 `frontend_notes`에 적습니다.
+    - 이름 하나라도 Rust 타입을 정하지 못하면 튜플을 둘 수 없으므로 그 구조 분해의 이름을 모두 옮기지 않고 `notes`에 이유를 적습니다.
+  - 옮기지 않고 이유를 `notes`에 적는 것: 두 번 이상 선언한 `var`(`top-level var declared more than once`), 이름을 묶지 않는 패턴(`const {} = f()`, `top-level destructuring that binds no name`), `declare let`, `using`, 아래의 한 객체를 가리키는 둘째 이름.
+  - 최상위 이름 둘이 한 객체를 가리키면(`let tail = head`, `const { todos } = store`, `const best = rooms[0]`) Rust에서는 값이 둘이라, 한쪽을 바꿔도 다른 쪽에 보이지 않습니다. 둘째 이름이 생긴 뒤에 그 객체(둘째 이름이 꺼낸 부분)를 바꾸는 코드가 있고 이름을 둘 다 쓰면 둘째 이름(구조 분해면 그 이름 전부)을 옮기지 않고 `second top-level name for an object that changes`라고 적습니다. 첫 이름은 상태가 됩니다. `const a = b`도 같습니다.
+    - 꺼낸 부분은 그대로이고 담은 쪽만 바뀌면 거절하지 않습니다: `const best = rows[0]`과 `rows.push(..)`·`rows.length = 1`·`rows[0] = other`, `const tags = person.tags`와 `person.age += 1`. `rows[0].done = true`, `for (const r of rows) r.done = true`, `rows.forEach((r) => ..)`처럼 원소를 바꾸면 거절합니다. `rows`를 바꾸는 함수에 넘기거나 `this`를 바꾸는 메서드를 부르면(`add(rows, x)`, `bank.open(..)`) 얼마나 깊이 바꾸는지 보지 않으므로 원소를 바꾸는 것으로 봅니다.
+    - 둘째 이름보다 위에 있는 최상위 문장이 직접 바꾼 것은 세지 않습니다(`for (..) nodes.get(k)!.to.push(x)` 다음의 `const start = nodes.get("AA")!`). 그 문장에 나중에 부를 수 있는 함수가 있거나(`hooks.push(() => ..)`, `commands.set(k, () => ..)`, `async` 콜백) 함수를 불러 바꾸면 셉니다. `forEach`, `map`, `filter`, `reduce`, `sort`처럼 콜백을 그 자리에서 부르는 배열·`Map`·`Set` 메서드의 콜백은 나중에 부르는 함수가 아닙니다.
+    - 메서드가 준 값도 원소로 봅니다: `find`, `at`, `get`, `shift`, `pop`, `splice(..)[0]`, `values().next().value`, 원소를 돌려주는 `reduce`. `shift`·`pop`·`splice`로 꺼낸 값은 담은 쪽에서 없어지므로, 같은 원소를 가리킬 수 있는 다른 이름(`const first = queue[0]`)이 있을 때만 거절합니다.
+    - 그대로 옮기는 다른 경우: 객체를 바꾸는 코드가 없을 때, 이름을 하나만 쓸 때, `data`를 따로 쓰지 않으면서 서로 다른 속성을 꺼낼 때(`data.rows`와 `data.cols`), 처음 값을 만들면서 바꿀 때(`const sorted = names.sort()`).
+    - 따라가지 않는 것: 프로젝트 함수나 메서드가 돌려준 값(`const acc = bank.open("k")`)은 새 값으로 봅니다. 원소를 나눠 갖는 새 배열(`const open = rooms.filter(..)`), 객체에 담은 이름(`const api = { cache }`), 함수 안에서 나중에 대입한 값(`current = rooms[1]`)도 거절하지 않습니다. 이런 이름으로 객체를 바꾸면 결과가 원본과 다를 수 있습니다.
+- 언제 계산하느냐에 따라 달라지는 처음 값은 원본과 같은 자리에서 한 번만 계산합니다(issue #155, 중간 표현의 `in_order`).
+  - 대상: 처음 값(부르는 프로젝트 함수까지 따라감)이 프로그램이 바꾸는 변수를 읽거나, 던질 수 있거나, 언어 자체의 함수가 아닌 것(`console.log`, `readFileSync`, `process.cwd()`)이나 `Math.random`을 부를 때입니다. 예: `const lines = readFileSync(0, "utf8").split("\n")`, `const start = counter`. `const`, `let`, 구조 분해가 모두 같습니다. 코드에 이름이 없는 함수(매개변수나 지역 이름이 담은 것 `const h = table[name]; h()`, 값으로 넘긴 것 `xs.map(printer.print)`)를 부르면서 제자리에서 계산하는 상수를 읽는 처음 값도 같습니다. 그 함수는 상수가 담고 있고, 출력하는 함수를 담은 상수는 제자리에서 계산하기 때문입니다. 그 밖의 처음 값은 언제 계산해도 같으므로 앞에서처럼 읽을 때 계산합니다.
+  - 값은 셀(`LINES_CELL`)에 두고 규칙이 쓴 `lines()`가 돌려줍니다. 모델은 값을 만드는 `init_value_of_lines()`를 씁니다. 바뀌는 상수는 `LINES_STATE`에 둡니다.
+  - `src/main.rs`가 소스 순서대로 부릅니다. 그런 상수가 최상위 문장 사이에 있으면 문장을 그 앞뒤로 나눠 `module_init()`, `module_init_2()`처럼 자리를 여러 개 둡니다. 각 자리의 요청에는 그 문장들의 원문이 들어갑니다.
+  - 실제로는 부르지 않는 함수 안의 호출(`const steps = [() => console.log("a")]`)도 셉니다. 자리가 늘 뿐 값은 같습니다.
 - 어떤 코드가 상수를 그 자리에서 바꾸면(`seen.add(x)`, `push`, `set`, `delete`, `sort` 같은 메서드 호출, `totals[k] = v`, `stats.n += 1`) 읽을 때마다 새로 계산해서는 안 됩니다. 이런 상수는 스레드 로컬 `thread_local! { pub static SEEN_STATE: RefCell<T> = RefCell::new(seen()); }`에 두고, 함수 `seen()`은 처음 값만 만듭니다. 모델은 이 상수를 `SEEN_STATE.with_borrow(..)`와 `with_borrow_mut(..)`로만 읽고 바꿉니다. 이 상수를 가져오는 다른 모듈도 `SEEN_STATE`를 함께 가져옵니다. 바꾸는지는 프런트엔드가 TypeScript 심볼로 판단해 중간 표현의 상수에 `mutated`로 적습니다(`frontends/ts/extract.mjs`의 `scanUnit`). 함수, 메서드, 생성자 본문과 모듈 최상위 코드(문장, 상수 초기값)를 모두 봅니다.
   - 바꾸는 메서드 호출: 컬렉션 메서드(`add`, `push`, `set`, `delete`, `sort` 등)와, 프런트엔드가 `mutates_this`로 표시한 프로젝트 메서드(`registry.track(x)`)입니다.
-  - 멤버 연쇄는 끝까지 따라갑니다. `state.items.push(x)`, `rooms[i].booked = true`, `totals.get(k)!.push(x)`, `++stats.n`, `delete cache[k]`가 모두 바꾸는 것입니다.
+  - 멤버 연쇄는 끝까지 따라갑니다. `state.items.push(x)`, `rooms[i].booked = true`, `totals.get(k)!.push(x)`, `++stats.n`, `delete cache[k]`가 모두 바꾸는 것입니다. 구조 분해로 대입하는 것(`[xs[i], xs[j]] = [xs[j], xs[i]]`, `({ a: to.a } = from)`)과 `for (box.x of xs)`도 같습니다.
   - 매개변수를 바꾸는(`mutated`) 함수, 메서드, 생성자에 상수나 그 안의 값을 넘기면(`addTo(seen, x)`) 바꾸는 것으로 봅니다. `Object.assign(target, ...)`은 첫 인자를 바꿉니다. 매개변수의 `mutated`도 같은 방식으로 퍼집니다. 받은 매개변수를 그것을 바꾸는 다른 함수에 넘기면(`function tagAll(s, xs) { for (const x of xs) tagOne(s, x) }`) 그 매개변수도 바뀌는 것입니다. `this`를 그렇게 넘기는 메서드는 `mutates_this`입니다.
   - 다른 이름을 거쳐 바꾸는 것도 봅니다. 그 이름은 `for (const r of rooms)`의 변수, `rooms`에서 시작하는 식으로 정한 지역 변수(`const r = rooms.find(...)`, `rooms[0]`, `Object.values(rooms)`, `a ?? rooms[0]`, 다시 대입한 `let`), 배열 메서드에 넘긴 콜백의 매개변수(`rooms.forEach((r) => ...)`, `rooms.filter(...).forEach(...)`, `reduce`는 둘째 매개변수부터)입니다. 콜백을 이름으로 넘긴 경우(`rooms.forEach(markBooked)`)도 같습니다. 그 함수가 매개변수를 바꾸면 `rooms`를 바꾸는 것입니다(함수 선언이나 화살표 함수를 담은 `const`, import한 것 포함. 메서드 참조 `this.mark`는 따라가지 않습니다). 문자열, 숫자, 불리언 값은 바뀌지 않으므로, 거기서 만든 새 배열을 바꾸는 것(`const parts = line.split(" "); parts.shift()`, `this.text.split(" ").sort()`)은 `line`이나 `this`를 바꾸는 것이 아닙니다. import 별칭(`import { rooms as all }`)과 네임스페이스 import(`data.rooms`)도 심볼로 풀립니다. 같은 이름의 지역 변수는 다른 심볼이라 상수로 보지 않습니다. `this`나 매개변수를 거쳐 바꾸는 것에도 같은 규칙을 씁니다.
   - 보지 못하는 것: 프로젝트 함수가 돌려준 값을 거쳐 바꾸는 것(`const r = pick(rooms); r.booked = true`), 객체나 배열에 담았다가 꺼내 바꾸는 것. 그런 상수는 읽을 때마다 새로 만들어져 케이스에서 틀린 결과로 드러납니다. 복사본(`rooms.slice()`, `rooms.filter(...)`, `[...rooms]`) 자체를 바꾸는 것(`rooms.slice().sort()`)은 원래 상수를 바꾸지 않고, 복사본의 원소를 바꾸는 것(`rooms.filter(...)[0].booked = true`)만 바꾸는 것으로 봅니다.
@@ -157,6 +175,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 현재 시각: `new Date()`, `Date()`, `Date.now()`
   - 진입점에서 닿는 코드에 있으면 프런트엔드가 `local time outside the v1 range (<이름>)`로 표시하고, `convert`가 파일 작업처럼 모델을 부르지 않고 멈춥니다(보고서 `local_time_outside_v1`).
     - 닿는 코드는 모듈 최상위 코드에서 시작해, 부르거나 값으로 넘기는(`items.map(format)`) 함수를 따라갑니다.
+    - 최상위 `const`, `let`, `var`, 구조 분해의 초기값과 패턴의 기본값도 최상위 코드입니다(issue #155). 전에는 `let got = stamp()`나 `const { at } = stamp()`만 부르는 `stamp`를 닿지 않는 함수로 봐서, 그 안의 `Date.now()`에서 멈추지 않았습니다.
     - 클래스 필드의 초기값도 봅니다(issue #31). 인스턴스 필드는 생성자와 함께 `new`가 돌리므로 생성자(없으면 필드 초기값만의 단위)에 넣고, `static` 필드는 모듈이 읽힐 때 돌므로 최상위 코드로 봅니다.
     - 부모 클래스의 필드 초기값도 `new`가 돌립니다(issue #35). 생성자 없는 자식 클래스의 암묵적 `super()`, 부모에 생성자가 없을 때의 명시적 `super()`, 자기 필드도 생성자도 없는 클래스(`class Task extends Base {}`)를 모두 부모로 따라갑니다. 프로젝트 클래스의 `new`와 `super()`는 타입 검사기가 고른 생성자보다 그 클래스가 실제로 먼저 돌리는 단위를 앞세웁니다. 생성자 없는 클래스의 시그니처는 가장 가까운 조상의 생성자라, 그 사이 클래스의 필드 초기값(`Later extends Dated extends Root`에서 `Dated`의 `on = new Date()`)을 건너뛰기 때문입니다(issue #37).
     - 매개변수 기본값(`function stamp(now = new Date())`)은 본문과 함께 돕니다. 타입 자리에만 나오는 클래스 이름(`e: Event`)은 도달로 세지 않습니다(issue #35).
@@ -173,7 +192,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 진입점에서 닿는 코드에 있으면 `locale or Unicode data function outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `locale_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
   - 남는 한계: 메서드를 값으로 꺼내 부르는 형태(`const f = s.localeCompare; f.call(..)`, `s["normalize"]()`)는 찾지 못합니다.
 - 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
-- 모듈의 최상위 문장은 `pub fn module_init()`이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
+- 모듈의 최상위 문장은 `pub fn module_init()`(사이에 그 자리에서 계산할 상수가 있으면 `module_init_2()`부터 이어짐)이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
 - 생성 크레이트 루트에는 `#![forbid(unsafe_code)]`가 있습니다.
 
 ### 런타임 `src/js.rs`
@@ -362,6 +381,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다.
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
+  - `top-level-names`: 최상위 `let`과 구조 분해, 문장 사이에서 한 번 계산해야 하는 상수(issue #155).
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
   - `refused-names`, `refused-names-py`, `refused-names-c`, `refused-names-go`: 모듈, 필드, 함수, 메서드, 매개변수의 이름이 `include`, `unsafe`, `extern`, `macro`인 프로그램. `_`가 붙은 이름으로 크레이트 검사를 통과합니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.

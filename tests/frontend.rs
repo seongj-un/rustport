@@ -311,7 +311,6 @@ fn unsupported_constructs_are_listed_not_dropped() {
         "import from a package",
         "enum",
         "namespace",
-        "top-level let or var",
         "async function",
         "constructor parameter property",
         "accessor",
@@ -997,6 +996,682 @@ fn half_characters_and_types_before_an_import_do_not_hide_the_rest() {
             (3, "member name with half a character"),
             (4, "member name with half a character"),
             (5, "file operation outside the v1 range (unlinkSync)"),
+        ]
+    );
+}
+
+/// The IR of a project of one file, `main.ts`.
+fn read_main(text: &str) -> rustport::ir::Program {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("main.ts"), text).unwrap();
+    extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// The constants of `main.ts`: name, type, `mutated`, `in_order`.
+fn constants(program: &rustport::ir::Program) -> Vec<(String, Type, bool, bool)> {
+    let consts = program.modules[0].items.iter().filter_map(|i| match i {
+        Item::Const(c) => Some((c.name.clone(), c.ty.clone(), c.mutated, c.in_order)),
+        _ => None,
+    });
+    consts.collect()
+}
+
+/// Issue #155: a top-level `let` or `var` is a constant, state when
+/// something assigns it (each way there is to), and `undefined` until then
+/// without a first value.
+#[test]
+fn top_level_lets_are_constants_and_state_when_assigned() {
+    let text = "let plain = 1;\nlet set = 1;\nlet added = 1;\nlet counted = 1;\nlet swapped = 1;\nlet looped = \"\";\nlet held: number[] = [];\nlet late: string;\nlet maybe: string | undefined;\nvar old = true;\nlet arrow = (n: number) => n + 1;\nlet other = (n: number) => n + 1;\nexport function change(): void {\n  let plain = 3;\n  plain = 4;\n  set = 2;\n  added += 2;\n  counted++;\n  [swapped] = [2];\n  for (looped of [\"a\"]) held.push(1);\n  late = \"x\";\n  other = arrow;\n}\n";
+    let program = read_main(text);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let number = || Type::Number;
+    let late = || Type::Union {
+        types: vec![Type::String, Type::Undefined],
+    };
+    let maybe = Type::Union {
+        types: vec![Type::Undefined, Type::String],
+    };
+    let found = constants(&program);
+    let function = found.iter().find(|c| c.0 == "other").unwrap().1.clone();
+    assert!(matches!(function, Type::Function { .. }), "{function:?}");
+    let numbers = Type::Array {
+        element: Box::new(Type::Number),
+    };
+    let expect = [
+        ("plain", number(), false),
+        ("set", number(), true),
+        ("added", number(), true),
+        ("counted", number(), true),
+        ("swapped", number(), true),
+        ("looped", Type::String, true),
+        ("held", numbers, true),
+        ("late", late(), true),
+        // Never assigned: still `undefined`, which its type says already.
+        ("maybe", maybe, false),
+        ("old", Type::Boolean, false),
+        ("other", function, true),
+    ];
+    let expect: Vec<_> = expect
+        .into_iter()
+        .map(|(name, ty, mutated)| (name.to_string(), ty, mutated, false))
+        .collect();
+    assert_eq!(found, expect);
+    // Assigned nowhere, a function in a `let` is that function.
+    assert_eq!(
+        function_of(&program, "arrow").params[0].ty,
+        Type::Number,
+        "{program:?}"
+    );
+}
+
+fn function_of<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Function {
+    function(program, "main.ts", name)
+}
+
+/// A top-level destructuring gives a constant for each name it binds, and
+/// `undefined` where the checker does not say a value may be missing.
+#[test]
+fn top_level_destructuring_binds_a_constant_for_each_name() {
+    let text = "interface Box { at: { x: number; y?: number }; tags: string[]; pair: [number, boolean] }\ndeclare function box(): Box;\nconst [first = \"x\", , third, ...more] = \"a b\".split(\" \");\nconst { at: { x, y: height = 2 }, tags: [tag], pair: [one, two], ...rest } = box();\nconst counts: Record<string, number> = { a: 1 };\nconst { a, b = 0 } = counts;\nlet [low, high] = [1, 2];\nconst { length } = \"abc\";\nconst { floor, max } = Math;\nexport function swap(): void {\n  [low, high] = [high, low];\n}\n";
+    let program = read_main(text);
+    let missing = |ty: Type| Type::Union {
+        types: vec![ty, Type::Undefined],
+    };
+    let text_of = |i: &Item| serde_json::to_value(i).unwrap();
+    let rest = program.item("main.ts", "rest").map(text_of).unwrap();
+    assert_eq!(rest["ty"]["kind"], "object", "{rest}");
+    assert_eq!(rest["ty"]["fields"], serde_json::json!([]), "{rest}");
+    let found: Vec<_> = constants(&program)
+        .into_iter()
+        .filter(|c| c.0 != "rest" && c.0 != "counts")
+        .map(|(name, ty, mutated, _)| (name, ty, mutated))
+        .collect();
+    let strings = Type::Array {
+        element: Box::new(Type::String),
+    };
+    let expect = [
+        ("first", Type::String, false),
+        ("third", missing(Type::String), false),
+        ("more", strings, false),
+        ("x", Type::Number, false),
+        ("height", Type::Number, false),
+        ("tag", missing(Type::String), false),
+        // A tuple (`[1, 2]` below is one too) has its elements.
+        ("one", Type::Number, false),
+        ("two", Type::Boolean, false),
+        ("a", missing(Type::Number), false),
+        ("b", Type::Number, false),
+        ("low", Type::Number, true),
+        ("high", Type::Number, true),
+        ("length", Type::Number, false),
+    ]
+    .map(|(name, ty, mutated)| (name.to_string(), ty, mutated));
+    assert_eq!(found, expect);
+    let pattern = |name: &str| match program.item("main.ts", name) {
+        Some(Item::Const(c)) => c.pattern.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(pattern("third"), ["first", "third", "more"]);
+    assert_eq!(
+        pattern("rest"),
+        ["x", "height", "tag", "one", "two", "rest"]
+    );
+    // One name needs no list.
+    assert!(pattern("length").is_empty());
+    // `floor` is the runtime's function under another name.
+    assert!(program.item("main.ts", "floor").is_none());
+    assert_eq!(
+        program.notes,
+        [
+            "main.ts:9: floor, max: 런타임 함수를 꺼낸 이름이라 상수로 두지 않습니다. 쓰는 자리에서 그 함수를 부릅니다"
+        ]
+    );
+    assert_eq!(program.unsupported.len(), 1, "{:?}", program.unsupported);
+    assert_eq!(program.unsupported[0].construct, "overload signature");
+}
+
+/// Declarations the rules have no place for are listed with their reason.
+#[test]
+fn top_level_variables_without_a_place_are_listed() {
+    let program = read_main(
+        "var twice = 1;\nvar twice = 2;\ndeclare let ambient: number;\nconst {} = { a: 1 };\nexport const ok = 1;\n",
+    );
+    let found: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (1, "top-level var declared more than once"),
+            (2, "top-level var declared more than once"),
+            (3, "declare let or var"),
+            (4, "top-level destructuring that binds no name"),
+        ]
+    );
+    assert_eq!(constants(&program).len(), 1);
+}
+
+/// Issue #155: a first value that reads what the program changes, or does
+/// something besides giving a value, is computed at its place; any other
+/// is not.
+#[test]
+fn first_values_that_depend_on_when_they_run_are_computed_in_order() {
+    let text = "import { readFileSync } from \"node:fs\";\nlet next = 1;\nconst table = new Map([[\"a\", 1]]);\nfunction pure(n: number): number {\n  const seen: number[] = [];\n  for (let i = 0; i < n; i++) seen.push(i);\n  return seen.length;\n}\nfunction take(): number {\n  return next++;\n}\nfunction through(): number {\n  return pure(take());\n}\nfunction strict(s: string): number {\n  if (s === \"\") throw new Error(\"empty\");\n  return s.length;\n}\nclass Quiet {\n  size = 1;\n}\nclass Loud {\n  constructor() {\n    console.log(\"made\");\n  }\n}\nconst quiet1 = pure(3) + (table.get(\"a\") ?? 0);\nconst quiet2 = [3, 1].map((x) => x * 2).sort();\nconst quiet3 = new Quiet();\nconst quiet4 = { next: 1 };\nconst timed1 = next;\nconst timed2 = through();\nconst timed3 = readFileSync(\"a\", \"utf8\");\nconst timed4 = strict(\"a\");\nconst timed5 = new Loud();\nconst timed6 = Math.random();\nconst timed7 = { next };\nconst [timed8, timed9] = [take(), 1];\nconst after = timed2 + 1;\n";
+    let program = read_main(text);
+    let order: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, _, in_order)| (name, in_order))
+        .collect();
+    let expect = [
+        ("next", false),
+        ("table", false),
+        ("quiet1", false),
+        ("quiet2", false),
+        ("quiet3", false),
+        ("quiet4", false),
+        ("timed1", true),
+        ("timed2", true),
+        ("timed3", true),
+        ("timed4", true),
+        ("timed5", true),
+        ("timed6", true),
+        ("timed7", true),
+        ("timed8", true),
+        ("timed9", true),
+        // Read after `timed2` is there, whenever it is read.
+        ("after", false),
+    ]
+    .map(|(name, in_order)| (name.to_string(), in_order));
+    assert_eq!(order, expect);
+}
+
+/// Issue #155: a function called only by the first value of a `let`, a
+/// destructuring or one of its defaults runs when the program does, so
+/// what it calls outside the v1 range is listed as such, as for a `const`.
+#[test]
+fn first_values_of_lets_and_patterns_reach_the_functions_they_call() {
+    for value in [
+        "const got = stamp();",
+        "let got = stamp();",
+        "var got = stamp();",
+        "const { at } = stamp();",
+        "const [got = stamp()] = [];",
+        "const { a: { at } = stamp() } = {} as { a?: { at: number } };",
+        "let got = { stamp };",
+    ] {
+        let program = read_main(&format!(
+            "function stamp(): {{ at: number }} {{\n  return {{ at: Date.now() }};\n}}\n{value}\n"
+        ));
+        let found: Vec<(u32, &str)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line, u.construct.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [(2, "local time outside the v1 range (Date.now)")],
+            "{value}"
+        );
+        assert!(program.notes.is_empty(), "{value}: {:?}", program.notes);
+    }
+    // Called by nothing: a note only.
+    let program = read_main(
+        "function stamp(): { at: number } {\n  return { at: Date.now() };\n}\nlet got = 1;\n",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
+}
+
+/// Review of PR #215: a pattern on the left of an assignment changes what
+/// its targets are members of, as `xs[0] = 1` does: swapped elements,
+/// nested targets, defaults and the rest, and the variable of a loop.
+#[test]
+fn the_targets_of_a_pattern_are_changed() {
+    let program = read_main(
+        r#"const deck = [1, 2, 3];
+const nested = [{ n: [1] }];
+const still = [1, 2, 3];
+function swap(xs: number[], i: number): void { [xs[i], xs[0]] = [xs[0], xs[i]]; }
+function through(ys: number[]): void { swap(ys, 1); }
+function named(from: { a: number }, to: { a: number }): void { ({ a: to.a } = from); }
+function rest(xs: number[], out: { all: number[] }): void { [, ...out.all] = xs; }
+function looped(xs: number[], box: { x: number }): void { for (box.x of xs) console.log(box.x); }
+function local(xs: number[]): number { let a = 1, b = 2; [a, b] = [b, a]; return a + xs[0]; }
+function shuffle(): void { [deck[0], deck[1]] = [deck[1], deck[0]]; }
+function deep(xs: number[][]): void { [[nested[0].n[0] = 1]] = xs; }
+"#,
+    );
+    let mutated: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    let expect = [("deck", true), ("nested", true), ("still", false)];
+    assert_eq!(mutated, expect.map(|(name, is)| (name.to_string(), is)));
+    let changed = |name: &str| -> Vec<bool> {
+        let function = function_of(&program, name);
+        function.params.iter().map(|p| p.mutated).collect()
+    };
+    assert_eq!(changed("swap"), [true, false]);
+    assert_eq!(changed("through"), [true]);
+    assert_eq!(changed("named"), [false, true]);
+    assert_eq!(changed("rest"), [false, true]);
+    assert_eq!(changed("looped"), [false, true]);
+    assert_eq!(changed("local"), [false]);
+}
+
+/// Review of PR #215: two top-level names for one object are two values in
+/// Rust. When the object changes and both are used, the second is listed
+/// and the first is state. Else both stay: nothing changes the object,
+/// only one name of it is used, the names are of two of its parts, or the
+/// change comes before there are two names.
+#[test]
+fn a_second_name_for_an_object_that_changes_is_refused() {
+    for (text, kept, refused) in [
+        (
+            "interface Item { v: number; next: Item | null }
+let head: Item = { v: 1, next: null };
+let tail = head;
+function push(v: number): void { const item: Item = { v, next: null }; tail.next = item; tail = item; }
+function count(): number { let n = 0; for (let p: Item | null = head; p; p = p.next) n++; return n; }
+push(2);
+console.log(count());
+",
+            vec![("head", true)],
+            vec![3],
+        ),
+        (
+            "const store = { todos: [] as string[], name: \"s\" };
+const { todos, name } = store;
+function add(t: string): void { todos.push(t); }
+add(name);
+console.log(store.todos.length);
+",
+            vec![("store", true)],
+            vec![2],
+        ),
+        // The first is the one that changes.
+        (
+            "const rooms = [{ n: 1 }];
+const best = rooms.find((r) => r.n > 0) ?? rooms[0];
+const last = [...rooms][0];
+rooms[0].n = 2;
+console.log(best.n, last.n);
+",
+            vec![("rooms", true)],
+            vec![2, 3],
+        ),
+        // The same part of a value nothing else uses, through another name.
+        (
+            "const data = { rows: [1], cols: [1] };
+const a = data.rows;
+const b = a;
+b.push(2);
+console.log(a);
+",
+            vec![("data", true)],
+            vec![2, 3],
+        ),
+        (
+            "const base = { a: [1], n: 1 };
+const same = base.a;
+const n = base.n;
+console.log(base, same, n);
+",
+            vec![("base", false), ("same", false), ("n", false)],
+            vec![],
+        ),
+        (
+            "const data = { rows: [1], cols: [1] };
+const rows = data.rows;
+const { cols } = data;
+rows.push(2);
+console.log(rows, cols);
+",
+            vec![("data", false), ("rows", true), ("cols", false)],
+            vec![],
+        ),
+        (
+            "const names = [\"b\", \"a\"];
+const sorted = names.sort();
+const copy = [...names];
+const made = names.map((n) => ({ n }))[0];
+copy.push(\"c\");
+made.n = \"d\";
+console.log(names, sorted, copy, made);
+",
+            vec![
+                ("names", true),
+                ("sorted", false),
+                ("copy", true),
+                ("made", true),
+            ],
+            vec![],
+        ),
+    ] {
+        let program = read_main(text);
+        let found = constants(&program);
+        let names: Vec<(&str, bool)> = found
+            .iter()
+            .map(|(name, _, mutated, _)| (name.as_str(), *mutated))
+            .collect();
+        assert_eq!(names, kept, "{text}");
+        let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+        assert_eq!(lines, refused, "{text}");
+        for u in &program.unsupported {
+            let construct = "second top-level name for an object that changes";
+            assert_eq!(u.construct, construct, "{text}");
+        }
+    }
+}
+
+/// Review of PR #215: `const best = rows[0]` is a value of its own while
+/// only `rows` changes (`rows.push(..)`), or what changed `rows[0]` ran
+/// before there was a `best`; a change of the element itself is refused, by
+/// whatever way it is reached.
+#[test]
+fn a_part_of_an_object_is_refused_only_when_the_part_changes() {
+    let rows = "export interface Row { id: number; done: boolean; tags: string[]; next?: Row }
+const rows: Row[] = [{ id: 1, done: false, tags: [] }, { id: 2, done: false, tags: [] }];
+";
+    let list = "export interface Row { id: number; done: boolean; next?: Row }
+const head: Row = { id: 1, done: false, next: { id: 2, done: false } };
+const second = head.next!;
+";
+    let changes_the_part = [
+        "rows[0]!.done = true;",
+        "for (const r of rows) r.done = true;",
+        "rows.forEach((r) => { r.done = true; });",
+        "Object.assign(rows[0]!, { done: true });",
+        "rows.filter((r) => r.id > 0).forEach((r) => { r.done = true; });",
+        "rows.map((r) => r).forEach((r) => { r.done = true; });",
+        "for (const [, r] of rows.entries()) r.done = true;",
+        "for (let i = 0; i < rows.length; i++) rows[i]!.done = true;",
+        r#"rows[0]!.tags.push("x");"#,
+        "const f = () => { const r = rows.find((x) => x.id === 1)!; r.done = true; }; f();",
+        "function mark(r: Row): void { r.done = true; } mark(rows[0]!);",
+        "function markAll(rs: Row[]): void { for (const r of rs) r.done = true; } markAll(rows);",
+        "rows.forEach(finish); function finish(r: Row): void { r.done = true; }",
+        r#"for (const { tags } of rows) tags.push("x");"#,
+        "[rows[0]!.done] = [true];",
+        "function g(): void { const [r] = rows; r!.done = true; } g();",
+        "function h(): void { const all = rows; all[0]!.done = true; } h();",
+        "function k(): void { const { [0]: r } = rows; r!.done = true; } k();",
+        "rows.reduce((n, r) => { r.done = true; return n + 1; }, 0);",
+        "rows.sort((a, b) => b.id - a.id)[0]!.done = true;",
+        "rows.some((r) => (r.done = true));",
+        "delete (rows[0] as Partial<Row>).done;",
+    ];
+    let changes_the_rows = [
+        "rows.push({ id: 3, done: false, tags: [] });",
+        "rows.length = 1;",
+        "rows[0] = { id: 9, done: true, tags: [] };",
+        "[rows[0], rows[1]] = [rows[1]!, rows[0]!];",
+    ];
+    let mut cases: Vec<(String, Vec<u32>, Vec<&str>)> = Vec::new();
+    for change in changes_the_part {
+        let text = format!(
+            "{rows}const best = rows[0]!;\n{change}\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![3], vec![]));
+    }
+    for change in changes_the_rows {
+        let text = format!(
+            "{rows}const best = rows[0]!;\n{change}\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![], vec!["best"]));
+    }
+    // A name that moves along the object, or may be either.
+    for change in [
+        "function go(): void { let p: Row | undefined = head; while (p) { p.done = true; p = p.next; } } go();",
+        "for (let p: Row | undefined = head; p; p = p.next) p.done = true;",
+        "(process.argv.length > 2 ? head : head.next!).done = true;",
+        "function go(): void { const p = head.next ?? head; p.done = true; } go();",
+    ] {
+        let text = format!("{list}{change}\nconsole.log(second.done, head.done);\n");
+        cases.push((text, vec![3], vec![]));
+    }
+    // Above the second name, but kept to be run below it.
+    for above in [
+        "const hooks: (() => void)[] = []; hooks.push(() => { rows[0]!.done = true; });",
+        r#"const commands = new Map<string, () => void>(); commands.set("done", () => { rows[0]!.done = true; });"#,
+        "const seen = new Set<() => void>(); seen.add(() => { rows[0]!.done = true; });",
+        "const hooks: (() => void)[] = []; hooks.unshift(() => { rows[0]!.done = true; });",
+        "const hooks: (() => void)[] = [() => {}]; hooks.splice(0, 1, () => { rows[0]!.done = true; });",
+        "const undo: (() => void)[] = []; for (const r of rows) undo.push(() => { r.done = true; });",
+        "const undo: (() => void)[] = []; rows.forEach((r) => undo.push(() => { r.done = true; }));",
+        "const undo: (() => void)[] = []; undo.push(...rows.map((r) => () => { r.done = true; }));",
+        "rows.forEach(async (r) => { await null; r.done = true; });",
+        "rows.reduce((run, r) => (r.id > 1 ? run : run), () => { rows[0]!.done = true; })();",
+    ] {
+        let text = format!(
+            "{rows}{above}\nconst best = rows[0]!;\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![4], vec![]));
+    }
+    // What a method gives may be `best`, and it changes.
+    for given in [
+        "rows.shift()!",
+        "rows.pop()!",
+        "rows.splice(0, 1)[0]!",
+        "rows.at(-1)!",
+        "rows.values().next().value!",
+        "rows.reduce((a, b) => (a.id > b.id ? a : b))",
+        "rows.reduce((a: Row | null, b) => a ?? b, null)!",
+    ] {
+        let text = format!(
+            "{rows}const best = rows[0]!;\nconst given = {given};\ngiven.done = true;\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![3, 4], vec![]));
+    }
+    for (text, refused, in_order) in [
+        // Before there is a second name; the loop at the top level is over.
+        // Taken out of the array, each has one name.
+        (
+            "export const queue = [{ id: 1, done: false }, { id: 2, done: false }];
+const a = queue.shift()!;
+const [b] = queue.splice(0, 1);
+a.done = true;
+queue.push({ id: 3, done: true });
+console.log(a.done, b!.done, queue.length);
+",
+            vec![],
+            vec!["a", "b"],
+        ),
+        (
+            "export const base = { size: 1 };
+const all = Object.assign(base, { size: 2 });
+all.size += 1;
+console.log(base.size, all.size);
+",
+            vec![2],
+            vec![],
+        ),
+        (
+            r#"export const nodes = new Map<string, { name: string; to: string[] }>();
+for (const name of ["AA", "BB"]) nodes.set(name, { name, to: [] });
+nodes.forEach((node) => { node.to.push("BB"); });
+const start = nodes.get("AA")!;
+function walk(at: { to: string[] }): number { return at.to.length + nodes.size; }
+console.log(walk(start));
+"#,
+            vec![],
+            vec!["start"],
+        ),
+        (
+            "export const rows: { id: number }[] = [];
+for (const id of [1, 2]) rows.push({ id });
+rows.sort((a, b) => b.id - a.id);
+const best = rows[0]!;
+console.log(best.id, rows.length);
+",
+            vec![],
+            vec!["best"],
+        ),
+        (
+            "export const tasks = [{ id: 1 }];
+const first = tasks[0]!;
+function add(id: number): void { tasks.push({ id }); }
+add(2);
+console.log(first.id, tasks.length);
+",
+            vec![],
+            vec!["first"],
+        ),
+        (
+            r#"export const person = { age: 1, tags: ["a"] };
+const tags = person.tags;
+person.age += 1;
+console.log(tags, person);
+"#,
+            vec![],
+            vec!["tags"],
+        ),
+        (
+            "export const root = { kids: [] as number[] };
+root.kids.push(1);
+const cwd = root;
+console.log(root, cwd);
+",
+            vec![],
+            vec!["cwd"],
+        ),
+        // Written above, run below.
+        (
+            "export const rows = [{ done: false }];
+const finish = [() => { rows[0]!.done = true; }];
+const best = rows[0]!;
+finish[0]!();
+console.log(best.done, rows.length);
+",
+            vec![3],
+            vec!["finish"],
+        ),
+        (
+            "export const rows = [{ done: false }];
+function later(row: { done: boolean }): () => void { return () => { row.done = true; }; }
+const run = later(rows[0]!);
+const best = rows[0]!;
+run();
+console.log(best.done, rows.length);
+",
+            vec![4],
+            vec!["run"],
+        ),
+        // Two names for the whole of it: any change is one of both.
+        (
+            "export const root = { size: 0 };
+let cwd = root;
+root.size = 1;
+console.log(cwd.size, root.size);
+",
+            vec![2],
+            vec![],
+        ),
+    ] {
+        cases.push((text.to_string(), refused, in_order));
+    }
+    // One program: every case is a module of its own.
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (text, ..)) in cases.iter().enumerate() {
+        fs::write(dir.path().join(format!("case{i}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, (text, refused, in_order)) in cases.iter().enumerate() {
+        let file = format!("case{i}.ts");
+        let found = program.unsupported.iter().filter(|u| u.file == file);
+        let lines: Vec<u32> = found.map(|u| u.line).collect();
+        assert_eq!(&lines, refused, "{text}");
+        let items = &program.module(&file).unwrap().items;
+        let computed_once: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Const(c) if c.in_order => Some(c.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(&computed_once, in_order, "{text}");
+    }
+}
+
+/// Review of PR #215: a function the code does not name (held by a
+/// parameter or a local name, passed on as a value) is held by a constant.
+/// One that prints is computed in order, so what runs a function of it is
+/// too, once; a value that runs none, or none such, is not.
+#[test]
+fn values_a_given_function_computes_are_computed_in_order() {
+    let program = read_main(
+        r#"const handlers: Record<string, () => number> = { list: () => { console.log("list"); return 2; } };
+function dispatch(table: Record<string, () => number>, name: string): number {
+  const handler = table[name];
+  return handler === undefined ? 1 : handler();
+}
+const code = dispatch(handlers, "list");
+const steps = [{ run: () => { console.log("run"); return 1; } }];
+const ran = steps.map((step) => step.run());
+const printer = { print: (n: number) => { console.log(n); return n; } };
+const { print } = printer;
+const passed = [1].map(printer.print);
+const taken = [1].map(print);
+let hits = 0;
+const hooks = { hit: (n: number) => { hits += n; return hits; } };
+const hit = [1].map(hooks.hit);
+const after = code + 1;
+const pure = { twice: (n: number) => n * 2 };
+const doubled = [1].map(pure.twice);
+const order = ["b", "a"].sort((a, b) => (a < b ? -1 : 1));
+function digits(text: string): number[] { return text.split("").map(Number); }
+const split = digits(String(code));
+const shown = ["a"].forEach(console.log);
+"#,
+    );
+    let in_order: Vec<String> = constants(&program)
+        .into_iter()
+        .filter(|(.., in_order)| *in_order)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(
+        in_order,
+        [
+            "handlers", "code", "steps", "ran", "printer", "passed", "taken", "hooks", "hit",
+            "shown"
+        ]
+    );
+}
+
+/// Review of PR #215: the files a destructuring's first value and defaults
+/// write are recorded with its names, whose value one function computes.
+#[test]
+fn the_file_calls_of_a_destructuring_are_recorded() {
+    let program = read_main(
+        r#"import { mkdirSync, writeFileSync } from "node:fs";
+const [made, n] = [mkdirSync("d", { mode: 0o700 }), 1];
+const { x = writeFileSync("x", "y") } = { x: undefined };
+const [p, q] = [1, 2];
+"#,
+    );
+    let calls: Vec<(&str, Vec<&str>)> = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => {
+                let calls = c.file_modes.iter().map(|m| m.call.as_str()).collect();
+                Some((c.name.as_str(), calls))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("made", vec!["mkdirSync"]),
+            ("n", vec!["mkdirSync"]),
+            ("x", vec!["writeFileSync"]),
+            ("p", vec![]),
+            ("q", vec![]),
         ]
     );
 }
