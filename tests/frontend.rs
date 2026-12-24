@@ -1242,22 +1242,199 @@ console.log(after(), given(), looped(), typed(lister), before(), made(), fresh()
 /// Where those change (in the function that makes it, in the class, or
 /// after the call that gives them), the copy would not show it, so each is
 /// marked as outside v1; where they do not, nothing is (issue #158).
-#[test]
-fn kept_functions_over_what_changes_are_refused() {
+/// The lines of `source` with a stored callback outside the v1 range, and
+/// those it marks with `// refused`.
+fn refused_lines(source: &str) -> (Vec<usize>, Vec<usize>) {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("main.ts"), KEPT_OVER_CHANGES).unwrap();
+    fs::write(dir.path().join("main.ts"), source).unwrap();
     let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
-    let found: Vec<usize> = program
+    let found = program
         .unsupported
         .iter()
         .filter(|u| u.construct.starts_with(CALLBACK_OUTSIDE_V1))
         .map(|u| u.line as usize)
         .collect();
-    let expected: Vec<usize> = (1..)
-        .zip(KEPT_OVER_CHANGES.lines())
+    let expected = (1..)
+        .zip(source.lines())
         .filter(|(_, line)| line.contains("// refused"))
         .map(|(n, _)| n)
         .collect();
+    (found, expected)
+}
+
+#[test]
+fn kept_functions_over_what_changes_are_refused() {
+    let (found, expected) = refused_lines(KEPT_OVER_CHANGES);
     assert_eq!(expected.len(), 10);
-    assert_eq!(found, expected, "{:#?}", program.unsupported);
+    assert_eq!(found, expected);
+}
+
+/// Functions and objects seen to stay by other ways than a field of the
+/// class: `this` without a class, tables, a list taken out of a field.
+const SEEN_TO_STAY: &str = r#"interface Store { items: string[] }
+type Command = () => string;
+const shown: Command[] = [];
+function keep(store: Store): void { shown.push(() => store.items.join(",")); }
+function fill(store: Store): void { store.items.push("f"); }
+
+const app = { items: ["a"], start(): void { keep(this); this.items.push("b"); } }; // refused
+const given = { name: "g", items: ["a"], start(): void { keep(this); fill(this); } }; // refused
+const part = { store: { items: ["a"] }, start(): void { keep(this.store); } }; // refused
+const still = { list: ["a"], items: ["a", "b"], start(): void { keep(this); } };
+const fixed = { size: 1, items: ["a"].map(() => "b"), at: { items: [] as string[] }, start(): void { note(this.size); } };
+function note(n: number): void { shown.push(() => String(n)); }
+
+class Shell {
+  private n = 0;
+  private readonly names: string[] = [];
+  private readonly title = { text: "t" };
+  private readonly runs = new Map<string, Command[]>();
+  constructor() { this.names.push("shell"); }
+  readonly up = (): string => { this.n += 1; return ""; }; // refused
+  all(): Record<string, Command> { return { up: () => { this.n += 1; return ""; } }; } // refused
+  table(): Command[] {
+    const table: Command[] = [];
+    table.push(() => { this.n += 1; return ""; }); // refused
+    return table;
+  }
+  each(names: string[]): Command[] { return names.map((name) => () => name + this.n); } // refused
+  late(name: string): void { const all = this.runs.get(name) ?? []; all.push(() => String(this.n)); } // refused
+  own(): void { shown.push(() => this.title.text + this.names[0]); }
+}
+function before(store: Store): Command { store.items.push("x"); return () => store.items.join(","); }
+function after(store: Store): Command { const show = (): string => store.items.join(","); store.items.push("x"); return show; } // refused
+part.store.items.push("z");
+for (const o of [app, given, part, still, fixed]) o.start();
+const shell = new Shell();
+shell.late("a"); shell.own();
+console.log(shell.up(), shell.all(), shell.table(), shell.each(["a"]).length, before({ items: [] })(), after({ items: [] })());
+console.log(shown.map((f) => f()).join(";"));
+"#;
+
+#[test]
+fn functions_seen_to_stay_are_refused_where_what_they_use_changes_later() {
+    let (found, expected) = refused_lines(SEEN_TO_STAY);
+    assert_eq!(expected.len(), 9);
+    assert_eq!(found, expected);
+}
+
+/// Functions over what changes that are called and done with, or given to a
+/// library function that says nothing about them.
+const ONLY_CALLED: &str = r#"interface Todo { text: string; done: boolean }
+interface Tree { value: number; children: Tree[] }
+interface Cache { get(key: string): number | undefined; set(key: string, value: number): void; clear(): void }
+type Visitor = (node: Tree, depth: number) => void;
+type Command = () => void;
+
+function createCache(): Cache {
+  const data = new Map<string, number>();
+  return { get: (key) => data.get(key), set: (key, value) => { data.set(key, value); }, clear: () => { data.clear(); } };
+}
+const cache = createCache();
+function price(name: string): number {
+  const found = cache.get(name);
+  if (found !== undefined) return found;
+  cache.set(name, name.length);
+  return name.length;
+}
+function feed(sink: Cache): void { sink.set("a", 1); }
+
+function walk(node: Tree, visit: Visitor, depth = 0): void {
+  visit(node, depth);
+  for (const child of node.children) walk(child, visit, depth + 1);
+}
+class Counter {
+  count = 0;
+  private readonly todos = new Map<string, Todo>();
+  collect(root: Tree): void { walk(root, () => { this.count += 1; }); }
+  load(raw: string): void { JSON.parse(raw).forEach((t: Todo) => { this.todos.set(t.text, t); }); }
+  run(cmd: string, args: string[]): void {
+    const commands: Record<string, Command> = {
+      add: () => { this.todos.set(args[0], { text: args[0], done: false }); },
+      list: () => { console.log([...this.todos.keys()].join(",")); },
+    };
+    const fn = commands[cmd];
+    if (fn) fn();
+    commands[cmd]?.();
+    for (const [name, each] of Object.entries(commands)) if (name === cmd) each();
+  }
+  steps(): number {
+    const steps: Command[] = [];
+    steps.push(() => { this.count += 1; });
+    steps.forEach((step) => step());
+    const table = new Map<string, Command>([["up", () => { this.count += 2; }]]);
+    table.get("up")?.();
+    table.set("two", () => this.up());
+    for (const step of table.values()) step();
+    return this.count;
+  }
+  up(): void { this.count += 1; }
+  later(): void { process.on("exit", () => { console.log(this.count); }); setTimeout(() => this.up(), 1); }
+  names(): string[] { return [...this.todos.values()].map((t) => t.text + this.count); }
+}
+function pick(todos: Todo[], cmd: string): number {
+  const by = { done: () => { todos.forEach((t) => { t.done = true; }); }, size: () => { todos.push({ text: "x", done: false }); } };
+  if (cmd === "done") by.done(); else by.size();
+  const { size } = by;
+  size();
+  return todos.length;
+}
+const counter = new Counter();
+counter.collect({ value: 1, children: [{ value: 2, children: [] }] });
+counter.load('[{"text":"a","done":false}]');
+counter.run("add", ["b"]);
+counter.run("list", []);
+feed(cache);
+console.log(price("milk"), price("milk"), counter.steps(), counter.names(), pick([], "done"));
+counter.later();
+"#;
+
+#[test]
+fn functions_that_are_only_called_stop_nothing() {
+    let (found, _) = refused_lines(ONLY_CALLED);
+    assert_eq!(found, Vec::<usize>::new());
+}
+
+#[test]
+fn the_reason_of_a_stored_callback_shows_an_argument_in_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!(
+        r#"const shown: (() => number)[] = [];
+function keep(s: number[]): void {{ shown.push(() => s.length); }}
+const all: Record<string, number[]> = {{}};
+keep(all[/* {} */ "a"]);
+all["a"].push(1);
+"#,
+        "long\n".repeat(20_000)
+    );
+    fs::write(dir.path().join("main.ts"), source).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let reasons: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    let shown = format!("all[/* {}", "long ".repeat(23));
+    assert_eq!(
+        reasons,
+        [format!(
+            "{CALLBACK_OUTSIDE_V1} (a function that stays uses {}, which changes)",
+            &shown[..120]
+        )]
+    );
+}
+
+/// Over 25 s when every function looked at every use of the variable.
+#[test]
+fn a_variable_of_8000_functions_reads_in_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!(
+        "export function run(): number {{\n  let n = 0;\n  let f = (): number => 0;\n{}  return n;\n}}\n",
+        "  f = () => 1;\n  n += f();\n".repeat(8_000)
+    );
+    fs::write(dir.path().join("main.ts"), source).unwrap();
+    let started = std::time::Instant::now();
+    extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let took = started.elapsed();
+    assert!(took.as_secs() < 20, "{took:?}");
 }

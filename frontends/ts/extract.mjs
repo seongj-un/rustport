@@ -144,6 +144,9 @@ function markUnsupported(node, construct) {
   });
 }
 
+/** The source of an expression on one line, as much as a reason shows. */
+const excerptOf = (node) => [...node.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join("");
+
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
 /** A class member's name as the program sees it, `JSON.stringify`
@@ -1443,7 +1446,7 @@ function fileModesOf(body) {
         records.push({
           call: name,
           line: spanOf(node).line,
-          options: arg === undefined ? null : [...arg.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join(""),
+          options: arg === undefined ? null : excerptOf(arg),
           mode: recorded,
           ...(inFunction > 0 ? { in_function_literal: true } : {}),
           ...(bound !== undefined ? { bound } : {}),
@@ -2445,7 +2448,7 @@ const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${s
 /** The function values of the program (issue #158). */
 const callbacks = functionValues({
   ts, checker, units, assignments: ASSIGNMENTS, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
-  resolvedDeclaration, targetSymbol, unchangeable, isProjectFile, isLibFile, markUnsupported, note: noteCopy,
+  resolvedDeclaration, targetSymbol, unchangeable, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
 });
 /** The unit a call goes to: a function's, or a function type's own. */
 const unitOf = (callee) => units.get(callee) ?? callee;
