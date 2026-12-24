@@ -150,18 +150,25 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - 시각: 런타임의 `Date`는 UTC만 다룹니다. 지역 시각과 현재 시각은 v1 범위 밖입니다(issue #27).
   - 지역 시각: `getFullYear`/`getMonth`/`getDate`/`getDay`/`getHours` 등 지역 getter와 setter, `getTimezoneOffset`, `toString`/`toDateString`/`toLocale*String`, `new Date(year, month, ...)`
     - 받는 값의 타입이 `Date | undefined`, `Date | null`이어도 `Date`로 봅니다(`d?.getHours()`, issue #31).
-  - 시각 글자: `new Date(text)`와 `Date.parse(text)`는 오프셋 없는 날짜·시각(`"2024-01-31T09:00"`)을 지역 시각으로 읽습니다(issue #31). 그래서 코드에 쓴 글자(리터럴, 리터럴 타입 상수)가 날짜만(`"2024-01-31"`, `"2024-01"`)이거나 `Z`·오프셋이 붙은 날짜·시각(`"2024-01-31T09:00Z"`, `"...+09:00"`)일 때만 지나갑니다. 데이터에서 온 글자(`Date.parse(timing.start_local)`)는 어느 쪽인지 알 수 없어 표시합니다. 숫자(`new Date(ms)`)와 `Date` 객체 복사는 UTC라 표시하지 않습니다.
+  - 시각 글자: `new Date(text)`와 `Date.parse(text)`는 오프셋 없는 날짜·시각(`"2024-01-31T09:00"`)을 지역 시각으로 읽습니다(issue #31).
+    - 데이터에서 온 글자(`Date.parse(timing.start_local)`)는 멈추지 않습니다(issue #183). 런타임 `js::date_parse`가 Node처럼 읽고, 지역 시각이 필요한 글자를 만나면 실행 중에 "outside rustport v1" 문구로 멈춥니다(아래 런타임).
+    - 코드에 쓴 글자(리터럴, 리터럴 타입 상수)는 변환할 때 판정합니다. 날짜만(`"2024-01-31"`, `"2024-01"`)이거나 `Z`·오프셋이 붙은 ISO 날짜·시각(`"2024-01-31T09:00Z"`, `"...+09:00"`)이거나 날짜가 아닌 글자(`"none"`)면 지나가고, 나머지는 표시합니다. 시간대 없는 시각으로 끝나는 템플릿과 `+`(`` `${day}T00:00:00` ``, `day + " 09:30"`)도 표시합니다.
+    - 숫자(`new Date(ms)`)와 `Date` 객체 복사는 UTC라 표시하지 않습니다.
   - 현재 시각: `new Date()`, `Date()`, `Date.now()`
   - 진입점에서 닿는 코드에 있으면 프런트엔드가 `local time outside the v1 range (<이름>)`로 표시하고, `convert`가 파일 작업처럼 모델을 부르지 않고 멈춥니다(보고서 `local_time_outside_v1`).
     - 닿는 코드는 모듈 최상위 코드에서 시작해, 부르거나 값으로 넘기는(`items.map(format)`) 함수를 따라갑니다.
     - 클래스 필드의 초기값도 봅니다(issue #31). 인스턴스 필드는 생성자와 함께 `new`가 돌리므로 생성자(없으면 필드 초기값만의 단위)에 넣고, `static` 필드는 모듈이 읽힐 때 돌므로 최상위 코드로 봅니다.
     - 부모 클래스의 필드 초기값도 `new`가 돌립니다(issue #35). 생성자 없는 자식 클래스의 암묵적 `super()`, 부모에 생성자가 없을 때의 명시적 `super()`, 자기 필드도 생성자도 없는 클래스(`class Task extends Base {}`)를 모두 부모로 따라갑니다. 프로젝트 클래스의 `new`와 `super()`는 타입 검사기가 고른 생성자보다 그 클래스가 실제로 먼저 돌리는 단위를 앞세웁니다. 생성자 없는 클래스의 시그니처는 가장 가까운 조상의 생성자라, 그 사이 클래스의 필드 초기값(`Later extends Dated extends Root`에서 `Dated`의 `on = new Date()`)을 건너뛰기 때문입니다(issue #37).
     - 매개변수 기본값(`function stamp(now = new Date())`)은 본문과 함께 돕니다. 타입 자리에만 나오는 클래스 이름(`e: Event`)은 도달로 세지 않습니다(issue #35).
-    - 시각 글자 판정은 브랜드 문자열(`string & { __brand: "Iso" }`)과 `string`으로 제한한 타입 매개변수(`T extends string`)도 제약을 풀어 봅니다(issue #35).
+    - 시각 글자 판정은 타입 매개변수(`T extends "2024-01-01T09:00"`)도 제약을 풀어 봅니다(issue #35).
     - 필드 초기값만 있는 클래스를 값으로 넘겨도(`KINDS.push(Circle)`) 콜백으로 보지 않습니다. 전에는 함수로 여겨 프런트엔드가 `TypeError`로 멈췄습니다(issue #35).
     - 아무도 부르지 않는 함수에만 있으면 멈추지 않고 `notes`에 남깁니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
-- 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
+- 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 아래 "런타임이 계산하는 호출" 말고는 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
+  - 런타임이 계산하는 호출(issue #183)은 표시하지 않습니다. 로캘은 없거나 `undefined`, `"en"`, `"en-US"`여야 하고, 옵션은 그 자리에 쓴 객체여야 합니다(변수에 담은 옵션과 전개는 멈춤).
+    - `a.localeCompare(b)`: 옵션은 `numeric`(`true`/`false`)과 `sensitivity`(`"base"`, `"accent"`, `"variant"`)만 됩니다.
+    - 숫자의 `n.toLocaleString()`과 `new Intl.NumberFormat("en-US", ..).format(n)`: 옵션은 `minimumFractionDigits`와 `maximumFractionDigits`만 됩니다. `NumberFormat`은 만든 자리에서 바로 `format`을 부르는 형태만 됩니다(변수에 담으면 멈춤).
+    - 로캘을 적지 않으면 Node는 실행하는 컴퓨터의 로캘을 씁니다. 케이스는 `LC_ALL=C.UTF-8`로 돌고(`exec::case_env`) 이때 Node의 로캘은 `en-US`이므로, 변환한 프로그램은 어디서 돌든 `en-US`로 계산합니다. 진입점에서 닿는 이런 호출마다 화면과 보고서(`frontend_notes`)에 한 줄을 남기고(`main.ts:2: localeCompare: 로캘을 적지 않아 en-US로 계산합니다. ...`), 프롬프트에는 넣지 않습니다. 원본을 다른 로캘에서 직접 돌리면 다를 수 있습니다. 예를 들어 `LANG=ko_KR.UTF-8`에서는 한글이 라틴 문자보다 앞에 옵니다.
   - 타입 검사기로 라이브러리 함수인지 확인합니다. 같은 이름의 프로젝트 메서드는 해당하지 않습니다. 받는 값이 `any`/`unknown`이라 선언을 알 수 없으면(`JSON.parse`로 읽은 값) 라이브러리 함수로 봅니다.
   - 진입점에서 닿는 코드에 있으면 `locale or Unicode data function outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `locale_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
   - 남는 한계: 메서드를 값으로 꺼내 부르는 형태(`const f = s.localeCompare; f.call(..)`, `s["normalize"]()`)는 찾지 못합니다.
@@ -178,6 +185,12 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - 출력과 파일 쓰기는 Node와 같습니다. Node도 짝 없는 서로게이트를 stdout이나 파일에 쓸 때 U+FFFD(`ef bf bd`)로 씁니다. `JSON.parse` 오류도 잡을 수 있는 `SyntaxError` 그대로입니다. `runtime_js_node` 시험이 Node 26.12.1이 쓴 바이트와 대조합니다.
   - 한계(v1 범위 밖, 조용히 다를 수 있음): 잘린 값을 `JSON.stringify`로 쓰기(Node는 `"\ud83d"`), 잘린 값의 `charCodeAt`(Node는 `0xd83d`, 런타임은 `0xfffd`), 잘린 두 조각을 다시 붙인 값의 내용(Node는 원래 글자로 돌아오고, 런타임은 U+FFFD 두 개), 그 값끼리의 비교. `length`는 같습니다(U+FFFD도 UTF-16 한 단위). 이런 코드가 이모지를 가를 수 있는 입력을 받으면 결과가 다를 수 있습니다.
 - 문자열: UTF-16 길이 `len`, `slice`, `pad_start`, `pad_end`, `trim` 계열, 문자열 비교 `compare_strings`
+- `en-US` 로캘(issue #183): 답을 아는 것만 계산하고, 모르는 것은 "outside rustport v1" 문구를 stderr에 남기고 종료 코드 101로 멈춥니다. 프로그램의 `catch`로는 잡히지 않습니다.
+  - `locale_compare(a, b)`, `locale_compare_with(a, b, numeric, sensitivity)`: ASCII, Latin-1, 한글 음절(`가`~`힣`)로 된 문자열을 비교합니다. 문자열 전체에서 글자를 먼저, 그다음 악센트를, 그다음 대소문자를 봅니다. 제어 문자는 없는 것으로 치고(탭과 줄바꿈은 공백), `æ`는 `ae`, `ß`는 `ss`, `½`은 `1⁄2`로 봅니다.
+    - 다른 글자(`ā`, 결합 문자, 호환 자모 `ㄱ`, 한자, 이모지, `—`)가 있으면 멈춥니다. 두 문자열이 같으면 어떤 글자든 0입니다.
+    - `numeric`에서는 254자리를 넘는 수와 `¹²³¼½¾`도 멈춥니다.
+  - `to_locale_string(n)`, `to_locale_string_with(n, min, max)`: 세 자리마다 쉼표를 찍고, 출력되는 가장 짧은 십진수를 기준으로 반을 0에서 먼 쪽으로 올립니다. 그래서 `1.005`를 두 자리로 쓰면 `1.01`이고, `toFixed(2)`는 `1.00`입니다. 자릿수가 0~100 밖이거나 최소가 최대보다 크면 Node와 같은 `RangeError`입니다.
+  - Node 24.24.0(ICU 78.3)의 출력 표 `src/skeleton/runtime_js_node/expected_locale.rs`와 대조합니다. 표는 `node_locale.mjs`가 만듭니다. 같은 스크립트로 만든 무작위 입력도 종류마다 300,000개씩 한 번 대조했습니다.
 - JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치)
   - 깊이 상한(issue #31): 배열과 객체는 `JSON_MAX_DEPTH`(5000)단까지 읽고, 더 깊으면 `RangeError: Maximum call stack size exceeded`를 돌려줍니다. 프로그램이 `catch`로 잡을 수 있는 오류입니다. 전에는 5만 단쯤에서 스택이 넘쳐 프로세스가 abort로 끝났습니다. Node 26.12.1은 100만 단도 읽으므로 이것은 알려진 차이입니다. 읽기, 출력(`json_stringify`, 들여쓰기 포함), 해제는 재귀입니다. 5000단에서 이 셋을 합쳐 release 빌드 스택 2~4 MiB를 써서, 생성 프로그램의 주 스레드(8 MiB)에 들어갑니다(서버에서 잰 값).
   - V8은 위치 10부터 문맥 앞에 `...`를 붙입니다. 위치 10은 앞이 잘리지 않는데도 붙습니다(issue #31, 위치 9·10·11을 Node 표와 대조).
@@ -191,6 +204,8 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
     - `undefined` 값: `set(k, &None)`은 `null`이 되어 출력에 나옵니다. JavaScript는 `undefined` 키를 `JSON.stringify`에서 뺍니다. 그래서 키를 넣지 않아야 하는데, 그러면 `keys`에도 없습니다.
     - 배열·문자열 전개: JavaScript는 `{ ..."ab" }`를 `{"0":"a","1":"b"}`로 만들지만 `spread`는 객체만 받습니다. 그런 곳은 인덱스마다 `set`합니다.
 - 날짜(UTC): `Date::from_ms`(`new Date(ms)`, TimeClip), `get_time`, `get_utc_full_year`/`month`/`date`/`day`/`hours`/`minutes`/`seconds`/`milliseconds`, `to_iso_string`(`+010000`, `-000001` 형식, 잘못된 날짜는 `RangeError: Invalid time value`), `date_utc`(`Date.UTC`, 인자 7개, 0~99년은 1900년대, ±8.64e15 ms 밖이면 `NaN`). Node 26.12.1의 출력 표와 대조합니다.
+  - `date_parse`(`Date.parse(text)`, `new Date(text)`, issue #183): V8의 날짜 읽기를 그대로 옮긴 것이라, ISO 형식과 옛 형식(`Fri, 05 Jan 2024 10:00:00 GMT`)에서 날짜로 읽는 글자와 읽지 않는 글자가 같습니다. 읽지 못하는 글자는 `NaN`입니다. 시간대가 없는 글자(`2024-01-05T10:00`, `Jan 5 2024`, `2024/01/05`)는 지역 시각이 필요하므로 "outside rustport v1" 문구로 멈춥니다. 날짜만 있는 ISO 글자(`2024-01-05`)는 UTC입니다. 위의 Node 24.24.0 표와 대조합니다.
+  - `date_parse`와 위 `en-US` 함수 넷은 프롬프트에 보이는 TypeScript가 그 호출을 쓸 때만 런타임 개요에 나옵니다. 다른 프로그램의 프롬프트는 바뀌지 않습니다.
 - 프로세스: `argv`, `stdout_write`, `stderr_write`, `console_log`, `console_error`, `set_exit_code`, `exit_code`, `exit`
 - 파일: 읽기는 `read_file_utf8`, `read_stdin_utf8`, `exists`입니다. 파일을 바꾸는 함수는 이름이 `rt_`로 시작합니다: `rt_write_file(path, data, mode)`(`writeFileSync`), `rt_append_file(path, data, mode)`(`appendFileSync`), `rt_mkdir(path, recursive, mode)`(`mkdirSync`, `{ recursive: true }`). `mode`는 원본의 `{ mode: 0o600 }`(또는 `mkdirSync(p, 0o700)`의 숫자)를 `Some(0o600)`으로 옮긴 것이고, 원본에 없으면 `None`(Node 기본값 0o666, 0o777)입니다. Node처럼 umask가 적용되고, 이미 있는 파일은 권한을 그대로 두며, `recursive`면 새로 만든 폴더 모두가 그 권한을 받습니다(Node 26.12.1에서 확인, issue #21). 오류 문구는 Node 26의 실제 출력과 같습니다(`EEXIST: file already exists, mkdir 'd'`, `ENOTDIR: not a directory, open 'f/a.txt'`). `recursive`일 때 Node가 돌려주는 값(처음 만든 폴더)은 v1 범위 밖입니다.
 

@@ -1848,6 +1848,71 @@ fn unknown_file_modes_stop_before_any_model_call() {
     );
 }
 
+/// Issue #183: a program that sorts with `localeCompare`, prints numbers with
+/// `toLocaleString` and reads dates from text reaches the model (the empty
+/// replay folder keeps the request it had no answer for), and its prompt
+/// shows the runtime functions that do these as Node does. The calls without
+/// a locale are listed on the screen and in the report, not in the prompt.
+#[test]
+fn ordinary_locale_calls_and_date_text_reach_the_model() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let project = dir.path().join("locale-dates");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::copy(
+        repo().join("tests/fixtures/skeleton/locale-dates/src/main.ts"),
+        project.join("src/main.ts"),
+    )
+    .unwrap();
+    let run = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--out")
+        .arg(dir.path().join("out"))
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (stdout_text(&run), stderr_text(&run));
+    assert!(
+        !stdout.contains("모델을 부르지 않고 멈췄습니다"),
+        "{stdout}"
+    );
+    let missed: Vec<String> = fs::read_dir(&replay)
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(missed.len(), 1, "{stdout}\n{stderr}");
+    let request: serde_json::Value = serde_json::from_str(&missed[0]).unwrap();
+    let prompt = request["prompt"].as_str().unwrap();
+    for shown in [
+        "pub fn locale_compare(a: &str, b: &str) -> f64;",
+        "pub fn locale_compare_with(a: &str, b: &str, numeric: bool, sensitivity: &str) -> f64;",
+        "pub fn to_locale_string(n: f64) -> String;",
+        "pub fn date_parse(text: &str) -> f64;",
+        "`js::Date::from_ms(js::date_parse(text))`",
+    ] {
+        assert!(prompt.contains(shown), "{shown}\n{prompt}");
+    }
+    let report = fs::read_to_string(dir.path().join("out/rustport-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let notes = report["frontend_notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    for (note, call) in notes.iter().zip([
+        "main.ts:27: localeCompare",
+        "main.ts:39: toLocaleString",
+        "main.ts:48: localeCompare",
+    ]) {
+        let line = format!("{call}: 로캘을 적지 않아 en-US로 계산합니다.");
+        assert!(note.as_str().unwrap().starts_with(&line), "{note}");
+        assert!(stdout.contains(&line), "{stdout}");
+    }
+    assert!(!prompt.contains("로캘을 적지 않아"), "{prompt}");
+}
+
 /// Issues #50 and #51: a Python `re` pattern the regex crate cannot match
 /// like Python and a TypeScript `localeCompare`/`normalize`/`Intl` call the
 /// entry point reaches stop before any model call (an empty replay folder:

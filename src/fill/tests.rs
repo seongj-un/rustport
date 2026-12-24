@@ -152,6 +152,50 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
     }
 }
 
+/// The runtime's locale and date-text functions show only in the prompts
+/// whose TypeScript calls what they stand for (issue #183): every other
+/// prompt, and the recordings keyed by it, stay as they were.
+#[test]
+fn locale_and_date_text_functions_show_where_they_are_used() {
+    let plain = prompt::runtime_outline("", "const d = new Date(0);");
+    let shown = |ts: &str| -> Vec<&str> {
+        let outline = prompt::runtime_outline("", ts);
+        let found: Vec<&str> = [
+            "locale_compare",
+            "locale_compare_with",
+            "to_locale_string",
+            "to_locale_string_with",
+            "date_parse",
+        ]
+        .into_iter()
+        .filter(|name| outline.contains(&format!("pub fn {name}(")))
+        .collect();
+        assert_eq!(found.is_empty(), outline == plain, "{ts}");
+        found
+    };
+    for ts in [
+        "",
+        "const now = new Date();",
+        "new Date( 86400000 )",
+        "class Report extends DateRange {} new DateRange(text)",
+        "words.sort()",
+    ] {
+        assert!(shown(ts).is_empty(), "{ts}");
+    }
+    let compare = ["locale_compare", "locale_compare_with"];
+    let format = ["to_locale_string", "to_locale_string_with"];
+    assert_eq!(shown("a.localeCompare(b)"), compare);
+    assert_eq!(shown("n.toLocaleString()"), format);
+    assert_eq!(shown("new Intl.NumberFormat(\"en-US\").format(n)"), format);
+    assert_eq!(shown("new Date( text )"), ["date_parse"]);
+    assert_eq!(shown("Date.parse(text)"), ["date_parse"]);
+    let outline = prompt::runtime_outline("", "a.localeCompare(b)");
+    assert!(
+        outline.contains("js::ordering(js::locale_compare(a, b))"),
+        "{outline}"
+    );
+}
+
 /// The number-keyed Map lookup over the TypeScript a prompt shows (issue
 /// #99), n = 2000 and 4000 functions of near misses (`Map  <  numbers`,
 /// `Map<string`) and one hit at the end: 4000 within four times 2000 plus a
