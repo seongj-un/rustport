@@ -2553,6 +2553,37 @@ fn a_source_folder_that_is_a_link_is_refused() {
 /// expected output (never read), and a number from an input file.
 const MARKERS: &[&str] = &["MARKER_UNIT_7c1e", "EXPECTED_MARKER_5d2f", "1.5", "2.5"];
 
+/// Issue #146: the reason a case left no record holds the last lines the
+/// original wrote to stderr, with escape sequences and characters that turn
+/// the line. The screen and the report showed them as they were.
+#[test]
+fn the_reason_of_a_case_without_a_record_is_one_plain_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("quiet");
+    let write = |rel: &str, text: &str| {
+        let path = sample.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "sample.toml",
+        "name = \"quiet\"\nlang = \"python\"\ndescription = \"no record\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"quiet\"\n",
+    );
+    write("cases/basic/case.toml", "args = []\n");
+    write(
+        "src/main.py",
+        "import os\nimport sys\n\nsys.stderr.write(\"a\\x1b[2K\\u202eb\\rc\\n\")\nsys.stderr.flush()\nos._exit(3)\n",
+    );
+    let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let observed = input.observed.expect("a Python sample is observed");
+    assert_eq!(observed.missing.len(), 1, "{:?}", observed.missing);
+    let why = &observed.missing[0];
+    assert!(
+        why.starts_with("basic: 기록이 없습니다") && why.ends_with("a\\u{1b}[2K\\u{202e}b\\rc"),
+        "{why:?}"
+    );
+}
+
 #[test]
 fn types_without_hints_come_from_the_cases_and_values_do_not() {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py-observe");

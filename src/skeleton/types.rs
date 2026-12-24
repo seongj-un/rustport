@@ -379,6 +379,9 @@ pub struct Types<'p> {
     /// Python classes that extend a runtime class: (module, Rust name) to
     /// the runtime type in their `base` field.
     pub runtime_bases: BTreeMap<(String, String), RTy>,
+    /// A partial conversion's core: field names in ASCII
+    /// ([`names::ascii`]).
+    pub ascii_fields: bool,
     /// The structs with type parameters no field uses: (module, Rust name)
     /// to the name of the `PhantomData` field for them
     /// ([`Types::close_unused_params`]).
@@ -632,6 +635,7 @@ impl<'p> Types<'p> {
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
+            ascii_fields: false,
             phantoms: BTreeMap::new(),
             keyed: BTreeSet::new(),
             param_names: BTreeMap::new(),
@@ -690,9 +694,9 @@ impl<'p> Types<'p> {
             .collect();
         for (module, names) in params {
             for &name in &names {
-                // Not a name: the text of an expression, which stays as it
-                // is and stops at the check of the crate.
-                if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                // Not a name: the text of an expression, whose type is
+                // refused.
+                if !names::is_word(name) {
                     continue;
                 }
                 let mut rust = name.to_string();
@@ -1021,6 +1025,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let module = declared.module.clone();
         let rust_name = declared.name.clone();
         let (kind, result) = match item {
+            // Its parameters go into the crate as they are read, and
+            // `class A(Generic["a\nb"])` gives the text of any expression.
+            item if !params_are_names(item) => (
+                DeclKind::Struct,
+                Err("Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다".into()),
+            ),
             Item::Interface(i) => {
                 let fields = i
                     .fields
@@ -1424,9 +1434,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             };
             // `process` gives `process_` (and a serde rename): the checks
             // read a bare `process` in a macro call as `std::process`.
-            let rust_name = names::unique(names::value(names::snake(&f.name)), |n| {
-                out.iter().any(|o| o.rust_name == n)
-            });
+            let name = names::value(names::snake(&f.name));
+            let name = if self.t().ascii_fields {
+                names::ascii(name)
+            } else {
+                name
+            };
+            let rust_name = names::unique(name, |n| out.iter().any(|o| o.rust_name == n));
             out.push(FieldCode {
                 ts_name: f.name.clone(),
                 rust_name,
@@ -2002,6 +2016,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     }
                     mapped.push(arg);
                 }
+                if matches!(declared.kind, Some(DeclKind::LiteralEnum(_))) {
+                    mapped.clear();
+                }
                 let args = generics(&mapped.iter().map(RTy::owned).collect::<Vec<_>>());
                 match target {
                     RTy::Named {
@@ -2497,6 +2514,20 @@ enum EnumValue {
     Int(i64),
 }
 
+/// Whether every type parameter of `item` is a name, as Rust has them or
+/// one that [`Types::name_params`] changes. The enum of a union of string
+/// literals has no parameters, whatever they are called.
+fn params_are_names(item: &Item) -> bool {
+    let params = match item {
+        Item::Interface(i) => &i.type_params,
+        Item::TypeAlias(a) if string_literals(&a.ty).is_some() => return true,
+        Item::TypeAlias(a) => &a.type_params,
+        Item::Class(c) => &c.type_params,
+        Item::Enum(_) | Item::Function(_) | Item::Const(_) => return true,
+    };
+    params.iter().all(|p| names::is_word(p))
+}
+
 /// The values of an enum's members: literals as written, `auto()` as
 /// Python numbers it (`Enum`: the largest integer so far plus one, from 1;
 /// `StrEnum`: the member name in lower case). `None` when a value is
@@ -2704,7 +2735,7 @@ fn tagged_code(
     }
     code.push_str("}\n\n");
     code.push_str(&format!("impl{generics} {name}{generics} {{\n"));
-    let tag_fn = names::snake(tag);
+    let tag_fn = names::value(names::snake(tag));
     let tag_ty = tag_enum.unwrap_or("&'static str");
     code.push_str(&format!(
         "    /// `.{}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n",

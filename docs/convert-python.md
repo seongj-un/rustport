@@ -103,7 +103,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 
 TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰고, 다음이 다릅니다.
 
-- **모듈 이름**: `a/b.py`는 `src/a_b.rs`입니다. Rust나 뼈대가 쓰는 이름(`main`, `thrown`, `lib`, `std` 등)과 런타임·의존성 이름(`py`, `indexmap`, `serde`, `serde_json`, `regex`)에는 `_py`를 붙입니다(`main.py`는 `main_py`). 모듈 머리에는 `use crate::py;`가 들어갑니다.
+- **모듈 이름**: `a/b.py`는 `src/a_b.rs`입니다. ASCII가 아닌 글자는 뺍니다(`도구/계산.py`는 `module`. [convert.md](convert.md)의 "뼈대 규칙"). Rust나 뼈대가 쓰는 이름(`main`, `thrown`, `lib`, `std` 등)과 런타임·의존성 이름(`py`, `indexmap`, `serde`, `serde_json`, `regex`)에는 `_py`를 붙입니다(`main.py`는 `main_py`). 모듈 머리에는 `use crate::py;`가 들어갑니다.
 - **메서드 이름**: snake_case로 옮기고, 앞의 `_`는 뗍니다. 던더 메서드는 `py_`를 붙입니다(`__str__`은 `py_str`, `__len__`은 `py_len`).
 - **상수**: 정수 리터럴은 `i64`, 실수 리터럴은 `f64`인 `pub const`입니다. 그 밖의 상수는 TypeScript와 같이 값을 돌려주는 함수이고, 바뀌는 상수는 스레드 로컬입니다. 프로그램이 다시 대입하는 리터럴 상수(`global VERBOSE; VERBOSE = True`, 최상위 `COUNT += 1`)도 바뀌는 상수입니다. `VERBOSE_STATE` 스레드 로컬에 두고, 처음 값을 돌려주는 함수 `verbose()`의 본문은 규칙이 씁니다.
 - **dataclass**: 생성된 `__init__`은 규칙이 씁니다. 필드마다 매개변수 하나를 소유한 값으로 받고, 기본값이 있는 필드는 `Option<T>`로 받아 `None`이면 기본값을 넣습니다(`stock: Option<i64>`이면 `stock.unwrap_or_else(|| 0)`). 기본값이 `None`인 `T | None` 필드는 `Option<T>` 그대로입니다. 규칙이 쓰는 기본값은 숫자, 문자열, `True`/`False`, `None`, `[]`/`list()`, `{}`/`dict()`, `set()`, `Counter()`와 `field(default_factory=list)` 같은 팩토리입니다. 그 밖의 기본값이 있으면 생성자는 모델이 씁니다. `field(init=False)` 필드는 매개변수가 아닙니다. `__post_init__`이 있으면 생성자는 모델이 씁니다(규칙이 정한 시그니처로, `__post_init__`이 내는 예외는 생성자의 예외입니다). `__post_init__`이나 다른 메서드가 `self`에 대입하는 속성도 필드이지만 생성자 매개변수는 아닙니다. 생성된 `__init__`의 매개변수는 CPython처럼 클래스 본문에 선언한 필드뿐입니다. dataclass에 직접 쓴 `__init__`이 있으면 CPython처럼 그것을 그대로 쓰고, 일반 클래스의 생성자와 같습니다.
