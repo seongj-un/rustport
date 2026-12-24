@@ -1787,13 +1787,16 @@ type note struct{ text string }
 
 func (n *note) Edit(text string) { n.text = text }
 
-func (n *note) attach(b *book) { b.notes = append(b.notes, n) }
+func (n *note) Run(args []string) error {
+	fmt.Println(n.text)
+	return nil
+}
 
-type book struct{ notes []*note }
+func (n *note) attach(a *App) { a.cmds[n.text] = n }
 
-func newNote(b *book, text string) *note {
+func newNote(a *App, text string) *note {
 	n := &note{text: text}
-	n.attach(b)
+	n.attach(a)
 	return n
 }
 
@@ -1804,10 +1807,9 @@ func plain(text string) *note {
 }
 
 func main() {
-	b := &book{}
-	newNote(b, "x").Edit("y")
 	a, err := Open("help")
-	fmt.Println(NewApp().Run("help"), a.Run("help"), err, b.notes[0].text, plain("z").text, a.command() != nil)
+	newNote(a, "x").Edit("y")
+	fmt.Println(NewApp().Run("help"), a.Run("x"), err, plain("z").text, a.command() != nil)
 }
 "#,
     )]);
@@ -1841,7 +1843,7 @@ func main() {
         ),
         (
             "main_go::Note::attach",
-            "pub fn attach(this: &go::Ptr<Note>, mut b: &mut Book)",
+            "pub fn attach(this: &go::Ptr<Note>, mut a: &mut App)",
         ),
         (
             "main_go::Note::edit",
