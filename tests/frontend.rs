@@ -1552,6 +1552,8 @@ console.log(best.done, rows.length);
             vec![3],
             vec!["finish"],
         ),
+        // Line 2 is refused for itself: the kept function holds a copy of
+        // `row` and changes it (issue #158).
         (
             "export const rows = [{ done: false }];
 function later(row: { done: boolean }): () => void { return () => { row.done = true; }; }
@@ -1560,7 +1562,7 @@ const best = rows[0]!;
 run();
 console.log(best.done, rows.length);
 ",
-            vec![4],
+            vec![2, 4],
             vec!["run"],
         ),
         // Two names for the whole of it: any change is one of both.
