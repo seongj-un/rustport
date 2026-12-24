@@ -60,9 +60,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `Map<K, V>`, `Record<K, V>`, `{ [key: string]: V }` | `IndexMap<K, V>` (넣은 순서 유지. `Record<number, V>`와 `{ [id: number]: V }`의 키는 속성 이름이라 `String`) |
 | `Set<T>` | `IndexSet<T>` |
 | `T \| null`, `T \| undefined`, 선택 필드 `x?: T` | `Option<T>` |
-| 문자열 리터럴 유니언 `"a" \| "b"` | `enum` (`as_str`, `parse`, `ALL`, `Display`, 문자열 순서 비교) |
+| 문자열 리터럴 유니언 `"a" \| "b"` | `enum` (`as_str`, `parse`, `ALL`, `Display`, 문자열 순서 비교). 변형 이름이 같아지는 값은 선언 순서로 번호를 붙입니다(`"+" \| "-"`는 `V`, `V2`) |
 | 숫자 리터럴 유니언, 불리언 리터럴 유니언 | `f64`, `bool` |
-| 공통 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드) |
+| 공통 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드). 판별 값들이 이름 붙은 문자열 리터럴 유니언의 값들과 같으면(순서는 달라도 됩니다) 판별 필드 메서드는 그 `enum`의 값을 돌려줍니다. 공통 필드는 원본 이름, Rust 이름, 타입이 모든 변형에서 같은 필드입니다 |
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
 | `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
@@ -396,6 +396,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
+- 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청
   - 받지 않은 컴파일 수정·케이스 수정 응답의 이유가 다음 요청에 들어가고, 그 단락 말고는 앞 프롬프트와 바이트까지 같은 것. 같은 이유로 다시 거절되면 같은 프롬프트를 다시 묻지 않는 것(issue #82)

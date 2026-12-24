@@ -54,9 +54,11 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How a scripted conversion of a fixture is set up.
+/// How a scripted conversion of the `shout` fixture is set up.
 #[derive(Default)]
 struct Setup {
+    /// Another project of `tests/fixtures/convert` in place of `shout`.
+    fixture: Option<&'static str>,
     /// Without sample.toml and cases: a plain project, nothing to run.
     plain: bool,
     /// A change to the skeleton before the loop (a body the rules wrote).
@@ -73,17 +75,14 @@ struct Run {
 }
 
 /// Runs the verify loop with scripted answers on a copy of
-/// `tests/fixtures/convert/<fixture>` whose `reference-rust/` holds the
-/// marker, and checks that no prompt (fill, compile fix or case fix)
-/// carries it.
-fn convert_scripted(fixture: &str, answers: &[&str], limits: Limits, setup: Setup) -> Run {
+/// `tests/fixtures/convert/shout` whose `reference-rust/` holds the marker,
+/// and checks that no prompt (fill, compile fix or case fix) carries it.
+fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join(fixture);
-    copy_dir(
-        &repo().join("tests/fixtures/convert").join(fixture),
-        &project,
-    );
+    let name = setup.fixture.unwrap_or("shout");
+    let project = dir.path().join(name);
+    copy_dir(&repo().join("tests/fixtures/convert").join(name), &project);
     fs::create_dir_all(project.join("reference-rust/src")).unwrap();
     fs::write(
         project.join("reference-rust/src/main.rs"),
@@ -96,7 +95,7 @@ fn convert_scripted(fixture: &str, answers: &[&str], limits: Limits, setup: Setu
     }
     let options = ConvertOptions {
         project,
-        out: dir.path().join(format!("{fixture}-rs")),
+        out: dir.path().join(format!("{name}-rs")),
         lang: None,
         model: "scripted".into(),
         record_llm: None,
@@ -132,10 +131,6 @@ fn convert_scripted(fixture: &str, answers: &[&str], limits: Limits, setup: Setu
         out: options.out,
         _dir: dir,
     }
-}
-
-fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
-    convert_scripted("shout", answers, limits, setup)
 }
 
 fn convert_shout(answers: &[&str], limits: Limits) -> (bool, serde_json::Value, Vec<String>) {
@@ -600,15 +595,17 @@ fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
     let fill = format!("```rust\n{ABOUT}\n\n{FINISH}\n\n{INIT}\n```");
     // The case fix changes nothing: its prompt shows how the cases failed.
     let same = format!("```rust\n// file: src/main_ts.rs\n{ABOUT}\n```");
-    let run = convert_scripted(
-        "reads",
+    let run = convert_shout_with(
         &[&fill, &same],
         Limits {
             max_calls: 2,
             compile_retries: 0,
             fix_rounds: 1,
         },
-        Setup::default(),
+        Setup {
+            fixture: Some("reads"),
+            ..Setup::default()
+        },
     );
     assert_eq!(run.prompts.len(), 2, "{:#}", run.report);
     assert!(
@@ -630,6 +627,61 @@ fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
     ] {
         assert!(run.prompts[1].contains(why), "{why}\n{}", run.prompts[1]);
     }
+}
+
+/// Issue #244: the tag of a union is the value its literal enum has for it,
+/// also where values have one name before they are numbered (`+`, `-` and `*`
+/// are `V`, `a` and `A` are `A`) and the union lists them in another order.
+/// Every variant gave the first value, and the crate still built.
+#[test]
+fn a_union_gives_the_tag_its_literal_enum_declares() {
+    let answer = r#"```rust
+pub fn show(e: &Expr) -> String {
+    format!("{} {} {}", js::number_to_string(e.left()), e.op(), js::number_to_string(e.right()))
+}
+
+pub fn spell(w: &Word) -> String {
+    format!("{} {}", w.size(), w.text())
+}
+
+pub fn module_init() {
+    let add = Expr::V3 { left: 1.0, right: 2.0 };
+    let sub = Expr::V2 { left: 5.0, right: 3.0 };
+    let mul = Expr::V { left: 4.0, right: 6.0 };
+    for e in [add, sub, mul] {
+        js::stdout_write(&format!("{}\n", show(&e)));
+    }
+    let low = Word::A2 { text: "low".to_string() };
+    let high = Word::A { text: "HIGH".to_string() };
+    for w in [low, high] {
+        js::stdout_write(&format!("{}\n", spell(&w)));
+    }
+}
+```"#;
+    let limits = Limits {
+        fix_rounds: 0,
+        ..rustport::fill::DEFAULT_LIMITS
+    };
+    let setup = Setup {
+        fixture: Some("tags"),
+        ..Setup::default()
+    };
+    let run = convert_shout_with(&[answer], limits, setup);
+    let code = fs::read_to_string(run.out.join("src/main_ts.rs")).unwrap();
+    let compared = &run.report["compare"];
+    for expected in [
+        "pub enum Op {\n    #[serde(rename = \"+\")]\n    V,\n    #[serde(rename = \"-\")]\n    V2,\n    #[serde(rename = \"*\")]\n    V3,\n}",
+        "pub enum Size {\n    #[serde(rename = \"a\")]\n    A,\n    #[serde(rename = \"A\")]\n    A2,\n}",
+        // `*`, `-`, `+`, then `A`, `a`.
+        "    pub fn op(&self) -> Op {\n        match self {\n            Expr::V { .. } => Op::V3,\n            Expr::V2 { .. } => Op::V2,\n            Expr::V3 { .. } => Op::V,\n        }\n",
+        "    pub fn size(&self) -> Size {\n        match self {\n            Word::A { .. } => Size::A2,\n            Word::A2 { .. } => Size::A,\n        }\n",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}\n{compared:#}");
+    }
+    // The built crate prints the tags the TypeScript program prints.
+    assert_eq!(run.report["build_ok"], true, "{:#}", run.report);
+    assert_eq!(compared["passed"], 1, "{:#}", run.report);
+    assert!(run.complete, "{:#}", run.report);
 }
 
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
