@@ -576,7 +576,7 @@ impl Types<'_> {
                 lost(&declared.module, ty);
             }
         }
-        for ((module, _), ty) in &mut self.anon {
+        for ((module, _), (ty, _)) in &mut self.anon {
             lost(module, ty);
         }
     }

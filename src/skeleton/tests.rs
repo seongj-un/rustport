@@ -4032,6 +4032,114 @@ fn an_unnamed_type_declares_the_type_parameters_it_uses() {
     assert!(passed, "{report}");
 }
 
+/// Issue #162: an unnamed type asks of a type parameter it uses as a key
+/// what the declaration around it does, also where another type in it does
+/// (named or not); of one it only holds it asks nothing. The union told
+/// apart by a boolean declares its parameters like one with a string.
+#[test]
+fn an_unnamed_type_asks_what_its_keys_need() {
+    let param = |name: &str| serde_json::json!({"kind": "type_param", "name": name});
+    let number = || ir_kind("number");
+    let map = |key: &str| serde_json::json!({"kind": "map", "key": param(key), "value": ir_kind("number")});
+    let set = |key: &str| serde_json::json!({"kind": "set", "element": param(key)});
+    let object = ir_object;
+    let interface = |params: &[&str], name: &str, line: usize, field: &str, ty| {
+        ir_generic(ir_interface(name, line, vec![ir_field(field, ty)]), params)
+    };
+    let mut boxed = ir_generic_class("Boxed", 1, &["T"], &[("held", param("T"))]);
+    let result = ir_union(vec![
+        object(vec![
+            ir_field("ok", ir_value(true)),
+            ir_field("value", param("T")),
+        ]),
+        object(vec![
+            ir_field("ok", ir_value(false)),
+            ir_field("why", ir_kind("string")),
+        ]),
+    ]);
+    let mut get = ir_function("get", 1, number());
+    get["params"] = serde_json::json!([]);
+    get["returns"] = result;
+    get.as_object_mut().unwrap().remove("item");
+    boxed["methods"] = serde_json::json!([{"function": get, "is_static": false, "private": false,
+        "mutates_this": false}]);
+    let index = object(vec![ir_field("m", map("K")), ir_field("n", number())]);
+    let items = vec![
+        boxed,
+        ir_generic_class("Index", 2, &["K"], &[("data", index)]),
+        interface(
+            &["K"],
+            "Graph",
+            3,
+            "data",
+            object(vec![ir_field("edges", map("K"))]),
+        ),
+        // The key is in the inner type; the outer one only holds `V`.
+        interface(
+            &["V", "K"],
+            "Deep",
+            4,
+            "outer",
+            object(vec![
+                ir_field("rest", ir_array(param("V"))),
+                ir_field("inner", object(vec![ir_field("seen", set("K"))])),
+            ]),
+        ),
+        // Handed to a type that hashes it, by its own name.
+        interface(
+            &["A"],
+            "Held",
+            5,
+            "one",
+            object(vec![ir_field(
+                "uses",
+                ir_applied("Graph", vec![param("A")]),
+            )]),
+        ),
+        interface(
+            &["T"],
+            "Answer",
+            6,
+            "last",
+            ir_union(vec![
+                object(vec![
+                    ir_field("ok", ir_value(true)),
+                    ir_field("seen", set("T")),
+                ]),
+                object(vec![ir_field("ok", ir_value(false))]),
+            ]),
+        ),
+        interface(
+            &["K"],
+            "Rows",
+            7,
+            "data",
+            object(vec![ir_field("rows", ir_array(param("K")))]),
+        ),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+    let code = declarations(&s);
+    let mut missing = vec![
+        "pub enum Get<T> {",
+        "impl<T: serde::Serialize> serde::Serialize for Get<T> {",
+        "pub struct IndexData<K: Eq + std::hash::Hash> {\n    pub m: IndexMap<K, f64>,\n    pub n: f64,\n}",
+        "pub struct GraphData<K: Eq + std::hash::Hash> {\n    pub edges: IndexMap<K, f64>,\n}",
+        "pub struct DeepOuterInner<K: Eq + std::hash::Hash> {\n    pub seen: IndexSet<K>,\n}",
+        "pub struct DeepOuter<V, K: Eq + std::hash::Hash> {\n    pub rest: Vec<V>,\n    pub inner: DeepOuterInner<K>,\n}",
+        "pub struct HeldOne<A: Eq + std::hash::Hash> {\n    pub uses: Graph<A>,\n}",
+        "pub enum AnswerLast<T: Eq + std::hash::Hash> {",
+        "impl<T: Eq + std::hash::Hash> AnswerLast<T> {",
+        "impl<T: Eq + std::hash::Hash + serde::Serialize> serde::Serialize for AnswerLast<T> {",
+        "pub struct RowsData<K> {\n    pub rows: Vec<K>,\n}",
+        "pub struct Rows<K> {\n    pub data: RowsData<K>,\n}",
+    ];
+    missing.retain(|expect| !code.contains(expect));
+    assert!(missing.is_empty(), "{missing:#?}\n{code}");
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
 /// ... back to `N0`. All but the last name one that is still being read
 /// or was written, and one more round refuses them all: not a round for

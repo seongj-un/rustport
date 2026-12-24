@@ -347,6 +347,18 @@ impl Decl {
     }
 }
 
+/// The type parameters something uses, in the order they were met, and
+/// whether each is a key there.
+type Met = Vec<(String, bool)>;
+
+/// What a declaration asks of the type parameter `name`.
+fn bounded(name: &str, keyed: bool) -> String {
+    match keyed {
+        true => format!("{name}: Eq + std::hash::Hash"),
+        false => name.to_string(),
+    }
+}
+
 /// The type parameters of a declaration in Rust.
 #[derive(Default)]
 struct Params {
@@ -389,8 +401,8 @@ pub struct Types<'p> {
     /// Rust type names in use, per module.
     taken: BTreeSet<(String, String)>,
     /// Anonymous object and union types already declared: module and key
-    /// to path.
-    anon: BTreeMap<(String, String), RTy>,
+    /// to path, with the type parameters each uses.
+    anon: BTreeMap<(String, String), (RTy, Met)>,
     /// What they and the refused ones took of [`UNNAMED_BYTES`].
     unnamed_bytes: usize,
     /// A refused declaration named an unnamed type of its own first
@@ -888,7 +900,7 @@ struct Pass<'t, 'p, 'c> {
     /// and per unnamed type being written out, the innermost last. An
     /// unnamed type has no parameters in the source; in Rust it declares
     /// those its fields use ([`Pass::params_met`]).
-    met: RefCell<Vec<Vec<String>>>,
+    met: RefCell<Vec<Met>>,
 }
 
 impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
@@ -1013,51 +1025,65 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     }
 
     /// Notes that the unnamed type made of `parts` is being written out
-    /// as `name` ([`Pass::unnamed`]), or with `None` that it is done.
-    fn set_unnamed(&self, parts: &str, name: Option<&str>) {
+    /// as `name` ([`Pass::unnamed`]).
+    fn begin_unnamed(&self, parts: &str, name: &str) {
         let mut all = self.unnamed.borrow_mut();
         let begun = all.last_mut().expect("one map per call");
-        match name {
-            Some(name) => {
-                begun.insert(parts.to_string(), name.to_string());
-                self.met.borrow_mut().push(Vec::new());
-            }
-            None => {
-                begun.remove(parts);
-                self.met.borrow_mut().pop();
-            }
-        };
+        begun.insert(parts.to_string(), name.to_string());
+        self.met.borrow_mut().push(Vec::new());
+    }
+
+    /// Notes that it is done, and gives the type parameters it uses.
+    fn end_unnamed(&self, parts: &str) -> Met {
+        let mut all = self.unnamed.borrow_mut();
+        all.last_mut().expect("one map per call").remove(parts);
+        self.met.borrow_mut().pop().expect("one list per type")
     }
 
     /// The type parameters of the unnamed type being written out, once its
     /// fields have been read: those they use, in the order they were met.
     /// One it left out would be a name of nothing in it (E0425), one it
-    /// does not use an error of its own (E0392). None is a key: only
-    /// Python's parameters can be, and only TypeScript has unnamed types.
+    /// does not use an error of its own (E0392), and a key without what
+    /// [`bounded`] asks one too (E0369).
     fn params_met(&self) -> Params {
-        let names = (self.met.borrow().last())
-            .expect("one list per call")
-            .clone();
+        let all = self.met.borrow();
+        let met = all.last().expect("one list per call");
         Params {
-            bounded: names.clone(),
-            names,
+            names: met.iter().map(|(name, _)| name.clone()).collect(),
+            bounded: met
+                .iter()
+                .map(|(name, keyed)| bounded(name, *keyed))
+                .collect(),
         }
     }
 
-    /// Notes that what is being read uses the type parameter `ty`, or
-    /// those the unnamed type `ty` is written with.
-    fn meet_params(&self, ty: &RTy) {
-        let params = match ty {
-            RTy::Named { args, .. } => args.as_slice(),
-            param => std::slice::from_ref(param),
-        };
+    /// Notes that what is being read uses the type parameters `used`.
+    fn meet_params(&self, used: &[(String, bool)]) {
         let mut all = self.met.borrow_mut();
         let met = all.last_mut().expect("one list per call");
-        for param in params {
-            if let RTy::Param(name) = param
-                && !met.contains(name)
-            {
-                met.push(name.clone());
+        for (name, keyed) in used {
+            match met.iter_mut().find(|(known, _)| known == name) {
+                Some((_, known)) => *known |= keyed,
+                None => met.push((name.clone(), *keyed)),
+            }
+        }
+    }
+
+    /// Notes that the type parameters in `ty`, which has been read, are
+    /// hashed: `ty` is a key.
+    fn meet_keys(&self, ty: &RTy) {
+        let mut all = self.met.borrow_mut();
+        let met = all.last_mut().expect("one list per call");
+        let mut open = vec![ty];
+        while let Some(ty) = open.pop() {
+            match ty {
+                RTy::Param(name) => {
+                    if let Some((_, keyed)) = met.iter_mut().find(|(known, _)| known == name) {
+                        *keyed = true;
+                    }
+                }
+                RTy::Named { args, .. } | RTy::Tuple(args) => open.extend(args),
+                _ => {}
             }
         }
     }
@@ -1187,10 +1213,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             .map(|p| types.param_name(module, p))
             .collect();
         let bounded = (params.iter().zip(&names))
-            .map(|(param, rust)| match types.keyed(file, name, param) {
-                true => format!("{rust}: Eq + std::hash::Hash"),
-                false => rust.clone(),
-            })
+            .map(|(param, rust)| bounded(rust, types.keyed(file, name, param)))
             .collect();
         Params { names, bounded }
     }
@@ -2080,6 +2103,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 if !self.is_key(&k) {
                     return Err(format!("키가 {}인 Map/Record", k.owned()));
                 }
+                self.meet_keys(&k);
                 let v = self
                     .value(value, file, module, &format!("{hint}Value"))
                     .await?;
@@ -2092,6 +2116,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 if !self.is_key(&e) {
                     return Err(format!("원소가 {}인 Set", e.owned()));
                 }
+                self.meet_keys(&e);
                 RTy::Set(Box::new(e))
             }
             Type::Union { types } => self.union(types, file, module, hint).await?,
@@ -2152,15 +2177,17 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 let mut mapped = Vec::new();
                 for (i, a) in args.iter().enumerate() {
                     let arg = self.value(a, file, module, hint).await?;
-                    if !self.is_key(&arg) {
-                        keys = false;
-                        if let Some(param) = self.keyed_at(decl_file, name, i) {
+                    let is_key = self.is_key(&arg);
+                    keys &= is_key;
+                    if let Some(param) = self.keyed_at(decl_file, name, i) {
+                        if !is_key {
                             return Err(format!(
                                 "{name}의 키 {} 자리에 온 {}",
                                 param_shown(param),
                                 arg.owned()
                             ));
                         }
+                        self.meet_keys(&arg);
                     }
                     mapped.push(arg);
                 }
@@ -2184,14 +2211,14 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
             }
             Type::TypeParam { name } => {
-                let param = RTy::Param(self.t().param_name(module, name));
+                let param = self.t().param_name(module, name);
                 // The type `this` is one too for the TypeScript checker, by
                 // the name of the type it stands in.
                 let key = (module.to_string(), name.clone());
                 if self.t().params.contains(&key) {
-                    self.meet_params(&param);
+                    self.meet_params(&[(param.clone(), false)]);
                 }
-                param
+                RTy::Param(param)
             }
             Type::Generator { element } => {
                 RTy::Vec(Box::new(self.value(element, file, module, hint).await?))
@@ -2324,8 +2351,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         if let Some(members) = self.union_members(types.iter().copied())? {
             let key = (module.to_string(), format!("tagged:{hint}:{types:?}"));
             let found = self.t().anon.get(&key).cloned();
-            if let Some(found) = found {
-                self.meet_params(&found);
+            if let Some((found, used)) = found {
+                self.meet_params(&used);
                 return Ok(found);
             }
             let parts = format!("tagged:{file}:{module}:{types:?}");
@@ -2334,14 +2361,14 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
             self.count_unnamed(&parts, hint)?;
             let name = self.claim_unnamed(module, hint);
-            self.set_unnamed(&parts, Some(&name));
+            self.begin_unnamed(&parts, &name);
             let ty = self
                 .declare_tagged(module, &name, None, members, file)
                 .await;
-            self.set_unnamed(&parts, None);
+            let used = self.end_unnamed(&parts);
             let ty = ty?;
-            self.meet_params(&ty);
-            self.t().anon.insert(key, ty.clone());
+            self.meet_params(&used);
+            self.t().anon.insert(key, (ty.clone(), used));
             return Ok(ty);
         }
         Err(format!("유니언 타입 {}", members_shown(types)))
@@ -2361,8 +2388,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let shape = shape.join(",");
         let key = (module.to_string(), format!("struct:{hint}:{shape}"));
         let found = self.t().anon.get(&key).cloned();
-        if let Some(found) = found {
-            self.meet_params(&found);
+        if let Some((found, used)) = found {
+            self.meet_params(&used);
             return Ok(found);
         }
         let parts = format!("struct:{file}:{module}:{shape}");
@@ -2371,12 +2398,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         }
         self.count_unnamed(&parts, hint)?;
         let name = self.claim_unnamed(module, hint);
-        self.set_unnamed(&parts, Some(&name));
+        self.begin_unnamed(&parts, &name);
         let ty = self.declare_struct(module, &name, None, fields, file).await;
-        self.set_unnamed(&parts, None);
+        let used = self.end_unnamed(&parts);
         let ty = ty?;
-        self.meet_params(&ty);
-        self.t().anon.insert(key, ty.clone());
+        self.meet_params(&used);
+        self.t().anon.insert(key, (ty.clone(), used));
         Ok(ty)
     }
 }
