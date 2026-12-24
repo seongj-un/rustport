@@ -3832,6 +3832,15 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "const all: Sink[] = [new Memory(\"m\")];\nconst more: Sink[] = [...all, ...new Set<Sink>([new Strict()])];\nmore.forEach(lend);\nconst same = <T>(x: T): T => x;\nconsole.log(more.map(same).map((s: Sink) => s.size()).reduce((a, b) => Math.max(a, b), 0));",
             None,
         ),
+        // `T | undefined` takes any object, and gives the same one on.
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst some = [all[0], undefined].filter(Boolean) as Sink[];\nsome.forEach(lend);",
+            None,
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nfunction present<T>(x: T | null | undefined): x is T { return x != null; }\nall.map((s) => (s.size() > 0 ? s : undefined)).filter(present).forEach(lend);",
+            None,
+        ),
         // Classes and interfaces no trait is written for.
         (
             "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",

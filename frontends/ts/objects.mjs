@@ -344,7 +344,8 @@ export function classObjects({
   /** A value of type `given` goes where `wanted` is expected and has no
    * expression of its own there: `e` stands for more than it. */
   function flow(e, given, wanted) {
-    if (given === undefined || wanted === undefined || wanted.flags & ts.TypeFlags.TypeParameter) return;
+    // `T`, or `T | undefined` as in `filter(Boolean)`: whatever is given.
+    if (given === undefined || wanted === undefined || parts(wanted).some((t) => t.flags & ts.TypeFlags.TypeParameter)) return;
     if (isAny(wanted)) {
       for (const own of mentions(given)) refuse(own, e, OTHER_USE);
       return;
