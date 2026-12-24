@@ -2347,6 +2347,14 @@ const b1 = new Map<string, Num>([["l", log()]]); // once
 const { next } = clock(); // once
 const b3 = grouped(new Map([["k", [1]]])); // once
 const b4 = renamed([]); // once
+const e1: Record<string, () => number> = { a: counter() }; // once
+const e2: { [k: string]: () => number } = { a: counter() }; // once
+const e3 = Object.freeze({ inc: counter() }); // once
+const e4: Readonly<Clock> = clock(); // once
+const e5: Partial<Clock> = clock(); // once
+const e6: Pick<Clock, "next"> = clock(); // once
+const e7: Record<"a" | "b", () => number> = { a: counter(), b: counter() }; // once
+const e8: Record<string, Record<string, () => number>> = { a: { b: counter() } }; // once
 const b2 = a1;
 const c1 = curry((a, b) => a + b);
 const c2 = inside();
@@ -2356,6 +2364,10 @@ const c5 = pick("a");
 const c6 = [1, 2].map((n) => n + 1);
 const c7 = { run: (n: number): number => n, name: "n" };
 const c8 = new Lru();
+const c9: Record<string, number> = { a: counter()() };
+const f1: Readonly<{ n: number }> = { n: counter()() };
+const f2 = new Date(counter()());
+const f3: Record<string, Num> = { a: pick("a") };
 const [d1, d2] = [log(), log()]; // a destructuring is made once anyway
 "#;
 
@@ -2375,7 +2387,8 @@ fn functions_that_keep_something_between_their_calls_are_made_once() {
     assert_eq!(
         once,
         [
-            "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b1", "next", "b3", "b4"
+            "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b1", "next", "b3", "b4", "e1",
+            "e2", "e3", "e4", "e5", "e6", "e7", "e8"
         ]
     );
 }

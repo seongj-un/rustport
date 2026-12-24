@@ -3067,10 +3067,16 @@ function holdsFunction(type, seen = new Set()) {
   if (type.getCallSignatures().length > 0) return true;
   if ((type.flags & ts.TypeFlags.Object) === 0 || seen.has(type) || seen.size > 200) return false;
   seen.add(type);
-  if (isLibFile(type.symbol?.declarations?.[0]?.getSourceFile()) || checker.isTupleType(type)) {
+  const library = isLibFile(type.symbol?.declarations?.[0]?.getSourceFile());
+  // `Map<string, F>` holds what its arguments say. `Record<string, F>` and
+  // `Readonly<Api>` are the library's too, but have properties or an index.
+  if ((library && (type.objectFlags & ts.ObjectFlags.Reference) !== 0) || checker.isTupleType(type)) {
     return checker.getTypeArguments(type).some((t) => holdsFunction(t, seen));
   }
+  if (checker.getIndexInfosOfType(type).some((info) => holdsFunction(info.type, seen))) return true;
   return type.getProperties().some((p) => {
+    // The methods of a `Date`.
+    if (library && p.declarations?.every((d) => isLibFile(d.getSourceFile()))) return false;
     const inClass = p.declarations?.some((d) => ts.isClassLike(d.parent));
     return !(inClass && p.flags & ts.SymbolFlags.Method) && holdsFunction(checker.getTypeOfSymbol(p), seen);
   });
