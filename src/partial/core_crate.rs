@@ -80,6 +80,7 @@ pub fn prune(
     pruned
         .regex_helper_calls
         .retain(|l| keep.contains_key(&l.file));
+    pruned.system_calls.retain(|c| keep.contains_key(&c.file));
     // The constants of every module left stay, also those that are patterns.
     pruned
         .regex_patterns
