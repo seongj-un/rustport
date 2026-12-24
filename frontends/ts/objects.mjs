@@ -636,6 +636,11 @@ export function classObjects({
     return own?.classes.size > 0 ? own : undefined;
   };
 
+  const isObject = (type) => parts(type).some((t) => {
+    const own = interfaceOf(t);
+    return own !== undefined && own.classes.size > 0 && !own.refused;
+  });
+
   return {
     /** What an interface is, where objects of classes are used as it:
      * `methods`, a signature by name (none when it is `refused`: where and
@@ -657,10 +662,10 @@ export function classObjects({
       };
     },
     /** Whether a parameter takes an `Rc` of the object. */
-    kept: (param) => params.get(param)?.kept === true && parts(checker.getTypeAtLocation(param)).some((t) => {
-      const own = interfaceOf(t);
-      return own !== undefined && own.classes.size > 0 && !own.refused;
-    }),
+    kept: (param) => params.get(param)?.kept === true && isObject(checker.getTypeAtLocation(param)),
+    /** Whether a value of `type` is an object of a class by its interface
+     * (or `null` or `undefined`): the same one for whoever gets it. */
+    isObject,
     /** Whether a value of `type` holds an object of a class by an
      * interface: a second reading of it must give the same object. */
     holds: (type) => [...mentions(type)].some((own) => own.classes.size > 0 && !own.refused),

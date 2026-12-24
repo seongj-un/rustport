@@ -1109,8 +1109,9 @@ impl Gen<'_> {
             }
             let line = change.line.to_string();
             let same = found.iter_mut().find(|(first, _)| {
-                (&first.from, &first.values, first.of_object)
-                    == (&change.from, &change.values, change.of_object)
+                let key = |c: &ir::CopyChange| (c.of_object, c.by_interface);
+                (&first.from, &first.values, key(first))
+                    == (&change.from, &change.values, key(change))
             });
             match same {
                 Some((_, lines)) if lines.contains(&line) => {}
@@ -1133,7 +1134,11 @@ impl Gen<'_> {
             }
             if change.of_object {
                 places.push(format!("the object `{from}` is asked of"));
-                ways.push("`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into());
+                ways.push(if change.by_interface {
+                    "a method of that object's trait that takes the changed value".into()
+                } else {
+                    "`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into()
+                });
             }
             format!(
                 "`{from}` gives a copy here ({} {}); in the original the change stays in {}. Change it in its place ({}), not in what `{from}` gives.",

@@ -1451,10 +1451,16 @@ function scanUnit(body, params, unit) {
   // a member or an element of what it gave, and `free` what `who` lost or
   // never had (`queue.shift()`). `unsure`: a method of which the project has
   // only the type (`driver.open()`) gave it, maybe anew; `loose`: `from` was
-  // called on such a value. `undefined` for anything else.
+  // called on such a value. `shared`: an object by its interface, or a part
+  // of one; in Rust too that is the object itself, not a copy (issue #157).
+  // `undefined` for anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
+  const byType = (v, type) => (v && byInterface.isObject(type) ? { ...v, shared: true } : v);
   const value = (e) => {
-    if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
+    const type = checker.getTypeAtLocation(e);
+    return unchangeable(type) ? undefined : byType(partOf(e), type);
+  };
+  const partOf = (e) => {
     if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
       || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
     if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
@@ -1515,10 +1521,10 @@ function scanUnit(body, params, unit) {
   };
   const element = (v) => v && { ...v, copy: false, inner: true, deep: true };
   const given = (v, from) => ({
-    who: from, copy: false, ...v, from, deep: false, free: false, unsure: false, loose: v?.unsure || v?.loose,
+    who: from, copy: false, ...v, from, deep: false, free: false, unsure: false, shared: false, loose: v?.unsure || v?.loose,
   });
-  // Whom a change of `v` is told of.
-  const owners = (v) => new Set(v.from === undefined ? [v.who] : [v.who, v.from]);
+  // Whom a change of `v` is told of: a function only where it gives a copy.
+  const owners = (v) => new Set([v.who, v.from].filter((who) => who !== undefined && !(v.shared && units.has(who))));
   const bind = (name, v) => {
     if (ts.isIdentifier(name)) {
       if (v === undefined) return;
@@ -1537,7 +1543,7 @@ function scanUnit(body, params, unit) {
   // The node being read, for where a use of a given value is.
   let at;
   const usesGiven = (v, how) => {
-    if (v.from !== undefined && !v.unsure) facts.givenUses.push({ from: v.from, inside: v.deep, at, ...how });
+    if (v.from !== undefined && !v.unsure && !v.shared) facts.givenUses.push({ from: v.from, inside: v.deep, at, ...how });
   };
   // `v` is changed in place (not when it is a new array of elements).
   const changed = (v) => {
@@ -1669,10 +1675,11 @@ function scanUnit(body, params, unit) {
           // parameters, the same ones an inline callback's would be.
           const callback = callbackUnit(argument);
           if (callback !== undefined) {
-            callback.parameters.forEach((_, index) => {
+            callback.parameters.forEach((p, index) => {
               if (index === 0 && accumulating) return;
-              usesGiven(elements, { callee: callback, index });
-              for (const who of owners(elements)) facts.argUses.push({ who, decl: callback, index });
+              const v = byType(elements, checker.getTypeAtLocation(p));
+              usesGiven(v, { callee: callback, index });
+              for (const who of owners(v)) facts.argUses.push({ who, decl: callback, index });
             });
             continue;
           }
@@ -3168,10 +3175,14 @@ const byInterface = readObjects();
 // a module read later, counts too.
 for (const [decl, unit] of units) unit.facts = scanUnit(unit.body, unit.params, ts.isFunctionLike(decl) ? decl : undefined);
 const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
-// A call through an interface may run the method of any of its classes.
+// A call through an interface may run the method of any of its classes, and
+// gives what that one gives.
+const behind = new Map();
 for (const { signature, methods } of byInterface.implementations()) {
   const { fn, facts } = units.get(signature);
+  behind.set(signature, methods);
   for (const decl of methods) {
+    facts.gives.push({ who: "this", from: decl, copy: false });
     for (const known of [facts.calls, facts.callees, facts.thisCallees]) known.add(decl);
     fn.params.forEach((param, index) => facts.argUses.push({ who: param.name, decl, index }));
   }
@@ -3324,11 +3335,18 @@ function copyChanges() {
   const found = new Map();
   for (const { from, inside, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
     if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
+    const lost = (decl) => {
+      const { values, self } = lostOf(decl, surely, inside);
+      return values.length > 0 || self;
+    };
+    // Through an interface, whichever class the object is of.
+    const through = behind.get(from);
+    if (!lost(from) || (through && !through.every(lost))) continue;
     const { values, self } = lostOf(from, surely, inside);
-    if (values.length === 0 && !self) continue;
     const change = {
       file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(from).fn.name,
       values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
+      ...(through ? { by_interface: true } : {}),
     };
     found.set(JSON.stringify(change), change);
   }
@@ -3420,6 +3438,8 @@ function refuseSecondNames() {
     for (const { decl, sources } of value.names) {
       const type = checker.getTypeAtLocation(decl.name);
       if (unchangeable(type) || type.getCallSignatures().length > 0) continue;
+      // Two names of one object in Rust too (issue #157).
+      if (byInterface.isObject(type)) continue;
       for (const { from, key } of sources) {
         for (const part of partsOf(from)) {
           if ((part.copy && key === undefined) || part.root === decl) continue;

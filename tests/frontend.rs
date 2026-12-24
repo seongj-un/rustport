@@ -2914,6 +2914,112 @@ lend(page);
     );
 }
 
+/// Issue #157 with the review of PR #249: an object by its interface is an
+/// `Rc`, the same one for whoever gets it, so a change of what a function
+/// gives is lost only where that is a part of the object.
+#[test]
+fn only_parts_of_objects_by_an_interface_are_copies() {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    let before = "interface Sink { lines: string[]; write(line: string): void; rows(): string[]; fresh(): string[] }
+class Memory implements Sink { lines: string[] = []; private kept: string[] = []; write(line: string): void { this.lines.push(line); } rows(): string[] { return this.kept; } fresh(): string[] { return [...this.kept]; } }
+class Hub { private sinks: Sink[] = [new Memory()]; all(): Sink[] { return this.sinks; } first(): Sink { return this.sinks[0]!; } }
+const shared: Sink = new Memory();
+const hub = new Hub();
+function getShared(): Sink { return shared; }
+function lines(): string[] { return getShared().lines; }
+function getHub(): Hub { return hub; }
+function end(sink: Sink): void { sink.write(\"end\"); }
+";
+    let none = || (vec![], vec![]);
+    for (more, (want, changes)) in [
+        // The object itself, by its functions, its properties and names.
+        (
+            "getShared().write(\"a\");\ngetShared().lines.push(\"b\");\n",
+            none(),
+        ),
+        (
+            "hub.first().write(\"a\");\ngetHub().first().write(\"b\");\nend(hub.first());\n",
+            none(),
+        ),
+        (
+            "for (const s of hub.all()) s.write(\"a\");\nhub.all()[0]!.lines.push(\"b\");\nhub.all().forEach(end);\n",
+            none(),
+        ),
+        (
+            "function main() { const s = getShared(); s.write(\"a\"); s.lines.push(\"b\"); }\nmain();\n",
+            none(),
+        ),
+        (
+            "const again = getShared();\nagain.write(\"a\");\nconsole.log(shared.lines.length);\n",
+            none(),
+        ),
+        // Only read, or made anew.
+        (
+            "console.log(lines().length, getShared().rows().length);\ngetShared().fresh().push(\"a\");\n",
+            none(),
+        ),
+        // The array of the objects, and a part of one.
+        (
+            "hub.all().push(new Memory());\n",
+            (vec![(3, LOST)], vec![(10, "all", vec![], true, false)]),
+        ),
+        (
+            "lines().push(\"a\");\n",
+            (
+                vec![(7, LOST)],
+                vec![(10, "lines", vec!["shared"], false, false)],
+            ),
+        ),
+        (
+            "getShared().rows().push(\"a\");\n",
+            (vec![(1, LOST)], vec![(10, "rows", vec![], true, true)]),
+        ),
+    ] {
+        let program = read_main(&format!("{before}{more}"));
+        let sinks = interface(&program, "Sink").objects.as_ref().expect(more);
+        assert_eq!(sinks.refused, None, "{more}");
+        assert_eq!(listed(&program), want, "{more}");
+        let found = program.copy_changes.iter().map(|c| {
+            let values = c.values.iter().map(|v| v.name.as_str()).collect();
+            (c.line, c.from.as_str(), values, c.of_object, c.by_interface)
+        });
+        assert_eq!(Vec::from_iter(found), changes, "{more}");
+    }
+    // What the prompt says: a trait shows no field to change.
+    let program = read_main(&format!(
+        "{before}function main(): void {{\n  getShared().write(\"a\");\n  getShared().rows().push(\"b\");\n}}\nmain();\n"
+    ));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let told: Vec<_> = (skeleton.slots.iter())
+        .filter(|s| !s.hints.is_empty())
+        .map(|s| (s.id.as_str(), s.hints.join(" ")))
+        .collect();
+    assert_eq!(
+        told,
+        [(
+            "main_ts::main",
+            "`rows` gives a copy here (line 12); in the original the change stays in the object `rows` is asked of. Change it in its place (a method of that object's trait that takes the changed value), not in what `rows` gives.".to_string()
+        )]
+    );
+}
+
+/// Issue #157: where only one of two classes gives a part of its object, the
+/// prompt cannot say that a change stays there.
+#[test]
+fn a_copy_that_only_one_class_gives_is_listed_without_a_hint() {
+    let program = read_main(
+        "interface Rows { rows(): string[] }
+class Kept implements Rows { private kept: string[] = []; rows(): string[] { return this.kept; } }
+class Fresh implements Rows { rows(): string[] { return []; } }
+const all: Rows[] = [new Kept(), new Fresh()];
+for (const one of all) one.rows().push(\"a\");
+",
+    );
+    let lost = "returned top-level value or field that the caller changes";
+    assert_eq!(listed(&program), [(1, lost)]);
+    assert_eq!(program.copy_changes, []);
+}
+
 /// Issue #157: an interface with functions stays an object with functions
 /// in it where no object of a class goes to it.
 #[test]
