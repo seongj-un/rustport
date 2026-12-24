@@ -5456,6 +5456,96 @@ fn a_function_compared_on_no_call_fails_the_comparison() {
     }
 }
 
+/// Review of PR #179 (issue #186): a call that went back to the original
+/// before the core ran compares nothing. `scale` takes floats and is
+/// given only ints, `low` only an int beyond i64: the calls are recorded
+/// and the linked functions answer as the original, since they are the
+/// original, and the core is still `todo!()`. The comparison fails, saying
+/// why. One call the core answers (the case `plain`) is enough for the
+/// right core to pass: `low` still goes back on the two other calls.
+/// `scale` is given floats there too, so the rules take its `float` hints
+/// as `py::Num` (`widen_floats` in `extract.py`) and the core answers
+/// every call of it.
+#[test]
+fn a_function_the_core_never_answered_fails_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let calc = "def scale(x: float, k: float) -> float:\n    return x * k\n\n\ndef low(n: int) -> int:\n    return n % 7\n";
+    let main = "import sys\n\nimport calc\n\n\nif __name__ == \"__main__\":\n    print(calc.scale(3, 4), calc.low(2 ** 70))\n    if len(sys.argv) > 1:\n        print(calc.scale(1.5, 2.0), calc.low(9))\n";
+    let sample = py_sample(
+        dir.path(),
+        "back",
+        &[("calc.py", calc), ("main.py", main)],
+        &[("ints", "[]")],
+    );
+    let out_dir = dir.path().join("out");
+    record_and_convert(&sample, "calc.py:scale,calc.py:low", &out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert_eq!(skeleton.matches("todo!()").count(), 2, "{skeleton}");
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+    for (id, back) in [("calc.py:scale", "type"), ("calc.py:low", "int-range")] {
+        let f = &report["functions"][id];
+        assert_eq!(
+            (&f["calls"], &f["same"], &f["compared"], &f["core_failed"]),
+            (&1.into(), &1.into(), &0.into(), &0.into()),
+            "{id}: {f}"
+        );
+        assert_eq!(f["fallbacks"], serde_json::json!({back: 1}), "{id}: {f}");
+    }
+    let back =
+        "모든 호출이 비교할 수 없는 것입니다: core가 값을 돌려주지 않고 원본으로 되돌아간 호출";
+    assert_eq!(
+        report["unchecked_reasons"],
+        serde_json::json!({
+            "calc.py:low": format!("{back}(int-range 1)"),
+            "calc.py:scale": format!("{back}(type 1(경계 타입 불일치: core에 닿지 않음))"),
+        }),
+        "{report}"
+    );
+
+    write(
+        &sample.join("cases/plain/case.toml"),
+        "args = [\"plain\"]\n",
+    );
+    let out_dir = dir.path().join("out2");
+    record_and_convert(&sample, "calc.py:scale,calc.py:low", &out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let filled = fs::read_to_string(&core)
+        .unwrap()
+        .replacen("todo!()", "x * k", 1)
+        .replacen("todo!()", "n.rem_euclid(7)", 1);
+    fs::write(&core, filled).unwrap();
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+    // Both cases call `low` with the int that goes back; `plain` once more
+    // with one the core takes.
+    let low = &report["functions"]["calc.py:low"];
+    assert_eq!(
+        (&low["calls"], &low["same"], &low["compared"]),
+        (&3.into(), &3.into(), &1.into()),
+        "{low}"
+    );
+    assert_eq!(
+        low["fallbacks"],
+        serde_json::json!({"int-range": 2}),
+        "{low}"
+    );
+    // `scale` has seen ints and floats now and takes both: no call of it
+    // goes back.
+    let scale = &report["functions"]["calc.py:scale"];
+    assert_eq!(
+        (&scale["calls"], &scale["same"], &scale["compared"]),
+        (&3.into(), &3.into(), &3.into()),
+        "{scale}"
+    );
+    assert_eq!(scale["fallbacks"], serde_json::json!({}), "{scale}");
+}
+
 /// The reference selection converted (skeleton), its core filled with
 /// `reference-partial/core/src/textcore.rs`, then compared: every case
 /// passes, the calls that cannot cross go back to Python and are counted
