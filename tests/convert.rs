@@ -2850,14 +2850,14 @@ fn half_character_names_stop_and_enum_values_of_other_files_reach_the_prompt() {
             .clone()
     };
     assert_eq!(
-        hints("main::won"),
+        hints("main_ts::won"),
         [
             "Of the enum `MatchResult` of `result.ts`, `Result.HomeWin` is \"H\", `Result[\"AwayWin\"]` is \"A\"."
         ]
     );
     // The enum itself: every member but the one computed at run time.
     assert_eq!(
-        hints("main::levels"),
+        hints("main_ts::levels"),
         [
             "Of the enum `Level` of `result.ts`, `Level.Low` is 0, `Level.High` is 5, `Level[\"odd one\"]` is 6."
         ]
@@ -2865,10 +2865,10 @@ fn half_character_names_stop_and_enum_values_of_other_files_reach_the_prompt() {
     // Code of the module itself, one that names nothing of an enum but its
     // type, and one that names an enum of its own file.
     assert_eq!(
-        hints("main::module_init"),
+        hints("main_ts::module_init"),
         ["Of the enum `MatchResult` of `result.ts`, `Result.Draw` is \"D\"."]
     );
-    assert_eq!(hints("main::draw"), Vec::<String>::new());
+    assert_eq!(hints("main_ts::draw"), Vec::<String>::new());
     assert_eq!(hints("result::low"), Vec::<String>::new());
 
     fs::write(
