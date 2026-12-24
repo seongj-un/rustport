@@ -3207,6 +3207,53 @@ fn the_reason_for_many_unused_type_parameters_is_short() {
     );
 }
 
+/// Issue #227: `json.dumps` writes a `NamedTuple` as a list, a generic one
+/// too: it had the derived object. Its `impl` asks for what its fields use
+/// of the parameters, and the field for the ones they do not is no item.
+#[test]
+fn a_generic_named_tuple_is_a_list_in_json() {
+    let field = |name: &str, ty: serde_json::Value| {
+        serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null})
+    };
+    let tuple = |name: &str, line: usize, params: &[&str], fields| {
+        let mut class = ir_generic(ir_class(name, line, fields), params);
+        class["named_tuple"] = true.into();
+        class
+    };
+    let text = || ir_kind("string");
+    let value = serde_json::json!({"kind": "type_param", "name": "T"});
+    let items = vec![
+        tuple(
+            "Entry",
+            1,
+            &["K", "T"],
+            vec![field("name", text()), field("value", value)],
+        ),
+        tuple("Mark", 2, &["T"], vec![field("label", text())]),
+        tuple("Plain", 3, &[], vec![field("label", text())]),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = declarations(&s);
+    let head = "    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {\n        use serde::ser::SerializeTuple;\n";
+    for expect in [
+        format!(
+            "impl<K, T> serde::Serialize for Entry<K, T> where T: serde::Serialize {{\n{head}        let mut items = s.serialize_tuple(2)?;\n        items.serialize_element(&self.name)?;\n        items.serialize_element(&self.value)?;\n        items.end()\n"
+        ),
+        format!(
+            "impl<T> serde::Serialize for Mark<T> {{\n{head}        let mut items = s.serialize_tuple(1)?;\n        items.serialize_element(&self.label)?;\n        items.end()\n"
+        ),
+        format!(
+            "impl serde::Serialize for Plain {{\n{head}        let mut items = s.serialize_tuple(1)?;\n"
+        ),
+        "#[derive(Debug, Clone, PartialEq)]\npub struct Mark<T> {\n    pub label: String,\n    pub unused_params: std::marker::PhantomData<T>,\n}".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
 /// ... back to `N0`. All but the last name one that is still being read
 /// or was written, and one more round refuses them all: not a round for

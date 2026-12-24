@@ -293,6 +293,7 @@ impl Decl {
             } => struct_code(
                 &self.name,
                 params,
+                &self.type_params,
                 fields,
                 self.plain,
                 python || *error,
@@ -2635,6 +2636,27 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
     code
 }
 
+/// ` where T: {bound}` for the type parameters that `types`, the Rust text
+/// of types, name; nothing when they name none.
+fn where_used(
+    type_params: &[String],
+    types: impl IntoIterator<Item = String>,
+    bound: &str,
+) -> String {
+    let mut used = BTreeSet::new();
+    for ty in types {
+        used.extend(refused::named_in(&ty, "").map(|(_, name)| name.to_string()));
+    }
+    let bounds: Vec<String> = (type_params.iter())
+        .filter(|param| used.contains(*param))
+        .map(|param| format!("{param}: {bound}"))
+        .collect();
+    if bounds.is_empty() {
+        return String::new();
+    }
+    format!(" where {}", bounds.join(", "))
+}
+
 /// A struct for a class or an object type. `debug`: it gets a `Debug`
 /// when none can be derived, too. `sequence`: a Python `NamedTuple` whose
 /// fields are all plain, which `json.dumps` writes as a list of its
@@ -2644,12 +2666,13 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
 fn struct_code(
     name: &str,
     (bounded, generics): (&str, &str),
+    type_params: &[String],
     fields: &[FieldCode],
     plain: bool,
     debug: bool,
     sequence: bool,
 ) -> String {
-    let sequence = sequence && plain && generics.is_empty();
+    let sequence = sequence && plain;
     let mut code = String::from(if sequence {
         "#[derive(Debug, Clone, PartialEq)]\n"
     } else {
@@ -2663,11 +2686,18 @@ fn struct_code(
         code.push_str("}\n");
     }
     if sequence {
+        // Not the field for the parameters none of them uses.
+        let items: Vec<&FieldCode> = fields.iter().filter(|f| !f.skip).collect();
+        let bounds = where_used(
+            type_params,
+            items.iter().map(|f| f.ty.owned()),
+            "serde::Serialize",
+        );
         code.push_str(&format!(
-            "\n/// `json.dumps` writes a NamedTuple as a list of its fields.\nimpl serde::Serialize for {name} {{\n    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{\n        use serde::ser::SerializeTuple;\n        let mut items = s.serialize_tuple({})?;\n",
-            fields.len()
+            "\n/// `json.dumps` writes a NamedTuple as a list of its fields.\nimpl{bounded} serde::Serialize for {name}{generics}{bounds} {{\n    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{\n        use serde::ser::SerializeTuple;\n        let mut items = s.serialize_tuple({})?;\n",
+            items.len()
         ));
-        for f in fields {
+        for f in items {
             code.push_str(&format!(
                 "        items.serialize_element(&self.{})?;\n",
                 f.rust_name
