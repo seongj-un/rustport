@@ -267,7 +267,19 @@ pub fn plan_for(
         .filter(|c| c.is_record())
         .map(|c| (c.file.clone(), c.name.clone()))
         .collect();
-    let pruned = core_crate::prune(&input.program, &keep, &record_classes);
+    // A function reads constants of other modules too (`from consts import
+    // RATES as R`): the module of each stays with its constants, so the
+    // model is shown the constant and asked for it like one of the
+    // function's own module. The facts name what a function reads by the
+    // file that defines it, an import inside the function included.
+    let reads: BTreeSet<(String, String)> = bundle
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()))
+        .flat_map(|f| f.reads_state.iter())
+        .filter_map(|state| state.split_once(':'))
+        .map(|(file, name)| (file.to_string(), name.to_string()))
+        .collect();
+    let pruned = core_crate::prune_with_constants(&input.program, &keep, &record_classes, &reads);
     let core = skeleton::generate_partial(&pruned, bind_py::CORE_LIB);
     let records = records::records(&facts, &core);
     let slots: BTreeMap<(&str, &str), &skeleton::Slot> = core

@@ -5372,6 +5372,107 @@ fn record_and_convert(sample: &Path, functions: &str, out_dir: &Path) {
     }
 }
 
+/// Review of PR #179: a chosen function that reads a constant of another
+/// module left that module out of the core, so nothing of the constant
+/// was there to show the model or to ask it for. The module now comes
+/// with the constant, in each way a function reads one: under another
+/// name (`from consts import RATES as R`), through the module (`import
+/// consts` beside `consts.STEP`), a constant that reads one of a third
+/// module (`TABLE` and `BASE`), one that a package's `__init__.py`
+/// defines (`LIMIT`) or only hands on (`DEEP` of `pkg/inner.py`), and one
+/// imported inside the function (`OTHER`). The reader's `use` lines name
+/// each in the module that defines it, `UNUSED`, which no chosen function
+/// reads, is not imported any more, and the skeleton builds.
+#[test]
+fn a_constant_another_module_holds_comes_into_the_core_with_its_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "reads",
+        &[
+            ("base.py", "BASE = len(\"abc\") + 1\nOTHER = [1, 2, 3]\n"),
+            (
+                "consts.py",
+                "from base import BASE\n\nRATES = {str(i): i * 2 for i in range(5)}\nSTEP = 3\nUNUSED = [n * n for n in range(3)]\nTABLE = [BASE * i for i in range(4)]\n",
+            ),
+            (
+                "pkg/__init__.py",
+                "from .inner import DEEP\n\nLIMIT = max(3, 4)\n",
+            ),
+            ("pkg/inner.py", "DEEP = sorted([3, 1, 2])\n"),
+            (
+                "calc.py",
+                "import consts\nfrom consts import RATES as R, UNUSED\nfrom pkg import DEEP as D2, LIMIT\n\n\ndef rate(k: str) -> int:\n    return R.get(k, 0)\n\n\ndef step(n: int) -> int:\n    return n + consts.STEP\n\n\ndef table(i: int) -> int:\n    return consts.TABLE[i]\n\n\ndef capped(n: int) -> int:\n    return min(n, LIMIT)\n\n\ndef first() -> int:\n    return D2[0]\n\n\ndef late() -> int:\n    from base import OTHER\n\n    return OTHER[0]\n\n\ndef spare() -> int:\n    return len(UNUSED)\n",
+            ),
+            (
+                "main.py",
+                "import sys\n\nimport calc\n\nif __name__ == \"__main__\":\n    print(calc.rate(sys.argv[1]), calc.step(1), calc.table(2), calc.capped(9), calc.first(), calc.late(), calc.spare())\n",
+            ),
+        ],
+        &[("basic", "[\"3\"]")],
+    );
+    let out_dir = dir.path().join("out");
+    record_and_convert(
+        &sample,
+        "calc.py:rate,calc.py:step,calc.py:table,calc.py:capped,calc.py:first,calc.py:late",
+        &out_dir,
+    );
+    // The modules of the core by the file each was converted from: the
+    // name of the Rust module and its text.
+    let mut modules: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for entry in fs::read_dir(out_dir.join("core/src")).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let from = text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("//! Converted from `"))
+            .and_then(|line| line.strip_suffix("` by rustport."))
+            .map(str::to_string);
+        if let Some(from) = from {
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            modules.insert(from, (name, text));
+        }
+    }
+    // `main.py` holds nothing of the core; the four other files hold
+    // only constants of it.
+    assert_eq!(
+        modules.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "base.py",
+            "calc.py",
+            "consts.py",
+            "pkg/__init__.py",
+            "pkg/inner.py"
+        ]
+    );
+    let name = |file: &str| modules[file].0.as_str();
+    let calc = modules["calc.py"].1.as_str();
+    for line in [
+        format!("use crate::{} as consts;", name("consts.py")),
+        // Without `unused`: only what is read stays imported.
+        format!("use crate::{}::{{rates as r}};", name("consts.py")),
+        format!("use crate::{}::{{limit}};", name("pkg/__init__.py")),
+        // From the module that defines it, not from `__init__.py`.
+        format!("use crate::{}::{{deep as d2}};", name("pkg/inner.py")),
+    ] {
+        assert!(calc.contains(&line), "{line}:\n{calc}");
+    }
+    // `late` imports `OTHER` inside its body: `base.py` holds it in the
+    // core, and no `use` line of `calc.py` names it, since the rules
+    // write those from the imports of the module.
+    let base = modules["base.py"].1.as_str();
+    assert!(base.contains("pub fn other()"), "{base}");
+    let line = format!("use crate::{}::", name("base.py"));
+    assert!(!calc.contains(&line), "{line}:\n{calc}");
+    let consts = modules["consts.py"].1.as_str();
+    let line = format!("use crate::{}::{{base}};", name("base.py"));
+    assert!(consts.contains(&line), "{line}:\n{consts}");
+}
+
 /// Review of PR #140: a chosen function whose every recorded call is one
 /// to leave out was compared on no call, and the comparison fails, saying
 /// why: `size` is given only a file name with an unpaired surrogate, `tag`
