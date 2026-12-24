@@ -75,6 +75,26 @@ pub const RUNTIME_C_PATH: &str = "src/c.rs";
 /// whose original changes no file.
 pub const RUNTIME_C_WRITES: &[&str] = &["rt_fopen_write"];
 
+/// The items of [`RUNTIME_C`] the prompts describe only when the program
+/// calls one of the C functions beside them (issue #184): every other
+/// program's prompt stays as it was, and recordings are keyed by the
+/// prompt. `src/c.rs` itself is one file, the same in every crate.
+pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
+    ("In", &["fscanf", "scanf", "sscanf"]),
+    ("sscanf", &["sscanf"]),
+    ("scanf", &["scanf"]),
+    ("fscanf", &["fscanf"]),
+    ("getline", &["getline"]),
+    ("RAND_MAX", &["rand", "srand"]),
+    ("rand", &["rand", "srand"]),
+    ("srand", &["rand", "srand"]),
+    ("strtoll", &["strtoll", "strtoimax"]),
+    ("strtoul", &["strtoul", "strtoull", "strtoumax"]),
+    ("strtof", &["strtof"]),
+    ("atof", &["atof"]),
+    ("atol", &["atol", "atoll"]),
+];
+
 /// The Go runtime every converted Go crate gets, by the path it gets
 /// (stage 4 decision 6): `src/go.rs` and its modules in `src/go/`.
 pub const RUNTIME_GO: &[(&str, &str)] = &[
@@ -325,6 +345,9 @@ struct CEntry {
     module: Option<String>,
     /// `main` takes `argc` and `argv`.
     argv: bool,
+    /// The program's calls of the functions in [`RUNTIME_C_ON_USE`]
+    /// ([`Program::library_calls`]).
+    library_calls: Vec<String>,
 }
 
 /// How a Go crate starts (see [`Skeleton::main_rs`]).
@@ -2661,6 +2684,17 @@ impl Skeleton {
             .filter(|(_, path, _)| !folders_only || path.ends_with('/'))
             .collect();
         self.mode_caps_widened = mode_caps::widen(&mut self.mode_caps, &made);
+    }
+
+    /// C: whether the prompts describe the runtime's `item`: always, but
+    /// for the items of [`RUNTIME_C_ON_USE`] only when the program calls
+    /// a function they are for.
+    pub fn shows_runtime_c(&self, item: &str) -> bool {
+        let calls = self.c.as_ref().map_or(&[][..], |c| &c.library_calls);
+        RUNTIME_C_ON_USE
+            .iter()
+            .find(|(name, _)| *name == item)
+            .is_none_or(|(_, functions)| calls.iter().any(|c| functions.contains(&c.as_str())))
     }
 
     /// Whether the crate is converted from Go.

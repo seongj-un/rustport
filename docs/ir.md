@@ -35,6 +35,7 @@
 - `regex_patterns`(Python만, issue #182): 규칙이 `py::pattern::Pattern`으로 쓸 패턴. `file`, `line`, `source`(`re` 호출), `rust`(번역한 패턴), `groups`(이름과 번호), `repeats`(`sub`·`split`·`findall`·`finditer`도 Python과 같은지), `uses`(쓰는 줄), 그리고 `name`과 `constant`(모듈 상수), `class`(클래스 속성. 그 클래스의 `fields`에는 없습니다). 없으면 빠집니다.
 - `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 준 함수가 그 값을 꺼내고 비웠으면(`const all = this.rows; this.rows = []; return all;`) 더는 객체의 일부가 아니므로 넣지 않습니다. 다른 열쇠를 지우거나, 지운 뒤 다른 `return`이나 `throw`로 끝나는 가지는 세지 않습니다. 꺼냈는지 알 수 없는 것(`this.rows = this.rows.filter(..)`)이 있으므로 프롬프트는 "값이 아직 그 안에 있으면"이라고 적습니다. 한 문장에는 값 5개, 한 슬롯에는 문장 8개까지만 적고 나머지는 개수와 줄 번호로 적습니다. 없으면 빠집니다.
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
+- `library_calls`: C만 채우고, 비어 있으면 JSON에서 빠집니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(`sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184).
 - 모든 선언과 함수에는 `snippet`(`span`과 원문 `source`)이 있습니다. 모델에게 보내는 원문이 이것입니다.
 
 ## 선언(`items[]`, `item` 필드로 구분)
@@ -52,7 +53,7 @@
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
   - Go는 `returns_fresh`(그 자리에서 만든 포인터를 돌려줌), `may_be_nil`(`shared` 인터페이스 값을 오류 없이 nil로 돌려줄 수 있음), `reentrant`(부르면 패키지 변수가 담은 값의 메서드에 닿을 수 있음)를 참일 때만 적습니다.
   - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈).
-- `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`), `mutated`(어떤 코드가 값을 그 자리에서 바꾸거나 다시 대입함). TypeScript의 최상위 `let`·`var`와 최상위 구조 분해가 묶는 이름도 `const` 항목입니다(issue #155). `literal`: C의 문자열 표(`char *T[]`, `char T[n][m]`)는 원소마다 문자열이나 `null`(`NULL`)인 배열입니다.
+- `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`), `mutated`(어떤 코드가 값을 그 자리에서 바꾸거나 다시 대입함). TypeScript의 최상위 `let`·`var`와 최상위 구조 분해가 묶는 이름도 `const` 항목입니다(issue #155). `literal`: C의 문자열 표(`char *T[]`, `char T[n][m]`)는 원소마다 문자열이나 `null`(`NULL`)인 배열입니다. C의 다른 배열과 구조체는 원소나 필드 순서대로의 배열이고, 적지 않은 칸(0)은 `null`입니다. 초기값이 없는 C 변수는 `0`입니다.
   - `pattern`(TypeScript만): 구조 분해 하나가 묶는 이름 전부, 소스 순서. 그 이름들의 항목이 모두 같은 목록을 갖습니다. 이름이 하나뿐이면 빠집니다.
   - `in_order`(TypeScript만): 처음 값이 언제 계산하느냐에 따라 달라지거나 값을 주는 것 말고 다른 일도 하므로, 최상위 문장 사이의 그 자리에서 한 번 계산해야 함. `false`면 빠집니다.
   - `ty`는 타입 검사기가 정한 타입에, 검사기가 말하지 않는 `undefined`를 더한 것입니다: 초기값 없는 `let`, 튜플이 아닌 배열이나 사전에서 기본값 없이 꺼낸 이름.
@@ -82,7 +83,7 @@ Python 프런트엔드만 채우고, 비어 있으면 JSON에서 빠집니다.
 
 - 문서: `notes`(프런트엔드가 정하지 못해 보고하는 것. 타입 힌트와 실행 중 관찰이 어긋남, 힌트도 관찰도 없는 함수 등), `entry`(진입 파일. 프런트엔드는 비워 두고 `convert`가 `sample.toml`의 `[original] run`에서 채웁니다), `float_sums`(더하는 값이 모두 `int`라고 확인하지 못한 내장 `sum` 호출의 `file`과 `line`, issue #188), `python`(케이스를 실행한 Python의 버전. `convert`가 관찰 단계에서 채웁니다).
 - 모듈: `main_guard`(`if __name__ == "__main__":`의 본문. 진입 파일일 때만 실행되므로 `statements`에 넣지 않습니다).
-- 선언 `enum`: `Enum`, `IntEnum`, `StrEnum`을 상속한 클래스. `base`, `members`(`name`, 리터럴이면 `value`, 원문 `source`). C의 `base`는 `int`이고, 프로그램이 값을 `|`, `&`, `^`, `~`로 합쳐 쓰면 `flags`입니다.
+- 선언 `enum`: `Enum`, `IntEnum`, `StrEnum`을 상속한 클래스. `base`, `members`(`name`, 리터럴이면 `value`, 원문 `source`). C의 `base`는 `int`입니다.
 - 클래스: `decorators`(`dataclass` 등). dataclass의 `constructor`는 생성되는 `__init__`입니다. 필드마다 매개변수 하나이고, 필드의 기본값이 매개변수 기본값입니다. 예외 클래스의 `error_chain`은 표준 예외 이름(`Exception`, `ValueError` 등)에서 끝납니다.
 - 메서드: `decorators`(`property`, `staticmethod`, `classmethod`).
 - 함수

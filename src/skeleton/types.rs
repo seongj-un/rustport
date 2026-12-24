@@ -16,7 +16,7 @@ use std::task::{Context, Poll, Waker};
 
 use super::names;
 use crate::ir::{self, Item, Program, Type};
-use crate::text::escape_controls;
+use crate::text::{cut, escape_controls};
 
 mod circles;
 mod refused;
@@ -300,6 +300,7 @@ impl Decl {
             } => struct_code(
                 &self.name,
                 params,
+                &self.type_params,
                 fields,
                 self.plain,
                 python || *error,
@@ -312,6 +313,7 @@ impl Decl {
             } => tagged_code(
                 &self.name,
                 &generics,
+                &self.type_params,
                 tag,
                 variants,
                 self.plain,
@@ -386,6 +388,8 @@ pub struct Types<'p> {
     /// The type parameters whose Rust name is another one, by (Rust
     /// module, name in the source) ([`Types::name_params`]).
     param_names: BTreeMap<(String, String), String>,
+    /// Every type parameter, by (Rust module, name in the source).
+    params: BTreeSet<(String, String)>,
     /// The types that hold themselves and the fields that got a `Box` for
     /// it, one line per circle, for the notes.
     pub boxed: Vec<String>,
@@ -632,6 +636,7 @@ impl<'p> Types<'p> {
             phantoms: BTreeMap::new(),
             keyed: BTreeSet::new(),
             param_names: BTreeMap::new(),
+            params: BTreeSet::new(),
             boxed: Vec::new(),
             depth: 0,
         };
@@ -692,6 +697,7 @@ impl<'p> Types<'p> {
                 if !names::is_word(name) {
                     continue;
                 }
+                self.params.insert((module.to_string(), name.to_string()));
                 let mut rust = name.to_string();
                 if RESERVED_TYPE_NAMES.contains(&name)
                     || renamed.contains(&(module, name))
@@ -842,6 +848,12 @@ struct Pass<'t, 'p, 'c> {
     /// Per map of `unnamed`, whether a name was claimed for an unnamed
     /// type there.
     named_one: RefCell<Vec<bool>>,
+    /// The type parameters met, each once and by its Rust name: one list
+    /// for this call, one more per declaration of a named item in progress
+    /// and per unnamed type being written out, the innermost last. An
+    /// unnamed type has no parameters in the source; in Rust it declares
+    /// those its fields use ([`Pass::params_met`]).
+    met: RefCell<Vec<Vec<String>>>,
 }
 
 impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
@@ -853,6 +865,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             found: RefCell::new(None),
             unnamed: RefCell::new(vec![BTreeMap::new()]),
             named_one: RefCell::new(vec![false]),
+            met: RefCell::new(vec![Vec::new()]),
         }
     }
 
@@ -970,9 +983,48 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let mut all = self.unnamed.borrow_mut();
         let begun = all.last_mut().expect("one map per call");
         match name {
-            Some(name) => begun.insert(parts.to_string(), name.to_string()),
-            None => begun.remove(parts),
+            Some(name) => {
+                begun.insert(parts.to_string(), name.to_string());
+                self.met.borrow_mut().push(Vec::new());
+            }
+            None => {
+                begun.remove(parts);
+                self.met.borrow_mut().pop();
+            }
         };
+    }
+
+    /// The type parameters of the unnamed type being written out, once its
+    /// fields have been read: those they use, in the order they were met.
+    /// One it left out would be a name of nothing in it (E0425), one it
+    /// does not use an error of its own (E0392). None is a key: only
+    /// Python's parameters can be, and only TypeScript has unnamed types.
+    fn params_met(&self) -> Params {
+        let names = (self.met.borrow().last())
+            .expect("one list per call")
+            .clone();
+        Params {
+            bounded: names.clone(),
+            names,
+        }
+    }
+
+    /// Notes that what is being read uses the type parameter `ty`, or
+    /// those the unnamed type `ty` is written with.
+    fn meet_params(&self, ty: &RTy) {
+        let params = match ty {
+            RTy::Named { args, .. } => args.as_slice(),
+            param => std::slice::from_ref(param),
+        };
+        let mut all = self.met.borrow_mut();
+        let met = all.last_mut().expect("one list per call");
+        for param in params {
+            if let RTy::Param(name, _) = param
+                && !met.contains(name)
+            {
+                met.push(name.clone());
+            }
+        }
     }
 
     /// The name of the unnamed type at the place `hint`.
@@ -1015,6 +1067,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.t().declared.get_mut(&key).expect("present").result = Some(Ok(provisional));
         self.unnamed.borrow_mut().push(BTreeMap::new());
         self.named_one.borrow_mut().push(false);
+        self.met.borrow_mut().push(Vec::new());
         let module = declared.module.clone();
         let rust_name = declared.name.clone();
         let (kind, result) = match item {
@@ -1036,7 +1089,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     .collect();
                 let params = self.params(&module, file, &i.name, &i.type_params);
                 let r = self
-                    .declare_struct(&module, &rust_name, params, fields, file)
+                    .declare_struct(&module, &rust_name, Some(params), fields, file)
                     .await;
                 (DeclKind::Struct, r)
             }
@@ -1058,6 +1111,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
         };
         self.unnamed.borrow_mut().pop();
+        self.met.borrow_mut().pop();
         let named_one = self.named_one.borrow_mut().pop() == Some(true);
         let mut types = self.t();
         types.left_behind |= named_one && result.is_err();
@@ -1140,7 +1194,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         match self.object_fields(&alias.ty) {
             Ok(Some(fields)) => {
                 let r = self
-                    .declare_struct(module, rust_name, params, fields, file)
+                    .declare_struct(module, rust_name, Some(params), fields, file)
                     .await;
                 return (DeclKind::Struct, r);
             }
@@ -1155,7 +1209,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             match self.union_members(types) {
                 Ok(Some(members)) => {
                     let r = self
-                        .declare_tagged(module, rust_name, params, members, file)
+                        .declare_tagged(module, rust_name, Some(params), members, file)
                         .await;
                     return (DeclKind::Tagged, r);
                 }
@@ -1445,15 +1499,24 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         Ok(out)
     }
 
+    /// The type parameters of a declaration as the arguments of its own
+    /// name inside it.
+    fn as_args(&self, params: Params) -> Vec<RTy> {
+        (params.names.into_iter())
+            .map(|name| RTy::Param(name, self.python))
+            .collect()
+    }
+
+    /// `params`: those of a named item, `None` for an unnamed type
+    /// ([`Pass::params_met`]).
     async fn declare_struct(
         &self,
         module: &str,
         rust_name: &str,
-        params: Params,
+        params: Option<Params>,
         fields: Vec<FlatField<'c>>,
         file: &str,
     ) -> Result<RTy, String> {
-        let generics = generics(&params.names);
         let fields = self.fields_code(&fields, file, module, rust_name).await?;
         let plain = fields.iter().all(|f| f.ty.is_plain());
         let body = DeclBody::Struct {
@@ -1461,10 +1524,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             sequence: false,
             error: false,
         };
+        let params = params.unwrap_or_else(|| self.params_met());
         self.push_decl(module, rust_name, &params, plain, body);
         Ok(RTy::Named {
-            path: format!("{rust_name}{generics}"),
-            args: Vec::new(),
+            path: format!("{rust_name}{}", generics(&params.names)),
+            args: self.as_args(params),
             copy: false,
             plain,
             hashable: false,
@@ -1472,11 +1536,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         })
     }
 
+    /// `params`: see [`Pass::declare_struct`].
     async fn declare_tagged(
         &self,
         module: &str,
         rust_name: &str,
-        params: Params,
+        params: Option<Params>,
         (tag, members): TaggedMembers<'c>,
         file: &str,
     ) -> Result<RTy, String> {
@@ -1504,10 +1569,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             variants,
             tag_enum,
         };
+        let params = params.unwrap_or_else(|| self.params_met());
         self.push_decl(module, rust_name, &params, plain, body);
         Ok(RTy::Named {
             path: format!("{rust_name}{}", generics(&params.names)),
-            args: Vec::new(),
+            args: self.as_args(params),
             copy: false,
             plain,
             hashable: false,
@@ -1986,6 +2052,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 if self.python {
                     self.all_args_given(decl_file, name, args.len())?;
                 }
+                // The enum of a union of string literals has no parameters:
+                // its arguments are left out, and use none.
+                let args = match &declared.kind {
+                    Some(DeclKind::LiteralEnum(_)) => &[],
+                    _ => args.as_slice(),
+                };
                 let mut keys = true;
                 let mut mapped = Vec::new();
                 for (i, a) in args.iter().enumerate() {
@@ -2001,9 +2073,6 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                         }
                     }
                     mapped.push(arg);
-                }
-                if matches!(declared.kind, Some(DeclKind::LiteralEnum(_))) {
-                    mapped.clear();
                 }
                 let args = generics(&mapped.iter().map(RTy::owned).collect::<Vec<_>>());
                 match target {
@@ -2024,7 +2093,16 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     other => other,
                 }
             }
-            Type::TypeParam { name } => RTy::Param(self.t().param_name(module, name), self.python),
+            Type::TypeParam { name } => {
+                let param = RTy::Param(self.t().param_name(module, name), self.python);
+                // The type `this` is one too for the TypeScript checker, by
+                // the name of the type it stands in.
+                let key = (module.to_string(), name.clone());
+                if self.t().params.contains(&key) {
+                    self.meet_params(&param);
+                }
+                param
+            }
             Type::Generator { element } => {
                 RTy::Vec(Box::new(self.value(element, file, module, hint).await?))
             }
@@ -2157,6 +2235,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             let key = (module.to_string(), format!("tagged:{hint}:{types:?}"));
             let found = self.t().anon.get(&key).cloned();
             if let Some(found) = found {
+                self.meet_params(&found);
                 return Ok(found);
             }
             let parts = format!("tagged:{file}:{module}:{types:?}");
@@ -2166,9 +2245,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             self.count_unnamed(&parts, hint)?;
             let name = self.claim_unnamed(module, hint);
             self.set_unnamed(&parts, Some(&name));
-            let ty = (self.declare_tagged(module, &name, Params::default(), members, file)).await;
+            let ty = self
+                .declare_tagged(module, &name, None, members, file)
+                .await;
             self.set_unnamed(&parts, None);
             let ty = ty?;
+            self.meet_params(&ty);
             self.t().anon.insert(key, ty.clone());
             return Ok(ty);
         }
@@ -2190,6 +2272,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let key = (module.to_string(), format!("struct:{hint}:{shape}"));
         let found = self.t().anon.get(&key).cloned();
         if let Some(found) = found {
+            self.meet_params(&found);
             return Ok(found);
         }
         let parts = format!("struct:{file}:{module}:{shape}");
@@ -2199,9 +2282,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.count_unnamed(&parts, hint)?;
         let name = self.claim_unnamed(module, hint);
         self.set_unnamed(&parts, Some(&name));
-        let ty = (self.declare_struct(module, &name, Params::default(), fields, file)).await;
+        let ty = self.declare_struct(module, &name, None, fields, file).await;
         self.set_unnamed(&parts, None);
         let ty = ty?;
+        self.meet_params(&ty);
         self.t().anon.insert(key, ty.clone());
         Ok(ty)
     }
@@ -2212,18 +2296,6 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
 /// #151: of a union with 250 members only the last ones were left, not
 /// that it was a union).
 const CAUSE: usize = 300;
-
-/// `text` up to `most` bytes, then `...`.
-fn cut(text: &str, most: usize) -> String {
-    if text.len() <= most {
-        return text.to_string();
-    }
-    let mut to = most;
-    while !text.is_char_boundary(to) {
-        to -= 1;
-    }
-    format!("{}...", &text[..to])
-}
 
 /// The members of a union the rules cannot move: the first ones that fit
 /// in [`CAUSE`], and how many more there are.
@@ -2240,10 +2312,10 @@ fn members_shown(types: &[&Type]) -> String {
     shown
 }
 
-/// The type parameters of a class for a reason: the first three and how
-/// many more there are. The reason stands at every hint that leaves them
-/// out, and with all of 4000 names at each of 4000 hints a source of 182
-/// KB gave a report of 108 MB (review of PR #172).
+/// The type parameters of a declaration for a reason: the first three and
+/// how many more there are. The reason stands at every hint that names the
+/// declaration, and with all of 4000 names at each of 4000 hints a source
+/// of 182 KB gave a report of 108 MB (review of PR #172).
 fn params_shown(params: &[String]) -> String {
     let first: Vec<String> = params.iter().take(3).map(|p| param_shown(p)).collect();
     let shown = first.join(", ");
@@ -2669,6 +2741,27 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
     code
 }
 
+/// ` where T: {bound}` for the type parameters that `types`, the Rust text
+/// of types, name; nothing when they name none.
+fn where_used(
+    type_params: &[String],
+    types: impl IntoIterator<Item = String>,
+    bound: &str,
+) -> String {
+    let mut used = BTreeSet::new();
+    for ty in types {
+        used.extend(refused::named_in(&ty, "").map(|(_, name)| name.to_string()));
+    }
+    let bounds: Vec<String> = (type_params.iter())
+        .filter(|param| used.contains(*param))
+        .map(|param| format!("{param}: {bound}"))
+        .collect();
+    if bounds.is_empty() {
+        return String::new();
+    }
+    format!(" where {}", bounds.join(", "))
+}
+
 /// A struct for a class or an object type. `debug`: it gets a `Debug`
 /// when none can be derived, too. `sequence`: a Python `NamedTuple` whose
 /// fields are all plain, which `json.dumps` writes as a list of its
@@ -2678,12 +2771,13 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
 fn struct_code(
     name: &str,
     (bounded, generics): (&str, &str),
+    type_params: &[String],
     fields: &[FieldCode],
     plain: bool,
     debug: bool,
     sequence: bool,
 ) -> String {
-    let sequence = sequence && plain && generics.is_empty();
+    let sequence = sequence && plain;
     let mut code = String::from(if sequence {
         "#[derive(Debug, Clone, PartialEq)]\n"
     } else {
@@ -2697,11 +2791,23 @@ fn struct_code(
         code.push_str("}\n");
     }
     if sequence {
+        // Not the field for the parameters none of them uses.
+        let items: Vec<&FieldCode> = fields.iter().filter(|f| !f.skip).collect();
+        let bounds = where_used(
+            type_params,
+            items.iter().map(|f| f.ty.owned()),
+            "serde::Serialize",
+        );
+        // The method's own parameter: one of the type may have its name,
+        // which Rust refuses (E0403). The other names of the body are safe:
+        // no parameter is called `Result` (`name_params`), and the `use`
+        // hides one called `SerializeTuple`, which the body does not name.
+        let out = names::unique("S".to_string(), |n| type_params.iter().any(|p| p == n));
         code.push_str(&format!(
-            "\n/// `json.dumps` writes a NamedTuple as a list of its fields.\nimpl serde::Serialize for {name} {{\n    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{\n        use serde::ser::SerializeTuple;\n        let mut items = s.serialize_tuple({})?;\n",
-            fields.len()
+            "\n/// `json.dumps` writes a NamedTuple as a list of its fields.\nimpl{bounded} serde::Serialize for {name}{generics}{bounds} {{\n    fn serialize<{out}: serde::Serializer>(&self, s: {out}) -> Result<{out}::Ok, {out}::Error> {{\n        use serde::ser::SerializeTuple;\n        let mut items = s.serialize_tuple({})?;\n",
+            items.len()
         ));
-        for f in fields {
+        for f in items {
             code.push_str(&format!(
                 "        items.serialize_element(&self.{})?;\n",
                 f.rust_name
@@ -2718,6 +2824,7 @@ fn struct_code(
 fn tagged_code(
     name: &str,
     generics: &str,
+    type_params: &[String],
     tag: &str,
     variants: &[(String, String, Vec<FieldCode>)],
     plain: bool,
@@ -2775,11 +2882,13 @@ fn tagged_code(
                 .iter()
                 .map(|(v, _, _)| format!("{name}::{v} {{ {}, .. }}", field.rust_name))
                 .collect();
+            let ty = field.ty.owned();
+            // Without it `.clone()` of a `&T` is a `&T`, not a `T`.
+            let bounds = where_used(type_params, [ty.clone()], "Clone");
             code.push_str(&format!(
-                "\n    /// `.{}` (every variant has it).\n    pub fn {}(&self) -> {} {{\n        match self {{\n            {} => {}.clone(),\n        }}\n    }}\n",
+                "\n    /// `.{}` (every variant has it).\n    pub fn {}(&self) -> {ty}{bounds} {{\n        match self {{\n            {} => {}.clone(),\n        }}\n    }}\n",
                 escape_controls(&field.ts_name),
                 field.rust_name,
-                field.ty.owned(),
                 arms.join("\n            | "),
                 field.rust_name
             ));
