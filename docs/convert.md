@@ -194,7 +194,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 진입점에서 닿는 코드에 있으면 프런트엔드가 `local time outside the v1 range (<이름>)`로 표시하고, `convert`가 파일 작업처럼 모델을 부르지 않고 멈춥니다(보고서 `local_time_outside_v1`).
     - 닿는 코드는 모듈 최상위 코드에서 시작해, 부르거나 값으로 넘기는(`items.map(format)`) 함수를 따라갑니다.
     - 호출이 이름으로 가리키지 않는 함수도 닿는 것으로 봅니다(issue #263, `frontends/ts/reach.mjs`). 전에는 인터페이스나 부모 클래스를 거쳐 불리는 메서드 안의 `Date.now()`를 "닿지 않는 함수"라고 안내하고 지나갔습니다.
-      - 닿는 코드가 `x.now`, `x["now"]`, `const { now } = x`로 꺼내는 이름과 같은 이름의 클래스 메서드는 모두 닿습니다. `x`의 타입이 프로젝트 클래스나 라이브러리 타입이면, 그 타입의 필수 멤버 이름을 모두 가진 클래스의 메서드만 닿습니다. `x[key]`처럼 키를 모르면 그 타입의 모든 이름을 꺼낸 것으로 보고, 그 타입의 이름도 다 알 수 없으면(`any`, `object`, 타입 매개변수, `Record<string, ..>`) 모든 클래스의 모든 메서드가 닿습니다. 숫자 키(`args[0]`, `rows[i]`)는 메서드를 꺼내지 않습니다.
+      - 닿는 코드가 `x.now`, `x["now"]`, `const { now } = x`로 꺼내는 이름과 같은 이름의 클래스 메서드는 모두 닿습니다. 정적 필드에 담은 함수(`static now = () => ..`)도 메서드로 봅니다. `x`의 타입이 프로젝트 클래스나 라이브러리 타입이면, 그 타입의 필수 멤버 이름을 모두 가진 클래스의 메서드만 닿습니다. `x[key]`처럼 키를 모르면 그 타입의 모든 이름을 꺼낸 것으로 보고, 그 타입의 이름도 다 알 수 없으면(`any`, `object`, 타입 매개변수, `Record<string, ..>`) 모든 클래스의 모든 메서드가 닿습니다. 숫자 키(`args[0]`, `rows[i]`)는 메서드를 꺼내지 않습니다.
       - 클래스를 값으로 쓰면(`{ job: Job }`, `make(Job)`) 그 생성자와 필드 초기값이 닿고, `import * as commands`를 값으로 쓰거나 `commands[name]`으로 읽으면 내보낸 함수와 클래스가 모두 닿습니다.
       - 언어가 스스로 부르는 `toString`, `toLocaleString`, `valueOf`, `toJSON`, `then`, `next`, `return`, `throw`와 이름을 계산하는 메서드(`[Symbol.iterator]`)는 늘 닿는 것으로 봅니다. 라이브러리 클래스의 메서드를 다시 정의한 것(`Map`의 자식 클래스의 `set`)과, 타입 검사기가 모르는 클래스(`Writable`) 아래 클래스의 메서드도 그렇습니다.
       - 라이브러리 함수에 객체를 넘기면 그 매개변수의 타입에 있는 이름을 꺼낸 것으로 봅니다(`new Proxy(x, handler)`의 `get`).
