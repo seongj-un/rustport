@@ -39,16 +39,15 @@ saturating_* or an `as` cast to make a value fit.
 (`(1i64 << 62) << 2` is 0), and only a shift count of 64 or more panics. Python loses no bit. \
 Shift in i128 as well (`i64::try_from((x as i128) << n)` for a count below 64) and treat a result \
 that does not fit like any other value that leaves i64.
-- sum() over floats is not a plain loop. Since Python 3.12 it carries a correction term (Neumaier \
-summation): sum([0.1, 0.2, 0.3]) is 0.6, and adding one by one gives 0.6000000000000001. Never \
-write `.iter().sum()`, a fold or a `+=` loop for a Python sum() of floats. Write, for the f64 items \
-in order: `let (mut total, mut c) = (0.0_f64, 0.0_f64); for x in items {{ let t = total + x; \
-c += if total.abs() >= x.abs() {{ (total - t) + x }} else {{ (x - t) + total }}; total = t; }} \
-if c != 0.0 && c.is_finite() {{ total += c; }}`, and `total` is the sum. A float start value \
-(sum(xs, 0.5)) is what `total` starts from. With an int start value other than 0, or ints before \
-the first float, add those as ints first and the first float to them with a plain `+`; the loop \
-goes on from there. sum() over ints only is an ordinary int sum, and a `+=` loop the original \
-writes out itself stays a plain loop.
+- sum() over floats is not a plain loop. Since Python 3.12 it keeps what each addition rounds \
+away and adds it at the end (Neumaier summation): sum([0.1, 0.2, 0.3]) is 0.6, and adding one by \
+one gives 0.6000000000000001. Never write `.iter().sum()`, a fold or a `+=` loop for a Python \
+sum() that may add a float. Write sum(items) as py::sum(items, 0) and sum(items, start) as \
+py::sum(items, start): `pub fn sum<T: Into<Num>>(items: impl IntoIterator<Item = T>, start: impl \
+Into<Num>) -> Num` (.as_f64() gives an f64; the sum of no items is `start`, the int 0 when the \
+original gives none). It adds an int among the floats as the Python that runs the program does: \
+3.12 and 3.13 differ from 3.14 there. sum() over ints only is an ordinary int sum, and a `+=` \
+loop the original writes out itself stays a plain loop.
 - Numbers to text: str(x) and f\"{{x}}\" are py::str(&x), never format!(\"{{}}\") on an f64 (Python \
 prints 1.0, 1e+16, 1e-05); repr(x) and {{x!r}} are py::repr(&x). A format spec (f\"{{x:,.2f}}\", \
 format(x, spec), \"{{:>8}}\".format(x)) is py::format(&x, spec); `%` formatting is py::percent. \
@@ -462,21 +461,33 @@ How the Python program calls the core (through the boundary crate rustport wrote
     fn the_system_prompt_says_how_python_sums_floats() {
         // `sum()` of floats is compensated since CPython 3.12, and a
         // model that writes `.iter().sum()` differs from it in the last
-        // digit (review of PR #179). The loop is CPython's own, with its
-        // last step: the correction is added only when it is finite.
+        // digit (review of PR #179). The runtime adds as CPython does
+        // (`py::sum`, issue #188). Its outline leaves that function out,
+        // so the prompt gives the signature: the runtime's own, the one a
+        // whole conversion's prompt names.
         let text = system();
         assert!(text.contains(
             "sum([0.1, 0.2, 0.3]) is 0.6, and adding one by one gives 0.6000000000000001"
         ));
         assert!(text.contains("Never write `.iter().sum()`, a fold or a `+=` loop"));
         assert!(text.contains(
-            "`let (mut total, mut c) = (0.0_f64, 0.0_f64); for x in items { let t = total + x; c += if total.abs() >= x.abs() { (total - t) + x } else { (x - t) + total }; total = t; } if c != 0.0 && c.is_finite() { total += c; }`"
+            "Write sum(items) as py::sum(items, 0) and sum(items, start) as py::sum(items, start): `pub fn sum<"
         ));
-        // What starts the sum: a float start value, or ints.
-        assert!(text.contains("A float start value (sum(xs, 0.5)) is what `total` starts from."));
+        let signature = "pub fn sum<T: Into<Num>>(items: impl IntoIterator<Item = T>, start: impl Into<Num>) -> Num";
+        assert!(text.contains(&format!("`{signature}` (.as_f64() gives an f64;")));
+        let runtime = include_str!("../../skeleton/runtime_py/mod.rs");
+        assert!(runtime.contains(&format!("\n{signature} {{\n")));
+        assert!(crate::fill::prompt::PY_FLOAT_SUM.contains(&format!("`{signature}`")));
+        // What depends on the version is the runtime's to follow (the
+        // bind crate tells it which Python loaded the core).
         assert!(
-            text.contains("add those as ints first and the first float to them with a plain `+`")
+            text.contains(
+                "It adds an int among the floats as the Python that runs the program does"
+            )
         );
+        // The loop a model had to write out before the runtime had the
+        // function is gone.
+        assert!(!text.contains("let (mut total, mut c)"));
         // No brace of the `format!` is left doubled.
         assert!(!text.contains("{{") && !text.contains("}}"));
     }
