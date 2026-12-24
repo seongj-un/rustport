@@ -15,11 +15,51 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import textwrap
 from collections import Counter
 from pathlib import Path
+
+
+def shown(texts):
+    """Each text as its length and its last nine characters."""
+    return "; ".join(f"{len(t)}:{t[-9:]!r}" for t in texts)
+
+
+def read_stdin(how):
+    """What a program gets that reads `sys.stdin` in the ways `how` names,
+    one after the other."""
+    out = []
+    for step in how.split("+"):
+        if step == "for":
+            out += [line for line in sys.stdin]
+        elif step == "readline":
+            out.append(sys.stdin.readline())
+        elif step == "readlines":
+            out += sys.stdin.readlines()
+        elif step == "read":
+            out.append(sys.stdin.read())
+        elif step == "splitlines":
+            out += sys.stdin.read().splitlines()
+        elif step == "csv":
+            try:
+                out += ["|".join(row) for row in csv.reader(sys.stdin)]
+            except csv.Error as e:
+                out.append(str(e))
+        else:
+            try:
+                out.append(input())
+            except EOFError as e:
+                out.append(str(e))
+    return shown(out)
+
+
+# The child of the standard input tests below: this file again.
+if sys.argv[1:2] == ["--stdin"]:
+    print(read_stdin(sys.argv[2]))
+    sys.exit()
 
 
 def rs(s):
@@ -285,6 +325,45 @@ def csv_rows(text, newline):
 table("CSV_READ", "(&str, bool, Outcome)", [
     f"({rs(text)}, {'true' if newline == '' else 'false'}, {result(lambda t=text, n=newline: csv_rows(t, n))})"
     for text, newline in CSV
+])
+
+
+# ---- text streams
+# `open(path, newline=newline)`: what the lines are.
+NEWLINE_TEXTS = ["a\r\nb\rc\n\r\nd", "a\n\r", "a\r", "", "a\r\r\n\nb"]
+
+
+def file_lines(text, newline):
+    return shown(io.TextIOWrapper(io.BytesIO(text.encode()), encoding="utf-8", newline=newline))
+
+
+table("FILE_LINES", "(&str, Option<&str>, &str)", [
+    f"({rs(text)}, {'None' if newline is None else f'Some({rs(newline)})'}, {rs(file_lines(text, newline))})"
+    for text in NEWLINE_TEXTS for newline in (None, "", "\n", "\r", "\r\n")
+])
+# `sys.stdin` with a pipe, in a program of its own. The text is so many `a`
+# (CPython reads 8192 bytes at a time), then the rest.
+STDIN_TEXTS = [
+    (0, "k = v\r\nlast line"), (0, "a\rb\nc\r"), (0, "a\r\n\r\nb\n\nc"), (0, ""), (0, "\r"), (0, "x\n\r"),
+    (0, "가\r\n\"b\r\nc\",d\r\n"), (8191, "\r\nb\r\n"), (8190, "\r\nb"), (0, "a\x0bb\u2028c\x85d\n"),
+]
+STDIN_WAYS = [
+    "for", "readline+readline+readline", "read+read", "readlines", "splitlines", "csv", "input+input+input",
+    "readline+for", "input+read", "input+readline+for",
+]
+
+
+def stdin_shown(how, text):
+    run = subprocess.run(
+        [sys.executable, "-I", os.path.abspath(__file__), "--stdin", how],
+        input=text.encode(), stdout=subprocess.PIPE, check=True, env={"LC_ALL": "C.UTF-8"},
+    )
+    return run.stdout.decode().removesuffix("\n")
+
+
+table("STDIN", "(&str, usize, &str, &str)", [
+    f"({rs(how)}, {n}, {rs(rest)}, {rs(stdin_shown(how, 'a' * n + rest))})"
+    for how in STDIN_WAYS for n, rest in STDIN_TEXTS
 ])
 
 
