@@ -5168,7 +5168,10 @@ class Analyzer:
         if not isinstance(func, ast.Attribute) or self.scope.dotted(func):
             return []
         ty = self.type_of(func.value)
-        kind = ty.get("kind") if ty else None
+        # Any other type is one this cannot read: `list[int] | None`, a deque,
+        # an alias, a class that inherits from list.
+        known = ("array", "tuple", "string", "set", "map", "counter", "default_dict")
+        kind = ty["kind"] if ty and ty["kind"] in known else None
         given = len(call.args) + len(call.keywords)
         if func.attr == "remove" and given == 1:
             return {None: ["KeyError", "ValueError"], "array": ["ValueError"], "set": ["KeyError"]}.get(kind, [])

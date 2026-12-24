@@ -2486,6 +2486,16 @@ fn a_missing_item_raises_by_the_type_of_the_receiver() {
         ("xs: set[int]", "xs.remove(1)", "OSError", &["KeyError"]),
         ("xs", "xs.remove(1)", "OSError", &either),
         ("", "BOOKS.remove('a')", "OSError", &["ValueError"]),
+        // A type that is not one of these counts as an unknown one.
+        ("xs: list[int] | None", "xs.remove(1)", "OSError", &either),
+        (
+            "xs: list[int] | None",
+            "if xs is not None:\n        xs.remove(1)",
+            "OSError",
+            &either,
+        ),
+        ("s: str | None", "s.index('a')", "OSError", &["ValueError"]),
+        ("b: bytes", "b.index(b'a')", "OSError", &["ValueError"]),
         ("xs: list[int]", "xs.index(1)", "OSError", &["ValueError"]),
         ("s: str", "s.index('a', 1)", "OSError", &["ValueError"]),
         ("s: str", "s.rindex('a')", "OSError", &["ValueError"]),
