@@ -2928,6 +2928,10 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "interface Bag { all?(): number[] }\nclass Ints implements Bag { all() { return [1]; } }\nconst b: Bag = new Ints();\nb.all?.();",
             Some((1, "a method that may be missing")),
         ),
+        (
+            "interface Bag extends Iterator<string> {}\nclass Ints { next(): IteratorResult<string> { return { done: true, value: \"\" }; } }\nconst b: Bag = new Ints();\nb.next();",
+            Some((1, "a method that may be missing")),
+        ),
     ] {
         let text = format!("{SINKS}{logger}{code}\n");
         let program = read_main(&text);
@@ -3188,6 +3192,33 @@ first[9].v.write(\"a\");
         let found = constants(&program).into_iter().find(|c| c.0 == "first");
         assert_eq!(found.expect(code).3, in_order, "{code}");
     }
+}
+
+/// Review of PR #273: what a function gives is looked up once, however many
+/// functions give it on and however many `return` each has.
+#[test]
+fn objects_that_many_functions_give_on_are_followed_once() {
+    let mut code = SINKS.to_string();
+    for i in 0..12 {
+        let next = format!("return make{}(n);", i + 1);
+        let all = (0..6).map(|k| format!("if (n === {k}) {next} "));
+        let all: String = all.collect();
+        code += &format!("function make{i}(n: number): Memory {{ {all}{next} }}\n");
+    }
+    code += "function make12(n: number): Memory { return new Memory(String(n)); }\nconst s: Sink = make0(1);\ns.write(\"a\");\n";
+    let program = read_main(&code);
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    assert_eq!(objects.refused, None);
+    // One that gives what it gave itself.
+    let text = code.replace(
+        "return new Memory(String(n));",
+        "return n > 9 ? make0(n) : new Memory(\"\");",
+    );
+    let program = read_main(&text);
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    let line = SINKS.lines().count() + 14;
+    let held = format!("an object something else holds, main.ts:{line}");
+    assert_eq!(objects.refused, Some(held));
 }
 
 /// Issue #157: an interface with functions stays an object with functions

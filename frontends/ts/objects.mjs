@@ -473,9 +473,7 @@ export function classObjects({
     if (ts.isConditionalExpression(e)) return heldElsewhere(e.whenTrue, depth + 1) ?? heldElsewhere(e.whenFalse, depth + 1);
     if (ts.isCallExpression(e)) {
       const decl = checker.getResolvedSignature(e)?.declaration;
-      if (!decl?.body || !isProjectFile(decl.getSourceFile()) || decl.asteriskToken) return HELD;
-      const given = returnsOf(decl);
-      return given.length === 0 ? HELD : given.map((r) => heldElsewhere(r, depth + 1)).find(Boolean);
+      return !decl?.body || !isProjectFile(decl.getSourceFile()) || decl.asteriskToken ? HELD : heldAfter(decl);
     }
     if (!ts.isIdentifier(e)) return HELD;
     const symbol = namedSymbol(e);
@@ -489,6 +487,23 @@ export function classObjects({
       if (n === undefined || ts.isFunctionLike(n) || ts.isIterationStatement(n, false) || ts.isSourceFile(n)) return AGAIN;
     }
     return uses.get(symbol).every((use) => use === e || isDoneBefore(use, e)) ? undefined : AGAIN;
+  }
+
+  /** The answer for what a function gives, worked out once. One that is
+   * asked for meanwhile is of a function that calls itself. */
+  const answers = new Map();
+  let working = 0;
+  function heldAfter(fn) {
+    if (answers.has(fn)) return answers.get(fn);
+    if (working === 100) return HELD;
+    answers.set(fn, HELD);
+    working += 1;
+    const given = returnsOf(fn);
+    let why = given.length === 0 ? HELD : undefined;
+    for (const e of given) why ??= heldElsewhere(e);
+    working -= 1;
+    answers.set(fn, why);
+    return why;
   }
 
   function returnsOf(fn) {
@@ -706,7 +721,13 @@ export function classObjects({
     return undefined;
   }
 
+  /** Why no trait stands for `own`, and where in the project. */
   function interfaceRefusal(own) {
+    const found = refusalOf(own);
+    return found && !isProjectFile(found.node.getSourceFile()) ? { ...found, node: own.node } : found;
+  }
+
+  function refusalOf(own) {
     if (own.node.typeParameters?.length) return { node: own.node, why: "an interface with type parameters" };
     if (own.type.getCallSignatures().length > 0 || own.type.getConstructSignatures().length > 0 || checker.getIndexInfosOfType(own.type).length > 0) {
       return { node: own.node, why: "a call or index signature" };
