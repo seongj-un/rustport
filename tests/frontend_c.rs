@@ -1525,7 +1525,7 @@ fn a_partly_filled_initializer_is_read_like_a_full_one() {
 static int part(int *p) { int a[4] = {p[0], p[1]}; return a[3]; }
 static int full(int *p) { int a[2] = {p[0], p[1]}; return a[1]; }
 int main(void) {
-    int seed[4] = {rand()};
+    int seed[4] = {rand(), (int)clock()};
     long when[3] = {(long)time(NULL)};
     int two[2] = {1, 2};
     return seed[1] + (int)when[1] + part(two) + full(two);
@@ -1540,7 +1540,9 @@ int main(void) {
             (name.trim_end_matches(')'), u.line)
         })
         .collect();
-    assert_eq!(found, [("rand", 6), ("time", 7)]);
+    assert_eq!(found, [("clock", 6), ("time", 7)]);
+    // `rand` is in the runtime since issue #184.
+    assert_eq!(program.library_calls, ["rand"]);
     assert!(function(&program, "main.c", "full").params[0].indexed);
     assert!(function(&program, "main.c", "part").params[0].indexed);
 }
