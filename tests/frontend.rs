@@ -673,6 +673,12 @@ declare const title: string; declare const next: number;
             "interface Base { a: number } interface Todo extends Base { b: number } const t: Todo = { b: 1, a: 2 }; console.log(t);",
         ),
         (
+            "const_of_its_name",
+            "b a",
+            "",
+            "const Todo = (a: number): Todo => ({ b: 1, a }); interface Todo { a: number; b: number } console.log(Todo(2));",
+        ),
+        (
             "inside_itself",
             "b a",
             "",

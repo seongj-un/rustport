@@ -13,8 +13,8 @@ const MAX_DEPTH = 6;
  * type of the program in the order its object literals put them in; `names`
  * itself, the order of the declaration, where they say nothing else. Where
  * the order is not one, `{ places }`: two literals that do not agree, or a
- * literal and an assignment that adds a key later. With them `made`, the
- * first literal of the type, and `tag`, the key that tells it from the other
+ * literal and an assignment that adds a key later. With them `node`, the
+ * declaration, `made`, the first literal of the type, and `tag`, the key that tells it from the other
  * members of a union it is used in. */
 export function createdOrder(ts, checker, sources, isProjectFile) {
   const { SymbolFlags, TypeFlags } = ts;
@@ -24,12 +24,11 @@ export function createdOrder(ts, checker, sources, isProjectFile) {
     const node = type.symbol?.valueDeclaration;
     return node && ts.isObjectLiteralExpression(node) ? node : undefined;
   };
-  /** The interface or `{ .. }` of the program that a type is. */
-  const declared = (type) => {
-    const node = type.symbol?.declarations?.[0];
-    return node && (ts.isInterfaceDeclaration(node) || ts.isTypeLiteralNode(node)) && isProjectFile(node.getSourceFile())
-      ? type.symbol : undefined;
-  };
+  /** The interface or `{ .. }` of the program that a type is: a const may
+   * have the same name, and is a declaration of the same symbol. */
+  const typeNode = (type) => type.symbol?.declarations?.find((node) =>
+    (ts.isInterfaceDeclaration(node) || ts.isTypeLiteralNode(node)) && isProjectFile(node.getSourceFile()));
+  const declared = (type) => (typeNode(type) ? type.symbol : undefined);
   const members = (type) => (type.isUnion() ? type.types.flatMap(members) : [type]);
 
   const made = new Map(); // the symbol of a type -> its literals
@@ -197,6 +196,6 @@ export function createdOrder(ts, checker, sources, isProjectFile) {
   return (type, names) => {
     const symbol = declared(type);
     const [literal] = made.get(symbol) ?? [];
-    return literal ? { ...orderOf(symbol, names), made: literal, tag: tagOf(symbol) } : { keys: names };
+    return literal ? { ...orderOf(symbol, names), node: typeNode(type), made: literal, tag: tagOf(symbol) } : { keys: names };
   };
 }

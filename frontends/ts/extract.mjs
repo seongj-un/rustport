@@ -2479,12 +2479,12 @@ function orderFields() {
   const said = new Map();
   for (const { type, fields } of seen) {
     const names = fields.map((f) => f.name);
-    const { keys, places, made, tag } = inOrder(type, names);
+    const { keys, places, node, made, tag } = inOrder(type, names);
     if (keys && keys !== names) fields.sort((a, b) => keys.indexOf(a.name) - keys.indexOf(b.name));
     // The Rust enum of a union writes the field that tells its members apart first.
     const tagLater = tag !== undefined && (keys ?? names)[0] !== tag;
     if (!places && !tagLater) continue;
-    said.set(type.symbol.declarations[0], places
+    said.set(node, places
       ? `객체의 키 순서가 하나로 정해지지 않아(${places.map(place).join(", ")}) 선언 순서로 둡니다`
       : `유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다(${tag}, ${place(made)})`);
   }
