@@ -392,6 +392,11 @@ impl<R: IoReader> Reader<R> {
         self.rpos += size.max(1);
         (r, size.max(1), None)
     }
+
+    // `r.UnreadRune()`: puts back the `size` bytes `read_rune` just gave.
+    pub(crate) fn unread(&mut self, size: usize) {
+        self.rpos -= size;
+    }
 }
 
 impl<R: IoReader> IoReader for Reader<R> {

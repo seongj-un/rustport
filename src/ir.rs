@@ -68,7 +68,8 @@ pub struct Program {
     /// C: the standard functions the program calls whose runtime functions
     /// the prompts describe only to programs that call them (`sscanf`,
     /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
-    /// #184).
+    /// #184). Go: the same for `fmt.Scan` and its forms
+    /// (`skeleton::RUNTIME_GO_SCAN`, issue #312).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
     /// Python: the patterns with a `$` that is not MULTILINE that the

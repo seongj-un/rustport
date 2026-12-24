@@ -31,6 +31,7 @@ pub mod io;
 pub mod maps;
 pub mod math;
 pub mod os;
+pub mod scan;
 pub mod slices;
 pub mod sort;
 pub mod strconv;

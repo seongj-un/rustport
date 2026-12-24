@@ -12,8 +12,8 @@ use quote::ToTokens;
 
 use crate::skeleton::names;
 use crate::skeleton::{
-    Filled, JsonReads, RUNTIME_C, RUNTIME_GO, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind,
-    squash,
+    Filled, JsonReads, RUNTIME_C, RUNTIME_GO, RUNTIME_GO_SCAN, RUNTIME_JS, RUNTIME_PY, Skeleton,
+    Slot, SlotKind, squash,
 };
 
 use super::accept::Problem;
@@ -363,11 +363,14 @@ fn words(skeleton: &Skeleton) -> &'static Words {
 /// Signatures (with their documentation) of the public items of the Go
 /// runtime `crate::go` and its submodules, module by module, as for
 /// Python. The Unicode tables (`go::tables`) are data the other modules
-/// read, left out.
-pub fn runtime_outline_go() -> String {
+/// read, left out; `go::scan` is shown only to a program that scans
+/// ([`Skeleton::shows_runtime_go_scan`]).
+pub fn runtime_outline_go(skeleton: &Skeleton) -> String {
     let mut out = String::new();
     for (path, text) in RUNTIME_GO {
-        if *path == "src/go/tables.rs" {
+        if *path == "src/go/tables.rs"
+            || *path == RUNTIME_GO_SCAN && !skeleton.shows_runtime_go_scan()
+        {
             continue;
         }
         let Ok(file) = syn::parse_file(text) else {
@@ -383,6 +386,23 @@ pub fn runtime_outline_go() -> String {
     }
     out
 }
+
+/// The rules for a program that calls `fmt.Scan` or one of its forms (issue
+/// #312): what its prompts have more than others, with `go::scan`.
+pub const GO_SCAN: &str = "This program reads with fmt.Scan or one of its forms. Read exactly as it does, \
+never with a bufio::Scanner, read_line or parsing of your own in its place:
+- fmt.Scan(&a, &b), fmt.Scanln(&a) and fmt.Scanf(\"%d\", &a) read os.Stdin: \
+go::fmt::fscan(&mut go::os::stdin(), &mut [&mut a, &mut b]), \
+go::fmt::fscanln(&mut go::os::stdin(), &mut [&mut a]) and \
+go::fmt::fscanf(&mut go::os::stdin(), \"%d\", &mut [&mut a]). fmt.Fscan(r, &a) takes the bufio::Reader \
+instead, fmt.Sscan(s, &a) is go::fmt::sscan(&s, &mut [&mut a]).
+- One Go call is one call here with all its targets, in Go's order. Targets that Rust cannot borrow \
+together (two elements of one slice, a target whose index is another target, a value in a cell) are \
+read into locals that start with the old values, and assigned after the call.
+- A target has the type of the Go variable (int is i64, rune i32, byte u8); a project type over one is \
+given as its field: &mut level.0.
+- The result is (usize, Option<go::Error>), Go's (n, err): `_, err := fmt.Scan(&n)` is \
+`let (_, err) = ...`, `err != nil` is err.is_some(), `err == io.EOF` is err == Some(go::io::eof()).\n\n";
 
 /// Signatures (with their documentation) of the public items of the C
 /// runtime `crate::c` this crate's prompts describe
@@ -932,8 +952,12 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
     if skeleton.is_go() {
         // The runtime first, as for Python.
         out.push_str("The runtime module `crate::go` (src/go.rs and src/go/), imported in every module as `go`; its fmt macros are go::printf!, go::sprintf!, go::println!, go::fprintf!, go::fprintln! and go::errorf!:\n\n```rust\n");
-        out.push_str(&runtime_outline_go());
-        out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
+        out.push_str(&runtime_outline_go(skeleton));
+        out.push_str("```\n\n");
+        if skeleton.shows_runtime_go_scan() {
+            out.push_str(GO_SCAN);
+        }
+        out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));
         out.push_str("```\n\n");
         return;

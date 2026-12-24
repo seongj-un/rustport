@@ -110,6 +110,7 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/maps.rs", include_str!("runtime_go/maps.rs")),
     ("src/go/math.rs", include_str!("runtime_go/math.rs")),
     ("src/go/os.rs", include_str!("runtime_go/os.rs")),
+    (RUNTIME_GO_SCAN, include_str!("runtime_go/scan.rs")),
     ("src/go/slices.rs", include_str!("runtime_go/slices.rs")),
     ("src/go/sort.rs", include_str!("runtime_go/sort.rs")),
     ("src/go/strconv.rs", include_str!("runtime_go/strconv.rs")),
@@ -118,6 +119,12 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/unicode.rs", include_str!("runtime_go/unicode.rs")),
     ("src/go/utf8.rs", include_str!("runtime_go/utf8.rs")),
 ];
+
+/// The module of [`RUNTIME_GO`] the prompts describe only when the program
+/// calls `fmt.Scan` or one of its forms ([`Program::library_calls`], issue
+/// #312): every other program's prompt stays as it was, and recordings are
+/// keyed by the prompt.
+pub const RUNTIME_GO_SCAN: &str = "src/go/scan.rs";
 
 /// The functions of [`RUNTIME_GO`] that change files (see
 /// [`RUNTIME_JS_WRITES`]).
@@ -366,6 +373,9 @@ struct GoEntry {
     /// or `module::STATE.with(|_| ())` for one the code changes), then its
     /// `init` functions (`module::init()`).
     inits: Vec<String>,
+    /// The program calls `fmt.Scan` or one of its forms
+    /// ([`Program::library_calls`]).
+    scans: bool,
 }
 
 /// How a Python crate starts (see [`Skeleton::main_rs`]).
@@ -2673,6 +2683,11 @@ impl Skeleton {
     /// Whether the crate is converted from Go.
     pub fn is_go(&self) -> bool {
         self.go.is_some()
+    }
+
+    /// Whether the prompts describe [`RUNTIME_GO_SCAN`].
+    pub fn shows_runtime_go_scan(&self) -> bool {
+        self.go.as_ref().is_some_and(|go| go.scans)
     }
 
     /// The runtime of the crate's language: the runtime files

@@ -228,6 +228,40 @@ fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
     assert!(!first.contains("505005"), "{first}");
 }
 
+/// Issue #312: the runtime's scanner and the rules for it are told only to a
+/// program that calls `fmt.Scan` or one of its forms; the prompts of every
+/// other program stay as they were (`tests/replay` finds its answers by
+/// them).
+#[test]
+fn the_scanner_is_described_only_to_programs_that_scan() {
+    let (s, sources) = invstock();
+    let slots: Vec<_> = s.module_slots("stock");
+    let before = prompt::fill(&s, &Filled::default(), "stock", &sources, &slots, &[]);
+    assert!(!before.contains("fscan") && !before.contains("go::scan"));
+    let mut program = extract_go(&repo().join("samples/go/invstock/src")).unwrap();
+    assert!(program.library_calls.is_empty());
+    program.library_calls = vec!["fmt.Scan".to_string()];
+    let s = skeleton::generate(&program, "invstock");
+    let slots: Vec<_> = s.module_slots("stock");
+    let after = prompt::fill(&s, &Filled::default(), "stock", &sources, &slots, &[]);
+    for needle in [
+        "// crate::go::scan (src/go/scan.rs)",
+        "pub fn fscan<",
+        "pub fn sscanf(",
+        prompt::GO_SCAN,
+    ] {
+        assert!(after.contains(needle), "{needle}");
+    }
+    assert!(
+        prompt::GO_SCAN.contains("go::fmt::fscanf(&mut go::os::stdin(), \"%d\", &mut [&mut a])")
+    );
+    // Without the module and the rules it is the same text.
+    let start = after.find("// crate::go::scan (").unwrap();
+    let end = start + after[start..].find("// crate::go::slices (").unwrap();
+    let without = format!("{}{}", &after[..start], &after[end..]).replace(prompt::GO_SCAN, "");
+    assert_eq!(without, before);
+}
+
 /// Issue #75: what `without_thread_ids` takes out and what it leaves, and
 /// its time on a worst shape (n = 2000).
 #[test]
