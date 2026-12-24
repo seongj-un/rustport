@@ -1296,7 +1296,8 @@ function scanUnit(body, params) {
     }
     if (ts.isDeleteExpression(node)) changedAt(node.expression);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-      const decl = resolvedDeclaration(node) ?? callbacks.called(node);
+      const own = resolvedDeclaration(node);
+      const decl = own ?? callbacks.called(node);
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -1316,7 +1317,10 @@ function scanUnit(body, params) {
           const v = value(argument);
           if (v !== undefined && !v.copy) facts.argUses.push({ who: v.who, decl, index });
         });
-      } else if (ts.isCallExpression(node)) {
+      }
+      // Of a function in a field (`cache.set(..)`) the name says what it
+      // does, too: that it changes a variable of its own is in no type.
+      if (own === undefined && ts.isCallExpression(node)) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {

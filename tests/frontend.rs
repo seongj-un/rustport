@@ -1395,6 +1395,22 @@ fn functions_that_are_only_called_stop_nothing() {
     assert_eq!(found, Vec::<usize>::new());
 }
 
+/// `cache.set(..)` calls a function in a field, whose type cannot say that
+/// it changes a variable of its own: the name does.
+#[test]
+fn an_object_of_functions_is_changed_by_the_names_that_change() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.ts"), ONLY_CALLED).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let Some(Item::Const(cache)) = program.item("main.ts", "cache") else {
+        panic!("no cache")
+    };
+    assert!(cache.mutated);
+    let mutated = |name: &str| function(&program, "main.ts", name).params[0].mutated;
+    assert!(mutated("feed"));
+    assert!(!mutated("walk"));
+}
+
 #[test]
 fn the_reason_of_a_stored_callback_shows_an_argument_in_part() {
     let dir = tempfile::tempdir().unwrap();
