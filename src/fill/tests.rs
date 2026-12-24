@@ -246,7 +246,7 @@ fn python_prompts_name_the_input_helper_only_where_input_is_called() {
     let without = first_python_prompt("commands", Vec::new());
     for text in ["py::input", "fn input("] {
         assert!(!without.contains(text), "{text}");
-        assert!(!prompt::runtime_outline_py().contains(text), "{text}");
+        assert!(!prompt::runtime_outline_py(&[]).contains(text), "{text}");
     }
     let line = crate::ir::SourceLine {
         file: "main.py".into(),
@@ -278,7 +278,7 @@ fn python_prompts_name_the_sum_helper_only_for_float_sums() {
     let without = first_prompt("commands");
     for name in ["py::sum", "fn sum<", "set_python_minor"] {
         assert!(!without.contains(name), "{name}");
-        assert!(!prompt::runtime_outline_py().contains(name), "{name}");
+        assert!(!prompt::runtime_outline_py(&[]).contains(name), "{name}");
     }
 }
 
@@ -307,7 +307,7 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     assert!(!prompt::SYSTEM_PY.contains("TypeScript"));
     assert!(!prompt::SYSTEM_PY.contains("js::"));
 
-    let outline = prompt::runtime_outline_py();
+    let outline = prompt::runtime_outline_py(&[]);
     for name in [
         "// crate::py (src/py.rs)",
         "// crate::py::sys",
@@ -329,6 +329,33 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
         "function that takes `sub` takes `&mut ArgumentParser`",
     ] {
         assert!(outline.contains(name), "{name}\n{outline}");
+    }
+    // The pattern type and the functions of `os.makedirs` only for a crate
+    // whose functions use them (issue #182): every other prompt is as it
+    // was.
+    assert!(
+        !outline.contains("py::pattern") && !outline.contains("py::folders"),
+        "{outline}"
+    );
+    let folders = prompt::runtime_outline_py(&[
+        "`os.makedirs(p)` is `py::folders::rt_makedirs(&p, false, None)`",
+    ]);
+    assert!(folders.contains("pub fn rt_makedirs(path: &str, exist_ok: bool, mode: Option<u32>) -> Result<(), PyErr>;"), "{folders}");
+    assert!(!folders.contains("py::pattern"), "{folders}");
+    let with = prompt::runtime_outline_py(&[
+        "the static `LINE_RE`: call its methods (`crate::py::pattern`)",
+    ]);
+    let at = with.find("// crate::py::pattern (").unwrap();
+    let end = with.find("// crate::py::re (").unwrap();
+    assert_eq!(format!("{}{}", &with[..at], &with[end..]), outline);
+    for name in [
+        "// crate::py::pattern (src/py/pattern.rs)",
+        "pub struct Pattern",
+        "pub fn match_(&self, text: &str) -> Option<Match>;",
+        "pub fn sub(&self, repl: &str, text: &str, count: i64) -> String;",
+        "pub fn group_named(&self, name: &str) -> Option<&str>;",
+    ] {
+        assert!(with.contains(name), "{name}\n{with}");
     }
     // Private and test-only items stay out.
     assert!(!outline.contains("fn write_stream"), "{outline}");
