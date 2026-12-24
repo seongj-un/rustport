@@ -233,8 +233,9 @@ pub struct Skeleton {
     /// shows up as an unmapped slot or a missing type.
     pub notes: Vec<String>,
     thrown: String,
-    /// Type parameters of generic classes, by (module, Rust name).
-    impl_generics: BTreeMap<(String, String), Vec<String>>,
+    /// Type parameters of generic classes, by (module, Rust name), and
+    /// whether each is a key in its class.
+    impl_generics: BTreeMap<(String, String), Vec<(String, bool)>>,
     /// Python: the entry module, the file name `sys.argv[0]` ends with
     /// (`argparse`'s `prog`), and the modules Python loads for it in load
     /// order. `None` for TypeScript.
@@ -628,7 +629,9 @@ fn rule_initializer_py(ty: &RTy, init: Option<&str>) -> Option<String> {
         (RTy::Bool, Some("True")) => Some("true".into()),
         (RTy::Bool, Some("False")) => Some("false".into()),
         (RTy::Vec(_), Some("[]" | "list()")) => Some("Vec::new()".into()),
-        (RTy::Map(..), Some("{}" | "dict()")) => Some("IndexMap::new()".into()),
+        (RTy::Map(..), Some("{}" | "dict()" | "OrderedDict()" | "collections.OrderedDict()")) => {
+            Some("IndexMap::new()".into())
+        }
         (RTy::Set(_), Some("set()")) => Some("IndexSet::new()".into()),
         (RTy::Counter(..), Some("Counter()" | "collections.Counter()")) => {
             Some("py::Counter::new()".into())
@@ -699,7 +702,7 @@ struct Gen<'p> {
     /// (file, TypeScript name) of functions and constants to their Rust
     /// name.
     fn_names: BTreeMap<(String, String), String>,
-    impl_generics: BTreeMap<(String, String), Vec<String>>,
+    impl_generics: BTreeMap<(String, String), Vec<(String, bool)>>,
     /// (file, TypeScript name) of constants kept in a thread-local, to
     /// the thread-local's name.
     shared: BTreeMap<(String, String), String>,
@@ -1173,10 +1176,12 @@ impl Gen<'_> {
             return;
         }
         if !class.type_params.is_empty() {
-            self.impl_generics.insert(
-                (rust_mod.to_string(), owner.clone()),
-                class.type_params.clone(),
-            );
+            let params = class.type_params.iter().map(|p| {
+                let keyed = self.types.keyed(&module.file, &class.name, p);
+                (self.types.param_name(rust_mod, p), keyed)
+            });
+            self.impl_generics
+                .insert((rust_mod.to_string(), owner.clone()), params.collect());
         }
         let self_ty = RTy::Named {
             path: owner.clone(),
@@ -1930,7 +1935,8 @@ impl Skeleton {
 
     /// `impl Owner`, or for a generic class `impl<T: Clone + PartialEq +
     /// std::fmt::Debug> Owner<T>`: the bounds its derived traits use, so
-    /// methods can clone and compare values of `T`.
+    /// methods can clone and compare values of `T`, and `Eq` and `Hash`
+    /// for one that is a key in the class.
     fn impl_head(&self, module: &str, owner: &str) -> String {
         match self
             .impl_generics
@@ -1940,10 +1946,17 @@ impl Skeleton {
                 "impl<{}> {owner}<{}>",
                 params
                     .iter()
-                    .map(|p| format!("{p}: Clone + PartialEq + std::fmt::Debug"))
+                    .map(|(p, keyed)| match keyed {
+                        true => format!("{p}: Clone + Eq + std::hash::Hash + std::fmt::Debug"),
+                        false => format!("{p}: Clone + PartialEq + std::fmt::Debug"),
+                    })
                     .collect::<Vec<_>>()
                     .join(", "),
-                params.join(", ")
+                params
+                    .iter()
+                    .map(|(p, _)| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             None => format!("impl {owner}"),
         }

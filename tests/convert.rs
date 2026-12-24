@@ -610,6 +610,77 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // A class of a `NamedTuple(...)` call has its fields and the
+    // constructor the rules write; one whose fields nothing types and one
+    // of a base nothing knows are left out.
+    let bases = fs::read_to_string(dir.path().join("tuple-bases/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Item {\n    pub name: String,\n    pub price: f64,\n    pub count: i64,\n}",
+        "    pub fn new(name: String, price: f64, count: i64) -> Self {",
+        "    pub fn cost(&self) -> f64 {",
+        "pub fn bill(items: &[Item]) -> f64 {",
+    ] {
+        assert!(bases.contains(expect), "{expect}\n{bases}");
+    }
+    for class in ["Point", "Other"] {
+        assert!(!bases.contains(&format!("pub struct {class}")), "{bases}");
+    }
+    // Classes that hold themselves (issues #154 and #161): the `Box`, and
+    // the bound where a type parameter is a key.
+    let nodes = fs::read_to_string(dir.path().join("python-nodes/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Node<T> {\n    pub data: T,\n    pub next: Option<Box<Node<T>>>,\n}",
+        "    pub top: Option<Node<T>>,",
+        "pub struct Link {\n    pub name: String,\n    pub next: Option<Box<Link>>,\n}",
+        "pub struct Scope<K: Eq + std::hash::Hash, V> {\n    pub values: IndexMap<K, V>,\n    pub outer: Option<Box<Scope<K, V>>>,\n}",
+    ] {
+        assert!(nodes.contains(expect), "{expect}\n{nodes}");
+    }
+    // Issue #161: Python's type variables are type parameters (hashed where
+    // the class uses one as a key, itself or through a class it holds), an
+    // `OrderedDict` is an `IndexMap`, and `float("-inf")` raises nothing.
+    let kinds = fs::read_to_string(dir.path().join("python-generics/src/kinds.rs")).unwrap();
+    let code = fs::read_to_string(dir.path().join("python-generics/src/main_py.rs")).unwrap();
+    for (file, expect) in [
+        (
+            &kinds,
+            "pub struct Pair<K, V> {\n    pub key: K,\n    pub value: V,\n}",
+        ),
+        (
+            &kinds,
+            "impl<K: Clone + PartialEq + std::fmt::Debug, V: Clone + PartialEq + std::fmt::Debug> Pair<K, V> {",
+        ),
+        (&kinds, "    pub fn swap(&self, value: &V) -> Pair<K, V> {"),
+        (&code, "use crate::kinds::{Pair, Total};"),
+        (&code, "    pub fn push(&mut self, item: &T) {"),
+        (&code, "    pub fn pop(&mut self) -> Option<T> {"),
+        (
+            &code,
+            "pub struct Cache<K: Eq + std::hash::Hash, V> {\n    pub capacity: i64,\n    pub data: IndexMap<K, V>,\n}",
+        ),
+        (
+            &code,
+            "impl<K: Clone + Eq + std::hash::Hash + std::fmt::Debug, V: Clone + PartialEq + std::fmt::Debug> Cache<K, V> {",
+        ),
+        (&code, "    pub fn get(&mut self, key: &K) -> Option<V> {"),
+        (
+            &code,
+            "pub struct Shelf<K: Eq + std::hash::Hash> {\n    pub cache: Cache<K, i64>,\n}",
+        ),
+        (&code, "impl Stats {\n\n    pub fn new() -> Self {"),
+        (
+            &code,
+            "pub fn oldest(order: &mut IndexMap<String, i64>) -> String {",
+        ),
+        (&code, "pub fn farthest() -> f64 {"),
+    ] {
+        assert!(file.contains(expect), "{expect}\n{file}");
+    }
+    // No type variable is left as a function that gives a value.
+    for name in ["k", "v", "n", "t"] {
+        let slot = format!("pub fn {name}(");
+        assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();
