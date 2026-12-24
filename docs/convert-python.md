@@ -16,7 +16,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 1. **타입 관찰** `frontends/python/observe.py`: 프로젝트가 샘플이면 `cases/`의 케이스마다 원본을 한 번씩 실행하면서, 함수마다 매개변수와 반환값, 프로젝트 클래스 인스턴스의 속성에 들어온 **타입 이름만** 기록합니다(`sys.setprofile`). 값은 기록하지 않습니다. 실행은 `compare`와 같은 격리(`exec::run`, Landlock, 깨끗한 환경 변수, 같은 작업 폴더와 `sys.argv[0]`)이고, 원본 실행에 더해 관찰기 폴더 읽기만 허용합니다. `expected/`와 `reference-rust/`는 읽지 않습니다. 값이 새지 않는지는 입력과 기대 결과에 넣은 표식 문자열이 기록과 중간 표현에 나오지 않는 시험(`tests/frontend_py.rs`)으로 확인합니다. 원소는 컬렉션마다 16개까지, 중첩은 4단계까지 봅니다.
 2. **프런트엔드** `frontends/python/extract.py`: 표준 라이브러리 `ast`와 `symtable`만으로 `src/`를 읽어 중간 표현(`docs/ir.md`, `schema_version` 2)을 stdout으로 냅니다. 서드파티 타입 검사기는 쓰지 않습니다. 실행은 `python3 -I -B`이고 TypeScript 프런트엔드처럼 격리 안에서 부릅니다. 지원하지 않는 구문은 버리지 않고 위치와 함께 `unsupported`에 남깁니다. `src/` 안의 링크(파일이든 폴더든)를 만나면 TypeScript처럼 멈추고, 변환이 소스를 다시 읽을 때도 링크를 따라가지 않습니다(소스는 프롬프트와 녹화에 들어가므로).
 3. **뼈대(규칙)** `src/skeleton/`: 아래 "뼈대 규칙".
-4. **런타임** `src/skeleton/runtime_py/`: 생성 크레이트에 `src/py.rs`와 `src/py/{argparse,csv,folders,json,pattern,re}.rs`로 그대로 복사하는 고정 파일입니다. 아래 "런타임".
+4. **런타임** `src/skeleton/runtime_py/`: 생성 크레이트에 `src/py.rs`와 `src/py/{argparse,csv,folders,json,ospath,pattern,re,time}.rs`로 그대로 복사하는 고정 파일입니다. 아래 "런타임".
 5. **채우기와 검증 루프**: TypeScript와 같습니다([convert.md](convert.md)의 "채우기와 응답 검사", "검증 루프", "상한"). Python에서 다른 점은 아래 "채우기".
 
 입력 규칙은 TypeScript와 같습니다. 변환이 읽는 것은 `sample.toml`과 `<프로젝트>/src`뿐이고, 관찰 단계만 `cases/`의 입력(인자, stdin, 입력 파일)으로 원본을 실행합니다.
@@ -28,11 +28,11 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 ## 채우기
 
 - **시스템 프롬프트** `SYSTEM_PY`(`src/fill/prompt.rs`): 고정 규칙만 넣습니다. 원본의 기준은 CPython(`python3`)이고, Python 동작을 런타임 이름으로 옮기는 규칙을 적습니다. 숫자 출력(`py::str`, `py::repr`, 형식 지정 `py::format`, `%`는 `py::percent`), 나눗셈과 반올림(`py::true_div`, `py::floor_div`, `py::modulo`, `py::round`), 코드 포인트 문자열 함수, 안정 정렬(`py::sorted`, `reverse=True` 포함), 출력은 런타임으로만(`println!` 금지), `open`/`pathlib`/`json`/`csv`/`argparse`는 런타임, 예외는 `Result<_, Exception>`과 `is_instance`, 아무도 잡지 않는 예외는 traceback 마지막 줄(`클래스: 메시지`)을 stderr에 쓰고 종료 코드 1입니다. TypeScript의 `SYSTEM`과 프롬프트 문구는 바이트 단위로 그대로입니다(녹화 키).
-- **프롬프트**: 런타임 개요가 크레이트 개요보다 먼저 옵니다. 런타임 개요는 변환 내내 같아서 프롬프트 캐시가 앞부분을 다시 쓸 수 있기 때문입니다. 개요는 `src/py.rs`와 하위 모듈(파일과 `pub mod sys` 같은 안쪽 모듈)의 공개 항목 시그니처와 문서 주석, `derive`, 트레이트 구현 이름(`impl PyStr for f64 {}`)입니다. 시험 전용 항목과 비공개 항목은 넣지 않습니다. `py::pattern`과 `py::folders`는 그것을 쓰는 자리가 있는 프로그램의 프롬프트에만 나옵니다(issue #182). 그래서 다른 프로그램의 프롬프트는 전과 같습니다. 원문은 ```` ```python ```` 블록이고, 함수 자리는 "Python `이름`", 케이스 수정 요청은 "python3로 실행한 원본과 다르게 동작하는 케이스"라고 씁니다.
+- **프롬프트**: 런타임 개요가 크레이트 개요보다 먼저 옵니다. 런타임 개요는 변환 내내 같아서 프롬프트 캐시가 앞부분을 다시 쓸 수 있기 때문입니다. 개요는 `src/py.rs`와 하위 모듈(파일과 `pub mod sys` 같은 안쪽 모듈)의 공개 항목 시그니처와 문서 주석, `derive`, 트레이트 구현 이름(`impl PyStr for f64 {}`)입니다. 시험 전용 항목과 비공개 항목은 넣지 않습니다. `py::pattern`과 `py::folders`(issue #182), `py::ospath`와 `py::time`(issue #256)은 그것을 쓰는 자리가 있는 프로그램의 프롬프트에만 나옵니다. 그래서 다른 프로그램의 프롬프트는 전과 같습니다. 원문은 ```` ```python ```` 블록이고, 함수 자리는 "Python `이름`", 케이스 수정 요청은 "python3로 실행한 원본과 다르게 동작하는 케이스"라고 씁니다.
 - **응답 검사**(TypeScript 규칙에 더해):
   - `std::process`는 `exit`도 쓸 수 없습니다. 런타임의 `py::sys::exit`/`exit_message`가 stdout을 먼저 비우고 종료하기 때문입니다(2단계 결정 7). `std::process`와 `process::exit` 같은 경로, `use std::{process}`, `::std::process`를 모두 거절합니다.
   - 파일을 바꾸는 일은 런타임으로만 합니다. 모델이 쓴 코드는 원본이 파일을 바꾸든 안 바꾸든 `std::fs`를 어떤 형태로도 쓸 수 없습니다(TypeScript와 같은 규칙, [convert.md](convert.md)).
-    - 읽기: `py::TextIO::open(path, encoding, newline)`(읽기만 합니다), `py::Path`의 `read_text`, `exists`, `is_file`, `is_dir`, `TextIO`를 받는 `py::csv`의 reader
+    - 읽기: `py::TextIO::open(path, encoding, newline)`(읽기만 합니다), `py::Path`의 `read_text`, `exists`, `is_file`, `is_dir`, `TextIO`를 받는 `py::csv`의 reader, `py::ospath`의 `exists`, `is_file`, `is_dir`, `env::getsize`(아래 "`os.path`, `os.getcwd`, `time.sleep`")
     - 바꾸기(`rt_` 이름): `py::TextIO::rt_open_write(path, mode, encoding, newline)`(`open(p, "w")`, `"a"`, `"x"`), `py::Path::rt_write_text`(`write_text`), `py::Path::rt_mkdir(parents, exist_ok, mode)`(`mkdir`). `os.mkdir`·`os.makedirs`는 `py::folders::rt_mkdir(path, mode)`·`py::folders::rt_makedirs(path, exist_ok, mode)`입니다(issue #182). 오류 문구에 경로를 쓴 그대로(`'a//b/'`) 넣는데, `Path.mkdir`는 정규화한 경로(`'a/b'`)를 넣기 때문에(issue #29) 함수가 따로 있습니다. 그 호출이 있는 자리의 프롬프트에 어느 함수를 부를지 적습니다. `dir_fd`, `*`, `**`가 있는 호출은 전처럼 멈추고, NUL이 든 경로는 실행 중에 "outside rustport v1"로 멈춥니다. `mode`는 원본의 `mode=0o700`을 `Some(0o700)`으로 옮긴 것이고 없으면 `None`(기본값 0o777)입니다. CPython처럼 umask가 적용되고 마지막 폴더만 그 권한을 받으며, `parents`로 만드는 위 폴더는 기본값을 받습니다(CPython 3.14.9와 3.12.3에서 확인, issue #21). 쓰는 `TextIO`가 있어야 하는 `py::csv`의 writer와 `print(..., file=f)`도 `rt_open_write`를 거칩니다.
     - 폴더 권한 상한(issue #71): 프런트엔드가 `x.mkdir(..)`, `os.mkdir(..)`, `os.makedirs(..)`마다 줄 수 있는 비트의 최대를 `folder_modes`에 적습니다(기본값 0o777, 리터럴, 한 번만 묶은 모듈 상수와 그 산술, `parents`가 참일 수 있거나 `makedirs`이면 0o777을 더함; 매개변수, 함수가 다시 묶는 상수, `**kwargs`는 상한 없음). 모듈 상수는 그 이름이 다른 곳에서 묶이지 않을 때만 씁니다(issue #72). 다른 묶기에는 어느 함수의 매개변수, `except .. as`, `import .. as`, match 캡처, `def`·`class`가 들어갑니다. `from m import *`가 있으면 모듈 상수를 쓰지 않습니다. `mode = 0o700` 옆의 `def make(d, mode=0o755)`가 0755 폴더를 만드는데 상한이 0o700이 되던 것을 막습니다. 규칙이 그 합을 `main`의 첫 줄 `py::seal_mode_caps(Some(0o750));`로 봉인하고, `rt_mkdir`는 상한을 넘는 비트를 `PermissionError`(`permission bits 0777 are more than the original program gives (0750): 'out'`)로 거절합니다. 파일은 런타임이 늘 0o666으로 만들어 상한이 없습니다. 응답 검사는 권한 인자의 모양을 보지 않으므로 기본값 매개변수(`mode: Option<i64>`)를 `mode.unwrap_or(0o750) as u32`처럼 바꿔 넘겨도 됩니다.
     - 다른 모듈이 속성으로 다시 묶는 상수(`main.py`의 `consts.DIR_MODE = 0o775`, `+=`, `del`, 반복문 대상 포함)는 상한에 쓰지 않습니다. 뼈대도 그 상수를 `const`가 아니라 모듈의 공유 상태(`DIR_MODE_STATE`)로 둡니다(PR #74 리뷰). 전에는 `pub const DIR_MODE: i64 = 493;`으로 써서 바뀐 값을 읽을 수 없었습니다. 프런트엔드는 import를 읽기 전에 이것을 정하므로, 파일 안 어디서든 import 문을 직접 읽습니다. 같은 이름의 매개변수나 지역 변수에 대입해도 셉니다(상수 하나를 잃을 뿐, 상한이 작아지지는 않습니다).
@@ -270,11 +270,30 @@ Cassandra의 보지 않은 샘플은 이 범위 안에서 만듭니다.
 | `typing`, `collections.abc` | 타입 힌트(`Optional`, `Literal`, `TextIO`, `Callable`, `Iterable`, `Sequence`, `Mapping`, `TypeVar`, `Generic` 등) | |
 | `math` | 일부 | 모델이 Rust `f64` 연산으로 씀 |
 | `re` | 일부 | 모델이 `regex`로 씀. MULTILINE이 아닌 `$`는 `py::re`나 규칙이 쓴 `py::pattern::Pattern` |
-| `os` | `mkdir`, `makedirs` | 런타임 `py::folders`. 나머지는 `unsupported`에 남음 |
+| `os` | `mkdir`, `makedirs`, `getcwd` | 런타임 `py::folders`, `py::ospath`. 나머지는 `unsupported`에 남음 |
+| `os.path` | `exists`, `isfile`, `isdir`, `getsize`, `join`, `split`, `dirname`, `basename`, `splitext`, `normpath`, `abspath` | 런타임 `py::ospath`. 나머지는 `unsupported`에 남음 |
+| `time` | `sleep` | 런타임 `py::time`. 나머지(`time.time` 등)는 `unsupported`에 남음 |
 | `itertools`, `functools` | 일부 | 모델이 Rust 반복자로 씀 |
 | `__future__` | `annotations` | |
 
 위에 없는 표준 모듈(`datetime`, `random`, `subprocess`, 네트워크 등)과 서드파티 패키지를 불러오면 `unsupported`에 남습니다.
+
+#### `os.path`, `os.getcwd`, `time.sleep`
+
+issue #256의 규칙입니다. 전에는 `import os`나 `import time`이 있으면 무엇을 쓰든 `unsupported`에 남았고, 런타임에 맞는 함수가 없었습니다.
+
+- 프런트엔드가 이 함수를 쓰는 줄을 IR `system_calls`에 적고, 그 줄이 있는 자리의 프롬프트에 어느 런타임 함수를 부를지 적습니다. `import os.path`, `from os import path`, `from os.path import exists`, `from time import sleep as nap`처럼 어떤 이름으로 불러와도 같습니다. 매개변수나 지역 변수가 모듈과 이름이 같으면 세지 않습니다.
+- `py::Path`와 달리 경로를 쓴 그대로 읽습니다. `pathlib`은 `""`를 `.`으로, `a//b/`를 `a/b`로 바꾸지만 `os.path.exists("")`는 거짓이고 `os.path.exists("파일/")`도 거짓입니다. `Path` 값은 `py::str(&p)`로 바꿔 넣습니다.
+- 결과는 CPython 3.14로 만든 표와 비교합니다(`cpython_expected.py`): `/`, `.`, `a`로 만든 4글자까지의 모든 경로와 한글, 이모지, NUL이 든 경로, 없는 경로, 깨진 링크, 자기를 가리키는 링크, 끝의 `/`, `..`, 빈 문자열입니다.
+- `getsize`는 `OSError`를, `sleep`은 `ValueError`(음수, NaN)와 `OverflowError`(너무 큰 수)를 냅니다. 그래서 이 함수를 부르는 함수는 `Result`를 돌려줍니다. `sleep`의 인자가 음수가 아닌 숫자 리터럴이거나 그런 값으로 한 번만 묶은 모듈 상수이면 오류가 없는 호출로 봅니다.
+- `sleep`은 출력을 비우지 않습니다. Python도 비우지 않습니다. 원본의 `sys.stdout.flush()`와 `print(..., flush=True)`는 `py::time::stdout::flush()`입니다. 터미널에 쓸 때는 `\r`이 든 글도 Python처럼 바로 나옵니다(`print("\r10%", end="")` 뒤의 `sleep`).
+- 아래는 전처럼 `import`한 줄에 `import of a standard module outside the v1 range (os.environ, os.sep)`으로 남습니다. 괄호 안은 그 `import`에서 온 것 가운데 런타임에 없는 쓰임입니다(다섯 개까지).
+  - 표에 없는 이름, 모듈을 값으로 넘기는 것(`p = os.path`), 대입과 `del`, 다른 모듈이 그 이름을 가져가는 것
+  - 문자열이 아닌 상수 인자(`exists(0)`, `isfile(b"x")`), 맞지 않는 키워드와 인자 수, 첫 인자가 `*`인 `join(*parts)`
+  - `getsize`와 `sleep`을 값으로 쓰는 것. `sorted(names, key=os.path.getsize)`처럼 받은 함수를 부르는 것으로 아는 호출은 됩니다.
+  - `__file__`이나 `sys.argv[0]`의 폴더로 만든 인자(`os.path.dirname of __file__`). 변환한 프로그램의 위치는 원본과 다르기 때문입니다. `os.path.basename(sys.argv[0])`은 됩니다.
+- 작업 폴더가 없어졌거나 이름이 UTF-8이 아니면 `getcwd`와 `abspath`는 실행 중에 "outside rustport v1"로 멈춥니다. Python은 그런 이름을 서로게이트로 주는데 Rust `String`에는 담을 수 없습니다. 서로게이트가 든 문자열 상수는 전처럼 변환을 멈춥니다.
+- `getcwd`나 `abspath`의 결과를 그대로 찍는 케이스는 `compare`에서 항상 다르다고 나옵니다. 원본과 변환한 프로그램이 서로 다른 임시 폴더에서 돌기 때문입니다([samples.md](samples.md)).
 
 ### v1에서 옮기지 못하는 파일 작업
 
