@@ -143,7 +143,7 @@ fn circles(edges: &[Vec<usize>]) -> Vec<usize> {
 
 impl Decl {
     /// The types it holds, in the order [`Decl::held_mut`] gives them.
-    fn held(&self) -> Vec<&RTy> {
+    pub(super) fn held(&self) -> Vec<&RTy> {
         match &self.body {
             DeclBody::Text(_) => Vec::new(),
             DeclBody::Alias(ty) | DeclBody::Wrapper { ty, .. } => vec![ty],
@@ -294,7 +294,7 @@ impl<'d> Held<'d> {
                     self.ways_to_params(t, module, way, ways);
                 }
             }
-            RTy::Param(name) => ways.push((name, way.clone())),
+            RTy::Param(name, _) => ways.push((name, way.clone())),
             RTy::Named { path, args, .. } => {
                 if let Some(number) = self.number(path, module) {
                     let params = self.by_value[number].len();

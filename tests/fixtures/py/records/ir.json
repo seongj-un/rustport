@@ -649,5 +649,11 @@
       "statements": []
     }
   ],
-  "unsupported": []
+  "unsupported": [],
+  "float_sums": [
+    {
+      "file": "geom.py",
+      "line": 59
+    }
+  ]
 }

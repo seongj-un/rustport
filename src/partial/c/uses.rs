@@ -15,8 +15,8 @@
 //!   of every loop that gives evidence here). The item is
 //!   the one the pointer is at (`*p`, `p[0]`) or the one at an index that
 //!   cannot be negative when the loop starts (its `for` start says so, a
-//!   literal stored by the statement right before it
-//!   ([`Uses::started_before`]), or the whole body,
+//!   literal stored by the statement before it, declarations between the
+//!   two passed over ([`Uses::started_before`]), or the whole body,
 //!   [`Uses::starts_at_or_above`]):
 //!   `q[-1]`, `q[1]` and `s[i]` for an `int i = from` are no evidence. Or
 //!   the pointer handed to a library function
@@ -29,7 +29,9 @@
 //!   condition is one comparison bounding an index by n (`i < n`), the
 //!   index stepped by one `++` every turn and an item `p[i]` in its body
 //!   (paths are not told apart: a subscript under an `if` counts, as a
-//!   loop after an early `return` does); the end pointer `p + n`; a loop
+//!   loop after an early `return` does, but not when the condition reads
+//!   what the loop itself changes, a flag that ends the reading early:
+//!   [`Bound::items`]); the end pointer `p + n`; a loop
 //!   counting n down (`while (n--)`) that steps the pointer by one `++`
 //!   every turn. Or a capacity: the byte
 //!   count of `memcpy`/`memset` and the like (an item count times `sizeof`
@@ -143,10 +145,23 @@ pub const WRITE_ONLY_ARGS: &[(&str, &[usize])] = &[
 ];
 
 /// Library functions that only read what these pointer arguments point
-/// to: the address of a count handed there as it is (`memcpy(dst, &n,
-/// sizeof n)`) changes no count ([`Uses::addressed`]).
-pub const READ_ONLY_ARGS: &[(&str, &[usize])] =
-    &[("memcpy", &[1]), ("memmove", &[1]), ("memcmp", &[0, 1])];
+/// to and give no pointer into it back: the address of a count handed there
+/// as it is (`memcpy(dst, &n, sizeof n)`) changes no count
+/// ([`Uses::addressed`]).
+pub const READ_ONLY_ARGS: &[(&str, &[usize])] = &[
+    ("strlen", &[0]),
+    ("strcmp", &[0, 1]),
+    ("strncmp", &[0, 1]),
+    ("strcpy", &[1]),
+    ("strcat", &[1]),
+    ("memcpy", &[1]),
+    ("memmove", &[1]),
+    ("memcmp", &[0, 1]),
+    ("bcopy", &[0]),
+    ("bcmp", &[0, 1]),
+    ("__builtin_memcpy", &[1]),
+    ("__builtin_memmove", &[1]),
+];
 
 /// The nodes one expression is read through.
 pub const MAX_EXPR_NODES: usize = 64;
@@ -223,25 +238,33 @@ struct Index<'a> {
 
 /// What a statement does to an index a loop after it reads
 /// ([`start_in`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Start {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Start<'a> {
     /// Gives it integer literals only ([`Sign::Literal`]), one of them at
     /// a place the statement always runs, and does nothing else to it.
     Literal,
-    /// The same, with a value of an unsigned type among them
-    /// ([`Sign::Unsigned`]).
-    Unsigned,
+    /// The same, with a truth value or unsigned variables among them
+    /// ([`Sign::Truth`], [`Sign::Variable`]): the variables.
+    Variables(Vec<&'a str>),
     /// Does nothing to it.
     Untouched,
     /// Anything else: what it holds after the statement is not known.
     Unknown,
 }
 
-/// The index of a NUL loop that the loop's own start gives no value, and
-/// the loop when a `for` start does nothing to that index (always, for a
-/// `while` or a `do`): the statement before the loop may start it
-/// ([`Uses::started_before`]).
-type Walk<'a> = (Index<'a>, Option<&'a Value>);
+/// What has to hold for the index of a NUL loop to start at zero or above,
+/// when the loop's own start does not say so.
+enum Walk<'a> {
+    /// The loop starts it at one of these variables: none of them may be a
+    /// negative made large ([`Uses::starts_at_or_above`]).
+    From(Vec<&'a str>),
+    /// The loop does not start it (always so for a `while` or a `do`): the
+    /// statement before the loop does ([`Uses::started_before`]), or the
+    /// whole body says so of the index.
+    Before(Index<'a>, &'a Value),
+    /// The loop gives it anything else: the whole body has to.
+    Anywhere(Index<'a>),
+}
 
 /// What a loop body does (a `for` loop's step included).
 #[derive(Default)]
@@ -249,16 +272,385 @@ struct Body<'a> {
     /// `break` of this loop, `return` or `goto`: the loop may end before
     /// its condition says.
     leaves: bool,
-    /// `continue` of this loop: a turn may skip the rest of the body.
+    /// `continue` of this loop: a turn may skip the rest of the body, but
+    /// not a `for` loop's step.
     skips: bool,
     /// A label, or a `case` of a `switch` around this loop: a jump may
     /// enter the body past the loop's start and its first test.
     enters: bool,
     /// Variables a store, `++`, `--` or `&` changes.
     changes: Vec<Change<'a>>,
-    /// Items reached through a subscript by one variable (`p[i]`,
-    /// `*(p + i)`), anywhere in the body: (pointer variables, index).
-    subscripts: Vec<(Vec<&'a str>, &'a str)>,
+    /// Variables the body stores to by name, the whole or a part of them
+    /// (`done = 1`, `st.done = 1`, `seen[k]++`).
+    named: Vec<&'a str>,
+    /// What the body may store to through a pointer.
+    beyond: Vec<Lead<'a>>,
+    /// The body stores through a pointer or calls a function.
+    through: bool,
+    /// One of those stores was too large to read, or is not in the tree
+    /// (assembly, a `cleanup` attribute).
+    unread: bool,
+}
+
+/// The variables that lead to what a store through a pointer changes
+/// (`*flag = 1`, `at->part.done = 1`), or to what a call may that is handed
+/// them ([`may_store`]).
+struct Lead<'a> {
+    vars: Vec<&'a str>,
+    /// For a store to an item by one variable (`out[i] = c`): the variable,
+    /// and the pointer when that is one variable too.
+    item: Option<(&'a str, Option<&'a str>)>,
+}
+
+impl<'a> Body<'a> {
+    /// The body stores to a variable, whole or a part, or through a pointer.
+    fn store(&mut self, place: &'a Value) {
+        let base = base_of(place);
+        match stored(base) {
+            Some(v) => self.named.push(v),
+            None => {
+                let item = subscript_parts(base)
+                    .and_then(|(p, index)| exact_var(index).map(|i| (i, stored(p))));
+                self.lead(place, item);
+            }
+        }
+    }
+
+    /// The body may store to what `e` leads to.
+    fn lead(&mut self, e: &'a Value, item: Option<(&'a str, Option<&'a str>)>) {
+        self.through = true;
+        match names(e, Depth::Beyond(None), false) {
+            Some((vars, _)) => {
+                let leads = vars.into_iter().filter(|(_, d)| *d != Depth::Value);
+                let vars = leads.map(|(v, _)| v).collect();
+                self.beyond.push(Lead { vars, item });
+            }
+            None => self.unread = true,
+        }
+    }
+}
+
+/// A loop whose condition bounds an index by a variable and nothing else,
+/// the index stepped by one `++` every turn: what its items are read from
+/// once the whole body is known ([`Bound::items`]).
+struct Bound<'a> {
+    index: &'a str,
+    limit: &'a str,
+    /// The loop's body, then a `for` loop's step.
+    turn: Vec<&'a Value>,
+    /// What the turns store to by name, whole or a part of it, the index too.
+    changed: Vec<&'a str>,
+    /// The variables whose pointers the turns store through ([`Lead`]), but
+    /// for a store to the item at the index; None when there is no such
+    /// store.
+    beyond: Option<Vec<&'a str>>,
+    /// Those whose item at the index the turns store to (`out[i] = p[i]`).
+    items: Vec<&'a str>,
+    through: bool,
+    unread: bool,
+    /// A `continue` of this loop skips the rest of a turn.
+    skips: bool,
+}
+
+/// The variables a function's body may change without naming them, and
+/// those nothing outside of it can.
+struct Reach<'a> {
+    /// Those whose address is taken where a store may follow
+    /// ([`Uses::open_to_stores`]).
+    open: BTreeSet<&'a str>,
+    /// The parameters and the automatic locals.
+    own: BTreeSet<&'a str>,
+    /// The body has code in a type, which no node shows ([`code_in_type`]).
+    hidden: bool,
+}
+
+/// What one turn of a loop may leave for the next to read, but for its
+/// index. Pointers are not followed to what they point to. A loop with a
+/// `continue` ([`Self::strict`]) is taken only when it is easy to see that
+/// nothing its conditions read changes; one without, whose items count
+/// under any other condition, when a condition reads what the loop
+/// visibly changes.
+struct Carried<'a, 's> {
+    /// Changed by name, or declared from something carried.
+    changed: BTreeSet<&'a str>,
+    /// The variables whose pointers the loop stores through.
+    beyond: BTreeSet<&'a str>,
+    /// The index, and the variables whose item at it a turn stores to: the
+    /// next reads another one there (`if (out[i] == 0) out[i] = p[i]`), but
+    /// may read that one by any other index (`out[i - 1]`).
+    index: &'a str,
+    items: BTreeSet<&'a str>,
+    /// The loop stores through a pointer, but to such an item: a variable
+    /// whose address is taken may change. In a `strict` loop any store
+    /// through a pointer and any call counts, and may change all that lies
+    /// behind a pointer.
+    through: bool,
+    /// The loop changes by name a variable whose address is taken: what is
+    /// read through a pointer may be it.
+    renamed: bool,
+    strict: bool,
+    /// Anything may be carried: a store of the loop was not read.
+    all: bool,
+    reach: &'s Reach<'a>,
+    /// The variables of the inner `for` loops around the node at hand that
+    /// hold there what those loops gave them in this turn ([`Self::enter`]).
+    anew: BTreeSet<&'a str>,
+}
+
+impl<'a> Carried<'a, '_> {
+    /// Reading `e` reads something carried, or `e` is too large to tell.
+    fn read_by(&self, e: &'a Value, depth: Depth<'a>) -> bool {
+        let Some((vars, far)) = names(e, depth, true) else {
+            return true;
+        };
+        self.all
+            || (self.strict && far && (self.through || self.renamed))
+            || vars.iter().any(|(v, depth)| {
+                let loose =
+                    self.reach.open.contains(v) || (self.strict && !self.reach.own.contains(v));
+                let behind = match depth {
+                    Depth::Beyond(by) => {
+                        self.renamed
+                            || self.beyond.contains(v)
+                            || (*by != Some(self.index) && self.items.contains(v))
+                    }
+                    _ => false,
+                };
+                behind
+                    || (self.through && loose)
+                    || (self.changed.contains(v) && !self.anew.contains(v))
+            })
+    }
+
+    /// An inner `for` loop: whether its first test reads something carried
+    /// (in its condition, but for the variables its start always gives a
+    /// value, `for (b = 0; b < 8; b++)`; or in its start, `for (b = done;
+    /// ..`), and which of those variables hold nothing carried all through
+    /// the loop. They do when every pass of the loop finds them as this
+    /// turn made them: only its step changes them (`stepped`), and from
+    /// nothing carried. The caller takes them out of [`Self::anew`] after
+    /// the loop: another turn may leave the loop out and read what this one
+    /// left.
+    fn enter(&mut self, parts: &'a [Value], stepped: bool) -> (bool, Vec<&'a str>) {
+        let [start, _, cond, step, _] = parts else {
+            return (true, Vec::new());
+        };
+        let given = match given_by(start) {
+            Some((given, from)) if !from.iter().any(|e| self.read_by(e, Depth::Value)) => {
+                if from.iter().any(|e| self.read_by(e, Depth::Beyond(None))) {
+                    self.beyond.extend(&given);
+                }
+                given
+            }
+            _ => return (true, Vec::new()),
+        };
+        let anew: Vec<&str> = given.into_iter().filter(|v| self.anew.insert(v)).collect();
+        let held = self.read_by(cond, Depth::Value);
+        if stepped && !held && !self.read_by(step, Depth::Value) {
+            return (false, anew);
+        }
+        self.leave(&anew);
+        (held, Vec::new())
+    }
+
+    /// The end of an inner `for` loop that started `anew`.
+    fn leave(&mut self, anew: &[&'a str]) {
+        for v in anew {
+            self.anew.remove(v);
+        }
+    }
+}
+
+/// The variables the start of a `for` loop always gives a value, and every
+/// other expression in it (what it gives them, and what may not run); None
+/// past [`MAX_EXPR_NODES`] nodes.
+fn given_by(start: &Value) -> Option<(BTreeSet<&str>, Vec<&Value>)> {
+    let mut given: BTreeSet<&str> = BTreeSet::new();
+    let mut from = Vec::new();
+    let mut stack = vec![start];
+    let mut nodes = 0usize;
+    while let Some(n) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_EXPR_NODES {
+            return None;
+        }
+        let e = uncast(n);
+        let children = clang::children(e);
+        let value = match clang::kind(e) {
+            "DeclStmt" => {
+                stack.extend(children);
+                continue;
+            }
+            "BinaryOperator" if opcode(e) == "," => {
+                stack.extend(children);
+                continue;
+            }
+            "BinaryOperator" if opcode(e) == "=" => {
+                let to = children.first().and_then(stored);
+                to.zip(children.get(1))
+            }
+            // One without a value is given none.
+            "VarDecl" if e.get("init").is_none() => continue,
+            "VarDecl" => {
+                let id = e.get("id").and_then(Value::as_str);
+                id.zip(children.first())
+            }
+            _ => None,
+        };
+        match value {
+            Some((v, value)) => {
+                given.insert(v);
+                stack.push(value);
+            }
+            None => from.push(n),
+        }
+    }
+    Some((given, from))
+}
+
+/// What [`Bound::items`] meets next.
+enum Next<'a> {
+    /// A node; whether a carried variable decides that a turn reaches it.
+    Node(&'a Value, bool),
+    /// The start of what a `break` leaves: a loop (true), which a
+    /// `continue` leaves too, or a `switch`.
+    Into(bool),
+    /// Its end, with the variables an inner `for` loop started anew.
+    Out(Vec<&'a str>),
+}
+
+impl<'a> Bound<'a> {
+    /// The pointers of the items the loop reaches by its index in every
+    /// turn that the values the function came with allow: under a
+    /// condition only when it reads nothing an earlier turn may have
+    /// changed ([`Carried`]; `i == 0 || p[i] < a` reads `p[i]` under
+    /// `i == 0` alone). A flag set at a sentinel (`if (!done) { if (s[i] ==
+    /// 0) done = 1; ..`) ends the reading before the n-th item as a `break`
+    /// does. The body is read in the order it runs: a `break` or a
+    /// `continue` under such a condition takes the rest of what it leaves
+    /// from the turn with it, and a local declared from such a value
+    /// carries it on. An index whose address is taken is one the loop may
+    /// change unnamed (`*ip = n - 1` skips the rest), and shows nothing.
+    /// `stepped` are the loops of [`Uses::stepped`].
+    fn items(&self, reach: &Reach<'a>, stepped: &BTreeSet<*const Value>) -> Vec<Vec<&'a str>> {
+        if (self.through && reach.open.contains(self.index))
+            || (self.skips && (self.unread || reach.hidden))
+        {
+            return Vec::new();
+        }
+        let changed = self.changed.iter().copied();
+        let mut carried = Carried {
+            changed: changed.filter(|v| *v != self.index).collect(),
+            beyond: self.beyond.iter().flatten().copied().collect(),
+            index: self.index,
+            items: self.items.iter().copied().collect(),
+            through: self.beyond.is_some() || (self.skips && self.through),
+            renamed: self.changed.iter().any(|v| reach.open.contains(v)),
+            strict: self.skips,
+            all: self.unread,
+            reach,
+            anew: BTreeSet::new(),
+        };
+        let mut out = Vec::new();
+        // What a jump may leave around the node at hand: (a loop, left by
+        // a jump a carried variable decides). The first is this loop.
+        let mut around = vec![(true, false)];
+        let mut left = 0usize;
+        let mut stack: Vec<Next<'a>> = self
+            .turn
+            .iter()
+            .rev()
+            .map(|p| Next::Node(p, false))
+            .collect();
+        while let Some(next) = stack.pop() {
+            let (n, held) = match next {
+                Next::Into(is_loop) => {
+                    around.push((is_loop, false));
+                    continue;
+                }
+                Next::Out(anew) => {
+                    if around.pop().is_some_and(|(_, was_left)| was_left) {
+                        left -= 1;
+                    }
+                    carried.leave(&anew);
+                    continue;
+                }
+                Next::Node(n, held) => (n, held || left > 0),
+            };
+            let kind = clang::kind(n);
+            let children = clang::children(n);
+            match kind {
+                "BreakStmt" | "ContinueStmt" if held => {
+                    let of = around
+                        .iter_mut()
+                        .rev()
+                        .find(|(is_loop, _)| *is_loop || kind == "BreakStmt");
+                    if let Some((_, was_left)) = of.filter(|(_, was_left)| !was_left) {
+                        *was_left = true;
+                        left += 1;
+                    }
+                }
+                "VarDecl" => {
+                    let id = n.get("id").and_then(Value::as_str);
+                    let reads = |depth| children.iter().any(|c| carried.read_by(c, depth));
+                    if reads(Depth::Value) {
+                        carried.changed.extend(id);
+                    } else if !number(type_of(n)) && reads(Depth::Beyond(None)) {
+                        carried.beyond.extend(id);
+                    }
+                }
+                _ => {}
+            }
+            if !held
+                && let Some((p, at)) = subscript(n)
+                && at == self.index
+                && !subscript_parts(n).is_some_and(|(p, _)| carried.read_by(p, Depth::Value))
+            {
+                out.push(p);
+            }
+            let (first, rest) = children.split_at(children.len().min(1));
+            let under = |held: bool, first: &'a [Value]| {
+                held || first.iter().any(|c| carried.read_by(c, Depth::Value))
+            };
+            let nodes =
+                |part: &'a [Value], held: bool| part.iter().rev().map(move |c| Next::Node(c, held));
+            match kind {
+                // `sizeof s[i]` reads nothing.
+                "UnaryExprOrTypeTraitExpr" => {}
+                "IfStmt" | "ConditionalOperator" | "BinaryConditionalOperator" => {
+                    stack.extend(nodes(rest, under(held, first)));
+                    stack.extend(nodes(first, held));
+                }
+                "BinaryOperator" if matches!(opcode(n), "&&" | "||") => {
+                    stack.extend(nodes(rest, under(held, first)));
+                    stack.extend(nodes(first, held));
+                }
+                "WhileStmt" | "SwitchStmt" => {
+                    stack.push(Next::Out(Vec::new()));
+                    stack.extend(nodes(rest, under(held, first)));
+                    stack.push(Next::Into(kind == "WhileStmt"));
+                    stack.extend(nodes(first, held));
+                }
+                "DoStmt" => {
+                    stack.push(Next::Out(Vec::new()));
+                    stack.extend(nodes(children, held));
+                    stack.push(Next::Into(true));
+                }
+                "ForStmt" if children.len() > 4 => {
+                    let stepped = stepped.contains(&std::ptr::from_ref(n));
+                    let (reads, anew) = carried.enter(children, stepped);
+                    let inner = held || reads;
+                    stack.push(Next::Out(anew));
+                    stack.push(Next::Node(&children[3], inner));
+                    stack.push(Next::Node(&children[4], inner));
+                    stack.push(Next::Into(true));
+                    stack.extend(nodes(&children[..3], held));
+                }
+                _ => stack.extend(nodes(children, held)),
+            }
+        }
+        out
+    }
 }
 
 /// A loop counting a variable down (`while (n--)`): the variable and what
@@ -285,9 +677,11 @@ pub struct Uses<'a> {
     ends: Vec<(Vec<&'a str>, &'a str)>,
     /// A comparison of two counts anywhere (a capacity check).
     comparisons: Vec<(Vec<&'a str>, Vec<&'a str>)>,
-    /// A loop bounding an index by a variable, an item through the index
-    /// reached every turn: (pointer variables, bound).
-    bounded: Vec<(Vec<&'a str>, &'a str)>,
+    /// Loops bounding an index by a variable.
+    bounds: Vec<Bound<'a>>,
+    /// The `for` loops that change what their start gives a value in their
+    /// step only, and that no `break` ends.
+    stepped: Vec<&'a Value>,
     /// Loops counting a variable down.
     steps: Vec<Step<'a>>,
     /// Variables changed in place (`++`, `--`, `op=`, `&`), once per place.
@@ -295,15 +689,20 @@ pub struct Uses<'a> {
     /// The automatic locals the body declares.
     declared: Vec<&'a str>,
     /// A value bound to a variable that is no pointer (a declaration or a
-    /// store): (variable, the value cannot be negative: [`sign_of`]).
-    starts: Vec<(&'a str, bool)>,
+    /// store): (variable, what the value says of its sign: [`sign_of`]).
+    starts: Vec<(&'a str, Sign<'a>)>,
+    /// An unsigned variable added to another by `+=`: (raised, added).
+    raised: Vec<(&'a str, &'a str)>,
     /// Variables that may go below what they were bound to: changed by
     /// `--` or by a compound assignment other than `+=` of a value that
     /// cannot be negative there ([`sign_of`]), or with their address
     /// taken (a store through it is unseen).
     lowered: Vec<&'a str>,
-    /// Variables whose address is taken (`&p`, `&n`), with the node that
-    /// takes it: a store through the address (`*pp = TABLE`, `grow(&n)`)
+    /// The body has code in a type ([`code_in_type`]).
+    hidden: bool,
+    /// Variables whose address is taken, whole or a part of them (`&p`,
+    /// `&st.done`, an array used as a pointer), with the node that takes
+    /// it: a store through the address (`*pp = TABLE`, `grow(&n)`)
     /// binds a pointer to anything and changes a count, unseen. No
     /// evidence comes through them, as through a variable bound to
     /// something else, unless every such node of a count is one of
@@ -317,13 +716,16 @@ pub struct Uses<'a> {
     /// nothing ([`As::Pointer`]: `q = p - 1`). No evidence comes through
     /// them, as through a variable bound to something else.
     backs: Vec<&'a str>,
-    /// Pointers read as strings, and the index of the item the loop
-    /// tested when the loop's own start does not say where it starts
-    /// ([`Uses::started_before`] and [`Uses::starts_at_or_above`] decide).
-    strings: Vec<(Vec<&'a str>, Option<Walk<'a>>)>,
-    /// A loop that is a statement of a block, and the statement before it
-    /// in that block: (loop, statement).
-    before: Vec<(&'a Value, &'a Value)>,
+    /// Pointers read as strings, and what has to hold of the index of the
+    /// item the loop tested: where it starts, when the loop's own start
+    /// does not say so ([`Uses::started_before`] and
+    /// [`Uses::starts_at_or_above`] decide), and, when the loop stores
+    /// through a pointer or calls a function, that its address is taken
+    /// nowhere.
+    strings: Vec<(Vec<&'a str>, Option<Walk<'a>>, Option<&'a str>)>,
+    /// A loop that is a statement of a block, and the statements before it
+    /// in that block: (loop, statements).
+    before: Vec<(&'a Value, &'a [Value])>,
     /// Pointers read through: every variable of the pointer expression;
     /// None when it was too large to read.
     reads: Vec<Option<Vec<&'a str>>>,
@@ -349,6 +751,25 @@ fn type_of(n: &Value) -> &str {
     clang::qual_type(n).map_or("", |(q, d)| d.unwrap_or(q))
 }
 
+/// [`type_of`] with C's own truth type as `_Bool`, however clang writes
+/// it: `bool` in C23, and where `<stdbool.h>` is read and clang has had a
+/// remark to make on the file, one turned off too. A type the program
+/// names `bool` itself (`typedef enum { false, true } bool;`) is written
+/// with the same word and holds any number; clang gives it the id of its
+/// declaration (`typeAliasDeclId`), as it does another name for either
+/// (`typedef bool flag_t`), and neither is taken for `_Bool`.
+fn value_type(n: &Value) -> &str {
+    let ty = type_of(n);
+    let named = n
+        .get("type")
+        .is_some_and(|t| t.get("typeAliasDeclId").is_some());
+    match unqualified(ty).as_str() {
+        "_Bool" => "_Bool",
+        "bool" if !named => "_Bool",
+        _ => ty,
+    }
+}
+
 fn is_pointer(n: &Value) -> bool {
     type_of(n).contains('*')
 }
@@ -372,6 +793,42 @@ pub fn pointee(ty: &str) -> String {
 pub fn writable(ty: &str) -> bool {
     ty.split_once('*')
         .is_some_and(|(base, _)| !base.split_whitespace().any(|w| w == "const"))
+}
+
+/// A number: no pointer, struct, array or type not known here.
+fn number(ty: &str) -> bool {
+    let ty = unqualified(ty);
+    ty.starts_with("enum ")
+        || ty.split(' ').all(|w| {
+            matches!(
+                w,
+                "char"
+                    | "signed"
+                    | "unsigned"
+                    | "short"
+                    | "int"
+                    | "long"
+                    | "float"
+                    | "double"
+                    | "_Bool"
+                    | "bool"
+                    | "__int128"
+            )
+        })
+}
+
+/// Who holds a value of type `ty` may store through it: a pointer to what
+/// is not `const` at one level at least (`char *`, `const char **`), and a
+/// struct handed over whole, which may hold one.
+fn may_store(ty: &str) -> bool {
+    match ty.rsplit_once('*') {
+        _ if ty.contains('(') => true,
+        // What stands after the last `*` qualifies the value itself.
+        Some((to, _)) => to
+            .split('*')
+            .any(|level| !level.split_whitespace().any(|w| w == "const")),
+        None => !number(ty),
+    }
 }
 
 /// `e` without parentheses and implicit casts.
@@ -421,14 +878,16 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
                             "LValueToRValue" | "NoOp" | "ArrayToPointerDecay"
                         ) || (bitcast && cast_kind(n) == "BitCast")
                     }
-                    As::Count => true,
+                    As::Count => !narrows(n),
                 };
                 if follow {
                     stack.extend(children.first());
                 }
             }
             // An explicit pointer cast may change the item's size.
-            "CStyleCastExpr" if how == As::Count => stack.extend(children.first()),
+            "CStyleCastExpr" if how == As::Count && !narrows(n) => {
+                stack.extend(children.first());
+            }
             "DeclRefExpr" => {
                 if let Some(target) = n.get("referencedDecl")
                     && matches!(clang::kind(target), "VarDecl" | "ParmVarDecl")
@@ -463,13 +922,13 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
 }
 
 /// An integer added to a pointer that cannot be negative: a literal, or a
-/// value of an unsigned type (`size_t`). `p + off` for an `int off` may
-/// point before `p`.
+/// value of an unsigned type (`size_t`) or a truth value. `p + off` for an
+/// `int off` may point before `p`.
 fn nonnegative(e: &Value) -> bool {
     let e = bare(e);
     clang::kind(e) == "IntegerLiteral"
         || type_of(e).starts_with("unsigned ")
-        || type_of(e) == "_Bool"
+        || value_type(e) == "_Bool"
 }
 
 /// An unsigned integer type (`size_t` desugars to `unsigned long`).
@@ -490,13 +949,20 @@ fn wide(ty: &str) -> bool {
 
 /// What a value says of its sign where it is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sign {
+enum Sign<'a> {
     /// An integer literal still zero or above after every store and cast
     /// on the way.
     Literal,
-    /// A value of an unsigned type that no cast on the way turns signed.
-    Unsigned,
-    /// Anything else: it may be negative.
+    /// A `_Bool`, 0 or 1, that no cast on the way turns signed.
+    Truth,
+    /// One variable of an unsigned type as it is, that no cast on the way
+    /// turns signed: what it holds is for
+    /// [`Uses::starts_at_or_above`].
+    Variable(&'a str),
+    /// Anything else: it may be negative, or a negative made large. That
+    /// is every other unsigned expression too, whose type says nothing of
+    /// what went into it (`base + from` for an `int from`, `off - 1`,
+    /// `-1UL`, `(size_t)from + 0u`, a function's result, a field).
     Unknown,
 }
 
@@ -524,7 +990,7 @@ fn narrow(ty: &str) -> bool {
 /// unsigned index or a [`wide`] one, so that the chain brings back no
 /// `signed char` index, which may come round below zero (one started by a
 /// literal alone counts all the same: a limit the docs name).
-fn sign_of(e: &Value, to: &str) -> Sign {
+fn sign_of<'a>(e: &'a Value, to: &str) -> Sign<'a> {
     let mut e = e;
     let mut chained = false;
     let (mut unsigned_way, mut wide_way, mut kept) = (true, true, true);
@@ -541,7 +1007,7 @@ fn sign_of(e: &Value, to: &str) -> Sign {
         }
         chained |= assignment;
         let children = clang::children(e);
-        let ty = unqualified(type_of(e));
+        let ty = unqualified(value_type(e));
         unsigned_way &= unsigned(&ty);
         wide_way &= wide(&ty);
         kept &= (wide(&ty) || narrow(&ty))
@@ -569,10 +1035,11 @@ fn sign_of(e: &Value, to: &str) -> Sign {
             _ => Sign::Unknown,
         };
     }
-    if unsigned_way && unsigned(type_of(e)) {
-        Sign::Unsigned
-    } else {
-        Sign::Unknown
+    match value_type(e) {
+        _ if !unsigned_way => Sign::Unknown,
+        "_Bool" => Sign::Truth,
+        ty if unsigned(ty) => stored(e).map_or(Sign::Unknown, Sign::Variable),
+        _ => Sign::Unknown,
     }
 }
 
@@ -617,6 +1084,105 @@ fn deref_base(lvalue: &Value) -> Option<&Value> {
         }
         _ => None,
     }
+}
+
+/// `e` follows a pointer: not an array used in place (`done[0]`), whose
+/// items are a part of it.
+fn follows(e: &Value) -> bool {
+    deref_base(e).is_some_and(|base| is_pointer(base) && cast_kind(base) != "ArrayToPointerDecay")
+}
+
+/// What the place `e` is a part of: the variable (`st` for `st.part.done`,
+/// `seen` for `seen[k]`) or what the last pointer on the way leads to
+/// (`p[i]` for `p[i].x`).
+fn base_of(mut e: &Value) -> &Value {
+    for _ in 0..MAX_EXPR_NODES {
+        if follows(e) || clang::kind(e) == "DeclRefExpr" {
+            break;
+        }
+        match deref_base(e).or(clang::children(e).first()) {
+            Some(inner) => e = inner,
+            None => break,
+        }
+    }
+    e
+}
+
+/// How far an expression reads what it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depth<'a> {
+    /// Its address only, which nothing changes (`tmp + 4` for an array,
+    /// `&st.done`).
+    Address,
+    /// Its value.
+    Value,
+    /// What a pointer in it leads to as well: the item by this variable, or
+    /// anything.
+    Beyond(Option<&'a str>),
+}
+
+/// The variables `e` reads, read itself to the `depth` asked for, each with
+/// the depth it is read to (a number leads nowhere), and whether `e`
+/// follows any pointer or calls a function, which may follow what it is
+/// handed. With `indexes`, those of the subscripts too, which only choose an
+/// item. None past [`MAX_EXPR_NODES`] nodes.
+fn names<'a>(
+    e: &'a Value,
+    depth: Depth<'a>,
+    indexes: bool,
+) -> Option<(Vec<(&'a str, Depth<'a>)>, bool)> {
+    let mut out = Vec::new();
+    let mut follow = false;
+    let mut stack = vec![(e, depth)];
+    let mut nodes = 0usize;
+    while let Some((n, depth)) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_EXPR_NODES {
+            return None;
+        }
+        let kind = clang::kind(n);
+        if kind == "DeclRefExpr" {
+            let depth = match depth {
+                Depth::Beyond(_) if number(type_of(n)) => Depth::Value,
+                depth => depth,
+            };
+            out.extend(
+                stored(n)
+                    .filter(|_| depth != Depth::Address)
+                    .map(|v| (v, depth)),
+            );
+            continue;
+        }
+        let there = follows(n) || matches!(kind, "CallExpr" | "AtomicExpr");
+        follow |= there;
+        let base = deref_base(n);
+        let address =
+            cast_kind(n) == "ArrayToPointerDecay" || (kind == "UnaryOperator" && opcode(n) == "&");
+        let inner = match depth {
+            // The address of an item is the pointer to it and the index.
+            Depth::Address if there => Depth::Value,
+            Depth::Address if base.is_some() => Depth::Address,
+            Depth::Address if matches!(kind, "ParenExpr" | "MemberExpr") => Depth::Address,
+            Depth::Address | Depth::Value if address => Depth::Address,
+            Depth::Address => Depth::Value,
+            Depth::Value if there => {
+                Depth::Beyond(subscript_parts(n).and_then(|(_, index)| exact_var(index)))
+            }
+            _ => depth,
+        };
+        for child in clang::children(n) {
+            let on_the_way = base.is_some_and(|base| std::ptr::eq(base, child));
+            if on_the_way && cast_kind(child) == "ArrayToPointerDecay" {
+                // An array used in place: no pointer to it is made.
+                stack.extend(clang::children(child).first().map(|array| (array, inner)));
+            } else if on_the_way || kind != "ArraySubscriptExpr" {
+                stack.push((child, inner));
+            } else if indexes {
+                stack.push((child, Depth::Value));
+            }
+        }
+    }
+    Some((out, follow))
 }
 
 /// `e` reads an item through a pointer somewhere (or is too large to
@@ -670,16 +1236,31 @@ fn stored(lhs: &Value) -> Option<&str> {
         .flatten()
 }
 
+/// A cast that keeps no number past what a type narrower than `int` holds:
+/// `(unsigned char)n` for a `size_t n` counts to 255 at most, whatever n
+/// is. One to `int` is taken for the number itself (`(int)n`).
+fn narrows(cast: &Value) -> bool {
+    let width = |e: &Value| match unqualified(value_type(e)).as_str() {
+        "_Bool" => 0,
+        "char" | "signed char" | "unsigned char" => 1,
+        "short" | "unsigned short" => 2,
+        _ => 4,
+    };
+    clang::children(cast)
+        .first()
+        .is_some_and(|from| width(cast) < width(from))
+}
+
 /// One variable as it is, through parentheses and casts (`n`,
-/// `(size_t)n`), not `n - 1`.
+/// `(size_t)n`), not `n - 1` nor a cast that cuts it short ([`narrows`]).
 fn exact_var(e: &Value) -> Option<&str> {
     let mut e = e;
     for _ in 0..MAX_EXPR_NODES {
-        if !matches!(
-            clang::kind(e),
-            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr"
-        ) {
-            break;
+        match clang::kind(e) {
+            "ParenExpr" => {}
+            "ImplicitCastExpr" | "CStyleCastExpr" if narrows(e) => return None,
+            "ImplicitCastExpr" | "CStyleCastExpr" => {}
+            _ => break,
         }
         e = clang::children(e).first()?;
     }
@@ -808,15 +1389,17 @@ fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
 /// What a statement (a `for` loop's start, the statement before a loop)
 /// does to `var` ([`Start`]), read up to [`MAX_EXPR_NODES`] nodes. It
 /// gives a start when every store to `var` is of a value that cannot be
-/// negative ([`sign_of`]), nothing else changes it there (`++`, `--`, a
+/// negative, or of a variable that is yet to be looked at ([`sign_of`]),
+/// nothing else changes it there (`++`, `--`, a
 /// compound assignment, `&`), and one store at least is at a place the
 /// statement always runs: reached from it through declarations,
 /// parentheses, casts, `,` and `=` only (`int i = 0`, `i = 0, k = 1`,
 /// `i = j = 0`). A store under `&&`, `||` or `?:` may not run and one
 /// inside `sizeof` never does (`flag && (i = 0)`): the index keeps what
 /// it had.
-fn start_in(stmt: &Value, var: &str) -> Start {
+fn start_in<'a>(stmt: &'a Value, var: &str) -> Start<'a> {
     let (mut given, mut touched, mut literal) = (false, false, true);
+    let mut from = Vec::new();
     // (node, every node from the statement down to it always runs its
     // parts)
     let mut stack = vec![(stmt, true)];
@@ -848,28 +1431,88 @@ fn start_in(stmt: &Value, var: &str) -> Start {
         if let Some(value) = value {
             match value.map_or(Sign::Unknown, |v| sign_of(v, type_of(n))) {
                 Sign::Literal => {}
-                Sign::Unsigned => literal = false,
+                Sign::Truth => literal = false,
+                Sign::Variable(v) => {
+                    literal = false;
+                    from.push(v);
+                }
                 Sign::Unknown => return Start::Unknown,
             }
             touched = true;
             given |= always;
         }
-        let always = always
-            && match clang::kind(n) {
-                "DeclStmt" | "VarDecl" | "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" => {
-                    true
-                }
-                "BinaryOperator" => matches!(opcode(n), "=" | ","),
-                _ => false,
-            };
+        let always = always && runs_its_parts(n);
         stack.extend(children.iter().map(|c| (c, always)));
     }
     match (given, touched) {
         (true, _) if literal => Start::Literal,
-        (true, _) => Start::Unsigned,
+        (true, _) => Start::Variables(from),
         (false, false) => Start::Untouched,
         (false, true) => Start::Unknown,
     }
+}
+
+/// Running `n` runs every part of it: a declaration, parentheses, a cast,
+/// `,` and `=`, not a choice (`&&`, `||`, `?:`) nor a `sizeof`.
+fn runs_its_parts(n: &Value) -> bool {
+    match clang::kind(n) {
+        "DeclStmt" | "VarDecl" | "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" => true,
+        "BinaryOperator" => matches!(opcode(n), "=" | ","),
+        _ => false,
+    }
+}
+
+/// A declaration that leaves `var` alone, whatever it declares: variables
+/// only (a label or a `case` on it lets a jump in), `var` neither one of
+/// them nor named in it, and nothing in it clang's tree may keep from
+/// view: a statement expression, which holds any statement, and code in a
+/// type ([`code_in_type`]). Read up to [`MAX_EXPR_NODES`] nodes.
+fn only_declares(stmt: &Value, var: &str) -> bool {
+    if clang::kind(stmt) != "DeclStmt" {
+        return false;
+    }
+    let mut stack: Vec<&Value> = clang::children(stmt).iter().collect();
+    if stack.iter().any(|d| clang::kind(d) != "VarDecl") {
+        return false;
+    }
+    let mut nodes = 0usize;
+    while let Some(n) = stack.pop() {
+        nodes += 1;
+        let id = match clang::kind(n) {
+            "StmtExpr" => return false,
+            "VarDecl" => n.get("id"),
+            "DeclRefExpr" => n.get("referencedDecl").and_then(|t| t.get("id")),
+            _ => None,
+        };
+        if nodes > MAX_EXPR_NODES
+            || id.and_then(Value::as_str) == Some(var)
+            || ["type", "argType"]
+                .iter()
+                .filter_map(|key| n.get(key))
+                .any(code_in_type)
+        {
+            return false;
+        }
+        stack.extend(clang::children(n));
+    }
+    true
+}
+
+/// A type (clang's `type` or `argType`) with an expression in it, which
+/// may store to anything and is no node of the tree: the size of an array
+/// that is no number (`int[((i = from) & 7) + 1]`), or a `typeof`.
+fn code_in_type(ty: &Value) -> bool {
+    ["qualType", "desugaredQualType"]
+        .iter()
+        .filter_map(|form| ty.get(form).and_then(Value::as_str))
+        .any(|text| {
+            text.contains("typeof")
+                || text.split('[').skip(1).any(|size| {
+                    size.split(']')
+                        .next()
+                        .is_none_or(|size| !size.bytes().all(|b| b.is_ascii_digit()))
+                })
+        })
 }
 
 /// The variable a loop condition counts down by one a turn until zero:
@@ -929,24 +1572,39 @@ fn scan_body<'a>(parts: &[&'a Value]) -> Option<Body<'a>> {
             "LabelStmt" => body.enters = true,
             "CaseStmt" | "DefaultStmt" if !in_switch => body.enters = true,
             "UnaryOperator" if matches!(opcode(n), "++" | "--" | "&") => {
-                if let Some(v) = children.first().and_then(stored) {
-                    body.changes.push((v, every, opcode(n) == "++"));
+                if let Some(place) = children.first() {
+                    let whole = stored(place).map(|v| (v, every, opcode(n) == "++"));
+                    body.changes.extend(whole);
+                    if opcode(n) != "&" {
+                        body.store(place);
+                    }
                 }
             }
-            "CompoundAssignOperator" => {
-                if let Some(v) = children.first().and_then(stored) {
-                    body.changes.push((v, every, false));
+            "CompoundAssignOperator" | "BinaryOperator"
+                if kind == "CompoundAssignOperator" || opcode(n) == "=" =>
+            {
+                if let Some(place) = children.first() {
+                    body.changes
+                        .extend(stored(place).map(|v| (v, every, false)));
+                    body.store(place);
                 }
             }
-            "BinaryOperator" if opcode(n) == "=" => {
-                if let Some(v) = children.first().and_then(stored) {
-                    body.changes.push((v, every, false));
+            // An atomic built-in (`atomic_store`) is no call to clang, and
+            // has no function before its arguments.
+            "CallExpr" | "AtomicExpr" => {
+                body.through = true;
+                for arg in children.iter().skip(usize::from(kind == "CallExpr")) {
+                    if may_store(type_of(arg)) {
+                        body.lead(arg, None);
+                    }
                 }
+            }
+            // `cleanup` calls a function at the end of the block, unshown.
+            "GCCAsmStmt" | "MSAsmStmt" | "CleanupAttr" => {
+                body.unread = true;
+                body.through = true;
             }
             _ => {}
-        }
-        if let Some(s) = subscript(n) {
-            body.subscripts.push(s);
         }
         let condition_first = matches!(
             kind,
@@ -985,6 +1643,7 @@ impl<'a> Uses<'a> {
     /// Reads one node of the body (every node, in any order).
     pub fn visit(&mut self, n: &'a Value) {
         let children = clang::children(n);
+        self.addresses(n, children);
         match clang::kind(n) {
             "VarDecl" => {
                 let local = !matches!(
@@ -1012,9 +1671,6 @@ impl<'a> Uses<'a> {
                     if opcode(n) == "--" && operand.is_some_and(is_pointer) {
                         self.backs.push(v);
                     }
-                    if opcode(n) == "&" {
-                        self.addressed.push((v, n));
-                    }
                     if opcode(n) != "++" {
                         self.lowered.push(v);
                     }
@@ -1037,13 +1693,21 @@ impl<'a> Uses<'a> {
                         self.backs.push(v);
                     }
                     // `i += n` for an `int i` and a `size_t n` may wrap
-                    // below zero; a literal, or an unsigned value added
-                    // to an unsigned variable, does not go below.
+                    // below zero, and `i += 200` for a `signed char i`
+                    // does; a literal added to an unsigned variable or
+                    // one of `int` or wider, or a truth value or an
+                    // unsigned variable added to an unsigned one, does
+                    // not go below (when what is added is no negative
+                    // made large: `raised`).
                     let to = children.first().map_or("", |lhs| type_of(bare(lhs)));
                     let up = opcode(n) == "+="
                         && match children.get(1).map_or(Sign::Unknown, |v| sign_of(v, to)) {
-                            Sign::Literal => true,
-                            Sign::Unsigned => unsigned(to),
+                            Sign::Literal => unsigned(to) || wide(to),
+                            Sign::Truth => unsigned(to),
+                            Sign::Variable(added) => {
+                                self.raised.push((v, added));
+                                unsigned(to)
+                            }
                             Sign::Unknown => false,
                         };
                     if !up {
@@ -1065,14 +1729,44 @@ impl<'a> Uses<'a> {
             }
             "WhileStmt" | "DoStmt" | "ForStmt" => self.loop_stmt(n, children),
             "CompoundStmt" => {
-                for pair in children.windows(2) {
-                    if matches!(clang::kind(&pair[1]), "WhileStmt" | "DoStmt" | "ForStmt") {
-                        self.before.push((&pair[1], &pair[0]));
+                for (k, child) in children.iter().enumerate().skip(1) {
+                    if matches!(clang::kind(child), "WhileStmt" | "DoStmt" | "ForStmt") {
+                        self.before.push((child, &children[..k]));
                     }
                 }
             }
             "CallExpr" => self.call(children),
             _ => {}
+        }
+    }
+
+    /// The addresses `n` takes ([`Uses::addressed`]): its operand's for `&`,
+    /// and an array's it uses as a pointer (`int *flag = done`, `strcpy(buf,
+    /// ..)`), unless it follows that right there (`done[0]`). And code in a
+    /// type it names.
+    fn addresses(&mut self, n: &'a Value, children: &'a [Value]) {
+        let mut taken = Vec::new();
+        if clang::kind(n) == "UnaryOperator" && opcode(n) == "&" {
+            taken.extend(children.first().map(|of| (of, n)));
+        }
+        if deref_base(n).is_none() {
+            let arrays = children
+                .iter()
+                .filter(|c| cast_kind(c) == "ArrayToPointerDecay")
+                .filter_map(|c| clang::children(c).first());
+            taken.extend(arrays.map(|of| (of, bare(of))));
+        }
+        for (of, at) in taken {
+            self.addressed.extend(stored(base_of(of)).map(|v| (v, at)));
+        }
+        if matches!(
+            clang::kind(n),
+            "VarDecl" | "TypedefDecl" | "CStyleCastExpr" | "UnaryExprOrTypeTraitExpr"
+        ) {
+            self.hidden |= ["type", "argType"]
+                .iter()
+                .filter_map(|key| n.get(key))
+                .any(code_in_type);
         }
     }
 
@@ -1094,8 +1788,7 @@ impl<'a> Uses<'a> {
             self.backs.push(id);
         }
         if !pointer {
-            self.starts
-                .push((id, sign_of(e, type_of(to)) != Sign::Unknown));
+            self.starts.push((id, sign_of(e, type_of(to))));
         }
         self.aliases.push((id, from, exact_var(e).is_some()));
     }
@@ -1133,18 +1826,25 @@ impl<'a> Uses<'a> {
     }
 
     /// A loop: its condition and its body (a `for` loop's step with it).
-    /// Nothing comes from a loop whose body may leave it early, skip the
-    /// rest of a turn, be entered by a jump past the loop's start (a label
-    /// in it, a `case` of a `switch` around the loop), or is too large to
-    /// read. A condition counting down
-    /// ([`count_down`]) gives a [`Step`]; one ending at a NUL
-    /// ([`nul_test`]), a string (when the item is at an index, one that
-    /// starts at zero or above: here in a `for` loop's own start, or as
-    /// [`Uses::started_before`] and [`Uses::starts_at_or_above`] find);
-    /// one comparison of an index with a
-    /// variable, testing no item, a bound of the items the body reaches
-    /// through that index when it steps the index by one `++` every turn
-    /// and changes it no other way.
+    /// Nothing comes from a loop whose body may leave it early, be entered
+    /// by a jump past the loop's start (a label in it, a `case` of a
+    /// `switch` around the loop), or is too large to read. A `continue`
+    /// skips the rest of a turn, which takes the evidence of a loop that
+    /// counts down (the pointer may step fewer times than the count) and
+    /// of a bound whose index the body steps. It takes nothing where it
+    /// cannot shorten what the loop reaches: a loop to a NUL steps by one
+    /// or not at all and still ends at the NUL only, and an index stepped
+    /// in a `for` loop's step still takes every value below the bound
+    /// (which of its items are read is for [`Bound::items`]).
+    ///
+    /// A condition counting down ([`count_down`]) gives a [`Step`]; one
+    /// ending at a NUL ([`nul_test`]), a string (when the item is at an
+    /// index, one that starts at zero or above: here in a `for` loop's own
+    /// start, or as [`Uses::started_before`] and
+    /// [`Uses::starts_at_or_above`] find); one comparison of an index with
+    /// a variable, testing no item, a [`Bound`] of the items the body
+    /// reaches through that index when it steps the index by one `++`
+    /// every turn and changes it no other way.
     fn loop_stmt(&mut self, n: &'a Value, children: &'a [Value]) {
         let kind = clang::kind(n);
         let (cond, parts): (Option<&'a Value>, Vec<&'a Value>) = match kind {
@@ -1156,26 +1856,39 @@ impl<'a> Uses<'a> {
             "ForStmt" => (None, Vec::new()),
             _ => (children.first(), children.last().into_iter().collect()),
         };
+        if let [start, _, test, _, inside] = children
+            && let Some((given, _)) = given_by(start).filter(|(given, _)| !given.is_empty())
+            && let Some(body) = scan_body(&[test, inside])
+            && !body.leaves
+            && !body.unread
+            && !body.changes.iter().any(|(v, _, _)| given.contains(v))
+            && !body.named.iter().any(|v| given.contains(v))
+        {
+            self.stepped.push(n);
+        }
         let Some(cond) = cond.filter(|c| !clang::kind(c).is_empty()) else {
             return;
         };
         let Some(body) = scan_body(&parts) else {
             return;
         };
-        if body.leaves || body.skips || body.enters {
+        if body.leaves || body.enters {
             return;
         }
         if let Some(count) = count_down(cond, kind == "DoStmt") {
-            self.steps.push(Step {
-                count,
-                changes: body.changes,
-            });
+            if !body.skips {
+                self.steps.push(Step {
+                    count,
+                    changes: body.changes,
+                });
+            }
             return;
         }
         if let Some((p, index)) = nul_test(cond) {
             // The item moves forward one at a time: what walks to it (the
-            // pointer, or the index) changes by one `++` every turn, in the
-            // condition (`*s++`) or the body, and no other way.
+            // pointer, or the index) changes by one `++` every turn (or, a
+            // `continue` before it, stays), in the condition (`*s++`) or
+            // the body, and no other way.
             let Some(tested) = scan_body(&[cond]) else {
                 return;
             };
@@ -1186,21 +1899,25 @@ impl<'a> Uses<'a> {
                 .filter(|(v, _, _)| p.contains(v) || index.is_some_and(|i| i.var == *v))
                 .collect();
             if matches!(walks.as_slice(), [(_, true, true)]) {
-                // An index the loop itself starts needs nothing more; one
-                // its start leaves alone may get its start right before
-                // the loop; any other is judged from the whole body.
+                // An index the loop itself starts at a literal needs
+                // nothing more; one its start leaves alone may get its
+                // start right before the loop; any other, and a variable
+                // it starts at, is judged from the whole body.
                 let walk = index.and_then(|i| {
                     let own = match children.first() {
                         Some(init) if kind == "ForStmt" => start_in(init, i.var),
                         _ => Start::Untouched,
                     };
                     match own {
-                        Start::Literal | Start::Unsigned => None,
-                        Start::Untouched => Some((i, Some(n))),
-                        Start::Unknown => Some((i, None)),
+                        Start::Literal => None,
+                        Start::Variables(from) => Some(Walk::From(from)),
+                        Start::Untouched => Some(Walk::Before(i, n)),
+                        Start::Unknown => Some(Walk::Anywhere(i)),
                     }
                 });
-                self.strings.push((p, walk));
+                let through = body.through || tested.through;
+                let alone = index.filter(|_| through).map(|i| i.var);
+                self.strings.push((p, walk, alone));
             }
             return;
         }
@@ -1220,19 +1937,41 @@ impl<'a> Uses<'a> {
             "!=" => vec![(lhs, rhs), (rhs, lhs)],
             _ => return,
         };
+        // What a `for` loop's step changes, which no `continue` of the
+        // body skips.
+        let step = match children.get(3) {
+            Some(step) if kind == "ForStmt" => scan_body(&[step]).filter(|s| !s.skips),
+            _ => None,
+        };
         for (index, bound) in pairs {
             let (Some(i), Some(limit)) = (exact_var(index), exact_var(bound)) else {
                 continue;
             };
+            let in_step = step
+                .as_ref()
+                .is_some_and(|s| s.changes.iter().any(|(v, _, _)| *v == i));
+            if body.skips && !in_step {
+                continue;
+            }
             let stepped: Vec<_> = body.changes.iter().filter(|(v, _, _)| *v == i).collect();
             if !matches!(stepped.as_slice(), [(_, true, true)]) {
                 continue;
             }
-            for (p, at) in &body.subscripts {
-                if *at == i {
-                    self.bounded.push((p.clone(), limit));
-                }
-            }
+            let here = |lead: &&Lead<'a>| lead.item.is_some_and(|(at, _)| at == i);
+            let (at_index, others): (Vec<_>, Vec<_>) = body.beyond.iter().partition(here);
+            self.bounds.push(Bound {
+                index: i,
+                limit,
+                // `parts` holds a `for` loop's step first; it runs last.
+                turn: parts.iter().rev().copied().collect(),
+                changed: body.named.clone(),
+                beyond: (!others.is_empty())
+                    .then(|| others.iter().flat_map(|lead| &lead.vars).copied().collect()),
+                items: at_index.iter().filter_map(|lead| lead.item?.1).collect(),
+                through: body.through,
+                unread: body.unread,
+                skips: body.skips,
+            });
         }
     }
 
@@ -1277,7 +2016,7 @@ impl<'a> Uses<'a> {
         if let Some((_, at)) = STRING_ARGS.iter().find(|(f, _)| *f == name) {
             for &i in *at {
                 if let Some(p) = args.get(i).and_then(|a| roots(a, library)) {
-                    self.strings.push((p, None));
+                    self.strings.push((p, None, None));
                 }
             }
             return;
@@ -1388,12 +2127,28 @@ impl<'a> Uses<'a> {
         };
         let above = self.starts_at_or_above(params);
         let before = self.started_before(params);
+        let reach = Reach {
+            open: self.open_to_stores().into_iter().collect(),
+            own: self
+                .declared
+                .iter()
+                .copied()
+                .chain(params.iter().map(|p| p.id))
+                .collect(),
+            hidden: self.hidden,
+        };
         let mut out = vec![ParamUse::default(); params.len()];
-        for (p, walk) in &self.strings {
-            if let Some((index, at)) = walk
-                && !at.is_some_and(|l| before(index, l))
-                && !above(index)
-            {
+        for (p, walk, alone) in &self.strings {
+            if alone.is_some_and(|i| reach.open.contains(i)) {
+                continue;
+            }
+            let from_the_pointer_on = match walk {
+                None => true,
+                Some(Walk::From(vars)) => vars.iter().all(|v| above(v, true)),
+                Some(Walk::Before(i, at)) => before(i, at) || above(i.var, i.unsigned),
+                Some(Walk::Anywhere(i)) => above(i.var, i.unsigned),
+            };
+            if !from_the_pointer_on {
                 continue;
             }
             for i in resolve(p) {
@@ -1424,8 +2179,21 @@ impl<'a> Uses<'a> {
                 counts_of.entry(i).or_default().push((c.as_slice(), unit));
             }
         }
+        let stepped: BTreeSet<*const Value> = self
+            .stepped
+            .iter()
+            .map(|n| std::ptr::from_ref::<Value>(n))
+            .collect();
+        let bounded: Vec<(Vec<&str>, &str)> = self
+            .bounds
+            .iter()
+            .flat_map(|b| {
+                let items = b.items(&reach, &stepped);
+                items.into_iter().map(|p| (p, b.limit))
+            })
+            .collect();
         let mut reached: BTreeSet<usize> = BTreeSet::new();
-        for (p, k) in self.ends.iter().chain(&self.bounded) {
+        for (p, k) in self.ends.iter().chain(&bounded) {
             for i in resolve(p) {
                 if params.get(i + 1).is_some_and(|n| !n.pointer) && reaches(k, i + 1, 0) {
                     reached.insert(i);
@@ -1511,52 +2279,72 @@ impl<'a> Uses<'a> {
         out
     }
 
-    /// Whether an index is at zero or above wherever the body may read
-    /// it, the order of statements not looked at: a local the body
+    /// Whether a variable (its id, and whether its type is unsigned) is at
+    /// zero or above wherever the body may read it, and no negative made
+    /// large, the order of statements not looked at: a local the body
     /// declares and stores to, or an unsigned parameter, every value
-    /// stored to it one that cannot be negative ([`sign_of`]), never
-    /// lowered and its address never taken ([`Uses::lowered`]). A signed
-    /// parameter, a global and a `static` local hold what the body does
-    /// not show. One pass over the stores; each answer is a lookup.
-    fn starts_at_or_above(&self, params: &[Param<'a>]) -> impl Fn(&Index<'a>) -> bool {
+    /// stored to it one that cannot be negative ([`sign_of`]) or a variable
+    /// of which the same holds, never lowered and its address never taken
+    /// ([`Uses::lowered`]). A signed parameter, a global and a `static`
+    /// local hold what the body does not show; an unsigned parameter is
+    /// taken for what its type says, as the caller made it. One pass over
+    /// the stores and one walk from the variables that may be negative to
+    /// those given their value; each answer is a lookup.
+    fn starts_at_or_above(&self, params: &[Param<'a>]) -> impl Fn(&str, bool) -> bool {
         let declared: BTreeSet<&str> = self.declared.iter().copied().collect();
-        let lowered: BTreeSet<&str> = self.lowered.iter().copied().collect();
         let parameters: BTreeSet<&str> = params.iter().map(|p| p.id).collect();
-        // Per variable: every value stored to it cannot be negative.
-        let mut stores: BTreeMap<&str, bool> = BTreeMap::new();
-        for (v, nonnegative) in &self.starts {
-            *stores.entry(v).or_insert(true) &= *nonnegative;
-        }
-        move |index: &Index<'a>| {
-            let stored = stores.get(index.var).copied();
-            let known = if parameters.contains(index.var) {
-                index.unsigned && stored != Some(false)
+        let stores: BTreeSet<&str> = self.starts.iter().map(|(v, _)| *v).collect();
+        let known = move |var: &str, unsigned: bool| {
+            if parameters.contains(var) {
+                unsigned
             } else {
-                declared.contains(index.var) && stored == Some(true)
-            };
-            known && !lowered.contains(index.var)
+                declared.contains(var) && stores.contains(var)
+            }
+        };
+        // Per unsigned variable: the variables its value is stored or
+        // added to.
+        let mut gives: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut queue: Vec<&str> = self.lowered.clone();
+        for (v, sign) in &self.starts {
+            match sign {
+                Sign::Literal | Sign::Truth => {}
+                Sign::Variable(from) => gives.entry(from).or_default().push(v),
+                Sign::Unknown => queue.push(v),
+            }
         }
+        for (v, added) in &self.raised {
+            gives.entry(added).or_default().push(v);
+        }
+        queue.extend(gives.keys().filter(|v| !known(v, true)));
+        let mut below: BTreeSet<&str> = BTreeSet::new();
+        while let Some(v) = queue.pop() {
+            if below.insert(v) {
+                queue.extend(gives.get(v).into_iter().flatten().copied());
+            }
+        }
+        move |var: &str, unsigned: bool| known(var, unsigned) && !below.contains(var)
     }
 
-    /// Whether the statement right before a loop starts its index at zero
-    /// or above, whatever the body does to the index elsewhere (`i--`
-    /// after the loop): the loop is a statement of a block, the one
-    /// before it in that block gives the index an integer literal
-    /// ([`Start::Literal`]), and the index is a parameter or a local the
+    /// Whether the statement before a loop starts its index at zero or
+    /// above, whatever the body does to the index elsewhere (`i--` after
+    /// the loop): the loop is a statement of a block, the one before it in
+    /// that block gives the index an integer literal ([`Start::Literal`]),
+    /// nothing but declarations that leave the index alone between the two
+    /// ([`only_declares`]), and the index is a parameter or a local the
     /// body declares, `int` or wider ([`wide`]), its address never taken
     /// but to be read ([`Uses::open_to_stores`]).
-    /// An unsigned value is no start here, though a `for` start and the
-    /// whole body ([`Uses::starts_at_or_above`]) take one: it may be a
-    /// negative made large (`base + from` for an `int from`, an unsigned
-    /// local, a function's result), and this rule brings back functions
-    /// those two leave out. Control comes to the
-    /// loop's start from that statement only: a label or a `case` on the
-    /// loop makes it no statement of the block, a jump into its body
-    /// gives no evidence at all ([`Uses::loop_stmt`]), and an outer loop
-    /// coming round passes the statement again. Between the two, and in
-    /// the loop beyond what its body shows, nothing changes a variable no
-    /// pointer reaches. One pass over the loops; each answer is a lookup
-    /// and one statement read.
+    /// An unsigned variable is no start here, though a `for` start and the
+    /// whole body ([`Uses::starts_at_or_above`]) take one: this rule
+    /// brings back functions those two leave out, and holds without a look
+    /// at what the variable was given. Control comes to the loop's start
+    /// from that statement only: a label or a `case` makes the loop, or
+    /// the declaration it is on, no such statement of the block, a jump
+    /// into the loop's body gives no evidence at all ([`Uses::loop_stmt`]),
+    /// and an outer loop coming round passes the statement again. Between the
+    /// two, and in the loop beyond what its body shows, nothing changes a
+    /// variable no pointer reaches. One pass over the loops; each answer
+    /// is a lookup and the declarations right before the loop, which no
+    /// other loop reads, with the one statement before them.
     fn started_before(&self, params: &[Param<'a>]) -> impl Fn(&Index<'a>, &'a Value) -> bool {
         let own: BTreeSet<&str> = self
             .declared
@@ -1565,7 +2353,7 @@ impl<'a> Uses<'a> {
             .chain(params.iter().map(|p| p.id))
             .collect();
         let addressed: BTreeSet<&str> = self.open_to_stores().into_iter().collect();
-        let before: BTreeMap<*const Value, &'a Value> = self
+        let before: BTreeMap<*const Value, &'a [Value]> = self
             .before
             .iter()
             .map(|(l, s)| (std::ptr::from_ref::<Value>(l), *s))
@@ -1576,6 +2364,7 @@ impl<'a> Uses<'a> {
                 && !addressed.contains(index.var)
                 && before
                     .get(&std::ptr::from_ref::<Value>(at))
+                    .and_then(|earlier| earlier.iter().rev().find(|s| !only_declares(s, index.var)))
                     .is_some_and(|s| start_in(s, index.var) == Start::Literal)
         }
     }

@@ -610,6 +610,112 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // A type parameter no field uses has a field of its own, which the
+    // constructors the rules write set.
+    let code = fs::read_to_string(dir.path().join("unused-params/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Event<T> {\n    pub name: String,\n    pub size: f64,\n    #[serde(skip)]\n    pub unused_params: std::marker::PhantomData<T>,\n}",
+        "            count: 0.0,\n            unused_params: std::marker::PhantomData,\n",
+        "pub struct Stack<T> {\n    pub items: Vec<T>,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("unused-params-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "            size: size.unwrap_or_else(|| 1),\n            unused_params: std::marker::PhantomData,\n",
+        "    pub unused_params: std::marker::PhantomData<(K, T)>,\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    // Issue #150: a type that names a refused one is refused with it, and a
+    // refused one leaves no unnamed struct behind.
+    let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
+    let code = holder("refused-holder/src/main_ts.rs");
+    assert!(code.contains("pub struct CardScore {"), "{code}");
+    for gone in ["struct Team", "struct Player", "struct Bad"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
+    let report = holder("refused-holder/rustport-report.json");
+    assert!(
+        report.contains("main.ts: Player: 필드 team: 필드 budget: bigint"),
+        "{report}"
+    );
+    let code = holder("refused-holder-py/src/main_py.rs");
+    assert!(code.contains("pub struct Card {"), "{code}");
+    for gone in ["struct Team", "struct Player"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
+    // A class of a `NamedTuple(...)` call has its fields and the
+    // constructor the rules write; one whose fields nothing types and one
+    // of a base nothing knows are left out.
+    let bases = fs::read_to_string(dir.path().join("tuple-bases/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Item {\n    pub name: String,\n    pub price: f64,\n    pub count: i64,\n}",
+        "    pub fn new(name: String, price: f64, count: i64) -> Self {",
+        "    pub fn cost(&self) -> f64 {",
+        "pub fn bill(items: &[Item]) -> f64 {",
+    ] {
+        assert!(bases.contains(expect), "{expect}\n{bases}");
+    }
+    for class in ["Point", "Other"] {
+        assert!(!bases.contains(&format!("pub struct {class}")), "{bases}");
+    }
+    // Classes that hold themselves (issues #154 and #161): the `Box`, and
+    // the bound where a type parameter is a key.
+    let nodes = fs::read_to_string(dir.path().join("python-nodes/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Node<T> {\n    pub data: T,\n    pub next: Option<Box<Node<T>>>,\n}",
+        "    pub top: Option<Node<T>>,",
+        "pub struct Link {\n    pub name: String,\n    pub next: Option<Box<Link>>,\n}",
+        "pub struct Scope<K: Eq + std::hash::Hash, V> {\n    pub values: IndexMap<K, V>,\n    pub outer: Option<Box<Scope<K, V>>>,\n}",
+    ] {
+        assert!(nodes.contains(expect), "{expect}\n{nodes}");
+    }
+    // Issue #161: Python's type variables are type parameters (hashed where
+    // the class uses one as a key, itself or through a class it holds), an
+    // `OrderedDict` is an `IndexMap`, and `float("-inf")` raises nothing.
+    let kinds = fs::read_to_string(dir.path().join("python-generics/src/kinds.rs")).unwrap();
+    let code = fs::read_to_string(dir.path().join("python-generics/src/main_py.rs")).unwrap();
+    for (file, expect) in [
+        (
+            &kinds,
+            "pub struct Pair<K, V> {\n    pub key: K,\n    pub value: V,\n}",
+        ),
+        (
+            &kinds,
+            "impl<K: Clone + PartialEq + std::fmt::Debug, V: Clone + PartialEq + std::fmt::Debug> Pair<K, V> {",
+        ),
+        (&kinds, "    pub fn swap(&self, value: &V) -> Pair<K, V> {"),
+        (&code, "use crate::kinds::{Pair, Total};"),
+        (&code, "    pub fn push(&mut self, item: &T) {"),
+        (&code, "    pub fn pop(&mut self) -> Option<T> {"),
+        (
+            &code,
+            "pub struct Cache<K: Eq + std::hash::Hash, V> {\n    pub capacity: i64,\n    pub data: IndexMap<K, V>,\n}",
+        ),
+        (
+            &code,
+            "impl<K: Clone + Eq + std::hash::Hash + std::fmt::Debug, V: Clone + PartialEq + std::fmt::Debug> Cache<K, V> {",
+        ),
+        (&code, "    pub fn get(&mut self, key: &K) -> Option<V> {"),
+        (
+            &code,
+            "pub struct Shelf<K: Eq + std::hash::Hash> {\n    pub cache: Cache<K, i64>,\n}",
+        ),
+        (&code, "impl Stats {\n\n    pub fn new() -> Self {"),
+        (
+            &code,
+            "pub fn oldest(order: &mut IndexMap<String, i64>) -> String {",
+        ),
+        (&code, "pub fn farthest() -> f64 {"),
+    ] {
+        assert!(file.contains(expect), "{expect}\n{file}");
+    }
+    // No type variable is left as a function that gives a value.
+    for name in ["k", "v", "n", "t"] {
+        let slot = format!("pub fn {name}(");
+        assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();
@@ -627,6 +733,73 @@ fn every_fixture_skeleton_passes_cargo_check() {
         code.contains("pub static STATS_STATE: std::cell::RefCell<Stats>"),
         "{code}"
     );
+    // Issue #160, C: an enum named by its typedef types what uses it, in
+    // both files; tables of string literals that are only read are
+    // constants, the changed ones stay the model's, each with a note.
+    let out = dir.path().join("c-tables");
+    let names = fs::read_to_string(out.join("src/names.rs")).unwrap();
+    let main = fs::read_to_string(out.join("src/main_c.rs")).unwrap();
+    for (code, expect) in [
+        (&names, "pub enum Level {\n    /// C `LOW`.\n    Low = 0,"),
+        (&names, "pub type Paint = Color;"),
+        (&names, "pub fn parse_level(mut text: &[u8]) -> Level {"),
+        (&names, "pub fn show_paint(mut p: Paint) {"),
+        (&main, "fn next(mut l: Level) -> Level {"),
+        // `option` and `vec` do not hide Rust's (PR #174 review).
+        (&main, "fn area(mut v: Vec2, mut o: Option2) -> i32 {"),
+        (
+            &main,
+            "pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32 {",
+        ),
+        (
+            &names,
+            "pub const LEVELS: &[&[u8]] = &[\n    b\"low\",\n    b\"mid\",\n    b\"high\",\n];",
+        ),
+        (&main, "LEVELS, "),
+        (
+            &main,
+            "pub const WORDS: &[Option<&[u8]>] = &[\n    Some(b\"alpha\"),\n    Some(b\"\\\"b\\\"\\n\"),\n    Some(b\"\\xed\\x95\\x9c\\xea\\xb8\\x80\"),\n    None,\n];",
+        ),
+        (
+            &main,
+            "pub const GRID: &[[u8; 4]] = &[\n    *b\"ab\\x00\\x00\",\n    *b\"wxyz\",\n    *b\"\\x00\\x00\\x00\\x00\",\n];",
+        ),
+        (&main, "pub const MARKS: &[[u8; 3]] = &["),
+        (&main, "pub const STEPS: &[&[u8]] = &["),
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("rustport-report.json")).unwrap()).unwrap();
+    let notes: Vec<&str> = report["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    let left = [
+        ("main.c: 전역 변수 SWAP의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 BUF의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 ORDER의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 AGAIN의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 MIXED의", "문자열 리터럴과 NULL로만"),
+        ("main.c: 전역 변수 CUT의", "문자열 안에 NUL이나"),
+        ("main.c: show의 시그니처를", "포인터의 포인터"),
+        (
+            "main.c: word의 시그니처를",
+            "포인터(const char *)를 돌려주는",
+        ),
+        ("names.c: 전역 변수 UNITS의", "바꿀 수 있는 포인터로"),
+    ];
+    for (start, why) in left {
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with(start) && n.contains(why)),
+            "{start} {why}\n{notes:#?}"
+        );
+    }
+    assert_eq!(report["signature_by_model"], left.len(), "{notes:#?}");
     // Changes through a project method called from two functions, one
     // level inside, through a function that changes its parameter, and
     // through other names (a `for ... of` variable, `forEach` and

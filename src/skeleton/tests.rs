@@ -93,6 +93,25 @@ fn skeleton() -> Skeleton {
     generate(&Program::from_json(PROGRAM).unwrap(), "demo")
 }
 
+/// `process.argv[1]` ends with the entry file's name (issue #190): the
+/// runtime says `main.ts` by itself, another name is set before any module
+/// runs.
+#[test]
+fn typescript_main_names_an_entry_file_that_is_not_main_ts() {
+    let main = |entry: Option<&str>| {
+        let mut program = Program::from_json(PROGRAM).unwrap();
+        program.entry = entry.map(str::to_string);
+        generate(&program, "demo").main_rs()
+    };
+    let plain = main(None);
+    assert!(!plain.contains("set_script"), "{plain}");
+    assert_eq!(main(Some("main.ts")), plain);
+    assert_eq!(main(Some("app/main.ts")), plain);
+    let named = main(Some("bin/todo.ts"));
+    let at = |text: &str| named.find(text).unwrap_or_else(|| panic!("{named}"));
+    assert!(at("    js::set_script(\"todo.ts\");\n") < at("main_ts::module_init();"));
+}
+
 /// The fixture above, written out with `todo!()` bodies, must compile:
 /// comparing text alone let a skeleton that hid Rust's `Result` pass.
 #[test]
@@ -478,6 +497,7 @@ fn python_fixture_skeletons_pass_cargo_check() {
         "followup",
         "opens",
         "records",
+        "sums",
     ] {
         let (passed, report) = cargo_check(&generate(&python_fixture(name), "demo"));
         assert!(passed, "{name}: {report}");
@@ -741,6 +761,315 @@ fn python_named_tuples_and_record_methods() {
     }
 }
 
+/// Issue #161: a type parameter a Python class uses as a key is hashed:
+/// itself (in a field or only in what a method gives back), through an
+/// alias, and through a class declared after it. A hint that puts a type
+/// without a hash there, or leaves the arguments out, is the model's.
+#[test]
+fn python_type_parameters_used_as_keys_are_hashed() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let of = |name: &str, args: Vec<serde_json::Value>| json!({"kind": "named", "name": name, "file": "main.py", "args": args});
+    let int = || json!({"kind": "int"});
+    let list = |element: serde_json::Value| json!({"kind": "array", "element": element});
+    let generic = |mut item: serde_json::Value, params: &[&str]| {
+        item["type_params"] = json!(params);
+        item
+    };
+    let class = |name: &str, line: usize, params: &[&str], field: serde_json::Value| {
+        let field = json!({"name": "held", "ty": field, "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null});
+        generic(ir_class(name, line, vec![field]), params)
+    };
+    let mut counts = class("Counts", 5, &["T"], list(param("T")));
+    let mut tally = ir_function("tally", 5, int());
+    tally.as_object_mut().unwrap().remove("item");
+    tally["returns"] = json!({"kind": "counter", "key": param("T"), "value": int()});
+    counts["methods"] =
+        json!([{"function": tally, "is_static": false, "private": false, "mutates_this": false}]);
+    let key = json!({"kind": "tuple", "elements": [param("X"), int()]});
+    let index = json!({"kind": "map", "key": key, "value": int()});
+    let string = || json!({"kind": "string"});
+    let float = || json!({"kind": "float"});
+    let mut items = vec![
+        class(
+            "Outer",
+            1,
+            &["V", "K"],
+            of("Inner", vec![param("K"), param("V")]),
+        ),
+        class("Inner", 2, &["A", "B"], of("Index", vec![param("A")])),
+        generic(ir_alias("Index", 3, index), &["X"]),
+        class("Plain", 4, &["T"], list(param("T"))),
+        counts,
+        ir_function("good", 6, of("Outer", vec![float(), string()])),
+        ir_function("unhashed", 7, of("Outer", vec![string(), float()])),
+        ir_function("listed", 8, of("Plain", vec![float()])),
+        ir_function("bare", 9, of("Plain", vec![])),
+    ];
+    // `B` of `Inner` is in none of its fields, which Rust refuses.
+    items[1]["fields"].as_array_mut().unwrap().push(json!({"name": "other", "ty": param("B"),
+        "optional": false, "readonly": false, "is_static": false, "private": false, "initializer": null}));
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = &s.render_alone().files["src/main_py.rs"];
+    let hashed = "Clone + Eq + std::hash::Hash + std::fmt::Debug";
+    let plain = "Clone + PartialEq + std::fmt::Debug";
+    for expect in [
+        "pub struct Outer<V, K: Eq + std::hash::Hash> {".to_string(),
+        "pub struct Inner<A: Eq + std::hash::Hash, B> {".to_string(),
+        "pub type Index<X> = IndexMap<(X, i64), i64>;".to_string(),
+        "pub struct Plain<T> {".to_string(),
+        "pub struct Counts<T: Eq + std::hash::Hash> {".to_string(),
+        format!("impl<V: {plain}, K: {hashed}> Outer<V, K> {{"),
+        format!("impl<T: {plain}> Plain<T> {{"),
+        format!("impl<T: {hashed}> Counts<T> {{"),
+        "pub fn tally(&self, a: i64) -> py::Counter<T, i64> {".to_string(),
+        "pub fn good(a: &Outer<f64, String>) {".to_string(),
+        "pub fn listed(a: &Plain<f64>) {".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    let reason = |id: &str| s.slot(id).unwrap().unmapped.clone().unwrap_or_default();
+    assert_eq!(
+        reason("main_py::unhashed"),
+        "매개변수 a: Outer의 키 K 자리에 온 f64"
+    );
+    assert_eq!(
+        reason("main_py::bare"),
+        "매개변수 a: 타입 인자를 다 적지 않은 제네릭 Plain[T]"
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    // TypeScript's `Map<K, V>` compares keys its own way: as before.
+    let map = json!({"kind": "map", "key": param("K"), "value": {"kind": "number"}});
+    let registry = class("Registry", 1, &["K"], map);
+    let s = generate(&ir_program("typescript", "main.ts", vec![registry]), "demo");
+    assert!(
+        s.notes.iter().any(|n| n.contains("키가 K인 Map/Record")),
+        "{:?}",
+        s.notes
+    );
+}
+
+/// A Python class of `params` with these fields, for the tests of PR #172's
+/// review.
+fn ir_generic_class(
+    name: &str,
+    line: usize,
+    params: &[&str],
+    fields: &[(&str, serde_json::Value)],
+) -> serde_json::Value {
+    let fields = fields.iter().map(|(name, ty)| {
+        serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null})
+    });
+    let mut class = ir_class(name, line, fields.collect());
+    class["type_params"] = serde_json::json!(params);
+    class
+}
+
+/// Review of PR #172: each level of `Cell[Cell[Cell[T]]]` was read twice,
+/// so 24 levels took four seconds and 50 would have taken years.
+#[test]
+fn type_arguments_fifty_deep_are_read_in_time() {
+    use serde_json::json;
+    let param = json!({"kind": "type_param", "name": "T"});
+    let of = |name: &str, arg: serde_json::Value| json!({"kind": "named", "name": name, "file": "main.py", "args": [arg]});
+    let mut held = of("Keys", param.clone());
+    for _ in 0..50 {
+        held = of("Cell", held);
+    }
+    let keys = json!({"kind": "set", "element": param});
+    let list = json!({"kind": "array", "element": param});
+    let items = vec![
+        ir_generic_class("Keys", 1, &["T"], &[("held", keys)]),
+        ir_generic_class("Cell", 2, &["T"], &[("held", list)]),
+        ir_generic_class("Holder", 3, &["T"], &[("held", held)]),
+    ];
+    let program = ir_program("python", "main.py", items);
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(declarations(&generate(&program, "demo"))));
+    let code = wait
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the types are read within a minute");
+    let held = format!("{}Keys<T>{}", "Cell<".repeat(50), ">".repeat(50));
+    // What `Keys` asks of its parameter reaches the outermost class.
+    for expect in [
+        format!("pub struct Holder<T: Eq + std::hash::Hash> {{\n    pub held: {held},\n}}"),
+        "pub struct Cell<T> {\n    pub held: Vec<T>,\n}".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+}
+
+/// Review of PR #172: a type parameter was written with its name as it is.
+/// `String` made every text field of the class the parameter, `T` hid the
+/// class `_T` (`T` in Rust), both without a word, and `type` did not build.
+#[test]
+fn a_type_parameter_hides_no_other_type() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let named = |name: &str| json!({"kind": "named", "name": name, "file": "main.py", "args": []});
+    let string = || json!({"kind": "string"});
+    let index = json!({"kind": "map", "key": param("type"), "value": param("Type")});
+    let mut keyed = ir_generic_class("Keyed", 4, &["type", "Type"], &[("held", index)]);
+    let mut get = ir_function("get", 4, param("type"));
+    get.as_object_mut().unwrap().remove("item");
+    get["returns"] = param("Type");
+    keyed["methods"] =
+        json!([{"function": get, "is_static": false, "private": false, "mutates_this": false}]);
+    let items = vec![
+        ir_generic_class("_T", 1, &[], &[("n", json!({"kind": "int"}))]),
+        ir_generic_class("Mix", 2, &["T"], &[("a", param("T")), ("b", named("_T"))]),
+        ir_generic_class(
+            "Tag",
+            3,
+            &["String"],
+            &[("held", param("String")), ("name", string())],
+        ),
+        keyed,
+        ir_generic_class("Plain", 5, &["K_co"], &[("held", param("K_co"))]),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = &s.render_alone().files["src/main_py.rs"];
+    for expect in [
+        "pub struct Mix<T2> {\n    pub a: T2,\n    pub b: T,\n}",
+        "pub struct Tag<String2> {\n    pub held: String2,\n    pub name: String,\n}",
+        "pub struct Keyed<Type2: Eq + std::hash::Hash, Type> {\n    pub held: IndexMap<Type2, Type>,\n}",
+        "> Keyed<Type2, Type> {",
+        "pub fn get(&self, a: &Type2) -> Type {",
+        "pub struct Plain<K_co> {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    // A type of the source with the parameter's name is hidden there too.
+    let number = || json!({"kind": "number"});
+    let mut client = ir_interface("Client", 2, vec![ir_field("o", param("Options"))]);
+    client["type_params"] = json!(["Options"]);
+    let options = ir_interface("Options", 1, vec![ir_field("n", number())]);
+    let program = ir_program("typescript", "a.ts", vec![options, client]);
+    let code = declarations(&generate(&program, "demo"));
+    assert!(
+        code.contains("pub struct Client<Options> {\n    pub o: Options,\n}"),
+        "{code}"
+    );
+}
+
+/// Review of PR #172: a generic type that holds itself gets its `Box` and,
+/// where its parameter is a key, the bound too, an alias made a struct as
+/// well; a parameter with another name in Rust is found by that one.
+#[test]
+fn a_generic_type_that_holds_itself_keeps_its_bounds() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let of = |name: &str, args: Vec<serde_json::Value>| json!({"kind": "named", "name": name, "file": "a.py", "args": args});
+    let or_none = |ty: serde_json::Value| json!({"kind": "union", "types": [ty, {"kind": "null"}]});
+    let dict = |key, value| json!({"kind": "map", "key": key, "value": value});
+    let scope = or_none(of("Scope", vec![param("K"), param("V")]));
+    let mut tree = ir_alias("Tree", 3, dict(param("K"), of("Tree", vec![param("K")])));
+    tree["type_params"] = json!(["K"]);
+    let items = vec![
+        ir_generic_class(
+            "Node",
+            1,
+            &["T"],
+            &[
+                ("data", param("T")),
+                ("next", or_none(of("Node", vec![param("T")]))),
+            ],
+        ),
+        ir_generic_class(
+            "Scope",
+            2,
+            &["K", "V"],
+            &[("values", dict(param("K"), param("V"))), ("outer", scope)],
+        ),
+        tree,
+        ir_generic_class("Link", 4, &["type"], &[("held", or_none(param("type")))]),
+        ir_generic_class(
+            "Chain",
+            5,
+            &[],
+            &[("link", of("Link", vec![of("Chain", vec![])]))],
+        ),
+    ];
+    let s = generate(&ir_program("python", "a.py", items), "demo");
+    let code = &s.modules[0].header;
+    for expected in [
+        "pub struct Node<T> {\n    pub data: T,\n    pub next: Option<Box<Node<T>>>,\n}",
+        "pub struct Scope<K: Eq + std::hash::Hash, V> {\n    pub values: IndexMap<K, V>,\n    pub outer: Option<Box<Scope<K, V>>>,\n}",
+        "pub struct Tree<K: Eq + std::hash::Hash>(pub IndexMap<K, Tree<K>>);",
+        "impl<K: Eq + std::hash::Hash> std::ops::Deref for Tree<K> {",
+        "pub struct Link<Type> {\n    pub held: Option<Type>,\n}",
+        "pub struct Chain {\n    pub link: Box<Link<Chain>>,\n}",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passes, log) = cargo_check(&s);
+    assert!(passes, "{log}");
+
+    // The same with parameters that have another name in Rust.
+    let mut deep = ir_alias(
+        "Deep",
+        2,
+        dict(param("type"), of("Deep", vec![param("type")])),
+    );
+    deep["type_params"] = json!(["type"]);
+    let next = or_none(of("Named", vec![param("String")]));
+    let fields = [
+        ("name", json!({"kind": "string"})),
+        ("value", param("String")),
+        ("next", next),
+    ];
+    let items = vec![ir_generic_class("Named", 1, &["String"], &fields), deep];
+    let s = generate(&ir_program("python", "a.py", items), "demo");
+    let code = &s.modules[0].header;
+    for expected in [
+        "pub struct Named<String2> {\n    pub name: String,\n    pub value: String2,\n    pub next: Option<Box<Named<String2>>>,\n}",
+        "pub struct Deep<Type: Eq + std::hash::Hash>(pub IndexMap<Type, Deep<Type>>);",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passes, log) = cargo_check(&s);
+    assert!(passes, "{log}");
+}
+
+/// Review of PR #172: the reason of a hint without type arguments named all
+/// parameters of the class at every such hint, so a source of 182 KB gave
+/// a report of 108 MB.
+#[test]
+fn a_reason_names_the_first_type_parameters() {
+    use serde_json::json;
+    let long = "L".repeat(41);
+    let params: Vec<String> = (0..4000).map(|i| format!("T{i}")).collect();
+    let many: Vec<&str> = params.iter().map(String::as_str).collect();
+    let held = |name: &str| [("held", json!({"kind": "type_param", "name": name}))];
+    let bare = |name: &str| json!({"kind": "named", "name": name, "file": "main.py", "args": []});
+    let items = vec![
+        ir_generic_class("Many", 1, &many, &held("T0")),
+        ir_generic_class("Three", 2, &["A", "B", &long], &held("A")),
+        ir_function("many", 3, bare("Many")),
+        ir_function("three", 4, bare("Three")),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let reason = |id: &str| s.slot(id).unwrap().unmapped.clone().unwrap_or_default();
+    assert_eq!(
+        reason("main_py::many"),
+        "매개변수 a: 타입 인자를 다 적지 않은 제네릭 Many[T0, T1, T2 외 3997개]"
+    );
+    assert_eq!(
+        reason("main_py::three"),
+        format!(
+            "매개변수 a: 타입 인자를 다 적지 않은 제네릭 Three[A, B, {}...]",
+            "L".repeat(40)
+        )
+    );
+}
+
 #[test]
 fn python_main_runs_loaded_modules_then_the_main_guard() {
     let s = generate(&python_fixture("flow"), "demo");
@@ -757,6 +1086,33 @@ fn python_main_runs_loaded_modules_then_the_main_guard() {
         s.slot("main_py::main_guard").unwrap().kind,
         SlotKind::EntryPoint
     );
+}
+
+/// `main` tells the runtime's `sum` which Python the original ran with
+/// (issue #188): only for a program that may add floats, only below 3.14,
+/// and the version that ran the cases before the frontend's own.
+#[test]
+fn python_main_names_the_version_a_float_sum_depends_on() {
+    let main = |fixture: &str, frontend: &str, ran: Option<&str>| {
+        let mut program = python_fixture(fixture);
+        program.frontend = frontend.into();
+        program.python = ran.map(str::to_string);
+        generate(&program, "demo").main_rs()
+    };
+    let text = main("sums", "python 3.13.15", None);
+    let call = text.find("    py::set_python_minor(13);\n").expect(&text);
+    assert!(call < text.find("ledger::main_guard();").unwrap(), "{text}");
+    assert!(
+        main("sums", "python 3.14.9", Some("3.12.3")).contains("    py::set_python_minor(12);\n")
+    );
+    for (fixture, frontend, ran) in [
+        ("sums", "python 3.14.0", None),
+        ("sums", "python 3.12.3", Some("3.14.9")),
+        ("commands", "python 3.12.3", None),
+    ] {
+        let text = main(fixture, frontend, ran);
+        assert!(!text.contains("set_python_minor"), "{fixture}: {text}");
+    }
 }
 
 #[test]
@@ -776,6 +1132,11 @@ fn python_rule_helpers() {
     assert_eq!(
         rule_initializer_py(&counter, Some("field(default_factory=Counter)")).as_deref(),
         Some("py::Counter::new()")
+    );
+    let map = types::RTy::Map(Box::new(types::RTy::Str), Box::new(types::RTy::I64));
+    assert_eq!(
+        rule_initializer_py(&map, Some("field(default_factory=OrderedDict)")).as_deref(),
+        Some("IndexMap::new()")
     );
     assert_eq!(
         rule_initializer_py(&types::RTy::I64, Some("1_000")).as_deref(),
@@ -1054,7 +1415,7 @@ fn c_names_stay_on_their_line() {
             "/// C `LIMIT@`.",
             "/// `total@`, which functions change.",
         ],
-        4,
+        6,
     );
 }
 
@@ -2316,222 +2677,417 @@ fn unnamed_types_that_come_back_to_a_declared_type_are_written_once() {
     );
 }
 
-/// Review of PR #122: where the rules before it ended on an unnamed type
-/// that holds itself. They went around such a type until the stack ran
-/// out, unless a round stopped on something else, and one thing stops a
-/// later round that did not stop the first: a struct written earlier
-/// under the name a field of the type gets, while a declaration that the
-/// struct holds was still being read, and that declaration refused
-/// since. Here the refused declaration wrote the struct itself (another
-/// declaration that names it can have, too). `TChildren` is refused for
-/// its `bigint` field after its field `itemQ` was written out as the
-/// struct `TChildrenItemQ`, which stays in the header and is found by
-/// its name from then on. `T` holds itself through the unnamed element of
-/// `children`, `TChildrenItem`, whose field `q` gets that very name. The
-/// earlier rules took the struct left behind for `q`, went into the
-/// element again and read `q` anew under a longer name, where
-/// `TChildren`, refused by then, stopped them. Now the element is
-/// refused the first time it meets itself.
-///
-/// `T` is refused either way. What differs is pinned here, each with
-/// what the earlier rules wrote (main a922264; the first fix of the
-/// issue wrote the same): the reason in `T`'s note; what the further
-/// round wrote before it stopped; the names it took; and, with a second
-/// struct of `TChildren`'s under the right name, whether a later
-/// declaration is refused, which takes that struct by its name on one
-/// side only.
-///
-/// What the rules give now is what they give when the way back is cut:
-/// the type stops where it meets itself as it stops at a field the rules
-/// cannot move, and what it wrote and named until then stays. Every
-/// program here is run a second time with `T`'s own part of the
-/// intersection written out and `bigint` where the type meets itself
-/// again. In these programs that is the whole type of the field that
-/// leads back; [`the_way_back_is_cut_where_a_type_meets_itself_again`]
-/// has a field that holds more.
+/// Issue #150: what a refused declaration wrote before the field the rules
+/// cannot move (the structs of its unnamed types, their names) is taken
+/// back. `BadQ` stayed in the header with nothing that uses it; the names
+/// moved a later type to `..2`; and a later declaration whose unnamed type
+/// got the name took the struct, so of two declarations with one and the
+/// same field one was written, over a `Bad` that is nowhere.
 #[test]
-fn a_type_that_holds_itself_stops_before_a_struct_left_behind_carries_it_on() {
+fn a_refused_declaration_takes_back_what_it_wrote() {
     let number = || serde_json::json!({"kind": "number"});
     let bigint = || serde_json::json!({"kind": "bigint"});
-    let named = |name: &str| ir_named("a.ts", name);
-    // `{ k: TChildren }`: written out while `TChildren` is being
-    // declared, refused once `TChildren` is.
-    let holds_refused = || ir_object(vec![ir_field("k", named("TChildren"))]);
-    // `interface TChildren { <each field>: { k: TChildren }; b: bigint }`
-    let refused = |fields: &[&str]| {
-        let mut all: Vec<serde_json::Value> = fields
-            .iter()
-            .map(|name| ir_field(name, holds_refused()))
-            .collect();
-        all.push(ir_field("b", bigint()));
-        ir_interface("TChildren", 1, all)
+    let object = |name: &str, ty: serde_json::Value| ir_object(vec![ir_field(name, ty)]);
+    let bad = |name: &str, first: serde_json::Value| {
+        ir_interface(
+            "Bad",
+            1,
+            vec![ir_field(name, first), ir_field("b", bigint())],
+        )
     };
-    // `interface T { children: (<object> & <back>)[] }`
-    let children_of = |object: serde_json::Value, back: serde_json::Value| {
-        let element = serde_json::json!({"kind": "intersection", "types": [object, back]});
-        let children = serde_json::json!({"kind": "array", "element": element});
-        ir_interface("T", 2, vec![ir_field("children", children)])
+    let run = |items: Vec<serde_json::Value>| {
+        let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+        (s.notes.join("\n"), declarations(&s))
     };
-    // `interface TChildrenItemChildren { item: <type> }`, declared last.
-    let later = |ty: serde_json::Value| {
-        ir_interface("TChildrenItemChildren", 3, vec![ir_field("item", ty)])
-    };
-    let q = || ir_object(vec![ir_field("q", holds_refused())]);
+    let bad_note = "a.ts: Bad: 필드 b: bigint";
     let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
-    let object = |name: &str, field: &str, ty: &str| {
-        format!("{derive}\npub struct {name} {{\n    pub {field}: {ty},\n}}")
-    };
-    let holds_itself =
-        "a.ts: T: 필드 children: 필드 children: 자기 자신을 담는 이름 없는 객체 타입 TChildrenItem";
-    let cut = "a.ts: T: 필드 children: 필드 children: bigint";
-    let refused_note = "a.ts: TChildren: 필드 b: bigint";
-    let later_note = "a.ts: TChildrenItemChildren: 필드 item: 필드 q: 필드 k: 필드 b: bigint";
 
-    // `TChildren` with `fields`, `T` with `object`, then `after`: the
-    // notes after `T`'s and the declarations, which are the same with
-    // `T` holding itself and with its way back cut.
-    let check = |fields: &[&str],
-                 object: serde_json::Value,
-                 after: Option<serde_json::Value>,
-                 notes: &[&str],
-                 declared: &str| {
-        let back = ir_object(vec![ir_field("children", bigint())]);
-        for (holder, reason) in [
-            (children_of(object.clone(), named("T")), holds_itself),
-            (children_of(object.clone(), back), cut),
-        ] {
-            let mut items = vec![refused(fields), holder];
-            items.extend(after.clone());
-            let s = generate(&ir_program("typescript", "a.ts", items), "demo");
-            let mut expected = vec![reason];
-            expected.extend(notes);
-            assert_eq!(s.notes, expected);
-            assert_eq!(declarations(&s), declared, "{reason}");
-        }
-    };
+    // Nothing is left, of an object, a tagged union or a type inside one.
+    let union = serde_json::json!({"kind": "union", "types": [
+        ir_object(vec![ir_field("kind", ir_literal("a")), ir_field("x", number())]),
+        ir_object(vec![ir_field("kind", ir_literal("b"))]),
+    ]});
+    for first in [
+        object("k", number()),
+        object("k", object("z", number())),
+        object("k", ir_named("a.ts", "Bad")),
+        union,
+    ] {
+        assert_eq!(run(vec![bad("q", first)]), (bad_note.into(), "".into()));
+    }
 
-    // The reason. Earlier: "a.ts: T: 필드 children: 필드 children: 필드 q:
-    // 필드 k: 필드 b: bigint", the reason of `TChildren`, met on the
-    // further round.
-    check(
-        &["itemQ"],
-        q(),
-        None,
-        &[refused_note],
-        &object("TChildrenItemQ", "k", "TChildren"),
+    // The name is free again.
+    let later = ir_interface("BadGood", 2, vec![ir_field("q", object("w", number()))]);
+    let written = format!(
+        "{derive}\npub struct BadGoodQ {{\n    pub w: f64,\n}}\n\n{derive}\npub struct BadGood {{\n    pub q: BadGoodQ,\n}}"
     );
+    for items in [
+        vec![bad("goodQ", object("k", number())), later.clone()],
+        vec![later.clone(), bad("goodQ", object("k", number()))],
+        vec![later],
+    ] {
+        assert_eq!(run(items).1, written);
+    }
 
-    // What the further round wrote. `p` is read before `q`, and the
-    // earlier rules left a third struct with the field of `p`,
-    // `TChildrenItemChildrenItemP`.
-    let p = ir_object(vec![ir_field("z", number())]);
-    let p_and_q = ir_object(vec![ir_field("p", p), ir_field("q", holds_refused())]);
-    let declared = [
-        object("TChildrenItemQ", "k", "TChildren"),
-        object("TChildrenItemP", "z", "f64"),
-    ];
-    check(
-        &["itemQ"],
-        p_and_q,
-        None,
-        &[refused_note],
-        &declared.join("\n\n"),
-    );
-
-    // The names it took. The element of the further round was
-    // `TChildrenItemChildrenItem`, so the earlier rules called the
-    // unnamed type of the later declaration `TChildrenItemChildrenItem2`.
-    let w = ir_object(vec![ir_field("w", number())]);
-    let declared = [
-        object("TChildrenItemQ", "k", "TChildren"),
-        object("TChildrenItemChildrenItem", "w", "f64"),
-        object("TChildrenItemChildren", "item", "TChildrenItemChildrenItem"),
-    ];
-    check(
-        &["itemQ"],
-        q(),
-        Some(later(w)),
-        &[refused_note],
-        &declared.join("\n\n"),
-    );
-
-    // Whether a later declaration is refused. Its field `item` is `{ q:
-    // { k: TChildren } }`, and `q` is written only from a struct that
-    // `TChildren` left under the name `q` gets there. `TChildren` left
-    // `TChildrenItemChildrenItemQ`: the later declaration is written,
-    // and so it is without `T` in the program. The earlier rules refused
-    // it with `T` (the reason of `later_note`): to them the unnamed type
-    // was `TChildrenItemChildrenItem2`, and nothing was left for its `q`.
-    let fields = ["itemQ", "itemChildrenItemQ"];
-    let written = [
-        object("TChildrenItemQ", "k", "TChildren"),
-        object("TChildrenItemChildrenItemQ", "k", "TChildren"),
-        object(
-            "TChildrenItemChildrenItem",
-            "q",
-            "TChildrenItemChildrenItemQ",
-        ),
-        object("TChildrenItemChildren", "item", "TChildrenItemChildrenItem"),
-    ]
-    .join("\n\n");
-    check(&fields, q(), Some(later(q())), &[refused_note], &written);
-    let without = ir_program("typescript", "a.ts", vec![refused(&fields), later(q())]);
-    let s = generate(&without, "demo");
-    assert_eq!(s.notes, [refused_note]);
-    assert_eq!(declarations(&s), written);
-
-    // The other way round. `TChildren` left `TChildrenItemChildrenItem2Q`
-    // instead: the later declaration is refused, and so it is without
-    // `T`. The earlier rules wrote it with `T`, as `pub item:
-    // TChildrenItemChildrenItem2`.
-    let fields = ["itemQ", "itemChildrenItem2Q"];
-    let left = [
-        object("TChildrenItemQ", "k", "TChildren"),
-        object("TChildrenItemChildrenItem2Q", "k", "TChildren"),
-    ]
-    .join("\n\n");
-    check(
-        &fields,
-        q(),
-        Some(later(q())),
-        &[refused_note, later_note],
-        &left,
-    );
-    let without = ir_program("typescript", "a.ts", vec![refused(&fields), later(q())]);
-    let s = generate(&without, "demo");
-    assert_eq!(s.notes, [refused_note, later_note]);
-    assert_eq!(declarations(&s), left);
+    // One type, one judgment, whatever name its place gives it.
+    let holds_bad = || vec![ir_field("q", object("k", ir_named("a.ts", "Bad")))];
+    let good = || ir_interface("BadGood", 2, holds_bad());
+    let other = || ir_interface("Other", 3, holds_bad());
+    let first = || bad("goodQ", object("k", ir_named("a.ts", "Bad")));
+    let reason = "필드 q: 필드 k: 필드 b: bigint";
+    let notes = format!("{bad_note}\na.ts: BadGood: {reason}\na.ts: Other: {reason}");
+    for items in [
+        vec![first(), good(), other()],
+        vec![other(), good(), first()],
+    ] {
+        assert_eq!(run(items), (notes.clone(), String::new()));
+    }
 }
 
-/// Review of PR #122: what the rules say of a later declaration with a
-/// type that holds itself in the program is not always what they say
-/// without it. Before the unnamed element of `Ab`'s field, `AbCdEfItem`,
-/// meets itself, it has written the struct of its field `p`,
-/// `AbCdEfItemP`. That struct and its name stay when `Ab` is refused, as
-/// what a refused declaration wrote always has (before the issue too).
-/// The unnamed type of `AbCd`'s first field gets the same name, so it is
-/// `AbCdEfItemP2`, and its field `q` takes, by name, the struct that the
-/// refused `AbCdEf` left as `AbCdEfItemP2Q`: `AbCd` is written with `Ab`
-/// in the program and refused without it.
-///
-/// The earlier rules refused `AbCd` with `Ab` as well, for its second
-/// field: a further round of theirs had taken the name
-/// `AbCdEfItemCdEfItem`. And again the rules give what they give with
-/// the way back cut.
+/// Issue #150: a declaration that names another one still being read was
+/// written, and stayed when that one was refused: `struct Player { team:
+/// Option<Team> }` without a `Team` (E0425). It is refused with the way to
+/// the cause, and so is what names it, in a function type too. What names
+/// none of them is written.
 #[test]
-fn a_type_that_holds_itself_leaves_what_it_wrote_before_it_met_itself() {
+fn what_names_a_refused_declaration_is_refused_with_the_way_to_it() {
+    let number = || serde_json::json!({"kind": "number"});
+    let named = |name: &str| ir_named("a.ts", name);
+    let array = |of: serde_json::Value| serde_json::json!({"kind": "array", "element": of});
+    let or_null = |of: serde_json::Value| serde_json::json!({"kind": "union", "types": [of, {"kind": "null"}]});
+    let team = || {
+        let fields = vec![
+            ir_field("players", array(named("Player"))),
+            ir_field("extra", serde_json::json!({"kind": "bigint"})),
+        ];
+        ir_interface("Team", 1, fields)
+    };
+    let hook = serde_json::json!({"kind": "function", "params": [{"name": "p", "ty": named("Player"),
+        "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+        "returns": {"kind": "void"}});
+    let rest = || {
+        vec![
+            ir_interface(
+                "Player",
+                2,
+                vec![
+                    ir_field("club", ir_object(vec![ir_field("hooks", named("Hooks"))])),
+                    ir_field("team", or_null(named("Team"))),
+                ],
+            ),
+            ir_interface("Hooks", 3, vec![ir_field("on", hook.clone())]),
+            ir_alias("Players", 4, array(named("Player"))),
+            ir_interface("Lone", 5, vec![ir_field("n", number())]),
+            ir_interface("T", 6, vec![ir_field("n", number())]),
+        ]
+    };
+    let written = |s: &Skeleton| {
+        let header = &s.modules[0].header;
+        let lines = header.lines().filter(|l| l.starts_with("pub "));
+        lines.map(str::to_string).collect::<Vec<_>>()
+    };
+    let mut items = vec![team()];
+    items.extend(rest());
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: Hooks: 필드 on: 필드 team: 필드 extra: bigint",
+            "a.ts: Player: 필드 team: 필드 extra: bigint",
+            "a.ts: Players: 타입 Players: 필드 team: 필드 extra: bigint",
+            "a.ts: Team: 필드 extra: bigint",
+        ]
+    );
+    assert_eq!(written(&s), ["pub struct Lone {", "pub struct T {"]);
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    // Without the field that refuses `Team` every one is written.
+    let players = vec![ir_field("players", array(named("Player")))];
+    let mut items = vec![ir_interface("Team", 1, players)];
+    items.extend(rest());
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert_eq!(written(&s).len(), 7, "{:?}", written(&s));
+
+    // A type parameter is no declared type of its name: `Box<T>` stays.
+    let mut generic = ir_interface(
+        "Pair",
+        1,
+        vec![ir_field(
+            "a",
+            serde_json::json!({"kind": "type_param", "name": "T"}),
+        )],
+    );
+    generic["type_params"] = serde_json::json!(["T"]);
+    let refused = ir_interface(
+        "T",
+        2,
+        vec![ir_field("b", serde_json::json!({"kind": "bigint"}))],
+    );
+    let s = generate(
+        &ir_program("typescript", "a.ts", vec![generic, refused]),
+        "demo",
+    );
+    assert_eq!(s.notes, ["a.ts: T: 필드 b: bigint"]);
+    assert_eq!(written(&s), ["pub struct Pair<T> {"]);
+}
+
+/// A struct with a type parameter no field uses did not build (E0392), nor
+/// did an alias (E0091). A struct gets a `PhantomData` field that is not in
+/// the JSON, for the parameters rustc misses: one handed to another type
+/// counts when that type uses its own. An enum and an alias are refused,
+/// with what names them, but not for a parameter they hand to a struct,
+/// which uses it by now. A type that uses its parameters is as it was.
+#[test]
+fn a_type_parameter_no_field_uses_gets_a_field_or_the_reason() {
+    let param = |name: &str| serde_json::json!({"kind": "type_param", "name": name});
+    let string = || serde_json::json!({"kind": "string"});
+    let of = |name: &str, args: &[&str]| {
+        let args: Vec<serde_json::Value> = args.iter().map(|a| param(a)).collect();
+        serde_json::json!({"kind": "named", "name": name, "file": "a.ts", "args": args})
+    };
+    let or_null = |of: serde_json::Value| serde_json::json!({"kind": "union", "types": [of, {"kind": "null"}]});
+    let array = |of: serde_json::Value| serde_json::json!({"kind": "array", "element": of});
+    let with = |params: &[&str], mut item: serde_json::Value| {
+        item["type_params"] = serde_json::json!(params);
+        item
+    };
+    let call = serde_json::json!({"kind": "function", "params": [{"name": "x", "ty": param("T"),
+        "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+        "returns": {"kind": "void"}});
+    let outcome = serde_json::json!({"kind": "union", "types": [
+        ir_object(vec![ir_field("kind", ir_literal("ok")), ir_field("value", param("T"))]),
+        ir_object(vec![ir_field("kind", ir_literal("bad")), ir_field("text", string())]),
+    ]});
+    let interface = |name: &str, line: usize, params: &[&str], fields| {
+        with(params, ir_interface(name, line, fields))
+    };
+    let items = vec![
+        interface("Event", 1, &["T"], vec![ir_field("name", string())]),
+        interface(
+            "Pair",
+            2,
+            &["K", "T", "U"],
+            vec![ir_field("v", array(param("T")))],
+        ),
+        interface(
+            "Chain",
+            3,
+            &["T"],
+            vec![ir_field("next", or_null(of("Chain", &["T"])))],
+        ),
+        interface(
+            "A",
+            4,
+            &["T"],
+            vec![ir_field("b", or_null(of("B", &["T"])))],
+        ),
+        interface(
+            "B",
+            5,
+            &["T"],
+            vec![ir_field("a", or_null(of("A", &["T"])))],
+        ),
+        interface("Taken", 6, &["T"], vec![ir_field("unusedParams", string())]),
+        interface("Hook", 7, &["T"], vec![ir_field("on", call)]),
+        interface(
+            "Holds",
+            8,
+            &["T"],
+            vec![ir_field("hook", of("Hook", &["T"]))],
+        ),
+        with(&["T", "E"], ir_alias("Outcome", 9, outcome)),
+        with(&["T"], ir_alias("Id", 10, string())),
+        ir_interface(
+            "User",
+            11,
+            vec![ir_field(
+                "id",
+                serde_json::json!({"kind": "named",
+            "name": "Id", "file": "a.ts", "args": [{"kind": "string"}]}),
+            )],
+        ),
+        with(&["T"], ir_alias("Again", 12, array(of("Event", &["T"])))),
+        with(
+            &["T", "U"],
+            ir_alias("Far", 13, or_null(of("Again", &["U"]))),
+        ),
+        with(&["T"], ir_alias("Way", 14, of("Id", &["T"]))),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert_eq!(
+        s.notes[..5],
+        [
+            "a.ts: Far: 쓰지 않는 타입 매개변수 T",
+            "a.ts: Id: 쓰지 않는 타입 매개변수 T",
+            "a.ts: Outcome: 쓰지 않는 타입 매개변수 E",
+            "a.ts: User: 필드 id: 쓰지 않는 타입 매개변수 T",
+            "a.ts: Way: 쓰지 않는 타입 매개변수 T",
+        ]
+    );
+    let header = &s.modules[0].header;
+    assert!(
+        header.contains("pub type Again<T> = Vec<Event<T>>;"),
+        "{header}"
+    );
+    let block = |name: &str| {
+        let from = header.find(&format!("pub struct {name}<")).unwrap();
+        let to = header[from..].find("\n}").unwrap();
+        header[from..from + to].to_string()
+    };
+    for (name, field) in [
+        ("Event", "unused_params: std::marker::PhantomData<T>"),
+        ("Pair", "unused_params: std::marker::PhantomData<(K, U)>"),
+        ("Chain", "unused_params: std::marker::PhantomData<T>"),
+        ("A", "unused_params: std::marker::PhantomData<T>"),
+        ("B", "unused_params: std::marker::PhantomData<T>"),
+        ("Taken", "unused_params2: std::marker::PhantomData<T>"),
+    ] {
+        let last = format!("    #[serde(skip)]\n    pub {field},");
+        assert!(block(name).ends_with(&last), "{name}: {}", block(name));
+    }
+    for name in ["Hook", "Holds"] {
+        assert!(!block(name).contains("PhantomData"), "{}", block(name));
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// A refused declaration makes the rules declare all others again (issue
+/// #150), and the names of type parameters are still taken then: the
+/// unnamed type of `q` is not another `AbQ`.
+#[test]
+fn a_type_parameter_keeps_its_name_when_declarations_start_over() {
+    let inner = || ir_object(vec![ir_field("k", ir_kind("number"))]);
+    let param = serde_json::json!({"kind": "type_param", "name": "AbQ"});
+    let bad = vec![
+        ir_field("q", inner()),
+        ir_field("b", serde_json::json!({"kind": "other", "text": "bigint"})),
+    ];
+    let items = vec![
+        ir_interface("Bad", 1, bad),
+        ir_generic(
+            ir_interface("Ab", 2, vec![ir_field("q", inner()), ir_field("v", param)]),
+            &["AbQ"],
+        ),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    assert!(!header.contains("BadQ"), "{header}");
+    assert!(
+        header.contains("pub struct Ab<AbQ> {\n    pub q: AbQ2,\n    pub v: AbQ,\n}"),
+        "{header}"
+    );
+}
+
+/// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
+/// ... back to `N0`. All but the last name one that is still being read
+/// or was written, and one more round refuses them all: not a round for
+/// each. Every reason keeps the cause.
+#[test]
+fn a_long_circle_through_a_refused_declaration_is_refused_whole() {
+    let n = 4000;
+    let items = (0..n)
+        .map(|i| {
+            let next = ir_named("a.ts", &format!("N{}", (i + 1) % n));
+            let mut fields = vec![ir_field("a", next)];
+            if i == 0 {
+                fields.push(ir_field("b", serde_json::json!({"kind": "bigint"})));
+            }
+            ir_interface(&format!("N{i}"), i + 1, fields)
+        })
+        .collect();
+    let program = ir_program_unchecked("typescript", "a.ts", items);
+    let s = generate(&program, "demo");
+    assert_eq!(s.notes.len(), n);
+    assert!(s.notes.iter().all(|note| note.ends_with("필드 b: bigint")));
+    assert_eq!(declarations(&s), "");
+}
+
+/// Issue #151: the reason of a union with many members ended in its last
+/// ones; what it was (a union) was cut off, as the text of an unknown type
+/// was. The first members are shown, and how many more there are.
+#[test]
+fn a_long_reason_keeps_its_cause() {
+    let note = |ty: serde_json::Value| {
+        let long = ir_interface("Long", 1, vec![ir_field("f", ty)]);
+        let s = generate(&ir_program("typescript", "a.ts", vec![long]), "demo");
+        s.notes[0].clone()
+    };
+    let union = |literals: usize| {
+        let mut types = vec![serde_json::json!({"kind": "number"})];
+        types.extend((0..literals).map(|i| ir_literal(&format!("name{i:03}"))));
+        serde_json::json!({"kind": "union", "types": types})
+    };
+    let shown: String = (0..20).map(|i| format!(" | \"name{i:03}\"")).collect();
+    assert_eq!(
+        note(union(20)),
+        format!("a.ts: Long: 필드 f: 유니언 타입 number{shown}")
+    );
+    assert_eq!(
+        note(union(250)),
+        format!(
+            "a.ts: Long: 필드 f: 유니언 타입 number{shown} | \"name020\" | \"name021\" | \"name022\" | \"name023\" 외 226개"
+        )
+    );
+    let other = |text: &str| serde_json::json!({"kind": "other", "text": text});
+    let text = "가".repeat(100);
+    assert_eq!(
+        note(other(&text)),
+        format!("a.ts: Long: 필드 f: 알 수 없는 타입 `{text}`")
+    );
+    assert_eq!(
+        note(other(&format!("a{text}{text}"))),
+        format!(
+            "a.ts: Long: 필드 f: 알 수 없는 타입 `a{}...`",
+            "가".repeat(99)
+        )
+    );
+
+    // Down a long way, where the middle is cut out of the reason.
+    let mut items = vec![ir_interface("N0", 1, vec![ir_field("field", union(250))])];
+    for i in 1..400 {
+        let next = ir_named("a.ts", &format!("N{}", i - 1));
+        items.push(ir_interface(
+            &format!("N{i}"),
+            i + 1,
+            vec![ir_field("field", next)],
+        ));
+    }
+    let s = generate(&ir_program_unchecked("typescript", "a.ts", items), "demo");
+    let longest = s
+        .notes
+        .iter()
+        .find(|n| n.starts_with("a.ts: N399: "))
+        .unwrap();
+    assert!(longest.len() < 2100, "{}", longest.len());
+    assert!(
+        longest.contains("필드 field: 유니언 타입 number | \"name000\"")
+            && longest.ends_with("외 226개"),
+        "{longest}"
+    );
+}
+
+/// Review of PR #122: an unnamed type that holds itself (`children: ({ q }
+/// & T)[]`) is refused where it meets itself, and what it had written and
+/// named until then stayed, so what the rules said of a later declaration
+/// changed with it in the program, in both ways. Since issue #150 nothing
+/// stays: a later declaration gets the same header and the same reason
+/// with `Ab` in the program, without it and with the way back cut.
+#[test]
+fn a_type_that_holds_itself_changes_no_other_declaration() {
     let number = || serde_json::json!({"kind": "number"});
     let bigint = || serde_json::json!({"kind": "bigint"});
     let named = |name: &str| ir_named("a.ts", name);
     // `{ k: AbCdEf }`, and `{ q: { k: AbCdEf } }`.
     let held = || ir_object(vec![ir_field("k", named("AbCdEf"))]);
     let q = || ir_object(vec![ir_field("q", held())]);
-    // `interface AbCdEf { itemQ; itemP2Q; itemCdEfItemQ: { k: AbCdEf }; b: bigint }`
-    let left_behind = || {
-        let mut fields: Vec<serde_json::Value> = ["itemQ", "itemP2Q", "itemCdEfItemQ"]
-            .iter()
-            .map(|name| ir_field(name, held()))
-            .collect();
+    // `interface AbCdEf { <each name>: { k: AbCdEf }; b: bigint }`: the
+    // names are those the unnamed types below get, with and without a 2.
+    let refused = {
+        let names = ["itemQ", "itemP2Q", "itemPQ", "itemCdEfItemQ"];
+        let mut fields: Vec<serde_json::Value> =
+            names.iter().map(|name| ir_field(name, held())).collect();
         fields.push(ir_field("b", bigint()));
         ir_interface("AbCdEf", 1, fields)
     };
@@ -2543,69 +3099,39 @@ fn a_type_that_holds_itself_leaves_what_it_wrote_before_it_met_itself() {
         let cd_ef = serde_json::json!({"kind": "array", "element": element});
         ir_interface("Ab", 2, vec![ir_field("cdEf", cd_ef)])
     };
-    // `interface AbCd { efItemP: { q: .. }; efItemCdEfItem: { q: .. } }`
-    let later = || {
-        let fields = vec![ir_field("efItemP", q()), ir_field("efItemCdEfItem", q())];
-        ir_interface("AbCd", 3, fields)
-    };
+    let later = |ty: serde_json::Value| ir_interface("AbCd", 3, vec![ir_field("efItemP", ty)]);
+    let back = || ir_object(vec![ir_field("cdEf", bigint())]);
     let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
-    let object = |name: &str, field: &str, ty: &str| {
-        format!("{derive}\npub struct {name} {{\n    pub {field}: {ty},\n}}")
-    };
-    let left = [
-        object("AbCdEfItemQ", "k", "AbCdEf"),
-        object("AbCdEfItemP2Q", "k", "AbCdEf"),
-        object("AbCdEfItemCdEfItemQ", "k", "AbCdEf"),
-    ]
-    .join("\n\n");
-    let written = [
-        left.clone(),
-        object("AbCdEfItemP", "z", "f64"),
-        object("AbCdEfItemP2", "q", "AbCdEfItemP2Q"),
-        object("AbCdEfItemCdEfItem", "q", "AbCdEfItemCdEfItemQ"),
-        format!(
-            "{derive}\npub struct AbCd {{\n    #[serde(rename = \"efItemP\")]\n    \
-             pub ef_item_p: AbCdEfItemP2,\n    #[serde(rename = \"efItemCdEfItem\")]\n    \
-             pub ef_item_cd_ef_item: AbCdEfItemCdEfItem,\n}}"
-        ),
-    ]
-    .join("\n\n");
-    let refused_note = "a.ts: AbCdEf: 필드 b: bigint";
-
-    // With `Ab`: `AbCd` is written. Earlier: "a.ts: AbCd: 필드
-    // efItemCdEfItem: 필드 q: 필드 k: 필드 b: bigint".
-    let with = vec![left_behind(), itself(named("Ab")), later()];
-    let s = generate(&ir_program("typescript", "a.ts", with), "demo");
-    assert_eq!(
-        s.notes,
-        [
-            "a.ts: Ab: 필드 cdEf: 필드 cdEf: 자기 자신을 담는 이름 없는 객체 타입 AbCdEfItem",
-            refused_note,
-        ]
+    let written = format!(
+        "{derive}\npub struct AbCdEfItemP {{\n    pub w: f64,\n}}\n\n{derive}\npub struct AbCd {{\n    #[serde(rename = \"efItemP\")]\n    pub ef_item_p: AbCdEfItemP,\n}}"
     );
-    assert_eq!(declarations(&s), written);
-
-    // Without `Ab`: `AbCd` is refused (and was), for its first field.
-    let without = vec![left_behind(), later()];
-    let s = generate(&ir_program("typescript", "a.ts", without), "demo");
-    assert_eq!(
-        s.notes,
-        [
-            "a.ts: AbCd: 필드 efItemP: 필드 q: 필드 k: 필드 b: bigint",
-            refused_note,
-        ]
-    );
-    assert_eq!(declarations(&s), left);
-
-    // With the way back cut: as with `Ab` holding itself.
-    let back = ir_object(vec![ir_field("cdEf", bigint())]);
-    let cut = vec![left_behind(), itself(back), later()];
-    let s = generate(&ir_program("typescript", "a.ts", cut), "demo");
-    assert_eq!(
-        s.notes,
-        ["a.ts: Ab: 필드 cdEf: 필드 cdEf: bigint", refused_note]
-    );
-    assert_eq!(declarations(&s), written);
+    let w = || ir_object(vec![ir_field("w", number())]);
+    let of_later = "a.ts: AbCd: 필드 efItemP: 필드 q: 필드 k: 필드 b: bigint";
+    for (ty, notes, declared) in [(q(), vec![of_later], String::new()), (w(), vec![], written)] {
+        for (holder, reason) in [
+            (None, None),
+            (
+                Some(itself(named("Ab"))),
+                Some(
+                    "a.ts: Ab: 필드 cdEf: 필드 cdEf: 자기 자신을 담는 이름 없는 객체 타입 AbCdEfItem",
+                ),
+            ),
+            (
+                Some(itself(back())),
+                Some("a.ts: Ab: 필드 cdEf: 필드 cdEf: bigint"),
+            ),
+        ] {
+            let mut items = vec![refused.clone()];
+            items.extend(holder);
+            items.push(later(ty.clone()));
+            let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+            let mut expected: Vec<&str> = reason.into_iter().collect();
+            expected.extend(&notes);
+            expected.push("a.ts: AbCdEf: 필드 b: bigint");
+            assert_eq!(s.notes, expected);
+            assert_eq!(declarations(&s), declared, "{reason:?}");
+        }
+    }
 }
 
 /// Review of PR #122: an alias that names itself, straight or through
@@ -2886,10 +3412,10 @@ fn a_declaration_waiting_for_another_keeps_its_order() {
 /// two the rules may write a type out: `interface T { wrap: (o: { depth:
 /// number }) => T & { i: number } }` reads the argument of `wrap` for `T`
 /// and again inside the unnamed result, before the result meets itself
-/// in its own `wrap`. With `bigint` for what that second `wrap` gives,
-/// the rules write the same two structs; with `bigint` for the whole
-/// field they write one. (The rules before the issue followed `T` until
-/// the stack ran out.)
+/// in its own `wrap`, so the reason names that result and not `T`. (The
+/// rules before the issue followed `T` until the stack ran out.) `T` is
+/// refused in each of the three programs, so none of the structs written
+/// on the way stays (issue #150).
 #[test]
 fn the_way_back_is_cut_where_a_type_meets_itself_again() {
     let number = || serde_json::json!({"kind": "number"});
@@ -2913,21 +3439,18 @@ fn the_way_back_is_cut_where_a_type_meets_itself_again() {
     let at_the_place = of(wrap(and_i(object("wrap", wrap(bigint())))));
     let at_the_field = of(wrap(and_i(object("wrap", bigint()))));
 
-    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
-    let depth = |name: &str| format!("{derive}\npub struct {name} {{\n    pub depth: f64,\n}}");
-    let both = [depth("TWrapArg"), depth("TWrapResultWrapArg")].join("\n\n");
-    assert_eq!(declarations(&itself), both);
     assert_eq!(
         itself.notes,
         ["a.ts: T: 필드 wrap: 필드 wrap: 자기 자신을 담는 이름 없는 객체 타입 TWrapResult"]
     );
-    assert_eq!(declarations(&at_the_place), both);
     assert_eq!(
         at_the_place.notes,
         ["a.ts: T: 필드 wrap: 필드 wrap: bigint"]
     );
-    assert_eq!(declarations(&at_the_field), depth("TWrapArg"));
     assert_eq!(at_the_field.notes, at_the_place.notes);
+    for s in [&itself, &at_the_place, &at_the_field] {
+        assert_eq!(declarations(s), "");
+    }
 }
 
 /// A chain of `n` interfaces in a TypeScript file, each holding the next

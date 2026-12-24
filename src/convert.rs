@@ -139,9 +139,12 @@ fn read_input_inner(
     /// The entry file of `[original] run` (`python3 -B {src}/main.py` gives
     /// `main.py`): the first argument under `{src}/` ending in `.py`.
     fn python_entry(run: &[String]) -> Option<String> {
+        script(run).filter(|f| f.ends_with(".py"))
+    }
+    /// The first argument under `{src}/`.
+    fn script(run: &[String]) -> Option<String> {
         run.iter()
             .find_map(|a| a.strip_prefix("{src}/"))
-            .filter(|f| f.ends_with(".py"))
             .map(str::to_string)
     }
     let mut observed = None;
@@ -162,6 +165,7 @@ fn read_input_inner(
             }
             let mut program = frontend::extract_py(&src, observed.as_ref())?;
             program.entry = sample.as_ref().and_then(|s| python_entry(&s.run));
+            program.python = observed.as_ref().and_then(|o| o.python.clone());
             program
         }
         Lang::C => {
@@ -176,8 +180,9 @@ fn read_input_inner(
             }
         }
         Lang::Ts => {
-            let program = frontend::extract_ts(&src)?;
+            let mut program = frontend::extract_ts(&src)?;
             unresolved_imports(&program)?;
+            program.entry = sample.as_ref().and_then(|s| script(&s.run));
             program
         }
         Lang::Go => crate::frontend_go::extract_go(&src)?,
@@ -784,8 +789,11 @@ pub(crate) fn check_skeleton(
         "뼈대: 모듈 {}개, 함수 자리 {slots}개(규칙이 쓴 것 {by_rules}개, 시그니처를 모델이 정할 것 {unmapped}개)",
         skeleton.modules.len()
     );
-    for note in &skeleton.notes {
+    for note in skeleton.notes.iter().take(MAX_SHOWN_NOTES) {
         say!("  참고  {note}");
+    }
+    if let Some(rest) = notes_not_shown(skeleton.notes.len()) {
+        say!("  참고  이 밖의 {rest}개는 보고서의 notes에 있습니다");
     }
     let target_dir = options
         .target_dir
@@ -818,9 +826,27 @@ pub(crate) fn check_skeleton(
     }
 }
 
+/// Most notes of a skeleton on the screen: a program may have one for each
+/// function (PR #174 review). The report has them all.
+const MAX_SHOWN_NOTES: usize = 100;
+
+/// How many of `notes` notes are not on the screen.
+fn notes_not_shown(notes: usize) -> Option<usize> {
+    notes.checked_sub(MAX_SHOWN_NOTES).filter(|rest| *rest > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR #174 review: 3,000 functions gave 3,003 lines.
+    #[test]
+    fn the_screen_counts_the_notes_it_leaves_out() {
+        assert_eq!(notes_not_shown(0), None);
+        assert_eq!(notes_not_shown(100), None);
+        assert_eq!(notes_not_shown(101), Some(1));
+        assert_eq!(notes_not_shown(3000), Some(2900));
+    }
 
     /// Issue #136: the imports that name no file and the frontend's notes
     /// in the report show what the source holds on one line each; a plain
