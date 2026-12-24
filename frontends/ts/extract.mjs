@@ -2665,7 +2665,7 @@ const interfaceItems = [];
 function readObjects() {
   const known = classObjects({
     ts, checker, sources: files.map((rel) => program.getSourceFile(path.join(root, rel))), bare, targetSymbol, namedSymbol,
-    unchangeable, assignedBy, mutating: MUTATING_METHODS, isItem, isProjectFile, relOf, spanOf, plainName,
+    unchangeable, assignedBy, mutating: MUTATING_METHODS, runsAtOnce, isItem, isProjectFile, relOf, spanOf, plainName,
   });
   for (const { node, item, marked } of interfaceItems) {
     const own = known.of(node);
@@ -3412,18 +3412,21 @@ function partsOf(e) {
   return COPYING_METHODS.has(method) && method !== "map" && method !== "flatMap" ? copied(partsOf(receiver)) : [];
 }
 
-/** Whether a function in `node` may run after `node` did: any but the
- * callback of one of `CALLING_METHODS`. An `async` one goes on later. */
+/** Whether a function in `node` may run after `node` did. */
 function holdsLater(node) {
-  if (ts.isFunctionLike(node)) {
-    const call = node.parent;
-    if (hasModifier(node, ts.SyntaxKind.AsyncKeyword) || !ts.isCallExpression(call) || call.arguments[0] !== node
-      || !ts.isPropertyAccessExpression(call.expression) || !CALLING_METHODS.has(call.expression.name.text)) return true;
-    const receiver = checker.getTypeAtLocation(call.expression.expression);
-    const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
-    if (!collection && !checker.isArrayType(receiver) && !checker.isTupleType(receiver)) return true;
-  }
+  if (ts.isFunctionLike(node) && !runsAtOnce(node)) return true;
   return ts.forEachChild(node, holdsLater) ?? false;
+}
+
+/** Whether `fn` is the callback of one of `CALLING_METHODS` and runs only
+ * before that returns. An `async` one or a generator goes on later. */
+function runsAtOnce(fn) {
+  const call = fn.parent;
+  if (hasModifier(fn, ts.SyntaxKind.AsyncKeyword) || fn.asteriskToken || !ts.isCallExpression(call) || call.arguments[0] !== fn
+    || !ts.isPropertyAccessExpression(call.expression) || !CALLING_METHODS.has(call.expression.name.text)) return false;
+  const receiver = checker.getTypeAtLocation(call.expression.expression);
+  const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
+  return collection || checker.isArrayType(receiver) || checker.isTupleType(receiver);
 }
 
 /** Two top-level names for one object (`let tail = head`, `const { todos }

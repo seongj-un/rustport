@@ -3254,6 +3254,38 @@ fn objects_that_many_functions_give_on_are_followed_once() {
     assert_eq!(objects.refused, Some(held));
 }
 
+/// Review of PR #273: a callback that runs at once uses the object while the
+/// function does, so a borrow is enough; any other keeps it.
+#[test]
+fn callbacks_that_run_at_once_borrow_their_object() {
+    for (body, kept) in [
+        ("return items.map((i) => sink.size() + i.length);", false),
+        (
+            "items.forEach((i) => { if (items.some((j) => j !== i)) sink.write(i); });",
+            false,
+        ),
+        (
+            "items.filter((i) => items.some((j) => sink.size() > j.length + i.length));",
+            false,
+        ),
+        ("items.forEach(async (i) => sink.write(i));", true),
+        ("return items.map((i) => () => sink.write(i));", true),
+        ("const later = () => sink.size(); return later;", true),
+    ] {
+        let program = read_main(&format!(
+            "{SINKS}function use(sink: Sink, items: string[]) {{ {body} }}
+const strict = new Strict();
+use(strict, []);
+use(strict, []);
+"
+        ));
+        let objects = interface(&program, "Sink").objects.clone().expect(body);
+        let line = SINKS.lines().count() + 3;
+        let refused = format!("an object used again after it is handed over, main.ts:{line}");
+        assert_eq!(objects.refused, kept.then_some(refused), "{body}");
+    }
+}
+
 /// Issue #157: an interface with functions stays an object with functions
 /// in it where no object of a class goes to it.
 #[test]

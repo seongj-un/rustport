@@ -17,7 +17,7 @@ const READS_NO_FIELD = new Set(["isArray", "hasOwnProperty", "getOwnPropertyName
 const MOST_TIMES = 8;
 
 export function classObjects({
-  ts, checker, sources, bare, targetSymbol, namedSymbol, unchangeable, assignedBy, mutating, isItem, isProjectFile,
+  ts, checker, sources, bare, targetSymbol, namedSymbol, unchangeable, assignedBy, mutating, runsAtOnce, isItem, isProjectFile,
   relOf, spanOf, plainName,
 }) {
   /** The interfaces with a method, by symbol. */
@@ -464,6 +464,14 @@ export function classObjects({
 
   const functionAround = (node) => ts.findAncestor(node.parent, (n) => ts.isFunctionLike(n) || ts.isSourceFile(n));
 
+  /** Whether `use` runs only while `fn` does: in it, or in a callback of its
+   * own that is called at once (`rows.map((r) => sink.write(r))`). */
+  function runsWithin(use, fn) {
+    let around = functionAround(use);
+    while (around !== fn && !ts.isSourceFile(around) && runsAtOnce(around)) around = functionAround(around);
+    return around === fn;
+  }
+
   /** Why the object `e` gives cannot be put in an `Rc` there: something
    * else has it too, before or after; undefined when nothing does. */
   function heldElsewhere(e, depth = 0) {
@@ -660,7 +668,7 @@ export function classObjects({
       const symbol = checker.getSymbolAtLocation(p.name);
       for (const use of uses.get(symbol) ?? []) {
         const { node, parent } = placeOf(use);
-        if (functionAround(use) !== p.parent) facts.kept = true;
+        if (!runsWithin(use, p.parent)) facts.kept = true;
         else if (ts.isPropertyAccessExpression(parent) || ts.isConditionalExpression(parent) || ts.isIfStatement(parent)
           || ts.isPrefixUnaryExpression(parent)
           || (ts.isBinaryExpression(parent) && ![ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken,
