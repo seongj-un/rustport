@@ -46,6 +46,24 @@ pub(crate) const BENCH_SECONDS: f64 = 0.3;
 /// recorded calls run three ways (the original, the linked function, the
 /// core alone), then two timings of about [`BENCH_SECONDS`].
 const CALLS_TIMEOUT: Duration = Duration::from_secs(600);
+/// How the error of a function comparison starts whose process ended
+/// with another exit code than 0 or with a signal; the exit and `)`
+/// follow.
+const CALLS_ENDED: &str = "함수 대조가 실패했습니다(종료 코드 ";
+
+/// The signal that ended the function comparison's process (`signal 11`),
+/// when `error` is [`run_calls`]'s error for a process a signal ended. An
+/// exit code is none: that is the comparison's own failure. A partial
+/// fill asks by this (`partial::fill`): a core whose recursion does not
+/// end overflows the stack and takes the process with it, and the model
+/// is shown that instead of the fill ending there.
+pub(crate) fn calls_signal(error: &Error) -> Option<&str> {
+    error
+        .message()
+        .strip_prefix(CALLS_ENDED)?
+        .strip_suffix(')')
+        .filter(|exit| exit.starts_with("signal "))
+}
 
 /// `compare --partial` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1282,11 +1300,10 @@ pub(crate) fn run_calls(
     let (observed, _) = exec::run_case(&argv, &case, &jail)
         .map_err(|e| Error::failed(format!("함수 대조를 실행하지 못했습니다: {e}")))?;
     if observed.exit != "0" {
-        return Err(Error::failed(format!(
-            "함수 대조가 실패했습니다(종료 코드 {})",
-            escape_controls(&observed.exit)
-        ))
-        .with_log(tail_lines(&observed.stderr, 20)));
+        return Err(
+            Error::failed(format!("{CALLS_ENDED}{})", escape_controls(&observed.exit)))
+                .with_log(tail_lines(&observed.stderr, 20)),
+        );
     }
     let Some(report) = observed.files.get(CALLS_REPORT) else {
         return Err(Error::failed(format!(
@@ -1642,6 +1659,39 @@ mod tests {
         for (entry, why) in cases {
             assert_eq!(nothing_compared(entry.as_ref()), why, "{entry:?}");
         }
+    }
+
+    /// Only a function comparison a signal ended is one the fill shows
+    /// the model: an exit code is the comparison's own failure, and any
+    /// other error has another text.
+    #[test]
+    fn the_signal_that_ended_a_function_comparison_is_read_from_its_error() {
+        let ended = |exit: &str| Error::failed(format!("{CALLS_ENDED}{exit})"));
+        assert_eq!(
+            ended("signal 11").message(),
+            "함수 대조가 실패했습니다(종료 코드 signal 11)"
+        );
+        assert_eq!(calls_signal(&ended("signal 11")), Some("signal 11"));
+        assert_eq!(calls_signal(&ended("signal 6")), Some("signal 6"));
+        assert_eq!(calls_signal(&ended("1")), None);
+        assert_eq!(calls_signal(&ended("101")), None);
+        // The same words in another error, or the text cut short.
+        assert_eq!(
+            calls_signal(&Error::failed("함수 대조를 실행하지 못했습니다: signal 11")),
+            None
+        );
+        assert_eq!(
+            calls_signal(&Error::failed(
+                "함수 대조가 실패했습니다(종료 코드 signal 11"
+            )),
+            None
+        );
+        assert_eq!(
+            calls_signal(&Error::failed(
+                "x 함수 대조가 실패했습니다(종료 코드 signal 11)"
+            )),
+            None
+        );
     }
 
     /// The function comparison's report is its file, never its stdout
