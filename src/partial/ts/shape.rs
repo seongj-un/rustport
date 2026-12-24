@@ -225,8 +225,8 @@ pub fn structs_of(files: &BTreeMap<String, String>) -> BTreeMap<(String, String)
 /// What the shapes are read from: the program's declarations, the
 /// TypeScript file of each Rust module, and the rendered structs.
 pub struct Reader<'a> {
-    /// (file, name) to the declaration: one lookup per named type.
-    items: BTreeMap<(&'a str, &'a str), &'a Item>,
+    /// [`Program::items_by_name`].
+    items: BTreeMap<(&'a str, &'a str), (&'a str, &'a Item)>,
     /// TypeScript file to Rust module.
     modules: &'a BTreeMap<String, String>,
     structs: &'a BTreeMap<(String, String), RustStruct>,
@@ -250,23 +250,15 @@ impl<'a> Reader<'a> {
         modules: &'a BTreeMap<String, String>,
         structs: &'a BTreeMap<(String, String), RustStruct>,
     ) -> Reader<'a> {
-        let mut items = BTreeMap::new();
-        for module in &program.modules {
-            for item in &module.items {
-                items
-                    .entry((module.file.as_str(), item.name()))
-                    .or_insert(item);
-            }
-        }
         Reader {
-            items,
+            items: program.items_by_name(),
             modules,
             structs,
         }
     }
 
     fn item(&self, file: &str, name: &str) -> Option<&'a Item> {
-        self.items.get(&(file, name)).copied()
+        self.items.get(&(file, name)).map(|(_, item)| *item)
     }
 
     /// The shape of a TypeScript type.

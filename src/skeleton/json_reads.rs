@@ -77,7 +77,7 @@ impl<'p> JsonTypes<'p> {
                 } else {
                     &mut reads.whole
                 };
-                kind.insert(written(&read.ty));
+                kind.insert(on_a_line(&written(&read.ty)));
             }
         }
         // Two types of one name in two files: the check that loses nothing.
@@ -123,8 +123,15 @@ fn parts<'t>(ty: &'t Type, named: &mut Vec<Key<'t>>) -> bool {
     }
 }
 
-/// `ty` as TypeScript writes it, on one line; of an object type without a
-/// name only the field names.
+/// The text of a type for the line of the prompt that names it between
+/// backticks: a text type of the program may hold a backtick, or characters
+/// that end or turn the line.
+fn on_a_line(text: &str) -> String {
+    escape_controls(text).replace('`', "\\u{60}")
+}
+
+/// `ty` as TypeScript writes it; of an object type without a name only the
+/// field names.
 fn written(ty: &Type) -> String {
     let all = |types: &[Type], between: &str| {
         let parts: Vec<String> = types.iter().map(written).collect();
@@ -143,7 +150,7 @@ fn written(ty: &Type) -> String {
         Type::Union { types } => all(types, " | "),
         Type::Intersection { types } => all(types, " & "),
         Type::Object { fields } => {
-            let names: Vec<String> = fields.iter().map(|f| escape_controls(&f.name)).collect();
+            let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
             format!("{{ {} }}", names.join(", "))
         }
         Type::Literal { value } => value.to_string(),

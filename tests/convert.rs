@@ -720,17 +720,6 @@ fn every_fixture_skeleton_passes_cargo_check() {
             stderr_text(&run)
         );
     }
-    // A module and a field named `process` get other Rust names; the
-    // field keeps its JSON name.
-    let out = dir.path().join("process-names/src");
-    assert!(out.join("process_ts.rs").is_file());
-    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
-    assert!(main.contains("use crate::process_ts::{"), "{main}");
-    let jobs = fs::read_to_string(out.join("process_ts.rs")).unwrap();
-    assert!(
-        jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
-        "{jobs}"
-    );
     // Issue #189: in a program that reads JSON into its types, those JSON
     // can give derive `Deserialize`, which `js::json_as` needs; a class, a
     // `Date` and what holds one do not.
@@ -755,6 +744,130 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let code = fs::read_to_string(dir.path().join(project)).unwrap();
         assert!(code.contains("serde::Serialize"), "{project}\n{code}");
         assert!(!code.contains("Deserialize"), "{project}\n{code}");
+    }
+    // A module and a field named `process` get other Rust names; the
+    // field keeps its JSON name.
+    let out = dir.path().join("process-names/src");
+    assert!(out.join("process_ts.rs").is_file());
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    assert!(main.contains("use crate::process_ts::{"), "{main}");
+    let jobs = fs::read_to_string(out.join("process_ts.rs")).unwrap();
+    assert!(
+        jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
+        "{jobs}"
+    );
+    // A const and a type, a function and an interface of one name (issue
+    // #144): both come with an import, `import type` brings the type
+    // only, and the interface is one struct wherever it is used.
+    let out = dir.path().join("const-types/src");
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color, Point, color, flip, point};",
+        "use crate::color::{Color as Paint, color as paint};",
+        "pub fn shift(p: &crate::color::Point, dx: f64) -> crate::color::Point",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("pub struct"), "{main}");
+    let label = fs::read_to_string(out.join("label.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color};\nuse crate::color::{Color as Tint};",
+        "pub fn color() -> IndexMap<crate::color::Color, String>",
+    ] {
+        assert!(label.contains(expect), "{expect}\n{label}");
+    }
+    // An imported value whose Rust name the module has itself.
+    let clash = fs::read_to_string(out.join("clash.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color, Point, color as color2, point as point2};",
+        "pub fn color() -> IndexMap<crate::color::Color, f64>",
+        "pub fn point(p: &crate::color::Point) -> String",
+    ] {
+        assert!(clash.contains(expect), "{expect}\n{clash}");
+    }
+    let color = fs::read_to_string(out.join("color.rs")).unwrap();
+    assert!(
+        color.contains("pub fn point(x: f64, y: f64) -> Point {"),
+        "{color}"
+    );
+    // A quoted field name (issue #147) is the JSON key without quotes.
+    assert!(
+        color.contains("    #[serde(rename = \"content-type\")]\n    pub content_type: String,"),
+        "{color}"
+    );
+    // Dictionaries by an index signature or a named `Record`, and types
+    // declared in functions (issues #148, #149).
+    let out = dir.path().join("index-types/src");
+    let tally = fs::read_to_string(out.join("tally.rs")).unwrap();
+    for expect in [
+        "pub type Counts = IndexMap<String, f64>;",
+        "pub type ByKind = IndexMap<Kind, f64>;",
+        "pub type Lines = IndexMap<String, Vec<f64>>;",
+        "pub type Table<T> = IndexMap<String, T>;",
+        "pub type Compare = Rc<dyn Fn(&str, &str) -> f64>;",
+        "pub type Marks = IndexMap<String, String>;",
+        "pub fn tally(words: &[String]) -> Counts {",
+        "pub fn rows(counts: &IndexMap<String, f64>, by: &Compare) -> Vec<Row> {",
+        // Types that hold themselves are a struct around their type.
+        "pub struct Tree(pub IndexMap<String, Tree>);",
+        "pub struct Dir(pub IndexMap<String, Entries>);",
+        "pub struct Entries(pub Vec<Dir>);",
+        "pub struct Next(pub Rc<dyn Fn(&Ctx, &Next) -> String>);",
+        "pub struct Ctx {\n    pub path: String,\n    pub next: Option<Next>,\n}",
+        "pub fn leaves(tree: &Tree) -> f64 {",
+        // `host?: never` is a field nothing fills in.
+        "pub struct Url {\n    pub url: String,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub host: Option<()>,\n}",
+        "pub fn show(url: &Url) -> String {",
+    ] {
+        assert!(tally.contains(expect), "{expect}\n{tally}");
+    }
+    // A function with a type parameter of its own is no Rust type.
+    assert!(!tally.contains("Same"), "{tally}");
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        // The key of a `{ [id: number]: string }` is a property name.
+        "pub fn names() -> IndexMap<String, String> {",
+        "pub fn named(id: f64, fallback: &crate::tally::Table<String>) -> String {",
+        "pub struct LongestRow {\n    pub word: String,\n    pub size: f64,\n}",
+        "pub fn longest(words: &[String]) -> Longest {",
+        "pub struct Boxed {\n    pub v: f64,\n    pub all: Vec<f64>,\n    pub name: String,\n}",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    // A type parameter no field uses has a field of its own, which the
+    // constructors the rules write set.
+    let code = fs::read_to_string(dir.path().join("unused-params/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Event<T> {\n    pub name: String,\n    pub size: f64,\n    #[serde(skip)]\n    pub unused_params: std::marker::PhantomData<T>,\n}",
+        "            count: 0.0,\n            unused_params: std::marker::PhantomData,\n",
+        "pub struct Stack<T> {\n    pub items: Vec<T>,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("unused-params-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "            size: size.unwrap_or_else(|| 1),\n            unused_params: std::marker::PhantomData,\n",
+        "    pub unused_params: std::marker::PhantomData<(K, T)>,\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    // Issue #150: a type that names a refused one is refused with it, and a
+    // refused one leaves no unnamed struct behind.
+    let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
+    let code = holder("refused-holder/src/main_ts.rs");
+    assert!(code.contains("pub struct CardScore {"), "{code}");
+    for gone in ["struct Team", "struct Player", "struct Bad"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
+    let report = holder("refused-holder/rustport-report.json");
+    assert!(
+        report.contains("main.ts: Player: 필드 team: 필드 budget: bigint"),
+        "{report}"
+    );
+    let code = holder("refused-holder-py/src/main_py.rs");
+    assert!(code.contains("pub struct Card {"), "{code}");
+    for gone in ["struct Team", "struct Player"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
     }
     // A class of a `NamedTuple(...)` call has its fields and the
     // constructor the rules write; one whose fields nothing types and one

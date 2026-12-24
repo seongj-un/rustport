@@ -16,6 +16,7 @@ use crate::skeleton::{
 };
 
 use super::accept::Problem;
+use crate::text::escape_controls;
 
 /// The system prompt: fixed rules only, no code (decision 9).
 pub const SYSTEM: &str = "\
@@ -727,6 +728,10 @@ pub fn describe_slot(slot: &Slot) -> String {
 /// source language (the TypeScript text is unchanged from 1B).
 fn describe(slot: &Slot, words: &Words) -> String {
     let lang = words.lang;
+    // On the line of the list, whatever the source's name holds: a method
+    // whose string name goes on in the next line (a backslash ends the
+    // first) is one entry (issue #146).
+    let ts_name = escape_controls(&slot.ts_name);
     let place = match &slot.owner {
         Some(owner) => format!("method of `{owner}`"),
         None => "free function".to_string(),
@@ -737,18 +742,18 @@ fn describe(slot: &Slot, words: &Words) -> String {
         SlotKind::Constant if words.lang == GO.lang => match slot.name.strip_prefix("init_value_of_") {
             Some(cell) => format!(
                 " It returns the initial value of the Go package variable `{}`: src/main.rs calls it once, before `init` and `main`, in Go's initialization order, and the cell function `{cell}()` the rules wrote keeps it; code reads the variable through `{cell}()`.",
-                slot.ts_name
+                ts_name
             ),
             None => format!(
                 " It returns the value of the Go package variable `{}`; it is called wherever the variable is read.",
-                slot.ts_name
+                ts_name
             ),
         },
         SlotKind::SharedConstant if words.lang == GO.lang => {
             let state = crate::skeleton::shared_state_name(&slot.ts_name);
             format!(
                 " It returns the initial value of the Go package variable `{}`, which functions change. The value lives in the thread-local `{state}` the module declares: everywhere the variable is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function.",
-                slot.ts_name
+                ts_name
             )
         }
         SlotKind::Constant => format!(
@@ -792,12 +797,12 @@ fn describe(slot: &Slot, words: &Words) -> String {
         what
     };
     match &slot.signature {
-        Some(sig) => format!("- `{sig}` ({place}, {lang} `{}`).{what}", slot.ts_name),
+        Some(sig) => format!("- `{sig}` ({place}, {lang} `{ts_name}`).{what}"),
         None => format!(
             "- {place} `{}` ({lang} `{}`): write the signature too; the rules could not map its types ({}). Make it `pub` and usable by its callers.{what}",
             slot.name,
-            slot.ts_name,
-            slot.unmapped.as_deref().unwrap_or("")
+            ts_name,
+            escape_controls(slot.unmapped.as_deref().unwrap_or(""))
         ),
     }
 }
@@ -846,6 +851,7 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
 }
 
 fn push_source(out: &mut String, words: &Words, file: &str, source: &str) {
+    let file = escape_controls(file);
     let _ = write!(
         out,
         "{} `{file}`:\n\n```{}\n{source}",
@@ -912,7 +918,8 @@ fn push_references(out: &mut String, skeleton: &Skeleton, slots: &[&Slot]) {
         let _ = write!(
             out,
             "`{}` (C `{}`):\n\n```rust\n{code}",
-            slot.name, slot.ts_name
+            slot.name,
+            escape_controls(&slot.ts_name)
         );
         if !code.ends_with('\n') {
             out.push('\n');
@@ -969,7 +976,8 @@ pub fn fill(
     };
     let _ = writeln!(
         out,
-        "Write these {what} of src/{module}.rs, converted from `{ts_file}`:"
+        "Write these {what} of src/{module}.rs, converted from `{}`:",
+        escape_controls(ts_file)
     );
     for slot in slots {
         out.push_str(&describe(slot, words(skeleton)));
