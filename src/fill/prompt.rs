@@ -385,11 +385,26 @@ pub fn runtime_outline_go() -> String {
 }
 
 /// Signatures (with their documentation) of the public items of the C
-/// runtime `crate::c`.
-pub fn runtime_outline_c() -> String {
-    let Ok(file) = syn::parse_file(RUNTIME_C) else {
+/// runtime `crate::c` this crate's prompts describe
+/// ([`Skeleton::shows_runtime_c`]).
+pub fn runtime_outline_c(skeleton: &Skeleton) -> String {
+    let Ok(mut file) = syn::parse_file(RUNTIME_C) else {
         return String::new();
     };
+    let shown = |item: &syn::Item| match item {
+        syn::Item::Fn(f) => skeleton.shows_runtime_c(&f.sig.ident.to_string()),
+        syn::Item::Enum(e) => skeleton.shows_runtime_c(&e.ident.to_string()),
+        syn::Item::Const(c) => skeleton.shows_runtime_c(&c.ident.to_string()),
+        _ => true,
+    };
+    file.items.retain_mut(|item| match item {
+        // A module whose functions are all left out goes too.
+        syn::Item::Mod(m) => m.content.as_mut().is_some_and(|(_, items)| {
+            items.retain(shown);
+            items.iter().any(|i| matches!(i, syn::Item::Fn(_)))
+        }),
+        item => shown(item),
+    });
     let mut out = String::new();
     outline_items(&file.items, "c", &mut out);
     out
@@ -908,7 +923,7 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
     if skeleton.is_c() {
         // The runtime first: the same in every prompt of a conversion.
         out.push_str("The runtime module `crate::c` (src/c.rs), imported in every module as `c` (and its `Arg` as `Arg`):\n\n```rust\n");
-        out.push_str(&runtime_outline_c());
+        out.push_str(&runtime_outline_c(skeleton));
         out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));
         out.push_str("```\n\n");
