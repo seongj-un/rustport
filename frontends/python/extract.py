@@ -118,6 +118,7 @@ RAISING_CALLS = {
     (None, "float"): ["ValueError"],
     (None, "int"): ["ValueError"],
     (None, "open"): ["OSError"],
+    (None, "input"): ["EOFError"],
     (None, "next"): ["StopIteration"],
     ("json", "loads"): ["json.JSONDecodeError"],
     ("json", "load"): ["json.JSONDecodeError"],
@@ -1763,6 +1764,58 @@ class Program:
                     bound[name] = bound.get(name, 0) + 1
             cache[key] = (bound, params, loads)
         return cache[key]
+
+    def module_binds(self, rel, name):
+        """Whether module `rel` binds `name` to something else than the
+        built-in. `input = raw_input` does not: Python 3 has no `raw_input`,
+        and a program for both versions keeps the built-in there."""
+        bindings = self.module_bindings(rel)
+        if name != "input" or name not in bindings or "raw_input" in bindings:
+            return name in bindings
+        cache = self.__dict__.setdefault("_binds_input", {})
+        if rel not in cache:
+            for_python2 = [
+                n for n in ast.walk(self.trees[rel])
+                if isinstance(n, ast.Assign) and ast.unparse(n) == "input = raw_input" and self.global_at(rel, n, name)
+            ]
+            cache[rel] = bindings[name] > len(for_python2)
+        return cache[rel]
+
+    def builtin_lines(self, name):
+        """The lines that name the built-in `name` (`builtin_at`)."""
+        lines = {
+            (rel, node.lineno)
+            for rel, tree in self.trees.items()
+            for node in self.names_in(rel, tree)[2].get(name, [])
+            if self.builtin_at(rel, node, name)
+        }
+        return [{"file": file, "line": line} for file, line in sorted(lines)]
+
+    def builtin_at(self, rel, node, name):
+        """Whether `name`, read at `node`, is the built-in: neither the
+        module nor a function, lambda, class body or comprehension around
+        `node` binds it (symtable). A block that cannot be told apart from
+        another (two lambdas on one line) counts as binding nothing."""
+        if self.module_binds(rel, name):
+            return False
+        inner = None
+        for each, _, _ in self.around(rel, node):
+            if not isinstance(each, COMPREHENSIONS):
+                inner = each
+            elif not spans(each.generators[0].iter, node) and any(
+                isinstance(n, ast.Name) and n.id == name for gen in each.generators for n in ast.walk(gen.target)
+            ):
+                return False
+        if inner is None:
+            return True
+        kind = "class" if isinstance(inner, ast.ClassDef) else "function"
+        label = "lambda" if isinstance(inner, ast.Lambda) else inner.name
+        found = self.scope_index(rel).get((kind, inner.lineno, label), [])
+        try:
+            symbol = found[0].lookup(name) if len(found) == 1 else None
+        except KeyError:
+            symbol = None
+        return symbol is None or not (symbol.is_local() or symbol.is_parameter() or symbol.is_free())
 
     def around(self, rel, node):
         """The functions, lambdas, classes and comprehensions of module
@@ -4938,9 +4991,16 @@ class Analyzer:
         func = call.func
         found = self.scope.dotted(func)
         if found and found[0] == "builtin":
-            if self.program.constant_number(self.scope.rel, call, found) is not None:
+            raised = RAISING_CALLS.get((None, found[2]))
+            if not raised or self.program.constant_number(self.scope.rel, call, found) is not None:
                 return None
-            return RAISING_CALLS.get((None, found[2]))
+            # What a parameter holds is not known: `def ask(input=input)` is
+            # given the built-in.
+            given = any(
+                found[2] in parameter_names(each.args)
+                for each, _, _ in self.program.around(self.scope.rel, func) if hasattr(each, "args")
+            )
+            return raised if given or self.program.builtin_at(self.scope.rel, func, found[2]) else None
         if found and found[0] == "std":
             return RAISING_CALLS.get((found[1], found[2]))
         return None
@@ -6094,6 +6154,7 @@ def main(argv):
         except (OSError, ValueError) as exc:
             fail(f"cannot read the observed types: {exc}")
         apply_observations(program, Observed(program, data), scopes, modules)
+    inputs = program.builtin_lines("input")
     # After the observations: they fill the types the hints leave open.
     float_sums = FloatSums(program, scopes, type_aliases(modules)).find()
     program.unsupported.sort(key=lambda u: (u["file"], u["line"], u["column"]))
@@ -6112,6 +6173,8 @@ def main(argv):
         out["regex_patterns"] = [program.patterns[at] for at in sorted(program.patterns)]
     if float_sums:
         out["float_sums"] = float_sums
+    if inputs:
+        out["inputs"] = inputs
     sys.stdout.write(json_text(out) + "\n")
 
 
