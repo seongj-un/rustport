@@ -28,7 +28,9 @@ use crate::text::escape_controls;
 
 mod c_rules;
 mod go_rules;
+mod json_reads;
 mod mode_caps;
+pub use json_reads::JsonReads;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -317,6 +319,9 @@ pub struct Skeleton {
     /// package after its first (`RustModule::ts_file`), which one module
     /// holds. Empty for TypeScript and Python.
     pub includes: BTreeMap<String, Vec<String>>,
+    /// TypeScript: the object types a `JSON.parse` result becomes, so the
+    /// prompt names `js::json_as` or `js::json_as_declared` (issue #189).
+    pub json_reads: JsonReads,
     /// The caps on the permission bits of what the program makes, which
     /// `main` hands the runtime first (issue #71, [`mode_caps`]). Unused
     /// for C.
@@ -375,6 +380,8 @@ struct PythonEntry {
     inits: Vec<String>,
     /// The program may add floats with the built-in `sum` (issue #188).
     float_sums: bool,
+    /// The program names the built-in `input` (issue #250).
+    inputs: bool,
     /// The minor version of the Python 3 the original runs with.
     minor: Option<u32>,
 }
@@ -634,6 +641,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     Skeleton {
         package: package.to_string(),
         modules,
+        json_reads: builder.types.json.map(|j| j.reads).unwrap_or_default(),
         slots: builder.slots,
         notes: one_line_each(builder.notes),
         thrown,
@@ -2398,6 +2406,7 @@ impl Gen<'_> {
             script,
             inits,
             float_sums: !self.program.float_sums.is_empty(),
+            inputs: !self.program.inputs.is_empty(),
             minor: python_minor(self.program),
         }
     }
@@ -2620,6 +2629,11 @@ impl Skeleton {
     /// (issue #188).
     pub fn sums_floats(&self) -> bool {
         self.python.as_ref().is_some_and(|p| p.float_sums)
+    }
+
+    /// Python: whether the program names the built-in `input` (issue #250).
+    pub fn asks_input(&self) -> bool {
+        self.python.as_ref().is_some_and(|p| p.inputs)
     }
 
     /// Whether the crate is converted from Python (its prompts, runtime
