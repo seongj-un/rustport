@@ -633,14 +633,16 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
 
 /// rustc gives up at 128 types inside each other when it looks for what a
 /// value drops (E0320) and how large it is: 64 interfaces whose field is
-/// `Next | null`. For a program that comes near it, the attribute of the
-/// crate's root that raises the limit, with room for what one level of
-/// `depth` may cost rustc in the steps after the check.
+/// `Next | null`. A release build looks into the library's types as well
+/// and gives up sooner (E0275, issue #200): at 18 interfaces whose field is
+/// a `Map` of the next, a `depth` of 36, and 240 of those levels took a
+/// limit of 896. The attribute of the crate's root that raises the limit,
+/// for a program more than half as deep as that.
 fn recursion_limit(depth: usize) -> String {
-    if depth <= 96 {
+    if depth <= 16 {
         return String::new();
     }
-    format!("#![recursion_limit = \"{}\"]\n", depth * 4)
+    format!("#![recursion_limit = \"{}\"]\n", 128 + depth * 4)
 }
 
 /// A Python method name in Rust: a dunder method is `py_` and its name

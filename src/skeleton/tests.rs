@@ -4863,8 +4863,9 @@ fn linked_or_null(name: &str, n: usize, circle: bool) -> Vec<serde_json::Value> 
 /// rustc follows 128 types inside each other and counts an `Option` as
 /// one: 100 interfaces with a field `Next | null` were too many, in a
 /// circle (E0320) and in a chain (their size). The crate's root raises the
-/// limit for such a program, for a library of a partial conversion too,
-/// and only for one that comes near it.
+/// limit for such a program, for a library of a partial conversion too. A
+/// release build gives up much sooner, at 18 with a `Map` of the next (issue
+/// #200), so the limit rises early.
 #[test]
 fn a_program_with_types_deep_inside_each_other_raises_the_limit_of_rustc() {
     let of = |items| generate(&ir_program("typescript", "a.ts", items), "demo");
@@ -4883,13 +4884,13 @@ fn a_program_with_types_deep_inside_each_other_raises_the_limit_of_rustc() {
     };
     for circle in [true, false] {
         // Two per type; the last of a chain has no `Option`.
-        let (most, more) = (of(linked_or_null("E", 48, circle)), 49);
+        let (most, more) = (of(linked_or_null("E", 8, circle)), 9);
         assert_eq!(limit(&most), None, "{circle}");
         let next = limit(&of(linked_or_null("E", more, circle)));
         let depth = 2 * more - usize::from(!circle);
         assert_eq!(
             next,
-            Some(format!("#![recursion_limit = \"{}\"]", 4 * depth)),
+            Some(format!("#![recursion_limit = \"{}\"]", 128 + 4 * depth)),
             "{circle}"
         );
     }

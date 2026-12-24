@@ -1336,7 +1336,7 @@ fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
             let what = format!("convert {}", project.display());
             assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
             let root = fs::read_to_string(out.join("src/main.rs")).unwrap();
-            let raised = root.contains("\n#![recursion_limit = \"4000\"]\n");
+            let raised = root.contains("\n#![recursion_limit = \"4128\"]\n");
             assert_eq!(raised, n == 1000, "{what}:\n{root}");
             let text = fs::read_to_string(out.join(module)).unwrap();
             let last = format!("pub struct E{} {{\n    pub next: Box<E0>,\n}}", n - 1);
