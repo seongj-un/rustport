@@ -2089,6 +2089,25 @@ class Tag { get name() { return \"tag\"; } }
         ),
         (total, "Sub.all = 5;\n", vec![(3, SUBCLASS)], vec![]),
         (total, "Total.all = 5;\n", vec![], vec![3]),
+        // A getter read by a pattern.
+        (
+            total,
+            "class Count { static n = 0; static get next() { return ++this.n; } }\nclass Low extends Count {}\nconst { next } = Low;\nconsole.log(next);\n",
+            vec![(6, SUBCLASS)],
+            vec![3],
+        ),
+        (
+            total,
+            "class Count { static n = 0; static get next() { return ++this.n; } }\nclass Low extends Count {}\nlet next = 0;\n({ next } = Low);\nconsole.log(next);\n",
+            vec![(6, SUBCLASS)],
+            vec![3],
+        ),
+        (
+            total,
+            "class Count { static n = 0; static get next() { return ++this.n; } }\nclass Low extends Count {}\nconst { next } = Count;\nconsole.log(next);\n",
+            vec![],
+            vec![3, 6],
+        ),
         (
             app,
             "function unused() { NotFound.count = 5; }\n",

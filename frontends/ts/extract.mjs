@@ -1717,12 +1717,14 @@ function scanUnit(body, params, unit) {
       if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression), node.expression);
     }
     if (ts.isBindingElement(node)) {
-      for (const symbol of boundAccessors(node)) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent));
+      const from = ts.isVariableDeclaration(node.parent.parent) ? node.parent.parent.initializer : undefined;
+      for (const symbol of boundAccessors(node)) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent), from);
     }
     // `({ hour } = clock)`
     if (patterns.has(node.parent) && node.name !== undefined && ts.isIdentifier(node.name)) {
       const symbol = checker.getPropertySymbolOfDestructuringAssignment(node.name);
-      runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(patterns.get(node.parent)));
+      const from = patterns.get(node.parent);
+      runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(from), from);
     }
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
