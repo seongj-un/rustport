@@ -6275,6 +6275,116 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
             None,
             &["Standard os.name main.py:4"],
         ),
+        // Functions and classes of a module by its dotted name, and of one
+        // that the package's own file imports; not a parameter of that name.
+        (
+            &[
+                (
+                    "main.py",
+                    "import shop.cart\n\nprint(shop.cart.total(\"1\"), shop.cart.Cart().roll())\n",
+                ),
+                (
+                    "shop/cart.py",
+                    "import os\nimport random\n\n\ndef total(x):\n    return x, os.environ[\"HOME\"]\n\n\nclass Cart:\n    def roll(self):\n        return random.random()\n\n    def never(self):\n        return random.choice([1])\n\n\ndef never():\n    return random.choice([1])\n",
+                ),
+            ],
+            Some("main.py"),
+            &[
+                "Standard os.environ shop/cart.py:6",
+                "Standard random.random shop/cart.py:11",
+            ],
+        ),
+        (
+            &[
+                (
+                    "main.py",
+                    "import shop\n\n\ndef name(shop):\n    return shop.cart.go()\n\n\nprint(shop.cart.total(), name)\n",
+                ),
+                ("shop/__init__.py", "from . import cart\n"),
+                (
+                    "shop/cart.py",
+                    "import random\n\n\ndef total():\n    return random.random()\n\n\ndef go():\n    return random.choice([1])\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random shop/cart.py:5"],
+        ),
+        // A class inside a class, and a method that a base of a base may
+        // call; not where every base is the project's own.
+        (
+            &[(
+                "main.py",
+                "import json\nimport random\n\n\nclass Outer:\n    class Dice:\n        def roll(self):\n            return random.random()\n\n    class Unused:\n        def roll(self):\n            return random.choice([1])\n\n\nclass Base(json.JSONEncoder):\n    pass\n\n\nclass Mine(Base):\n    def default(self, o):\n        return random.randint(1, 6)\n\n\nclass Plain(Outer):\n    def default(self, o):\n        return random.choice([1])\n\n\nprint(Outer.Dice().roll(), json.dumps(1, cls=Mine), Plain())\n",
+            )],
+            Some("main.py"),
+            &[
+                "Standard random.random main.py:8",
+                "Standard random.randint main.py:21",
+            ],
+        ),
+        // Names that come through a module of the project; not one that the
+        // file defines itself, and none that `__all__` keeps back.
+        (
+            &[
+                (
+                    "main.py",
+                    "from common import *\nfrom common import uuid as ids\nimport common\n\n\ndef choice(x):\n    return x\n\n\nprint(random.randint(1, 6), ids.uuid4(), common.random.random(), os.name, choice(1), A)\n",
+                ),
+                (
+                    "common.py",
+                    "import os\nimport random\nimport uuid\nfrom random import choice\n\nA = os.getcwd()\n",
+                ),
+            ],
+            Some("main.py"),
+            &[
+                "Standard os.name main.py:10",
+                "Standard random.randint main.py:10",
+                "Standard random.random main.py:10",
+                "Standard uuid.uuid4 main.py:10",
+            ],
+        ),
+        (
+            &[
+                (
+                    "main.py",
+                    "from common import *\n\ntry:\n    print(random, _hidden)\nexcept NameError:\n    print(A)\n",
+                ),
+                (
+                    "common.py",
+                    "import random\nimport random as _hidden\n\n__all__ = [\"A\"]\nA = 1\n",
+                ),
+            ],
+            Some("main.py"),
+            &[],
+        ),
+        // A star of a module the rules know stays a note.
+        (
+            &[(
+                "main.py",
+                "from math import *\nfrom tkinter import *\n\nprint(sqrt(4), pi)\n",
+            )],
+            Some("main.py"),
+            &["Standard tkinter.* main.py:2"],
+        ),
+        // No computed name finds a function of a file nothing imports.
+        (
+            &[
+                (
+                    "main.py",
+                    "import argparse\nimport used\n\nprint(vars(argparse.ArgumentParser().parse_args([])), used.A)\n",
+                ),
+                (
+                    "used.py",
+                    "import random\n\nA = 1\n\n\ndef draw():\n    return random.random()\n",
+                ),
+                (
+                    "tool.py",
+                    "import os\n\n\ndef home():\n    return os.environ[\"HOME\"], eval(\"1\")\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random used.py:7"],
+        ),
     ];
     for (files, entry, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
