@@ -16,8 +16,10 @@ pub mod argparse;
 pub mod csv;
 pub mod folders;
 pub mod json;
+pub mod ospath;
 pub mod pattern;
 pub mod re;
+pub mod time;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;

@@ -412,15 +412,17 @@ int 0). Where the original itself adds in a loop (`total += x`), keep the loop.\
 /// Python runtime `crate::py` and its submodules, module by module.
 /// Trait impls are listed by name only, so the model knows which types
 /// `py::str`, `py::format` and the sorting functions take. `py::pattern`
-/// and `py::folders` are shown only when `hints`, what the prompt says
-/// about the crate's functions, names them (issue #182), so every other
-/// crate's prompt stays as it was.
+/// and `py::folders` (issue #182), `py::ospath` and `py::time` (issue #256)
+/// are shown only when `hints`, what the prompt says about the crate's
+/// functions, names them, so every other crate's prompt stays as it was.
 pub fn runtime_outline_py(hints: &[&str]) -> String {
     let named = |module: &str| hints.iter().any(|hint| hint.contains(module));
     let mut out = String::new();
     for (path, text) in RUNTIME_PY {
         if *path == "src/py/pattern.rs" && !named("py::pattern")
             || *path == "src/py/folders.rs" && !named("py::folders")
+            || *path == "src/py/ospath.rs" && !named("py::ospath")
+            || *path == "src/py/time.rs" && !named("py::time")
         {
             continue;
         }

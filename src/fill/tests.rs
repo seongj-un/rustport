@@ -305,13 +305,51 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     ] {
         assert!(outline.contains(name), "{name}\n{outline}");
     }
-    // The pattern type and the functions of `os.makedirs` only for a crate
-    // whose functions use them (issue #182): every other prompt is as it
-    // was.
-    assert!(
-        !outline.contains("py::pattern") && !outline.contains("py::folders"),
-        "{outline}"
-    );
+    // The pattern type and the functions of `os.makedirs` (issue #182), of
+    // `os.path` and `time.sleep` (issue #256) only for a crate whose
+    // functions use them: every other prompt is as it was.
+    for module in ["py::pattern", "py::folders", "py::ospath", "py::time"] {
+        assert!(!outline.contains(module), "{module}\n{outline}");
+    }
+    for (hint, module, next, shown, hidden) in [
+        (
+            "`os.path.exists(p)` is `py::ospath::exists(&p)`",
+            "ospath",
+            "re",
+            &[
+                "pub fn exists(path: &str) -> bool;",
+                "pub fn join(path: &str, parts: &[&str]) -> String;",
+                "pub fn splitext(path: &str) -> (String, String);",
+                "// crate::py::ospath::env",
+                "pub fn getsize(path: &str) -> Result<i64, PyErr>;",
+            ][..],
+            "text_of",
+        ),
+        (
+            "`time.sleep(s)` is `py::time::sleep(s)`",
+            "time",
+            "",
+            &[
+                "pub fn sleep(seconds: impl Into<Num>) -> Result<(), PyErr>;",
+                "// crate::py::time::stdout",
+                "pub fn flush();",
+            ][..],
+            "ospath",
+        ),
+    ] {
+        let with = prompt::runtime_outline_py(&[hint]);
+        for name in shown {
+            assert!(with.contains(name), "{name}\n{with}");
+        }
+        assert!(!with.contains(hidden), "{with}");
+        // Without its part the outline is the one every other crate gets.
+        let at = with.find(&format!("// crate::py::{module} (")).unwrap();
+        let end = match next {
+            "" => with.len(),
+            next => with.find(&format!("// crate::py::{next} (")).unwrap(),
+        };
+        assert_eq!(format!("{}{}", &with[..at], &with[end..]), outline);
+    }
     let folders = prompt::runtime_outline_py(&[
         "`os.makedirs(p)` is `py::folders::rt_makedirs(&p, false, None)`",
     ]);
