@@ -31,11 +31,15 @@ type Text<'d> = (Option<&'d str>, String);
 /// The names of declared types in the Rust text of a type in the code of
 /// `module`, each as (module, name). Read from the text, which holds every
 /// one, those of a function type too.
+///
+/// What stands between two names is ASCII, so any other character is part
+/// of one: `İTeam` is `I`, U+0307 and `Team` in Rust, and that mark is no
+/// letter (issue #227).
 pub(super) fn named_in<'t>(
     code: &'t str,
     module: &'t str,
 ) -> impl Iterator<Item = (&'t str, &'t str)> {
-    code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+    code.split(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
         .filter_map(move |path| match path.strip_prefix("crate::") {
             Some(path) => path.split_once("::"),
             None if path.is_empty() || path.contains(':') => None,

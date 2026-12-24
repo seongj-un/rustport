@@ -60,6 +60,17 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// TypeScript, in a program that uses `JSON.parse`: where a value whose
+    /// type the checker does not know (`any`, `unknown`) gets a declared
+    /// one (`JSON.parse(text) as Todo[]`), with that type (issue #189).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_reads: Vec<JsonRead>,
+    /// C: the standard functions the program calls whose runtime functions
+    /// the prompts describe only to programs that call them (`sscanf`,
+    /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
+    /// #184).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_calls: Vec<String>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -78,6 +89,19 @@ pub struct Program {
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+}
+
+/// A value of unknown type that gets a declared type ([`Program::json_reads`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonRead {
+    pub file: String,
+    pub line: u32,
+    pub ty: Type,
+    /// No code of the program could show a key that `ty`, or an object type
+    /// in it, does not declare. Not set when the frontend cannot tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keys_unseen: bool,
 }
 
 /// Python: a pattern the frontend translated for the runtime's
@@ -284,8 +308,7 @@ impl Item {
 pub struct EnumDecl {
     pub name: String,
     pub exported: bool,
-    /// `Enum`, `IntEnum` or `StrEnum`; for C `int`, or `flags` when the
-    /// program combines the values as bits (`READ | WRITE`).
+    /// `Enum`, `IntEnum` or `StrEnum`; for C `int`.
     pub base: String,
     /// Members in source order.
     pub members: Vec<EnumMember>,
@@ -958,7 +981,7 @@ pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
-/// outside the v1 runtime (rand)`, issue #28): `convert` stops before any
+/// outside the v1 runtime (time)`, issue #28): `convert` stops before any
 /// model call, as for files, instead of leaving the model to invent it. A
 /// project function of the same name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";

@@ -45,6 +45,433 @@ fn function<'a>(
     }
 }
 
+/// Issue #189 (`tests/fixtures/ts/jsonreads`): the lines where a value of
+/// unknown type gets a declared one, in a program that uses `JSON.parse`,
+/// each with the type; the comment at the end of a line says so, and where
+/// a key the type does not declare could be seen.
+#[test]
+fn json_reads_match_their_snapshot() {
+    let program = check_snapshot("jsonreads");
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let source = fs::read_to_string(fixture("jsonreads").join("src/main.ts")).unwrap();
+    let want: Vec<(u32, bool)> = (1..)
+        .zip(source.lines())
+        .filter(|(_, l)| l.contains(" // read"))
+        .map(|(n, l)| (n, !l.contains(" // read, whole")))
+        .collect();
+    assert_eq!(want.len(), 15, "{want:?}");
+    assert_eq!(want.iter().filter(|(_, unseen)| !unseen).count(), 3);
+    let mut got: Vec<(u32, bool)> = program
+        .json_reads
+        .iter()
+        .map(|r| (r.line, r.keys_unseen))
+        .collect();
+    got.dedup();
+    assert_eq!(got, want);
+    let ty = |line: &str| {
+        let at = source.lines().position(|l| l.contains(line)).unwrap() as u32 + 1;
+        let read = program.json_reads.iter().find(|r| r.line == at).unwrap();
+        serde_json::to_value(&read.ty).unwrap()
+    };
+    let todo = serde_json::json!({"kind": "named", "name": "Todo", "file": "main.ts", "args": []});
+    assert_eq!(
+        ty("as Todo[]"),
+        serde_json::json!({"kind": "array", "element": todo})
+    );
+    assert_eq!(ty("x is Todo"), todo);
+    assert_eq!(
+        ty("as T;"),
+        serde_json::json!({"kind": "type_param", "name": "T"})
+    );
+
+    // The same casts without `JSON.parse` are not reads of JSON.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.ts"),
+        "interface Todo { id: number }\nconst raw: unknown = { id: 1 };\nconsole.log(JSON.stringify(raw as Todo));\n",
+    )
+    .unwrap();
+    assert!(extract_ts(&src).unwrap().json_reads.is_empty());
+}
+
+/// Issue #189: which reads count as `keys_unseen`. One module per rule, each
+/// with types of its own; `true`: the module only reads declared fields.
+#[test]
+fn json_keys_count_as_seen_where_the_object_is_written_or_listed() {
+    const TYPES: &str = "
+interface Server { host: string; port: number }
+interface Task { cmd: string }
+interface Config { name: string; server: Server; tasks: Record<string, Task>; note?: string }
+interface Named { name: string }
+declare const text: string;
+declare const key: string;
+const cfg = JSON.parse(text) as Config;
+";
+    let cases: &[(&str, bool, &str)] = &[
+        (
+            "fields",
+            true,
+            "console.log(cfg.name, cfg.server.port, cfg['note']);",
+        ),
+        (
+            "destructured",
+            true,
+            "const { name, server: { port } } = cfg; console.log(name, port);",
+        ),
+        (
+            "passed",
+            true,
+            "function f(c: Config) { return c.name; } console.log([cfg].map(f).join());",
+        ),
+        (
+            "sorted",
+            true,
+            "const all = [cfg]; all.sort((a, b) => a.server.port - b.server.port); console.log(all[0].name);",
+        ),
+        (
+            "record",
+            true,
+            "for (const [n, t] of Object.entries(cfg.tasks)) console.log(n, t.cmd, cfg.tasks[key].cmd);",
+        ),
+        (
+            "new_object",
+            true,
+            "console.log(JSON.stringify({ name: cfg.name, port: cfg.server.port }));",
+        ),
+        (
+            "quiet_calls",
+            true,
+            "console.log(Array.isArray(cfg), Object.freeze(cfg).name);",
+        ),
+        (
+            "spread_unseen",
+            true,
+            "const c = { ...cfg, name: 'x' }; console.log(c.name);",
+        ),
+        (
+            "mapped",
+            true,
+            "console.log(new Map(Object.entries(cfg.tasks)).get(key)?.cmd);",
+        ),
+        (
+            "fewer_fields",
+            true,
+            "const n: Named = cfg; const c: Config | null = cfg; console.log(n.name, c?.note);",
+        ),
+        (
+            "rest_unseen",
+            true,
+            "const { name, ...rest } = cfg; console.log(name, rest.server.port);",
+        ),
+        (
+            "assigned_to_new",
+            true,
+            "const c = Object.assign({}, { note: '' }, cfg); console.log(c.name, c.note);",
+        ),
+        (
+            "spread_and_more",
+            true,
+            "const c = { ...cfg, at: 1, server: { ...cfg.server, up: true } }; console.log(c.name, c.at, c.server.up);",
+        ),
+        ("stringify", false, "console.log(JSON.stringify(cfg));"),
+        (
+            "stringify_part",
+            false,
+            "console.log(JSON.stringify(cfg.server));",
+        ),
+        (
+            "stringify_holder",
+            false,
+            "console.log(JSON.stringify({ at: 1, items: [cfg] }));",
+        ),
+        ("printed", false, "console.log(cfg);"),
+        ("keys", false, "console.log(Object.keys(cfg).length);"),
+        (
+            "entries",
+            false,
+            "for (const [k, v] of Object.entries(cfg)) console.log(k, v);",
+        ),
+        ("for_in", false, "for (const k in cfg) console.log(k);"),
+        ("in_operator", false, "console.log('extra' in cfg);"),
+        (
+            "own_key_call",
+            false,
+            "console.log(Object.prototype.hasOwnProperty.call(cfg, key));",
+        ),
+        (
+            "own_key_call_of_another",
+            true,
+            "console.log(Object.prototype.hasOwnProperty.call({ a: 1 }, key), cfg.name);",
+        ),
+        // What `Object.fromEntries` gives has a type without a name, declared
+        // in the library.
+        (
+            "from_entries",
+            false,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(JSON.stringify(g));",
+        ),
+        (
+            "from_entries_printed",
+            false,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(g);",
+        ),
+        (
+            "from_entries_returned",
+            false,
+            "function f() { return Object.fromEntries([cfg].map((c) => [c.name, c])); } console.log(JSON.stringify(f()));",
+        ),
+        (
+            "from_entries_filtered",
+            false,
+            "const g = Object.fromEntries(Object.entries({ a: cfg }).filter(([k]) => k !== key)); console.log(JSON.stringify(g));",
+        ),
+        (
+            "from_entries_fields",
+            true,
+            "const g = Object.fromEntries([cfg].map((c) => [c.name, c])); console.log(g[key].name);",
+        ),
+        (
+            "has_own",
+            false,
+            "console.log(cfg.hasOwnProperty('extra'), Object.hasOwn(cfg, key));",
+        ),
+        (
+            "computed_key",
+            false,
+            "console.log(cfg[key as keyof Config]);",
+        ),
+        ("undeclared_key", false, "console.log(cfg.extra);"),
+        (
+            "as_unknown",
+            false,
+            "function f(x: unknown) { console.log(JSON.stringify(x)); } f(cfg);",
+        ),
+        ("as_any", false, "console.log((cfg as any).extra);"),
+        // A type with more fields: `extra` is a key the read type does not
+        // declare.
+        (
+            "as_wider",
+            false,
+            "console.log((cfg as Config & { extra?: string }).extra);",
+        ),
+        (
+            "wider_type",
+            false,
+            "interface Nick { name: string; nick?: string } const n: Nick = cfg; console.log(n.nick);",
+        ),
+        (
+            "wider_part",
+            false,
+            "const s: { host: string; path?: string } = cfg.server; console.log(s.path);",
+        ),
+        (
+            "spread_wider",
+            false,
+            "const n: { name: string; nick?: string } = { ...cfg }; console.log(n.nick);",
+        ),
+        // The other way round `at` in the file would win.
+        (
+            "spread_over",
+            false,
+            "const c = { at: 1, ...cfg }; console.log(c.name, c.at);",
+        ),
+        (
+            "assigned_over",
+            false,
+            "const c = Object.assign({}, { at: 1 }, cfg); console.log(c.name, c.at);",
+        ),
+        // Two reads of one line with types that look the same.
+        (
+            "same_line",
+            false,
+            "const a = JSON.parse(text) as { q: 1 }, b = JSON.stringify(a), c = (JSON.parse(text) as { q: 1 }).q; console.log(b, c);",
+        ),
+        ("callback", false, "[cfg].forEach(console.log);"),
+        (
+            "callback_type",
+            false,
+            "function f(x: Named) { console.log(JSON.stringify(x)); } [cfg].forEach(f);",
+        ),
+        (
+            "spread",
+            false,
+            "const a = { ...cfg, at: 1 }; const b = { ...a, by: 2 }; console.log(JSON.stringify(b));",
+        ),
+        (
+            "rest",
+            false,
+            "const { name, ...rest } = cfg; console.log(name, JSON.stringify(rest));",
+        ),
+        (
+            "assigned",
+            false,
+            "const c: Named = { name: '' }; Object.assign(c, cfg); console.log(JSON.stringify(c));",
+        ),
+        (
+            "other_type",
+            false,
+            "const all: Named[] = [cfg]; console.log(JSON.stringify(all));",
+        ),
+        (
+            "frozen",
+            false,
+            "console.log(JSON.stringify(Object.freeze(cfg)));",
+        ),
+        (
+            "conditional",
+            false,
+            "const n: Named = { name: 'x' }; console.log(JSON.stringify(key ? cfg : n));",
+        ),
+        (
+            "of_this",
+            false,
+            "class S { c = cfg; dump() { return JSON.stringify(this); } } console.log(new S().dump());",
+        ),
+        ("thrown", false, "throw cfg;"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let reads = |name: &str, modules: &[(&str, bool, &str)]| {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        for (file, _, body) in modules {
+            let text = format!("{TYPES}{body}\nexport {{}};\n");
+            fs::write(src.join(format!("{file}.ts")), text).unwrap();
+        }
+        let program = extract_ts(&src).unwrap();
+        let reads = program.json_reads.into_iter();
+        reads
+            .map(|r| (r.file.trim_end_matches(".ts").to_string(), r.keys_unseen))
+            .collect::<std::collections::BTreeMap<String, bool>>()
+    };
+    let want = |modules: &[(&str, bool, &str)]| {
+        let kinds = modules
+            .iter()
+            .map(|(n, unseen, _)| (n.to_string(), *unseen));
+        kinds.collect::<std::collections::BTreeMap<String, bool>>()
+    };
+    assert_eq!(reads("rules", cases), want(cases));
+
+    // What a type parameter stands for is not followed: every type of the
+    // program counts as seen.
+    let generic = [
+        ("fields", false, "console.log(cfg.name);"),
+        (
+            "save",
+            false,
+            "function save<T>(x: T) { console.log(JSON.stringify(x)); } save(1);",
+        ),
+    ];
+    assert_eq!(reads("generic", &generic), want(&generic));
+
+    // The walk over the types is bounded (review of PR #217): 2,000 object
+    // types in one value, and 100 of them inside each other where a value is
+    // used as another type. Past either every key counts as seen.
+    let chain = |name: &str, n: usize| -> String {
+        let field = |i: usize| match i + 1 < n {
+            true => format!("next?: {name}{}", i + 1),
+            false => "last: number".to_string(),
+        };
+        (0..n)
+            .map(|i| format!("interface {name}{i} {{ {} }}\n", field(i)))
+            .collect()
+    };
+    let held = |n: usize| {
+        let types = chain("A", n);
+        format!("{types}const a = JSON.parse(text) as A0; console.log(a.next === undefined);")
+    };
+    let used_as = |n: usize| {
+        let types = chain("A", n) + &chain("B", n);
+        format!(
+            "{types}const a = JSON.parse(text) as A0; const b: B0 = a; console.log(b.next === undefined);"
+        )
+    };
+    // A new type at every depth, without end.
+    let grows = "interface G<T> { v: T; a?: G<T[]>; b?: G<{ of: T }> } interface H<T> { v: T; a?: H<T[]>; b?: H<{ of: T }> }
+const g = JSON.parse(text) as G<number>; const h: H<number> = g; console.log(h.v);";
+    for (name, unseen, body) in [
+        ("held_2000", true, held(2000)),
+        ("held_2001", false, held(2001)),
+        ("deep_100", true, used_as(100)),
+        ("deep_101", false, used_as(101)),
+        ("grows", false, grows.to_string()),
+    ] {
+        let module = [(name, unseen, body.as_str())];
+        assert_eq!(reads(name, &module), want(&module));
+    }
+}
+
+/// Review of PR #217: a check leaves a type that says a little more than
+/// `unknown` (`any[]` after `Array.isArray`, `object` after `typeof`). Such
+/// a value is a read when it comes from `JSON.parse`, not when the program
+/// made it. Each program with the names of the types it reads.
+#[test]
+fn a_checked_json_value_is_still_a_read() {
+    const HEAD: &str = "
+interface Todo { id: number; title: string }
+interface Config { todos: Todo[]; name: string }
+declare const text: string;
+declare const lines: string[];
+";
+    let array =
+        "const p: unknown = JSON.parse(text); if (!Array.isArray(p)) throw new Error('no array');";
+    let object = "const p: unknown = JSON.parse(text); if (typeof p !== 'object' || p === null) throw new Error('no object');";
+    // More items than a JavaScript call takes arguments.
+    let items = "1,".repeat(150_000);
+    let cases: &[(&str, &str, String)] = &[
+        ("array_cast", "Todo[]", format!("function f(): Todo[] {{ {array} return p as Todo[]; }}")),
+        ("array_returned", "Todo[]", format!("function f(): Todo[] {{ {array} return p; }}")),
+        ("object_part", "Config", format!("function f(): Todo[] {{ {object} return (p as Config).todos; }}")),
+        ("object_or_null", "Config", "const p: unknown = JSON.parse(text); if (typeof p === 'object') console.log((p as Config).name);".into()),
+        ("key_checked", "Config", format!("{object} if ('todos' in p) console.log((p as Config).name);")),
+        ("or_empty", "Todo[]", "const p: unknown = JSON.parse(text); const all = Array.isArray(p) ? p : []; console.log((all as Todo[]).length);".into()),
+        ("declared", "Config", "const p: object = JSON.parse(text); console.log((p as Config).name);".into()),
+        ("filtered", "Todo[]", format!("{array} console.log((p.filter((x) => x) as Todo[]).length);")),
+        ("callback", "Todo", format!("{array} console.log(p.map((t: Todo) => t.title).join());")),
+        ("callback_by_name", "Todo", "function title(t: Todo): string { return t.title; } const p = JSON.parse(text); console.log(p.map(title).join());".into()),
+        ("lines", "Todo[]", "console.log((lines.map((l) => JSON.parse(l)) as Todo[]).length);".into()),
+        ("pushed", "Todo[]", "const all: unknown[] = []; for (const l of lines) all.push(JSON.parse(l)); console.log((all as Todo[]).length);".into()),
+        ("parameter", "Todo[]", "function f(p: unknown[]): number { return (p as Todo[]).length; } console.log(f(JSON.parse(text)));".into()),
+        ("result", "Todo[]", "function f(): unknown[] { return JSON.parse(text); } console.log((f() as Todo[]).length);".into()),
+        ("field", "Todo[]", "class S { rows: unknown[] = []; load() { this.rows = JSON.parse(text); } get() { return this.rows as Todo[]; } } console.log(new S().get().length);".into()),
+        ("long_array", "Todo[]", format!("const all: unknown[] = [{items} JSON.parse(text)]; console.log((all as Todo[]).length);")),
+        // The program made these values.
+        ("own_array", "", "const all: any[] = [{ id: 1, title: text }]; console.log((all as Todo[]).length, JSON.parse(text));".into()),
+        ("own_pushed", "", "const all: unknown[] = []; all.push({ id: 1, title: text }); console.log((all as Todo[]).length, JSON.parse(text));".into()),
+        ("own_object", "", "const o: unknown = { todos: [], name: text }; if (typeof o === 'object' && o !== null) console.log((o as Config).name, JSON.parse(text));".into()),
+        ("own_parameter", "", "function f(p: object): string { return (p as Config).name; } console.log(f({ todos: [], name: text }), JSON.parse(text));".into()),
+        ("caught", "", "try { console.log(JSON.parse(text)); } catch (e) { if (typeof e === 'object' && e !== null) console.log((e as { code: string }).code); }".into()),
+        // A module as a value (`zod` does so): the frontend ended here.
+        (
+            "module",
+            "",
+            "import * as own from './main.ts'; console.log(own as object === null, JSON.parse(text));".into(),
+        ),
+        // No type of the program is asked for.
+        ("still_loose", "", format!("{array} console.log(Object.keys(p as object).length, (p as string[]).length, Array.from(p).length, p.concat([1]).length);")),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, want, body) in cases {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.ts"), format!("{HEAD}{body}\nexport {{}};\n")).unwrap();
+        let program = extract_ts(&src).unwrap();
+        let got: std::collections::BTreeSet<String> = (program.json_reads.iter())
+            .map(|r| match &r.ty {
+                Type::Array { element } => match &**element {
+                    Type::Named { name, .. } => format!("{name}[]"),
+                    other => format!("{other:?}[]"),
+                },
+                Type::Named { name, .. } => name.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let got: Vec<String> = got.into_iter().collect();
+        assert_eq!(got.join(" "), *want, "{name}");
+    }
+}
+
 #[test]
 fn types_match_their_snapshot() {
     let program = check_snapshot("types");
@@ -1641,6 +2068,33 @@ export { existsSync };
         .map(|name| shown(&function_of(&program, name).returns))
         .collect();
     assert_eq!(returns, ["void", "never", "boolean"]);
+}
+
+/// Review of PR #251: a function that writes through a name of its own does
+/// so when it runs, so the constant made with it is computed at its place.
+#[test]
+fn a_constant_made_by_a_function_that_writes_is_computed_in_order() {
+    for (save, in_order) in [
+        ("const { stdout } = process; stdout.write(text);", true),
+        ("const out = process.stdout; out.write(text);", true),
+        ("const f = fs; f.appendFileSync(\"log\", text);", true),
+        ("process.stdout.write(text);", true),
+        ("const { argv } = process; argv.slice(2);", false),
+    ] {
+        let program = read_main(&format!(
+            "import fs from \"node:fs\";\nfunction save(text: string): number {{ {save} return text.length; }}\nconst size = save(\"abc\");\nconsole.log(size, size);\n"
+        ));
+        let sizes: Vec<bool> = constants(&program).iter().map(|c| c.3).collect();
+        assert_eq!(sizes, [in_order], "{save}");
+    }
+    let program = read_main(
+        "function save(text: string, out = process.stdout): number { out.write(text); return text.length; }
+const size = save(\"abc\");
+console.log(size, size);
+",
+    );
+    let sizes: Vec<bool> = constants(&program).iter().map(|c| c.3).collect();
+    assert_eq!(sizes, [true]);
 }
 
 /// Issue #159: declarations the project brings go before the frontend's:
