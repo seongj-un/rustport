@@ -1325,6 +1325,181 @@ int main(void) {
     );
 }
 
+/// Issue #181: an enum constant without a value has the type of the one
+/// before it, or a wider one where it does not fit, up to the end of its
+/// enum. `NEXT` had the type of its value, `unsigned int`, and `TWICE` was
+/// 1705032706. The values are what GCC 14 prints.
+#[test]
+fn an_enum_constant_without_a_value_counts_on_in_the_type_before_it() {
+    let program = program_of(
+        "enum { BIG = 3000000000, NEXT, TWICE = NEXT * 2 };
+enum { LOW = -3000000000, UP, SUM = UP * 2 };
+enum { INT_LAST = 2147483647, LONG, LONGER = LONG * 2, MINUS = -LONG };
+enum { UINT_LAST = 0xFFFFFFFF, ULONG, ULONGER = ULONG * 2 };
+enum { UINT = 0xFFFFFFFE, STILL, WRAPS = STILL * 2, ZERO = STILL + 1 };
+enum { BIT = 1L << 31, ABOVE, BOTH = ABOVE + ABOVE };
+enum { OF_LONG = NEXT * 2, OF_UINT = STILL * 2, OF_ULONG = LONG * 2 };
+enum { CHOSEN = 1 ? 3000000000 : 0, AFTER, DOUBLED = AFTER * 2 };
+enum { SIZED = sizeof(int) * 800000000, COUNTED, LARGER = COUNTED * 2 };
+enum : unsigned { FIXED = 1, HALF = (FIXED - 2) / 2, SAME = 1 ? FIXED : 0 };
+int main(void) { return 0; }
+",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let skeleton = skeleton::generate(&program, "counted");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const BIG: u64 = 3000000000;",
+        "pub const NEXT: u64 = 3000000001;",
+        "pub const TWICE: u64 = 6000000002;",
+        "pub const LOW: i64 = -3000000000;",
+        "pub const UP: i64 = -2999999999;",
+        "pub const SUM: i64 = -5999999998;",
+        "pub const INT_LAST: i64 = 2147483647;",
+        "pub const LONG: i64 = 2147483648;",
+        "pub const LONGER: i64 = 4294967296;",
+        "pub const MINUS: i64 = -2147483648;",
+        "pub const UINT_LAST: u64 = 4294967295;",
+        "pub const ULONG: u64 = 4294967296;",
+        "pub const ULONGER: u64 = 8589934592;",
+        "pub const UINT: u32 = 4294967294;",
+        "pub const STILL: u32 = 4294967295;",
+        "pub const WRAPS: u32 = 4294967294;",
+        "pub const ZERO: u32 = 0;",
+        "pub const BIT: u64 = 2147483648;",
+        "pub const ABOVE: u64 = 2147483649;",
+        "pub const BOTH: u64 = 4294967298;",
+        "pub const OF_LONG: u64 = 6000000002;",
+        "pub const OF_UINT: u64 = 4294967294;",
+        "pub const OF_ULONG: u64 = 4294967296;",
+        "pub const CHOSEN: u64 = 3000000000;",
+        "pub const AFTER: u64 = 3000000001;",
+        "pub const DOUBLED: u64 = 6000000002;",
+        "pub const SIZED: u64 = 3200000000;",
+        "pub const COUNTED: u64 = 3200000001;",
+        "pub const LARGER: u64 = 6400000002;",
+        "pub const FIXED: u32 = 1;",
+        "pub const HALF: u32 = 2147483647;",
+        "pub const SAME: u32 = 1;",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+}
+
+/// Issue #181: a number that only clang gives, and that it may have computed
+/// with another type than C gives a constant, is not taken: the model writes
+/// the constants of that enum and the notes say why.
+#[test]
+fn an_enum_with_an_uncertain_value_is_left_to_the_model() {
+    let program = program_of(
+        "enum { TOP = 0x80000000, ONE = 1 };
+enum { MAYBE = 1 ? ONE - 2 : 0 };
+typedef enum { PAST = 0x7fffffffffffffff, MORE, SMALL = 1 } past_t;
+enum { LATER = SMALL + 1 };
+typedef enum { BELOW = -1, HIGH = 0x8000000000000000 } wide_t;
+static const long used = SMALL;
+static const long cast = (past_t)-1;
+static const wide_t both = HIGH;
+int main(void) { return used + cast + both + LATER + MAYBE > 0; }
+",
+    );
+    let skeleton = skeleton::generate(&program, "uncertain");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for name in ["PAST", "MORE", "SMALL", "LATER", "BELOW", "HIGH"] {
+        let note = format!(
+            "main.c: 전역 변수 {name}의 타입과 초기값은 모델이 정합니다: 리터럴이 아닌 초기값(값이나 타입을 확인할 수 없는 enum 상수)"
+        );
+        assert!(
+            skeleton.notes.contains(&note),
+            "{note}\n{:#?}",
+            skeleton.notes
+        );
+        assert!(!code.contains(&format!("pub const {name}:")), "{code}");
+    }
+    for name in ["USED", "CAST"] {
+        let slot = format!("pub fn {name}() -> i64 {{\n    todo!()");
+        assert!(code.contains(&slot), "{slot}\n---\n{code}");
+    }
+    // No 64-bit type holds both values; the low bits of `HIGH` are not it.
+    assert!(!code.contains("pub const BOTH"), "{code}");
+    // 4294967295 with a clang that has `ONE` as an `unsigned int`, the
+    // model's with an older one, which computes -1.
+    assert!(!code.contains("pub const MAYBE: i32"), "{code}");
+}
+
+/// Issue #181: the constants of an enum are items of their module, so a
+/// struct of the same name takes another; it was left out.
+#[test]
+fn a_struct_may_have_the_name_of_an_enum_constant() {
+    let program = program_of(
+        "enum { limit = 6, Tag };
+struct limit { int lo, hi; };
+static int span(struct limit l) { return l.hi - l.lo + limit + Tag; }
+int main(void) { struct limit l = {1, 2}; return span(l); }
+",
+    );
+    let skeleton = skeleton::generate(&program, "tags");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const LIMIT: i32 = 6;",
+        "pub struct LimitStruct {\n    pub lo: i32,\n    pub hi: i32,\n}",
+        "fn span(mut l: LimitStruct) -> i32 {",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+}
+
+/// Issue #235: a cast to an enum converts to the integer type C keeps the
+/// enum in, `unsigned int` without a negative member; the value went on as
+/// it was. The values are what GCC 14 prints.
+#[test]
+fn a_cast_to_an_enum_converts_to_its_integer_type() {
+    let program = program_of(
+        "#include <limits.h>
+#include <stdatomic.h>
+typedef enum { ONE = 1, FOUR = 4 } hue_t;
+typedef hue_t shade;
+enum sign { MINUS = -1, PLUS = 1 };
+typedef enum { NEG = -1, TOP = 0x80000000 } both_t;
+enum level : unsigned char { LOW = 1 };
+enum { V = ((long long)SHRT_MIN) + ((hue_t)SCHAR_MIN) };
+enum { ON, OFF } lamp = OFF;
+static const long direct = (hue_t)-1;
+static const long by_alias = (shade)-1;
+static const long with_sign = (enum sign)-1;
+static const long wide = (both_t)-1;
+static const long fixed = (enum level)-1;
+static const long negated = -(hue_t)1;
+static const long truth = (_Bool)5 - 2;
+static const double real = (hue_t)-1;
+static const hue_t member = (hue_t)4;
+static const long outside = (memory_order)-1;
+int main(void) {
+    return V + lamp + direct + by_alias + with_sign + wide + fixed + negated + truth + real + member + outside > 0;
+}
+",
+    );
+    let skeleton = skeleton::generate(&program, "casts");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "pub const V: u32 = 4294934400;",
+        "pub const LAMP: u32 = 1;",
+        "pub const DIRECT: i64 = 4294967295;",
+        "pub const BY_ALIAS: i64 = 4294967295;",
+        "pub const WITH_SIGN: i64 = -1;",
+        "pub const WIDE: i64 = -1;",
+        "pub const FIXED: i64 = 255;",
+        "pub const NEGATED: i64 = 4294967295;",
+        "pub const TRUTH: i64 = -1;",
+        "pub const REAL: f64 = 4294967295.0;",
+        "pub const MEMBER: HueT = HueT::Four;",
+        // The enum of a system header: the value is the model's.
+        "pub fn OUTSIDE() -> i64 {\n    todo!()",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+}
+
 /// Issue #181: a name is the one its own file declares: a `struct entry`, a
 /// typedef struct, or a typedef enum of another `.c` file is another type.
 #[test]
