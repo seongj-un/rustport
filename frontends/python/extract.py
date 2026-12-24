@@ -140,6 +140,29 @@ RAISING_METHODS = {
     "rename": ["OSError"],
     "iterdir": ["OSError"],
 }
+# Standard calls that call a function given to them, before they return or
+# while what they return is read: its position (None: only by keyword) and
+# its keyword. Not `defaultdict(int)`, which gives `int` nothing to read,
+# nor `add_argument(type=int)`, whose errors argparse takes.
+CALLERS = {
+    (None, "map"): (0, None),
+    (None, "filter"): (0, None),
+    (None, "sorted"): (None, "key"),
+    (None, "min"): (None, "key"),
+    (None, "max"): (None, "key"),
+    ("functools", "cmp_to_key"): (0, "mycmp"),
+    ("functools", "reduce"): (0, None),
+    ("itertools", "accumulate"): (1, "func"),
+    ("itertools", "dropwhile"): (0, None),
+    ("itertools", "filterfalse"): (0, None),
+    ("itertools", "groupby"): (1, "key"),
+    ("itertools", "starmap"): (0, None),
+    ("itertools", "takewhile"): (0, None),
+    ("re", "sub"): (1, "repl"),
+    ("re", "subn"): (1, "repl"),
+}
+# The same for methods, on any receiver: a compiled pattern's, a list's.
+CALLER_METHODS = {"sub": (0, "repl"), "subn": (0, "repl"), "sort": (None, "key")}
 # File operations no runtime function does in v1 (the runtime changes
 # files only with open(p, "w"/"a"/"x"), Path.write_text and Path.mkdir):
 # marked unsupported with this construct, and convert stops before any
@@ -4612,18 +4635,25 @@ class Analyzer:
             return RAISING_CALLS.get((found[1], found[2]))
         return None
 
-    def replacement_calls(self, call):
-        """`re.sub(pattern, shout, text)` and `compiled.sub(shout, text)` call
-        the project function `shout` for every match, and what it raises
-        comes out of them (`Pattern::try_sub_with`): that call, or nothing
-        when the replacement is no function this analysis can name."""
+    def function_given(self, call):
+        """The call of the function that `call` is given and calls itself
+        (`map(int, words)`, `sorted(rows, key=rank)`, `re.sub(p, shout,
+        text)`), whose errors come out of `call`; None when it is given
+        none by name. A lambda is read where it stands."""
         found = self.scope.dotted(call.func)
-        name = found[2] if found and found[:2] == ("std", "re") else getattr(call.func, "attr", None)
-        if name not in ("sub", "subn"):
-            return []
-        given = [*call.args, *(k.value for k in call.keywords)]
-        calls = [ast.Call(func=f, args=[], keywords=[]) for f in given if isinstance(f, (ast.Name, ast.Attribute))]
-        return [c for c in calls if self.callee(c) is not None]
+        if found and found[0] in ("std", "builtin"):
+            place = CALLERS.get((found[1], found[2]))
+        else:
+            place = CALLER_METHODS.get(call.func.attr) if isinstance(call.func, ast.Attribute) else None
+        if place is None:
+            return None
+        position, keyword = place
+        given = [k.value for k in call.keywords if k.arg == keyword and keyword]
+        if position is not None and position < len(call.args):
+            given.append(call.args[position])
+        if not given or not isinstance(given[0], (ast.Name, ast.Attribute)):
+            return None
+        return ast.copy_location(ast.Call(func=given[0], args=[], keywords=[]), given[0])
 
     def exception_name(self, node):
         """The class a `raise X(...)` or `except X` names."""
@@ -4821,22 +4851,14 @@ class Analyzer:
             if isinstance(func, ast.Name) or isinstance(func, ast.Attribute) and not isinstance(func.value, ast.Name):
                 pass
             return
-        if isinstance(func, ast.Attribute) and self.class_of(func.value) is None and self.unknown_receiver(func.value):
-            # A receiver of unknown class: any project method of this name
-            # may be the one called. A `Result` too many is safer than one
-            # missing, which the model could not add.
-            for key in self.methods_named(func.attr):
-                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
-        self.file_operation(node, func)
-        raised = self.std_call(node)
-        if raised:
-            label = ast.unparse(func)
-            unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
-        for given in self.replacement_calls(node):
+        self.outside_call(node, handlers, line)
+        given = self.function_given(node)
+        if given is not None and self.callee(given) is not None:
             self.call(given, handlers, line)
+        elif given is not None:
+            self.outside_call(given, handlers, line)
+        self.file_operation(node, func)
         if isinstance(func, ast.Attribute):
-            if func.attr in RAISING_METHODS and not raised:
-                unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
             if func.attr in MUTATING_METHODS:
                 self.changed(self.value(func.value))
             found = self.scope.dotted(func)
@@ -4846,6 +4868,25 @@ class Analyzer:
             return
         if isinstance(func, ast.Name) and func.id == "setattr":
             return
+
+    def outside_call(self, node, handlers, line):
+        """Notes what a call can raise that goes to no project function
+        this analysis can name: a standard call, or a method on a receiver
+        of unknown class."""
+        unit = self.unit
+        func = node.func
+        if isinstance(func, ast.Attribute) and self.class_of(func.value) is None and self.unknown_receiver(func.value):
+            # A receiver of unknown class: any project method of this name
+            # may be the one called. A `Result` too many is safer than one
+            # missing, which the model could not add.
+            for key in self.methods_named(func.attr):
+                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+        raised = self.std_call(node)
+        if raised:
+            label = ast.unparse(func)
+            unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
+        elif isinstance(func, ast.Attribute) and func.attr in RAISING_METHODS:
+            unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
 
 
 # ---------------------------------------------------------------- observations

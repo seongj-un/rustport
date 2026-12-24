@@ -4779,6 +4779,183 @@ if __name__ == "__main__":
     assert_eq!(signature("lower"), "pub fn lower(text: &str) -> String");
 }
 
+/// Review of PR #216: a function given by name to a standard call that
+/// calls it (`map(int, words)`, `sorted(words, key=rank)`) raises there as
+/// a lambda or a comprehension does, so the function around it throws and
+/// its signature has the `Result` a caller's `except ValueError` needs. Not
+/// where nothing can come out: `defaultdict(int)`, argparse's `type=int`,
+/// a function that does not raise, and a handler around the call.
+#[test]
+fn a_function_given_to_a_standard_call_raises_there() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import argparse
+import sys
+from collections import defaultdict
+from functools import cmp_to_key, reduce
+from itertools import groupby, takewhile
+
+
+class Row:
+    def __init__(self, text: str) -> None:
+        self.size = int(text)
+
+    @staticmethod
+    def read(text: str) -> int:
+        return int(text)
+
+
+def rank(text: str) -> int:
+    if not text:
+        raise ValueError("empty")
+    return len(text)
+
+
+def order(a: str, b: str) -> int:
+    return rank(a) - rank(b)
+
+
+def ints(xs: list[str]) -> list[int]:
+    return list(map(int, xs))
+
+
+def total(xs: list[str]) -> float:
+    return sum(map(float, xs))
+
+
+def ranks(xs: list[str]) -> list[int]:
+    return list(map(rank, xs))
+
+
+def rows(xs: list[str]) -> list[Row]:
+    return list(map(Row, xs))
+
+
+def sizes(xs: list[str]) -> list[int]:
+    return list(map(Row.read, xs))
+
+
+def ordered(xs: list[str]) -> list[str]:
+    return sorted(xs, key=rank)
+
+
+def in_place(xs: list[str]) -> None:
+    xs.sort(key=rank)
+
+
+def compared(xs: list[str]) -> list[str]:
+    return sorted(xs, key=cmp_to_key(order))
+
+
+def least(xs: list[str]) -> str:
+    return min(xs, key=rank)
+
+
+def most(xs: list[str]) -> str:
+    return max(xs, key=int)
+
+
+def kept(xs: list[str]) -> list[str]:
+    return list(filter(rank, xs))
+
+
+def folded(xs: list[str]) -> int:
+    return reduce(order, xs)
+
+
+def head(xs: list[str]) -> list[str]:
+    return list(takewhile(rank, xs))
+
+
+def grouped(xs: list[str]) -> int:
+    return len(list(groupby(xs, rank)))
+
+
+def guarded(xs: list[str]) -> list[int]:
+    try:
+        return list(map(int, xs))
+    except ValueError:
+        return []
+
+
+def counted(xs: list[str]) -> int:
+    seen: dict[str, int] = defaultdict(int)
+    for x in xs:
+        seen[x] += 1
+    return len(seen)
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser()
+    p.add_argument("n", type=int)
+    return p
+
+
+def by_length(xs: list[str]) -> list[str]:
+    return sorted(filter(None, map(str.strip, xs)), key=len)
+
+
+def main() -> None:
+    try:
+        print(ints(sys.argv[1:]))
+    except ValueError as err:
+        print(f"error: {err}")
+
+
+if __name__ == "__main__":
+    main()
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let because = |name: &str| {
+        let f = function(&program, "main.py", name);
+        assert_eq!(f.throws, !f.throws_because.is_empty(), "{name}");
+        f.throws_because.join("; ")
+    };
+    for (name, wanted) in [
+        ("ints", "int() raises ValueError (line 28)"),
+        ("total", "float() raises ValueError (line 32)"),
+        ("ranks", "calls rank (line 36)"),
+        ("rows", "calls Row (line 40)"),
+        ("sizes", "calls Row.read (line 44)"),
+        ("ordered", "calls rank (line 48)"),
+        ("in_place", "calls rank (line 52)"),
+        ("compared", "calls order (line 56)"),
+        ("least", "calls rank (line 60)"),
+        ("most", "int() raises ValueError (line 64)"),
+        ("kept", "calls rank (line 68)"),
+        ("folded", "calls order (line 72)"),
+        ("head", "calls rank (line 76)"),
+        ("grouped", "calls rank (line 80)"),
+        ("guarded", ""),
+        ("counted", ""),
+        ("parser", ""),
+        ("by_length", ""),
+        ("main", ""),
+    ] {
+        assert_eq!(because(name), wanted, "{name}");
+    }
+    let skeleton = rustport::skeleton::generate(&program, "given");
+    let signature = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        slot.signature.clone().unwrap()
+    };
+    assert_eq!(
+        signature("ints"),
+        "pub fn ints(xs: &[String]) -> Result<Vec<i64>, Exception>"
+    );
+    assert_eq!(
+        signature("ordered"),
+        "pub fn ordered(xs: &[String]) -> Result<Vec<String>, Exception>"
+    );
+    assert_eq!(
+        signature("guarded"),
+        "pub fn guarded(xs: &[String]) -> Vec<i64>"
+    );
+}
+
 /// Issue #31: a name annotated `Path` (a parameter, a local, a module
 /// constant) that a comprehension, a lambda or a `for`/`with` target binds
 /// again is not a path there; where nothing binds it again it still is.
