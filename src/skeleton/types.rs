@@ -2530,7 +2530,7 @@ fn params_are_names(item: &Item) -> bool {
 fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
     let mut out: Vec<EnumValue> = Vec::new();
     for m in &e.members {
-        let auto = m.value.is_none() && m.source.trim().ends_with("auto()");
+        let auto = m.value.is_none() && is_auto(&m.source);
         let value = match &m.value {
             Some(serde_json::Value::String(s)) => EnumValue::Str(s.clone()),
             Some(serde_json::Value::Number(n)) => EnumValue::Int(n.as_i64()?),
@@ -2552,6 +2552,19 @@ fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
     let strings = out.iter().all(|v| matches!(v, EnumValue::Str(_)));
     let ints = out.iter().all(|v| matches!(v, EnumValue::Int(_)));
     (strings || ints).then_some(out)
+}
+
+/// Whether a member's value is a call of `auto` (`auto()`, `enum.auto()`),
+/// not of a function whose name ends like it (`next_auto()`, issue #201).
+fn is_auto(source: &str) -> bool {
+    match source.trim().strip_suffix("auto()") {
+        Some("") => true,
+        // `enum` is a keyword of Rust, not of Python.
+        Some(before) => before.strip_suffix('.').is_some_and(|module| {
+            !module.is_empty() && module.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }),
+        None => false,
+    }
 }
 
 /// Whether `json.dumps` writes the members (as their values): only
