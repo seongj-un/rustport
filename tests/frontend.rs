@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rustport::frontend::extract_ts;
 use rustport::ir::{Item, Type};
@@ -561,6 +562,132 @@ declare const title: string; declare const next: number;
             "",
             "function make() { return { title, id: next, done: false }; } const all: Todo[] = [make()]; console.log(all);",
         ),
+        // The checker keeps the type of the first of two literals with the same
+        // keys: the other one counts too.
+        (
+            "returned_two",
+            DECLARED,
+            "4 5",
+            "function make(n: number) {\nif (n > 1) return { title, id: next, done: false };\nreturn { id: next, title, done: false }; }\nconst all: Todo[] = [make(next)]; console.log(all);",
+        ),
+        (
+            "listed_two",
+            DECLARED,
+            "4 5",
+            "const rows = [\n{ title, id: next, done: false },\n{ id: next, title, done: false }]; const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "pushed_two",
+            DECLARED,
+            "3 4",
+            "const rows = [{ title, id: next, done: false }];\nrows.push({ id: next, title, done: false }); const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "set_again",
+            DECLARED,
+            "3 4",
+            "let t = { title, id: next, done: false };\nif (next > 1) t = { id: next, title, done: false }; const all: Todo[] = [t]; console.log(all);",
+        ),
+        (
+            "map_of_two",
+            DECLARED,
+            "3 4",
+            "const m = new Map([['a', { title, id: next, done: false }],\n['b', { id: next, title, done: false }]]); const all: Todo[] = [...m.values()]; console.log(all);",
+        ),
+        (
+            "two_functions",
+            DECLARED,
+            "3 5",
+            "function one() { return { title, id: next, done: false }; }\nfunction two(n: number) { if (n > 1) return one();\nreturn { id: next, title, done: false }; } const all: Todo[] = [two(next)]; console.log(all);",
+        ),
+        (
+            "returned_same",
+            MADE,
+            "",
+            "function make(n: number) { if (n > 1) return { title, id: next, done: false }; return { title, id: next, done: false }; } const all: Todo[] = [make(next)]; console.log(all);",
+        ),
+        (
+            "set_to_any",
+            DECLARED,
+            "3 4",
+            "let t = { title, id: next, done: false }; declare const o: any;\nt = o; const all: Todo[] = [t]; console.log(all);",
+        ),
+        (
+            "set_to_itself",
+            MADE,
+            "",
+            "let t = { title, id: next, done: false }; const all: Todo[] = [t]; t = all[0]; console.log(all);",
+        ),
+        // No type is written for these variables, and what is put in stands
+        // where the checker sees `any`.
+        (
+            "empty_pushed",
+            DECLARED,
+            "3 4",
+            "const rows = []; rows.push({ title, id: next, done: false });\nrows.push({ id: next, title, done: false }); const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "empty_unshifted",
+            DECLARED,
+            "3 4",
+            "const rows = []; rows.push({ title, id: next, done: false });\nrows.unshift({ id: next, title, done: false }); const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "empty_set",
+            DECLARED,
+            "3 4",
+            "const rows = []; rows[0] = { title, id: next, done: false };\nrows[1] = { id: next, title, done: false }; const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "empty_same",
+            MADE,
+            "",
+            "const rows = []; rows.push({ title, id: next, done: false }); rows.push({ title, id: next, done: false }); const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "let_without_type",
+            DECLARED,
+            "3 4",
+            "let t; if (next > 1) t = { title, id: next, done: false };\nelse t = { id: next, title, done: false }; const all: Todo[] = [t]; console.log(all);",
+        ),
+        // Where these literals go is not followed: one in another order that
+        // could be a Todo is enough to leave the declared one.
+        (
+            "function_passed",
+            DECLARED,
+            "5 3",
+            "const make = () => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "method_passed",
+            DECLARED,
+            "5 3",
+            "class Made { get() { return { id: next, title, done: false }; } }\nconst show = (f: { get(): Todo }) => console.log(f.get()); show(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "function_same",
+            MADE,
+            "",
+            "const make = () => ({ title, id: next, done: false }); const show = (f: () => Todo) => console.log(f()); show(make); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "could_not_be_one",
+            MADE,
+            "",
+            "const less = { id: next, title }; const other = { id: title, title, done: false }; const t: Todo = { title, id: next, done: false }; console.log(t, less, other);",
+        ),
+        (
+            "only_shown",
+            MADE,
+            "",
+            "const t: Todo = { title, id: next, done: false }; console.log(t, JSON.stringify([{ id: t.id, title: t.title, done: t.done }]));",
+        ),
+        (
+            "of_another_type",
+            MADE,
+            "",
+            "interface Other { id: number; title: string; done: boolean } const o: Other = { id: next, title, done: false }; const t: Todo = { title: o.title, id: o.id, done: o.done }; console.log(t);",
+        ),
         // No key of these objects is seen.
         (
             "not_shown",
@@ -975,6 +1102,36 @@ console.log(make({ a: 1 }));";
     assert_eq!(order(&chain(101, &once)), is("a b c", 0));
     let twice = |i: usize| format!("...v{i}, ...v{i}");
     assert_eq!(order(&chain(60, &twice)), is("b a c", 0));
+}
+
+/// A table of literals: the checker reads all of it each time it is asked
+/// for the type, so it is asked once and not once for each row. Asked for
+/// each row, these tables take longer than the limit here.
+#[test]
+fn the_order_of_a_large_table_is_found_in_time() {
+    let rows = |start: &str, row: &dyn Fn(usize) -> String, count: usize, end: &str| {
+        let rows: Vec<String> = (0..count).map(row).collect();
+        format!("{start}{}{end}", rows.join(",\n"))
+    };
+    let literal = |i: usize| format!("{{ b: {i}, a: {i} }}");
+    let text = [
+        "interface Todo { a: number; b: number }\n".to_string(),
+        rows("const list: Todo[] = [", &literal, 1500, "];\n"),
+        rows(
+            "const map = new Map<string, Todo>([",
+            &|i| format!("['k{i}', {}]", literal(i)),
+            300,
+            "]);\n",
+        ),
+        "console.log(list, map);\nexport {};\n".to_string(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.ts"), text.concat()).unwrap();
+    let start = Instant::now();
+    let program = extract_ts(dir.path()).unwrap();
+    let took = start.elapsed();
+    assert_eq!(fields_of(&program.modules[0], "Todo").join(" "), "b a");
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 /// The recorded `ledger` sample makes a `Posting` in another order than

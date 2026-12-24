@@ -63,6 +63,7 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
   const made = new Map(); // its literals
   const later = new Map(); // the keys assigned one by one, with a place
   const unknown = new Map(); // a place where a value gets in, or a key, that no literal shows
+  const typed = new Map(); // for the type of a literal: the types of the program whose values get in, with a place
   const parsed = new Set(); // JSON gets in that `json_as` checks
   const unions = new Map(); // the unions its values are used as
   const compared = new Map(); // a type -> the types it was compared with -> how deep
@@ -119,6 +120,9 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
         if (!step()) return;
         if (same.length > 0) {
           // `Box<{ .. }>` as a `Box<Todo>`: only what is in it is new.
+        } else if (!literal && typeNode(a) && literalOf(b)) {
+          note(typed, keyOf(b), new Map());
+          note(typed.get(keyOf(b)), keyOf(a), place);
         } else if (!literal) {
           note(unknown, keyOf(b), place);
         } else if (all.length === 1 || checker.isTypeAssignableTo(a, b)) {
@@ -179,8 +183,12 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     if (ts.isBinaryExpression(node) && [SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
       return [node.left, node.right].map((value) => [value, at(node)]);
     }
-    if (ts.isArrayLiteralExpression(node) && checker.isArrayType(at(node))) {
-      return node.elements.filter((value) => !ts.isSpreadElement(value)).map((value) => [value, checker.getTypeArguments(at(node))[0]]);
+    if (ts.isArrayLiteralExpression(node)) {
+      // Asked for once: the checker goes through all elements each time.
+      const type = at(node);
+      if (!checker.isArrayType(type)) return [];
+      const [element] = checker.getTypeArguments(type);
+      return node.elements.filter((value) => !ts.isSpreadElement(value)).map((value) => [value, element]);
     }
     const value = ts.isReturnStatement(node) ? node.expression : ts.isArrowFunction(node) && !ts.isBlock(node.body) ? node.body : undefined;
     const maker = value && ts.findAncestor(value, ts.isFunctionLike);
@@ -188,7 +196,81 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     return type ? [[value, checker.getAwaitedType(type) ?? type]] : [];
   }
 
+  /** `const rows = []`, `let last`: no type is written, and the checker makes
+   * one of what is put in, which has only `any` as its context there. */
+  const isUntyped = (variable) => {
+    const node = variable?.valueDeclaration;
+    if (!node || !(ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) || node.type) return false;
+    const first = node.initializer;
+    return !first || first.kind === SyntaxKind.NullKeyword || (ts.isIdentifier(first) && first.text === "undefined")
+      || (ts.isArrayLiteralExpression(first) && first.elements.length === 0);
+  };
+  const puts = new Map(); // such a variable -> the types put in, one for those that are the same to the checker
+  function putIn(target, values) {
+    const variable = checker.getSymbolAtLocation(target);
+    if (!isUntyped(variable)) return;
+    note(puts, variable, new Set());
+    const types = puts.get(variable);
+    for (const value of values) {
+      place = value;
+      const type = at(value);
+      let same = false;
+      for (const other of types) {
+        if (same || !step()) break;
+        const [there, back] = [checker.isTypeAssignableTo(type, other), checker.isTypeAssignableTo(other, type)];
+        if (there) used(type, other);
+        if (back) used(other, type);
+        same = there && back;
+      }
+      if (!same) types.add(type);
+    }
+  }
+
+  /** The expression that a literal is written in as a part of its value. */
+  function whole(node) {
+    const { parent } = node;
+    const part = ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent)
+      || ts.isPropertyAssignment(parent) || ts.isConditionalExpression(parent) || ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)
+      || (ts.isBinaryExpression(parent) && parent.operatorToken.kind < SyntaxKind.FirstAssignment);
+    return part ? whole(parent) : node;
+  }
+  /** Whether a literal keeps a type of its own: where such a value goes is
+   * not always seen (a function or an object of a class used as an
+   * interface). One that is written as a value of a named type, or as `any`,
+   * gets into another type as a value of that one. */
+  function isUnnamed(literal) {
+    const type = checker.getContextualType(literal);
+    const kinds = type ? members(type).filter(isObject) : [];
+    // `T | PromiseLike<T>` of `Promise.resolve({ .. })` has the literal's too.
+    if (kinds.length > 0 && !kinds.some(literalOf)) return false;
+    const around = checker.getContextualType(whole(literal));
+    return !(around && around.flags & (TypeFlags.Any | TypeFlags.Unknown | TypeFlags.NonPrimitive));
+  }
+  const unnamed = new Map(); // a key -> the literals with it that are `isUnnamed`
+
+  /** One file for all those that imports join: a folder may hold more than
+   * one program, and no value gets from one into another. A file that is no
+   * module shares its names with all. */
+  const joined = new Map(sources.map((source) => [source, source]));
+  function programOf(source) {
+    while (joined.get(source) !== source) {
+      joined.set(source, joined.get(joined.get(source)));
+      source = joined.get(source);
+    }
+    return source;
+  }
+  for (const source of sources) {
+    const others = ts.isExternalModule(source) ? source.imports.map((name) => checker.getSymbolAtLocation(name)?.valueDeclaration) : sources;
+    for (const other of others) if (joined.has(other)) joined.set(programOf(other), programOf(source));
+  }
+
   const visit = (node) => {
+    if (ts.isObjectLiteralExpression(node) && node.properties.length > 0 && isUnnamed(node)) {
+      for (const { name } of checker.getPropertiesOfType(at(node))) {
+        note(unnamed, name, []);
+        unnamed.get(name).push(node);
+      }
+    }
     if (ts.isExpression(node) && !isSpread(node)) {
       const type = checker.getContextualType(node);
       place = node;
@@ -198,7 +280,12 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     place = node;
     for (const [value, type] of oneOf(node)) if (type) used(at(value), type);
     if (ts.isBinaryExpression(node) && node.operatorToken.kind >= SyntaxKind.FirstAssignment
-      && node.operatorToken.kind <= SyntaxKind.LastAssignment) assigned(node.left, node);
+      && node.operatorToken.kind <= SyntaxKind.LastAssignment) {
+      assigned(node.left, node);
+      putIn(ts.isElementAccessExpression(node.left) ? node.left.expression : node.left, [node.right]);
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+      && ["push", "unshift"].includes(node.expression.name.text)) putIn(node.expression.expression, node.arguments);
     if (ts.isCallExpression(node) && node.arguments.length > 0 && node.expression.getText() === "Object.assign") {
       for (const type of members(at(node.arguments[0]))) note(unknown, keyOf(type), node);
     }
@@ -287,6 +374,39 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     return own;
   }
 
+  /** The literals whose values get into the type `key`, and `open`, a place
+   * where one gets in that no literal shows. Of literals with the same keys
+   * the checker keeps the type of one: what gets into that type gets in. */
+  function valuesOf(key, first = []) {
+    const literals = new Set([...first, ...(made.get(key) ?? [])]);
+    let open = unknown.get(key);
+    for (const { symbol } of literals) {
+      if (!step()) break;
+      for (const literal of made.get(symbol) ?? []) literals.add(literal);
+      open ??= unknown.get(symbol) ?? [...(typed.get(symbol) ?? [])].find(([from]) => from !== key)?.[1];
+    }
+    return { literals: [...literals], open };
+  }
+
+  /** The unnamed literals besides the `known` ones that could be a `type`,
+   * and have two of its keys or more: nothing shows that none gets in. */
+  function alike(type, known) {
+    const names = checker.getPropertiesOfType(type).filter((p) => top.index.has(p.name));
+    const needed = names.filter((p) => (p.flags & SymbolFlags.Optional) === 0).map((p) => unnamed.get(p.name) ?? []);
+    const some = needed.length > 0 ? needed.reduce((a, b) => (b.length < a.length ? b : a)) : names.flatMap((p) => unnamed.get(p.name) ?? []);
+    const seen = new Set(known);
+    const program = programOf(typeNode(type).getSourceFile());
+    const isGeneric = (type.typeParameters ?? type.aliasTypeArguments) !== undefined;
+    return some.filter((literal) => {
+      if (seen.has(literal) || programOf(literal.getSourceFile()) !== program || !step()) return false;
+      seen.add(literal);
+      const own = at(literal);
+      const has = (p) => checker.getPropertyOfType(own, p.name) !== undefined;
+      if (names.filter(has).length < 2) return false;
+      return isGeneric ? names.every((p) => has(p) || p.flags & SymbolFlags.Optional) : checker.isTypeAssignableTo(own, type);
+    });
+  }
+
   /** What a spread value of `type` brings: its keys in `order`, or only
    * `names` when that is not certain; `sure`, those that are always there.
    * `rest`: it is of the type itself. `open`: it may have any key. */
@@ -308,10 +428,10 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     const any = isOpen(type) || checker.getIndexInfosOfType(type).length > 0
       || (isObject(type) && !literal && checker.getPropertiesOfType(type).length === 0);
     if (any) return { names, sure, open: true };
-    const literals = new Set([...(literal ? [literal] : []), ...(made.get(key) ?? [])]);
-    if (literals.size === 0 || unknown.has(key) || parsed.has(key) || inside.size >= MAX_SPREADS) return names.length > 0 ? { names, sure } : undefined;
+    const values = valuesOf(key, literal && [literal]);
+    if (values.literals.length === 0 || values.open || parsed.has(key) || inside.size >= MAX_SPREADS) return names.length > 0 ? { names, sure } : undefined;
     inside.add(key);
-    const { keys, places, seen, rest } = orderOf(key, [...literals]);
+    const { keys, places, seen, rest } = orderOfAll(type, key, values);
     inside.delete(key);
     return keys ? { order: keys.filter((name) => seen.has(name)), sure, rest } : { names, sure, clash: places };
   }
@@ -337,8 +457,9 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
   /** The order in which `literals`, those of the type `key`, put its keys
    * in, when it is one: `{ keys, seen, rest }`, all keys, those that are in a
    * literal, and whether the only literal has the `rest` of the type asked
-   * for. Else `places`, if any of them has another order than declared. */
-  function orderOf(key, literals) {
+   * for. Else `places`, if any of them has another order than declared.
+   * `open`: a place where a value of the type gets in that is none of them. */
+  function orderOf(key, literals, open) {
     const { names, index, needed, symbol } = top;
     const all = literals.map((literal) => [literal, walk(literal)]);
     const lacks = (own, name) => !own.rest && !own.placed.has(name);
@@ -373,7 +494,7 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     if (tooMany) cut ??= literals[0];
     if (key === symbol) {
       cut ??= all.find(([, own]) => [...needed].some((name) => lacks(own, name)))?.[0];
-      cut ??= unknown.get(key);
+      cut ??= open;
     } else if (all.length > 1) {
       cut ??= all.find(([, own]) => own.rest)?.[0];
     }
@@ -408,6 +529,22 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     return places ? { places } : { keys, seen, rest: all[0][1].rest };
   }
 
+  /** `orderOf` for the values of the `type` with the `key`, when it also
+   * holds for the literals that could be one. Where the declared order is
+   * kept those do not matter. */
+  function orderOfAll(type, key, { literals, open }) {
+    const found = orderOf(key, literals, open);
+    const isDeclared = key === top.symbol && found.keys === top.names;
+    const others = found.keys && !isDeclared && typeNode(type) ? alike(type, literals) : [];
+    if (others.length === 0 && !tooMany) return found;
+    const { keys, places } = orderOf(key, [...literals, ...others], open);
+    if (places) return { places };
+    if (!keys || keys.every((name, i) => name === found.keys[i])) return found;
+    const place = new Map(found.keys.map((name, i) => [name, i]));
+    const other = others.find((literal) => walk(literal).order.some((name, i, all) => i > 0 && place.get(name) < place.get(all[i - 1])));
+    return { places: [literals[0], other ?? others[0]] };
+  }
+
   /** The text values a property of `type` has when it is always there and
    * nothing but text literals. */
   function textsOf(type, name) {
@@ -431,19 +568,19 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
 
   return (type, names) => {
     const symbol = typeNode(type) && type.symbol;
-    const literals = [...(made.get(symbol) ?? [])];
-    if (literals.length === 0) return { keys: names };
+    const values = valuesOf(symbol);
+    if (values.literals.length === 0) return { keys: names };
     const words = names.filter((name) => !isArrayIndex(name));
     top = {
       symbol, names: words, index: new Map(words.map((name, i) => [name, i])), brought: new Map(),
       needed: new Set(checker.getPropertiesOfType(type).filter((p) => (p.flags & SymbolFlags.Optional) === 0).map((p) => p.name)
         .filter((name) => !isArrayIndex(name))),
     };
-    const { keys = words, places } = orderOf(symbol, literals);
+    const { keys = words, places } = orderOfAll(type, symbol, values);
     const tag = [...(unions.get(symbol) ?? [])].map(tagOf).find((name) => name !== undefined);
     return {
       keys: keys === words ? names : [...names.filter(isArrayIndex), ...keys],
-      places, node: typeNode(type), made: literals[0], tag,
+      places, node: typeNode(type), made: values.literals[0], tag,
     };
   };
 }
