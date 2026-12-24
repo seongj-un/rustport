@@ -434,7 +434,7 @@ impl<'p> Gen<'p> {
             } else {
                 p.dir.rsplit('/').next().unwrap_or(&p.dir).to_string()
             };
-            let mut name = names::snake_plain(&base);
+            let mut name = names::module(&base);
             if RESERVED_MODULES.contains(&name.as_str())
                 || crate::crate_check::CoreRuntime::Go.reserves(&name)
                 || !names::is_plain_ident(&name)
@@ -1583,6 +1583,7 @@ impl Gen<'_> {
             file_modes,
             rule_body,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
@@ -1624,7 +1625,7 @@ impl Gen<'_> {
                 name: pkg.module.clone(),
                 ts_file: files.first().map(|m| m.file.clone()).unwrap_or_default(),
                 header: out.header,
-                has_init: false,
+                inits: Vec::new(),
             },
             out.slots,
         )

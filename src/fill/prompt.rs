@@ -384,11 +384,26 @@ pub fn runtime_outline_go() -> String {
 }
 
 /// Signatures (with their documentation) of the public items of the C
-/// runtime `crate::c`.
-pub fn runtime_outline_c() -> String {
-    let Ok(file) = syn::parse_file(RUNTIME_C) else {
+/// runtime `crate::c` this crate's prompts describe
+/// ([`Skeleton::shows_runtime_c`]).
+pub fn runtime_outline_c(skeleton: &Skeleton) -> String {
+    let Ok(mut file) = syn::parse_file(RUNTIME_C) else {
         return String::new();
     };
+    let shown = |item: &syn::Item| match item {
+        syn::Item::Fn(f) => skeleton.shows_runtime_c(&f.sig.ident.to_string()),
+        syn::Item::Enum(e) => skeleton.shows_runtime_c(&e.ident.to_string()),
+        syn::Item::Const(c) => skeleton.shows_runtime_c(&c.ident.to_string()),
+        _ => true,
+    };
+    file.items.retain_mut(|item| match item {
+        // A module whose functions are all left out goes too.
+        syn::Item::Mod(m) => m.content.as_mut().is_some_and(|(_, items)| {
+            items.retain(shown);
+            items.iter().any(|i| matches!(i, syn::Item::Fn(_)))
+        }),
+        item => shown(item),
+    });
     let mut out = String::new();
     outline_items(&file.items, "c", &mut out);
     out
@@ -411,10 +426,19 @@ int 0). Where the original itself adds in a loop (`total += x`), keep the loop.\
 /// Signatures (with their documentation) of the public items of the
 /// Python runtime `crate::py` and its submodules, module by module.
 /// Trait impls are listed by name only, so the model knows which types
-/// `py::str`, `py::format` and the sorting functions take.
-pub fn runtime_outline_py() -> String {
+/// `py::str`, `py::format` and the sorting functions take. `py::pattern`
+/// and `py::folders` are shown only when `hints`, what the prompt says
+/// about the crate's functions, names them (issue #182), so every other
+/// crate's prompt stays as it was.
+pub fn runtime_outline_py(hints: &[&str]) -> String {
+    let named = |module: &str| hints.iter().any(|hint| hint.contains(module));
     let mut out = String::new();
     for (path, text) in RUNTIME_PY {
+        if *path == "src/py/pattern.rs" && !named("py::pattern")
+            || *path == "src/py/folders.rs" && !named("py::folders")
+        {
+            continue;
+        }
         let Ok(mut file) = syn::parse_file(text) else {
             continue;
         };
@@ -586,6 +610,31 @@ fn names_number_map(ts: &str) -> bool {
     })
 }
 
+/// Whether the runtime function `name` is one that only programs using what
+/// it stands for see (`a.localeCompare(b)`, `n.toLocaleString()`,
+/// `new Date(text)`, issue #183), and `ts` does not: every other prompt,
+/// and the recordings keyed by it, stay as they were. `new Date()` and
+/// `new Date(0)` read no text.
+fn hidden_without_use(name: &str, ts: &str) -> bool {
+    match name {
+        "locale_compare" | "locale_compare_with" => !ts.contains("localeCompare"),
+        "to_locale_string" | "to_locale_string_with" => {
+            !ts.contains("toLocaleString") && !ts.contains("NumberFormat")
+        }
+        "date_parse" => {
+            !ts.contains("Date.parse")
+                && !ts.match_indices("new Date").any(|(at, word)| {
+                    let argument = ts[at + word.len()..].trim_start().strip_prefix('(');
+                    argument.is_some_and(|a| {
+                        !a.trim_start()
+                            .starts_with(|c: char| c == ')' || c.is_ascii_digit())
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Signatures (with their documentation) of the public items of the
 /// runtime `crate::js`, for a crate whose outline is `crate_outline`, in a
 /// prompt that shows the TypeScript `ts_shown` (the functions to write or
@@ -604,6 +653,7 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
     for item in &file.items {
         match item {
             syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
+            syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown) => continue,
             syn::Item::Impl(imp) if hidden(&squash(&imp.self_ty.to_token_stream().to_string())) => {
                 continue;
             }
@@ -738,6 +788,15 @@ fn describe(slot: &Slot, words: &Words) -> String {
                 ts_name
             )
         }
+        // TypeScript: a cell's value (issue #155).
+        SlotKind::Constant if slot.name.starts_with("init_values_of_") => format!(
+            " It returns the values the top-level destructuring gives the names {}, as a tuple in that order, defaults applied and None where the original has undefined. src/main.rs or the first read runs it once; code reads each name through the function of that name the rules wrote.",
+            slot.ts_name
+        ),
+        SlotKind::Constant if slot.name.starts_with("init_value_of_") => format!(
+            " It returns the value of the {lang} constant `{}`: src/main.rs runs it once, at its place among the top-level statements, and the function the rules wrote for that constant keeps it; code reads the constant through that function.",
+            slot.ts_name
+        ),
         SlotKind::Constant => format!(
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
@@ -755,6 +814,12 @@ fn describe(slot: &Slot, words: &Words) -> String {
                 " It returns the initial value of a {lang} constant that functions change. The value lives in the thread-local `{state}` {declared}: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
             )
         }
+        // One of several runs of statements, with constants computed
+        // between them (issue #155).
+        SlotKind::ModuleInit if slot.ts_name != "(top-level statements)" => format!(
+            " It runs these top-level statements of the module and no others, in order; main() calls it once at start, between the constants computed before and after them:\n```{}\n{}\n```",
+            words.fence, slot.ts_source
+        ),
         SlotKind::ModuleInit => {
             " It runs the module's top-level statements, in order; main() calls it once at start."
                 .to_string()
@@ -778,6 +843,10 @@ fn describe(slot: &Slot, words: &Words) -> String {
     } else {
         what
     };
+    let what = slot
+        .hints
+        .iter()
+        .fold(what, |what, hint| format!("{what} {hint}"));
     let what = match refused_names(&slot.ts_source, words.lang) {
         Some(names) => format!("{what} {names}"),
         None => what,
@@ -798,7 +867,7 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
     if skeleton.is_c() {
         // The runtime first: the same in every prompt of a conversion.
         out.push_str("The runtime module `crate::c` (src/c.rs), imported in every module as `c` (and its `Arg` as `Arg`):\n\n```rust\n");
-        out.push_str(&runtime_outline_c());
+        out.push_str(&runtime_outline_c(skeleton));
         out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));
         out.push_str("```\n\n");
@@ -817,7 +886,12 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
         // The runtime first: it is the same in every prompt of a
         // conversion, so a prompt cache can keep it.
         out.push_str("The runtime module `crate::py` (src/py.rs and src/py/), imported in every module as `py`:\n\n```rust\n");
-        out.push_str(&runtime_outline_py());
+        let hints: Vec<&str> = skeleton
+            .slots
+            .iter()
+            .flat_map(|slot| slot.hints.iter().map(String::as_str))
+            .collect();
+        out.push_str(&runtime_outline_py(&hints));
         out.push_str("```\n\n");
         if skeleton.sums_floats() {
             out.push_str(PY_FLOAT_SUM);

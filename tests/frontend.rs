@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rustport::frontend::extract_ts;
-use rustport::ir::{Item, Type};
+use rustport::ir::{Accessor, Item, Type};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -67,7 +67,14 @@ fn types_match_their_snapshot() {
 #[test]
 fn classes_match_their_snapshot() {
     let program = check_snapshot("classes");
-    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    // `discount` changes the `Item` that `get` gives (PR #249).
+    assert_eq!(
+        listed(&program),
+        [(
+            35,
+            "returned top-level value or field that the caller changes"
+        )]
+    );
     let Some(Item::Class(not_found)) = program.item("errors.ts", "NotFound") else {
         panic!("no NotFound")
     };
@@ -311,14 +318,173 @@ fn unsupported_constructs_are_listed_not_dropped() {
         "import from a package",
         "enum",
         "namespace",
-        "top-level let or var",
         "async function",
         "constructor parameter property",
-        "accessor",
         "export list",
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
     }
+}
+
+/// Issue #156: a getter and a setter are methods, reading or assigning the
+/// property runs them, and a static field is a constant of the module.
+#[test]
+fn accessors_and_static_fields_are_methods_and_constants() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("box.ts"),
+        r#"export class Box {
+  static next = 1;
+  static readonly LIMIT = 10;
+  static readonly names = new Map<string, number>();
+  static start = Box.next + 1;
+  static label = (n: number): string => `#${n}`;
+  static swapped = (n: number): number => n;
+  static last?: string;
+  private static own = 0;
+  #reads = 0;
+  items: number[] = [];
+
+  get size(): number { return this.items.length; }
+  get first(): number {
+    if (this.items.length === 0) throw new Error("empty");
+    return this.items[0];
+  }
+  set first(v: number) { this.items[0] = v; }
+  get reads(): number { this.#reads += 1; return this.#reads; }
+  static get count(): number { return Box.own; }
+  add(v: number): this { this.items.push(v); return this; }
+  say(): this { console.log(this.size); return this; }
+  either(other: Box): Box { return this.size > 0 ? this : other; }
+  chosen(n: number): Box | undefined { return n > 0 ? this : undefined; }
+  twice(): number { return [1].map(() => { return this.size; })[0] * 2; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("use.ts"),
+        r#"import { Box } from "./box.ts";
+export function size(b: Box): number { return b.size; }
+export function first(b: Box): number { return b.first; }
+export function reads(b: Box): number { return b["reads"]; }
+export function taken(b: Box): number { const { reads } = b; return reads; }
+export function named(b: Box): number { const { first: f } = b; return f; }
+export function write(b: Box): void { b.first = 1; }
+export function grow(b: Box): void { b.first += 1; }
+export function swap(b: Box, c: number[]): void { [b.first, c[0]] = [c[0], 2]; }
+export function safe(b: Box): number { try { return b.first; } catch { return 0; } }
+export function next(): number { return Box.next++; }
+export function name(n: string): void { Box.names.set(n, 1); }
+export function replace(): void { Box.swapped = (n) => n + 1; }
+"#,
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let Some(Item::Class(class)) = program.item("box.ts", "Box") else {
+        panic!("no Box")
+    };
+    let fields: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(fields, ["reads", "items"]);
+    let methods: Vec<(&str, Option<Accessor>, bool, bool)> = class
+        .methods
+        .iter()
+        .map(|m| {
+            let f = &m.function;
+            (f.name.as_str(), m.accessor, m.mutates_this, f.throws)
+        })
+        .collect();
+    let (get, set) = (Some(Accessor::Get), Some(Accessor::Set));
+    assert_eq!(
+        methods,
+        [
+            ("size", get, false, false),
+            ("first", get, false, true),
+            ("first", set, true, false),
+            ("reads", get, true, false),
+            ("count", get, false, false),
+            ("add", None, true, false),
+            // It hands out the object itself.
+            ("say", None, true, false),
+            ("either", None, false, false),
+            ("chosen", None, true, false),
+            ("twice", None, false, false),
+        ]
+    );
+    let handed: Vec<&str> = class
+        .methods
+        .iter()
+        .filter(|m| m.returns_this)
+        .map(|m| m.function.name.as_str())
+        .collect();
+    assert_eq!(handed, ["add", "say", "chosen"]);
+    // `this` as a type is the class.
+    assert_eq!(
+        class.methods[5].function.returns,
+        class.methods[7].function.returns
+    );
+    let items = &program.module("box.ts").unwrap().items;
+    let consts: Vec<(&str, bool, bool, bool)> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Const(c) => Some((c.name.as_str(), c.mutated, c.in_order, c.exported)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        consts,
+        [
+            ("Box.next", true, false, true),
+            ("Box.LIMIT", false, false, true),
+            ("Box.names", true, false, true),
+            // Reads what the program changes: once, at its place.
+            ("Box.start", false, true, true),
+            ("Box.swapped", true, false, true),
+            ("Box.last", false, false, true),
+            ("Box.own", false, false, false),
+        ]
+    );
+    let Some(Item::Const(last)) = program.item("box.ts", "Box.last") else {
+        panic!("no Box.last")
+    };
+    assert!(
+        matches!(&last.ty, Type::Union { types } if types.contains(&Type::Undefined)),
+        "{:?}",
+        last.ty
+    );
+    assert!(function(&program, "box.ts", "Box.label").arrow);
+    let uses: Vec<(&str, bool, bool)> = program
+        .module("use.ts")
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Function(f) => Some((
+                f.name.as_str(),
+                f.params.first().is_some_and(|p| p.mutated),
+                f.throws,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            ("size", false, false),
+            ("first", false, true),
+            ("reads", true, false),
+            ("taken", true, false),
+            ("named", false, true),
+            ("write", true, false),
+            ("grow", true, true),
+            ("swap", true, false),
+            ("safe", false, false),
+            ("next", false, false),
+            ("name", false, false),
+            ("replace", false, false),
+        ]
+    );
 }
 
 /// An unnamed default function or class (`export default function () {}`,
@@ -997,6 +1163,1264 @@ fn half_characters_and_types_before_an_import_do_not_hide_the_rest() {
             (3, "member name with half a character"),
             (4, "member name with half a character"),
             (5, "file operation outside the v1 range (unlinkSync)"),
+        ]
+    );
+}
+
+/// The IR of a project of one file, `main.ts`.
+fn read_main(text: &str) -> rustport::ir::Program {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("main.ts"), text).unwrap();
+    extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// What the frontend lists of `main.ts`: each line and why.
+fn listed(program: &rustport::ir::Program) -> Vec<(u32, &str)> {
+    let all = program.unsupported.iter();
+    all.map(|u| (u.line, u.construct.as_str())).collect()
+}
+
+/// The class `name` of `main.ts`.
+fn class_of<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Class {
+    let Some(Item::Class(class)) = program.item("main.ts", name) else {
+        panic!("{:?}", program.modules[0].items);
+    };
+    class
+}
+
+/// The constants of `main.ts`: name, type, `mutated`, `in_order`.
+fn constants(program: &rustport::ir::Program) -> Vec<(String, Type, bool, bool)> {
+    let consts = program.modules[0].items.iter().filter_map(|i| match i {
+        Item::Const(c) => Some((c.name.clone(), c.ty.clone(), c.mutated, c.in_order)),
+        _ => None,
+    });
+    consts.collect()
+}
+
+/// Issue #155: a top-level `let` or `var` is a constant, state when
+/// something assigns it (each way there is to), and `undefined` until then
+/// without a first value.
+#[test]
+fn top_level_lets_are_constants_and_state_when_assigned() {
+    let text = "let plain = 1;\nlet set = 1;\nlet added = 1;\nlet counted = 1;\nlet swapped = 1;\nlet looped = \"\";\nlet held: number[] = [];\nlet late: string;\nlet maybe: string | undefined;\nvar old = true;\nlet arrow = (n: number) => n + 1;\nlet other = (n: number) => n + 1;\nexport function change(): void {\n  let plain = 3;\n  plain = 4;\n  set = 2;\n  added += 2;\n  counted++;\n  [swapped] = [2];\n  for (looped of [\"a\"]) held.push(1);\n  late = \"x\";\n  other = arrow;\n}\n";
+    let program = read_main(text);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let number = || Type::Number;
+    let late = || Type::Union {
+        types: vec![Type::String, Type::Undefined],
+    };
+    let maybe = Type::Union {
+        types: vec![Type::Undefined, Type::String],
+    };
+    let found = constants(&program);
+    let function = found.iter().find(|c| c.0 == "other").unwrap().1.clone();
+    assert!(matches!(function, Type::Function { .. }), "{function:?}");
+    let numbers = Type::Array {
+        element: Box::new(Type::Number),
+    };
+    let expect = [
+        ("plain", number(), false),
+        ("set", number(), true),
+        ("added", number(), true),
+        ("counted", number(), true),
+        ("swapped", number(), true),
+        ("looped", Type::String, true),
+        ("held", numbers, true),
+        ("late", late(), true),
+        // Never assigned: still `undefined`, which its type says already.
+        ("maybe", maybe, false),
+        ("old", Type::Boolean, false),
+        ("other", function, true),
+    ];
+    let expect: Vec<_> = expect
+        .into_iter()
+        .map(|(name, ty, mutated)| (name.to_string(), ty, mutated, false))
+        .collect();
+    assert_eq!(found, expect);
+    // Assigned nowhere, a function in a `let` is that function.
+    assert_eq!(
+        function_of(&program, "arrow").params[0].ty,
+        Type::Number,
+        "{program:?}"
+    );
+}
+
+fn function_of<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Function {
+    function(program, "main.ts", name)
+}
+
+/// A top-level destructuring gives a constant for each name it binds, and
+/// `undefined` where the checker does not say a value may be missing.
+#[test]
+fn top_level_destructuring_binds_a_constant_for_each_name() {
+    let text = "interface Box { at: { x: number; y?: number }; tags: string[]; pair: [number, boolean] }\ndeclare function box(): Box;\nconst [first = \"x\", , third, ...more] = \"a b\".split(\" \");\nconst { at: { x, y: height = 2 }, tags: [tag], pair: [one, two], ...rest } = box();\nconst counts: Record<string, number> = { a: 1 };\nconst { a, b = 0 } = counts;\nlet [low, high] = [1, 2];\nconst { length } = \"abc\";\nconst { floor, max } = Math;\nexport function swap(): void {\n  [low, high] = [high, low];\n}\n";
+    let program = read_main(text);
+    let missing = |ty: Type| Type::Union {
+        types: vec![ty, Type::Undefined],
+    };
+    let text_of = |i: &Item| serde_json::to_value(i).unwrap();
+    let rest = program.item("main.ts", "rest").map(text_of).unwrap();
+    assert_eq!(rest["ty"]["kind"], "object", "{rest}");
+    assert_eq!(rest["ty"]["fields"], serde_json::json!([]), "{rest}");
+    let found: Vec<_> = constants(&program)
+        .into_iter()
+        .filter(|c| c.0 != "rest" && c.0 != "counts")
+        .map(|(name, ty, mutated, _)| (name, ty, mutated))
+        .collect();
+    let strings = Type::Array {
+        element: Box::new(Type::String),
+    };
+    let expect = [
+        ("first", Type::String, false),
+        ("third", missing(Type::String), false),
+        ("more", strings, false),
+        ("x", Type::Number, false),
+        ("height", Type::Number, false),
+        ("tag", missing(Type::String), false),
+        // A tuple (`[1, 2]` below is one too) has its elements.
+        ("one", Type::Number, false),
+        ("two", Type::Boolean, false),
+        ("a", missing(Type::Number), false),
+        ("b", Type::Number, false),
+        ("low", Type::Number, true),
+        ("high", Type::Number, true),
+        ("length", Type::Number, false),
+    ]
+    .map(|(name, ty, mutated)| (name.to_string(), ty, mutated));
+    assert_eq!(found, expect);
+    let pattern = |name: &str| match program.item("main.ts", name) {
+        Some(Item::Const(c)) => c.pattern.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(pattern("third"), ["first", "third", "more"]);
+    assert_eq!(
+        pattern("rest"),
+        ["x", "height", "tag", "one", "two", "rest"]
+    );
+    // One name needs no list.
+    assert!(pattern("length").is_empty());
+    // `floor` is the runtime's function under another name.
+    assert!(program.item("main.ts", "floor").is_none());
+    assert_eq!(
+        program.notes,
+        [
+            "main.ts:9: floor, max: 런타임 함수를 꺼낸 이름이라 상수로 두지 않습니다. 쓰는 자리에서 그 함수를 부릅니다"
+        ]
+    );
+    assert_eq!(program.unsupported.len(), 1, "{:?}", program.unsupported);
+    assert_eq!(program.unsupported[0].construct, "overload signature");
+}
+
+/// Declarations the rules have no place for are listed with their reason.
+#[test]
+fn top_level_variables_without_a_place_are_listed() {
+    let program = read_main(
+        "var twice = 1;\nvar twice = 2;\ndeclare let ambient: number;\nconst {} = { a: 1 };\nexport const ok = 1;\n",
+    );
+    let found: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (1, "top-level var declared more than once"),
+            (2, "top-level var declared more than once"),
+            (3, "declare let or var"),
+            (4, "top-level destructuring that binds no name"),
+        ]
+    );
+    assert_eq!(constants(&program).len(), 1);
+}
+
+/// Issue #155: a first value that reads what the program changes, or does
+/// something besides giving a value, is computed at its place; any other
+/// is not.
+#[test]
+fn first_values_that_depend_on_when_they_run_are_computed_in_order() {
+    let text = "import { readFileSync } from \"node:fs\";\nlet next = 1;\nconst table = new Map([[\"a\", 1]]);\nfunction pure(n: number): number {\n  const seen: number[] = [];\n  for (let i = 0; i < n; i++) seen.push(i);\n  return seen.length;\n}\nfunction take(): number {\n  return next++;\n}\nfunction through(): number {\n  return pure(take());\n}\nfunction strict(s: string): number {\n  if (s === \"\") throw new Error(\"empty\");\n  return s.length;\n}\nclass Quiet {\n  size = 1;\n}\nclass Loud {\n  constructor() {\n    console.log(\"made\");\n  }\n}\nconst quiet1 = pure(3) + (table.get(\"a\") ?? 0);\nconst quiet2 = [3, 1].map((x) => x * 2).sort();\nconst quiet3 = new Quiet();\nconst quiet4 = { next: 1 };\nconst timed1 = next;\nconst timed2 = through();\nconst timed3 = readFileSync(\"a\", \"utf8\");\nconst timed4 = strict(\"a\");\nconst timed5 = new Loud();\nconst timed6 = Math.random();\nconst timed7 = { next };\nconst [timed8, timed9] = [take(), 1];\nconst after = timed2 + 1;\n";
+    let program = read_main(text);
+    let order: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, _, in_order)| (name, in_order))
+        .collect();
+    let expect = [
+        ("next", false),
+        ("table", false),
+        ("quiet1", false),
+        ("quiet2", false),
+        ("quiet3", false),
+        ("quiet4", false),
+        ("timed1", true),
+        ("timed2", true),
+        ("timed3", true),
+        ("timed4", true),
+        ("timed5", true),
+        ("timed6", true),
+        ("timed7", true),
+        ("timed8", true),
+        ("timed9", true),
+        // Read after `timed2` is there, whenever it is read.
+        ("after", false),
+    ]
+    .map(|(name, in_order)| (name.to_string(), in_order));
+    assert_eq!(order, expect);
+}
+
+/// Issue #155: a function called only by the first value of a `let`, a
+/// destructuring or one of its defaults runs when the program does, so
+/// what it calls outside the v1 range is listed as such, as for a `const`.
+#[test]
+fn first_values_of_lets_and_patterns_reach_the_functions_they_call() {
+    for value in [
+        "const got = stamp();",
+        "let got = stamp();",
+        "var got = stamp();",
+        "const { at } = stamp();",
+        "const [got = stamp()] = [];",
+        "const { a: { at } = stamp() } = {} as { a?: { at: number } };",
+        "let got = { stamp };",
+    ] {
+        let program = read_main(&format!(
+            "function stamp(): {{ at: number }} {{\n  return {{ at: Date.now() }};\n}}\n{value}\n"
+        ));
+        let found: Vec<(u32, &str)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line, u.construct.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [(2, "local time outside the v1 range (Date.now)")],
+            "{value}"
+        );
+        assert!(program.notes.is_empty(), "{value}: {:?}", program.notes);
+    }
+    // Called by nothing: a note only.
+    let program = read_main(
+        "function stamp(): { at: number } {\n  return { at: Date.now() };\n}\nlet got = 1;\n",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
+}
+
+/// Review of PR #215: a pattern on the left of an assignment changes what
+/// its targets are members of, as `xs[0] = 1` does: swapped elements,
+/// nested targets, defaults and the rest, and the variable of a loop.
+#[test]
+fn the_targets_of_a_pattern_are_changed() {
+    let program = read_main(
+        r#"const deck = [1, 2, 3];
+const nested = [{ n: [1] }];
+const still = [1, 2, 3];
+function swap(xs: number[], i: number): void { [xs[i], xs[0]] = [xs[0], xs[i]]; }
+function through(ys: number[]): void { swap(ys, 1); }
+function named(from: { a: number }, to: { a: number }): void { ({ a: to.a } = from); }
+function rest(xs: number[], out: { all: number[] }): void { [, ...out.all] = xs; }
+function looped(xs: number[], box: { x: number }): void { for (box.x of xs) console.log(box.x); }
+function local(xs: number[]): number { let a = 1, b = 2; [a, b] = [b, a]; return a + xs[0]; }
+function shuffle(): void { [deck[0], deck[1]] = [deck[1], deck[0]]; }
+function deep(xs: number[][]): void { [[nested[0].n[0] = 1]] = xs; }
+"#,
+    );
+    let mutated: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    let expect = [("deck", true), ("nested", true), ("still", false)];
+    assert_eq!(mutated, expect.map(|(name, is)| (name.to_string(), is)));
+    let changed = |name: &str| -> Vec<bool> {
+        let function = function_of(&program, name);
+        function.params.iter().map(|p| p.mutated).collect()
+    };
+    assert_eq!(changed("swap"), [true, false]);
+    assert_eq!(changed("through"), [true]);
+    assert_eq!(changed("named"), [false, true]);
+    assert_eq!(changed("rest"), [false, true]);
+    assert_eq!(changed("looped"), [false, true]);
+    assert_eq!(changed("local"), [false]);
+}
+
+/// Review of PR #215: two top-level names for one object are two values in
+/// Rust. When the object changes and both are used, the second is listed
+/// and the first is state. Else both stay: nothing changes the object,
+/// only one name of it is used, the names are of two of its parts, or the
+/// change comes before there are two names.
+#[test]
+fn a_second_name_for_an_object_that_changes_is_refused() {
+    for (text, kept, refused) in [
+        (
+            "interface Item { v: number; next: Item | null }
+let head: Item = { v: 1, next: null };
+let tail = head;
+function push(v: number): void { const item: Item = { v, next: null }; tail.next = item; tail = item; }
+function count(): number { let n = 0; for (let p: Item | null = head; p; p = p.next) n++; return n; }
+push(2);
+console.log(count());
+",
+            vec![("head", true)],
+            vec![3],
+        ),
+        (
+            "const store = { todos: [] as string[], name: \"s\" };
+const { todos, name } = store;
+function add(t: string): void { todos.push(t); }
+add(name);
+console.log(store.todos.length);
+",
+            vec![("store", true)],
+            vec![2],
+        ),
+        // The first is the one that changes.
+        (
+            "const rooms = [{ n: 1 }];
+const best = rooms.find((r) => r.n > 0) ?? rooms[0];
+const last = [...rooms][0];
+rooms[0].n = 2;
+console.log(best.n, last.n);
+",
+            vec![("rooms", true)],
+            vec![2, 3],
+        ),
+        // The same part of a value nothing else uses, through another name.
+        (
+            "const data = { rows: [1], cols: [1] };
+const a = data.rows;
+const b = a;
+b.push(2);
+console.log(a);
+",
+            vec![("data", true)],
+            vec![2, 3],
+        ),
+        (
+            "const base = { a: [1], n: 1 };
+const same = base.a;
+const n = base.n;
+console.log(base, same, n);
+",
+            vec![("base", false), ("same", false), ("n", false)],
+            vec![],
+        ),
+        (
+            "const data = { rows: [1], cols: [1] };
+const rows = data.rows;
+const { cols } = data;
+rows.push(2);
+console.log(rows, cols);
+",
+            vec![("data", false), ("rows", true), ("cols", false)],
+            vec![],
+        ),
+        (
+            "const names = [\"b\", \"a\"];
+const sorted = names.sort();
+const copy = [...names];
+const made = names.map((n) => ({ n }))[0];
+copy.push(\"c\");
+made.n = \"d\";
+console.log(names, sorted, copy, made);
+",
+            vec![
+                ("names", true),
+                ("sorted", false),
+                ("copy", true),
+                ("made", true),
+            ],
+            vec![],
+        ),
+    ] {
+        let program = read_main(text);
+        let found = constants(&program);
+        let names: Vec<(&str, bool)> = found
+            .iter()
+            .map(|(name, _, mutated, _)| (name.as_str(), *mutated))
+            .collect();
+        assert_eq!(names, kept, "{text}");
+        let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+        assert_eq!(lines, refused, "{text}");
+        for u in &program.unsupported {
+            let construct = "second top-level name for an object that changes";
+            assert_eq!(u.construct, construct, "{text}");
+        }
+    }
+}
+
+/// Review of PR #215: `const best = rows[0]` is a value of its own while
+/// only `rows` changes (`rows.push(..)`), or what changed `rows[0]` ran
+/// before there was a `best`; a change of the element itself is refused, by
+/// whatever way it is reached.
+#[test]
+fn a_part_of_an_object_is_refused_only_when_the_part_changes() {
+    let rows = "export interface Row { id: number; done: boolean; tags: string[]; next?: Row }
+const rows: Row[] = [{ id: 1, done: false, tags: [] }, { id: 2, done: false, tags: [] }];
+";
+    let list = "export interface Row { id: number; done: boolean; next?: Row }
+const head: Row = { id: 1, done: false, next: { id: 2, done: false } };
+const second = head.next!;
+";
+    let changes_the_part = [
+        "rows[0]!.done = true;",
+        "for (const r of rows) r.done = true;",
+        "rows.forEach((r) => { r.done = true; });",
+        "Object.assign(rows[0]!, { done: true });",
+        "rows.filter((r) => r.id > 0).forEach((r) => { r.done = true; });",
+        "rows.map((r) => r).forEach((r) => { r.done = true; });",
+        "for (const [, r] of rows.entries()) r.done = true;",
+        "for (let i = 0; i < rows.length; i++) rows[i]!.done = true;",
+        r#"rows[0]!.tags.push("x");"#,
+        "const f = () => { const r = rows.find((x) => x.id === 1)!; r.done = true; }; f();",
+        "function mark(r: Row): void { r.done = true; } mark(rows[0]!);",
+        "function markAll(rs: Row[]): void { for (const r of rs) r.done = true; } markAll(rows);",
+        "rows.forEach(finish); function finish(r: Row): void { r.done = true; }",
+        r#"for (const { tags } of rows) tags.push("x");"#,
+        "[rows[0]!.done] = [true];",
+        "function g(): void { const [r] = rows; r!.done = true; } g();",
+        "function h(): void { const all = rows; all[0]!.done = true; } h();",
+        "function k(): void { const { [0]: r } = rows; r!.done = true; } k();",
+        "rows.reduce((n, r) => { r.done = true; return n + 1; }, 0);",
+        "rows.sort((a, b) => b.id - a.id)[0]!.done = true;",
+        "rows.some((r) => (r.done = true));",
+        "delete (rows[0] as Partial<Row>).done;",
+    ];
+    let changes_the_rows = [
+        "rows.push({ id: 3, done: false, tags: [] });",
+        "rows.length = 1;",
+        "rows[0] = { id: 9, done: true, tags: [] };",
+        "[rows[0], rows[1]] = [rows[1]!, rows[0]!];",
+    ];
+    let mut cases: Vec<(String, Vec<u32>, Vec<&str>)> = Vec::new();
+    for change in changes_the_part {
+        let text = format!(
+            "{rows}const best = rows[0]!;\n{change}\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![3], vec![]));
+    }
+    for change in changes_the_rows {
+        let text = format!(
+            "{rows}const best = rows[0]!;\n{change}\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![], vec!["best"]));
+    }
+    // A name that moves along the object, or may be either.
+    for change in [
+        "function go(): void { let p: Row | undefined = head; while (p) { p.done = true; p = p.next; } } go();",
+        "for (let p: Row | undefined = head; p; p = p.next) p.done = true;",
+        "(process.argv.length > 2 ? head : head.next!).done = true;",
+        "function go(): void { const p = head.next ?? head; p.done = true; } go();",
+    ] {
+        let text = format!("{list}{change}\nconsole.log(second.done, head.done);\n");
+        cases.push((text, vec![3], vec![]));
+    }
+    // Above the second name, but kept to be run below it.
+    for above in [
+        "const hooks: (() => void)[] = []; hooks.push(() => { rows[0]!.done = true; });",
+        r#"const commands = new Map<string, () => void>(); commands.set("done", () => { rows[0]!.done = true; });"#,
+        "const seen = new Set<() => void>(); seen.add(() => { rows[0]!.done = true; });",
+        "const hooks: (() => void)[] = []; hooks.unshift(() => { rows[0]!.done = true; });",
+        "const hooks: (() => void)[] = [() => {}]; hooks.splice(0, 1, () => { rows[0]!.done = true; });",
+        "const undo: (() => void)[] = []; for (const r of rows) undo.push(() => { r.done = true; });",
+        "const undo: (() => void)[] = []; rows.forEach((r) => undo.push(() => { r.done = true; }));",
+        "const undo: (() => void)[] = []; undo.push(...rows.map((r) => () => { r.done = true; }));",
+        "rows.forEach(async (r) => { await null; r.done = true; });",
+        "rows.reduce((run, r) => (r.id > 1 ? run : run), () => { rows[0]!.done = true; })();",
+    ] {
+        let text = format!(
+            "{rows}{above}\nconst best = rows[0]!;\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![4], vec![]));
+    }
+    // What a method gives may be `best`, and it changes.
+    for given in [
+        "rows.shift()!",
+        "rows.pop()!",
+        "rows.splice(0, 1)[0]!",
+        "rows.at(-1)!",
+        "rows.values().next().value!",
+        "rows.reduce((a, b) => (a.id > b.id ? a : b))",
+        "rows.reduce((a: Row | null, b) => a ?? b, null)!",
+    ] {
+        let text = format!(
+            "{rows}const best = rows[0]!;\nconst given = {given};\ngiven.done = true;\nconsole.log(best.done, rows.length);\n"
+        );
+        cases.push((text, vec![3, 4], vec![]));
+    }
+    for (text, refused, in_order) in [
+        // Before there is a second name; the loop at the top level is over.
+        // Taken out of the array, each has one name.
+        (
+            "export const queue = [{ id: 1, done: false }, { id: 2, done: false }];
+const a = queue.shift()!;
+const [b] = queue.splice(0, 1);
+a.done = true;
+queue.push({ id: 3, done: true });
+console.log(a.done, b!.done, queue.length);
+",
+            vec![],
+            vec!["a", "b"],
+        ),
+        (
+            "export const base = { size: 1 };
+const all = Object.assign(base, { size: 2 });
+all.size += 1;
+console.log(base.size, all.size);
+",
+            vec![2],
+            vec![],
+        ),
+        (
+            r#"export const nodes = new Map<string, { name: string; to: string[] }>();
+for (const name of ["AA", "BB"]) nodes.set(name, { name, to: [] });
+nodes.forEach((node) => { node.to.push("BB"); });
+const start = nodes.get("AA")!;
+function walk(at: { to: string[] }): number { return at.to.length + nodes.size; }
+console.log(walk(start));
+"#,
+            vec![],
+            vec!["start"],
+        ),
+        (
+            "export const rows: { id: number }[] = [];
+for (const id of [1, 2]) rows.push({ id });
+rows.sort((a, b) => b.id - a.id);
+const best = rows[0]!;
+console.log(best.id, rows.length);
+",
+            vec![],
+            vec!["best"],
+        ),
+        (
+            "export const tasks = [{ id: 1 }];
+const first = tasks[0]!;
+function add(id: number): void { tasks.push({ id }); }
+add(2);
+console.log(first.id, tasks.length);
+",
+            vec![],
+            vec!["first"],
+        ),
+        (
+            r#"export const person = { age: 1, tags: ["a"] };
+const tags = person.tags;
+person.age += 1;
+console.log(tags, person);
+"#,
+            vec![],
+            vec!["tags"],
+        ),
+        (
+            "export const root = { kids: [] as number[] };
+root.kids.push(1);
+const cwd = root;
+console.log(root, cwd);
+",
+            vec![],
+            vec!["cwd"],
+        ),
+        // Written above, run below.
+        (
+            "export const rows = [{ done: false }];
+const finish = [() => { rows[0]!.done = true; }];
+const best = rows[0]!;
+finish[0]!();
+console.log(best.done, rows.length);
+",
+            vec![3],
+            vec!["finish"],
+        ),
+        (
+            "export const rows = [{ done: false }];
+function later(row: { done: boolean }): () => void { return () => { row.done = true; }; }
+const run = later(rows[0]!);
+const best = rows[0]!;
+run();
+console.log(best.done, rows.length);
+",
+            vec![4],
+            vec!["run"],
+        ),
+        // Two names for the whole of it: any change is one of both.
+        (
+            "export const root = { size: 0 };
+let cwd = root;
+root.size = 1;
+console.log(cwd.size, root.size);
+",
+            vec![2],
+            vec![],
+        ),
+    ] {
+        cases.push((text.to_string(), refused, in_order));
+    }
+    // One program: every case is a module of its own.
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (text, ..)) in cases.iter().enumerate() {
+        fs::write(dir.path().join(format!("case{i}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, (text, refused, in_order)) in cases.iter().enumerate() {
+        let file = format!("case{i}.ts");
+        let found = program.unsupported.iter().filter(|u| u.file == file);
+        let lines: Vec<u32> = found.map(|u| u.line).collect();
+        assert_eq!(&lines, refused, "{text}");
+        let items = &program.module(&file).unwrap().items;
+        let computed_once: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Const(c) if c.in_order => Some(c.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(&computed_once, in_order, "{text}");
+    }
+}
+
+/// Security review of PR #249: `this` as a return type is an object of the
+/// same class, not the same object. The `return` statements say which.
+#[test]
+fn the_return_statements_say_whether_a_method_returns_this() {
+    let program = read_main(
+        "class Money {
+  n = 0;
+  plus(m: number): this { const next = new Money() as this; next.n = this.n + m; return next; }
+}
+const a = new Money();
+const b = a.plus(2);
+b.n += 1;
+console.log(a.n, b.n);
+",
+    );
+    assert_eq!(program.unsupported, []);
+    let plus = &class_of(&program, "Money").methods[0];
+    assert!(!plus.returns_this && !plus.mutates_this);
+    let state: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    assert_eq!(state, [("a".to_string(), false), ("b".to_string(), true)]);
+
+    // Each of 60 methods hands on the next one's value twice.
+    let steps: String = (0..60)
+        .map(|i| {
+            let next = i + 1;
+            format!("  step{i}(c: boolean): this {{ return c ? this.step{next}(c) : this.step{next}(!c); }}\n")
+        })
+        .collect();
+    let program = read_main(&format!(
+        "class Base {{
+  xs: number[] = [];
+  push(n: number): this {{ this.xs.push(n); return this; }}
+}}
+class Bag extends Base {{
+  add(n: number): this {{ this.xs.push(n); return this; }}
+  addAll(ns: number[]): this {{ for (const n of ns) this.xs.push(n); return this.add(0); }}
+  twice(n: number) {{ return this.add(n)!.addAll([n]) as Bag; }}
+  above(n: number): this {{ return super.push(n); }}
+  even(n: number): this {{ return n === 0 ? this : this.odd(n - 1); }}
+  odd(n: number): this {{ return n === 0 ? this : this.even(n - 1); }}
+  maybe(n: number) {{ return n > 0 ? this : n < 0 ? null : undefined; }}
+  each(): this {{ this.xs.forEach((n) => {{ return n; }}); return this; }}
+{steps}  step60(c: boolean): this {{ return c ? this : this.step0(!c); }}
+  // Another object, or one that may be.
+  fresh(): this {{ return new Bag() as this; }}
+  copy(): this {{ return this.fresh(); }}
+  copied(): this {{ return this.fresh().add(1); }}
+  pick(ok: boolean, other: Bag) {{ return ok ? this : other; }}
+  ping(n: number): this {{ return n > 0 ? this.pong(n - 1) : this; }}
+  pong(n: number): this {{ return n > 0 ? this.ping(n - 1) : (new Bag() as this); }}
+  of(other: Bag) {{ return other.add(1); }}
+  size() {{ return this.xs.length; }}
+  clear() {{ this.xs = []; }}
+}}
+console.log(new Bag().add(1).size());
+"
+    ));
+    let own: Vec<&str> = class_of(&program, "Bag")
+        .methods
+        .iter()
+        .filter(|m| m.returns_this)
+        .map(|m| m.function.name.as_str())
+        .filter(|name| !name.starts_with("step"))
+        .collect();
+    assert_eq!(
+        own,
+        [
+            "add", "addAll", "twice", "above", "even", "odd", "maybe", "each"
+        ]
+    );
+    let steps = class_of(&program, "Bag").methods.iter();
+    let steps = steps.filter(|m| m.function.name.starts_with("step") && m.returns_this);
+    assert_eq!(steps.count(), 61);
+}
+
+/// Review of PR #249: only a method whose type is its own class hands out a
+/// `&mut` to it. A `Point` of a `Vector` is another type in Rust.
+#[test]
+fn a_method_typed_as_something_else_gives_a_value() {
+    let program = read_main(
+        "interface Point { x: number }
+class Vector<T> implements Point {
+  x = 0;
+  tag: T | undefined;
+  move(n: number): Point { this.x += n; return this; }
+  toJSON(): object { return this; }
+  by(n: number): Vector<T> { this.x += n; return this; }
+  maybe(n: number): this | undefined { this.x += n; return n ? this : undefined; }
+  plain(n: number) { this.x += n; return this; }
+}
+const v = new Vector<string>();
+v.move(1);
+console.log(v.by(2).plain(3).x);
+",
+    );
+    let methods = &class_of(&program, "Vector").methods;
+    let own: Vec<&str> = methods
+        .iter()
+        .filter(|m| m.returns_this)
+        .map(|m| m.function.name.as_str())
+        .collect();
+    assert_eq!(own, ["by", "maybe", "plain"]);
+    assert_eq!(program.unsupported, []);
+}
+
+/// Review of PR #249: what a function, a method or a getter gives is a copy
+/// in Rust. Where it is a top-level value, a static field or a part of the
+/// object to JavaScript, a change of it is lost, and listed.
+#[test]
+fn changes_of_what_a_function_hands_out_are_listed() {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    const SECOND: &str = "second top-level name for an object that changes";
+    let config = "class Config {
+  static instance: Config | null = null;
+  mode = \"none\";
+  static getInstance(): Config { if (Config.instance === null) Config.instance = new Config(); return Config.instance; }
+  set(mode: string): void { this.mode = mode; }
+  get(): string { return this.mode; }
+}
+";
+    let rooms = "const rooms = [{ id: \"a\", booked: false, tags: [\"x\"] }];
+const store = { open: false, rooms };
+";
+    let bank = "class Account { sum = 0; pay(n: number) { this.sum += n; } }
+class Bank {
+  all = new Map<string, Account>();
+  open(id: string): Account { let a = this.all.get(id); if (!a) { a = new Account(); this.all.set(id, a); } return a; }
+  find(id: string) { return this.all.get(id); }
+  get list() { return [...this.all.values()]; }
+  get map() { return this.all; }
+  get first(): Account { this.all.set(\"a\", new Account()); return this.all.get(\"a\")!; }
+}
+const bank = new Bank();
+";
+    for (before, more, want) in [
+        // The singleton.
+        (
+            config,
+            "Config.getInstance().set(\"fast\");\nconsole.log(Config.getInstance().get());\n",
+            vec![(4, LOST)],
+        ),
+        (
+            config,
+            "function main() { const c = Config.getInstance(); c.mode = \"fast\"; }\nmain();\n",
+            vec![(4, LOST)],
+        ),
+        (
+            config,
+            "function change(c: Config) { c.mode = \"fast\"; }\nchange(Config.getInstance());\n",
+            vec![(4, LOST)],
+        ),
+        (
+            config,
+            "const c = Config.getInstance();\nc.set(\"fast\");\nconsole.log(Config.getInstance().get());\n",
+            vec![(8, SECOND)],
+        ),
+        // Only read.
+        (
+            config,
+            "const c = Config.getInstance();\nconsole.log(Config.getInstance().get(), c.get());\n",
+            vec![],
+        ),
+        // A top-level value, a part of it, and one function through another.
+        (
+            rooms,
+            "const getStore = () => store;\ngetStore().open = true;\nconsole.log(store.open);\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "const getRooms = () => getStore().rooms;\nfunction getStore() { return store; }\ngetRooms().sort();\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "function find(id: string) { return rooms.find((r) => r.id === id); }\nfunction book() { const r = find(\"a\"); if (r) r.booked = true; }\nbook();\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "function find(id: string) { return rooms.find((r) => r.id === id); }\nrooms[0]!.booked = true;\nconsole.log(find(\"a\")!.tags.length);\n",
+            vec![],
+        ),
+        // A new array of the elements: its own change is not theirs.
+        (
+            rooms,
+            "const free = () => rooms.filter((r) => !r.booked);\nfree()[0]!.booked = true;\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "const free = () => rooms.filter((r) => !r.booked);\nfree().sort();\nfree().push(rooms[0]!);\n",
+            vec![],
+        ),
+        (
+            rooms,
+            "const free = () => rooms.filter((r) => !r.booked);\nfree().find((r) => r.id === \"a\")!.booked = true;\n",
+            vec![(3, LOST)],
+        ),
+        (
+            rooms,
+            "const free = () => rooms.filter((r) => !r.booked);\nfree().sort().push(rooms[0]!);\n",
+            vec![],
+        ),
+        // Made where it is asked for first.
+        (
+            rooms,
+            "let made: { n: number } | undefined;\nfunction make() { return (made ??= { n: 0 }); }\nmake().n = 1;\n",
+            vec![(4, LOST)],
+        ),
+        // Made anew, or no longer there.
+        (
+            rooms,
+            "const views = () => rooms.map((r) => ({ id: r.id }));\nconst next = () => rooms.shift();\nviews()[0]!.id = \"b\";\nfunction take() { const r = next(); if (r) r.booked = true; }\ntake();\n",
+            vec![],
+        ),
+        // A part of its object: `open` and `first` change it and give a
+        // `&mut` of a class, the others a copy.
+        (
+            bank,
+            "bank.open(\"a\").pay(5);\nbank.first.pay(5);\nconsole.log(bank.find(\"a\")!.sum, bank.map.size);\n",
+            vec![],
+        ),
+        (bank, "bank.find(\"a\")!.pay(5);\n", vec![(5, LOST)]),
+        (
+            bank,
+            "bank.list[0]!.pay(5);\nbank.map.clear();\n",
+            vec![(6, LOST), (7, LOST)],
+        ),
+        // Not a part of the desk: it cannot be borrowed from it.
+        (
+            bank,
+            "class Desk { n = 0; main() { this.n += 1; return bank; } }\nconst desk = new Desk();\ndesk.main().open(\"a\");\n",
+            vec![(11, LOST)],
+        ),
+        (bank, "bank.list.pop();\n", vec![]),
+        (
+            bank,
+            "const a = bank.open(\"a\");\na.pay(5);\nconsole.log(bank.open(\"a\").sum);\n",
+            vec![(11, SECOND)],
+        ),
+    ] {
+        let program = read_main(&format!("{before}{more}"));
+        assert_eq!(listed(&program), want, "{more}");
+    }
+}
+
+/// Review of PR #249: assigning to a static field through a class that
+/// extends the field's gives that class a field of its own, and an error's
+/// getter for `name` is not what the code that reports errors reads. Both
+/// stop the conversion where they run, and are a note elsewhere.
+#[test]
+fn static_fields_of_subclasses_and_error_getters_are_listed_where_they_run() {
+    const SUBCLASS: &str =
+        "class use outside the v1 range (a static field assigned through a subclass)";
+    const GETTER: &str =
+        "class use outside the v1 range (a getter for the name or message of an error)";
+    let app = "class AppError extends Error {
+  static count = 0;
+  static seen: string[] = [];
+  static bump() { this.count += 1; }
+  static twice() { this.bump(); AppError.count += 1; this.seen.push(\"a\"); }
+}
+class NotFound extends AppError {}
+class Alone { static n = 0; static bump() { this.n += 1; } }
+";
+    let coded = "class Coded extends Error {
+  code = 1;
+  get name() { return `E${this.code}`; }
+  get text() { return `${this.name}: ${this.message}`; }
+}
+class Late extends Coded { get message() { return \"late\"; } }
+class Tag { get name() { return \"tag\"; } }
+";
+    for (before, more, want, noted) in [
+        (
+            app,
+            "NotFound.count = 5;\nNotFound.seen.push(\"b\");\n",
+            vec![(9, SUBCLASS)],
+            vec![4],
+        ),
+        // `this` is the class the method is called on.
+        (app, "NotFound.twice();\n", vec![(4, SUBCLASS)], vec![]),
+        (app, "AppError.twice();\nAlone.bump();\n", vec![], vec![4]),
+        (
+            app,
+            "function unused() { NotFound.count = 5; }\n",
+            vec![],
+            vec![4, 9],
+        ),
+        (
+            coded,
+            "console.log(new Late().text, new Tag().name);\n",
+            vec![(3, GETTER), (6, GETTER)],
+            vec![],
+        ),
+        (
+            coded,
+            "try { throw new Coded(\"a\"); } catch (e) { console.log(String(e)); }\n",
+            vec![(3, GETTER)],
+            vec![6],
+        ),
+        (
+            coded,
+            "function unused() { throw new Late(); }\nconsole.log(new Tag().name);\n",
+            vec![],
+            vec![3, 6],
+        ),
+    ] {
+        let program = read_main(&format!("{before}{more}"));
+        assert_eq!(listed(&program), want, "{more}");
+        let lines: Vec<u32> = program
+            .notes
+            .iter()
+            .filter(|n| n.contains("진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다"))
+            .map(|n| n.split(':').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(lines, noted, "{more}: {:?}", program.notes);
+    }
+}
+
+/// Review of PR #249: the prompt of the code that changes what a function
+/// gave it says so, and what to change instead. Where the value may be a new
+/// one, or is only read, no prompt says anything.
+#[test]
+fn prompts_say_where_a_copy_is_changed() {
+    let told = |text: &str| -> Vec<(String, String)> {
+        let program = read_main(text);
+        let skeleton = rustport::skeleton::generate(&program, "app");
+        let slots = skeleton.slots.iter().filter(|s| !s.hints.is_empty());
+        slots
+            .map(|s| {
+                let asked = rustport::fill::prompt::describe_slot(s);
+                assert!(asked.contains(&s.hints.join(" ")), "{asked}");
+                (s.id.clone(), s.hints.join(" "))
+            })
+            .collect()
+    };
+    let bank = "class Account { sum = 0; pay(n: number) { this.sum += n; } }
+class Bank {
+  all = new Map<string, Account>();
+  open(id: string): Account { const a = new Account(); this.all.set(id, a); return a; }
+  get(id: string): Account { return this.all.get(id)!; }
+  transfer(a: string, b: string, n: number): void {
+    this.get(a).pay(-n);
+    const to = this.get(b);
+    to.pay(n);
+  }
+  total(): number { return [...this.all.values()].reduce((n, a) => n + a.sum, 0) + this.get(\"a\").sum; }
+}
+const bank = new Bank();
+bank.open(\"a\");
+bank.open(\"b\");
+bank.transfer(\"a\", \"b\", 5);
+console.log(bank.total());
+";
+    let stays = "`get` gives a copy here (lines 7, 9); in the original the change stays in the object `get` is asked of. Change it in its place (`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value), not in what `get` gives.";
+    assert_eq!(
+        told(bank),
+        [("main_ts::Bank::transfer".to_string(), stays.to_string())]
+    );
+    let config = "class Config {
+  static instance: Config | null = null;
+  mode = \"none\";
+  static getInstance(): Config { if (Config.instance === null) Config.instance = new Config(); return Config.instance; }
+  set(mode: string): void { this.mode = mode; }
+}
+function setup(): void {
+  Config.getInstance().set(\"fast\");
+}
+setup();
+console.log(Config.getInstance().mode);
+";
+    let state = "`getInstance` gives a copy here (line 8); in the original the change stays in `Config.instance`. Change it in its place (`crate::main_ts::CONFIG_INSTANCE_STATE.with_borrow_mut(|v| ...)`), not in what `getInstance` gives.";
+    assert_eq!(
+        told(config),
+        [("main_ts::setup".to_string(), state.to_string())]
+    );
+    // Only read.
+    let read = config.replace("Config.getInstance().set(\"fast\");", "");
+    assert!(told(&read).is_empty());
+    let hints = |text: &str| -> Vec<(u32, String, Vec<String>, bool)> {
+        let program = read_main(text);
+        let changes = program.copy_changes.into_iter();
+        changes
+            .map(|c| {
+                let values = c.values.into_iter().map(|v| v.name).collect();
+                (c.line, c.from, values, c.of_object)
+            })
+            .collect()
+    };
+    let rooms = "const rooms = [{ id: 1, done: false }];
+const open = () => rooms.filter((r) => !r.done);
+function finish(r: { done: boolean }) { r.done = true; }
+function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
+";
+    let open = |line: u32| (line, "open".to_string(), vec!["rooms".to_string()], false);
+    for (text, want) in [
+        // An element, also through a function that is given it.
+        (format!("{rooms}open().forEach(finish);\nfinish(open()[0]!);\n"), vec![open(5), open(6)]),
+        // The new array of them.
+        (format!("{rooms}drain(open());\nopen().reverse();\n"), vec![]),
+        // The second side of `??`, and a getter read by a pattern.
+        (
+            "const DEFAULTS = { n: 1 };\nfunction pick(o?: { n: number }) { return o ?? DEFAULTS; }\npick().n = 5;\n".to_string(),
+            vec![(3, "pick".to_string(), vec!["DEFAULTS".to_string()], false)],
+        ),
+        (
+            "class Box { rows: number[] = []; get items() { return this.rows; } }\nfunction add(b: Box) {\n  const { items } = b;\n  items.push(1);\n}\nadd(new Box());\n".to_string(),
+            vec![(4, "items".to_string(), vec![], true)],
+        ),
+        // The project has only the type of `make`, which may give a new one.
+        (
+            "interface Maker { make(): { n: number } }\nclass Db {\n  maker: Maker;\n  constructor(m: Maker) { this.maker = m; }\n  conn() { return this.maker.make(); }\n}\nnew Db({ make: () => ({ n: 0 }) }).conn().n = 1;\n".to_string(),
+            vec![],
+        ),
+    ] {
+        assert_eq!(hints(&text), want, "{text}");
+    }
+}
+
+/// Review of PR #249: what a constructor gives `name` is the name of the
+/// classes that extend its class without a constructor.
+#[test]
+fn the_name_a_constructor_sets_is_read() {
+    let program = read_main(
+        "class Base extends Error { constructor(m: string) { super(m); this.name = this.constructor.name; } }
+class Made extends Error { constructor(m: string) { super(m); this.name = new.target.name; } }
+class Fixed extends Error { constructor(m: string) { super(m); this.name = \"First\"; this.name = 'FixedError'; } }
+class Own extends Error { constructor(m: string) { super(m); this.name = Own.name; } }
+class Some extends Error { constructor(m: string) { super(m); if (m) this.name = \"Some\"; } }
+class Given extends Error { constructor(name: string) { super(\"\"); this.name = name; } }
+class Plain extends Error { constructor(m: string) { super(m); } }
+class A extends Base {}
+class B extends Made {}
+class C extends Fixed {}
+class D extends Own {}
+class E extends Some {}
+class F extends Given {}
+class G extends Plain {}
+class Alone extends Error { constructor(m: string) { super(m); this.name = \"Alone\"; } }
+console.log([new A(\"\"), new B(\"\"), new C(\"\"), new D(\"\"), new E(\"\"), new F(\"\"), new G(\"\")].map((e) => e.name));
+",
+    );
+    let name = |class: &str| class_of(&program, class).sets_name.as_deref();
+    assert_eq!(name("Base"), Some("constructor.name"));
+    assert_eq!(name("Made"), Some("constructor.name"));
+    assert_eq!(name("Fixed"), Some("'FixedError'"));
+    assert_eq!(name("Own"), Some("\"Own\""));
+    assert_eq!(name("Some"), Some("if (m) this.name = \"Some\";"));
+    assert_eq!(name("Given"), Some("name"));
+    assert_eq!(name("Plain"), None);
+    // Nothing extends it.
+    assert_eq!(name("Alone"), None);
+}
+
+/// Review of PR #249: a pattern that takes a getter's value runs the getter
+/// also at the top level and in the parameters.
+#[test]
+fn a_pattern_outside_a_body_runs_the_getters_it_reads() {
+    let id = "class Id {
+  n = 0;
+  get next() { this.n += 1; if (this.n > 9) throw new Error(\"full\"); return this.n; }
+}
+";
+    let program = read_main(&format!(
+        "{id}const id = new Id();
+const still = new Id();
+const {{ next }} = id;
+const {{ n }} = still;
+const f = ({{ next }}: Id) => next;
+function g(box: number, {{ id: {{ next: n = 1 }} }}: {{ id: Id }}) {{ return n + box; }}
+function each(ids: Id[]) {{ return ids.map(({{ next }}) => next); }}
+function loop(ids: Id[]) {{ for (const {{ next }} of ids) console.log(next); }}
+function none({{ n }}: Id) {{ return n; }}
+console.log(next, n, f(id), g(1, {{ id }}), each([id]), none(id));
+"
+    ));
+    let state: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    let state: Vec<(&str, bool)> = state.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+    assert_eq!(
+        state,
+        [
+            ("id", true),
+            ("still", false),
+            ("next", false),
+            ("n", false)
+        ]
+    );
+    let facts = |name: &str| {
+        let f = function_of(&program, name);
+        let mutated: Vec<bool> = f.params.iter().map(|p| p.mutated).collect();
+        (mutated, f.throws)
+    };
+    assert_eq!(facts("f"), (vec![true], true));
+    assert_eq!(facts("g"), (vec![false, true], true));
+    assert_eq!(facts("each"), (vec![true], true));
+    assert_eq!(facts("loop"), (vec![true], true));
+    assert_eq!(facts("none"), (vec![false], false));
+
+    let program = read_main(
+        "class Clock { get hour() { return new Date().getHours(); } }
+const { hour } = new Clock();
+console.log(hour);
+",
+    );
+    let local = "local time outside the v1 range";
+    assert_eq!(
+        listed(&program),
+        [
+            (1, format!("{local} (Date.getHours)").as_str()),
+            (1, format!("{local} (new Date())").as_str())
+        ]
+    );
+}
+
+/// Issue #156: `const same = table.add(1)` is `table` when the method
+/// returns `this`, and `Table.all` one object whatever its other name.
+#[test]
+fn second_names_from_methods_that_return_this_and_static_fields_are_refused() {
+    let table = "class Table {
+  static all = { n: 0 };
+  rows: number[] = [];
+  add(n: number): this { this.rows.push(n); return this; }
+  copy(): Table { return new Table().add(this.rows.length); }
+}
+const table = new Table();
+";
+    for (more, refused) in [
+        // `same.rows.length` is 2.
+        (
+            "const same = table.add(1);\ntable.add(2);\nconsole.log(same.rows.length, table.rows.length);\n",
+            vec![8],
+        ),
+        (
+            "const all = Table.all;\nall.n = 4;\nconsole.log(Table.all.n);\n",
+            vec![8],
+        ),
+        // The first name is not used again.
+        (
+            "const same = table.add(1).add(2);\nsame.add(3);\nconsole.log(same.rows.length);\n",
+            vec![],
+        ),
+        // Another table.
+        (
+            "const other = table.copy();\ntable.add(2);\nconsole.log(other.rows.length, table.rows.length);\n",
+            vec![],
+        ),
+        // Nothing changes it.
+        (
+            "const same = table;\nconsole.log(same.rows.length, table.rows.length);\n",
+            vec![],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.ts"), format!("{table}{more}")).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+        assert_eq!(lines, refused, "{more}{:?}", program.unsupported);
+    }
+}
+
+/// Review of PR #215: a function the code does not name (held by a
+/// parameter or a local name, passed on as a value) is held by a constant.
+/// One that prints is computed in order, so what runs a function of it is
+/// too, once; a value that runs none, or none such, is not.
+#[test]
+fn values_a_given_function_computes_are_computed_in_order() {
+    let program = read_main(
+        r#"const handlers: Record<string, () => number> = { list: () => { console.log("list"); return 2; } };
+function dispatch(table: Record<string, () => number>, name: string): number {
+  const handler = table[name];
+  return handler === undefined ? 1 : handler();
+}
+const code = dispatch(handlers, "list");
+const steps = [{ run: () => { console.log("run"); return 1; } }];
+const ran = steps.map((step) => step.run());
+const printer = { print: (n: number) => { console.log(n); return n; } };
+const { print } = printer;
+const passed = [1].map(printer.print);
+const taken = [1].map(print);
+let hits = 0;
+const hooks = { hit: (n: number) => { hits += n; return hits; } };
+const hit = [1].map(hooks.hit);
+const after = code + 1;
+const pure = { twice: (n: number) => n * 2 };
+const doubled = [1].map(pure.twice);
+const order = ["b", "a"].sort((a, b) => (a < b ? -1 : 1));
+function digits(text: string): number[] { return text.split("").map(Number); }
+const split = digits(String(code));
+const shown = ["a"].forEach(console.log);
+"#,
+    );
+    let in_order: Vec<String> = constants(&program)
+        .into_iter()
+        .filter(|(.., in_order)| *in_order)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(
+        in_order,
+        [
+            "handlers", "code", "steps", "ran", "printer", "passed", "taken", "hooks", "hit",
+            "shown"
+        ]
+    );
+}
+
+/// Review of PR #215: the files a destructuring's first value and defaults
+/// write are recorded with its names, whose value one function computes.
+#[test]
+fn the_file_calls_of_a_destructuring_are_recorded() {
+    let program = read_main(
+        r#"import { mkdirSync, writeFileSync } from "node:fs";
+const [made, n] = [mkdirSync("d", { mode: 0o700 }), 1];
+const { x = writeFileSync("x", "y") } = { x: undefined };
+const [p, q] = [1, 2];
+"#,
+    );
+    let calls: Vec<(&str, Vec<&str>)> = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => {
+                let calls = c.file_modes.iter().map(|m| m.call.as_str()).collect();
+                Some((c.name.as_str(), calls))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("made", vec!["mkdirSync"]),
+            ("n", vec!["mkdirSync"]),
+            ("x", vec!["writeFileSync"]),
+            ("p", vec![]),
+            ("q", vec![]),
         ]
     );
 }

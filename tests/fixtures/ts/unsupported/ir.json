@@ -20,6 +20,24 @@
       ],
       "items": [
         {
+          "item": "const",
+          "name": "counter",
+          "exported": true,
+          "ty": {
+            "kind": "number"
+          },
+          "literal": 0,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 14,
+              "column": 1,
+              "end_line": 14
+            },
+            "source": "export let counter = 0;"
+          }
+        },
+        {
           "item": "function",
           "name": "fetchIt",
           "exported": true,
@@ -83,7 +101,35 @@
               "source": "constructor(private value: number) {}"
             }
           },
-          "methods": [],
+          "methods": [
+            {
+              "function": {
+                "name": "size",
+                "exported": false,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "number"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 23,
+                    "column": 3,
+                    "end_line": 25
+                  },
+                  "source": "get size(): number {\n    return this.value;\n  }"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false,
+              "accessor": "get"
+            }
+          ],
           "snippet": {
             "span": {
               "line": 20,
@@ -150,13 +196,6 @@
     },
     {
       "file": "odd.ts",
-      "line": 14,
-      "column": 1,
-      "construct": "top-level let or var",
-      "excerpt": "export let counter = 0;"
-    },
-    {
-      "file": "odd.ts",
       "line": 16,
       "column": 1,
       "construct": "async function",
@@ -168,13 +207,6 @@
       "column": 15,
       "construct": "constructor parameter property",
       "excerpt": "private value: number"
-    },
-    {
-      "file": "odd.ts",
-      "line": 23,
-      "column": 3,
-      "construct": "accessor",
-      "excerpt": "get size(): number {"
     },
     {
       "file": "odd.ts",

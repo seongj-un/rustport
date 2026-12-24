@@ -152,6 +152,50 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
     }
 }
 
+/// The runtime's locale and date-text functions show only in the prompts
+/// whose TypeScript calls what they stand for (issue #183): every other
+/// prompt, and the recordings keyed by it, stay as they were.
+#[test]
+fn locale_and_date_text_functions_show_where_they_are_used() {
+    let plain = prompt::runtime_outline("", "const d = new Date(0);");
+    let shown = |ts: &str| -> Vec<&str> {
+        let outline = prompt::runtime_outline("", ts);
+        let found: Vec<&str> = [
+            "locale_compare",
+            "locale_compare_with",
+            "to_locale_string",
+            "to_locale_string_with",
+            "date_parse",
+        ]
+        .into_iter()
+        .filter(|name| outline.contains(&format!("pub fn {name}(")))
+        .collect();
+        assert_eq!(found.is_empty(), outline == plain, "{ts}");
+        found
+    };
+    for ts in [
+        "",
+        "const now = new Date();",
+        "new Date( 86400000 )",
+        "class Report extends DateRange {} new DateRange(text)",
+        "words.sort()",
+    ] {
+        assert!(shown(ts).is_empty(), "{ts}");
+    }
+    let compare = ["locale_compare", "locale_compare_with"];
+    let format = ["to_locale_string", "to_locale_string_with"];
+    assert_eq!(shown("a.localeCompare(b)"), compare);
+    assert_eq!(shown("n.toLocaleString()"), format);
+    assert_eq!(shown("new Intl.NumberFormat(\"en-US\").format(n)"), format);
+    assert_eq!(shown("new Date( text )"), ["date_parse"]);
+    assert_eq!(shown("Date.parse(text)"), ["date_parse"]);
+    let outline = prompt::runtime_outline("", "a.localeCompare(b)");
+    assert!(
+        outline.contains("js::ordering(js::locale_compare(a, b))"),
+        "{outline}"
+    );
+}
+
 /// The number-keyed Map lookup over the TypeScript a prompt shows (issue
 /// #99), n = 2000 and 4000 functions of near misses (`Map  <  numbers`,
 /// `Map<string`) and one hit at the end: 4000 within four times 2000 plus a
@@ -209,7 +253,7 @@ fn python_prompts_name_the_sum_helper_only_for_float_sums() {
     let without = first_prompt("commands");
     for name in ["py::sum", "fn sum<", "set_python_minor"] {
         assert!(!without.contains(name), "{name}");
-        assert!(!prompt::runtime_outline_py().contains(name), "{name}");
+        assert!(!prompt::runtime_outline_py(&[]).contains(name), "{name}");
     }
 }
 
@@ -238,7 +282,7 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     assert!(!prompt::SYSTEM_PY.contains("TypeScript"));
     assert!(!prompt::SYSTEM_PY.contains("js::"));
 
-    let outline = prompt::runtime_outline_py();
+    let outline = prompt::runtime_outline_py(&[]);
     for name in [
         "// crate::py (src/py.rs)",
         "// crate::py::sys",
@@ -260,6 +304,33 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
         "function that takes `sub` takes `&mut ArgumentParser`",
     ] {
         assert!(outline.contains(name), "{name}\n{outline}");
+    }
+    // The pattern type and the functions of `os.makedirs` only for a crate
+    // whose functions use them (issue #182): every other prompt is as it
+    // was.
+    assert!(
+        !outline.contains("py::pattern") && !outline.contains("py::folders"),
+        "{outline}"
+    );
+    let folders = prompt::runtime_outline_py(&[
+        "`os.makedirs(p)` is `py::folders::rt_makedirs(&p, false, None)`",
+    ]);
+    assert!(folders.contains("pub fn rt_makedirs(path: &str, exist_ok: bool, mode: Option<u32>) -> Result<(), PyErr>;"), "{folders}");
+    assert!(!folders.contains("py::pattern"), "{folders}");
+    let with = prompt::runtime_outline_py(&[
+        "the static `LINE_RE`: call its methods (`crate::py::pattern`)",
+    ]);
+    let at = with.find("// crate::py::pattern (").unwrap();
+    let end = with.find("// crate::py::re (").unwrap();
+    assert_eq!(format!("{}{}", &with[..at], &with[end..]), outline);
+    for name in [
+        "// crate::py::pattern (src/py/pattern.rs)",
+        "pub struct Pattern",
+        "pub fn match_(&self, text: &str) -> Option<Match>;",
+        "pub fn sub(&self, repl: &str, text: &str, count: i64) -> String;",
+        "pub fn group_named(&self, name: &str) -> Option<&str>;",
+    ] {
+        assert!(with.contains(name), "{name}\n{with}");
     }
     // Private and test-only items stay out.
     assert!(!outline.contains("fn write_stream"), "{outline}");
