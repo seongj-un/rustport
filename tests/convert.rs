@@ -565,6 +565,70 @@ fn case_fixes_stop_after_their_rounds() {
     assert_eq!(function(&run.report, "main_ts::shout")["case_fixes"], 1);
 }
 
+/// Issue #189, with `js::json_as` and `js::json_as_declared` in one program:
+/// printing two fields of a package.json works whatever other keys the file
+/// has; writing the todos back stops at a key that would be lost. What a
+/// declared field cannot hold stops both.
+#[test]
+fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
+    const ABOUT: &str = "pub fn about() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"package.json\")?;
+    let pkg = js::json_as_declared::<Package>(js::json_parse(&text)?);
+    Ok(format!(\"{} {}\\n\", pkg.name, pkg.repository.url))
+}";
+    const FINISH: &str = "pub fn finish() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"todos.json\")?;
+    let mut todos = js::json_as::<Vec<Todo>>(js::json_parse(&text)?);
+    for todo in &mut todos {
+        todo.done = true;
+    }
+    js::rt_write_file(\"todos.json\", &(js::json_stringify(&todos, 2) + \"\\n\"), None)?;
+    Ok(format!(\"{} done\\n\", js::number_to_string(todos.len() as f64)))
+}";
+    const INIT: &str = "pub fn module_init() {
+    let about_it = js::argv().get(2).is_some_and(|a| a == \"about\");
+    match if about_it { about() } else { finish() } {
+        Ok(text) => js::stdout_write(&text),
+        Err(e) => panic!(\"{e:?}\"),
+    }
+}";
+    let fill = format!("```rust\n{ABOUT}\n\n{FINISH}\n\n{INIT}\n```");
+    // The case fix changes nothing: its prompt shows how the cases failed.
+    let same = format!("```rust\n// file: src/main_ts.rs\n{ABOUT}\n```");
+    let run = convert_shout_with(
+        &[&fill, &same],
+        Limits {
+            max_calls: 2,
+            compile_retries: 0,
+            fix_rounds: 1,
+        },
+        Setup {
+            fixture: Some("reads"),
+            ..Setup::default()
+        },
+    );
+    assert_eq!(run.prompts.len(), 2, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains(
+            "For `Package` write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is for `Todo[]` and any type not named here."
+        ),
+        "{}",
+        run.prompts[0]
+    );
+    assert_eq!(run.report["compare"]["passed"], 2, "{:#}", run.report);
+    assert_eq!(
+        run.report["compare"]["failing"],
+        serde_json::json!(["about-no-url", "about-null", "finish-note"])
+    );
+    for why in [
+        "missing field `url`",
+        "invalid type: null, expected a string",
+        "$[0].note would not be written back as it was read",
+    ] {
+        assert!(run.prompts[1].contains(why), "{why}\n{}", run.prompts[1]);
+    }
+}
+
 /// Issue #244: the tag of a union is the value its literal enum has for it,
 /// also where values have one name before they are numbered (`+`, `-` and `*`
 /// are `V`, `a` and `A` are `A`) and the union lists them in another order.
@@ -657,6 +721,32 @@ fn every_fixture_skeleton_passes_cargo_check() {
             stderr_text(&run)
         );
     }
+    // Issue #189: in a program that reads JSON into its types, those JSON
+    // can give derive `Deserialize`, which `js::json_as` needs; a class, a
+    // `Date` and what holds one do not.
+    let code = fs::read_to_string(dir.path().join("jsonreads/src/main_ts.rs")).unwrap();
+    let reads = |code: &str, name: &str| {
+        let at = ["pub struct", "pub enum"]
+            .iter()
+            .find_map(|item| code.find(&format!("{item} {name} {{")))
+            .or_else(|| code.find(&format!("pub struct {name}(")))
+            .expect(name);
+        let head = &code[code[..at].rfind("#[derive").expect(name)..at];
+        head.contains("serde::Deserialize")
+    };
+    for name in [
+        "Level", "Todo", "Store", "Shape", "Page<T>", "Tree", "Nest", "Wood",
+    ] {
+        assert!(reads(&code, name), "{name}\n{code}");
+    }
+    for name in ["Cart", "Order", "Dated"] {
+        assert!(!reads(&code, name), "{name}\n{code}");
+    }
+    for project in ["process-names/src/process_ts.rs", "types/src/shapes.rs"] {
+        let code = fs::read_to_string(dir.path().join(project)).unwrap();
+        assert!(code.contains("serde::Serialize"), "{project}\n{code}");
+        assert!(!code.contains("Deserialize"), "{project}\n{code}");
+    }
     // A module and a field named `process` get other Rust names; the
     // field keeps its JSON name.
     let out = dir.path().join("process-names/src");
@@ -720,6 +810,23 @@ fn every_fixture_skeleton_passes_cargo_check() {
         for expect in expected {
             assert!(code.contains(expect), "{expect}\n{code}");
         }
+    }
+    // Issue #220: an unnamed type declares the type parameters it uses, and
+    // every place that names it hands them on.
+    let code = fs::read_to_string(dir.path().join("generic-unnamed/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct BaseSub<T> {\n    pub t: Option<Box<Base<T>>>,\n}",
+        "pub struct PageMeta<T> {\n    pub first: T,\n    pub total: f64,\n}",
+        "    pub entries: IndexMap<String, StoreEntriesValue<T>>,",
+        "        to: StepGoTo<T>,",
+        "    pub state: CellState<T>,",
+        "    pub pair: TrioPair<W, K>,",
+        "    pub on: Rc<dyn Fn(&HookOnArg<T>) -> HookOnResult>,",
+        "pub struct PlainAt {\n    pub line: f64,\n}",
+        "    pub last: Option<ShelfLast<T>>,",
+        "    pub fn put(&mut self, entry: &PutEntry<T>) -> String {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
     }
     // A const and a type, a function and an interface of one name (issue
     // #144): both come with an import, `import type` brings the type
@@ -989,6 +1096,52 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
     }
+    // Getters, setters, static fields, methods that return `this` and the
+    // names of error classes (issue #156).
+    let out = dir.path().join("class-members/src");
+    let shelf = fs::read_to_string(out.join("shelf.rs")).unwrap();
+    for expect in [
+        "use crate::id::{ID_MADE_STATE, ID_NEXT_STATE, ID_PREFIX, Id, id_label, id_made, id_next};",
+        // No getter is a field: JSON.stringify prints none.
+        "pub struct Shelf {\n    #[serde(rename = \"_items\")]\n    pub items: Vec<f64>,\n    #[serde(skip)]\n    pub reads: f64,\n    pub id: crate::id::Id,\n}",
+        "pub static SHELF_OPEN_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(shelf_open());",
+        "pub static SHELF_LAST_STATE: std::cell::RefCell<Option<String>>",
+        "pub fn open() -> f64 {",
+        "pub fn size(&self) -> f64 {",
+        "pub fn first(&mut self) -> Result<f64, Exception> {",
+        "pub fn set_first(&mut self, v: f64) {",
+        "pub fn set_limit2(&mut self, n: f64) {",
+        "pub fn set_limit(&mut self, n: f64) -> &mut Shelf {",
+        "pub fn add(&mut self, v: f64) -> &mut Shelf {",
+        "pub fn say(&mut self, text: &str) -> &mut Shelf {",
+        "pub fn take(&mut self, n: f64) -> Result<&mut Shelf, Exception> {",
+        "pub fn copy(&self) -> Shelf {",
+        "pub fn put(&mut self, v: &T) -> &mut Pile<T> {",
+        "pub fn size_of(shelf: &Shelf) -> f64 {",
+        "pub fn first_of(shelf: &mut Shelf) -> Result<f64, Exception> {",
+        "pub fn chain(shelf: &mut Shelf) {",
+    ] {
+        assert!(shelf.contains(expect), "{expect}\n{shelf}");
+    }
+    let id = fs::read_to_string(out.join("id.rs")).unwrap();
+    for expect in [
+        "pub static ID_NEXT_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(id_next());",
+        "/// TypeScript `Id.PREFIX`.\npub const ID_PREFIX: &str = \"id-\";",
+        "pub static ID_MADE_STATE: std::cell::RefCell<Vec<String>>",
+        "pub static ID_LAST_STATE: std::cell::RefCell<String>",
+        "pub fn id_label(n: f64) -> String {",
+        "pub fn peek() -> String {",
+    ] {
+        assert!(id.contains(expect), "{expect}\n{id}");
+    }
+    let errors = fs::read_to_string(out.join("errors.rs")).unwrap();
+    for expect in [
+        "        NotFound {\n            message: message.to_string(),\n            name: \"NotFound\".to_string(),\n",
+        "        Gone {\n            name: \"NotFound\".to_string(),\n",
+        "        Plain {\n            name: \"Error\".to_string(),\n",
+    ] {
+        assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();
@@ -1039,6 +1192,11 @@ fn every_fixture_skeleton_passes_cargo_check() {
         ),
         (&main, "pub const MARKS: &[[u8; 3]] = &["),
         (&main, "pub const STEPS: &[&[u8]] = &["),
+        // Rows that change have a type of their own (issue #181).
+        (
+            &main,
+            "pub static BUF_STATE: std::cell::RefCell<[[u8; 4]; 2]>",
+        ),
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
@@ -1052,7 +1210,6 @@ fn every_fixture_skeleton_passes_cargo_check() {
         .collect();
     let left = [
         ("main.c: 전역 변수 SWAP의", "바꿀 수 있는 포인터로"),
-        ("main.c: 전역 변수 BUF의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 ORDER의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 AGAIN의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 MIXED의", "문자열 리터럴과 NULL로만"),
@@ -1073,6 +1230,100 @@ fn every_fixture_skeleton_passes_cargo_check() {
         );
     }
     assert_eq!(report["signature_by_model"], left.len(), "{notes:#?}");
+    // Issue #181, C: enum constants, types of one name in two files, an
+    // enum used as bits, tables of numbers and structs, changed globals of
+    // both files, and function pointers.
+    let out = dir.path().join("c-globals");
+    let shop = fs::read_to_string(out.join("src/shop.rs")).unwrap();
+    let main = fs::read_to_string(out.join("src/main_c.rs")).unwrap();
+    for (code, expect) in [
+        (&shop, "pub const MAX_ITEMS: u32 = 6;"),
+        (&shop, "pub const HALF: u32 = 3;"),
+        (&shop, "pub const TOP_BIT: u32 = 2147483648;"),
+        (&shop, "pub type Marks = u32;"),
+        (&shop, "pub const PAID: i32 = 2;"),
+        (&shop, "    pub state: Marks,\n    pub shelf: Shelf,\n}"),
+        (
+            &shop,
+            "pub type ItemOrder = Option<fn(&Item, &Item) -> i32>;",
+        ),
+        (&shop, "pub fn list(mut order: ItemOrder) {"),
+        (&shop, "    Empty = 0,"),
+        (&shop, "fn cost(mut e: Entry) -> f64 {"),
+        (
+            &shop,
+            "pub static NSOLD_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(NSOLD());",
+        ),
+        (&shop, "pub fn NSOLD() -> i32 {\n    0\n}"),
+        (
+            &shop,
+            "pub static SOLD_STATE: std::cell::RefCell<[Item; 6]>",
+        ),
+        (
+            &shop,
+            "pub fn LAST() -> Entry {\n    Entry { id: -1, cost: 0.5 }\n}",
+        ),
+        (&shop, "pub fn NOW() -> Status {\n    Status::Empty\n}"),
+        (&shop, "pub fn RATE() -> f32 {\n    0.1\n}"),
+        (&main, "NSOLD_STATE"),
+        (&main, "TAKINGS_STATE"),
+        (&main, "TOP_BIT"),
+        (&main, "pub type Status = u32;"),
+        (&main, "pub const TOP: i32 = 2;"),
+        (&main, "fn height(mut p: Point) -> f64 {"),
+        (
+            &main,
+            "pub const DAYS: &[i32] = &[\n    31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,\n];",
+        ),
+        (
+            &main,
+            "    Item { name: *b\"chair\\x00\\x00\\x00\", price: 90, state: 0, shelf: Shelf::Front },\n",
+        ),
+        (
+            &main,
+            "    Item { name: *b\"desk\\x00\\x00\\x00\\x00\", price: 199, state: 0, shelf: Shelf::Front },\n",
+        ),
+        (
+            &main,
+            "pub const STEPS: &[[f64; 3]] = &[\n    [0.5, 1.0, 0.0],\n    [0.001, 0.0, 0.0],\n];",
+        ),
+        (
+            &main,
+            "pub const NONE: Item = Item { name: [0; 8], price: 0, state: 0, shelf: Shelf::Front };",
+        ),
+        (&main, "pub const WIDTH: i32 = 8;"),
+        (&main, "pub const MARK: u8 = 233;"),
+        (
+            &main,
+            "pub fn GRID() -> [[i32; 3]; 2] {\n    [[1, 2, 3], [4, 0, 0]]\n}",
+        ),
+        (&main, "pub fn EARLY() -> i32 {\n    3\n}"),
+        (
+            &main,
+            "pub static CURRENT_STATE: std::cell::RefCell<ItemOrder>",
+        ),
+        (&main, "pub fn SIZES() -> [usize; 2] {\n    todo!()\n}"),
+        (
+            &main,
+            "fn apply(mut op: fn(i32, i32) -> i32, mut a: i32, mut b: i32) -> i32 {",
+        ),
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("rustport-report.json")).unwrap()).unwrap();
+    let notes = report["notes"].to_string();
+    for (name, why) in [
+        ("전역 변수 pool의", "64KiB가 넘어"),
+        ("fold의 시그니처를", "타입이 같은 함수 sum의 매개변수가"),
+        ("twice의 시그니처를", "길이 매개변수가 뒤따르지 않습니다"),
+        ("count의 시그니처를", "모델이 정하는 타입 Entry"),
+    ] {
+        assert!(
+            notes.contains(name) && notes.contains(why),
+            "{name} {why}\n{notes}"
+        );
+    }
     // Changes through a project method called from two functions, one
     // level inside, through a function that changes its parameter, and
     // through other names (a `for ... of` variable, `forEach` and
@@ -2081,9 +2332,26 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end(\\s)*$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
     )
     .unwrap();
+    // Issue #156: a subclass gets a static field of its own.
+    let classes = dir.path().join("classes");
+    fs::create_dir_all(classes.join("src")).unwrap();
+    fs::write(
+        classes.join("src/main.ts"),
+        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
+    )
+    .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
+        (
+            &classes,
+            "ts",
+            "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다",
+            "class_uses_outside_v1",
+            vec![
+                "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
+            ],
+        ),
         (
             &ts,
             "ts",
@@ -2105,7 +2373,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             ],
         ),
     ] {
-        let out = dir.path().join(format!("{lang}-out"));
+        let out = dir.path().join(format!("{key}-out"));
         let run = rustport()
             .args(["convert"])
             .arg(project)
@@ -2647,9 +2915,10 @@ fn half_character_names_stop_and_enum_values_of_other_files_reach_the_prompt() {
 }
 
 /// A C program that calls a standard function the runtime does not have
-/// (`rand`) stops before any model call (an empty replay folder: a call
+/// (`time`) stops before any model call (an empty replay folder: a call
 /// would fail), with the call in the report; a project function named
-/// like one (`time` here) is the project's and does not stop anything.
+/// like one (`random` here) is the project's and does not stop anything,
+/// and `rand` is in the runtime.
 #[test]
 fn c_standard_functions_outside_the_runtime_stop_before_any_model_call() {
     let _serial = serial();
@@ -2658,7 +2927,7 @@ fn c_standard_functions_outside_the_runtime_stop_before_any_model_call() {
     fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("src/main.c"),
-        "#include <stdio.h>\n#include <stdlib.h>\n\nstatic int time(void) { return 3; }\n\nint main(void)\n{\n    srand(7);\n    printf(\"%d %d\\n\", rand() % 6, time());\n    return 0;\n}\n",
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\nstatic int random(void) { return 3; }\n\nint main(void)\n{\n    srand((unsigned)time(NULL));\n    printf(\"%d %d %d\\n\", rand() % 6, random(), scanf(\"%p\", NULL));\n    return 0;\n}\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -2697,8 +2966,8 @@ fn c_standard_functions_outside_the_runtime_stop_before_any_model_call() {
         .map(|l| l.as_str().unwrap())
         .collect();
     assert_eq!(listed.len(), 2, "{listed:?}");
-    assert!(listed[0].contains("main.c:8:") && listed[0].contains("(srand)"));
-    assert!(listed[1].contains("main.c:9:") && listed[1].contains("(rand)"));
+    assert!(listed[0].contains("main.c:8:") && listed[0].contains("(time)"));
+    assert!(listed[1].contains("main.c:9:") && listed[1].contains("(scanf with %p)"));
     assert!(
         report["file_operations_outside_v1"]
             .as_array()
@@ -3108,6 +3377,131 @@ fn a_type_in_a_c_header_alone_is_asked_for_first_and_the_crate_builds() {
     assert!(types.contains("pub struct Record"), "{types}");
 }
 
+/// Issue #184: a program that reads with `scanf`, `sscanf` and `getline`
+/// and draws with `rand` after `srand` reaches the model. Its prompt
+/// describes those functions, and an answer in safe Rust that calls them
+/// passes the answer check and the build and prints what the C program
+/// printed: the byte the header did not match, the lines after it from the
+/// same buffer, the draws of the seed. Needs clang.
+#[test]
+fn a_c_program_that_scans_its_input_converts_and_passes_its_cases() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let options = ConvertOptions {
+        project: repo().join("tests/fixtures/skeleton/c-scan"),
+        out: dir.path().join("c-scan-rs"),
+        lang: None,
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(shared_target("convert-headers")),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let backend = Scripted::new(&[SCAN_ANSWER]);
+    let complete = rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(options.out.join("rustport-report.json")).unwrap(),
+    )
+    .unwrap();
+    let prompts = backend.prompts.borrow();
+    assert_eq!(prompts.len(), 1, "{report:#}");
+    for described in [
+        "pub fn sscanf(s: &[u8], fmt: &[u8], places: &mut [In]) -> i32",
+        "pub fn scanf(fmt: &[u8], places: &mut [In]) -> i32",
+        "pub fn getline(line: &mut Vec<u8>, cap: &mut usize, f: &File) -> isize",
+        "pub fn rand() -> i32",
+        "pub fn srand(seed: u32)",
+        "pub enum In<'a>",
+    ] {
+        assert!(
+            prompts[0].contains(described),
+            "{described}\n{}",
+            prompts[0]
+        );
+    }
+    assert!(!prompts[0].contains("pub fn fscanf("), "{}", prompts[0]);
+    assert_eq!(report["compare"]["passed"], 2, "{report:#}");
+    assert!(complete, "{report:#}");
+}
+
+const SCAN_ANSWER: &str = r#"```rust
+pub fn read_header(seats: &mut i32, seed: &mut u32) -> i32 {
+    let got = c::stdin::scanf(
+        b"seats = %d , seed = %u",
+        &mut [c::In::I32(seats), c::In::U32(seed)],
+    );
+    i32::from(got == 2 && *seats > 0)
+}
+
+pub fn parse_guest(line: &[u8], g: &mut Guest) -> i32 {
+    let mut used = 0;
+    let got = c::sscanf(
+        line,
+        b" %15[^: ] : %u%n",
+        &mut [
+            c::In::Str(&mut g.name),
+            c::In::U32(&mut g.weight),
+            c::In::I32(&mut used),
+        ],
+    );
+    i32::from(got == 2 && line.get(used as usize).is_none_or(|b| *b == 0))
+}
+
+pub fn main() -> i32 {
+    let (mut seats, mut seed, mut bad) = (0, 0, 0);
+    if read_header(&mut seats, &mut seed) == 0 {
+        let next = Arg::Int(i64::from(c::getchar()));
+        c::fprintf(&c::stderr(), b"bad header, next byte %d\n", &[next]);
+        return 2;
+    }
+    c::srand(seed);
+    let input = c::stdin();
+    let (mut line, mut cap) = (Vec::new(), 0);
+    let mut guests: Vec<Guest> = Vec::new();
+    while guests.len() < 8 && c::stdin::getline(&mut line, &mut cap, &input) != -1 {
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let mut guest = Guest { name: [0; 16], weight: 0, seat: 0 };
+        if parse_guest(&line, &mut guest) != 0 {
+            guest.seat = c::rand() % seats + 1;
+            guests.push(guest);
+        } else {
+            c::printf(b"skipped: %s\n", &[Arg::Str(&line)]);
+            bad += 1;
+        }
+    }
+    for g in &guests {
+        c::printf(
+            b"%-15s %4u  seat %d\n",
+            &[Arg::Str(&g.name), Arg::Int(i64::from(g.weight)), Arg::Int(i64::from(g.seat))],
+        );
+    }
+    let draw = c::rand() % 1000;
+    c::printf(
+        b"%d guests, %d skipped, next draw %d\n",
+        &[Arg::Int(guests.len() as i64), Arg::Int(bad), Arg::Int(i64::from(draw))],
+    );
+    i32::from(bad > 0)
+}
+```"#;
+
 /// Issue #35 (Cassandra): a recording says whether c2rust's translations
 /// were in its prompts (`rustport-recording.json`); `--replay` stops
 /// before any request when this run would differ, and says how to match
@@ -3360,7 +3754,7 @@ fn the_recorded_c_conversion_replays_and_passes_every_case() {
     );
     assert_eq!(report["c2rust_references"], 0, "{report_text}");
     // Issue #35 (Cassandra): the real conversion also keeps the frontend's
-    // notes, in the report and on stdout (`qsort` is not stable).
+    // notes, in the report and on stdout (what `qsort` keeps).
     let notes: Vec<&str> = report["frontend_notes"]
         .as_array()
         .map(|a| a.iter().filter_map(|n| n.as_str()).collect())

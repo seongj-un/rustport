@@ -83,6 +83,16 @@ pub fn prune(
     pruned.system_calls.retain(|c| keep.contains_key(&c.file));
     pruned.outside_uses.retain(|u| keep.contains_key(&u.file));
     pruned.enum_values.retain(|v| keep.contains_key(&v.file));
+    pruned.json_reads.retain(|r| keep.contains_key(&r.file));
+    // The prompts of the core describe the runtime functions its own
+    // functions need, not those of the rest of the program.
+    let mut calls = std::mem::take(&mut pruned.library_calls);
+    calls.retain(|call| {
+        pruned.modules.iter().flat_map(|m| &m.items).any(
+            |item| matches!(item, Item::Function(f) if f.snippet.source.contains(call.as_str())),
+        )
+    });
+    pruned.library_calls = calls;
     // The constants of every module left stay, also those that are patterns.
     pruned
         .regex_patterns
