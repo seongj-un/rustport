@@ -8,7 +8,9 @@
  * tests then hold glibc's real output, fixed. It is not part of the
  * runtime that converted crates get. -O2 as the samples are built (issue
  * #35): Ubuntu's gcc then turns on _FORTIFY_SOURCE, and fprintf stays
- * __fprintf_chk instead of becoming fputs (the BUFFERING rows of 'g'). */
+ * __fprintf_chk instead of becoming fputs (the BUFFERING rows of 'g').
+ * Another distribution's gcc needs -D_FORTIFY_SOURCE=3 for the same rows;
+ * the program then runs on glibc 2.39. */
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
@@ -195,6 +197,289 @@ static void strtods(void)
         printf("    (");
         rs_str(A[k]);
         printf(", %d),\n", atoi(A[k]));
+    }
+    printf("];\n");
+}
+
+static void strtouls(void)
+{
+    static const struct { const char *s; int base; } C[] = {
+        {"42", 10}, {" -1", 10}, {"18446744073709551615", 10}, {"18446744073709551616", 10},
+        {"-18446744073709551616", 10}, {"-9223372036854775809", 10}, {"0xffg", 16}, {"0x1f", 0},
+        {"0777", 0}, {"", 10}, {"-", 10}, {"x", 16}, {"zz", 36},
+    };
+    printf("/// (input, base, value, bytes read, errno)\n");
+    printf("pub const STRTOUL: &[(&[u8], i32, u64, usize, i32)] = &[\n");
+    for (size_t k = 0; k < sizeof C / sizeof C[0]; k++) {
+        char *end;
+        errno = 0;
+        unsigned long v = strtoul(C[k].s, &end, C[k].base);
+        int e = errno;
+        printf("    (");
+        rs_str(C[k].s);
+        printf(", %d, %lu, %zu, %d),\n", C[k].base, v, (size_t)(end - C[k].s), e);
+    }
+    printf("];\n");
+}
+
+static void strtofs(void)
+{
+    /* 16777217 and 0.1's neighbours round once; 1.00000017881393432617187499
+     * lies just under the middle of two floats, where a double is the
+     * middle itself. */
+    static const char *C[] = {
+        "0.1", " \v-2.5e3x", "+7", "16777217", "1.00000017881393432617187499", "3.4028235e38", "3.4028236e38",
+        "1e39", "-1e39", "1e-46", "1e-40", "0", "-0", "inf", "-NAN", "nan(12)", "0x1.8p1", "-0x10", "", "x", ".",
+    };
+    printf("/// (input, the float's bits, bytes read, errno)\n");
+    printf("pub const STRTOF: &[(&[u8], u32, usize, i32)] = &[\n");
+    for (size_t k = 0; k < sizeof C / sizeof C[0]; k++) {
+        char *end;
+        errno = 0;
+        float v = strtof(C[k], &end);
+        int e = errno;
+        unsigned bits;
+        memcpy(&bits, &v, sizeof bits);
+        printf("    (");
+        rs_str(C[k]);
+        printf(", 0x%08x, %zu, %d),\n", bits, (size_t)(end - C[k]), e);
+    }
+    printf("];\n");
+}
+
+/* ---------------------------------------------------------------- scanf */
+
+/* One fscanf on a file holding `in`: up to four variables, by kind: b h i l
+ * are 1, 2, 4 and 8 byte integers, f a float, d a double, s a char[24].
+ * Each starts as bytes 0x5a, so what C leaves alone shows. sscanf must
+ * give the same (the inputs hold no NUL, or `file_only`). */
+struct scase {
+    const char *fmt, *kinds, *in;
+    size_t n;
+    int file_only;
+};
+#define SC(fmt, kinds, in) {fmt, kinds, in, sizeof in - 1, 0}
+static const struct scase SCANFS[] = {
+    /* white space, literals, the count, EOF against 0 */
+    SC("%d", "i", "42"), SC("%d", "i", "  \n\t-17 x"), SC("%d", "i", ""), SC("%d", "i", "   "),
+    SC("%d", "i", "abc"), SC("%d", "i", "-"), SC("%d", "i", "+x"), SC("%d %d", "ii", "5"),
+    SC("%d%d", "ii", "1 -2"), SC("%d,%d", "ii", "1,2"), SC("%d,%d", "ii", "1 ,2"), SC("%d , %d", "ii", "1   ,2"),
+    SC("%d,%d", "ii", "1,x"), SC("p%d=%d", "ii", "p10=20"), SC("p%d=%d", "ii", "p10:20"), SC("g%d", "i", "p1"),
+    SC("abc", "", "abd"), SC("abc", "", "ab"), SC(" x", "", ""), SC("%d ", "i", "7  \n 8"), SC("%d\n", "i", "7"),
+    SC("%d%%", "i", "50%!"), SC("%d%%", "i", "50 %"), SC("%d%%", "i", "50"), SC("%%%d", "i", " %3"),
+    /* bases, prefixes, widths */
+    SC("%i %i %i", "iii", "0x1f 017 9"), SC("%i", "i", "0xg"), SC("%i", "i", "08"), SC("%x", "i", "0xBEEF"),
+    SC("%x", "i", "-1"), SC("%x%n", "ii", "0x"), SC("%X", "i", "fFg"), SC("%o", "i", "0789"), SC("%d", "i", "0x1F"),
+    SC("%2d%2d", "ii", "12345"), SC("%2d", "i", "-5"), SC("%1d", "i", "-5"), SC("%3d", "i", "+123"),
+    SC("%2x", "i", "0x1f"), SC("%3x", "i", "0x1f"), SC("%1i%d", "ii", "0x1"),
+    /* lengths and overflow */
+    SC("%d", "i", "2147483648"), SC("%d", "i", "-2147483649"), SC("%d", "i", "4294967296"),
+    SC("%d", "i", "99999999999999999999"), SC("%d", "i", "-99999999999999999999"), SC("%u", "i", "-1"),
+    SC("%u", "i", "4294967295"), SC("%u", "i", "99999999999999999999"), SC("%ld", "l", "9223372036854775807"),
+    SC("%ld", "l", "9223372036854775808"), SC("%lu", "l", "18446744073709551615"), SC("%lu", "l", "-2"),
+    SC("%lu", "l", "18446744073709551616"), SC("%lld", "l", "-5"), SC("%llu", "l", "7"), SC("%zu", "l", "123"),
+    SC("%jd", "l", "-9"), SC("%td", "l", "-9"), SC("%lx", "l", "ffffffffffffffff"), SC("%hd", "h", "70000"),
+    SC("%hu", "h", "-1"), SC("%hhd", "b", "300"), SC("%hhu", "b", "255"), SC("%hhx", "b", "1ff"),
+    /* %c %s %[ */
+    SC("%c", "b", " a"), SC(" %c", "b", " a"), SC("%c", "b", ""), SC("%3c", "s", "abcd"), SC("%5c", "s", "ab"),
+    SC("%d%c", "ib", "7\n"), SC("%s", "s", "  word next"), SC("%s", "s", "  "), SC("%3s%s", "ss", "abcdef g"),
+    SC("%*s %15s", "s", "skip keep"), SC("%*d", "", "5"), SC("%*d %d", "i", "5"), SC("%*d %d", "i", "5 6"),
+    SC("%[a-c]", "s", "abcabcd"), SC("%[a-c]", "s", "xabc"), SC("%[a-c]", "s", ""), SC("%[^,],%s", "ss", "a b,c"),
+    SC("%[^\n]", "s", "a line\nmore"), SC("%[^\n]", "s", "\nmore"), SC("%[]x]", "s", "x]]y"), SC("%[^]]", "s", "ab]c"),
+    SC("%[-a]", "s", "a-b"), SC("%[a-]", "s", "a-b"), SC("%[c-a]", "s", "a-cb"), SC("%[0-9-]", "s", "1-2x"),
+    SC("%2[0-9]:%2[0-9]", "ss", "12:345"), SC("%[ ]%d", "si", "  5"), SC("%*[^:]:%d", "i", "key:5"), SC("%[a", "s", "a"),
+    SC("%31[^:]:%n", "si", "db:"), SC("%31[^:]:%n", "si", "db"), SC("%d %n", "ii", "12  x"), SC("%n%d", "ii", " 3"),
+    SC("%d%hhn", "ib", "12"), SC("%d%*n%n", "ii", "12"),
+    /* bytes from 0x80 up, and NUL in a file */
+    SC("%s", "s", "\xc3\xa9 x"),
+    SC("%[\x80-\xff]", "s", "\xc3\xa9x"), SC("%[^a]", "s", "\xff\xfe" "a"),
+    {"%s", "s", "a\0b c", 5, 1}, {"%[^c]", "s", "a\0b c", 5, 1}, {"%d", "i", "1\0002", 3, 1},
+    /* %f %lf */
+    SC("%lf", "d", "3.25"), SC("%f", "f", "0.1"), SC("%lf", "d", "-.5e1x"), SC("%lf%c", "db", "1e x"),
+    SC("%lf%c", "db", "1e+x"), SC("%lf", "d", "."), SC("%lf", "d", "-"), SC("%lf", "d", "x"), SC("%lf", "d", ""),
+    SC("%lf%s", "ds", "1.2.3"), SC("%lf", "d", "0x1.8p1"), SC("%lf%s", "ds", "0xz"), SC("%lf", "d", "inf"),
+    SC("%lf%s", "ds", "infix"), SC("%lf%s", "ds", "infant"), SC("%lf", "d", "INFINITY"), SC("%lf%s", "ds", "-nan 1"), SC("%lf", "d", "nap"),
+    SC("%lf", "d", "1e999"), SC("%f", "f", "1e-50"), SC("%3lf%lf", "dd", "1.2345"), SC("%1f", "f", "-5"),
+    SC("%2lf", "d", "05"), SC("%4lf%s", "ds", "infinity"), SC("%e %g %a", "fff", "1 2 3"), SC("%*f%d", "i", "1.5 2"),
+    SC("%d%lf", "id", "1.5"), SC("%lf,%lf", "dd", "1,2"),
+    /* a read past the end puts back the errno of the end */
+    SC("%lf%d", "di", "1e999"), SC("%lf%d", "di", "1e999 "), SC("%d%d", "ii", "99999999999999999999"),
+    /* what small programs do */
+    SC("%*s %15s %31[^:]:%n", "ssi", "2024-01-02T03:04 ERROR db: gone"), SC("%*s %15s %31[^:]:%n", "ssi", "x INFO no-colon"),
+    SC("%d-%d-%d", "iii", "2024-02-30"), SC("%d:%d:%d", "iii", "10:20"), SC("%s %d %f", "sif", "bob 42 1.5"),
+    SC("(%d, %d)", "ii", "(3,4)"), SC("#%2x%2x%2x", "iii", "#ff8000"),
+};
+
+static void slots(unsigned char v[4][24], const char *kinds)
+{
+    printf("&[");
+    for (int k = 0; kinds[k]; k++) {
+        static const char names[] = "bhilfds";
+        static const size_t sizes[] = {1, 2, 4, 8, 4, 8, 24};
+        if (k)
+            printf(", ");
+        rs_bytes((char *)v[k], sizes[strchr(names, kinds[k]) - names]);
+    }
+    printf("]");
+}
+
+static void scanfs(void)
+{
+    printf("/// (format, kinds of the variables, input, returned, the variables' bytes,\n");
+    printf("/// bytes of the file left unread, errno)\n");
+    printf("pub const SCANF: &[(&[u8], &[u8], &[u8], i32, &[&[u8]], usize, i32)] = &[\n");
+    for (size_t k = 0; k < sizeof SCANFS / sizeof SCANFS[0]; k++) {
+        const struct scase *c = &SCANFS[k];
+        unsigned char v[4][24], w[4][24];
+        memset(v, 0x5a, sizeof v);
+        memset(w, 0x5a, sizeof w);
+        FILE *fp = tmpfile();
+        fwrite(c->in, 1, c->n, fp);
+        rewind(fp);
+        errno = 0;
+        int got = fscanf(fp, c->fmt, v[0], v[1], v[2], v[3]);
+        int e = errno;
+        size_t left = 0;
+        while (getc(fp) != EOF)
+            left++;
+        fclose(fp);
+        if (!c->file_only && (sscanf(c->in, c->fmt, w[0], w[1], w[2], w[3]) != got || memcmp(v, w, sizeof v) != 0)) {
+            fprintf(stderr, "sscanf differs from fscanf: %s\n", c->fmt);
+            exit(1);
+        }
+        printf("    (");
+        rs_str(c->fmt);
+        printf(", ");
+        rs_str(c->kinds);
+        printf(", ");
+        rs_bytes(c->in, c->n);
+        printf(", %d, ", got);
+        slots(v, c->kinds);
+        printf(", %zu, %d),\n", left, e);
+    }
+    printf("];\n");
+}
+
+/* -------------------------------------------------------------- getline */
+
+/* Files as runs of one byte, a number of getc calls first (they move where
+ * the 4096-byte blocks end), and the size `cap` starts with (0: line is
+ * NULL): the length and cap after every getline, up to the -1. */
+struct run {
+    char byte;
+    size_t n;
+};
+struct gcase {
+    size_t skip, cap;
+    struct run runs[8];
+};
+static const struct gcase GETLINES[] = {
+    {0, 0, {{0, 0}}},
+    {0, 0, {{'a', 3}, {'\n', 2}, {'b', 2}}},
+    {0, 0, {{'a', 118}, {'\n', 1}, {'b', 119}, {'\n', 1}, {'c', 238}, {'\n', 1}, {'d', 1000}, {'\n', 1}}},
+    {0, 32, {{'a', 31}, {'\n', 1}, {'b', 200}, {'\n', 1}, {'c', 1}}},
+    {0, 0, {{'a', 4095}, {'\n', 1}, {'b', 4096}, {'\n', 1}, {'c', 9000}, {'\n', 1}, {'d', 5}}},
+    {0, 0, {{'a', 10000}}},
+    {4000, 0, {{'a', 4100}, {'\n', 1}, {'b', 90}, {'\n', 1}}},
+    {1, 0, {{'\n', 1}}},
+    {0, 0, {{'\0', 3}, {'x', 1}, {'\n', 1}, {'\0', 1}}},
+};
+
+static void getlines(void)
+{
+    printf("/// (getc calls before, cap at first, the file as runs, (returned, cap) per getline)\n");
+    printf("pub const GETLINE: &[(usize, usize, &[(u8, usize)], &[(isize, usize)])] = &[\n");
+    for (size_t k = 0; k < sizeof GETLINES / sizeof GETLINES[0]; k++) {
+        const struct gcase *c = &GETLINES[k];
+        FILE *fp = tmpfile();
+        printf("    (%zu, %zu, &[", c->skip, c->cap);
+        for (int i = 0; i < 8 && c->runs[i].n; i++) {
+            printf("%s(%d, %zu)", i ? ", " : "", c->runs[i].byte, c->runs[i].n);
+            for (size_t j = 0; j < c->runs[i].n; j++)
+                putc(c->runs[i].byte, fp);
+        }
+        rewind(fp);
+        for (size_t j = 0; j < c->skip; j++)
+            getc(fp);
+        size_t cap = c->cap;
+        char *line = cap ? malloc(cap) : NULL;
+        ssize_t n;
+        printf("], &[");
+        do {
+            n = getline(&line, &cap, fp);
+            printf("(%zd, %zu)%s", n, cap, n < 0 ? "" : ", ");
+        } while (n >= 0);
+        printf("]),\n");
+        free(line);
+        fclose(fp);
+    }
+    printf("];\n");
+}
+
+/* Reads of one file by turns: each takes up where the last one stopped. */
+static void reads_by_turns(void)
+{
+    static const char text[] = "12 apples\n7\nline two\nx=3;y=4\nlast";
+    FILE *fp = tmpfile();
+    char buf[32], *line = NULL;
+    size_t cap = 0;
+    int a = 0, b = 0, got;
+    fputs(text, fp);
+    rewind(fp);
+    printf("pub const BY_TURNS_TEXT: &[u8] = ");
+    rs_str(text);
+    printf(";\n/// fscanf \"%%d\", getc, getline, fscanf \"%%d\", fgets(5), getline, fscanf \"x=%%d;y=%%d\",\n");
+    printf("/// getline, getline, feof, getline, fscanf \"%%d\": what each gave.\n");
+    printf("pub const BY_TURNS: &[&[u8]] = &[");
+#define TURN(...) do { char t[64]; int n = snprintf(t, sizeof t, __VA_ARGS__); rs_bytes(t, (size_t)n); printf(", "); } while (0)
+    got = fscanf(fp, "%d", &a);
+    TURN("%d %d", got, a);
+    got = getc(fp);
+    TURN("%d", got);
+    got = (int)getline(&line, &cap, fp);
+    TURN("%d %s", got, line);
+    got = fscanf(fp, "%d", &a);
+    TURN("%d %d", got, a);
+    TURN("%s", fgets(buf, 5, fp));
+    got = (int)getline(&line, &cap, fp);
+    TURN("%d %s", got, line);
+    got = fscanf(fp, "x=%d;y=%d", &a, &b);
+    TURN("%d %d %d", got, a, b);
+    got = (int)getline(&line, &cap, fp);
+    TURN("%d %s", got, line);
+    got = (int)getline(&line, &cap, fp);
+    TURN("%d %s", got, line);
+    TURN("%d", feof(fp) != 0);
+    got = (int)getline(&line, &cap, fp);
+    TURN("%d", got);
+    got = fscanf(fp, "%d", &a);
+    TURN("%d", got);
+#undef TURN
+    printf("];\n");
+    free(line);
+    fclose(fp);
+}
+
+/* ----------------------------------------------------------------- rand */
+
+static void rands(void)
+{
+    static const unsigned seeds[] = {1, 0, 42, 7, 123456789, 2147483647u, 2147483648u, 4294967295u};
+    printf("/// What rand() gives first without srand.\n");
+    printf("pub const RAND_UNSEEDED: [i32; 3] = [%d", rand());
+    printf(", %d", rand());
+    printf(", %d];\n", rand());
+    printf("/// (seed, the first five numbers, the 1000th)\n");
+    printf("pub const RAND: &[(u32, [i32; 5], i32)] = &[\n");
+    for (size_t k = 0; k < sizeof seeds / sizeof seeds[0]; k++) {
+        srand(seeds[k]);
+        printf("    (%u, [", seeds[k]);
+        for (int i = 0; i < 5; i++)
+            printf("%s%d", i ? ", " : "", rand());
+        int last = 0;
+        for (int i = 5; i < 1000; i++)
+            last = rand();
+        printf("], %d),\n", last);
     }
     printf("];\n");
 }
@@ -392,6 +677,12 @@ int main(void)
     formats();
     strtols();
     strtods();
+    strtouls();
+    strtofs();
+    scanfs();
+    getlines();
+    reads_by_turns();
+    rands();
     fgetss();
     bufferings();
     errors();

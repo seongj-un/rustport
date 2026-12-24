@@ -62,6 +62,18 @@ pub fn excerpt(line: &[u8], max: usize) -> String {
     out
 }
 
+/// `text` up to `most` bytes, then `...`.
+pub fn cut(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_string();
+    }
+    let mut to = most;
+    while !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    format!("{}...", &text[..to])
+}
+
 /// Milliseconds with three decimals, as written in the JSON report.
 pub fn millis(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 1_000_000.0).round() / 1000.0

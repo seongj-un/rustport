@@ -504,6 +504,7 @@ pub const ERRNO_SETTING: &[&str] = &[
     "atol",
     "atoll",
     "atof",
+    "sscanf",
     "wcstol",
     "wcstoul",
     "wcstod",
