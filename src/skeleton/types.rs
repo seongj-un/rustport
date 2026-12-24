@@ -12,6 +12,7 @@ use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use super::json_reads::JsonTypes;
@@ -391,7 +392,9 @@ pub struct Types<'p> {
     pub python: bool,
     /// A `JSON.parse` result becomes one of the program's types: which of
     /// them derive `Deserialize` (issue #189).
-    pub(super) json: Option<JsonTypes<'p>>,
+    pub(super) json: Option<Rc<JsonTypes<'p>>>,
+    /// The reads it leaves out for a reason of the rules' own, for the notes.
+    pub json_notes: Vec<String>,
     /// TypeScript file to Rust module.
     pub modules: BTreeMap<String, String>,
     /// (file, TypeScript name) of every interface, class and type alias.
@@ -672,7 +675,8 @@ impl<'p> Types<'p> {
             alias_ends: BTreeMap::new(),
             of_themselves: circles::aliases_of_themselves(program),
             python: program.lang == "python",
-            json: JsonTypes::of(program),
+            json: None,
+            json_notes: Vec::new(),
             modules,
             declared: BTreeMap::new(),
             decls: BTreeMap::new(),
@@ -710,6 +714,14 @@ impl<'p> Types<'p> {
             }
         }
         types.name_params();
+        let mut notes = Vec::new();
+        let json = {
+            let pass = Pass::new(&mut types);
+            let tag = |members: &'p [Type]| pass.other_tag(members);
+            JsonTypes::of(program, &tag, &mut notes)
+        };
+        types.json = json.map(Rc::new);
+        types.json_notes = notes;
         types
     }
 
@@ -1294,7 +1306,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                         of: alias.name.clone(),
                         ty: target,
                     };
-                    let reads = self.t().json.as_ref().is_some_and(|j| j.holds(&alias.ty));
+                    let reads = self.json_holds(&alias.ty);
                     self.push_decl(module, rust_name, &params, plain, reads, body);
                     let wrapper = RTy::Named {
                         path,
@@ -1543,6 +1555,18 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         Ok(None)
     }
 
+    /// The field that tells the object types of a union apart when its values
+    /// are no strings: `ok` of `{ ok: true; .. } | { ok: false; .. }`.
+    fn other_tag<'a>(&self, types: &'a [Type]) -> Option<String>
+    where
+        'p: 'a,
+    {
+        let there = |t: &&Type| !matches!(t, Type::Null | Type::Undefined | Type::Void);
+        let (tag, members) = self.union_members(types.iter().filter(there)).ok()??;
+        let mut values = members.iter().flat_map(|(values, _, _)| values);
+        values.any(|value| !value.is_string()).then_some(tag)
+    }
+
     async fn fields_code(
         &self,
         fields: &[FlatField<'c>],
@@ -1668,11 +1692,23 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
 
     /// Whether a struct with these fields derives `Deserialize`: the
     /// program reads JSON into its types, and JSON can give each field.
-    fn json_gives(&self, fields: &[FlatField]) -> bool {
-        self.t()
-            .json
-            .as_ref()
-            .is_some_and(|json| fields.iter().all(|f| json.holds(f.ty)))
+    fn json_gives<'a>(&self, fields: &[FlatField<'a>]) -> bool
+    where
+        'p: 'a,
+    {
+        let any = self.t().json.is_some();
+        any && fields.iter().all(|f| self.json_holds(f.ty))
+    }
+
+    /// Whether the program reads JSON into its types, and it can give `ty`.
+    fn json_holds<'a>(&self, ty: &'a Type) -> bool
+    where
+        'p: 'a,
+    {
+        // The types are not borrowed while a union is looked at.
+        let json = self.t().json.clone();
+        let tag = |members: &'a [Type]| self.other_tag(members);
+        json.is_some_and(|json| json.holds(ty, &tag))
     }
 
     /// A declared string-literal enum with exactly `values`, in any order.

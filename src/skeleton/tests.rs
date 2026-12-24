@@ -4140,6 +4140,91 @@ fn an_unnamed_type_asks_what_its_keys_need() {
     assert!(passed, "{report}");
 }
 
+/// Issue #162 next to #189: serde reads a tag that is a string only. A type
+/// with a union in it that a boolean or a number tells apart derived
+/// `Deserialize` without one to call for the union (E0277). It is not read
+/// from JSON now, and each line that would says why; a type with one that a
+/// string tells apart still is, and a type with a `Map` has no note.
+#[test]
+fn a_union_told_apart_by_a_boolean_or_a_number_is_not_read_from_json() {
+    let string = || ir_kind("string");
+    let union = |tag: &str, yes: serde_json::Value, no: serde_json::Value| {
+        ir_union(vec![
+            ir_object(vec![ir_field(tag, yes), ir_field("body", string())]),
+            ir_object(vec![ir_field(tag, no), ir_field("reason", string())]),
+        ])
+    };
+    let named = |name: &str| ir_named("a.ts", name);
+    let map = serde_json::json!({"kind": "map", "key": string(), "value": string()});
+    let items = vec![
+        ir_alias("Reply", 1, union("ok", ir_value(true), ir_value(false))),
+        ir_interface("Page", 2, vec![ir_field("last", ir_or_null("Reply"))]),
+        ir_interface(
+            "Log",
+            3,
+            vec![ir_field("code", union("status", ir_value(0), ir_value(1)))],
+        ),
+        ir_alias(
+            "Event",
+            4,
+            union("kind", ir_literal("yes"), ir_literal("no")),
+        ),
+        ir_interface("Day", 5, vec![ir_field("events", ir_array(named("Event")))]),
+        ir_interface("Held", 6, vec![ir_field("by", map)]),
+    ];
+    let reading = |types: Vec<serde_json::Value>| {
+        let mut program = ir_program("typescript", "a.ts", items.clone());
+        let reads = types.into_iter().enumerate();
+        let reads =
+            reads.map(|(i, ty)| serde_json::json!({"file": "a.ts", "line": 11 + i, "ty": ty}));
+        program.json_reads = serde_json::from_value(reads.collect()).unwrap();
+        generate(&program, "demo")
+    };
+    let note = |line: usize, ty: &str, tag: &str| {
+        format!(
+            "a.ts:{line}: JSON에서 읽는 타입 {ty}: 판별 필드 {tag}의 값이 문자열이 아닌 유니언이 있어 js::json_as로 만들 수 없음"
+        )
+    };
+
+    let s = reading(vec![
+        named("Reply"),
+        ir_array(named("Page")),
+        named("Log"),
+        named("Day"),
+        named("Held"),
+    ]);
+    assert_eq!(
+        s.notes,
+        [
+            note(11, "Reply", "ok"),
+            note(12, "Page[]", "ok"),
+            note(13, "Log", "status")
+        ]
+    );
+    assert_eq!(s.json_reads.whole.iter().collect::<Vec<_>>(), ["Day"]);
+    let code = declarations(&s);
+    let writes = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n";
+    let both = "#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\n";
+    for expect in [
+        "#[derive(Debug, Clone, PartialEq)]\npub enum Reply {".to_string(),
+        "#[derive(Debug, Clone, PartialEq)]\npub enum LogCode {".to_string(),
+        format!("{writes}pub struct Page {{"),
+        format!("{writes}pub struct Log {{"),
+        format!("{both}#[serde(tag = \"kind\")]\npub enum Event {{"),
+        format!("{both}pub struct Day {{"),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    // With no other read, it is a program that reads none.
+    let s = reading(vec![named("Reply")]);
+    assert_eq!(s.notes, [note(11, "Reply", "ok")]);
+    assert_eq!(s.json_reads, JsonReads::default());
+    assert!(!declarations(&s).contains("Deserialize"));
+}
+
 /// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
 /// ... back to `N0`. All but the last name one that is still being read
 /// or was written, and one more round refuses them all: not a round for

@@ -592,6 +592,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         }
     }
     notes.append(&mut types.boxed);
+    notes.append(&mut types.json_notes);
 
     let mut builder = Gen {
         program,
@@ -641,7 +642,9 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     Skeleton {
         package: package.to_string(),
         modules,
-        json_reads: builder.types.json.map(|j| j.reads).unwrap_or_default(),
+        json_reads: (builder.types.json.as_ref())
+            .map(|j| j.reads.clone())
+            .unwrap_or_default(),
         slots: builder.slots,
         notes: one_line_each(builder.notes),
         thrown,
