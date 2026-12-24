@@ -493,15 +493,60 @@ fn the_lines_of_a_file_end_as_newline_says() {
     }
 }
 
-/// `input()` in a body: the runtime has none, and `sys.stdin` with a pipe
-/// is what it reads.
-fn input() -> Result<String, String> {
-    let line = py::sys::stdin().readline().unwrap();
-    match line.strip_suffix('\n') {
-        Some(line) => Ok(line.to_string()),
-        None if line.is_empty() => Err("EOF when reading a line".to_string()),
-        None => Ok(line),
+/// `input(prompt)`: what it gives, or the message of its `EOFError`. The
+/// prompt is all it writes, also where nothing is left to read.
+fn input(prompt: &str) -> String {
+    let mut line = Ok(String::new());
+    let written = py::captured(|| line = py::input(prompt));
+    assert_eq!(written, prompt);
+    line.unwrap_or_else(|e| {
+        assert_eq!(e.class, "EOFError");
+        e.message
+    })
+}
+
+/// Runs the running test again with `key` set to `value` and `stdin` as its
+/// standard input, of which a process has one. The error is its output.
+fn again(key: &str, value: &str, stdin: String) -> Result<(), String> {
+    let name = std::thread::current().name().unwrap().to_string();
+    let run = crate::exec::run(&crate::exec::Spec {
+        argv: vec![
+            std::env::current_exe().unwrap().into(),
+            "--exact".into(),
+            name.into(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: crate::exec::Env::Clean(vec![(key.into(), value.into())]),
+        stdin: crate::exec::Stdin::Bytes(stdin.into_bytes()),
+        timeout: std::time::Duration::from_secs(60),
+        output_cap: 64 * 1024,
+        limits: None,
+        confine: None,
+    })
+    .unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    if run.status.success() && out.contains("1 passed") {
+        return Ok(());
     }
+    Err(out.into_owned())
+}
+
+/// Issue #250: `input()` and `readline()` take no more than their line. At a
+/// terminal the next one is typed after the answer to this one, so a runtime
+/// that reads to the end would wait for the end first.
+#[test]
+fn a_line_is_read_no_further_than_its_end() {
+    let key = "RUSTPORT_TEST_LINE";
+    if std::env::var_os(key).is_none() {
+        again(key, "1", "a\nb\nc\nd".into()).unwrap_or_else(|out| panic!("{out}"));
+        return;
+    }
+    assert_eq!(input("이름? "), "a");
+    assert_eq!(py::sys::stdin().readline().unwrap(), "b\n");
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut rest).unwrap();
+    assert_eq!(rest, "c\nd");
+    assert_eq!(input(""), "EOF when reading a line");
 }
 
 /// Issue #247: CPython changes no line break of `sys.stdin` on Linux and
@@ -534,34 +579,17 @@ fn stdin_reads_like_cpython() {
                         }
                     }
                 }
-                _ => out.push(input().unwrap_or_else(|e| e)),
+                _ => out.push(input("> ")),
             }
         }
         assert_eq!(shown(&out), want, "{how}: {n} `a` and {rest:?}");
         return;
     }
-    let name = std::thread::current().name().unwrap().to_string();
     let mut failed = Vec::new();
     for (row, (_, n, rest, _)) in STDIN.iter().enumerate() {
         let text = "a".repeat(*n) + rest;
-        let run = crate::exec::run(&crate::exec::Spec {
-            argv: vec![
-                std::env::current_exe().unwrap().into(),
-                "--exact".into(),
-                name.clone().into(),
-            ],
-            cwd: std::env::temp_dir(),
-            env: crate::exec::Env::Clean(vec![(key.into(), row.to_string().into())]),
-            stdin: crate::exec::Stdin::Bytes(text.into_bytes()),
-            timeout: std::time::Duration::from_secs(60),
-            output_cap: 64 * 1024,
-            limits: None,
-            confine: None,
-        })
-        .unwrap();
-        let out = String::from_utf8_lossy(&run.stdout);
-        if !(run.status.success() && out.contains("1 passed")) {
-            failed.push(out.into_owned());
+        if let Err(out) = again(key, &row.to_string(), text) {
+            failed.push(out);
         }
     }
     let count = failed.len();
@@ -1047,6 +1075,53 @@ fn mkdir_mode_matches_cpython() {
     assert_eq!(bits("ddef"), bits("plain"));
 }
 
+/// `os.makedirs(p, exist_ok=)` and `os.mkdir(p)` (issue #182): the same
+/// calls in the same order as CPython, in a folder with a file `f` and a
+/// folder `d`; the errors show the path as written (`a//b/`), and the same
+/// folders are there at the end. `mode` is the last folder's, a parent
+/// gets the default; a NUL in the path stops.
+#[test]
+fn os_makedirs_matches_cpython() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_str().unwrap();
+    let at = |rel: &str| match rel {
+        "" => String::new(),
+        rel => format!("{base}/{rel}"),
+    };
+    let seen = |r: Result<(), py::PyErr>| {
+        r.map(|()| String::new())
+            .map_err(|e| (e.class, e.message.replace(&format!("{base}/"), "")))
+    };
+    let want = |w: &Outcome| {
+        w.map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()))
+    };
+    std::fs::write(at("f"), "x").unwrap();
+    std::fs::create_dir(at("d")).unwrap();
+    for (rel, exist_ok, expected) in MAKEDIRS {
+        let got = py::folders::rt_makedirs(&at(rel), *exist_ok, None);
+        assert_eq!(seen(got), want(expected), "{rel} {exist_ok}");
+    }
+    for made in MAKEDIRS_MADE {
+        assert!(std::path::Path::new(&at(made)).is_dir(), "{made}");
+    }
+    for (rel, expected) in OS_MKDIRS {
+        assert_eq!(
+            seen(py::folders::rt_mkdir(&at(rel), None)),
+            want(expected),
+            "{rel}"
+        );
+    }
+    let bits = |rel: &str| std::fs::metadata(at(rel)).unwrap().permissions().mode() & 0o777;
+    py::folders::rt_makedirs(&at("p/q"), false, Some(0o700)).unwrap();
+    py::folders::rt_makedirs(&at("p/q"), true, Some(0o711)).unwrap();
+    assert_eq!((bits("p"), bits("p/q")), (bits("d"), 0o700));
+    let stopped = std::panic::catch_unwind(|| py::folders::rt_makedirs("no\0/x", true, None));
+    let text = *stopped.unwrap_err().downcast::<&str>().unwrap();
+    assert_eq!(text, "a path with a NUL character is outside rustport v1");
+}
+
 #[test]
 fn file_errors_and_decoding_match_cpython() {
     let e = py::TextIO::open("/nonexistent/x.csv", None, None).unwrap_err();
@@ -1110,6 +1185,147 @@ fn dollar_patterns_match_like_cpython() {
             got.map(|c| c.iter().map(|m| m.map(|m| (m.start(), m.end()))).collect());
         assert_eq!(spans.as_deref(), *want, "re.{func}({pattern:?}, {text:?})");
     }
+}
+
+/// What a translated pattern gives for `text`, in the words of
+/// `carried_line` in `cpython_expected.py`.
+fn carried_line(
+    p: &py::pattern::Pattern,
+    names: &[(&str, usize)],
+    repeats: bool,
+    text: &str,
+) -> String {
+    let spans = |m: &py::pattern::Match| -> String {
+        (0..=m.groups().len())
+            .map(|i| format!("({},{})", m.start(i), m.end(i)))
+            .collect()
+    };
+    let one = |m: Option<py::pattern::Match>| m.map_or("-".to_string(), |m| spans(&m));
+    let mut parts = vec![
+        format!("search {}", one(p.search(text))),
+        format!("match {}", one(p.match_(text))),
+        format!("fullmatch {}", one(p.fullmatch(text))),
+    ];
+    if repeats {
+        let all = p.finditer(text);
+        let groups = all.first().map_or(0, |m| m.groups().len());
+        let mut template = "<".to_string();
+        (1..=groups).for_each(|i| template += &format!("\\{i},"));
+        names
+            .iter()
+            .for_each(|(n, _)| template += &format!("\\g<{n}>;"));
+        template += "\\g<0>\\t>";
+        // A group that took no part is `None` in the list split gives, for
+        // which the runtime stops.
+        let split = |most: usize| {
+            let none = all.iter().take(most).any(|m| m.groups().contains(&None));
+            if none {
+                "stops".to_string()
+            } else {
+                p.split(text, if most == 1 { 1 } else { 0 }).join("|")
+            }
+        };
+        let shown: Vec<String> = all.iter().map(spans).collect();
+        parts.push(format!("all {}", shown.join(" ")));
+        parts.push(format!("split {}", split(usize::MAX)));
+        parts.push(format!("once {}", split(1)));
+        parts.push(format!("sub {}", p.sub(&template, text, 0)));
+        parts.push(format!("first {}", p.sub(&template, text, 1)));
+    }
+    parts.join(" / ")
+}
+
+/// Issue #182: a pattern with a `$` that is not MULTILINE, translated by
+/// the frontend, gives in every method what CPython's compiled pattern
+/// gave, also before one final newline and after an empty match.
+#[test]
+fn translated_patterns_match_like_cpython() {
+    let mut compared = 0;
+    for (pattern, rust, names, repeats, cases) in REGEX_CARRIED {
+        let p = py::pattern::Pattern::translated(rust, names, *repeats);
+        for (text, want) in *cases {
+            assert_eq!(
+                carried_line(&p, names, *repeats, text),
+                *want,
+                "{pattern:?} {text:?}"
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 16 * 26);
+}
+
+/// The rest of the runtime's match object: group names, texts, positions
+/// in code points (`가` is one), a function as the replacement, an error
+/// it raises, and a negative count.
+#[test]
+fn translated_patterns_read_groups_and_call_functions() {
+    let p =
+        py::pattern::Pattern::translated(r"(\p{Nd}+)([a-z])?(?m:$)", &[("n", 1), ("u", 2)], true);
+    let m = p.search("가 12\n").unwrap();
+    assert_eq!(
+        (m.group(0), m.group_named("n"), m.group(2)),
+        (Some("12"), Some("12"), None)
+    );
+    assert_eq!(
+        (m.span(0), m.start(m.number("u")), m.string()),
+        ((2, 4), -1, "가 12\n")
+    );
+    assert_eq!(m.groups(), [Some("12".to_string()), None]);
+    let dict: Vec<(String, Option<String>)> = m.groupdict().into_iter().collect();
+    assert_eq!(
+        dict,
+        [
+            ("n".to_string(), Some("12".to_string())),
+            ("u".to_string(), None)
+        ]
+    );
+    assert_eq!(
+        p.sub_with(|m| format!("[{}]", m.group(1).unwrap()), "7 8k\n", 0),
+        "7 [8]\n"
+    );
+    assert_eq!(
+        p.try_sub_with(
+            |m| m.group(2).map(str::to_string).ok_or("no unit"),
+            "7\n",
+            0
+        ),
+        Err("no unit")
+    );
+    assert_eq!(p.subn("x", "7\n", -1), ("7\n".to_string(), 0));
+    assert_eq!(p.split("a 7\n", -1), ["a 7\n"]);
+    let words = py::pattern::Pattern::translated("([a-z])([a-z])?(?m:$)|,", &[], true);
+    assert_eq!(words.findall_groups("a,bc"), [["", ""], ["b", "c"]]);
+}
+
+/// Where Python's result is not known the program stops with the words of
+/// the other limits, never with another result: a NUL in the text, a
+/// character Unicode and `str.isalnum` tell apart next to `\b`, looking
+/// again and again for a pattern that may match nothing before it tries
+/// more, a replacement escape the runtime does not read.
+#[test]
+fn translated_patterns_stop_where_python_is_not_followed() {
+    use py::pattern::Pattern;
+    let stops = |f: &dyn Fn()| -> String {
+        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+        let text = hit.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(text.ends_with("is outside rustport v1"), "{text}");
+        text
+    };
+    let end = Pattern::translated("a(?m:$)", &[], true);
+    assert!(stops(&|| drop(end.search("a\0b"))).contains("NUL"));
+    let word = Pattern::translated(r"\ba(?m:$)", &[], true);
+    assert!(stops(&|| drop(word.search("\u{301}a"))).contains("combining mark"));
+    assert!(word.search("é a\n").is_some());
+    let ascii = Pattern::translated(r"(?-u:\b)a(?m:$)", &[], true);
+    assert!(ascii.search("\u{301}a").is_some());
+    let lazy = Pattern::translated("a??(?m:$)", &[], false);
+    assert!(lazy.search("a").is_some());
+    assert!(stops(&|| drop(lazy.findall("a"))).contains("again and again"));
+    for bad in ["\\2", "\\g<x>", "\\g<1", "\\0", "\\101", "\\d", "\\"] {
+        stops(&|| drop(end.sub(bad, "b", 0)));
+    }
+    assert_eq!(end.sub("\\.\\n\\\\", "a", 0), "\\.\n\\");
 }
 
 #[test]

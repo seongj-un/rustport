@@ -57,6 +57,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// How a scripted conversion of the `shout` fixture is set up.
 #[derive(Default)]
 struct Setup {
+    /// Another project of `tests/fixtures/convert` in place of `shout`.
+    fixture: Option<&'static str>,
     /// Without sample.toml and cases: a plain project, nothing to run.
     plain: bool,
     /// A change to the skeleton before the loop (a body the rules wrote).
@@ -78,8 +80,9 @@ struct Run {
 fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("shout");
-    copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+    let name = setup.fixture.unwrap_or("shout");
+    let project = dir.path().join(name);
+    copy_dir(&repo().join("tests/fixtures/convert").join(name), &project);
     fs::create_dir_all(project.join("reference-rust/src")).unwrap();
     fs::write(
         project.join("reference-rust/src/main.rs"),
@@ -92,7 +95,7 @@ fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
     }
     let options = ConvertOptions {
         project,
-        out: dir.path().join("shout-rs"),
+        out: dir.path().join(format!("{name}-rs")),
         lang: None,
         model: "scripted".into(),
         record_llm: None,
@@ -562,6 +565,125 @@ fn case_fixes_stop_after_their_rounds() {
     assert_eq!(function(&run.report, "main_ts::shout")["case_fixes"], 1);
 }
 
+/// Issue #189, with `js::json_as` and `js::json_as_declared` in one program:
+/// printing two fields of a package.json works whatever other keys the file
+/// has; writing the todos back stops at a key that would be lost. What a
+/// declared field cannot hold stops both.
+#[test]
+fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
+    const ABOUT: &str = "pub fn about() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"package.json\")?;
+    let pkg = js::json_as_declared::<Package>(js::json_parse(&text)?);
+    Ok(format!(\"{} {}\\n\", pkg.name, pkg.repository.url))
+}";
+    const FINISH: &str = "pub fn finish() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"todos.json\")?;
+    let mut todos = js::json_as::<Vec<Todo>>(js::json_parse(&text)?);
+    for todo in &mut todos {
+        todo.done = true;
+    }
+    js::rt_write_file(\"todos.json\", &(js::json_stringify(&todos, 2) + \"\\n\"), None)?;
+    Ok(format!(\"{} done\\n\", js::number_to_string(todos.len() as f64)))
+}";
+    const INIT: &str = "pub fn module_init() {
+    let about_it = js::argv().get(2).is_some_and(|a| a == \"about\");
+    match if about_it { about() } else { finish() } {
+        Ok(text) => js::stdout_write(&text),
+        Err(e) => panic!(\"{e:?}\"),
+    }
+}";
+    let fill = format!("```rust\n{ABOUT}\n\n{FINISH}\n\n{INIT}\n```");
+    // The case fix changes nothing: its prompt shows how the cases failed.
+    let same = format!("```rust\n// file: src/main_ts.rs\n{ABOUT}\n```");
+    let run = convert_shout_with(
+        &[&fill, &same],
+        Limits {
+            max_calls: 2,
+            compile_retries: 0,
+            fix_rounds: 1,
+        },
+        Setup {
+            fixture: Some("reads"),
+            ..Setup::default()
+        },
+    );
+    assert_eq!(run.prompts.len(), 2, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains(
+            "For `Package` write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is for `Todo[]` and any type not named here."
+        ),
+        "{}",
+        run.prompts[0]
+    );
+    assert_eq!(run.report["compare"]["passed"], 2, "{:#}", run.report);
+    assert_eq!(
+        run.report["compare"]["failing"],
+        serde_json::json!(["about-no-url", "about-null", "finish-note"])
+    );
+    for why in [
+        "missing field `url`",
+        "invalid type: null, expected a string",
+        "$[0].note would not be written back as it was read",
+    ] {
+        assert!(run.prompts[1].contains(why), "{why}\n{}", run.prompts[1]);
+    }
+}
+
+/// Issue #244: the tag of a union is the value its literal enum has for it,
+/// also where values have one name before they are numbered (`+`, `-` and `*`
+/// are `V`, `a` and `A` are `A`) and the union lists them in another order.
+/// Every variant gave the first value, and the crate still built.
+#[test]
+fn a_union_gives_the_tag_its_literal_enum_declares() {
+    let answer = r#"```rust
+pub fn show(e: &Expr) -> String {
+    format!("{} {} {}", js::number_to_string(e.left()), e.op(), js::number_to_string(e.right()))
+}
+
+pub fn spell(w: &Word) -> String {
+    format!("{} {}", w.size(), w.text())
+}
+
+pub fn module_init() {
+    let add = Expr::V3 { left: 1.0, right: 2.0 };
+    let sub = Expr::V2 { left: 5.0, right: 3.0 };
+    let mul = Expr::V { left: 4.0, right: 6.0 };
+    for e in [add, sub, mul] {
+        js::stdout_write(&format!("{}\n", show(&e)));
+    }
+    let low = Word::A2 { text: "low".to_string() };
+    let high = Word::A { text: "HIGH".to_string() };
+    for w in [low, high] {
+        js::stdout_write(&format!("{}\n", spell(&w)));
+    }
+}
+```"#;
+    let limits = Limits {
+        fix_rounds: 0,
+        ..rustport::fill::DEFAULT_LIMITS
+    };
+    let setup = Setup {
+        fixture: Some("tags"),
+        ..Setup::default()
+    };
+    let run = convert_shout_with(&[answer], limits, setup);
+    let code = fs::read_to_string(run.out.join("src/main_ts.rs")).unwrap();
+    let compared = &run.report["compare"];
+    for expected in [
+        "pub enum Op {\n    #[serde(rename = \"+\")]\n    V,\n    #[serde(rename = \"-\")]\n    V2,\n    #[serde(rename = \"*\")]\n    V3,\n}",
+        "pub enum Size {\n    #[serde(rename = \"a\")]\n    A,\n    #[serde(rename = \"A\")]\n    A2,\n}",
+        // `*`, `-`, `+`, then `A`, `a`.
+        "    pub fn op(&self) -> Op {\n        match self {\n            Expr::V { .. } => Op::V3,\n            Expr::V2 { .. } => Op::V2,\n            Expr::V3 { .. } => Op::V,\n        }\n",
+        "    pub fn size(&self) -> Size {\n        match self {\n            Word::A { .. } => Size::A2,\n            Word::A2 { .. } => Size::A,\n        }\n",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}\n{compared:#}");
+    }
+    // The built crate prints the tags the TypeScript program prints.
+    assert_eq!(run.report["build_ok"], true, "{:#}", run.report);
+    assert_eq!(compared["passed"], 1, "{:#}", run.report);
+    assert!(run.complete, "{:#}", run.report);
+}
+
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,
@@ -598,6 +720,32 @@ fn every_fixture_skeleton_passes_cargo_check() {
             stdout_text(&run),
             stderr_text(&run)
         );
+    }
+    // Issue #189: in a program that reads JSON into its types, those JSON
+    // can give derive `Deserialize`, which `js::json_as` needs; a class, a
+    // `Date` and what holds one do not.
+    let code = fs::read_to_string(dir.path().join("jsonreads/src/main_ts.rs")).unwrap();
+    let reads = |code: &str, name: &str| {
+        let at = ["pub struct", "pub enum"]
+            .iter()
+            .find_map(|item| code.find(&format!("{item} {name} {{")))
+            .or_else(|| code.find(&format!("pub struct {name}(")))
+            .expect(name);
+        let head = &code[code[..at].rfind("#[derive").expect(name)..at];
+        head.contains("serde::Deserialize")
+    };
+    for name in [
+        "Level", "Todo", "Store", "Shape", "Page<T>", "Tree", "Nest", "Wood",
+    ] {
+        assert!(reads(&code, name), "{name}\n{code}");
+    }
+    for name in ["Cart", "Order", "Dated"] {
+        assert!(!reads(&code, name), "{name}\n{code}");
+    }
+    for project in ["process-names/src/process_ts.rs", "types/src/shapes.rs"] {
+        let code = fs::read_to_string(dir.path().join(project)).unwrap();
+        assert!(code.contains("serde::Serialize"), "{project}\n{code}");
+        assert!(!code.contains("Deserialize"), "{project}\n{code}");
     }
     // A module and a field named `process` get other Rust names; the
     // field keeps its JSON name.
@@ -663,6 +811,23 @@ fn every_fixture_skeleton_passes_cargo_check() {
             assert!(code.contains(expect), "{expect}\n{code}");
         }
     }
+    // Issue #220: an unnamed type declares the type parameters it uses, and
+    // every place that names it hands them on.
+    let code = fs::read_to_string(dir.path().join("generic-unnamed/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct BaseSub<T> {\n    pub t: Option<Box<Base<T>>>,\n}",
+        "pub struct PageMeta<T> {\n    pub first: T,\n    pub total: f64,\n}",
+        "    pub entries: IndexMap<String, StoreEntriesValue<T>>,",
+        "        to: StepGoTo<T>,",
+        "    pub state: CellState<T>,",
+        "    pub pair: TrioPair<W, K>,",
+        "    pub on: Rc<dyn Fn(&HookOnArg<T>) -> HookOnResult>,",
+        "pub struct PlainAt {\n    pub line: f64,\n}",
+        "    pub last: Option<ShelfLast<T>>,",
+        "    pub fn put(&mut self, entry: &PutEntry<T>) -> String {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // A const and a type, a function and an interface of one name (issue
     // #144): both come with an import, `import type` brings the type
     // only, and the interface is one struct wherever it is used.
@@ -702,6 +867,30 @@ fn every_fixture_skeleton_passes_cargo_check() {
         color.contains("    #[serde(rename = \"content-type\")]\n    pub content_type: String,"),
         "{color}"
     );
+    // Issue #182: a counter and a registry of a class, a counter behind
+    // `global`, and patterns with a `$` (a constant, a class attribute, a
+    // local, a call) are the rules' own, with their first values.
+    let out = dir.path().join("py-small-cli/src");
+    let accounts = fs::read_to_string(out.join("accounts.rs")).unwrap();
+    for expect in [
+        "pub static ACCOUNT_COUNT_STATE: std::cell::RefCell<i64> = std::cell::RefCell::new(1000);",
+        "pub static ACCOUNT_OWNERS_STATE: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());",
+        "pub static ACCOUNT_LABEL_STATE: std::cell::RefCell<String> = std::cell::RefCell::new(\"acct \\\"x\\\"\".to_string());",
+        "pub static NEXT_CODE_STATE: std::cell::RefCell<i64>",
+        "pub struct Account {\n    pub number: i64,\n    pub owner: String,\n    pub balance: i64,\n}",
+    ] {
+        assert!(accounts.contains(expect), "{expect}\n{accounts}");
+    }
+    let main = fs::read_to_string(out.join("main_py.rs")).unwrap();
+    for expect in [
+        "pub static LINE: py::pattern::Pattern = py::pattern::Pattern::translated(\n",
+        "[[\\s\\x1c-\\x1f]\\x{0}]*([^\\n\\x{0}]*)(?m:$)\",\n    &[(\"amount\", 2)],\n    true,\n);",
+        "pub static NOTES_NOTE: py::pattern::Pattern",
+        "pub static RX_LINE_24: py::pattern::Pattern",
+        "pub static REGEX_LINE_34: py::pattern::Pattern",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
     // Dictionaries by an index signature or a named `Record`, and types
     // declared in functions (issues #148, #149).
     let out = dir.path().join("index-types/src");
@@ -879,6 +1068,52 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
     }
+    // Getters, setters, static fields, methods that return `this` and the
+    // names of error classes (issue #156).
+    let out = dir.path().join("class-members/src");
+    let shelf = fs::read_to_string(out.join("shelf.rs")).unwrap();
+    for expect in [
+        "use crate::id::{ID_MADE_STATE, ID_NEXT_STATE, ID_PREFIX, Id, id_label, id_made, id_next};",
+        // No getter is a field: JSON.stringify prints none.
+        "pub struct Shelf {\n    #[serde(rename = \"_items\")]\n    pub items: Vec<f64>,\n    #[serde(skip)]\n    pub reads: f64,\n    pub id: crate::id::Id,\n}",
+        "pub static SHELF_OPEN_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(shelf_open());",
+        "pub static SHELF_LAST_STATE: std::cell::RefCell<Option<String>>",
+        "pub fn open() -> f64 {",
+        "pub fn size(&self) -> f64 {",
+        "pub fn first(&mut self) -> Result<f64, Exception> {",
+        "pub fn set_first(&mut self, v: f64) {",
+        "pub fn set_limit2(&mut self, n: f64) {",
+        "pub fn set_limit(&mut self, n: f64) -> &mut Shelf {",
+        "pub fn add(&mut self, v: f64) -> &mut Shelf {",
+        "pub fn say(&mut self, text: &str) -> &mut Shelf {",
+        "pub fn take(&mut self, n: f64) -> Result<&mut Shelf, Exception> {",
+        "pub fn copy(&self) -> Shelf {",
+        "pub fn put(&mut self, v: &T) -> &mut Pile<T> {",
+        "pub fn size_of(shelf: &Shelf) -> f64 {",
+        "pub fn first_of(shelf: &mut Shelf) -> Result<f64, Exception> {",
+        "pub fn chain(shelf: &mut Shelf) {",
+    ] {
+        assert!(shelf.contains(expect), "{expect}\n{shelf}");
+    }
+    let id = fs::read_to_string(out.join("id.rs")).unwrap();
+    for expect in [
+        "pub static ID_NEXT_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(id_next());",
+        "/// TypeScript `Id.PREFIX`.\npub const ID_PREFIX: &str = \"id-\";",
+        "pub static ID_MADE_STATE: std::cell::RefCell<Vec<String>>",
+        "pub static ID_LAST_STATE: std::cell::RefCell<String>",
+        "pub fn id_label(n: f64) -> String {",
+        "pub fn peek() -> String {",
+    ] {
+        assert!(id.contains(expect), "{expect}\n{id}");
+    }
+    let errors = fs::read_to_string(out.join("errors.rs")).unwrap();
+    for expect in [
+        "        NotFound {\n            message: message.to_string(),\n            name: \"NotFound\".to_string(),\n",
+        "        Gone {\n            name: \"NotFound\".to_string(),\n",
+        "        Plain {\n            name: \"Error\".to_string(),\n",
+    ] {
+        assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();
@@ -929,6 +1164,11 @@ fn every_fixture_skeleton_passes_cargo_check() {
         ),
         (&main, "pub const MARKS: &[[u8; 3]] = &["),
         (&main, "pub const STEPS: &[&[u8]] = &["),
+        // Rows that change have a type of their own (issue #181).
+        (
+            &main,
+            "pub static BUF_STATE: std::cell::RefCell<[[u8; 4]; 2]>",
+        ),
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
@@ -942,7 +1182,6 @@ fn every_fixture_skeleton_passes_cargo_check() {
         .collect();
     let left = [
         ("main.c: 전역 변수 SWAP의", "바꿀 수 있는 포인터로"),
-        ("main.c: 전역 변수 BUF의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 ORDER의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 AGAIN의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 MIXED의", "문자열 리터럴과 NULL로만"),
@@ -963,6 +1202,100 @@ fn every_fixture_skeleton_passes_cargo_check() {
         );
     }
     assert_eq!(report["signature_by_model"], left.len(), "{notes:#?}");
+    // Issue #181, C: enum constants, types of one name in two files, an
+    // enum used as bits, tables of numbers and structs, changed globals of
+    // both files, and function pointers.
+    let out = dir.path().join("c-globals");
+    let shop = fs::read_to_string(out.join("src/shop.rs")).unwrap();
+    let main = fs::read_to_string(out.join("src/main_c.rs")).unwrap();
+    for (code, expect) in [
+        (&shop, "pub const MAX_ITEMS: u32 = 6;"),
+        (&shop, "pub const HALF: u32 = 3;"),
+        (&shop, "pub const TOP_BIT: u32 = 2147483648;"),
+        (&shop, "pub type Marks = u32;"),
+        (&shop, "pub const PAID: i32 = 2;"),
+        (&shop, "    pub state: Marks,\n    pub shelf: Shelf,\n}"),
+        (
+            &shop,
+            "pub type ItemOrder = Option<fn(&Item, &Item) -> i32>;",
+        ),
+        (&shop, "pub fn list(mut order: ItemOrder) {"),
+        (&shop, "    Empty = 0,"),
+        (&shop, "fn cost(mut e: Entry) -> f64 {"),
+        (
+            &shop,
+            "pub static NSOLD_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(NSOLD());",
+        ),
+        (&shop, "pub fn NSOLD() -> i32 {\n    0\n}"),
+        (
+            &shop,
+            "pub static SOLD_STATE: std::cell::RefCell<[Item; 6]>",
+        ),
+        (
+            &shop,
+            "pub fn LAST() -> Entry {\n    Entry { id: -1, cost: 0.5 }\n}",
+        ),
+        (&shop, "pub fn NOW() -> Status {\n    Status::Empty\n}"),
+        (&shop, "pub fn RATE() -> f32 {\n    0.1\n}"),
+        (&main, "NSOLD_STATE"),
+        (&main, "TAKINGS_STATE"),
+        (&main, "TOP_BIT"),
+        (&main, "pub type Status = u32;"),
+        (&main, "pub const TOP: i32 = 2;"),
+        (&main, "fn height(mut p: Point) -> f64 {"),
+        (
+            &main,
+            "pub const DAYS: &[i32] = &[\n    31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,\n];",
+        ),
+        (
+            &main,
+            "    Item { name: *b\"chair\\x00\\x00\\x00\", price: 90, state: 0, shelf: Shelf::Front },\n",
+        ),
+        (
+            &main,
+            "    Item { name: *b\"desk\\x00\\x00\\x00\\x00\", price: 199, state: 0, shelf: Shelf::Front },\n",
+        ),
+        (
+            &main,
+            "pub const STEPS: &[[f64; 3]] = &[\n    [0.5, 1.0, 0.0],\n    [0.001, 0.0, 0.0],\n];",
+        ),
+        (
+            &main,
+            "pub const NONE: Item = Item { name: [0; 8], price: 0, state: 0, shelf: Shelf::Front };",
+        ),
+        (&main, "pub const WIDTH: i32 = 8;"),
+        (&main, "pub const MARK: u8 = 233;"),
+        (
+            &main,
+            "pub fn GRID() -> [[i32; 3]; 2] {\n    [[1, 2, 3], [4, 0, 0]]\n}",
+        ),
+        (&main, "pub fn EARLY() -> i32 {\n    3\n}"),
+        (
+            &main,
+            "pub static CURRENT_STATE: std::cell::RefCell<ItemOrder>",
+        ),
+        (&main, "pub fn SIZES() -> [usize; 2] {\n    todo!()\n}"),
+        (
+            &main,
+            "fn apply(mut op: fn(i32, i32) -> i32, mut a: i32, mut b: i32) -> i32 {",
+        ),
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("rustport-report.json")).unwrap()).unwrap();
+    let notes = report["notes"].to_string();
+    for (name, why) in [
+        ("전역 변수 pool의", "64KiB가 넘어"),
+        ("fold의 시그니처를", "타입이 같은 함수 sum의 매개변수가"),
+        ("twice의 시그니처를", "길이 매개변수가 뒤따르지 않습니다"),
+        ("count의 시그니처를", "모델이 정하는 타입 Entry"),
+    ] {
+        assert!(
+            notes.contains(name) && notes.contains(why),
+            "{name} {why}\n{notes}"
+        );
+    }
     // Changes through a project method called from two functions, one
     // level inside, through a function that changes its parameter, and
     // through other names (a `for ... of` variable, `forEach` and
@@ -1516,7 +1849,7 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     fs::create_dir_all(py.join("src")).unwrap();
     fs::write(
         py.join("src/main.py"),
-        "import os\nimport sys\nfrom pathlib import Path\n\nSTALE = Path(\"ledger.lock\")\nif STALE.exists():\n    STALE.unlink()\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef opener(path: str, flags: int) -> int:\n    return os.open(path, flags, 0o600)\n\n\ndef clean(name: str, shop: Shop) -> None:\n    STALE.rename(name + \".lock\")\n    os.umask(0o077)\n    os.makedirs(name, mode=0o700, exist_ok=True)\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n    d = Path(name)\n    for q in d.iterdir():\n        q.chmod(0o600)\n    for p in [\"a-b\", \"c-d\"]:\n        print(p.replace(\"-\", \"_\"))\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n    path = Path(sys.argv[1])\n    path = path.read_text().strip()\n    print(path.replace(\"\\t\", \" \"))\n    with open(sys.argv[1], \"a\", opener=opener) as f:\n        f.write(\"x\")\n    with open(sys.argv[1], \"a\", opener=None) as f:\n        f.write(\"y\")\n",
+        "import os\nimport sys\nfrom pathlib import Path\n\nSTALE = Path(\"ledger.lock\")\nif STALE.exists():\n    STALE.unlink()\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef opener(path: str, flags: int) -> int:\n    return os.open(path, flags, 0o600)\n\n\ndef clean(name: str, shop: Shop) -> None:\n    STALE.rename(name + \".lock\")\n    os.umask(0o077)\n    os.makedirs(*[name], mode=0o700, exist_ok=True)\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n    d = Path(name)\n    for q in d.iterdir():\n        q.chmod(0o600)\n    for p in [\"a-b\", \"c-d\"]:\n        print(p.replace(\"-\", \"_\"))\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n    path = Path(sys.argv[1])\n    path = path.read_text().strip()\n    print(path.replace(\"\\t\", \" \"))\n    with open(sys.argv[1], \"a\", opener=opener) as f:\n        f.write(\"x\")\n    with open(sys.argv[1], \"a\", opener=None) as f:\n        f.write(\"y\")\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -1541,7 +1874,7 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
             // `STALE.unlink()` at the top level, `p.unlink()` in a
             // function, `q.chmod` on an `iterdir()` item; not `.replace`
             // on a name rebound to a str (in a `for` and in the guard).
-            // `os.umask`, `os.open`, `os.makedirs` (issue #29) and
+            // `os.umask`, `os.open`, `os.makedirs` with a `*` and
             // `open(.., opener=f)`; not `opener=None`. `STALE.rename` in a
             // function: a module path constant.
             vec![
@@ -1965,14 +2298,32 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     fs::create_dir_all(py.join("src")).unwrap();
     fs::write(
         py.join("src/main.py"),
-        // `end\s?$`: a bounded repeat before `$` still stops (issue #57;
-        // `end$` alone now goes through py::re).
-        "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end\\s?$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
+        // `end(\s)*$`: a group in a repeat before `$` still stops (issues
+        // #57 and #182; `end$` alone goes through py::re, and the rules
+        // write `end\s?$`).
+        "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end(\\s)*$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
+    )
+    .unwrap();
+    // Issue #156: a subclass gets a static field of its own.
+    let classes = dir.path().join("classes");
+    fs::create_dir_all(classes.join("src")).unwrap();
+    fs::write(
+        classes.join("src/main.ts"),
+        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
+        (
+            &classes,
+            "ts",
+            "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다",
+            "class_uses_outside_v1",
+            vec![
+                "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
+            ],
+        ),
         (
             &ts,
             "ts",
@@ -1989,12 +2340,12 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다",
             "regex_outside_v1",
             vec![
-                "main.py:6: regular expression outside the v1 range: $ without MULTILINE (re.search)",
+                "main.py:6: regular expression outside the v1 range: $ without MULTILINE, with a group in a repeat (re.search)",
                 "main.py:10: regular expression outside the v1 range: pattern chosen at run time (re.compile)",
             ],
         ),
     ] {
-        let out = dir.path().join(format!("{lang}-out"));
+        let out = dir.path().join(format!("{key}-out"));
         let run = rustport()
             .args(["convert"])
             .arg(project)
@@ -2125,9 +2476,9 @@ fn what_changes_no_constant_goes_on_to_the_model() {
 }
 
 /// Issue #120: what the rules write as a constant and the program changes
-/// (a class attribute, a module constant through the module as a value or
-/// `globals()`) stops before any model call (an empty replay folder: a
-/// call would fail). A conversion that keeps the first value builds and
+/// (a class attribute the rules cannot keep as state, a module constant
+/// through the module as a value or `globals()`) stops before any model
+/// call (an empty replay folder: a call would fail). A conversion that keeps the first value builds and
 /// would count as complete. The other marks of such code (`setattr()` on
 /// an instance) do not stop, and `--skeleton-only` still writes the
 /// skeleton with the mark as a note.
@@ -2139,9 +2490,9 @@ fn constants_the_program_changes_stop_before_any_model_call() {
     let why = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나";
     for (what, setup, line) in [
         (
-            "a class attribute",
-            "    Config.MODE = 5",
-            "main.py:10: class attribute set outside its class body (the rules make class attributes constants): Config.MODE = 5",
+            "a class attribute of two types",
+            "    Config.MODE = \"five\"",
+            "main.py:10: class attribute set outside its class body (the rules make class attributes constants): Config.MODE = \"five\"",
         ),
         (
             "an object's class",
@@ -2206,7 +2557,7 @@ fn constants_the_program_changes_stop_before_any_model_call() {
     assert!(stdout.contains("녹화"), "asked for a function: {stdout}");
     assert!(report.get("constants_changed").is_none(), "{report}");
 
-    let text = format!("{class}def setup() -> None:\n    Config.MODE = 5\n");
+    let text = format!("{class}def setup() -> None:\n    Config.MODE = \"five\"\n");
     let dir = tempfile::tempdir().unwrap();
     let target = shared_target("convert-python-stops");
     let (code, stdout, report) = convert_python(
@@ -2226,6 +2577,77 @@ fn constants_the_program_changes_stop_before_any_model_call() {
             .contains("class attribute set outside its class body"),
         "{report}"
     );
+}
+
+/// Issue #182: ordinary small programs go on to the model (an empty replay
+/// folder: the first call is refused): numbers given out by a class
+/// attribute, a compiled pattern with a `$`, a counter in a module
+/// variable. Each with one thing more that the rules cannot see through
+/// stops as before: a subclass, a group in a repeat, a copy of the
+/// variable in another module.
+#[test]
+fn counters_and_compiled_patterns_reach_the_model() {
+    let _serial = serial();
+    let account = "class Account:\n    count = 1000\n\n    @classmethod\n    def number(cls) -> int:\n        cls.count += 1\n        return cls.count\n\n\nprint(Account.number())\n";
+    let line = "import re\n\nLINE = re.compile(r\"^(\\d{2}):(\\d{2})\\s*(.*)$\")\n\n\ndef read(text: str) -> int:\n    m = LINE.match(text)\n    return int(m.group(1)) if m else 0\n\n\nprint(read(\"12:30 a\"), LINE.sub(\"\", \"x\"))\n";
+    let state = "total = 0\n\n\ndef add(n: int) -> int:\n    global total\n    total += n\n    return total\n";
+    let child = format!("{account}\n\nclass Child(Account):\n    pass\n");
+    let repeat = line.replace("(.*)$", "(?:(\\w)-)*$");
+    for (what, files, stopped) in [
+        ("a class attribute", vec![("main.py", account)], None),
+        (
+            "with a subclass",
+            vec![("main.py", &*child)],
+            Some("constants_changed"),
+        ),
+        ("a pattern", vec![("main.py", line)], None),
+        (
+            "with a group in a repeat",
+            vec![("main.py", &*repeat)],
+            Some("regex_outside_v1"),
+        ),
+        (
+            "a module variable",
+            vec![
+                ("main.py", "from state import add\n\nprint(add(2))\n"),
+                ("state.py", state),
+            ],
+            None,
+        ),
+        (
+            "copied by an import",
+            vec![
+                (
+                    "main.py",
+                    "from state import add, total\n\nprint(add(2), total)\n",
+                ),
+                ("state.py", state),
+            ],
+            Some("constants_changed"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &files,
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{what}: {stdout}");
+        assert_eq!(
+            stdout.contains("녹화된 응답이 없습니다"),
+            stopped.is_none(),
+            "{what}: {stdout}"
+        );
+        for key in ["constants_changed", "regex_outside_v1"] {
+            assert_eq!(
+                report.get(key).map(|found| found.as_array().unwrap().len()),
+                (stopped == Some(key)).then_some(1),
+                "{what}: {report}"
+            );
+        }
+    }
 }
 
 /// Issue #135: a string with an unpaired surrogate stops `convert` with
@@ -2264,9 +2686,10 @@ fn an_unpaired_surrogate_stops_the_skeleton_too() {
 }
 
 /// A C program that calls a standard function the runtime does not have
-/// (`rand`) stops before any model call (an empty replay folder: a call
+/// (`time`) stops before any model call (an empty replay folder: a call
 /// would fail), with the call in the report; a project function named
-/// like one (`time` here) is the project's and does not stop anything.
+/// like one (`random` here) is the project's and does not stop anything,
+/// and `rand` is in the runtime.
 #[test]
 fn c_standard_functions_outside_the_runtime_stop_before_any_model_call() {
     let _serial = serial();
@@ -2275,7 +2698,7 @@ fn c_standard_functions_outside_the_runtime_stop_before_any_model_call() {
     fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("src/main.c"),
-        "#include <stdio.h>\n#include <stdlib.h>\n\nstatic int time(void) { return 3; }\n\nint main(void)\n{\n    srand(7);\n    printf(\"%d %d\\n\", rand() % 6, time());\n    return 0;\n}\n",
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\nstatic int random(void) { return 3; }\n\nint main(void)\n{\n    srand((unsigned)time(NULL));\n    printf(\"%d %d %d\\n\", rand() % 6, random(), scanf(\"%p\", NULL));\n    return 0;\n}\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -2314,8 +2737,8 @@ fn c_standard_functions_outside_the_runtime_stop_before_any_model_call() {
         .map(|l| l.as_str().unwrap())
         .collect();
     assert_eq!(listed.len(), 2, "{listed:?}");
-    assert!(listed[0].contains("main.c:8:") && listed[0].contains("(srand)"));
-    assert!(listed[1].contains("main.c:9:") && listed[1].contains("(rand)"));
+    assert!(listed[0].contains("main.c:8:") && listed[0].contains("(time)"));
+    assert!(listed[1].contains("main.c:9:") && listed[1].contains("(scanf with %p)"));
     assert!(
         report["file_operations_outside_v1"]
             .as_array()
@@ -2725,6 +3148,275 @@ fn a_type_in_a_c_header_alone_is_asked_for_first_and_the_crate_builds() {
     assert!(types.contains("pub struct Record"), "{types}");
 }
 
+/// Issue #184: a program that reads with `scanf`, `sscanf` and `getline`
+/// and draws with `rand` after `srand` reaches the model. Its prompt
+/// describes those functions, and an answer in safe Rust that calls them
+/// passes the answer check and the build and prints what the C program
+/// printed: the byte the header did not match, the lines after it from the
+/// same buffer, the draws of the seed. Needs clang.
+#[test]
+fn a_c_program_that_scans_its_input_converts_and_passes_its_cases() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let options = ConvertOptions {
+        project: repo().join("tests/fixtures/skeleton/c-scan"),
+        out: dir.path().join("c-scan-rs"),
+        lang: None,
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(shared_target("convert-headers")),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let backend = Scripted::new(&[SCAN_ANSWER]);
+    let complete = rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(options.out.join("rustport-report.json")).unwrap(),
+    )
+    .unwrap();
+    let prompts = backend.prompts.borrow();
+    assert_eq!(prompts.len(), 1, "{report:#}");
+    for described in [
+        "pub fn sscanf(s: &[u8], fmt: &[u8], places: &mut [In]) -> i32",
+        "pub fn scanf(fmt: &[u8], places: &mut [In]) -> i32",
+        "pub fn getline(line: &mut Vec<u8>, cap: &mut usize, f: &File) -> isize",
+        "pub fn rand() -> i32",
+        "pub fn srand(seed: u32)",
+        "pub enum In<'a>",
+    ] {
+        assert!(
+            prompts[0].contains(described),
+            "{described}\n{}",
+            prompts[0]
+        );
+    }
+    assert!(!prompts[0].contains("pub fn fscanf("), "{}", prompts[0]);
+    assert_eq!(report["compare"]["passed"], 2, "{report:#}");
+    assert!(complete, "{report:#}");
+}
+
+const SCAN_ANSWER: &str = r#"```rust
+pub fn read_header(seats: &mut i32, seed: &mut u32) -> i32 {
+    let got = c::stdin::scanf(
+        b"seats = %d , seed = %u",
+        &mut [c::In::I32(seats), c::In::U32(seed)],
+    );
+    i32::from(got == 2 && *seats > 0)
+}
+
+pub fn parse_guest(line: &[u8], g: &mut Guest) -> i32 {
+    let mut used = 0;
+    let got = c::sscanf(
+        line,
+        b" %15[^: ] : %u%n",
+        &mut [
+            c::In::Str(&mut g.name),
+            c::In::U32(&mut g.weight),
+            c::In::I32(&mut used),
+        ],
+    );
+    i32::from(got == 2 && line.get(used as usize).is_none_or(|b| *b == 0))
+}
+
+pub fn main() -> i32 {
+    let (mut seats, mut seed, mut bad) = (0, 0, 0);
+    if read_header(&mut seats, &mut seed) == 0 {
+        let next = Arg::Int(i64::from(c::getchar()));
+        c::fprintf(&c::stderr(), b"bad header, next byte %d\n", &[next]);
+        return 2;
+    }
+    c::srand(seed);
+    let input = c::stdin();
+    let (mut line, mut cap) = (Vec::new(), 0);
+    let mut guests: Vec<Guest> = Vec::new();
+    while guests.len() < 8 && c::stdin::getline(&mut line, &mut cap, &input) != -1 {
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let mut guest = Guest { name: [0; 16], weight: 0, seat: 0 };
+        if parse_guest(&line, &mut guest) != 0 {
+            guest.seat = c::rand() % seats + 1;
+            guests.push(guest);
+        } else {
+            c::printf(b"skipped: %s\n", &[Arg::Str(&line)]);
+            bad += 1;
+        }
+    }
+    for g in &guests {
+        c::printf(
+            b"%-15s %4u  seat %d\n",
+            &[Arg::Str(&g.name), Arg::Int(i64::from(g.weight)), Arg::Int(i64::from(g.seat))],
+        );
+    }
+    let draw = c::rand() % 1000;
+    c::printf(
+        b"%d guests, %d skipped, next draw %d\n",
+        &[Arg::Int(guests.len() as i64), Arg::Int(bad), Arg::Int(i64::from(draw))],
+    );
+    i32::from(bad > 0)
+}
+```"#;
+
+/// The bodies of `tests/fixtures/skeleton/asks-input`, written by hand.
+const ASKS_INPUT: &str = r#"```rust
+pub fn ask_count(label: &str) -> Result<i64, Exception> {
+    loop {
+        let text = py::input(&format!("{label}의 개수: "))?;
+        match py::int_parse(&text) {
+            Ok(count) => return Ok(count),
+            Err(e) => py::print(&format!("다시: {}", e.message)),
+        }
+    }
+}
+
+pub fn ask_pair() -> Result<(i64, i64), Exception> {
+    let words = py::split(&py::input("")?, None, -1)?;
+    let mut numbers = Vec::new();
+    for word in &words {
+        numbers.push(py::int_parse(word)?);
+    }
+    match numbers[..] {
+        [a, b] => Ok((a, b)),
+        _ => Err(py::PyErr::value_error(format!(
+            "not enough values to unpack (expected 2, got {})",
+            numbers.len()
+        ))
+        .into()),
+    }
+}
+
+pub fn ask_price() -> Result<f64, Exception> {
+    Ok(py::float_parse(&py::input("가격 → ")?)?)
+}
+
+pub fn read_rest() -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Ok(line) = py::input("") {
+        lines.push(line);
+    }
+    lines
+}
+
+pub fn main() -> Result<(), Exception> {
+    let title = py::rstrip(&py::sys::stdin().readline()?, Some("\n"));
+    py::print(&format!("== {title}"));
+    let count = ask_count(&title)?;
+    let (a, b) = ask_pair()?;
+    let price = ask_price()?;
+    let total = (count * (a + b)) as f64 * price;
+    py::print(&format!("{title}: {}", py::format(&total, ".2f")?));
+    for line in read_rest() {
+        py::print(&py::repr(&line));
+    }
+    Ok(())
+}
+
+pub fn main_guard() {
+    if let Err(e) = main() {
+        py::eprint(&format!("{}: {}", e.class_name(), e.message()));
+        py::sys::exit(1);
+    }
+}
+```"#;
+
+/// Issue #250: a program that calls `input()` with and without a prompt,
+/// next to `sys.stdin.readline()`, writes the same and ends the same as
+/// under CPython: with all it asks for, with a number that is none, and
+/// where the input ends early (`EOFError`, caught and not). The bodies are
+/// written by hand, on the signatures the frontend's `EOFError` gives.
+#[test]
+fn a_program_that_asks_for_input_runs_like_the_original() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = repo().join("tests/fixtures/skeleton/asks-input");
+    let target = shared_target("convert-asks-input");
+    let options = ConvertOptions {
+        project: project.clone(),
+        out: dir.path().join("asks-input-rs"),
+        lang: Some(rustport::lang::Lang::Python),
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(target.clone()),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let backend = Scripted::new(&[ASKS_INPUT]);
+    rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report = fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["build_ok"], true, "{report:#}");
+    assert_eq!(report["counts"]["failed"], 0, "{report:#}");
+    let prompts = backend.prompts.borrow();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
+
+    let program = target.join("release").join(&skeleton.package);
+    let end = "EOFError: EOF when reading a line";
+    for (stdin, code, error) in [
+        ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
+        ("사과\nx3\n\n 4 \r\n1 2\n1e3\n", 0, ""),
+        (
+            "사과\n3\n1 z\n",
+            1,
+            "ValueError: invalid literal for int() with base 10: 'z'",
+        ),
+        (
+            "사과\n3\n1 2\nabc",
+            1,
+            "ValueError: could not convert string to float: 'abc'",
+        ),
+        ("사과\nx", 1, end),
+        ("사과\n3", 1, end),
+        ("사과\n3\n1 2\n", 1, end),
+        ("", 1, end),
+    ] {
+        let run = |program: &mut common::Run| {
+            let mut spec = program
+                .env("LC_ALL", "C.UTF-8")
+                .spec(std::time::Duration::from_secs(60));
+            spec.stdin = rustport::exec::Stdin::Bytes(stdin.as_bytes().to_vec());
+            let out = rustport::exec::run(&spec).unwrap();
+            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+            let last = text(&out.stderr).lines().last().unwrap_or("").to_string();
+            (out.status.code(), text(&out.stdout), last)
+        };
+        let original = run(common::Run::new("python3").arg(project.join("src/main.py")));
+        assert_eq!(original.0, Some(code), "{stdin:?}: {original:?}");
+        assert_eq!(original.2, error, "{stdin:?}");
+        let ours = run(&mut common::Run::new(&program));
+        assert_eq!(ours, original, "{stdin:?}");
+    }
+}
+
 /// Issue #35 (Cassandra): a recording says whether c2rust's translations
 /// were in its prompts (`rustport-recording.json`); `--replay` stops
 /// before any request when this run would differ, and says how to match
@@ -2977,7 +3669,7 @@ fn the_recorded_c_conversion_replays_and_passes_every_case() {
     );
     assert_eq!(report["c2rust_references"], 0, "{report_text}");
     // Issue #35 (Cassandra): the real conversion also keeps the frontend's
-    // notes, in the report and on stdout (`qsort` is not stable).
+    // notes, in the report and on stdout (what `qsort` keeps).
     let notes: Vec<&str> = report["frontend_notes"]
         .as_array()
         .map(|a| a.iter().filter_map(|n| n.as_str()).collect())

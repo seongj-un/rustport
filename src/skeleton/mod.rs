@@ -28,7 +28,9 @@ use crate::text::escape_controls;
 
 mod c_rules;
 mod go_rules;
+mod json_reads;
 mod mode_caps;
+pub use json_reads::JsonReads;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -43,7 +45,8 @@ pub const RUNTIME_JS_WRITES: &[&str] = &["rt_write_file", "rt_append_file", "rt_
 
 /// The functions of [`RUNTIME_PY`] that change files (see
 /// [`RUNTIME_JS_WRITES`]).
-pub const RUNTIME_PY_WRITES: &[&str] = &["rt_open_write", "rt_write_text", "rt_mkdir"];
+pub const RUNTIME_PY_WRITES: &[&str] =
+    &["rt_open_write", "rt_write_text", "rt_mkdir", "rt_makedirs"];
 
 /// Where a converted TypeScript crate gets [`RUNTIME_JS`].
 pub const RUNTIME_JS_PATH: &str = "src/js.rs";
@@ -55,7 +58,9 @@ pub const RUNTIME_PY: &[(&str, &str)] = &[
     ("src/py.rs", include_str!("runtime_py/mod.rs")),
     ("src/py/argparse.rs", include_str!("runtime_py/argparse.rs")),
     ("src/py/csv.rs", include_str!("runtime_py/csv.rs")),
+    ("src/py/folders.rs", include_str!("runtime_py/folders.rs")),
     ("src/py/json.rs", include_str!("runtime_py/json.rs")),
+    ("src/py/pattern.rs", include_str!("runtime_py/pattern.rs")),
     ("src/py/re.rs", include_str!("runtime_py/re.rs")),
 ];
 
@@ -71,6 +76,26 @@ pub const RUNTIME_C_PATH: &str = "src/c.rs";
 /// its own starting with `rt_` (issue #19), refused by name in a function
 /// whose original changes no file.
 pub const RUNTIME_C_WRITES: &[&str] = &["rt_fopen_write"];
+
+/// The items of [`RUNTIME_C`] the prompts describe only when the program
+/// calls one of the C functions beside them (issue #184): every other
+/// program's prompt stays as it was, and recordings are keyed by the
+/// prompt. `src/c.rs` itself is one file, the same in every crate.
+pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
+    ("In", &["fscanf", "scanf", "sscanf"]),
+    ("sscanf", &["sscanf"]),
+    ("scanf", &["scanf"]),
+    ("fscanf", &["fscanf"]),
+    ("getline", &["getline"]),
+    ("RAND_MAX", &["rand", "srand"]),
+    ("rand", &["rand", "srand"]),
+    ("srand", &["rand", "srand"]),
+    ("strtoll", &["strtoll", "strtoimax"]),
+    ("strtoul", &["strtoul", "strtoull", "strtoumax"]),
+    ("strtof", &["strtof"]),
+    ("atof", &["atof"]),
+    ("atol", &["atol", "atoll"]),
+];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
 /// (stage 4 decision 6): `src/go.rs` and its modules in `src/go/`.
@@ -215,6 +240,11 @@ pub struct Slot {
     /// `py::re::search`/`py::re::match_` (issue #57, the frontend's
     /// `regex_helper_calls`).
     pub regex_helper: bool,
+    /// What the prompt adds about this slot, a sentence each. Python: the
+    /// patterns it uses that the rules wrote as statics of the module, and
+    /// the runtime's `os.makedirs` (issue #182). TypeScript: the changes it
+    /// makes to what a function gave it (issue #156).
+    pub hints: Vec<String>,
 }
 
 impl Slot {
@@ -289,6 +319,9 @@ pub struct Skeleton {
     /// package after its first (`RustModule::ts_file`), which one module
     /// holds. Empty for TypeScript and Python.
     pub includes: BTreeMap<String, Vec<String>>,
+    /// TypeScript: the object types a `JSON.parse` result becomes, so the
+    /// prompt names `js::json_as` or `js::json_as_declared` (issue #189).
+    pub json_reads: JsonReads,
     /// The caps on the permission bits of what the program makes, which
     /// `main` hands the runtime first (issue #71, [`mode_caps`]). Unused
     /// for C.
@@ -317,6 +350,9 @@ struct CEntry {
     module: Option<String>,
     /// `main` takes `argc` and `argv`.
     argv: bool,
+    /// The program's calls of the functions in [`RUNTIME_C_ON_USE`]
+    /// ([`Program::library_calls`]).
+    library_calls: Vec<String>,
 }
 
 /// How a Go crate starts (see [`Skeleton::main_rs`]).
@@ -344,6 +380,8 @@ struct PythonEntry {
     inits: Vec<String>,
     /// The program may add floats with the built-in `sum` (issue #188).
     float_sums: bool,
+    /// The program names the built-in `input` (issue #250).
+    inputs: bool,
     /// The minor version of the Python 3 the original runs with.
     minor: Option<u32>,
 }
@@ -565,6 +603,8 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         impl_generics: BTreeMap::new(),
         shared: BTreeMap::new(),
         in_order: Vec::new(),
+        pattern_names: vec![String::new(); program.regex_patterns.len()],
+        class_states: BTreeMap::new(),
         python,
     };
     builder.name_values();
@@ -601,6 +641,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     Skeleton {
         package: package.to_string(),
         modules,
+        json_reads: builder.types.json.map(|j| j.reads).unwrap_or_default(),
         slots: builder.slots,
         notes: one_line_each(builder.notes),
         thrown,
@@ -769,7 +810,25 @@ struct Gen<'p> {
     /// computed at their place ([`ir::Const::in_order`]), by the line and
     /// column of their statement.
     in_order: Vec<((u32, u32), Init)>,
+    /// Python: the static of each of the program's `regex_patterns`.
+    pattern_names: Vec<String>,
+    /// Python: the thread-local of each class attribute the program
+    /// changes, by (file, class, attribute).
+    class_states: BTreeMap<(String, String, String), String>,
     python: bool,
+}
+
+/// A translated pattern as the prompt and the comments show it:
+/// `` `LINE = re.compile('^\\d+$')` ``, on one line, cut at 160 characters.
+fn shown_pattern(pattern: &ir::RegexPattern) -> String {
+    let mut text = escape_controls(&pattern.source);
+    if text.chars().count() > 160 {
+        text = text.chars().take(160).collect::<String>() + "...";
+    }
+    match &pattern.name {
+        Some(name) => format!("`{} = {text}`", escape_controls(name)),
+        None => format!("`{text}`"),
+    }
 }
 
 /// A name of the source inside a `/* ... */` of the outline: on one line,
@@ -937,7 +996,11 @@ impl Gen<'_> {
             for item in &module.items {
                 let mut name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
-                    Item::Const(c) if is_literal_const(c) => names::screaming(&c.name),
+                    Item::Const(c)
+                        if is_literal_const(c) || self.pattern_of(module, c).is_some() =>
+                    {
+                        names::screaming(&c.name)
+                    }
                     Item::Const(c) => names::value(names::snake(&c.name)),
                     _ => continue,
                 };
@@ -959,7 +1022,212 @@ impl Gen<'_> {
                 self.fn_names
                     .insert((module.file.clone(), item.name().to_string()), name);
             }
+            self.name_statics(module, taken);
         }
+    }
+
+    /// Python: names the statics the rules write for `module` besides its
+    /// constants: the patterns not bound to a constant (`rx =
+    /// re.compile(..)` on line 14 is `RX_LINE_14`, one of a class
+    /// `PARSER_ITEM`), and the state of the class attributes the program
+    /// changes (`Account._counter` is `ACCOUNT_COUNTER_STATE`).
+    fn name_statics(&mut self, module: &ir::Module, mut taken: BTreeSet<String>) {
+        for item in &module.items {
+            if let Item::Const(c) = item {
+                taken.insert(shared_state_name(&c.name));
+            }
+        }
+        for item in &module.items {
+            let Item::Class(class) = item else { continue };
+            for field in class.fields.iter().filter(|f| f.mutated) {
+                let name = shared_state_name(&format!("{}_{}", class.name, field.name));
+                let name = names::unique(name, |n| taken.contains(n));
+                taken.insert(name.clone());
+                self.class_states.insert(
+                    (module.file.clone(), class.name.clone(), field.name.clone()),
+                    name,
+                );
+            }
+        }
+        for (i, pattern) in self.program.regex_patterns.iter().enumerate() {
+            if pattern.file != module.file {
+                continue;
+            }
+            let bound = pattern.name.as_deref().unwrap_or("regex");
+            let name = if pattern.constant {
+                let key = (module.file.clone(), bound.to_string());
+                self.fn_names.get(&key).cloned().unwrap_or_default()
+            } else {
+                let base = match &pattern.class {
+                    Some(class) => names::screaming(&format!("{class}_{bound}")),
+                    None => format!("{}_LINE_{}", names::screaming(bound), pattern.line),
+                };
+                // `RX_LINE_14_2`: `RX_LINE_142` would read as another line.
+                std::iter::once(base.clone())
+                    .chain((2..).map(|n| format!("{base}_{n}")))
+                    .find(|n| !taken.contains(n))
+                    .expect("an unused name")
+            };
+            taken.insert(name.clone());
+            self.pattern_names[i] = name;
+        }
+    }
+
+    /// The pattern the rules write for constant `c` of `module`: its place
+    /// among the program's `regex_patterns`.
+    fn pattern_of(&self, module: &ir::Module, c: &ir::Const) -> Option<usize> {
+        self.program.regex_patterns.iter().position(|p| {
+            p.constant && p.file == module.file && p.name.as_deref() == Some(c.name.as_str())
+        })
+    }
+
+    /// The static of pattern `i` (issue #182).
+    fn pattern_static(&self, i: usize) -> String {
+        let pattern = &self.program.regex_patterns[i];
+        let groups: Vec<String> = pattern
+            .groups
+            .iter()
+            .map(|(name, i)| format!("({name:?}, {i})"))
+            .collect();
+        format!(
+            "\n/// Python {} ({}, line {}), translated by the rules: call its methods (`crate::py::pattern`).\npub static {}: py::pattern::Pattern = py::pattern::Pattern::translated(\n    r\"{}\",\n    &[{}],\n    {},\n);\n",
+            shown_pattern(pattern),
+            escape_controls(&pattern.file),
+            pattern.line,
+            self.pattern_names[i],
+            pattern.rust,
+            groups.join(", "),
+            pattern.repeats,
+        )
+    }
+
+    /// What the prompt says where the code at `span` of `file` changes
+    /// what a function gave it, a copy in Rust (issue #156).
+    fn copy_hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+        // One sentence for all the changes of what one function gives.
+        let mut found: Vec<(&ir::CopyChange, Vec<String>)> = Vec::new();
+        for change in &self.program.copy_changes {
+            if change.file != file || !(span.line..=span.end_line).contains(&change.line) {
+                continue;
+            }
+            let line = change.line.to_string();
+            let same = found.iter_mut().find(|(first, _)| {
+                (&first.from, &first.values, first.of_object)
+                    == (&change.from, &change.values, change.of_object)
+            });
+            match same {
+                Some((_, lines)) if lines.contains(&line) => {}
+                Some((_, lines)) => lines.push(line),
+                None => found.push((change, vec![line])),
+            }
+        }
+        let sentence = |(change, lines): (&ir::CopyChange, Vec<String>)| {
+            let from = escape_controls(&change.from);
+            let mut places = Vec::new();
+            let mut ways = Vec::new();
+            for value in &change.values {
+                places.push(format!("`{}`", escape_controls(&value.name)));
+                let module = self.modules_by_file.get(&value.file);
+                ways.push(format!(
+                    "`crate::{}::{}.with_borrow_mut(|v| ...)`",
+                    module.map_or("", String::as_str),
+                    shared_state_name(&value.name)
+                ));
+            }
+            if change.of_object {
+                places.push(format!("the object `{from}` is asked of"));
+                ways.push("`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into());
+            }
+            format!(
+                "`{from}` gives a copy here ({} {}); in the original the change stays in {}. Change it in its place ({}), not in what `{from}` gives.",
+                if lines.len() == 1 { "line" } else { "lines" },
+                lines.join(", "),
+                places.join(" or "),
+                ways.join("; ")
+            )
+        };
+        found.into_iter().map(sentence).collect()
+    }
+
+    /// What the prompt says about the patterns the code at `span` of
+    /// `file` makes or uses, and the copies it changes.
+    fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+        let here = |line: &u32| (span.line..=span.end_line).contains(line);
+        let calls: BTreeSet<&str> = self
+            .program
+            .modules
+            .iter()
+            .filter(|m| m.file == file)
+            .flat_map(|m| &m.file_modes)
+            .filter(|record| here(&record.line))
+            .map(|record| record.call.as_str())
+            .collect();
+        let folders = calls.into_iter().filter_map(|call| match call {
+            "os.mkdir" => Some("`os.mkdir(p, mode)` is `py::folders::rt_mkdir(&p, mode)`, with `None` for no mode; not `py::Path::rt_mkdir`, whose errors show the path otherwise.".to_string()),
+            "os.makedirs" => Some("`os.makedirs(p, mode, exist_ok)` is `py::folders::rt_makedirs(&p, exist_ok, mode)`, with `None` for no mode; not `py::Path::rt_mkdir`, whose errors show the path otherwise.".to_string()),
+            _ => None,
+        });
+        self.program
+            .regex_patterns
+            .iter()
+            .zip(&self.pattern_names)
+            .filter(|(p, _)| p.file == file && (here(&p.line) || p.uses.iter().any(here)))
+            .map(|(p, name)| {
+                format!(
+                    "The pattern {} (line {}) is the static `{name}` the rules wrote: call its methods (`crate::py::pattern`), do not write that pattern again.",
+                    shown_pattern(p),
+                    p.line
+                )
+            })
+            .chain(folders)
+            .chain(self.copy_hints(file, span))
+            .collect()
+    }
+
+    /// Python: the thread-locals of the attributes of `class` the program
+    /// changes (issue #182). They stand apart from the struct, so also
+    /// when the rules leave the class to the model.
+    fn class_state(&mut self, module: &ir::Module, rust_mod: &str, class: &ir::Class) -> String {
+        let mut code = String::new();
+        for field in class.fields.iter().filter(|f| f.mutated) {
+            let key = (module.file.clone(), class.name.clone(), field.name.clone());
+            let Some(state) = self.class_states.get(&key) else {
+                continue;
+            };
+            let shown = format!("{}.{}", class.name, field.name);
+            let value = self
+                .types
+                .value(
+                    &field.ty,
+                    &module.file,
+                    rust_mod,
+                    &names::pascal(&field.name),
+                )
+                .ok()
+                .and_then(|ty| {
+                    let init = field.initializer.as_deref();
+                    let value = match &ty {
+                        RTy::Str => serde_json::from_str::<String>(init?)
+                            .ok()
+                            .map(|s| format!("{s:?}.to_string()")),
+                        _ => rule_initializer_py(&ty, init),
+                    };
+                    Some((ty.owned(), value?))
+                });
+            let Some((ty, value)) = value else {
+                self.notes.push(format!(
+                    "{}: 바뀌는 클래스 속성 {shown}의 처음 값을 규칙이 쓰지 못했습니다",
+                    module.file
+                ));
+                continue;
+            };
+            let _ = write!(
+                code,
+                "\nthread_local! {{\n    /// Python class attribute `{shown}`, which the program changes: one value for the class, its objects and its subclasses (`self.{}` reads it too). Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`; another module names it `crate::{rust_mod}::{state}`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({value});\n}}\n",
+                field.name,
+            );
+        }
+        code
     }
 
     /// What `name`, imported from the project file `dep`, brings into a
@@ -1010,6 +1278,27 @@ impl Gen<'_> {
             values.push((rust.clone(), local));
             // A constant kept in a thread-local comes with it.
             values.extend(self.shared.get(&key).map(|s| (s.clone(), s.clone())));
+        }
+        // A class brings its static fields, which are constants and
+        // functions of its module (`Id.next`, issue #156).
+        if !name.type_only
+            && let Some(Item::Class(class)) = self.program.item(dep, &name.name)
+        {
+            let of_class = format!("{}.", class.name);
+            let items = self.program.module(dep).map_or(&[][..], |m| &m.items);
+            for item in items {
+                let exported = match item {
+                    Item::Const(c) => c.exported,
+                    Item::Function(f) => f.exported,
+                    _ => false,
+                };
+                if !exported || !item.name().starts_with(&of_class) {
+                    continue;
+                }
+                let key = (dep.to_string(), item.name().to_string());
+                let names = [self.fn_names.get(&key), self.shared.get(&key)];
+                values.extend(names.into_iter().flatten().map(|n| (n.clone(), n.clone())));
+            }
         }
         for (rust, local) in values {
             let from = format!("{dep}:{rust}");
@@ -1101,6 +1390,11 @@ impl Gen<'_> {
         for item in &module.items {
             self.item(module, &rust_mod, item, &mut header);
         }
+        for (i, pattern) in self.program.regex_patterns.iter().enumerate() {
+            if pattern.file == module.file && !pattern.constant {
+                header.push_str(&self.pattern_static(i));
+            }
+        }
         if let Some(decls) = self.types.decls.get(&rust_mod) {
             for decl in decls {
                 header.push_str(&decl.code(self.python));
@@ -1124,6 +1418,7 @@ impl Gen<'_> {
                 writes_files: writes_files(&guard.source),
                 file_modes: Vec::new(),
                 regex_helper: self.regex_helper(&module.file, &guard.span),
+                hints: self.hints(&module.file, &guard.span),
                 ts_source: guard.source.clone(),
                 rule_body: None,
             });
@@ -1204,6 +1499,10 @@ impl Gen<'_> {
                 writes_files: self.writes_files(&source, &file_modes),
                 file_modes,
                 regex_helper: run.iter().any(|s| self.regex_helper(&module.file, &s.span)),
+                hints: run
+                    .iter()
+                    .flat_map(|s| self.hints(&module.file, &s.span))
+                    .collect(),
                 ts_source: source,
                 rule_body: None,
             });
@@ -1220,7 +1519,10 @@ impl Gen<'_> {
                 self.slots.push(slot);
             }
             Item::Const(c) => self.constant(module, rust_mod, c, header),
-            Item::Class(c) => self.class(module, rust_mod, c),
+            Item::Class(c) => {
+                header.push_str(&self.class_state(module, rust_mod, c));
+                self.class(module, rust_mod, c);
+            }
             Item::TypeAlias(_) | Item::Interface(_) | Item::Enum(_) => {}
         }
     }
@@ -1238,10 +1540,18 @@ impl Gen<'_> {
             }
             return;
         }
+        if let Some(i) = self.pattern_of(module, c) {
+            header.push_str(&self.pattern_static(i));
+            return;
+        }
         let name = self.fn_names[&(module.file.clone(), c.name.clone())].clone();
         // A literal the program assigns over (Python's `global X`, `X += 1`
         // at the top level, a TypeScript `let`) cannot be a `const`.
         let literal = if c.mutated { None } else { c.literal.as_ref() };
+        // A static field: which class it is of.
+        if literal.is_some() && !self.python && c.name.contains('.') {
+            let _ = writeln!(header, "/// TypeScript `{}`.", escape_controls(&c.name));
+        }
         match literal {
             Some(serde_json::Value::String(s)) => {
                 let _ = writeln!(header, "pub const {name}: &str = {s:?};");
@@ -1408,6 +1718,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, &c.snippet.span),
         });
     }
 
@@ -1437,6 +1748,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
+            hints: self.hints(&module.file, &c.snippet.span),
         }
     }
 
@@ -1583,17 +1895,42 @@ impl Gen<'_> {
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
         }
+        // A getter is a method of its name, a setter `set_` and its name
+        // (issue #156), which a method written in the source keeps.
+        let is_setter = |m: &ir::Method| m.accessor == Some(ir::Accessor::Set);
         let mut taken: BTreeSet<String> = BTreeSet::from(["new".to_string()]);
-        for method in &class.methods {
-            let name = if self.python {
-                python_method_name(&method.function.name)
-            } else {
-                ts_method_name(&method.function.name)
-            };
-            let name = names::unique(name, |n| taken.contains(n));
-            taken.insert(name.clone());
+        let mut names = vec![String::new(); class.methods.len()];
+        for setters in [false, true] {
+            for (method, name) in class.methods.iter().zip(&mut names) {
+                if is_setter(method) != setters {
+                    continue;
+                }
+                let own = if self.python {
+                    python_method_name(&method.function.name)
+                } else if setters {
+                    names::snake(&format!("set {}", method.function.name))
+                } else {
+                    ts_method_name(&method.function.name)
+                };
+                *name = names::unique(own.clone(), |n| taken.contains(n));
+                if setters && *name != own {
+                    self.notes.push(format!(
+                        "{}: {}.{}의 setter: 메서드 {own}이(가) 이미 있어 {name}으로 씁니다",
+                        module.file, class.name, method.function.name
+                    ));
+                }
+                taken.insert(name.clone());
+            }
+        }
+        for (method, name) in class.methods.iter().zip(names) {
             let mut slot = self.method_slot(module, rust_mod, &owner, &name, method);
             slot.ts_name = format!("{}.{}", class.name, method.function.name);
+            if let Some(accessor) = method.accessor {
+                slot.ts_name.push_str(match accessor {
+                    ir::Accessor::Get => " (getter)",
+                    ir::Accessor::Set => " (setter)",
+                });
+            }
             self.slots.push(slot);
         }
     }
@@ -1668,6 +2005,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: Some(body),
             regex_helper: self.class_body_regex_helper(&module.file, class),
+            hints: Vec::new(),
         });
         true
     }
@@ -1707,11 +2045,12 @@ impl Gen<'_> {
             let value = if base.is_some() && i == 0 {
                 // The runtime object it extends, made by the caller.
                 Some(rust_name.clone())
-            } else if error && *builtin {
-                if rust_name == "name" {
-                    Some("\"Error\".to_string()".to_string())
-                } else {
-                    Some("message.to_string()".to_string())
+            } else if error && *builtin && (self.python || init.is_none()) {
+                // `name = "NotFound"` of a class it extends is its name too.
+                match (rust_name.as_str(), inherited_name(self.program, class)) {
+                    ("name", Some(init)) => rule_initializer(ty, Some(&init)),
+                    ("name", None) => Some("\"Error\".to_string()".to_string()),
+                    _ => Some("message.to_string()".to_string()),
                 }
             } else if self.python {
                 rule_initializer_py(ty, init.as_deref())
@@ -1757,6 +2096,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body,
             regex_helper: self.class_body_regex_helper(&module.file, class),
+            hints: Vec::new(),
         });
     }
 
@@ -1793,9 +2133,12 @@ impl Gen<'_> {
                 format!("{}({receiver}, {rest}", &sig[..open])
             };
             // A changing method that returns a project class instance hands
-            // out the stored one, as JavaScript does (`getOrCreate`).
+            // out the stored one, as JavaScript does (`getOrCreate`), and
+            // one that returns `this` the object itself.
             let class_return = returns_class(self.program, &method.function.returns);
-            slot.signature = Some(if method.mutates_this && class_return {
+            slot.signature = Some(if method.returns_this {
+                borrowed_return(&joined)
+            } else if method.mutates_this && class_return {
                 mutable_return(&joined)
             } else {
                 joined
@@ -1842,6 +2185,7 @@ impl Gen<'_> {
             writes_files: self.writes_files(&f.snippet.source, &f.file_modes),
             file_modes: f.file_modes.clone(),
             regex_helper: self.regex_helper(&module.file, &f.snippet.span),
+            hints: self.hints(&module.file, &f.snippet.span),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }
@@ -2062,6 +2406,7 @@ impl Gen<'_> {
             script,
             inits,
             float_sums: !self.program.float_sums.is_empty(),
+            inputs: !self.program.inputs.is_empty(),
             minor: python_minor(self.program),
         }
     }
@@ -2142,6 +2487,35 @@ impl Gen<'_> {
     }
 }
 
+/// The source of the value `name` has in `class` from the nearest class it
+/// extends that gives it one, in its constructor or as a field.
+fn inherited_name(program: &Program, made: &ir::Class) -> Option<String> {
+    let mut class = made;
+    // A class cannot extend itself; the count ends a broken input.
+    for _ in 0..class.error_chain.len() {
+        let Some(Type::Named { name, file, .. }) = &class.extends else {
+            return None;
+        };
+        let Some(Item::Class(parent)) = program.item(file, name) else {
+            return None;
+        };
+        match parent.sets_name.as_deref() {
+            Some("constructor.name") => return Some(format!("\"{}\"", made.name)),
+            Some(set) => return Some(set.to_string()),
+            None => {}
+        }
+        let field = parent
+            .fields
+            .iter()
+            .find(|f| f.name == "name" && !f.is_static);
+        if let Some(init) = field.and_then(|f| f.initializer.as_deref()) {
+            return Some(init.to_string());
+        }
+        class = parent;
+    }
+    None
+}
+
 /// Whether `ty` is a project class (not an error class), maybe with
 /// `null`/`undefined`.
 fn returns_class(program: &Program, ty: &Type) -> bool {
@@ -2160,6 +2534,24 @@ fn returns_class(program: &Program, ty: &Type) -> bool {
             rest.len() == 1 && is_class(rest[0])
         }
         other => is_class(other),
+    }
+}
+
+/// `-> Shelf<T>` of a method that returns `this` becomes `-> &mut Shelf<T>`,
+/// inside `Result` and `Option` too.
+fn borrowed_return(sig: &str) -> String {
+    fn borrowed(ty: &str) -> String {
+        for (open, close) in [("Result<", ", Exception>"), ("Option<", ">")] {
+            let inner = ty.strip_prefix(open).and_then(|t| t.strip_suffix(close));
+            if let Some(inner) = inner {
+                return format!("{open}{}{close}", borrowed(inner));
+            }
+        }
+        format!("&mut {ty}")
+    }
+    match sig.rfind(" -> ") {
+        Some(at) => format!("{}{}", &sig[..at + 4], borrowed(&sig[at + 4..])),
+        None => sig.to_string(),
     }
 }
 
@@ -2239,6 +2631,11 @@ impl Skeleton {
         self.python.as_ref().is_some_and(|p| p.float_sums)
     }
 
+    /// Python: whether the program names the built-in `input` (issue #250).
+    pub fn asks_input(&self) -> bool {
+        self.python.as_ref().is_some_and(|p| p.inputs)
+    }
+
     /// Whether the crate is converted from Python (its prompts, runtime
     /// and answer checks differ from TypeScript's).
     pub fn is_python(&self) -> bool {
@@ -2268,6 +2665,17 @@ impl Skeleton {
             .filter(|(_, path, _)| !folders_only || path.ends_with('/'))
             .collect();
         self.mode_caps_widened = mode_caps::widen(&mut self.mode_caps, &made);
+    }
+
+    /// C: whether the prompts describe the runtime's `item`: always, but
+    /// for the items of [`RUNTIME_C_ON_USE`] only when the program calls
+    /// a function they are for.
+    pub fn shows_runtime_c(&self, item: &str) -> bool {
+        let calls = self.c.as_ref().map_or(&[][..], |c| &c.library_calls);
+        RUNTIME_C_ON_USE
+            .iter()
+            .find(|(name, _)| *name == item)
+            .is_none_or(|(_, functions)| calls.iter().any(|c| functions.contains(&c.as_str())))
     }
 
     /// Whether the crate is converted from Go.
