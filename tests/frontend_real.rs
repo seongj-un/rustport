@@ -680,6 +680,10 @@ const reader = new Rows(); reader.read(); console.log(reader.data.length);",
 console.log(new Box(3).get());",
         "class Bad extends Error { constructor(text: string) { super(text); this.name = \"Bad\"; } }
 console.log(new Bad(\"x\").message);",
+        "interface Opts { log?: (s: string) => void }
+function go(o: Opts): void { if (o.log) o.log(entry.name); if (!o.log) return; o.log && o.log(\"b\"); }
+go({ log: (s) => console.log(s) });",
+        "const twice = rows.map<Row>((r) => [r[0], r[1], r[2] * 2]); console.log(twice[0]![2]);",
     ];
     let blocks: Vec<String> = put_away
         .iter()
@@ -947,6 +951,48 @@ const row: { run?: (e: Entry) => void } = { ...box }; row.run?.(entry);"#,
             "methods lent by __proto__",
             r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
 const row = { __proto__: new Plain(), at: date } as unknown as Plain; row.show();"#,
+        ),
+        (
+            "map with the type of its results",
+            "console.log([entry].map<Named>((e) => e));",
+        ),
+        (
+            "map with a type for the date",
+            "console.log([entry].map<unknown>((e) => { return e.at; }));",
+        ),
+        (
+            "map with a type and the name of a function",
+            r#"function self(e: Entry): Entry { return e; }
+const all = [entry].map<Named>(self); console.log(all);"#,
+        ),
+        (
+            "map of what has no date",
+            "console.log([1].map<Named>(() => entry));",
+        ),
+        (
+            "a parent that is a constant",
+            r#"class Base { show(): void {} }
+class Loud extends Base { at: unknown = 0; show(): void { console.log(this.at); } }
+const Parent: typeof Base = Loud;
+class Dated extends Parent { at: Date = date; }
+new Dated().show();"#,
+        ),
+        (
+            "a parent that a function gives",
+            r#"class Base { show(): void {} }
+function loud(b: typeof Base): typeof Base {
+  return class extends b { at: unknown = 0; show(): void { console.log(this.at); } };
+}
+class Dated extends loud(Base) { at: Date = date; }
+new Dated().show();"#,
+        ),
+        (
+            "a parent out of a list",
+            r#"class Base { show(): void {} }
+class Loud extends Base { at: unknown = 0; show(): void { console.log(this.at); } }
+const kinds: (typeof Base)[] = [Loud];
+class Dated extends kinds[0]! { at: Date = date; }
+new Dated().show();"#,
         ),
         ("100 array literals in one another", &nested),
         ("types that make new types", &many),
