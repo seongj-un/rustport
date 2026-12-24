@@ -1927,7 +1927,11 @@ console.log(cwd.size, root.size);
     let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
     for (i, (text, refused, in_order)) in cases.iter().enumerate() {
         let file = format!("case{i}.ts");
-        let found = program.unsupported.iter().filter(|u| u.file == file);
+        // One case has an `async` callback, which stops for its own reason.
+        let found = program
+            .unsupported
+            .iter()
+            .filter(|u| u.file == file && !u.construct.starts_with(rustport::ir::ASYNC_OUTSIDE_V1));
         let lines: Vec<u32> = found.map(|u| u.line).collect();
         assert_eq!(&lines, refused, "{text}");
         let items = &program.module(&file).unwrap().items;
