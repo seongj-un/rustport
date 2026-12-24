@@ -2746,7 +2746,13 @@ impl Builder<'_> {
             "ImplicitValueInitExpr" => Some(Value::Null),
             "InitListExpr" => {
                 let widths = self.widths_in(node).unwrap_or_default();
-                list_elements(node)?
+                let elements = list_elements(node)?;
+                // A list with another number of values does not say which
+                // field each is for.
+                if !widths.is_empty() && widths.len() != elements.len() {
+                    return None;
+                }
+                elements
                     .iter()
                     .enumerate()
                     .map(|(at, element)| {

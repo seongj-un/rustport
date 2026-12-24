@@ -2482,18 +2482,16 @@ int main(void) { return early.big + later.last + plain.big; }
     );
     let skeleton = skeleton::generate(&program, "unnamed");
     let code = &skeleton.render_alone().files["src/main_c.rs"];
-    // The rules have no field for the member, so the model writes them all.
-    for name in ["EARLY", "LATER", "PLAIN"] {
-        assert!(
-            !code.contains(&format!("pub const {name}")),
-            "{name}\n{code}"
-        );
-        let note = format!("전역 변수 {name}");
-        assert!(
-            skeleton.notes.iter().any(|n| n.contains(&note)),
-            "{note}\n{:#?}",
-            skeleton.notes
-        );
+    // The rules have no field for the member, so the model writes the values.
+    for (name, signature) in [
+        ("early", "pub fn EARLY() -> Early"),
+        ("later", "pub fn LATER() -> Later"),
+        ("plain", "pub fn PLAIN() -> Plain"),
+    ] {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name);
+        let slot = slot.unwrap_or_else(|| panic!("{name} has a value\n{code}"));
+        assert_eq!(slot.signature.as_deref(), Some(signature));
+        assert_eq!(slot.rule_body, None, "{name}");
     }
 }
 
