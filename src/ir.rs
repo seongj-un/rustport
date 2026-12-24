@@ -76,6 +76,12 @@ pub struct Program {
     /// file and place. Their calls are in no `regex_helper_calls`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_patterns: Vec<RegexPattern>,
+    /// Python: the uses of `os.path`, `os.getcwd` and `time.sleep` that
+    /// `py::ospath` and `py::time` serve (issue #256), sorted by file and
+    /// line. The prompt of the code that holds such a line names the
+    /// function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_calls: Vec<SystemCall>,
     /// Python: the calls of the built-in `sum` whose items are not known
     /// to be all ints. CPython adds floats there with a correction, which
     /// only `py::sum` does (issue #188).
@@ -92,6 +98,18 @@ pub struct Program {
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+}
+
+/// Python: one use of a standard function the runtime has in a module of
+/// its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemCall {
+    pub file: String,
+    pub line: u32,
+    /// Its name with the module, `os.path.join`, by whatever name the
+    /// program imports it.
+    pub call: String,
 }
 
 /// A value of unknown type that gets a declared type ([`Program::json_reads`]).

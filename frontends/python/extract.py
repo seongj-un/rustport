@@ -130,6 +130,8 @@ RAISING_CALLS = {
     ("math", "asin"): ["ValueError"],
     ("os", "mkdir"): ["OSError"],
     ("os", "makedirs"): ["OSError"],
+    ("os.path", "getsize"): ["OSError"],
+    ("time", "sleep"): ["ValueError", "OverflowError"],
 }
 # Methods known to raise, by name, on any receiver: file and path access.
 RAISING_METHODS = {
@@ -2142,6 +2144,16 @@ class Program:
         bound = cache[rel].get(name, [])
         return bound[0] if len(bound) == 1 and self.module_bindings(rel).get(name, 0) == 1 else None
 
+    def not_negative(self, rel, call):
+        """Whether the one argument of `call` is a number that is known not
+        to be negative: written there, or the module's constant."""
+        if len(call.args) != 1 or call.keywords:
+            return False
+        value = call.args[0]
+        if isinstance(value, ast.Name) and value.id not in self.rebound_outside.get(rel, ()) and self.global_at(rel, call, value.id):
+            value = self.module_constant(rel, value.id)
+        return isinstance(value, ast.Constant) and type(value.value) in (int, float) and value.value < 1e9
+
     def scope_index(self, rel):
         """For module `rel`, built once: its symtable blocks by (kind,
         line, name). The blocks around a node are found with `around`."""
@@ -2951,6 +2963,9 @@ class Extractor:
         if name in SUPPORTED_MODULES or top in SUPPORTED_MODULES and name.startswith("collections"):
             return
         if top in SUPPORTED_MODULES and name == top:
+            return
+        if name in SYSTEM_MODULES:
+            # Some of it is in the runtime: `SystemCalls` looks at the uses.
             return
         if name in sys.stdlib_module_names or top in sys.stdlib_module_names:
             self.program.mark_unsupported(rel, node, f"import of a standard module outside the v1 range ({name})")
@@ -5027,6 +5042,8 @@ class Analyzer:
             )
             return raised if given or self.program.builtin_at(self.scope.rel, func, found[2]) else None
         if found and found[0] == "std":
+            if found[1:] == ("time", "sleep") and self.program.not_negative(self.scope.rel, call):
+                return None
             return RAISING_CALLS.get((found[1], found[2]))
         return None
 
@@ -6207,6 +6224,197 @@ class FloatSums:
             self.walk(child, names)
 
 
+# ---------------------------------------------------------------- os and time
+
+
+# Issue #256: the functions of `os`, `os.path` and `time` the runtime has
+# (`py::ospath`, `py::time`), with their parameters by position; None for
+# one that may be given by position only. `os.mkdir` and `os.makedirs` have
+# their own rules (`folder_modes`).
+SYSTEM_MODULES = {"os", "os.path", "time"}
+SYSTEM_FUNCTIONS = {
+    "os.getcwd": (),
+    "os.path.abspath": ("path",),
+    "os.path.basename": ("p",),
+    "os.path.dirname": ("p",),
+    "os.path.exists": ("path",),
+    "os.path.getsize": ("filename",),
+    "os.path.isdir": ("s",),
+    "os.path.isfile": ("path",),
+    "os.path.join": None,
+    "os.path.normpath": ("path",),
+    "os.path.split": ("p",),
+    "os.path.splitext": ("p",),
+    "time.sleep": (None,),
+}
+
+
+class SystemCalls:
+    """The uses of `os`, `os.path` and `time` the runtime serves, for the
+    prompt of the code they stand in, and a mark on each import whose other
+    uses it does not. Without the runtime's functions such an import was
+    marked whatever the program did with it."""
+
+    def __init__(self, program, scopes):
+        self.program = program
+        self.scopes = scopes
+        self.calls = set()
+        self.taken = None
+
+    def find(self):
+        for rel, tree in self.program.trees.items():
+            imports = self.imports(rel, tree)
+            if imports:
+                self.module(rel, tree, imports)
+        return [{"file": file, "line": line, "call": call} for file, line, call in sorted(self.calls)]
+
+    def imports(self, rel, tree):
+        """(statement, name it binds, what that is) of every import of
+        these modules."""
+        found = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name in SYSTEM_MODULES and self.program.resolve_module(a.name, rel, 0) is None:
+                        top = a.name.split(".")[0]
+                        found.append((node, a.asname or top, a.name if a.asname else top))
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module in SYSTEM_MODULES:
+                if self.program.resolve_module(node.module, rel, 0) is None:
+                    found.extend((node, a.asname or a.name, f"{node.module}.{a.name}") for a in node.names)
+        return found
+
+    def module(self, rel, tree, imports):
+        meaning = {}
+        for _, local, what in imports:
+            meaning.setdefault(local, set()).add(what)
+        # What each name is used for that the runtime does not serve.
+        outside = {local: set() for local in meaning}
+        bound = self.program.module_bindings(rel)
+        for local, whats in meaning.items():
+            statements = sum(1 for node, name, _ in imports if name == local and self.in_module_code(rel, node))
+            if len(whats) > 1 or bound.get(local, 0) > statements or local in self.program.rebound_outside.get(rel, ()):
+                # Bound to something else too: which one a use reads is not
+                # known.
+                outside[local] |= whats
+            if local in self.read_elsewhere(rel):
+                outside[local] |= whats
+        given = self.functions_given(rel, tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in meaning and not self.program.bound_here_at(rel, node, node.id):
+                for what in sorted(meaning[node.id]):
+                    self.use(rel, node, what, given, outside[node.id])
+        for node, local, what in imports:
+            names = set(outside[local])
+            if what not in SYSTEM_MODULES and what not in SYSTEM_FUNCTIONS and what not in self.folder_calls():
+                names.add(what.removesuffix(".*"))
+            if names:
+                shown = sorted(names)
+                shown = ", ".join(shown[:5]) + (", ..." if len(shown) > 5 else "")
+                self.program.mark_unsupported(rel, node, f"import of a standard module outside the v1 range ({shown})")
+
+    def in_module_code(self, rel, node):
+        """Whether `node` stands in no function or class: also in an `if`
+        or a `try` of the module (`if __name__ == "__main__":`)."""
+        parents = self.program.parents(rel)
+        while node is not None and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            node = parents.get(id(node))
+        return node is None
+
+    def read_elsewhere(self, rel):
+        """The names other files of the project take from module `rel`
+        (`from util import os`, `util.os`): their uses are not followed."""
+        if self.taken is None:
+            self.taken = {}
+            for file, tree in self.program.trees.items():
+                scope = self.scopes[file]
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom):
+                        source = self.program.resolve_module(node.module, file, node.level)
+                        if source is not None:
+                            self.taken.setdefault(source, set()).update(a.name for a in node.names)
+                    elif isinstance(node, ast.Attribute):
+                        found = scope.dotted(node)
+                        if found and found[0] == "project":
+                            self.taken.setdefault(found[1], set()).add(found[2])
+        return self.taken.get(rel, ())
+
+    def folder_calls(self):
+        return {f"os.{name}" for name in OS_FOLDER_CALLS}
+
+    def functions_given(self, rel, tree):
+        """The arguments of the calls that call a function given to them
+        (`max(files, key=os.path.getsize)`), whose errors are followed."""
+        scope = self.scopes[rel]
+        return {
+            id(value) for call in ast.walk(tree) if isinstance(call, ast.Call)
+            and ((scope.dotted(call.func) or (None, None, None))[1:] in CALLERS
+                 or isinstance(call.func, ast.Attribute) and call.func.attr in CALLER_METHODS)
+            for value in [*call.args, *(k.value for k in call.keywords)]
+        }
+
+    def use(self, rel, name, what, given, outside):
+        """Reads the use of `what` that `name` starts: `os.path.join(..)`."""
+        parents = self.program.parents(rel)
+        node = name
+        while what in SYSTEM_MODULES:
+            above = parents.get(id(node))
+            if not (isinstance(above, ast.Attribute) and above.value is node):
+                break
+            node, what = above, f"{what}.{above.attr}"
+        if what in self.folder_calls():
+            return
+        above = parents.get(id(node))
+        called = isinstance(above, ast.Call) and above.func is node
+        if (
+            what not in SYSTEM_FUNCTIONS or not isinstance(node.ctx, ast.Load) or isinstance(above, ast.Attribute)
+            or (called and not self.takes(above, SYSTEM_FUNCTIONS[what]))
+            or (not called and tuple(what.rsplit(".", 1)) in RAISING_CALLS and id(node) not in given)
+        ):
+            outside.add(what)
+            return
+        script = self.script_in(self.scopes[rel], above) if called else None
+        if script is not None:
+            outside.add(f"{what} of {script}")
+            return
+        self.calls.add((rel, node.lineno, what))
+
+    def script_in(self, scope, call):
+        """`__file__` or `sys.argv[0]` when an argument of `call` is made
+        from it: where the program's own file lies, which is not the same
+        for the converted one. The name alone of `sys.argv[0]`
+        (`os.path.basename`) is."""
+        stack = [call]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, ast.Name) and n.id == "__file__":
+                return "__file__"
+            if isinstance(n, ast.Subscript) and scope.dotted(n.value) == ("std", "sys", "argv") and literal_of(n.slice) == 0:
+                return "sys.argv[0]"
+            inner = list(ast.iter_child_nodes(n))
+            if isinstance(n, ast.Call) and scope.dotted(n.func) == ("std", "os.path", "basename"):
+                inner = [i for i in inner if not (isinstance(i, ast.Subscript) and scope.dotted(i.value) == ("std", "sys", "argv"))]
+            stack.extend(inner)
+        return None
+
+    def takes(self, call, names):
+        """Whether the runtime's function takes the arguments of `call`:
+        those Python's has (`join` one and any more), and none that is
+        no text (bytes, a file descriptor)."""
+        given = list(call.args)
+        if names is None:
+            if not given or isinstance(given[0], ast.Starred) or call.keywords:
+                return False
+        else:
+            keywords = [k.arg for k in call.keywords]
+            if any(isinstance(a, ast.Starred) for a in given) or len(given) + len(keywords) != len(names):
+                return False
+            if any(k is None or k not in names[len(given):] for k in keywords):
+                return False
+            given.extend(k.value for k in call.keywords)
+        kinds = (int, float) if names == SYSTEM_FUNCTIONS["time.sleep"] else str
+        return all(isinstance(a.value, kinds) for a in given if isinstance(a, ast.Constant))
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -6262,6 +6470,7 @@ def main(argv):
     inputs = program.builtin_lines("input")
     # After the observations: they fill the types the hints leave open.
     float_sums = FloatSums(program, scopes, type_aliases(modules)).find()
+    system_calls = SystemCalls(program, scopes).find()
     program.unsupported.sort(key=lambda u: (u["file"], u["line"], u["column"]))
     out = {
         "schema_version": SCHEMA_VERSION,
@@ -6276,6 +6485,8 @@ def main(argv):
         out["regex_helper_calls"] = [{"file": f, "line": n} for f, n in sorted(program.regex_helper_calls)]
     if program.patterns:
         out["regex_patterns"] = [program.patterns[at] for at in sorted(program.patterns)]
+    if system_calls:
+        out["system_calls"] = system_calls
     if float_sums:
         out["float_sums"] = float_sums
     if inputs:

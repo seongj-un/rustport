@@ -80,6 +80,7 @@ pub fn prune(
     pruned
         .regex_helper_calls
         .retain(|l| keep.contains_key(&l.file));
+    pruned.system_calls.retain(|c| keep.contains_key(&c.file));
     pruned.json_reads.retain(|r| keep.contains_key(&r.file));
     // The prompts of the core describe the runtime functions its own
     // functions need, not those of the rest of the program.

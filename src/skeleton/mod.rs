@@ -60,8 +60,10 @@ pub const RUNTIME_PY: &[(&str, &str)] = &[
     ("src/py/csv.rs", include_str!("runtime_py/csv.rs")),
     ("src/py/folders.rs", include_str!("runtime_py/folders.rs")),
     ("src/py/json.rs", include_str!("runtime_py/json.rs")),
+    ("src/py/ospath.rs", include_str!("runtime_py/ospath.rs")),
     ("src/py/pattern.rs", include_str!("runtime_py/pattern.rs")),
     ("src/py/re.rs", include_str!("runtime_py/re.rs")),
+    ("src/py/time.rs", include_str!("runtime_py/time.rs")),
 ];
 
 /// The C runtime every converted C crate gets as `src/c.rs`. Only this
@@ -1150,7 +1152,8 @@ impl Gen<'_> {
     }
 
     /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses, and the copies it changes.
+    /// `file` makes or uses, the copies it changes, and the runtime
+    /// functions of `os`, `os.path` and `time` it calls.
     fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
         let here = |line: &u32| (span.line..=span.end_line).contains(line);
         let calls: BTreeSet<&str> = self
@@ -1181,6 +1184,49 @@ impl Gen<'_> {
             })
             .chain(folders)
             .chain(self.copy_hints(file, span))
+            .chain(self.system_calls(file, here))
+            .collect()
+    }
+
+    /// Issue #256: the runtime function of each `os.path`, `os.getcwd` and
+    /// `time.sleep` call `here`, one line each.
+    fn system_calls(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
+        let calls: BTreeSet<&str> = self
+            .program
+            .system_calls
+            .iter()
+            .filter(|c| c.file == file && here(&c.line))
+            .map(|c| c.call.as_str())
+            .collect();
+        const PATH: &str = "It reads the path as written, `py::Path` does not; \
+             a `Path` is given as `&py::str(&p)`.";
+        const SLEEP: &str = "`time.sleep(s)` is `py::time::sleep(s)`; its error is Python's \
+             for a negative `s`, so with a number that is not negative it may use expect. \
+             It flushes nothing: `sys.stdout.flush()` and `print(.., flush=True)` are \
+             `py::time::stdout::flush()` after the text is written.";
+        calls
+            .into_iter()
+            .filter_map(|call| {
+                let (python, rust) = match call {
+                    "os.path.exists" => ("(p)", "exists(&p)"),
+                    "os.path.isfile" => ("(p)", "is_file(&p)"),
+                    "os.path.isdir" => ("(p)", "is_dir(&p)"),
+                    "os.path.join" => ("(a, b, c)", "join(&a, &[&b, &c])"),
+                    "os.path.split" => ("(p)", "split(&p)"),
+                    "os.path.dirname" => ("(p)", "dirname(&p)"),
+                    "os.path.basename" => ("(p)", "basename(&p)"),
+                    "os.path.splitext" => ("(p)", "splitext(&p)"),
+                    "os.path.normpath" => ("(p)", "normpath(&p)"),
+                    "os.path.abspath" => ("(p)", "env::abspath(&p)"),
+                    "os.path.getsize" => ("(p)", "env::getsize(&p)"),
+                    "os.getcwd" => {
+                        return Some("`os.getcwd()` is `py::ospath::env::getcwd()`.".to_string());
+                    }
+                    "time.sleep" => return Some(SLEEP.to_string()),
+                    _ => return None,
+                };
+                Some(format!("`{call}{python}` is `py::ospath::{rust}`. {PATH}"))
+            })
             .collect()
     }
 
@@ -1482,6 +1528,7 @@ impl Gen<'_> {
                 .filter(|m| whole || (lines.0..=lines.1).contains(&m.line))
                 .cloned()
                 .collect();
+            let mut told = BTreeSet::new();
             self.slots.push(Slot {
                 id: format!("{rust_mod}::{name}"),
                 module: rust_mod.to_string(),
@@ -1502,6 +1549,7 @@ impl Gen<'_> {
                 hints: run
                     .iter()
                     .flat_map(|s| self.hints(&module.file, &s.span))
+                    .filter(|hint| told.insert(hint.clone()))
                     .collect(),
                 ts_source: source,
                 rule_body: None,

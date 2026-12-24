@@ -891,6 +891,34 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // Issue #256: a program that looks for its file and waits. Only the
+    // functions that may raise give a `Result`: `getsize`, and `sleep` with
+    // a number that may be negative.
+    let out = dir.path().join("py-todo/src");
+    for (file, expected) in [
+        (
+            "store.rs",
+            &[
+                "pub fn load(path: &str) -> Result<Vec<IndexMap<String, String>>, Exception> {",
+                "pub fn backup_name(path: &str) -> String {",
+                "pub fn size(path: &str) -> Result<i64, Exception> {",
+            ][..],
+        ),
+        (
+            "main_py.rs",
+            &[
+                "pub fn wait(ticks: i64) {",
+                "pub fn pause(seconds: f64) -> Result<(), Exception> {",
+            ],
+        ),
+        ("py/ospath.rs", &["pub fn exists(path: &str) -> bool {"]),
+        ("py/time.rs", &["pub fn sleep("]),
+    ] {
+        let code = fs::read_to_string(out.join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // Dictionaries by an index signature or a named `Record`, and types
     // declared in functions (issues #148, #149).
     let out = dir.path().join("index-types/src");
