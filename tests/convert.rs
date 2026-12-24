@@ -610,6 +610,204 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // Issue #169: names the checks of the crate refuse wherever they
+    // stand get a `_` in every language, and fields keep their JSON names.
+    for (file, expected) in [
+        (
+            "refused-names/src/include_ts.rs",
+            &[
+                "    #[serde(rename = \"include\")]\n    pub include_: Vec<String>,",
+                "    #[serde(rename = \"unsafe\")]\n    pub unsafe_: bool,",
+                "    #[serde(rename = \"extern\")]\n    pub extern_: f64,",
+                "    pub r#type: String,\n    #[serde(rename = \"Type\")]\n    pub type2: String,\n    #[serde(rename = \"type2\")]\n    pub type22: String,",
+                "pub fn include_(config: &Config, unsafe_: &str) -> Config",
+                "pub fn macro_(&self) -> &'static str",
+            ][..],
+        ),
+        (
+            "refused-names/src/main_ts.rs",
+            &[
+                "use crate::include_ts::{",
+                "pub fn include_(&mut self, macro_: &crate::include_ts::Part) -> String",
+            ],
+        ),
+        (
+            "refused-names-py/src/include_py.rs",
+            &[
+                "    pub unsafe_: bool,",
+                "    pub include_: Vec<String>,",
+                "pub fn macro_(&self, include_: &str) -> String",
+                "pub fn include_(config: &mut Config, unsafe_: &str) -> i64",
+            ],
+        ),
+        (
+            "refused-names-c/src/main_c.rs",
+            &[
+                "    pub include_: i32,\n    pub unsafe_: i32,\n    pub macro_: i32,",
+                "\nfn include_(mut config: &mut Config, mut unsafe_: i32) -> i32",
+            ],
+        ),
+        (
+            "refused-names-go/src/main_go.rs",
+            &[
+                "    pub include_: Vec<String>,",
+                "    pub unsafe_: bool,",
+                "    pub extern_: i64,",
+                "pub fn include_(",
+                "macro_(",
+            ],
+        ),
+    ] {
+        let code = fs::read_to_string(dir.path().join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
+    // A const and a type, a function and an interface of one name (issue
+    // #144): both come with an import, `import type` brings the type
+    // only, and the interface is one struct wherever it is used.
+    let out = dir.path().join("const-types/src");
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color, Point, color, flip, point};",
+        "use crate::color::{Color as Paint, color as paint};",
+        "pub fn shift(p: &crate::color::Point, dx: f64) -> crate::color::Point",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("pub struct"), "{main}");
+    let label = fs::read_to_string(out.join("label.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color};\nuse crate::color::{Color as Tint};",
+        "pub fn color() -> IndexMap<crate::color::Color, String>",
+    ] {
+        assert!(label.contains(expect), "{expect}\n{label}");
+    }
+    // An imported value whose Rust name the module has itself.
+    let clash = fs::read_to_string(out.join("clash.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color, Point, color as color2, point as point2};",
+        "pub fn color() -> IndexMap<crate::color::Color, f64>",
+        "pub fn point(p: &crate::color::Point) -> String",
+    ] {
+        assert!(clash.contains(expect), "{expect}\n{clash}");
+    }
+    let color = fs::read_to_string(out.join("color.rs")).unwrap();
+    assert!(
+        color.contains("pub fn point(x: f64, y: f64) -> Point {"),
+        "{color}"
+    );
+    // A quoted field name (issue #147) is the JSON key without quotes.
+    assert!(
+        color.contains("    #[serde(rename = \"content-type\")]\n    pub content_type: String,"),
+        "{color}"
+    );
+    // Dictionaries by an index signature or a named `Record`, and types
+    // declared in functions (issues #148, #149).
+    let out = dir.path().join("index-types/src");
+    let tally = fs::read_to_string(out.join("tally.rs")).unwrap();
+    for expect in [
+        "pub type Counts = IndexMap<String, f64>;",
+        "pub type ByKind = IndexMap<Kind, f64>;",
+        "pub type Lines = IndexMap<String, Vec<f64>>;",
+        "pub type Table<T> = IndexMap<String, T>;",
+        "pub type Compare = Rc<dyn Fn(&str, &str) -> f64>;",
+        "pub type Marks = IndexMap<String, String>;",
+        "pub fn tally(words: &[String]) -> Counts {",
+        "pub fn rows(counts: &IndexMap<String, f64>, by: &Compare) -> Vec<Row> {",
+        // Types that hold themselves are a struct around their type.
+        "pub struct Tree(pub IndexMap<String, Tree>);",
+        "pub struct Dir(pub IndexMap<String, Entries>);",
+        "pub struct Entries(pub Vec<Dir>);",
+        "pub struct Next(pub Rc<dyn Fn(&Ctx, &Next) -> String>);",
+        "pub struct Ctx {\n    pub path: String,\n    pub next: Option<Next>,\n}",
+        "pub fn leaves(tree: &Tree) -> f64 {",
+        // `host?: never` is a field nothing fills in.
+        "pub struct Url {\n    pub url: String,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub host: Option<()>,\n}",
+        "pub fn show(url: &Url) -> String {",
+    ] {
+        assert!(tally.contains(expect), "{expect}\n{tally}");
+    }
+    // A function with a type parameter of its own is no Rust type.
+    assert!(!tally.contains("Same"), "{tally}");
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        // The key of a `{ [id: number]: string }` is a property name.
+        "pub fn names() -> IndexMap<String, String> {",
+        "pub fn named(id: f64, fallback: &crate::tally::Table<String>) -> String {",
+        "pub struct LongestRow {\n    pub word: String,\n    pub size: f64,\n}",
+        "pub fn longest(words: &[String]) -> Longest {",
+        "pub struct Boxed {\n    pub v: f64,\n    pub all: Vec<f64>,\n    pub name: String,\n}",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    // `let` and destructuring at the top of a module, and first values
+    // computed at their place (issue #155).
+    let out = dir.path().join("top-level-names/src");
+    let main = fs::read_to_string(out.join("main.rs")).unwrap();
+    assert!(
+        main.contains("    main_ts::x();\n    main_ts::module_init();\n    main_ts::before();\n    main_ts::seen();\n    main_ts::module_init_2();\n    main_ts::after();\n    main_ts::module_init_3();\n    js::exit("),
+        "{main}"
+    );
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "use crate::counter::{TOTAL_STATE, count, total};",
+        "pub static NEXT_ID_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(next_id());",
+        "pub fn next_id() -> f64 {\n    1.0\n}",
+        "pub const INDENT: &str = \"  \";",
+        "pub static UNSET_STATE: std::cell::RefCell<Option<String>>",
+        "pub fn second() -> Option<String> {\n    FIRST_SECOND_VALUES.with(|cell| cell.get_or_init(init_values_of_first_second).1.clone())\n}",
+        "pub fn init_values_of_first_second() -> (String, Option<String>) {",
+        "pub static LOW_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(low());",
+        "pub fn rest() -> Rest {",
+        "pub fn seen() -> f64 {\n    SEEN_CELL.with(|cell| cell.get_or_init(init_value_of_seen).clone())\n}",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("fn floor"), "{main}");
+    let order = fs::read_to_string(out.join("order.rs")).unwrap();
+    for expect in [
+        "pub static DECK_STATE: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(deck());",
+        "pub fn swap(xs: &mut Vec<f64>, i: f64, j: f64) {",
+        "pub fn init_value_of_code() -> f64 {",
+    ] {
+        assert!(order.contains(expect), "{expect}\n{order}");
+    }
+    // A type parameter no field uses has a field of its own, which the
+    // constructors the rules write set.
+    let code = fs::read_to_string(dir.path().join("unused-params/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Event<T> {\n    pub name: String,\n    pub size: f64,\n    #[serde(skip)]\n    pub unused_params: std::marker::PhantomData<T>,\n}",
+        "            count: 0.0,\n            unused_params: std::marker::PhantomData,\n",
+        "pub struct Stack<T> {\n    pub items: Vec<T>,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("unused-params-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "            size: size.unwrap_or_else(|| 1),\n            unused_params: std::marker::PhantomData,\n",
+        "    pub unused_params: std::marker::PhantomData<(K, T)>,\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    // Issue #150: a type that names a refused one is refused with it, and a
+    // refused one leaves no unnamed struct behind.
+    let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
+    let code = holder("refused-holder/src/main_ts.rs");
+    assert!(code.contains("pub struct CardScore {"), "{code}");
+    for gone in ["struct Team", "struct Player", "struct Bad"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
+    let report = holder("refused-holder/rustport-report.json");
+    assert!(
+        report.contains("main.ts: Player: 필드 team: 필드 budget: bigint"),
+        "{report}"
+    );
+    let code = holder("refused-holder-py/src/main_py.rs");
+    assert!(code.contains("pub struct Card {"), "{code}");
+    for gone in ["struct Team", "struct Player"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
     // A class of a `NamedTuple(...)` call has its fields and the
     // constructor the rules write; one whose fields nothing types and one
     // of a base nothing knows are left out.
@@ -1417,6 +1615,115 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
             .output()
             .unwrap();
         assert!(skeleton.status.success(), "{}", stdout_text(&skeleton));
+    }
+}
+
+/// Issue #213: `도구/계산.py` was the module `도구_계산_py`, which rustc
+/// refuses (E0754). The skeletons build, and the head of each module keeps
+/// the name of its file. Go takes no import path with such letters, so its
+/// files are those of one package. Needs clang and Go.
+#[test]
+fn skeletons_of_files_with_korean_names_pass_cargo_check() {
+    type Pairs = &'static [(&'static str, &'static str)];
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let projects: [(&str, Pairs, Pairs); 4] = [
+        (
+            "python",
+            &[
+                (
+                    "main.py",
+                    "from 도구.계산 import 합계\nfrom 도구.출력 import 보이기\n\n\ndef main() -> None:\n    보이기(합계([1, 2]))\n\n\nif __name__ == \"__main__\":\n    main()\n",
+                ),
+                (
+                    "도구/계산.py",
+                    "세율 = 10\n\n\ndef 합계(값: list[int]) -> int:\n    return len(값) * 세율\n",
+                ),
+                (
+                    "도구/출력.py",
+                    "def 보이기(금액: int) -> None:\n    print(금액)\n",
+                ),
+            ],
+            &[("module", "도구/계산.py"), ("module2", "도구/출력.py")],
+        ),
+        (
+            "ts",
+            &[
+                (
+                    "main.ts",
+                    "import { total } from \"./도구/계산.ts\";\nimport * as out from \"./도구/출력 1.ts\";\n\nout.show(total([1, 2]));\n",
+                ),
+                (
+                    "도구/계산.ts",
+                    "export function total(values: number[]): number {\n  return values.length;\n}\n",
+                ),
+                (
+                    "도구/출력 1.ts",
+                    "export function show(value: number): void {\n  console.log(value);\n}\n",
+                ),
+            ],
+            &[("module", "도구/계산.ts"), ("n1", "도구/출력 1.ts")],
+        ),
+        (
+            "c",
+            &[
+                (
+                    "main.c",
+                    "#include <stdio.h>\n#include \"도구/계산.h\"\n\nint main(void) {\n  printf(\"%d\\n\", total(2));\n  return 0;\n}\n",
+                ),
+                ("도구/계산.h", "int total(int value);\n"),
+                (
+                    "도구/계산.c",
+                    "#include \"계산.h\"\n\nint total(int value) { return value + 1; }\n",
+                ),
+            ],
+            &[("module", "도구/계산.c")],
+        ),
+        (
+            "go",
+            &[
+                ("go.mod", "module example.com/korean\n\ngo 1.22\n"),
+                (
+                    "main.go",
+                    "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(total(2))\n}\n",
+                ),
+                (
+                    "계산.go",
+                    "package main\n\nfunc total(value int) int {\n\treturn value + 1\n}\n",
+                ),
+            ],
+            &[("main_go", "main.go, 계산.go")],
+        ),
+    ];
+    for (lang, files, modules) in projects {
+        let project = dir.path().join(lang);
+        for (file, text) in files {
+            let path = project.join("src").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let out = dir.path().join(format!("{lang}-rs"));
+        let run = rustport()
+            .arg("convert")
+            .arg(&project)
+            .args(["--lang", lang, "--skeleton-only", "--out"])
+            .arg(&out)
+            .arg("--target-dir")
+            .arg(shared_target("skeletons"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{lang}:\n{}{}",
+            stdout_text(&run),
+            stderr_text(&run)
+        );
+        for (module, source) in modules {
+            let code = fs::read_to_string(out.join(format!("src/{module}.rs"))).unwrap();
+            let head = code.lines().next().unwrap();
+            assert!(head.contains(source), "{lang}: {head}");
+        }
     }
 }
 

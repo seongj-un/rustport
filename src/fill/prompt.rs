@@ -10,11 +10,13 @@ use std::fmt::Write as _;
 
 use quote::ToTokens;
 
+use crate::skeleton::names;
 use crate::skeleton::{
     Filled, RUNTIME_C, RUNTIME_GO, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind, squash,
 };
 
 use super::accept::Problem;
+use crate::text::escape_controls;
 
 /// The system prompt: fixed rules only, no code (decision 9).
 pub const SYSTEM: &str = "\
@@ -693,10 +695,48 @@ pub fn describe_slot(slot: &Slot) -> String {
     describe(slot, &TS)
 }
 
+/// The rule for the names in `source` that the checks refuse wherever they
+/// stand ([`names::REFUSED_NAMES`], issue #169), or `None` without one. The
+/// skeleton's own names have the `_` already; a local is the model's to
+/// name, and one called `include` stopped the whole crate.
+pub(super) fn refused_names(source: &str, lang: &str) -> Option<String> {
+    let used: Vec<&str> = names::REFUSED_NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            // C: `extern` is the keyword there, `#include` no name.
+            (lang != C.lang || *name != "extern")
+                && source.match_indices(name).any(|(at, _)| {
+                    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                    let (before, after) = (&source[..at], &source[at + name.len()..]);
+                    !before.trim_end_matches([' ', '\t']).ends_with('#')
+                        && !before.ends_with(part)
+                        && !after.starts_with(part)
+                })
+        })
+        .collect();
+    if used.is_empty() {
+        return None;
+    }
+    let list = |suffix: &str| {
+        let quoted: Vec<String> = used.iter().map(|n| format!("`{n}{suffix}`")).collect();
+        quoted.join(", ")
+    };
+    Some(format!(
+        "No variable, parameter, field or function may be named {} in the Rust code: write {}, as the crate's own names do.",
+        list(""),
+        list("_")
+    ))
+}
+
 /// What the model is asked to write for one slot, in the words of the
 /// source language (the TypeScript text is unchanged from 1B).
 fn describe(slot: &Slot, words: &Words) -> String {
     let lang = words.lang;
+    // On the line of the list, whatever the source's name holds: a method
+    // whose string name goes on in the next line (a backslash ends the
+    // first) is one entry (issue #146).
+    let ts_name = escape_controls(&slot.ts_name);
     let place = match &slot.owner {
         Some(owner) => format!("method of `{owner}`"),
         None => "free function".to_string(),
@@ -707,20 +747,29 @@ fn describe(slot: &Slot, words: &Words) -> String {
         SlotKind::Constant if words.lang == GO.lang => match slot.name.strip_prefix("init_value_of_") {
             Some(cell) => format!(
                 " It returns the initial value of the Go package variable `{}`: src/main.rs calls it once, before `init` and `main`, in Go's initialization order, and the cell function `{cell}()` the rules wrote keeps it; code reads the variable through `{cell}()`.",
-                slot.ts_name
+                ts_name
             ),
             None => format!(
                 " It returns the value of the Go package variable `{}`; it is called wherever the variable is read.",
-                slot.ts_name
+                ts_name
             ),
         },
         SlotKind::SharedConstant if words.lang == GO.lang => {
             let state = crate::skeleton::shared_state_name(&slot.ts_name);
             format!(
                 " It returns the initial value of the Go package variable `{}`, which functions change. The value lives in the thread-local `{state}` the module declares: everywhere the variable is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function.",
-                slot.ts_name
+                ts_name
             )
         }
+        // TypeScript: a cell's value (issue #155).
+        SlotKind::Constant if slot.name.starts_with("init_values_of_") => format!(
+            " It returns the values the top-level destructuring gives the names {}, as a tuple in that order, defaults applied and None where the original has undefined. src/main.rs or the first read runs it once; code reads each name through the function of that name the rules wrote.",
+            slot.ts_name
+        ),
+        SlotKind::Constant if slot.name.starts_with("init_value_of_") => format!(
+            " It returns the value of the {lang} constant `{}`: src/main.rs runs it once, at its place among the top-level statements, and the function the rules wrote for that constant keeps it; code reads the constant through that function.",
+            slot.ts_name
+        ),
         SlotKind::Constant => format!(
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
@@ -738,6 +787,12 @@ fn describe(slot: &Slot, words: &Words) -> String {
                 " It returns the initial value of a {lang} constant that functions change. The value lives in the thread-local `{state}` {declared}: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
             )
         }
+        // One of several runs of statements, with constants computed
+        // between them (issue #155).
+        SlotKind::ModuleInit if slot.ts_name != "(top-level statements)" => format!(
+            " It runs these top-level statements of the module and no others, in order; main() calls it once at start, between the constants computed before and after them:\n```{}\n{}\n```",
+            words.fence, slot.ts_source
+        ),
         SlotKind::ModuleInit => {
             " It runs the module's top-level statements, in order; main() calls it once at start."
                 .to_string()
@@ -761,13 +816,17 @@ fn describe(slot: &Slot, words: &Words) -> String {
     } else {
         what
     };
+    let what = match refused_names(&slot.ts_source, words.lang) {
+        Some(names) => format!("{what} {names}"),
+        None => what,
+    };
     match &slot.signature {
-        Some(sig) => format!("- `{sig}` ({place}, {lang} `{}`).{what}", slot.ts_name),
+        Some(sig) => format!("- `{sig}` ({place}, {lang} `{ts_name}`).{what}"),
         None => format!(
             "- {place} `{}` ({lang} `{}`): write the signature too; the rules could not map its types ({}). Make it `pub` and usable by its callers.{what}",
             slot.name,
-            slot.ts_name,
-            slot.unmapped.as_deref().unwrap_or("")
+            ts_name,
+            escape_controls(slot.unmapped.as_deref().unwrap_or(""))
         ),
     }
 }
@@ -815,6 +874,7 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
 }
 
 fn push_source(out: &mut String, words: &Words, file: &str, source: &str) {
+    let file = escape_controls(file);
     let _ = write!(
         out,
         "{} `{file}`:\n\n```{}\n{source}",
@@ -881,7 +941,8 @@ fn push_references(out: &mut String, skeleton: &Skeleton, slots: &[&Slot]) {
         let _ = write!(
             out,
             "`{}` (C `{}`):\n\n```rust\n{code}",
-            slot.name, slot.ts_name
+            slot.name,
+            escape_controls(&slot.ts_name)
         );
         if !code.ends_with('\n') {
             out.push('\n');
@@ -938,7 +999,8 @@ pub fn fill(
     };
     let _ = writeln!(
         out,
-        "Write these {what} of src/{module}.rs, converted from `{ts_file}`:"
+        "Write these {what} of src/{module}.rs, converted from `{}`:",
+        escape_controls(ts_file)
     );
     for slot in slots {
         out.push_str(&describe(slot, words(skeleton)));

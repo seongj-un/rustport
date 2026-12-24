@@ -112,17 +112,33 @@ serde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 
 /// Module names the skeleton itself uses or Rust reserves.
 const RESERVED_MODULES: &[&str] = &[
-    "main", "thrown", "lib", "std", "core", "alloc", "crate",
+    "main",
+    "thrown",
+    "lib",
+    "std",
+    "core",
+    "alloc",
+    "crate",
     // The safety checks read `process::` anywhere as `std::process`, so
     // `use crate::process::{..}` would stop the whole conversion; `fs::`
     // anywhere is `std::fs`, which model code may not use.
-    "process", "fs",
+    "process",
+    "fs",
+    // Read as the macros wherever they stand (`names::REFUSED_NAMES`; the
+    // others there are keywords, no module's name already).
+    "include",
+    "include_str",
+    "include_bytes",
+    "macro_rules",
     // Every language's runtime module, in every language's crate (issue
     // #99, Momus on PR #100): the crate check knows a runtime file by its
     // path alone, so a project module `c.ts` written as `src/c.rs` was
     // refused in a partial core as another language's runtime, and in a
     // whole conversion was let use `std::fs` as a runtime file.
-    "js", "py", "c", "go",
+    "js",
+    "py",
+    "c",
+    "go",
 ];
 
 /// Python files that would name a module the same as a dependency or a
@@ -157,7 +173,9 @@ pub enum SlotKind {
     /// returns its initial value, and the value lives in a thread-local
     /// `<NAME>_STATE` (see [`shared_state_name`]).
     SharedConstant,
-    /// The module's top-level statements: `module_init()`.
+    /// The module's top-level statements: `module_init()`; with constants
+    /// computed between them ([`ir::Const::in_order`]), the statements up
+    /// to the next of those (`module_init()`, `module_init_2()` ..).
     ModuleInit,
     /// Python: the body of `if __name__ == "__main__":` in the entry file,
     /// `main_guard()`, which `main` runs after every module is loaded.
@@ -218,8 +236,20 @@ pub struct RustModule {
     pub ts_file: String,
     /// `use` lines, type declarations and literal constants.
     pub header: String,
-    /// Has top-level statements (`module_init` is called from `main`).
-    pub has_init: bool,
+    /// TypeScript and Python: what loading the module runs, in source
+    /// order.
+    pub inits: Vec<Init>,
+}
+
+/// A step of loading a module, which `main` runs.
+#[derive(Debug, Clone)]
+pub struct Init {
+    /// `module_init()`, `lines()` for a constant's cell, or
+    /// `SEEN_STATE.with(|_| ())`.
+    pub code: String,
+    /// The slot whose function must be written before `code` compiles: the
+    /// thread-local after a function whose type the model decides.
+    pub after: Option<String>,
 }
 
 /// The rules' output for one program.
@@ -471,6 +501,17 @@ fn one_line_each(notes: Vec<String>) -> Vec<String> {
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, false)
+}
+
+/// [`generate`] for a partial conversion (`suggest`, `convert --partial`):
+/// the fields of TypeScript and Python types have ASCII names, the only
+/// ones its plan takes ([`names::ascii`]). A whole conversion keeps `이름`.
+pub fn generate_partial(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, true)
+}
+
+fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     if program.lang == "c" {
         return c_rules::generate(program, package);
     }
@@ -487,8 +528,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
     let mut modules_by_file = BTreeMap::new();
     let mut used = BTreeSet::new();
     for module in &program.modules {
-        let stem = module.file.trim_end_matches(extension).replace('/', "_");
-        let mut name = names::snake_plain(&stem);
+        let mut name = names::module(module.file.trim_end_matches(extension));
         if RESERVED_MODULES.contains(&name.as_str())
             || (python && RESERVED_PY_MODULES.contains(&name.as_str()))
             || core_runtime(python).reserves(&name)
@@ -501,6 +541,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         modules_by_file.insert(module.file.clone(), name);
     }
     let mut types = Types::new(program, modules_by_file.clone());
+    types.ascii_fields = partial;
     types.declare_all();
     let mut notes = Vec::new();
     for ((file, ts_name), declared) in &types.declared {
@@ -519,6 +560,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         fn_names: BTreeMap::new(),
         impl_generics: BTreeMap::new(),
         shared: BTreeMap::new(),
+        in_order: Vec::new(),
         python,
     };
     builder.name_values();
@@ -718,7 +760,20 @@ struct Gen<'p> {
     /// (file, TypeScript name) of constants kept in a thread-local, to
     /// the thread-local's name.
     shared: BTreeMap<(String, String), String>,
+    /// TypeScript: the constants of the module being written that are
+    /// computed at their place ([`ir::Const::in_order`]), by the line and
+    /// column of their statement.
+    in_order: Vec<((u32, u32), Init)>,
     python: bool,
+}
+
+/// A name of the source inside a `/* ... */` of the outline: on one line,
+/// and with nothing that ends the comment or begins one inside it (a
+/// method `"a*/b"() {}`, issue #146).
+fn in_a_block_comment(name: &str) -> String {
+    escape_controls(name)
+        .replace("*/", "* /")
+        .replace("/*", "/ *")
 }
 
 /// The thread-local that holds a module constant functions change:
@@ -735,6 +790,23 @@ fn shared_state_decl(ts_name: &str, fn_name: &str, ty: &str) -> String {
     format!(
         "thread_local! {{\n    /// `{shown}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({fn_name}());\n}}"
     )
+}
+
+/// The thread-local cell that keeps `value()`, a `ty`, once computed.
+fn cell_decl(cell: &str, value: &str, ty: &str) -> String {
+    format!(
+        "thread_local! {{\n    /// What `{value}()` gave, computed once.\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n"
+    )
+}
+
+/// The name of the function that computes the values of a destructuring's
+/// names, `a_b_c` or `a_b_c_and_2_more`.
+fn joined(rust: &[String]) -> String {
+    let names: Vec<&str> = rust.iter().map(|n| names::bare(n)).collect();
+    match names.len() {
+        0..=3 => names.join("_"),
+        n => format!("{}_and_{}_more", names[..3].join("_"), n - 3),
+    }
 }
 
 /// The return type of a function with no parameters as written (`()`
@@ -811,8 +883,8 @@ fn writes_files(source: &str) -> bool {
     opens_for_writing || WRITE_CALLS_PY.iter().any(|call| source.contains(call))
 }
 
-fn is_literal_const(c: &ir::Const, python: bool) -> bool {
-    !(python && c.mutated)
+fn is_literal_const(c: &ir::Const) -> bool {
+    !c.mutated
         && matches!(
             c.literal,
             Some(
@@ -821,6 +893,17 @@ fn is_literal_const(c: &ir::Const, python: bool) -> bool {
                     | serde_json::Value::Bool(_)
             )
         )
+}
+
+/// Whether `name` is one of the functions the rules write for a module's
+/// top-level statements ([`Gen::inits`]).
+fn is_module_init(name: &str) -> bool {
+    name.strip_prefix("module_init").is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('_')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+    })
 }
 
 impl Gen<'_> {
@@ -847,17 +930,23 @@ impl Gen<'_> {
             // `struct N(..)` is a function `N` as well: `const n` is `N2`.
             let mut taken = self.types.wrappers(&self.modules_by_file[&module.file]);
             for item in &module.items {
-                let name = match item {
+                let mut name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
-                    Item::Const(c) if is_literal_const(c, self.python) => names::screaming(&c.name),
+                    Item::Const(c) if is_literal_const(c) => names::screaming(&c.name),
                     Item::Const(c) => names::value(names::snake(&c.name)),
                     _ => continue,
                 };
                 let python = self.python;
+                // `module_init_2` with a number after it (`module_init_22`)
+                // is such a name again, a billion times over.
+                if !python && name != "module_init" && is_module_init(&name) {
+                    name.push('_');
+                }
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
                     taken.contains(n)
                         || n == "module_init"
+                        || (!python && is_module_init(n))
                         || (python && n == "main_guard")
                         || runtime.reserves(n)
                 });
@@ -868,18 +957,73 @@ impl Gen<'_> {
         }
     }
 
-    /// The Rust name an imported TypeScript name refers to.
-    fn exported_name(&self, file: &str, name: &str) -> Option<String> {
-        if let Some(declared) = self
-            .types
-            .declared
-            .get(&(file.to_string(), name.to_string()))
+    /// What `name`, imported from the project file `dep`, brings into a
+    /// module: its type, its value or, when a TypeScript type and value
+    /// share the name (issue #144), both. And whether it is a type the
+    /// rules could not declare, which is left out. `taken` holds the
+    /// module's own names of functions and constants: TypeScript has
+    /// `Color` and `color` side by side, Rust one `color`, so the imported
+    /// one gets another name there, told in the notes.
+    fn imported(
+        &mut self,
+        module: &ir::Module,
+        dep: &str,
+        name: &ir::ImportedName,
+        taken: &mut BTreeMap<String, String>,
+    ) -> (Vec<String>, bool) {
+        let key = (dep.to_string(), name.name.clone());
+        let part = |rust: &String, local: String| {
+            if name.alias == name.name || local == *rust {
+                rust.clone()
+            } else {
+                format!("{rust} as {local}")
+            }
+        };
+        let ty = self.types.declared.get(&key);
+        // `import type { Color }` cannot use the value.
+        let value = self
+            .fn_names
+            .get(&key)
+            .filter(|_| ty.is_none() || !name.type_only);
+        let refused = ty.is_some_and(|ty| matches!(ty.result, Some(Err(_))));
+        let mut parts = Vec::new();
+        if let Some(ty) = ty
+            && !refused
         {
-            return Some(declared.name.clone());
+            parts.push(part(&ty.name, names::pascal(&name.alias)));
         }
-        self.fn_names
-            .get(&(file.to_string(), name.to_string()))
-            .cloned()
+        let mut values = Vec::new();
+        if let Some(rust) = value {
+            let constant = |c: char| c.is_uppercase() || c == '_' || c.is_ascii_digit();
+            let local = if name.alias == name.name {
+                rust.clone()
+            } else if rust.chars().all(constant) {
+                names::screaming(&name.alias)
+            } else {
+                names::value(names::snake(&name.alias))
+            };
+            values.push((rust.clone(), local));
+            // A constant kept in a thread-local comes with it.
+            values.extend(self.shared.get(&key).map(|s| (s.clone(), s.clone())));
+        }
+        for (rust, local) in values {
+            let from = format!("{dep}:{rust}");
+            let clash = |n: &str| !self.python && taken.get(n).is_some_and(|f| *f != from);
+            let free = names::unique(local.clone(), clash);
+            if free != local {
+                self.notes.push(format!(
+                    "{}: {dep}에서 가져오는 {}: Rust 이름 {local}이(가) 이 모듈에 이미 있어 값은 {free}로 가져옵니다",
+                    module.file, name.name
+                ));
+            }
+            parts.push(if free == rust {
+                rust
+            } else {
+                format!("{rust} as {free}")
+            });
+            taken.insert(free, from);
+        }
+        (parts, refused)
     }
 
     fn module(&mut self, module: &ir::Module) -> RustModule {
@@ -889,6 +1033,20 @@ impl Gen<'_> {
             "//! Converted from `{}` by rustport.\n\nuse std::rc::Rc;\n\nuse indexmap::{{IndexMap, IndexSet}};\n\nuse crate::{runtime};\nuse crate::thrown::Exception;\n",
             escape_controls(&module.file)
         );
+        // The module's own functions and constants, and as they come the
+        // imported ones, by the Rust name (see `imported`).
+        let mut taken = BTreeMap::new();
+        for item in &module.items {
+            let key = (module.file.clone(), item.name().to_string());
+            if let (Item::Function(_) | Item::Const(_), Some(name)) =
+                (item, self.fn_names.get(&key))
+            {
+                taken.insert(name.clone(), String::new());
+            }
+            if let Item::Const(c) = item {
+                taken.insert(shared_state_name(&c.name), String::new());
+            }
+        }
         for import in &module.imports {
             let Some(dep) = &import.file else { continue };
             let Some(dep_mod) = self.modules_by_file.get(dep).cloned() else {
@@ -908,49 +1066,24 @@ impl Gen<'_> {
                         "{}: 기본(default) import는 지원하지 않습니다: {}",
                         module.file, import.from
                     )),
-                    // A type the rules could not declare: there is nothing
-                    // to import (the reason is in the notes already).
-                    _ if self
-                        .types
-                        .declared
-                        .get(&(dep.clone(), name.name.clone()))
-                        .is_some_and(|d| matches!(d.result, Some(Err(_)))) =>
-                    {
-                        self.notes.push(format!(
-                            "{}: {}에서 가져오는 {}는 규칙이 옮기지 못한 타입이라 가져오지 않습니다",
-                            module.file, import.from, name.name
-                        ));
-                    }
-                    _ => match self.exported_name(dep, &name.name) {
-                        Some(rust) => {
-                            let local = if name.alias == name.name {
-                                rust.clone()
-                            } else if rust
-                                .chars()
-                                .all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit())
-                            {
-                                names::screaming(&name.alias)
-                            } else if rust.chars().next().is_some_and(char::is_uppercase) {
-                                names::pascal(&name.alias)
-                            } else {
-                                names::value(names::snake(&name.alias))
-                            };
-                            if local == rust {
-                                parts.push(rust);
-                            } else {
-                                parts.push(format!("{rust} as {local}"));
-                            }
-                            // A constant kept in a thread-local comes with it.
-                            if let Some(state) = self.shared.get(&(dep.clone(), name.name.clone()))
-                            {
-                                parts.push(state.clone());
-                            }
+                    _ => {
+                        let (found, refused) = self.imported(module, dep, name, &mut taken);
+                        // A type the rules could not declare: there is
+                        // nothing to import (the reason is in the notes
+                        // already).
+                        if refused {
+                            self.notes.push(format!(
+                                "{}: {}에서 가져오는 {}는 규칙이 옮기지 못한 타입이라 가져오지 않습니다",
+                                module.file, import.from, name.name
+                            ));
+                        } else if found.is_empty() {
+                            self.notes.push(format!(
+                                "{}: {}에서 가져오는 {}를 찾지 못했습니다",
+                                module.file, import.from, name.name
+                            ));
                         }
-                        None => self.notes.push(format!(
-                            "{}: {}에서 가져오는 {}를 찾지 못했습니다",
-                            module.file, import.from, name.name
-                        )),
-                    },
+                        parts.extend(found);
+                    }
                 }
             }
             if !parts.is_empty() {
@@ -969,34 +1102,7 @@ impl Gen<'_> {
                 header.push('\n');
             }
         }
-        let has_init = !module.statements.is_empty();
-        if has_init {
-            let source: Vec<&str> = module
-                .statements
-                .iter()
-                .map(|s| s.source.as_str())
-                .collect();
-            let source = source.join("\n");
-            self.slots.push(Slot {
-                id: format!("{rust_mod}::module_init"),
-                module: rust_mod.clone(),
-                ts_file: module.file.clone(),
-                owner: None,
-                name: "module_init".into(),
-                ts_name: "(top-level statements)".into(),
-                kind: SlotKind::ModuleInit,
-                signature: Some("pub fn module_init()".into()),
-                unmapped: None,
-                writes_files: self.writes_files(&source, &module.file_modes),
-                file_modes: module.file_modes.clone(),
-                regex_helper: module
-                    .statements
-                    .iter()
-                    .any(|s| self.regex_helper(&module.file, &s.span)),
-                ts_source: source,
-                rule_body: None,
-            });
-        }
+        let inits = self.inits(module, &rust_mod);
         if let Some(guard) = &module.main_guard
             && self.entry_file().as_deref() == Some(module.file.as_str())
         {
@@ -1021,8 +1127,83 @@ impl Gen<'_> {
             name: rust_mod,
             ts_file: module.file.clone(),
             header,
-            has_init,
+            inits,
         }
+    }
+
+    /// What loading `module` runs, in source order: its top-level
+    /// statements, a slot for each run of them, and between the runs the
+    /// constants computed at their place ([`ir::Const::in_order`], issue
+    /// #155). Most modules have one run, `module_init`.
+    fn inits(&mut self, module: &ir::Module, rust_mod: &str) -> Vec<Init> {
+        let mut computed = std::mem::take(&mut self.in_order).into_iter().peekable();
+        let mut inits = Vec::new();
+        let mut runs: Vec<&[ir::Snippet]> = Vec::new();
+        let mut rest = module.statements.as_slice();
+        loop {
+            let place = |s: &ir::Snippet| (s.span.line, s.span.column);
+            let before = rest.first().map(place);
+            while let Some((_, init)) =
+                computed.next_if(|(at, _)| before.is_none_or(|before| *at <= before))
+            {
+                inits.push(init);
+            }
+            if rest.is_empty() {
+                break;
+            }
+            let next = computed.peek().map(|(at, _)| *at);
+            let run = rest.partition_point(|s| next.is_none_or(|next| place(s) < next));
+            let name = match runs.len() {
+                0 => "module_init".to_string(),
+                n => format!("module_init_{}", n + 1),
+            };
+            inits.push(Init {
+                code: format!("{name}()"),
+                after: None,
+            });
+            runs.push(&rest[..run]);
+            rest = &rest[run..];
+        }
+        let whole = runs.len() == 1;
+        for (i, run) in runs.into_iter().enumerate() {
+            let name = match i {
+                0 => "module_init".to_string(),
+                i => format!("module_init_{}", i + 1),
+            };
+            let lines = (
+                run.first().map_or(0, |s| s.span.line),
+                run.last().map_or(0, |s| s.span.end_line),
+            );
+            let source: Vec<&str> = run.iter().map(|s| s.source.as_str()).collect();
+            let source = source.join("\n");
+            let file_modes: Vec<ir::FileMode> = module
+                .file_modes
+                .iter()
+                .filter(|m| whole || (lines.0..=lines.1).contains(&m.line))
+                .cloned()
+                .collect();
+            self.slots.push(Slot {
+                id: format!("{rust_mod}::{name}"),
+                module: rust_mod.to_string(),
+                ts_file: module.file.clone(),
+                owner: None,
+                signature: Some(format!("pub fn {name}()")),
+                name,
+                ts_name: if whole {
+                    "(top-level statements)".into()
+                } else {
+                    format!("(top-level statements, lines {}-{})", lines.0, lines.1)
+                },
+                kind: SlotKind::ModuleInit,
+                unmapped: None,
+                writes_files: self.writes_files(&source, &file_modes),
+                file_modes,
+                regex_helper: run.iter().any(|s| self.regex_helper(&module.file, &s.span)),
+                ts_source: source,
+                rule_body: None,
+            });
+        }
+        inits
     }
 
     fn item(&mut self, module: &ir::Module, rust_mod: &str, item: &Item, header: &mut String) {
@@ -1046,14 +1227,16 @@ impl Gen<'_> {
         c: &ir::Const,
         header: &mut String,
     ) {
+        if let Some(first) = c.pattern.first() {
+            if *first == c.name {
+                self.destructured(module, rust_mod, c, header);
+            }
+            return;
+        }
         let name = self.fn_names[&(module.file.clone(), c.name.clone())].clone();
-        // A Python literal constant the program reassigns (`global X`,
-        // `X += 1` at the top level) cannot be a `const`.
-        let literal = if self.python && c.mutated {
-            None
-        } else {
-            c.literal.as_ref()
-        };
+        // A literal the program assigns over (Python's `global X`, `X += 1`
+        // at the top level, a TypeScript `let`) cannot be a `const`.
+        let literal = if c.mutated { None } else { c.literal.as_ref() };
         match literal {
             Some(serde_json::Value::String(s)) => {
                 let _ = writeln!(header, "pub const {name}: &str = {s:?};");
@@ -1078,9 +1261,12 @@ impl Gen<'_> {
             }
             _ => {}
         }
-        // A constant holding a function is that function.
+        // A constant holding a function is that function. A `let` that
+        // holds one function after another is a state like any other.
         let function_type = match &c.ty {
-            Type::Function { params, returns } => Some((params.clone(), (**returns).clone())),
+            Type::Function { params, returns } if !c.mutated => {
+                Some((params.clone(), (**returns).clone()))
+            }
             _ => None,
         };
         if let Some((params, returns)) = function_type {
@@ -1109,12 +1295,40 @@ impl Gen<'_> {
             return;
         }
         let hint = names::pascal(&c.name);
+        let ty = self.types.value(&c.ty, &module.file, rust_mod, &hint);
+        let place = (c.snippet.span.line, c.snippet.span.column);
+        // Computed once, at its place: a cell keeps the value (issue #155).
+        if c.in_order
+            && !c.mutated
+            && let Ok(ty) = &ty
+        {
+            let ty = ty.owned();
+            // `r#match` in a longer name is `match`.
+            let value = format!("init_value_of_{}", names::bare(&name));
+            let cell = format!("{}_CELL", names::bare(&name).to_uppercase());
+            let _ = write!(
+                header,
+                "\n{}\n/// TypeScript `{}`, computed at its place among the top-level statements (`src/main.rs`).\npub fn {name}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
+                cell_decl(&cell, &value, &ty),
+                escape_controls(&c.name),
+            );
+            self.in_order.push((
+                place,
+                Init {
+                    code: format!("{name}()"),
+                    after: None,
+                },
+            ));
+            self.slots
+                .push(self.value_slot(module, rust_mod, c, value, c.name.clone(), &ty));
+            return;
+        }
         // Read through a function, a constant that code changes would
         // start over at every read; it is kept in a thread-local instead,
         // which the function only fills. Without a Rust type the model
         // writes the function, and the thread-local follows its return
-        // type ([`Skeleton::render`]).
-        let kind = if c.mutated {
+        // type ([`Skeleton::render`]); so does one computed at its place.
+        let kind = if c.mutated || c.in_order {
             self.shared.insert(
                 (module.file.clone(), c.name.clone()),
                 shared_state_name(&c.name),
@@ -1123,7 +1337,8 @@ impl Gen<'_> {
         } else {
             SlotKind::Constant
         };
-        let (signature, unmapped) = match self.types.value(&c.ty, &module.file, rust_mod, &hint) {
+        let plain = matches!(&ty, Ok(RTy::Str | RTy::F64 | RTy::Bool));
+        let (signature, unmapped) = match ty {
             Ok(ty) => {
                 if c.mutated {
                     header.push('\n');
@@ -1140,13 +1355,26 @@ impl Gen<'_> {
                 module.file, c.name
             ));
         }
-        // The first value of a reassigned literal is written by the rules.
-        let rule_body = if self.python && c.mutated && signature.is_some() {
+        if c.in_order {
+            self.in_order.push((
+                place,
+                Init {
+                    code: format!("{}.with(|_| ())", shared_state_name(&c.name)),
+                    after: signature.is_none().then(|| format!("{rust_mod}::{name}")),
+                },
+            ));
+        }
+        // The first value of a reassigned literal is written by the rules
+        // (a TypeScript one of a plain type: `let mode: Mode = "a"` is a
+        // variant of an enum).
+        let rule_body = if (self.python || plain) && c.mutated && signature.is_some() {
             match &c.literal {
                 Some(serde_json::Value::String(s)) => {
                     Some(format!("{{\n    {s:?}.to_string()\n}}"))
                 }
-                Some(serde_json::Value::Number(n)) if !n.is_f64() && n.as_i64().is_some() => {
+                Some(serde_json::Value::Number(n))
+                    if self.python && !n.is_f64() && n.as_i64().is_some() =>
+                {
                     Some(format!("{{\n    {}\n}}", n.as_i64().unwrap_or_default()))
                 }
                 Some(serde_json::Value::Number(n)) => {
@@ -1169,11 +1397,120 @@ impl Gen<'_> {
             signature,
             unmapped,
             ts_source: c.snippet.source.clone(),
-            writes_files: false,
-            file_modes: Vec::new(),
+            writes_files: !c.file_modes.is_empty(),
+            file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
         });
+    }
+
+    /// The slot that computes a TypeScript constant's cell (`c` alone, or
+    /// the names of its destructuring as a tuple).
+    fn value_slot(
+        &self,
+        module: &ir::Module,
+        rust_mod: &str,
+        c: &ir::Const,
+        name: String,
+        ts_name: String,
+        ty: &str,
+    ) -> Slot {
+        Slot {
+            id: format!("{rust_mod}::{name}"),
+            module: rust_mod.to_string(),
+            ts_file: module.file.clone(),
+            owner: None,
+            signature: Some(format!("pub fn {name}() -> {ty}")),
+            name,
+            ts_name,
+            kind: SlotKind::Constant,
+            unmapped: None,
+            ts_source: c.snippet.source.clone(),
+            writes_files: !c.file_modes.is_empty(),
+            file_modes: c.file_modes.clone(),
+            rule_body: None,
+            regex_helper: false,
+        }
+    }
+
+    /// The names of a top-level destructuring (issue #155), `first` the
+    /// first of them: the model writes one function that computes them all
+    /// as a tuple, a cell keeps it, and the rules write a function for
+    /// each name, whose state starts from it when code changes the name.
+    /// Without a Rust type for one of them there is no such tuple: all are
+    /// left out with the reason.
+    fn destructured(
+        &mut self,
+        module: &ir::Module,
+        rust_mod: &str,
+        first: &ir::Const,
+        header: &mut String,
+    ) {
+        let bound: Vec<&ir::Const> = first
+            .pattern
+            .iter()
+            .filter_map(|name| {
+                module.items.iter().find_map(|item| match item {
+                    Item::Const(c) if c.name == *name => Some(c),
+                    _ => None,
+                })
+            })
+            .collect();
+        let shown = first.pattern.join(", ");
+        let mut types = Vec::new();
+        for c in &bound {
+            match self
+                .types
+                .value(&c.ty, &module.file, rust_mod, &names::pascal(&c.name))
+            {
+                Ok(ty) => types.push(ty.owned()),
+                Err(reason) => {
+                    self.notes.push(format!(
+                        "{}: 최상위 구조 분해({shown})의 {} 타입을 정하지 못해 묶은 이름을 모두 옮기지 못했습니다: {reason}",
+                        module.file, c.name
+                    ));
+                    for c in &bound {
+                        self.fn_names.remove(&(module.file.clone(), c.name.clone()));
+                    }
+                    return;
+                }
+            }
+        }
+        let rust: Vec<String> = bound
+            .iter()
+            .map(|c| self.fn_names[&(module.file.clone(), c.name.clone())].clone())
+            .collect();
+        let value = format!("init_values_of_{}", joined(&rust));
+        let cell = format!("{}_VALUES", joined(&rust).to_uppercase());
+        let tuple = format!("({})", types.join(", "));
+        let _ = write!(header, "\n{}", cell_decl(&cell, &value, &tuple));
+        for (i, ((c, name), ty)) in bound.iter().zip(&rust).zip(&types).enumerate() {
+            let first_value = if c.mutated { "The first value of " } else { "" };
+            let _ = write!(
+                header,
+                "\n/// {first_value}TypeScript `{}`, one of the names destructured together ({}).\npub fn {name}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).{i}.clone())\n}}\n",
+                escape_controls(&c.name),
+                escape_controls(&shown),
+            );
+            if c.mutated {
+                self.shared.insert(
+                    (module.file.clone(), c.name.clone()),
+                    shared_state_name(&c.name),
+                );
+                let _ = write!(header, "\n{}\n", shared_state_decl(&c.name, name, ty));
+            }
+        }
+        if first.in_order {
+            self.in_order.push((
+                (first.snippet.span.line, first.snippet.span.column),
+                Init {
+                    code: format!("{}()", rust[0]),
+                    after: None,
+                },
+            ));
+        }
+        self.slots
+            .push(self.value_slot(module, rust_mod, first, value, shown, &tuple));
     }
 
     fn class(&mut self, module: &ir::Module, rust_mod: &str, class: &ir::Class) {
@@ -1300,6 +1637,7 @@ impl Gen<'_> {
                 }
             }
         }
+        inits.extend(self.phantom_init(rust_mod, owner));
         let body = if inits.is_empty() {
             format!("{{\n    {owner} {{}}\n}}")
         } else {
@@ -1325,6 +1663,14 @@ impl Gen<'_> {
             regex_helper: self.class_body_regex_helper(&module.file, class),
         });
         true
+    }
+
+    /// The field for the type parameters no other field uses, set in a
+    /// constructor the rules write.
+    fn phantom_init(&self, rust_mod: &str, owner: &str) -> Option<String> {
+        let class = (rust_mod.to_string(), owner.to_string());
+        let field = self.types.phantoms.get(&class)?;
+        Some(format!("{field}: std::marker::PhantomData"))
     }
 
     /// `new()` for a class without a constructor: the field initializers,
@@ -1371,6 +1717,7 @@ impl Gen<'_> {
                 None => all_rules = false,
             }
         }
+        inits.extend(self.phantom_init(rust_mod, owner));
         let signature = match (&base, fields.first()) {
             (Some(base), Some((field, ..))) => {
                 format!("pub fn new({field}: {}) -> Self", base.owned())
@@ -1992,6 +2339,12 @@ impl Skeleton {
     /// top-level statements in import order and exits with
     /// `process.exitCode`.
     pub fn main_rs(&self) -> String {
+        self.main_rs_for(|_| true)
+    }
+
+    /// [`Skeleton::main_rs`] while some slots have no function yet:
+    /// `written` tells whether one is.
+    fn main_rs_for(&self, written: impl Fn(&str) -> bool) -> String {
         if let Some(entry) = &self.c {
             return self.main_rs_c(entry);
         }
@@ -2047,8 +2400,12 @@ impl Skeleton {
         if let Some(script) = &self.script {
             let _ = writeln!(code, "    js::set_script({script:?});");
         }
-        for module in self.modules.iter().filter(|m| m.has_init) {
-            let _ = writeln!(code, "    {}::module_init();", module.name);
+        for module in &self.modules {
+            for init in &module.inits {
+                if init.after.as_deref().is_none_or(&written) {
+                    let _ = writeln!(code, "    {}::{};", module.name, init.code);
+                }
+            }
         }
         code.push_str("    js::exit(js::exit_code());\n}\n");
         code
@@ -2145,7 +2502,8 @@ impl Skeleton {
         let mut files = BTreeMap::new();
         let mut placed = Vec::new();
         files.insert("Cargo.toml".to_string(), self.cargo_toml());
-        files.insert("src/main.rs".to_string(), self.main_rs());
+        let written = |id: &str| filled.functions.contains_key(id);
+        files.insert("src/main.rs".to_string(), self.main_rs_for(written));
         // The crate check takes these, and only these, as the runtime.
         for (path, text) in self.runtime().files() {
             files.insert(path.to_string(), text.to_string());
@@ -2326,7 +2684,7 @@ impl Skeleton {
                             out,
                             "{place}/* {} ({lang} `{}`): signature not written yet */{close}",
                             slot.name,
-                            escape_controls(&slot.ts_name)
+                            in_a_block_comment(&slot.ts_name)
                         );
                     }
                 }
