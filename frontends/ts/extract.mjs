@@ -1625,17 +1625,19 @@ function* assignedBy(node) {
   }
 }
 
-/** The object patterns among the targets, each with the value taken apart. */
+/** The object patterns among the targets, each with the value taken apart.
+ * Not those below a spread (`[...{ length }] = xs`): TypeScript's checker
+ * throws when it is asked for the property that a name in them reads. */
 const patterns = new Map();
 
 function* targetsOf(target, from) {
   const e = bare(target);
   if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part, from);
-  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression, from);
+  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression, undefined);
   // `[x = 1] = ..`
   else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left, from);
   else if (ts.isObjectLiteralExpression(e)) {
-    patterns.set(e, from);
+    if (from !== undefined) patterns.set(e, from);
     for (const p of e.properties) {
       if (ts.isShorthandPropertyAssignment(p)) yield p.name;
       else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer, from);

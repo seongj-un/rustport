@@ -3399,6 +3399,16 @@ console.log(next, n, f(id), g(1, {{ id }}), each([id]), none(id));
     let mutated = constants(&program).into_iter().find(|c| c.0 == "id");
     assert_eq!(mutated.map(|c| c.2), Some(true));
 
+    // Below a spread the checker cannot say what a name reads.
+    let program = read_main(
+        "let length = 0;\nlet first = \"\";\nconst xs = [\"a\", \"b\"];\n[...{ length }] = xs;\n[...[first]] = xs;\n[first, ...{ length: length }] = xs;\nconsole.log(length, first);\n",
+    );
+    let mutated = constants(&program).into_iter().map(|c| (c.0, c.2));
+    assert_eq!(
+        mutated.collect::<Vec<_>>(),
+        [("length", true), ("first", true), ("xs", false)].map(|(n, m)| (n.to_string(), m))
+    );
+
     let clock = "class Clock {
   get hour() { return new Date().getHours(); }
   get two() { return 2; }
