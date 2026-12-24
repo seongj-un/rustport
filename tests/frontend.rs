@@ -2307,3 +2307,75 @@ fn a_variable_of_8000_functions_reads_in_time() {
     let took = started.elapsed();
     assert!(took.as_secs() < 20, "{took:?}");
 }
+
+/// Constants made by calls, `// once` where what the call gives keeps
+/// something between its calls (issue #239).
+const MADE: &str = r#"type Num = (n: number) => number;
+interface Clock { next: () => number; name: string }
+class Lru {
+  private kept = new Map<number, number>();
+  get(k: number): number | undefined { return this.kept.get(k); }
+  put(k: number, v: number): void { this.kept.set(k, v); }
+}
+function counter(): () => number { let n = 0; return () => ++n; }
+function deeper(): () => number { return counter(); }
+function clock(): Clock { let t = 0; return { name: "c", next: () => ++t }; }
+function cleared(): () => void { const o: { a?: number } = { a: 1 }; return () => { delete o.a; }; }
+function log(): Num { const seen: number[] = []; return (n) => seen.push(n); }
+function put(all: number[], n: number): void { all.push(n); }
+const cached = (f: Num, kept = new Map<number, number>()): Num => (n) => { kept.set(n, f(n)); return kept.size; };
+const byClass = (f: Num, lru: Lru): Num => (n) => { lru.put(n, f(n)); return lru.get(n) ?? 0; };
+const passed = (all: number[]): Num => (n) => { put(all, n); return all.length; };
+const grouped = (all: Map<string, number[]>): Num => (n) => all.get("k")!.push(n);
+const renamed = (all: number[]): Num => (n) => { const same = all; same.push(n); return same.length; };
+const curry = (f: (a: number, b: number) => number, given: number[] = []): Num => (b) => f(given.concat(b)[0], b);
+const inside = (): Num => (n) => { let k = 0; k += n; const xs = [k]; xs.push(1); return xs.length; };
+const atOnce = (xs: number[]): Num => { let k = 0; xs.forEach((x) => { k += x; }); return (n) => n + k; };
+const scale = (o: { by: number; tags: string[] }): Num => (n) => n * o.by + o.tags.map((t) => t.length)[0];
+const pick = (kind: string): Num => (n) => (kind === "a" ? n : -n);
+
+const a1 = counter(); // once
+const a2 = deeper(); // once
+const a3 = clock(); // once
+const a4 = cleared(); // once
+const a5 = cached((n) => n + 1); // once
+const a6 = byClass((n) => n, new Lru()); // once
+const a7 = passed([]); // once
+const a8 = (() => { let n = 0; return () => ++n; })(); // once
+const a9 = [log(), pick("b")]; // once
+const b1 = new Map<string, Num>([["l", log()]]); // once
+const { next } = clock(); // once
+const b3 = grouped(new Map([["k", [1]]])); // once
+const b4 = renamed([]); // once
+const b2 = a1;
+const c1 = curry((a, b) => a + b);
+const c2 = inside();
+const c3 = atOnce([1, 2]);
+const c4 = scale({ by: 2, tags: ["x"] });
+const c5 = pick("a");
+const c6 = [1, 2].map((n) => n + 1);
+const c7 = { run: (n: number): number => n, name: "n" };
+const c8 = new Lru();
+const [d1, d2] = [log(), log()]; // a destructuring is made once anyway
+"#;
+
+#[test]
+fn functions_that_keep_something_between_their_calls_are_made_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.ts"), MADE).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let once: Vec<&str> = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) if c.in_order => Some(c.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        once,
+        [
+            "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b1", "next", "b3", "b4"
+        ]
+    );
+}

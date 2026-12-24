@@ -2992,7 +2992,8 @@ function refuseSecondNames() {
 // A first value that depends on when it is computed (it reads a variable
 // the program changes) or does something besides (it prints, reads stdin,
 // throws) is computed once, at its place among the top-level statements
-// (issue #155). Any other gives the same value whenever it is read.
+// (issue #155), and so is a function that keeps something between its calls
+// (issue #239). Any other gives the same value whenever it is read.
 const timed = (facts) => facts.effects || facts.throws || facts.localTime.length > 0
   || [...facts.reads].some((decl) => constItems.get(decl).mutated);
 const callersOf = new Map();
@@ -3009,7 +3010,86 @@ function reaching(is) {
   return found;
 }
 const calls = (facts, found) => [...facts.calls].some((decl) => found.has(decl));
+
+/** Whether `code` makes a function that keeps something from one call to
+ * the next (issue #239): it assigns to a variable of the code around it
+ * (`() => ++n`), or uses an object made there (`cache.get(n)`) or changes
+ * one given there. Only a function that may run later counts, and what is
+ * inside such a function is new at every call. */
+function keepsBetweenCalls(code) {
+  const outside = (e, fn) => {
+    const decl = declarationOf(namedSymbol(e));
+    const own = decl && (ts.isVariableDeclaration(decl) || ts.isBindingElement(decl) || ts.isParameter(decl));
+    if (!own || ts.findAncestor(decl, (n) => n === fn)) return undefined;
+    return ts.findAncestor(decl, ts.isFunctionLike) && decl;
+  };
+  const keeps = (node, fn) => {
+    for (const target of assignedBy(node)) if (rootName(target) && outside(rootName(target), fn)) return true;
+    if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
+      const decl = outside(node, fn);
+      const type = decl && checker.getTypeAtLocation(node);
+      if (decl && !unchangeable(type) && type.getCallSignatures().length === 0) {
+        if (ts.getRootDeclaration(decl).kind !== ts.SyntaxKind.Parameter) return true;
+        // What is done with it or a part of it: `log.lines.push(x)`,
+        // `groups.get(k)!.push(x)`.
+        let e = node;
+        for (let p = e.parent; e !== p; p = e.parent) {
+          if (ts.isCallExpression(p) && p.expression === e) {
+            const callee = resolvedDeclaration(p);
+            if (callee === undefined ? MUTATING_METHODS.has(e.name?.text) : units.get(callee).method?.mutates_this) return true;
+          } else if (p.expression !== e || ts.isCallExpression(p) || !ts.isExpression(p)) break;
+          e = p;
+        }
+        if (ts.isDeleteExpression(e)) return true;
+        if (ts.isVariableDeclaration(e.parent) && !unchangeable(checker.getTypeAtLocation(e))) return true;
+        const callee = ts.isCallExpression(e.parent) ? resolvedDeclaration(e.parent) : undefined;
+        if (callee !== undefined && changesArgument(callee, e.parent.arguments.indexOf(e))) return true;
+      }
+    }
+    return ts.forEachChild(node, (child) => keeps(child, fn)) ?? false;
+  };
+  const look = (node) => {
+    if (ts.isFunctionLike(node) && !ts.isTypeNode(node)) {
+      let e = node;
+      while (ts.isParenthesizedExpression(e.parent)) e = e.parent;
+      const atOnce = ts.isCallExpression(e.parent) && (e.parent.expression === e || !holdsLater(node));
+      if (!atOnce) return keeps(node, node);
+    }
+    return ts.forEachChild(node, look) ?? false;
+  };
+  return code.some(look);
+}
+
+/** Whether a value of `type` is or holds a function (not a class's
+ * methods, which keep nothing but what the object has). */
+function holdsFunction(type, seen = new Set()) {
+  if (type.isUnionOrIntersection()) return type.types.some((t) => holdsFunction(t, seen));
+  if (type.getCallSignatures().length > 0) return true;
+  if ((type.flags & ts.TypeFlags.Object) === 0 || seen.has(type) || seen.size > 200) return false;
+  seen.add(type);
+  if (isLibFile(type.symbol?.declarations?.[0]?.getSourceFile()) || checker.isTupleType(type)) {
+    return checker.getTypeArguments(type).some((t) => holdsFunction(t, seen));
+  }
+  return type.getProperties().some((p) => {
+    const inClass = p.declarations?.some((d) => ts.isClassLike(d.parent));
+    return !(inClass && p.flags & ts.SymbolFlags.Method) && holdsFunction(checker.getTypeOfSymbol(p), seen);
+  });
+}
+
 const timedUnits = reaching(timed);
+let keepingUnits;
+/** Whether the first value `value` is or holds a function that keeps
+ * something between its calls: read again, it would start over. A value in
+ * a cell already (state, a destructuring) is made once anyway. */
+function makesKeeping({ code, items, names, facts }) {
+  if (items.every((item) => item.mutated || item.pattern)) return false;
+  if (!names.some(({ decl }) => holdsFunction(checker.getTypeAtLocation(decl.name)))) return false;
+  if (keepingUnits === undefined) {
+    for (const unit of units.values()) unit.facts.keeps = keepsBetweenCalls(unit.body);
+    keepingUnits = reaching((facts) => facts.keeps);
+  }
+  return keepsBetweenCalls(code) || calls(facts, keepingUnits);
+}
 const givenUnits = reaching((facts) => facts.given);
 // A function the code does not name (`dispatch(handlers, "list")`) is held
 // by a constant, and one holding a function that prints is computed in
@@ -3022,8 +3102,10 @@ for (let before = -1; before !== left.length;) {
   before = left.length;
   const reads = (facts) => [...facts.reads].some((decl) => tied.has(decl));
   const readers = reaching(reads);
-  left = left.filter(({ facts, items, names }) => {
-    const own = timed(facts) || calls(facts, timedUnits);
+  left = left.filter((value) => {
+    const { facts, items, names } = value;
+    value.keeps ??= makesKeeping(value);
+    const own = timed(facts) || calls(facts, timedUnits) || value.keeps;
     if (!own && !reads(facts) && !calls(facts, readers)) return true;
     if (own || facts.given || calls(facts, givenUnits)) for (const item of items) item.in_order = true;
     for (const { decl } of names) tied.add(decl);

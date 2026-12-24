@@ -831,6 +831,14 @@ fn cell_decl(cell: &str, value: &str, ty: &str) -> String {
     )
 }
 
+/// The thread-local that holds the function `value()` made, a `ty`: it runs
+/// at the first use.
+fn made_decl(cell: &str, value: &str, ty: &str) -> String {
+    format!(
+        "thread_local! {{\n    /// The function `{value}()` made, once.\n    pub static {cell}: {ty} = {value}();\n}}\n"
+    )
+}
+
 /// The name of the function that computes the values of a destructuring's
 /// names, `a_b_c` or `a_b_c_and_2_more`.
 fn joined(rust: &[String]) -> String {
@@ -1471,13 +1479,14 @@ impl Gen<'_> {
             _ => {}
         }
         // A constant holding a function is that function. A `let` that
-        // holds one function after another is a state like any other.
+        // holds one function after another is a state like any other, and
+        // one made at its place is made once (below).
         let function_type = match &c.ty {
             Type::Function {
                 params,
                 returns,
                 throws,
-            } if !c.mutated => Some((params.clone(), (**returns).clone(), *throws)),
+            } if !c.mutated && !c.in_order => Some((params.clone(), (**returns).clone(), *throws)),
             _ => None,
         };
         if let Some((params, returns, throws)) = function_type {
@@ -1515,10 +1524,42 @@ impl Gen<'_> {
             && !c.mutated
             && let Ok(ty) = &ty
         {
-            let ty = ty.owned();
             // `r#match` in a longer name is `match`.
             let value = format!("init_value_of_{}", names::bare(&name));
             let cell = format!("{}_CELL", names::bare(&name).to_uppercase());
+            // What a call made (`memoize(..)`) is a function like any other
+            // for the code that calls it (issue #239).
+            if let (RTy::Fn(args, ret), Type::Function { params, .. }) = (ty, &c.ty) {
+                let mut taken = Vec::new();
+                for p in params {
+                    let p = names::unique(names::value(names::snake(&p.name)), |n| {
+                        taken.iter().any(|t| t == n)
+                    });
+                    taken.push(p);
+                }
+                let typed = taken.iter().zip(args).map(|(p, ty)| format!("{p}: {ty}"));
+                let _ = write!(
+                    header,
+                    "\n{}\n/// TypeScript `{}`, made once, at its place among the top-level statements (`src/main.rs`).\npub fn {name}({}){} {{\n    {cell}.with(|made| made.clone())({})\n}}\n",
+                    made_decl(&cell, &value, &ty.owned()),
+                    escape_controls(&c.name),
+                    typed.collect::<Vec<_>>().join(", "),
+                    types::arrow(ret),
+                    taken.join(", "),
+                );
+                self.in_order.push((
+                    place,
+                    Init {
+                        code: format!("{cell}.with(|_| ())"),
+                        after: None,
+                    },
+                ));
+                let ty = ty.owned();
+                self.slots
+                    .push(self.value_slot(module, rust_mod, c, value, c.name.clone(), &ty));
+                return;
+            }
+            let ty = ty.owned();
             let _ = write!(
                 header,
                 "\n{}\n/// TypeScript `{}`, computed at its place among the top-level statements (`src/main.rs`).\npub fn {name}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
