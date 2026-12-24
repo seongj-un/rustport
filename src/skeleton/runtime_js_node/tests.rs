@@ -5,6 +5,7 @@
 use super::runtime_js_tests as js;
 
 include!("expected.rs");
+include!("expected_locale.rs");
 
 /// Every `JSON.parse` input: the value printed back by `JSON.stringify`,
 /// or V8's `SyntaxError` message, word for word (issue #25).
@@ -222,4 +223,187 @@ fn dates_match_node() {
             .map_err(|e| format!("{}: {}", e.name, e.message));
         assert_eq!(iso_got.as_deref().map_err(String::as_str), *iso, "{ms}");
     }
+}
+
+/// What `f` answers, or `None` when it stops the program with the "outside
+/// rustport v1" message.
+fn or_outside_v1<T>(f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+            assert!(message.ends_with("is outside rustport v1"), "{message:?}");
+            None
+        }
+    }
+}
+
+/// The options of `COMPARE`, in its order.
+const COMPARE_OPTIONS: [(bool, &str); 5] = [
+    (false, "variant"),
+    (false, "accent"),
+    (false, "base"),
+    (true, "variant"),
+    (true, "base"),
+];
+
+/// Characters whose order against a number is not known: with `numeric`
+/// they stop the program.
+fn has_digit_form(s: &str) -> bool {
+    s.contains(['¹', '²', '³', '¼', '½', '¾'])
+}
+
+/// `localeCompare` of every pair of ASCII and Latin-1 characters, by the
+/// order Node sorts them in and its answer for each two neighbours (issue
+/// #183).
+#[test]
+fn locale_compare_orders_latin_1_as_node_does() {
+    assert_eq!(COLLATION.len(), 256);
+    for (at, (sensitivity, i)) in [("variant", 0), ("accent", 1), ("base", 2)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(at, i);
+        for (first, (a, _)) in COLLATION.iter().enumerate() {
+            // Smaller as soon as one step on the way is.
+            let mut want = 0.0;
+            for last in first + 1..COLLATION.len() {
+                want = f64::min(want, f64::from(COLLATION[last - 1].1[i]));
+                let b = COLLATION[last].0;
+                let got = js::locale_compare_with(a, b, false, sensitivity);
+                assert_eq!(got, want, "{a:?} {b:?} {sensitivity}");
+                assert_eq!(
+                    js::locale_compare_with(b, a, false, sensitivity),
+                    0.0 - want
+                );
+            }
+        }
+    }
+}
+
+/// Whole words: letters first, then accents, then case, over the whole
+/// word; control characters have no weight; `æ`, `ß` and `½` are several
+/// letters; Hangul syllables; numbers by value.
+#[test]
+fn locale_compare_of_words_matches_node() {
+    for (a, b, want) in COMPARE {
+        for ((numeric, sensitivity), want) in COMPARE_OPTIONS.into_iter().zip(want) {
+            let got = or_outside_v1(|| js::locale_compare_with(a, b, numeric, sensitivity));
+            let known = !(numeric && (has_digit_form(a) || has_digit_form(b)));
+            let want = known.then_some(f64::from(*want));
+            assert_eq!(got, want, "{a:?} {b:?} numeric {numeric} {sensitivity}");
+        }
+        assert_eq!(js::locale_compare(a, b), f64::from(want[0]), "{a:?} {b:?}");
+    }
+    let [words, sorted, sorted_by_base] = SORTED else {
+        panic!("three lists");
+    };
+    let mut got = words.to_vec();
+    got.sort_by(|a, b| js::ordering(js::locale_compare(a, b)));
+    assert_eq!(got, *sorted);
+    // Words that are equal without accents and case keep their order.
+    let mut got = words.to_vec();
+    got.sort_by(|a, b| js::ordering(js::locale_compare_with(a, b, false, "base")));
+    assert_eq!(got, *sorted_by_base);
+}
+
+/// A character whose order is not known stops the program, also one that
+/// comes after the first difference; equal strings are equal whatever they
+/// hold.
+#[test]
+fn locale_compare_stops_on_characters_it_does_not_know() {
+    for (a, b) in [
+        ("a", "ā"),
+        ("abc", "bž"),
+        ("e\u{301}", "é"),
+        ("ㄱ", "가"),
+        ("漢", "字"),
+        ("a—b", "a"),
+        ("\u{2044}", "1"),
+        ("😀", "a"),
+    ] {
+        assert_eq!(or_outside_v1(|| js::locale_compare(a, b)), None, "{a} {b}");
+        assert_eq!(or_outside_v1(|| js::locale_compare(b, a)), None, "{b} {a}");
+        assert_eq!(js::locale_compare(a, a), 0.0);
+    }
+    let numeric = |a: &str, b: &str| or_outside_v1(|| js::locale_compare_with(a, b, true, "base"));
+    assert_eq!(numeric("a2", "a10"), Some(-1.0));
+    assert_eq!(numeric("a02", "A2"), Some(0.0));
+    let (long, longer) = ("9".repeat(254), format!("1{}", "0".repeat(254)));
+    assert_eq!(numeric(&long, "1"), Some(1.0));
+    assert_eq!(numeric(&longer, "1"), None);
+    assert_eq!(numeric("x²", "x"), None);
+    assert_eq!(js::locale_compare("x²", "x"), 1.0);
+}
+
+/// `String(n)` where two shortest forms are equally near `n`
+/// (2030270530000000.25): the one with the even digit, as JavaScript does.
+#[test]
+fn numbers_with_two_shortest_forms_print_the_even_one() {
+    for (n, want) in SHORTEST {
+        assert_eq!(js::number_to_string(*n), *want);
+    }
+    assert_eq!(
+        js::number_to_string(2030270530000000.0 + 0.25),
+        "2030270530000000.2"
+    );
+    assert_eq!(
+        js::number_to_string(2030270530000000.0 + 0.75),
+        "2030270530000000.8"
+    );
+    // The even form of 2^-24 reads back as another number.
+    assert_eq!(
+        js::number_to_string(2_f64.powi(-24)),
+        "5.960464477539063e-8"
+    );
+}
+
+/// Numbers in `en-US`: grouping, halves of the printed number (`1.005` to
+/// two digits is `1.01`, where `toFixed` says `1.00`), `-0`, the option
+/// errors.
+#[test]
+fn numbers_in_en_us_match_node() {
+    for (n, min, max, want) in FORMAT {
+        let got = js::to_locale_string_with(*n, *min, *max).map_err(|e| e.to_string());
+        assert_eq!(
+            got.as_deref().map_err(String::as_str),
+            *want,
+            "{n:?} {min:?} {max:?}"
+        );
+        if min.is_none() && max.is_none() {
+            assert_eq!(Ok(js::to_locale_string(*n).as_str()), *want, "{n:?}");
+        }
+    }
+    assert_eq!(js::to_locale_string(1234567.891), "1,234,567.891");
+    assert_eq!(js::to_locale_string(-1234567.891), "-1,234,567.891");
+    // `String(2 ** -24)` is 5.960464477539063e-8.
+    let small = |max| js::to_locale_string_with(2_f64.powi(-24), None, Some(max)).unwrap();
+    assert_eq!(small(23.0), "0.00000005960464477539063");
+    assert_eq!(small(22.0), "0.0000000596046447753906");
+    assert_eq!(js::to_fixed(1.005, 2), "1.00");
+}
+
+/// `Date.parse`: the same texts are dates, the same ones are not (`NaN`),
+/// and one that needs the local time zone stops the program.
+#[test]
+fn date_texts_match_node() {
+    let mut local = 0;
+    for (text, want) in DATE_PARSE {
+        let got = or_outside_v1(|| js::date_parse(text));
+        match (got, want) {
+            (Some(got), Some(want)) => assert!(same(got, *want), "{text:?}: {got} != {want}"),
+            _ => assert!(
+                got.is_none() && want.is_none(),
+                "{text:?}: {got:?} {want:?}"
+            ),
+        }
+        local += usize::from(want.is_none());
+    }
+    assert!(local > 20 && local < DATE_PARSE.len() / 2, "{local}");
+    let stop = std::panic::catch_unwind(|| js::date_parse("2024-01-05T10:20"));
+    let message = *stop.unwrap_err().downcast::<String>().unwrap();
+    assert_eq!(
+        message,
+        "a date without a time zone, which needs the local one (\"2024-01-05T10:20\"), is outside rustport v1"
+    );
 }

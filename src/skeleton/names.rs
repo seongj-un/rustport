@@ -14,6 +14,19 @@ const KEYWORDS: &[&str] = &[
 /// Keywords that cannot be raw identifiers; they get a `_` suffix instead.
 const NOT_RAW: &[&str] = &["self", "Self", "super", "crate"];
 
+/// Names the checks of model code and of the crate refuse wherever they
+/// stand, a raw `r#unsafe` too: they read them as the keyword or the macro
+/// (`include!`), and the name of a field cannot tell them otherwise.
+pub const REFUSED_NAMES: &[&str] = &[
+    "unsafe",
+    "extern",
+    "macro",
+    "macro_rules",
+    "include",
+    "include_str",
+    "include_bytes",
+];
+
 /// Splits a TypeScript name into lowercase words: `parseArgs` and
 /// `parse_args` give `parse`, `args`; `HTTPServer` gives `http`, `server`.
 fn words(name: &str) -> Vec<String> {
@@ -63,13 +76,42 @@ pub fn escape(ident: String) -> String {
 /// `fs` gives `fs_`: model code may not name a module `fs` in a path
 /// (`std::fs`), so a project item of that name would be refused. A name
 /// starting with `rt_` gets `_` too: the runtimes' functions that change
-/// files have such names, and the checks refuse them by name.
+/// files have such names, and the checks refuse them by name. So do
+/// [`REFUSED_NAMES`]: `include` is `include_`, `unsafe` is `unsafe_`.
 pub fn value(name: String) -> String {
-    if name == "process" || name == "fs" || name.starts_with("rt_") {
-        format!("{name}_")
+    let plain = bare(&name);
+    if plain == "process"
+        || plain == "fs"
+        || plain.starts_with("rt_")
+        || REFUSED_NAMES.contains(&plain)
+    {
+        format!("{plain}_")
     } else {
         name
     }
+}
+
+/// `name` in ASCII, for a field of a partial conversion's core: the plan
+/// and the bind crate made from it take ASCII names only. A letter outside
+/// it is `u` and its code point, a word of its own: `이름` gives
+/// `uc774_ub984`, `café` gives `caf_ue9`.
+pub fn ascii(name: String) -> String {
+    if name.is_ascii() {
+        return name;
+    }
+    let mut words = vec![String::new()];
+    for c in name.chars() {
+        if c.is_ascii() && c != '_' {
+            words.last_mut().expect("never empty").push(c);
+        } else {
+            if c != '_' {
+                words.push(format!("u{:x}", c as u32));
+            }
+            words.push(String::new());
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    words.join("_")
 }
 
 /// Makes an identifier start with a letter or `_`.
@@ -89,6 +131,23 @@ pub fn snake(name: &str) -> String {
 /// `snake` without keyword escaping, for building longer names.
 pub fn snake_plain(name: &str) -> String {
     leading(words(name).join("_"), "n")
+}
+
+/// The module of a source file, from its path without the extension (`a/b`
+/// gives `a_b`). rustc loads no file for a `mod` whose name is not ASCII
+/// (E0754, issue #213), so other letters are left out: `2024년/결산_v2`
+/// gives `n2024_v2`, and a path without an ASCII letter or digit `module`.
+/// Two files can give one name; the callers number them ([`unique`]).
+pub fn module(path: &str) -> String {
+    let ascii: String = path
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    if path.is_ascii() || ascii.contains(|c: char| c.is_ascii_alphanumeric()) {
+        snake_plain(&ascii)
+    } else {
+        "module".to_string()
+    }
 }
 
 /// `parse_result` and `parseResult` give `ParseResult`.
@@ -134,13 +193,16 @@ pub fn bare(ident: &str) -> &str {
     ident.strip_prefix("r#").unwrap_or(ident)
 }
 
-/// Gives `name`, or `name2`, `name3` ... until `taken` says it is free.
+/// Gives `name`, or `name2`, `name3` ... until `taken` says it is free. A
+/// numbered name is no keyword: `r#type` gives `type2`, which a later
+/// `type2` is compared with (`r#type2` is the same name to Rust only).
 pub fn unique(name: String, taken: impl Fn(&str) -> bool) -> String {
     if !taken(&name) {
         return name;
     }
+    let plain = bare(&name);
     (2..)
-        .map(|n| format!("{name}{n}"))
+        .map(|n| format!("{plain}{n}"))
         .find(|candidate| !taken(candidate))
         .expect("an unused name")
 }
@@ -166,6 +228,17 @@ mod tests {
         assert_eq!(screaming("maxAmount"), "MAX_AMOUNT");
         assert_eq!(screaming("HELP"), "HELP");
         assert_eq!(snake("입금"), "입금");
+        for (path, want) in [
+            ("a/parseArgs", "a_parse_args"),
+            ("_", "n"),
+            ("도구/계산", "module"),
+            ("도구/_", "module"),
+            ("도구/main", "main"),
+            ("2024년/결산_v2", "n2024_v2"),
+            ("naïve/Übung", "na_ve_bung"),
+        ] {
+            assert_eq!(module(path), want, "{path}");
+        }
         assert!(is_plain_ident("abc_1"));
         assert!(!is_plain_ident("1abc"));
         assert!(!is_plain_ident("type"));
@@ -179,5 +252,55 @@ mod tests {
         assert_eq!(value(snake("process")), "process_");
         assert_eq!(value(snake("processLine")), "process_line");
         assert_eq!(value(snake("type")), "r#type");
+    }
+
+    /// Issue #169: the checks refuse `include` and `unsafe` as they stand,
+    /// `r#unsafe` included; a name that only holds one is no such name.
+    #[test]
+    fn names_the_checks_refuse_get_an_underscore() {
+        for (name, rust) in [
+            ("include", "include_"),
+            ("includeStr", "include_str_"),
+            ("includeBytes", "include_bytes_"),
+            ("macroRules", "macro_rules_"),
+            ("unsafe", "unsafe_"),
+            ("Unsafe", "unsafe_"),
+            ("extern", "extern_"),
+            ("macro", "macro_"),
+            ("includes", "includes"),
+            ("unsafeHtml", "unsafe_html"),
+            ("excludeInclude", "exclude_include"),
+            ("struct", "r#struct"),
+        ] {
+            assert_eq!(value(snake(name)), rust, "{name}");
+        }
+    }
+
+    /// `type`, `Type` and `type2` in one struct gave `r#type`, `r#type2`
+    /// and `type2`: the last two are one name to Rust (E0124).
+    #[test]
+    fn a_numbered_name_is_written_without_the_raw_prefix() {
+        let mut out: Vec<String> = Vec::new();
+        for name in ["type", "Type", "type2", "TYPE"] {
+            let rust = unique(value(snake(name)), |n| out.iter().any(|o| o == n));
+            out.push(rust);
+        }
+        assert_eq!(out, ["r#type", "type2", "type22", "type3"]);
+    }
+
+    #[test]
+    fn names_outside_ascii_are_spelled_by_their_code_points() {
+        for (name, plain) in [
+            ("count", "count"),
+            ("r#type", "r#type"),
+            ("__a", "__a"),
+            ("이름", "uc774_ub984"),
+            ("caf\u{e9}", "caf_ue9"),
+            ("na\u{ef}ve_id", "na_uef_ve_id"),
+            ("\u{20000}", "u20000"),
+            ("_\u{e9}", "ue9"),
+        ] {
+            assert_eq!(ascii(name.into()), plain, "{name}");
+        }
     }
 }
