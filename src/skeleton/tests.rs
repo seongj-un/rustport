@@ -2813,6 +2813,33 @@ fn what_names_a_refused_declaration_is_refused_with_the_way_to_it() {
     assert_eq!(written(&s), ["pub struct Pair<T> {"]);
 }
 
+/// A refused declaration makes the rules declare all others again (issue
+/// #150), and the names of type parameters are still taken then: the
+/// unnamed type of `q` is not another `AbQ`.
+#[test]
+fn a_type_parameter_keeps_its_name_when_declarations_start_over() {
+    let inner = || ir_object(vec![ir_field("k", ir_kind("number"))]);
+    let param = serde_json::json!({"kind": "type_param", "name": "AbQ"});
+    let bad = vec![
+        ir_field("q", inner()),
+        ir_field("b", serde_json::json!({"kind": "other", "text": "bigint"})),
+    ];
+    let items = vec![
+        ir_interface("Bad", 1, bad),
+        ir_generic(
+            ir_interface("Ab", 2, vec![ir_field("q", inner()), ir_field("v", param)]),
+            &["AbQ"],
+        ),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    assert!(!header.contains("BadQ"), "{header}");
+    assert!(
+        header.contains("pub struct Ab<AbQ> {\n    pub q: AbQ2,\n    pub v: AbQ,\n}"),
+        "{header}"
+    );
+}
+
 /// Issue #150 on a long circle: `N0 { a: N1; b: bigint }`, `N1 { a: N2 }`
 /// ... back to `N0`. All but the last name one that is still being read
 /// or was written, and one more round refuses them all: not a round for
