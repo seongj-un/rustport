@@ -652,7 +652,10 @@ fn compile_until_ok(
             let slots: Vec<&Slot> = errors.keys().filter_map(|id| job.core.slot(id)).collect();
             let errors: BTreeMap<String, Vec<String>> = errors
                 .into_iter()
-                .map(|(id, messages)| (id, messages.iter().map(|m| scrub.clean(m)).collect()))
+                .map(|(id, messages)| {
+                    let shown = messages.iter().map(|m| scrub.compile_error(m)).collect();
+                    (id, shown)
+                })
                 .collect();
             let text = prompt::compile_fix(
                 shown,
@@ -1348,6 +1351,38 @@ impl Scrub {
     fn clean(&self, text: &str) -> String {
         without_thread_ids(&scrub(text, &self.temp, &self.named))
     }
+
+    /// One compiler error as a compile fix request shows it: without
+    /// this machine's paths ([`Scrub::clean`]) and without the lines in
+    /// which rustc says where it wrote the full name of a long type.
+    /// That file's name holds a hash that changes from run to run, so a
+    /// request quoting it would never replay from its recording, and an
+    /// answer that leaves out a `collect()` is enough for such a line
+    /// (security review of PR #179). The model cannot read the file
+    /// anyway.
+    fn compile_error(&self, text: &str) -> String {
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| !names_long_type_file(line))
+            .collect();
+        let mut cleaned = self.clean(&kept.join("\n"));
+        if text.ends_with('\n') {
+            cleaned.push('\n');
+        }
+        cleaned
+    }
+}
+
+/// Whether `line` of a compiler message is one of rustc's two notes on a
+/// type too long to print: where the full name was written (a file named
+/// `<crate>-<hash>.long-type-<hash>.txt`), and the hint to print it with
+/// `--verbose`.
+fn names_long_type_file(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("= note:")
+        && (line.contains("the full name for the type has been written to")
+            || line.contains(".long-type-")
+            || line.contains("to print the full type name to the console"))
 }
 
 /// How a feedback request ended.
@@ -2530,6 +2565,54 @@ Cases whose calls could not be recorded: b
             "{:?}",
             error.message()
         );
+    }
+
+    /// The paths a test's [`Scrub`] knows.
+    fn scrubber() -> Scrub {
+        Scrub {
+            temp: Vec::new(),
+            named: vec![
+                ("/home/somebody/work/out".to_string(), "<out>".to_string()),
+                ("/home/somebody/t".to_string(), "<target>".to_string()),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_compile_error_is_shown_without_the_file_rustc_wrote_a_long_type_to() {
+        let scrub = scrubber();
+        let error = "\
+error[E0308]: mismatched types
+  --> src/textcore.rs:12:18: expected `i64`, found `Map<Iter<'_, String>, ...>`
+     |     let n: i64 = names.iter().map(|name| name.len());
+  = note: expected type `i64`
+  = note: the full name for the type has been written to '/home/somebody/t/release/deps/partial_core-0e5dd15592198776.long-type-3360942924589053710.txt'
+  = note: consider using `--verbose` to print the full type name to the console
+";
+        assert_eq!(
+            scrub.compile_error(error),
+            "\
+error[E0308]: mismatched types
+  --> src/textcore.rs:12:18: expected `i64`, found `Map<Iter<'_, String>, ...>`
+     |     let n: i64 = names.iter().map(|name| name.len());
+  = note: expected type `i64`
+"
+        );
+        // Two runs of one answer differ in the hash of that file's name
+        // and in nothing else: what is shown is the same.
+        let again = error.replace("3360942924589053710", "1122334455667788990");
+        assert_ne!(again, error);
+        assert_eq!(scrub.compile_error(&again), scrub.compile_error(error));
+        // Any other note stays, without this machine's paths.
+        assert_eq!(
+            scrub.compile_error("  = note: required by /home/somebody/t/x.rs\n"),
+            "  = note: required by <target>/x.rs\n"
+        );
+        // A line of the code that quotes such a name is no note of rustc's.
+        let code = "     |     let name = \"a.long-type-1.txt\";\n";
+        assert_eq!(scrub.compile_error(code), code);
+        // No line end is added to a text without one.
+        assert_eq!(scrub.compile_error("error: x"), "error: x");
     }
 
     #[test]
