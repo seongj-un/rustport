@@ -2878,6 +2878,35 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "class Report { constructor(private sink: Sink) {} toJSON() { return { n: this.sink.size() }; } }\nconsole.log(JSON.stringify(new Report(new Memory(\"m\"))));",
             None,
         ),
+        // Given on by a spread or to a callback.
+        (
+            "const all = [new Memory(\"a\")];\nconst sinks: Sink[] = [...all, new Strict()]; sinks.pop();",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"a\")];\nall.forEach(lend);",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"a\")];\nconsole.log(all.map((s: Sink) => s.size()).length);",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"a\")];\nclass Group { constructor(...sinks: Sink[]) { sinks.pop(); } }\nnew Group(...all, new Strict());",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nall.forEach(console.log);",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nall.map((s: { name: string }) => s.name).join();",
+            Some((2, USE)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst more: Sink[] = [...all, ...new Set<Sink>([new Strict()])];\nmore.forEach(lend);\nconst same = <T>(x: T): T => x;\nconsole.log(more.map(same).map((s: Sink) => s.size()).reduce((a, b) => Math.max(a, b), 0));",
+            None,
+        ),
         // Classes and interfaces no trait is written for.
         (
             "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",

@@ -304,6 +304,8 @@ export function classObjects({
     if (isLiteral(e)) {
       if (ts.isObjectLiteralExpression(e) && target) target.literal ??= e;
       if (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e)) refuseWhole(e, wanted);
+      if (ts.isSpreadElement(e)) lookSpread(e);
+      if ((ts.isArrowFunction(e) || ts.isFunctionExpression(e)) && wanted) lookCalled(e, checker.getTypeAtLocation(e), wanted);
       return;
     }
     const type = checker.getTypeAtLocation(e);
@@ -327,11 +329,60 @@ export function classObjects({
     if (own) {
       if (!isUse(e, own, wanted)) refuse(own, e, OTHER_USE);
     } else if (!refuseWhole(e, wanted) && wanted !== undefined) {
-      for (const { to, given } of lost(type, wanted)) {
-        if (given.length === 0) refuse(to, e, OTHER_TYPE);
-        for (const part of given) mixed(to, part, e);
-      }
+      refuseLost(e, type, wanted);
+      lookCalled(e, type, wanted);
     }
+  }
+
+  function refuseLost(e, type, wanted) {
+    for (const { to, given } of lost(type, wanted)) {
+      if (given.length === 0) refuse(to, e, OTHER_TYPE);
+      for (const part of given) mixed(to, part, e);
+    }
+  }
+
+  /** A value of type `given` goes where `wanted` is expected and has no
+   * expression of its own there: `e` stands for more than it. */
+  function flow(e, given, wanted) {
+    if (given === undefined || wanted === undefined || wanted.flags & ts.TypeFlags.TypeParameter) return;
+    if (isAny(wanted)) {
+      for (const own of mentions(given)) refuse(own, e, OTHER_USE);
+      return;
+    }
+    const target = parts(wanted).map(interfaceOf).find(Boolean);
+    for (const part of parts(given)) {
+      const own = interfaceOf(part);
+      if (part.flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.Never) || (own && own === target)) continue;
+      if (target) mixed(target, part, e);
+      else if (own) refuse(own, e, OTHER_USE);
+    }
+    if (!target) refuseLost(e, given, wanted);
+  }
+
+  /** `[...circles]`, `draw(...circles)`: the elements go on. */
+  function lookSpread(e) {
+    const type = checker.getTypeAtLocation(e.expression);
+    const isReference = type.flags & ts.TypeFlags.Object && type.objectFlags & ts.ObjectFlags.Reference;
+    flow(e, type.getNumberIndexType() ?? (isReference ? checker.getTypeArguments(type)[0] : undefined), checker.getContextualType(e));
+  }
+
+  /** `circles.map(describe)`: what the function `e` is called with, which
+   * is what the type `wanted` promises. */
+  function lookCalled(e, type, wanted) {
+    const promised = parts(wanted).flatMap((t) => t.getCallSignatures())[0];
+    const own = type.getCallSignatures()[0];
+    promised?.parameters.forEach((p, i) => {
+      const given = checker.getTypeOfSymbolAtLocation(p, e);
+      flow(e, given, isAny(type) ? type : own && paramType(own, i, e));
+    });
+  }
+
+  function paramType(signature, i, e) {
+    const p = signature.parameters[Math.min(i, signature.parameters.length - 1)];
+    const rest = p?.valueDeclaration && ts.isParameter(p.valueDeclaration) && p.valueDeclaration.dotDotDotToken;
+    if (p === undefined || (i >= signature.parameters.length && !rest)) return undefined;
+    const type = checker.getTypeOfSymbolAtLocation(p, e);
+    return rest ? type.getNumberIndexType() : type;
   }
 
   /** Whether Rust can do with a trait object what the program does with
