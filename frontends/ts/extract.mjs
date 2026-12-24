@@ -545,6 +545,14 @@ const ASSIGNMENTS = new Set([
   ts.SyntaxKind.QuestionQuestionEqualsToken,
 ]);
 
+/** The declaration of an overloaded function, method or constructor that has
+ * the body, given any of them (issue #281): for a call and for a name the
+ * checker gives a signature, which is no unit. */
+function withBody(decl) {
+  if (decl === undefined || !ts.isFunctionLike(decl) || decl.body !== undefined) return decl;
+  return decl.symbol?.declarations?.find((d) => d.kind === decl.kind && d.body !== undefined) ?? decl;
+}
+
 function resolvedDeclaration(call) {
   // `new` of a project class and `super(...)` go to what that class's own
   // construction runs first. The checker's signature of a class with no
@@ -564,7 +572,7 @@ function resolvedDeclaration(call) {
     const unit = parent ? constructionUnit(parent) : undefined;
     if (unit) return unit;
   }
-  const decl = checker.getResolvedSignature(call)?.declaration;
+  const decl = withBody(checker.getResolvedSignature(call)?.declaration);
   if (decl && units.has(decl)) return decl;
   return undefined;
 }
@@ -1274,7 +1282,7 @@ function* targetsOf(target) {
  * holding an arrow or function expression, also through an import. */
 function callbackUnit(e) {
   if (!ts.isIdentifier(e)) return undefined;
-  const decl = declarationOf(targetSymbol(checker.getSymbolAtLocation(e)));
+  const decl = withBody(declarationOf(targetSymbol(checker.getSymbolAtLocation(e))));
   if (decl === undefined) return undefined;
   // A class is a unit too (its field initializers, issue #31) but no
   // callback: passed as a value (`KINDS.push(Circle)`) it has no
@@ -1405,7 +1413,7 @@ function scanUnit(body, params) {
     // as a value (`items.map(format)`), for what the entry point reaches.
     // A name in a type (`e: Event`) runs nothing (issue #35).
     if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
-      let d = namedSymbol(node)?.valueDeclaration;
+      let d = withBody(namedSymbol(node)?.valueDeclaration);
       if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
       if (d && units.has(d)) facts.calls.add(d);

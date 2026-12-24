@@ -1676,6 +1676,131 @@ const [p, q] = [1, 2];
     );
 }
 
+/// Issue #281: for a call of an overloaded function the checker gives one of
+/// its signatures. What its body does counted for no caller.
+#[test]
+fn a_call_of_an_overloaded_function_reads_its_body() {
+    let program = read_main(
+        "function pick(x: string): number;
+function pick(x: number): number;
+function pick(x: any): number { if (!x) throw new Error(\"empty\"); return Number(x); }
+function use(x: string): number { return pick(x); }
+function safe(x: string): number { try { return pick(x); } catch { return 0; } }
+function add(xs: number[], x: number): void;
+function add(xs: number[]): void;
+function add(xs: number[]): void { xs.push(1); }
+function fill(xs: number[]): void { add(xs, 1); }
+class Tally {
+  n = 0;
+  constructor(n: number);
+  constructor(n: string);
+  constructor(n: any) { if (n === \"\") throw new Error(\"empty\"); this.n = Number(n); }
+  add(x: number): void;
+  add(x: string): void;
+  add(x: any): void { this.n += Number(x); }
+  static of(n: number): Tally;
+  static of(n: string): Tally;
+  static of(n: any): Tally { return new Tally(n); }
+  twice(x: number): void { this.add(x); this.add(x); }
+}
+function make(n: string): Tally { return Tally.of(n); }
+function bump(t: Tally): void { t.add(1); }
+// No body to read.
+interface Shape { area(): number; area(scale: number): number }
+declare function given(x: number): number;
+declare function given(x: string): number;
+function other(s: Shape): number { return s.area(2) + given(1); }
+const all: number[] = [];
+fill(all);
+const tally = make(\"1\");
+bump(tally);
+tally.twice(2);
+console.log(use(\"1\"), safe(\"\"), all.length, tally.n);
+",
+    );
+    let throws = |name: &str| function_of(&program, name).throws;
+    assert!(throws("pick") && throws("use") && throws("make"));
+    assert!(!throws("safe") && !throws("fill") && !throws("bump") && !throws("other"));
+    let changes = |name: &str| function_of(&program, name).params[0].mutated;
+    assert!(changes("add") && changes("fill") && changes("bump"));
+    assert!(!changes("use") && !changes("make") && !changes("other"));
+    let class = program.modules[0].items.iter().find_map(|item| match item {
+        Item::Class(c) => Some(c),
+        _ => None,
+    });
+    let methods: Vec<(&str, bool, bool)> = class
+        .unwrap()
+        .methods
+        .iter()
+        .map(|m| (m.function.name.as_str(), m.function.throws, m.mutates_this))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("add", false, true),
+            ("of", true, false),
+            ("twice", false, true)
+        ]
+    );
+    let changed: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    assert_eq!(
+        changed,
+        [("all".to_string(), true), ("tally".to_string(), true)]
+    );
+}
+
+/// Issue #281: local time in an overloaded function stopped nothing, as if
+/// nothing called it. By its name, too, and through an import.
+#[test]
+fn local_time_in_an_overloaded_function_is_found_where_it_runs() {
+    let day = "export function day(x: number): number;
+export function day(x: string): number;
+export function day(x: any): number { return new Date(2020, 1, Number(x)).getDay(); }
+";
+    let why = [
+        "local time outside the v1 range (Date.getDay)",
+        "local time outside the v1 range (new Date(year, month, ...))",
+    ];
+    for (main, runs) in [
+        (
+            "import { day } from \"./day.ts\";\nconsole.log(day(1));\n",
+            true,
+        ),
+        (
+            "import { day as d } from \"./day.ts\";\nfunction all() { return [1].map(d); }\nconsole.log(all());\n",
+            true,
+        ),
+        (
+            "import * as lib from \"./day.ts\";\nconsole.log(lib.day(\"1\"));\n",
+            true,
+        ),
+        (
+            "import { day } from \"./day.ts\";\nexport function unused() { return day(1); }\nconsole.log(1);\n",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("day.ts"), day).unwrap();
+        fs::write(src.join("main.ts"), main).unwrap();
+        let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut listed: Vec<(u32, &str)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line, u.construct.as_str()))
+            .filter(|(_, construct)| *construct != "overload signature")
+            .collect();
+        listed.sort();
+        let expected: Vec<(u32, &str)> = why.map(|why| (3, why)).to_vec();
+        assert_eq!(listed, if runs { expected } else { vec![] }, "{main}");
+        assert_eq!(program.notes.len(), if runs { 0 } else { 2 }, "{main}");
+    }
+}
+
 #[test]
 fn the_frontend_reads_nothing_outside_the_source_folder() {
     let dir = tempfile::tempdir().unwrap();
