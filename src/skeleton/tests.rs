@@ -3235,6 +3235,181 @@ fn a_type_that_holds_itself_changes_no_other_declaration() {
     }
 }
 
+/// Issue #149: a dictionary by an index signature is an alias, and one that
+/// holds itself, alone or through another alias, is a struct around its type
+/// (issue #154). A name that only starts the same is another type. The key
+/// of a `Record` is a property name, a string, also when it is typed as a
+/// number; a `Map` keeps the number.
+#[test]
+fn a_dictionary_that_holds_itself_is_a_struct() {
+    let record = |key: &str, value: serde_json::Value| serde_json::json!({"kind": "record", "key": {"kind": key}, "value": value});
+    let number = serde_json::json!({"kind": "number"});
+    let map = serde_json::json!({"kind": "map", "key": number, "value": number});
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("Tree", 1, record("string", ir_named("a.ts", "Tree"))),
+            ir_alias("Tre", 2, record("string", ir_named("a.ts", "Trees"))),
+            ir_alias("Trees", 3, record("number", number.clone())),
+            ir_alias("Maps", 4, map),
+            ir_alias("Dir", 5, record("string", ir_named("a.ts", "Entries"))),
+            ir_alias("Entries", 6, ir_array(ir_named("a.ts", "Dir"))),
+        ],
+    );
+    let s = generate(&program, "demo");
+    assert_eq!(s.notes, Vec::<String>::new());
+    let written: Vec<&str> = s.modules[0]
+        .header
+        .lines()
+        .filter(|l| l.starts_with("pub type") || l.starts_with("pub struct"))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "pub struct Tree(pub IndexMap<String, Tree>);",
+            "pub type Trees = IndexMap<String, f64>;",
+            "pub type Tre = IndexMap<String, Trees>;",
+            "pub type Maps = IndexMap<js::NumKey, f64>;",
+            "pub struct Entries(pub Vec<Dir>);",
+            "pub struct Dir(pub IndexMap<String, Entries>);",
+        ]
+    );
+}
+
+/// Review of PR #167: the keys of `Record<1 | 2, T>` are property names, as
+/// those of `Record<number, T>` are, also through aliases; a key that may be
+/// something else is refused as before.
+#[test]
+fn numbers_are_property_names_as_record_keys() {
+    let literal = |value: serde_json::Value| serde_json::json!({"kind": "literal", "value": value});
+    let union =
+        |types: Vec<serde_json::Value>| serde_json::json!({"kind": "union", "types": types});
+    let record = |key: serde_json::Value| serde_json::json!({"kind": "record", "key": key, "value": {"kind": "boolean"}});
+    let one = || literal(1.into());
+    let two = || literal(2.into());
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("Level", 1, union(vec![one(), two()])),
+            ir_alias("Other", 2, ir_named("a.ts", "Level")),
+            ir_alias("One", 3, record(one())),
+            ir_alias("Both", 4, record(union(vec![one(), two()]))),
+            ir_alias("Named", 5, record(ir_named("a.ts", "Other"))),
+            ir_alias("Mixed", 6, record(union(vec![one(), literal("a".into())]))),
+            ir_alias("Truth", 7, record(literal(true.into()))),
+            // `Level` stands in it twice.
+            ir_alias(
+                "Mid",
+                8,
+                union(vec![ir_named("a.ts", "Level"), literal(3.into())]),
+            ),
+            ir_alias(
+                "Twice",
+                9,
+                record(union(vec![
+                    ir_named("a.ts", "Level"),
+                    ir_named("a.ts", "Mid"),
+                ])),
+            ),
+        ],
+    );
+    let s = generate(&program, "demo");
+    let written: Vec<&str> = s.modules[0]
+        .header
+        .lines()
+        .filter(|l| l.contains("IndexMap<"))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "pub type One = IndexMap<String, bool>;",
+            "pub type Both = IndexMap<String, bool>;",
+            "pub type Named = IndexMap<String, bool>;",
+            "pub type Truth = IndexMap<bool, bool>;",
+            "pub type Twice = IndexMap<String, bool>;",
+        ]
+    );
+    assert_eq!(
+        s.notes,
+        [
+            // No type of its own, but a key.
+            "a.ts: Mid: 타입 Mid: 유니언 타입 Level | 3",
+            "a.ts: Mixed: 타입 Mixed: 유니언 타입 1 | \"a\"",
+        ]
+    );
+}
+
+/// Review of PR #167: `Color` and `color` are two names in TypeScript and
+/// one in Rust. An imported value takes another name where the module, or
+/// an import before it, has that one; a type does not bring it at all with
+/// `import type`.
+#[test]
+fn an_imported_value_takes_another_name_where_its_own_is_taken() {
+    let number = || serde_json::json!({"kind": "number"});
+    let list = || serde_json::json!({"kind": "array", "element": {"kind": "number"}});
+    let mutated = r#"{"mutated": true}"#;
+    let name =
+        |n: &str, alias: &str| serde_json::json!({"name": n, "alias": alias, "type_only": false});
+    let import = |file: &str, names: Vec<serde_json::Value>| serde_json::json!({"from": format!("./{file}"), "file": file, "names": names});
+    let module = |file: &str, imports: Vec<serde_json::Value>, items: Vec<serde_json::Value>| serde_json::json!({"file": file, "imports": imports, "items": items, "statements": []});
+    let program = Program::from_json(
+        &serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+            "unsupported": [],
+            "modules": [
+                module("a.ts", vec![], vec![
+                    ir_const("Color", 1, list(), "{}"),
+                    ir_alias("Color", 2, number()),
+                    ir_const("Seen", 3, list(), mutated),
+                    ir_const("free", 4, list(), "{}"),
+                ]),
+                module("b.ts", vec![], vec![ir_const("Free", 1, list(), "{}")]),
+                module("c.ts", vec![
+                    import("a.ts", vec![name("Color", "Color"), name("Seen", "Seen"), name("free", "free")]),
+                    import("b.ts", vec![name("Free", "Free")]),
+                ], vec![
+                    ir_const("color", 1, list(), "{}"),
+                    ir_const("color2", 2, list(), "{}"),
+                    ir_const("seen", 3, list(), mutated),
+                ]),
+                module("d.ts", vec![
+                    import("a.ts", vec![name("Color", "Color"), name("Seen", "Paint")]),
+                ], vec![]),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let s = generate(&program, "demo");
+    let uses = |file: &str| -> Vec<String> {
+        let module = s.modules.iter().find(|m| m.ts_file == file).unwrap();
+        let lines = module.header.lines().filter(|l| l.contains("::{"));
+        lines.skip(1).map(str::to_string).collect()
+    };
+    assert_eq!(
+        uses("c.ts"),
+        [
+            "use crate::a::{Color, SEEN_STATE as SEEN_STATE2, color as color3, free, seen as seen2};",
+            "use crate::b::{free as free2};",
+        ]
+    );
+    assert_eq!(
+        uses("d.ts"),
+        ["use crate::a::{Color, SEEN_STATE, color, seen as paint};"]
+    );
+    assert_eq!(
+        s.notes,
+        [
+            "c.ts: a.ts에서 가져오는 Color: Rust 이름 color이(가) 이 모듈에 이미 있어 값은 color3로 가져옵니다",
+            "c.ts: a.ts에서 가져오는 Seen: Rust 이름 seen이(가) 이 모듈에 이미 있어 값은 seen2로 가져옵니다",
+            "c.ts: a.ts에서 가져오는 Seen: Rust 이름 SEEN_STATE이(가) 이 모듈에 이미 있어 값은 SEEN_STATE2로 가져옵니다",
+            "c.ts: b.ts에서 가져오는 Free: Rust 이름 free이(가) 이 모듈에 이미 있어 값은 free2로 가져옵니다",
+        ]
+    );
+}
+
 /// Review of PR #122: an alias that names itself, straight or through
 /// other aliases (Python: `A: TypeAlias = "A"`), has no type at its end.
 /// The rules followed it until the stack ran out; now each alias on the
