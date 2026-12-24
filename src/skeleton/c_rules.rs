@@ -135,6 +135,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         thrown: String::new(),
         impl_generics: BTreeMap::new(),
         python: None,
+        script: None,
         go: None,
         c: Some(CEntry {
             module: entry.as_ref().map(|(m, _)| m.clone()),

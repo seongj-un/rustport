@@ -10,7 +10,7 @@
 //! [`Spec::confine`] `None` (`docs/sandbox.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -74,12 +74,32 @@ pub struct Spec {
     pub confine: Option<Arc<Confinement>>,
 }
 
+/// `bytes` with `to` wherever `from`, which is not empty, stands.
+fn replace_all(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = bytes.as_slice();
+    while let Some(at) = rest.windows(from.len()).position(|w| w == from) {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(to);
+        rest = &rest[at + from.len()..];
+    }
+    if rest.len() == bytes.len() {
+        return bytes;
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 /// How the programs of one command run: confined with a Landlock ABI, or
-/// not, and what they may read besides the system folders.
+/// not, what they may read besides the system folders, the name a built
+/// program sees as its own, and the script whose path is left out of what a
+/// case shows.
 #[derive(Debug, Clone)]
 pub struct Jail {
     abi: Option<u32>,
     policy: Policy,
+    name: Option<String>,
+    script: Option<PathBuf>,
 }
 
 impl Jail {
@@ -92,6 +112,38 @@ impl Jail {
                 Isolation::Off => None,
             },
             policy,
+            name: None,
+            script: None,
+        }
+    }
+
+    /// The cases' programs get `name` as `argv[0]` instead of the path they
+    /// are started by (issue #190): a built program lies in a temporary or
+    /// target folder, so a usage line that prints its path would differ with
+    /// every command and between the original and the conversion.
+    pub fn named(mut self, name: &str) -> Jail {
+        self.name = Some(name.to_string());
+        self
+    }
+
+    /// Where the cases' programs print or write the path of `script`, the
+    /// run shows its file name. An interpreter hands the program the path
+    /// it was started with (`sys.argv[0]`, `process.argv[1]`), another one
+    /// on every machine; `python3 main.py` typed next to the file gives
+    /// `main.py`, and so does the converted program.
+    pub fn script(mut self, script: Option<PathBuf>) -> Jail {
+        self.script = script;
+        self
+    }
+
+    /// `bytes` as a case shows them ([`Jail::script`]).
+    fn shown(&self, bytes: Vec<u8>) -> Vec<u8> {
+        use std::os::unix::ffi::OsStrExt;
+        match self.script.as_deref().map(|path| (path, path.file_name())) {
+            Some((path, Some(name))) => {
+                replace_all(bytes, path.as_os_str().as_bytes(), name.as_bytes())
+            }
+            _ => bytes,
         }
     }
 
@@ -100,6 +152,8 @@ impl Jail {
         Jail {
             abi: None,
             policy: Policy::default(),
+            name: None,
+            script: None,
         }
     }
 
@@ -350,6 +404,12 @@ fn wait_exit_unreaped(pid: i32) {
 /// child subreaper) once their parent ends, and are killed and reaped when
 /// the child exits.
 pub fn run(spec: &Spec) -> Result<Output, RunError> {
+    run_named(spec, None)
+}
+
+/// [`run`] with `name` as the program's `argv[0]`; the program started is
+/// still the one `spec` names.
+fn run_named(spec: &Spec, name: Option<&OsStr>) -> Result<Output, RunError> {
     let Some((program, args)) = spec.argv.split_first() else {
         return Err(RunError::Spawn {
             program: String::new(),
@@ -365,6 +425,9 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         .current_dir(&spec.cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(name) = name {
+        command.arg0(name);
+    }
     match &spec.env {
         Env::Clean(vars) => {
             command.env_clear().envs(vars.iter().cloned());
@@ -670,9 +733,10 @@ impl std::error::Error for CaseError {}
 /// `docs/samples.md`: a fresh work folder holding a copy of `input/` as the
 /// working directory, a separate empty `HOME` and `TMPDIR`, the clean
 /// environment, the case's stdin and time limit, the case resource limits,
-/// and `jail`'s confinement with write access to those folders only. Returns
-/// what the run produced and how long it took. The temporary folders are
-/// removed before returning.
+/// and `jail`'s confinement with write access to those folders only, under
+/// the name `jail` gives the program ([`Jail::named`]). Returns what the run
+/// produced, without the path of the program's script ([`Jail::script`]),
+/// and how long it took. The temporary folders are removed before returning.
 pub fn run_case(
     argv: &[OsString],
     case: &Case,
@@ -795,7 +859,7 @@ fn run_case_in(
         limits: Some(limits),
         confine,
     };
-    let output = run(&spec).map_err(CaseError::Run)?;
+    let output = run_named(&spec, jail.name.as_deref().map(OsStr::new)).map_err(CaseError::Run)?;
 
     let after = fsutil::read_tree(&work, TREE_LIMITS).map_err(CaseError::Workdir)?;
     let deleted: BTreeSet<String> = inputs
@@ -806,11 +870,12 @@ fn run_case_in(
     let files: BTreeMap<String, Vec<u8>> = after
         .into_iter()
         .filter(|(path, content)| inputs.get(path) != Some(content))
+        .map(|(path, content)| (path, jail.shown(content)))
         .collect();
     let modes = written_modes(&before, &files, &work, &home, &tmp)?;
     let observed = Observed {
-        stdout: output.stdout,
-        stderr: output.stderr,
+        stdout: jail.shown(output.stdout),
+        stderr: jail.shown(output.stderr),
         exit: describe_status(&output.status),
         files,
         deleted,
@@ -931,6 +996,76 @@ mod tests {
             run_case(&argv, &case, &Jail::open()),
             Err(CaseError::Setup(_))
         ));
+    }
+
+    /// Issue #190: a named program is started from its path and sees the
+    /// name as `argv[0]`, one without a name sees the path.
+    #[test]
+    fn a_case_sees_the_name_its_jail_gives_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), "echo \"$0\"".into()];
+        for (jail, seen) in [
+            (Jail::open(), "/bin/sh\n"),
+            (Jail::open().named("word-stat"), "word-stat\n"),
+        ] {
+            let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &jail).unwrap();
+            assert_eq!(String::from_utf8_lossy(&observed.stdout), seen);
+            assert_eq!(observed.exit, "0");
+        }
+    }
+
+    /// Issue #190: the path of the script an interpreter was given is its
+    /// file name in what the case shows, wherever it stands; the program
+    /// itself still sees the path. Another file of the folder, and a run
+    /// without a script, keep theirs.
+    #[test]
+    fn a_case_shows_the_name_of_its_script_not_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("main.sh");
+        fs::write(
+            &script,
+            "echo \"$0$0 $0.bak ${0%.sh}.txt\"\necho \"usage: $0\" >&2\nprintf %s \"$0\" > log\n[ -f \"$0\" ]\n",
+        )
+        .unwrap();
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), script.clone().into()];
+        let here = dir.path().display();
+        let full = script.display();
+        for (jail, stdout, name) in [
+            (
+                Jail::open().script(Some(script.clone())),
+                format!("main.shmain.sh main.sh.bak {here}/main.txt\n"),
+                "main.sh".to_string(),
+            ),
+            (
+                Jail::open(),
+                format!("{full}{full} {full}.bak {here}/main.txt\n"),
+                full.to_string(),
+            ),
+        ] {
+            let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &jail).unwrap();
+            assert_eq!(String::from_utf8_lossy(&observed.stdout), stdout);
+            assert_eq!(
+                String::from_utf8_lossy(&observed.stderr),
+                format!("usage: {name}\n")
+            );
+            assert_eq!(String::from_utf8_lossy(&observed.files["log"]), name);
+            assert_eq!(observed.exit, "0");
+        }
+    }
+
+    #[test]
+    fn replace_all_takes_every_place_and_leaves_the_rest() {
+        for (text, want) in [
+            ("", ""),
+            ("/a", "/a"),
+            ("/a/b", "b"),
+            ("/a/b/a/b", "bb"),
+            ("x/a/b\n/a/bc/a/", "xb\nbc/a/"),
+            ("//a/b", "/b"),
+        ] {
+            let got = replace_all(text.into(), b"/a/b", b"b");
+            assert_eq!(String::from_utf8_lossy(&got), want, "{text}");
+        }
     }
 
     /// The input folder is looked at again for every run: one that became
