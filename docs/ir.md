@@ -31,6 +31,7 @@
 ```
 
 - `modules`: 파일 이름순. `file`은 소스 폴더 기준 `/` 경로입니다.
+- `json_reads`(TypeScript, 비어 있으면 빠짐): 타입을 모르는 값(`any`, `unknown`)에 선언한 타입이 붙는 자리. `file`, `line`, `ty`, 그리고 선언에 없는 키가 드러날 자리를 프로그램에서 찾지 못했으면 `keys_unseen: true`(아니면 빠짐). `JSON.parse`를 쓰는 프로그램만 채우고, `string[]`이나 `Record<string, number>`처럼 객체가 들 수 없는 타입은 적지 않습니다. `any`나 `unknown`인 값이 정말 `JSON.parse`에서 왔는지는 따지지 않습니다. 검사를 거쳐 `any[]`나 `object`가 된 값은 프로그램 안에서 거슬러 올라가 `JSON.parse`나 `any`, `unknown` 값에 닿을 때만 적습니다(issue #189).
 - `imports[].file`: 프로젝트 안 파일이면 그 경로, `node:fs` 같은 런타임 모듈이면 `null`. `names[].name`은 내보낸 이름이고 기본 import는 `default`, 네임스페이스 import는 `*`입니다.
 - `regex_patterns`(Python만, issue #182): 규칙이 `py::pattern::Pattern`으로 쓸 패턴. `file`, `line`, `source`(`re` 호출), `rust`(번역한 패턴), `groups`(이름과 번호), `repeats`(`sub`·`split`·`findall`·`finditer`도 Python과 같은지), `uses`(쓰는 줄), 그리고 `name`과 `constant`(모듈 상수), `class`(클래스 속성. 그 클래스의 `fields`에는 없습니다). 없으면 빠집니다.
 - `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부), `by_interface`(trait이 된 interface로 부른 메서드가 줌, issue #157. `false`면 빠짐). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 없으면 빠집니다.

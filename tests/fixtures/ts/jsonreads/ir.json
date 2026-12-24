@@ -1,0 +1,1329 @@
+{
+  "schema_version": 2,
+  "lang": "typescript",
+  "frontend": "typescript 6.0.3",
+  "modules": [
+    {
+      "file": "main.ts",
+      "imports": [],
+      "items": [
+        {
+          "item": "type_alias",
+          "name": "Level",
+          "exported": false,
+          "type_params": [],
+          "ty": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "literal",
+                "value": "low"
+              },
+              {
+                "kind": "literal",
+                "value": "high"
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 5,
+              "column": 1,
+              "end_line": 5
+            },
+            "source": "type Level = \"low\" | \"high\";"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Todo",
+          "exported": false,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "id",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "title",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "done",
+              "ty": {
+                "kind": "boolean"
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "due",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": true,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 7,
+              "column": 1,
+              "end_line": 12
+            },
+            "source": "interface Todo {\n  id: number;\n  title: string;\n  done: boolean;\n  due?: string;\n}"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Store",
+          "exported": false,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "level",
+              "ty": {
+                "kind": "named",
+                "name": "Level",
+                "file": "main.ts",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "todos",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Todo",
+                  "file": "main.ts",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "byId",
+              "ty": {
+                "kind": "record",
+                "key": {
+                  "kind": "string"
+                },
+                "value": {
+                  "kind": "named",
+                  "name": "Todo",
+                  "file": "main.ts",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "next",
+              "ty": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "number"
+                  },
+                  {
+                    "kind": "null"
+                  }
+                ]
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "extra",
+              "ty": {
+                "kind": "unknown"
+              },
+              "optional": true,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 14,
+              "column": 1,
+              "end_line": 20
+            },
+            "source": "interface Store {\n  level: Level;\n  todos: Todo[];\n  byId: Record<string, Todo>;\n  next: number | null;\n  extra?: unknown;\n}"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Shape",
+          "exported": false,
+          "type_params": [],
+          "ty": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "object",
+                "fields": [
+                  {
+                    "name": "kind",
+                    "ty": {
+                      "kind": "literal",
+                      "value": "circle"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  },
+                  {
+                    "name": "r",
+                    "ty": {
+                      "kind": "number"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  }
+                ]
+              },
+              {
+                "kind": "object",
+                "fields": [
+                  {
+                    "name": "kind",
+                    "ty": {
+                      "kind": "literal",
+                      "value": "box"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  },
+                  {
+                    "name": "w",
+                    "ty": {
+                      "kind": "number"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  },
+                  {
+                    "name": "h",
+                    "ty": {
+                      "kind": "number"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  }
+                ]
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 22,
+              "column": 1,
+              "end_line": 22
+            },
+            "source": "type Shape = { kind: \"circle\"; r: number } | { kind: \"box\"; w: number; h: number };"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Page",
+          "exported": false,
+          "type_params": [
+            "T"
+          ],
+          "fields": [
+            {
+              "name": "items",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "type_param",
+                  "name": "T"
+                }
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "first",
+              "ty": {
+                "kind": "type_param",
+                "name": "T"
+              },
+              "optional": true,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 24,
+              "column": 1,
+              "end_line": 27
+            },
+            "source": "interface Page<T> {\n  items: T[];\n  first?: T;\n}"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Tree",
+          "exported": false,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "value",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "left",
+              "ty": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "named",
+                    "name": "Tree",
+                    "file": "main.ts",
+                    "args": []
+                  },
+                  {
+                    "kind": "null"
+                  }
+                ]
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "right",
+              "ty": {
+                "kind": "named",
+                "name": "Tree",
+                "file": "main.ts",
+                "args": []
+              },
+              "optional": true,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 31,
+              "column": 1,
+              "end_line": 35
+            },
+            "source": "interface Tree {\n  value: number;\n  left: Tree | null;\n  right?: Tree;\n}"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Nest",
+          "exported": false,
+          "type_params": [],
+          "ty": {
+            "kind": "array",
+            "element": {
+              "kind": "named",
+              "name": "Nest",
+              "file": "main.ts",
+              "args": []
+            }
+          },
+          "snippet": {
+            "span": {
+              "line": 37,
+              "column": 1,
+              "end_line": 37
+            },
+            "source": "type Nest = Nest[];"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Wood",
+          "exported": false,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "tree",
+              "ty": {
+                "kind": "named",
+                "name": "Tree",
+                "file": "main.ts",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "nest",
+              "ty": {
+                "kind": "named",
+                "name": "Nest",
+                "file": "main.ts",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 39,
+              "column": 1,
+              "end_line": 42
+            },
+            "source": "interface Wood {\n  tree: Tree;\n  nest: Nest;\n}"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Cart",
+          "exported": false,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "items",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Todo",
+                  "file": "main.ts",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": "[]"
+            }
+          ],
+          "constructor": null,
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 45,
+              "column": 1,
+              "end_line": 47
+            },
+            "source": "class Cart {\n  items: Todo[] = [];\n}"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Order",
+          "exported": false,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "cart",
+              "ty": {
+                "kind": "named",
+                "name": "Cart",
+                "file": "main.ts",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 49,
+              "column": 1,
+              "end_line": 51
+            },
+            "source": "interface Order {\n  cart: Cart;\n}"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Dated",
+          "exported": false,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "at",
+              "ty": {
+                "kind": "other",
+                "text": "Date"
+              },
+              "optional": false,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 53,
+              "column": 1,
+              "end_line": 55
+            },
+            "source": "interface Dated {\n  at: Date;\n}"
+          }
+        },
+        {
+          "item": "const",
+          "name": "TODOS",
+          "exported": false,
+          "ty": {
+            "kind": "literal",
+            "value": "[{\"id\":1,\"title\":\"a\",\"done\":false,\"due\":\"x\"}]"
+          },
+          "literal": "[{\"id\":1,\"title\":\"a\",\"done\":false,\"due\":\"x\"}]",
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 57,
+              "column": 1,
+              "end_line": 57
+            },
+            "source": "const TODOS = '[{\"id\":1,\"title\":\"a\",\"done\":false,\"due\":\"x\"}]';"
+          }
+        },
+        {
+          "item": "const",
+          "name": "STORE",
+          "exported": false,
+          "ty": {
+            "kind": "literal",
+            "value": "{\"level\":\"low\",\"todos\":[],\"byId\":{\"2\":{\"id\":2,\"title\":\"b\",\"done\":true}},\"next\":null}"
+          },
+          "literal": "{\"level\":\"low\",\"todos\":[],\"byId\":{\"2\":{\"id\":2,\"title\":\"b\",\"done\":true}},\"next\":null}",
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 58,
+              "column": 1,
+              "end_line": 58
+            },
+            "source": "const STORE = '{\"level\":\"low\",\"todos\":[],\"byId\":{\"2\":{\"id\":2,\"title\":\"b\",\"done\":true}},\"next\":null}';"
+          }
+        },
+        {
+          "item": "function",
+          "name": "cast",
+          "exported": false,
+          "type_params": [],
+          "params": [
+            {
+              "name": "text",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "named",
+              "name": "Todo",
+              "file": "main.ts",
+              "args": []
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 60,
+              "column": 1,
+              "end_line": 62
+            },
+            "source": "function cast(text: string): Todo[] {\n  return JSON.parse(text) as Todo[]; // read\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "returned",
+          "exported": false,
+          "type_params": [],
+          "params": [
+            {
+              "name": "text",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "named",
+              "name": "Todo",
+              "file": "main.ts",
+              "args": []
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 64,
+              "column": 1,
+              "end_line": 66
+            },
+            "source": "function returned(text: string): Todo[] {\n  return JSON.parse(text); // read\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "isTodo",
+          "exported": false,
+          "type_params": [],
+          "params": [
+            {
+              "name": "x",
+              "ty": {
+                "kind": "unknown"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "boolean"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 68,
+              "column": 1,
+              "end_line": 70
+            },
+            "source": "function isTodo(x: unknown): x is Todo { // read\n  return typeof x === \"object\" && x !== null && \"id\" in x;\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "count",
+          "exported": false,
+          "type_params": [],
+          "params": [
+            {
+              "name": "todos",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Todo",
+                  "file": "main.ts",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "number"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 72,
+              "column": 1,
+              "end_line": 74
+            },
+            "source": "function count(todos: Todo[]): number {\n  return todos.length;\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "open",
+          "exported": false,
+          "type_params": [],
+          "params": [
+            {
+              "name": "text",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "number"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 76,
+              "column": 1,
+              "end_line": 79
+            },
+            "source": "function open(text: string): number {\n  const { todos }: Store = JSON.parse(text); // read\n  return todos.length;\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "load",
+          "exported": false,
+          "type_params": [
+            "T"
+          ],
+          "params": [
+            {
+              "name": "text",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "type_param",
+            "name": "T"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 81,
+              "column": 1,
+              "end_line": 83
+            },
+            "source": "function load<T>(text: string): T {\n  return JSON.parse(text) as T; // read, whole: any type\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "titles",
+          "exported": false,
+          "type_params": [],
+          "params": [
+            {
+              "name": "text",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 85,
+              "column": 1,
+              "end_line": 90
+            },
+            "source": "function titles(text: string): string[] {\n  const raw = JSON.parse(text); // no type\n  const same = structuredClone(raw); // no read: a generic function takes anything\n  const first: Todo = { id: raw[0].id, title: raw[0].title, done: same[0].done }; // no read: the program makes the object\n  return raw.map((r: Todo) => r.title).concat(first.title); // read\n}"
+          }
+        },
+        {
+          "item": "const",
+          "name": "store",
+          "exported": false,
+          "ty": {
+            "kind": "named",
+            "name": "Store",
+            "file": "main.ts",
+            "args": []
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 92,
+              "column": 1,
+              "end_line": 92
+            },
+            "source": "const store: Store = JSON.parse(STORE);"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "shape",
+          "exported": false,
+          "ty": {
+            "kind": "named",
+            "name": "Shape",
+            "file": "main.ts",
+            "args": []
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 93,
+              "column": 1,
+              "end_line": 93
+            },
+            "source": "const shape = JSON.parse('{\"kind\":\"box\",\"w\":2,\"h\":3}') as Shape;"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "page",
+          "exported": false,
+          "ty": {
+            "kind": "named",
+            "name": "Page",
+            "file": "main.ts",
+            "args": [
+              {
+                "kind": "named",
+                "name": "Todo",
+                "file": "main.ts",
+                "args": []
+              }
+            ]
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 94,
+              "column": 1,
+              "end_line": 94
+            },
+            "source": "const page = JSON.parse(`{\"items\":${TODOS}}`) as Page<Todo>;"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "inline",
+          "exported": false,
+          "ty": {
+            "kind": "object",
+            "fields": [
+              {
+                "name": "a",
+                "ty": {
+                  "kind": "number"
+                },
+                "optional": false,
+                "readonly": false
+              },
+              {
+                "name": "b",
+                "ty": {
+                  "kind": "named",
+                  "name": "Level",
+                  "file": "main.ts",
+                  "args": []
+                },
+                "optional": true,
+                "readonly": false
+              }
+            ]
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 95,
+              "column": 1,
+              "end_line": 95
+            },
+            "source": "const inline = JSON.parse('{\"a\":1}') as { a: number; b?: Level };"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "wood",
+          "exported": false,
+          "ty": {
+            "kind": "named",
+            "name": "Wood",
+            "file": "main.ts",
+            "args": []
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 96,
+              "column": 1,
+              "end_line": 96
+            },
+            "source": "const wood = JSON.parse('{\"tree\":{\"value\":1,\"left\":null},\"nest\":[[]]}') as Wood;"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "words",
+          "exported": false,
+          "ty": {
+            "kind": "array",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 97,
+              "column": 1,
+              "end_line": 97
+            },
+            "source": "const words = JSON.parse('[\"x\",\"y\"]') as string[];"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "table",
+          "exported": false,
+          "ty": {
+            "kind": "record",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "array",
+              "element": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "null"
+                  },
+                  {
+                    "kind": "number"
+                  }
+                ]
+              }
+            }
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 98,
+              "column": 1,
+              "end_line": 98
+            },
+            "source": "const table = JSON.parse('{\"a\":[1,null]}') as Record<string, (number | null)[]>;"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "cart",
+          "exported": false,
+          "ty": {
+            "kind": "named",
+            "name": "Cart",
+            "file": "main.ts",
+            "args": []
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 99,
+              "column": 1,
+              "end_line": 99
+            },
+            "source": "const cart = JSON.parse('{\"items\":[]}') as Cart;"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "order",
+          "exported": false,
+          "ty": {
+            "kind": "named",
+            "name": "Order",
+            "file": "main.ts",
+            "args": []
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 100,
+              "column": 1,
+              "end_line": 100
+            },
+            "source": "const order = JSON.parse('{\"cart\":{\"items\":[]}}') as Order;"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "dated",
+          "exported": false,
+          "ty": {
+            "kind": "named",
+            "name": "Dated",
+            "file": "main.ts",
+            "args": []
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 101,
+              "column": 1,
+              "end_line": 101
+            },
+            "source": "const dated = JSON.parse('{\"at\":\"2026-01-02\"}') as Dated;"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "loose",
+          "exported": false,
+          "ty": {
+            "kind": "unknown"
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 102,
+              "column": 1,
+              "end_line": 102
+            },
+            "source": "const loose: unknown = JSON.parse(TODOS);"
+          },
+          "in_order": true
+        },
+        {
+          "item": "const",
+          "name": "pair",
+          "exported": false,
+          "ty": {
+            "kind": "tuple",
+            "elements": [
+              {
+                "kind": "literal",
+                "value": 1
+              },
+              {
+                "kind": "literal",
+                "value": 2
+              }
+            ]
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 103,
+              "column": 1,
+              "end_line": 103
+            },
+            "source": "const pair = [1, 2] as const;"
+          }
+        }
+      ],
+      "statements": [
+        {
+          "span": {
+            "line": 105,
+            "column": 1,
+            "end_line": 105
+          },
+          "source": "console.log(cast(TODOS).length, returned(TODOS)[0].title, isTodo(loose), titles(TODOS).join());"
+        },
+        {
+          "span": {
+            "line": 106,
+            "column": 1,
+            "end_line": 106
+          },
+          "source": "console.log(count(JSON.parse(TODOS)), load<Todo[]>(TODOS)[0].id);"
+        },
+        {
+          "span": {
+            "line": 107,
+            "column": 1,
+            "end_line": 107
+          },
+          "source": "console.log(store.byId[\"2\"].title, open(STORE), shape.kind, page.items.length, inline.a, words.join(), table.a.length);"
+        },
+        {
+          "span": {
+            "line": 108,
+            "column": 1,
+            "end_line": 108
+          },
+          "source": "console.log(JSON.stringify(shape), Object.keys(inline).length, wood.tree.value, wood.nest.length);"
+        },
+        {
+          "span": {
+            "line": 109,
+            "column": 1,
+            "end_line": 109
+          },
+          "source": "console.log(cart.items.length, order.cart.items.length, String(dated.at), pair.length);"
+        }
+      ]
+    }
+  ],
+  "unsupported": [],
+  "json_reads": [
+    {
+      "file": "main.ts",
+      "line": 61,
+      "ty": {
+        "kind": "array",
+        "element": {
+          "kind": "named",
+          "name": "Todo",
+          "file": "main.ts",
+          "args": []
+        }
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 65,
+      "ty": {
+        "kind": "array",
+        "element": {
+          "kind": "named",
+          "name": "Todo",
+          "file": "main.ts",
+          "args": []
+        }
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 68,
+      "ty": {
+        "kind": "named",
+        "name": "Todo",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 77,
+      "ty": {
+        "kind": "named",
+        "name": "Store",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 82,
+      "ty": {
+        "kind": "type_param",
+        "name": "T"
+      }
+    },
+    {
+      "file": "main.ts",
+      "line": 89,
+      "ty": {
+        "kind": "named",
+        "name": "Todo",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 92,
+      "ty": {
+        "kind": "named",
+        "name": "Store",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 93,
+      "ty": {
+        "kind": "named",
+        "name": "Shape",
+        "file": "main.ts",
+        "args": []
+      }
+    },
+    {
+      "file": "main.ts",
+      "line": 94,
+      "ty": {
+        "kind": "named",
+        "name": "Page",
+        "file": "main.ts",
+        "args": [
+          {
+            "kind": "named",
+            "name": "Todo",
+            "file": "main.ts",
+            "args": []
+          }
+        ]
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 95,
+      "ty": {
+        "kind": "object",
+        "fields": [
+          {
+            "name": "a",
+            "ty": {
+              "kind": "number"
+            },
+            "optional": false,
+            "readonly": false
+          },
+          {
+            "name": "b",
+            "ty": {
+              "kind": "named",
+              "name": "Level",
+              "file": "main.ts",
+              "args": []
+            },
+            "optional": true,
+            "readonly": false
+          }
+        ]
+      }
+    },
+    {
+      "file": "main.ts",
+      "line": 96,
+      "ty": {
+        "kind": "named",
+        "name": "Wood",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 99,
+      "ty": {
+        "kind": "named",
+        "name": "Cart",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 100,
+      "ty": {
+        "kind": "named",
+        "name": "Order",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 101,
+      "ty": {
+        "kind": "named",
+        "name": "Dated",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 106,
+      "ty": {
+        "kind": "array",
+        "element": {
+          "kind": "named",
+          "name": "Todo",
+          "file": "main.ts",
+          "args": []
+        }
+      },
+      "keys_unseen": true
+    }
+  ]
+}
