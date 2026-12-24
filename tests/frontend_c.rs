@@ -1805,6 +1805,48 @@ int main(void) { return again(0) + twice(0); }
     assert!(tree.contains("pub depth: f64"), "{tree}");
 }
 
+/// Issue #279: the reason names files, whose paths may be long, once for
+/// each field.
+#[test]
+fn a_long_path_is_cut_in_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, source: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    };
+    let deep = vec!["d".repeat(100); 4].join("/");
+    for part in ["a", "b"] {
+        write(
+            &format!("{deep}/{part}.c"),
+            "struct node { int one; };
+int own(struct node *n);
+",
+        );
+    }
+    write(
+        "main.c",
+        "struct node;
+struct pair { struct node *left, *right; };
+int main(void) { struct pair p = {0, 0}; return p.left == p.right; }
+",
+    );
+    let program = extract_c(dir.path(), None).unwrap();
+    let Some(Item::Interface(pair)) = module(&program, "main.c").items.first() else {
+        panic!("{program:#?}");
+    };
+    for field in &pair.fields {
+        let Type::CPointer { target, .. } = &field.ty else {
+            panic!("{field:?}");
+        };
+        let Type::Other { text } = target.as_ref() else {
+            panic!("{field:?}");
+        };
+        assert!(text.starts_with("struct node(정의가 ddd"), "{text}");
+        assert_eq!((text.len(), text.ends_with("...")), (303, true), "{text}");
+    }
+}
+
 /// Issue #235: two headers may each define a struct of one name; a file has
 /// the one of the header it reads, and imported both (`E0252`).
 #[test]

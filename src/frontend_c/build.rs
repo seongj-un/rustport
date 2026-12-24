@@ -100,7 +100,8 @@ const HEADERS_OUTSIDE_V1: &[(&str, &str)] = &[
 const EXCERPT_CHARS: usize = 120;
 
 /// Most bytes of a reason, which may have a text of the program in it (a
-/// `scanf` format, an `fopen` mode): the report has one for each call.
+/// `scanf` format, an `fopen` mode, the path of a file): the report has one
+/// for each call or field.
 const REASON_BYTES: usize = 300;
 
 /// A top-level declaration of a project file.
@@ -972,7 +973,8 @@ fn undecided(text: &str, places: &[&Place]) -> Type {
         text: if files.is_empty() {
             text.to_string()
         } else {
-            format!("{text}(정의가 {}{more}에 따로 있음)", files.join(", "))
+            let text = format!("{text}(정의가 {}{more}에 따로 있음)", files.join(", "));
+            cut(&text, REASON_BYTES)
         },
     }
 }
