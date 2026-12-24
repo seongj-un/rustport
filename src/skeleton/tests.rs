@@ -2629,6 +2629,42 @@ fn auto_counts_from_the_largest_value_so_far() {
     assert!(!past.contains("fn value("), "{past}");
 }
 
+/// Issue #201: only a call of `auto` counts on; what a function whose name
+/// ends like it gives is not known, and the enum has no `value()` then.
+#[test]
+fn only_a_call_of_auto_is_auto() {
+    let code = |source: &str| {
+        let item = serde_json::json!({"item": "enum", "name": "Level", "exported": true, "base": "Enum",
+            "members": [
+                {"name": "A", "value": 4, "source": "4"},
+                {"name": "B", "value": null, "source": source},
+            ],
+            "snippet": ir_snippet(1)});
+        let s = generate(&ir_program("python", "a.py", vec![item]), "demo");
+        s.modules[0].header.clone()
+    };
+    for source in ["auto()", "enum.auto()", "e.auto()"] {
+        let code = code(source);
+        assert!(
+            code.contains("            Level::B => 5,\n"),
+            "{source}: {code}"
+        );
+    }
+    for source in [
+        "next_auto()",
+        "enum.next_auto()",
+        "1 + auto()",
+        "-enum.auto()",
+        "Auto()",
+        ".auto()",
+        "auto",
+    ] {
+        let code = code(source);
+        assert!(code.contains("pub enum Level {"), "{source}: {code}");
+        assert!(!code.contains("fn value("), "{source}: {code}");
+    }
+}
+
 /// Review of PR #122, the failure issue #91 names (the process aborted
 /// with a stack overflow instead of stopping with a reason): an unnamed
 /// type that holds itself. `children: (TreeNode & { index: number })[]`
@@ -5090,6 +5126,38 @@ fn a_constant_next_to_an_alias_of_itself_has_a_name_of_its_own() {
         "pub const K: f64 = 5.0;",
     ] {
         assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// Issue #244: two fields of one Rust name (`x_` and `x`) are numbered in
+/// the order each variant lists them, so `x` is not the same field in both.
+/// The accessor `x` gave `.x_` of one variant and `.x` of the other; there
+/// is none now, and a field both have under one name keeps its own.
+#[test]
+fn a_union_accessor_reads_one_field_of_the_program() {
+    let variant = |tag: &str, first: &str, second: &str| {
+        ir_object(vec![
+            ir_field("k", ir_literal(tag)),
+            ir_field(first, ir_kind("number")),
+            ir_field(second, ir_kind("number")),
+            ir_field("size", ir_kind("number")),
+        ])
+    };
+    let union = ir_union(vec![variant("a", "x_", "x"), variant("b", "x", "x_")]);
+    let items = vec![ir_alias("Pair", 1, union)];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let code = s.render_alone().files["src/a.rs"].clone();
+    for expected in [
+        "    A {\n        #[serde(rename = \"x_\")]\n        x: f64,\n        #[serde(rename = \"x\")]\n        x2: f64,\n        size: f64,\n    },\n",
+        "    B {\n        x: f64,\n        #[serde(rename = \"x_\")]\n        x2: f64,\n        size: f64,\n    },\n",
+        "    pub fn size(&self) -> f64 {\n        match self {\n            Pair::A { size, .. }\n            | Pair::B { size, .. } => size.clone(),\n",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    for gone in ["pub fn x(", "pub fn x2("] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
     }
     let (passed, report) = cargo_check(&s);
     assert!(passed, "{report}");
