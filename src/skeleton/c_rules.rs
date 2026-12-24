@@ -146,6 +146,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         mode_caps: super::ModeCaps::default(),
         mode_caps_widened: Vec::new(),
         json_reads: Default::default(),
+        model_types: Vec::new(),
         classes: Default::default(),
         recursion_limit: String::new(),
     }
@@ -771,6 +772,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
@@ -797,6 +799,7 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body: None,
             regex_helper: false,
+            hints: Vec::new(),
         }
     }
 
