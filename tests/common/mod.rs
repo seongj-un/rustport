@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod go;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
