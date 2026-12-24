@@ -667,6 +667,13 @@ fn a_function_passed_by_name_throws_where_it_is_passed() {
             "const pick = (x: string) => x.length; return xs.map(pick);",
         ),
         ("class", false, "const made = [Box]; return [made.length];"),
+        ("bound_to_its_name", false, "return [new Bound().n];"),
+        ("bound_to_another", true, "return [new Other().n];"),
+        (
+            "bound_and_called",
+            true,
+            "const b = new Bound(); return [b.read(xs[0])];",
+        ),
     ];
     let head = r#"import * as util from "./util.ts";
 type Read = (x: string) => number;
@@ -680,6 +687,17 @@ function each(xs: string[], f: Read): number[] { return xs.map(f); }
 function passes(xs: string[]): number[] { return xs.map(pick); }
 class Box {
   static parse(x: string): number { return pick(x); }
+  read(x: string): number { return pick(x); }
+}
+class Bound {
+  n = 1;
+  constructor() { this.read = this.read.bind(this); }
+  read(x: string): number { return pick(x); }
+}
+class Other {
+  n = 1;
+  run: Read;
+  constructor() { this.run = this.read.bind(this); }
   read(x: string): number { return pick(x); }
 }
 "#;
