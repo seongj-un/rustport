@@ -41,6 +41,9 @@
 - `interface`: `fields`(상속한 속성 포함, 선언 순서). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`.
 - `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`.
   - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다.
+  - TypeScript에서 자기 객체를 돌려주는 메서드는 `returns_this`가 참입니다(issue #156): 반환 타입이 `this`이거나, 돌려주는 값이 모두 `this`(또는 `undefined`, `null`)입니다. 받은 쪽이 그 객체를 바꿀 수 있으므로 `mutates_this`도 참입니다.
+  - TypeScript의 접근자는 메서드이고 `accessor`가 `get`이나 `set`입니다(issue #156). 속성을 읽으면 getter를, 대입하면 setter를, `b.size += 1`이면 둘 다 부른 것으로 보아 `throws`와 `mutates_this`가 호출처럼 퍼집니다.
+  - TypeScript의 정적 필드는 `fields`가 아니라 클래스 바로 뒤의 `const` 항목 `Shop.count`입니다(비공개면 `Shop.#count`). 함수를 담고 다시 대입하지 않는 정적 필드는 `function` 항목입니다.
 - `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
   - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈).

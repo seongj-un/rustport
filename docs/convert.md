@@ -112,7 +112,13 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 선언하지 못한 타입의 이유는 거쳐 온 단계를 앞에 붙여 적습니다: "필드 f: 필드 v: bigint", 별칭을 거치면 "타입 A0: 타입 A1: bigint". 단계 이름과 그 뒤의 이유가 합쳐 2,000바이트를 넘으면 가운데를 빼고 단계 이름(100자까지), `...`, 이유의 마지막 500바이트만 적어서, 못 옮긴 타입이 끝에 남습니다(`the_reason_of_a_short_way_names_every_step`, `the_reason_of_a_long_way_leaves_out_its_middle`). 남긴 500바이트는 단계의 가운데에서 시작할 수 있습니다("필드 f: ...  f: 필드 f: 필드 v: bigint"). 이유의 끝이 되는 원인은 500바이트 안에 들어가게 씁니다: 못 옮긴 유니언의 멤버는 300바이트까지 앞에서부터 적고 나머지는 "외 226개"처럼 개수로 적으며, 모르는 타입의 원문도 300바이트까지만 적습니다(issue #151, `a_long_reason_keeps_its_cause`. 전에는 멤버가 많은 유니언의 이유에서 "유니언 타입"이 잘려 나갔습니다). 전에는 이유가 사슬 길이만큼 길어지고 선언마다 자기 이유를 가져서 합이 길이의 제곱이었습니다: 끝이 `bigint`인 `interface E<i> { f: E<i+1>[] }` 8000개에 `suggest`가 637 MiB를 썼고(지금 217 MiB, 16000개는 252 MiB), `convert --skeleton-only`는 2000개에서 알림을 20 MB 출력했습니다(지금 2.5 MB, 4000개는 5.0 MB).
 - 매개변수는 `Copy`가 아닌 값을 빌립니다(`&str`, `&[T]`, `&T`). 함수 안에서 바꾸는 매개변수는 `&mut`입니다. 선택 매개변수와 기본값이 있는 매개변수는 `Option`입니다.
 - 던질 수 있는 함수(본문에 `throw`가 있거나, 던질 수 있는 함수를 부르는 함수)는 `Result<T, Exception>`을 돌려줍니다.
-- 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로).
+- 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로). TypeScript에서 `this`를 돌려주는 메서드는 이어 부를 수 있도록 언제나 `&mut self`를 받고 `&mut T`를 돌려줍니다(`add(n: number): this`는 `pub fn add(&mut self, n: f64) -> &mut Acc`, 던질 수 있으면 `Result<&mut Acc, Exception>`). `this`가 아닌 객체도 돌려줄 수 있으면(`return ok ? this : other`) 값을 돌려줍니다.
+- TypeScript의 접근자와 정적 필드(issue #156):
+  - `get size()`는 `pub fn size(&self) -> f64`, `set size(v)`는 `pub fn set_size(&mut self, v: f64)`처럼 메서드입니다. 접근자가 `this`를 바꾸지 않으면 `&self`입니다. 읽기만 해도 값을 바꾸는 getter는 `&mut self`이고, 그 속성을 읽는 함수의 매개변수도 `&mut`가 됩니다. `setSize` 메서드가 이미 있으면 setter가 `set_size2`가 되고 `notes`에 적습니다.
+  - 접근자는 struct의 필드가 아니라서 `JSON.stringify`에 나오지 않습니다(JavaScript와 같음).
+  - 정적 필드는 모듈의 상수나 상태입니다: `Id.PREFIX`는 `pub const ID_PREFIX`, `Id.next`는 함수 `id_next()`와 스레드 로컬 `ID_NEXT_STATE`. 나머지는 아래의 모듈 상수와 같습니다(프로그램이 바꾸면 상태, 그 자리에서 계산할 값이면 셀). 함수를 담은 정적 필드는 함수 `id_label(..)`입니다. 클래스를 가져오는 모듈은 `private`이 아닌 정적 필드도 함께 가져옵니다.
+  - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
+- 생성자가 없는 오류 클래스의 `name`은 필드로 적은 값입니다(`name = "NotFound"`). 상속한 프로젝트 클래스가 적었으면 그 값이고, 아무도 적지 않았으면 `"Error"`입니다.
 
 ### 규칙이 옮기지 못하는 것
 
