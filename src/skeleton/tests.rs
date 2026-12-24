@@ -1168,7 +1168,7 @@ mod tagged_json {
 #[test]
 fn unions_told_apart_by_a_boolean_or_a_number_write_the_json_of_the_original() {
     use runtime_js_tests::json_stringify;
-    use tagged_json::{Lookup, Reply, Result2};
+    use tagged_json::{Found, Lookup, Missing, Reply, Result2};
     let items = unions_told_apart_by_a_boolean_or_a_number();
     let s = generate(&ir_program("typescript", "a.ts", items), "demo");
     let expected = include_str!("tagged_json/expected.rs");
@@ -1220,6 +1220,16 @@ fn unions_told_apart_by_a_boolean_or_a_number_write_the_json_of_the_original() {
         json_stringify(&lookups, 0),
         r#"[{"object":"o","found":true,"s":"n"},{"object":"o","found":true},{"found":false}]"#
     );
+    assert_eq!(lookups.each_ref().map(Lookup::found), [true, true, false]);
+    // The interfaces themselves stay structs, with the JSON of their variant.
+    let alone = Found {
+        object: text("o"),
+        found: true,
+        s: None,
+    };
+    assert_eq!(json_stringify(&alone, 0), json_stringify(&lookups[1], 0));
+    let missing = Missing { found: false };
+    assert_eq!(json_stringify(&missing, 0), json_stringify(&lookups[2], 0));
 }
 
 /// Which field tells a union apart: a string still comes first, wherever
