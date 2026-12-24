@@ -126,7 +126,8 @@ pub fn compare_partial(
         let hooked = |dir: &Path, linked: Option<&Path>| {
             let argv = sample::expand(&sample.run, dir, None);
             tsp::node_argv(&argv, &[tsp::hooks_flag("run", &record)]).map(|full| {
-                let jail = commands::original_jail(isolation, &full, dir, linked, Some(&hooks_dir));
+                let jail = commands::original_jail(isolation, &full, dir, linked, Some(&hooks_dir))
+                    .script(commands::run_script(&sample.run, dir));
                 (full, jail)
             })
         };

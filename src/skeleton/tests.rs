@@ -93,6 +93,25 @@ fn skeleton() -> Skeleton {
     generate(&Program::from_json(PROGRAM).unwrap(), "demo")
 }
 
+/// `process.argv[1]` ends with the entry file's name (issue #190): the
+/// runtime says `main.ts` by itself, another name is set before any module
+/// runs.
+#[test]
+fn typescript_main_names_an_entry_file_that_is_not_main_ts() {
+    let main = |entry: Option<&str>| {
+        let mut program = Program::from_json(PROGRAM).unwrap();
+        program.entry = entry.map(str::to_string);
+        generate(&program, "demo").main_rs()
+    };
+    let plain = main(None);
+    assert!(!plain.contains("set_script"), "{plain}");
+    assert_eq!(main(Some("main.ts")), plain);
+    assert_eq!(main(Some("app/main.ts")), plain);
+    let named = main(Some("bin/todo.ts"));
+    let at = |text: &str| named.find(text).unwrap_or_else(|| panic!("{named}"));
+    assert!(at("    js::set_script(\"todo.ts\");\n") < at("main_ts::module_init();"));
+}
+
 /// The fixture above, written out with `todo!()` bodies, must compile:
 /// comparing text alone let a skeleton that hid Rust's `Result` pass.
 #[test]
