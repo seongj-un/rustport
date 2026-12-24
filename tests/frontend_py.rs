@@ -6597,6 +6597,353 @@ fn an_assignment_through_an_unknown_type_is_noted_and_not_refused() {
     assert!(notes[0].ends_with(": main.py:13 self"), "{notes:?}");
 }
 
+/// Local variables with what a method or a function took out of an object
+/// that changes. A text, a list of its own and a value no one changes any
+/// more are not the object; `rows = self.rows` is the same list, and a copied
+/// list still has the same objects in it.
+const TAKEN_OUT: &str = r#"from __future__ import annotations
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+
+class Color(Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class User:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class Tag:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class Named(Protocol):
+    def label(self) -> str: ...
+
+
+class Counter:
+    def __init__(self) -> None:
+        self.n = 0
+
+    def label(self) -> str:
+        self.n += 1
+        return str(self.n)
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.name = "a"
+        self.count = 0
+        self.color = Color.RED
+        self.home = Path("a")
+        self.rows: list[str] = ["r"]
+        self.grid: list[list[str]] = [["r"]]
+        self.fixed: list[str] = ["f"]
+        self.more: list[str] = ["m"]
+        self.last: list[str] = ["l"]
+        self.table: dict[str, int] = {"k": 1}
+        self.loose: dict[str, Any] = {"k": [1]}
+        self.users: dict[str, User] = {"u": User("u")}
+        self.tags: list[Tag] = [Tag("t")]
+        self.named: Named = Counter()
+        self.kept: list[Callable[[], object]] = []
+
+    def bump(self) -> None:
+        self.name += "b"
+        self.count += 1
+        self.color = Color.BLUE
+        self.home = Path("b")
+        self.rows.append("s")
+        self.more += ["n"]
+        self.last = []
+        self.grid[0].append("s")
+        self.table["k"] = 9
+        self.loose["k"].append(2)
+        self.users["u"].name = "v"
+        self.tags.append(Tag("s"))
+        self.named.label()
+
+    def own_values(self) -> None:
+        name, count = self.name, self.count
+        color = self.color
+        home = self.home
+        first = self.rows[0]
+        k = self.table.get("k", 0)
+        tag = self.tags[0]
+        fixed = self.fixed
+        last = self.last
+        self.kept.append(lambda: (name, count, color.value, str(home), first, k, tag.text, len(fixed), len(last)))
+
+    def own_lists(self) -> None:
+        rows = list(self.rows)
+        part = self.rows[1:]
+        table = dict(self.table)
+        both = self.rows.copy() or []
+        last = self.grid.pop()
+        tags = sorted(self.tags, key=lambda t: t.text)
+        self.kept.append(lambda: (len(rows), len(part), table["k"], len(both), len(last), len(tags)))
+        self.grid.append(["r"])
+
+    def of_no_known_type(self) -> None:
+        loose = self.loose.get("k")
+        self.kept.append(lambda: str(loose))  # noted
+
+    def same_list(self) -> None:
+        rows = self.rows
+        self.kept.append(lambda: len(rows))  # refused
+
+    def added_to(self) -> None:
+        more = self.more
+        self.kept.append(lambda: len(more))  # refused
+
+    def maybe_same_list(self) -> None:
+        rows = self.rows if self.count else []
+        self.kept.append(lambda: len(rows))  # refused
+
+    def view(self) -> None:
+        values = self.table.values()
+        self.kept.append(lambda: sum(values))  # refused
+
+    def inner_list(self) -> None:
+        grid = list(self.grid)
+        self.kept.append(lambda: len(grid[0]))  # refused
+
+    def object_of_a_table(self) -> None:
+        user = self.users["u"]
+        self.kept.append(lambda: user.name)  # refused
+
+    def object_by_get(self) -> None:
+        user = self.users.get("u")
+        self.kept.append(lambda: user.name if user else "")  # refused
+
+    def objects_of_a_copy(self) -> None:
+        users = list(self.users.values())
+        self.kept.append(lambda: users[0].name)  # refused
+
+    def behind_a_protocol(self) -> None:
+        named = self.named
+        self.kept.append(lambda: named.label())  # refused
+
+    def itself(self) -> None:
+        me = self
+        self.kept.append(lambda: me.count)  # refused
+
+
+kept: list[Callable[[str], str]] = []
+
+
+def command(name: str, **options: Any) -> Callable[[str], str]:
+    loud = options.pop("loud", False)
+    return lambda x: f"{name} {x} {loud} {len(options)}"
+
+
+def first_word(words: list[str]) -> Callable[[str], str]:
+    first = words.pop(0)
+    mine = list(words)
+    return lambda x: x + first + str(len(mine))
+
+
+def before(options: dict[str, str]) -> Callable[[str], str]:
+    options["k"] = "v"
+    shared = options
+    return lambda x: x + shared["k"]
+
+
+def after(options: dict[str, list[str]]) -> None:
+    row = options["k"]
+    kept.append(lambda x: x + str(len(row)))  # refused
+    options["k"].append("late")
+
+
+def after_get(options: dict[str, list[str]]) -> None:
+    row = options.get("k") or []
+    kept.append(lambda x: x + str(len(row)))  # refused
+    options["k"].append("late")
+
+
+def named_self(self: dict[str, list[str]]) -> None:
+    row = self["k"]
+    kept.append(lambda x: x + str(len(row)))  # refused
+    self["k"].append("late")
+
+
+def named_self_before(self: dict[str, list[str]]) -> None:
+    self["k"].append("early")
+    row = self["k"]
+    kept.append(lambda x: x + str(len(row)))
+
+
+shop = Shop()
+for add in (shop.own_values, shop.own_lists, shop.of_no_known_type, shop.same_list, shop.added_to, shop.maybe_same_list, shop.view, shop.inner_list,
+            shop.object_of_a_table, shop.object_by_get, shop.objects_of_a_copy, shop.behind_a_protocol, shop.itself):
+    add()
+kept.append(command("a", loud=True, size=1))
+kept.append(first_word(["b", "c"]))
+kept.append(before({}))
+after({"k": ["a"]})
+after_get({"k": ["a"]})
+named_self({"k": ["a"]})
+named_self_before({"k": ["a"]})
+old = [f() for f in shop.kept]
+shop.bump()
+new = [f() for f in shop.kept]
+print(new)
+print([a == b for a, b in zip(old, new)])
+print([f("x") for f in kept])
+"#;
+
+#[test]
+fn a_kept_function_over_a_value_taken_out_of_an_object_is_refused_where_that_changes() {
+    let (found, expected) = refused_lines(TAKEN_OUT);
+    assert_eq!(expected.len(), 13);
+    assert_eq!(found, expected);
+    // What `get` gives has no type here, so it is only said.
+    let line = 1 + TAKEN_OUT
+        .lines()
+        .position(|l| l.contains("# noted"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), TAKEN_OUT).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let noted = format!(": main.py:{line} loose, ");
+    assert!(
+        program
+            .notes
+            .iter()
+            .any(|n| n.starts_with("담아 두는 콜백은") && n.contains(&noted)),
+        "{:?}",
+        program.notes
+    );
+}
+
+/// Results that are used at once, but not before something else runs: a loop
+/// over `map` calls the function between two rounds, the caller of a
+/// generator goes on between two values, and the arguments of a call are
+/// made before it.
+const USED_LATER: &str = r#"from __future__ import annotations
+from itertools import groupby
+from typing import Callable, Iterator
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.n = 0
+
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+
+    def loop(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"  # refused
+
+    def listed(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"  # refused
+
+    def kind(self) -> Callable[[str], int]:
+        return lambda r: len(r) + self.n  # refused
+
+    def outside(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"  # refused
+
+    def held(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"  # refused
+
+    def passed_on(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"  # refused
+
+    def walked(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"  # refused
+
+    def beside(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"  # refused
+
+    def quiet_loop(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"
+
+    def each_time(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"
+
+    def all_at_once(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"
+
+    def quiet_argument(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"
+
+    def print_loop(self, rows: list[str]) -> None:
+        for line in map(self.loop(), rows):
+            print(line)
+            self.bump()
+
+    def print_listed(self, rows: list[str]) -> None:
+        print([f"{line} {self.bump()}" for line in map(self.listed(), rows)])
+
+    def print_groups(self, rows: list[str]) -> None:
+        for key, group in groupby(rows, key=self.kind()):
+            print(key, list(group))
+            self.bump()
+
+    def lines(self, rows: list[str]) -> Iterator[str]:
+        show = self.held()
+        for r in rows:
+            yield show(r)
+
+    def lines_from(self, rows: list[str]) -> Iterator[str]:
+        yield from map(self.passed_on(), rows)
+
+    def lines_of(self, rows: list[str]) -> Iterator[str]:
+        for line in map(self.walked(), rows):
+            yield line
+
+    def print_beside(self) -> None:
+        print(self.beside()(str(self.bump())))
+
+    def print_quiet(self, rows: list[str]) -> None:
+        for line in map(self.quiet_loop(), rows):
+            print(line)
+
+    def lines_each(self, rows: list[str]) -> Iterator[str]:
+        yield ",".join(map(self.all_at_once(), rows))
+        for r in rows:
+            yield self.each_time()(r)
+
+    def print_argument(self) -> None:
+        self.bump()
+        print(self.quiet_argument()(str(len("x"))))
+
+
+def main(shop: Shop, rows: list[str]) -> None:
+    for line in map(shop.outside(), rows):
+        print(line)
+        shop.bump()
+
+
+shop = Shop()
+words = ["milk", "tea"]
+shop.print_loop(words)
+shop.print_listed(words)
+shop.print_groups(words)
+main(shop, words)
+for lines in (shop.lines, shop.lines_from, shop.lines_of, shop.lines_each):
+    for text in lines(words):
+        print(text)
+        shop.bump()
+shop.print_beside()
+shop.print_quiet(words)
+shop.print_argument()
+"#;
+
+#[test]
+fn a_function_used_between_changes_of_its_object_is_kept() {
+    let (found, expected) = refused_lines(USED_LATER);
+    assert_eq!(expected.len(), 8);
+    assert_eq!(found, expected);
+}
+
 /// A parameter bound to a part of itself is that parameter: what the program
 /// changes elsewhere (`make().size = 1`) is not a change of it.
 const PART_OF_ITSELF: &str = r#"from __future__ import annotations

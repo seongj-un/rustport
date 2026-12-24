@@ -2107,6 +2107,59 @@ fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
     assert_eq!(found, expected);
 }
 
+/// Results that are used at once, but not before something else runs: the
+/// caller of a generator goes on between two values, the arguments of a call
+/// are made before it, and `const { named } = shop` takes the method out.
+const USED_LATER: &str = r#"class Shop {
+  n = 0;
+  bump(): number { return ++this.n; }
+  held(): (r: string) => string { return (r) => `${this.n}:${r}`; } // refused
+  beside(): (r: string) => string { return (r) => `${this.n}:${r}`; } // refused
+  named(): () => string { return () => String(this.n); } // refused
+  eachTime(): (r: string) => string { return (r) => `${this.n}:${r}`; }
+  allAtOnce(): (r: string) => string { return (r) => `${this.n}:${r}`; }
+  quiet(): (r: string) => string { return (r) => `${this.n}:${r}`; }
+  *lines(rows: string[]): Generator<string> {
+    const show = this.held();
+    for (const r of rows) yield show(r);
+  }
+  *linesEach(rows: string[]): Generator<string> {
+    yield rows.map(this.allAtOnce()).join();
+    for (const r of rows) yield this.eachTime()(r);
+  }
+  printBeside(): void { console.log(this.beside()(String(this.bump()))); }
+  printQuiet(): void {
+    this.bump();
+    console.log(this.quiet()(String([1].length)));
+  }
+  total(): string { return this.named()(); }
+}
+const kept: (() => string)[] = [];
+function keep(shop: Shop): void {
+  const { named } = shop;
+  kept.push(named.call(shop));
+}
+const shop = new Shop();
+for (const lines of [shop.lines(["a", "b"]), shop.linesEach(["a", "b"])]) {
+  for (const line of lines) {
+    console.log(line);
+    shop.bump();
+  }
+}
+shop.printBeside();
+shop.printQuiet();
+keep(shop);
+shop.bump();
+console.log(kept[0](), shop.total());
+"#;
+
+#[test]
+fn a_function_used_between_changes_of_its_object_is_kept() {
+    let (found, expected) = refused_lines(USED_LATER);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(found, expected);
+}
+
 /// Functions a method gives back: used at once by every caller, or held
 /// while the object changes.
 const GIVEN_BACK: &str = r#"class Shop {

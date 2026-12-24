@@ -420,9 +420,14 @@ export function functionValues({
     }
     return namesWritten;
   }
-  /** `columns` in `const columns = this.columns()`. */
+  /** `columns` in `const columns = this.columns()`, but not in `const {
+   * columns } = this`, which reads the method. */
   const isOtherVariable = (place, name) => {
     const decl = ts.isIdentifier(place) ? checker.getSymbolAtLocation(place)?.valueDeclaration : undefined;
+    if (decl === place.parent && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && decl.propertyName === undefined) {
+      const read = checker.getPropertyOfType(checker.getTypeAtLocation(decl.parent), place.text)?.valueDeclaration;
+      return read === undefined || !(read === name.parent || ts.isMethodDeclaration(read) || ts.isMethodSignature(read));
+    }
     return decl !== undefined && decl !== name.parent && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl));
   };
   const isImport = (node) => (ts.isImportSpecifier(node.parent) || ts.isExportSpecifier(node.parent)) && node.parent.propertyName === undefined;
@@ -459,7 +464,9 @@ export function functionValues({
       const op = p.operatorToken.kind;
       if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken || ((op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.CommaToken) && p.right === e)) return isDone(p, call);
     }
-    if (onlyRead(e, p)) return true;
+    if (onlyRead(e, p)) {
+      return e !== wrapped(call) || !isDisturbed(call, p) || staysAsItIs(call, ts.findAncestor(call, (at) => units.has(at)));
+    }
     if (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) {
       const read = wrapped(p);
       const asked = ts.isCallExpression(read.parent) && read.parent.expression === read;
@@ -483,15 +490,26 @@ export function functionValues({
     }
     return false;
   }
+  /** Whether a call next to `call` in `around` may change something before
+   * its result is used: `this.show()(this.bump())`. */
+  function isDisturbed(call, around) {
+    const changing = (node) => {
+      if (ts.isFunctionLike(node)) return false;
+      const unit = ts.isCallExpression(node) && node !== call ? units.get(resolvedDeclaration(node)) : undefined;
+      return unit?.method?.mutates_this || unit?.fn.params.some((param) => param.mutated) || (ts.forEachChild(node, changing) ?? false);
+    };
+    return ts.isCallExpression(around) && around.arguments.some(changing);
+  }
   const namesOfPattern = (name) => (ts.isIdentifier(name) ? [name]
     : name.elements.flatMap((part) => (ts.isOmittedExpression(part) ? [] : namesOfPattern(part.name))));
 
-  /** The same for a variable that holds it. */
+  /** The same for a variable that holds it. The caller of a generator goes
+   * on between two values. */
   function isDoneWith(name, call) {
     const symbol = checker.getSymbolAtLocation(name);
     const home = ts.findAncestor(name, ts.isFunctionLike);
     const unit = ts.findAncestor(name, (at) => units.has(at));
-    if (unit === undefined || !staysAsItIs(call, unit)) return false;
+    if (unit === undefined || unit.asteriskToken !== undefined || !staysAsItIs(call, unit)) return false;
     return (namesAt(name)?.get(symbol) ?? []).every((place) => {
       // `rows.map((row) => columns.price(row))`: the arrow holds it, too.
       for (let at = ts.findAncestor(place, ts.isFunctionLike); at !== home; at = ts.findAncestor(at.parent, ts.isFunctionLike)) {
@@ -913,8 +931,11 @@ export function functionValues({
         const own = origin?.kind === ts.SyntaxKind.ThisKeyword;
         const cls = own ? classOf(origin) : undefined;
         // Without a class, `this` is an object like any other of its type.
+        const type = checker.getTypeAtLocation(argument);
+        const untyped = own && cls === undefined && (type.flags & ts.TypeFlags.Any) !== 0;
+        if (untyped) note(node, excerptOf(argument));
         const stale = cls === undefined
-          ? (own ? changes().types.has(checker.typeToString(checker.getTypeAtLocation(argument)))
+          ? (own ? !untyped && changes().types.has(checker.typeToString(type))
             : changesAfter(origin, node, caller?.fn.params[place]?.mutated === true))
           : bare(argument) === origin ? objectsChange(cls)
             : changes().whole.has(cls) || membersOf(argument).some((member) => changes().members.has(member));
