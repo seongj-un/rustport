@@ -1689,6 +1689,81 @@ fn modules_named_like_a_runtime_take_another_name() {
     }
 }
 
+/// Issue #213: a module's name is ASCII whatever the file or folder is
+/// called (rustc's E0754), no two files share one, and the head of the
+/// module says which file it was.
+#[test]
+fn modules_of_files_with_korean_names_are_ascii_and_apart() {
+    let paths = [
+        "main",
+        "도구/계산",
+        "도구/출력",
+        "도구/main",
+        "세금 v2",
+        "v2",
+    ];
+    for (lang, frontend, ext, want) in [
+        (
+            "typescript",
+            "typescript 6.0.3",
+            "ts",
+            "main_ts module module2 main_ts2 v2 v22",
+        ),
+        (
+            "python",
+            "python 3.12.3",
+            "py",
+            "main_py module module2 main_py2 v2 v22",
+        ),
+        (
+            "c",
+            "clang 18.1.3, c2rust 0.22.1",
+            "c",
+            "main_c module module2 main_c2 v2 v22",
+        ),
+        (
+            "go",
+            "go 1.27.5",
+            "go",
+            "main_go module module2 main_go2 v2 v22",
+        ),
+    ] {
+        let modules: Vec<serde_json::Value> = paths
+            .iter()
+            .map(|path| {
+                let mut m = serde_json::json!({
+                    "file": format!("{path}.{ext}"), "imports": [], "statements": [], "items": []
+                });
+                // A Go module is a package, named after the last folder.
+                if lang == "go" {
+                    m["file"] = format!("{path}/a.go").into();
+                    m["package"] =
+                        serde_json::json!({"dir": path, "name": "a", "path": format!("demo/{path}")});
+                }
+                m
+            })
+            .collect();
+        let program = serde_json::json!({
+            "schema_version": 2, "lang": lang, "frontend": frontend,
+            "modules": modules, "unsupported": []
+        });
+        let s = generate(&Program::from_json(&program.to_string()).unwrap(), "demo");
+        let of = |path: &str| {
+            let source = match lang {
+                "go" => format!("`demo/{path}`"),
+                _ => format!("`{path}.{ext}`"),
+            };
+            let module = s.modules.iter().find(|m| m.header.contains(&source));
+            module
+                .unwrap_or_else(|| panic!("no {source}"))
+                .name
+                .as_str()
+        };
+        let names: Vec<&str> = paths.iter().map(|path| of(path)).collect();
+        assert_eq!(names.join(" "), want, "{lang}");
+    }
+}
+
 /// The invariant check finds each form it lists in a function without the
 /// `rt_` name, a private `rt_` function, and an `rt_` call from a function
 /// without the name (public or private).

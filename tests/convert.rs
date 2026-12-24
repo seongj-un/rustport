@@ -1586,6 +1586,115 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     }
 }
 
+/// Issue #213: `도구/계산.py` was the module `도구_계산_py`, which rustc
+/// refuses (E0754). The skeletons build, and the head of each module keeps
+/// the name of its file. Go takes no import path with such letters, so its
+/// files are those of one package. Needs clang and Go.
+#[test]
+fn skeletons_of_files_with_korean_names_pass_cargo_check() {
+    type Pairs = &'static [(&'static str, &'static str)];
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let projects: [(&str, Pairs, Pairs); 4] = [
+        (
+            "python",
+            &[
+                (
+                    "main.py",
+                    "from 도구.계산 import 합계\nfrom 도구.출력 import 보이기\n\n\ndef main() -> None:\n    보이기(합계([1, 2]))\n\n\nif __name__ == \"__main__\":\n    main()\n",
+                ),
+                (
+                    "도구/계산.py",
+                    "세율 = 10\n\n\ndef 합계(값: list[int]) -> int:\n    return len(값) * 세율\n",
+                ),
+                (
+                    "도구/출력.py",
+                    "def 보이기(금액: int) -> None:\n    print(금액)\n",
+                ),
+            ],
+            &[("module", "도구/계산.py"), ("module2", "도구/출력.py")],
+        ),
+        (
+            "ts",
+            &[
+                (
+                    "main.ts",
+                    "import { total } from \"./도구/계산.ts\";\nimport * as out from \"./도구/출력 1.ts\";\n\nout.show(total([1, 2]));\n",
+                ),
+                (
+                    "도구/계산.ts",
+                    "export function total(values: number[]): number {\n  return values.length;\n}\n",
+                ),
+                (
+                    "도구/출력 1.ts",
+                    "export function show(value: number): void {\n  console.log(value);\n}\n",
+                ),
+            ],
+            &[("module", "도구/계산.ts"), ("n1", "도구/출력 1.ts")],
+        ),
+        (
+            "c",
+            &[
+                (
+                    "main.c",
+                    "#include <stdio.h>\n#include \"도구/계산.h\"\n\nint main(void) {\n  printf(\"%d\\n\", total(2));\n  return 0;\n}\n",
+                ),
+                ("도구/계산.h", "int total(int value);\n"),
+                (
+                    "도구/계산.c",
+                    "#include \"계산.h\"\n\nint total(int value) { return value + 1; }\n",
+                ),
+            ],
+            &[("module", "도구/계산.c")],
+        ),
+        (
+            "go",
+            &[
+                ("go.mod", "module example.com/korean\n\ngo 1.22\n"),
+                (
+                    "main.go",
+                    "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(total(2))\n}\n",
+                ),
+                (
+                    "계산.go",
+                    "package main\n\nfunc total(value int) int {\n\treturn value + 1\n}\n",
+                ),
+            ],
+            &[("main_go", "main.go, 계산.go")],
+        ),
+    ];
+    for (lang, files, modules) in projects {
+        let project = dir.path().join(lang);
+        for (file, text) in files {
+            let path = project.join("src").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let out = dir.path().join(format!("{lang}-rs"));
+        let run = rustport()
+            .arg("convert")
+            .arg(&project)
+            .args(["--lang", lang, "--skeleton-only", "--out"])
+            .arg(&out)
+            .arg("--target-dir")
+            .arg(shared_target("skeletons"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{lang}:\n{}{}",
+            stdout_text(&run),
+            stderr_text(&run)
+        );
+        for (module, source) in modules {
+            let code = fs::read_to_string(out.join(format!("src/{module}.rs"))).unwrap();
+            let head = code.lines().next().unwrap();
+            assert!(head.contains(source), "{lang}: {head}");
+        }
+    }
+}
+
 /// Issue #136, through the frontend: a discriminant with a newline wrote a
 /// constant into the `impl` of its union, a field with one wrote a `참고`
 /// line of its own, and the source line of a call outside v1 was shown

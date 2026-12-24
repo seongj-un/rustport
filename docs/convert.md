@@ -37,7 +37,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ### 모듈과 이름
 
-- `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
+- `a/b.ts`는 `src/a_b.rs`가 됩니다. rustc는 ASCII가 아닌 이름의 모듈 파일을 읽지 않으므로(E0754, issue #213), 네 언어 모두 파일과 폴더 이름에서 ASCII가 아닌 글자는 뺍니다(`2024년/결산_v2.ts`는 `n2024_v2`). 남는 글자가 없으면 `module`이고, 이름이 겹치면 번호를 붙입니다(`도구/계산.ts`는 `module`, `도구/출력.ts`는 `module2`). 원래 이름은 모듈의 첫 줄(`Converted from ...`)에 그대로 있습니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
 - 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import, 매개변수, 필드 이름 `process`도 `process_`가 됩니다. 필드는 `#[serde(rename = "process")]`로 JSON 이름을 지킵니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
   - `include`, `include_str`, `include_bytes`, `macro_rules`, `unsafe`, `extern`, `macro`도 같은 자리에서 `_`가 붙습니다(`include_`, issue #169). 응답 검사와 크레이트 검사는 이 낱말을 매크로나 예약어로 보고 어디에 있든 거절하며, `r#unsafe`도 같게 읽습니다. 검사는 그대로 두고 규칙이 이름을 바꿉니다. 이런 이름의 모듈은 `include_ts`, `include_py`처럼 언어가 붙습니다. 네 언어에 모두 적용됩니다.
   - 지역 변수의 이름은 모델이 정합니다. 함수의 원문에 이런 이름이 있으면 그 함수의 요청에 `include_`로 쓰라는 문장이 하나 붙고, 없으면 요청은 전과 같습니다(C의 `#include`와 `extern`은 세지 않습니다).
