@@ -24,6 +24,9 @@ type Program struct {
 	Unsupported   []Unsupported `json:"unsupported"`
 	Notes         []string      `json:"notes,omitempty"`
 	Entry         *string       `json:"entry,omitempty"`
+	// LibraryCalls are the program's calls of the standard functions whose
+	// runtime the prompts describe only to a program that calls them.
+	LibraryCalls []string `json:"library_calls,omitempty"`
 }
 
 type Module struct {

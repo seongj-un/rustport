@@ -38,6 +38,8 @@ type extractor struct {
 	// ascii holds what is called with one constant below 0x80
 	// (`b.WriteByte(' ')`), which makes no text that is not UTF-8.
 	ascii map[*ast.SelectorExpr]bool
+	// scans holds the scanning functions the program calls (scanCall).
+	scans map[string]bool
 	// called holds, for each file, the expressions a call calls (built
 	// once per file: calledHere).
 	called map[*file]map[ast.Expr]bool
@@ -114,6 +116,7 @@ func extract(src, goroot string) (*Program, error) {
 		seenStd:    map[string]bool{},
 		lossy:      map[string]bool{},
 		ascii:      map[*ast.SelectorExpr]bool{},
+		scans:      map[string]bool{},
 		called:     map[*file]map[ast.Expr]bool{},
 		written:    map[*types.Var]bool{},
 		keeps:      map[*types.Var]bool{},
@@ -159,6 +162,7 @@ func extract(src, goroot string) (*Program, error) {
 			x.checkAddresses(p, f)
 		}
 	}
+	prog.LibraryCalls = x.libraryCalls()
 	x.checkKept()
 	x.settleFlagTargets()
 	if main, ok := m.pkgs[m.path]; ok && main.name == "main" {

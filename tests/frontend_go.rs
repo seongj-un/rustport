@@ -413,14 +413,19 @@ fn bodyless_functions_cgo_ignored_files_and_unimported_packages() {
     }
 }
 
-/// The notes of a project whose `main.go` is `body`.
-fn notes_of(body: &str) -> Vec<String> {
+/// A project whose `main.go` is `body`.
+fn program_of(body: &str) -> Program {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
     fs::write(src.join("main.go"), format!("package main\n\n{body}")).unwrap();
-    let program = extract_go(&src).unwrap_or_else(|e| panic!("{e}"));
+    extract_go(&src).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The notes of a project whose `main.go` is `body`.
+fn notes_of(body: &str) -> Vec<String> {
+    let program = program_of(body);
     assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
     program.notes
 }
@@ -882,5 +887,228 @@ fn bytes_gathered_in_a_builder_are_noted() {
             "{body}: {notes:?}"
         );
         assert!(notes.iter().all(|n| n.contains(name)), "{body}: {notes:?}");
+    }
+}
+
+/// Issue #312: a program that reads with `fmt.Scan` and its forms from
+/// `os.Stdin`, a `*bufio.Reader` or a string converts. What they read into
+/// counts as changed, at any place in the call, and so does the reader; the
+/// IR names the functions, for the prompts.
+#[test]
+fn scanning_functions_change_what_they_read_into() {
+    let program = program_of(
+        r#"import (
+	"bufio"
+	"fmt"
+	"os"
+)
+
+type level int
+
+type raw []byte
+
+type player struct {
+	name string
+	at   level
+}
+
+type table struct {
+	in  *bufio.Reader
+	top player
+}
+
+var total int
+
+func number(n *int) { fmt.Scan(n) }
+
+func ask(p *player) (int, error) { return fmt.Scanln(&p.name, &p.at) }
+
+func each(xs []float64) {
+	for i := range xs {
+		fmt.Sscan("1", &xs[i])
+	}
+}
+
+func two(in *bufio.Reader, format string, a, b *int) {
+	fmt.Fscanf(in, format, a, b)
+}
+
+func show(format string, a *int) { fmt.Printf(format, *a) }
+
+func (t *table) next() { fmt.Fscanln((t.in), &t.top.name) }
+
+func (t table) copied() string {
+	fmt.Sscanf("x", "%s", &t.top.name)
+	return t.top.name
+}
+
+func main() {
+	var n int
+	var b raw
+	var c byte
+	var r rune
+	var ok bool
+	number(&n)
+	fmt.Scan(&total, &b, &c, &r, &ok)
+	fmt.Fscan(os.Stdin, &n)
+	t := &table{in: bufio.NewReader(os.Stdin)}
+	ask(&t.top)
+	t.next()
+	two(t.in, "%d,%d", &n, &total)
+	each([]float64{0})
+	show("%d", &n)
+	fmt.Println(t.copied())
+}
+"#,
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    assert_eq!(
+        program.library_calls,
+        [
+            "fmt.Fscan",
+            "fmt.Fscanf",
+            "fmt.Fscanln",
+            "fmt.Scan",
+            "fmt.Scanln",
+            "fmt.Sscan",
+            "fmt.Sscanf"
+        ]
+    );
+    for (name, changed) in [
+        ("number", &["n"][..]),
+        ("ask", &["p"]),
+        ("each", &["xs"]),
+        ("two", &["in", "a", "b"]),
+        ("show", &[]),
+    ] {
+        let of: Vec<&str> = function(&program, "main.go", name)
+            .params
+            .iter()
+            .filter(|p| p.mutated)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(of, changed, "{name}");
+    }
+    let Item::Const(total) = item(&program, "main.go", "total") else {
+        panic!("total is no variable");
+    };
+    assert!(total.mutated);
+    let Item::Class(table) = item(&program, "main.go", "table") else {
+        panic!("table is no struct");
+    };
+    let writes: Vec<(&str, bool)> = table
+        .methods
+        .iter()
+        .map(|m| (m.function.name.as_str(), m.mutates_this))
+        .collect();
+    assert_eq!(writes, [("next", true), ("copied", false)]);
+    assert!(
+        program_of("import \"fmt\"\n\nfunc main() { fmt.Println(1) }\n")
+            .library_calls
+            .is_empty()
+    );
+}
+
+/// What the runtime's scanner cannot stand in for stops, with what it is:
+/// another reader (what is put back there is up to the reader), a target
+/// that is not the address of a bool, number, string or `[]byte`, targets
+/// the call does not name, and a scanning function as a value.
+#[test]
+fn scans_from_other_readers_and_into_other_targets_stop() {
+    let program = program_of(
+        r#"import (
+	"bufio"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+type point struct{ x, y int }
+
+func from(r io.Reader, f *os.File, in *bufio.Reader, n *int) {
+	fmt.Fscan(r, n)
+	fmt.Fscanln(f, n)
+	fmt.Fscanf(strings.NewReader("1"), "%d", n)
+	fmt.Fscan(in, n)
+}
+
+func of[T int | string](v *T) { fmt.Scan(v) }
+
+func main() {
+	var p point
+	var n int
+	var words []string
+	args := []any{&n}
+	fmt.Scan(&p)
+	fmt.Scan(p.x, &n)
+	fmt.Scan(&words)
+	fmt.Sscan("1", args...)
+	fmt.Scanln(args[0])
+	fmt.Scan(nil)
+	fmt.Scanln()
+	read := fmt.Sscan
+	read("1", &n)
+	from(os.Stdin, os.Stdin, bufio.NewReader(os.Stdin), &n)
+	of(&n)
+}
+"#,
+    );
+    let stops: Vec<String> = program
+        .unsupported
+        .iter()
+        .map(|u| {
+            let why = u
+                .construct
+                .strip_prefix("standard library function outside the v1 runtime (")
+                .and_then(|c| c.strip_suffix(')'))
+                .unwrap_or(&u.construct);
+            format!("{}:{} {why}", u.line, u.column)
+        })
+        .collect();
+    assert_eq!(
+        stops,
+        [
+            "14:12 fmt.Fscan from io.Reader",
+            "15:14 fmt.Fscanln from *os.File",
+            "16:13 fmt.Fscanf from *strings.Reader",
+            "20:42 fmt.Scan into *T",
+            "27:11 fmt.Scan into *main.point",
+            "28:11 fmt.Scan into int",
+            "29:11 fmt.Scan into *[]string",
+            "30:17 fmt.Sscan with a slice of targets",
+            "31:13 fmt.Scanln into any",
+            "32:11 fmt.Scan into untyped nil",
+            "34:14 fmt.Sscan as a value",
+        ]
+    );
+}
+
+/// `%x` and `%q` can make a string that is not UTF-8, which the runtime's
+/// cannot hold; the other verbs read characters, U+FFFD for a bad byte, as
+/// in Go. A format that is not known counts as one that may.
+#[test]
+fn scanning_text_from_hex_or_quotes_is_noted() {
+    let noted = |call: &str| {
+        let notes = notes_of(&format!(
+            "import \"fmt\"\n\nfunc main() {{\n\tvar s string\n\tvar b []byte\n\tvar n int\n\tf := \"%x\"\n\t{call}\n\tfmt.Println(s, b, n, f)\n}}\n"
+        ));
+        notes.iter().any(|n| n.contains("(fmt.Sscanf)"))
+    };
+    for call in [
+        "fmt.Sscanf(\"4a\", \"%x\", &s)",
+        "fmt.Sscanf(\"4a\", \"%d %12X\", &n, &s)",
+        "fmt.Sscanf(\"4a\", \"%q\", &b)",
+        "fmt.Sscanf(\"4a\", f, &s)",
+    ] {
+        assert!(noted(call), "{call}");
+    }
+    for call in [
+        "fmt.Sscanf(\"4a\", \"%x\", &n)",
+        "fmt.Sscanf(\"4a\", \"%5s%%x\", &s)",
+        "fmt.Sscanf(\"4a\", f, &n)",
+        "fmt.Sscan(\"4a\", &s, &b)",
+    ] {
+        assert!(!noted(call), "{call}");
     }
 }

@@ -502,7 +502,7 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	}
 	if x.stdPkg(callee.Pkg()) {
 		key := stdKey(callee)
-		if k == 0 && mutatingStd[key] {
+		if k == 0 && mutatingStd[key] || scanWrites(key, k) {
 			f.mutated = true
 		}
 		if keepsArgs[key] {
@@ -1186,6 +1186,7 @@ func (x *extractor) scan(p *pkg, f *file) {
 				}
 			}
 		case *ast.CallExpr:
+			x.scanCall(p, f, n)
 			if textOfBytes(p, n) {
 				x.lossy["string([]byte)"] = true
 			}
@@ -1292,6 +1293,9 @@ func (x *extractor) stdUse(p *pkg, f *file, se *ast.SelectorExpr) {
 		}
 		if _, maker := fileMakers[key]; maker && !x.calledHere(p, f, se) {
 			once(fileOperationOutside + " (" + short + " as a value)")
+		}
+		if _, scan := scanStd[key]; scan && !x.calledHere(p, f, se) {
+			once(stdOutside + " (" + short + " as a value)")
 		}
 	default:
 		once(stdOutside + " (" + short + ")")

@@ -29,6 +29,8 @@ var supportedStd = map[string][]string{
 	"fmt": {
 		"Errorf", "Fprint", "Fprintf", "Fprintln", "Print", "Printf", "Println", "Sprint", "Sprintf", "Sprintln",
 		"Stringer", "Stringer.String",
+		// With the readers and targets scanCall allows (issue #312).
+		"Fscan", "Fscanf", "Fscanln", "Scan", "Scanf", "Scanln", "Sscan", "Sscanf", "Sscanln",
 	},
 	"io":   {"EOF", "ReadAll", "Reader", "Reader.Read", "WriteString", "Writer", "Writer.Write"},
 	"maps": {"Keys", "Values"},
