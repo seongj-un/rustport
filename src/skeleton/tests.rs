@@ -1558,7 +1558,37 @@ fn typescript_method_names_are_renamed_like_values() {
     assert_eq!(ts_method_name("fs"), "fs_");
     assert_eq!(ts_method_name("rtMkdir"), "rt_mkdir_");
     assert_eq!(ts_method_name("process"), "process_");
+    assert_eq!(ts_method_name("include"), "include_");
     assert_eq!(ts_method_name("addEntry"), "add_entry");
+}
+
+/// Issue #169: a field whose name the checks refuse, two that differ only
+/// in case and one outside ASCII. A partial conversion's core has ASCII
+/// names only, which its plan takes; a whole conversion keeps the letters.
+/// The source's name stays in the JSON either way.
+#[test]
+fn field_names_the_checks_refuse_are_renamed_and_kept_in_the_json() {
+    let number = serde_json::json!({"kind": "number"});
+    let names = ["include", "unsafe", "type", "Type", "type2", "이름"];
+    let fields = names.map(|name| ir_field(name, number.clone())).to_vec();
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![ir_interface("Config", 1, fields)],
+    );
+    let head = "    #[serde(rename = \"include\")]\n    pub include_: f64,\n    #[serde(rename = \"unsafe\")]\n    pub unsafe_: f64,\n    pub r#type: f64,\n    #[serde(rename = \"Type\")]\n    pub type2: f64,\n    #[serde(rename = \"type2\")]\n    pub type22: f64,\n";
+    let whole = declarations(&generate(&program, "a"));
+    assert!(
+        whole.contains(&format!("{head}    pub 이름: f64,\n")),
+        "{whole}"
+    );
+    let core = declarations(&generate_partial(&program, "a"));
+    assert!(
+        core.contains(&format!(
+            "{head}    #[serde(rename = \"이름\")]\n    pub uc774_ub984: f64,\n"
+        )),
+        "{core}"
+    );
 }
 
 /// Every runtime function that changes files (its body opens for writing,
@@ -1656,6 +1686,81 @@ fn modules_named_like_a_runtime_take_another_name() {
                 "{lang}: {names:?}"
             );
         }
+    }
+}
+
+/// Issue #213: a module's name is ASCII whatever the file or folder is
+/// called (rustc's E0754), no two files share one, and the head of the
+/// module says which file it was.
+#[test]
+fn modules_of_files_with_korean_names_are_ascii_and_apart() {
+    let paths = [
+        "main",
+        "도구/계산",
+        "도구/출력",
+        "도구/main",
+        "세금 v2",
+        "v2",
+    ];
+    for (lang, frontend, ext, want) in [
+        (
+            "typescript",
+            "typescript 6.0.3",
+            "ts",
+            "main_ts module module2 main_ts2 v2 v22",
+        ),
+        (
+            "python",
+            "python 3.12.3",
+            "py",
+            "main_py module module2 main_py2 v2 v22",
+        ),
+        (
+            "c",
+            "clang 18.1.3, c2rust 0.22.1",
+            "c",
+            "main_c module module2 main_c2 v2 v22",
+        ),
+        (
+            "go",
+            "go 1.27.5",
+            "go",
+            "main_go module module2 main_go2 v2 v22",
+        ),
+    ] {
+        let modules: Vec<serde_json::Value> = paths
+            .iter()
+            .map(|path| {
+                let mut m = serde_json::json!({
+                    "file": format!("{path}.{ext}"), "imports": [], "statements": [], "items": []
+                });
+                // A Go module is a package, named after the last folder.
+                if lang == "go" {
+                    m["file"] = format!("{path}/a.go").into();
+                    m["package"] =
+                        serde_json::json!({"dir": path, "name": "a", "path": format!("demo/{path}")});
+                }
+                m
+            })
+            .collect();
+        let program = serde_json::json!({
+            "schema_version": 2, "lang": lang, "frontend": frontend,
+            "modules": modules, "unsupported": []
+        });
+        let s = generate(&Program::from_json(&program.to_string()).unwrap(), "demo");
+        let of = |path: &str| {
+            let source = match lang {
+                "go" => format!("`demo/{path}`"),
+                _ => format!("`{path}.{ext}`"),
+            };
+            let module = s.modules.iter().find(|m| m.header.contains(&source));
+            module
+                .unwrap_or_else(|| panic!("no {source}"))
+                .name
+                .as_str()
+        };
+        let names: Vec<&str> = paths.iter().map(|path| of(path)).collect();
+        assert_eq!(names.join(" "), want, "{lang}");
     }
 }
 
@@ -1985,6 +2090,107 @@ fn chains_cycles_and_fans_of_thousands_of_types_are_declared_in_time() {
             assert!(whole_took < limit * part_took, "{times}");
         }
     }
+}
+
+/// Issue #146: a method name with `*/` ended the comment the outline of
+/// the prompts shows it in, and the rest of it read as code of the crate.
+#[test]
+fn a_name_cannot_end_the_comment_of_the_outline() {
+    let other = serde_json::json!({"kind": "other", "text": "bigint"});
+    for (name, shown) in [
+        ("a*/b", "a* /b"),
+        ("a/*b", "a/ *b"),
+        ("a/*/b\n", "a/ * /b\\n"),
+        ("run", "run"),
+    ] {
+        let run = ir_function(name, 1, other.clone());
+        let s = generate(&ir_program_unchecked("typescript", "a.ts", vec![run]), "a");
+        let outline = s.outline(&Filled::default());
+        assert!(
+            outline.contains(&format!(
+                "(TypeScript `{shown}`): signature not written yet */\n"
+            )),
+            "{name}: {outline}"
+        );
+    }
+}
+
+/// Issue #146: the parameters of `Generic[...]` are the text of any
+/// expression, and one that is not a name (`Generic["a\nb"]`, `*Ts`) went
+/// into the crate as it was read. The class is left to the model with the
+/// reason; one with names, in Hangul too, is written as before.
+#[test]
+fn a_type_parameter_that_is_no_name_is_not_written() {
+    let class = |params: &[&str]| {
+        let mut class = ir_class("Shelf", 1, Vec::new());
+        class["type_params"] = serde_json::json!(params);
+        let s = generate(&ir_program("python", "a.py", vec![class]), "a");
+        (s.modules[0].header.clone(), s.notes.join("\n"))
+    };
+    for param in ["'x\npub const INJECTED: u8 = 7;'", "*Ts", "mod.T", "_"] {
+        let (header, notes) = class(&["K", param]);
+        assert!(!header.contains("struct Shelf"), "{header}");
+        assert!(!header.contains("INJECTED"), "{header}");
+        assert!(
+            notes.contains("a.py: Shelf: Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다"),
+            "{notes}"
+        );
+    }
+    let (header, notes) = class(&["K", "종류"]);
+    assert!(header.contains("pub struct Shelf<K, 종류>"), "{header}");
+    assert_eq!(notes, "");
+    // A keyword is a name in Python and gets another one.
+    let (header, notes) = class(&["K", "type"]);
+    assert!(header.contains("pub struct Shelf<K, Type>"), "{header}");
+    assert_eq!(notes, "");
+}
+
+/// PR #199 and #172 together: a type parameter named like a keyword is a
+/// name, so its type is written with another one and not refused. An alias
+/// of string literals is an enum without parameters: a `_` there does no
+/// harm, and the arguments it is used with are left out.
+#[test]
+fn a_type_parameter_named_like_a_keyword_is_renamed() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let held = |name: &str, line, of: &str| {
+        ir_generic(
+            ir_interface(name, line, vec![ir_field("held", param(of))]),
+            &[of],
+        )
+    };
+    let kind = ir_union(vec![ir_literal("x"), ir_literal("y")]);
+    let uses = vec![
+        ir_field("none", ir_applied("Kind", vec![ir_kind("string")])),
+        ir_field("some", ir_applied("Side", vec![ir_kind("number")])),
+    ];
+    let items = vec![
+        held("Shelf", 1, "type"),
+        held("Join", 2, "union"),
+        held("Next", 3, "gen"),
+        ir_generic(ir_alias("Kind", 4, kind.clone()), &["_"]),
+        ir_generic(ir_alias("Side", 5, kind), &["T"]),
+        ir_interface("Uses", 6, uses),
+        held("Blank", 7, "_"),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "a");
+    let code = &s.render_alone().files["src/a.rs"];
+    for expect in [
+        "pub struct Shelf<Type> {\n    pub held: Type,\n}",
+        "pub struct Join<Union> {\n    pub held: Union,\n}",
+        "pub struct Next<Gen> {\n    pub held: Gen,\n}",
+        "pub enum Kind {",
+        "pub struct Uses {\n    pub none: Kind,\n    pub some: Side,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    assert!(!code.contains("struct Blank"), "{code}");
+    assert_eq!(
+        s.notes,
+        ["a.ts: Blank: Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다"]
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
 }
 
 /// Runs `work` on a thread of its own whose stack is `kib` KiB.

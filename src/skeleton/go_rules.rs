@@ -311,7 +311,7 @@ impl<'p> Gen<'p> {
             } else {
                 p.dir.rsplit('/').next().unwrap_or(&p.dir).to_string()
             };
-            let mut name = names::snake_plain(&base);
+            let mut name = names::module(&base);
             if RESERVED_MODULES.contains(&name.as_str())
                 || crate::crate_check::CoreRuntime::Go.reserves(&name)
                 || !names::is_plain_ident(&name)
