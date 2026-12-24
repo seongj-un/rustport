@@ -6269,6 +6269,163 @@ fn constants(program: &Program) -> Vec<&rustport::ir::Const> {
         .collect()
 }
 
+/// Issue #294: `name = input()` read twice asked twice. A first value that
+/// reads or writes outside the program, takes the next value of something,
+/// can raise, or reads a value that changes or is such a one itself, is
+/// computed once, at its place. One that is the same at every read is not.
+#[test]
+fn a_first_value_that_depends_on_its_time_is_computed_at_its_place() {
+    let head = r#"import argparse
+import itertools
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+NAMES = ["b", "a"]
+TABLE = {"a": 1}
+COUNT = itertools.count()
+
+
+class Cart:
+    made = 0
+
+    def __init__(self, owner):
+        Cart.made += 1
+        self.owner = owner
+
+
+class Point:
+    def __init__(self, x):
+        self.x = x
+
+
+def ask(text):
+    return input(text).strip()
+
+
+def say(x):
+    print(x)
+    return x
+
+
+def double(x):
+    out = [x]
+    return out.pop() * 2
+
+
+def port(text):
+    if not text:
+        raise ValueError("no port")
+    return text
+
+
+def remember(x):
+    TABLE[x] = 1
+    return x
+
+
+def asked():
+    return ASKED
+
+
+ASKED = input()
+TOTAL = 0
+for _ in NAMES:
+    TOTAL += 1
+"#;
+    let rows: &[(&str, bool)] = &[
+        (r#"input("q").strip()"#, true),
+        ("list(map(input, NAMES))", true),
+        ("sys.stdin.read()", true),
+        ("[line for line in sys.stdin]", true),
+        (r#"open("a.txt").read()"#, true),
+        (r#"Path("a.txt").read_text()"#, true),
+        (r#"Path("a.txt").exists()"#, true),
+        (r#"print("x")"#, true),
+        (r#"sys.stdout.write("x")"#, true),
+        ("argparse.ArgumentParser().parse_args()", true),
+        ("next(COUNT)", true),
+        ("NAMES.pop()", true),
+        // Through functions: named, given and held by a value.
+        (r#"ask("q")"#, true),
+        ("sorted(NAMES, key=say)", true),
+        (r#"(lambda: input("q"))()"#, true),
+        (r#"{"a": ask}["a"]("q")"#, true),
+        // What changes, or is computed at its place itself.
+        (r#"remember("k")"#, true),
+        (r#"TABLE["a"]"#, true),
+        (r#"Cart("x")"#, true),
+        ("TOTAL / 2", true),
+        ("Point(ASKED)", true),
+        ("asked()", true),
+        // An error comes where the original's does.
+        ("int(sys.argv[1])", true),
+        ("json.loads(sys.argv[1])", true),
+        ("port(sys.argv[0])", true),
+        // The same at every read.
+        ("1", false),
+        ("Point(2)", false),
+        ("double(2)", false),
+        ("sorted(LETTERS, key=lambda n: -len(n))", false),
+        (r#"{"a": ask, "b": lambda: input("q")}"#, false),
+        ("next(n for n in LETTERS if n)", false),
+        ("sys.argv[1:]", false),
+        ("math.sqrt(2)", false),
+        (r#"re.compile("a+")"#, false),
+        (r#"Path("a") / "b""#, false),
+        (r#"" a b ".strip().split()"#, false),
+        ("range(1, 6)", false),
+    ];
+    let mut source = format!("{head}LETTERS = [\"x\", \"y\"]\n");
+    for (i, (value, _)) in rows.iter().enumerate() {
+        source.push_str(&format!("B{i} = {value}\n"));
+    }
+    let program = program_of(&[("main.py", &source)]);
+    let consts = constants(&program);
+    let found = |name: String| consts.iter().find(|c| c.name == name).unwrap().in_order;
+    let got: Vec<(&str, bool)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (value, _))| (*value, found(format!("B{i}"))))
+        .collect();
+    assert_eq!(got, rows);
+    // A project function named like a built-in is what it does itself.
+    let own = "def input(text):\n    return text\n\n\nB = input(\"q\")\n";
+    let program = program_of(&[("main.py", own)]);
+    assert!(!constants(&program)[0].in_order);
+}
+
+/// Issue #294: such a value has a cell of its own, whose type the rules
+/// write where it is plain: numbers and texts, and what a hint says that a
+/// project function returns. Not one that later code gives another type.
+#[test]
+fn a_value_computed_at_its_place_has_its_plain_type() {
+    let text = || Type::String;
+    let list = |element| Type::Array {
+        element: Box::new(element),
+    };
+    let head = "def pick(x: str) -> list[int]:\n    print(x)\n    return []\n\n\n";
+    for (code, ty) in [
+        ("B = input(\"a\").strip().lower()", text()),
+        ("B = int(input())", Type::Int),
+        ("B = float(input()) / 2", Type::Float),
+        ("B = input().split()", list(text())),
+        ("B = pick(input())", list(Type::Int)),
+        ("A = int(input())\nB = A * A", Type::Int),
+        ("A = float(input())\nC = 2\nB = A * C", Type::Unknown),
+        ("B = int(input())\nif B > 3:\n    B = 4", Type::Int),
+        ("B = int(input())\nif B > 3:\n    B = \"x\"", Type::Unknown),
+        ("B = open(\"a\").read()", Type::Unknown),
+    ] {
+        let program = program_of(&[("main.py", &format!("{head}{code}\n"))]);
+        let consts = constants(&program);
+        let b = consts.iter().find(|c| c.name == "B").unwrap();
+        assert_eq!((&b.ty, b.in_order), (&ty, true), "{code}");
+    }
+}
+
 /// Issue #294: what a module's own code changes is changed as well: inside
 /// its statements, in the main guard and by a first value. Read through a
 /// function that gives the first value, `items` was empty at every read.
@@ -6298,6 +6455,70 @@ fn a_modules_own_code_changes_its_values() {
         let head = "class Bag:\n    def __init__(self) -> None:\n        self.items = []\n\n    def put(self, x: int) -> None:\n        self.items.append(x)\n\n\ndef put_in(xs: list[int], x: int) -> None:\n    xs.append(x)\n\n\n";
         let program = program_of(&[("main.py", &format!("{head}{code}"))]);
         assert_eq!(constants(&program)[0].mutated, changed, "{code}");
+    }
+}
+
+/// Issue #294: the statements before and after a value computed at its
+/// place are functions of their own, so a name that a statement sets inside
+/// is lost between them. The value stays one of the statements then, or the
+/// conversion stops when another function reads it.
+#[test]
+fn a_name_set_inside_a_statement_keeps_the_statements_together() {
+    let ask = "while True:\n    n = int(input())\n    if n > 0:\n        break\n";
+    let f = "\n\ndef f():\n    print(who)\n\n\n";
+    // The constants and the lines of the statements that are left.
+    let rows: &[(String, &[&str], &[u32], bool)] = &[
+        (format!("{ask}xs = [input()] * n\nprint(xs)\n"), &[], &[1, 5, 6], false),
+        (format!("{ask}who = input()\nprint(n, who)\n"), &[], &[1, 5, 6], false),
+        (format!("{ask}a = [n]\nb = len(a)\nprint(b)\n"), &[], &[1, 5, 6, 7], false),
+        (
+            "if len(\"a\"):\n    p = \"a\"\nelse:\n    p = \"b\"\nq = p + \".txt\"\nprint(q)\n".into(),
+            &[],
+            &[1, 5, 6],
+            false,
+        ),
+        // Not needed any more, set again first, or its own scope's.
+        (format!("{ask}print(n)\nwho = input()\nprint(who)\n"), &["who"], &[1, 5, 7], false),
+        (
+            "for i in range(3):\n    print(i)\nwho = [i for i in input()]\nfor i in range(3):\n    print(i, who)\n".into(),
+            &["who"],
+            &[1, 4],
+            false,
+        ),
+        // Read by a function, by the main guard.
+        (format!("{ask}who = input(){f}print(n)\n"), &["who"], &[1, 11], true),
+        (
+            format!("{ask}who = [input()] * n\nif __name__ == \"__main__\":\n    print(who)\n"),
+            &["who"],
+            &[1],
+            true,
+        ),
+        (format!("{ask}print(n)\nwho = input(){f}"), &["who"], &[1, 5], false),
+    ];
+    for (code, names, lines, stops) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let found: Vec<&str> = constants(&program)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let statements = &program.module("main.py").unwrap().statements;
+        let at: Vec<u32> = statements.iter().map(|s| s.span.line).collect();
+        assert_eq!(
+            (found.as_slice(), at.as_slice()),
+            (*names, *lines),
+            "{code}"
+        );
+        let marks: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        let expected: &[&str] = if *stops {
+            &["module value between a name set inside a statement and its use (n)"]
+        } else {
+            &[]
+        };
+        assert_eq!(marks, expected, "{code}");
     }
 }
 
