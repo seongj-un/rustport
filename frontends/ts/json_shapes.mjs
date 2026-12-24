@@ -34,8 +34,9 @@ const OWN_KEY = new Set(["hasOwnProperty", "propertyIsEnumerable"]);
 
 const NOTHING = new Set();
 
-/** `(type) => boolean` for the program in `sources`: whether a key that
- * `type`, or an object type in it, does not declare could be seen. */
+/** `(type, deep) => boolean` for the program in `sources`: whether a key
+ * that `type`, or an object type in it (not when `deep` is false), does not
+ * declare could be seen. */
 export function shownShapes(ts, checker, sources, isProjectFile) {
   const { TypeFlags, ObjectFlags, SyntaxKind } = ts;
   const UNTYPED = TypeFlags.Any | TypeFlags.Unknown;
@@ -425,8 +426,8 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
 
   const keepsEveryKey = (piece) => checker.getPropertiesOfType(piece).length === 0
     && checker.getIndexInfosOfType(piece).length > 0;
-  return (type) => {
-    const all = [...everything(type)];
+  return (type, deep = true) => {
+    const all = deep ? [...everything(type)] : pieces(type);
     return everyType || all.some((piece) => isOpen(piece)
       || (!isUntyped(piece) && !isLibrary(piece) && !keepsEveryKey(piece) && shown.has(keyOf(piece))));
   };
@@ -598,10 +599,8 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     return false;
   }
 
-  function isUntypedValue(node) {
-    const type = at(node);
-    if (isUntyped(type)) return true;
-    if (!isLoose(type)) return false;
+  /** Whether the value may be one that `JSON.parse` gave, or a part of one. */
+  function comesFromJson(node) {
     if (given === undefined) {
       given = new Map();
       const visit = (n) => {
@@ -612,5 +611,10 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     }
     return isRead(node);
   }
-  return { isLoose, isUntypedValue };
+
+  function isUntypedValue(node) {
+    const type = at(node);
+    return isUntyped(type) || (isLoose(type) && comesFromJson(node));
+  }
+  return { isLoose, isUntypedValue, comesFromJson };
 }

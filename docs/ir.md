@@ -42,7 +42,7 @@
 ## 선언(`items[]`, `item` 필드로 구분)
 
 - `type_alias`: `name`, `exported`, `type_params`, `ty`(한 단계 펼친 타입). 속성 없이 인덱스, 호출, 생성 시그니처만 있는 interface도 이 항목입니다(`interface Lines { [word: string]: number }`의 `ty`는 `record`).
-- `interface`: `fields`(상속한 속성 포함, 선언 순서). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`. Go는 `methods`와 `shared`(패키지 변수가 그 값을 담을 수 있음)를 채웁니다.
+- `interface`: `fields`(상속한 속성 포함, 선언 순서. TypeScript에서 키가 드러나는 타입은 프로그램이 객체를 만드는 순서, issue #224). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`. Go는 `methods`와 `shared`(패키지 변수가 그 값을 담을 수 있음)를 채웁니다.
 - `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`.
   - 필드의 `mutated`(Python만, issue #182): 프로그램이 바꾸는 클래스 속성이고, 바꾸는 자리를 프런트엔드가 모두 압니다. `initializer`는 숫자, `True`/`False`, JSON 문자열, 빈 컬렉션 중 하나입니다. `false`면 빠집니다.
   - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다. Go는 `writes_receiver`(부르면 같은 값을 가진 다른 곳에서 보이는 것이 바뀔 수 있음. `shared` 인터페이스가 있는 프로그램에서만)도 채웁니다.
