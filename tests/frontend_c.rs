@@ -2316,6 +2316,39 @@ int main(void) { return one.mode + two[1].on + deep.base.mode + dim.at + lit.at;
     }
 }
 
+/// Issue #279: a struct without a name has its place in the list of values,
+/// so the bit fields after it are cut to their own widths. `big` was cut to
+/// the three bits of `low` and the whole struct became zero. GCC 14 prints
+/// 8 and 0 for `early`, 0, 8 and 1 for `later`.
+#[test]
+fn a_member_without_a_name_keeps_the_widths_of_the_others_in_place() {
+    let program = program_of(
+        "struct early { struct { int p; }; int big; unsigned low : 3; };
+struct later { int big; unsigned low : 3; int : 4; union { int q; char r; }; int last; };
+struct plain { struct { int p; }; int big; };
+static const struct early early = {.big = 8, .low = 0};
+static const struct later later = {.low = 8, .last = 8, .q = 1};
+static const struct plain plain = {.big = 8};
+int main(void) { return early.big + later.last + plain.big; }
+",
+    );
+    let skeleton = skeleton::generate(&program, "unnamed");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    // The rules have no field for the member, so the model writes them all.
+    for name in ["EARLY", "LATER", "PLAIN"] {
+        assert!(
+            !code.contains(&format!("pub const {name}")),
+            "{name}\n{code}"
+        );
+        let note = format!("전역 변수 {name}");
+        assert!(
+            skeleton.notes.iter().any(|n| n.contains(&note)),
+            "{note}\n{:#?}",
+            skeleton.notes
+        );
+    }
+}
+
 /// Issue #181: a line of C is a kilobyte of Rust (`int T[1000] = {1};`), and
 /// a struct of two of the one before it doubles forty times: the values of a
 /// program have a limit too, and a size is looked up, not added up again.

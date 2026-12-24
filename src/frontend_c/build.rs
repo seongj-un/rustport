@@ -1895,6 +1895,11 @@ impl Builder<'_> {
             }
             let Some(field_name) = clang::name(field) else {
                 self.mark(file, field, "anonymous struct member".into());
+                // A list has a value for a struct or union without a name,
+                // none for `int : 4;`.
+                if !is_bit_field {
+                    widths.push(None);
+                }
                 continue;
             };
             let ty = self.ty_text(text);
