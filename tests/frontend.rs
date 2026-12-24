@@ -1757,6 +1757,52 @@ console.log(cwd.size, root.size);
     }
 }
 
+/// Issue #156: `const same = table.add(1)` is `table` when the method
+/// returns `this`, and `Table.all` one object whatever its other name.
+#[test]
+fn second_names_from_methods_that_return_this_and_static_fields_are_refused() {
+    let table = "class Table {
+  static all = { n: 0 };
+  rows: number[] = [];
+  add(n: number): this { this.rows.push(n); return this; }
+  copy(): Table { return new Table().add(this.rows.length); }
+}
+const table = new Table();
+";
+    for (more, refused) in [
+        // `same.rows.length` is 2.
+        (
+            "const same = table.add(1);\ntable.add(2);\nconsole.log(same.rows.length, table.rows.length);\n",
+            vec![8],
+        ),
+        (
+            "const all = Table.all;\nall.n = 4;\nconsole.log(Table.all.n);\n",
+            vec![8],
+        ),
+        // The first name is not used again.
+        (
+            "const same = table.add(1).add(2);\nsame.add(3);\nconsole.log(same.rows.length);\n",
+            vec![],
+        ),
+        // Another table.
+        (
+            "const other = table.copy();\ntable.add(2);\nconsole.log(other.rows.length, table.rows.length);\n",
+            vec![],
+        ),
+        // Nothing changes it.
+        (
+            "const same = table;\nconsole.log(same.rows.length, table.rows.length);\n",
+            vec![],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.ts"), format!("{table}{more}")).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+        assert_eq!(lines, refused, "{more}{:?}", program.unsupported);
+    }
+}
+
 /// Review of PR #215: a function the code does not name (held by a
 /// parameter or a local name, passed on as a value) is held by a constant.
 /// One that prints is computed in order, so what runs a function of it is

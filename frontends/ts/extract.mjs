@@ -1179,7 +1179,7 @@ function runsGiven(call) {
  * this`) or every `return` of it does. `return ok ? this : other` may give
  * another object, which is no borrow of this one. */
 function returnsThis(method) {
-  if (hasModifier(method, ts.SyntaxKind.StaticKeyword) || method.asteriskToken) return false;
+  if (hasModifier(method, ts.SyntaxKind.StaticKeyword) || method.asteriskToken || method.body === undefined) return false;
   if (method.type?.kind === ts.SyntaxKind.ThisType) return true;
   const given = [];
   const add = (e) => {
@@ -2890,7 +2890,10 @@ function partsOf(e) {
     return inside(partsOf(e.expression), known ? name.text : null);
   }
   if (ts.isArrayLiteralExpression(e)) return e.elements.filter(ts.isSpreadElement).flatMap((x) => copied(partsOf(x.expression)));
-  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression) || resolvedDeclaration(e) !== undefined) return [];
+  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression)) return [];
+  const own = resolvedDeclaration(e);
+  // `const same = table.addRow(1)`, whose method returns `this`.
+  if (own !== undefined) return ts.isMethodDeclaration(own) && returnsThis(own) ? partsOf(e.expression.expression) : [];
   const { expression: receiver, name: { text: method } } = e.expression;
   if (e.arguments.length > 0 && ((isGlobalName(receiver, "Object") && ["values", "entries"].includes(method))
     || (isGlobalName(receiver, "Array") && method === "from"))) return copied(partsOf(e.arguments[0]));
