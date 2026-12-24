@@ -1,0 +1,9 @@
+file://main.ts:6
+    if (Number.isNaN(Number(line))) throw new Error(`not a number: ${line}`);
+                                          ^
+
+Error: not a number: x
+    at total (file://main.ts:6:43)
+    at async main (file://main.ts:14:29)
+
+Node.js v24.14.0

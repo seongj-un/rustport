@@ -620,6 +620,124 @@ pub fn module_init() {
     assert!(run.complete, "{:#}", run.report);
 }
 
+/// Runs `answer` as the bodies of the fixture `name`, whose cases Node
+/// recorded, and returns the report once all three cases match.
+fn fills_like_node(name: &'static str, answer: &str) -> serde_json::Value {
+    let limits = Limits {
+        fix_rounds: 0,
+        ..rustport::fill::DEFAULT_LIMITS
+    };
+    let setup = Setup {
+        fixture: Some(name),
+        ..Setup::default()
+    };
+    let run = convert_shout_with(&[answer], limits, setup);
+    assert_eq!(run.report["build_ok"], true, "{:#}", run.report);
+    assert_eq!(run.report["compare"]["passed"], 3, "{:#}", run.report);
+    assert!(run.complete, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains("Everything here runs in order, without promises"),
+        "{}",
+        run.prompts[0]
+    );
+    run.report
+}
+
+/// Issue #269: `async` functions, `await` and `fs/promises` are plain
+/// functions and calls. The file is read, changed and written, and the
+/// `.catch` of the last call gets what a function below it threw.
+#[test]
+fn async_functions_run_as_plain_ones() {
+    let answer = r#"```rust
+pub fn load(path: &str) -> Result<Vec<Task>, Exception> {
+    let text = js::read_file_utf8(path).unwrap_or_else(|_| "[]".to_string());
+    let rows = js::json_parse(&text)?;
+    let task = |row: &serde_json::Value| Task {
+        title: row["title"].as_str().unwrap_or_default().to_string(),
+        done: row["done"] == true,
+    };
+    Ok(rows.as_array().into_iter().flatten().map(task).collect())
+}
+
+pub fn save(path: &str, tasks: &[Task]) -> Result<(), Exception> {
+    let text = format!("{}\n", js::json_stringify(tasks, 0));
+    js::rt_write_file(path, &text, None)?;
+    Ok(())
+}
+
+pub fn finish(tasks: &mut Vec<Task>, title: &str) -> Result<(), Exception> {
+    match tasks.iter_mut().find(|t| t.title == title) {
+        Some(task) => {
+            task.done = true;
+            Ok(())
+        }
+        None => Err(js::JsError::new("Error", &format!("no task {title}")).into()),
+    }
+}
+
+pub fn main(command: &str, title: &str) -> Result<(), Exception> {
+    let mut tasks = load("tasks.json")?;
+    if command == "add" {
+        tasks.push(Task { title: title.to_string(), done: false });
+    } else if command == "done" {
+        finish(&mut tasks, title)?;
+    } else {
+        return Err(js::JsError::new("Error", &format!("unknown command {command}")).into());
+    }
+    save("tasks.json", &tasks)?;
+    for task in &tasks {
+        js::console_log(&format!("{} {}", if task.done { "x" } else { "-" }, task.title));
+    }
+    Ok(())
+}
+
+pub fn module_init() {
+    let args = js::argv();
+    let at = |i: usize| args.get(i).map_or("", String::as_str);
+    if let Err(error) = main(at(2), at(3)) {
+        js::console_error(&format!("error: {}", error.message()));
+        js::set_exit_code(1);
+    }
+}
+```"#;
+    fills_like_node("async-tasks", answer);
+}
+
+/// Issue #269: a last call that nothing catches ends the program with exit
+/// code 1, after what it printed before it failed.
+#[test]
+fn an_uncaught_rejection_ends_with_exit_code_1() {
+    let answer = r#"```rust
+pub fn total(path: &str) -> Result<f64, Exception> {
+    let text = js::read_file_utf8(path)?;
+    let mut sum = 0.0;
+    for line in js::trim(&text).split('\n') {
+        let n = js::parse_number(line);
+        if n.is_nan() {
+            return Err(js::JsError::new("Error", &format!("not a number: {line}")).into());
+        }
+        sum += n;
+    }
+    Ok(sum)
+}
+
+pub fn main() -> Result<(), Exception> {
+    for path in &js::argv()[2..] {
+        js::console_log(&format!("{path}: {}", js::number_to_string(total(path)?)));
+    }
+    Ok(())
+}
+
+pub fn module_init() {
+    if let Err(error) = main() {
+        js::console_error(&format!("{}: {}", error.name(), error.message()));
+        js::set_exit_code(1);
+    }
+}
+```"#;
+    fills_like_node("async-fails", answer);
+}
+
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,

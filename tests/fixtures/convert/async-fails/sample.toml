@@ -1,0 +1,9 @@
+name = "async-fails"
+lang = "ts"
+description = "줄의 수를 더하는 시험용 CLI: 마지막에 아무도 잡지 않는 오류로 끝나는 async 함수(issue #269)"
+
+[original]
+run = ["node", "--disable-warning=ExperimentalWarning", "{src}/main.ts"]
+
+[rust]
+bin = "async-fails"
