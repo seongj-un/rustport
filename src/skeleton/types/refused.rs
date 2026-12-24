@@ -31,7 +31,10 @@ type Text<'d> = (Option<&'d str>, String);
 /// The names of declared types in the Rust text of a type in the code of
 /// `module`, each as (module, name). Read from the text, which holds every
 /// one, those of a function type too.
-fn named_in<'t>(code: &'t str, module: &'t str) -> impl Iterator<Item = (&'t str, &'t str)> {
+pub(super) fn named_in<'t>(
+    code: &'t str,
+    module: &'t str,
+) -> impl Iterator<Item = (&'t str, &'t str)> {
     code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
         .filter_map(move |path| match path.strip_prefix("crate::") {
             Some(path) => path.split_once("::"),
@@ -60,8 +63,12 @@ impl Decl {
 impl Types<'_> {
     /// The refused items and those whose code names one of them, when a
     /// refused one left something behind; `None` when the declarations can
-    /// stay as they are.
-    pub(super) fn refused_to_take_back(&self) -> Option<Refused> {
+    /// stay as they are. `written`: items to refuse that are written, by
+    /// (Rust module, Rust name), with the reasons.
+    pub(super) fn refused_to_take_back(
+        &self,
+        written: Vec<((String, String), String)>,
+    ) -> Option<Refused> {
         // By (Rust module, Rust name): the item, and why it is refused.
         let mut items = BTreeMap::new();
         let mut reasons: BTreeMap<(&str, &str), String> = BTreeMap::new();
@@ -73,6 +80,12 @@ impl Types<'_> {
                 reasons.insert(name, reason.clone());
                 open.push_back(name);
             }
+        }
+        let refused = reasons.len();
+        for ((module, name), reason) in &written {
+            let name = (module.as_str(), name.as_str());
+            reasons.insert(name, reason.clone());
+            open.push_back(name);
         }
         if reasons.is_empty() {
             return None;
@@ -95,7 +108,6 @@ impl Types<'_> {
                 }
             }
         }
-        let refused = reasons.len();
         while let Some(held) = open.pop_front() {
             for (user, field) in users.remove(&held).unwrap_or_default() {
                 if reasons.contains_key(&user) {
@@ -132,6 +144,7 @@ impl Types<'_> {
         self.error_classes.clear();
         self.class_fields.clear();
         self.runtime_bases.clear();
+        self.phantoms.clear();
         self.left_behind = false;
         self.taken.clear();
         for (key, declared) in &mut self.declared {

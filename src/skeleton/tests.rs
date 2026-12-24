@@ -2832,6 +2832,127 @@ fn what_names_a_refused_declaration_is_refused_with_the_way_to_it() {
     assert_eq!(written(&s), ["pub struct Pair<T> {"]);
 }
 
+/// A struct with a type parameter no field uses did not build (E0392), nor
+/// did an alias (E0091). A struct gets a `PhantomData` field that is not in
+/// the JSON, for the parameters rustc misses: one handed to another type
+/// counts when that type uses its own. An enum and an alias are refused,
+/// with what names them, but not for a parameter they hand to a struct,
+/// which uses it by now. A type that uses its parameters is as it was.
+#[test]
+fn a_type_parameter_no_field_uses_gets_a_field_or_the_reason() {
+    let param = |name: &str| serde_json::json!({"kind": "type_param", "name": name});
+    let string = || serde_json::json!({"kind": "string"});
+    let of = |name: &str, args: &[&str]| {
+        let args: Vec<serde_json::Value> = args.iter().map(|a| param(a)).collect();
+        serde_json::json!({"kind": "named", "name": name, "file": "a.ts", "args": args})
+    };
+    let or_null = |of: serde_json::Value| serde_json::json!({"kind": "union", "types": [of, {"kind": "null"}]});
+    let array = |of: serde_json::Value| serde_json::json!({"kind": "array", "element": of});
+    let with = |params: &[&str], mut item: serde_json::Value| {
+        item["type_params"] = serde_json::json!(params);
+        item
+    };
+    let call = serde_json::json!({"kind": "function", "params": [{"name": "x", "ty": param("T"),
+        "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+        "returns": {"kind": "void"}});
+    let outcome = serde_json::json!({"kind": "union", "types": [
+        ir_object(vec![ir_field("kind", ir_literal("ok")), ir_field("value", param("T"))]),
+        ir_object(vec![ir_field("kind", ir_literal("bad")), ir_field("text", string())]),
+    ]});
+    let interface = |name: &str, line: usize, params: &[&str], fields| {
+        with(params, ir_interface(name, line, fields))
+    };
+    let items = vec![
+        interface("Event", 1, &["T"], vec![ir_field("name", string())]),
+        interface(
+            "Pair",
+            2,
+            &["K", "T", "U"],
+            vec![ir_field("v", array(param("T")))],
+        ),
+        interface(
+            "Chain",
+            3,
+            &["T"],
+            vec![ir_field("next", or_null(of("Chain", &["T"])))],
+        ),
+        interface(
+            "A",
+            4,
+            &["T"],
+            vec![ir_field("b", or_null(of("B", &["T"])))],
+        ),
+        interface(
+            "B",
+            5,
+            &["T"],
+            vec![ir_field("a", or_null(of("A", &["T"])))],
+        ),
+        interface("Taken", 6, &["T"], vec![ir_field("unusedParams", string())]),
+        interface("Hook", 7, &["T"], vec![ir_field("on", call)]),
+        interface(
+            "Holds",
+            8,
+            &["T"],
+            vec![ir_field("hook", of("Hook", &["T"]))],
+        ),
+        with(&["T", "E"], ir_alias("Outcome", 9, outcome)),
+        with(&["T"], ir_alias("Id", 10, string())),
+        ir_interface(
+            "User",
+            11,
+            vec![ir_field(
+                "id",
+                serde_json::json!({"kind": "named",
+            "name": "Id", "file": "a.ts", "args": [{"kind": "string"}]}),
+            )],
+        ),
+        with(&["T"], ir_alias("Again", 12, array(of("Event", &["T"])))),
+        with(
+            &["T", "U"],
+            ir_alias("Far", 13, or_null(of("Again", &["U"]))),
+        ),
+        with(&["T"], ir_alias("Way", 14, of("Id", &["T"]))),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert_eq!(
+        s.notes[..5],
+        [
+            "a.ts: Far: 쓰지 않는 타입 매개변수 T",
+            "a.ts: Id: 쓰지 않는 타입 매개변수 T",
+            "a.ts: Outcome: 쓰지 않는 타입 매개변수 E",
+            "a.ts: User: 필드 id: 쓰지 않는 타입 매개변수 T",
+            "a.ts: Way: 쓰지 않는 타입 매개변수 T",
+        ]
+    );
+    let header = &s.modules[0].header;
+    assert!(
+        header.contains("pub type Again<T> = Vec<Event<T>>;"),
+        "{header}"
+    );
+    let block = |name: &str| {
+        let from = header.find(&format!("pub struct {name}<")).unwrap();
+        let to = header[from..].find("\n}").unwrap();
+        header[from..from + to].to_string()
+    };
+    for (name, field) in [
+        ("Event", "unused_params: std::marker::PhantomData<T>"),
+        ("Pair", "unused_params: std::marker::PhantomData<(K, U)>"),
+        ("Chain", "unused_params: std::marker::PhantomData<T>"),
+        ("A", "unused_params: std::marker::PhantomData<T>"),
+        ("B", "unused_params: std::marker::PhantomData<T>"),
+        ("Taken", "unused_params2: std::marker::PhantomData<T>"),
+    ] {
+        let last = format!("    #[serde(skip)]\n    pub {field},");
+        assert!(block(name).ends_with(&last), "{name}: {}", block(name));
+    }
+    for name in ["Hook", "Holds"] {
+        assert!(!block(name).contains("PhantomData"), "{}", block(name));
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// A refused declaration makes the rules declare all others again (issue
 /// #150), and the names of type parameters are still taken then: the
 /// unnamed type of `q` is not another `AbQ`.
