@@ -1307,11 +1307,8 @@ fn node_only(src: &Path, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
     let program = extract_ts(src).unwrap_or_else(|e| panic!("{files:?}: {e:?}"));
     let name = |u: &rustport::ir::Unsupported| {
         let rest = u.construct.strip_prefix(rustport::ir::NODE_OUTSIDE_V1)?;
-        Some(
-            rest.trim_start_matches(" (")
-                .trim_end_matches(')')
-                .to_string(),
-        )
+        let name = rest.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+        Some(name.to_string())
     };
     let stops = program.unsupported.iter().filter_map(name).collect();
     (stops, program.notes)
