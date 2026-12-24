@@ -159,10 +159,33 @@ pub fn boundary(functions: &[CBoundFn], structs: &[CStruct]) -> String {
     out
 }
 
+/// The most the prompts show of the project's headers, all of them
+/// together, in bytes. Every request of a fill carries them, and a header
+/// with a large table would cost its size each time (security review of
+/// PR #180). A function that needs a part that is cut away is found by
+/// the comparison: it is asked again, not accepted.
+const HEADER_BYTES: usize = 32 * 1024;
+
+/// The whole lines at the start of `text` that fit in `limit` bytes: all
+/// of it when it fits, nothing when its first line does not.
+fn first_lines(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    match text.as_bytes()[..limit].iter().rposition(|b| *b == b'\n') {
+        // Right after a line break: between two characters.
+        Some(at) => &text[..=at],
+        None => "",
+    }
+}
+
 /// What the prompts show of the original besides the functions, title
 /// and text: per module of the core the `#define`s of its files (the `.c`
-/// and its own header, as the frontend read them), then every project
-/// header those files include, whole. The functions' bodies name them
+/// and its own header, as the frontend read them), then the project
+/// headers those files include, in the order they are included and up to
+/// [`HEADER_BYTES`] in all. A header that does not fit is cut after its
+/// last whole line that does, and its title says so; one of which no line
+/// fits is only named, in a last block. The functions' bodies name them
 /// (`PACK_FAILED`) and no slot of the skeleton holds them. `program` is
 /// the program cut down to the core's functions.
 pub fn context(program: &Program, sources: &BTreeMap<String, String>) -> Vec<(String, String)> {
@@ -188,13 +211,38 @@ pub fn context(program: &Program, sources: &BTreeMap<String, String>) -> Vec<(St
             }
         }
     }
+    let cut = format!("the headers are shown up to {HEADER_BYTES} bytes in all");
+    let mut left = HEADER_BYTES;
+    let mut hidden = String::new();
     for header in headers {
-        if let Some(text) = sources.get(header) {
+        let Some(text) = sources.get(header) else {
+            continue;
+        };
+        let shown = first_lines(text, left);
+        left -= shown.len();
+        if shown.len() == text.len() {
             out.push((
                 format!("C `{header}`, a header the functions' files include, whole"),
                 text.clone(),
             ));
+        } else if shown.is_empty() {
+            let _ = writeln!(hidden, "{header}");
+        } else {
+            out.push((
+                format!(
+                    "C `{header}`, a header the functions' files include, its first {} of {} bytes ({cut})",
+                    shown.len(),
+                    text.len()
+                ),
+                shown.to_string(),
+            ));
         }
+    }
+    if !hidden.is_empty() {
+        out.push((
+            format!("Headers the functions' files include that are not shown ({cut})"),
+            hidden,
+        ));
     }
     out
 }
@@ -372,6 +420,102 @@ How the C program calls the core (through the boundary crate rustport wrote):
         }))
         .unwrap();
         assert_eq!(context(&bare, &sources), Vec::<(String, String)>::new());
+    }
+
+    /// A program whose one file includes `headers`, in this order.
+    fn including(headers: &[&str]) -> Program {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 2, "lang": "c", "frontend": "clang", "unsupported": [],
+            "modules": [{"file": "a.c", "items": [], "statements": [], "imports": [],
+                         "includes": headers}]
+        }))
+        .unwrap()
+    }
+
+    /// The headers are shown up to 32768 bytes in all (security review of
+    /// PR #180): every request carries them.
+    #[test]
+    fn the_headers_are_cut_at_a_whole_line_once_they_pass_the_cap() {
+        let whole = "C `{}`, a header the functions' files include, whole";
+        let title = |name: &str| whole.replace("{}", name);
+        const CUT: &str = "the headers are shown up to 32768 bytes in all";
+        // 64 bytes a line: 512 lines are the cap exactly.
+        let line = format!("{}\n", "x".repeat(63));
+        let sources = |texts: &[(&str, &str)]| -> BTreeMap<String, String> {
+            texts
+                .iter()
+                .map(|(name, text)| (name.to_string(), text.to_string()))
+                .collect()
+        };
+
+        // Exactly the cap: whole. Nothing is left for the next header.
+        let exact = line.repeat(512);
+        assert_eq!(exact.len(), 32768);
+        assert_eq!(
+            context(
+                &including(&["exact.h", "tail.h"]),
+                &sources(&[("exact.h", exact.as_str()), ("tail.h", "int tail;\n")])
+            ),
+            vec![
+                (title("exact.h"), exact.clone()),
+                (
+                    format!("Headers the functions' files include that are not shown ({CUT})"),
+                    "tail.h\n".to_string()
+                ),
+            ]
+        );
+
+        // One line more: the lines that fit, and the title says how much.
+        let over = format!("{exact}y\n");
+        assert_eq!(
+            context(
+                &including(&["over.h"]),
+                &sources(&[("over.h", over.as_str())])
+            ),
+            vec![(
+                format!(
+                    "C `over.h`, a header the functions' files include, its first 32768 of 32770 bytes ({CUT})"
+                ),
+                exact.clone()
+            )]
+        );
+
+        // A line that would pass the cap is left out whole; a later header
+        // that fits in what is left is shown, one that does not is named.
+        let ragged = format!("{}{}\n", line.repeat(511), "z".repeat(100));
+        let late = format!("{}\n", "w".repeat(57));
+        assert_eq!(
+            context(
+                &including(&["ragged.h", "small.h", "late.h", "gone.h"]),
+                &sources(&[
+                    ("ragged.h", ragged.as_str()),
+                    ("small.h", "int a;\n"),
+                    ("late.h", late.as_str())
+                ])
+            ),
+            vec![
+                (
+                    format!(
+                        "C `ragged.h`, a header the functions' files include, its first 32704 of 32805 bytes ({CUT})"
+                    ),
+                    line.repeat(511)
+                ),
+                (title("small.h"), "int a;\n".to_string()),
+                (
+                    format!("Headers the functions' files include that are not shown ({CUT})"),
+                    "late.h\n".to_string()
+                ),
+            ]
+        );
+
+        // A cut never splits a character: the line break before it is taken.
+        let wide = format!("{}{}\n", line.repeat(511), "가".repeat(30));
+        let shown = context(
+            &including(&["wide.h"]),
+            &sources(&[("wide.h", wide.as_str())]),
+        );
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].1, line.repeat(511));
     }
 
     #[test]
