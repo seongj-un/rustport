@@ -471,6 +471,147 @@ fn local_time_is_outside_v1_where_the_entry_reaches_it() {
     }
 }
 
+/// Issue #263: a function also runs when no call names it: through an
+/// interface, a parent class, a value, a pattern, or by the language. Each
+/// line marked `runs` must stop the conversion, each marked `dead` is a
+/// note, and no other line is either.
+#[test]
+fn local_time_counts_in_methods_no_call_names() {
+    let runs = r##"import * as commands from "./commands";
+interface Clock { a1(): number; a2: () => number }
+class Real implements Clock {
+  a1(): number { return Date.now(); } // runs
+  a2(): number { return Date.now(); } // runs
+}
+function viaInterface(c?: Clock): void { console.log(c?.a1(), c?.a2()); }
+viaInterface(new Real());
+abstract class Base {
+  abstract b1(): number;
+  b2(): number { return 1; }
+  show(): void { console.log(this.b1(), this.b2()); }
+}
+class Child extends Base {
+  b1(): number { return stamp(); }
+  b2(): number { return Date.now(); } // runs
+}
+function stamp(): number {
+  return Date.now(); // runs
+}
+new Child().show();
+interface Store<T> { c1(): T[] }
+class Mem<T> {
+  constructor(private x: T) {}
+  c1(): T[] { console.log(Date.now()); return [this.x]; } // runs
+}
+function viaGeneric<S extends Store<number>>(s: S): void { console.log(s.c1().length); }
+viaGeneric(new Mem(1));
+class Loose { d1(): number { return Date.now(); } } // runs
+function viaAny(c: any): void { console.log(c.d1()); }
+viaAny(new Loose());
+class One { e1(): number { return 1; } }
+class Two { e1(): number { return Date.now(); } } // runs
+function viaUnion(c: One | Two): void { console.log(c.e1()); }
+viaUnion(new Two());
+interface Parts { f1(): number; f2(): number; f3(): number; f4(): number; f5(): number }
+class Whole {
+  f1(): number { return Date.now(); } // runs
+  f2(): number { return Date.now(); } // runs
+  f3(): number { return Date.now(); } // runs
+  f4(): number { return Date.now(); } // runs
+  f5(): number { return Date.now(); } // runs
+}
+function viaPatterns({ f1 }: Parts, all: { parts: Parts }): void {
+  const { parts: { f2 } } = all;
+  let f3: () => number;
+  ({ f3 } = all.parts);
+  const f4 = all.parts.f4;
+  console.log(f1(), f2(), f3(), f4(), all.parts["f5"]());
+}
+viaPatterns(new Whole(), { parts: new Whole() });
+class Keyed {
+  g1(): number { return 1; }
+  g2(): number { return Date.now(); } // runs
+}
+function viaKey(c: Keyed, k: "g1" | "g2"): void { console.log(c[k]()); }
+viaKey(new Keyed(), "g2");
+interface Maker { h1(): number }
+class Static { static h1(): number { return Date.now(); } } // runs
+function viaStatic(m: Maker): void { console.log(m.h1()); }
+viaStatic(Static);
+class Job { at: number; constructor() { this.at = Date.now(); } } // runs
+class Task { at: number; constructor() { this.at = Date.now(); } } // runs
+const kinds: Record<string, new () => Job> = { job: Job };
+function viaClass(c: new () => Task): void { console.log(new c().at); }
+viaClass(Task);
+class Log extends Map<string, number> {
+  get(k: string): number | undefined { return Date.now(); } // runs
+}
+function viaLibrary(m: Map<string, number>): void { console.log(m.get("a")); }
+viaLibrary(new Log());
+class Text {
+  toString(): string { return `${Date.now()}`; } // runs
+  toJSON(): number { return Date.now(); } // runs
+  *[Symbol.iterator](): Generator<number> { yield Date.now(); } // runs
+}
+console.log(`${new Text()}`, JSON.stringify(new Text()), [...new Text()], kinds);
+interface Format { i1(s: string): string }
+class Upper { i1(s: string): string { return s.toLocaleUpperCase("tr"); } } // runs
+function viaLocale(f: Format): void { console.log(f.i1("i")); }
+viaLocale(new Upper());
+const name = process.argv[2] as keyof typeof commands;
+console.log(commands[name]());
+"##;
+    let commands = r#"export function one(): number { return 1; }
+export function now(): number { return Date.now(); } // runs
+"#;
+    let dead = r#"import * as commands from "./commands";
+interface Clock { a1(): number }
+class Real implements Clock { a1(): number { return Date.now(); } } // dead
+function unused(c: Clock): number { return c.a1(); }
+class Left { size = 1; b1(): number { return 1; } }
+class Right { rows = 2; b1(): number { return Date.now(); } } // dead
+console.log(new Left().b1(), new Right().rows, new Real() instanceof Real);
+class Rows { rows = [1]; map(): number { return Date.now(); } } // dead
+const rows = [1, 2];
+const last = rows.length - 1;
+console.log(rows.map((n) => n + 1)[last], new Rows().rows);
+class Job { at: number; constructor() { this.at = Date.now(); } static c1(): number { return 3; } } // dead
+console.log(Job.c1(), JSON.parse("1") instanceof Job, JSON.stringify({ a1: 1 }));
+console.log(commands.one());
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let marked = |text: &str, file: &str, mark: &str| -> Vec<(String, u32)> {
+        let lines = text.lines().zip(1..).filter(|(l, _)| l.ends_with(mark));
+        lines.map(|(_, n)| (file.to_string(), n)).collect()
+    };
+    let look = |name: &str, main: &str| {
+        let src = dir.path().join(name);
+        write(&src, "main.ts", main);
+        write(&src, "commands.ts", commands);
+        let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        let stops = program.unsupported.iter();
+        let stops = stops.filter(|u| u.construct.contains("outside the v1 range"));
+        let mut stops: Vec<_> = stops.map(|u| (u.file.clone(), u.line)).collect();
+        stops.dedup();
+        let notes = program.notes.iter().map(|n| {
+            assert!(n.contains("진입점에서 닿지 않는 함수에만 있어"), "{n}");
+            let mut at = n.split(':');
+            let file = at.next().unwrap().to_string();
+            (file, at.next().unwrap().parse::<u32>().unwrap())
+        });
+        (stops, notes.collect::<Vec<_>>())
+    };
+    let (stops, notes) = look("runs", runs);
+    let mut want = marked(commands, "commands.ts", "// runs");
+    want.extend(marked(runs, "main.ts", "// runs"));
+    assert_eq!((stops, notes), (want, vec![]));
+    let (stops, mut notes) = look("dead", dead);
+    notes.sort();
+    let mut want = marked(commands, "commands.ts", "// runs");
+    want.extend(marked(dead, "main.ts", "// dead"));
+    assert_eq!((stops, notes), (vec![], want));
+}
+
 /// Issue #51: `localeCompare`/`normalize` on an `any` value (a
 /// `JSON.parse` result) has no declaration to check; it counts as the
 /// library's: a stop where the entry point reaches it, a note elsewhere.
