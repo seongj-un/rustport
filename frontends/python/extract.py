@@ -3867,10 +3867,16 @@ class Extractor:
         that code plainly gives another type (`global total; total +=
         price` with `price: float`, `name = None` after `name = ""`) has no
         type of its own: the model then writes the function that gives the
-        first value, and the state takes the type of that."""
+        first value, and the state takes the type of that. An int without a
+        hint has none either when what it gets is not plain (`total += x`
+        in `for x in prices`): that may be a float, which the state of an
+        int cannot hold (issue #294)."""
         program = self.program
         for rel in program.files:
             changed = {}
+            # An int to those that are ints only as long as it is one.
+            follows = {}
+            loose = []
             for node in ast.walk(program.trees[rel]):
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and program.module_bindings(rel).get(node.id, 0) > 1:
                     changed.setdefault(node.id, []).append(node)
@@ -3880,17 +3886,39 @@ class Extractor:
                         or item["ty"].get("kind") not in ("int", "float", "string", "boolean")):
                     continue
                 own = item["ty"]["kind"]
+                parents = program.parents(rel)
+                hinted = any(isinstance(parents.get(id(node)), ast.AnnAssign) for node in nodes)
+                first = item["snippet"]["span"]
+                read = set()
+
+                def reads_own(e):
+                    if not isinstance(e, ast.Name) or not program.global_at(rel, e, e.id):
+                        return False
+                    if e.id != name and own == "int" and program.consts.get((rel, e.id), {}).get("ty", {}).get("kind") == "int":
+                        read.add(e.id)
+                        return True
+                    return e.id == name
+
                 for node in nodes:
-                    stmt = program.parents(rel).get(id(node))
-                    if (not isinstance(stmt, (ast.Assign, ast.AugAssign)) or node is stmt.value
-                            or not program.global_at(rel, node, name)):
+                    stmt = parents.get(id(node))
+                    if not program.global_at(rel, node, name) or (stmt.lineno, stmt.col_offset + 1) == (first["line"], first["column"]):
                         continue
-                    given = self.simple_kind(
-                        rel, stmt.value, lambda e: isinstance(e, ast.Name) and e.id == name and program.global_at(rel, e, name), own)
-                    if isinstance(stmt, ast.AugAssign):
-                        given = binary_kind(stmt.op, own, given)
-                    if given is not None and given != own:
-                        item["ty"] = dict(UNKNOWN)
+                    if isinstance(stmt, (ast.Assign, ast.AugAssign)):
+                        given = self.simple_kind(rel, stmt.value, reads_own, own)
+                        if isinstance(stmt, ast.AugAssign):
+                            given = binary_kind(stmt.op, own, given)
+                    else:
+                        given = None
+                    if given != own and (given is not None or own == "int" and not hinted):
+                        loose.append(name)
+                        break
+                else:
+                    for other in read:
+                        follows.setdefault(other, []).append(name)
+            while loose:
+                name = loose.pop()
+                program.consts[(rel, name)]["ty"] = dict(UNKNOWN)
+                loose.extend(follows.pop(name, []))
 
     def mark_copied_globals(self):
         """Issue #182: `from state import total` at the top of a module

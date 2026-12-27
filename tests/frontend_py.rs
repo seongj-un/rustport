@@ -6458,6 +6458,60 @@ fn a_modules_own_code_changes_its_values() {
     }
 }
 
+/// Review of PR #308: `balance = 0` to which a loop at the top level adds
+/// `float(input())` was an `i64`. An int that gets something not plain has
+/// no type of its own; one with a hint, or that only gets ints, keeps it.
+#[test]
+fn an_int_that_gets_an_unknown_number_has_no_type_of_its_own() {
+    let each = "for x in [1.5, 2.5]:\n";
+    let rows: &[(String, Type)] = &[
+        (
+            "total = 0\nwhile total < 9:\n    amount = float(input())\n    total += amount\n".into(),
+            Type::Unknown,
+        ),
+        (format!("total = 0\n{each}    total += x\n"), Type::Unknown),
+        (format!("total = 0\n{each}    if x > total:\n        total = x\n"), Type::Unknown),
+        (format!("total = 0\n{each}    total, y = x, 1\n"), Type::Unknown),
+        ("total = 0\nfor total in [1.5]:\n    pass\n".into(), Type::Unknown),
+        ("total = 0\nP = {\"a\": 1.5}\nfor k in P:\n    total += P[k]\n".into(), Type::Unknown),
+        (
+            "def price(i: int) -> float:\n    return i / 2\n\n\ntotal = 0\nfor i in range(3):\n    total += price(i)\n".into(),
+            Type::Unknown,
+        ),
+        (format!("total = int(input())\n{each}    total += x\n"), Type::Unknown),
+        // Another int of the module, as long as that is one.
+        ("total = 0\nstep = 2\nwhile total < 9:\n    total += step\n".into(), Type::Int),
+        (
+            format!("total = 0\na = 1\nb = 2\n{each}    total += a\n    a = b\n    b = x\n"),
+            Type::Unknown,
+        ),
+        ("total = 0\nwhile total < 9:\n    total += 1\n".into(), Type::Int),
+        ("total = 0\nfor w in [\"a\"]:\n    total += len(w)\n".into(), Type::Int),
+        (format!("total: int = 0\n{each}    total += int(x)\n    total += x\n"), Type::Int),
+        // Only a number of another kind is lost: a float holds an int.
+        (format!("total = 0.0\n{each}    total += x\n"), Type::Float),
+        ("total = \"\"\nfor w in [\"a\"]:\n    total += w\n".into(), Type::String),
+    ];
+    for (code, ty) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let total = constants(&program).into_iter().find(|c| c.name == "total");
+        assert_eq!(
+            total.map(|c| (&c.ty, c.mutated)),
+            Some((ty, true)),
+            "{code}"
+        );
+    }
+    // The model writes the function of the first value, with its type.
+    let program = program_of(&[("main.py", &rows[0].0)]);
+    let skeleton = rustport::skeleton::generate(&program, "bank");
+    let slot = skeleton
+        .slots
+        .iter()
+        .find(|s| s.ts_name == "total")
+        .unwrap();
+    assert!(slot.signature.is_none() && slot.rule_body.is_none());
+}
+
 /// Issue #294: the statements before and after a value computed at its
 /// place are functions of their own, so a name that a statement sets inside
 /// is lost between them. The value stays one of the statements then, or the
