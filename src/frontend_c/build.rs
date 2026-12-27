@@ -1367,7 +1367,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         let calls: Vec<String> = b.unreached_calls.into_iter().collect();
         notes.push(format!(
             "main에서 닿지 않는 함수가 런타임으로 흉내 낼 수 없는 함수를 부릅니다({}): 이 때문에 멈추지는 않지만, 모델이 그 함수를 옮기지 못할 수 있습니다(docs/convert-c.md)",
-            cut(&calls.join(", "), REASON_BYTES)
+            crate::text::cut(&calls.join(", "), REASON_BYTES)
         ));
     }
     notes.extend(b.enum_notes);
