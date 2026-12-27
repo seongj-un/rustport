@@ -2233,7 +2233,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             "class_uses_outside_v1",
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
-                "main.ts:8: class use outside the v1 range (this in a function of an object literal)",
+                "main.ts:8: class use outside the v1 range (this in a function that is no class member)",
             ],
         ),
         (

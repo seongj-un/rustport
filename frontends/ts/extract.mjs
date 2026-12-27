@@ -3503,20 +3503,17 @@ for (const decl of belowOwn) for (const callee of units.get(decl).facts.thisCall
 // one below it, is enough for a getter.
 const named = new Set([...running].flatMap((facts) => [...facts.classes]));
 for (const cls of named) if (parentClass(cls) !== undefined) named.add(parentClass(cls));
-/** The methods, accessors and `function` expressions of object literals that
- * use `this` (issue #297). Such an object has the fields its functions
- * change, and in Rust a function in a field cannot reach the others. An
- * arrow function has the `this` around it. */
-function literalFunctionsWithThis() {
+/** The functions that use `this` and are no members of a class: methods and
+ * accessors of object literals, `function` declarations and expressions
+ * (issue #297). `this` is the object they are called on, and in Rust a
+ * function in a field cannot reach the others. An arrow function has the
+ * `this` around it. */
+function functionsWithThis() {
   const found = new Set();
   const visit = (node) => {
     if (node.kind === ts.SyntaxKind.ThisKeyword) {
       const home = ts.findAncestor(node.parent, (at) => ts.isClassLike(at) || (ts.isFunctionLike(at) && !ts.isArrowFunction(at)));
-      let e = home;
-      while (e !== undefined && ts.isExpression(e.parent) && bare(e.parent) !== e.parent) e = e.parent;
-      const ownObject = home !== undefined && (ts.isObjectLiteralExpression(home.parent)
-        || (ts.isFunctionExpression(home) && ts.isPropertyAssignment(e.parent) && e.parent.initializer === e));
-      if (ownObject) found.add(home);
+      if (home !== undefined && !ts.isClassLike(home) && !ts.isClassLike(home.parent)) found.add(home);
     }
     ts.forEachChild(node, visit);
   };
@@ -3524,11 +3521,11 @@ function literalFunctionsWithThis() {
   return [...found];
 }
 const classUses = [
-  ...literalFunctionsWithThis().map((node) => {
+  ...functionsWithThis().map((node) => {
     // A method may be called through an interface: its class is enough.
-    const unit = ts.findAncestor(node.parent, (at) => units.has(at));
+    const unit = ts.findAncestor(node, (at) => units.has(at));
     return {
-      node, why: "this in a function of an object literal", what: "객체 리터럴의 메서드가 this를 쓰는 코드",
+      node, why: "this in a function that is no class member", what: "클래스의 멤버가 아닌 함수가 this를 쓰는 코드",
       runs: unit === undefined || reached.has(unit) || named.has(ts.findAncestor(unit, ts.isClassLike)),
     };
   }),

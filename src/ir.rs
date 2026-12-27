@@ -949,9 +949,10 @@ pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the
 /// outside the v1 range (a static field assigned through a subclass)`, which
 /// gives the subclass a field of its own there, `(a getter for the name
 /// or message of an error)`, which the code that reports errors does not
-/// call, and `(this in a function of an object literal)`, which cannot reach
-/// the object's other fields (issue #297). `convert` stops before any model
-/// call where the entry point reaches it; elsewhere it is a note.
+/// call, and `(this in a function that is no class member)`, which cannot
+/// reach the fields of the object it is called on (issue #297). `convert`
+/// stops before any model call where the entry point reaches it; elsewhere
+/// it is a note.
 pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
