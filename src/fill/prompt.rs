@@ -431,10 +431,10 @@ pub fn runtime_outline_c(skeleton: &Skeleton) -> String {
 }
 
 /// Public functions of the Python runtime its outline leaves out: `main`
-/// calls `set_python_minor`, and [`PY_FLOAT_SUM`] names `sum` where a
-/// program needs it. Every other program's prompt stays as it was
+/// calls `set_python_minor`, and [`PY_FLOAT_SUM`] and [`PY_INPUT`] name
+/// `sum` and `input` where a program needs them. Every other program's prompt stays as it was
 /// (recordings are keyed by the prompt).
-const RUNTIME_PY_UNLISTED: &[&str] = &["set_python_minor", "sum"];
+const RUNTIME_PY_UNLISTED: &[&str] = &["set_python_minor", "sum", "input"];
 
 /// The rule for a program that may add floats with the built-in `sum`
 /// (issue #188): the one line its prompts have more than others.
@@ -444,19 +444,29 @@ py::sum(items, 0) and sum(items, start) as py::sum(items, start): `pub fn sum<T:
 IntoIterator<Item = T>, start: impl Into<Num>) -> Num` (.as_f64() gives an f64; the sum of no items is the \
 int 0). Where the original itself adds in a loop (`total += x`), keep the loop.\n\n";
 
+/// The rule for a program that calls the built-in `input` (issue #250).
+pub const PY_INPUT: &str = "This program calls the built-in input(). Write input(prompt) as \
+py::input(prompt) and input() as py::input(\"\"): `pub fn input(prompt: &str) -> Result<String, PyErr>` \
+(it writes the prompt to stdout, reads one line of standard input and gives it without its newline; with \
+nothing left to read it gives EOFError). It and py::sys::stdin() read the same stream, each from where \
+the other stopped. lines() takes all that is left at once: a loop over sys.stdin that may stop before the \
+end, or that asks input() inside, is a loop over readline() (it gives \"\" at the end).\n\n";
+
 /// Signatures (with their documentation) of the public items of the
 /// Python runtime `crate::py` and its submodules, module by module.
 /// Trait impls are listed by name only, so the model knows which types
 /// `py::str`, `py::format` and the sorting functions take. `py::pattern`
-/// and `py::folders` are shown only when `hints`, what the prompt says
-/// about the crate's functions, names them (issue #182), so every other
-/// crate's prompt stays as it was.
+/// and `py::folders` (issue #182), `py::ospath` and `py::time` (issue #256)
+/// are shown only when `hints`, what the prompt says about the crate's
+/// functions, names them, so every other crate's prompt stays as it was.
 pub fn runtime_outline_py(hints: &[&str]) -> String {
     let named = |module: &str| hints.iter().any(|hint| hint.contains(module));
     let mut out = String::new();
     for (path, text) in RUNTIME_PY {
         if *path == "src/py/pattern.rs" && !named("py::pattern")
             || *path == "src/py/folders.rs" && !named("py::folders")
+            || *path == "src/py/ospath.rs" && !named("py::ospath")
+            || *path == "src/py/time.rs" && !named("py::time")
         {
             continue;
         }
@@ -975,6 +985,9 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
         out.push_str("```\n\n");
         if skeleton.sums_floats() {
             out.push_str(PY_FLOAT_SUM);
+        }
+        if skeleton.asks_input() {
+            out.push_str(PY_INPUT);
         }
         out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));

@@ -11,6 +11,7 @@ the runtime that converted crates get.
 import argparse
 import csv
 import io
+import itertools
 import json
 import math
 import os
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -653,6 +655,21 @@ with tempfile.TemporaryDirectory() as tmp:
         makedirs = [f"({rs(p)}, {str(b).lower()}, {result(lambda p=p, b=b: os.makedirs(p, exist_ok=b) or '')})" for p, b in MAKEDIRS]
         made = sorted(root[2:] for root, _, _ in os.walk(".") if root[2:].split("/")[0] in ("a", "new", "d"))
         one = [f"({rs(p)}, {result(lambda p=p: os.mkdir(p) or '')})" for p in ("one/", "one", "no/one/", "f/one", "")]
+        # `os.path` and `os.getcwd` (issue #256), last: they change nothing.
+        # `link` leads to the file, `dlink` to the folder, `broken` nowhere
+        # and `loop` to itself.
+        for link, to in (("link", "f"), ("dlink", "d"), ("broken", "gone"), ("loop", "loop")):
+            os.symlink(to, link)
+        Path("d/\ud55c\uae00.txt").write_text("\uac00\ub098", encoding="utf-8")
+        looks = [f"({rs(p)}, {str(os.path.exists(p)).lower()}, {str(os.path.isfile(p)).lower()}, {str(os.path.isdir(p)).lower()})"
+                 for p in ("", ".", "/", "f", "f/", "./f", "f/x", "f/../f", "d", "d/", "d//", "d/../f", "gone", "gone/../f", " f",
+                           "link", "link/", "dlink", "dlink/", "dlink/\ud55c\uae00.txt", "broken", "loop", "loop/x",
+                           "d/\ud55c\uae00.txt", "\ud55c\uae00.txt", "f\0", "\0", "x" * 300)]
+        sizes = [f"({rs(p)}, {result(lambda p=p: str(os.path.getsize(p)))})"
+                 for p in ("", "f", "f/", "link", "d/\ud55c\uae00.txt", "gone", "gone/", "broken", "it's", "f\0", "d/../f")]
+        cwd = os.getcwd()
+        absolute = [f"({rs(p)}, {rs(os.path.abspath(p).replace(cwd, '{cwd}'))})"
+                    for p in ("", ".", "a", "a/", "./a//b", "a/../b", "/", "//", "///", "//a/..", "/a/./b/", "\ud55c\uae00/..", "~", "a\0")]
     finally:
         os.chdir(here)
 table("FILE_WRITES", "(&str, &str, Outcome)", writes)
@@ -661,6 +678,35 @@ table("MKDIRS", "(&str, bool, bool, Outcome)", mkdirs)
 table("MAKEDIRS", "(&str, bool, Outcome)", makedirs)
 table("MAKEDIRS_MADE", "&str", [rs(p) for p in made])
 table("OS_MKDIRS", "(&str, Outcome)", one)
+table("OS_LOOKS", "(&str, bool, bool, bool)", looks)
+table("OS_SIZES", "(&str, Outcome)", sizes)
+table("OS_ABSPATHS", "(&str, &str)", absolute)
+
+# ---- what os.path does with a path as text (issue #256): every path of up
+# to four of the characters that matter, then longer ones. Each row: the
+# path, its two halves by split and by splitext, normpath.
+OS_PATHS = ["".join(p) for n in range(5) for p in itertools.product("/.a", repeat=n)] + [
+    "a/../b", "../../a", "/../../a", "//../a", "///a//b", "a/b/../../..", "a//b/", "a/b//", "//a//", "./a/.", ".../a",
+    "a.tar.gz", ".bashrc", "..bashrc", ".a.b", "a.b/c", "a.b/.c", "a.b/..c.d", "a.", "a..b", "a. b", "dir.d/",
+    "\ud55c\uae00", "\ud55c\uae00/\uba54\ubaa8.txt", "\uba54\ubaa8.\ud14d\uc2a4\ud2b8", "/\ud55c\uae00/../\uba54\ubaa8", "\U0001f600.a", " a / b .c ", "a\\b", "a\nb.c", "a\0b.c/..",
+]
+for p in OS_PATHS:
+    assert (os.path.dirname(p), os.path.basename(p)) == os.path.split(p)
+table("OS_PATHS", "(&str, [&str; 2], [&str; 2], &str)",
+      [f"({rs(p)}, [{', '.join(map(rs, os.path.split(p)))}], [{', '.join(map(rs, os.path.splitext(p)))}], {rs(os.path.normpath(p))})"
+       for p in OS_PATHS])
+OS_JOINS = [(a, b) for a in ("", "a", "a/", "/", "//") for b in ("", "b", "/b", "b/", ".", "..")] + [
+    ("a",), ("",), ("a", "b", "c"), ("a", "", "c"), ("a", "", ""), ("a", "/b", "c"), ("a", "b/", "/c", ""), ("a//", "b"),
+    ("\ud55c\uae00", "\uba54\ubaa8.txt"), ("a", "/", "b"),
+]
+table("OS_JOINS", "(&str, &[&str], &str)",
+      [f"({rs(p[0])}, &[{', '.join(map(rs, p[1:]))}], {rs(os.path.join(*p))})" for p in OS_JOINS])
+
+# ---- time.sleep (issue #256): how long it takes is not looked at, so no
+# number here waits.
+SLEEPS = [0, 0.0, -0.0, 5e-324, 1e-10, -1, -0.5, -5e-324, -1e-10, NAN, INF, -INF, 1e300, -1e300, 1e10, 10**10, -10**10,
+          -9223372036, -9223372037, -9223372036.854775808, -9223372036.854778, 2**63 - 1, -(2**63)]
+table("SLEEPS", "(Num, Outcome)", [f"({num(x)}, {result(lambda x=x: time.sleep(x) or '')})" for x in SLEEPS])
 
 # ---- re.search / re.match with a `$` that is not MULTILINE (issue #57):
 # the pattern as Python has it, the function, the text, and the span of
