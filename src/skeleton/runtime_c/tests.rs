@@ -469,7 +469,6 @@ fn position_hash(bytes: &[u8]) -> u32 {
 /// with `cc`. The numbers are the same in every run.
 #[test]
 fn positions_match_the_c_library() {
-    use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ours");
     let name = path.to_str().unwrap().as_bytes();
@@ -496,10 +495,15 @@ fn positions_match_the_c_library() {
             (f, "sssttwccbbbfzzze")
         };
         let (mut line, mut cap) = (Vec::new(), 0);
+        let mut put_back = false;
         for _ in 0..16 {
             let call = char::from(calls.as_bytes()[roll(calls.len() as u64) as usize]);
             let some = [1, 5, 60, 4095, 4096, 4097, 5000][roll(7) as usize];
             let (a, b) = match call {
+                // C does not say what a move that fails does to a byte put
+                // back: these do not fail.
+                's' if put_back && roll(2) == 0 => (roll(12000), 0),
+                's' if put_back => (roll(400), 1),
                 's' => match roll(8) {
                     0..=2 => (roll(12000) - 200, 0),
                     3 | 4 => (roll(400) - 200, 1),
@@ -520,6 +524,10 @@ fn positions_match_the_c_library() {
             if call == 'u' && c::stdin::ftell(&f) < 1 {
                 continue;
             }
+            put_back = match call {
+                's' | 'w' => false,
+                _ => put_back || call == 'u',
+            };
             script += &format!("{call} {a} {b}\n");
             c::set_errno(0);
             let (got, seen) = match call {
@@ -548,8 +556,11 @@ fn positions_match_the_c_library() {
                 'u' => (i64::from(c::stdin::ungetc(a as i32, &f)), 0),
                 'e' => (i64::from(c::feof(&f)) + 2 * i64::from(c::ferror(&f)), 0),
                 'c' => {
-                    let put = (0..a).map(|_| c::fputc(b as i32, &f)).last();
-                    (i64::from(put.unwrap()), 0)
+                    let mut put = 0;
+                    for _ in 0..a {
+                        put = c::fputc(b as i32, &f);
+                    }
+                    (i64::from(put), 0)
                 }
                 'b' => (c::fwrite(&vec![b as u8; a as usize], &f) as i64, 0),
                 'f' => (i64::from(c::fflush(&f)), 0),
@@ -563,22 +574,31 @@ fn positions_match_the_c_library() {
         ours.push((start, end));
     }
 
-    let at = |name: &str| dir.path().join(name);
-    std::fs::write(at("script"), &script).unwrap();
-    std::fs::write(at("positions.c"), include_str!("c_positions.c")).unwrap();
-    let built = Command::new("cc")
-        .args(["-O2", "-o"])
-        .args([at("positions"), at("positions.c")])
-        .output()
+    let run = |argv: &[&str]| {
+        let run = crate::exec::run(&crate::exec::Spec {
+            argv: argv.iter().map(std::ffi::OsString::from).collect(),
+            cwd: dir.path().to_path_buf(),
+            env: crate::exec::Env::Inherit {
+                remove: Vec::new(),
+                remove_prefixes: Vec::new(),
+            },
+            stdin: crate::exec::Stdin::Null,
+            timeout: std::time::Duration::from_secs(120),
+            output_cap: 4 * 1024 * 1024,
+            limits: None,
+            confine: None,
+        })
         .unwrap();
-    let errors = String::from_utf8_lossy(&built.stderr);
-    assert!(built.status.success(), "{errors}");
-    let run = Command::new(at("positions"))
-        .args([at("theirs"), at("script")])
-        .output()
-        .unwrap();
-    assert!(run.status.success(), "{:?}", run.status);
-    let theirs = String::from_utf8(run.stdout).unwrap();
+        let errors = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{argv:?}: {:?} {errors}", run.status);
+        String::from_utf8(run.stdout).unwrap()
+    };
+    std::fs::write(dir.path().join("script"), &script).unwrap();
+    let source = dir.path().join("positions.c");
+    std::fs::write(source, include_str!("c_positions.c")).unwrap();
+    run(&["cc", "-O2", "-o", "positions", "positions.c"]);
+    let program = dir.path().join("positions");
+    let theirs = run(&[program.to_str().unwrap(), "theirs", "script"]);
     assert_eq!(theirs.lines().count(), ours.len());
     let mut before = Vec::new();
     for ((start, ours), theirs) in ours.iter().zip(theirs.lines()) {

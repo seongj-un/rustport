@@ -126,7 +126,7 @@ struct Stream {
     out: Vec<u8>,
     /// glibc has made the stream's buffer: at its first write. Before
     /// that, `fwrite` and `fputs` of 4096 bytes or more write at once, and
-    /// after `fseek` again.
+    /// again after `fseek`, moved or not.
     buffered: bool,
     /// Opened with `a`: whatever waits goes to the end of the file.
     append: bool,
@@ -341,7 +341,8 @@ impl File {
 
     /// `fseek`: whether it moved. What waits is written out first; then the
     /// file moves, and what was read ahead or put back is dropped. Without a
-    /// move the stream stays as it was.
+    /// move the stream stays where it was, with what `ungetc` put back (which
+    /// glibc drops even then; C says nothing of it).
     fn seek_to(&self, offset: i64, whence: i32) -> bool {
         if !(0..=2).contains(&whence) {
             set_errno(EINVAL);
@@ -351,6 +352,7 @@ impl File {
             return false;
         }
         let mut s = self.0.borrow_mut();
+        s.buffered = false;
         let unread = (s.ahead.len() - s.at) as i64;
         let moved = s.inner.handle().and_then(|mut file| {
             // A pipe fails here (`ESPIPE`), whatever the offset.
@@ -376,7 +378,6 @@ impl File {
                 s.at = 0;
                 s.given = at as usize;
                 s.eof = false;
-                s.buffered = false;
                 true
             }
             Err(e) => {
