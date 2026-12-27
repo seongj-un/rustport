@@ -1,0 +1,9 @@
+name = "reads"
+lang = "ts"
+description = "JSON 파일 둘을 읽어 하나는 필드만 출력하고 하나는 고쳐서 다시 쓰는 시험용 CLI(선언에 없는 키 시험용)"
+
+[original]
+run = ["node", "--disable-warning=ExperimentalWarning", "{src}/main.ts"]
+
+[rust]
+bin = "reads"

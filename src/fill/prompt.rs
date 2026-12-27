@@ -5,14 +5,15 @@
 //! 8). The TypeScript prompts are kept byte for byte: recorded replays
 //! are keyed by them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use quote::ToTokens;
 
 use crate::skeleton::names;
 use crate::skeleton::{
-    Filled, RUNTIME_C, RUNTIME_GO, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind, squash,
+    Filled, JsonReads, RUNTIME_C, RUNTIME_GO, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind,
+    squash,
 };
 
 use super::accept::Problem;
@@ -410,10 +411,10 @@ pub fn runtime_outline_c(skeleton: &Skeleton) -> String {
 }
 
 /// Public functions of the Python runtime its outline leaves out: `main`
-/// calls `set_python_minor`, and [`PY_FLOAT_SUM`] names `sum` where a
-/// program needs it. Every other program's prompt stays as it was
+/// calls `set_python_minor`, and [`PY_FLOAT_SUM`] and [`PY_INPUT`] name
+/// `sum` and `input` where a program needs them. Every other program's prompt stays as it was
 /// (recordings are keyed by the prompt).
-const RUNTIME_PY_UNLISTED: &[&str] = &["set_python_minor", "sum"];
+const RUNTIME_PY_UNLISTED: &[&str] = &["set_python_minor", "sum", "input"];
 
 /// The rule for a program that may add floats with the built-in `sum`
 /// (issue #188): the one line its prompts have more than others.
@@ -423,19 +424,29 @@ py::sum(items, 0) and sum(items, start) as py::sum(items, start): `pub fn sum<T:
 IntoIterator<Item = T>, start: impl Into<Num>) -> Num` (.as_f64() gives an f64; the sum of no items is the \
 int 0). Where the original itself adds in a loop (`total += x`), keep the loop.\n\n";
 
+/// The rule for a program that calls the built-in `input` (issue #250).
+pub const PY_INPUT: &str = "This program calls the built-in input(). Write input(prompt) as \
+py::input(prompt) and input() as py::input(\"\"): `pub fn input(prompt: &str) -> Result<String, PyErr>` \
+(it writes the prompt to stdout, reads one line of standard input and gives it without its newline; with \
+nothing left to read it gives EOFError). It and py::sys::stdin() read the same stream, each from where \
+the other stopped. lines() takes all that is left at once: a loop over sys.stdin that may stop before the \
+end, or that asks input() inside, is a loop over readline() (it gives \"\" at the end).\n\n";
+
 /// Signatures (with their documentation) of the public items of the
 /// Python runtime `crate::py` and its submodules, module by module.
 /// Trait impls are listed by name only, so the model knows which types
 /// `py::str`, `py::format` and the sorting functions take. `py::pattern`
-/// and `py::folders` are shown only when `hints`, what the prompt says
-/// about the crate's functions, names them (issue #182), so every other
-/// crate's prompt stays as it was.
+/// and `py::folders` (issue #182), `py::ospath` and `py::time` (issue #256)
+/// are shown only when `hints`, what the prompt says about the crate's
+/// functions, names them, so every other crate's prompt stays as it was.
 pub fn runtime_outline_py(hints: &[&str]) -> String {
     let named = |module: &str| hints.iter().any(|hint| hint.contains(module));
     let mut out = String::new();
     for (path, text) in RUNTIME_PY {
         if *path == "src/py/pattern.rs" && !named("py::pattern")
             || *path == "src/py/folders.rs" && !named("py::folders")
+            || *path == "src/py/ospath.rs" && !named("py::ospath")
+            || *path == "src/py/time.rs" && !named("py::time")
         {
             continue;
         }
@@ -588,6 +599,58 @@ fn outline_items(items: &[syn::Item], module: &str, out: &mut String) {
 /// recordings are keyed by the prompt.
 const RUNTIME_JS_ON_USE: &[&str] = &["NumKey"];
 
+/// The runtime functions only a program that reads JSON into its own types
+/// needs: [`json_rule`] names the two a body may call there, the outline
+/// never does.
+const RUNTIME_JS_UNLISTED: &[&str] = &["json_as", "json_as_declared", "json_given"];
+
+/// The rule for a program where a `JSON.parse` result becomes one of its
+/// object types (issue #189): the one line its prompts have more than
+/// others. It names the function that applies; when both do, which types
+/// take which.
+fn json_rule(reads: &JsonReads) -> String {
+    let types = |names: &BTreeSet<String>| {
+        let quoted: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+        quoted.join(", ")
+    };
+    let (call, choice) = match (reads.whole.is_empty(), reads.declared.is_empty()) {
+        (false, true) => ("json_as", String::new()),
+        (true, false) => ("json_as_declared", String::new()),
+        (true, true) => return String::new(),
+        (false, false) => (
+            "json_as",
+            format!(
+                " For {} write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is \
+for {} and any type not named here.",
+                types(&reads.declared),
+                types(&reads.whole)
+            ),
+        ),
+    };
+    let mut rule = format!(
+        "Where the original gives a JSON.parse result (or a part of one) one of the \
+crate's types that derive serde::Deserialize (`JSON.parse(text) as T`, a declared variable, result or \
+parameter), write js::{call}::<T>(value), so `JSON.parse(text) as T` is js::{call}::<T>(js::json_parse(&text)?): \
+`pub fn {call}<T: serde::de::DeserializeOwned + serde::Serialize>(value: serde_json::Value) -> T`.{choice} \
+JavaScript keeps keys T does not declare, their order and values of other types, and a struct cannot: "
+    );
+    if !reads.whole.is_empty() {
+        rule.push_str(
+            "json_as ends the program with a message when writing the value back would not give what was read. ",
+        );
+    }
+    if !reads.declared.is_empty() {
+        rule.push_str(
+            "json_as_declared, for a value whose undeclared keys the program never shows, leaves those keys out \
+and ends the program with a message when a field is missing or has a value of another type. ",
+        );
+    }
+    rule.push_str(
+        "So never convert the fields of such a value by hand, and never write a default the original does not have.\n\n",
+    );
+    rule
+}
+
 /// A `Map` (or `ReadonlyMap`) with `number` keys written in TypeScript
 /// (`new Map<number, T>()`, `let m: Map<number, T>`): a function that keeps
 /// one only in its body has no `js::NumKey` in the crate's outline, yet its
@@ -652,6 +715,9 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
     let mut out = String::new();
     for item in &file.items {
         match item {
+            syn::Item::Fn(f) if RUNTIME_JS_UNLISTED.contains(&f.sig.ident.to_string().as_str()) => {
+                continue;
+            }
             syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
             syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown) => continue,
             syn::Item::Impl(imp) if hidden(&squash(&imp.self_ty.to_token_stream().to_string())) => {
@@ -896,6 +962,9 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
         if skeleton.sums_floats() {
             out.push_str(PY_FLOAT_SUM);
         }
+        if skeleton.asks_input() {
+            out.push_str(PY_INPUT);
+        }
         out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));
         out.push_str("```\n\n");
@@ -907,6 +976,7 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
     out.push_str("```\n\nThe runtime module `crate::js` (src/js.rs), imported in every module as `js`:\n\n```rust\n");
     out.push_str(&runtime_outline(&outline, ts_shown));
     out.push_str("```\n\n");
+    out.push_str(&json_rule(&skeleton.json_reads));
 }
 
 fn push_source(out: &mut String, words: &Words, file: &str, source: &str) {
