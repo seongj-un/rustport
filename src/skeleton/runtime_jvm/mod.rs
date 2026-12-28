@@ -22,7 +22,7 @@
 //!   message (a panic, which no `catch` sees) instead of going on with
 //!   another one.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_macros)]
 // Converted crates are edition 2021, which has no `if let` chains.
 #![allow(clippy::collapsible_if)]
 
@@ -31,6 +31,8 @@ pub mod character;
 mod decimal;
 pub mod double;
 pub mod float;
+pub mod format;
+pub mod hash;
 pub mod integer;
 pub mod long;
 pub mod math;
@@ -39,17 +41,29 @@ pub mod short;
 mod string;
 mod tables;
 mod throwable;
+mod value;
 
 #[allow(unused_imports)]
 pub use math::{Int, Num};
 pub use string::{JString, Text};
 pub use throwable::Throwable;
+pub use value::{V, Value};
 
 /// Stops the program where the JDK goes on with an answer this runtime does
 /// not know. A panic, not an exception: the program must not catch it and
 /// go on with something else.
 pub(crate) fn unsupported(what: &str) -> ! {
-    panic!("{what} is outside rustport's JVM runtime")
+    panic!("{what} is outside rustport's JVM runtime");
+}
+
+/// A value for [`format::format`] and the others: `jvm::v(&x)`.
+pub fn v<T: Value + ?Sized>(x: &T) -> V {
+    x.value()
+}
+
+/// `String.valueOf(x)`, `"" + x`: the text of any value, `null` for `None`.
+pub fn string_of<T: Value + ?Sized>(x: &T) -> JString {
+    x.value().text()
 }
 
 /// `a / b` on `int` or `long`: toward zero, `MIN_VALUE / -1` is
@@ -111,3 +125,16 @@ pub fn to_byte(x: impl Into<f64>) -> i8 {
 pub fn to_char(x: impl Into<f64>) -> u16 {
     to_int(x) as u16
 }
+
+// The macros name `jvm::` at the place they are used: every converted
+// module has `use crate::jvm;`.
+
+/// `String.format(format, args...)`: `jvm::format!("%d %s", n, name)?`.
+macro_rules! format_values {
+    ($format:expr $(, $arg:expr)* $(,)?) => {
+        jvm::format::format($format, &[$(jvm::v(&$arg)),*])
+    };
+}
+
+#[allow(unused_imports)]
+pub(crate) use format_values as format;

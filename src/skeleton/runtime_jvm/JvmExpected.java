@@ -43,6 +43,7 @@ public class JvmExpected {
             ints();
             characters();
             doubles();
+            formats();
         }
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
         stdout.print(out);
@@ -651,6 +652,164 @@ public class JvmExpected {
         }
         double d = x.doubleValue();
         return !Double.isInfinite(d) && new java.math.BigDecimal(d).compareTo(x) == 0;
+    }
+
+    // -------------------------------------------------- String.format
+
+    static void format(String format, Object... args) {
+        Object[] all = new Object[args.length + 1];
+        all[0] = format;
+        System.arraycopy(args, 0, all, 1, args.length);
+        row("format", () -> String.format(format, args), all);
+    }
+
+    /** `System.out.printf`: what was printed before an exception stays. */
+    static void printf(String format, Object... args) {
+        Object[] all = new Object[args.length + 1];
+        all[0] = format;
+        System.arraycopy(args, 0, all, 1, args.length);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        String thrown = "";
+        try (PrintStream p = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
+            p.printf(format, args);
+        } catch (Exception e) {
+            thrown = "!" + e;
+        }
+        String text = bytes.toString(StandardCharsets.UTF_8) + thrown;
+        row("printf", () -> text, all);
+    }
+
+    static final Object[] WHOLE = {0, 1, -1, 42, -42, 12345, -1234567, Integer.MAX_VALUE, Integer.MIN_VALUE, 0L, 7L, -7L,
+        9999999999L, Long.MAX_VALUE, Long.MIN_VALUE, (byte) 5, (byte) -5, (short) 300, (short) -300};
+
+    static final Object[] REAL = {0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.5, 0.125, 0.15, 1.005, 2.675, 0.05, 0.005, 0.95, 9.995,
+        99.95, 999.9999, 0.0001, 0.00009999, 0.000099999, 123456.789, 1234567.0, -1234567.891, 1e10, 1e15, 1e23, 1.5e300,
+        1e-10, 4.9e-324, Double.MAX_VALUE, 3.14159, 0.1f, 1.005f, 3.4028235e38f, -2.5f, 1.4e-45f, 100.0f,
+        Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.NaN};
+
+    static final Object[] OTHER = {null, true, false, 'a', '\u00df', '\uac00', '\ud83d', "", "abc", "Hello, World", "stra\u00dfe",
+        "\ud83d\ude00x", "\uac00\ub098\ub2e4", "a\ud83d", new Obj("obj@1", 255), new Obj("", -1)};
+
+    static Object somebody(Rng r) {
+        switch (r.below(3)) {
+            case 0: return r.pick(WHOLE);
+            case 1: return r.pick(REAL);
+            default: return r.pick(OTHER);
+        }
+    }
+
+    /** An argument the conversion takes, most of the time. */
+    static Object argument(Rng r, char conversion) {
+        if (r.below(12) == 0) return somebody(r);
+        switch (Character.toLowerCase(conversion)) {
+            case 'd': case 'o': case 'x': return r.below(3) == 0 ? (Object) (r.next() >> r.below(64)) : r.pick(WHOLE);
+            case 'e': case 'f': case 'g': return r.below(2) == 0 ? (Object) someDouble(r, 1 + r.below(5)) : r.pick(REAL);
+            case 'c': return r.pick('a', 'Z', '\u00df', '\uac00', 65, 0x1F600, 0x110000, -1, null, (byte) 66, (short) 67, "s");
+            default: return somebody(r);
+        }
+    }
+
+    static String flags(Rng r) {
+        StringBuilder b = new StringBuilder();
+        while (r.below(5) < 2) b.append("-#+ 0,(-0,<".charAt(r.below(11)));
+        return b.toString();
+    }
+
+    static void formats() {
+        table("FORMATS");
+        for (Object v : WHOLE) {
+            format("%d|%5d|%-5d|%05d|%+d|% d|%,d|%(d|%x|%o|%X|%s", v, v, v, v, v, v, v, v, v, v, v, v);
+            format("%#x|%#o|%08x|%#010X|%-12x|%,015d|%+,d|%(,012d|% 08d|%+-8d|%b|%h", v, v, v, v, v, v, v, v, v, v, v, v);
+        }
+        for (Object v : REAL) {
+            format("%f|%.0f|%.1f|%.2f|%.3f|%.10f|%s|%S", v, v, v, v, v, v, v, v);
+            format("%e|%.0e|%.1e|%.3E|%g|%.0g|%.1g|%.3G|%.10g|%h", v, v, v, v, v, v, v, v, v, v);
+            format("%10.2f|%-10.2f|%010.2f|%+.2f|% .2f|%,.2f|%(.2f|%#.0f|%+,012.1f|%(,.3f|%-,14.1f|%012e|%(e|%+g", v, v, v,
+                v, v, v, v, v, v, v, v, v, v, v);
+        }
+        for (Object v : OTHER) {
+            format("%s|%S|%8s|%-8s|%.2s|%8.1s|%-8.3S|%b|%B|%.3b|%7b", v, v, v, v, v, v, v, v, v, v, v);
+            format("%h|%H|%10h|%.2h", v, v, v, v);
+        }
+        format("%d %c %x %o %f %e %g %5d %-6.2f| %,d %05d", null, null, null, null, null, null, null, null, null, null, null);
+        for (Object v : new Object[] {'a', 'Z', '\u00df', '\uac00', '\ud83d', 65, 0x1F600, 0xD83D, 0x10FFFF, 0x110000, -1,
+            (byte) 66, (byte) -1, (short) 67, (short) -1, 65L, 1.0, "a", true, null}) {
+            format("%c", v);
+            format("%C|%5c|%-5c|", v, v, v);
+        }
+        for (String f : new String[] {"", "plain", "100%%", "%n", "a%nb%%c", "%5%|%-5%|%05%|", "%-%", "%.2%", "%5n", "%-n", "%-5n",
+            "%.1n", "%#n", "%", "%%%", "abc %", "% ", "%5", "%-", "%.", "%.d", "%1$", "%$d", "%1", "%q", "%y", "%i", "%D", "%F",
+            "%N", "%5q", "%-5q", "%\u00e9", "%\ud83d\ude00", "%0", "%<", "%1$2$d", "%.5.5f", "%l", "%ld", "%5.d", "%u", "%*d"}) {
+            format(f, 1, 2);
+        }
+        for (String c : new String[] {"b", "h", "s", "c", "d", "o", "x", "e", "f", "g", "n", "%"}) {
+            Object v = "efg".contains(c) ? (Object) 1.5 : c.equals("c") ? (Object) 'k' : "dox".contains(c) ? (Object) 77 : "v";
+            for (String flag : new String[] {"-", "#", "+", " ", "0", ",", "(", "+ ", "-0", "--", "00", "#,", "+(", "0-,", ",#(+"}) {
+                format("%" + flag + c, v);
+                format("%" + flag + "9" + c, v);
+            }
+            format("%.3" + c, v);
+            format("%9.3" + c, v);
+            for (Object w : new Object[] {7, 7L, (byte) 7, (short) 7, 1.5f, 'q', "z", true, new Obj("o", 9)}) format("%" + c, w);
+        }
+        format("%2$s %1$s %2$s", "a", "b");
+        format("%s %<s %s %<S", "a", "b");
+        format("%2$s %s %<s %s", "a", "b");
+        format("%1$s %s", "a");
+        format("%s %s", "a");
+        format("%3$s", "a", "b");
+        format("%0$s", "a");
+        format("%<s", "a");
+        format("%-0$s", "a");
+        format("%99999999999$s", "a");
+        format("%99999999999d", 1);
+        format("%.99999999999f", 1.0);
+        format("%2147483647$s", "a");
+        format("%-5<d", 3);
+        format("%1$<d", 3);
+        format("%<1$d", 3);
+        format("%d %s", "x");
+        format("%s %q", "x");
+        format("%s extra", "x", "y", "z");
+        format("%s");
+        format("%.340f|%.20e|%.17g|%.30f", 4.9e-324, 1.0 / 3, 0.1, 123.456);
+        format("%.15f %.16f %.17f %.18f", 0.1, 0.1, 0.1, 0.1);
+        format("%,d %,d %,d %,.3f", 999, 1000, 1234567890123L, 1e15);
+        format("%-10s|%10s|%-3s|%3s|", "\uac00\ub098", "\uac00\ub098", "abcdef", "abcdef");
+        format("[%6.2f] [%-8s] [%08.3f] [%+d]", 3.14159, "ab", -3.14159, 5);
+        printf("a %d b %d c\n", 1, "x");
+        printf("a %d b %s c %s\n", 1, 2);
+        printf("a %d %q", 1);
+        printf("%s=%5.1f%%%n", "\uac12", 12.34);
+        end();
+
+        // Random specifiers with arguments that fit, most of the time.
+        table("RANDOM_FORMATS");
+        Rng r = new Rng(seed);
+        for (int i = 0; i < 1500 * times; i++) {
+            StringBuilder f = new StringBuilder();
+            Object[] args = new Object[1 + r.below(2)];
+            for (int k = 0; k < args.length; k++) {
+                char c = "ddxofffegsSbchXEGCBH%n".charAt(r.below(22));
+                f.append(r.pick("", "", "a", " ", "|"));
+                f.append('%');
+                if (r.below(12) == 0) f.append(r.below(3)).append('$');
+                f.append(flags(r));
+                if (r.below(2) == 0) f.append(1 + r.below(16));
+                if ("fegsS".indexOf(c) >= 0 ? r.below(2) == 0 : r.below(16) == 0) f.append('.').append(r.below(r.below(4) == 0 ? 25 : 5));
+                f.append(c);
+                args[k] = argument(r, c);
+            }
+            format(f.toString(), args);
+        }
+        // And text that is hardly a format.
+        for (int i = 0; i < 300 * times; i++) {
+            StringBuilder f = new StringBuilder("%");
+            int n = 1 + r.below(6);
+            for (int k = 0; k < n; k++) f.append("%%$<.-+ 0,(#123dfsxcbqz!\u00e9".charAt(r.below(25)));
+            format(f.toString(), 7, 2.5);
+        }
+        end();
     }
 
     // --------------------------------------------------------- tables

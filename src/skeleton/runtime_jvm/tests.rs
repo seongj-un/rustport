@@ -6,7 +6,7 @@
 #![allow(clippy::approx_constant, clippy::type_complexity)]
 
 use super::runtime_jvm_tests as jvm;
-use jvm::{JString, Throwable};
+use jvm::{JString, Throwable, V};
 
 /// A Java value of the tables.
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +90,23 @@ impl Show for JString {
 impl<T: Show> Show for Option<T> {
     fn show(self) -> String {
         self.map_or("null".into(), Show::show)
+    }
+}
+
+/// A value of the tables as the runtime takes it.
+fn value(a: &A) -> V {
+    match *a {
+        N => V::Null,
+        B(b) => jvm::v(&b),
+        Y(i) => jvm::v(&i),
+        H(i) => jvm::v(&i),
+        I(i) => jvm::v(&i),
+        L(i) => jvm::v(&i),
+        C(c) => jvm::v(&c),
+        F(x) => jvm::v(&f32::from_bits(x)),
+        D(x) => jvm::v(&f64::from_bits(x)),
+        S(s) => jvm::v(&js(s)),
+        O(text, hash) => V::object("JvmExpected$Obj", js(text), Some(hash)),
     }
 }
 
@@ -625,5 +642,45 @@ fn random_doubles_match_the_jdk() {
         d.add(&format!("{:x}", jvm::double::double_to_long_bits(square)));
     }
     fails.check("squares", &format!("{:x}", d.0), &format!("{want:x}"));
+    fails.report();
+}
+
+// ------------------------------------------------------- String.format
+
+#[test]
+fn formats_match_the_jdk() {
+    let mut fails = Fails::default();
+    for (op, args, want) in FORMATS.iter().chain(RANDOM_FORMATS) {
+        let [S(format), args @ ..] = args else {
+            panic!("{args:?}")
+        };
+        let values: Vec<V> = args.iter().map(value).collect();
+        let got = match *op {
+            "format" => res(jvm::format::format(js(format), &values)),
+            "printf" => {
+                let mut text = String::from("=");
+                let print = &mut |piece: &JString| text.push_str(&piece.to_string());
+                let end = jvm::format::format_to(print, js(format), &values);
+                match end {
+                    Ok(()) => text,
+                    Err(e) => format!("{text}!{e}"),
+                }
+            }
+            other => panic!("{other}"),
+        };
+        fails.check((op, format, args), &got, want);
+    }
+    // The macro takes Rust values.
+    let name = JString::new("pen");
+    let text = jvm::format!(
+        "%-4s|%3d|%.1f|%b|%c|%s",
+        name,
+        7,
+        2.25,
+        true,
+        b'x' as u16,
+        "s"
+    );
+    fails.check("format!", &res(text), "=pen |  7|2.3|true|x|s");
     fails.report();
 }

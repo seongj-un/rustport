@@ -25,6 +25,11 @@ impl Throwable {
         }))
     }
 
+    /// `e.getClass().getName()`.
+    pub fn class_name(&self) -> &str {
+        &self.0.class
+    }
+
     /// `e.toString()`: `class: message`, or the class alone.
     pub fn to_jstring(&self) -> JString {
         match &self.0.message {

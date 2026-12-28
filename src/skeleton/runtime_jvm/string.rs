@@ -3,6 +3,8 @@
 use std::fmt;
 use std::rc::Rc;
 
+use super::{character, tables};
+
 /// A Java `String`: a sequence of UTF-16 units (`char`), which may hold an
 /// unpaired surrogate. Copies share the text.
 ///
@@ -55,6 +57,39 @@ impl JString {
         }
     }
 
+    /// `s.hashCode()`.
+    pub fn hash_code(&self) -> i32 {
+        self.to_char_array()
+            .iter()
+            .fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(i32::from(*u)))
+    }
+
+    /// The code points; an unpaired surrogate is one of its own.
+    fn code_points(&self) -> Vec<i32> {
+        char::decode_utf16(self.to_char_array())
+            .map(|c| match c {
+                Ok(c) => c as i32,
+                Err(e) => e.unpaired_surrogate().into(),
+            })
+            .collect()
+    }
+
+    /// `s.toUpperCase()` for the root locale: `straße` is `STRASSE`.
+    pub fn to_upper_case(&self) -> JString {
+        if let Repr::Ascii(s) = &self.0 {
+            return JString(Repr::Ascii(s.to_ascii_uppercase().into()));
+        }
+        let mut units = Vec::new();
+        for code in self.code_points() {
+            let special = tables::UPPER_STRING.binary_search_by_key(&(code as u32), |e| e.0);
+            match special {
+                Ok(i) => units.extend(tables::UPPER_STRING[i].1.encode_utf16()),
+                Err(_) => push_code_point(&mut units, character::to_upper_case(code)),
+            }
+        }
+        JString::from_units(&units)
+    }
+
     /// `s.trim()`: without the characters up to U+0020 at both ends.
     pub fn trim(&self) -> JString {
         let units = self.to_char_array();
@@ -85,6 +120,12 @@ impl JString {
         units.extend(other.to_char_array());
         JString(Repr::Wide(units.into()))
     }
+}
+
+/// Adds the one or two units of `code`.
+pub(super) fn push_code_point(units: &mut Vec<u16>, code: i32) {
+    // Every caller has a code point.
+    units.extend(character::to_chars(code).unwrap_or_default());
 }
 
 impl From<&str> for JString {
