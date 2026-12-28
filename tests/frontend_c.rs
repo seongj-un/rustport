@@ -423,6 +423,21 @@ fn scanf_formats_the_runtime_lacks_are_outside_v1() {
     assert_eq!(no_width(&program), 0, "{:?}", program.notes);
 }
 
+/// Issue #318: the runtime moves in a file and puts bytes back, so these
+/// calls are in the v1 range and the prompt describes them; `fgetpos` is
+/// not.
+#[test]
+fn moves_in_a_file_are_in_the_range() {
+    let (program, calls) = outside_calls(
+        "#define _GNU_SOURCE\n#include <stdio.h>\nint main(void)\n{\n    FILE *f = fopen(\"a\", \"rb\");\n    fseek(f, 0, SEEK_END);\n    long n = ftell(f);\n    rewind(f);\n    ungetc(getc(f), f);\n    fseeko(f, 1, SEEK_CUR);\n    n += (long)ftello(f);\n    fpos_t at;\n    fgetpos(f, &at);\n    return (int)n;\n}\n",
+    );
+    assert_eq!(calls, [(13, "fgetpos".to_string())]);
+    assert_eq!(
+        program.library_calls,
+        ["fseek", "fseeko", "ftell", "ftello", "rewind", "ungetc"]
+    );
+}
+
 /// Issue #184: `rand` gives glibc's numbers for a seed the program knows.
 /// Where the seed may change from run to run the call that gives it is
 /// listed: `time` always, `getpid` and its kin only in a program that calls
@@ -502,6 +517,34 @@ fn processes_and_signals_main_reaches_are_outside_v1() {
     let notes = notes(&program);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("(unused: setjmp)"), "{notes:?}");
+}
+
+/// Issue #317: starting a thread is listed where `main` reaches it and a
+/// note elsewhere. A mutex without a second thread is neither.
+#[test]
+fn threads_main_starts_are_outside_v1() {
+    const HEAD: &str = "#define _GNU_SOURCE\n#include <pthread.h>\n#include <threads.h>\nstatic void *work(void *arg) { return arg; }\nstatic int task(void *arg) { return arg != 0; }\n";
+    let unreached = |p: &Program| {
+        let found = p.notes.iter().filter(|n| n.contains("닿지 않는 함수"));
+        found.cloned().collect::<Vec<_>>()
+    };
+    let (program, listed) = outside_calls(&format!(
+        "{HEAD}static int start(pthread_t *t) {{ return pthread_create(t, 0, work, 0); }}\nint main(void) {{ pthread_t t; thrd_t u; return start(&t) + thrd_create(&u, task, 0); }}\n"
+    ));
+    let wanted = [
+        (6, "pthread_create".to_string()),
+        (7, "thrd_create".to_string()),
+    ];
+    assert_eq!(listed, wanted);
+    assert_eq!(unreached(&program), [""; 0]);
+
+    let (program, listed) = outside_calls(&format!(
+        "{HEAD}int unused(void) {{ pthread_t t; return pthread_create(&t, 0, work, 0); }}\nint main(void) {{ pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&lock); return pthread_mutex_unlock(&lock); }}\n"
+    ));
+    assert!(listed.is_empty(), "{listed:?}");
+    let notes = unreached(&program);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("(unused: pthread_create)"), "{notes:?}");
 }
 
 /// Issue #317: a function the project defines is the project's; one it only

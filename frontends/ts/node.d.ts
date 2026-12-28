@@ -45,8 +45,21 @@ declare module "node:fs" {
   export function writeFileSync(path: any, text: any, options?: any): void;
   export function appendFileSync(path: any, text: any, options?: any): void;
   export function existsSync(path: any): boolean;
+  export const promises: typeof import("node:fs/promises");
 }
 
 declare module "fs" {
   export * from "node:fs";
+}
+
+declare module "node:fs/promises" {
+  export function readFile(path: any, options: RustportNode.Utf8 | { encoding: RustportNode.Utf8; flag?: any }): Promise<string>;
+  export function readFile(path: any, options?: any): Promise<any>;
+  export function writeFile(path: any, text: any, options?: any): Promise<void>;
+  export function appendFile(path: any, text: any, options?: any): Promise<void>;
+  export function mkdir(path: any, options?: any): Promise<any>;
+}
+
+declare module "fs/promises" {
+  export * from "node:fs/promises";
 }
