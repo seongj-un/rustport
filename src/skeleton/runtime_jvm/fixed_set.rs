@@ -39,11 +39,18 @@ pub(super) fn add_new<K: Object, V: Object>(
 ) {
     let hash = spread(&key);
     if table.find(hash.0, &key) != NONE {
-        let message = super::JString::new(message).concat(key.to_jstring());
-        throw(illegal_argument(message));
+        throw(duplicate(message, &key));
     }
     table.add(hash, key, value);
 }
+
+fn duplicate(message: &str, x: &impl Object) -> Throwable {
+    illegal_argument(super::JString::new(message).concat(x.to_jstring()))
+}
+
+/// What a set of `Set.of` with at most two elements, and a set or a map of
+/// one, has for a hash code: it asks its elements for `equals` only.
+pub(super) const NO_HASH: (i32, bool) = (0, false);
 
 struct FixedSet<T> {
     made_by: Fixed,
@@ -57,11 +64,19 @@ pub(super) fn set_of<T: Object>(elements: Vec<T>) -> Set<T> {
         null_pointer();
     }
     let table = HashTable::new(Order::Bins);
+    if let ([first, second], false) = (&elements[..], is_long) {
+        if first.is_null() {
+            null_called("equals(Object)", "e0");
+        }
+        if first.equals(second) {
+            throw(duplicate("duplicate element: ", first));
+        }
+    }
     for x in elements {
         match (x.is_null(), is_long) {
-            (true, true) => null_called("hashCode()", "pe"),
-            (true, false) => null_called("equals(Object)", "e0"),
-            _ => add_new(&table, x, (), "duplicate element: "),
+            (true, _) => null_called("hashCode()", "pe"),
+            (_, true) => add_new(&table, x, (), "duplicate element: "),
+            _ => _ = table.add(NO_HASH, x, ()),
         }
     }
     set(Fixed::Of, table)
@@ -96,7 +111,7 @@ pub(super) fn empty_set<T: Object>() -> Set<T> {
 /// `Collections.singleton(x)`.
 pub(super) fn singleton<T: Object>(x: T) -> Set<T> {
     let table = HashTable::new(Order::Bins);
-    table.add(spread(&x), x, ());
+    table.add(NO_HASH, x, ());
     set(Fixed::Single, table)
 }
 
@@ -155,7 +170,13 @@ impl<T: Object> CollectionOps<T> for FixedSet<T> {
                 _ => null_pointer(),
             }
         }
-        self.elements.find(spread(x).0, x) != NONE
+        if self.elements.len() > 2 {
+            return self.elements.find(spread(x).0, x) != NONE;
+        }
+        let elements = self.elements.pairs();
+        let mut elements = elements.iter().map(|pair| pair.key());
+        elements.next().is_some_and(|first| x.equals(&first))
+            || elements.next().is_some_and(|second| second.equals(x))
     }
 
     fn add_all(self: Rc<Self>, other: &Collection<T>) -> bool {

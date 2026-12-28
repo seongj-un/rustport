@@ -34,6 +34,10 @@ impl<T: Object> CollectionOps<T> for Reversed<T> {
         Sort::List
     }
 
+    fn as_list(self: Rc<Self>) -> Option<List<T>> {
+        Some(self.list())
+    }
+
     fn size(&self) -> i32 {
         self.0.size()
     }

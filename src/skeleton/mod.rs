@@ -174,6 +174,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/enum_set.rs"),
     ),
     ("src/jvm/enums.rs", include_str!("runtime_jvm/enums.rs")),
+    ("src/jvm/erased.rs", include_str!("runtime_jvm/erased.rs")),
     (
         "src/jvm/exceptions.rs",
         include_str!("runtime_jvm/exceptions.rs"),

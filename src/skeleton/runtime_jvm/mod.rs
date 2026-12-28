@@ -56,6 +56,7 @@ mod entry;
 mod enum_map;
 mod enum_set;
 pub mod enums;
+mod erased;
 mod exceptions;
 mod fixed_list;
 mod fixed_map;

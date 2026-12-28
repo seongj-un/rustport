@@ -2,9 +2,13 @@
 
 use std::rc::Rc;
 
-use super::exceptions::unsupported_operation;
+use super::erased::{Erased, Family};
+use super::exceptions::{concurrent_modification, unsupported_operation};
 use super::map::{View, holds};
-use super::{Comparator, Iterator, JString, List, Object, OrThrow, Throwable, hash};
+use super::{
+    Comparator, Iterator, JString, List, Object, OrThrow, Set, Throwable, V, hash, throw,
+    unsupported,
+};
 
 /// A collection whose static type is `Collection<T>`: a list, a set, a
 /// queue, or the values of a map. Every other handle becomes one with
@@ -49,6 +53,11 @@ pub(super) trait CollectionOps<T: Object> {
         false
     }
 
+    /// This same list, for one that is a `List`.
+    fn as_list(self: Rc<Self>) -> Option<List<T>> {
+        None
+    }
+
     /// Itself, when `List.of` made it.
     fn list_of(self: Rc<Self>) -> Option<List<T>> {
         None
@@ -66,7 +75,7 @@ pub(super) trait CollectionOps<T: Object> {
         None
     }
 
-    /// The set whose `equals` an unmodifiable view of a set asks.
+    /// The list or the set whose `equals` an unmodifiable view of it asks.
     fn viewed(&self) -> Option<Collection<T>> {
         None
     }
@@ -189,7 +198,7 @@ macro_rules! collection_handle {
 
             /// `c.isEmpty()`.
             pub fn is_empty(&self) -> bool {
-                self.0.size() == 0
+                self.0.is_empty()
             }
 
             /// `c.contains(x)`.
@@ -304,9 +313,10 @@ macro_rules! collection_handle {
 pub(super) use collection_handle;
 
 /// A handle that is another one with more methods: a `Stack` is a `List`.
-/// The first field is the other one.
+/// The first field is the other one, which is also what an `Object` holds.
+/// `$is` says whether that is of the class.
 macro_rules! wider_handle {
-    ($handle:ident => $wider:ident) => {
+    ($handle:ident => $wider:ident, $is:expr) => {
         impl<T: Object> std::ops::Deref for $handle<T> {
             type Target = super::$wider<T>;
 
@@ -365,6 +375,19 @@ macro_rules! wider_handle {
             fn same(&self, other: &Self) -> bool {
                 self.0.same(&other.0)
             }
+
+            fn to_v(&self) -> super::V {
+                self.0.to_v()
+            }
+
+            fn erased(&self) -> Option<super::erased::Erased> {
+                self.0.erased()
+            }
+
+            fn narrowed(held: &super::erased::Erased) -> Option<Self> {
+                let is: fn(&super::erased::Erased) -> bool = $is;
+                is(held).then(|| held.cannot_give(stringify!($handle)))
+            }
         }
 
         impl<T: Object> std::fmt::Debug for $handle<T> {
@@ -376,8 +399,24 @@ macro_rules! wider_handle {
 }
 pub(super) use wider_handle;
 
+/// What an `Object` holds of a list or a set: the handle of all lists, or of
+/// all sets.
+fn held<T: Object>(c: &Collection<T>) -> Option<V> {
+    if let Some(list) = c.0.clone().as_list() {
+        return Some(V::Object(Rc::new(list)));
+    }
+    (c.0.sort_of() == Sort::Set).then(|| V::Object(Rc::new(Set(c.0.clone()))))
+}
+
+const DEQUES: &[&str] = &["java.util.LinkedList", "java.util.ArrayDeque"];
+const QUEUES: &[&str] = &[
+    "java.util.LinkedList",
+    "java.util.ArrayDeque",
+    "java.util.PriorityQueue",
+];
+
 macro_rules! object_of_collection {
-    ($($handle:ident),*) => {$(
+    ($($handle:ident: $narrowed:expr),*) => {$(
         /// Lists are equal when their elements are, in order, and sets when
         /// they have the same. Any other collection equals only itself.
         impl<T: Object> Object for super::$handle<T> {
@@ -400,11 +439,39 @@ macro_rules! object_of_collection {
             fn same(&self, other: &Self) -> bool {
                 self.same(other)
             }
+
+            fn to_v(&self) -> V {
+                held(&self.to_collection()).unwrap_or_else(|| V::Object(Rc::new(self.clone())))
+            }
+
+            fn erased(&self) -> Option<Erased> {
+                Erased::collection(self.to_collection())
+            }
+
+            fn narrowed(held: &Erased) -> Option<Self> {
+                let narrowed: fn(&Erased) -> Option<Self> = $narrowed;
+                narrowed(held)
+            }
         }
     )*};
 }
 
-object_of_collection!(List, Set, Collection, Queue, Deque);
+object_of_collection!(
+    List: |held| match held.family() {
+        Family::List => held.give::<Collection<T>>("List").0.as_list(),
+        _ => None,
+    },
+    Set: |held| match held.family() {
+        Family::Set => Some(Set(held.give::<Collection<T>>("Set").0)),
+        _ => None,
+    },
+    Collection: |held| match held.family() {
+        Family::Map | Family::Entry => None,
+        _ => Some(held.give("Collection")),
+    },
+    Queue: |held| held.is_class(QUEUES).then(|| held.cannot_give("Queue")),
+    Deque: |held| held.is_class(DEQUES).then(|| held.cannot_give("Deque"))
+);
 
 macro_rules! into_collection {
     ($($handle:ident),*) => {$(
@@ -430,7 +497,7 @@ impl<T: Object> Collection<T> {
     }
 }
 
-fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
+pub(super) fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
     if a.same(b) {
         return true;
     }
@@ -438,15 +505,7 @@ fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
         return equal(&a, b);
     }
     match (a.0.sort_of(), b.0.sort_of()) {
-        (Sort::List, Sort::List) => {
-            let (a, b) = (a.iterator(), b.iterator());
-            while a.has_next() && b.has_next() {
-                if !a.next().or_throw().equals(&b.next().or_throw()) {
-                    return false;
-                }
-            }
-            !a.has_next() && !b.has_next()
-        }
+        (Sort::List, Sort::List) => equal_lists(a, b),
         (Sort::Set, Sort::Set) if a.size() != b.size() => false,
         (Sort::Set, Sort::Set) if a.0.equals_all() => holds(|| a.contains_all(b)),
         (Sort::Set, Sort::Set) => a.contains_all(b),
@@ -454,9 +513,85 @@ fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
     }
 }
 
+fn equal_lists<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
+    let (guard, other) = (Guard::new(a), Guard::new(b));
+    if guard.kind == ListKind::Array && other.kind == ListKind::Array && a.size() != b.size() {
+        return false;
+    }
+    let same_first = guard.kind != ListKind::Plain;
+    let (a, b) = (a.iterator(), b.iterator());
+    while a.has_next() && b.has_next() {
+        let (x, y) = (a.next().or_throw(), b.next().or_throw());
+        let equal = same_first && x.same(&y) || x.equals(&y);
+        guard.check();
+        if guard.kind == ListKind::Array && other.kind == ListKind::Array {
+            other.check();
+        }
+        if !equal {
+            return false;
+        }
+    }
+    !a.has_next() && !b.has_next()
+}
+
+/// How a list goes through its elements in `equals` and `hashCode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListKind {
+    /// By an iterator, with `equals` for every element.
+    Plain,
+    /// The same object is equal without asking it: `List.of`.
+    Fixed,
+    /// The same, and it looks for changes when it is done: an `ArrayList`.
+    Array,
+    /// The same, and it never looks for changes: a sublist of one.
+    PartOfArray,
+}
+
+/// Sees that a list is changed by the `equals` or the `hashCode` of one of
+/// its elements.
+struct Guard<T: Object> {
+    list: Option<List<T>>,
+    kind: ListKind,
+    changes: u32,
+}
+
+impl<T: Object> Guard<T> {
+    fn new(c: &Collection<T>) -> Guard<T> {
+        let list = c.0.clone().as_list();
+        Guard {
+            kind: list.as_ref().map_or(ListKind::Plain, |list| list.0.kind()),
+            changes: list.as_ref().map_or(0, |list| list.0.changes()),
+            list: list.filter(|_| !T::PLAIN),
+        }
+    }
+
+    fn check(&self) {
+        let Some(list) = &self.list else { return };
+        if list.0.changes() == self.changes {
+            return;
+        }
+        match self.kind {
+            ListKind::Array => throw(concurrent_modification()),
+            ListKind::PartOfArray => unsupported("an element that changes the list it is in"),
+            // The iterator sees it.
+            ListKind::Plain | ListKind::Fixed => {}
+        }
+    }
+}
+
 fn hash_code<T: Object>(c: &Collection<T>) -> i32 {
+    if let Some(c) = c.0.viewed() {
+        return hash_code(&c);
+    }
     match c.0.sort_of() {
-        Sort::List => hash::of_items(c.into_iter().map(|x| x.hash_code())),
+        Sort::List => {
+            let guard = Guard::new(c);
+            hash::of_items(c.into_iter().map(|x| {
+                let hash = x.hash_code();
+                guard.check();
+                hash
+            }))
+        }
         Sort::Set => c
             .any_order()
             .fold(0, |sum, x| sum.wrapping_add(x.hash_code())),

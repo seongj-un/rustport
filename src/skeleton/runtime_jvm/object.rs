@@ -4,6 +4,7 @@ use std::any::Any;
 use std::fmt;
 use std::rc::Rc;
 
+use super::erased::Erased;
 use super::{JString, character, double, float, hash};
 
 /// What Java asks of an object: a class of the program, an element of a
@@ -50,6 +51,19 @@ pub trait Object: Clone + 'static {
     /// finds it.
     fn to_v(&self) -> V {
         V::Object(Rc::new(self.clone()))
+    }
+
+    /// Itself, for a collection, a map or an entry of the JDK.
+    #[doc(hidden)]
+    fn erased(&self) -> Option<Erased> {
+        None
+    }
+
+    /// What `held` is as this type, for the types [`erased`](Object::erased)
+    /// has something for.
+    #[doc(hidden)]
+    fn narrowed(_held: &Erased) -> Option<Self> {
+        None
     }
 
     /// Whether this is `null`: `None`.
@@ -168,8 +182,9 @@ impl Object for () {
     }
 }
 
-/// `None` is `null`: it equals only itself, its hash code is 0, and its text
-/// is `null`. Natural order has no place for it.
+/// `None` is `null`, and so is a `Some` of what is `null` itself: it equals
+/// only itself, its hash code is 0, and its text is `null`. Natural order
+/// has no place for it.
 impl<T: Object> Object for Option<T> {
     const PLAIN: bool = T::PLAIN;
 
@@ -180,8 +195,7 @@ impl<T: Object> Object for Option<T> {
     fn equals(&self, other: &Self) -> bool {
         match (self, other) {
             (Some(a), Some(b)) => a.equals(b),
-            (None, None) => true,
-            _ => false,
+            _ => self.is_null() && other.is_null(),
         }
     }
 
@@ -201,12 +215,12 @@ impl<T: Object> Object for Option<T> {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Some(a), Some(b)) => a.same(b),
-            _ => self.is_none() && other.is_none(),
+            _ => self.is_null() && other.is_null(),
         }
     }
 
     fn is_null(&self) -> bool {
-        self.is_none()
+        self.as_ref().is_none_or(Object::is_null)
     }
 
     fn null() -> Option<Self> {
@@ -225,7 +239,7 @@ impl<T: Object> Object for Option<T> {
     fn deep_equals(&self, other: &Self) -> bool {
         match (self, other) {
             (Some(a), Some(b)) => a.deep_equals(b),
-            _ => self.is_none() && other.is_none(),
+            _ => self.is_null() && other.is_null(),
         }
     }
 
@@ -262,6 +276,7 @@ pub trait AnyObject {
     fn compare_any(&self, other: &V) -> Option<i32>;
     fn compared_to_none(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;
+    fn erased_any(&self) -> Option<Erased>;
 }
 
 impl<T: Object> AnyObject for T {
@@ -270,17 +285,17 @@ impl<T: Object> AnyObject for T {
     }
 
     fn equals_any(&self, other: &V) -> bool {
-        other
-            .as_any()
-            .and_then(|o| o.downcast_ref())
-            .is_some_and(|other| self.equals(other))
+        match other.as_any().and_then(|o| o.downcast_ref()) {
+            Some(other) => self.equals(other),
+            None => both_erased(self, other).is_some_and(|(a, b)| a.equals(&b)),
+        }
     }
 
     fn same_any(&self, other: &V) -> bool {
-        other
-            .as_any()
-            .and_then(|o| o.downcast_ref())
-            .is_some_and(|other| self.same(other))
+        match other.as_any().and_then(|o| o.downcast_ref()) {
+            Some(other) => self.same(other),
+            None => both_erased(self, other).is_some_and(|(a, b)| a.same(&b)),
+        }
     }
 
     fn hash_of(&self) -> i32 {
@@ -302,13 +317,27 @@ impl<T: Object> AnyObject for T {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn erased_any(&self) -> Option<Erased> {
+        self.erased()
+    }
+}
+
+fn both_erased(a: &impl Object, b: &V) -> Option<(Erased, Erased)> {
+    Some((a.erased()?, b.object()?.erased_any()?))
 }
 
 impl V {
     /// `x instanceof T t` and `(T) x`: `None` when it is something else, or
-    /// `null`.
+    /// `null`. A collection is asked for as what it is an instance of (a
+    /// `List`, not an `ArrayList`) and with its own type of elements: the
+    /// program stops for another one.
     pub fn downcast<T: Object>(&self) -> Option<T> {
-        self.as_any()?.downcast_ref().cloned()
+        let object = self.object()?;
+        match object.as_any().downcast_ref() {
+            Some(x) => Some(T::clone(x)),
+            None => T::narrowed(&object.erased_any()?),
+        }
     }
 
     fn as_any(&self) -> Option<&dyn Any> {
