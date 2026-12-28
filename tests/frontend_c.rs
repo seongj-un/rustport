@@ -438,6 +438,22 @@ fn moves_in_a_file_are_in_the_range() {
     );
 }
 
+/// Issue #219: a program that calls `bsearch` is told of the runtime's
+/// (`library_calls`), one with a `bsearch` of its own is not.
+#[test]
+fn bsearch_is_told_to_the_programs_that_call_the_library_s() {
+    let calls = |head: &str| {
+        let (program, outside) = outside_calls(&format!(
+            "{head}static int by_id(const void *a, const void *b)\n{{\n    return *(const int *)a - *(const int *)b;\n}}\nint main(void)\n{{\n    static const int ids[] = {{1, 2, 2, 2, 5}};\n    int key = 2;\n    const int *hit = bsearch(&key, ids, 5, sizeof *ids, by_id);\n    return hit ? (int)(hit - ids) : 9;\n}}\n"
+        ));
+        assert_eq!(outside, []);
+        program.library_calls
+    };
+    assert_eq!(calls("#include <stdlib.h>\n"), ["bsearch"]);
+    let own = "#include <stddef.h>\nstatic void *bsearch(const void *k, const void *t, size_t n, size_t size, int (*by)(const void *, const void *))\n{\n    return n && size && by(k, t) == 0 ? (void *)t : NULL;\n}\n";
+    assert_eq!(calls(own), [""; 0]);
+}
+
 /// Issue #184: `rand` gives glibc's numbers for a seed the program knows.
 /// Where the seed may change from run to run the call that gives it is
 /// listed: `time` always, `getpid` and its kin only in a program that calls

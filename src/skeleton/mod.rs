@@ -105,6 +105,7 @@ pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
     ("ftell", &["ftell", "ftello"]),
     ("rewind", &["rewind"]),
     ("ungetc", &["ungetc"]),
+    ("bsearch_by", &["bsearch"]),
 ];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
