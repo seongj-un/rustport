@@ -5983,6 +5983,8 @@ class Analyzer:
         self.aliases = {}
         # What the names bound in the branch being read were before it.
         self.bound_before = {}
+        # For each `try` around it: the (name, owners) that its parts bound.
+        self.tried = []
         # What the calls and comprehensions give (`value`).
         self.calls_read = {}
         # What each name of the function holds (`holder`), and `whatever`.
@@ -6510,6 +6512,8 @@ class Analyzer:
             before = () if sure else self.aliases.get(name) or self.unbound_value(name)
             self.keep(name)
             self.aliases[name] = tuple(dict.fromkeys((*sure, *before, *same)))
+            for bound in self.tried:
+                bound[name, self.aliases[name]] = None
         elif isinstance(target, (ast.Tuple, ast.List)):
             for t in target.elts:
                 self.bind(t, parts_of(owners))
@@ -6592,15 +6596,29 @@ class Analyzer:
         if isinstance(node, (ast.Try, ast.TryStar)):
             names = [self.handler_names(h) for h in node.handlers]
             caught_by_try = [name for each in names for name in each]
+            bound = {}
+
+            def anywhere():
+                """What each name was in some part so far, also in one that
+                ended in a `return` or `raise`."""
+                return [{name: (owners, True)} for name, owners in bound]
+
+            self.tried.append(bound)
             body = self.branch(lambda: read(node.body, handlers + [caught_by_try]))
+            raised = [{}, body, *anywhere()]
             for h, caught_names in zip(node.handlers, names):
-                left = self.branch(lambda: (self.join([{}, body]), read(h.body, handlers, caught_names)))
+                left = self.branch(lambda: (self.join(raised), read(h.body, handlers, caught_names)))
                 if not leaves(h.body):
                     ends.append(left)
             if not leaves(node.body):
                 ends.append(self.branch(lambda: (self.join([body]), read(node.orelse))))
+            self.tried.pop()
             self.join(ends)
-            read(node.finalbody)
+            if node.finalbody:
+                # What comes after it does not come after a `return`.
+                after = []
+                self.branch(lambda: (self.join([{}, *anywhere()]), after.append(self.branch(lambda: read(node.finalbody)))))
+                self.join(after)
             return
         if isinstance(node, ast.Match):
             read([node.subject])

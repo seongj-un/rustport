@@ -13030,3 +13030,102 @@ const NAMED_LIST: &str = r#"class Node:
 
 print(Node())
 "#;
+
+/// Review of PR #381: an `except` and a `finally` come after any part of the
+/// `try`, also after one that ends in a `return` or a `raise`. What follows
+/// the `try` does not.
+const BOUND_IN_A_TRY: &str = r#"def in_finally(rows: list[int]) -> None:  # mut rows
+    out = list(rows)
+    try:
+        out = rows
+        return
+    finally:
+        out.append(1)
+
+
+def in_except(rows: list[int], bad: bool) -> None:  # mut rows
+    out = list(rows)
+    try:
+        if bad:
+            out = rows
+            raise ValueError("bad")
+    except ValueError:
+        out.append(1)
+
+
+def before_it_is_copied(rows: list[int]) -> None:  # mut rows
+    out: list[int] = []
+    try:
+        out = rows
+        print(len(out))
+        out = list(rows)
+    except ValueError:
+        out.append(1)
+
+
+def in_a_handler(rows: list[int]) -> None:  # mut rows
+    out = list(rows)
+    try:
+        print(int("a"))
+    except ValueError:
+        out = rows
+        return
+    finally:
+        out.append(1)
+
+
+def in_a_try_inside(rows: list[int], bad: bool) -> None:  # mut rows
+    out = list(rows)
+    try:
+        try:
+            if bad:
+                out = rows
+                return
+        finally:
+            print(len(out))
+    finally:
+        out.append(1)
+
+
+def after_it(rows: list[int], bad: bool) -> None:  #
+    out = list(rows)
+    try:
+        if bad:
+            out = rows
+            return
+    finally:
+        print(len(out))
+    out.append(1)
+
+
+def bound_in_finally(rows: list[int], bad: bool) -> None:  #
+    out = rows
+    try:
+        if bad:
+            return
+    finally:
+        out = list(rows)
+    out.append(1)
+
+
+def always_a_copy(rows: list[int], bad: bool) -> None:  #
+    out = list(rows)
+    try:
+        if bad:
+            out = sorted(rows)
+            raise ValueError("bad")
+    except ValueError:
+        out.append(1)
+    finally:
+        out.append(2)
+
+
+print(in_finally([]))
+"#;
+
+#[test]
+fn what_a_part_of_a_try_binds_reaches_its_except_and_finally() {
+    let (found, expected) = effects(BOUND_IN_A_TRY);
+    assert_eq!(expected.len(), 8);
+    assert_eq!(found, expected);
+}
