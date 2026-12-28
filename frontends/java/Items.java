@@ -251,7 +251,8 @@ final class Items {
             json.key("file_modes").open('[');
             for (FileWrites.Write write : all) {
                 json.open('{').field("call", write.call()).field("line", write.line()).field("options", write.options()).key("mode").nothing()
-                        .flag("in_function_literal", write.inFunction()).field("bound", write.bound()).optional("target", write.target()).close('}');
+                        .flag("in_function_literal", write.inFunction()).field("bound", write.bound()).optional("target", write.target())
+                        .flag("folder", write.folder()).close('}');
             }
             json.close(']');
         }

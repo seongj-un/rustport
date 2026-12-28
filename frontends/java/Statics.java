@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
@@ -40,9 +41,12 @@ final class Statics {
     /** Words of the library table that say a call may fail or run code of the program. */
     private static final Set<String> CALLS_BACK = Set.of("text", "equals", "hash", "order", "nonnull", "changes");
 
+    private record Asked(Object of, long upTo) {}
+
     private final Project project;
     private final Construction construction;
     private final Map<Project.TypeInfo, Boolean> plain = new HashMap<>();
+    private final Map<Asked, Boolean> answers = new HashMap<>();
     private final Map<Project.TypeInfo, Map<VariableElement, Long>> setAt = new HashMap<>();
 
     Statics(Project project, Construction construction) {
@@ -203,6 +207,23 @@ final class Statics {
 
     /** Whether the fields start with plain values, and no other code runs for an object. */
     private boolean setsPlainFields(Project.TypeInfo made, long upTo) {
+        return once(made, upTo, () -> findsPlainFields(made, upTo));
+    }
+
+    /** One answer for each class or constructor: two objects of it in each of its users would double the work. */
+    private boolean once(Object of, long upTo, BooleanSupplier find) {
+        Asked asked = new Asked(of, upTo);
+        Boolean known = answers.get(asked);
+        if (known == null) {
+            // One that makes itself is not plain.
+            answers.put(asked, false);
+            known = find.getAsBoolean();
+            answers.put(asked, known);
+        }
+        return known;
+    }
+
+    private boolean findsPlainFields(Project.TypeInfo made, long upTo) {
         return made.tree.getMembers().stream().noneMatch(m -> m instanceof BlockTree block && !block.isStatic()
                 || m instanceof VariableTree field && !project.element(made.unit, m).getModifiers().contains(Modifier.STATIC)
                 && !isPlain(made, field.getInitializer(), upTo));
@@ -210,6 +231,10 @@ final class Statics {
 
     /** A constructor that only sets fields to plain values. */
     private boolean onlySets(Project.TypeInfo made, Project.MethodInfo constructor, long upTo) {
+        return once(constructor, upTo, () -> findsOnlySets(made, constructor, upTo));
+    }
+
+    private boolean findsOnlySets(Project.TypeInfo made, Project.MethodInfo constructor, long upTo) {
         for (StatementTree statement : constructor.tree.getBody().getStatements()) {
             ExpressionTree at = statement instanceof ExpressionStatementTree expression ? expression.getExpression() : null;
             boolean above = at instanceof MethodInvocationTree call && call.getMethodSelect().toString().equals("super")

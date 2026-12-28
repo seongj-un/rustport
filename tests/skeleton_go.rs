@@ -2009,6 +2009,13 @@ fn types_named_like_rusts_own_are_numbered() {
         "/// Go `type Result struct` (main.go).\n",
         "pub struct Result2 {\n    pub name: String,\n    pub parts: Vec<Vec2>,\n}",
         "pub struct HashMap2 {\n    pub sizes: HashMap<String, i64>,\n}",
+        // A type over another one is a function too, one with fields is not,
+        // and `Q` is the model's to write.
+        "pub struct N(pub i64);\n",
+        "/// Go `const n`.\npub const N2: i64 = 5;\n",
+        "pub struct P {\n    pub at: N,\n}",
+        "/// Go `const p`.\npub const P: N = N(6);\n",
+        "/// Go `const q`.\npub const Q2: &str = \"q\";\n",
     ] {
         assert!(module.contains(want), "lacks {want:?}:\n{module}");
     }

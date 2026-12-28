@@ -1942,7 +1942,7 @@ fn a_write_has_its_path_and_the_bits_of_a_new_file() {
             row(
                 "java.io.FileOutputStream.new(File,boolean)",
                 33,
-                None,
+                Some("true"),
                 0o666,
                 "new File(\"bytes\")"
             ),
@@ -1975,6 +1975,163 @@ fn a_write_has_its_path_and_the_bits_of_a_new_file() {
             "\"log.txt\""
         )]
     );
+}
+
+/// A folder is told apart by the record, not by the name of the call, and a
+/// file that is added to is not one that is written anew.
+#[test]
+fn a_write_says_whether_it_makes_a_folder_and_how_it_opens() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+
+public class Main {
+    interface Opener { FileWriter open(String name, boolean more) throws IOException; }
+    interface Maker { FileWriter make(String name) throws IOException; }
+
+    static final boolean MADE = new File("d0").mkdir();
+    final Path path;
+
+    Main(Path path) throws IOException {
+        this.path = path;
+        Files.writeString(path, "x");
+    }
+
+    static void folders(Path p) throws IOException {
+        Files.createDirectory(p);
+        Files.createDirectories(p);
+    }
+
+    static void opens(Path p, OpenOption[] how, boolean more) throws IOException {
+        Files.writeString(p, "x", how);
+        new FileWriter("a", true).close();
+        new FileOutputStream("b", more).close();
+        new FileWriter("c").close();
+    }
+
+    static void later() throws IOException {
+        Opener opener = FileWriter::new;
+        Maker maker = FileWriter::new;
+        opener.open("d", true).close();
+        maker.make("e").close();
+    }
+
+    public static void main(String[] args) throws IOException {
+        folders(Path.of("d1"));
+        opens(new Main(Path.of("f")).path, new OpenOption[] {StandardOpenOption.APPEND}, MADE);
+        later();
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let row = |mode: &FileMode| {
+        let name = mode.call.split('(').next().unwrap();
+        let call = name.rsplit('.').take(2).collect::<Vec<_>>();
+        let call = format!("{}.{}", call[1], call[0]);
+        (call, mode.options.clone(), mode.folder, mode.bound.unwrap())
+    };
+    let made = |signature: &str| -> Vec<(String, Option<String>, bool, u64)> {
+        let all = function(&program, "Main", signature).file_modes;
+        all.iter().map(row).collect()
+    };
+    let file = |call: &str, options: Option<&str>| {
+        (call.to_string(), options.map(String::from), false, 0o666)
+    };
+    let folder = |call: &str| (call.to_string(), None, true, 0o777);
+    assert_eq!(
+        made("folders(java.nio.file.Path)"),
+        [
+            folder("Files.createDirectory"),
+            folder("Files.createDirectories")
+        ]
+    );
+    assert_eq!(
+        made("opens(java.nio.file.Path,java.nio.file.OpenOption[],boolean)"),
+        [
+            file("Files.writeString", Some("how")),
+            file("FileWriter.new", Some("true")),
+            file("FileOutputStream.new", Some("more")),
+            file("FileWriter.new", None),
+        ]
+    );
+    assert_eq!(
+        made("later()"),
+        [
+            file("FileWriter.new", Some("FileWriter::new")),
+            file("FileWriter.new", None)
+        ]
+    );
+    // Where the rules find those that are in no method.
+    let main = jvm(&program, "Main");
+    let start: Vec<_> = main.static_init[0].file_modes.iter().map(row).collect();
+    assert_eq!(start, [folder("File.mkdir")]);
+    let constructor = &main.constructors[0].file_modes;
+    assert_eq!(
+        constructor.iter().map(row).collect::<Vec<_>>(),
+        [file("Files.writeString", None)]
+    );
+}
+
+#[test]
+fn half_a_character_that_joins_a_text_is_listed() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static final String CHAR = "a" + '\ud800' + "b";
+    static final String CAST = "a" + (char) 0xD800;
+    static final char HALF = '\udc00';
+    static final String NAMED = HALF + "b";
+    static final String SUM = "a" + (char) (0xD7FF + 1);
+    static final String WHOLE = "a" + 'b' + (char) 0x20AC + "\uac00";
+    static String joined(String text) { return text + HALF; }
+    static boolean asks(char c) { return c == HALF || Character.isSurrogate('\ud83d'); }
+
+    public static void main(String[] args) {
+        System.out.println(CHAR + CAST + NAMED + SUM + WHOLE + joined("x") + asks('a'));
+    }
+}
+"#,
+    )]);
+    let half = "unpaired surrogate in a string";
+    let all = unsupported(&program);
+    let found: Vec<u32> = all.iter().filter(|u| u.1 == half).map(|u| u.0).collect();
+    assert_eq!(found, [2, 3, 5, 6, 8], "{all:?}");
+}
+
+/// Small inputs whose work once doubled with each step, or grew with the
+/// square of their size.
+#[test]
+fn a_small_program_is_read_in_little_time() {
+    let mut chain = String::from("class C0 { static final C0 ONE = new C0(); }\n");
+    for i in 1..60 {
+        let last = i - 1;
+        chain += &format!(
+            "class C{i} {{ static final C{i} ONE = new C{i}(); final C{last} a = new C{last}(), b = new C{last}(); }}\n"
+        );
+    }
+    let main = format!(
+        "{chain}public class Main {{\n    static C59 all;\n    public static void main(String[] args) {{ all = C59.ONE; {}}}\n}}\n",
+        "new Thread().start(); ".repeat(8000)
+    );
+    let pom = format!("<project>\n{}</project>\n", "<!--".repeat(200_000));
+    let gradle = format!("plugins {{ }}\n{}", "/*".repeat(200_000));
+    let start = Instant::now();
+    let program = read_files(&[
+        ("Main.java", &main),
+        ("pom.xml", &pom),
+        ("build.gradle", &gradle),
+    ]);
+    assert!(start.elapsed() < Duration::from_secs(20), "{start:?}");
+    assert!(jvm(&program, "C59").static_plain);
+    assert!(!unsupported(&program).is_empty());
 }
 
 #[test]
@@ -2382,6 +2539,28 @@ fn a_link_and_what_is_no_file_are_refused() {
     );
     let program = extract_java(&src).unwrap();
     assert_eq!(program.modules.len(), 1);
+}
+
+/// A backslash is a character of a name like any other: no file is taken for
+/// another one.
+#[test]
+fn a_file_is_read_under_its_own_name() {
+    let program = read_files(&[
+        ("Main.java", MAIN),
+        ("a/B.java", "package a;\nclass B { }\n"),
+        ("a\\B.java", "class Other { }\n"),
+    ]);
+    let read: Vec<(&str, usize)> = program
+        .modules
+        .iter()
+        .map(|m| (m.file.as_str(), m.items.len()))
+        .collect();
+    assert_eq!(read, [("Main.java", 1), ("a/B.java", 1), ("a\\B.java", 1)]);
+
+    for name in ["B\u{1b}.java", "B\n.java", "a\u{7f}/B.java"] {
+        let log = refusal(&[("Main.java", MAIN), (name, "class B { }\n")]);
+        assert!(log.contains("file name with a control character"), "{log}");
+    }
 }
 
 #[test]

@@ -3,6 +3,7 @@ import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.LiteralTree;
 import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.Tree;
+import com.sun.source.tree.TypeCastTree;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -30,6 +31,10 @@ final class Formats {
         }
         if (tree instanceof ParenthesizedTree inner) {
             return constant(project, unit, inner.getExpression());
+        }
+        if (tree instanceof TypeCastTree cast && project.typeOf(unit, tree).getKind() == TypeKind.CHAR) {
+            Object value = constant(project, unit, cast.getExpression());
+            return value instanceof Integer number ? (Object) (char) number.intValue() : value instanceof Character ? value : null;
         }
         if (tree instanceof BinaryTree both && tree.getKind() == Tree.Kind.PLUS) {
             Object left = constant(project, unit, both.getLeftOperand());
