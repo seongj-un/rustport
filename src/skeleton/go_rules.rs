@@ -58,6 +58,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use super::types::RESERVED_TYPE_NAMES;
 use super::{
     GoEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, names, shared_state_name,
 };
@@ -903,7 +904,16 @@ impl<'p> Gen<'p> {
                 ) {
                     continue;
                 }
-                let used = taken.entry(dir.clone()).or_default();
+                // Not `Result` or `Vec`, nor the `HashMap` the header of the
+                // module imports: the rules write those for Rust's own
+                // (issue #326).
+                let used = taken.entry(dir.clone()).or_insert_with(|| {
+                    let mut used = names::Given::default();
+                    for name in RESERVED_TYPE_NAMES.iter().chain(&["HashMap"]) {
+                        used.reserve(name.to_string());
+                    }
+                    used
+                });
                 let rust = used.give(names::pascal(item.name()), |_| vec![]);
                 let key = (module.file.clone(), item.name().to_string());
                 self.items.insert(key.clone(), item);
