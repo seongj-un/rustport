@@ -593,6 +593,68 @@ fn a_function_c_runs_by_itself_is_reached() {
     }
 }
 
+/// Issue #316: a function outside v1 was found only as the callee of a
+/// call. Code that names one to call it later went to the model, or left a
+/// signal out without a word.
+#[test]
+fn a_function_outside_v1_is_found_where_it_is_only_named() {
+    const HEAD: &str = "#include <signal.h>\n#include <sys/wait.h>\n#include <time.h>\nstatic void on(int s) { (void)s; }\n";
+    let one = |line: u32, name: &str| vec![(line, name.to_string())];
+    for (functions, body, wanted) in [
+        ("", "(*signal)(SIGINT, on);", one(6, "signal")),
+        ("", "(0, signal)(SIGINT, on);", one(6, "signal")),
+        (
+            "typedef void (*handler)(int);\n",
+            "handler (*set)(int, handler) = signal; set(SIGINT, on);",
+            one(7, "signal"),
+        ),
+        (
+            "typedef time_t (*clock_of)(time_t *);\nstatic clock_of now = time;\n",
+            "now(0);",
+            one(6, "time"),
+        ),
+        (
+            "static pid_t (*const ended)(int *) = wait;\n",
+            "ended(0);",
+            one(5, "wait"),
+        ),
+        (
+            "",
+            "__attribute__((cleanup(wait))) int status = 0;",
+            one(6, "wait"),
+        ),
+        (
+            "#define WAITS __attribute__((cleanup(wait)))\n",
+            "WAITS int status = 0;",
+            one(7, "wait"),
+        ),
+        ("", "char row[wait(0) + 2]; row[0] = 1;", one(6, "wait")),
+        (
+            "static int size(void) { return wait(0); }\n",
+            "char row[size()]; row[0] = 1;",
+            one(5, "wait"),
+        ),
+        // A name of the program's own is none of them.
+        ("", "int time = 1, wait = time; (void)wait;", vec![]),
+        (
+            "static int waits(int wait) { return wait; }\n",
+            "waits(1);",
+            vec![],
+        ),
+    ] {
+        let source = format!("{HEAD}{functions}int main(void)\n{{ {body} return 0; }}\n");
+        let (_, listed) = outside_calls(&source);
+        assert_eq!(listed, wanted, "{source}");
+    }
+    // In a function nothing calls it is a note, as a call is.
+    let (program, listed) = outside_calls(&format!(
+        "{HEAD}void unused(void) {{ (*signal)(SIGINT, on); }}\nint main(void) {{ return 0; }}\n"
+    ));
+    assert_eq!(listed, []);
+    let noted = |n: &String| n.contains("닿지 않는 함수") && n.contains("(unused: signal)");
+    assert!(program.notes.iter().any(noted), "{:?}", program.notes);
+}
+
 /// What each `unsupported` entry of a project of one file says of a
 /// function C runs by itself, as (line, what the parentheses hold).
 fn startup_marks(source: &str) -> (Program, Vec<(u32, String)>) {

@@ -260,7 +260,7 @@ struct Builder<'a> {
     enum_notes: BTreeSet<String>,
     /// What [`reached_from_main`] gives.
     reached: Option<BTreeSet<String>>,
-    /// Calls of [`PROCESS_OUTSIDE_V1`] in functions `main` does not reach,
+    /// Uses of [`PROCESS_OUTSIDE_V1`] in functions `main` does not reach,
     /// as `function: call`: a note.
     unreached_calls: BTreeSet<String>,
     /// Functions the project defines: a call of one is never a standard
@@ -495,6 +495,18 @@ fn cleanup_names<'a>(
         .collect()
 }
 
+/// The functions the size of an array calls (`char row[wait(0) + 2]`):
+/// clang gives a size that is no constant only in the text of the type.
+fn called_in_a_size(variable: &Value) -> impl Iterator<Item = &str> {
+    let text = clang::qual_type(variable).map_or("", |(text, _)| text);
+    let sizes = text.split_once('[').map_or("", |(_, sizes)| sizes);
+    sizes.match_indices('(').filter_map(|(at, _)| {
+        let before = sizes[..at].trim_end();
+        let name = before.rsplit(|c: char| !c.is_alphanumeric() && c != '_');
+        name.into_iter().next().filter(|name| !name.is_empty())
+    })
+}
+
 /// The priority in the text of a `constructor` or `destructor` attribute:
 /// without a number it is 65535 (gcc's "Common Attributes").
 /// `None` when it is not a plain number (`constructor(FIRST)`; `0101` is 65
@@ -509,8 +521,9 @@ fn priority(text: &str) -> Option<u16> {
 }
 
 /// The functions `main` reaches: those its body names (a call, a function
-/// handed on, or one a variable's `cleanup` attribute calls), those their
-/// bodies name, and those the first values of the global variables name.
+/// handed on, or one a variable's `cleanup` attribute or the size of an
+/// array calls), those their bodies name, and those the first values of the
+/// global variables name.
 /// So are the functions C runs by itself and what they name. By name alone:
 /// two static functions of one name are reached together. `None` without a
 /// `main`: any may be called.
@@ -526,8 +539,10 @@ fn reached_from_main(
         let mut stack = vec![decl.node];
         while let Some(node) = stack.pop() {
             named.extend(callee_name(node));
-            if clang::kind(node) == "CleanupAttr" {
-                named.extend(cleanup_names(node, text, sources));
+            match clang::kind(node) {
+                "CleanupAttr" => named.extend(cleanup_names(node, text, sources)),
+                "VarDecl" => named.extend(called_in_a_size(node)),
+                _ => {}
             }
             stack.extend(clang::children(node));
         }
@@ -1764,7 +1779,7 @@ impl Builder<'_> {
                         param
                     })
                     .collect();
-                self.scan_body(file, &name, body);
+                self.scan_body(file, Some(&name), body);
                 let is_static = node.get("storageClass").and_then(Value::as_str) == Some("static");
                 // A static function in a header is a copy in every file that
                 // includes it: one item, visible in the crate (issue #28).
@@ -1810,6 +1825,9 @@ impl Builder<'_> {
                 }
                 let name = clang::name(node)?.to_string();
                 let initial = node.get("init").and_then(|_| clang::children(node).first());
+                if let Some(value) = initial {
+                    self.scan_body(file, None, value);
+                }
                 if initial.is_none()
                     && self
                         .initialized
@@ -2494,11 +2512,55 @@ impl Builder<'_> {
         alone
     }
 
-    /// Calls in a function body that v1 does not convert, and the facts
-    /// the notes need (`qsort`). `function` is the one the body is of.
-    fn scan_body(&mut self, file: &str, function: &str, node: &Value) {
+    /// Marks a use of the library function `name` that the runtime cannot
+    /// imitate: a call, or its name handed on (`set = signal`). `function` is
+    /// the one whose body has it, `None` for a global variable's first value.
+    fn stop_at(&mut self, file: &str, function: Option<&str>, node: &Value, name: &str) {
+        if self.project_functions.contains(name) {
+            return;
+        }
+        let process = PROCESS_OUTSIDE_V1.contains(&name);
+        let seed = self.uses_srand && SEED_SOURCES.contains(&name);
+        if !process && !seed && !STD_OUTSIDE_V1.contains(&name) {
+            return;
+        }
+        let shown = if process {
+            name.trim_start_matches('_')
+        } else {
+            name
+        };
+        if process
+            && let (Some(function), Some(reached)) = (function, &self.reached)
+            && !reached.contains(function)
+        {
+            self.unreached_calls.insert(format!("{function}: {shown}"));
+            return;
+        }
+        self.mark(file, node, format!("{STD_FUNCTION_OUTSIDE_V1} ({shown})"));
+    }
+
+    /// What a function body (or a global variable's first value, `function`
+    /// is then `None`) uses that v1 does not convert, and the facts the
+    /// notes need (`qsort`). `function` is the one the body is of.
+    fn scan_body(&mut self, file: &str, function: Option<&str>, node: &Value) {
         match clang::kind(node) {
             "GCCAsmStmt" | "MSAsmStmt" => self.mark(file, node, "inline assembly".into()),
+            "DeclRefExpr" => {
+                if let Some(name) = callee_name(node) {
+                    self.stop_at(file, function, node, name);
+                }
+            }
+            "CleanupAttr" => {
+                let text = self.sources.get(file).map_or("", String::as_str);
+                for name in cleanup_names(node, text, self.sources) {
+                    self.stop_at(file, function, node, name);
+                }
+            }
+            "VarDecl" => {
+                for name in called_in_a_size(node) {
+                    self.stop_at(file, function, node, name);
+                }
+            }
             "CallExpr" => {
                 let inner = clang::children(node);
                 if let Some(callee) = inner.first().and_then(callee_name) {
@@ -2553,28 +2615,6 @@ impl Builder<'_> {
                                     node,
                                     format!("{STD_FUNCTION_OUTSIDE_V1} ({callee} with {why})"),
                                 );
-                            }
-                        }
-                        name if library
-                            && (STD_OUTSIDE_V1.contains(&name)
-                                || (self.uses_srand && SEED_SOURCES.contains(&name))) =>
-                        {
-                            self.mark(
-                                file,
-                                node,
-                                format!("{STD_FUNCTION_OUTSIDE_V1} ({name})"),
-                            );
-                        }
-                        name if library && PROCESS_OUTSIDE_V1.contains(&name) => {
-                            let name = name.trim_start_matches('_');
-                            if self.reached.as_ref().is_none_or(|r| r.contains(function)) {
-                                self.mark(
-                                    file,
-                                    node,
-                                    format!("{STD_FUNCTION_OUTSIDE_V1} ({name})"),
-                                );
-                            } else {
-                                self.unreached_calls.insert(format!("{function}: {name}"));
                             }
                         }
                         _ => {}
