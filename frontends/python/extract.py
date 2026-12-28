@@ -10320,6 +10320,20 @@ class Reach:
                 self.reach_class(rel, each)
 
 
+def root_of(e):
+    """`a` of `a.b.c`."""
+    while isinstance(e, ast.Attribute):
+        e = e.value
+    return e
+
+
+def with_root(e, root):
+    """`e` with another root: `sys.stdout` for `s.stdout`."""
+    if not isinstance(e, ast.Attribute):
+        return root
+    return ast.copy_location(ast.Attribute(value=with_root(e.value, root), attr=e.attr, ctx=ast.Load()), e)
+
+
 class OutsideUses:
     """What the converted program would not have, in the code the entry
     point reaches (issue #271): names of standard modules and packages the
@@ -10336,6 +10350,7 @@ class OutsideUses:
         self.found = set()
         self.imports = {}  # file -> what `imported` gives for it
         self.names_given = {}  # (file, name, by a star) -> what `given` gives for it
+        self.named_values = {}  # file -> (the function around, name) -> the names it is set to
         # Every folder and module name of the project: an import of one of
         # these that finds no file is no package.
         self.own = {part for rel in program.files for part in rel[: -len(".py")].split("/")}
@@ -10385,12 +10400,7 @@ class OutsideUses:
             of, name = n.args[0], literal_of(n.args[1]) if len(n.args) > 1 else None
         else:
             return None
-        root = of
-        while isinstance(root, ast.Attribute):
-            root = root.value
-        if not isinstance(root, ast.Name) or self.program.bound_here_at(rel, root, root.id):
-            return None
-        kind, module, inner = self.scopes[rel].dotted(of) or (None, None, None)
+        kind, module, inner = self.standard_name(rel, of) or (None, None, None)
         if (kind, inner) == ("builtin", "__builtins__"):
             module, inner = inner, None
         elif kind != "std" or (module or "").split(".")[0] not in sys.stdlib_module_names or (module, inner, name) in SET_WITHOUT_EFFECT:
@@ -10398,6 +10408,42 @@ class OutsideUses:
         what = ".".join(filter(None, (module, inner, name if isinstance(name, str) else None)))
         taken_away = isinstance(getattr(n, "ctx", None), ast.Del) or isinstance(n, ast.Call) and len(n.args) < 3
         return f"del {what}" if taken_away else f"{what} = .."
+
+    def standard_name(self, rel, of):
+        """What `of` is as a name of a standard module or a builtin, also by
+        way of a variable set to one: `s.stdout` after `s = sys` (issue
+        #315). One value of the variable is enough."""
+        work = [of]
+        for of in work:
+            root = root_of(of)
+            if not isinstance(root, ast.Name):
+                continue
+            here = self.program.bound_here_at(rel, root, root.id)
+            found = None if here else self.scopes[rel].dotted(of)
+            if found and (found[0] == "std" or found == ("builtin", None, "__builtins__")):
+                return found
+            around = [id(each) for each, _, _ in self.program.around(rel, root) if isinstance(each, FUNCTION_NODES)]
+            for function in around[-1:] if here else [*around[::-1], None]:
+                values = self.values_named(rel).get((function, root.id), ())
+                if values:
+                    work += [each for each in (with_root(of, value) for value in values) if len(work) < 64]
+                    break
+        return None
+
+    def values_named(self, rel):
+        """The assignments of a file that give a variable a name or an
+        attribute: (the function around, variable) -> the values."""
+        if rel not in self.named_values:
+            found = self.named_values[rel] = {}
+            for n in ast.walk(self.program.trees[rel]):
+                if not isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or n.value is None:
+                    continue
+                for target in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                    for t, value in paired(target, n.value):
+                        if isinstance(t, ast.Name) and isinstance(root_of(value), ast.Name):
+                            around = [id(each) for each, _, _ in self.program.around(rel, t) if isinstance(each, FUNCTION_NODES)]
+                            found.setdefault((around[-1] if around else None, t.id), []).append(value)
+        return self.named_values[rel]
 
     def failing_maker(self, rel, n):
         """`make` for `defaultdict(make)` with a function of the project that

@@ -12345,3 +12345,57 @@ fn a_change_of_what_a_function_gives_back_changes_the_argument() {
         .collect();
     assert_eq!(changed, [("TASKS", true), ("OTHER", false)]);
 }
+
+/// Issue #315: `s = sys` gives the module another name, and `s.stdout = ..`
+/// changes the same `sys.stdout`. A variable of another function, a
+/// parameter and an object of the program with that name are not the module.
+#[test]
+fn a_standard_name_changed_through_a_variable_stops() {
+    let start = "import io\nimport json\nimport sys\n\n\nclass Own:\n    stdout = 0\n\n\n";
+    for (code, expected) in [
+        (
+            "s = sys\ns.stdout = io.StringIO()",
+            Some("sys.stdout = .. main.py:11"),
+        ),
+        (
+            "s = sys\nt = s\nt.stdout = io.StringIO()",
+            Some("sys.stdout = .. main.py:12"),
+        ),
+        (
+            "s = sys\nsetattr(s, \"stdout\", io.StringIO())",
+            Some("sys.stdout = .. main.py:11"),
+        ),
+        ("j = json\ndel j.dumps", Some("del json.dumps main.py:11")),
+        (
+            "s, j = sys, json\nj.dumps = str",
+            Some("json.dumps = .. main.py:11"),
+        ),
+        (
+            "out = sys.stdout\nout.write = print",
+            Some("sys.stdout.write = .. main.py:11"),
+        ),
+        (
+            "s = sys\n\n\ndef quiet() -> None:\n    s.stdout = io.StringIO()\n\n\nquiet()",
+            Some("sys.stdout = .. main.py:14"),
+        ),
+        (
+            "def quiet() -> None:\n    s = sys\n    s.stdout = io.StringIO()\n\n\nquiet()",
+            Some("sys.stdout = .. main.py:12"),
+        ),
+        ("s = sys\nprint(s.argv)", None),
+        ("s = sys\ns.path = [\"a\"]", None),
+        ("s = Own()\ns.stdout = 1", None),
+        (
+            "s = sys\n\n\ndef own(s: Own) -> None:\n    s.stdout = 1\n\n\nown(Own())",
+            None,
+        ),
+        (
+            "def name() -> str:\n    s = sys\n    return s.argv[0]\n\n\ndef own() -> None:\n    s = Own()\n    s.stdout = 1\n\n\nown()\nprint(name())",
+            None,
+        ),
+    ] {
+        let found = uses_of(&[("main.py", &format!("{start}{code}\nprint(1)\n"))], None);
+        let expected: Vec<String> = expected.iter().map(|e| format!("Construct {e}")).collect();
+        assert_eq!(found, expected, "{code}");
+    }
+}
