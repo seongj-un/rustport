@@ -321,6 +321,11 @@ const STD_OUTSIDE_V1: &[&str] = &[
 /// Rust without `std::process` does what they do. A call `main` reaches
 /// stops the conversion like one of [`STD_OUTSIDE_V1`]. `write`, `strtok`
 /// or `opendir` are not here: the model can write those with `std`.
+///
+/// The two that start a thread are here for the runtime's sake. Its streams
+/// are `thread_local!` and `exit` writes out those of its own thread only,
+/// so with `std::thread` what another thread printed and did not flush
+/// would be lost without a word.
 const PROCESS_OUTSIDE_V1: &[&str] = &[
     "fork",
     "vfork",
@@ -339,6 +344,8 @@ const PROCESS_OUTSIDE_V1: &[&str] = &[
     "wait4",
     "waitid",
     "waitpid",
+    "pthread_create",
+    "thrd_create",
     "signal",
     "sigaction",
     "setjmp",
