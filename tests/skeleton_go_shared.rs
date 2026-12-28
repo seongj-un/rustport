@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use rustport::frontend_go::extract_go;
-use rustport::ir::Program;
+use rustport::ir::{Item, Program};
 use rustport::skeleton::{self, Rendered, Skeleton};
 
 fn extract(files: &[(&str, &str)]) -> Program {
@@ -1135,7 +1135,7 @@ fn interfaces_the_model_writes_are_named_in_the_cells() {
             "pub static ADDED_STATE: std::cell::RefCell<HashMap<String, Printer>>",
             "#[derive(Clone)]\npub struct Printer;",
             "#[derive(Clone)]\npub struct Entry;",
-            "/// `Fn`, which you write, needs an `impl Runner for Fn` of yours.",
+            "/// `Fn2`, which you write, needs an `impl Runner for Fn2` of yours.",
         ],
     );
     // No cell names `unused`: the model writes it as it likes.
@@ -1260,4 +1260,1194 @@ fn types_with_hundreds_of_interfaces_stop_in_seconds() {
     }
     let took = started.elapsed();
     assert!(took.as_secs() < 60, "{took:?}");
+}
+
+const KEPT_OUTSIDE: &str =
+    "pointer that a function returns after giving it to an error or a standard library value";
+const KEPT_PART: &str = "address of a field or an element kept elsewhere by a function that returns a pointer to the whole value";
+
+/// What the frontend says of a function that gives back a new value, and of
+/// where that is kept: `kept`, and with it where Rust cannot, or `fresh`.
+fn given_back(f: &rustport::ir::Function, stops: &[&str]) -> &'static str {
+    match (f.returns_kept, f.returns_fresh) {
+        (true, false) if stops == [KEPT_OUTSIDE] => "stop",
+        (true, false) if stops == [KEPT_PART] => "part",
+        (true, false) if stops.is_empty() => "kept",
+        (false, true) if stops.is_empty() => "fresh",
+        (false, false) if stops.is_empty() => "neither",
+        _ => "something else",
+    }
+}
+
+/// Issue #245: a function that gives back a new value after it put the
+/// pointer somewhere else gives that pointer, not a copy. What only the
+/// function's own variables hold is gone after the call. An error or a
+/// standard library value would hold a copy, and so would a pointer to a
+/// part of it, or a flag that is parsed after the function returned.
+#[test]
+fn a_new_value_that_is_kept_elsewhere_is_given_back_as_a_pointer() {
+    let text = r#"package PACKAGE
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+)
+
+type Command interface{ Run() }
+
+type App struct {
+	cmds  map[string]Command
+	n     int
+	seat  seat
+	buf   [4]byte
+	seats []seat
+	named map[string]*seat
+	cur   *seat
+	at    *int
+	err   error
+	in    *bufio.Scanner
+	big   int64
+}
+
+type seat struct {
+	n    int
+	next *seat
+}
+
+func (a *App) num() *int { return &a.n }
+
+func (a *App) pick(i int) *seat { s := &a.seats[i]; return s }
+
+func (a *App) focus(i int) { a.cur = &a.seats[i]; a.at = &a.n }
+
+func (a *App) move(s *seat) { a.cur = s }
+
+func link(s, to *seat) { s.next = to }
+
+func one(nums ...*int) *int { return nums[0] }
+
+func (a *App) check() error { if a.n > 9 { return a }; return nil }
+
+func (a *App) open() error { return fmt.Errorf("app %d", a.n) }
+
+func (a *App) enroll(d *desk) { d.app = a }
+
+func two(a *App) (int, *App) { return 1, a }
+
+func second(n int, a *App) *App { return a }
+
+func parse() []string { flag.Parse(); return flag.Args() }
+
+func pair() { args := parse(); fmt.Println(args) }
+
+func maybe() { if len(flag.Args()) > 0 { flag.Parse() } }
+
+func (s *seat) Sit() { s.n++ }
+
+func (s *seat) Same() *seat { return s }
+
+func (s *seat) Take(d *desk) { d.seat = s }
+
+func (a *App) flags() { flag.IntVar(&a.n, "n", 0, "") }
+
+func bind(a *App) { a.flags() }
+
+func fill(a *App, r io.Reader) { r.Read(a.buf[:]) }
+
+func three(n *int) { *n = 3 }
+
+func (a *App) asErr() error { return a }
+
+func (a *App) asCommand() Command { return a }
+
+func (a *App) Add(name string, c Command) { a.cmds[name] = c }
+
+func (a *App) Bump() { a.n++ }
+
+func (a *App) With(n int) *App { a.n = n; return a }
+
+func (a *App) Run() {}
+
+func (a *App) Write(p []byte) (int, error) { a.n += len(p); return len(p), nil }
+
+func (a *App) Error() string { return "app" }
+
+type help struct{ app *App }
+
+func (h *help) Run() { fmt.Println(h.app.n) }
+
+type words struct{ text string }
+
+func (w *words) Run() { fmt.Println(w.text) }
+
+type reader struct {
+	app  *App
+	cur  []string
+	at   *int
+	err  error
+	list []*App
+	set  map[*App]bool
+	pair [2]*App
+	find func() *App
+}
+
+func (r *reader) line(text string) { r.cur = append(r.cur, text); r.app.n++ }
+
+func (r *reader) flush() { r.app.Add("words", &words{strings.Join(r.cur, " ")}); r.cur = nil }
+
+func (r *reader) owner() *App { return r.app }
+
+func (r *reader) save(d *desk) { d.app = r.app }
+
+func (r *reader) help() { r.app.Add("help", &help{app: r.app}) }
+
+func (r *reader) number(d *desk) { d.num = &r.app.n }
+
+func (r *reader) with(a *App) *reader { r.app = a; return r }
+
+func readerOf(a *App) *reader { return &reader{app: a} }
+
+func setApp(r *reader, a *App) { r.app = a }
+
+func setBoth(r *reader, a *App) { r.app = a; r.at = &a.n }
+
+func (r *reader) setErr(a *App) { r.app = a; r.err = a }
+
+type node struct {
+	n    int
+	kids []*node
+	up   *node
+}
+
+func tree(texts []string) *node {
+	root := &node{}
+	open := []*node{root}
+	for range texts {
+		top := open[len(open)-1]
+		kid := &node{}
+		top.kids = append(top.kids, kid)
+		open = append(open, kid)
+	}
+	return root
+}
+
+func parents(texts []string) *node {
+	root := &node{}
+	cur := root
+	for range texts {
+		kid := &node{up: cur}
+		cur.kids = append(cur.kids, kid)
+		cur = kid
+	}
+	return root
+}
+
+type desk struct {
+	reader *reader
+	nums []*int
+	key map[*App]bool
+	keys map[string]*int
+	list []*holder
+	app *App
+	all []*App
+	by  map[string]*App
+	run func()
+	err error
+	cmd Command
+	out *bufio.Writer
+	num *int
+	seat *seat
+	buf []byte
+	refs []ref[App]
+	more refs[App]
+}
+
+type holder struct {
+	num *int
+	err error
+}
+
+func (h *holder) show() { fmt.Println(*h.num) }
+
+func (h holder) save(d *desk) { d.list = append(d.list, &h) }
+
+func (d *desk) first() *holder { return d.list[0] }
+
+func (d *desk) spare() *holder { return &holder{} }
+
+func found(d *desk) *holder { return d.list[0] }
+
+func (d *desk) note(n *int) { d.num = n }
+
+type noter interface{ note(n *int) }
+
+func (d *desk) hold(nums ...*int) { d.nums = append(d.nums, nums...) }
+
+func (d *desk) Load(a *App) error { a.n = 3; return nil }
+
+func (d *desk) Save(a *App) error { d.err = a; return nil }
+
+type saver interface{ Save(a *App) error }
+
+type taker interface{ Take(a *App) }
+
+type plain struct{}
+
+func (plain) Take(a *App) { a.n = 0 }
+
+type box[T any] struct {
+	app *App
+	val T
+}
+
+func (b *box[T]) Take(a *App) { b.app = a }
+
+type ref[T any] struct{ p *T }
+
+type refs[T any] struct{ list []ref[T] }
+
+func (d *desk) refer(r ref[App]) { d.refs = append(d.refs, r) }
+
+func keep(a *App, d *desk) { d.app = a }
+
+func keepLater(a *App, d *desk) { keep(a, d) }
+
+func look(a *App) int { return a.n }
+
+type option func(*App)
+
+func size(n int) option { return func(a *App) { a.n = n } }
+
+func apply(a *App, options ...option) {
+	for _, o := range options {
+		o(a)
+	}
+}
+
+type filler interface{ Fill(a *App) }
+
+type zero struct{}
+
+func (zero) Fill(a *App) { a.n = 0 }
+
+type keeper interface{ Keep(a *App) }
+
+func (d *desk) Keep(a *App) { d.app = a }
+
+func each(f func()) { f() }
+
+func fail(a *App, d *desk) { failAgain(a, d) }
+
+func failAgain(a *App, d *desk) { d.err = a }
+
+func (a *App) Fail(d *desk) { fail(a, d) }
+
+func same(a *App) *App { return a.With(1) }
+
+func twice(a *App, d *desk) *App { d.app = same(a); return a }
+
+func NewApp(d *desk) (*App, error) {
+	a := &App{cmds: map[string]Command{}}
+	BODY
+	return a, nil
+}
+
+func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); fmt.Println(look(nil), strings.ToUpper("x"), bufio.ScanLines, slices.Max([]int{1}), maps.Keys(map[int]int{}), tree(nil), parents(nil)) }
+"#;
+    let cases = [
+        ("kept", "a.Add(\"help\", &help{app: a})"),
+        ("kept", "d.app = a"),
+        ("kept", "d.all = append(d.all, a)"),
+        ("kept", "d.by[\"x\"] = a"),
+        ("kept", "d.run = func() { a.n++ }"),
+        ("kept", "keep(a, d)"),
+        ("kept", "keepLater(a, d)"),
+        ("kept", "b := a; d.app = b"),
+        ("kept", "d.cmd = a"),
+        ("kept", "a.Add(\"me\", a)"),
+        ("kept", "defer func() { d.app = a }()"),
+        ("kept", "f := func() { a.n++ }; d.run = f"),
+        ("kept", "d.run = a.Bump"),
+        ("kept", "if d.app == nil { d.app = a }"),
+        ("kept", "*d = desk{app: a}"),
+        // What only the function has is gone with it (the parser of a file).
+        ("fresh", "h := &help{a}; h.Run()"),
+        (
+            "fresh",
+            "r := &reader{app: a}; for _, w := range []string{\"x\"} { r.line(w) }; r.flush()",
+        ),
+        ("fresh", "r := reader{app: a}; r.line(\"x\"); r.flush()"),
+        ("fresh", "r := &reader{}; r.app = a; r.line(\"x\")"),
+        ("fresh", "r := readerOf(a); r.line(\"x\")"),
+        ("fresh", "r := &reader{}; setApp(r, a); r.owner().n = 2"),
+        (
+            "fresh",
+            "r := &reader{app: a}; r.app.focus(0); r.app.cmds[\"x\"] = &words{}",
+        ),
+        (
+            "fresh",
+            "list := []*App{a}; list = append(list, a); list[0].n = 1",
+        ),
+        // .. unless that, or what is read out of it, is put somewhere.
+        ("kept", "r := &reader{app: a}; d.reader = r"),
+        ("kept", "r := &reader{app: a}; d.app = r.app"),
+        ("kept", "r := &reader{app: a}; b := r.owner(); d.app = b"),
+        ("kept", "r := &reader{app: a}; r.save(d)"),
+        ("kept", "r := &reader{app: a}; save := r.save; save(d)"),
+        ("kept", "enroll := a.enroll; enroll(d)"),
+        ("kept", "r := &reader{app: a}; r.help()"),
+        (
+            "kept",
+            "r := &reader{app: a}; r.app.cmds[\"help\"] = &help{a}",
+        ),
+        ("kept", "r := &reader{}; setApp(r, a); r.save(d)"),
+        ("kept", "r := &reader{app: a}; q := *r; d.app = q.app"),
+        ("kept", "r := &reader{list: []*App{a}}; d.app = r.list[0]"),
+        (
+            "kept",
+            "r := &reader{list: []*App{a}}; for _, b := range r.list { d.app = b }",
+        ),
+        (
+            "kept",
+            "r := &reader{set: map[*App]bool{a: true}}; for b := range r.set { d.app = b }",
+        ),
+        (
+            "kept",
+            "r := &reader{pair: [2]*App{a, nil}}; d.app = r.pair[0]",
+        ),
+        (
+            "kept",
+            "r := &reader{find: func() *App { return a }}; d.app = r.find()",
+        ),
+        (
+            "kept",
+            "find := func() (int, *App) { return 1, a }; _, b := find(); d.app = b",
+        ),
+        ("kept", "p := &a; d.app = *p"),
+        ("kept", "var c Command = &help{a}; d.app = c.(*help).app"),
+        (
+            "kept",
+            "m := map[string]*App{\"x\": a}; d.all = slices.Collect(maps.Values(m))",
+        ),
+        (
+            "kept",
+            "slices.SortFunc([]*App{a}, func(b, c *App) int { d.app = b; return 0 })",
+        ),
+        ("part", "r := &reader{app: a}; d.num = &r.app.n"),
+        ("part", "r := &reader{app: a}; r.number(d)"),
+        ("part", "r := &reader{app: a}; r.app.seat.Take(d)"),
+        ("part", "take := a.seat.Take; take(d)"),
+        ("part", "found(d).num = &a.n"),
+        // The struct may be somewhere else already.
+        (
+            "kept",
+            "r := &reader{}; list := []*reader{r}; list[0].app = a; d.reader = r",
+        ),
+        ("kept", "r := d.reader; r.app = a"),
+        ("fresh", "r := &reader{}; setBoth(r, a); r.line(\"x\")"),
+        ("fresh", "r := &reader{}; r.setErr(a); r.line(\"x\")"),
+        ("stop", "d.err = a"),
+        ("stop", "d.out = bufio.NewWriter(a)"),
+        ("stop", "w := bufio.NewWriter(a); d.out = w"),
+        ("stop", "b := a; d.err = b"),
+        (
+            "stop",
+            "b := a; d.app = a; d.err = b; if a.n > 0 { return b, nil }",
+        ),
+        ("stop", "fail(a, d)"),
+        ("stop", "a.Fail(d)"),
+        ("stop", "d.err = fmt.Errorf(\"x: %w\", a)"),
+        ("fresh", "fmt.Println(fmt.Sprint(a))"),
+        ("fresh", "a.Bump()"),
+        ("fresh", "a.n = look(a)"),
+        ("fresh", "fmt.Println(a.n, a)"),
+        ("fresh", "func() { a.n++ }()"),
+        ("fresh", "each(func() { a.n++ })"),
+        ("fresh", "inc := func() { a.n++ }; inc()"),
+        (
+            "fresh",
+            "var inc func(int); inc = func(k int) { if k > 0 { a.n++; inc(k - 1) } }; inc(3)",
+        ),
+        ("fresh", "b := &App{}; d.app = b"),
+        ("fresh", "b := a; b.n++"),
+        (
+            "fresh",
+            "w := bufio.NewWriter(a); fmt.Fprintln(w, \"x\"); w.Flush()",
+        ),
+        ("fresh", "a.Add(\"help\", &help{app: &App{}})"),
+        ("fresh", "a.With(3)"),
+        ("fresh", "for i := range 3 { a.n += i }"),
+        (
+            "neither",
+            "if a == nil { return nil, nil }; b := a; b = nil; if d.app != nil { return b, nil }",
+        ),
+        ("fresh", "a.With(3).With(4)"),
+        ("fresh", "b := a.With(3); b.n++"),
+        ("kept", "d.app = a.With(3)"),
+        ("fresh", "same(a)"),
+        ("fresh", "for _, o := range []option{size(3)} { o(a) }"),
+        ("fresh", "size(3)(a)"),
+        ("kept", "f := d.Keep; f(a)"),
+        ("kept", "(*desk).Keep(d, a)"),
+        ("kept", "f := (*desk).Keep; f(d, a)"),
+        ("stop", "(*App).Fail(a, d)"),
+        (
+            "kept",
+            "var k keeper = d; f := k.Keep; f(a); f = func(a *App) {}",
+        ),
+        ("kept", "for _, f := range []func(*App){d.Keep} { f(a) }"),
+        ("fresh", "apply(a, size(3))"),
+        ("fresh", "var f filler = zero{}; f.Fill(a)"),
+        ("fresh", "p := &a.n; *p = 3"),
+        ("fresh", "three(&a.n); a.seat.Sit(); a.seat.Same().Sit()"),
+        ("fresh", "fill(a, strings.NewReader(\"x\"))"),
+        ("kept", "d.run = a.seat.Sit"),
+        (
+            "fresh",
+            "if k, err := io.Reader(strings.NewReader(\"x\")).Read(a.buf[:]); err == nil { a.n = k }",
+        ),
+        ("stop", "d.err = a.asErr()"),
+        ("kept", "d.cmd = a.asCommand()"),
+        ("part", "d.num = &a.n"),
+        ("part", "p := &a.n; d.num = p"),
+        ("part", "d.buf = a.buf[:]"),
+        ("part", "d.seat = a.seat.Same()"),
+        ("part", "a.seat.Take(d)"),
+        ("fresh", "flag.IntVar(&a.n, \"n\", 0, \"\"); flag.Parse()"),
+        ("fresh", "a.flags(); flag.Parse()"),
+        ("fresh", "bind(a); flag.Parse()"),
+        ("part", "flag.IntVar(&a.n, \"n\", 0, \"\")"),
+        ("part", "flag.Parse(); bind(a)"),
+        ("kept", "var k keeper = d; k.Keep(a)"),
+        (
+            "kept",
+            "set := func(a *App, n int) { d.app = a }; set(a, 1)",
+        ),
+        ("fresh", "set := func(a *App, n int) { a.n = n }; set(a, 1)"),
+        ("kept", "d.app = same(a)"),
+        ("kept", "twice(a, d)"),
+        (
+            "fresh",
+            "a.pick(0).n = 3; a.pick(1).Sit(); *a.num() = 2; fmt.Println(*a.num(), a.pick(0))",
+        ),
+        ("fresh", "s := a.pick(0); s.n++; s.Same().Sit()"),
+        ("part", "d.num = a.num()"),
+        ("part", "d.seat = a.pick(0).Same()"),
+        ("part", "s := a.pick(0); d.seat = s"),
+        ("fresh", "a.focus(0); a.cur.n = 2"),
+        (
+            "fresh",
+            "for i := range a.seats { a.named[\"x\"] = &a.seats[i] }",
+        ),
+        (
+            "fresh",
+            "a.seat.next = &a.seat; a.move(a.pick(0)); link(&a.seat, a.pick(1))",
+        ),
+        (
+            "fresh",
+            "var last *seat; for i := range a.seats { s := &a.seats[i]; if last != nil { last.next = s }; last = s }",
+        ),
+        ("part", "link(d.seat, &a.seat)"),
+        (
+            "part",
+            "h := &holder{num: &a.n}; d.list = append(d.list, h)",
+        ),
+        (
+            "fresh",
+            "h := &holder{num: &a.n}; h.show(); nums := []*int{&a.n}; for _, n := range nums { *n = 1 }",
+        ),
+        (
+            "part",
+            "nums := []*int{&a.n}; for _, n := range nums { d.num = n }",
+        ),
+        (
+            "part",
+            "nums := map[string]*int{}; nums[\"x\"] = &a.n; d.keys = nums",
+        ),
+        ("part", "d.hold(&a.n)"),
+        ("fresh", "*one(&a.n) = 3"),
+        ("part", "d.num = one(&a.n)"),
+        ("part", "var n noter = d; n.note(&a.n)"),
+        ("part", "n := d.note; n(&a.n)"),
+        ("part", "f := func() *int { return &a.n }; d.num = f()"),
+        ("part", "p := &a.n; d.run = func() { *p = 3 }"),
+        ("part", "far := d; far.num = &a.n"),
+        ("fresh", "h := &holder{}; h.num = &a.n; h.show()"),
+        ("part", "h := holder{num: &a.n}; h.save(d)"),
+        ("part", "d.first().num = &a.n"),
+        ("fresh", "h := d.spare(); h.num = &a.n; h.show()"),
+        (
+            "part",
+            "h := found(d); h.num = &a.n; d.list = append(d.list, h)",
+        ),
+        ("stop", "f := func() *App { return a }; d.err = f()"),
+        ("kept", "for _, b := range []*App{a} { b.enroll(d) }"),
+        ("fresh", "if a.open() != nil { return nil, a.open() }"),
+        (
+            "fresh",
+            "if err := a.open(); err != nil { return nil, fmt.Errorf(\"load %v: %w\", a, err) }",
+        ),
+        ("fresh", "if a.n > 0 { return nil, a }"),
+        (
+            "fresh",
+            "if a.n > 0 { return nil, fmt.Errorf(\"load: %w\", a) }",
+        ),
+        (
+            "stop",
+            "if a.n > 0 { return a, fmt.Errorf(\"load: %w\", a) }",
+        ),
+        (
+            "fresh",
+            "if err := a.check(); err != nil { return nil, err }",
+        ),
+        ("stop", "d.err = a.check()"),
+        ("stop", "a.err = a"),
+        (
+            "fresh",
+            "if err := d.Load(a); err != nil { return nil, err }",
+        ),
+        (
+            "stop",
+            "if err := d.Save(a); err != nil { return nil, err }",
+        ),
+        ("stop", "var s saver = d; s.Save(a)"),
+        ("stop", "f := d.Save; f(a)"),
+        ("stop", "d.list = []*holder{{err: a}}"),
+        ("kept", "keep(second(two(a)), d)"),
+        ("kept", "var t taker = plain{}; t.Take(a)"),
+        ("kept", "a.enroll(d)"),
+        // A pointer to the type parameter is one to the argument.
+        ("kept", "r := ref[App]{p: a}; d.refs = append(d.refs, r)"),
+        ("kept", "r := ref[App]{p: a}; d.refer(r)"),
+        (
+            "kept",
+            "r := refs[App]{}; r.list = []ref[App]{{a}}; d.more = r",
+        ),
+        ("fresh", "r := ref[App]{p: a}; r.p.n = 2"),
+        ("kept", "d.key[a] = true"),
+        (
+            "fresh",
+            "flag.Int64Var(&a.big, \"big\", 0, \"\"); flag.Parse()",
+        ),
+        ("fresh", "flag.IntVar(&a.n, \"n\", 0, \"\"); pair()"),
+        (
+            "fresh",
+            "if a.n == 0 { flag.IntVar(&a.n, \"n\", 0, \"\") }; if len(parse()) > 1 { a.n++ }",
+        ),
+        ("part", "flag.IntVar(&a.n, \"n\", 0, \"\"); maybe()"),
+        (
+            "part",
+            "flag.IntVar(&a.n, \"n\", 0, \"\"); if a.n > 0 { flag.Parse() }",
+        ),
+        (
+            "fresh",
+            "a.in = bufio.NewScanner(strings.NewReader(\"x\")); a.in.Scan()",
+        ),
+    ];
+    // Every case is a package. A program gets a few of them: `words` runs every
+    // `Command` there is, and a type with more than 32 shared interfaces stops.
+    for cases in cases.chunks(16) {
+        let package = |n: usize| format!("p{n}/app.go");
+        let mut files: Vec<(String, String)> = cases
+            .iter()
+            .enumerate()
+            .map(|(n, (_, body))| {
+                let text = text.replace("PACKAGE", &format!("p{n}"));
+                (package(n), text.replace("BODY", body))
+            })
+            .collect();
+        let lines = |line: &dyn Fn(usize) -> String| (0..cases.len()).map(line).collect::<String>();
+        files.push((
+            "main.go".into(),
+            format!(
+                "package main\n\nimport (\n{})\n\nfunc main() {{\n{}}}\n",
+                lines(&|n| format!("\t\"probe/p{n}\"\n")),
+                lines(&|n| format!("\tp{n}.Main()\n")),
+            ),
+        ));
+        let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (&**f, &**t)).collect();
+        let program = extract(&files);
+        for (n, (want, body)) in cases.iter().enumerate() {
+            let new_app = program
+                .modules
+                .iter()
+                .filter(|m| m.file == package(n))
+                .flat_map(|m| &m.items)
+                .find_map(|i| match i {
+                    Item::Function(f) if f.name == "NewApp" => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let stops: Vec<&str> = program
+                .unsupported
+                .iter()
+                .filter(|u| u.file == package(n))
+                .map(|u| u.construct.as_str())
+                .collect();
+            let got = given_back(new_app, &stops);
+            assert_eq!(got, *want, "{body}\n{stops:?}");
+        }
+    }
+}
+
+/// What only the function's own variables have is gone when it returns: the
+/// parser of a document has a pointer to it, and nothing else does then. Its
+/// blocks need no `go::Ptr`, so a slice that goes into one stops nothing.
+#[test]
+fn a_new_value_that_only_a_local_struct_has_is_given_back_itself() {
+    let program = extract(&[(
+        "main.go",
+        r#"package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+type block interface{ render() string }
+
+type para struct{ lines []string }
+
+func (p *para) render() string { return "<p>" + strings.Join(p.lines, " ") + "</p>" }
+
+type doc struct{ blocks []block }
+
+type parser struct {
+	doc *doc
+	cur []string
+}
+
+func (p *parser) line(text string) {
+	if text == "" {
+		p.flush()
+		return
+	}
+	p.cur = append(p.cur, text)
+}
+
+func (p *parser) flush() {
+	if len(p.cur) > 0 {
+		p.doc.blocks = append(p.doc.blocks, &para{lines: p.cur})
+		p.cur = nil
+	}
+}
+
+func parse(text string) *doc {
+	d := &doc{}
+	p := &parser{doc: d}
+	for _, l := range strings.Split(text, "\n") {
+		p.line(l)
+	}
+	p.flush()
+	return d
+}
+
+func main() {
+	for _, b := range parse("a\nb\n\nc").blocks {
+		fmt.Println(b.render())
+	}
+}
+"#,
+    )]);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let parse = program.modules[0].items.iter().find_map(|i| match i {
+        Item::Function(f) if f.name == "parse" => Some((f.returns_fresh, f.returns_kept)),
+        _ => None,
+    });
+    assert_eq!(parse, Some((true, false)));
+}
+
+/// A struct that has the pointer and then gets an address of a part of the
+/// value, or the pointer as an error, stops the conversion as one that gets
+/// them the other way round, also when a function or a method puts them
+/// there: whatever is found first.
+#[test]
+fn what_a_kept_struct_has_is_found_in_any_order() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type app struct{ n int }
+
+func (a *app) Error() string { return \"app\" }
+
+type holder struct {
+	app *app
+	num *int
+	err error
+}
+
+var kept []*holder
+
+func link(h *holder, a *app) { h.app = a; h.num = &a.n }
+
+func linkBack(h *holder, a *app) { h.num = &a.n; h.app = a }
+
+func (h *holder) link(a *app) { h.app = a; h.num = &a.n }
+
+func (h *holder) fail(a *app) { h.app = a; h.err = a }
+";
+    let cases = [
+        ("h.app = a; h.num = &a.n", true),
+        ("h.num = &a.n; h.app = a", true),
+        ("link(h, a)", true),
+        ("linkBack(h, a)", true),
+        ("h.link(a)", true),
+        ("h.app = a; h.err = a", false),
+        ("h.err = a; h.app = a", false),
+        ("h.fail(a)", false),
+    ];
+    let mut text = HEAD.to_string();
+    for (n, (body, _)) in cases.iter().enumerate() {
+        text += &format!(
+            "\nfunc new{n}() *app {{ a := &app{{}}; h := &holder{{}}; {body}; kept = append(kept, h); return a }}\n"
+        );
+    }
+    let calls: String = (0..cases.len()).map(|n| format!("new{n}(), ")).collect();
+    text += &format!("\nfunc main() {{ fmt.Println({calls}len(kept)) }}\n");
+    let program = extract(&[("main.go", &text)]);
+    for (n, (body, part)) in cases.iter().enumerate() {
+        let name = format!("new{n}");
+        let line = 1 + text[..text.find(&format!("func {name}(")).unwrap()]
+            .matches('\n')
+            .count() as u32;
+        let stops: Vec<&str> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.line == line)
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert_eq!(
+            stops,
+            [if *part { KEPT_PART } else { KEPT_OUTSIDE }],
+            "{body}"
+        );
+    }
+    assert_eq!(program.unsupported.len(), cases.len());
+}
+
+/// What another function gives back is not the caller's own when that one put
+/// it somewhere too: a new value that is put in it stays there. Neither the
+/// order of the two in the file matters nor that they call each other.
+#[test]
+fn a_new_value_put_in_what_others_have_is_kept() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type user struct {
+	name string
+	n    int
+}
+
+func (u *user) Error() string { return u.name }
+
+type session struct {
+	id    int
+	user  *user
+	users []*user
+	num   *int
+	err   error
+}
+
+type page struct {
+	n       int
+	user    *user
+	session *session
+}
+
+type store struct {
+	all   []*session
+	last  *session
+	pages []*page
+}
+
+var sessions []*session
+
+var pages []*page
+
+func set(x *session, u *user) { x.user = u }
+";
+    const OPEN: &str = "func (s *store) open#() *session { x := &session{id: len(s.all)}; s.all = append(s.all, x); return x }";
+    const OPEN_IN: &str =
+        "func openIn#(s *store) *session { x := &session{}; s.last = x; return x }";
+    const OPEN_ANY: &str =
+        "func openAny#() *session { x := &session{}; sessions = append(sessions, x); return x }";
+    let cases = [
+        ("kept", OPEN, "x := s.open#(); x.user = u"),
+        ("kept", OPEN, "x := s.open#(); x.users = append(x.users, u)"),
+        ("kept", OPEN_IN, "x := openIn#(s); x.user = u"),
+        ("kept", OPEN_IN, "x := openIn#(s); set(x, u)"),
+        ("kept", OPEN_ANY, "x := openAny#(); x.user = u"),
+        (
+            "kept",
+            "func (s *store) try#() (*session, error) { x := &session{}; s.last = x; if len(s.all) > 9 { return nil, fmt.Errorf(\"full\") }; return x, nil }",
+            "x, err := s.try#(); if err == nil { x.user = u }",
+        ),
+        // Two levels: the page is in a session that the store has.
+        (
+            "kept",
+            "func (s *store) page#() *page { p := &page{}; x := s.root#(); x.id = p.n; s.pages = append(s.pages, p); return p }
+
+func (s *store) root#() *session { x := &session{}; s.last = x; return x }",
+            "p := s.page#(); p.user = u",
+        ),
+        // Two that call each other: `ping` puts its session in what `pong`
+        // gives, and only that is in a package variable.
+        (
+            "kept",
+            "func ping#(k int) *session { x := &session{}; if k > 0 { p := pong#(k - 1); p.session = x }; return x }
+
+func pong#(k int) *page { p := &page{}; if k > 0 { p.n = ping#(k - 1).id }; pages = append(pages, p); return p }",
+            "x := ping#(1); x.user = u",
+        ),
+        ("part", OPEN_ANY, "x := openAny#(); x.num = &u.n"),
+        ("stop", OPEN_ANY, "x := openAny#(); x.err = u"),
+        // What nothing else has, and what gets nothing of it.
+        (
+            "fresh",
+            "func alone#() *session { x := &session{}; x.id = 1; return x }",
+            "x := alone#(); x.user = u; x.num = &u.n",
+        ),
+        ("fresh", OPEN, "x := s.open#(); u.n = x.id"),
+    ];
+    let mut text = HEAD.to_string();
+    let mut wanted = Vec::new();
+    for caller_first in [false, true] {
+        for (want, opens, body) in cases {
+            let n = wanted.len().to_string();
+            let login =
+                format!("func login#(s *store) *user {{ u := &user{{}}; {body}; return u }}");
+            let (first, second) = if caller_first {
+                (login.as_str(), opens)
+            } else {
+                (opens, login.as_str())
+            };
+            text += &format!("\n{first}\n\n{second}\n").replace('#', &n);
+            wanted.push((want, body, caller_first));
+        }
+    }
+    let calls: String = (0..wanted.len())
+        .map(|n| format!("login{n}(s), "))
+        .collect();
+    text += &format!("\nfunc main() {{ s := &store{{}}; fmt.Println({calls}len(s.all)) }}\n");
+    let program = extract(&[("main.go", &text)]);
+    for (n, (want, body, caller_first)) in wanted.iter().enumerate() {
+        let name = format!("login{n}");
+        let login = program.modules[0]
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Function(f) if f.name == name => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let stops: Vec<&str> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.line == login.snippet.span.line)
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert_eq!(
+            given_back(login, &stops),
+            *want,
+            "{body}, caller first: {caller_first}\n{stops:?}"
+        );
+    }
+}
+
+/// The signatures that go with it: the pointer itself, also next to an
+/// error and for a type that no interface is in, the methods of a type
+/// with commands in it as if a package variable held it, a parameter that
+/// is kept, and the receiver of a method that keeps it, by itself or
+/// through another one.
+#[test]
+fn a_kept_result_is_shared_by_its_holders() {
+    let (s, r) = rendered(&[(
+        "main.go",
+        r#"package main
+
+import "fmt"
+
+type Command interface{ Run(args []string) error }
+
+type App struct {
+	cmds map[string]Command
+	runs int
+}
+
+func (a *App) Add(name string, c Command) { a.cmds[name] = c }
+
+func (a *App) Len() int { return len(a.cmds) }
+
+func (a *App) defaults() { a.setup("again") }
+
+func (a *App) setup(name string) { a.Add(name, &help{app: a}) }
+
+func (a *App) command() Command { return &help{a} }
+
+func (a *App) Run(name string) error {
+	a.runs++
+	return a.cmds[name].Run(nil)
+}
+
+type help struct{ app *App }
+
+func (h *help) Run(args []string) error {
+	fmt.Println(h.app.Len(), h.app.runs)
+	return nil
+}
+
+func NewApp() *App {
+	a := &App{cmds: map[string]Command{}}
+	a.Add("help", &help{app: a})
+	return a
+}
+
+func Open(name string) (*App, error) {
+	if name == "" {
+		return nil, fmt.Errorf("no name")
+	}
+	a := &App{cmds: map[string]Command{}}
+	a.Add(name, &help{app: a})
+	a.defaults()
+	return a, nil
+}
+
+type note struct{ text string }
+
+func (n *note) Edit(text string) { n.text = text }
+
+func (n *note) Run(args []string) error {
+	fmt.Println(n.text)
+	return nil
+}
+
+func (n *note) attach(a *App) { a.cmds[n.text] = n }
+
+func newNote(a *App, text string) *note {
+	n := &note{text: text}
+	n.attach(a)
+	return n
+}
+
+func plain(text string) *note {
+	n := &note{}
+	n.Edit(text)
+	return n
+}
+
+func main() {
+	a, err := Open("help")
+	newNote(a, "x").Edit("y")
+	fmt.Println(NewApp().Run("help"), a.Run("x"), err, plain("z").text, a.command() != nil)
+}
+"#,
+    )]);
+    for (id, want) in [
+        ("main_go::new_app", "pub fn new_app() -> go::Ptr<App>"),
+        (
+            "main_go::open",
+            "pub fn open(mut name: &str) -> Result<go::Ptr<App>, go::Error>",
+        ),
+        ("main_go::plain", "pub fn plain(mut text: String) -> Note"),
+        (
+            "main_go::App::run",
+            "pub fn run(this: &go::Ptr<App>, mut name: &str) -> Result<(), go::Error>",
+        ),
+        ("main_go::App::len", "pub fn len(&self) -> i64"),
+        (
+            "main_go::App::add",
+            "pub fn add(&mut self, mut name: &str, mut c: std::rc::Rc<dyn Command>)",
+        ),
+        (
+            "main_go::App::defaults",
+            "pub fn defaults(this: &go::Ptr<App>)",
+        ),
+        (
+            "main_go::App::setup",
+            "pub fn setup(this: &go::Ptr<App>, mut name: &str)",
+        ),
+        (
+            "main_go::App::command",
+            "pub fn command(this: &go::Ptr<App>) -> std::rc::Rc<dyn Command>",
+        ),
+        (
+            "main_go::Note::attach",
+            "pub fn attach(this: &go::Ptr<Note>, mut a: &mut App)",
+        ),
+        (
+            "main_go::Note::edit",
+            "pub fn edit(&mut self, mut text: String)",
+        ),
+    ] {
+        assert_eq!(signature(&s, id), want);
+    }
+    has(
+        &r.files["src/main_go.rs"],
+        &[
+            "pub cmds: HashMap<String, std::rc::Rc<dyn Command>>,",
+            "// `attach` of `Note` may put the pointer it is called on somewhere, so it takes `this`:",
+        ],
+    );
+}
+
+/// So does a method of a value that is a shared interface's, also when the
+/// program calls it through another interface, and one of a value that a
+/// package variable is a pointer to.
+#[test]
+fn a_method_that_keeps_its_receiver_gets_the_pointer() {
+    let (s, r) = rendered(&[(
+        "main.go",
+        r#"package main
+
+import "fmt"
+
+type Command interface{ Run() }
+
+type Plugin interface {
+	Register(name string)
+	Close()
+}
+
+type Shape interface{ Area() int }
+
+var commands = map[string]Command{}
+
+type count struct{ n int }
+
+func (c *count) Run() { c.n++; fmt.Println(c.n) }
+
+func (c *count) Register(name string) { commands[name] = c }
+
+func (c *count) Close() { c.n = 0 }
+
+func (c *count) Area() int { return c.n }
+
+func (c *count) reset(n int) { c.n = n }
+
+type Registry struct {
+	cmds map[string]Command
+	n    int
+}
+
+type list struct{ of *Registry }
+
+func (l *list) Run() { fmt.Println(len(l.of.cmds)) }
+
+func (r *Registry) defaults() { r.cmds["list"] = &list{r} }
+
+func addList(r *Registry) { r.cmds["again"] = &list{of: r} }
+
+var registry = &Registry{cmds: map[string]Command{}}
+
+func main() {
+	c := &count{}
+	for _, p := range []Plugin{c} {
+		p.Register("count")
+		p.Close()
+	}
+	c.reset(5)
+	var s Shape = c
+	commands["count"].Run()
+	registry.defaults()
+	addList(registry)
+	registry.cmds["list"].Run()
+	fmt.Println(s.Area())
+}
+"#,
+    )]);
+    for (id, want) in [
+        (
+            "main_go::Count::register",
+            "pub fn register(this: &go::Ptr<Count>, mut name: &str)",
+        ),
+        ("main_go::Count::close", "pub fn close(&mut self)"),
+        (
+            "main_go::Count::reset",
+            "pub fn reset(&mut self, mut n: i64)",
+        ),
+        (
+            "main_go::Registry::defaults",
+            "pub fn defaults(this: &go::Ptr<Registry>)",
+        ),
+        (
+            "main_go::add_list",
+            "pub fn add_list(mut r: &go::Ptr<Registry>)",
+        ),
+    ] {
+        assert_eq!(signature(&s, id), want);
+    }
+    has(
+        &r.files["src/main_go.rs"],
+        &[
+            "impl Plugin for go::Ptr<Count> {",
+            "Count::register(self, name)",
+            "Count::close(&mut self.borrow_mut())",
+            "impl Shape for Count {",
+        ],
+    );
+}
+
+/// `a, b = b, a` gives each of two names the other one: neither is a new
+/// value, and the search for one that is ends.
+#[test]
+fn functions_that_swap_what_they_return_are_read() {
+    let program = extract(&[(
+        "main.go",
+        r#"package main
+
+import "fmt"
+
+type node struct {
+	v    int
+	next *node
+}
+
+func smaller(a, b *node) *node {
+	if b.v < a.v {
+		a, b = b, a
+	}
+	a.next = b
+	return a
+}
+
+func merge(a, b *node) *node {
+	if a == nil {
+		return b
+	}
+	if b != nil && b.v < a.v {
+		a, b = b, a
+	}
+	a.next = merge(a.next, b)
+	return a
+}
+
+func fresh() *node {
+	n := &node{}
+	m := n
+	return m
+}
+
+func main() { fmt.Println(smaller(fresh(), merge(fresh(), fresh())).v) }
+"#,
+    )]);
+    let of = |name: &str| {
+        let items = program.modules.iter().flat_map(|m| &m.items);
+        items
+            .filter_map(|i| match i {
+                Item::Function(f) if f.name == name => Some((f.returns_fresh, f.returns_kept)),
+                _ => None,
+            })
+            .next()
+            .unwrap()
+    };
+    assert_eq!(of("smaller"), (false, false));
+    assert_eq!(of("merge"), (false, false));
+    assert_eq!(of("fresh"), (true, false));
 }

@@ -1346,7 +1346,7 @@ func main() {
 
 /// Issue #67 (PR #66 review round 3, Momus recommended 1): a package
 /// variable whose address only goes to `flag.StringVar`, `IntVar`,
-/// `BoolVar` or `Float64Var` as the destination is kept in the runtime's
+/// `Int64Var`, `BoolVar` or `Float64Var` as the destination is kept in the runtime's
 /// shared `go::Ptr`, which `go::flag::string_var` and the rest write, so
 /// `flag.Parse` sets what the code reads, as in Go. Its initial value is a
 /// cell computed once; with none the rules write Go's zero value. One
@@ -1377,6 +1377,8 @@ var ratio = half()
 
 var level = 2
 
+var seed int64
+
 func half() float64 { return 0.5 }
 
 func bump(p *int) { *p++ }
@@ -1387,31 +1389,36 @@ func init() {
 	flag.BoolVar(&verbose, "v", false, "talk")
 	flag.Float64Var(&ratio, "r", 0.25, "ratio")
 	flag.IntVar(&level, "l", 1, "level")
+	flag.Int64Var(&seed, "seed", 9, "seed")
 }
 
 func main() {
 	flag.Parse()
 	bump(&level)
 	count++
-	fmt.Println(name, count, verbose, ratio, level)
+	fmt.Println(name, count, verbose, ratio, level, seed)
 }
 "#,
         )],
     );
     assert_eq!(
         go_run_with(&src, &[]).0,
-        "anon 4 false 0.25 2\n",
+        "anon 4 false 0.25 2 9\n",
         "Go 1.27.5"
     );
     assert_eq!(
-        go_run_with(&src, &["-name=y", "-n=7", "-v", "-r=1.5", "-l=4"]).0,
-        "y 8 true 1.5 5\n",
+        go_run_with(
+            &src,
+            &["-name=y", "-n=7", "-v", "-r=1.5", "-l=4", "-seed=3"]
+        )
+        .0,
+        "y 8 true 1.5 5 3\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
     assert_eq!(
         sharing_stops(&program),
-        [("main.go", 27, ADDRESS_KEPT)],
+        [("main.go", 29, ADDRESS_KEPT)],
         "{:?}",
         program.unsupported
     );
@@ -1434,6 +1441,7 @@ func main() {
             ("verbose", true, false, false),
             ("ratio", true, false, false),
             ("level", false, true, true),
+            ("seed", true, false, false),
         ]
     );
     let (skeleton, r) = rendered(&src);
@@ -1443,6 +1451,7 @@ func main() {
         ("count", "i64"),
         ("verbose", "bool"),
         ("ratio", "f64"),
+        ("seed", "i64"),
     ] {
         assert!(
             module.contains(&format!("pub fn {rust}() -> go::Ptr<{ty}> {{")),
@@ -1965,6 +1974,43 @@ func main() {
             signature(&s, &format!("main_go::init_value_of_{name}")),
             format!("pub fn init_value_of_{name}() -> go::Error")
         );
+    }
+}
+
+/// Issue #326: a type named like one of Rust that the skeleton writes gets a
+/// number. `struct Result` made every `Result<T, go::Error>` of the module an
+/// error, and `struct HashMap` was the import's name again.
+#[test]
+fn types_named_like_rusts_own_are_numbered() {
+    let (s, r) = rendered(&repo().join("tests/fixtures/skeleton/prelude-names-go/src"));
+    for (id, want) in [
+        (
+            "main_go::Result2::add",
+            "pub fn add(&mut self, mut v: Vec2)",
+        ),
+        (
+            "main_go::parse",
+            "pub fn parse(mut text: String) -> Result<Result2, go::Error>",
+        ),
+        (
+            "main_go::tally",
+            "pub fn tally(mut results: &[Result2], mut by: &HashMap<String, Vec2>) -> HashMap2",
+        ),
+        (
+            "main_go::total",
+            "pub fn total(mut boxes: &[Box<dyn Box2>], mut o: Option2) -> i64",
+        ),
+    ] {
+        assert_eq!(signature(&s, id), want);
+    }
+    let module = &r.files["src/main_go.rs"];
+    for want in [
+        "use std::collections::HashMap;\n",
+        "/// Go `type Result struct` (main.go).\n",
+        "pub struct Result2 {\n    pub name: String,\n    pub parts: Vec<Vec2>,\n}",
+        "pub struct HashMap2 {\n    pub sizes: HashMap<String, i64>,\n}",
+    ] {
+        assert!(module.contains(want), "lacks {want:?}:\n{module}");
     }
 }
 

@@ -21,6 +21,7 @@ use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::ir::{self, Item, Program};
 use crate::lang::{self, Lang};
+use crate::partial::FunctionFacts;
 use crate::partial::records::Records;
 use crate::partial::suggest::{
     self, Analysis, ArgTypes, BoundaryCost, Judged, Measured, Reason, SuggestOptions, finish,
@@ -28,7 +29,6 @@ use crate::partial::suggest::{
 };
 use crate::partial::ts::shape::{self, Boundary, Reader};
 use crate::partial::ts::{self as tsp, TsFacts};
-use crate::partial::{FunctionFacts, SUGGEST_FILE};
 use crate::sample::{self, Sample};
 use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
@@ -957,12 +957,7 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
     let json = report_json(&analysis, &facts);
     let text = serde_json::to_string_pretty(&json)
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
-    let out = options
-        .out
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from(SUGGEST_FILE));
-    std::fs::write(&out, format!("{text}\n"))
-        .map_err(|e| Error::failed(format!("파일을 쓰지 못했습니다: {}: {e}", show_path(&out))))?;
+    let out = suggest::write_answer(options.out.as_deref(), &text)?;
     if options.json {
         say!("{text}");
     } else {

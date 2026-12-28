@@ -48,7 +48,7 @@
   - 프로그램이 클래스의 객체를 넣는, 메서드가 있는 TypeScript interface에는 `objects`가 있습니다(issue #157). `classes`(`name`, `file`), `changed`(interface로 바꿀 수 있는 속성), `lent`(여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리면서 빌리기만 하는 함수에 주는 자리. 없으면 빠짐), `refused`(옮길 수 없는 이유와 자리. 없으면 빠짐)입니다. 거절하지 않은 interface의 메서드는 `fields`가 아니라 `methods`이고, 클래스들의 메서드 가운데 하나라도 던지거나 `this`를 바꾸면 `throws`나 `mutates_this`가 참입니다. 거절한 interface는 `unsupported`에도 `object of a class as the interface Sink: ..`로 적습니다.
 - `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`. 생성자 매개변수 속성도 필드이고, 선언한 필드보다 앞이며 `initializer`가 `null`입니다(issue #157).
   - 필드의 `mutated`(Python만, issue #182): 프로그램이 바꾸는 클래스 속성이고, 바꾸는 자리를 프런트엔드가 모두 압니다. `initializer`는 숫자, `True`/`False`, JSON 문자열, 빈 컬렉션 중 하나입니다. `false`면 빠집니다.
-  - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다. Go는 `writes_receiver`(부르면 같은 값을 가진 다른 곳에서 보이는 것이 바뀔 수 있음. `shared` 인터페이스가 있는 프로그램에서만)도 채웁니다.
+  - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다. Go는 `writes_receiver`(부르면 같은 값을 가진 다른 곳에서 보이는 것이 바뀔 수 있음. `shared` 인터페이스가 있는 프로그램에서만)와 `keeps_receiver`(부르면 그 포인터가 다른 곳에 남을 수 있음. 여러 곳이 `go::Ptr`로 함께 가지는 타입에서만)도 채웁니다.
   - TypeScript에서 자기 객체를 돌려주는 메서드는 `returns_this`가 참입니다(issue #156): 모든 `return`이 `this`나 `undefined`, `null`, 또는 그런 메서드를 자기 객체에서 부른 값(`return this.add(x)`)입니다. 반환 타입 `this`는 같은 클래스라는 뜻일 뿐이라 보지 않습니다(`plus(m): this { return new Money(..) as this; }`는 다른 객체). 반환 타입이 그 클래스가 아니면(`move(n): Point`) 참이 아닙니다. 받은 쪽이 그 객체를 바꿀 수 있으므로 `mutates_this`도 참입니다.
   - `sets_name`(TypeScript): 다른 클래스가 상속한 오류 클래스의 생성자가 `name`에 주는 값의 원문(`"AppError"`)입니다. 만들어지는 클래스의 이름이면(`this.constructor.name`, `new.target.name`) `constructor.name`입니다.
   - TypeScript의 접근자는 메서드이고 `accessor`가 `get`이나 `set`입니다(issue #156). 속성을 읽으면 getter를, 대입하면 setter를, `b.size += 1`이면 둘 다 부른 것으로 보아 `throws`와 `mutates_this`가 호출처럼 퍼집니다.
@@ -57,11 +57,11 @@
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
     TypeScript에서는 던지는 프로젝트 함수를 부르지 않고 값으로 쓴 자리도 부른 것으로 칩니다(`xs.map(pick)`, `const table = { pick }`, `return pick`; issue #288). 같은 자리에 적은 화살표 함수와 같은 규칙입니다. `catch`가 있는 `try` 안이거나 비교만 하면(`g === pick`) 세지 않습니다. 자기 이름에 다시 묶는 `this.read = this.read.bind(this)`도 세지 않습니다. 그 메서드를 부르는 자리에서 셉니다. 함수를 받아 부르기만 하는 쪽(`function each(xs, f)`)과, 모듈 상수나 class 필드에 담긴 함수를 꺼내 부르는 쪽(`table[name](x)`)은 여전히 거짓입니다.
   - TypeScript에서 오버로드가 있는 함수, 메서드, 생성자는 본문이 있는 선언 하나만 항목이 되고, 오버로드 시그니처는 `unsupported`에 `overload signature`로 남습니다. 부르는 코드는 그 본문을 부르는 것으로 봅니다(issue #281).
-  - Go는 `returns_fresh`(그 자리에서 만든 포인터를 돌려줌), `may_be_nil`(`shared` 인터페이스 값을 오류 없이 nil로 돌려줄 수 있음), `reentrant`(부르면 패키지 변수가 담은 값의 메서드에 닿을 수 있음)를 참일 때만 적습니다.
+  - Go는 `returns_fresh`(그 자리에서 만든 포인터를 돌려주고, 그때 그 포인터를 가진 다른 곳이 없음), `returns_kept`(그 자리에서 만든 포인터를 다른 곳에도 담은 뒤 돌려줌), `may_be_nil`(`shared` 인터페이스 값을 오류 없이 nil로 돌려줄 수 있음), `reentrant`(부르면 패키지 변수가 담은 값의 메서드에 닿을 수 있음)를 참일 때만 적습니다.
   - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈), `kept`(TypeScript의 `objects`가 있는 interface가 타입일 때, 함수가 빌리지 않고 객체를 가리키는 `Rc`를 받음. `false`면 빠짐).
 - `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`), `mutated`(어떤 코드가 값을 그 자리에서 바꾸거나 다시 대입함). TypeScript의 최상위 `let`·`var`와 최상위 구조 분해가 묶는 이름도 `const` 항목입니다(issue #155). `literal`: C의 문자열 표(`char *T[]`, `char T[n][m]`)는 원소마다 문자열이나 `null`(`NULL`)인 배열입니다. C의 다른 배열과 구조체는 원소나 필드 순서대로의 배열이고, 적지 않은 칸(0)은 `null`입니다. 초기값이 없는 C 변수는 `0`입니다.
   - `pattern`(TypeScript만): 구조 분해 하나가 묶는 이름 전부, 소스 순서. 그 이름들의 항목이 모두 같은 목록을 갖습니다. 이름이 하나뿐이면 빠집니다.
-  - `in_order`(TypeScript만): 처음 값이 언제 계산하느냐에 따라 달라지거나 값을 주는 것 말고 다른 일도 하므로, 최상위 문장 사이의 그 자리에서 한 번 계산해야 함. `false`면 빠집니다.
+  - `in_order`(TypeScript, Python): 처음 값이 언제 계산하느냐에 따라 달라지거나 값을 주는 것 말고 다른 일도 하므로, 최상위 문장 사이의 그 자리에서 한 번 계산해야 함. `false`면 빠집니다.
   - `ty`는 타입 검사기가 정한 타입에, 검사기가 말하지 않는 `undefined`를 더한 것입니다: 초기값 없는 `let`, 튜플이 아닌 배열이나 사전에서 기본값 없이 꺼낸 이름.
 
 ## 타입(`kind` 필드로 구분)
@@ -101,7 +101,7 @@ Python 프런트엔드만 채우고, 비어 있으면 JSON에서 빠집니다.
 - 매개변수: `observed`(케이스 실행 중 본 타입 이름), `keywords`(`**kwargs`).
 - 타입: `int`, `float`, `num`(같은 자리에 `int`와 `float`이 모두 오는 수. `self.total = 0`으로 시작한 힌트 없는 필드에 실행 중 `float`도 온 것 포함, issue #212), `counter`(`key`, `value`), `default_dict`(`key`, `value`), `runtime`(`name`, `args`. 런타임이 대신하는 표준 모듈 타입. `typing.TextIO`, `csv.DictReader`, `argparse.Namespace`, `pathlib.Path` 등). Python의 `None` 값 타입은 `null`, 아무것도 돌려주지 않는 함수의 반환은 `void`입니다.
 - 문서의 `system_calls`: 런타임의 `py::ospath`와 `py::time`이 맡는 `os.path`, `os.getcwd`, `time.sleep`을 쓰는 곳의 `file`, `line`, `call`(issue #256).
-- 문서의 `outside_uses`: 진입 파일에서 닿는 코드가 쓰는데 변환한 프로그램에는 없는 것(issue #271). `file`, `line`, `kind`(`standard`, `package`, `project_module`, `run_time_code`, `construct`), `name`(`datetime.datetime.now`처럼 원래 이름). 진입 파일은 프런트엔드의 `--entry`로 받습니다. `convert`는 이 목록이 있으면 모델을 부르지 않습니다([convert-python.md](convert-python.md)). 프로젝트 폴더에서 `src` 옆에 있는 모듈은 `convert`가 `package`를 `project_module`로 바꿉니다.
+- 문서의 `outside_uses`: 진입 파일에서 닿는 코드가 쓰는데 변환한 프로그램에는 없는 것(issue #271). `file`, `line`, `kind`(`standard`, `star_import`(런타임에 있는 `os`, `time`의 함수를 `from .. import *`로 받은 것), `package`, `project_module`, `run_time_code`, `construct`), `name`(`datetime.datetime.now`처럼 원래 이름). 진입 파일은 프런트엔드의 `--entry`로 받습니다. `convert`는 이 목록이 있으면 모델을 부르지 않습니다([convert-python.md](convert-python.md)). 프로젝트 폴더에서 `src` 옆에 있는 모듈은 `convert`가 `package`를 `project_module`로 바꿉니다.
 
 ## 프런트엔드 실행
 

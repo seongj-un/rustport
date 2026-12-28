@@ -1165,8 +1165,11 @@ const PLAIN_EXPECTED = "an async function where a plain one is expected";
  * does not: `const run: () => void = f`, or a method that stands for one of
  * the parent class that gives `void`. What calls `run` cannot wait. */
 function misplaced(node) {
-  // What it gives on is looked at instead (`placesOf`).
-  if (isChoice(withoutParens(node)) && outermostChoice(node) !== node) return undefined;
+  // What it gives on is looked at instead (`placesOf`), but only through
+  // parentheses, as in `outermostChoice`: not in `n > 9 ? no : (n > 1 ? f : g)!`.
+  let inner = node;
+  while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+  if (isChoice(inner) && outermostChoice(node) !== node) return undefined;
   const from = ts.isSpreadElement(node) ? node.expression : node;
   const places = ts.isClassElement(node) ? inheritedTypes(node) : ts.isExpression(node) || ts.isSpreadElement(node) ? placesOf(node) : [];
   const overloads = ts.isFunctionLike(node) && node.body ? (node.symbol?.declarations ?? []).filter((d) => ts.isFunctionLike(d) && !d.body) : [];
