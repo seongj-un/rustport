@@ -27,6 +27,8 @@ public class JvmCollections extends JvmExpected {
         sweep("SORT", 400, JvmCollections::sortRun);
         sweep("ARRAY", 600, JvmCollections::arrayRun);
         sweep("LIST", 1500, JvmCollections::listRun);
+        sweep("DEQUE", 1000, JvmCollections::dequeRun);
+        sweep("QUEUE", 1000, JvmCollections::queueRun);
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
         stdout.print(out);
         stdout.flush();
@@ -389,5 +391,240 @@ public class JvmCollections extends JvmExpected {
             }));
         }
         return all.toString();
+    }
+
+    // -------------------------------------- deques, stacks and queues
+
+    static Collection<Integer> newDeque(Rng r, List<Collection<Integer>> vars) {
+        Collection<Integer> v = vars.get(r.below(vars.size()));
+        List<Integer> s = somes(r, 9);
+        int n = r.below(20) - 1;
+        if (r.below(3) > 0) s.removeIf(y -> y == null);
+        switch (r.below(8)) {
+            case 0: return new ArrayDeque<>();
+            case 1: return new ArrayDeque<>(s);
+            case 2: return new ArrayDeque<>(v);
+            case 3: {
+                Deque<Integer> deque = new ArrayDeque<>(n);
+                deque.addAll(s);
+                return deque;
+            }
+            case 4: return new LinkedList<>(s);
+            case 5: return new LinkedList<>(v);
+            case 6: {
+                Stack<Integer> stack = new Stack<>();
+                stack.addAll(s);
+                return stack;
+            }
+            default: return s;
+        }
+    }
+
+    /** A change of any collection for a callback. */
+    static Side change(Rng r, List<Collection<Integer>> vars) {
+        Collection<Integer> v = vars.get(r.below(vars.size()));
+        List<Integer> many = somes(r, 20);
+        Integer x = some(r);
+        int op = r.below(7);
+        return new Side(r.below(3) == 0 ? r.below(5) : -1, () -> {
+            switch (op) {
+                case 0: case 1: v.add(x); break;
+                case 2: v.addAll(many); break;
+                case 3: v.remove(x); break;
+                case 4: v.clear(); break;
+                case 5: v.removeIf(y -> y != null && y % 2 == 0); break;
+                default: throw new IllegalStateException("callback");
+            }
+        });
+    }
+
+    static final int COLLECTION_STEPS = 50;
+
+    static void dequeRun(Rng r, Digest d) {
+        List<Collection<Integer>> vars = new ArrayList<>();
+        vars.add(new ArrayDeque<>());
+        vars.add(new LinkedList<>(somes(r, 6)));
+        vars.add(new Stack<>());
+        run(r, d, vars, JvmCollections::newDeque, (r2, c) -> {
+            if (c instanceof Stack) return stackStep(r2, (Stack<Integer>) c);
+            if (c instanceof Deque) return dequeStep(r2, (Deque<Integer>) c);
+            return "";
+        });
+    }
+
+    /** Steps on collections: of their own kind, of all kinds, and of their
+     *  iterators. */
+    static void run(Rng r, Digest d, List<Collection<Integer>> vars, BiFunction<Rng, List<Collection<Integer>>, Collection<Integer>> make,
+            BiFunction<Rng, Collection<Integer>, String> own) {
+        List<Iterator<Integer>> its = new ArrayList<>();
+        its.add(vars.get(0).iterator());
+        its.add(vars.get(1).iterator());
+        // An iterator of an ArrayDeque does not see that its element is gone:
+        // remove() breaks the deque then.
+        boolean[] blind = {vars.get(0) instanceof ArrayDeque, vars.get(1) instanceof ArrayDeque};
+        for (int step = 0; step < COLLECTION_STEPS; step++) {
+            int at = r.below(vars.size()), which = r.below(its.size());
+            Collection<Integer> c = vars.get(at);
+            StringBuilder all = new StringBuilder();
+            all.append(r.below(2) == 0 ? own.apply(r, c) : collectionStep(r, c, vars));
+            if (r.below(3) == 0) {
+                all.append(" new").append(result(() -> {
+                    vars.set(at, make.apply(r, vars));
+                    return "";
+                }));
+            }
+            if (r.below(3) == 0) {
+                boolean back = r.below(3) == 0;
+                all.append(" it").append(result(() -> {
+                    Collection<Integer> v = vars.get(at);
+                    blind[which] = v instanceof ArrayDeque;
+                    its.set(which, back && v instanceof Deque ? ((Deque<Integer>) v).descendingIterator() : v.iterator());
+                    return "";
+                }));
+            }
+            boolean moved = false;
+            for (int n = r.below(4); n > 0; n--) {
+                int op = r.below(5), what = op == 1 && blind[which] && !moved ? 2 : op;
+                String got = result(() -> {
+                    Iterator<Integer> it = its.get(which);
+                    switch (what) {
+                        case 0: return it.hasNext();
+                        case 1: it.remove(); return "";
+                        default: return it.next();
+                    }
+                });
+                moved |= what > 1 && !got.startsWith("!");
+                all.append(" it").append(what).append(got);
+            }
+            for (Collection<Integer> v : vars) all.append(' ').append(text(v));
+            d.add(all.toString());
+        }
+    }
+
+    static String collectionStep(Rng r, Collection<Integer> c, List<Collection<Integer>> vars) {
+        Collection<Integer> other = vars.get(r.below(vars.size()));
+        int o = c.size() > 40 ? 0 : r.below(18), rest = r.below(4);
+        Integer x = some(r);
+        Side side = change(r, vars);
+        StringBuilder seen = new StringBuilder();
+        String got = result(() -> {
+            switch (o) {
+                case 0: c.clear(); return "";
+                case 1: return c.add(x);
+                case 2: case 3: return c.addAll(other);
+                case 4: return c.remove(x);
+                case 5: return c.contains(x);
+                case 6: return c.containsAll(other);
+                case 7: return c.removeAll(other);
+                case 8: return c.retainAll(other);
+                case 9: case 10: case 11: return c.removeIf(y -> {
+                    seen.append(y).append(',');
+                    side.tick();
+                    return y == null ? rest == 0 : y % 4 == rest;
+                });
+                case 12: case 13: c.forEach(y -> {
+                    seen.append(y).append(',');
+                    side.tick();
+                }); return "";
+                case 14: case 15: for (Integer y : c) {
+                    seen.append(y).append(',');
+                    side.tick();
+                } return "";
+                case 16: return Arrays.toString(c.toArray()) + c.size() + c.isEmpty();
+                default: return c.equals(other) + " " + Collections.frequency(c, x);
+            }
+        });
+        return "c" + o + got + " " + seen;
+    }
+
+    static String dequeStep(Rng r, Deque<Integer> q) {
+        int o = r.below(23);
+        Integer x = some(r);
+        return "d" + o + result(() -> {
+            switch (o) {
+                case 0: return q.offer(x);
+                case 1: case 2: q.push(x); return "";
+                case 3: q.addFirst(x); return "";
+                case 4: case 5: q.addLast(x); return "";
+                case 6: return q.offerFirst(x);
+                case 7: return q.offerLast(x);
+                case 8: return q.poll();
+                case 9: return q.pollFirst();
+                case 10: case 11: return q.pollLast();
+                case 12: return q.peek();
+                case 13: return q.peekFirst();
+                case 14: return q.peekLast();
+                case 15: return q.remove();
+                case 16: return q.element();
+                case 17: return q.pop();
+                case 18: return q.removeFirst();
+                case 19: return q.removeLast();
+                case 20: return q.getFirst();
+                case 21: return q.getLast();
+                default: return q.contains(x);
+            }
+        });
+    }
+
+    static String stackStep(Rng r, Stack<Integer> s) {
+        int o = r.below(8);
+        Integer x = some(r);
+        return "s" + o + result(() -> {
+            switch (o) {
+                case 0: case 1: case 2: return s.push(x);
+                case 3: case 4: return s.pop();
+                case 5: return s.peek();
+                case 6: return s.empty();
+                default: return s.search(x);
+            }
+        });
+    }
+
+    static Collection<Integer> newQueue(Rng r, List<Collection<Integer>> vars) {
+        Collection<Integer> v = vars.get(r.below(vars.size()));
+        List<Integer> s = somes(r, 20);
+        int n = r.below(20) - 1;
+        if (r.below(4) > 0) s.removeIf(y -> y == null);
+        Comparator<Integer> by = order(r);
+        switch (r.below(7)) {
+            case 0: return new PriorityQueue<>();
+            case 1: return new PriorityQueue<>(s);
+            case 2: return new PriorityQueue<>(v);
+            case 3: return new PriorityQueue<>(n);
+            case 4: {
+                Queue<Integer> queue = new PriorityQueue<>(by);
+                queue.addAll(s);
+                return queue;
+            }
+            case 5: {
+                Queue<Integer> queue = new PriorityQueue<>(n, by);
+                queue.addAll(s);
+                return queue;
+            }
+            default: return s;
+        }
+    }
+
+    static void queueRun(Rng r, Digest d) {
+        List<Collection<Integer>> vars = new ArrayList<>();
+        vars.add(new PriorityQueue<>());
+        vars.add(new PriorityQueue<>(order(r)));
+        vars.add(new ArrayList<>());
+        run(r, d, vars, JvmCollections::newQueue, (r2, c) -> {
+            if (!(c instanceof Queue)) return "";
+            Queue<Integer> q = (Queue<Integer>) c;
+            int o = r2.below(9);
+            Integer x = some(r2);
+            return "q" + o + result(() -> {
+                switch (o) {
+                    case 0: case 1: case 2: return q.offer(x);
+                    case 3: case 4: return q.poll();
+                    case 5: return q.peek();
+                    case 6: return q.remove();
+                    case 7: return q.element();
+                    default: return q.add(x);
+                }
+            });
+        });
     }
 }

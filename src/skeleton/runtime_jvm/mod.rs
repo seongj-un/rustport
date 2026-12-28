@@ -75,6 +75,7 @@ pub mod math;
 mod object;
 pub mod objects;
 mod optional;
+mod past_arrays;
 mod priority_queue;
 mod queue;
 mod radix;

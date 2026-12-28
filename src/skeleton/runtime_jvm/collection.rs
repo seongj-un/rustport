@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use super::exceptions::unsupported_operation;
-use super::{Iterator, JString, List, Object, OrThrow, Throwable, hash};
+use super::{Comparator, Iterator, JString, List, Object, OrThrow, Throwable, hash};
 
 /// A collection whose static type is `Collection<T>`: a list, a set, a
 /// queue, or the values of a map. Every other handle becomes one with
@@ -34,6 +34,12 @@ pub(super) trait CollectionOps<T: Object> {
 
     fn sort_of(&self) -> Sort {
         Sort::Other
+    }
+
+    /// The order of a sorted set or a priority queue: `None` in it is the
+    /// natural one.
+    fn order(self: Rc<Self>) -> Option<Option<Comparator<T>>> {
+        None
     }
 
     /// Whether the JDK has only one object of this class and content, as

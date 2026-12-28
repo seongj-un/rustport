@@ -11,6 +11,7 @@ use super::deque::DequeOps;
 use super::exceptions::{concurrent_modification, illegal_argument, no_such_element};
 use super::list::{Change, ListOps, check_index, check_position, outside, sort_copy};
 use super::list_iterator::{Manner, Walk};
+use super::past_arrays::{PastArrays, Work};
 use super::queue::QueueOps;
 use super::{Collection, Comparator, Iterator, List, Object, OrThrow, Throwable, ToCollection};
 use super::{sorting, throw, unsupported};
@@ -63,44 +64,7 @@ pub(super) struct Growing<T> {
     /// How many elements the JDK's array has place for; none before an
     /// `ArrayList` made without a capacity gets its first element.
     capacity: Cell<Option<usize>>,
-    /// Counts the arrays the JDK would have had.
-    arrays: Cell<u32>,
-    /// How many methods are at work that go on with the array they started
-    /// with, whatever the closure they call does to the list, and what those
-    /// arrays held when a longer one took their place.
-    at_work: Cell<u32>,
-    past: RefCell<Vec<(u32, Vec<T>)>>,
-}
-
-/// A method at work with an array.
-struct Work<'a, T: Object> {
-    list: &'a Growing<T>,
-    array: u32,
-}
-
-impl<T: Object> Work<'_, T> {
-    /// The element at `i` in the array: `null` past its end.
-    fn at(&self, i: usize) -> T {
-        let x = if self.array == self.list.arrays.get() {
-            self.list.elements.borrow().get(i).cloned()
-        } else {
-            let past = self.list.past.borrow();
-            let mut arrays = past.iter().filter(|(array, _)| *array == self.array);
-            arrays.next().and_then(|(_, array)| array.get(i).cloned())
-        };
-        x.or_else(T::null)
-            .unwrap_or_else(|| unsupported("the null in a place of a list that has no element"))
-    }
-}
-
-impl<T: Object> Drop for Work<'_, T> {
-    fn drop(&mut self) {
-        let at_work = self.list.at_work.get() - 1;
-        self.list.at_work.set(at_work);
-        if at_work == 0 {
-            self.list.past.take();
-        }
-    }
+    arrays: PastArrays<Vec<T>>,
 }
 
 impl<T: Object> Growing<T> {
@@ -110,9 +74,7 @@ impl<T: Object> Growing<T> {
             elements: RefCell::new(elements.into()),
             changes: Cell::new(0),
             capacity: Cell::new((kind == Kind::Vector).then_some(10)),
-            arrays: Cell::new(0),
-            at_work: Cell::new(0),
-            past: RefCell::default(),
+            arrays: PastArrays::default(),
         }
     }
 
@@ -120,12 +82,15 @@ impl<T: Object> Growing<T> {
         self.elements.borrow().len()
     }
 
-    fn work(&self) -> Work<'_, T> {
-        self.at_work.set(self.at_work.get() + 1);
-        Work {
-            list: self,
-            array: self.arrays.get(),
-        }
+    /// The element at `i` of the array that a method works with: `null`
+    /// past its end.
+    fn seen(&self, work: &Work<'_, Vec<T>>, i: usize) -> T {
+        let x = match work.is_current() {
+            true => self.elements.borrow().get(i).cloned(),
+            false => work.past(|array| array.get(i).cloned()).flatten(),
+        };
+        x.or_else(T::null)
+            .unwrap_or_else(|| unsupported("the null in a place that has no element"))
     }
 
     fn changed(&self) {
@@ -145,12 +110,8 @@ impl<T: Object> Growing<T> {
             _ => capacity + capacity / 2,
         };
         self.capacity.set(Some(grown.max(least)));
-        if self.at_work.get() > 0 {
-            let elements = self.elements.borrow().iter().cloned().collect();
-            let past = (self.arrays.get(), elements);
-            self.past.borrow_mut().push(past);
-        }
-        self.arrays.set(self.arrays.get().wrapping_add(1));
+        let elements = || self.elements.borrow().iter().cloned().collect();
+        self.arrays.replaced(elements);
     }
 
     /// The exception for an index that is not that of an element.
@@ -175,9 +136,9 @@ impl<T: Object> Growing<T> {
         let places = self.capacity.get().unwrap_or(0);
         match self.elements.borrow().get(i).cloned() {
             None if i >= places => Err(bad_index(i as i32, places)),
-            x => Ok(x.or_else(T::null).unwrap_or_else(|| {
-                unsupported("the null in a place of a list that has no element")
-            })),
+            x => Ok(x
+                .or_else(T::null)
+                .unwrap_or_else(|| unsupported("the null in a place that has no element"))),
         }
     }
 
@@ -189,10 +150,10 @@ impl<T: Object> Growing<T> {
         to: usize,
         test: &mut Test<'_, T>,
     ) -> Result<bool, Throwable> {
-        let (changes, work) = (self.changes.get(), self.work());
+        let (changes, work) = (self.changes.get(), self.arrays.work());
         let mut doomed = vec![false; to - from];
         for i in from..to {
-            doomed[i - from] = test(work.at(i))?;
+            doomed[i - from] = test(self.seen(&work, i))?;
         }
         if self.changes.get() != changes {
             return Err(concurrent_modification());
@@ -252,14 +213,14 @@ impl<T: Object> Growing<T> {
         to: usize,
         change: &mut Change<'_, T>,
     ) -> Result<(), Throwable> {
-        let (changes, work) = (self.changes.get(), self.work());
+        let (changes, work) = (self.changes.get(), self.arrays.work());
         let places = self.capacity.get().unwrap_or(0);
         for i in from..to {
             if i >= places {
                 return Err(bad_index(i as i32, places));
             }
-            let x = change(work.at(i))?;
-            if self.arrays.get() == work.array {
+            let x = change(self.seen(&work, i))?;
+            if work.is_current() {
                 match self.elements.borrow_mut().get_mut(i) {
                     Some(place) => *place = x,
                     None if self.changes.get() != changes || x.is_null() => {}

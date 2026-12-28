@@ -5,3 +5,7 @@ pub const SORT_SWEEP: (u64, u32, u64) = (0x362fe1, 400, 0xa985d57a88822978);
 pub const ARRAY_SWEEP: (u64, u32, u64) = (0x3c9bc7c, 600, 0xfb954c8f4e9f0024);
 
 pub const LIST_SWEEP: (u64, u32, u64) = (0x32eae1, 1500, 0xf7281dde2a2b6467);
+
+pub const DEQUE_SWEEP: (u64, u32, u64) = (0x3ee18c3, 1000, 0xb2fd63edd2d3a3c6);
+
+pub const QUEUE_SWEEP: (u64, u32, u64) = (0x4ac6334, 1000, 0xeabb0f12386c0d9e);

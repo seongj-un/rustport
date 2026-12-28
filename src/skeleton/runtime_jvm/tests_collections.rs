@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use super::{Digest, Rng, Show, jvm, res};
 use jvm::{
-    Array, ArrayList, Comparator, Iterator, JString, LinkedList, List, Object, Random, Stack,
-    Throwable, ToCollection, arrays, collections,
+    Array, ArrayDeque, ArrayList, Collection, Comparator, Deque, Iterator, JString, LinkedList,
+    List, Object, PriorityQueue, Queue, Random, Stack, Throwable, ToCollection, arrays,
+    collections,
 };
 
 include!("expected_collections.rs");
@@ -586,4 +587,340 @@ fn list_step(r: &mut Rng, vars: &mut [L], its: &mut [Iterator<E>]) -> String {
         });
     }
     line
+}
+
+// ------------------------------------------- deques, stacks and queues
+
+/// Any collection, by its own handle.
+#[derive(Clone)]
+enum C {
+    List(L),
+    Deque(Deque<E>),
+    Stack(Stack<E>),
+    Queue(Queue<E>),
+}
+
+impl C {
+    fn all(&self) -> Collection<E> {
+        match self {
+            C::List(c) => c.to_collection(),
+            C::Deque(c) => c.to_collection(),
+            C::Stack(c) => c.to_collection(),
+            C::Queue(c) => c.to_collection(),
+        }
+    }
+}
+
+fn new_deque(r: &mut Rng, vars: &[C]) -> Result<C, Throwable> {
+    let v = pick(r, vars).all();
+    let s = ArrayList::from(&arrays::as_list(&somes(r, 9).into()));
+    let n = r.below(20) as i32 - 1;
+    if r.below(3) > 0 {
+        s.remove_if(|y| Ok(y.is_none()))?;
+    }
+    Ok(match r.below(8) {
+        0 => C::Deque(ArrayDeque::new()),
+        1 => C::Deque(ArrayDeque::from(&s)),
+        2 => C::Deque(ArrayDeque::from(&v)),
+        3 => {
+            let deque = ArrayDeque::with_capacity(n);
+            deque.add_all(&s);
+            C::Deque(deque)
+        }
+        4 => C::Deque(LinkedList::from(&s).into()),
+        5 => C::Deque(LinkedList::from(&v).into()),
+        6 => {
+            let stack = Stack::new();
+            stack.add_all(&s);
+            C::Stack(stack)
+        }
+        _ => C::List(s),
+    })
+}
+
+/// A change of any collection for a callback.
+fn change(r: &mut Rng, vars: &[C]) -> Side {
+    let v = pick(r, vars).all();
+    let many = arrays::as_list(&somes(r, 20).into());
+    let x = some(r);
+    let op = r.below(7);
+    let left = match r.below(3) {
+        0 => r.below(5) as i32,
+        _ => -1,
+    };
+    Side::new(left, move || {
+        match op {
+            0 | 1 => {
+                v.add(x);
+            }
+            2 => {
+                v.add_all(&many);
+            }
+            3 => {
+                v.remove(&x);
+            }
+            4 => v.clear(),
+            5 => {
+                v.remove_if(|y| Ok(y.is_some_and(|y| y % 2 == 0)))?;
+            }
+            _ => return Err(illegal_state("callback")),
+        }
+        Ok(())
+    })
+}
+
+/// Steps on collections: of their own kind, of all kinds, and of their
+/// iterators.
+fn run_collections(
+    r: &mut Rng,
+    d: &mut Digest,
+    mut vars: Vec<C>,
+    make: impl Fn(&mut Rng, &[C]) -> Result<C, Throwable>,
+    own: impl Fn(&mut Rng, &C) -> String,
+) {
+    let mut its = [vars[0].all().iterator(), vars[1].all().iterator()];
+    // An iterator of an ArrayDeque does not see that its element is gone:
+    // remove() breaks the deque then.
+    let is_blind = |v: &C| v.all().class_name() == "java.util.ArrayDeque";
+    let mut blind = [is_blind(&vars[0]), is_blind(&vars[1])];
+    for _ in 0..50 {
+        let at = r.below(vars.len() as u64) as usize;
+        let which = r.below(its.len() as u64) as usize;
+        let c = vars[at].clone();
+        let mut line = match r.below(2) {
+            0 => own(r, &c),
+            _ => collection_step(r, &c.all(), &vars),
+        };
+        if r.below(3) == 0 {
+            line += " new";
+            line += &call(|| {
+                vars[at] = make(r, &vars)?;
+                Ok("")
+            });
+        }
+        if r.below(3) == 0 {
+            let back = r.below(3) == 0;
+            line += " it";
+            line += &call(|| {
+                blind[which] = is_blind(&vars[at]);
+                its[which] = match &vars[at] {
+                    C::Deque(deque) if back => deque.descending_iterator(),
+                    v => v.all().iterator(),
+                };
+                Ok("")
+            });
+        }
+        let mut moved = false;
+        for _ in 0..r.below(4) {
+            let what = match r.below(5) {
+                1 if blind[which] && !moved => 2,
+                op => op,
+            };
+            let got = step_iterator(what, &its[which]);
+            moved |= what > 1 && !got.starts_with('!');
+            line += &format!(" it{what}{got}");
+        }
+        for v in &vars {
+            line += " ";
+            line += &text(&v.all());
+        }
+        d.add(&line);
+    }
+}
+
+fn step_iterator(what: u64, it: &Iterator<E>) -> String {
+    call(|| {
+        Ok(match what {
+            0 => it.has_next().show(),
+            1 => {
+                it.remove()?;
+                String::new()
+            }
+            _ => it.next()?.show(),
+        })
+    })
+}
+
+fn collection_step(r: &mut Rng, c: &Collection<E>, vars: &[C]) -> String {
+    let other = pick(r, vars).all();
+    let op = if c.size() > 40 { 0 } else { r.below(18) };
+    let rest = r.below(4) as i32;
+    let x = some(r);
+    let side = change(r, vars);
+    let seen = RefCell::new(String::new());
+    let see = |y: E| {
+        *seen.borrow_mut() += &(y.show() + ",");
+        side.tick()
+    };
+    let got = call(|| {
+        let mut done = String::new();
+        match op {
+            0 => c.clear(),
+            1 => done = c.add(x).show(),
+            2 | 3 => done = c.add_all(&other).show(),
+            4 => done = c.remove(&x).show(),
+            5 => done = c.contains(&x).show(),
+            6 => done = c.contains_all(&other).show(),
+            7 => done = c.remove_all(&other).show(),
+            8 => done = c.retain_all(&other).show(),
+            9..=11 => {
+                let removed = c.remove_if(|y| {
+                    see(y)?;
+                    Ok(y.map_or(rest == 0, |y| y % 4 == rest))
+                });
+                done = removed?.show();
+            }
+            12 | 13 => c.for_each(see)?,
+            14 | 15 => {
+                for y in c {
+                    see(y)?;
+                }
+            }
+            16 => {
+                let array = arrays::to_string(&c.to_array());
+                done = format!("{array}{}{}", c.size(), c.is_empty());
+            }
+            _ => done = format!("{} {}", c.equals(&other), collections::frequency(c, &x)),
+        }
+        Ok(done)
+    });
+    format!("c{op}{got} {}", seen.borrow())
+}
+
+/// What a method that takes an element gave.
+fn taken(x: Result<E, Throwable>) -> Result<String, Throwable> {
+    x.map(Show::show)
+}
+
+/// `null` for no element and for an element that is `null`.
+fn maybe(x: Option<E>) -> Result<String, Throwable> {
+    Ok(x.flatten().show())
+}
+
+/// Nothing, of a method that gives nothing.
+fn quiet(call: impl FnOnce()) -> Result<String, Throwable> {
+    call();
+    Ok(String::new())
+}
+
+fn deque_step(r: &mut Rng, q: &Deque<E>) -> String {
+    let op = r.below(23);
+    let x = some(r);
+    let got = call(|| match op {
+        0 => Ok(q.offer(x).show()),
+        1 | 2 => quiet(|| q.push(x)),
+        3 => quiet(|| q.add_first(x)),
+        4 | 5 => quiet(|| q.add_last(x)),
+        6 => Ok(q.offer_first(x).show()),
+        7 => Ok(q.offer_last(x).show()),
+        8 => maybe(q.poll()),
+        9 => maybe(q.poll_first()),
+        10 | 11 => maybe(q.poll_last()),
+        12 => maybe(q.peek()),
+        13 => maybe(q.peek_first()),
+        14 => maybe(q.peek_last()),
+        15 => taken(q.remove_head()),
+        16 => taken(q.element()),
+        17 => taken(q.pop()),
+        18 => taken(q.remove_first()),
+        19 => taken(q.remove_last()),
+        20 => taken(q.get_first()),
+        21 => taken(q.get_last()),
+        _ => Ok(q.contains(&x).show()),
+    });
+    format!("d{op}{got}")
+}
+
+fn stack_step(r: &mut Rng, s: &Stack<E>) -> String {
+    let op = r.below(8);
+    let x = some(r);
+    let got = call(|| match op {
+        0..=2 => {
+            s.push(x);
+            Ok(x.show())
+        }
+        3 | 4 => taken(s.pop()),
+        5 => taken(s.peek()),
+        6 => Ok(s.empty().show()),
+        _ => Ok(s.search(&x).show()),
+    });
+    format!("s{op}{got}")
+}
+
+#[test]
+fn deques_and_stacks_match_the_jdk() {
+    sweep(DEQUE_SWEEP, |r, d| {
+        let vars = vec![
+            C::Deque(ArrayDeque::new()),
+            C::Deque(LinkedList::from(&arrays::as_list(&somes(r, 6).into())).into()),
+            C::Stack(Stack::new()),
+        ];
+        run_collections(r, d, vars, new_deque, |r, c| match c {
+            C::Deque(q) => deque_step(r, q),
+            C::Stack(s) => stack_step(r, s),
+            _ => String::new(),
+        });
+    });
+}
+
+fn new_queue(r: &mut Rng, vars: &[C]) -> Result<C, Throwable> {
+    let v = pick(r, vars).all();
+    let s = ArrayList::from(&arrays::as_list(&somes(r, 20).into()));
+    let n = r.below(20) as i32 - 1;
+    if r.below(4) > 0 {
+        s.remove_if(|y| Ok(y.is_none()))?;
+    }
+    let by = order(r);
+    Ok(match r.below(7) {
+        0 => C::Queue(PriorityQueue::new()),
+        1 => C::Queue(PriorityQueue::from(&s)),
+        2 => C::Queue(PriorityQueue::from(&v)),
+        3 => C::Queue(PriorityQueue::with_capacity(n)?),
+        4 => {
+            let queue = empty_queue(by);
+            queue.add_all(&s);
+            C::Queue(queue)
+        }
+        5 => {
+            let queue = match by {
+                Some(by) => PriorityQueue::with_capacity_and_comparator(n, &by)?,
+                None => PriorityQueue::with_capacity(n)?,
+            };
+            queue.add_all(&s);
+            C::Queue(queue)
+        }
+        _ => C::List(s),
+    })
+}
+
+/// `new PriorityQueue<>(by)`, also for `null`.
+fn empty_queue(by: Option<Comparator<E>>) -> Queue<E> {
+    by.map_or_else(PriorityQueue::new, |by| PriorityQueue::with_comparator(&by))
+}
+
+#[test]
+fn priority_queues_match_the_jdk() {
+    sweep(QUEUE_SWEEP, |r, d| {
+        let vars = vec![
+            C::Queue(PriorityQueue::new()),
+            C::Queue(empty_queue(order(r))),
+            C::List(ArrayList::new()),
+        ];
+        run_collections(r, d, vars, new_queue, |r, c| {
+            let C::Queue(q) = c else {
+                return String::new();
+            };
+            let op = r.below(9);
+            let x = some(r);
+            let got = call(|| match op {
+                0..=2 => Ok(q.offer(x).show()),
+                3 | 4 => maybe(q.poll()),
+                5 => maybe(q.peek()),
+                6 => taken(q.remove_head()),
+                7 => taken(q.element()),
+                _ => Ok(q.add(x).show()),
+            });
+            format!("q{op}{got}")
+        });
+    });
 }
