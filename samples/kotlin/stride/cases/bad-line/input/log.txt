@@ -1,0 +1,16 @@
+# spring
+day 1
+run 5.2 31:20 riverside
+swim 40 22:10
+day 2
+rest sore knee
+day 3
+run 10.5 1:02:03 park   # with Mina
+day 9
+run 4.8 27:59 riverside
+swim 30 - 50m
+day 17
+run 12 1:15:00
+rest
+run five 25:00
+run 1 5:00 never

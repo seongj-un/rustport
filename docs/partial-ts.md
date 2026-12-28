@@ -29,6 +29,11 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
   - `arg_types`: 케이스의 모든 호출이 경계 타입과 맞지 않음
   - `entry_script`: 진입 파일이 import 때 코드를 실행함
   - `bundle`: 함께 옮길 함수의 이유가 퍼진 것
+- **바깥 모듈을 쓴 것으로 세는 것**(issue #353): 함수가 프로젝트 밖 모듈에서 가져온 이름을 쓰면 그 모듈을 쓴 것이고(`external`), 모듈에 따라 `io`, `nondeterministic`, `dynamic`, `framework`가 붙습니다. 아래 두 경우도 같이 셉니다. 전에는 세지 않았습니다. core는 파일이나 홈 폴더를 읽는 런타임 함수를 쓸 수 없어서, 이런 함수는 후보가 되어도 채울 수 없습니다.
+  - **프로젝트 파일이 넘겨 준 이름**: 프로젝트 파일이 바깥 모듈의 이름을 다시 내보낸 것입니다. `export { readFileSync } from "node:fs"`, `export { homedir as home } from "node:os"`, 가져온 이름을 `export { appendFileSync }`로 내보낸 것, `export * from "node:url"`, `export * as nodePath from "node:path"`가 그렇습니다. 다른 프로젝트 파일을 더 거쳐도(`export * from "./handed.ts"`), 그 파일의 이름공간으로 읽어도(`handed.readFileSync`) 같습니다. 전에는 이런 이름이 자기 이름의 전역(`readFileSync`)으로 적혔습니다. 가져오기와 다시 내보내기를 합쳐 여덟 번까지 따라가고, 그보다 긴 사슬과 서로를 다시 내보내는 파일의 이름은 전과 같이 전역으로 남습니다. 한 파일이 바깥 모듈 여러 개를 `export *`로 넘기면 그 이름이 어느 모듈의 것인지 알 수 없으므로 그 모듈을 모두 적습니다.
+  - **초기값**: 모듈 상태를 읽는 함수에는 그 초기값이 쓴 바깥 모듈도 더합니다(`export const home = homedir()`를 읽으면 `os`). 초기값이 읽는 다른 모듈 상태의 것도 따라가고, 초기값 안 함수의 본문은 보지 않습니다(아래 "초기값의 전역"과 같음). 이 규칙 말고는 빠질 이유가 없는 모양은 두 가지입니다. 상수를 비교만 하는 함수(`p === home`)와, 초기값이 호출을 원시값으로 감싼 상수(`` `${homedir()}/.config` ``, `Number(readFileSync(..))`)를 읽는 함수입니다. 호출로 정한 상수를 다르게 쓰는 함수(`home + "/x"`, `home.length`)는 아래 불투명 바인딩 규칙으로 이미 상태 쓰기입니다.
+  - **core가 쓸 수 있는 `node:path`**: 위 두 경우에서 `node:path`(`path`, `path/posix`, `path.posix`)의 `join`, `normalize`, `isAbsolute`, `dirname`, `basename`, `extname`, `parse`, `format`, `sep`, `delimiter`는 세지 않습니다. 런타임에 그 함수가 있고(`js::path_join` 등) core가 쓸 수 있기 때문입니다. 그래서 `export const dataFile = join("data", "names.txt")`를 읽는 함수와 다시 내보낸 `join`을 쓰는 함수는 전과 같습니다. `resolve`와 `relative`(현재 폴더를 읽음), `path.win32`, 다른 모듈의 이름은 셉니다. 한 파일이 `node:path`와 다른 모듈을 함께 `export *`로 넘기면 위 이름들은 `node:path`의 것으로 봅니다. 함수가 `node:path`를 직접 import해 쓰는 것은 전과 같이 무엇을 쓰든 `framework`입니다. 이 목록은 스크립트 안에 따로 있어서, 시험 `the_path_members_a_ts_core_can_write_are_the_ones_its_requests_list`가 요청의 런타임 개요에 남는 `path_` 함수와 같은지 봅니다.
+  - 시험(`tests/partial_ts.rs`): `ts_facts_follow_an_outside_name_another_file_passes_on`, `ts_facts_follow_a_passed_on_name_through_eight_steps`, `ts_facts_count_the_outside_modules_of_an_initializer_for_its_readers`.
 - **모듈 상태와 전역 별칭**(issue #94)
   - 모듈 수준 바인딩은 모두 상태입니다. 원시 리터럴로 초기화한 `const`(숫자, 문자열, 치환 없는 템플릿, 불리언, `null`, `undefined`), 함수, 전역의 별칭만 뺍니다.
   - **전역 별칭**: 초기값이 전역이나 그 속성(`const out = console`, `const m = Math`, `const { random } = Math`, 별칭의 별칭)이면 상태가 아니라 별칭입니다. 함수 안의 지역 별칭도 같습니다. 쓰는 곳에서 그 전역 이름을 `builtins`에 더하므로(`out.log`는 `console.log`, `m.random()`은 `Math.random`) 위의 `io`·`nondeterministic`이 그대로 붙습니다. 별칭을 64단계 넘게 거치면 상태로 남습니다.
@@ -187,7 +192,12 @@ target/debug/rustport convert samples/ts/namematch \
   - 수의 글자 표기(`js::number_to_string`, `js::to_fixed`), UTF-16 단위로 세는 문자열, 안정 정렬과 UTF-16 단위 문자열 비교, 넣은 순서를 지키는 Map·Set(`IndexMap`, `IndexSet`), 정규식의 차이
   - 32비트 연산자와 시프트: `x | 0` 같은 연산자는 `js::to_int32(x)`로 계산합니다. 시프트는 횟수의 아래 다섯 비트만 쓰고 `>>>`는 왼쪽을 부호 없는 수로 읽으므로, 세 시프트(`<<`, `>>`, `>>>`)를 `js::to_int32`로 풀어 쓴 식을 그대로 적어 줍니다(`-1 >>> 0`은 4294967295, `1 << 32`는 1). `js::to_int32`만 따르면 `-1 >>> 0`이 -1이 되고, 다섯 비트로 자르지 않은 32 이상의 횟수는 Rust의 시프트에서 패닉합니다(PR #180 리뷰). 런타임에 `to_uint32`는 없습니다.
   - 예외: throw할 수 있는 함수는 `Result<_, Exception>`이고, 원본이 throw하는 자리에서 이름과 메시지가 글자까지 같은 `Err`를 돌려줘야 합니다.
-- `js` 런타임의 이름은 전체 변환의 프롬프트가 쓰는 것 가운데 부분 변환 core가 쓸 수 있는 것만 주의점에 적습니다(출력, 파일, 프로세스는 뺌). 런타임 개요는 전체 변환이 같은 core에 보여 주는 `js` 개요 그대로입니다.
+- `js` 런타임의 이름은 전체 변환의 프롬프트가 쓰는 것 가운데 부분 변환 core가 쓸 수 있는 것만 주의점에 적습니다(출력, 파일, 프로세스는 뺌).
+- 런타임 개요는 전체 변환이 같은 core에 보여 주는 `js` 개요에서 core가 쓸 수 없는 함수를 문서 주석과 함께 뺀 것입니다(issue #353, `partial::fill::prompt::runtime_for_core`).
+  - 빼는 이름은 시스템 프롬프트가 금지하는 이름과 같은 함수(`CoreRuntime::refuses`)로 정합니다: `PARTIAL_REFUSED_STD`, `PARTIAL_REFUSED_JS`, `rt_`로 시작하는 이름입니다. 그래서 `cwd`, `homedir`, `path_resolve`, `path_relative`, `argv`, `console_log`, `read_file_utf8`, `exit`, `exists`, `rt_write_file` 같은 줄이 요청에 없습니다. 구조체(`JsError`, `PathParts`)와 나머지 함수는 그대로입니다.
+  - 전에는 `pub fn cwd() -> String;` 같은 줄이 그 이름을 금지하는 시스템 프롬프트와 한 요청에 있었습니다. 개요를 따라 그 함수를 부른 답은 답 검사가 거절합니다.
+  - `node:path`의 함수(`path_join` 등)는 전체 변환과 같이 프로그램의 어느 파일이든 `path`를 불러올 때 개요에 나옵니다(issue #266). core에 들어오는 상수의 초기값이 `join(..)`을 부를 수 있기 때문입니다(위 suggest의 "core가 쓸 수 있는 `node:path`").
+  - 전체 변환의 프롬프트와 Python, C의 개요는 바뀌지 않습니다.
 - 경계 줄은 고른 함수마다 TypeScript 함수가 core의 어느 함수를 부르는지, 인자를 어떤 Rust 타입으로 어떻게 넘기는지(값, 참조, `.as_deref()`, `.as_ref()`), 무엇이 돌아오는지, `Err`가 TypeScript에서 throw되는지를 계획에서 읽어 적습니다.
 - core에 남는 클래스는 core에 남는 파일의 예외 클래스뿐입니다(TypeScript 부분 변환은 다른 클래스를 옮기지 않음). 그 생성자와 메서드를 물을 때 요청은 멤버 대신 클래스 전체를 보여 줍니다([docs/partial.md](partial.md)의 "프롬프트에 들어가는 것").
 - 다른 파일의 상수: core에 남는 코드가 다른 파일의 상수를 읽으면(`import { daysInYear } from "./consts.ts"`와 `days / daysInYear`) 그 파일도 상수, 타입, 예외 클래스만 가지고 core에 들어옵니다(PR #180 리뷰). 자르는 규칙은 [docs/partial.md](partial.md)의 "다른 모듈의 상수" 그대로이고, `--skeleton-only`로 쓰는 뼈대도 같습니다. 전에는 그 파일이 import와 함께 빠져서, 요청의 원본, core 개요, 묻지 않는 값의 문장 어디에도 그 값이 없었습니다.
@@ -211,6 +221,10 @@ target/debug/rustport convert samples/ts/namematch \
   - 첫 요청은 `consts.ts`의 `monthDays`를 원본과 함께 묻습니다. core 개요에는 `pub const DAYS_IN_YEAR: f64 = 365.2425;`와 `use crate::consts::{DAYS_IN_YEAR, month_days as md};`가 있습니다.
   - core의 코드가 읽지 않는 `holidays`(TypeScript에 남는 함수만 읽음)는 묻지 않는 값으로 적히고, 원본도 요청에 없습니다.
   - 같은 선택의 뼈대(`--skeleton-only`)가 `cargo check`를 통과하는지 봅니다. 채운 core의 수락까지는 보지 않습니다.
+- 런타임 개요(issue #353, `a_typescript_fill_lists_the_node_functions_a_core_can_call`): 같은 작은 프로젝트에서 `consts.ts`가 `export const dataFile = join("data", "names.txt")`를 더 가지고, `ages.ts`의 `isDataFile`이 이름을 그 상수와 비교합니다. `main.ts`의 주석에는 `process.cwd()`와 `os.homedir()`이 있습니다. `isDataFile`만 고르고 답은 주지 않습니다.
+  - 첫 요청은 `consts.ts`의 `dataFile`을 원본과 함께 묻고, 개요에 `path_join`, `path_basename`, `PathParts`가 있습니다. import 줄(`from "node:path"`)과 `main.ts`의 주석은 요청에 없습니다.
+  - `cwd`, `homedir`, `path_resolve`, `path_relative`, `console_log`, `read_file_utf8`, `argv`, `exit`, `exists`와 `rt_`로 시작하는 함수는 개요에 없고, 같은 요청의 시스템 프롬프트에 금지 이름으로 있습니다.
+  - `src/partial/fill/prompt.rs`의 단위 시험 둘이 걸러 내는 규칙을 봅니다. 손으로 쓴 개요에서 남는 줄과 빠지는 줄(`the_runtime_outline_of_a_typescript_core_leaves_out_what_it_may_not_name`), 그리고 실제 런타임의 개요에서 빠진 함수가 `CoreRuntime::refuses`가 거절하는 이름과 정확히 같은지입니다(`the_runtime_outline_and_the_system_prompt_of_a_typescript_core_agree`).
 - 되먹임: 틀린 `distance`(바꾸기 비용을 2로 셈)를 먼저 주면 다음 요청에 차이 난 호출의 인자, 원본의 결과(`expected`), 연결된 함수의 결과(`got`)가 들어가고 시간 값은 없습니다. 고친 답으로 수락합니다.
 - `sample.toml`이 없는 프로젝트와 다른 언어의 녹화는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
 

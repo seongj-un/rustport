@@ -1,0 +1,1 @@
+args = ["log.txt", "--goal", "1e7"]

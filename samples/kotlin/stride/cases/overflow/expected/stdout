@@ -1,0 +1,12 @@
+day  what            km          time        pace  note
+  1  run         100.00  473620:10:44  4736:12:06
+  1  swim    -827389.97          1:00              9999 m pool
+  2  run   100000000.00       1:00:00        0:00
+week  1 |============================== 99172710.0
+         0    10   20   30   40   50   60
+kinds: {run=2, swim=1}
+places: {}
+best pace over 100-105 km: 4736:12:06/km
+best pace over 100000000-100000005 km: 0:00/km
+longest: 1.0E8 km on day 2
+km in all: 9.9172710033E7

@@ -12,6 +12,7 @@ pub mod compare;
 pub mod convert;
 pub mod facts;
 pub mod link;
+mod places;
 pub mod profile;
 pub mod shape;
 pub mod suggest;

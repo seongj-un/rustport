@@ -804,10 +804,14 @@ pub struct Param {
     /// The function changes what the parameter refers to (assigns to its
     /// properties or calls a changing method on it).
     pub mutated: bool,
-    /// TypeScript, for the type of an interface with `objects`: the function
-    /// takes an `Rc` of the object and does not borrow it, because it keeps
-    /// the object (in a field or a container, as its result, in a closure)
-    /// or runs other code of the program, which may use the same one.
+    /// The function takes the value itself, not a borrow of it. TypeScript,
+    /// Python, for a function type: the function given is there after the
+    /// call has returned (put in a field, a module's state or a container,
+    /// given back, used by a function that is). TypeScript, for the type of
+    /// an interface with `objects`: an `Rc` of the object, because the
+    /// function keeps it (in a field or a container, as its result, in a
+    /// closure) or runs other code of the program, which may use the same
+    /// one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool,
     /// Python: the types seen for this parameter while running the cases
@@ -986,9 +990,13 @@ pub enum Type {
     Object {
         fields: Vec<Field>,
     },
+    /// A function type. A parameter's `mutated` and `throws` say what some
+    /// function of that type in the program does.
     Function {
         params: Vec<Param>,
         returns: Box<Type>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        throws: bool,
     },
     /// A type declared in the project (interface, class or type alias).
     Named {
@@ -1190,6 +1198,11 @@ pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the
 /// the program's own files, an error printed whole. `convert` stops before
 /// any model call; elsewhere it is a note.
 pub const NODE_OUTSIDE_V1: &str = "Node feature outside the v1 range";
+
+/// How the frontends mark a function kept past the call it is made in that
+/// uses what Rust can only copy into it, though the program changes it: a
+/// parameter of that call, the object its method runs on (issue #158).
+pub const CALLBACK_OUTSIDE_V1: &str = "stored callback outside the v1 range";
 
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
 /// use of a class that would go another way in Rust (issue #156): `class use
@@ -1453,7 +1466,9 @@ pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
             types.iter().for_each(|t| walk_type(t, f))
         }
         Type::Object { fields } => fields.iter().for_each(|x| walk_type(&x.ty, f)),
-        Type::Function { params, returns } => {
+        Type::Function {
+            params, returns, ..
+        } => {
             params.iter().for_each(|p| walk_type(&p.ty, f));
             walk_type(returns, f);
         }

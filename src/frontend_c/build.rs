@@ -437,23 +437,57 @@ fn scanf_format(fmt: &[u8]) -> Result<bool, String> {
     Ok(no_width)
 }
 
-/// The functions `main` reaches: those its body names (a call, or a
-/// function handed on), those their bodies name, and those the first values
-/// of the global variables name. By name alone: two static functions of one
-/// name are reached together. `None` without a `main`: any may be called.
-fn reached_from_main(decls: &[Decl]) -> Option<BTreeSet<String>> {
+/// Whether C runs a function by itself, before `main` or after it
+/// (`__attribute__((constructor))`, `destructor`).
+fn runs_by_itself(function: &Value) -> bool {
+    clang::children(function)
+        .iter()
+        .any(|c| matches!(clang::kind(c), "ConstructorAttr" | "DestructorAttr"))
+}
+
+/// The function C calls at the end of a variable's scope, for a `cleanup`
+/// attribute of it in the file `text`. A clang whose tree does not name it
+/// leaves the words of the attribute.
+fn cleanup_names<'a>(attribute: &'a Value, text: &'a str) -> Vec<&'a str> {
+    if let Some(function) = attribute.get("cleanup_function").and_then(clang::name) {
+        return vec![function];
+    }
+    let written = clang::byte_range(attribute).and_then(|(start, end)| text.get(start..end));
+    written
+        .unwrap_or("")
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .collect()
+}
+
+/// The functions `main` reaches: those its body names (a call, a function
+/// handed on, or one a variable's `cleanup` attribute calls), those their
+/// bodies name, and those the first values of the global variables name.
+/// So are the functions C runs by itself and what they name. By name alone:
+/// two static functions of one name are reached together. `None` without a
+/// `main`: any may be called.
+fn reached_from_main(
+    decls: &[Decl],
+    sources: &BTreeMap<String, String>,
+) -> Option<BTreeSet<String>> {
     let mut names: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut next = vec!["main"];
     for decl in decls {
+        let text = sources.get(&decl.file).map_or("", String::as_str);
         let mut named = BTreeSet::new();
         let mut stack = vec![decl.node];
         while let Some(node) = stack.pop() {
             named.extend(callee_name(node));
+            if clang::kind(node) == "CleanupAttr" {
+                named.extend(cleanup_names(node, text));
+            }
             stack.extend(clang::children(node));
         }
         match clang::name(decl.node) {
             Some(name) if clang::kind(decl.node) == "FunctionDecl" => {
                 names.entry(name).or_default().extend(named);
+                if runs_by_itself(decl.node) {
+                    next.push(name);
+                }
             }
             _ => next.extend(named),
         }
@@ -908,9 +942,10 @@ fn points_to_char(node: &Value) -> bool {
 
 /// The enums, by tag, typedef or constant, whose values the program
 /// combines as bits: an operand of `|`, `&`, `^`, `~` or their assignments
-/// is one of its constants or has its type. By name over all files, so one
-/// of the same name elsewhere counts too: an integer type is right for any
-/// enum.
+/// is one of its constants or has its type; and the enum a typedef calls
+/// `bool`, which C gives the result of any comparison and any other number
+/// (`return n;`). By name over all files, so one of the same name elsewhere
+/// counts too: an integer type is right for any enum.
 fn combined_enums(units: &[Unit]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut todo: Vec<&Value> = units
@@ -930,6 +965,9 @@ fn combined_enums(units: &[Unit]) -> BTreeSet<String> {
             for operand in children {
                 enum_names(operand, &mut found);
             }
+        }
+        if clang::kind(node) == "TypedefDecl" && clang::name(node) == Some("bool") {
+            enum_names(node, &mut found);
         }
         todo.extend(children);
     }
@@ -1190,7 +1228,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         uses_srand: !project_functions.contains("srand")
             && decls.iter().any(|d| calls(d.node, "srand")),
         scanf_no_width: false,
-        reached: reached_from_main(&decls),
+        reached: reached_from_main(&decls, sources),
         unreached_calls: BTreeSet::new(),
         library_calls: BTreeSet::new(),
         project_functions,
@@ -1941,7 +1979,10 @@ impl Builder<'_> {
                 None if fits_int(value) => INT,
                 None => ty,
             });
-            next = (value + 1, ty.and_then(|ty| counted_on(value + 1, ty)));
+            next = match value.checked_add(1) {
+                Some(next) => (next, ty.and_then(|ty| counted_on(next, ty))),
+                None => (value, None),
+            };
             if let Some(name) = clang::name(member) {
                 self.enum_values.insert(name.to_string(), (value, ty));
             }
@@ -1984,7 +2025,12 @@ impl Builder<'_> {
                     // A `_Bool`.
                     "true" => 1,
                     "false" => 0,
-                    value => value.parse().ok()?,
+                    // Past the largest `__int128`: not known, and not left
+                    // out (one more than the constant before).
+                    value => match value.parse() {
+                        Ok(value) => value,
+                        Err(_) => return Some((0, None)),
+                    },
                 };
                 let ty = int_type(node).or_else(|| self.enum_type(node));
                 let ty = if fits_int(value) { Some(INT) } else { ty };
@@ -2139,8 +2185,18 @@ impl Builder<'_> {
                     .map(|(i, p)| param(format!("arg{i}"), self.ty(p), false))
                     .collect(),
                 returns: Box::new(self.ty(returns)),
+                throws: false,
             },
         }
+    }
+
+    /// Whether `bool` is a type of the program in the files of the module
+    /// being read (`typedef int bool;`): not C's own, nor another name for
+    /// it (`typedef _Bool bool;`).
+    fn has_own_bool(&self) -> bool {
+        let read = self.read_with(&self.typedefs, "bool", &self.module);
+        read.iter()
+            .any(|p| p.kind != Kind::Alias || !matches!(p.means.as_str(), "_Bool" | "bool"))
     }
 
     fn typedef_type(&self, name: &str) -> Type {
@@ -2157,7 +2213,7 @@ impl Builder<'_> {
                 args: Vec::new(),
             };
         }
-        if name == "bool" {
+        if name == "bool" && !self.has_own_bool() {
             return Type::Boolean;
         }
         // Two headers may name one type twice (`typedef struct node node;`):
@@ -2187,47 +2243,62 @@ impl Builder<'_> {
         }
     }
 
+    /// The definitions of `name` in `module` itself, else in the files read
+    /// together with it (a header's).
+    fn read_with<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
+        if let Some(own) = places.own(name, module) {
+            return vec![own];
+        }
+        let nobody = BTreeSet::new();
+        let own = self.readers.get(module).unwrap_or(&nobody);
+        self.defined_near(places, name, &[own])
+    }
+
+    /// The definitions of `name` in files read together with one of `these`.
+    fn defined_near<'p>(
+        &self,
+        places: &'p Places,
+        name: &str,
+        these: &[&BTreeSet<&str>],
+    ) -> Vec<&'p Place> {
+        let together = |p: &&Place| {
+            let theirs = p.defined.as_deref().and_then(|file| self.readers.get(file));
+            theirs.is_some_and(|theirs| these.iter().any(|t| !t.is_disjoint(theirs)))
+        };
+        let places = places.0.get(name).into_iter().flatten();
+        places.filter(together).collect()
+    }
+
     /// What `name` is in the files of `module`: its own definition, else
     /// the one it reads (a header's), else the one of a file that reads the
     /// same header, which only names the type (`struct node;`), else any of
     /// the program. More than one when two files have such a definition each.
     fn seen_from<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
-        let Some(places) = places.0.get(name) else {
-            return Vec::new();
-        };
-        let defined: Vec<&Place> = places.iter().filter(|p| p.defined.is_some()).collect();
-        if let Some(own) = defined.iter().find(|p| p.module == module) {
-            return vec![*own];
-        }
-        let with = |file: &str| self.readers.get(file);
-        let nobody = BTreeSet::new();
-        let own = with(module).unwrap_or(&nobody);
-        // The definitions of files read together with one of `these`.
-        let near = |these: &[&BTreeSet<&str>]| -> Vec<&'p Place> {
-            let theirs = |p: &Place| p.defined.as_deref().and_then(with);
-            let together = |p: &&Place| {
-                theirs(p).is_some_and(|theirs| these.iter().any(|t| !t.is_disjoint(theirs)))
-            };
-            defined.iter().copied().filter(together).collect()
-        };
-        let read = near(&[own]);
+        let read = self.read_with(places, name, module);
         if !read.is_empty() {
             return read;
         }
+        let Some(declared) = places.0.get(name) else {
+            return Vec::new();
+        };
+        let nobody = BTreeSet::new();
+        let own = self.readers.get(module).unwrap_or(&nobody);
         // `list.c` and `main.c` read `list.h`; `tree.c`, with a type of that
         // name to itself, does not.
-        let headers = places.iter().flat_map(|p| &p.headers);
+        let headers = declared.iter().flat_map(|p| &p.headers);
         let shared: Vec<&BTreeSet<&str>> = headers
-            .filter_map(|header| with(header))
+            .filter_map(|header| self.readers.get(header.as_str()))
             .filter(|readers| !readers.is_disjoint(own))
             .collect();
-        let named = near(&shared);
+        let named = self.defined_near(places, name, &shared);
         if !named.is_empty() {
-            named
-        } else if !defined.is_empty() {
+            return named;
+        }
+        let defined: Vec<&Place> = declared.iter().filter(|p| p.defined.is_some()).collect();
+        if !defined.is_empty() {
             defined
         } else {
-            places.iter().take(1).collect()
+            declared.iter().take(1).collect()
         }
     }
 

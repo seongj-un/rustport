@@ -1,0 +1,18 @@
+day  what     km   time  pace  note
+  1  run   10.00  50:00  5:00  b
+  1  run   10.00  50:00  5:00  d
+  1  run    6.00  30:00  5:00  c
+  1  run    5.00  25:00  5:00  a
+  2  run    3.00  14:59  5:00  e
+  1  swim   0.50
+  1  rest
+  2  rest                      again
+week  1 |================= 34.5
+         0    10   20   30
+kinds: {rest=2, run=5, swim=1}
+places: {a=5.0, b=10.0, c=6.0, d=10.0, e=3.0}
+best pace over 0-5 km: 5:00/km
+best pace over 5-10 km: 5:00/km
+best pace over 10-15 km: 5:00/km
+longest: 10.0 km on day 1, b
+km in all: 34.5
