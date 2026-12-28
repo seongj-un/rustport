@@ -1,0 +1,14 @@
+tab              orders    charged       owed stamps
+Adam                  1       2.00       2.00      0
+Zoe                   1       2.00       2.00      0
+adam                  1       2.00       2.00      0
+zoe                   1       2.00       2.00      0
+가람                    1       2.00       2.00      0
+people:
+  Adam -> Adam
+  zoe -> zoe
+  Zoe -> Zoe
+  adam -> adam
+  가람 -> 가람
+sold: {tea=5}
+owed in all: 10.0

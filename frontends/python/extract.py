@@ -140,6 +140,7 @@ RAISING_CALLS = {
     ("datetime.date", "fromisocalendar"): ["ValueError"],
     ("datetime.date", "fromisoformat"): ["ValueError"],
     ("datetime.date", "fromordinal"): ["ValueError"],
+    ("operator", "indexOf"): ["ValueError"],
 }
 # Those that raise as `xs.pop()` and `a / b` do: it counts where a handler of
 # the program names it.
@@ -1164,6 +1165,48 @@ def names_in_order(node):
             elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
                 nodes.insert(0, (node.name, True))
             todo.extend(reversed(nodes))
+
+
+def always_set(body, known, breaks):
+    """The names of `known` and those that the statements `body` set
+    whichever way they run to their end; None when they have no end.
+    `breaks` gets the names that are set at each `break` out of them. Of the
+    loops only `while True` surely runs. An error that a `with` block
+    swallows is not seen."""
+    for n in body:
+        if isinstance(n, ast.Break):
+            breaks.append(known)
+        if isinstance(n, (ast.Return, ast.Raise, ast.Continue, ast.Break)):
+            return None
+        if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) in ("sys.exit", "exit", "quit"):
+            return None
+        ways = [known]
+        if isinstance(n, ast.If):
+            ways = [always_set(part, set(known), breaks) for part in (n.body, n.orelse)]
+        elif isinstance(n, ast.While) and isinstance(n.test, ast.Constant) and n.test.value:
+            ways = []
+            always_set(n.body, set(known), ways)
+        elif isinstance(n, (ast.For, ast.AsyncFor, ast.While)):
+            always_set(n.orelse, set(known), breaks)
+        elif isinstance(n, ast.Match):
+            ways += [always_set(case.body, set(known), breaks) for case in n.cases]
+        elif isinstance(n, (ast.Try, ast.TryStar)):
+            ways = [always_set(part, set(known), breaks) for part in ([*n.body, *n.orelse], *(h.body for h in n.handlers))]
+        elif isinstance(n, (ast.With, ast.AsyncWith)):
+            made = {name for each in n.items for name, stored in names_in_order(each) if stored}
+            ways = [always_set(n.body, known | made, breaks)]
+        else:
+            known |= {name for name, stored in names_in_order(n) if stored}
+            continue
+        ways = [way for way in ways if way is not None]
+        if not ways:
+            return None
+        known = set.intersection(*ways)
+        if isinstance(n, (ast.Try, ast.TryStar)):
+            known = always_set(n.finalbody, known, breaks)
+            if known is None:
+                return None
+    return known
 
 
 def run_at_definition(node):
@@ -2713,6 +2756,8 @@ class Scope:
         self.std = {}
         # local name -> (file, name) for project names; (file, None) for a module
         self.project = {}
+        # The files that `from x import *` takes every name of.
+        self.stars = []
         self.local_types = set()
 
     def lookup(self, local):
@@ -3077,6 +3122,8 @@ class Extractor:
                 for alias in node.names:
                     if alias.name == "*":
                         program.mark_unsupported(rel, node, "star import")
+                        if target:
+                            scope.stars.append(target)
                         continue
                     local = alias.asname or alias.name
                     sub = program.resolve_module(f"{node.module}.{alias.name}" if node.module else alias.name, rel, node.level)
@@ -4830,12 +4877,30 @@ class Extractor:
 
     def analyze(self, scopes, modules):
         """Raise sites, mutation facts and calls of every unit."""
-        self.program.function_values = FunctionValues(self.program, scopes, modules)
-        self.program.function_values.analyze(scopes)
+        values = self.program.function_values = FunctionValues(self.program, scopes, modules)
+        values.analyze(scopes)
+        for _, unit in values.named:
+            if unit.node is None:
+                self.default_factories(scopes[unit.rel], unit)
         for rel, code in self.program.module_code.items():
             ModuleCode(self.program, scopes[rel], rel).run(code)
 
-    def mark_in_order(self):
+    def default_factories(self, scope, unit):
+        """The generated `__init__` of a dataclass calls the default
+        factories of its fields: when, and what they change."""
+        code = ModuleCode(self.program, scope, unit.rel)
+        code.know_module()
+        made = code.unit = Unit(unit.rel, unit.qualname, code.unit.node, {"params": []})
+        # An alias of the same name (`A = Optional[A]`) takes its place.
+        node = self.program.declared[unit.cls]
+        for stmt in node.body if isinstance(node, ast.ClassDef) else ():
+            value = stmt.value if isinstance(stmt, ast.AnnAssign) else None
+            for k in value.keywords if isinstance(value, ast.Call) else ():
+                if k.arg == "default_factory":
+                    code.visit(ast.copy_location(ast.Call(func=k.value, args=[], keywords=[]), k.value), [])
+        unit.timing, unit.later, unit.consts_mutated = made.timing, made.later, made.consts_mutated
+
+    def mark_in_order(self, scopes):
         """Issue #294: a value of a module that depends on when it is
         computed is computed once, at its place among the statements, as
         TypeScript's are (issue #155): it reads or writes outside the
@@ -4864,6 +4929,13 @@ class Extractor:
 
         for key, unit in units.items():
             wait(("function", key), unit.timing)
+        for (rel, name), item in program.classes.items():
+            # An object is made by the `__init__` of its class, that of the
+            # base (by `super()`, or for want of its own) and `__post_init__`.
+            made, base = ("function", (rel, f"{name}.__init__")), item["extends"]
+            waiting.setdefault(("function", (rel, f"{name}.__post_init__")), []).append(made)
+            if base and base.get("kind") == "named":
+                waiting.setdefault(("function", (base["file"], f"{base['name']}.__init__")), []).append(made)
         for key, unit in firsts.items():
             wait(("value", key), unit.timing)
             if self.can_raise(unit):
@@ -4878,6 +4950,7 @@ class Extractor:
         for key in firsts:
             if program.consts[key]["mutated"]:
                 found.extend(waiting.pop(("value", key), []))
+        found.extend(("value", key) for key in self.reach_states(firsts, scopes, states))
         done = set()
         while found:
             cause = found.pop()
@@ -4894,6 +4967,81 @@ class Extractor:
                 item["ty"] = self.type_in_order(unit) or item["ty"]
                 typed.append(unit)
         self.loosen_globals(typed)
+
+    def reach_states(self, firsts, scopes, states):
+        """The first values that may use a value that changes (`states`: the
+        attributes of classes that do, `Task.next_id += 1`), or make an
+        `io.StringIO`, also where `callee` does not tell what runs: an
+        inherited method, `cls()`, a property (review of PR #342). Made at
+        every read, `DOG = Dog.make()` took one more number of `IDS` each
+        time. A name of a module is followed to what it stands for, and
+        `x.take` to every `take` of the program, so this errs toward more. A
+        name that only a string holds (`getattr(self, "take")`) is not seen."""
+        program = self.program
+        # A place is (file, name) for a name of a module and a name alone for
+        # what is read from an object, or from a module as if it were one.
+        buffer = ("std", "io", "StringIO")
+        waiting = {}
+        found = [buffer]
+
+        def wait(rel, places, node):
+            nodes = list(ast.walk(node))
+            own = {n.arg for n in nodes if isinstance(n, ast.arg)} | {n.id for n in nodes if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+            for n in nodes:
+                causes = []
+                if isinstance(n, ast.Name):
+                    kind, module, name = scopes[rel].dotted(n)
+                    causes = [buffer] if (kind, module, name) == buffer else [(module if kind == "project" else rel, name)]
+                elif isinstance(n, ast.Attribute):
+                    read = None if isinstance(n.value, ast.Name) and n.value.id in own else scopes[rel].dotted(n)
+                    if read is None:
+                        causes = [n.attr]
+                    elif read[0] == "project" or read == buffer:
+                        causes = [read if read == buffer else read[1:]]
+                elif isinstance(n, ast.ImportFrom):
+                    # Inside a function, where the names are its own.
+                    causes = [alias.name for alias in n.names]
+                    found.extend(place for place in places if n.module == "io" and "StringIO" in causes)
+                for cause in causes:
+                    waiting.setdefault(cause, []).extend(places)
+
+        for (rel, qualname), unit in program.units.items():
+            head, *rest = qualname.split(".")
+            # Python calls `__init__` and the like of a class that is named.
+            places = [rest[0]] if rest and not rest[0].startswith("__") else [(rel, head), head]
+            if unit.node is not None:
+                wait(rel, places, unit.node)
+            if not states.isdisjoint(unit.timing.attrs | unit.later.attrs) or any(
+                program.consts.get(key, {}).get("mutated") for key in unit.timing.reads | unit.later.reads | unit.consts_mutated
+            ):
+                found.extend(places)
+        for rel, tree in program.trees.items():
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    for part in [*node.bases, *(stmt.value for stmt in node.body if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value)]:
+                        wait(rel, [(rel, node.name), node.name], part)
+            # `from .animal import Dog` in the `__init__.py` of a package.
+            for name, target in scopes[rel].project.items():
+                waiting.setdefault(target, []).extend([(rel, name), name])
+        for (rel, name), unit in firsts.items():
+            wait(rel, [(rel, name), name], unit.node.value)
+        # `from zoo import *`: what is said of a name of `zoo.py` is said of
+        # that name here, and a value that changes there does so here
+        # (`lookup` finds neither).
+        stars = {}
+        for rel, scope in scopes.items():
+            for source in scope.stars:
+                stars.setdefault(source, []).append(rel)
+        found.extend((rel, name) for (source, name), item in program.consts.items() if item["mutated"] for rel in stars.get(source, []))
+        done = set()
+        while found:
+            cause = found.pop()
+            if cause not in done:
+                done.add(cause)
+                found.extend(waiting.pop(cause, []))
+                if isinstance(cause, tuple):
+                    found.extend((rel, cause[1]) for rel in stars.get(cause[0], []))
+        return [key for key in firsts if key in done]
 
     def keep_together(self, modules):
         """The statements between two values that are computed at their
@@ -5027,12 +5175,17 @@ class Extractor:
                 elif name in inside and name not in own:
                     if item is not None:
                         left.setdefault(at, name)
-                    while item is None and between and between[-1] > inside[name]:
+                    while between and between[-1] > inside[name]:
                         place = between.pop()
                         left[place] = name
                         inside[code[place][1]["name"]] = place
             if item is None:
-                inside.update((name, at) for name in own - imported if (rel, name) not in consts)
+                own = {name for name in own - imported if (rel, name) not in consts}
+                # After `if ..: n = 5`, `n` may be what an earlier statement
+                # set, which must stay in the same function then.
+                again = own & inside.keys()
+                always = always_set([node], set(), []) if again else set()
+                inside.update((name, at) for name in own if name not in again or always is None or name in always)
             elif at in left:
                 inside[item["name"]] = at
             elif item.get("in_order"):
@@ -5748,6 +5901,9 @@ class Analyzer:
         timing = self.timing
         func = node.func
         found = self.scope.dotted(func)
+        if found and found[0] == "project" and found[1:] in self.program.classes:
+            # `module.Class()`, or a class without an `__init__` of its own.
+            timing.calls.add((found[1], f"{found[2]}.__init__"))
         if found and found[0] == "std":
             module, name = found[1:]
             if module in UNTIMED_VALUES:
@@ -6178,7 +6334,8 @@ class Analyzer:
         if isinstance(func, ast.Attribute):
             if func.attr in MUTATING_METHODS:
                 self.changed(self.value(func.value))
-        if self.program.changes_argument(self.scope, node):
+        if self.program.changes_argument(self.scope, node) or (
+                isinstance(func, ast.Name) and func.id == "next" and node.args and self.program.builtin_at(self.scope.rel, func, "next")):
             self.changed(self.value(node.args[0]))
         if isinstance(func, ast.Attribute):
             found = self.scope.dotted(func)
@@ -6254,14 +6411,17 @@ class ModuleCode(Analyzer):
         """`stored` finds these: a name imported from another module is
         bound in this one only."""
 
-    def run(self, code):
-        rel = self.unit.rel
-        # What `FunctionValues` knows of the names of the whole module: a
-        # statement has only its own.
+    def know_module(self):
+        """Takes what `FunctionValues` knows of the names of the whole
+        module: a statement has only its own."""
         values = self.program.function_values
-        whole = values.modules_read[rel]
+        whole = values.modules_read[self.unit.rel]
         self.names = values.names(whole)
         self.bindings, self.local_hints, self.globals = whole.bindings, whole.local_hints, whole.globals
+
+    def run(self, code):
+        rel = self.unit.rel
+        self.know_module()
         for node, item in code:
             self.unit = Unit(rel, item["name"] if item is not None else "", node, {"params": []})
             self.program.module_units.append(self.unit)
@@ -9581,6 +9741,9 @@ class OutsideUses:
                     self.use(rel, n, what)
             elif isinstance(n, (*FUNCTIONS, ast.ClassDef)):
                 self.own_decorators(rel, n)
+            stream = self.stream_set(rel, n)
+            if stream is not None:
+                self.add(rel, n, "construct", f"sys.{stream} = ..")
         for rel, n, what in self.system.missing:
             if id(n) in self.reach.ids:
                 self.add_std(rel, n, what)
@@ -9588,6 +9751,20 @@ class OutsideUses:
             if rel in self.reach.loaded:
                 self.class_constructs(rel, node)
         return [{"file": f, "line": line, "kind": kind, "name": name} for f, line, kind, name in sorted(self.found)]
+
+    def stream_set(self, rel, n):
+        """`stdout` for a node that puts another value in `sys.stdout`
+        (review of PR #332): what `print` writes goes there, and the
+        runtime's goes to the real one."""
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
+            of, name = n.value, n.attr
+        elif attribute_set_of(n) is not None and len(n.args) == 3:
+            of, name = n.args[0], literal_of(n.args[1])
+        else:
+            return None
+        if name not in ("stdin", "stdout", "stderr") or isinstance(of, ast.Name) and self.program.bound_here_at(rel, of, of.id):
+            return None
+        return name if self.scopes[rel].dotted(of) == ("std", "sys", None) else None
 
     def add(self, rel, node, kind, name):
         # The text of a decorator is as long as the source makes it.
@@ -9831,7 +10008,7 @@ def main(argv):
         apply_observations(program, Observed(program, data), scopes, modules)
         if extractor.settle_in_place(type_aliases(modules)):
             extractor.fixpoints()
-    extractor.mark_in_order()
+    extractor.mark_in_order(scopes)
     extractor.keep_together(modules)
     extractor.mark_names_inside(modules, scopes)
     inputs = program.builtin_lines("input")
