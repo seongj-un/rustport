@@ -46,6 +46,7 @@ public class JvmExpected {
             formats();
             strings();
             hashes();
+            randoms();
         }
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
         stdout.print(out);
@@ -1212,6 +1213,95 @@ public class JvmExpected {
         b.append(m);
         b.append(result(() -> { for (int k : m.keySet()) m.remove(k); return "done"; }));
         return b.append(m).toString();
+    }
+
+    // --------------------------------------------------------- Random
+
+    static final String[] RANDOM_OPS = {"nextInt()", "nextInt(b)", "nextInt(a, b)", "nextLong()", "nextLong(b)", "nextLong(a, b)", "nextDouble()",
+        "nextDouble(b)", "nextDouble(a, b)", "nextFloat()", "nextBoolean()", "nextGaussian()"};
+
+    static Object random(Random r, String op, long a, long b) {
+        return switch (op) {
+            case "nextInt()" -> r.nextInt();
+            case "nextInt(b)" -> r.nextInt((int) b);
+            case "nextInt(a, b)" -> r.nextInt((int) a, (int) b);
+            case "nextLong()" -> r.nextLong();
+            case "nextLong(b)" -> r.nextLong(b);
+            case "nextLong(a, b)" -> r.nextLong(a, b);
+            case "nextDouble()" -> r.nextDouble();
+            case "nextDouble(b)" -> r.nextDouble(b / 8.0);
+            case "nextDouble(a, b)" -> r.nextDouble(a / 8.0, b / 8.0);
+            case "nextFloat()" -> r.nextFloat();
+            case "nextBoolean()" -> r.nextBoolean();
+            case "nextGaussian()" -> r.nextGaussian();
+            default -> throw new AssertionError(op);
+        };
+    }
+
+    static void randoms() {
+        table("RANDOM_ROWS");
+        long[][] bounds = {{0, 10}, {-5, 5}, {0, 16}, {3, 1 << 30}, {1, (1 << 30) + 1}, {-2, Integer.MAX_VALUE}, {Integer.MIN_VALUE, Integer.MAX_VALUE},
+            {-2000000000, 2000000000}, {Long.MIN_VALUE, Long.MAX_VALUE}, {-1L << 40, 1L << 40}, {0, 3L << 60}, {0, 1}, {3, 3}, {5, -1}, {0, 0}};
+        for (long s : new long[] {0, 42, -1, 1L << 48, Long.MAX_VALUE}) {
+            for (String op : RANDOM_OPS) {
+                boolean bounded = op.contains("b)");
+                for (long[] ab : bounded ? bounds : new long[][] {{0, 0}}) {
+                    if (s != 42 && s != 0 && ab != bounds[0] && bounded) continue;
+                    if (!op.contains("Long") && ab[1] != (int) ab[1]) continue;
+                    row(op, () -> {
+                        Random r = new Random(s);
+                        StringJoiner j = new StringJoiner(" ");
+                        for (int i = 0; i < 5; i++) j.add("" + random(r, op, ab[0], ab[1]));
+                        return j;
+                    }, s, ab[0], ab[1]);
+                }
+            }
+            for (int n : new int[] {0, 1, 2, 10, 60}) row("shuffle", () -> shuffled(new Random(s), n), s, n);
+        }
+        for (double x : new double[] {0.0, -0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 1.0, 2.0, 0.5, 10.0, Math.E,
+            Math.nextUp(1.0), Math.nextDown(1.0), 1.0 + 0x1.0p-21, 1.4142135623730951, 0.7071067811865476, Double.MIN_VALUE, Double.MIN_NORMAL,
+            Double.MAX_VALUE, 1e-310, 0.1, 1e300, 1e-5}) {
+            row("StrictMath.log", () -> Double.toString(StrictMath.log(x)), x);
+        }
+        // Half of a pair of gaussians is kept, and `setSeed` drops it.
+        row("setSeed", () -> {
+            Random r = new Random(1);
+            String t = r.nextGaussian() + " " + r.nextInt() + " " + r.nextGaussian() + " " + r.nextInt() + " " + r.nextGaussian();
+            r.setSeed(1);
+            return t + " " + r.nextGaussian();
+        });
+        end();
+
+        line("");
+        line("/// The seed, how many generators, the digest of what each gives, and that");
+        line("/// of `StrictMath.log`, under `nextGaussian`.");
+        Rng g = new Rng(seed);
+        Digest d = new Digest();
+        int runs = 400 * times;
+        for (int i = 0; i < runs; i++) {
+            Random r = new Random(g.next());
+            for (int k = 0; k < 40; k++) {
+                String op = g.pick(RANDOM_OPS);
+                long x = g.next() >> g.below(64), y = g.next() >> g.below(64);
+                if (!op.contains("Long")) { x = (int) x; y = (int) y; }
+                long a = Math.min(x, y), b = Math.max(x, y);
+                d.add(result(() -> random(r, op, a, b)));
+            }
+            d.add(shuffled(r, g.below(20)));
+        }
+        Digest logs = new Digest();
+        for (int i = 0; i < 20 * runs; i++) {
+            double x = (g.next() >>> 11) * 0x1.0p-53 * Math.scalb(1.0, -g.below(3) * g.below(60));
+            logs.add(Double.toString(x == 0 ? 0 : StrictMath.log(x)));
+        }
+        line("pub const RANDOM_SWEEP: (u64, usize, u64, u64) = (" + seed + ", " + runs + ", " + d + ", " + logs + ");");
+    }
+
+    static String shuffled(Random r, int n) {
+        List<Integer> l = new ArrayList<>();
+        for (int i = 0; i < n; i++) l.add(i);
+        Collections.shuffle(l, r);
+        return l.toString();
     }
 
     // --------------------------------------------------------- tables

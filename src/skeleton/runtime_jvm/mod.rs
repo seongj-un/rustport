@@ -28,6 +28,7 @@
 
 pub mod byte;
 pub mod character;
+pub mod collections;
 mod decimal;
 pub mod double;
 pub mod float;
@@ -37,9 +38,11 @@ pub mod integer;
 pub mod long;
 pub mod math;
 mod radix;
+mod random;
 mod raw_hash_map;
 mod raw_linked_hash_map;
 pub mod short;
+pub mod strict_math;
 mod string;
 mod string_builder;
 mod tables;
@@ -50,6 +53,8 @@ mod value;
 pub use hash::Key;
 #[allow(unused_imports)]
 pub use math::{Int, Num};
+#[allow(unused_imports)]
+pub use random::Random;
 #[allow(unused_imports)]
 pub use raw_hash_map::{Cursor, Entry, RawHashMap, Walk};
 #[allow(unused_imports)]

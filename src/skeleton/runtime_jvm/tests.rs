@@ -1307,3 +1307,110 @@ fn an_order_that_changes_from_run_to_run_stops() {
     m.put(Unordered(2, 2), 2);
     assert!(!stops(&m));
 }
+
+// -------------------------------------------------------------- Random
+
+use jvm::Random;
+
+fn random(r: &mut Random, op: &str, a: i64, b: i64) -> Result<String, Throwable> {
+    let (x, y) = (a as f64 / 8.0, b as f64 / 8.0);
+    Ok(match op {
+        "nextInt()" => jvm::string_of(&r.next_int()),
+        "nextInt(b)" => jvm::string_of(&r.next_int_below(b as i32)?),
+        "nextInt(a, b)" => jvm::string_of(&r.next_int_in(a as i32, b as i32)?),
+        "nextLong()" => jvm::string_of(&r.next_long()),
+        "nextLong(b)" => jvm::string_of(&r.next_long_below(b)?),
+        "nextLong(a, b)" => jvm::string_of(&r.next_long_in(a, b)?),
+        "nextDouble()" => jvm::string_of(&r.next_double()),
+        "nextDouble(b)" => jvm::string_of(&r.next_double_below(y)?),
+        "nextDouble(a, b)" => jvm::string_of(&r.next_double_in(x, y)?),
+        "nextFloat()" => jvm::string_of(&r.next_float()),
+        "nextBoolean()" => jvm::string_of(&r.next_boolean()),
+        "nextGaussian()" => jvm::string_of(&r.next_gaussian()),
+        other => panic!("{other}"),
+    }
+    .to_string())
+}
+
+fn shuffled(r: &mut Random, n: i32) -> String {
+    let mut list: Vec<i32> = (0..n).collect();
+    jvm::collections::shuffle(&mut list, r);
+    format!("{list:?}")
+}
+
+const RANDOM_OPS: [&str; 12] = [
+    "nextInt()",
+    "nextInt(b)",
+    "nextInt(a, b)",
+    "nextLong()",
+    "nextLong(b)",
+    "nextLong(a, b)",
+    "nextDouble()",
+    "nextDouble(b)",
+    "nextDouble(a, b)",
+    "nextFloat()",
+    "nextBoolean()",
+    "nextGaussian()",
+];
+
+#[test]
+fn random_matches_the_jdk() {
+    let mut fails = Fails::default();
+    for (op, args, want) in RANDOM_ROWS {
+        let got = match *args {
+            [L(seed), L(a), L(b)] => {
+                let mut r = Random::new(*seed);
+                let five: Result<Vec<String>, Throwable> =
+                    (0..5).map(|_| random(&mut r, op, *a, *b)).collect();
+                res(five.map(|five| five.join(" ")))
+            }
+            [D(x)] => ok(jvm::double::to_string(jvm::strict_math::log(
+                f64::from_bits(*x),
+            ))),
+            [L(seed), I(n)] => ok(shuffled(&mut Random::new(*seed), *n)),
+            _ => {
+                let mut r = Random::new(1);
+                let mut texts = Vec::new();
+                for op in [11, 0, 11, 0, 11] {
+                    texts.push(random(&mut r, RANDOM_OPS[op], 0, 0).unwrap());
+                }
+                r.set_seed(1);
+                texts.push(random(&mut r, RANDOM_OPS[11], 0, 0).unwrap());
+                ok(texts.join(" "))
+            }
+        };
+        fails.check((op, args), &got, want);
+    }
+    fails.report();
+    let (seed, runs, want, logs) = RANDOM_SWEEP;
+    let (mut g, mut d) = (Rng(seed), Digest::new());
+    for _ in 0..runs {
+        let mut r = Random::new(g.next() as i64);
+        for _ in 0..40 {
+            let op = RANDOM_OPS[g.below(12) as usize];
+            let mut number = || {
+                let bits = g.next() as i64;
+                bits >> g.below(64)
+            };
+            let (mut x, mut y) = (number(), number());
+            if !op.contains("Long") {
+                (x, y) = (i64::from(x as i32), i64::from(y as i32));
+            }
+            d.add(&res(random(&mut r, op, x.min(y), x.max(y))));
+        }
+        d.add(&shuffled(&mut r, g.below(20) as i32));
+    }
+    assert_eq!(d.0, want);
+    let mut d = Digest::new();
+    for _ in 0..20 * runs {
+        let x = (g.next() >> 11) as f64 * 0.5f64.powi(53);
+        let x = x * 0.5f64.powi((g.below(3) * g.below(60)) as i32);
+        let log = if x == 0.0 {
+            0.0
+        } else {
+            jvm::strict_math::log(x)
+        };
+        d.add(&rs(&jvm::double::to_string(log)));
+    }
+    assert_eq!(d.0, logs);
+}
