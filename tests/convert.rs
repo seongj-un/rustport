@@ -2909,7 +2909,8 @@ fn constants_the_program_changes_stop_before_any_model_call() {
 /// variable. Each with one thing more that the rules cannot see through
 /// stops as before: a subclass, a group in a repeat, a copy of the
 /// variable in another module. So does a value that a function reads and
-/// that stands between a name set inside a loop and its use (issue #294).
+/// that stands between a name set inside a loop and its use (issue #294),
+/// and such a name that a function reads (issue #315).
 #[test]
 fn counters_and_compiled_patterns_reach_the_model() {
     let _serial = serial();
@@ -2920,6 +2921,7 @@ fn counters_and_compiled_patterns_reach_the_model() {
     let repeat = line.replace("(.*)$", "(?:(\\w)-)*$");
     let asks = "for n in range(3):\n    last = n\n\nname = input()\n\n\ndef show() -> None:\n    print(name)\n\n\nshow()\n";
     let between = format!("{asks}print(last)\n");
+    let inside = asks.replace("print(name)", "print(name, last)");
     for (what, files, stopped) in [
         ("a class attribute", vec![("main.py", account)], None),
         (
@@ -2956,6 +2958,11 @@ fn counters_and_compiled_patterns_reach_the_model() {
         (
             "between a name and its use",
             vec![("main.py", &*between)],
+            Some("names_inside_statements"),
+        ),
+        (
+            "a name that a function reads",
+            vec![("main.py", &*inside)],
             Some("names_inside_statements"),
         ),
     ] {
