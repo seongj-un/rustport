@@ -9,6 +9,11 @@ use super::source::{self, Kind, Token};
 
 pub(super) type Id = usize;
 
+/// The longest line of types above one. Each type is written with all below
+/// it and made into all above it, so that the text grows with the cube of the
+/// line: 0.5 MB for these, 139 MB for 200.
+pub(super) const MOST_ABOVE: usize = 25;
+
 /// What a type of the program becomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Form {
@@ -159,6 +164,8 @@ pub(super) struct Decls<'p> {
     by_name: BTreeMap<(&'p str, &'p str), Id>,
     /// Why a type cannot be converted, for the ones that cannot.
     pub refused: Vec<(Id, String)>,
+    /// The first type with more than [`MOST_ABOVE`] in a line above it.
+    pub too_long: Option<Id>,
 }
 
 impl<'p> std::ops::Index<Id> for Decls<'p> {
@@ -175,6 +182,7 @@ impl<'p> Decls<'p> {
             all: Vec::new(),
             by_name: BTreeMap::new(),
             refused: Vec::new(),
+            too_long: None,
         };
         for module in &program.modules {
             for item in &module.items {
@@ -196,6 +204,14 @@ impl<'p> Decls<'p> {
             }
         }
         decls.link();
+        decls.too_long = decls.below_more_than(MOST_ABOVE);
+        if decls.too_long.is_some() {
+            // The conversion stops: nobody is to follow the line.
+            for decl in &mut decls.all {
+                decl.supers.clear();
+                decl.subs.clear();
+            }
+        }
         decls.methods();
         decls.forms(program);
         decls
@@ -242,6 +258,16 @@ impl<'p> Decls<'p> {
     /// Every type below `id`, each once.
     pub fn below(&self, id: Id) -> Vec<Id> {
         self.reach(id, |decl| decl.subs.clone())
+    }
+
+    /// The first type with a line of more than `most` others above it.
+    fn below_more_than(&self, most: usize) -> Option<Id> {
+        let mut layer: BTreeSet<Id> = self.ids().collect();
+        for _ in 0..=most {
+            let below = layer.iter().flat_map(|id| &self.all[*id].subs);
+            layer = below.copied().collect();
+        }
+        layer.first().copied()
     }
 
     fn reach(&self, id: Id, next: impl Fn(&Decl) -> Vec<Id>) -> Vec<Id> {

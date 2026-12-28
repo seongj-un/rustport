@@ -31,7 +31,7 @@ use crate::text::escape_controls;
 use super::{
     JsonReads, RustModule, Skeleton, Slot, SlotKind, mode_caps, module_order, names, one_line_each,
 };
-use decls::{Decls, Form, Id};
+use decls::{Decls, Form, Id, MOST_ABOVE};
 use naming::Names;
 use types::Types;
 
@@ -239,6 +239,13 @@ impl<'p> Gen<'p> {
     fn types(&mut self) {
         for (id, reason) in std::mem::take(&mut self.decls.refused) {
             self.stop(id, self.decls[id].line(), reason);
+        }
+        if let Some(id) = self.decls.too_long {
+            let reason = format!(
+                "the type {}, which has more than {MOST_ABOVE} types of the program above it",
+                self.decls[id].name
+            );
+            return self.stop(id, self.decls[id].line(), reason);
         }
         for id in self.decls.ids() {
             if matches!(self.decls[id].form, Form::Body(_)) {

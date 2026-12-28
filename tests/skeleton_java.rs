@@ -2832,6 +2832,29 @@ fn what_cannot_be_written_stops_with_its_place() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Every type with others below it is an enum of all of them, and each is
+/// made into those above it: in a line of `n` classes that is `n * n * n`
+/// lines (200 of them, 5 KB of Java, took 139 MB).
+#[test]
+fn a_long_line_of_classes_stops() {
+    let line = |above: usize| {
+        let below: String = (1..=above)
+            .map(|i| format!("    static class C{i} extends C{} {{}}\n", i - 1))
+            .collect();
+        Made::from(&format!(
+            "public class Main {{\n    static class C0 {{}}\n{below}    public static void main(String[] args) {{ new C{above}(); }}\n}}\n"
+        ))
+    };
+    assert_eq!(line(25).stops(), [] as [&str; 0]);
+    let made = line(200);
+    assert_eq!(
+        made.stops(),
+        ["Main.java:28: the type Main.C26, which has more than 25 types of the program above it"]
+    );
+    let written = made.file("main_java").len();
+    assert!(written < 10_000, "{written} bytes");
+}
+
 /// The sample goes through the rules as a whole, and compiles. The runtime
 /// does not have all it needs yet: this list gets shorter as it grows.
 #[test]
