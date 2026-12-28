@@ -76,6 +76,12 @@ pub struct Program {
     /// file and place. Their calls are in no `regex_helper_calls`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_patterns: Vec<RegexPattern>,
+    /// Python: the uses of `os.path`, `os.getcwd` and `time.sleep` that
+    /// `py::ospath` and `py::time` serve (issue #256), sorted by file and
+    /// line. The prompt of the code that holds such a line names the
+    /// function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_calls: Vec<SystemCall>,
     /// Python: the calls of the built-in `sum` whose items are not known
     /// to be all ints. CPython adds floats there with a correction, which
     /// only `py::sum` does (issue #188).
@@ -92,6 +98,18 @@ pub struct Program {
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+}
+
+/// Python: one use of a standard function the runtime has in a module of
+/// its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemCall {
+    pub file: String,
+    pub line: u32,
+    /// Its name with the module, `os.path.join`, by whatever name the
+    /// program imports it.
+    pub call: String,
 }
 
 /// A value of unknown type that gets a declared type ([`Program::json_reads`]).
@@ -152,6 +170,10 @@ pub struct CopyChange {
     pub values: Vec<ConstRef>,
     /// It is a part of the object that `from` was called on.
     pub of_object: bool,
+    /// `from` was called through an interface that is a trait in Rust
+    /// ([`Interface::objects`]), which shows no field of the object.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_interface: bool,
 }
 
 /// A constant of a module, by the name of its item (`Config.instance`).
@@ -356,8 +378,9 @@ pub struct Interface {
     /// Every property, inherited ones included, in declaration order.
     pub fields: Vec<Field>,
     pub snippet: Snippet,
-    /// Go: the methods an interface asks for (a Go interface has no
-    /// fields).
+    /// The methods an interface asks for. Go: all it has. TypeScript: those
+    /// of an interface with `objects`; in any other one a method is a field
+    /// that holds a function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
     /// Go: a package variable may hold values of the interface (`var
@@ -365,6 +388,38 @@ pub struct Interface {
     /// Rust (issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    /// TypeScript: the program uses objects of its classes as this
+    /// interface (issue #157).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<ClassObjects>,
+}
+
+/// The objects behind an [`Interface`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassObjects {
+    /// The classes, `implements` or not: an object of each goes where the
+    /// interface is expected.
+    pub classes: Vec<ClassRef>,
+    /// The properties the program may change through the interface.
+    pub changed: Vec<String>,
+    /// Where an object that may have other names goes to a function that
+    /// runs other code of the program and only borrows it, since another
+    /// call has no more than a borrow to give (`main.ts:12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lent: Option<String>,
+    /// Why no trait can stand for the interface, and where (`an object used
+    /// again after it is handed over, main.ts:12`). `methods` is empty then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// A class of the program.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassRef {
+    pub name: String,
+    pub file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -618,6 +673,12 @@ pub struct Param {
     /// The function changes what the parameter refers to (assigns to its
     /// properties or calls a changing method on it).
     pub mutated: bool,
+    /// TypeScript, for the type of an interface with `objects`: the function
+    /// takes an `Rc` of the object and does not borrow it, because it keeps
+    /// the object (in a field or a container, as its result, in a closure)
+    /// or runs other code of the program, which may use the same one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// Python: the types seen for this parameter while running the cases
     /// (type names only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -957,6 +1018,13 @@ pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
 /// (issue #182).
 pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and set later";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a Python
+/// module value that would cut the statements between a name one of them
+/// sets inside and its use, and that other code reads (issue #294): the
+/// name is a local of the Rust function of the statements. `convert` stops
+/// before any model call.
+pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set inside a statement";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
@@ -974,12 +1042,26 @@ pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the
 /// it; elsewhere it is a note.
 pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
+/// name that the program only declares and the entry point reads (`name
+/// declared without a value (VERSION)`, issue #265): `declare const`, `let`,
+/// `function` or `class`, or a global of a `.d.ts` file. What runs the
+/// program gives its value, so `convert` stops before any model call. In
+/// code nothing reaches, the frontend writes a note instead.
+pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
+
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
 /// outside the v1 runtime (time)`, issue #28): `convert` stops before any
 /// model call, as for files, instead of leaving the model to invent it. A
 /// project function of the same name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
+
+/// The `construct` of an [`Unsupported`] entry for the first declaration of
+/// a file a C program includes and the frontend does not read (`edit.inc`,
+/// issue #195): the program would lose it without a word, so `convert`
+/// stops before anything is written.
+pub const DECLARATION_NOT_READ: &str = "declaration in an included file that is not read";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1100,6 +1182,16 @@ impl Program {
                         missing.push(format!("{file}의 {name}"));
                     }
                 });
+                if let Item::Interface(i) = item {
+                    for class in i.objects.iter().flat_map(|o| &o.classes) {
+                        if !matches!(
+                            declared.get(&(class.file.as_str(), class.name.as_str())),
+                            Some((_, Item::Class(_)))
+                        ) {
+                            missing.push(format!("{}의 클래스 {}", class.file, class.name));
+                        }
+                    }
+                }
             }
         }
         if let Some(first) = missing.first() {

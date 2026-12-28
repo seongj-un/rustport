@@ -891,6 +891,34 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // Issue #256: a program that looks for its file and waits. Only the
+    // functions that may raise give a `Result`: `getsize`, and `sleep` with
+    // a number that may be negative.
+    let out = dir.path().join("py-todo/src");
+    for (file, expected) in [
+        (
+            "store.rs",
+            &[
+                "pub fn load(path: &str) -> Result<Vec<IndexMap<String, String>>, Exception> {",
+                "pub fn backup_name(path: &str) -> String {",
+                "pub fn size(path: &str) -> Result<i64, Exception> {",
+            ][..],
+        ),
+        (
+            "main_py.rs",
+            &[
+                "pub fn wait(ticks: i64) {",
+                "pub fn pause(seconds: f64) -> Result<(), Exception> {",
+            ],
+        ),
+        ("py/ospath.rs", &["pub fn exists(path: &str) -> bool {"]),
+        ("py/time.rs", &["pub fn sleep("]),
+    ] {
+        let code = fs::read_to_string(out.join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // Dictionaries by an index signature or a named `Record`, and types
     // declared in functions (issues #148, #149).
     let out = dir.path().join("index-types/src");
@@ -1068,6 +1096,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
     }
+    // Values from `process` and `node:fs` have types (issue #159).
+    let code = fs::read_to_string(dir.path().join("node-values/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub fn args() -> Vec<String> {",
+        "pub fn command() -> Option<String> {",
+        "pub fn init_values_of_path_others() -> (String, Vec<String>) {",
+        "pub fn init_value_of_lines() -> Vec<String> {",
+        "pub fn init_value_of_there() -> bool {",
+        "pub fn log(line: &str) -> Result<(), Exception> {",
+        "pub fn say(line: &str) -> bool {",
+        "pub fn option(at: f64) -> Option<String> {",
+        "pub fn fail(message: &str) {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Getters, setters, static fields, methods that return `this` and the
     // names of error classes (issue #156).
     let out = dir.path().join("class-members/src");
@@ -1113,6 +1156,49 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "        Plain {\n            name: \"Error\".to_string(),\n",
     ] {
         assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
+    // An interface that stands for objects of classes is a trait, and a
+    // parameter property a field (issue #157).
+    let out = dir.path().join("class-interfaces/src");
+    let sink = fs::read_to_string(out.join("sink.rs")).unwrap();
+    for expect in [
+        "pub trait Sink {\n    fn name(&self) -> String;\n    fn lines(&self) -> &Vec<String>;\n    fn lines_mut(&mut self) -> &mut Vec<String>;\n    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception>;\n    fn flush(&mut self) -> f64;\n}",
+        "impl Sink for Memory {\n    fn name(&self) -> String {\n        self.name.clone()\n    }",
+        "    fn lines_mut(&mut self) -> &mut Vec<String> {\n        &mut self.lines\n    }",
+        "    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception> {\n        Memory::write(self, line);\n        Ok(())\n    }",
+        "impl Sink for Strict {\n    fn name(&self) -> String {\n        Strict::name(self)\n    }",
+        "        Strict::write(self, line, level)\n",
+        "    pub fn write(&mut self, line: &str) {",
+        "pub struct Memory {\n    pub name: String,\n    pub lines: Vec<String>,\n}",
+    ] {
+        assert!(sink.contains(expect), "{expect}\n{sink}");
+    }
+    let logger = fs::read_to_string(out.join("logger.rs")).unwrap();
+    for expect in [
+        "    pub sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>,\n    pub prefix: String,\n    pub count: f64,",
+        "pub fn new(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, prefix: &str) -> Self {",
+        "pub fn log(&mut self, text: &str) -> Result<(), Exception> {",
+        "pub fn both(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, logger: &mut Logger) -> Result<f64, Exception> {",
+        "pub fn report(sink: &dyn crate::sink::Sink) -> String {",
+        "pub fn fill(sink: &mut dyn crate::sink::Sink, n: f64) -> Result<(), Exception> {",
+    ] {
+        assert!(logger.contains(expect), "{expect}\n{logger}");
+    }
+    let shapes = fs::read_to_string(out.join("shapes.rs")).unwrap();
+    for expect in [
+        "    fn kind(&self) -> String;\n    fn corners(&self) -> &Vec<f64>;\n    fn area(&self) -> f64;\n    fn name(&self) -> String;\n}",
+        "pub fn shapes() -> Vec<Rc<dyn Shape>> {\n    SHAPES_CELL.with(",
+        "pub fn largest(all: &[Rc<dyn Shape>]) -> Option<Rc<dyn Shape>> {",
+    ] {
+        assert!(shapes.contains(expect), "{expect}\n{shapes}");
+    }
+    let props = fs::read_to_string(out.join("props.rs")).unwrap();
+    for expect in [
+        "    pub id: f64,\n    pub label: String,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub note: Option<String>,\n    pub tags: Vec<String>,\n    pub count: f64,\n    pub twice: f64,\n}",
+        "pub struct Failure {\n    pub name: String,\n    pub message: String,\n    pub code: f64,\n}",
+        "pub struct Refused {\n    pub name: String,\n    pub message: String,\n    pub retry: bool,\n}",
+    ] {
+        assert!(props.contains(expect), "{expect}\n{props}");
     }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
@@ -2312,6 +2398,14 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
     )
     .unwrap();
+    // Issue #265: a name without a value in the source.
+    let declared = dir.path().join("declared");
+    fs::create_dir_all(declared.join("src")).unwrap();
+    fs::write(
+        declared.join("src/main.ts"),
+        "declare const VERSION: string;\nexport function banner(): string {\n  return `v${VERSION}`;\n}\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconsole.log(banner());\n",
+    )
+    .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
@@ -2323,6 +2417,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
             ],
+        ),
+        (
+            &declared,
+            "ts",
+            "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다",
+            "declared_without_value",
+            vec!["main.ts:3: name declared without a value (VERSION)"],
         ),
         (
             &ts,
@@ -2584,7 +2685,8 @@ fn constants_the_program_changes_stop_before_any_model_call() {
 /// attribute, a compiled pattern with a `$`, a counter in a module
 /// variable. Each with one thing more that the rules cannot see through
 /// stops as before: a subclass, a group in a repeat, a copy of the
-/// variable in another module.
+/// variable in another module. So does a value that a function reads and
+/// that stands between a name set inside a loop and its use (issue #294).
 #[test]
 fn counters_and_compiled_patterns_reach_the_model() {
     let _serial = serial();
@@ -2593,6 +2695,8 @@ fn counters_and_compiled_patterns_reach_the_model() {
     let state = "total = 0\n\n\ndef add(n: int) -> int:\n    global total\n    total += n\n    return total\n";
     let child = format!("{account}\n\nclass Child(Account):\n    pass\n");
     let repeat = line.replace("(.*)$", "(?:(\\w)-)*$");
+    let asks = "for n in range(3):\n    last = n\n\nname = input()\n\n\ndef show() -> None:\n    print(name)\n\n\nshow()\n";
+    let between = format!("{asks}print(last)\n");
     for (what, files, stopped) in [
         ("a class attribute", vec![("main.py", account)], None),
         (
@@ -2625,6 +2729,12 @@ fn counters_and_compiled_patterns_reach_the_model() {
             ],
             Some("constants_changed"),
         ),
+        ("a value that is asked", vec![("main.py", asks)], None),
+        (
+            "between a name and its use",
+            vec![("main.py", &*between)],
+            Some("names_inside_statements"),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let replay = dir.path().join("empty-replay");
@@ -2640,7 +2750,11 @@ fn counters_and_compiled_patterns_reach_the_model() {
             stopped.is_none(),
             "{what}: {stdout}"
         );
-        for key in ["constants_changed", "regex_outside_v1"] {
+        for key in [
+            "constants_changed",
+            "regex_outside_v1",
+            "names_inside_statements",
+        ] {
             assert_eq!(
                 report.get(key).map(|found| found.as_array().unwrap().len()),
                 (stopped == Some(key)).then_some(1),
@@ -3068,6 +3182,142 @@ fn python_conversion_input_and_prompts_leave_out_the_reference_crate() {
         assert!(!prompt.contains(MARKER), "{}", module.name);
         assert!(!prompt.contains("reference-rust"), "{}", module.name);
         assert!(!prompt.contains("TypeScript"), "{}", module.name);
+    }
+}
+
+/// The stdout and the report of `convert --replay <replay>` on `project`,
+/// with its exit code.
+fn replayed(project: &Path, replay: &Path) -> (Option<i32>, String, serde_json::Value) {
+    let out = project.with_extension("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(project)
+        .args(["--model", "scripted", "--replay"])
+        .arg(replay)
+        .arg("--out")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(shared_target("convert-shout"))
+        .output()
+        .unwrap();
+    let report = fs::read_to_string(out.join("rustport-report.json"))
+        .unwrap_or_else(|e| panic!("{e}: {}{}", stdout_text(&run), stderr_text(&run)));
+    (
+        run.status.code(),
+        stdout_text(&run),
+        serde_json::from_str(&report).unwrap(),
+    )
+}
+
+/// Issue #271: a real conversion shows what the rules could not map before
+/// it asks the model, and its last line counts the notes, also when every
+/// case passes. Without a note nothing is added.
+#[test]
+fn a_conversion_shows_its_notes_before_the_model_and_counts_them_at_the_end() {
+    let _serial = serial();
+    let source =
+        fs::read_to_string(repo().join("tests/fixtures/convert/shout/src/main.ts")).unwrap();
+    let odd = "interface Table { [key: string]: number; total: number }\n";
+    for noted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("shout");
+        copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+        let text = format!("{}{source}", if noted { odd } else { "" });
+        fs::write(project.join("src/main.ts"), text).unwrap();
+        // The answers of a scripted model, recorded for the real command.
+        let options = ConvertOptions {
+            project: project.clone(),
+            out: dir.path().join("recorded"),
+            lang: None,
+            model: "scripted".into(),
+            record_llm: None,
+            replay: None,
+            target_dir: Some(shared_target("convert-shout")),
+            skeleton_only: false,
+        };
+        let isolation = convert::isolation().unwrap();
+        let input = convert::read_input(&project, None).unwrap();
+        convert::prepare_out(&options.out).unwrap();
+        let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+        let fill = format!("```rust\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+        let recordings = dir.path().join("rec");
+        assert!(
+            rustport::verify::run_with(
+                &input,
+                &skeleton,
+                &options,
+                isolation,
+                &Scripted::new(&[&fill]),
+                Some(rustport::llm::ReplayBackend::new(&recordings)),
+                rustport::fill::DEFAULT_LIMITS,
+            )
+            .unwrap()
+        );
+
+        let (code, stdout, report) = replayed(&project, &recordings);
+        assert_eq!(code, Some(0), "{stdout}");
+        assert!(stdout.contains("케이스: 2/2 통과\n"), "{stdout}");
+        let notes: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  참고  "))
+            .collect();
+        assert_eq!(serde_json::json!(notes), report["notes"], "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        let path = project.with_extension("out").join("rustport-report.json");
+        let done = format!("변환 완료: {}", path.display());
+        if noted {
+            let note = "main.ts:1: 지원하지 않는 구문(interface member other than a property): [key: string]: number;";
+            assert_eq!(notes, [note], "{stdout}");
+            let filled = stdout.find("  채움  ").unwrap();
+            assert!(stdout.find(note).unwrap() < filled, "{stdout}");
+            assert_eq!(
+                last,
+                format!("{done} (참고 1개는 이 보고서의 notes에 있습니다)")
+            );
+        } else {
+            assert_eq!(notes, Vec::<&str>::new(), "{stdout}");
+            assert_eq!(last, done);
+        }
+    }
+}
+
+/// Issue #271: the real conversion shows at most 100 notes, as
+/// `--skeleton-only` does, and says how many are left; a conversion that
+/// stops counts them too.
+#[test]
+fn a_conversion_shows_a_hundred_notes_and_the_number_of_the_rest() {
+    let _serial = serial();
+    let source =
+        fs::read_to_string(repo().join("tests/fixtures/convert/shout/src/main.ts")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty-replay");
+    fs::create_dir_all(&empty).unwrap();
+    for (count, rest) in [
+        (100, None),
+        (101, Some("이 밖의 1개는 보고서의 notes에 있습니다")),
+    ] {
+        let project = dir.path().join(format!("p{count}"));
+        copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+        let odd: String = (0..count)
+            .map(|i| format!("interface T{i} {{ [key: string]: number; total: number }}\n"))
+            .collect();
+        fs::write(project.join("src/main.ts"), format!("{odd}{source}")).unwrap();
+        let (code, stdout, report) = replayed(&project, &empty);
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+        assert_eq!(report["notes"].as_array().unwrap().len(), count);
+        let shown: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  참고  "))
+            .collect();
+        assert_eq!(shown.len(), 100 + usize::from(rest.is_some()), "{stdout}");
+        assert_eq!(shown.get(100).copied(), rest, "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        assert!(last.starts_with("변환 미완료: "), "{last}");
+        assert!(
+            last.ends_with(&format!(" (참고 {count}개는 이 보고서의 notes에 있습니다)")),
+            "{last}"
+        );
     }
 }
 

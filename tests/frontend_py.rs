@@ -5220,6 +5220,239 @@ if __name__ == "__main__":
     );
 }
 
+/// Issue #256: the functions of `os.path`, `os.getcwd` and `time.sleep` the
+/// runtime has are its own, by any name the imports give them: no mark, the
+/// function to call in what the prompt says, and a `Result` where Python
+/// may raise. `sleep` with a number known not to be negative raises
+/// nothing.
+#[test]
+fn os_path_and_sleep_are_the_runtimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |text: &str| fs::write(dir.path().join("main.py"), text).unwrap();
+    let read = || extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let hints = |program: &Program, name: &str| {
+        let skeleton = rustport::skeleton::generate(program, "looks");
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        assert!(!slot.writes_files, "{name}");
+        slot.hints.join("\n")
+    };
+    for (imports, exists, sleep) in [
+        ("import os\nimport time", "os.path.exists", "time.sleep"),
+        (
+            "import os.path\nimport time as t",
+            "os.path.exists",
+            "t.sleep",
+        ),
+        (
+            "import os.path as osp\nfrom time import sleep as nap",
+            "osp.exists",
+            "nap",
+        ),
+        (
+            "from os import path\nfrom time import sleep",
+            "path.exists",
+            "sleep",
+        ),
+        (
+            "import time\nfrom os.path import exists as there",
+            "there",
+            "time.sleep",
+        ),
+    ] {
+        write(&format!(
+            "{imports}\n\nSTEP = 0.5\n\n\ndef look(p: str) -> bool:\n    {sleep}(STEP)\n    {sleep}(2)\n    return {exists}(p)\n\n\ndef wait(n: float) -> None:\n    {sleep}(n)\n\n\ndef plain(path: str) -> str:\n    return path\n\n\nprint(look(plain('a')))\nwait(1)\n"
+        ));
+        let program = read();
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+        let throws = |name: &str| function(&program, "main.py", name).throws;
+        assert_eq!(
+            (throws("look"), throws("wait"), throws("plain")),
+            (false, true, false),
+            "{imports}"
+        );
+        let look = hints(&program, "look");
+        for expect in [
+            "`os.path.exists(p)` is `py::ospath::exists(&p)`.",
+            "`time.sleep(s)` is `py::time::sleep(s)`;",
+        ] {
+            assert_eq!(look.matches(expect).count(), 1, "{imports}\n{look}");
+        }
+        assert!(!hints(&program, "wait").contains("ospath"), "{imports}");
+        assert_eq!(hints(&program, "plain"), "", "{imports}");
+    }
+
+    // Every function, and `getsize` raises.
+    write(
+        "import os\n\n\ndef all(p: str) -> None:\n    a, b = os.path.split(p)\n    c, d = os.path.splitext(p)\n    print(a, b, c, d, os.path.isfile(p), os.path.isdir(p), os.path.join(a, b), os.path.dirname(p))\n    print(os.path.basename(p), os.path.normpath(p), os.path.abspath(p), os.getcwd())\n\n\ndef size(p: str) -> int:\n    return os.path.getsize(p)\n\n\ndef largest(names: list[str]) -> str:\n    names.sort(key=os.path.getsize)\n    return max(names, key=os.path.getsize)\n\n\nall('a')\nprint(size('a'), largest(['a']))\n",
+    );
+    let program = read();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let throws = |name: &str| function(&program, "main.py", name).throws;
+    assert_eq!(
+        (throws("all"), throws("size"), throws("largest")),
+        (false, true, true)
+    );
+    let all = hints(&program, "all");
+    for call in [
+        "split(&p)",
+        "splitext(&p)",
+        "is_file(&p)",
+        "is_dir(&p)",
+        "join(&a, &[&b, &c])",
+        "dirname(&p)",
+        "basename(&p)",
+        "normpath(&p)",
+        "env::abspath(&p)",
+        "env::getcwd()",
+    ] {
+        assert!(
+            all.contains(&format!("`py::ospath::{call}`")),
+            "{call}\n{all}"
+        );
+    }
+    assert!(hints(&program, "largest").contains("`py::ospath::env::getsize(&p)`"));
+}
+
+/// The other uses of `os` and `time` are marked at the import with what is
+/// outside, as is a use whose meaning is not certain: an argument that is
+/// no text, a module as a value, a name bound twice, the place of the
+/// script. A local with a module's name and a project's own `time.py` are
+/// neither.
+#[test]
+fn other_uses_of_os_and_time_are_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    let marks = || -> Vec<String> {
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let lines = program.unsupported.iter().map(|u| {
+            let name = u
+                .construct
+                .strip_prefix("import of a standard module outside the v1 range ");
+            format!("{} {}", u.line, name.unwrap_or(&u.construct))
+        });
+        lines.collect()
+    };
+    for (text, expected) in [
+        (
+            "import os\nimport time\nprint(os.environ, os.sep, os.path.exists('a'))\nprint(time.time())\n",
+            &["1 (os.environ, os.sep)", "2 (time.time)"][..],
+        ),
+        (
+            "from os import path, getpid\nfrom time import *\nprint(path.realpath('a'), getpid())\n",
+            &[
+                "1 (os.path.realpath)",
+                "1 (os.getpid)",
+                "2 star import",
+                "2 (time)",
+            ],
+        ),
+        (
+            "def f():\n    import os\n    print(os.name)\nf()\n",
+            &["2 (os.name)"],
+        ),
+        (
+            "import os\nprint(os.path.exists(0), os.path.isfile(b'a'), os.path.join(None, 'a'))\n",
+            &["1 (os.path.exists, os.path.isfile, os.path.join)"],
+        ),
+        (
+            "import os\ndef f(*parts):\n    return os.path.join(*parts)\nprint(f('a'), os.path.basename(path='a'), os.getcwd(1))\n",
+            &["1 (os.getcwd, os.path.basename, os.path.join)"],
+        ),
+        (
+            "import os\nlook = os.path\nprint(look.exists('a'))\n",
+            &["1 (os.path)"],
+        ),
+        (
+            "import os\nsize = os.path.getsize\nprint(size('a'))\n",
+            &["1 (os.path.getsize)"],
+        ),
+        (
+            "import time\ntime.sleep = print\ntime.sleep(1)\n",
+            &["1 (time.sleep)"],
+        ),
+        (
+            "try:\n    import os\nexcept ImportError:\n    os = None\nprint(os.path.exists('a'))\n",
+            &["2 (os)"],
+        ),
+        (
+            "import os\nimport sys\nHERE = os.path.dirname(os.path.abspath(__file__))\nprint(os.path.join(HERE, 'a'), os.path.dirname(sys.argv[0]), os.path.basename(sys.argv[0]))\n",
+            &[
+                "1 (os.path.abspath of __file__, os.path.dirname of __file__, os.path.dirname of sys.argv[0])",
+            ],
+        ),
+        (
+            "import os\nprint(os.path.exists('\\udcff'))\n",
+            &["2 unpaired surrogate in a string (a Rust String cannot hold it)"],
+        ),
+        // Controls: a parameter and a local with the module's name.
+        (
+            "from os import path\nimport time\ndef f(path):\n    time = path.nothing\n    return time\nprint(path.exists('a'))\n",
+            &[],
+        ),
+    ] {
+        write("main.py", text);
+        assert_eq!(marks(), expected, "{text}");
+    }
+    write(
+        "main.py",
+        "from util import exists, os\nprint(os.environ, exists('a'))\n",
+    );
+    write("util.py", "import os\nfrom os.path import exists\n");
+    assert_eq!(marks(), ["1 (os)", "2 (os.path.exists)"]);
+    write("util.py", "");
+    write("main.py", "import time\nprint(time.time())\n");
+    write("time.py", "def time() -> int:\n    return 1\n");
+    assert_eq!(marks(), Vec::<String>::new());
+}
+
+/// An import in the main guard, an `if` or a `try` of the module binds the
+/// name once, as one at the top does: it was taken for a second binding, so
+/// every use was marked. A real second binding there still is.
+#[test]
+fn an_import_in_the_main_guard_is_one_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |text: &str| {
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let marks: Vec<String> = program
+            .unsupported
+            .iter()
+            .map(|u| format!("{} {}", u.line, u.construct))
+            .collect();
+        let calls: Vec<String> = program
+            .system_calls
+            .iter()
+            .map(|c| format!("{} {}", c.line, c.call))
+            .collect();
+        (marks, calls)
+    };
+    for (text, calls) in [
+        (
+            "if __name__ == \"__main__\":\n    import os\n    print(os.getcwd())\n",
+            &["3 os.getcwd"][..],
+        ),
+        (
+            "import os\nif __name__ == \"__main__\":\n    import os\n    print(os.path.exists('a'))\n",
+            &["4 os.path.exists"],
+        ),
+        (
+            "try:\n    from time import sleep\nexcept ImportError:\n    raise SystemExit(1)\nsleep(0)\n",
+            &["5 time.sleep"],
+        ),
+    ] {
+        let (marks, found) = read(text);
+        assert_eq!(marks, Vec::<String>::new(), "{text}");
+        assert_eq!(found, calls, "{text}");
+    }
+    let (marks, _) = read(
+        "if __name__ == \"__main__\":\n    import os\n    print(os.getcwd())\n    os = None\n",
+    );
+    assert_eq!(
+        marks,
+        ["2 import of a standard module outside the v1 range (os)"]
+    );
+}
+
 /// Issue #182: `os.makedirs` and `os.mkdir`, by any name the imports give
 /// them, are the runtime's: each call is recorded with the most bits it
 /// can give (`makedirs` makes parents with 0o777), and the skeleton tells
@@ -6456,6 +6689,60 @@ fn a_modules_own_code_changes_its_values() {
         let program = program_of(&[("main.py", &format!("{head}{code}"))]);
         assert_eq!(constants(&program)[0].mutated, changed, "{code}");
     }
+}
+
+/// Review of PR #308: `balance = 0` to which a loop at the top level adds
+/// `float(input())` was an `i64`. An int that gets something not plain has
+/// no type of its own; one with a hint, or that only gets ints, keeps it.
+#[test]
+fn an_int_that_gets_an_unknown_number_has_no_type_of_its_own() {
+    let each = "for x in [1.5, 2.5]:\n";
+    let rows: &[(String, Type)] = &[
+        (
+            "total = 0\nwhile total < 9:\n    amount = float(input())\n    total += amount\n".into(),
+            Type::Unknown,
+        ),
+        (format!("total = 0\n{each}    total += x\n"), Type::Unknown),
+        (format!("total = 0\n{each}    if x > total:\n        total = x\n"), Type::Unknown),
+        (format!("total = 0\n{each}    total, y = x, 1\n"), Type::Unknown),
+        ("total = 0\nfor total in [1.5]:\n    pass\n".into(), Type::Unknown),
+        ("total = 0\nP = {\"a\": 1.5}\nfor k in P:\n    total += P[k]\n".into(), Type::Unknown),
+        (
+            "def price(i: int) -> float:\n    return i / 2\n\n\ntotal = 0\nfor i in range(3):\n    total += price(i)\n".into(),
+            Type::Unknown,
+        ),
+        (format!("total = int(input())\n{each}    total += x\n"), Type::Unknown),
+        // Another int of the module, as long as that is one.
+        ("total = 0\nstep = 2\nwhile total < 9:\n    total += step\n".into(), Type::Int),
+        (
+            format!("total = 0\na = 1\nb = 2\n{each}    total += a\n    a = b\n    b = x\n"),
+            Type::Unknown,
+        ),
+        ("total = 0\nwhile total < 9:\n    total += 1\n".into(), Type::Int),
+        ("total = 0\nfor w in [\"a\"]:\n    total += len(w)\n".into(), Type::Int),
+        (format!("total: int = 0\n{each}    total += int(x)\n    total += x\n"), Type::Int),
+        // Only a number of another kind is lost: a float holds an int.
+        (format!("total = 0.0\n{each}    total += x\n"), Type::Float),
+        ("total = \"\"\nfor w in [\"a\"]:\n    total += w\n".into(), Type::String),
+    ];
+    for (code, ty) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let total = constants(&program).into_iter().find(|c| c.name == "total");
+        assert_eq!(
+            total.map(|c| (&c.ty, c.mutated)),
+            Some((ty, true)),
+            "{code}"
+        );
+    }
+    // The model writes the function of the first value, with its type.
+    let program = program_of(&[("main.py", &rows[0].0)]);
+    let skeleton = rustport::skeleton::generate(&program, "bank");
+    let slot = skeleton
+        .slots
+        .iter()
+        .find(|s| s.ts_name == "total")
+        .unwrap();
+    assert!(slot.signature.is_none() && slot.rule_body.is_none());
 }
 
 /// Issue #294: the statements before and after a value computed at its

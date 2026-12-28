@@ -1162,6 +1162,122 @@ fn os_makedirs_matches_cpython() {
     assert_eq!(text, "a path with a NUL character is outside rustport v1");
 }
 
+/// Issue #256: `os.path` on a path as text.
+#[test]
+fn os_path_text_matches_cpython() {
+    let pair = |[a, b]: &[&str; 2]| (a.to_string(), b.to_string());
+    for (path, halves, ext, norm) in OS_PATHS {
+        assert_eq!(py::ospath::split(path), pair(halves), "split {path:?}");
+        assert_eq!(py::ospath::dirname(path), halves[0], "dirname {path:?}");
+        assert_eq!(py::ospath::basename(path), halves[1], "basename {path:?}");
+        assert_eq!(py::ospath::splitext(path), pair(ext), "splitext {path:?}");
+        assert_eq!(py::ospath::normpath(path), *norm, "normpath {path:?}");
+    }
+    for (path, parts, joined) in OS_JOINS {
+        assert_eq!(py::ospath::join(path, parts), *joined, "{path:?} {parts:?}");
+    }
+}
+
+/// Issue #256: `os.path` on what is there: files, folders, links that lead
+/// somewhere, nowhere and to themselves, a trailing `/`, the empty path.
+#[test]
+fn os_path_looks_match_cpython() {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+    use std::panic::AssertUnwindSafe;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_str().unwrap();
+    let at = |rel: &str| match rel {
+        "" | "/" => rel.to_string(),
+        rel => format!("{base}/{rel}"),
+    };
+    std::fs::write(at("f"), "x").unwrap();
+    std::fs::create_dir(at("d")).unwrap();
+    std::fs::write(at("d/한글.txt"), "가나").unwrap();
+    for (link, to) in [
+        ("link", "f"),
+        ("dlink", "d"),
+        ("broken", "gone"),
+        ("loop", "loop"),
+    ] {
+        symlink(to, at(link)).unwrap();
+    }
+    for (rel, exists, file, folder) in OS_LOOKS {
+        let path = at(rel);
+        assert_eq!(
+            (
+                py::ospath::exists(&path),
+                py::ospath::is_file(&path),
+                py::ospath::is_dir(&path)
+            ),
+            (*exists, *file, *folder),
+            "{rel:?}"
+        );
+    }
+    for (rel, expected) in OS_SIZES {
+        let got = py::ospath::env::getsize(&at(rel))
+            .map(|n| n.to_string())
+            .map_err(|e| (e.class, e.message.replace(&format!("{base}/"), "")));
+        let want = expected
+            .map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()));
+        assert_eq!(got, want, "{rel:?}");
+    }
+    let cwd = py::ospath::env::getcwd();
+    assert_eq!(cwd, std::env::current_dir().unwrap().to_str().unwrap());
+    for (path, expected) in OS_ABSPATHS {
+        let want = expected.replace("{cwd}", &cwd);
+        assert_eq!(py::ospath::env::abspath(path), want, "{path:?}");
+    }
+    // What Python gives with surrogates, and a folder that is gone.
+    let name = std::ffi::OsString::from_vec(b"/caf\xe9".to_vec());
+    for (dir, message) in [
+        (
+            Ok(name.into()),
+            "a folder name that is not UTF-8 is outside rustport v1",
+        ),
+        (
+            Err(std::io::ErrorKind::NotFound.into()),
+            "a working folder that is gone is outside rustport v1",
+        ),
+    ] {
+        let stopped = std::panic::catch_unwind(AssertUnwindSafe(|| py::ospath::env::text_of(dir)));
+        let text = *stopped.unwrap_err().downcast::<&str>().unwrap();
+        assert_eq!(text, message);
+    }
+}
+
+/// Issue #256: which numbers `time.sleep` takes, and that it waits.
+#[test]
+fn sleep_matches_cpython() {
+    for (seconds, expected) in SLEEPS {
+        let got = py::time::sleep(*seconds).map(|()| "").map_err(err_of);
+        let want = expected.map_err(|(c, m)| (c.to_string(), m.to_string()));
+        assert_eq!(got, want, "{seconds:?}");
+    }
+    let start = std::time::Instant::now();
+    py::time::sleep(0.05).unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_millis(50));
+    let start = std::time::Instant::now();
+    py::time::sleep(1).unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_secs(1));
+}
+
+/// On a terminal Python shows a text with a line end or a `\r` in it at once.
+#[test]
+fn a_text_with_a_carriage_return_does_not_wait() {
+    for (text, waits) in [
+        ("\r10%", true),
+        ("10%\r", true),
+        ("a\nb", true),
+        ("a\r\n", false),
+        ("a\n", false),
+        ("a", false),
+        ("", false),
+    ] {
+        assert_eq!(py::line_waits(text), waits, "{text:?}");
+    }
+}
+
 #[test]
 fn file_errors_and_decoding_match_cpython() {
     let e = py::TextIO::open("/nonexistent/x.csv", None, None).unwrap_err();
