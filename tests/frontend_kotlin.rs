@@ -1575,3 +1575,46 @@ fun main() {
         [(19, "text that differs from run to run (toString of Item)")]
     );
 }
+
+/// The order of a map is known through the property of a data class that
+/// another one overrides, and what a class has from above by the class that
+/// declares it. A data class with a text or an `equals` of its own is as
+/// good as one without.
+#[test]
+fn what_is_shown_is_found_through_a_property_and_a_class_above() {
+    let program = extract_kotlin(&fixture("shown")).unwrap();
+    let stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        stops,
+        [
+            (
+                "Below.kt",
+                9,
+                "hash code that differs from run to run (hashCode of Bare)"
+            ),
+            (
+                "Below.kt",
+                10,
+                "text that differs from run to run (toString of Bare)"
+            ),
+            (
+                "Order.kt",
+                7,
+                "order that differs from run to run (HashMap by the enum Color)"
+            ),
+        ]
+    );
+    let main = part(&program, "BelowKt");
+    for line in [
+        "low(l: Low, s: String) i32 raises NumberFormatException",
+        "far(n: Named) i32 raises NumberFormatException",
+        "said(b: Bad) String?",
+    ] {
+        assert!(main.contains(line), "{line}\n{main}");
+    }
+    assert!(jvm(&program, "Low").changed);
+}
