@@ -143,7 +143,8 @@ struct Gen<'p> {
     /// The types whose methods' receivers follow what the method does:
     /// the ones of `in_shared`, and the ones that hold a shared interface's
     /// values and are a package variable themselves (`var commands =
-    /// &Registry{..}`, [`Gen::find_registries`]) or in `kept`.
+    /// &Registry{..}`, [`Gen::find_registries`]), in `kept`, or in a value
+    /// of one of all these (`app.commands`).
     by_effect: BTreeSet<Key>,
     /// The types whose values are behind a `go::Ptr` that others may have
     /// too: the ones of `in_shared` and `kept`, and the ones a package
@@ -372,7 +373,7 @@ fn package_files(g: &Gen<'_>, order: &[String]) -> BTreeMap<String, Vec<String>>
 }
 
 /// The project types a value of `ty` holds values of, by themselves or in
-/// slices, arrays, maps and pointers.
+/// slices, arrays, maps, pointers and structs without a name.
 fn named_in(ty: &Type) -> Vec<Key> {
     let mut found = Vec::new();
     let mut todo = vec![ty];
@@ -381,6 +382,7 @@ fn named_in(ty: &Type) -> Vec<Key> {
             Type::GoSlice { element } | Type::GoArray { element, .. } => todo.push(element),
             Type::GoMap { key, value } => todo.extend([&**key, &**value]),
             Type::GoPointer { target } => todo.push(target),
+            Type::Object { fields } => todo.extend(fields.iter().map(|f| &f.ty)),
             Type::Named { name, file, .. } => found.push((file.clone(), name.clone())),
             _ => {}
         }
@@ -896,18 +898,22 @@ impl<'p> Gen<'p> {
 
     /// The types with shared interfaces' values in them that a package
     /// variable is, and whether by a pointer only. A type of [`Gen::kept`]
-    /// is one behind a pointer.
+    /// is one behind a pointer. One that is only in a value of those, or of
+    /// a type of [`Gen::in_shared`], is borrowed with that value: there is
+    /// no pointer to it alone (issue #231).
     fn find_registries(&self) -> BTreeMap<Key, bool> {
+        let declared = |key: &Key| {
+            self.types
+                .get(key)
+                .is_some_and(|i| matches!(i.kind, Kind::Struct | Kind::Defined(_)))
+        };
         let mut found: BTreeMap<Key, bool> = self
             .kept
             .iter()
-            .filter(|key| {
-                let info = self.types.get(*key);
-                self.holders.contains(*key)
-                    && info.is_some_and(|i| matches!(i.kind, Kind::Struct | Kind::Defined(_)))
-            })
+            .filter(|key| self.holders.contains(*key) && declared(key))
             .map(|key| (key.clone(), true))
             .collect();
+        let mut todo: Vec<Key> = self.kept.union(&self.in_shared).cloned().collect();
         for module in &self.program.modules {
             for item in &module.items {
                 let Item::Const(c) = item else { continue };
@@ -917,14 +923,21 @@ impl<'p> Gen<'p> {
                 };
                 if let Type::Named { name, file, .. } = ty {
                     let key = (file.clone(), name.clone());
-                    let declared = self
-                        .types
-                        .get(&key)
-                        .is_some_and(|i| matches!(i.kind, Kind::Struct | Kind::Defined(_)));
-                    if declared && self.holders.contains(&key) {
+                    if declared(&key) && self.holders.contains(&key) {
                         *found.entry(key).or_insert(true) &= pointer;
                     }
                 }
+                todo.extend(named_in(&c.ty));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(key) = todo.pop() {
+            if !self.holders.contains(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            todo.extend(self.parts_of(&key).into_iter().flat_map(named_in));
+            if declared(&key) && !self.in_shared.contains(&key) {
+                found.entry(key).or_insert(false);
             }
         }
         found

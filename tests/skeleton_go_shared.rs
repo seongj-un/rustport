@@ -782,6 +782,86 @@ func main() {
     }
 }
 
+/// Issue #231: a registry that is a value in another struct is borrowed with
+/// that struct, so its methods follow what they do as well, and so do the
+/// ones of the struct that only call those. There is no pointer to the
+/// registry alone. What no package variable holds keeps `&mut self`.
+#[test]
+fn a_registry_in_a_field_is_borrowed_for_what_its_methods_do() {
+    let text = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type Registry struct {
+	cmds  map[string]Command
+	calls int
+}
+
+func (r *Registry) Add(name string, c Command) { r.cmds[name] = c }
+func (r *Registry) Len() int                   { return len(r.cmds) }
+func (r *Registry) Run(name string)            { r.cmds[name].Run() }
+func (r *Registry) Count(name string)          { r.calls++; r.cmds[name].Run() }
+
+type Group struct{ registry Registry }
+
+func (g *Group) Len() int { return g.registry.Len() }
+
+type App struct {
+	commands Registry
+	groups   []Group
+	title    string
+}
+
+func (a *App) Show()            { fmt.Println(a.title, a.commands.Len()) }
+func (a *App) Rename(to string) { a.title = to }
+
+type Other struct{ cmds map[string]Command }
+
+func (o *Other) Len() int { return len(o.cmds) }
+
+type Plain struct{ n int }
+
+func (p *Plain) Get() int { return p.n }
+
+var app = &App{commands: Registry{cmds: map[string]Command{}}, title: \"app\"}
+
+type help struct{}
+
+func (help) Run() { app.Show() }
+
+func main() {
+	app.commands.Add(\"help\", help{})
+	app.Rename(\"tool\")
+	app.commands.Run(\"help\")
+	app.commands.Count(\"help\")
+	o, p := &Other{}, &Plain{}
+	fmt.Println(o.Len(), p.Get())
+	for i := range app.groups {
+		fmt.Println(app.groups[i].Len())
+	}
+}
+";
+    let s = rendered(&[("main.go", text)]).0;
+    for (id, want) in [
+        (
+            "Registry::add",
+            "pub fn add(&mut self, mut name: &str, mut c: std::rc::Rc<dyn Command>)",
+        ),
+        ("Registry::len", "pub fn len(&self) -> i64"),
+        ("Registry::run", "pub fn run(&self, mut name: &str)"),
+        ("Registry::count", "pub fn count(&mut self, mut name: &str)"),
+        ("Group::len", "pub fn len(&self) -> i64"),
+        ("App::show", "pub fn show(&self)"),
+        ("App::rename", "pub fn rename(&mut self, mut to: String)"),
+        ("Other::len", "pub fn len(&mut self) -> i64"),
+        ("Plain::get", "pub fn get(&mut self) -> i64"),
+    ] {
+        assert_eq!(signature(&s, &format!("main_go::{id}")), want);
+    }
+}
+
 /// Go shares a slice or map between the values of a registry it is put in
 /// and whoever else has it; the skeleton gives each a copy. When one of
 /// them changes it, that stops with a reason.

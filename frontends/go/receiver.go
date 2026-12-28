@@ -80,33 +80,14 @@ func indexBody(d *ast.FuncDecl, info *types.Info) *bodyIndex {
 // findRegistered marks the project's types whose values a shared interface
 // may hold: they or pointers to them implement one. x.registries are the
 // types with such values in them that a package variable is, by itself or
-// by a pointer (`var commands = &Registry{..}`), or that x.keptTypes has.
-// The methods of both have the receiver that what they do asks for
+// by a pointer (`var commands = &Registry{..}`), or that x.keptTypes has,
+// and the ones in a value of one of all these: a Registry in a field is
+// borrowed with what it is in (`app.commands.Names()`, issue #231). The
+// methods of both have the receiver that what they do asks for
 // (Gen::by_effect in go_rules.rs).
 func (x *extractor) findRegistered() {
 	x.registered = map[*types.TypeName]bool{}
 	x.registries = map[*types.TypeName]bool{}
-	for _, p := range x.m.order {
-		scope := p.types.Scope()
-		for _, name := range scope.Names() {
-			v, ok := scope.Lookup(name).(*types.Var)
-			if !ok {
-				continue
-			}
-			t := v.Type()
-			if ptr, ok := t.(*types.Pointer); ok {
-				t = ptr.Elem()
-			}
-			if named, ok := t.(*types.Named); ok && !x.registries[named.Obj()] && !types.IsInterface(named) && x.holdsHandles(named) {
-				x.registries[named.Obj()] = true
-			}
-		}
-	}
-	for t := range x.keptTypes {
-		if x.holdsHandles(t.Type()) {
-			x.registries[t] = true
-		}
-	}
 	for obj := range x.shared {
 		iface, ok := obj.Type().Underlying().(*types.Interface)
 		if !ok || iface.NumMethods() == 0 {
@@ -116,6 +97,62 @@ func (x *extractor) findRegistered() {
 			x.registered[receiverType(fn)] = true
 		}
 	}
+	var todo []types.Type
+	for _, p := range x.m.order {
+		scope := p.types.Scope()
+		for _, name := range scope.Names() {
+			if v, ok := scope.Lookup(name).(*types.Var); ok {
+				todo = append(todo, v.Type())
+			}
+		}
+	}
+	for t := range x.keptTypes {
+		todo = append(todo, t.Type())
+	}
+	for t := range x.registered {
+		todo = append(todo, t.Type())
+	}
+	seen := map[types.Type]bool{}
+	for len(todo) > 0 {
+		t := types.Unalias(todo[len(todo)-1])
+		todo = todo[:len(todo)-1]
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		if named, ok := t.(*types.Named); ok {
+			if _, own := x.declFile[named.Obj()]; !own || types.IsInterface(named) || !x.holdsHandles(named) {
+				continue
+			}
+			x.registries[named.Obj()] = true
+			if named.TypeArgs().Len() > 0 {
+				continue // the rules do not look into a generic type either
+			}
+		}
+		todo = append(todo, partsOf(t)...)
+	}
+}
+
+// partsOf are the types of what is in a value of type t: its elements, its
+// fields, or what it points at.
+func partsOf(t types.Type) []types.Type {
+	switch t := t.Underlying().(type) {
+	case *types.Slice:
+		return []types.Type{t.Elem()}
+	case *types.Array:
+		return []types.Type{t.Elem()}
+	case *types.Pointer:
+		return []types.Type{t.Elem()}
+	case *types.Map:
+		return []types.Type{t.Key(), t.Elem()}
+	case *types.Struct:
+		var parts []types.Type
+		for f := range t.Fields() {
+			parts = append(parts, f.Type())
+		}
+		return parts
+	}
+	return nil
 }
 
 // holdsHandles: a value of type t has values of a shared interface in it.
@@ -136,22 +173,8 @@ func (x *extractor) holdsHandles(t types.Type) bool {
 			if _, own := x.declFile[named.Obj()]; !own {
 				continue
 			}
-			t = named.Underlying()
 		}
-		switch t := t.(type) {
-		case *types.Slice:
-			todo = append(todo, t.Elem())
-		case *types.Array:
-			todo = append(todo, t.Elem())
-		case *types.Pointer:
-			todo = append(todo, t.Elem())
-		case *types.Map:
-			todo = append(todo, t.Key(), t.Elem())
-		case *types.Struct:
-			for i := 0; i < t.NumFields(); i++ {
-				todo = append(todo, t.Field(i).Type())
-			}
-		}
+		todo = append(todo, partsOf(t)...)
 	}
 	return false
 }
