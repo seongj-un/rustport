@@ -136,7 +136,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - `get size()`는 `pub fn size(&self) -> f64`, `set size(v)`는 `pub fn set_size(&mut self, v: f64)`처럼 메서드입니다. 접근자가 `this`를 바꾸지 않으면 `&self`입니다. 읽기만 해도 값을 바꾸는 getter는 `&mut self`이고, 그 속성을 읽는 함수의 매개변수도 `&mut`가 됩니다. `setSize` 메서드가 이미 있으면 setter가 `set_size2`가 되고 `notes`에 적습니다.
   - 접근자는 struct의 필드가 아니라서 `JSON.stringify`에 나오지 않습니다(JavaScript와 같음).
   - 정적 필드는 모듈의 상수나 상태입니다: `Id.PREFIX`는 `pub const ID_PREFIX`, `Id.next`는 함수 `id_next()`와 스레드 로컬 `ID_NEXT_STATE`. 나머지는 아래의 모듈 상수와 같습니다(프로그램이 바꾸면 상태, 그 자리에서 계산할 값이면 셀). 함수를 담은 정적 필드는 함수 `id_label(..)`입니다. 클래스를 가져오는 모듈은 `private`이 아닌 정적 필드도 함께 가져옵니다.
-  - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드는 상속한 클래스로 부를 때(`NotFound.bump()`) 멈춥니다. `AppError.count += 1`은 표시하지 않습니다.
+  - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드와 정적 setter는 상속한 클래스로 부를 때(`NotFound.bump()`, `NotFound.total = 5`, `NotFound`의 정적 메서드 안의 `this.bump()`) 멈춥니다. 클래스를 변수나 매개변수에 담아 부르는 것(`const K = NotFound; K.bump()`)은 찾지 못합니다. `AppError.count += 1`은 표시하지 않습니다.
   - 오류 클래스의 `get name()`과 `get message()`는 메서드로 옮기지만, 잡은 오류의 `name()`과 `message()`는 필드를 읽으므로 `class use outside the v1 range (a getter for the name or message of an error)`로 표시하고 멈춥니다. 그 클래스나 상속한 클래스의 이름이 진입점에서 닿는 코드에 나올 때입니다.
   - 위의 두 경우를 진입점에서 닿는 코드에서 찾지 못하면 노트만 남기고 멈추지 않습니다.
   - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
@@ -161,7 +161,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 다음은 시그니처를 규칙으로 정하지 못합니다. 그 함수는 모델이 시그니처까지 통째로 쓰고, 이유는 보고서의 `notes`와 함수별 `unmapped`에 남습니다.
 
 - 제네릭 함수(타입 매개변수의 제약이 중간 표현에 없음)
-- `async` 함수
+- `async` 함수(진입점에서 닿으면 아래 "비동기 코드"처럼 멈춤)
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
 - 키가 해시할 수 없는 타입인 `Map`/`Set`
 - 반환 타입이 `unknown`/`any`인 함수
@@ -203,7 +203,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 보지 못하는 것: 매개변수의 일부를 돌려주는 함수를 거쳐 바꾸는 것(`const r = pick(rooms); r.booked = true`), 객체나 배열에 담았다가 꺼내 바꾸는 것. 그런 상수는 읽을 때마다 새로 만들어져 케이스에서 틀린 결과로 드러납니다. 복사본(`rooms.slice()`, `rooms.filter(...)`, `[...rooms]`) 자체를 바꾸는 것(`rooms.slice().sort()`)은 원래 상수를 바꾸지 않고, 복사본의 원소를 바꾸는 것(`rooms.filter(...)[0].booked = true`)만 바꾸는 것으로 봅니다.
   - 타입을 정하지 못한 상수(모델이 함수 전체를 쓰는 상수)도 바뀌면 공유 상태입니다. 규칙이 모델이 쓴 함수 바로 뒤에 그 반환 타입으로 `thread_local!`을 둡니다. 이 선언은 그 함수와 같은 자리로 보므로, 여기서 난 오류는 그 함수를 고치는 요청이 됩니다. 함수를 아직 받지 못했으면 개요에 "함수를 쓰면 선언됩니다"라고만 보입니다. 규칙이 이 함수를 인자 없이 불러 선언하므로, 매개변수나 제네릭이 있는 응답은 그 함수만 거절하고 다시 묻습니다.
 - 런타임 `js`의 `to_fixed`는 0으로 반올림되는 음수의 부호를 남깁니다(`(-0.0001).toFixed(2)`는 `"-0.00"`, `-0`만 `"0.00"`). `json_parse`는 V8과 같은 순서로 읽는 파서라서, 구문 오류의 문구와 위치(UTF-16 단위, 줄과 열)가 V8과 같습니다(`Unexpected end of JSON input`, `Unexpected token ']', "[1,]" is not valid JSON`, `Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)`, `Expected ':' after property name`, `Expected double-quoted property name`, `Expected ',' or '}' after property value`, `Bad escaped character` 등; Node 26.12.1의 출력 표 `src/skeleton/runtime_js_node/expected.rs`와 대조, issue #25). 숫자는 JavaScript 수입니다. double로 정확히 담기는 정수 리터럴은 정수로(`as_i64`가 됨), 나머지는 double로 읽습니다. 객체 키는 JavaScript 순서(정수 키 먼저, 오름차순)를 따릅니다. 또 `read_file_utf8`과 `write_file` 오류는 Node 문구(`ENOENT: no such file or directory, open 'x'`, `EACCES: permission denied, open 'x'`, 폴더를 읽으면 `EISDIR: illegal operation on a directory, read`, 폴더에 쓰면 `EISDIR: illegal operation on a directory, open 'x'`)로 맞춥니다.
-- 확장자 없는 상대 import(`'./lib/math'`)는 Vite나 tsc(`moduleResolution: bundler`)처럼 찾습니다. 순서는 쓴 경로, `.ts`를 붙인 경로, 그 폴더의 `index.ts`, `.js` 자리의 `.ts`(`'./lib/math.js'`)입니다. 어느 소스 파일도 아니면 `convert`가 아무것도 쓰기 전에 사용법 오류(종료 코드 2)로 멈추고 그 import를 알려 줍니다(issue #24). 다만 원본을 Node로 실행하는 `record`와 `compare`는 Node의 규칙을 따르므로, 확장자 없는 import가 있는 원본은 Node에서 돌지 않습니다.
+- 확장자 없는 상대 import(`'./lib/math'`)는 Vite나 tsc(`moduleResolution: bundler`)처럼 찾습니다. 순서는 쓴 경로, `.ts`를 붙인 경로, 그 폴더의 `index.ts`, `.js` 자리의 `.ts`(`'./lib/math.js'`)입니다. 어느 소스 파일도 아니면 `convert`가 아무것도 쓰기 전에 사용법 오류(종료 코드 2)로 멈추고 그 import를 알려 줍니다(issue #24). `src` 밖의 파일을 가리키는 상대 import(`'../lib/math.ts'`)도 같습니다(issue #271). 다만 원본을 Node로 실행하는 `record`와 `compare`는 Node의 규칙을 따르므로, 확장자 없는 import가 있는 원본은 Node에서 돌지 않습니다.
+- 짝 없는 서러게이트가 든 멤버 이름(`{ "\uD800": 1 }`)이 있으면 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `half_a_character_names`, issue #271). 뼈대는 다른 이름을 쓰게 되고, 그 크레이트는 오류 없이 빌드되기 때문입니다.
+- 다른 파일에 선언한 `enum`을 쓰는 코드의 프롬프트에는 그 코드가 쓰는 멤버의 값을 한 문장으로 적습니다(``Of the enum `MatchResult` of `result.ts`, `MatchResult.HomeWin` is "H".``, issue #271). 프롬프트의 원문은 그 모듈의 것뿐이라 값이 보이지 않기 때문입니다.
 - 시각: 런타임의 `Date`는 UTC만 다룹니다. 지역 시각과 현재 시각은 v1 범위 밖입니다(issue #27).
   - 지역 시각: `getFullYear`/`getMonth`/`getDate`/`getDay`/`getHours` 등 지역 getter와 setter, `getTimezoneOffset`, `toString`/`toDateString`/`toLocale*String`, `new Date(year, month, ...)`
     - 받는 값의 타입이 `Date | undefined`, `Date | null`이어도 `Date`로 봅니다(`d?.getHours()`, issue #31).
@@ -237,6 +239,11 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
       - 판정에 드는 일에는 프로그램마다 상한이 있고(공개 프로그램 가운데 가장 큰 것의 약 3배), 넘으면 읽는 것으로 봅니다. 배열과 객체 리터럴이 20겹을 넘어도 그렇습니다.
       - 그래서 읽지 않는데도 멈추는 모양이 있습니다. `{ start?: Date }` 타입의 변수에 `start`가 타입에 없는 다른 변수를 담는 코드, `return this`로 이어 부르는 클래스, 아주 긴 프로그램이 그렇습니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
+- 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드는 이름을 적지 않고도 부를 수 있으므로(인터페이스, 부모 클래스, `any`) 그 메서드가 부르는 함수까지 언제나 닿는 것으로 봅니다.
+  - 형태: `async` 함수와 async 제너레이터, 최상위 `await`, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`.
+  - 만든 자리에서 기다리지 않는 약속도 표시합니다: 뒤에 다른 코드가 이어지는 호출(`save();`), 변수나 배열에 담아 둔 약속, 약속을 돌려주는 콜백(`rows.forEach(async (r) => ..)`). 진입 파일이 마지막으로 하는 `main()`은 뒤에 이어지는 코드가 없으므로 여기에 들지 않습니다(`main` 자체가 `async`면 위의 형태로 멈춥니다).
+  - `try { return f(); }`는 `f`가 거부한 오류를 그 `try`가 잡지 못하므로 표시합니다. `async`가 아닌 함수에 붙인 `.catch(..)`도 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못하므로 표시합니다.
+  - `fs/promises`와 `fs`의 `promises`에서 가져온 함수의 호출은 `@types/node`가 없어 타입을 몰라도 약속으로 봅니다. 남는 한계: 그 밖에 타입이 `any`인 값이 준 약속을 기다리지 않는 것은 찾지 못합니다.
 - 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 아래 "런타임이 계산하는 호출" 말고는 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
   - 런타임이 계산하는 호출(issue #183)은 표시하지 않습니다. 로캘은 없거나 `undefined`, `"en"`, `"en-US"`여야 하고, 옵션은 그 자리에 쓴 객체여야 합니다(변수에 담은 옵션과 전개는 멈춤).
     - `a.localeCompare(b)`: 옵션은 `numeric`(`true`/`false`)과 `sensitivity`(`"base"`, `"accent"`, `"variant"`)만 됩니다.
