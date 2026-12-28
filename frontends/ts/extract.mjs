@@ -1192,8 +1192,11 @@ const PLAIN_EXPECTED = "an async function where a plain one is expected";
  * does not: `const run: () => void = f`, or a method that stands for one of
  * the parent class that gives `void`. What calls `run` cannot wait. */
 function misplaced(node) {
-  // What it gives on is looked at instead (`placesOf`).
-  if (isChoice(withoutParens(node)) && outermostChoice(node) !== node) return undefined;
+  // What it gives on is looked at instead (`placesOf`), but only through
+  // parentheses, as in `outermostChoice`: not in `n > 9 ? no : (n > 1 ? f : g)!`.
+  let inner = node;
+  while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+  if (isChoice(inner) && outermostChoice(node) !== node) return undefined;
   const from = ts.isSpreadElement(node) ? node.expression : node;
   const places = ts.isClassElement(node) ? inheritedTypes(node) : ts.isExpression(node) || ts.isSpreadElement(node) ? placesOf(node) : [];
   const overloads = ts.isFunctionLike(node) && node.body ? (node.symbol?.declarations ?? []).filter((d) => ts.isFunctionLike(d) && !d.body) : [];
@@ -4078,7 +4081,7 @@ const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${s
 /** The function values of the program (issue #158). */
 const callbacks = functionValues({
   ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
-  resolvedDeclaration, targetSymbol, unchangeable, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
+  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
   isObject: (type) => byInterface.isObject(type),
   files: program.getSourceFiles().filter(isProjectFile),
 });
@@ -4824,6 +4827,9 @@ function orderFields() {
   if (seen.length === 0) return;
   const inOrder = createdOrder(ts, checker, sourceFiles(), isProjectFile, isRead);
   const place = (node) => `${relOf(node.getSourceFile())}:${spanOf(node).line}`;
+  // They were found in an order that follows what the checker was asked before.
+  const fileOf = (node) => files.indexOf(relOf(node.getSourceFile()));
+  const inSource = (nodes) => [...nodes].sort((a, b) => fileOf(a) - fileOf(b) || a.pos - b.pos);
   const said = new Map();
   for (const { type, fields } of seen) {
     const names = fields.map((f) => f.name);
@@ -4833,7 +4839,7 @@ function orderFields() {
     const tagLater = tag !== undefined && (keys ?? names)[0] !== tag;
     if (!places && !tagLater) continue;
     said.set(node, places
-      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(places.map(place))].join(", ")}) 선언 순서로 둡니다`
+      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(inSource(places).map(place))].join(", ")}) 선언 순서로 둡니다`
       : `유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다(${tag}, ${place(made)})`);
   }
   for (const [node, why] of said) {

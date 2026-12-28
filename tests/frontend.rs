@@ -658,19 +658,19 @@ declare const title: string; declare const next: number;
         (
             "function_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const make = (): Same => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "function_of_any",
             DECLARED,
-            "5 4",
+            "4 5",
             "const make = (): any => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "function_of_readonly",
             DECLARED,
-            "5 3",
+            "3 5",
             "const make = (): Readonly<Todo> => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -682,37 +682,37 @@ declare const title: string; declare const next: number;
         (
             "callback_parameter",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const all: Same[] = [{ id: next, title, done: false }]; const show = (t: Todo) => console.log(t);\nall.forEach(show);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class Made { get(): Same { return { id: next, title, done: false }; } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_instance",
             DECLARED,
-            "5 4",
+            "4 5",
             "interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class One { done = false; constructor(public id: number, public title: string) {} } class Made { get() { return new One(next, title); } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_passed",
             DECLARED,
-            "5 4",
+            "4 5",
             "class One { done = false; constructor(public id: number, public title: string) {} } const show = (C: new (id: number, title: string) => Todo) => console.log(new C(next, title));\nshow(One);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "set_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<Same>([{ id: next, title, done: false }]);\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "set_of_any",
             DECLARED,
-            "5 4",
+            "4 5",
             "const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<any>(); all.add({ id: next, title, done: false });\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -724,7 +724,7 @@ declare const title: string; declare const next: number;
         (
             "record_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const show = (r: Record<string, Todo>) => console.log(Object.values(r)); const all: { [k: string]: Same } = { a: { id: next, title, done: false } };\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -2683,6 +2683,22 @@ const add = async () => { await null; };
         (
             "function go(g?: () => void) { if ((g || f) && 1 > 0) console.log(1); }\ngo();\n",
             &[],
+        ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : (n > 1 ? f : undefined)!; h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : ((n > 1 ? f : undefined) as typeof f); h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : ((n > 1 ? f : f) satisfies () => Promise<number>); h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void, k?: typeof f) { const h = g ?? (k ?? f)!; h(); }\ngo();\n",
+            &[3],
         ),
     ];
     let dir = tempfile::tempdir().unwrap();
@@ -6439,6 +6455,128 @@ fn a_kept_function_is_refused_only_where_the_part_it_uses_changes() {
     let (found, expected) = refused_lines(OTHER_PARTS);
     assert_eq!(expected.len(), 18);
     assert_eq!(found, expected);
+}
+
+/// What a call changes of what it is given, or of its object, part by part:
+/// what the function it calls changes there, however far down.
+const CHANGED_BY_CALLS: &str = r#"interface Row { n: number; after?: Row; name: string }
+class Store {
+  items: string[] = [];
+  rows: Row[] = [];
+  count = 0;
+  constructor(readonly path: string) {}
+  add(x: string): void { this.items.push(x); }
+  addTwice(x: string): void { this.add(x); this.add(x); }
+  countDown(n: number): void { if (n > 0) { this.count += 1; this.countDown(n - 1); } }
+  put(key: string, value: number): void { Object.assign(this, { [key]: value }); }
+  markRows(): void { for (const row of this.rows) row.n = 1; }
+  reset(): void { this.items = []; }
+  get ticket(): number { this.count += 1; return this.count; }
+  addNext(x: string): void { this.items.push(x); this.ticket; }
+}
+class Child extends Store {
+  override add(x: string): void { this.count += 1; this.items.push(x); }
+}
+const runs: (() => unknown)[] = [];
+function add(store: Store, x: string): void { store.items.push(x); }
+function addOn(store: Store, x: string): void { add(store, x); }
+function markAll(store: Store): void { store.items.push("a"); store.rows.forEach(mark); }
+function mark(row: Row): void { row.n = 1; }
+function walk(row: Row): void { row.n += 1; if (row.after) walk(row.after); }
+function first(...stores: Store[]): void { stores[0].count = 1; }
+const adders: Record<string, (store: Store, x: string) => void> = { add, addOn };
+
+// Another part: by a method, a function, one that calls it, one that calls
+// itself, and one from a table.
+function byMethod(store: Store): void { runs.push(() => store.path); store.add("milk"); }
+function byFunction(store: Store): void { runs.push(() => store.path); add(store, "milk"); }
+function byTwo(store: Store): void { runs.push(() => store.path); addOn(store, "milk"); }
+function byItself(store: Store): void { runs.push(() => store.path); store.countDown(2); }
+function byWalk(row: Row): void { runs.push(() => row.name); walk(row); }
+function byTable(store: Store): void { runs.push(() => store.path); adders.add(store, "milk"); }
+// The list that was taken out stays what it is.
+function byReset(store: Store): void { const { items } = store; runs.push(() => items.length); store.reset(); }
+// The part it uses, by the same ways.
+function methodSame(store: Store): void { runs.push(() => store.items.length); store.add("milk"); } // refused
+function functionSame(store: Store): void { runs.push(() => store.items.length); add(store, "milk"); } // refused
+function twoSame(store: Store): void { runs.push(() => store.items.length); addOn(store, "milk"); } // refused
+function twiceSame(store: Store): void { runs.push(() => store.items.length); store.addTwice("milk"); } // refused
+function itselfSame(store: Store): void { runs.push(() => store.count); store.countDown(2); } // refused
+function walkSame(row: Row): void { runs.push(() => row.after?.n); walk(row); } // refused
+function tableSame(store: Store): void { runs.push(() => store.items.length); adders.add(store, "milk"); } // refused
+function loopSame(store: Store): void { runs.push(() => store.rows[0].n); store.markRows(); } // refused
+function eachSame(store: Store): void { runs.push(() => store.rows[0].n); markAll(store); } // refused
+function restSame(store: Store): void { runs.push(() => store.count); first(store); } // refused
+// A class below writes the method anew, an accessor counts, and no part is
+// known.
+function below(store: Store): void { runs.push(() => store.count); store.add("milk"); } // refused
+function byAccessor(store: Store): void { runs.push(() => store.count); store.addNext("milk"); } // refused
+function byAnyName(store: Store): void { runs.push(() => store.path); store.put("path", 1); } // refused
+
+// A class has accessors named like the members of `Ctx`, but is none: it has
+// no `name`. `Live` may be a `Page`, and `Wide`, below it, a `WidePage`.
+interface Ctx { total: number; seen: Map<string, number>; name: string }
+class Report {
+  constructor(private ctx: Ctx) {}
+  get total(): number { return this.ctx.total; }
+  set total(n: number) { this.ctx.total = n; }
+  get seen(): Map<string, number> { return this.ctx.seen; }
+}
+interface Page { title: string; size: number }
+interface WidePage extends Page { width: number }
+class Live {
+  title = "a";
+  get size(): number { return this.title.length; }
+  set size(n: number) { this.title = "a".repeat(n); }
+}
+class Wide extends Live { width = 1; }
+function count(ctx: Ctx): void { ctx.total += 1; ctx.seen.set("a", 1); }
+function resize(page: Page): void { page.size = 2; }
+function widen(page: WidePage): void { page.size = 2; }
+function otherClass(ctx: Ctx): void { runs.push(() => ctx.name); count(ctx); }
+function itsClass(page: Page): void { runs.push(() => page.title); resize(page); } // refused
+function classBelow(page: WidePage): void { runs.push(() => page.title); widen(page); } // refused
+
+class App {
+  store = new Store("a");
+  start(): void {
+    runs.push(() => this.store.path);
+    runs.push(() => { const { path } = this.store; return path; });
+    runs.push(() => this.store.items.length); // refused
+  }
+  add(): void { this.store.items.push("milk"); }
+  more(): void { this.store.add("milk"); }
+}
+const app = new App(); app.start(); app.add(); app.more();
+for (const f of [byMethod, byFunction, byTwo, byItself, byTable, byReset]) f(new Child("a"));
+for (const f of [methodSame, functionSame, twoSame, twiceSame, itselfSame, tableSame, loopSame, eachSame, restSame]) f(new Child("a"));
+for (const f of [below, byAccessor, byAnyName]) f(new Child("a"));
+for (const f of [byWalk, walkSame]) f({ n: 0, name: "r" });
+otherClass({ total: 0, seen: new Map(), name: "c" }); new Report({ total: 0, seen: new Map(), name: "r" }).total = 1;
+itsClass(new Live()); classBelow(new Wide());
+console.log(runs.length);
+"#;
+
+#[test]
+fn a_call_changes_the_parts_that_the_function_it_calls_changes() {
+    let (found, expected) = refused_lines(CHANGED_BY_CALLS);
+    assert_eq!(expected.len(), 16);
+    assert_eq!(found, expected);
+}
+
+/// Every name of a chain added a step to the path of a change, for every
+/// change: 600 names took 3.5 GB, over the 1 GiB the frontend may use.
+#[test]
+fn a_chain_of_names_reads_within_the_memory_of_the_frontend() {
+    let names: String = (1..=600)
+        .map(|i| format!("const a{i} = a{}.next;\n", i - 1))
+        .collect();
+    let source = format!(
+        "interface Link {{ v: number; w: number; next: Link }}\nconst kept: (() => number)[] = [];\nfunction keep(a: Link): void {{ kept.push(() => a.w); }}\nfunction make(): Link {{ const a = {{ v: 0, w: 0 }} as Link; a.next = a; return a; }}\nconst a0 = make();\nkeep(a0);\na0.v = 1;\n{names}{}console.log(kept.length);\n",
+        "a600.v = 1;\n".repeat(600)
+    );
+    let (found, _) = refused_lines(&source);
+    assert_eq!(found, Vec::<usize>::new());
 }
 
 /// Functions a method gives back: they stay, whatever the callers do with
