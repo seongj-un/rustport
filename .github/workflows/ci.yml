@@ -55,6 +55,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25.0.5.1+2"
+          verify-signature: true
       - name: Tool versions
         run: |
           rustc --version
