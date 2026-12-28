@@ -48,11 +48,12 @@ impl Cap {
     }
 }
 
-/// Whether `call` (`mkdirSync`, `os.MkdirAll`, `Path.mkdir`,
-/// `os.makedirs` ..) makes a folder rather than a file.
-fn makes_folder(call: &str) -> bool {
-    let call = call.to_ascii_lowercase();
-    call.contains("mkdir") || call.contains("makedirs")
+/// Whether the call (`mkdirSync`, `os.MkdirAll`, `Path.mkdir`,
+/// `os.makedirs` ..) makes a folder rather than a file. The frontend says so
+/// where the name does not (Java: `Files.createDirectory`).
+fn makes_folder(record: &ir::FileMode) -> bool {
+    let call = record.call.to_ascii_lowercase();
+    record.folder || call.contains("mkdir") || call.contains("makedirs")
 }
 
 /// Every file-making record of `program`.
@@ -125,7 +126,7 @@ pub fn mode_caps(program: &Program) -> ModeCaps {
         } else {
             record.bound
         };
-        if makes_folder(&record.call) {
+        if makes_folder(record) {
             folder = folder.add(bound);
         } else {
             file = file.add(bound);
@@ -325,6 +326,8 @@ mod tests {
         const FILE: &str = r#"[{"call":"java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])","line":3,"options":null,"mode":null,"bound":438}]"#;
         const FOLDER: &str =
             r#"[{"call":"java.io.File.mkdirs()","line":4,"options":null,"mode":null,"bound":511}]"#;
+        // The name of this one does not say that it makes a folder.
+        const NAMED: &str = r#"[{"call":"java.nio.file.Files.createDirectories(Path,FileAttribute[])","line":5,"options":null,"mode":null,"bound":511,"folder":true}]"#;
         let snippet = r#"{"span":{"line":1,"column":1,"end_line":1},"source":""}"#;
         let step = |modes: &str| format!(r#"[{{"snippet":{snippet},"file_modes":{modes}}}]"#);
         let constructor = |modes: &str| {
@@ -360,6 +363,7 @@ mod tests {
             let one = |modes: &str| caps(class(&format!(r#","{part}":{}"#, make(modes))));
             assert_eq!(one(FILE), (file, Some(0)), "{part}");
             assert_eq!(one(FOLDER), (Some(0), folder), "{part}");
+            assert_eq!(one(NAMED), (Some(0), folder), "{part}");
         }
         assert_eq!(
             caps(interface(&format!(r#","static_init":{}"#, step(FOLDER)))),
