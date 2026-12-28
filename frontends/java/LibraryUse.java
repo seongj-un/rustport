@@ -226,7 +226,7 @@ final class LibraryUse {
                 flow.refuses(site, arg, receiver);
             }
             if (member.is("nonnull") || member.is("absent")) {
-                given.set(i, arg.at(graph.without(arg.node(), Graph.NULL)));
+                given.set(i, arg.at(graph.withoutNull(arg.node())));
             }
             if (is(receiver, "java.util.Optional") && (name.equals("flatMap") || name.equals("or")) && arg.args().length > 0) {
                 // The function has to give an Optional.
@@ -429,7 +429,7 @@ final class LibraryUse {
     private Shapes.Env withoutNull(Shapes.Env env) {
         Shapes.Shape[] args = env.args().clone();
         for (int i = 0; i < args.length; i++) {
-            args[i] = args[i].at(graph.without(args[i].node(), Graph.NULL));
+            args[i] = args[i].at(graph.withoutNull(args[i].node()));
         }
         return new Shapes.Env(env.params(), args, env.own(), env.next());
     }

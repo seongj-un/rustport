@@ -1693,6 +1693,297 @@ public class Main {
     );
 }
 
+/// Null, a text and an order that differ from run to run go the same ways:
+/// into a parameter below another one, into an object of an inner class, and
+/// along with a value whose type does not say what it holds until one does
+/// again. Each way is there with such a value for `$V` and with another one.
+#[test]
+fn a_null_a_text_and_an_order_go_through_every_type_that_holds_them() {
+    let boxed = "static class Box<T> { T v; Box(T v) { this.v = v; } <U extends T> void with(U u) { v = u; } }";
+    let chain = "static class Chain<T> { Node first; Chain(T t) { first = new Node(t); } class Node { T v; Node(T v) { this.v = v; } void set(T t) { v = t; } } }";
+    let one = "static <T> List<T> one(T t) { List<T> l = new ArrayList<>(); l.add(t); return l; }";
+    // (name, classes, type of the result, whether it is known not to be null
+    // with `$G`, what sets the result)
+    let ways: &[(&str, &str, &str, bool, &str)] = &[
+        (
+            "With",
+            boxed,
+            "$X",
+            true,
+            "Box<$X> b = new Box<>($G); b.with($V); r = b.v;",
+        ),
+        (
+            "Up",
+            "static <T, U extends T, W extends U> T up(W w) { return w; }",
+            "$X",
+            true,
+            "r = Up.<$X, $X, $X>up($V);",
+        ),
+        (
+            "Two",
+            "static class Pair<T, U extends T> { T t; U u; Pair(T t, U u) { this.t = t; this.u = u; } void mix() { t = u; } }",
+            "$X",
+            true,
+            "Pair<$X, $X> p = new Pair<>($G, $V); p.mix(); r = p.t;",
+        ),
+        (
+            "Of",
+            "record P<T>(T v) { static <T, U extends T> P<T> of(U u) { return new P<>(u); } }",
+            "$X",
+            true,
+            "r = P.<$X, $X>of($V).v();",
+        ),
+        (
+            "Made",
+            "static class Hold<T> { T h; <U extends T> Hold(U u) { h = u; } }",
+            "$X",
+            true,
+            "r = new Hold<$X>($V).h;",
+        ),
+        // The type of an inner object does not say what the outer one is made
+        // with, so a null put into one is said of all.
+        (
+            "Inner",
+            chain,
+            "$X",
+            false,
+            "Chain<$X>.Node n = new Chain<$X>($G).new Node($V); r = n.v;",
+        ),
+        (
+            "Field",
+            chain,
+            "$X",
+            false,
+            "Chain<$X> c = new Chain<>($G); c.first.set($V); r = c.first.v;",
+        ),
+        (
+            "Built",
+            "static class L<T> { class B { List<T> v = new ArrayList<>(); B with(T t) { v.add(t); return this; } List<T> build() { return v; } } B b() { return new B(); } }",
+            "$X",
+            false,
+            "for ($X s : new L<$X>().b().with($V).build()) { r = s; }",
+        ),
+        (
+            "Fill",
+            "static <T, C extends Collection<T>> C fill(C c, T t) { c.add(t); return c; }",
+            "$X",
+            true,
+            "r = Fill.<$X, List<$X>>fill(new ArrayList<>(), $V).get(0);",
+        ),
+        (
+            "Many",
+            "@SafeVarargs static <T> List<T> many(T... all) { return Arrays.asList(all); }",
+            "$X",
+            true,
+            "r = Many.<$X>many($G, $V).get(1);",
+        ),
+        (
+            "Same",
+            &format!("{one} static <T> T same(T t) {{ return t; }}"),
+            "$X",
+            true,
+            "Function<List<$X>, List<$X>> f = Same::same; r = f.apply(one($V)).get(0);",
+        ),
+        (
+            "Open",
+            "static <T> Object Low(T t) { return t; } static <T> Object Own(T t) { return t; }",
+            "Object",
+            true,
+            "r = Open.<$X>$C($V);",
+        ),
+        // Nothing is known of what the value holds, so it can be null.
+        (
+            "Found",
+            boxed,
+            "Object",
+            false,
+            "Object o = new Box<$X>($V); if (o instanceof Box<?> b) { r = b.v; }",
+        ),
+        (
+            "Cast",
+            boxed,
+            "Object",
+            false,
+            "Object o = $G; o = new Box<$X>($V); r = ((Box<?>) o).v;",
+        ),
+        (
+            "Some",
+            "interface Shape { } record Full<T>(T v) implements Shape { }",
+            "Object",
+            false,
+            "for (Shape s : List.of(new Full<$X>($V))) { if (s instanceof Full<?> f) { r = f.v(); } }",
+        ),
+        (
+            "Named",
+            "interface Opt<T> { } record Pair<N, T>(N n, T v) implements Opt<T> { }",
+            "Object",
+            false,
+            "Opt<Integer> o = new Pair<$X, Integer>($V, 1); if (o instanceof Pair<?, Integer> p) { r = p.n(); }",
+        ),
+        (
+            "Below",
+            &format!(
+                "{boxed} static class Low extends Box<$X> {{ Low($X x) {{ super(x); }} }} static class Own extends Box<$X> {{ Own($X x) {{ super(x); }} }}"
+            ),
+            "Object",
+            false,
+            "Object o = new $C($V); if (o instanceof Box<?> b) { r = b.v; }",
+        ),
+        (
+            "Listed",
+            one,
+            "Object",
+            false,
+            "Object o = one($V); if (o instanceof List<?> l) { r = l.get(0); }",
+        ),
+        (
+            "Entries",
+            "",
+            "Object",
+            false,
+            "Map<String, $X> m = new HashMap<>(); m.put(\"k\", $V); Object o = m; for (Map.Entry<?, ?> e : ((Map<?, ?>) o).entrySet()) { r = e.getValue(); }",
+        ),
+    ];
+    let marks = [
+        ("Null", "String", "null", "\"x\""),
+        ("Text", "Val", "new Odd()", "new Sure()"),
+        (
+            "Order",
+            "Collection<Color>",
+            "new HashSet<>(List.of(Color.RED, Color.GREEN))",
+            "new ArrayList<>(List.of(Color.RED, Color.GREEN))",
+        ),
+    ];
+    let mut files = vec![(
+        "Main.java".to_string(),
+        "interface Val { }\nclass Odd implements Val { }\nclass Sure implements Val { @Override public String toString() { return \"sure\"; } }\nenum Color { RED, GREEN }\npublic class Main { public static void main(String[] args) { } }\n".to_string(),
+    )];
+    for (name, classes, result, _, does) in ways {
+        for (mark, ty, odd, sure) in marks {
+            let of = |value: &str| {
+                let does = does.replace("$V", value).replace("$G", sure);
+                // A class that is not generic has one place for all its objects,
+                // a method that gives an Object one for all its calls.
+                let does = does.replace("$C", if value == sure { "Own" } else { "Low" });
+                let start = if *result == "Object" { "\"x\"" } else { sure };
+                let (gives, end) = if mark == "Null" {
+                    (*result, "return r;")
+                } else {
+                    ("void", "System.out.println(r);")
+                };
+                (
+                    gives.to_string(),
+                    format!("{result} r = {start}; {does} {end}"),
+                )
+            };
+            let ((gives, marked), (_, plain)) = (of(odd), of(sure));
+            let text = format!(
+                "import java.util.*;\nimport java.util.function.*;\nclass {name}{mark} {{\n    {classes}\n    static {gives} marked() {{ {marked} }}\n    static {gives} plain() {{ {plain} }}\n}}\n"
+            );
+            let text = text
+                .replace("$X", ty)
+                .replace(&format!("{name}."), &format!("{name}{mark}."))
+                .replace(&format!("{name}::"), &format!("{name}{mark}::"));
+            files.push((format!("{name}{mark}.java"), text));
+        }
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let program = read_files(&files);
+    let mut expected = Vec::new();
+    for (name, ..) in ways {
+        for (mark, what) in [
+            (
+                "Order",
+                "order that differs from run to run (HashSet by the enum Color)",
+            ),
+            (
+                "Text",
+                "text that differs from run to run (toString of Odd)",
+            ),
+        ] {
+            expected.push((format!("{name}{mark}.java"), 5, what.to_string()));
+        }
+    }
+    expected.sort();
+    let mut found: Vec<_> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.clone(), u.line, u.construct.clone()))
+        .collect();
+    found.sort();
+    assert_eq!(found, expected);
+    for (name, _, result, known, does) in ways {
+        let ty = result
+            .replace("$X", "String")
+            .replace("Object", "java.lang.Object");
+        let of = |method: &str| header(&function(&program, &format!("{name}Null"), method));
+        assert_eq!(of("marked()"), format!("() -> {ty}?"), "{name}: {does}");
+        let plain = if *known { ty } else { format!("{ty}?") };
+        assert_eq!(of("plain()"), format!("() -> {plain}"), "{name}: {does}");
+    }
+}
+
+/// A pattern of a record says what the record holds, also where the value was
+/// given as a type above it.
+#[test]
+fn a_record_pattern_hands_on_what_the_record_holds() {
+    let old = read_files(&[("A.java", MAIN)]);
+    if jdk(&old) < 21 {
+        return;
+    }
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+public class Main {
+    enum Color { RED, GREEN }
+    static class Item { }
+    static class Sure { @Override public String toString() { return "sure"; } }
+    sealed interface Opt<T> permits Full, Some, Named { }
+    record Full<T>(T v) implements Opt<T> { }
+    record Some<T>(T v) implements Opt<T> { }
+    record Named<N, T>(N n, T v) implements Opt<T> { }
+
+    static String kept(Opt<String> o) { return o instanceof Some<String>(String s) ? s : "x"; }
+
+    public static void main(String[] args) {
+        Opt<Set<Color>> p = new Full<>(new HashSet<>(List.of(Color.RED, Color.GREEN)));
+        if (p instanceof Full<Set<Color>>(Set<Color> s)) { for (Color c : s) { System.out.println(c); } }
+        Opt<Item> q = new Some<>(new Item());
+        System.out.println(switch (q) { case Full<Item>(var v) -> v; case Some<Item>(var v) -> v; case Named<?, Item>(var n, var v) -> v; });
+        Object o = new Some<>(new Some<>(new Item()));
+        if (o instanceof Some<?>(Some<?>(var v))) { System.out.println(v); }
+        Opt<Integer> h = new Named<>(new Item(), 1);
+        if (h instanceof Named<?, Integer>(var n, var v)) { System.out.println(v); System.out.println(n); }
+        Opt<Sure> r = new Some<>(new Sure());
+        if (r instanceof Some<Sure>(Sure s)) { System.out.println(s); }
+        System.out.println(kept(new Some<>(args.length > 0 ? null : "a")));
+    }
+}
+"#,
+    )]);
+    let item = "text that differs from run to run (toString of Main.Item)";
+    assert_eq!(
+        unsupported(&program),
+        [
+            (
+                18,
+                "order that differs from run to run (HashSet by the enum Main.Color)"
+            ),
+            (20, item),
+            (22, item),
+            (24, item),
+        ]
+    );
+    let kept = function(&program, "Main", "kept(Main.Opt)");
+    assert_eq!(header(&kept), "(Main.Opt<String?>) -> String?");
+}
+
 #[test]
 fn a_static_field_read_before_its_step_is_not_set_yet() {
     let program = read_files(&[(
