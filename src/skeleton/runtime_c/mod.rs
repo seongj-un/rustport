@@ -1045,8 +1045,30 @@ pub fn fwrite(s: &[u8], f: &File) -> usize {
 /// writing, as glibc does, then ends the process with `code & 0xff` as its
 /// status. `main` returning is `exit` with its value.
 pub fn exit(code: i32) -> ! {
+    run_at_exit();
     fflush_all();
     std::process::exit(code)
+}
+
+thread_local! {
+    /// What `atexit` was given and has not run.
+    static AT_EXIT: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `atexit(f)`: `exit`, and `main` returning, call `f` before they write out
+/// the open files, the function given last first. Always 0. `f` is a plain
+/// function: `atexit(cleanup)` is `c::atexit(cleanup)`.
+pub fn atexit(f: fn()) -> i32 {
+    AT_EXIT.with(|all| all.borrow_mut().push(f));
+    0
+}
+
+/// Calls what `atexit` was given, each function once. One of them may give
+/// `atexit` another, which runs next, or call `exit`, which runs the rest.
+fn run_at_exit() {
+    while let Some(f) = AT_EXIT.with(|all| all.borrow_mut().pop()) {
+        f();
+    }
 }
 
 // ---------------------------------------------------------------- numbers
