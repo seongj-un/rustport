@@ -865,6 +865,8 @@ final class Calls extends Walk {
         }
         objects(tree, called, args);
         if (member == null) {
+            // No table has the array that is made by its function: Array(n) { .. }.
+            functions.values().stream().filter(f -> f != null).forEach(f -> current.calls(handler, f, "runs a function given to it" + line(tree)));
             return;
         }
         for (String each : Code.isLoop(tree) ? List.<String>of() : member.raises()) {

@@ -1490,3 +1490,48 @@ fn a_large_program_is_read_in_little_memory() {
         "{seventh}"
     );
 }
+
+/// Whoever runs a function, an operator, a getter or a comparison ends in
+/// what that ends in: `bad` of `runs_base.kt` throws, and each line of
+/// `runs.txt` gets there in its own way.
+#[test]
+fn an_exception_comes_through_everything_that_runs_code() {
+    let base = include_str!("fixtures/kotlin/runs_base.kt");
+    let mut files = vec![("Base.kt".to_string(), base.to_string())];
+    let mut main = String::from("fun main() {\n");
+    let mut ways = Vec::new();
+    for line in include_str!("fixtures/kotlin/runs.txt").lines() {
+        let (name, body) = line.split_once(": ").unwrap();
+        files.push((
+            format!("{name}.kt"),
+            format!("package h_{name}\n\nimport base.*\n\nfun go() {{ {body} }}\n"),
+        ));
+        main.push_str(&format!(
+            "    try {{ h_{name}.go() }} catch (e: IllegalStateException) {{ }}\n"
+        ));
+        ways.push((format!("{name}.kt"), body));
+    }
+    files.push(("Main.kt".to_string(), main + "}\n"));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let program = read_files(&files);
+    assert_eq!(unsupported(&program), []);
+    for (file, body) in ways {
+        let module = program.modules.iter().find(|m| m.file == file).unwrap();
+        let raises = module.items.iter().find_map(|i| match i {
+            Item::Class(c) if i.jvm().unwrap().file => {
+                c.methods.iter().find(|m| m.function.name == "go")
+            }
+            _ => None,
+        });
+        let raises = &raises.unwrap().function.raises;
+        assert!(
+            raises
+                .iter()
+                .any(|r| r == "java.lang.IllegalStateException"),
+            "{body}: {raises:?}"
+        );
+    }
+}
