@@ -1,0 +1,10 @@
+name = "tabbook"
+lang = "java"
+description = "카페 외상 장부를 읽어 손님별 외상과 품목별 판매량을 표나 CSV로 내는 CLI(레코드, 인터페이스, 함께 쓰는 객체, HashMap 순서, 스트림, String.format, 예외, 결과 파일)"
+
+[original]
+build = ["javac", "-J-Xmx512m", "-J-XX:+UseSerialGC", "-J-XX:ActiveProcessorCount=2", "-J-XX:-UsePerfData", "--release", "25", "-d", "{bin}", "-sourcepath", "{src}", "{src}/tabbook/Main.java"]
+run = ["java", "-Xmx256m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-UsePerfData", "-cp", "{bin}", "tabbook.Main"]
+
+[rust]
+bin = "tabbook"
