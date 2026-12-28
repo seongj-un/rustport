@@ -5827,7 +5827,9 @@ long held_all(const int *p, int n);
 
 /// Strings started at a `bool` of the program's own that is read through a
 /// pointer, an array, `typeof` and a field: clang writes its type as it
-/// does C's there.
+/// does C's there. `held_given` has the array type of the same declaration:
+/// a parameter of a type that is a pointer (`boolp`) leaves the signature to
+/// the model, and nothing is asked about `s` then.
 const HELD_C: &str = r#"#include "flags.h"
 #include "held.h"
 
@@ -5926,7 +5928,7 @@ size_t held_field(const char *s, int from)
     return k;
 }
 
-static size_t held_given(const char *s, boolp by)
+static size_t held_given(const char *s, pair by)
 {
     const char *p = s + *by;
     size_t k = 0;
