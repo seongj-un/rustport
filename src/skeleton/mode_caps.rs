@@ -326,8 +326,11 @@ mod tests {
         const FILE: &str = r#"[{"call":"java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])","line":3,"options":null,"mode":null,"bound":438}]"#;
         const FOLDER: &str =
             r#"[{"call":"java.io.File.mkdirs()","line":4,"options":null,"mode":null,"bound":511}]"#;
-        // The name of this one does not say that it makes a folder.
-        const NAMED: &str = r#"[{"call":"java.nio.file.Files.createDirectories(Path,FileAttribute[])","line":5,"options":null,"mode":null,"bound":511,"folder":true}]"#;
+        // Their names do not say that they make a folder.
+        const NAMED: [&str; 2] = [
+            r#"[{"call":"java.nio.file.Files.createDirectory(Path,FileAttribute[])","line":5,"options":null,"mode":null,"bound":511,"folder":true}]"#,
+            r#"[{"call":"java.nio.file.Files.createDirectories(Path,FileAttribute[])","line":6,"options":null,"mode":null,"bound":511,"folder":true}]"#,
+        ];
         let snippet = r#"{"span":{"line":1,"column":1,"end_line":1},"source":""}"#;
         let step = |modes: &str| format!(r#"[{{"snippet":{snippet},"file_modes":{modes}}}]"#);
         let constructor = |modes: &str| {
@@ -363,12 +366,22 @@ mod tests {
             let one = |modes: &str| caps(class(&format!(r#","{part}":{}"#, make(modes))));
             assert_eq!(one(FILE), (file, Some(0)), "{part}");
             assert_eq!(one(FOLDER), (Some(0), folder), "{part}");
-            assert_eq!(one(NAMED), (Some(0), folder), "{part}");
+            for named in NAMED {
+                assert_eq!(one(named), (Some(0), folder), "{part} {named}");
+            }
         }
         assert_eq!(
             caps(interface(&format!(r#","static_init":{}"#, step(FOLDER)))),
             (Some(0), folder)
         );
+        // A program that makes a folder and a file in it: 0666 and 0777, not
+        // 0777 for both or nothing for the folder.
+        let methods = format!(
+            r#","static_init":{},"instance_init":{}"#,
+            step(FILE),
+            step(NAMED[1])
+        );
+        assert_eq!(caps(class(&methods)), (file, folder));
         // The parts of one class together.
         let both = format!(
             r#","constructors":{},"static_init":{}"#,
