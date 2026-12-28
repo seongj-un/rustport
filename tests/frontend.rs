@@ -6497,6 +6497,30 @@ function below(store: Store): void { runs.push(() => store.count); store.add("mi
 function byAccessor(store: Store): void { runs.push(() => store.count); store.addNext("milk"); } // refused
 function byAnyName(store: Store): void { runs.push(() => store.path); store.put("path", 1); } // refused
 
+// A class has accessors named like the members of `Ctx`, but is none: it has
+// no `name`. `Live` may be a `Page`, and `Wide`, below it, a `WidePage`.
+interface Ctx { total: number; seen: Map<string, number>; name: string }
+class Report {
+  constructor(private ctx: Ctx) {}
+  get total(): number { return this.ctx.total; }
+  set total(n: number) { this.ctx.total = n; }
+  get seen(): Map<string, number> { return this.ctx.seen; }
+}
+interface Page { title: string; size: number }
+interface WidePage extends Page { width: number }
+class Live {
+  title = "a";
+  get size(): number { return this.title.length; }
+  set size(n: number) { this.title = "a".repeat(n); }
+}
+class Wide extends Live { width = 1; }
+function count(ctx: Ctx): void { ctx.total += 1; ctx.seen.set("a", 1); }
+function resize(page: Page): void { page.size = 2; }
+function widen(page: WidePage): void { page.size = 2; }
+function otherClass(ctx: Ctx): void { runs.push(() => ctx.name); count(ctx); }
+function itsClass(page: Page): void { runs.push(() => page.title); resize(page); } // refused
+function classBelow(page: WidePage): void { runs.push(() => page.title); widen(page); } // refused
+
 class App {
   store = new Store("a");
   start(): void {
@@ -6512,13 +6536,15 @@ for (const f of [byMethod, byFunction, byTwo, byItself, byTable, byReset]) f(new
 for (const f of [methodSame, functionSame, twoSame, twiceSame, itselfSame, tableSame, loopSame, eachSame, restSame]) f(new Child("a"));
 for (const f of [below, byAccessor, byAnyName]) f(new Child("a"));
 for (const f of [byWalk, walkSame]) f({ n: 0, name: "r" });
+otherClass({ total: 0, seen: new Map(), name: "c" }); new Report({ total: 0, seen: new Map(), name: "r" }).total = 1;
+itsClass(new Live()); classBelow(new Wide());
 console.log(runs.length);
 "#;
 
 #[test]
 fn a_call_changes_the_parts_that_the_function_it_calls_changes() {
     let (found, expected) = refused_lines(CHANGED_BY_CALLS);
-    assert_eq!(expected.len(), 14);
+    assert_eq!(expected.len(), 16);
     assert_eq!(found, expected);
 }
 

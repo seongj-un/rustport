@@ -849,8 +849,10 @@ export function functionValues({
   let withCode;
   function methodNames() {
     if (withCode === undefined) {
-      withCode = { all: new Set(), accessors: new Set() };
+      withCode = { all: new Set(), accessors: new Set(), makers: [] };
       const visit = (node) => {
+        const maker = makerOf(node);
+        if (maker !== undefined) withCode.makers.push(maker);
         const accessor = ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
         if ((accessor || ts.isMethodDeclaration(node)) && !ts.isComputedPropertyName(node.name)) {
           withCode.all.add(node.name.text);
@@ -864,22 +866,53 @@ export function functionValues({
   }
   const accessors = () => methodNames().accessors;
 
+  const isCode = (d) => ts.isAccessor(d) || ts.isMethodDeclaration(d);
+  /** The type of the objects that a class or a literal with code makes. */
+  function makerOf(node) {
+    if (ts.isClassExpression(node)) return checker.getTypeAtLocation(node).getConstructSignatures()[0]?.getReturnType();
+    const makes = ts.isClassDeclaration(node)
+      || (ts.isObjectLiteralExpression(node) && node.properties.some((p) => isCode(p) || ts.isSpreadAssignment(p)));
+    return makes ? checker.getTypeAtLocation(node) : undefined;
+  }
+
+  const runs = new Map();
+  /** Whether a member named like one of `whole` may be code of an object of
+   * `type`: the object may be of any class, or literal, with such code that
+   * has every member the type asks for. */
+  function mayRun(type, name, whole) {
+    if (!whole.has(name)) return false;
+    const key = `${whole === accessors()} ${name}`;
+    if (!runs.has(type)) runs.set(type, new Map());
+    const known = runs.get(type);
+    if (!known.has(key)) {
+      const written = whole === accessors() ? ts.isAccessor : isCode;
+      const has = (each) => checker.getPropertyOfType(each, name)?.declarations?.some(written) === true;
+      known.set(key, (type.isUnion() ? type.types : [type]).some((each) => {
+        if (each.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) return false;
+        if (!(each.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) || has(each)) return true;
+        const asked = checker.getPropertiesOfType(each).filter((p) => !(p.flags & ts.SymbolFlags.Optional));
+        return methodNames().makers.some((maker) => has(maker) && asked.every((p) => checker.getPropertyOfType(maker, p.name) !== undefined));
+      }));
+    }
+    return known.get(key);
+  }
+
   /** The name of the member an expression reads: `rows` in `cfg.rows` and
    * `cfg["rows"]`; undefined for an element. */
   const memberAt = (e) => (ts.isPropertyAccessExpression(e) ? e.name
     : ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression) ? e.argumentExpression : undefined);
   /** What a member or an element adds to a path: the member's name, or `*`,
-   * any part: an element, or a member named like one of `whole`, which may
-   * use all of the object. */
+   * any part: an element, or a member that may be code named in `whole`,
+   * which may use all of the object. */
   function stepOf(e, whole = methodNames().all) {
     const name = memberAt(e)?.text;
-    return name === undefined || whole.has(name) ? "*" : name;
+    return name === undefined || mayRun(checker.getTypeAtLocation(e.expression), name, whole) ? "*" : name;
   }
   /** The same for a name in a pattern (`{ rows }`, `{ rows: own }`). */
   function stepInto(part, whole = methodNames().all) {
     const from = part.propertyName ?? part.name;
     const named = ts.isObjectBindingPattern(part.parent) && !part.dotDotDotToken && (ts.isIdentifier(from) || ts.isStringLiteral(from));
-    return named && !whole.has(from.text) ? from.text : "*";
+    return named && !mayRun(checker.getTypeAtLocation(part.parent), from.text, whole) ? from.text : "*";
   }
 
   /** The members an expression is a part of or goes through (`items` and
