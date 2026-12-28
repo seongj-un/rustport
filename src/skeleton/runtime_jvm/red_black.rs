@@ -24,6 +24,11 @@ struct Branch {
 pub(super) struct RedBlack(RefCell<Vec<Branch>>);
 
 impl RedBlack {
+    /// Takes the nodes of `other`.
+    pub(super) fn become_that_of(&self, other: &RedBlack) {
+        self.0.replace(other.0.take());
+    }
+
     fn branch(&self, at: u32) -> Branch {
         self.0.borrow()[at as usize]
     }

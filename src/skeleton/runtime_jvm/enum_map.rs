@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::entry::{Pair, Slot, State};
 use super::exceptions::{illegal_argument, illegal_state, no_such_element};
-use super::map::{MapOps, View};
+use super::map::{Groups, MapOps, View};
 use super::{Enum, Iterate, Iterator, Map, Object, Throwable};
 
 /// Makes a `Map<K, V>` in the order of an enum's constants:
@@ -128,6 +128,19 @@ impl<K: Enum, V: Object> MapOps<K, V> for EnumTable<K, V> {
 
     fn copies_entries(&self) -> bool {
         true
+    }
+
+    fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
+        let numbers = EnumMap::new();
+        Some(Groups {
+            numbers: numbers.clone(),
+            fill: Box::new(move |value| {
+                numbers.for_each(|key, number| {
+                    self.put(key, value(number)?);
+                    Ok(())
+                })
+            }),
+        })
     }
 
     fn put_in_any_order(&self, entries: Vec<(K, V)>) -> bool {

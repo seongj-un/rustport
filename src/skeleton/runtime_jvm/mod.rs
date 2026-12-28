@@ -55,6 +55,8 @@ pub mod character;
 mod class_init;
 mod collection;
 pub mod collections;
+mod collector;
+pub mod collectors;
 mod comparator;
 mod decimal;
 mod deque;
@@ -109,6 +111,7 @@ mod optional_int;
 mod optional_long;
 mod output_stream;
 mod output_stream_writer;
+mod partition;
 mod past_arrays;
 mod path;
 mod pipeline;
@@ -164,6 +167,8 @@ pub use buffered_writer::BufferedWriter;
 pub use class_init::ClassInit;
 #[allow(unused_imports)]
 pub use collection::{Collection, ToCollection};
+#[allow(unused_imports)]
+pub use collector::Collector;
 #[allow(unused_imports)]
 pub use comparator::Comparator;
 #[allow(unused_imports)]
