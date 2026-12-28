@@ -279,7 +279,7 @@ final class Items {
                 .flag("anonymous", type.element.getNestingKind() == NestingKind.ANONYMOUS);
         captures(type);
         json.flag("changed", !changes.because(type).isEmpty()).optional("changed_because", changes.because(type))
-                .flag("identity", changes.hasIdentity(type));
+                .flag("identity", changes.hasIdentity(type)).flag("lambda", calls.isLambda(type));
         if (type.isEnum()) {
             constants(type);
         }

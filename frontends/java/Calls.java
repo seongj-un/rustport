@@ -76,6 +76,8 @@ final class Calls extends TreePathScanner<Void, Void> {
     private final Map<TypeElement, CallGraph.Unit> instances = new HashMap<>();
     private final Map<ExecutableElement, CallGraph.Unit> choices = new HashMap<>();
     private final Map<Tree, CallGraph.Unit> functions = new IdentityHashMap<>();
+    /** The interfaces of the program that they are objects of. */
+    private final Set<Project.TypeInfo> lambdas = new HashSet<>();
     /** By a type of the program and a method of the JDK: what the objects of the type have for it. */
     private final Map<TypeElement, Map<ExecutableElement, CallGraph.Unit>> versions = new HashMap<>();
     /** Runs the functions that streams hold. */
@@ -728,11 +730,22 @@ final class Calls extends TreePathScanner<Void, Void> {
         return null;
     }
 
+    /** Whether a lambda or a method reference is an object of the interface. */
+    boolean isLambda(Project.TypeInfo type) {
+        return lambdas.contains(type);
+    }
+
     /** A call of the interface's method may run the function, unless only the JDK gets it. */
     private void function(Tree tree, CallGraph.Unit unit) {
         TypeElement asked = Project.element(typeOf(tree));
         ExecutableElement method = asked == null ? null : project.functionalMethod(asked);
-        if (method == null || isRunByLibrary(tree)) {
+        if (method == null) {
+            return;
+        }
+        if (project.type(asked) != null) {
+            lambdas.add(project.type(asked));
+        }
+        if (isRunByLibrary(tree)) {
             return;
         }
         String because = "calls the function" + line(tree);

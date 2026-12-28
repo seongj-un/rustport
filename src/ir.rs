@@ -836,6 +836,10 @@ pub struct JvmType {
     /// or `hashCode` of `Object`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub identity: bool,
+    /// An interface: a lambda or a method reference is an object of it. Of
+    /// those above it, only the ones that have a lambda of their own say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lambda: bool,
     /// An enum: its constants, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constants: Vec<EnumConstant>,

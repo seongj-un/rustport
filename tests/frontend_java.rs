@@ -3037,6 +3037,77 @@ fn a_regular_expression_is_there_by_its_value() {
     );
 }
 
+#[test]
+fn an_interface_says_whether_a_lambda_is_one() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.function.Supplier;
+
+public class Main {
+    interface Local { int run(int a); }
+    interface Above { int run(int a); }
+    interface Below extends Above { }
+    interface Referred<T> { boolean is(T t); }
+    interface Made { List<String> make(); }
+    interface Held { void go(); }
+    interface Fixed { void go(); }
+    interface Given { int get(); }
+    interface Passed { int get(); }
+    interface Within { String get(); }
+    interface Chosen { int get(); }
+    interface Listed { int get(); }
+    interface Sorted extends Comparator<String> { }
+    interface Written { int get(); }
+    interface Unnamed { int get(); }
+    interface Unused { int get(); }
+
+    static class Whole implements Written {
+        final Held held = () -> { };
+        static final Fixed FIXED = () -> { };
+        public int get() { return 1; }
+    }
+
+    static Given give() { return () -> 1; }
+    static int take(Passed p) { return p.get(); }
+    static boolean empty(String s) { return s.isEmpty(); }
+
+    public static void main(String[] args) {
+        Local local = a -> a + 1;
+        Below below = a -> a;
+        Referred<String> referred = Main::empty;
+        Made made = ArrayList::new;
+        Supplier<Within> within = () -> () -> "x";
+        Chosen chosen = args.length > 0 ? () -> 1 : () -> 2;
+        Listed[] listed = { () -> 1 };
+        List<String> all = made.make();
+        all.sort((Sorted) (a, b) -> a.compareTo(b));
+        Unnamed unnamed = new Unnamed() { public int get() { return 2; } };
+        System.out.println(local.run(1) + below.run(2) + take(() -> 3) + give().get() + chosen.get());
+        System.out.println(within.get().get() + referred.is("") + listed[0].get() + unnamed.get());
+        System.out.println(new Whole().get());
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let lambdas: Vec<&str> = program.modules[0]
+        .items
+        .iter()
+        .filter(|i| jvm(&program, i.name()).lambda)
+        .map(|i| i.name().trim_start_matches("Main."))
+        .collect();
+    assert_eq!(
+        lambdas,
+        [
+            "Local", "Below", "Referred", "Made", "Held", "Fixed", "Given", "Passed", "Within",
+            "Chosen", "Listed", "Sorted"
+        ]
+    );
+}
+
 /// A folder is told apart by the record, not by the name of the call, and a
 /// file that is added to is not one that is written anew.
 #[test]
