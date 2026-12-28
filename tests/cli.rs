@@ -1083,8 +1083,8 @@ fn a_source_folder_without_a_source_file_is_a_usage_error() {
 
 /// Issue #145: `os.walk` passes over a folder it may not open; both of the
 /// Python scripts stop and name it instead, as the other languages'
-/// frontends always did. (Root may open every folder: there is nothing to
-/// see then.)
+/// frontends always did. A folder `src` in `src` is not the top one (issue
+/// #187). (Root may open every folder: there is nothing to see then.)
 #[test]
 fn a_source_folder_that_cannot_be_read_stops() {
     use std::os::unix::fs::PermissionsExt;
@@ -1092,10 +1092,15 @@ fn a_source_folder_that_cannot_be_read_stops() {
     let src = tmp.path().join("app/src");
     write(&src.join("main.py"), "from pkg import a\n\nprint(a.X)\n");
     write(&src.join("pkg/a.py"), "X = 1\n");
+    write(&src.join("src/b.py"), "Y = 1\n");
     let lock = |dir: &Path, mode: u32| {
         fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
     };
-    for (locked, name) in [(src.join("pkg"), "pkg"), (src.clone(), "src")] {
+    for (locked, name) in [
+        (src.join("pkg"), "src/pkg"),
+        (src.join("src"), "src/src"),
+        (src.clone(), "src"),
+    ] {
         lock(&locked, 0o000);
         if fs::read_dir(&locked).is_ok() {
             lock(&locked, 0o755);
@@ -1154,6 +1159,58 @@ fn a_source_folder_that_cannot_be_read_stops() {
         assert!(err.contains("shut"), "{lang}: {err}");
         assert!(!to.exists(), "{lang}");
     }
+}
+
+/// Issue #187: `convert` and `suggest` pass over the same folders of a
+/// Python project. `suggest` named the functions of the packages in a
+/// `venv`, and stopped at one it could not open.
+#[test]
+fn both_python_scripts_pass_over_the_same_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("app");
+    let code = "def twice(x: int) -> int:\n    return x * 2\n";
+    let skipped = [
+        "__pycache__",
+        "venv",
+        ".venv",
+        "node_modules",
+        "target",
+        ".git",
+        "pkg/venv",
+    ];
+    for dir in skipped.iter().chain(&["pkg", "vendor"]) {
+        write(&app.join("src").join(dir).join("a.py"), code);
+    }
+    write(&app.join("src/main.py"), code);
+    let read = || {
+        let facts = rustport::partial::read_facts(&app.join("src")).unwrap();
+        let program = rustport::frontend::extract_py(&app.join("src"), None).unwrap();
+        let ids: Vec<String> = facts.functions.iter().map(|f| f.id.clone()).collect();
+        let files: Vec<String> = program.modules.iter().map(|m| m.file.clone()).collect();
+        (ids, files)
+    };
+    let want = (
+        ["main.py:twice", "pkg/a.py:twice", "vendor/a.py:twice"].map(String::from),
+        ["main.py", "pkg/a.py", "vendor/a.py"].map(String::from),
+    );
+    let sorted = |(mut ids, mut files): (Vec<String>, Vec<String>)| {
+        ids.sort();
+        files.sort();
+        (ids, files)
+    };
+    assert_eq!(sorted(read()), (want.0.to_vec(), want.1.to_vec()));
+
+    let lock = |mode: u32| {
+        for dir in skipped {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(app.join("src").join(dir), mode).unwrap();
+        }
+    };
+    lock(0o000);
+    let shut = std::panic::catch_unwind(read);
+    lock(0o755);
+    assert_eq!(sorted(shut.unwrap()), (want.0.to_vec(), want.1.to_vec()));
 }
 
 /// Issue #330: without `--out`, `suggest` writes into the working folder,
