@@ -26,12 +26,13 @@ const MAX_STEPS = 200_000;
 
 /** `[{ node, name, field, isRun }]`: where (`node`) an object, in the code
  * `name`, gets into the member `field`, one of them is changed later and the
- * other one is used after that, `isRun` where the program does so. `found` are the
+ * other one is used after that, `isRun` where the program does so. Without
+ * `field`: a call that gives it to a function that stays. `found` are the
  * answers of `functionValues` on changes, `topLevelOf(e)` the top-level
  * values an expression is or is a part of, `runs(node)` whether the program
  * runs code. */
 export function sharedObjects({ checker, sources, units, constItems, handedOut, topLevelOf, targetSymbol, unchangeable, isObject, runs, found }) {
-  const { changes, declared, membersOf, memberAt, stepOf, symbolOf, usesOf, usesIn, touches } = found;
+  const { changes, holding, declared, membersOf, memberAt, stepOf, symbolOf, usesOf, usesIn, touches } = found;
   const typeAt = (node) => checker.getTypeAtLocation(node);
 
   // ------------------------------------------------- what the code names
@@ -421,6 +422,28 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
       const read = usesAt(place).filter((use) => touches(change, [], use.path) && before(change.node, use.node, place.valueDeclaration));
       const isRun = runs(change.node) && read.some((use) => runs(use.node));
       if (read.length > 0) out.set(change.call, { node: change.call, name: change.call, field: place, isRun });
+    }
+  }
+
+  // A function that stays holds a copy too, of what it uses of a parameter
+  // (issue #232). `checkGiven` of callbacks.mjs has looked at the variable
+  // that is given; here are the other names of the object, of the object it
+  // is a part of, and the fields it is in.
+  const calledWith = new Set();
+  for (const { unit, index, uses } of holding) {
+    for (const { node } of changes().calls.get(unit) ?? []) {
+      const argument = node.arguments?.[index];
+      if (argument === undefined || calledWith.has(node)) continue;
+      const { e, rest } = inLiteral(argument, uses);
+      if (unchangeable(typeAt(e))) continue;
+      const places = placesOf(e);
+      const one = { names: places.map((p) => p.place) };
+      const isLater = (change, place) => !within(change.node, node) && before(node, change.node, place.valueDeclaration);
+      const isChanged = places.some(({ place, path }) => changesAt(place).some((change) => isOf(change, one, place) && touches(change, path, rest) && isLater(change, place))
+        || (kept.get(place) ?? []).some((held) => changesAt(held.place).some((change) => touches({ ...change, path: [...held.path, ...change.path] }, path, rest) && isLater(change, place))));
+      if (!isChanged) continue;
+      calledWith.add(node);
+      out.set(node, { node, name: bare(e) });
     }
   }
   return [...out.values()];

@@ -5118,7 +5118,8 @@ function placeName(symbol) {
   return ts.isVariableDeclaration(at) || holder.name === undefined ? symbol.name : `${holder.name.text}.${symbol.name}`;
 }
 for (const { node, name, field, isRun } of shared) {
-  if (isRun) markUnsupported(node, `${SHARED_OUTSIDE_V1} (${excerptOf(name)} is also ${placeName(field)})`);
+  if (field === undefined) callbacks.stopsAt(node, name);
+  else if (isRun) markUnsupported(node, `${SHARED_OUTSIDE_V1} (${excerptOf(name)} is also ${placeName(field)})`);
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${excerptOf(name)}: 두 곳에 담겨 바뀌는 객체(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
 }
 

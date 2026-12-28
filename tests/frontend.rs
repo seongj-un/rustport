@@ -6852,6 +6852,74 @@ fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
     assert_eq!(found, expected);
 }
 
+/// Other names of an object that a kept function holds: an element of a list,
+/// what `Object.assign` changes, `this` by the name `self`, a field in a local
+/// name, and `this.add.bind(this)` (issue #232).
+const BY_OTHER_NAMES: &str = r#"interface Row { n: number }
+type Job = () => unknown;
+const jobs: Job[] = [];
+function keep(row: Row): Job { return () => row.n; }
+
+function loop(rows: Row[]): void {
+  for (const row of rows) jobs.push(keep(row)); // refused
+  for (const row of rows) row.n = 5;
+}
+function found(): void {
+  const rows: Row[] = [{ n: 1 }];
+  const one = rows.find((row) => row.n === 1);
+  if (one) jobs.push(keep(one)); // refused
+  rows[0].n = 5;
+}
+function next(): void {
+  const rows: Row[] = [{ n: 1 }];
+  const it = rows[Symbol.iterator]();
+  const { value } = it.next();
+  if (value) jobs.push(keep(value)); // refused
+  rows[0].n = 5;
+}
+function assigned(): void { const row: Row = { n: 1 }; jobs.push(keep(row)); Object.assign(row, { n: 2 }); } // refused
+function inside(): void { const row: Row = { n: 1 }; jobs.push(keepPart({ row, name: "a" })); row.n = 5; } // refused
+function field(): void { const row: Row = { n: 1 }; const adds = new Adds(row); jobs.push(keep(row)); adds.add(); } // refused
+function keepPart(part: { row: Row; name: string }): Job { return () => part.row.n; }
+class Adds { constructor(private row: Row) {} add(): void { this.row.n++; } }
+function before(rows: Row[]): void { for (const row of rows) { row.n = 5; jobs.push(keep(row)); } }
+function name(): void { const row: Row = { n: 1 }; jobs.push(keepName({ row, name: "a" })); row.n = 5; }
+function keepName(part: { row: Row; name: string }): Job { return () => part.name; }
+
+class Shell {
+  n = 0;
+  rows: number[] = [];
+  constructor(readonly name: string) { this.up = this.up.bind(this); }
+  up(): void { this.n++; }
+  add(): void { this.rows.push(1); }
+  hello(): string { return this.name; }
+  bound(): void { jobs.push(this.add.bind(this)); } // refused
+  given(): void { register(this.up.bind(this)); } // refused
+  arrow(): void { const self = this; jobs.push(() => { self.n++; }); } // refused
+  plain(): void { const self = this; jobs.push(function () { return self.n; }); } // refused
+  field(): void { const rows = this.rows; jobs.push(() => rows.length); } // refused
+  part(): void { const { rows } = this; jobs.push(() => rows.length); } // refused
+  fixed(): void { const self = this; jobs.push(() => self.name); }
+  atOnce(): void { this.add.bind(this)(); }
+}
+class Plain { constructor(readonly name: string) {} hello(): string { return this.name; } bound(): void { jobs.push(this.hello.bind(this)); } }
+class Anew { rows: number[] = []; field(): void { const rows = this.rows; jobs.push(() => rows.length); this.rows = []; } }
+function register(job: Job): void { jobs.push(job); }
+
+loop([{ n: 1 }]); found(); next(); assigned(); inside(); field(); before([{ n: 1 }]); name();
+const shell = new Shell("a");
+shell.up(); shell.add(); shell.bound(); shell.given(); shell.arrow(); shell.plain(); shell.field(); shell.part(); shell.fixed(); shell.atOnce();
+new Plain("b").bound(); new Anew().field();
+console.log(jobs.map((job) => job()).join(","), shell.hello());
+"#;
+
+#[test]
+fn a_kept_function_is_refused_by_whatever_name_its_object_changes() {
+    let (found, expected) = refused_lines(BY_OTHER_NAMES);
+    assert_eq!(expected.len(), 12);
+    assert_eq!(found, expected);
+}
+
 /// What a function does counts for its callers also where only the type of a
 /// constant or of a member names it: `const bump: Run = (store) => ..`, and a
 /// method that takes less than its type gives (issue #232).

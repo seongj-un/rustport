@@ -579,6 +579,8 @@ export function functionValues({
         const kind = ts.isFunctionDeclaration(node) ? undefined : kindAt(node);
         kind?.sources.add(unitOf(node));
         if (owner !== undefined) made.push({ node, owner });
+      } else if (owner !== undefined && binds(node)) {
+        made.push({ node, owner });
       } else if (ts.isIdentifier(node) && isValue(node)) {
         const fn = functionNamed(node);
         const e = node.parent.name === node && ts.isPropertyAccessExpression(node.parent) ? node.parent : node;
@@ -614,6 +616,18 @@ export function functionValues({
     if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) e = node.parent;
     else if (!isRead(node)) return false;
     return !(ts.isCallExpression(e.parent) && e.parent.expression === e);
+  }
+
+  /** Whether `node` is `this.add.bind(this)`, a function that holds the object
+   * it is given as one written there does. Not in `this.add =
+   * this.add.bind(this)`, which leaves the method what it is. */
+  function binds(node) {
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || node.expression.name.text !== "bind") return false;
+    const of = bare(node.expression.expression);
+    const { parent } = node;
+    const isItself = ts.isPropertyAccessExpression(of) && ts.isBinaryExpression(parent) && ts.isPropertyAccessExpression(parent.left)
+      && checker.getSymbolAtLocation(parent.left.name) === checker.getSymbolAtLocation(of.name);
+    return !isItself && signatureOf(checker.getTypeAtLocation(of)) !== undefined;
   }
 
   const behind = new Map();
@@ -1152,6 +1166,8 @@ export function functionValues({
             || (!unchangeable(type) && whole.has(cls))
           : objectsChange(cls);
         if (changing) refused ??= "it uses `this`, which changes";
+      } else if (ts.isIdentifier(at) && isRead(at) && rootOf(at).origin?.kind === ts.SyntaxKind.ThisKeyword) {
+        if (partOfThisChanges(at, cls)) refused ??= "it uses `this`, which changes";
       } else if (ts.isIdentifier(at) && isRead(at)) {
         const type = checker.getTypeAtLocation(at);
         const { fn } = units.get(owner);
@@ -1168,9 +1184,28 @@ export function functionValues({
       const lexical = own && !(ts.isFunctionLike(at) && !ts.isArrowFunction(at) && at !== node);
       ts.forEachChild(at, (child) => visit(child, lexical));
     };
-    visit(node, ts.isArrowFunction(node) && cls !== undefined);
+    visit(node, (ts.isArrowFunction(node) || ts.isCallExpression(node)) && cls !== undefined);
     if (refused !== undefined) markUnsupported(node, `${CALLBACK_OUTSIDE_V1} (${refused})`);
     else for (const name of copies) note(node, name);
+  }
+
+  /** Whether what a kept function uses by the name `name` of the object of
+   * the class `cls` (`const self = this`), or of a part of it (`const rows =
+   * this.rows`), changes. A field that gets another value leaves the name
+   * what it was. */
+  function partOfThisChanges(name, cls) {
+    const type = checker.getTypeAtLocation(name);
+    if (cls === undefined || unchangeable(type) || isObject(type)) return false;
+    const { origin, path } = rootOf(name);
+    return usesOf(name).some((use) => {
+      const [step, ...rest] = [...path, ...usesIn(type, use)];
+      const field = step === undefined ? undefined : checker.getPropertyOfType(checker.getTypeAtLocation(origin), step);
+      if (field === undefined || (field.flags & ts.SymbolFlags.Property) === 0) return objectsChange(cls);
+      const held = path.slice(1);
+      return (!unchangeable(checker.getTypeOfSymbol(field)) && changes().whole.has(cls))
+        || changesOf(field).some((change) => touches(change, held, anyCode(rest.slice(held.length))))
+        || (path.length === 0 && changes().assigned.has(field));
+    });
   }
 
   /** The parameters that kept functions hold a copy of, and the path they
@@ -1312,6 +1347,14 @@ export function functionValues({
     return member && checker.getSymbolAtLocation(member.name);
   }
 
+  /** Stops at the call `node`, once: a function that stays uses its
+   * `argument`, which changes. */
+  const stopped = new Set();
+  function stopsAt(node, argument) {
+    if (!stopped.has(node)) markUnsupported(node, `${CALLBACK_OUTSIDE_V1} (a function that stays uses ${excerptOf(argument)}, which changes)`);
+    stopped.add(node);
+  }
+
   /** Stops at a call that gives such a parameter an object that changes
    * afterwards. A parameter of the caller given on is one more of them. */
   function checkGiven() {
@@ -1342,13 +1385,13 @@ export function functionValues({
           : bare(argument) === origin ? (alone(cls, used[0]) ? changes().whole.has(cls) || memberChanges(alone(cls, used[0]), [], used.slice(1)) : objectsChange(cls))
             : changes().whole.has(cls) || membersOf(argument).some(({ member, path }) => changesOf(member).some((change) => touches(change, path, used)));
         if (place >= 0 && !stale) holding.push({ unit: caller, index: place, uses: cut([...declared(origin).steps, ...held, ...used]) });
-        if (stale) markUnsupported(node, `${CALLBACK_OUTSIDE_V1} (a function that stays uses ${excerptOf(argument)}, which changes)`);
+        if (stale) stopsAt(node, argument);
       }
     }
   }
 
   return {
-    register, called, named, takes, literals: () => literals.values(), read, takeAlike, spread, finish,
+    register, called, named, takes, literals: () => literals.values(), read, takeAlike, spread, finish, stopsAt,
     /** What the program changes, and by which way, for shared_objects.mjs. */
     found: { changes, holding, declared, membersOf, memberAt, stepOf, symbolOf, usesOf, usesIn, touches },
   };
