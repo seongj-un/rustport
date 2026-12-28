@@ -294,7 +294,8 @@ export function classObjects({
         uses.get(symbol).push(e);
       }
     }
-    if (givesOn(e)) return;
+    // Of `await open()` the value that is waited for goes on (issue #269).
+    if (givesOn(e) || ts.isAwaitExpression(placeOf(e).parent)) return;
     let wanted = checker.getContextualType(e);
     // The names of `const { lines } = sink` ask for no type.
     const at = placeOf(e).parent;
@@ -308,7 +309,11 @@ export function classObjects({
       if ((ts.isArrowFunction(e) || ts.isFunctionExpression(e)) && wanted) lookCalled(e, checker.getTypeAtLocation(e), wanted);
       return;
     }
-    const type = checker.getTypeAtLocation(e);
+    let type = checker.getTypeAtLocation(e);
+    // `return open()` in an `async` function gives what `open` promises.
+    if (target && type.symbol?.name === "Promise" && !isProjectFile(type.symbol.declarations?.[0]?.getSourceFile())) {
+      type = checker.getTypeArguments(type)[0] ?? type;
+    }
     const narrowed = narrowedFrom(e, type);
     if (narrowed) refuse(narrowed, e, OTHER_USE);
     if (target) {

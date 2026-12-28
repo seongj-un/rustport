@@ -1160,6 +1160,31 @@ fn convert_checks_its_input_before_converting() {
         stderr_text(&out)
     );
     assert!(!missing_out.exists());
+    // So is one that leaves the source folder (issue #271).
+    write(
+        &missing.join("lib/math.ts"),
+        "export const twice = (n: number): number => n * 2;\n",
+    );
+    write(
+        &missing.join("src/main.ts"),
+        "import { twice } from \"../lib/math.ts\";\nconsole.log(twice(2));\n",
+    );
+    let out = rustport()
+        .arg("convert")
+        .arg(&missing)
+        .arg("--out")
+        .arg(&missing_out)
+        .arg("--skeleton-only")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("import한 파일을 소스 폴더에서 찾지 못했습니다")
+            && stderr_text(&out).contains("main.ts:1"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert!(!missing_out.exists());
 
     // --out must be new, empty or an earlier output.
     let busy = tmp.path().join("busy");
@@ -1209,8 +1234,11 @@ fn help_and_version_exit_0() {
     for line in [
         "  rustport compare <샘플 폴더> --partial <부분 변환 폴더> [--json] [--target-dir <폴더>]",
         "  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]",
-        "  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> --skeleton-only",
-        "                   [--lang ts|python|c] [--target-dir <폴더>]",
+        "  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> [--skeleton-only]",
+        "                   [--lang ts|python|c] [--model <이름>]",
+        "                   [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]",
+        "                            Python, C를 받습니다. --skeleton-only를 주면 뼈대만 쓰고,",
+        "                            샘플이어야 하고, 아직 Python 프로젝트만 됩니다).",
         "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
         "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
         "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
