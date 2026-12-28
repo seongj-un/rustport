@@ -92,7 +92,7 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 
 ## Convert your own program
 
-> A conversion with a live model sends your source code to Claude and uses your subscription's quota. When a case fails, its arguments, environment variables, stdin, input file names and the parts of the output that differ are sent too. Do not put secrets or private data in a case.
+> A conversion with a live model sends your source code to Claude and uses your subscription's quota. When a case fails, data from it is sent too: its arguments, environment variables, stdin, input file names, and the expected and actual output. A partial conversion also sends the arguments and results of function calls that failed or differed, which can include the contents of input files. Do not put secrets or private data in a case.
 
 Put the source in a folder named `src/`. To have the behavior checked, add a `sample.toml` and at least one case:
 
@@ -122,7 +122,7 @@ bin = "wordcount"
 args = ["notes.txt"]
 ```
 
-For another language, copy the `[original]` section from a sample in `samples/` and change the file names. TypeScript also needs `npm ci --prefix frontends/ts` once.
+For another language, change `lang`, copy the `[original]` section from a sample in `samples/`, and change the file names in it. TypeScript also needs `npm ci --prefix frontends/ts` once.
 
 Record what the original does, then convert:
 
@@ -146,7 +146,7 @@ Exit codes: 0 when everything passed, 1 for a difference, a failed run or an unf
 
 ## Safety
 
-rustport builds and runs code that a model wrote. Builds and runs are confined by Landlock (files, TCP), seccomp (sockets) and resource limits, and each crate is checked before it is built. `convert` has no option to turn this off.
+rustport builds and runs code that a model wrote. Builds and runs are confined by Landlock (files, TCP), seccomp (sockets) and resource limits, and each crate is checked before it is built. `convert` has no option to turn this off. The sandbox does not cover a converted program that you run yourself.
 
 Some risks remain, and [docs/sandbox.md](docs/sandbox.md) lists them. A sample's `sample.toml` can run any command, so treat a sample from someone else like a program from someone else. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 

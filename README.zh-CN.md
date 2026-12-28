@@ -92,7 +92,7 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 
 ## 转换自己的程序
 
-> 用真实模型转换时，源码会发送给 Claude，并消耗订阅额度。如果有用例失败，该用例的参数、环境变量、stdin、输入文件名以及输出中不一致的部分也会一并发送。请不要在用例中放入密钥或个人信息。
+> 用真实模型转换时，源码会发送给 Claude，并消耗订阅额度。如果有用例失败，该用例的参数、环境变量、stdin、输入文件名，以及预期输出和实际输出也会一并发送。部分转换还会发送失败或结果不一致的函数调用的参数和结果，其中可能包含输入文件的内容。请不要在用例中放入密钥或个人信息。
 
 把源码放进名为 `src/` 的文件夹。如果还要检查行为，请添加 `sample.toml` 和至少一个用例：
 
@@ -122,7 +122,7 @@ bin = "wordcount"
 args = ["notes.txt"]
 ```
 
-其他语言请复制 `samples/` 中示例的 `[original]` 部分，并修改文件名。TypeScript 还需要运行一次 `npm ci --prefix frontends/ts`。
+其他语言请修改 `lang`，复制 `samples/` 中示例的 `[original]` 部分，并修改其中的文件名。TypeScript 还需要运行一次 `npm ci --prefix frontends/ts`。
 
 先记录原程序的结果，再转换：
 
@@ -146,7 +146,7 @@ target/debug/rustport convert wordcount --out wordcount-rs
 
 ## 安全
 
-rustport 会构建并运行模型编写的代码。构建和运行都受 Landlock（文件、TCP）、seccomp（套接字）和资源上限的限制，每个 crate 在构建前还会接受检查。`convert` 没有关闭沙箱的选项。
+rustport 会构建并运行模型编写的代码。构建和运行都受 Landlock（文件、TCP）、seccomp（套接字）和资源上限的限制，每个 crate 在构建前还会接受检查。`convert` 没有关闭沙箱的选项。自行运行转换后的程序时，不受沙箱保护。
 
 仍然存在的风险列在 [docs/sandbox.md](docs/sandbox.md) 中。示例的 `sample.toml` 可以运行任何命令，所以请像对待他人的程序一样对待他人提供的示例。报告漏洞的方法见 [SECURITY.md](SECURITY.md)。
 

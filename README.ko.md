@@ -92,7 +92,7 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 
 ## 내 프로그램 옮기기
 
-> 실제 모델로 변환하면 소스 코드가 Claude로 전송되고 구독 한도를 씁니다. 케이스가 실패하면 그 케이스의 인자, 환경 변수, stdin, 입력 파일 이름, 출력에서 다른 부분도 전송됩니다. 케이스에 비밀 값이나 개인 정보를 넣지 마세요.
+> 실제 모델로 변환하면 소스 코드가 Claude로 전송되고 구독 한도를 씁니다. 케이스가 실패하면 그 케이스의 인자, 환경 변수, stdin, 입력 파일 이름, 기대 출력과 실제 출력도 전송됩니다. 부분 변환에서는 실패했거나 결과가 달랐던 함수 호출의 인자와 결과도 전송되므로, 입력 파일의 내용이 들어갈 수 있습니다. 케이스에 비밀 값이나 개인 정보를 넣지 마세요.
 
 소스를 `src/` 폴더에 넣습니다. 동작까지 확인하려면 `sample.toml`과 케이스를 하나 이상 더합니다.
 
@@ -122,7 +122,7 @@ bin = "wordcount"
 args = ["notes.txt"]
 ```
 
-다른 언어는 `samples/`에 있는 샘플의 `[original]` 부분을 복사해 파일 이름만 바꾸면 됩니다. TypeScript는 `npm ci --prefix frontends/ts`도 한 번 실행해야 합니다.
+다른 언어는 `lang`을 바꾸고, `samples/`에 있는 샘플의 `[original]` 부분을 복사한 뒤 그 안의 파일 이름을 바꾸세요. TypeScript는 `npm ci --prefix frontends/ts`도 한 번 실행해야 합니다.
 
 원본의 결과를 기록한 뒤 변환합니다.
 
@@ -146,7 +146,7 @@ target/debug/rustport convert wordcount --out wordcount-rs
 
 ## 안전
 
-rustport는 모델이 쓴 코드를 빌드하고 실행합니다. 빌드와 실행은 Landlock(파일, TCP), seccomp(소켓), 자원 상한으로 격리하고, 빌드하기 전에 크레이트를 검사합니다. `convert`에는 격리를 끄는 옵션이 없습니다.
+rustport는 모델이 쓴 코드를 빌드하고 실행합니다. 빌드와 실행은 Landlock(파일, TCP), seccomp(소켓), 자원 상한으로 격리하고, 빌드하기 전에 크레이트를 검사합니다. `convert`에는 격리를 끄는 옵션이 없습니다. 변환된 프로그램을 직접 실행할 때는 격리가 적용되지 않습니다.
 
 그래도 남는 위험은 [docs/sandbox.md](docs/sandbox.md)에 적었습니다. 샘플의 `sample.toml`은 어떤 명령이든 실행할 수 있으니, 남이 준 샘플은 남이 준 프로그램처럼 다뤄 주세요. 취약점은 [SECURITY.md](SECURITY.md)에 적힌 방법으로 알려 주세요.
 

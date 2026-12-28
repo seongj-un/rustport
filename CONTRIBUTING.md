@@ -75,6 +75,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+If you changed Rust code under `samples/`, check its format too:
+
+```sh
+find samples \( -path '*/reference-rust/src/*.rs' -o -path '*/reference-partial/core/src/*.rs' \) -print0 \
+    | xargs -0 rustfmt --edition 2021 --check
+```
+
 The full test run takes a while. While you work, run only the tests you need, for example `cargo test --locked --test frontend_py`. The tests in `tests/sandbox.rs` fail when Landlock is missing. They are never skipped.
 
 No test calls a live model. CI runs the same checks, then converts and compares the samples. If this is your first contribution, a maintainer has to approve the CI run.
@@ -89,7 +96,7 @@ fix: stop before the model where a C program starts a thread
 
 The common types are `fix`, `feat`, `docs`, `test` and `ci`.
 
-In the pull request, say what changes, why, and what you ran to check it. Mention the issue with `Closes #123` or `Refs #123`.
+In the pull request, say what changes, why, and what you ran to check it. Mention the issue with `Refs #123`. The maintainer closes it when `staging` goes into `main`, because GitHub does not close issues for a merge into `staging`.
 
 ## License
 

@@ -22,4 +22,5 @@ These are known and not vulnerabilities:
 - the limits listed in [docs/sandbox.md](docs/sandbox.md#남은-위험)
 - anything run with `--no-sandbox`
 - a `sample.toml` that runs a harmful command. A sample can run any command, so treat one from someone else like a program from someone else.
-- source code in `src/`, and the arguments, input and output of failing cases, being sent to Claude when you convert with a live model
+- source code in `src/` and data from failing cases being sent to Claude when you convert with a live model. The data is the arguments, environment variables, stdin, input file names and output of the case, and in a partial conversion also the arguments and results of function calls.
+- a converted program that gives a file wider permissions than the original in code that no case runs, when rustport cannot work out the permissions from the source, for example because they come in as a parameter
