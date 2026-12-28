@@ -1975,7 +1975,31 @@ stop console.log of an object with a getter or a setter
 interface Row { a: number; b: number } const rows: Row[] = [{ a: 1, b: 2 }]; rows.push({ a: 1, get b() { return 2; } }); console.log(rows);
 ---
 new A(): A { n: number }
-class A { n = 1; get b() { return this.n * 2; } } console.log(new A());"##;
+class A { n = 1; get b() { return this.n * 2; } } console.log(new A());
+---
+stop console.log of an object that may have more keys than its type
+class Account { info() { return { id: 1 }; } show() { console.log(this.info()); } } class Savings extends Account { info() { return { id: 1, rate: 5 }; } } new Savings().show();
+---
+stop console.log of an object that may have more keys than its type
+class Base { data = { id: 1 }; show() { console.log(this.data); } } class Sub extends Base { data = { id: 1, rate: 5 }; } new Sub().show();
+---
+stop console.log of an object that may have more keys than its type
+class A { make() { return { id: 1 }; } first() { return this.make(); } } class B extends A { x = 1; } class C extends B { make() { return { id: 1, z: 2 }; } } console.log(new C().first());
+---
+stop console.log of an object that may have more keys than its type
+class A { get row() { return { id: 1 }; } show() { console.log(this.row); } } class B extends A { get row() { return { id: 1, z: 2 }; } } new B().show();
+---
+stop console.log of an object that may have more keys than its type
+class A<T> { constructor(protected v: T) {} make() { return { id: 1 }; } show() { console.log(this.make()); } } class B extends A<string> { make() { return { id: 1, z: this.v }; } } new B("x").show();
+---
+stop console.log of an object that may have more keys than its type
+class A { static row() { return { id: 1 }; } static show() { console.log(this.row()); } } class B extends A { static row() { return { id: 1, z: 2 }; } } B.show();
+---
+this.info(): { id: number }
+class Account { info() { return { id: 1 }; } show() { console.log(this.info()); } } class Savings extends Account { rate = 5; info() { return { id: 2 }; } } new Savings().show();
+---
+this.info(): { id: number }; s.more(): { id: number, rate: number }
+class Account { info() { return { id: 1 }; } show() { console.log(this.info()); } } class Savings extends Account { more() { return { id: 1, rate: 5 }; } } const s = new Savings(); s.show(); console.log(s.more());"##;
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for (i, program) in programs.split("\n---\n").enumerate() {

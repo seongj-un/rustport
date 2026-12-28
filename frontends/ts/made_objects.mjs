@@ -443,11 +443,28 @@ export function madeObjects({ checker, sources, inProgram, symbolOf, memberOf })
     const decl = symbol?.valueDeclaration;
     return decl !== undefined && ts.isClassDeclaration(decl) && inProgram(decl) ? decl : null;
   };
+  /** `this.info()` in a class may be the `info` of a class below it: what
+   * that one is, the one of the parent may be too. */
+  const visitBelow = (cls) => {
+    const type = typeAt(cls);
+    const [base] = checker.getBaseTypes(type);
+    if (base?.symbol === undefined) return;
+    const isWrittenHere = (p) => p.declarations?.some((d) => d.parent === cls || d.parent.parent === cls) ?? false;
+    for (const [own, above] of [[type, base], [type, base].map((t) => checker.getTypeOfSymbol(t.symbol))]) {
+      for (const p of checker.getPropertiesOfType(own).filter(isWrittenHere)) {
+        const other = checker.getPropertyOfType(above, p.name);
+        if (other !== undefined) flow(checker.getTypeOfSymbol(p), checker.getTypeOfSymbol(other));
+      }
+    }
+  };
   const visit = (node) => {
     if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
     if (ts.isObjectLiteralExpression(node)) made.literals.push(node);
-    if (ts.isClassLike(node)) made.classes.push({ node, parent: parentOf(node) });
+    if (ts.isClassLike(node)) {
+      made.classes.push({ node, parent: parentOf(node) });
+      if (made.classes.at(-1).parent) visitBelow(node);
+    }
     if (ts.isExpression(node)) visitValue(node);
     if (ts.isMethodDeclaration(node) && ts.isObjectLiteralExpression(node.parent)) visitMethod(node);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) visitCall(node);
