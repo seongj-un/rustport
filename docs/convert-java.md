@@ -68,6 +68,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 닫힌 것은 enum입니다. 인터페이스, 추상 클래스, 하위 클래스가 있는 클래스가 `enum Shape { Circle(Circle), Square(Square) }`가 되고, `switch`와 `instanceof`는 `match`가 됩니다. 갈래는 실제로 객체가 있는 클래스마다 하나이고, 중간의 인터페이스는 갈래가 되지 않습니다. 넓히는 것은 `.into()`, 좁히는 것은 `as_circle()`과 `Shape::from_v(&v)`입니다.
 - 열린 것은 `Rc<dyn ..>`를 담은 손잡이입니다. 람다나 메서드 참조가 될 수 있는 인터페이스와, 구현하는 클래스가 타입 인자를 정해 버린 인터페이스(`implements Visitor<Double>`)입니다. 람다는 `Rule::from_fn(|x| ..)`로 만듭니다.
 - 재정의되는 메서드는 함수가 둘입니다. 부르는 쪽이 쓰는 이름(`describe`)은 객체의 클래스를 보고 고르고, 그 클래스 자신의 코드는 `shape_describe`입니다. `super.describe()`는 규칙이 쓴 `super_describe()`입니다.
+- 인터페이스가 선언한 `name()`, `toString()`, `getMessage()`처럼 JDK의 상위 클래스가 이미 가진 메서드는, 프로그램에 코드가 없으면 규칙이 JDK의 것으로 잇습니다.
 - 상위 클래스의 필드는 `base: ShapeFields`에 있고 `Deref`로 이어집니다. 하위 클래스가 있는 클래스의 생성자는 필드 묶음(`ShapeFields::new`)을 만듭니다.
 - 안쪽 클래스가 바깥 객체를 쓰면 `outer`에, 메서드 안의 클래스가 쓰는 지역 변수는 그 이름의 필드에 담습니다. 생성자가 그것을 먼저 받습니다.
 - 안쪽 클래스가 바깥의 타입 매개변수를 쓰면(`class Chain<T> { class Node { T value; } }`) 그 매개변수를 자기 것으로 더합니다: `Node<T>`.
@@ -98,11 +99,13 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴이 리터럴이나 문자열 상수가 아니면 `String.split with a pattern that is no literal`입니다.
+- 람다나 클래스로 만든 `Comparator`: `the JVM runtime has no java.util.Comparator of a lambda or a class`. 런타임의 `Comparator::new`에 아직 본문이 없습니다.
 - 규칙이 쓰지 못하는 것
   - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
   - 다른 타입과 비교하는 `Comparable`
   - `getMessage`, `getCause`, `toString` 등을 재정의한 예외
   - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
+  - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
   - 하위 클래스가 있는 클래스나 열거형의 생성자가 만들고 있는 객체를 쓰는 것(`register(this)`, 자기 메서드 호출)
   - 하위 클래스가 제네릭 상위 클래스의 타입 인자를 정하는 것(`class Names extends Bag<String>`)
   - 필드가 있는 몸을 가진 열거형 상수, 열거형에는 없고 상수의 몸에만 있는 `toString`
