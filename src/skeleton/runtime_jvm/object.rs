@@ -1,0 +1,371 @@
+//! What every object can do, and `java.lang.Object` itself as a value.
+
+use std::any::Any;
+use std::fmt;
+use std::rc::Rc;
+
+use super::{JString, character, double, float, hash};
+
+/// What Java asks of an object: a class of the program, an element of a
+/// collection, a key, a type parameter. A copy is the same object, or as
+/// good as the same: a handle, or a value that never changes.
+///
+/// An exception that leaves one of these methods goes on with
+/// [`or_throw`](super::OrThrow::or_throw), since they give no `Result`.
+pub trait Object: Clone + 'static {
+    /// Whether these methods run none of the program's code. The runtime
+    /// saves some work with such elements.
+    #[doc(hidden)]
+    const PLAIN: bool = false;
+
+    /// `x.getClass().getName()`: `shop.Main$Row`.
+    fn class_name(&self) -> &str;
+
+    /// `x.equals(other)`.
+    fn equals(&self, other: &Self) -> bool;
+
+    /// `x.hashCode()`. One that changes from run to run comes from
+    /// [`hash::identity`], so that the runtime knows it.
+    fn hash_code(&self) -> i32;
+
+    /// `x.toString()`.
+    fn to_jstring(&self) -> JString;
+
+    /// `x.compareTo(other)` for a class that is `Comparable`, `None` for the
+    /// others.
+    fn compare_to(&self, _other: &Self) -> Option<i32> {
+        None
+    }
+
+    /// `x == other` on two references: the same object. A class whose
+    /// copies are handles of one object writes it; for a value that never
+    /// changes it is [`equals`](Object::equals).
+    fn same(&self, other: &Self) -> bool {
+        self.equals(other)
+    }
+
+    /// The object where the program has it as a `java.lang.Object`. An enum
+    /// that stands for an interface gives the object inside
+    /// (`Shape::Circle(c) => c.to_v()`), so that `v.downcast::<Circle>()`
+    /// finds it.
+    fn to_v(&self) -> V {
+        V::Object(Rc::new(self.clone()))
+    }
+
+    /// Whether this is `null`: `None`.
+    #[doc(hidden)]
+    fn is_null(&self) -> bool {
+        false
+    }
+}
+
+macro_rules! plain_object {
+    ($($t:ty, $variant:ident, $class:literal: $hash:expr, $text:expr, $compare:expr;)*) => {$(
+        impl Object for $t {
+            const PLAIN: bool = true;
+
+            fn class_name(&self) -> &str {
+                $class
+            }
+
+            fn equals(&self, other: &$t) -> bool {
+                let compare: fn(&$t, &$t) -> i32 = $compare;
+                compare(self, other) == 0
+            }
+
+            fn hash_code(&self) -> i32 {
+                let hash: fn(&$t) -> i32 = $hash;
+                hash(self)
+            }
+
+            fn to_jstring(&self) -> JString {
+                let text: fn(&$t) -> JString = $text;
+                text(self)
+            }
+
+            fn compare_to(&self, other: &$t) -> Option<i32> {
+                let compare: fn(&$t, &$t) -> i32 = $compare;
+                Some(compare(self, other))
+            }
+
+            fn to_v(&self) -> V {
+                V::$variant(self.clone())
+            }
+        }
+    )*};
+}
+
+plain_object! {
+    bool, Bool, "java.lang.Boolean":
+        |b| hash::of_bool(*b), |b| b.to_string().into(), |a, b| a.cmp(b) as i32;
+    i8, Byte, "java.lang.Byte":
+        |i| (*i).into(), |i| i.to_string().into(), |a, b| i32::from(*a) - i32::from(*b);
+    i16, Short, "java.lang.Short":
+        |i| (*i).into(), |i| i.to_string().into(), |a, b| i32::from(*a) - i32::from(*b);
+    u16, Char, "java.lang.Character":
+        |c| (*c).into(), |c| JString::from_units(&[*c]), |a, b| character::compare(*a, *b);
+    i32, Int, "java.lang.Integer":
+        |i| *i, |i| i.to_string().into(), |a, b| a.cmp(b) as i32;
+    i64, Long, "java.lang.Long":
+        |i| hash::of_long(*i), |i| i.to_string().into(), |a, b| a.cmp(b) as i32;
+    // `-0.0` is before `0.0`, and `NaN` is after all and equals itself.
+    f32, Float, "java.lang.Float":
+        |x| float::float_to_int_bits(*x), |x| float::to_string(*x), |a, b| float::compare(*a, *b);
+    f64, Double, "java.lang.Double":
+        |x| hash::of_double(*x), |x| double::to_string(*x), |a, b| double::compare(*a, *b);
+    JString, Str, "java.lang.String":
+        JString::hash_code, JString::clone, |a, b| JString::compare_to(a, b);
+}
+
+/// `None` is `null`: it equals only itself, its hash code is 0, and its text
+/// is `null`. Natural order has no place for it.
+impl<T: Object> Object for Option<T> {
+    const PLAIN: bool = T::PLAIN;
+
+    fn class_name(&self) -> &str {
+        self.as_ref().map_or("", Object::class_name)
+    }
+
+    fn equals(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Some(a), Some(b)) => a.equals(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn hash_code(&self) -> i32 {
+        self.as_ref().map_or(0, Object::hash_code)
+    }
+
+    fn to_jstring(&self) -> JString {
+        self.as_ref()
+            .map_or_else(|| "null".into(), Object::to_jstring)
+    }
+
+    fn compare_to(&self, other: &Self) -> Option<i32> {
+        self.as_ref()?.compare_to(other.as_ref()?)
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Some(a), Some(b)) => a.same(b),
+            _ => self.is_none() && other.is_none(),
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        self.is_none()
+    }
+
+    fn to_v(&self) -> V {
+        self.as_ref().map_or(V::Null, Object::to_v)
+    }
+}
+
+/// A value whose static type is `java.lang.Object`, and an argument of
+/// `String.format`.
+#[derive(Clone)]
+pub enum V {
+    Null,
+    Bool(bool),
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    Str(JString),
+    /// Any other object.
+    Object(Rc<dyn AnyObject>),
+}
+
+/// An [`Object`] of a type that is not known here.
+pub trait AnyObject {
+    fn class_of(&self) -> &str;
+    fn equals_any(&self, other: &V) -> bool;
+    fn same_any(&self, other: &V) -> bool;
+    fn hash_of(&self) -> i32;
+    fn text_of(&self) -> JString;
+    fn compare_any(&self, other: &V) -> Option<i32>;
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T: Object> AnyObject for T {
+    fn class_of(&self) -> &str {
+        self.class_name()
+    }
+
+    fn equals_any(&self, other: &V) -> bool {
+        other
+            .as_any()
+            .and_then(|o| o.downcast_ref())
+            .is_some_and(|other| self.equals(other))
+    }
+
+    fn same_any(&self, other: &V) -> bool {
+        other
+            .as_any()
+            .and_then(|o| o.downcast_ref())
+            .is_some_and(|other| self.same(other))
+    }
+
+    fn hash_of(&self) -> i32 {
+        self.hash_code()
+    }
+
+    fn text_of(&self) -> JString {
+        self.to_jstring()
+    }
+
+    fn compare_any(&self, other: &V) -> Option<i32> {
+        self.compare_to(other.as_any()?.downcast_ref()?)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl V {
+    /// `x instanceof T t` and `(T) x`: `None` when it is something else, or
+    /// `null`.
+    pub fn downcast<T: Object>(&self) -> Option<T> {
+        self.as_any()?.downcast_ref().cloned()
+    }
+
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self.object()?.as_any())
+    }
+
+    fn object(&self) -> Option<&dyn AnyObject> {
+        Some(match self {
+            V::Null => return None,
+            V::Bool(b) => b,
+            V::Byte(i) => i,
+            V::Short(i) => i,
+            V::Char(c) => c,
+            V::Int(i) => i,
+            V::Long(i) => i,
+            V::Float(x) => x,
+            V::Double(x) => x,
+            V::Str(s) => s,
+            V::Object(o) => &**o,
+        })
+    }
+
+    /// The hash code where the program shows it (`%h`): one that changes
+    /// from run to run stops the program.
+    pub(super) fn shown_hash_code(&self) -> i32 {
+        let (hash, varies) = hash::of_key(self);
+        if varies {
+            super::unsupported(
+                &("the hash code of a ".to_string()
+                    + self.class_name()
+                    + ", which changes from run to run,"),
+            );
+        }
+        hash
+    }
+}
+
+impl Object for V {
+    fn class_name(&self) -> &str {
+        self.object().map_or("", AnyObject::class_of)
+    }
+
+    fn equals(&self, other: &V) -> bool {
+        match self.object() {
+            Some(object) => object.equals_any(other),
+            None => other.is_null(),
+        }
+    }
+
+    fn hash_code(&self) -> i32 {
+        self.object().map_or(0, AnyObject::hash_of)
+    }
+
+    fn to_jstring(&self) -> JString {
+        self.object()
+            .map_or_else(|| "null".into(), AnyObject::text_of)
+    }
+
+    fn compare_to(&self, other: &V) -> Option<i32> {
+        self.object()?.compare_any(other)
+    }
+
+    fn same(&self, other: &V) -> bool {
+        match self.object() {
+            Some(object) => object.same_any(other),
+            None => other.is_null(),
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, V::Null)
+    }
+
+    fn to_v(&self) -> V {
+        self.clone()
+    }
+}
+
+impl fmt::Debug for V {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {:?}", self.class_name(), self.to_jstring())
+    }
+}
+
+/// What a method of Java that takes any value takes: every [`Object`], and
+/// a Rust string.
+pub trait Value {
+    fn value(&self) -> V;
+}
+
+impl<T: Object> Value for T {
+    fn value(&self) -> V {
+        self.to_v()
+    }
+}
+
+impl Value for str {
+    fn value(&self) -> V {
+        V::Str(self.into())
+    }
+}
+
+impl Value for String {
+    fn value(&self) -> V {
+        V::Str(self.into())
+    }
+}
+
+/// `Object.toString()` of a class that does not define it: the class and a
+/// number that changes from run to run, so it stops the program.
+pub fn identity_text(class: &str) -> JString {
+    super::unsupported(&("the text of a ".to_string() + class + ", which has no toString(),"))
+}
+
+/// The methods of [`Object`] for a handle that equals only itself.
+macro_rules! identity_methods {
+    ($class:expr) => {
+        fn class_name(&self) -> &str {
+            $class
+        }
+
+        fn equals(&self, other: &Self) -> bool {
+            self.same(other)
+        }
+
+        fn hash_code(&self) -> i32 {
+            super::hash::identity(&self.0)
+        }
+
+        fn same(&self, other: &Self) -> bool {
+            // The method of the handle itself.
+            self.same(other)
+        }
+    };
+}
+pub(super) use identity_methods;

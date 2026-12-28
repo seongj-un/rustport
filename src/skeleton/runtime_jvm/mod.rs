@@ -8,7 +8,21 @@
 //! - A Java class is a module or a type of the same name, a Java method the
 //!   function of the same name in snake_case: `Integer.parseInt(s)` is
 //!   `jvm::integer::parse_int(&s)?`, `s.charAt(i)` is `s.char_at(i)?`.
-//! - What can throw gives `Result<T, jvm::Throwable>`.
+//! - An array, a collection, a `StringBuilder` or a `Random` is a handle:
+//!   `clone()` gives the same object, as an assignment in Java does, and
+//!   `a.same(&b)` is `a == b`. Every method takes `&self`.
+//! - A method takes `&T` for what it looks at (`list.contains(&x)`) and `T`
+//!   for what it keeps (`list.add(x)`).
+//! - What can throw gives `Result<T, jvm::Throwable>`, and so does a method
+//!   that is given a closure; closures take values and give a `Result`:
+//!   `list.for_each(|x| { ..; Ok(()) })?`.
+//! - Where a `Result` has no place the exception is thrown ([`throw`]): one
+//!   from the `equals`, `hashCode`, `toString`, `compareTo` or `Comparator`
+//!   that a collection calls, `UnsupportedOperationException`, a `null`
+//!   where a collection takes none, and `ConcurrentModificationException`
+//!   in a `for` loop. [`attempt`] catches both, so a `try` is always
+//!   `jvm::attempt(|| ..)`, and `main` is `jvm::run_main(|| ..)`.
+//!   `x.or_throw()` throws the exception of a `Result`.
 //! - `int` is `i32`, `long` `i64`, `short` `i16`, `byte` `i8`, `char` `u16`
 //!   (a UTF-16 unit), `String` [`JString`]. A value that can be `null` is
 //!   an `Option`.
@@ -26,46 +40,123 @@
 // Converted crates are edition 2021, which has no `if let` chains.
 #![allow(clippy::collapsible_if)]
 
+mod array;
+mod array_deque;
+mod array_list;
+pub mod arrays;
 pub mod byte;
 pub mod character;
+mod collection;
 pub mod collections;
+mod comparator;
 mod decimal;
+mod deque;
 pub mod double;
+mod entry;
+mod enum_map;
+pub mod enums;
+mod exceptions;
+mod fixed_list;
+mod fixed_map;
 pub mod float;
 pub mod format;
+mod function;
 pub mod hash;
+mod hash_map;
+mod hash_set;
 pub mod integer;
+mod iterator;
+mod linked_list;
+mod list;
 pub mod long;
+mod map;
 pub mod math;
+mod object;
+pub mod objects;
+mod optional;
+mod priority_queue;
+mod queue;
 mod radix;
 mod random;
 mod raw_hash_map;
 mod raw_linked_hash_map;
+mod set;
 pub mod short;
+mod stack;
 pub mod strict_math;
 mod string;
 mod string_builder;
+mod sub_list;
 pub mod system;
 mod tables;
+mod throw;
 mod throwable;
-mod value;
+mod tree_map;
+mod tree_set;
 
 #[allow(unused_imports)]
-pub use hash::Key;
+pub use array::{Array, Initial};
+#[allow(unused_imports)]
+pub use array_deque::ArrayDeque;
+#[allow(unused_imports)]
+pub use array_list::ArrayList;
+#[allow(unused_imports)]
+pub use collection::{Collection, ToCollection};
+#[allow(unused_imports)]
+pub use comparator::Comparator;
+#[allow(unused_imports)]
+pub use deque::Deque;
+#[allow(unused_imports)]
+pub use entry::{Entry, SimpleEntry};
+#[allow(unused_imports)]
+pub use enum_map::{EnumMap, EnumSet};
+#[allow(unused_imports)]
+pub use enums::Enum;
+#[allow(unused_imports)]
+pub use function::{Func0, Func1, Func2};
+#[allow(unused_imports)]
+pub use hash_map::{HashMap, LinkedHashMap};
+#[allow(unused_imports)]
+pub use hash_set::{HashSet, LinkedHashSet};
+#[allow(unused_imports)]
+pub use iterator::{Iterable, Iterate, Iterator};
+#[allow(unused_imports)]
+pub use linked_list::LinkedList;
+#[allow(unused_imports)]
+pub use list::List;
+#[allow(unused_imports)]
+pub use map::Map;
 #[allow(unused_imports)]
 pub use math::{Int, Num};
 #[allow(unused_imports)]
+pub use object::{Object, V, Value, identity_text};
+#[allow(unused_imports)]
+pub use optional::Optional;
+#[allow(unused_imports)]
+pub use priority_queue::PriorityQueue;
+#[allow(unused_imports)]
+pub use queue::Queue;
+#[allow(unused_imports)]
 pub use random::Random;
 #[allow(unused_imports)]
-pub use raw_hash_map::{Cursor, Entry, RawHashMap, Walk};
+pub use raw_hash_map::{Cursor, Entry as RawEntry, RawHashMap, Walk};
 #[allow(unused_imports)]
 pub use raw_linked_hash_map::RawLinkedHashMap;
+#[allow(unused_imports)]
+pub use set::Set;
+#[allow(unused_imports)]
+pub use stack::Stack;
 #[allow(unused_imports)]
 pub use string::{JString, Needle, Text};
 #[allow(unused_imports)]
 pub use string_builder::StringBuilder;
+#[allow(unused_imports)]
+pub use throw::{OrThrow, attempt, run_main, throw};
 pub use throwable::Throwable;
-pub use value::{V, Value};
+#[allow(unused_imports)]
+pub use tree_map::TreeMap;
+#[allow(unused_imports)]
+pub use tree_set::TreeSet;
 
 /// Stops the program where the JDK goes on with an answer this runtime does
 /// not know. A panic, not an exception: the program must not catch it and
@@ -81,7 +172,7 @@ pub fn v<T: Value + ?Sized>(x: &T) -> V {
 
 /// `String.valueOf(x)`, `"" + x`: the text of any value, `null` for `None`.
 pub fn string_of<T: Value + ?Sized>(x: &T) -> JString {
-    x.value().text()
+    x.value().to_jstring()
 }
 
 /// `a / b` on `int` or `long`: toward zero, `MIN_VALUE / -1` is
@@ -147,24 +238,44 @@ pub fn to_char(x: impl Into<f64>) -> u16 {
 // The macros name `jvm::` at the place they are used: every converted
 // module has `use crate::jvm;`.
 
+/// The arguments of `Object...`: `&jvm::values!(a, b)` is a `&[V]`. Each
+/// may be a value or a reference to one.
+macro_rules! value_list {
+    () => {
+        [] as [jvm::V; 0]
+    };
+    ($($arg:expr),+ $(,)?) => {{
+        #[allow(unused_imports)]
+        use jvm::Value as _;
+        [$(($arg).value()),+]
+    }};
+}
+
+/// `Objects.hash(a, b, ...)`: `jvm::hash!(self.name, self.age)`.
+macro_rules! hash_values {
+    ($($arg:expr),* $(,)?) => {
+        jvm::hash::of_values(&jvm::values!($($arg),*))
+    };
+}
+
 /// `String.format(format, args...)`: `jvm::format!("%d %s", n, name)?`.
 macro_rules! format_values {
     ($format:expr $(, $arg:expr)* $(,)?) => {
-        jvm::format::format($format, &[$(jvm::v(&$arg)),*])
+        jvm::format::format($format, &jvm::values!($($arg),*))
     };
 }
 
 /// `System.out.printf(format, args...)`: `jvm::printf!("%d%n", n)?`.
 macro_rules! print_format {
     ($format:expr $(, $arg:expr)* $(,)?) => {
-        jvm::system::out_printf($format, &[$(jvm::v(&$arg)),*])
+        jvm::system::out_printf($format, &jvm::values!($($arg),*))
     };
 }
 
 /// `System.err.printf(format, args...)`: `jvm::eprintf!("%d%n", n)?`.
 macro_rules! error_print_format {
     ($format:expr $(, $arg:expr)* $(,)?) => {
-        jvm::system::err_printf($format, &[$(jvm::v(&$arg)),*])
+        jvm::system::err_printf($format, &jvm::values!($($arg),*))
     };
 }
 
@@ -172,8 +283,10 @@ macro_rules! error_print_format {
 /// "x")`. Numbers before the first string are added first in Java.
 macro_rules! concat_values {
     ($($arg:expr),+ $(,)?) => {{
-        let mut text = jvm::StringBuilder::new();
-        $(text.append(&$arg);)+
+        let text = jvm::StringBuilder::new();
+        for value in &jvm::values!($($arg),+) {
+            text.append(value);
+        }
         text.to_jstring()
     }};
 }
@@ -181,5 +294,5 @@ macro_rules! concat_values {
 #[allow(unused_imports)]
 pub(crate) use {
     concat_values as concat, error_print_format as eprintf, format_values as format,
-    print_format as printf,
+    hash_values as hash, print_format as printf, value_list as values,
 };

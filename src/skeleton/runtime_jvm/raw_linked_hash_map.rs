@@ -1,8 +1,7 @@
 //! What is under `java.util.LinkedHashMap` and `LinkedHashSet`.
 
-use super::Throwable;
-use super::hash::Key;
 use super::raw_hash_map::{Entry, RawHashMap, Walk};
+use super::{Object, Throwable};
 
 /// The entries of a `LinkedHashMap`, or of a `LinkedHashSet` with `()` for
 /// the values, in the order in which they came. One made with
@@ -19,13 +18,13 @@ pub struct RawLinkedHashMap<K, V> {
     moves: u32,
 }
 
-impl<K: Key, V> Default for RawLinkedHashMap<K, V> {
+impl<K: Object, V> Default for RawLinkedHashMap<K, V> {
     fn default() -> RawLinkedHashMap<K, V> {
         RawLinkedHashMap::over(RawHashMap::new(), false)
     }
 }
 
-impl<K: Key, V> RawLinkedHashMap<K, V> {
+impl<K: Object, V> RawLinkedHashMap<K, V> {
     /// `new LinkedHashMap<>()`, `new LinkedHashSet<>()`. The other
     /// constructors give the same order.
     pub fn new() -> RawLinkedHashMap<K, V> {
@@ -183,7 +182,7 @@ impl<K: Key, V> RawLinkedHashMap<K, V> {
     }
 }
 
-impl<K: Key, V> Walk for RawLinkedHashMap<K, V> {
+impl<K: Object, V> Walk for RawLinkedHashMap<K, V> {
     fn first(&self) -> Option<Entry> {
         self.ends[0]
     }
@@ -202,7 +201,7 @@ impl<K: Key, V> Walk for RawLinkedHashMap<K, V> {
 }
 
 /// `map.clone()`.
-impl<K: Key + Clone, V: Clone> Clone for RawLinkedHashMap<K, V> {
+impl<K: Object + Clone, V: Clone> Clone for RawLinkedHashMap<K, V> {
     fn clone(&self) -> RawLinkedHashMap<K, V> {
         let mut copy = RawLinkedHashMap::over(RawHashMap::new(), self.by_access);
         for (key, value) in self.iter() {
