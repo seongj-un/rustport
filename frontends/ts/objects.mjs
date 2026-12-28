@@ -79,6 +79,8 @@ export function classObjects({
 
   /** The interfaces a value of `type` holds objects of, at any depth. */
   const mentioned = new Map();
+  /** The types `mentions` did not follow to their end. */
+  const cutShort = new Set();
   function mentions(type) {
     if (type === undefined || interfaces.size === 0) return new Set();
     if (mentioned.has(type)) return mentioned.get(type);
@@ -98,7 +100,8 @@ export function classObjects({
       }
       if (t.isUnionOrIntersection()) open.push(...t.types);
       if (!(t.flags & ts.TypeFlags.Object)) continue;
-      // What it is written out with, so that `MOST_TIMES` leaves out nothing.
+      // What it is written out with, so that `MOST_TIMES` leaves out little:
+      // `Model[K]` with `"z"` for `K` still names what it holds elsewhere.
       const reference = t.objectFlags & ts.ObjectFlags.Reference;
       const args = [...(t.aliasTypeArguments ?? []), ...(reference ? checker.getTypeArguments(t) : [])];
       open.push(...args);
@@ -110,7 +113,10 @@ export function classObjects({
       times.set(decl, (times.get(decl) ?? 0) + 1);
       // One without a name (`{ value: T }` of a function) does not say what
       // it is written out with.
-      if (times.get(decl) > (args.length > 0 ? MOST_TIMES : 25 * MOST_TIMES)) continue;
+      if (times.get(decl) > (args.length > 0 ? MOST_TIMES : 25 * MOST_TIMES)) {
+        cutShort.add(type);
+        continue;
+      }
       for (const property of checker.getPropertiesOfType(t)) {
         if (!(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Prototype))) open.push(checker.getTypeOfSymbolAtLocation(property, decl));
       }
@@ -813,7 +819,7 @@ export function classObjects({
     isObject: (type) => parts(type).length > 0 && parts(type).every(isTrait),
     /** Whether a value of `type` holds an object of a class by an
      * interface: a second reading of it must give the same object. */
-    holds: (type) => anyObjects && [...mentions(type)].some((own) => own.classes.size > 0 && !own.refused),
+    holds: (type) => anyObjects && ([...mentions(type)].some((own) => own.classes.size > 0 && !own.refused) || cutShort.has(type)),
     /** The methods of classes a signature of an interface stands for. */
     *implementations() {
       for (const own of interfaces.values()) {

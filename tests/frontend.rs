@@ -4220,6 +4220,31 @@ use(strict, []);
     }
 }
 
+/// Second security review of PR #273: a type that is not followed to its end
+/// may hold an object. JavaScript computes every constant once, so to do the
+/// same is safe where it holds none.
+#[test]
+fn constants_of_a_type_too_long_to_follow_are_computed_once() {
+    // `z` is looked at last, after nine others of the same `Field`.
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let all = |each: &dyn Fn(&str) -> String| names.map(each).concat();
+    for (ty, value, in_order) in [("Sink", "new Memory(\"z\")", true), ("number", "0", false)] {
+        let program = read_main(&format!(
+            "{SINKS}interface Model {{ {}z: {ty} }}
+interface Field<K extends keyof Model> {{ value: Model[K] }}
+const form: {{ z: Field<\"z\">; {}}} = {{ z: {{ value: {value} }}, {}}};
+function last() {{ return form.z.value; }}
+console.log(last() === last());
+",
+            all(&|n| format!("{n}: number; ")),
+            all(&|n| format!("{n}: Field<\"{n}\">; ")),
+            all(&|n| format!("{n}: {{ value: 1 }}, ")),
+        ));
+        let found = constants(&program).into_iter().find(|c| c.0 == "form");
+        assert_eq!(found.expect(ty).3, in_order, "{ty}");
+    }
+}
+
 /// Issue #157: an interface with functions stays an object with functions
 /// in it where no object of a class goes to it.
 #[test]
