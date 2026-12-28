@@ -8980,6 +8980,216 @@ def run() -> None:
     );
 }
 
+/// `rows += [..]` changes the list a kept function holds (issue #292), also
+/// where the type of the list is known only from its value, computed at its
+/// place among the statements (issue #294); a number is only bound anew.
+const GROWN: &str = r#"from __future__ import annotations
+from typing import Callable
+
+
+def counter(rows: list[str]) -> Callable[[], int]:
+    return lambda: len(rows)
+
+
+def above(limit: int) -> Callable[[int], bool]:
+    return lambda n: n > limit
+
+
+def inside(rows: list[str]) -> Callable[[], int]:
+    count = lambda: len(rows)  # refused
+    rows += ["late"]
+    return count
+
+
+def grow(rows: list[str]) -> None:
+    rows += ["late"]
+
+
+def local() -> None:
+    rows = ["a"]
+    count = counter(rows)  # refused
+    rows += ["late"]
+    limit = 3
+    over = above(limit)
+    limit += 1
+    print(count(), over(4), limit)
+
+
+def given() -> None:
+    rows = ["a"]
+    count = counter(rows)  # refused
+    grow(rows)
+    print(count())
+
+
+words = input().split()
+count = counter(words)  # refused
+words += ["late"]
+limit = int(input())
+over = above(limit)
+limit += 1
+print(count(), over(4), inside(["a"])(), limit)
+local()
+given()
+"#;
+
+#[test]
+fn an_operator_that_changes_a_list_in_place_changes_what_a_kept_function_holds() {
+    let (found, expected) = refused_lines(GROWN);
+    assert_eq!(expected.len(), 4);
+    assert_eq!(found, expected);
+}
+
+/// The type of a parameter without a hint comes from the run: only then is
+/// `rows += more` known to change the list, for the type of a table too.
+#[test]
+fn a_list_the_run_shows_to_grow_changes_what_a_kept_function_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from typing import Callable
+
+
+def grow(rows, more) -> None:
+    rows += more
+
+
+def counter(rows: list[str]) -> Callable[[], int]:
+    return lambda: len(rows)
+
+
+STEPS: list[Callable[[list[str], list[str]], None]] = [grow]
+
+
+def main() -> None:
+    rows = ["a"]
+    count = counter(rows)
+    grow(rows, ["b"])
+    STEPS[0](rows, ["c"])
+    print(count())
+
+
+main()
+"#,
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {"main.py:grow": {
+                "params": {"rows": ["list[str]"], "more": ["list[str]"]},
+                "returns": ["None"],
+            }},
+            "classes": {}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let Some(Item::Const(steps)) = program.item("main.py", "STEPS") else {
+        panic!("no STEPS")
+    };
+    let Type::Array { element } = &steps.ty else {
+        panic!("{:?}", steps.ty)
+    };
+    let Type::Function { params, .. } = &**element else {
+        panic!("{element:?}")
+    };
+    let mutated: Vec<bool> = params.iter().map(|p| p.mutated).collect();
+    assert_eq!(mutated, [true, false]);
+    let stops: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    let reason = format!("{CALLBACK_OUTSIDE_V1} (a function that stays uses rows, which changes)");
+    assert_eq!(stops, [(17, reason.as_str())]);
+}
+
+/// A call of a function value says when a module value is computed as any
+/// call of a function in a variable does (issue #294), and raises what the
+/// functions of its type raise (issue #158).
+#[test]
+fn a_module_value_that_a_function_value_gives_is_computed_at_its_place() {
+    let reads_what_changes = r#"from typing import Callable
+
+SEEN: list[int] = []
+
+
+def note(n: int) -> int:
+    SEEN.append(n)
+    return len(SEEN)
+
+
+TABLE: dict[str, Callable[[int], int]] = {"a": note}
+first = TABLE["a"](3)
+print(first)
+"#;
+    let raises = r#"from typing import Callable
+
+
+def size(text: str) -> int:
+    if not text:
+        raise ValueError("empty")
+    return len(text)
+
+
+TABLE: dict[str, Callable[[str], int]] = {"a": size}
+print("start")
+first = TABLE["a"]("")
+print(first)
+"#;
+    let always_the_same = r#"from typing import Callable
+
+
+def size(text: str) -> int:
+    return len(text)
+
+
+TABLE: dict[str, Callable[[str], int]] = {"a": size}
+first = TABLE["a"]("x")
+print(first)
+"#;
+    for (source, in_order) in [
+        (reads_what_changes, true),
+        (raises, true),
+        (always_the_same, false),
+    ] {
+        let program = program_of(&[("main.py", source)]);
+        let consts = constants(&program);
+        let found = |name: &str| consts.iter().find(|c| c.name == name).unwrap().in_order;
+        assert_eq!(
+            (found("TABLE"), found("first")),
+            (false, in_order),
+            "{source}"
+        );
+    }
+}
+
+/// The hint of a parameter says whether `xs += more` changes the caller's
+/// value (issue #292), also after a call through a local name of a function.
+#[test]
+fn a_hint_still_counts_after_a_call_of_a_function_value() {
+    let program = program_of(&[(
+        "main.py",
+        r#"from typing import Callable, Optional
+
+
+def run(xs: Optional[tuple[int, ...]], more: tuple[int, ...], f: Callable[[int], int]) -> int:
+    g = f
+    n = g(1)
+    xs += more
+    return len(xs) + n
+
+
+print(run((1,), (2,), lambda n: n + 1))
+"#,
+    )]);
+    let run = function(&program, "main.py", "run");
+    assert!(!run.params[0].mutated);
+}
+
 /// Every shape took minutes, or seconds in the square or cube of its size,
 /// when each name, loop or function was read again for every use.
 #[test]

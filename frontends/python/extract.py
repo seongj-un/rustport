@@ -5063,7 +5063,7 @@ class Extractor:
     def can_raise(self, unit):
         """Whether computing a module value can end the program. A look-up
         (`TABLE["a"]`) and a division are not counted."""
-        units = self.program.units
+        units = self.every_unit()
         return unit.timing.raises or any(units[key].raises for key in unit.timing.calls if key in units)
 
     def settle_in_place(self, aliases, last=False):
@@ -5072,7 +5072,7 @@ class Extractor:
         leave open come from the run, so this is asked before and after
         them; what stays open is noted at the `last` time."""
         settled = False
-        for unit in [*self.program.units.values(), *self.program.module_units]:
+        for unit in [*self.every_unit().values(), *self.program.module_units]:
             left = []
             for who, node, changes in unit.in_place:
                 what = changes(aliases)
@@ -5082,7 +5082,7 @@ class Extractor:
                 elif what is None:
                     left.append((who, node, changes))
             unit.in_place = left
-            if last:
+            if last and (unit.rel, unit.qualname) not in self.program.function_values.apart:
                 for who, node, _ in left:
                     self.program.notes.append(
                         f"{unit.rel}: {unit.qualname or '최상위'}: {node.target.id}의 타입을 몰라 {node.lineno}줄의 대입 연산자가 "
@@ -5090,9 +5090,14 @@ class Extractor:
                     )
         return settled
 
+    def every_unit(self):
+        """The units by key, with those of the function types and unnamed
+        functions, which `FunctionValues.finish` sets aside."""
+        return {**self.program.units, **self.program.function_values.apart}
+
     def fixpoints(self):
         program = self.program
-        units = program.units
+        units = self.every_unit()
 
         def callee_changes(callee, index):
             unit = units.get(callee)
@@ -6155,6 +6160,8 @@ class Analyzer:
             name = "a function value" if callee[0] == "<type>" else callee[1].removesuffix(".__init__")
             unit.sites.append((callee, f"calls {name} (line {line})", handlers))
             self.timing.calls.add(callee)
+            if callee[0] == "<type>":
+                self.timing.given = True
             if isinstance(func, ast.Attribute):
                 v = self.value(func.value)
                 if v is not None and not v[1]:
@@ -6241,6 +6248,12 @@ class ModuleCode(Analyzer):
 
     def run(self, code):
         rel = self.unit.rel
+        # What `FunctionValues` knows of the names of the whole module: a
+        # statement has only its own.
+        values = self.program.function_values
+        whole = values.modules_read[rel]
+        self.names = values.names(whole)
+        self.bindings, self.local_hints, self.globals = whole.bindings, whole.local_hints, whole.globals
         for node, item in code:
             self.unit = Unit(rel, item["name"] if item is not None else "", node, {"params": []})
             self.program.module_units.append(self.unit)
@@ -6362,6 +6375,8 @@ class FunctionValues:
         # path they use of it).
         self.holding = []
         self.copied = []
+        # The units of the types and the unnamed functions after `finish`.
+        self.apart = {}
         self.parents = {}
         self.flows = {}
         # The nodes of a loop, by the loop.
@@ -6533,8 +6548,8 @@ class FunctionValues:
         return an.names
 
     def name_type(self, an, name, bound):
-        if name in an.hints:
-            return an.hints[name]
+        if name in an.local_hints:
+            return an.local_hints[name]
         for target, value, element in bound:
             ty = self.open(self.type_of(an, value))
             ty = self.bound(target, self.element_of(ty) if element else ty, name)
@@ -6570,10 +6585,11 @@ class FunctionValues:
     def bindings(self, an):
         """The local names of a function: name -> [(target, value, whether
         the target takes the value's elements)]. `s` in `s.n = 1` is read,
-        not bound. The hints of the names (`x: T = ..`) are `an.hints`."""
+        not bound. The hints of the names (`x: T = ..`) are
+        `an.local_hints`."""
         if not hasattr(an, "bindings"):
             an.bindings = {}
-            an.hints = {}
+            an.local_hints = {}
             an.globals = {name for node in ast.walk(an.unit.node) if isinstance(node, ast.Global) for name in node.names}
 
             def bind(target, value, element):
@@ -6588,7 +6604,7 @@ class FunctionValues:
                 elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
                     ty = TypeReader(self.program, self.scopes[an.unit.rel]).read(node.annotation)
                     if not is_unknown(ty):
-                        an.hints[node.target.id] = ty
+                        an.local_hints[node.target.id] = ty
                     if node.value is not None:
                         bind(node.target, node.value, False)
                 elif isinstance(node, ast.NamedExpr):
@@ -7079,16 +7095,10 @@ class FunctionValues:
 
     def finish(self):
         """Writes what the functions of each type do into the IR, marks the
-        parameters that are kept and the kept functions Rust cannot hold,
-        and forgets the units of types and unnamed functions."""
+        parameters that are kept, and sets the units of types and unnamed
+        functions aside."""
         units = self.program.units
-        for key, types in self.types.items():
-            unit = units[key]
-            for ty in types:
-                for p, found in zip(ty["params"], unit.fn["params"]):
-                    p["mutated"] = found["mutated"]
-                if unit.raises:
-                    ty["throws"] = True
+        self.write_types()
         # The `__init__` a dataclass gets puts every parameter in a field.
         held = [(p, True, []) for _, unit in self.named if unit.node is None for p in unit.fn["params"] if self.is_function(p["ty"])]
         for an in self.analyzers.values():
@@ -7104,6 +7114,26 @@ class FunctionValues:
             if not p.get("kept"):
                 p["kept"] = True
                 work += givers.get(id(p), [])
+        named = dict(self.named)
+        self.apart = {key: units.pop(key) for key in list(units) if key not in named}
+
+    def write_types(self):
+        for key, types in self.types.items():
+            unit = self.program.units[key]
+            for ty in types:
+                for p, found in zip(ty["params"], unit.fn["params"]):
+                    p["mutated"] = found["mutated"]
+                if unit.raises:
+                    ty["throws"] = True
+
+    def check(self):
+        """Marks the kept functions Rust cannot hold. Asked when every
+        assignment operator that changes a value in place is known (issue
+        #292): the types of the run and of the values computed at their
+        place decide some."""
+        units = self.program.units
+        units.update(self.apart)
+        self.write_types()
         for an in [*self.analyzers.values(), *self.modules_read.values()]:
             self.changes(an)
         made = {}
@@ -7120,8 +7150,7 @@ class FunctionValues:
         if self.copied:
             shown = ", ".join(self.copied[:6]) + (f" 외 {len(self.copied) - 6}개" if len(self.copied) > 6 else "")
             self.program.notes.append(f"담아 두는 콜백은 함수가 받은 객체의 사본을 담습니다. 뒤에 바뀐 것은 콜백에 보이지 않습니다: {shown}")
-        named = dict(self.named)
-        for key in [key for key in units if key not in named]:
+        for key in self.apart:
             del units[key]
 
     @staticmethod
@@ -7179,6 +7208,8 @@ class FunctionValues:
                 callee = self.program.units.get(self.callee(an, node))
                 if node.func.attr in MUTATING_METHODS or callee is not None and callee.method and callee.method["mutates_this"]:
                     in_place(node.func.value)
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and self.adds_in_place(an, node):
+                in_place(node.target)
             if isinstance(node, ast.Call):
                 key = self.callee(an, node) or self.called(an, node)
                 if key is not None:
@@ -7189,6 +7220,16 @@ class FunctionValues:
                             changed_at(argument, node)
         if an.unit.mutates_self and not seen:
             self.changed_whole.add(self.family(an.unit.cls))
+
+    def adds_in_place(self, an, node):
+        """Whether `rows += more` changes the value that `rows` holds, not
+        the name alone (issue #292), as far as the types say it."""
+        if not isinstance(node.op, IN_PLACE_OPERATORS) or isinstance(node.value, ast.Tuple):
+            return False
+        what = kind_in_place(self.open(self.type_of(an, node.target)))
+        if what is None and not isinstance(node.op, ast.Mult):
+            what = kind_in_place(self.open(self.type_of(an, node.value) or an.container_made(node.value)))
+        return what is True
 
     def family(self, cls):
         """The first class of the program a class comes from."""
@@ -9503,6 +9544,7 @@ def main(argv):
     # After the observations: they fill the types the hints leave open.
     if extractor.settle_in_place(type_aliases(modules), last=True):
         extractor.fixpoints()
+    program.function_values.check()
     float_sums = FloatSums(program, scopes, type_aliases(modules)).find()
     system = SystemCalls(program, scopes)
     system_calls = system.find()
