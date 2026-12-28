@@ -100,11 +100,12 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 C 시스템 프롬프트(`SYSTEM_C`)에 있습니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
   - aarch64 Linux의 C는 `char`에 부호가 없습니다. 그대로 두면 원본만 다르게 돌아 맞게 옮긴 코드가 다르다고 나오므로, rustport는 원본을 읽고 빌드할 때 `-fsigned-char`를 줍니다(clang, c2rust, 원본 빌드, 부분 변환의 프로파일과 연결본, issue #163). x86_64에서는 기본값이라 바뀌는 것이 없습니다. aarch64에서 녹화한 `expected/`는 플래그 없이 직접 빌드한 프로그램의 출력과 다를 수 있습니다.
   - 플래그는 `[original] build`가 `cc`, `gcc`, `clang`(`gcc-13`처럼 버전이 붙은 이름 포함)을 바로 부를 때 컴파일러 이름 바로 뒤에 더합니다. `make`나 스크립트에는 더할 수 없으므로, `char`에 부호가 없는 컴퓨터에서는 경고만 하고 그대로 빌드합니다.
-- **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다.
+- **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다. `<stdbool.h>`나 C23의 `bool`도 같습니다. 프로그램이 `bool`이라는 이름을 직접 만들면(`typedef int bool;`) 다른 typedef와 똑같이 그 타입의 별칭(`pub type Bool = i32;`)입니다. 2를 담으면 2로 남아야 하기 때문입니다. 그 선언을 읽지 않는 파일의 `bool`은 그대로 Rust의 `bool`입니다.
 - **구조체**: 필드가 모두 값(숫자, `bool`, 크기 있는 배열, 규칙이 선언한 구조체와 enum)이면 규칙이 선언합니다. 이때 `#[derive(Debug, Clone, Copy, PartialEq)]`를 붙이고, 0 값이 있으면 `Default`도 붙입니다. 포인터 필드나 크기 없는 배열(`char word[]`)이 있으면 누가 무엇을 가지는지 타입에 없으므로 모델이 정합니다. 뼈대에는 그 이유를 주석으로 남기고, 보고서 `notes`에도 적습니다.
 - **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. Rust enum은 자기 값 가운데 하나만 담으므로, 다음 enum은 C처럼 정수 별칭(`pub type Perm = u32;`)과 상수(`pub const READ: i32 = 1;`)가 됩니다(issue #181).
   - 프로그램이 상수나 그 타입의 값을 `|`, `&`, `^`, `~`로 합침(`READ | WRITE`, `p |= EXEC`). 괄호, 캐스트, `? :` 안쪽까지 봅니다. 이름으로 찾으므로 다른 파일에 같은 이름이 있으면 그것도 정수가 됩니다.
   - 값이 겹치거나 `i64`를 넘음
+  - typedef가 `bool`이라고 부름(`typedef enum { false, true } bool;`). C에서는 비교의 결과나 다른 수(`return n;`)를 그대로 넣기 때문입니다.
 - **전역 변수**(issue #181): 타입을 규칙이 옮길 수 있으면 규칙이 씁니다.
 
   | C | Rust |
