@@ -11917,3 +11917,204 @@ fn a_default_none_that_no_run_took_stays_in_the_field() {
     };
     assert_eq!(fields, [&Type::Int, &or_null, &Type::Int]);
 }
+
+/// What each function of `main.py` changes and raises, and what the program
+/// says of it in a comment on its `def` line: `def put(self, xs):  # &mut
+/// self, mut xs, KeyError`. Every one but `__init__` has the comment.
+fn effects(source: &str) -> (Vec<String>, Vec<String>) {
+    let program = program_of(&[("main.py", source)]);
+    let line = |mutates_this: bool, f: &Function| {
+        let mut said: Vec<String> = Vec::new();
+        said.extend(mutates_this.then(|| "&mut self".to_string()));
+        said.extend(
+            (f.params.iter())
+                .filter(|p| p.mutated)
+                .map(|p| format!("mut {}", p.name)),
+        );
+        said.extend(f.raises.iter().cloned());
+        format!("{}: {}", f.name, said.join(", "))
+    };
+    let mut found = Vec::new();
+    for item in &program.module("main.py").unwrap().items {
+        match item {
+            Item::Class(c) => {
+                found.extend((c.methods.iter()).map(|m| line(m.mutates_this, &m.function)));
+            }
+            Item::Function(f) => found.push(line(false, f)),
+            _ => {}
+        }
+    }
+    let expected = (source.lines())
+        .filter_map(|l| {
+            let (head, said) = l.trim_start().strip_prefix("def ")?.split_once("  #")?;
+            Some(format!("{}: {}", head.split('(').next()?, said.trim()))
+        })
+        .collect();
+    (found, expected)
+}
+
+/// Issue #369: a container changed by the name of its type, and a list that
+/// is a new one after one branch only. A list is the caller's own again only
+/// where every way to the change made a new one.
+const CONTAINERS_CHANGED: &str = r#"from collections import deque
+
+
+class Stack:
+    def __init__(self) -> None:
+        self.items: list[int] = []
+        self.keys: dict[str, list[int]] = {}
+
+    def push(self, x: int) -> None:  # &mut self
+        list.append(self.items, x)
+
+    def put(self, key: str, x: int) -> None:  # &mut self
+        dict.setdefault(self.keys, key, []).append(x)
+
+    def filed(self, more: bool) -> list[int]:  # &mut self
+        items = self.items
+        if more:
+            items = list(items)
+        items.append(1)
+        return items
+
+
+def by_type(xs: list[int]) -> None:  # mut xs
+    list.append(xs, 1)
+
+
+def by_key(table: dict[str, int]) -> None:  # mut table
+    dict.__setitem__(table, "a", 1)
+
+
+def by_deque(xs) -> None:  # mut xs
+    deque.append(xs, 1)
+
+
+def by_class(s: Stack) -> None:  # mut s
+    Stack.push(s, 1)
+
+
+def taken_out(xs: list[int]) -> None:  # mut xs, ValueError
+    list.remove(xs, 1)
+
+
+def read(xs: list[int]) -> int:  # ValueError
+    return list.index(xs, 1)
+
+
+def own_name(list, xs) -> None:  # mut list
+    list.append(xs)
+
+
+def one_branch(files: list[str], n: int) -> None:  # mut files
+    if n:
+        files = list(files)
+    files.append("a")
+
+
+def every_branch(files: list[str], n: int) -> None:  #
+    if n:
+        files = list(files)
+    else:
+        files = files[:]
+    files.append("a")
+
+
+def branch_that_ends(files: list[str], n: int) -> None:  # mut files
+    if n:
+        files = list(files)
+        files.append("b")
+        return
+    files.append("a")
+
+
+def after_an_end(files: list[str], n: int) -> None:  #
+    if not n:
+        return
+    files = list(files)
+    files.append("a")
+
+
+def one_case(files: list[str], n: int) -> None:  # mut files
+    match n:
+        case 1:
+            files = list(files)
+        case 2:
+            print(n)
+    files.append("a")
+
+
+def in_a_loop(files: list[str], more: list[str]) -> None:  # mut files
+    for each in more:
+        files = files + [each]
+    files.append("a")
+
+
+def in_a_try(files: list[str], n: int) -> None:  # mut files
+    try:
+        n = int("a")
+        files = list(files)
+    except ValueError:
+        n = 0
+    files.append("a")
+
+
+def picked(a: list[int], b: list[int], n: int) -> None:  # mut a, mut b
+    xs = a if n else b
+    xs.append(1)
+
+
+print(Stack())
+"#;
+
+#[test]
+fn a_container_changed_by_its_type_or_after_one_branch_is_changed() {
+    let (found, expected) = effects(CONTAINERS_CHANGED);
+    assert_eq!(expected.len(), 18);
+    assert_eq!(found, expected);
+}
+
+/// A chain of `elif` and a sum are as long as the program makes them: 600 of
+/// each are read, and every arm counts. An arm that ends in a `return` or a
+/// `raise` leaves nothing, also one inside an `elif`; a test that may not
+/// run leaves what was there before.
+#[test]
+fn a_long_chain_of_branches_is_read() {
+    let arms = |first: &str| -> String {
+        let more: String = (0..600)
+            .map(|i| format!("    elif k == {i}:\n        out = list(rows)\n"))
+            .collect();
+        format!(
+            "def go(rows, k):\n    if k < 0:\n        {first}\n{more}    else:\n        raise KeyError(k)\n    out.append(1)\n"
+        )
+    };
+    let sum = format!(
+        "def go(rows, more, k):\n    (more{} + rows)[0].append(1)\n",
+        " + [[]]".repeat(600)
+    );
+    let one_of: String = (0..600)
+        .map(|i| format!("list(rows) if k == {i} else "))
+        .collect();
+    for (code, expected) in [
+        (arms("out = rows"), "go(mut rows, k)"),
+        (arms("out = []"), "go(rows, k)"),
+        (sum, "go(mut rows, mut more, k)"),
+        (
+            format!("def go(rows, k):\n    out = {one_of}rows\n    out.append(1)\n"),
+            "go(mut rows, k)",
+        ),
+        (
+            "def go(rows, k):\n    if k < 0:\n        rows = list(rows)\n    elif k == 0:\n        return\n    elif k == 1:\n        raise KeyError(k)\n    else:\n        return\n    rows.append(1)\n".to_string(),
+            "go(rows, k)",
+        ),
+        (
+            "def go(rows, k):\n    if k < 0:\n        print(k)\n    elif (rows := list(rows)) == [k]:\n        print(k)\n    rows.append(1)\n".to_string(),
+            "go(mut rows, k)",
+        ),
+    ] {
+        let program = program_of(&[("main.py", &code)]);
+        let facts = facts_of_main(&program);
+        let (signature, _) = facts[0].split_once(" raises").unwrap();
+        assert_eq!(signature, expected, "{}", &code[..60]);
+    }
+}
