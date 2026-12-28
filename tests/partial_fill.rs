@@ -2534,6 +2534,46 @@ fn a_typescript_constant_of_another_file_is_shown_and_asked_for_before_its_reade
     );
 }
 
+/// The runtime's outline in a TypeScript fill lists the Node functions
+/// (`js::cwd`, `js::homedir`, those of `node:path`) by what the whole
+/// program uses, as a full conversion's does (issue #266). A request shows
+/// the functions to write, not the file around them, so here it is
+/// `main.ts`, which no request shows, that names `process.cwd()`: `js::cwd`
+/// is listed, and the others, which no file names, are not. The sources
+/// are read as text, so a comment is enough.
+#[test]
+fn a_typescript_fill_lists_the_node_functions_the_program_uses() {
+    const COMMENT: &str = "// Run in the folder of the data: process.cwd().\n";
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = ages_project(dir.path());
+    let main = project.join("src/main.ts");
+    let source = fs::read_to_string(&main).unwrap();
+    write(&main, &format!("{source}{COMMENT}"));
+    // A script without an answer: the run stops at its first request.
+    let run = fill_of(
+        "ages.ts:age",
+        &project,
+        &dir.path().join("out"),
+        Vec::new(),
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(!run.accepted());
+    assert_eq!(run.requests.len(), 1);
+    let prompt = &run.requests[0].prompt;
+    assert!(prompt.contains("pub fn cwd("), "{prompt}");
+    for hidden in [
+        // `main.ts` itself.
+        "the folder of the data",
+        "pub fn homedir(",
+        "pub fn path_join(",
+        "pub struct PathParts",
+    ] {
+        assert!(!prompt.contains(hidden), "{hidden}:\n{prompt}");
+    }
+}
+
 /// A TypeScript difference: a `distance` that is wrong compiles, the
 /// comparison finds the calls that differ, and the next request shows
 /// them with what the original returned and what the core returned. The
