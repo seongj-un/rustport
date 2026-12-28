@@ -23,6 +23,21 @@ type box interface{ size() int }
 
 const wide option = 2
 
+// `N` is a function in Rust, and `P` is not: constants of these names stand
+// beside the second only.
+type N int
+
+const n = 5
+
+type P struct{ at N }
+
+const p N = n + 1
+
+// The model writes this one.
+type Q struct{ next func(N) N }
+
+const q = "q"
+
 func (r *Result) add(v Vec) { r.parts = append(r.parts, v) }
 
 func (v Vec) size() int { return v.x * v.y }
@@ -64,4 +79,6 @@ func main() {
 	}
 	h := tally([]Result{r}, map[string]Vec{r.name: {2, 3}})
 	fmt.Println(r.name, r.parts, h.sizes[r.name], total([]box{Vec{2, 2}}, wide))
+	step := Q{next: func(i N) N { return i + n }}
+	fmt.Println(q, step.next(P{p}.at))
 }
