@@ -105,6 +105,7 @@ pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
     ("ftell", &["ftell", "ftello"]),
     ("rewind", &["rewind"]),
     ("ungetc", &["ungetc"]),
+    ("bsearch_by", &["bsearch"]),
 ];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
@@ -236,8 +237,9 @@ pub struct Slot {
     pub name: String,
     /// The TypeScript name (`Ledger.add`, `parseArgs`).
     pub ts_name: String,
-    /// The thread-local of a shared constant where the rules gave it
-    /// another name than [`shared_state_name`] does.
+    /// The thread-local of a shared constant where the rules of TypeScript
+    /// and Python gave it another name than [`shared_state_name`] does. C's
+    /// has the number of the function's name.
     pub state: Option<String>,
     pub kind: SlotKind,
     /// `pub fn add(&mut self, tx: &Transaction)`; `None` when the model
@@ -916,6 +918,19 @@ pub fn shared_state_name(ts_name: &str) -> String {
     format!("{}_STATE", names::screaming(ts_name))
 }
 
+/// The thread-local of the shared constant `ts_name`, whose first value the
+/// function `fn_name` gives. C's `count` and `Count` give one name: their
+/// functions are `COUNT` and `COUNT2`, and the number goes with it
+/// (`COUNT2_STATE`, issue #242).
+fn state_name_of(ts_name: &str, fn_name: &str) -> String {
+    // Only the C rules name such a function in capitals.
+    if fn_name.contains(char::is_uppercase) {
+        format!("{fn_name}_STATE")
+    } else {
+        shared_state_name(ts_name)
+    }
+}
+
 /// The thread-local `state` of a shared constant (`ts_name`, read by the
 /// function `fn_name`) holding a `ty`.
 fn shared_state_decl(ts_name: &str, state: &str, fn_name: &str, ty: &str) -> String {
@@ -971,11 +986,11 @@ fn return_type_of(code: &str) -> Option<String> {
 }
 
 impl Slot {
-    /// The thread-local of a shared constant.
+    /// The thread-local that holds the value of a shared constant.
     pub fn state_name(&self) -> String {
         self.state
             .clone()
-            .unwrap_or_else(|| shared_state_name(&self.ts_name))
+            .unwrap_or_else(|| state_name_of(&self.ts_name, &self.name))
     }
 
     /// For a shared constant whose type the model writes: the
@@ -2023,6 +2038,7 @@ impl Gen<'_> {
         } else {
             None
         };
+        let state = (state != state_name_of(&c.name, &name)).then_some(state);
         self.slots.push(Slot {
             id: format!("{rust_mod}::{name}"),
             module: rust_mod.to_string(),
@@ -2030,7 +2046,7 @@ impl Gen<'_> {
             owner: None,
             name,
             ts_name: c.name.clone(),
-            state: (state != shared_state_name(&c.name)).then_some(state),
+            state,
             kind,
             signature,
             unmapped,
@@ -3356,7 +3372,8 @@ impl Skeleton {
                 let close = if slot.owner.is_some() { " }" } else { "" };
                 match sig {
                     Some(sig) => {
-                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}");
+                        let c_name = self.numbered_c_name(slot);
+                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}{c_name}");
                     }
                     None => {
                         let lang = if self.c.is_some() {
@@ -3428,6 +3445,23 @@ impl Skeleton {
             out.push('\n');
         }
         out
+    }
+
+    /// C: what the outline says after `pub fn is_empty2(..)`, whose number
+    /// keeps it apart from another C name (issue #242): which of the two C
+    /// calls so. Nothing for a name without one.
+    fn numbered_c_name(&self, slot: &Slot) -> String {
+        if self.c.is_none() {
+            return String::new();
+        }
+        let plain = match slot.kind {
+            SlotKind::Function => c_rules::value_name(&slot.ts_name),
+            _ => names::screaming(&slot.ts_name),
+        };
+        if slot.name == plain {
+            return String::new();
+        }
+        format!(" // C `{}`", escape_controls(&slot.ts_name))
     }
 }
 
