@@ -2317,6 +2317,112 @@ double at(struct point p) { return p.at; }
     }
 }
 
+/// Issue #242: C tells `n` from `N` and `isEmpty` from `is_empty`, which are
+/// one name in Rust. Fields of a struct (`E0124`), parameters of a function
+/// (`E0415`) and what a module declares or takes from two headers (`E0252`)
+/// get numbers. The one C writes as Rust does keeps its name, whatever the
+/// order: the model calls what the C code calls `is_empty` by that name. A
+/// file's own `twice` hides that of another file, as in C.
+#[test]
+fn c_names_that_are_one_in_rust_get_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        ("left.h", "extern const int maxSize;\nint isEmpty(int n);\n"),
+        (
+            "left.c",
+            "#include \"left.h\"
+const int maxSize = 3;
+static int Twice(int n) { return n + n; }
+int isEmpty(int n) { return Twice(n) > maxSize; }
+int twice(int n) { return 2 * n; }
+",
+        ),
+        (
+            "right.h",
+            "extern const int MAX_SIZE;\nint is_empty(int n);\n",
+        ),
+        (
+            "right.c",
+            "#include \"right.h\"
+const int MAX_SIZE = 4;
+int is_empty(int n) { return n == 0; }
+",
+        ),
+        (
+            "main.c",
+            "#include \"left.h\"
+#include \"right.h\"
+struct size { int N; int n; int type; int Type; int type2; };
+static const struct size unit = {1, 2, 3, 4, 5};
+static int area(struct size s, int W, int w) { return s.n * w + s.N * W; }
+static int twice(int n) { return n * 2; }
+int main(int n, char **N)
+{
+    return area(unit, n, N[0][0]) + twice(n) + isEmpty(maxSize) + is_empty(MAX_SIZE);
+}
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "named");
+    let files = skeleton.render_alone().files;
+    for (file, wants) in [
+        (
+            "src/main_c.rs",
+            &[
+                "use crate::left::{MAX_SIZE2, is_empty2};\n",
+                "use crate::right::{MAX_SIZE, is_empty};\n",
+                "pub struct Size {
+    /// C `N`.
+    pub n2: i32,
+    pub n: i32,
+    pub r#type: i32,
+    /// C `Type`.
+    pub type3: i32,
+    pub type2: i32,
+}
+",
+                "pub const UNIT: Size = Size { n2: 1, n: 2, r#type: 3, type3: 4, type2: 5 };\n",
+                "fn area(mut s: Size, mut w2: i32, mut w: i32) -> i32 {",
+                "fn twice(mut n: i32) -> i32 {",
+                "pub fn main(mut n: i32, mut n2: &[Vec<u8>]) -> i32 {",
+            ][..],
+        ),
+        (
+            "src/left.rs",
+            &[
+                "pub const MAX_SIZE2: i32 = 3;\n",
+                "fn twice2(mut n: i32) -> i32 {",
+                "pub fn is_empty2(mut n: i32) -> i32 {",
+                "pub fn twice(mut n: i32) -> i32 {",
+            ],
+        ),
+        (
+            "src/right.rs",
+            &[
+                "pub const MAX_SIZE: i32 = 4;\n",
+                "pub fn is_empty(mut n: i32) -> i32 {",
+            ],
+        ),
+    ] {
+        let code = &files[file];
+        for want in wants {
+            assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+        }
+    }
+    // The prompts say which C function a number is for, and nothing of a
+    // name without one.
+    let outline = skeleton.outline(&skeleton::Filled::default());
+    for want in [
+        "pub fn is_empty2(mut n: i32) -> i32 { ... } // C `isEmpty`\n",
+        "pub fn is_empty(mut n: i32) -> i32 { ... }\n",
+    ] {
+        assert!(outline.contains(want), "{want}\n---\n{outline}");
+    }
+}
+
 /// Issue #181: an enum whose values the program combines as bits, or that
 /// has two names for one value, is the integer it is in C, with its
 /// constants; any other stays a Rust enum.

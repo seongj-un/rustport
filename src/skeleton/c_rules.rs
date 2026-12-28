@@ -432,6 +432,53 @@ fn states(module: &ir::Module) -> BTreeSet<String> {
         .collect()
 }
 
+/// The Rust name of a C function, field or parameter, when no other name in
+/// its place gives the same.
+pub(super) fn value_name(name: &str) -> String {
+    names::value(names::snake(name))
+}
+
+/// The Rust names of the fields of a struct or the parameters of a function,
+/// in order. C tells `n` from `N`, which are both `n` here: one that is
+/// written so in C keeps it, and the other is `n2` (issue #242).
+fn value_names<'n>(names: impl Iterator<Item = &'n str>) -> Vec<String> {
+    let mut all: Vec<(&str, String)> = names.map(|name| (name, value_name(name))).collect();
+    let mut given = names::Given::default();
+    for as_written in [true, false] {
+        for (name, rust) in &mut all {
+            if (names::bare(&value_name(name)) == *name) == as_written {
+                *rust = given.give(std::mem::take(rust), |_| Vec::new());
+            }
+        }
+    }
+    all.into_iter().map(|(_, rust)| rust).collect()
+}
+
+fn field_names(s: &ir::Interface) -> Vec<String> {
+    value_names(s.fields.iter().map(|f| f.name.as_str()))
+}
+
+/// The modules that have each item, by its file and name: its own, those
+/// that import it and those whose declarations name it.
+fn seen_by(program: &Program) -> BTreeMap<(&str, &str), BTreeSet<usize>> {
+    let mut seen_by: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
+    for (at, module) in program.modules.iter().enumerate() {
+        let own = module
+            .items
+            .iter()
+            .map(|item| (module.file.as_str(), item.name()));
+        let imported = module.imports.iter().flat_map(|import| {
+            let file = import.file.as_deref();
+            let names = import.names.iter();
+            names.filter_map(move |n| Some((file?, n.name.as_str())))
+        });
+        for of in own.chain(imported).chain(used_types(module)) {
+            seen_by.entry(of).or_default().insert(at);
+        }
+    }
+    seen_by
+}
+
 /// The types a module's declarations name, by module file and item name.
 fn used_types(module: &ir::Module) -> BTreeSet<(&str, &str)> {
     fn add<'t>(ty: &'t Type, out: &mut BTreeSet<(&'t str, &'t str)>) {
@@ -680,10 +727,10 @@ impl Gen<'_> {
                         let names: usize = s.fields.iter().map(|f| f.name.len()).sum();
                         *left = left.checked_sub((rust.len() + names) / 64)?;
                         let mut fields = Vec::new();
-                        for (i, f) in s.fields.iter().enumerate() {
+                        for (i, (f, name)) in s.fields.iter().zip(field_names(s)).enumerate() {
                             let value = given.get(i).unwrap_or(&Value::Null);
                             let text = self.value_text(&f.ty, value, left)?;
-                            fields.push(format!("{}: {text}", names::value(names::snake(&f.name))));
+                            fields.push(format!("{name}: {text}"));
                         }
                         Some(format!("{rust} {{ {} }}", fields.join(", ")))
                     }
@@ -792,24 +839,10 @@ impl Gen<'_> {
     /// can write, until nothing more can be added.
     fn declare_types(&mut self) {
         let program = self.program;
-        // The modules that have each type: its own, and those that take it
-        // from there. A module has one place for a name, so its types have
+        // A module has one place for a name, so the types it has get
         // different ones: `typedef struct point Point;` of a header and the
         // `struct point` of another file (issue #316).
-        let mut seen_by: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
-        for (at, module) in program.modules.iter().enumerate() {
-            let own = module
-                .items
-                .iter()
-                .map(|item| (module.file.as_str(), item.name()));
-            let imported = module.imports.iter().flat_map(|import| {
-                let names = import.names.iter().filter(|n| n.type_only);
-                names.filter_map(|n| Some((import.file.as_deref()?, n.name.as_str())))
-            });
-            for of in own.chain(imported).chain(used_types(module)) {
-                seen_by.entry(of).or_default().insert(at);
-            }
-        }
+        let seen_by = seen_by(program);
         let mut taken = vec![BTreeSet::from(["Arg".to_string()]); program.modules.len()];
         let mut rust_name = |file: &str, name: &str| {
             // Every module imports `crate::c::Arg`: a C type `arg` must not
@@ -950,23 +983,54 @@ impl Gen<'_> {
         }
     }
 
-    /// Rust names of functions and constants.
+    /// Rust names of functions and constants. C's `isEmpty` and `is_empty`
+    /// are both `is_empty`: they get two names where a module has both, its
+    /// own or from the headers it reads (issue #242).
     fn name_values(&mut self) {
-        for module in &self.program.modules {
-            // Functions and constants live in the value namespace, the
-            // declared types in the type namespace: only values can clash.
-            // The thread-locals' names follow from the C names.
-            let mut used: BTreeSet<String> = states(module);
-            for item in &module.items {
-                let rust = match item {
-                    Item::Function(f) => names::value(names::snake(&f.name)),
-                    Item::Const(c) => names::screaming(&c.name),
+        let program = self.program;
+        let seen_by = seen_by(program);
+        let items = || {
+            let modules = program.modules.iter();
+            modules.flat_map(|m| m.items.iter().map(|item| (m.file.as_str(), item)))
+        };
+        // The names each module has, with the C name each is for. Functions
+        // and constants live in the value namespace, the declared types in
+        // the type namespace: only values can clash.
+        let mut used: Vec<BTreeMap<String, &str>> = vec![BTreeMap::new(); program.modules.len()];
+        // The thread-locals' names follow from the C names.
+        for (file, item) in items() {
+            if let Item::Const(c) = item
+                && c.mutated
+            {
+                for at in &seen_by[&(file, c.name.as_str())] {
+                    used[*at].insert(super::shared_state_name(&c.name), &c.name);
+                }
+            }
+        }
+        // The model reads calls of `is_empty` in the C code: the function C
+        // calls so keeps the name, and `isEmpty` is `is_empty2`.
+        for as_written in [true, false] {
+            for (file, item) in items() {
+                let (name, rust) = match item {
+                    Item::Function(f) => (f.name.as_str(), value_name(&f.name)),
+                    Item::Const(c) => (c.name.as_str(), names::screaming(&c.name)),
                     _ => continue,
                 };
-                let rust = names::unique(rust, |n| used.contains(n));
-                used.insert(rust.clone());
+                if (names::bare(&rust) == name) != as_written {
+                    continue;
+                }
+                // One C name twice is no clash: a file's own function hides
+                // the one of another file, and is not imported over.
+                let seen_by = &seen_by[&(file, name)];
+                let rust = names::unique(rust, |n| {
+                    let other = |at: &usize| used[*at].get(n).is_some_and(|of| *of != name);
+                    seen_by.iter().any(other)
+                });
+                for at in seen_by {
+                    used[*at].insert(rust.clone(), name);
+                }
                 self.values
-                    .insert((module.file.clone(), item.name().to_string()), rust);
+                    .insert((file.to_string(), name.to_string()), rust);
             }
         }
     }
@@ -1075,15 +1139,14 @@ impl Gen<'_> {
                         escape_controls(&s.name),
                         d.rust
                     );
-                    for f in &s.fields {
+                    for (f, name) in s.fields.iter().zip(field_names(s)) {
                         let ty = self
                             .value_ty(&f.ty)
                             .expect("declared structs have value fields");
-                        let _ = writeln!(
-                            header,
-                            "    pub {}: {ty},",
-                            names::value(names::snake(&f.name))
-                        );
+                        if name != value_name(&f.name) {
+                            let _ = writeln!(header, "    /// C `{}`.", escape_controls(&f.name));
+                        }
+                        let _ = writeln!(header, "    pub {name}: {ty},");
                     }
                     header.push_str("}\n");
                 }
@@ -1334,28 +1397,22 @@ impl Gen<'_> {
 
     /// `main(argc, argv)`: the arguments as bytes, the status back.
     fn main_signature(&self, f: &ir::Function) -> String {
-        match f.params.as_slice() {
+        match value_names(f.params.iter().map(|p| p.name.as_str())).as_slice() {
             [] => "pub fn main() -> i32".into(),
-            [argc, argv, ..] => format!(
-                "pub fn main(mut {}: i32, mut {}: &[Vec<u8>]) -> i32",
-                names::value(names::snake(&argc.name)),
-                names::value(names::snake(&argv.name))
-            ),
-            [argc] => format!(
-                "pub fn main(mut {}: i32) -> i32",
-                names::value(names::snake(&argc.name))
-            ),
+            [argc, argv, ..] => {
+                format!("pub fn main(mut {argc}: i32, mut {argv}: &[Vec<u8>]) -> i32")
+            }
+            [argc] => format!("pub fn main(mut {argc}: i32) -> i32"),
         }
     }
 
     /// The signature the rules write, or why the model writes it.
     fn signature(&self, f: &ir::Function, rust: &str) -> (Option<String>, Option<String>) {
         let params = match self.param_types(f, false) {
-            Ok(types) => f
-                .params
-                .iter()
+            Ok(types) => value_names(f.params.iter().map(|p| p.name.as_str()))
+                .into_iter()
                 .zip(types)
-                .map(|(p, ty)| format!("mut {}: {ty}", names::value(names::snake(&p.name))))
+                .map(|(name, ty)| format!("mut {name}: {ty}"))
                 .collect::<Vec<String>>(),
             Err(why) => return (None, Some(why)),
         };

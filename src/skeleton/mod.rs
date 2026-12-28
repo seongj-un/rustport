@@ -3236,7 +3236,8 @@ impl Skeleton {
                 let close = if slot.owner.is_some() { " }" } else { "" };
                 match sig {
                     Some(sig) => {
-                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}");
+                        let c_name = self.numbered_c_name(slot);
+                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}{c_name}");
                     }
                     None => {
                         let lang = if self.c.is_some() {
@@ -3308,6 +3309,23 @@ impl Skeleton {
             out.push('\n');
         }
         out
+    }
+
+    /// C: what the outline says after `pub fn is_empty2(..)`, whose number
+    /// keeps it apart from another C name (issue #242): which of the two C
+    /// calls so. Nothing for a name without one.
+    fn numbered_c_name(&self, slot: &Slot) -> String {
+        if self.c.is_none() {
+            return String::new();
+        }
+        let plain = match slot.kind {
+            SlotKind::Function => c_rules::value_name(&slot.ts_name),
+            _ => names::screaming(&slot.ts_name),
+        };
+        if slot.name == plain {
+            return String::new();
+        }
+        format!(" // C `{}`", escape_controls(&slot.ts_name))
     }
 }
 
