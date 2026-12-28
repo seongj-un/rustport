@@ -611,9 +611,10 @@ func main() {
 }
 
 /// Issue #231: a command also calls itself again through a function literal
-/// that is a package variable's value, a function that is one, or a method
-/// taken from a value of the registry. Function values that reach no
-/// command leave the ones that call them alone.
+/// that is a package variable's value or in one, a function that is, or a
+/// method taken from a value of the registry. Function values that reach no
+/// command leave the ones that call them alone. (A slice or map of functions
+/// in a package variable stops, whatever they call.)
 #[test]
 fn a_command_that_calls_itself_through_a_function_value_gets_the_pointer() {
     let text = "package main
@@ -652,12 +653,12 @@ func main() {
         ),
         (
             true,
-            "func runAll() { for _, c := range commands { c.Run() } }\n\nvar actions = map[string]func(){\"all\": runAll}",
-            "actions[\"all\"]()",
+            "func runAll() { for _, c := range commands { c.Run() } }\n\ntype table struct{ all func() }\n\nvar actions = table{all: runAll}",
+            "actions.all()",
         ),
         (
             true,
-            "var hooks = []func(){func() { func() { fmt.Println(commands[\"help\"].Help()) }() }}",
+            "var hooks = [1]func(){func() { func() { fmt.Println(commands[\"help\"].Help()) }() }}",
             "for _, hook := range hooks { hook() }",
         ),
         (
