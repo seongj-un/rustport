@@ -4034,6 +4034,29 @@ fn half_characters_and_types_before_an_import_do_not_hide_the_rest() {
     );
 }
 
+/// Issue #223: a literal type with half a character is a type the rules
+/// cannot write, not JSON that nobody reads. A whole character of two
+/// halves is a literal like any other.
+#[test]
+fn a_literal_type_with_half_a_character_is_not_mapped() {
+    let program = read_main(
+        "export type L = \"\\uD800\" | \"b\";\nexport type W = \"\\uD83D\\uDE00\" | \"b\";\n",
+    );
+    let ty = |name: &str| match program.item("main.ts", name) {
+        Some(Item::TypeAlias(alias)) => serde_json::to_value(&alias.ty).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let union = |first: serde_json::Value| serde_json::json!({"kind": "union", "types": [first, {"kind": "literal", "value": "b"}]});
+    assert_eq!(
+        ty("L"),
+        union(serde_json::json!({"kind": "other", "text": "\"\\ud800\""}))
+    );
+    assert_eq!(
+        ty("W"),
+        union(serde_json::json!({"kind": "literal", "value": "\u{1f600}"}))
+    );
+}
+
 /// The IR of a project of one file, `main.ts`.
 fn read_main(text: &str) -> rustport::ir::Program {
     let dir = tempfile::tempdir().unwrap();

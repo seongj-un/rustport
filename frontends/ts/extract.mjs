@@ -307,7 +307,10 @@ function convert(type, depth = 0, expandAlias = undefined) {
   if (f & ts.TypeFlags.Null) return { kind: "null" };
   if (f & ts.TypeFlags.Boolean) return { kind: "boolean" };
   if (f & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.BooleanLiteral)) {
-    return { kind: "literal", value: literalValue(type) };
+    const value = literalValue(type);
+    // Half a character (`"\uD800"`): JSON with one is refused as a whole.
+    if (typeof value === "string" && !value.isWellFormed()) return { kind: "other", text: JSON.stringify(value) };
+    return { kind: "literal", value };
   }
   if (f & ts.TypeFlags.String) return { kind: "string" };
   if (f & ts.TypeFlags.Number) return { kind: "number" };
