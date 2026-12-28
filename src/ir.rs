@@ -958,7 +958,8 @@ pub struct FileMode {
     /// the file is opened: open options (`StandardOpenOption.APPEND`, a
     /// variable with an array of them) or whether to append (the `true` of
     /// `new FileWriter(name, true)`); of a method reference whose caller
-    /// says it, the reference.
+    /// says it, the reference. `None` says that the file is written anew;
+    /// a text whose value is not known (`more`) says that this is not known.
     pub options: Option<String>,
     /// `None` when the call gives no mode: no options argument, a string
     /// as an encoding, an object whose type or value has no `mode`. Go:

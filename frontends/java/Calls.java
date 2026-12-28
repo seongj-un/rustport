@@ -91,6 +91,8 @@ final class Calls extends TreePathScanner<Void, Void> {
     /** The collections that a loop or a call around goes over, and those the method has an iterator of. */
     private final Deque<String> walked = new ArrayDeque<>();
     private Set<String> iterated = new HashSet<>();
+    /** What {@link #whole} found, so that a chain of n calls is not walked n times. */
+    private final Map<ExpressionTree, String> wholes = new HashMap<>();
 
     Calls(Project project, Shapes shapes, Flow flow, Statics statics, Callbacks callbacks) {
         this.project = project;
@@ -641,14 +643,24 @@ final class Calls extends TreePathScanner<Void, Void> {
 
     /** The name of the collection that an expression looks at: {@code all} of {@code this.all.keySet()}. */
     private String whole(ExpressionTree tree) {
+        List<ExpressionTree> above = new ArrayList<>();
         ExpressionTree at = bare(tree);
-        while (at instanceof MethodInvocationTree call && call.getMethodSelect() instanceof MemberSelectTree select
+        while (!wholes.containsKey(at) && at instanceof MethodInvocationTree call && call.getMethodSelect() instanceof MemberSelectTree select
                 && !project.isProject(element(call))
                 && (VIEWS.contains(select.getIdentifier().toString()) || isStream(Project.element(typeOf(select.getExpression()))))) {
+            above.add(at);
             at = bare(select.getExpression());
         }
-        String name = at.toString();
-        return name.startsWith("this.") ? name.substring(5) : name;
+        String name = wholes.get(at);
+        if (name == null) {
+            name = at.toString();
+            name = name.startsWith("this.") ? name.substring(5) : name;
+            wholes.put(at, name);
+        }
+        for (ExpressionTree each : above) {
+            wholes.put(each, name);
+        }
+        return name;
     }
 
     // Names.
@@ -761,7 +773,8 @@ final class Calls extends TreePathScanner<Void, Void> {
         ExecutableElement called = (ExecutableElement) element(tree);
         ExpressionTree select = tree.getMethodSelect();
         ExpressionTree on = select instanceof MemberSelectTree member ? member.getExpression() : null;
-        boolean goes = on != null && !project.isProject(called) && !called.getModifiers().contains(Modifier.STATIC);
+        boolean goes = on != null && !project.isProject(called) && !called.getModifiers().contains(Modifier.STATIC)
+                && !called.getEnclosingElement().toString().startsWith("java.util.Optional");
         scan(select, null);
         for (ExpressionTree arg : tree.getArguments()) {
             if (goes && (bare(arg) instanceof LambdaExpressionTree || bare(arg) instanceof MemberReferenceTree)) {
