@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -940,13 +941,15 @@ pub fn record(sample_dir: &Path, check: bool, no_sandbox: bool) -> Result<bool, 
         }
     );
     say!("격리: {isolation}");
+    let src = sample.src_dir();
     let mut good = 0;
     let mut suspects = Vec::new();
+    let mut local = Vec::new();
     for case in &sample.cases {
         let ok = if check {
             check_case(case, &original, &mut suspects)
         } else {
-            record_case(case, &original, &mut suspects)?
+            record_case(case, &original, &src, &mut suspects, &mut local)?
         };
         if ok {
             good += 1;
@@ -964,7 +967,23 @@ pub fn record(sample_dir: &Path, check: bool, no_sandbox: bool) -> Result<bool, 
             suspects.join(", ")
         );
     }
+    if !local.is_empty() {
+        note!(
+            "rustport: 경고: 기록한 결과에 이 컴퓨터의 소스 폴더 경로가 있습니다. 다른 컴퓨터에서는 다르게 나오니 기대 결과를 확인하세요: {}",
+            local.join(", ")
+        );
+    }
     Ok(good == total)
+}
+
+/// Whether what a case shows has the path of `folder` in it, another one on
+/// every machine (issue #225).
+fn names_folder(observed: &outcome::Observed, folder: &Path) -> bool {
+    let folder = folder.as_os_str().as_bytes();
+    [&observed.stdout, &observed.stderr]
+        .into_iter()
+        .chain(observed.files.values())
+        .any(|text| text.windows(folder.len()).any(|part| part == folder))
 }
 
 /// Whether a run's result looks like the sandbox or a resource limit got in
@@ -1062,7 +1081,9 @@ fn requested_modes_differ(case: &Case, original: &Original) -> Option<String> {
 fn record_case(
     case: &Case,
     original: &Original,
+    src: &Path,
     suspects: &mut Vec<String>,
+    local: &mut Vec<String>,
 ) -> Result<bool, Error> {
     let run = || exec::run_case(&original.argv, case, &original.jail);
     let runs = run().and_then(|first| Ok((first, run()?)));
@@ -1098,6 +1119,9 @@ fn record_case(
         }
     };
     outcome::write_expected(case, &first, Some(&requested))?;
+    if names_folder(&first, src) {
+        local.push(case.name.clone());
+    }
     say!("기록  {:<24} 원본 {}", case.name, format_millis(time));
     Ok(true)
 }

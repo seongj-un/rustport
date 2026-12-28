@@ -374,6 +374,47 @@ fn record_warns_when_the_sandbox_may_have_shaped_the_original() {
     assert!(stderr_text(&check).contains("reads-outside"));
 }
 
+/// Issue #225: only the path of the script itself is replaced. Its folder
+/// or a file next to it is recorded with the path this machine has.
+#[test]
+fn record_warns_when_a_result_has_the_path_of_the_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("shell");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"shell\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nrun = [\"sh\", \"{src}/main.sh\"]\n\n[rust]\nbin = \"shell\"\n",
+    );
+    write(
+        &sample.join("src/main.sh"),
+        "case \"$1\" in\nname) echo \"$0\" ;;\nfolder) echo \"${0%/*}\" ;;\nfailed) echo \"${0%/*}/util.sh: bad\" >&2 ;;\nfile) echo \"${0%/*}/util.sh\" > log ;;\nesac\n",
+    );
+    for case in ["name", "folder", "failed", "file"] {
+        write(
+            &sample.join("cases").join(case).join("case.toml"),
+            &format!("args = [\"{case}\"]\n"),
+        );
+    }
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let warning = stderr_text(&out);
+    assert!(
+        warning.contains("이 컴퓨터의 소스 폴더 경로가 있습니다")
+            && warning.ends_with(": failed, file, folder\n"),
+        "{warning}"
+    );
+    // Without those cases there is nothing to say.
+    for case in ["folder", "failed", "file"] {
+        fs::remove_dir_all(sample.join("cases").join(case)).unwrap();
+    }
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    assert!(
+        !stderr_text(&out).contains("소스 폴더 경로"),
+        "{}",
+        stderr_text(&out)
+    );
+}
+
 #[test]
 fn record_warns_on_node_refusals_too() {
     // Node (libuv) words refusals in lower case after the error code:
