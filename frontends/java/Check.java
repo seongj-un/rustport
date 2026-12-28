@@ -16,7 +16,6 @@ import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewArrayTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParenthesizedTree;
-import com.sun.source.tree.StatementTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.TypeCastTree;
 import com.sun.source.tree.VariableTree;
@@ -244,16 +243,8 @@ final class Check extends TreePathScanner<Void, Void> {
     }
 
     private static boolean startsLate(BlockTree body) {
-        boolean first = true;
-        for (StatementTree each : body.getStatements()) {
-            if (!first && each instanceof ExpressionStatementTree statement && statement.getExpression() instanceof MethodInvocationTree call
-                    && call.getMethodSelect() instanceof IdentifierTree name
-                    && (name.getName().contentEquals("super") || name.getName().contentEquals("this"))) {
-                return true;
-            }
-            first = false;
-        }
-        return false;
+        MethodInvocationTree call = Construction.constructorCall(body);
+        return call != null && !(body.getStatements().get(0) instanceof ExpressionStatementTree first && first.getExpression() == call);
     }
 
     @Override

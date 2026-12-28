@@ -3288,6 +3288,45 @@ fn a_regular_expression_is_there_by_its_value() {
     );
 }
 
+/// `outer.super(..)` is the call of a constructor, as `super(..)` is.
+#[test]
+fn a_constructor_of_an_inner_class_is_called_on_the_object_around_it() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static class Outer {
+        class In {
+            int k;
+            In() { throw new IllegalStateException(); }
+            In(int k) { this.k = k; }
+        }
+    }
+    static class Far extends Outer.In {
+        final int n = 1;
+        Far(Outer o) { o.super(); }
+        Far(Outer o, int k) { o.super(k); }
+    }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let raises = |signature: &str| function(&program, "Main.Far", signature).raises;
+    let state = "java.lang.IllegalStateException";
+    assert_eq!(raises("Far(Main.Outer)"), [state]);
+    assert_eq!(raises("Far(Main.Outer,int)"), [""; 0]);
+
+    if jdk(&program) >= 25 {
+        let late = read_files(&[(
+            "Main.java",
+            "public class Main {\n    class In { }\n    static class Far extends Main.In {\n        Far(Main o) { int n = 1; o.super(); }\n    }\n    public static void main(String[] args) { }\n}\n",
+        )]);
+        let why = "statements before super(..) or this(..)";
+        assert_eq!(unsupported(&late), [(4, why)]);
+    }
+}
+
 #[test]
 fn an_interface_says_whether_a_lambda_is_one() {
     let program = read_files(&[(
@@ -3410,6 +3449,33 @@ public class Main {
         Color() { text = name(); }
         Color(String text) { this.text = text; }
     }
+    static class Outer {
+        class In { In() { next(this); } In(int n) { } }
+    }
+    static class Far extends Outer.In {
+        Far(Outer o) { o.super(); }
+        Far(Outer o, int n) { o.super(n); }
+        Far(Outer o, String s) { o.super(1); next(this); }
+    }
+    static class Block {
+        { show(); }
+        void show() { }
+    }
+    static class Unnamed {
+        final Object it = new Object() { @Override public String toString() { return "it"; } };
+    }
+    static class Referred {
+        final Runnable show = this::show;
+        void show() { }
+    }
+    static class Renamed {
+        Renamed() { Object me = this; next(me); }
+    }
+    static class Around {
+        static class Inside { }
+        final Inside in = new Inside();
+        Around() { next(in); }
+    }
 
     public static void main(String[] args) { }
 }
@@ -3445,6 +3511,20 @@ public class Main {
             ("Range(int)", false),
             ("Color()", true),
             ("Color(java.lang.String)", false),
+            ("Outer()", false),
+            ("In()", true),
+            ("In(int)", false),
+            ("Far(Main.Outer)", true),
+            ("Far(Main.Outer,int)", false),
+            ("Far(Main.Outer,java.lang.String)", true),
+            ("Block()", true),
+            ("Unnamed()", true),
+            // The class without a name.
+            ("()", false),
+            ("Referred()", true),
+            ("Renamed()", true),
+            ("Around()", false),
+            ("Inside()", false),
         ]
     );
     let methods = methods(&program, "Main.Two");
