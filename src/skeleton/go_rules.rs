@@ -344,6 +344,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             inits,
             scans: !program.library_calls.is_empty(),
         }),
+        java: None,
         references: BTreeMap::new(),
         includes,
         mode_caps: super::mode_caps(program),

@@ -1,6 +1,6 @@
 # 중간 표현
 
-언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. Java 프런트엔드(`frontends/java`)도 같고, 아직 `convert`가 부르지 않습니다(issue #344). 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
+언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. Java 프런트엔드(`frontends/java`)도 같습니다(issue #344). 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
 
 ## 원칙
 
@@ -113,7 +113,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
   - `main_class`: 시작하는 클래스(`name`, `file`). `entry`는 그 파일입니다. `public static void main(String[])`만 봅니다. 하나도 없거나 여럿인데 고를 수 없으면 거절합니다(이름을 받았거나 `MANIFEST.MF`의 `Main-Class`가 있으면 그것).
   - `library_calls`: 프로그램이 쓰는 JDK 멤버 전부. 허용 목록(`frontends/java/LibraryTable.java`)의 표기입니다(`java.util.List.get(int)`). 목록에 있다는 것은 프런트엔드가 동작을 안다는 뜻이고, 런타임에 있다는 뜻은 아닙니다.
   - `library_uses`: 그 멤버를 쓰는 자리의 `member`, `file`, `line`. 멤버마다 앞의 세 곳까지 적고, `line`은 멤버의 이름이 있는 줄입니다(여러 줄에 걸친 이어 부르기에서도). 정규식을 받는 멤버(`split`, `replaceAll`, `replaceFirst`, `matches`)에는 `regex`에 그 값이 있고(`"\\s+"`가 아니라 `\s+`), 이때는 정규식마다 세 곳까지 적으므로 쓰인 정규식이 모두 나옵니다. 순서는 멤버, 정규식, 자리입니다. 값을 모르거나, 1000자가 넘거나, 서로 다른 것을 모두 합쳐 100000자가 넘으면 `unsupported`이고 `regex`는 비웁니다.
-  - `unsupported`: 범위 밖 구문, 목록에 없는 라이브러리, 실행마다 달라지는 순서와 글(`Set.of`, `Map.of`, 키에 자기 `hashCode`가 없는 `HashMap`, `Object`의 `toString`). 한 파일에서 같은 구문은 5개까지 적고 나머지는 `notes`에 셉니다. 이런 구문 때문에 분석이 끝까지 가지 못하면 `modules`가 비고 `main_class`가 없습니다.
+  - `unsupported`: 범위 밖 구문, 목록에 없는 라이브러리, 실행마다 달라지는 순서와 글(`Set.of`, `Map.of`, 키에 자기 `hashCode`가 없는 `HashMap`, `Object`의 `toString`), 원문의 낱말을 바꾸는 유니코드 이스케이프([convert-java.md](convert-java.md)의 범위 밖). 한 파일에서 같은 구문은 5개까지 적고 나머지는 `notes`에 셉니다. 이런 구문 때문에 분석이 끝까지 가지 못하면 `modules`가 비고 `main_class`가 없습니다.
 - 항목: 클래스, 레코드, 열거형은 `class`, 인터페이스는 `interface`이고 둘 다 `jvm`이 있습니다. 이름은 바깥 클래스를 붙여 적습니다(`Main.Row`). 메서드 안의 클래스는 `Main.1Local`, 이름 없는 클래스는 `Main.1`입니다. `constructor`는 언제나 `null`이고, 인터페이스의 상수는 `fields`가 아니라 `jvm.fields`에 있습니다. `error_chain`은 `java.lang.Throwable`에서 끝나는 바이너리 이름입니다.
 - `jvm`(클래스와 인터페이스)
   - `kind`(`class`, `record`, `enum`, `interface`), `binary_name`(`shop.Main$Row`), `modifiers`(언어가 붙이는 것 포함), `type_bounds`(타입 매개변수의 상한), `implements`, `permits`(봉인된 타입을 잇는 클래스, 적지 않았어도 채움).
@@ -147,4 +147,4 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
 - `rustport convert`가 `node frontends/ts/extract.mjs <src>`를 실행합니다. 다른 자식 프로세스와 같이 `exec::run`으로 만들고, Landlock이 있으면 격리 안에서(소스 폴더, 프런트엔드, 런타임 읽기, 빈 임시 폴더 쓰기만), 빌드 자원 상한과 깨끗한 환경으로 돕니다.
 - TypeScript 컴파일러는 npm `typescript` 6.0.3으로 고정합니다(`frontends/ts/package-lock.json`). 먼저 `npm ci --prefix frontends/ts`가 필요합니다. `RUSTPORT_TS_FRONTEND`에 절대 경로를 주면 다른 위치의 프런트엔드를 씁니다.
 - 시험: `tests/fixtures/ts/<이름>/src`의 작은 픽스처마다 중간 표현을 `ir.json` 스냅숏과 비교합니다(`tests/frontend.rs`). `RUSTPORT_UPDATE_SNAPSHOTS=1`이면 스냅숏을 새로 씁니다.
-- Java 프런트엔드(`frontends/java`, issue #344)는 JDK만 쓰는 Java 프로그램이고 `frontend_jvm::extract_java`가 부릅니다(`convert`에는 아직 잇지 않았습니다). `PATH`의 JDK 17 이상으로 처음 쓸 때 빌드해 rustport 캐시(`java-frontend/<키>`)에 두고, 키는 프런트엔드 소스와 JDK 버전으로 만듭니다. 프로젝트의 클래스를 싣거나 실행하지 않고, 애너테이션 처리기도 돌리지 않습니다(`-proc:none`). `RUSTPORT_JAVA_FRONTEND`에 절대 경로를 주면 다른 위치의 소스를 씁니다. 시험은 `tests/frontend_java.rs`이고 픽스처는 `tests/fixtures/java/<이름>`입니다.
+- Java 프런트엔드(`frontends/java`, issue #344)는 JDK만 쓰는 Java 프로그램이고 `convert --skeleton-only`가 `frontend_jvm::extract_java`로 부릅니다([convert-java.md](convert-java.md)). `PATH`의 JDK 17 이상으로 처음 쓸 때 빌드해 rustport 캐시(`java-frontend/<키>`)에 두고, 키는 프런트엔드 소스와 JDK 버전으로 만듭니다. 프로젝트의 클래스를 싣거나 실행하지 않고, 애너테이션 처리기도 돌리지 않습니다(`-proc:none`). `RUSTPORT_JAVA_FRONTEND`에 절대 경로를 주면 다른 위치의 소스를 씁니다. 시험은 `tests/frontend_java.rs`이고 픽스처는 `tests/fixtures/java/<이름>`입니다.

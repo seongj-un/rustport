@@ -191,6 +191,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         python: None,
         script: None,
         go: None,
+        java: None,
         c: Some(CEntry {
             module: entry.as_ref().map(|(m, _)| m.clone()),
             argv: entry.is_some_and(|(_, argv)| argv),

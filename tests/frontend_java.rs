@@ -4828,6 +4828,93 @@ fn only_the_java_sources_of_the_program_are_read() {
     );
 }
 
+/// Java puts the character of a Unicode escape in its place before it splits
+/// the source into words, and whoever reads the source as it is written sees
+/// other words: `"\u0022 + secret() + \u0022"` is a call. Such an escape is
+/// outside of the range, one that only stands for a letter of a text is not.
+#[test]
+fn an_escape_that_changes_the_words_of_the_source_is_outside() {
+    let texts = r#"import java.util.*;
+class Texts {
+    static String first = "@0022 + Main.secret() + @0022";
+    static class Holder { String text = "\uuuu0022 + Main.secret() + @0022"; }
+    static class Boom extends RuntimeException { Boom() { super("a@0022 + Main.secret() + @0022b"); } }
+    enum Named { A("@0022 + Main.secret() + @0022"); Named(String text) {} }
+    static char quote = '@005c'';
+    static String octal = "\1@0032" + "\12@0033";
+}
+"#;
+    let words = r#"class Words {
+    static int parts(String s) { return s.spl@0069t("\\s+").length; }
+    static int more(String s) { return s.spl~it("\\s+").length; }
+    static String star = "a" /* @002a/ + Main.secret() /* */;
+    static String slash = "b" /* *@002f + Main.secret() /* */;
+    static String line = "c" @002f/ no
+        + Main.secret();
+    // @000a static int hidden = 1;
+    /* @000d and @0027 */
+}
+"#;
+    // None of these is a word of its own or the end of one.
+    let fine = r#"class Fine {
+    static final String[] TEXTS = {
+        "@AC00", "\\u0022 + x", "\\\\u0022", "\\@0041", "\uuu00e9@0041", "@001b[0m", "@002a/ @002f/",
+        "\7@0038", "\47@0031", "\377@0031", "\101@0031", "\\1@0031", "// @0041 /* ",
+        """
+        @0041 \\u0022 \7
+        """,
+    };
+    static final char LETTER = '@0041', BACK = '\\';
+    static final int HALF = 4 / 2;
+    // @002a/ and @002f, \\u000a, "@0041
+    /** @2022 one @002a * / @002f ~ \\u0022 */
+    static int after = 1;
+}
+"#;
+    let main = "public class Main {\n    static String secret() { return \"s\"; }\n    public static void main(String[] args) { new Texts.Holder(); }\n}\n";
+    let java = |text: &str| text.replace('@', "\\u").replace('~', "\u{200d}");
+    let program = read_files(&[
+        ("Texts.java", &java(texts)),
+        ("Words.java", &java(words)),
+        ("Fine.java", &java(fine)),
+        ("Main.java", main),
+    ]);
+    let found: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    let mark = "Unicode escape of a quote, a backslash or a line break";
+    let outside = "Unicode escape outside of a literal and a comment";
+    let end = "Unicode escape in the end of a comment";
+    assert_eq!(
+        found,
+        [
+            ("Texts.java", 3, mark),
+            ("Texts.java", 4, mark),
+            ("Texts.java", 5, mark),
+            ("Texts.java", 6, mark),
+            ("Texts.java", 7, mark),
+            (
+                "Texts.java",
+                8,
+                "Unicode escape that goes on with an octal escape"
+            ),
+            ("Words.java", 2, outside),
+            (
+                "Words.java",
+                3,
+                "character that Java leaves out of a name (U+200D)"
+            ),
+            ("Words.java", 4, end),
+            ("Words.java", 5, end),
+            ("Words.java", 6, outside),
+            ("Words.java", 8, mark),
+            ("Words.java", 9, mark),
+        ]
+    );
+}
+
 /// A file of 2.3 MB and 2000 classes in half of the frontend's memory, and
 /// far from its time limit: what the frontend keeps and does grows with the
 /// source, not faster. The classes share an interface, a map and the
