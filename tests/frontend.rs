@@ -1521,6 +1521,44 @@ fn a_long_list_beside_asynchronous_code_is_read() {
     assert_eq!(listed(&program), []);
 }
 
+/// Issue #269: an object that is waited for where an interface is expected is
+/// one of that interface's, as it is without `await` (issue #157).
+#[test]
+fn an_object_that_is_waited_for_is_one_of_its_interface() {
+    let base = "interface Shape { area(): number }
+class Square implements Shape {
+  side = 2;
+  static async open(): Promise<Square> { return new Square(); }
+  area(): number { return this.side * this.side; }
+}
+async function make(): Promise<Shape> { return new Square(); }
+function show(shape: Shape): void { console.log(shape.area()); }
+";
+    for text in [
+        "async function main() { const shape: Shape = await Square.open(); show(shape); }\nawait main();\n",
+        "async function main() { const shape: Shape = await make(); show(shape); }\nawait main();\n",
+        "async function main() { show(await Square.open()); }\nawait main();\n",
+        "async function main() { const all: Shape[] = []; all.push(await Square.open()); show(all[0]!); }\nawait main();\n",
+        "class Kept { shape: Shape | null = null; async load() { this.shape = await Square.open(); } }\nasync function main() { const kept = new Kept(); await kept.load(); if (kept.shape) show(kept.shape); }\nawait main();\n",
+        "async function pass(): Promise<Shape> { return Square.open(); }\nasync function main() { show(await pass()); }\nawait main();\n",
+        "async function pass(): Promise<Shape> { return await Square.open(); }\nasync function main() { show(await pass()); }\nawait main();\n",
+    ] {
+        let text = format!("{base}{text}");
+        let plain = text.replace("async ", "").replace("await ", "");
+        let plain = plain
+            .replace("Promise<Square>", "Square")
+            .replace("Promise<Shape>", "Shape");
+        for text in [&text, &plain] {
+            let program = read_main(text);
+            assert_eq!(listed(&program), [], "{text}");
+            let shapes = interface(&program, "Shape").objects.as_ref().expect(text);
+            assert_eq!(shapes.refused, None, "{text}");
+            let classes: Vec<&str> = shapes.classes.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(classes, ["Square"], "{text}");
+        }
+    }
+}
+
 /// Issue #269: a method may run where the code does not name it, so its
 /// asynchronous code is a stop and no note.
 #[test]
