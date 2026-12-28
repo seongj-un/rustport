@@ -279,8 +279,11 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     const p = node.parent;
     if (!ts.isIdentifier(node) || (p.name === node && !ts.isShorthandPropertyAssignment(p)) || p.propertyName === node) return undefined;
     if (GLOBALS.has(node.text) && isGlobal(node, node.text)) return node.text;
-    // Not `x instanceof Function`.
-    if (node.text === "Function" && callAt(node) !== undefined && isGlobal(node, "Function")) return "Function";
+    if (node.text === "Function" && isGlobal(node, "Function")) {
+      const outer = wrapped(node);
+      const isAsked = ts.isBinaryExpression(outer.parent) && outer.parent.right === outer && outer.parent.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword;
+      return isAsked ? undefined : "Function";
+    }
     const from = importedAs(node);
     if (from === undefined) return undefined;
     const module = plain(from.from);
