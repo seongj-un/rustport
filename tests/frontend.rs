@@ -590,6 +590,133 @@ export class Bag {
     assert!(bag.methods[0].mutates_this);
 }
 
+/// A project function passed by name throws where it is passed, as an arrow
+/// function written there does (issue #288). Not inside a `try` with a
+/// `catch`, where it is only compared, or where another name is meant.
+#[test]
+fn a_function_passed_by_name_throws_where_it_is_passed() {
+    let cases = [
+        ("arrow", true, "return xs.map((x) => pick(x));"),
+        ("by_name", true, "return xs.map(pick);"),
+        ("for_each", true, "xs.forEach(pick); return [];"),
+        ("array_from", true, "return Array.from(xs, pick);"),
+        ("to_own", true, "return each(xs, pick);"),
+        ("through_another", true, "return passes(xs);"),
+        ("imported", true, "return xs.map(util.parse);"),
+        ("of_a_const", true, "return xs.map(arrow);"),
+        (
+            "method",
+            true,
+            "const b = new Box(); return xs.map(b.read);",
+        ),
+        ("static_method", true, "return xs.map(Box.parse);"),
+        (
+            "bound",
+            true,
+            "const b = new Box(); return xs.map(b.read.bind(b));",
+        ),
+        ("called", true, "return [pick.call(null, xs[0])];"),
+        (
+            "conditional",
+            true,
+            "return xs.map(xs.length > 1 ? pick : fine);",
+        ),
+        ("as_a_type", true, "return xs.map(pick as Read);"),
+        ("other_name", true, "const g = pick; return xs.map(g);"),
+        (
+            "table",
+            true,
+            "const t: Record<string, Read> = { pick, fine }; return [t[xs[0]](xs[1])];",
+        ),
+        (
+            "nested",
+            true,
+            "return xs.flatMap((x) => x.split(\",\").map(pick));",
+        ),
+        (
+            "finally",
+            true,
+            "try { return xs.map(pick); } finally { console.log(1); }",
+        ),
+        (
+            "in_the_catch",
+            true,
+            "try { return []; } catch { return xs.map(pick); }",
+        ),
+        (
+            "caught",
+            false,
+            "try { return xs.map(pick); } catch { return []; }",
+        ),
+        ("fine_by_name", false, "return xs.map(fine);"),
+        ("fine_to_own", false, "return each(xs, fine);"),
+        (
+            "compared",
+            false,
+            "const g: Read = fine; return g === pick ? [] : [1];",
+        ),
+        ("its_name", false, "return [pick.name.length];"),
+        (
+            "in_a_type",
+            false,
+            "const g: typeof pick = fine; return xs.map(g);",
+        ),
+        (
+            "local_name",
+            false,
+            "const pick = (x: string) => x.length; return xs.map(pick);",
+        ),
+        ("class", false, "const made = [Box]; return [made.length];"),
+        ("bound_to_its_name", false, "return [new Bound().n];"),
+        ("bound_to_another", true, "return [new Other().n];"),
+        (
+            "bound_and_called",
+            true,
+            "const b = new Bound(); return [b.read(xs[0])];",
+        ),
+    ];
+    let head = r#"import * as util from "./util.ts";
+type Read = (x: string) => number;
+function pick(x: string): number {
+  if (!x) throw new Error("empty");
+  return 1;
+}
+const arrow = (x: string): number => pick(x);
+function fine(x: string): number { return x.length; }
+function each(xs: string[], f: Read): number[] { return xs.map(f); }
+function passes(xs: string[]): number[] { return xs.map(pick); }
+class Box {
+  static parse(x: string): number { return pick(x); }
+  read(x: string): number { return pick(x); }
+}
+class Bound {
+  n = 1;
+  constructor() { this.read = this.read.bind(this); }
+  read(x: string): number { return pick(x); }
+}
+class Other {
+  n = 1;
+  run: Read;
+  constructor() { this.run = this.read.bind(this); }
+  read(x: string): number { return pick(x); }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let util = "export function parse(x: string): number { return JSON.parse(x) as number; }\n";
+    fs::write(dir.path().join("util.ts"), util).unwrap();
+    for (name, _, body) in &cases {
+        let text = format!("{head}export function f(xs: string[]): number[] {{ {body} }}\n");
+        fs::write(dir.path().join(format!("{name}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap();
+    for (name, throws, _) in &cases {
+        let file = format!("{name}.ts");
+        assert_eq!(function(&program, &file, "f").throws, *throws, "{name}");
+        // The function that only runs what it is given says nothing of it.
+        assert!(!function(&program, &file, "each").throws, "{name}");
+    }
+}
+
 /// A string, number or boolean is never changed in place: changing the
 /// new array `split` gives (directly, through a local or a callback) does
 /// not change the parameter, `this` or the constant it came from. A
@@ -1325,6 +1452,42 @@ const add = async () => { await null; };
             "async function main() { const out: number[] = []; for (const n of [1, 2]) out.push(await f(n)); console.log(out.map((n) => n * 2).filter((n) => n > 1)); }\nmain();\n",
             &[],
         ),
+        (
+            "import process from \"node:process\";\nprocess.on(\"unhandledRejection\", () => { process.exit(4); });\nasync function main() { await f(); throw new Error(\"x\"); }\nmain();\n",
+            &[4],
+        ),
+        (
+            "class Bus { on(name: string, h: () => void): void { if (name !== \"\") h(); } }\nnew Bus().on(\"uncaughtException\", () => console.log(1));\n",
+            &[],
+        ),
+        (
+            "interface Tag { names: string[] }\ninterface Opt { tags: Tag[] }\ninterface Q { opts: Opt[] }\ninterface Sec { qs: Q[] }\ninterface Quiz { secs: Sec[] }\ninterface School { quizzes: Quiz[] }\nfunction clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)) as T; }\nfunction show(x: unknown): void { console.log(x); }\nasync function main() { const all: School = { quizzes: [] }; show(clone(all)); }\nmain();\n",
+            &[],
+        ),
+        (
+            "interface Tag { run: () => Promise<void> }\ninterface Opt { tags: Tag[] }\ninterface Q { opts: Opt[] }\ninterface Sec { qs: Q[] }\ninterface Quiz { secs: Sec[] }\ninterface School { quizzes: Quiz[] }\nfunction clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)) as T; }\nfunction show(x: unknown): void { console.log(x); }\nasync function main() { const all: School = { quizzes: [] }; show(clone(all)); }\nmain();\n",
+            &[11],
+        ),
+        (
+            "function show(x: unknown): void { console.log(x); }\nconst all: Map<string, Map<string, Map<string, Map<string, Map<string, number>>>>> = new Map();\nshow(all);\n",
+            &[],
+        ),
+        (
+            "interface Box<T> { v: T; pair: Box<[T, T]> | null }\nfunction show(x: unknown): void { console.log(x); }\nconst boxes: Box<number>[] = [];\nshow(boxes);\n",
+            &[6],
+        ),
+        (
+            "function go(n: number) { const h = n > 3 ? f : (n > 2 ? add : () => {}); h(); }\ngo(1);\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void) { const h = g ?? (g || f); h(); }\ngo();\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void) { if ((g || f) && 1 > 0) console.log(1); }\ngo();\n",
+            &[],
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     for (i, (text, _)) in cases.iter().enumerate() {
@@ -1342,6 +1505,57 @@ const add = async () => { await null; };
             .collect();
         lines.dedup();
         assert_eq!(lines, *want, "{text}");
+    }
+}
+
+/// Review of PR #311: a list of any length is read. The checker works out the
+/// type of a literal anew each time it is asked, so it is asked once and not
+/// for each element: that takes longer than a frontend may.
+#[test]
+fn a_long_list_beside_asynchronous_code_is_read() {
+    let words: Vec<String> = (0..20_000).map(|n| format!("\"w{n}\"")).collect();
+    let program = read_main(&format!(
+        "const words = new Set([{}]);\nasync function main() {{ console.log(words.size); }}\nmain();\n",
+        words.join(", ")
+    ));
+    assert_eq!(listed(&program), []);
+}
+
+/// Issue #269: an object that is waited for where an interface is expected is
+/// one of that interface's, as it is without `await` (issue #157).
+#[test]
+fn an_object_that_is_waited_for_is_one_of_its_interface() {
+    let base = "interface Shape { area(): number }
+class Square implements Shape {
+  side = 2;
+  static async open(): Promise<Square> { return new Square(); }
+  area(): number { return this.side * this.side; }
+}
+async function make(): Promise<Shape> { return new Square(); }
+function show(shape: Shape): void { console.log(shape.area()); }
+";
+    for text in [
+        "async function main() { const shape: Shape = await Square.open(); show(shape); }\nawait main();\n",
+        "async function main() { const shape: Shape = await make(); show(shape); }\nawait main();\n",
+        "async function main() { show(await Square.open()); }\nawait main();\n",
+        "async function main() { const all: Shape[] = []; all.push(await Square.open()); show(all[0]!); }\nawait main();\n",
+        "class Kept { shape: Shape | null = null; async load() { this.shape = await Square.open(); } }\nasync function main() { const kept = new Kept(); await kept.load(); if (kept.shape) show(kept.shape); }\nawait main();\n",
+        "async function pass(): Promise<Shape> { return Square.open(); }\nasync function main() { show(await pass()); }\nawait main();\n",
+        "async function pass(): Promise<Shape> { return await Square.open(); }\nasync function main() { show(await pass()); }\nawait main();\n",
+    ] {
+        let text = format!("{base}{text}");
+        let plain = text.replace("async ", "").replace("await ", "");
+        let plain = plain
+            .replace("Promise<Square>", "Square")
+            .replace("Promise<Shape>", "Shape");
+        for text in [&text, &plain] {
+            let program = read_main(text);
+            assert_eq!(listed(&program), [], "{text}");
+            let shapes = interface(&program, "Shape").objects.as_ref().expect(text);
+            assert_eq!(shapes.refused, None, "{text}");
+            let classes: Vec<&str> = shapes.classes.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(classes, ["Square"], "{text}");
+        }
     }
 }
 

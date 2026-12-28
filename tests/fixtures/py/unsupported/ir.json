@@ -300,5 +300,37 @@
       "construct": "top-level destructuring",
       "excerpt": "a, b = 1, 2"
     }
+  ],
+  "outside_uses": [
+    {
+      "file": "odd.py",
+      "line": 3,
+      "kind": "standard",
+      "name": "os.path.*"
+    },
+    {
+      "file": "odd.py",
+      "line": 12,
+      "kind": "construct",
+      "name": "metaclass=Meta"
+    },
+    {
+      "file": "odd.py",
+      "line": 17,
+      "kind": "construct",
+      "name": "class Both(dict, list)"
+    },
+    {
+      "file": "odd.py",
+      "line": 21,
+      "kind": "construct",
+      "name": "@trace"
+    },
+    {
+      "file": "odd.py",
+      "line": 23,
+      "kind": "run_time_code",
+      "name": "eval"
+    }
   ]
 }
