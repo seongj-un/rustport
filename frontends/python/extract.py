@@ -3916,7 +3916,9 @@ class Extractor:
 
                 for node in nodes:
                     stmt = parents.get(id(node))
-                    if not program.global_at(rel, node, name) or (stmt.lineno, stmt.col_offset + 1) == (first["line"], first["column"]):
+                    # `with .. as name`: the item has no line of its own.
+                    place = node if isinstance(stmt, ast.withitem) else stmt
+                    if not program.global_at(rel, node, name) or (place.lineno, place.col_offset + 1) == (first["line"], first["column"]):
                         continue
                     if isinstance(stmt, (ast.Assign, ast.AugAssign)):
                         given = self.simple_kind(rel, stmt.value, reads_own, own)

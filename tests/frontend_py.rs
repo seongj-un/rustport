@@ -6745,6 +6745,64 @@ fn an_int_that_gets_an_unknown_number_has_no_type_of_its_own() {
     assert!(slot.signature.is_none() && slot.rule_body.is_none());
 }
 
+/// Second review of PR #308: a number, string or bool of the module that a
+/// `with` item binds again (`with open(file) as file:`) ended the frontend
+/// with an error, as the item has no line. It is read like a `for` target.
+#[test]
+fn a_with_item_binds_a_module_name_again() {
+    let rows = [
+        (
+            "file = \"a\"\nwith open(file) as file:\n    print(file.read())\n",
+            Type::String,
+        ),
+        (
+            "file = 3\nwith open(\"a\") as file:\n    print(file)\n",
+            Type::Unknown,
+        ),
+        (
+            "file = True\nwith open(\"a\") as file:\n    print(file)\n",
+            Type::Boolean,
+        ),
+        (
+            "file = \"a\"\nwith (open(file) as file, open(\"b\") as other):\n    print(file, other)\n",
+            Type::String,
+        ),
+        (
+            "file = \"a\"\nwith (open(\"b\") as other, open(file) as file):\n    print(file, other)\n",
+            Type::String,
+        ),
+        (
+            "file = 3\n\n\ndef f() -> None:\n    global file\n    with open(\"a\") as file:\n        print(file)\n\n\nf()\n",
+            Type::Unknown,
+        ),
+        (
+            "file = 3\n\n\nasync def f(lock):\n    global file\n    async with lock as file:\n        print(file)\n",
+            Type::Unknown,
+        ),
+        // The same names bound by a `for`, and by a comprehension of its own.
+        (
+            "file = \"a\"\nfor file in [\"b\"]:\n    print(file)\n",
+            Type::String,
+        ),
+        (
+            "file = 3\nfor file in [4]:\n    print(file)\n",
+            Type::Unknown,
+        ),
+        (
+            "file = 3\nfile += 1\nprint([file for file in \"ab\"])\n",
+            Type::Int,
+        ),
+    ];
+    for (code, ty) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let found: Vec<(&str, &Type)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), &c.ty))
+            .collect();
+        assert_eq!(found, [("file", &ty)], "{code}");
+    }
+}
+
 /// Issue #294: the statements before and after a value computed at its
 /// place are functions of their own, so a name that a statement sets inside
 /// is lost between them. The value stays one of the statements then, or the
