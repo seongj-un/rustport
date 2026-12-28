@@ -521,6 +521,9 @@ pub struct TypeAlias {
     /// Go: the methods of a defined type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
+    /// Go: as [`Class::by_effect`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_effect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -629,6 +632,13 @@ pub struct Class {
     /// `None`; a class may have several, in [`JvmType::constructors`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jvm: Option<Box<JvmType>>,
+    /// Go: the receivers of its methods follow what the methods do with the
+    /// value ([`Method::writes_receiver`]), not what the source says (issue
+    /// #231): package variables may hold its values, or its values hold ones
+    /// of a shared interface. The frontend decides it, for `mutated` of the
+    /// parameters its methods are called on goes with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_effect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

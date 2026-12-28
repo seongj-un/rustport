@@ -1731,6 +1731,7 @@ impl Builder<'_> {
                     snippet: self.snippet(file, node),
                     defined: false,
                     methods: Vec::new(),
+                    by_effect: false,
                 }))
             }
             "FunctionDecl" => {
@@ -1980,6 +1981,7 @@ impl Builder<'_> {
                 snippet: self.snippet(file, node),
                 defined: false,
                 methods: Vec::new(),
+                by_effect: false,
             }));
         }
         for (at, (member, value)) in members.into_iter().enumerate() {
