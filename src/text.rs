@@ -5,17 +5,29 @@ use std::time::Duration;
 
 /// Whether `c` ends a line somewhere or changes what a reader sees of the
 /// line around it: a control character (newline, carriage return, escape,
-/// U+0085 ...), the line and paragraph separators, and the characters that
-/// turn the direction of the text after them.
+/// U+0085 ...), the line and paragraph separators, the characters that turn
+/// the direction of the text after them, and the invisible marks that have
+/// a direction and so move the punctuation next to them.
 fn breaks_a_line(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// Replaces the characters that would break or reorder a line (newline,
 /// tab, escape, U+2028, U+202E ...) with visible escapes, so a value from
 /// outside cannot break a one-line message or end a `//` comment of the
-/// generated Rust. Any other text comes back as it was.
+/// generated Rust. Any other text comes back as it was, a `\` too: a text
+/// may be escaped twice on its way, and names and notes with a `\` stay as
+/// recorded prompts have them.
 pub fn escape_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -35,8 +47,8 @@ pub fn show_path(path: &Path) -> String {
 
 /// One line of program output for a report: invalid UTF-8 replaced, what
 /// would break or turn the line escaped as in [`escape_controls`], at most
-/// `max` characters. A line without its final
-/// `\n` is marked, so two lines that differ only there do not look the same.
+/// `max` characters. A `\` is doubled and a line without its final `\n` is
+/// marked, so two lines that differ only there do not look the same.
 pub fn excerpt(line: &[u8], max: usize) -> String {
     let (body, ended) = match line.strip_suffix(b"\n") {
         Some(body) => (body, true),
@@ -49,7 +61,7 @@ pub fn excerpt(line: &[u8], max: usize) -> String {
             out.push_str("...");
             break;
         }
-        if breaks_a_line(c) {
+        if c == '\\' || breaks_a_line(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -110,6 +122,22 @@ mod tests {
         assert_eq!(excerpt("a\u{202e}bc\n".as_bytes(), 2), "\"a\\u{202e}...\"");
     }
 
+    /// Issue #206: a tab and the two characters `\t` were shown the same,
+    /// so a line that differs from another in them looked equal to it.
+    #[test]
+    fn an_excerpt_tells_a_backslash_from_an_escape() {
+        for (line, shown) in [
+            ("a\tb\n", r#""a\tb""#),
+            ("a\\tb\n", r#""a\\tb""#),
+            ("\u{202e}\n", r#""\u{202e}""#),
+            ("\\u{202e}\n", r#""\\u{202e}""#),
+            ("C:\\", r#""C:\\" (줄바꿈 없음)"#),
+        ] {
+            assert_eq!(excerpt(line.as_bytes(), 40), shown, "{line:?}");
+        }
+        assert_eq!(excerpt(b"\\\\\\\n", 2), r#""\\\\...""#);
+    }
+
     #[test]
     fn escape_controls_keeps_hangul_and_escapes_newlines() {
         assert_eq!(escape_controls("가나\n다\t"), "가나\\n다\\t");
@@ -130,6 +158,9 @@ mod tests {
             ('\u{80}', "\\u{80}"),
             ('\u{85}', "\\u{85}"),
             ('\u{9f}', "\\u{9f}"),
+            ('\u{61c}', "\\u{61c}"),
+            ('\u{200e}', "\\u{200e}"),
+            ('\u{200f}', "\\u{200f}"),
             ('\u{2028}', "\\u{2028}"),
             ('\u{2029}', "\\u{2029}"),
             ('\u{202a}', "\\u{202a}"),
@@ -143,6 +174,10 @@ mod tests {
             "kind",
             "a b~",
             "a\u{a0}b",
+            "a\u{61b}b",
+            "a\u{61d}b",
+            "a\u{200d}b",
+            "a\u{2010}b",
             "a\u{2027}b",
             "a\u{202f}b",
             "a\u{2065}b",
