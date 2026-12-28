@@ -18,17 +18,19 @@ import com.sun.source.tree.Tree;
 import com.sun.source.tree.TypeCastTree;
 import com.sun.source.tree.UnaryTree;
 import com.sun.source.tree.VariableTree;
+import com.sun.source.util.TreeScanner;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.element.VariableElement;
+import javax.lang.model.type.TypeMirror;
 
 /**
  * The static initialisation of each class: its steps, and whether it makes
@@ -41,6 +43,7 @@ final class Statics {
     private final Project project;
     private final Construction construction;
     private final Map<Project.TypeInfo, Boolean> plain = new HashMap<>();
+    private final Map<Project.TypeInfo, Map<VariableElement, Long>> setAt = new HashMap<>();
 
     Statics(Project project, Construction construction) {
         this.project = project;
@@ -63,6 +66,30 @@ final class Statics {
         return steps;
     }
 
+    /** The place in the text where each static field the steps set has its value: the end of the last step that sets it. */
+    Map<VariableElement, Long> setAt(Project.TypeInfo type) {
+        return setAt.computeIfAbsent(type, t -> {
+            Map<VariableElement, Long> all = new LinkedHashMap<>();
+            for (Tree step : steps(t)) {
+                if (step instanceof VariableTree field) {
+                    all.put((VariableElement) project.element(t.unit, field), t.unit.end(field));
+                    continue;
+                }
+                new TreeScanner<Void, Void>() {
+                    @Override
+                    public Void visitAssignment(AssignmentTree tree, Void unused) {
+                        if (project.element(t.unit, tree.getVariable()) instanceof VariableElement field && field.getEnclosingElement() == t.element
+                                && field.getModifiers().contains(Modifier.STATIC)) {
+                            all.merge(field, t.unit.end(tree), Math::max);
+                        }
+                        return super.visitAssignment(tree, null);
+                    }
+                }.scan(step, null);
+            }
+            return all;
+        });
+    }
+
     /** Whether the steps give the same whenever they run, and cannot fail. */
     boolean isPlain(Project.TypeInfo type) {
         Boolean known = plain.get(type);
@@ -72,57 +99,87 @@ final class Statics {
             Project.TypeInfo above = project.type(Project.element(type.element.getSuperclass()));
             known = above == null || isPlain(above);
             for (Tree step : steps(type)) {
-                known = known && step instanceof VariableTree field && isPlain(type, field.getInitializer());
+                known = known && step instanceof VariableTree field && isPlain(type, field.getInitializer(), type.unit.start(step));
             }
             plain.put(type, known);
         }
         return known;
     }
 
-    private boolean isPlain(Project.TypeInfo in, ExpressionTree tree) {
+    /** The same for an expression; its class has set the static fields up to the place {@code upTo}. */
+    private boolean isPlain(Project.TypeInfo in, ExpressionTree tree, long upTo) {
         if (tree == null || tree instanceof LiteralTree || tree instanceof LambdaExpressionTree || tree instanceof MemberReferenceTree
                 || Formats.constant(project, in.unit, tree) != null) {
             return true;
         }
         if (tree instanceof ParenthesizedTree inner) {
-            return isPlain(in, inner.getExpression());
+            return isPlain(in, inner.getExpression(), upTo);
         }
         if (tree instanceof IdentifierTree || tree instanceof MemberSelectTree) {
-            return isPlainName(in, project.element(in.unit, tree));
+            return isPlainName(in, tree, upTo);
         }
         if (tree instanceof UnaryTree unary) {
-            return isPlain(in, unary.getExpression()) && !tree.getKind().name().contains("CREMENT");
+            return isPlainPart(in, unary.getExpression(), upTo) && !tree.getKind().name().contains("CREMENT");
         }
         if (tree instanceof BinaryTree both) {
             boolean fails = tree.getKind() == Tree.Kind.DIVIDE || tree.getKind() == Tree.Kind.REMAINDER;
-            return !fails && isPlain(in, both.getLeftOperand()) && isPlain(in, both.getRightOperand());
+            return !fails && isPlainPart(in, both.getLeftOperand(), upTo) && isPlainPart(in, both.getRightOperand(), upTo);
         }
         if (tree instanceof ConditionalExpressionTree choice) {
-            return isPlain(in, choice.getCondition()) && isPlain(in, choice.getTrueExpression()) && isPlain(in, choice.getFalseExpression());
+            return isPlainPart(in, choice.getCondition(), upTo) && isPlain(in, choice.getTrueExpression(), upTo)
+                    && isPlain(in, choice.getFalseExpression(), upTo);
         }
         if (tree instanceof TypeCastTree cast) {
-            return project.typeOf(in.unit, tree).getKind().isPrimitive() && isPlain(in, cast.getExpression());
+            return project.typeOf(in.unit, tree).getKind().isPrimitive() && isPlainPart(in, cast.getExpression(), upTo);
         }
         if (tree instanceof NewArrayTree array) {
             return array.getDimensions().stream().allMatch(d -> d instanceof LiteralTree)
-                    && (array.getInitializers() == null || array.getInitializers().stream().allMatch(e -> isPlain(in, e)));
+                    && (array.getInitializers() == null || array.getInitializers().stream().allMatch(e -> isPlain(in, e, upTo)));
         }
         if (tree instanceof NewClassTree made) {
-            return isPlainMade(in, made);
+            return isPlainMade(in, made, upTo);
         }
-        return tree instanceof MethodInvocationTree call && isPlainCall(in, call);
+        return tree instanceof MethodInvocationTree call && isPlainCall(in, call, upTo);
     }
 
-    /** A constant, a parameter, or a static field of the same class that is set before. */
-    private static boolean isPlainName(Project.TypeInfo in, Element element) {
-        return element instanceof VariableElement variable && (variable.getConstantValue() != null || !variable.getKind().isField()
-                || variable.getEnclosingElement() == in.element && variable.getModifiers().contains(Modifier.FINAL));
+    /** An operand: a null in a boxed one would fail, and the text of an object runs its code. */
+    private boolean isPlainPart(Project.TypeInfo in, ExpressionTree tree, long upTo) {
+        TypeMirror type = project.typeOf(in.unit, tree);
+        TypeElement element = Project.element(type);
+        boolean simple = type.getKind().isPrimitive() || element != null && element.getQualifiedName().contentEquals("java.lang.String");
+        return simple && isPlain(in, tree, upTo);
     }
 
-    private boolean isPlainMade(Project.TypeInfo in, NewClassTree tree) {
+    /** A constant, a parameter, or a field of the same class; a static one only when it is set before. */
+    private boolean isPlainName(Project.TypeInfo in, ExpressionTree tree, long upTo) {
+        if (!(project.element(in.unit, tree) instanceof VariableElement variable)) {
+            return false;
+        }
+        boolean onObject = tree instanceof MemberSelectTree select && !Construction.isSelf(select.getExpression())
+                && project.element(in.unit, select.getExpression()) instanceof VariableElement;
+        if (onObject || isBoxed(variable.asType())) {
+            return false;
+        }
+        if (variable.getConstantValue() != null || !variable.getKind().isField()) {
+            return true;
+        }
+        boolean own = variable.getEnclosingElement() == in.element && variable.getModifiers().contains(Modifier.FINAL);
+        return own && (!variable.getModifiers().contains(Modifier.STATIC) || setAt(in).getOrDefault(variable, Long.MAX_VALUE) <= upTo);
+    }
+
+    /** It may go where a number is expected, and be null. */
+    private boolean isBoxed(TypeMirror type) {
+        try {
+            return !type.getKind().isPrimitive() && project.types.unboxedType(type) != null;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private boolean isPlainMade(Project.TypeInfo in, NewClassTree tree, long upTo) {
         ExecutableElement constructor = (ExecutableElement) project.element(in.unit, tree);
-        TypeElement type = (TypeElement) constructor.getEnclosingElement();
-        if (tree.getEnclosingExpression() != null || !tree.getArguments().stream().allMatch(a -> isPlain(in, a))) {
+        TypeElement type = Project.owner(constructor);
+        if (tree.getEnclosingExpression() != null || !tree.getArguments().stream().allMatch(a -> isPlain(in, a, upTo))) {
             return false;
         }
         Project.TypeInfo made = project.type(type);
@@ -132,31 +189,33 @@ final class Statics {
         }
         if (made.is(ElementKind.ENUM) && !made.isEnum()) {
             // A constant with a body: any constructor of the enum.
-            return setsPlainFields(made) && setsPlainFields(in)
-                    && in.methods.stream().allMatch(m -> !m.isConstructor() || project.isImplicit(m) || onlySets(in, m));
+            return setsPlainFields(made, Long.MIN_VALUE) && setsPlainFields(in, upTo)
+                    && in.methods.stream().allMatch(m -> !m.isConstructor() || project.isImplicit(m) || onlySets(in, m, upTo));
         }
         if (made != in && !isPlain(made) || !Project.isNone(made.element.getSuperclass()) && !made.isEnum() && !made.isRecord()) {
             return false;
         }
         Project.MethodInfo method = project.method(constructor);
-        return setsPlainFields(made) && (method == null || project.isImplicit(method) || onlySets(made, method));
+        // Another class has all its fields: its steps are done.
+        long there = made == in ? upTo : Long.MAX_VALUE - 1;
+        return setsPlainFields(made, there) && (method == null || project.isImplicit(method) || onlySets(made, method, there));
     }
 
     /** Whether the fields start with plain values, and no other code runs for an object. */
-    private boolean setsPlainFields(Project.TypeInfo made) {
+    private boolean setsPlainFields(Project.TypeInfo made, long upTo) {
         return made.tree.getMembers().stream().noneMatch(m -> m instanceof BlockTree block && !block.isStatic()
                 || m instanceof VariableTree field && !project.element(made.unit, m).getModifiers().contains(Modifier.STATIC)
-                && !isPlain(made, field.getInitializer()));
+                && !isPlain(made, field.getInitializer(), upTo));
     }
 
     /** A constructor that only sets fields to plain values. */
-    private boolean onlySets(Project.TypeInfo made, Project.MethodInfo constructor) {
+    private boolean onlySets(Project.TypeInfo made, Project.MethodInfo constructor, long upTo) {
         for (StatementTree statement : constructor.tree.getBody().getStatements()) {
             ExpressionTree at = statement instanceof ExpressionStatementTree expression ? expression.getExpression() : null;
             boolean above = at instanceof MethodInvocationTree call && call.getMethodSelect().toString().equals("super")
                     && call.getArguments().isEmpty();
             boolean sets = at instanceof AssignmentTree set && construction.ownField(made.unit, set.getVariable()) != null
-                    && isPlain(made, set.getExpression());
+                    && isPlain(made, set.getExpression(), upTo);
             if (!above && !sets) {
                 return false;
             }
@@ -164,13 +223,13 @@ final class Statics {
         return true;
     }
 
-    private boolean isPlainCall(Project.TypeInfo in, MethodInvocationTree tree) {
+    private boolean isPlainCall(Project.TypeInfo in, MethodInvocationTree tree, long upTo) {
         ExecutableElement called = (ExecutableElement) project.element(in.unit, tree);
         if (project.isProject(called) || !called.getModifiers().contains(Modifier.STATIC)
-                || !tree.getArguments().stream().allMatch(a -> isPlain(in, a))) {
+                || !tree.getArguments().stream().allMatch(a -> isPlain(in, a, upTo))) {
             return false;
         }
-        TypeElement owner = (TypeElement) called.getEnclosingElement();
+        TypeElement owner = Project.owner(called);
         Library.Member member = project.library.method(owner, called);
         // List.of(1, 2): only a null could make it fail.
         boolean given = member != null && member.is("nonnull") && tree.getArguments().stream()

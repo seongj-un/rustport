@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.Modifier;
+import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 
@@ -134,13 +135,17 @@ public final class Extract {
     private static Items analyse(Json json, Project project) {
         Shapes shapes = new Shapes(project, new Graph());
         Construction construction = new Construction(project);
-        Flow flow = new Flow(project, shapes, construction);
+        Statics statics = new Statics(project, construction);
+        Callbacks callbacks = new Callbacks(project);
+        Flow flow = new Flow(project, shapes, construction, statics, callbacks);
         flow.run();
         flow.report();
-        Statics statics = new Statics(project, construction);
-        Calls calls = new Calls(project, shapes, flow, statics);
+        Calls calls = new Calls(project, shapes, flow, statics, callbacks);
         calls.run();
-        Changes changes = new Changes(project, construction);
+        Set<VariableElement> readEarly = calls.readEarly();
+        flow.readEarly(readEarly);
+        calls.solve();
+        Changes changes = new Changes(project, construction, readEarly);
         changes.run();
         Nesting nesting = new Nesting(project);
         nesting.run();

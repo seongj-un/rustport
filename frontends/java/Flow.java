@@ -47,6 +47,7 @@ import com.sun.source.util.TreePathScanner;
 import com.sun.source.util.TreeScanner;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -80,6 +81,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     /** A use that must not get a mark: it is reported when it does. */
     record Sink(int mark, int node, Source.Unit unit, Tree at) {}
 
+    /** A value given to a collection. */
+    record Refused(int value, int collection) {}
+
     /** A loop or switch that a {@code break} may leave. */
     private static final class Jump {
         final String label;
@@ -94,11 +98,15 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     private final Shapes shapes;
     private final Graph graph;
     private final Construction construction;
+    private final Statics statics;
+    private final Callbacks callbacks;
     private final LibraryUse uses;
     private final Known known;
 
     /** Where a null would end in a NullPointerException, with the node of what must not be null. */
     final Map<Tree, Integer> nullAt = new IdentityHashMap<>();
+    /** Where a value goes to a collection that may refuse null, with the nodes of both. */
+    final Map<Tree, Refused> refusedAt = new IdentityHashMap<>();
     /** The node of the collection a call would change. */
     final Map<Tree, Integer> changedCollection = new IdentityHashMap<>();
     /** Casts that may fail. */
@@ -122,13 +130,15 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     private Shapes.Shape yielded;
     private ExecutableElement method;
 
-    Flow(Project project, Shapes shapes, Construction construction) {
+    Flow(Project project, Shapes shapes, Construction construction, Statics statics, Callbacks callbacks) {
         this.project = project;
         this.shapes = shapes;
         this.graph = shapes.graph;
         this.construction = construction;
+        this.statics = statics;
+        this.callbacks = callbacks;
         this.known = new Known(graph::either);
-        this.uses = new LibraryUse(project, shapes, this);
+        this.uses = new LibraryUse(project, shapes, this, callbacks);
         shapes.inScope = param -> scopes.contains(((TypeParameterElement) param).getGenericElement());
     }
 
@@ -194,9 +204,14 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     /** A method and what it overrides have one signature. */
     private void unifyOverrides(Project.TypeInfo type) {
-        for (Project.MethodInfo info : type.methods) {
+        for (Project.MethodInfo info : type.allMethods()) {
+            VariableElement component = info.isAdded() ? type.component(info) : null;
+            if (component != null && !info.overrides.isEmpty()) {
+                shapes.flow(declared(component), result(info.element));
+            }
+            info.givenByLibrary.forEach(given -> shapes.flow(uses.given(given), result(info.element)));
             for (ExecutableElement over : info.overrides) {
-                TypeElement owner = (TypeElement) over.getEnclosingElement();
+                TypeElement owner = Project.owner(over);
                 Shapes.Shape above = shapes.asSuper(self(type.element), owner);
                 Shapes.Env env = above == null ? null : shapes.env(owner, above);
                 boolean ours = project.isProject(over);
@@ -281,10 +296,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         }
         Project.TypeInfo owner = project.type(called.getEnclosingElement());
         Project.MethodInfo info = project.method(called);
-        if (owner == null || !owner.isRecord() || info != null && !project.isImplicit(info)) {
-            return null;
-        }
-        return owner.components().stream().filter(f -> f.getSimpleName().contentEquals(called.getSimpleName())).findFirst().orElse(null);
+        return owner == null || !info.isAdded() ? null : owner.component(info);
     }
 
     private static boolean isSelf(IdentifierTree name) {
@@ -423,6 +435,16 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         }
     }
 
+    /** Null is no use there, if the collection it goes to refuses it. */
+    void refuses(Tree site, Shapes.Shape shape, Shapes.Shape collection) {
+        if (shape.node() == Graph.NONE || collection.node() == Graph.NONE) {
+            return;
+        }
+        Refused refused = refusedAt.computeIfAbsent(site, s -> new Refused(graph.node(), graph.node()));
+        graph.edge(shapes.wholeNode(shape), refused.value(), Graph.NULL);
+        graph.edge(collection.node(), refused.collection(), Graph.REFUSES);
+    }
+
     /** A boxed value goes where a primitive one is expected. */
     private void unbox(Tree site, ExpressionTree tree, Shapes.Shape shape) {
         if (shape != null && !shape.type().getKind().isPrimitive()) {
@@ -479,6 +501,16 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     /** The code of the program may have run. */
     void ranCode() {
         known.forgetFields();
+    }
+
+    /** The text of the value is made: that may run code of the program. */
+    private boolean runsForText(Shapes.Shape shape) {
+        if (shape == null || shape.type().getKind().isPrimitive() || isString(shape.type())) {
+            return false;
+        }
+        ExecutableElement text = callbacks.method("java.lang.Object.toString");
+        boolean own = project.isReplaced(text) || callbacks.runBy(text).stream().anyMatch(project::isReplaced);
+        return own && (uses.isOpen(shape) || Arrays.stream(shape.args()).anyMatch(this::runsForText));
     }
 
     private int ownHash(TypeElement type) {
@@ -577,6 +609,11 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         method = outerMethod;
         returned = outerReturned;
         return null;
+    }
+
+    /** These fields can be read before their class has set them. */
+    void readEarly(Set<VariableElement> fields) {
+        fields.stream().filter(f -> !f.asType().getKind().isPrimitive()).forEach(f -> graph.mark(declared(f).node(), Graph.NULL));
     }
 
     /** Fields are null until they are set. */
@@ -843,6 +880,12 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         ends.add(known.branch(() -> {
             scan(tree.getResources(), null);
             scan(tree.getBlock(), null);
+            for (Tree resource : tree.getResources()) {
+                TypeElement closed = Project.element(resource instanceof VariableTree variable ? element(variable).asType() : type(resource));
+                if (closed == null || project.isOpen(closed)) {
+                    ranCode();
+                }
+            }
         }));
         for (CatchTree clause : tree.getCatches()) {
             ends.add(known.branch(() -> {
@@ -974,8 +1017,18 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         if (!project.isProject(variable)) {
             return variable.getKind() == ElementKind.ENUM_CONSTANT ? declared(variable) : shapes.fresh(type(tree));
         }
-        Shapes.Env used = env != null || !variable.getKind().isField() ? env : inherited((TypeElement) variable.getEnclosingElement());
+        if (variable.getKind().isField() && variable.getModifiers().contains(Modifier.STATIC)) {
+            starts(Project.owner(variable));
+        }
+        Shapes.Env used = env != null || !variable.getKind().isField() ? env : inherited(Project.owner(variable));
         return known(tree, shapes.read(declared(variable), used));
+    }
+
+    /** The first use of a class runs its static initialisation. */
+    private void starts(TypeElement used) {
+        if (open.stream().noneMatch(t -> t.element == used) && !statics.isPlain(project.type(used))) {
+            ranCode();
+        }
     }
 
     /** What the type parameters of a class above stand for in the code of this one. */
@@ -1073,6 +1126,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         Shapes.Shape value = scan(tree.getExpression(), null);
         if (isString(type(target))) {
             text(tree.getExpression(), value);
+            if (runsForText(value)) {
+                ranCode();
+            }
             Shapes.Shape made = shapes.fresh(type(target)).at(Graph.NONE);
             remember(target, made);
             return made;
@@ -1103,6 +1159,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         if (isString(type(tree))) {
             text(tree.getLeftOperand(), left);
             text(tree.getRightOperand(), right);
+            if (runsForText(left) || runsForText(right)) {
+                ranCode();
+            }
         } else if (type(tree.getLeftOperand()).getKind().isPrimitive() || type(tree.getRightOperand()).getKind().isPrimitive()
                 || tree.getKind() != Tree.Kind.EQUAL_TO && tree.getKind() != Tree.Kind.NOT_EQUAL_TO) {
             unbox(tree, tree.getLeftOperand(), left);
@@ -1261,8 +1320,8 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         }
         pass(called, args, trees, env, site, param -> shapes.write(declared(param), env));
         known.forgetFields();
-        Project.MethodInfo info = project.method(called);
-        if (info != null) {
+        if (!project.method(called).isAdded()) {
+            shown(called, receiver, site);
             return called.getKind() == ElementKind.CONSTRUCTOR ? null : shapes.read(result(called), env);
         }
         if (called.getSimpleName().contentEquals("valueOf") && args.size() == 1) {
@@ -1271,7 +1330,20 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         return added(called, receiver, env, site);
     }
 
-    /** A method the compiler adds to a record or an enum. */
+    /** The program's own toString or hashCode is called, of an object that may have none. */
+    private void shown(ExecutableElement called, Shapes.Shape receiver, Tree site) {
+        if (!called.getParameters().isEmpty() || open.isEmpty()) {
+            return;
+        }
+        Shapes.Shape on = receiver != null ? receiver : self(open.peek().element);
+        if (called.getSimpleName().contentEquals("toString")) {
+            text(site, on);
+        } else if (called.getSimpleName().contentEquals("hashCode")) {
+            hash(site, on);
+        }
+    }
+
+    /** A method Java adds to a record or an enum. */
     private Shapes.Shape added(ExecutableElement called, Shapes.Shape receiver, Shapes.Env env, Tree site) {
         String name = called.getSimpleName().toString();
         Project.TypeInfo owner = project.type(called.getEnclosingElement());
@@ -1286,12 +1358,8 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         } else if (name.equals("hashCode")) {
             hash(site, on);
         }
-        for (VariableElement field : owner.components()) {
-            if (field.getSimpleName().contentEquals(name) && called.getParameters().isEmpty()) {
-                return shapes.read(declared(field), env);
-            }
-        }
-        return shapes.fresh(called.getReturnType());
+        VariableElement field = owner.component(project.method(called));
+        return field != null ? shapes.read(declared(field), env) : shapes.fresh(called.getReturnType());
     }
 
     /** Gives the arguments of a call to its parameters. */

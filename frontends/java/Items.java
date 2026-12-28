@@ -100,7 +100,7 @@ final class Items {
         if (!isInterface) {
             json.key("constructor").nothing();
         }
-        List<Project.MethodInfo> methods = type.methods.stream().filter(m -> !m.isConstructor() && !project.isImplicit(m)).toList();
+        List<Project.MethodInfo> methods = type.methods.stream().filter(m -> !m.isConstructor()).toList();
         if (!isInterface || !methods.isEmpty()) {
             json.key("methods").open('[');
             methods.forEach(this::method);
@@ -223,7 +223,7 @@ final class Items {
         json.optional("declared_throws", element.getThrownTypes().stream().map(this::thrown).toList());
         json.optional("traps", names(calls.of(method).traps));
         json.optional("overrides", method.overrides.stream().map(this::path).sorted().toList());
-        json.flag("overridden", !method.overriddenBy.isEmpty()).flag("compact", project.isCompact(method))
+        json.flag("overridden", method.isReplaced()).flag("compact", project.isCompact(method))
                 .flag("implicit", project.isImplicit(method)).close('}').close('}');
     }
 

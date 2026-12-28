@@ -7,6 +7,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +24,7 @@ import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
+import javax.lang.model.type.WildcardType;
 import javax.lang.model.util.ElementFilter;
 import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
@@ -33,6 +35,8 @@ final class Project {
     private static final int MAX_NESTING = 16;
     /** Methods of a map that compare its values too. */
     private static final Set<String> WHOLE_MAP = Set.of("containsValue", "equals", "hashCode", "putAll", "new");
+    /** Static methods that make a set or a map of what they get. */
+    private static final Set<String> FACTORIES = Set.of("of", "ofEntries", "copyOf");
 
     /** A class, record, enum or interface of the project. */
     static final class TypeInfo {
@@ -47,7 +51,9 @@ final class Project {
         /** The method whose body declares it; null for a member. */
         final MethodInfo method;
         final int depth;
+        /** The methods and constructors in its tree, and those Java adds to a record or an enum. */
         final List<MethodInfo> methods = new ArrayList<>();
+        final List<MethodInfo> added = new ArrayList<>();
         /** The project types it names after extends and implements, and those that name it. */
         final List<TypeInfo> above = new ArrayList<>();
         final List<TypeInfo> below = new ArrayList<>();
@@ -95,10 +101,16 @@ final class Project {
             return fields().stream().filter(f -> !f.getModifiers().contains(Modifier.STATIC)).toList();
         }
 
-        /** Whether the method is the one a record has for a component. */
-        boolean isAccessor(MethodInfo method) {
-            return isRecord() && method.element.getParameters().isEmpty()
-                    && components().stream().anyMatch(c -> c.getSimpleName().contentEquals(method.element.getSimpleName()));
+        List<MethodInfo> allMethods() {
+            List<MethodInfo> all = new ArrayList<>(methods);
+            all.addAll(added);
+            return all;
+        }
+
+        /** The field of the component whose value the method gives; null when it is no accessor of a record. */
+        VariableElement component(MethodInfo method) {
+            return !isRecord() || !method.element.getParameters().isEmpty() ? null : components().stream()
+                    .filter(c -> c.getSimpleName().contentEquals(method.element.getSimpleName())).findFirst().orElse(null);
         }
 
         @Override
@@ -107,9 +119,10 @@ final class Project {
         }
     }
 
-    /** A method or constructor with its declaration. */
+    /** A method or constructor. */
     static final class MethodInfo {
         final ExecutableElement element;
+        /** Null for a method that Java adds to a record (an accessor, {@code equals}) or an enum ({@code values}). */
         final MethodTree tree;
         final TypeInfo owner;
         String signature;
@@ -117,6 +130,8 @@ final class Project {
         final Set<ExecutableElement> overrides = new LinkedHashSet<>();
         /** The project's methods that override it. */
         final List<MethodInfo> overriddenBy = new ArrayList<>();
+        /** Methods of the JDK that stand for it: {@code getMessage} of an exception with an interface that asks for one. */
+        final Set<ExecutableElement> givenByLibrary = new LinkedHashSet<>();
 
         MethodInfo(ExecutableElement element, MethodTree tree, TypeInfo owner) {
             this.element = element;
@@ -126,6 +141,25 @@ final class Project {
 
         boolean isConstructor() {
             return element.getKind() == ElementKind.CONSTRUCTOR;
+        }
+
+        boolean isAdded() {
+            return tree == null;
+        }
+
+        /** Whether there is code for it, in the text or by Java. */
+        boolean hasBody() {
+            return tree == null || tree.getBody() != null;
+        }
+
+        /** Whether a call of it may run another method. */
+        boolean isOpen() {
+            return !hasBody() || isReplaced();
+        }
+
+        /** Whether an object below may have another method for it. */
+        boolean isReplaced() {
+            return !overriddenBy.isEmpty() || !givenByLibrary.isEmpty();
         }
 
         boolean isStatic() {
@@ -153,6 +187,8 @@ final class Project {
     private final Map<ExecutableElement, MethodInfo> methods = new HashMap<>();
     /** The project's methods that override a method of the JDK. */
     final Map<ExecutableElement, List<MethodInfo>> libraryOverrides = new HashMap<>();
+    /** The methods of the JDK that code of the program stands for. */
+    private final Set<ExecutableElement> replaced = new HashSet<>();
     private final Map<TypeElement, Map<String, List<ExecutableElement>>> membersByName = new HashMap<>();
     private final Map<TypeElement, Optional<ExecutableElement>> functional = new HashMap<>();
     private final Map<String, TypeElement> named = new HashMap<>();
@@ -167,6 +203,7 @@ final class Project {
         for (Source.Unit unit : source.units) {
             new Index(unit).scan(unit.tree(), null);
         }
+        declared.forEach(this::add);
         methods.values().forEach(m -> m.signature = signature(m.element));
         declared.forEach(this::linkSupertypes);
         declared.forEach(this::linkOverrides);
@@ -176,7 +213,7 @@ final class Project {
         return element instanceof TypeElement type ? byElement.get(type) : null;
     }
 
-    /** Null for a method the compiler adds to a record or an enum, and for one of the JDK. */
+    /** Null for a method of the JDK. */
     MethodInfo method(Element element) {
         return element instanceof ExecutableElement method ? methods.get(method) : null;
     }
@@ -212,6 +249,11 @@ final class Project {
             at = at.getEnclosingElement();
         }
         return byElement.containsKey(at);
+    }
+
+    /** The type that declares a method, a constructor or a field. */
+    static TypeElement owner(Element member) {
+        return (TypeElement) member.getEnclosingElement();
     }
 
     /** No superclass but Object. */
@@ -302,6 +344,17 @@ final class Project {
         return info == null ? erased.toString() : info.name;
     }
 
+    /** The methods Java adds: the compiler lists them with the others, the tree does not have them. */
+    private void add(TypeInfo info) {
+        for (ExecutableElement method : ElementFilter.methodsIn(info.element.getEnclosedElements())) {
+            if (!methods.containsKey(method)) {
+                MethodInfo added = new MethodInfo(method, null, info);
+                info.added.add(added);
+                methods.put(method, added);
+            }
+        }
+    }
+
     private void linkSupertypes(TypeInfo info) {
         List<TypeMirror> named = new ArrayList<>(info.element.getInterfaces());
         named.add(info.element.getSuperclass());
@@ -316,7 +369,7 @@ final class Project {
 
     private void linkOverrides(TypeInfo info) {
         Set<TypeElement> above = supertypes(info.element);
-        for (MethodInfo method : info.methods) {
+        for (MethodInfo method : info.allMethods()) {
             Set<Modifier> modifiers = method.element.getModifiers();
             if (!method.isConstructor() && !modifiers.contains(Modifier.STATIC) && !modifiers.contains(Modifier.PRIVATE)) {
                 link(method, above, info.element);
@@ -334,6 +387,28 @@ final class Project {
                 }
             }
         }
+        if (!info.isInterface()) {
+            linkLibrary(info, above);
+        }
+    }
+
+    /** The JDK class above a class may have the method an interface of the program asks for. */
+    private void linkLibrary(TypeInfo info, Set<TypeElement> above) {
+        List<TypeElement> classes = above.stream().filter(t -> t.getKind().isClass() && type(t) == null && t != object).toList();
+        if (classes.isEmpty()) {
+            return;
+        }
+        for (TypeElement asking : above) {
+            if (type(asking) == null || !asking.getKind().isInterface()) {
+                continue;
+            }
+            members(asking).forEach((name, asked) -> classes.forEach(from -> {
+                for (ExecutableElement method : members(from).getOrDefault(name, List.of())) {
+                    asked.stream().filter(a -> elements.overrides(method, a, info.element))
+                            .forEach(a -> methods.get(a).givenByLibrary.add(method));
+                }
+            }));
+        }
     }
 
     private void link(MethodInfo method, Set<TypeElement> above, TypeElement in) {
@@ -346,10 +421,28 @@ final class Project {
                         overridden.overriddenBy.add(method);
                     } else {
                         libraryOverrides.computeIfAbsent(other, o -> new ArrayList<>()).add(method);
+                        if (!method.isAdded()) {
+                            replaced.add(other);
+                        }
                     }
                 }
             }
         }
+    }
+
+    /** Whether code of the program stands for a method of the JDK. */
+    boolean isReplaced(ExecutableElement method) {
+        return replaced.contains(method);
+    }
+
+    /** Whether the JDK can come to code of the program by a method of its own. */
+    boolean replacesLibrary() {
+        return !replaced.isEmpty();
+    }
+
+    /** Whether a value of the type may be an object of a class of the program. */
+    boolean isOpen(TypeElement type) {
+        return type(type) != null || type == object || library.is(type, "implement") || library.is(type, "extend");
     }
 
     /** Every type above one, nearest first, {@code Object} among them. */
@@ -404,15 +497,45 @@ final class Project {
                 .anyMatch(m -> m.getParameters().size() == method.getParameters().size());
     }
 
-    /** The types whose equals, hashCode or compareTo a call of the JDK runs: of a map, its keys only. */
-    List<TypeMirror> compared(String method, TypeMirror on, List<TypeMirror> args) {
-        boolean keys = element(on) != null && isSubtype(element(on), "java.util.Map") && ((DeclaredType) on).getTypeArguments().size() == 2
-                && !WHOLE_MAP.contains(method);
+    /**
+     * The types whose equals, hashCode or compareTo a call of the JDK runs:
+     * of a map, its keys only. {@code result}: the type of the call, null
+     * where there is none.
+     */
+    List<TypeMirror> compared(String method, TypeMirror on, List<TypeMirror> args, TypeMirror result) {
+        TypeElement given = element(result);
+        if (given != null && given.getQualifiedName().contentEquals("java.util.stream.Collector")) {
+            // It makes the last of its three: Collector<T, A, Set<T>>.
+            List<? extends TypeMirror> types = ((DeclaredType) result).getTypeArguments();
+            return types.isEmpty() ? List.of() : List.of(isMap(types.get(2)) ? keys(types.get(2)) : types.get(2));
+        }
+        if (FACTORIES.contains(method) && result != null) {
+            return List.of(isMap(result) ? keys(result) : result);
+        }
+        boolean keys = isMap(on) && !WHOLE_MAP.contains(method);
         List<TypeMirror> all = new ArrayList<>(keys ? args.subList(0, Math.min(1, args.size())) : args);
         if (on != null) {
-            all.add(keys ? ((DeclaredType) on).getTypeArguments().get(0) : on);
+            all.add(keys ? keys(on) : on);
         }
         return all;
+    }
+
+    /** What a function takes and gives, by the type of its interface: {@code Function<A, B>}. */
+    List<TypeMirror> exchanged(TypeMirror function) {
+        List<TypeMirror> all = new ArrayList<>();
+        if (function instanceof DeclaredType declared) {
+            // Consumer<? super Row> is given a Row.
+            declared.getTypeArguments().forEach(a -> all.add(a instanceof WildcardType any && any.getSuperBound() != null ? any.getSuperBound() : a));
+        }
+        return all;
+    }
+
+    private boolean isMap(TypeMirror type) {
+        return element(type) != null && isSubtype(element(type), "java.util.Map") && ((DeclaredType) type).getTypeArguments().size() == 2;
+    }
+
+    private static TypeMirror keys(TypeMirror map) {
+        return ((DeclaredType) map).getTypeArguments().get(0);
     }
 
     boolean isSubtype(TypeElement type, String name) {
