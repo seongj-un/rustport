@@ -239,6 +239,36 @@ fn a_function_that_keeps_failing_goes_back_to_todo_and_the_call_limit_stops() {
     );
 }
 
+/// Issue #206: the report names a function and its file in the characters
+/// the screen would show, as its notes do.
+#[test]
+fn the_report_names_a_function_in_visible_characters() {
+    let fill = format!("```rust\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+    let run = convert_shout_with(
+        &[&fill],
+        rustport::fill::DEFAULT_LIMITS,
+        Setup {
+            edit: Some(|skeleton| {
+                let slot = skeleton
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.id == "main_ts::shout")
+                    .unwrap();
+                slot.ts_name = "sh\u{202e}out".into();
+                slot.ts_file = "ma\u{1b}[2Jin.ts".into();
+            }),
+            ..Setup::default()
+        },
+    );
+    assert!(run.complete, "{:#}", run.report);
+    let shout = function(&run.report, "main_ts::shout");
+    assert_eq!(shout["ts_name"], "sh\\u{202e}out");
+    assert_eq!(shout["ts_file"], "ma\\u{1b}[2Jin.ts");
+    let main = function(&run.report, "main_ts::main");
+    assert_eq!(main["ts_name"], "main");
+    assert_eq!(main["ts_file"], "main.ts");
+}
+
 fn function<'a>(report: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
     report["functions"]
         .as_array()

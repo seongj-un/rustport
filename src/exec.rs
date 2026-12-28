@@ -26,7 +26,7 @@ use crate::fsutil::{self, TREE_LIMITS, WalkError};
 use crate::outcome::Observed;
 use crate::sample::Case;
 use crate::sandbox::{Confinement, Isolation, Limits, Policy, Stage};
-use crate::text::escape_controls;
+use crate::text::{escape_controls, percent_encoded};
 
 /// Largest stdout or stderr kept from one run (16 MiB).
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -74,12 +74,30 @@ pub struct Spec {
     pub confine: Option<Arc<Confinement>>,
 }
 
-/// `bytes` with `to` wherever `from`, which is not empty, stands.
-fn replace_all(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+/// `text` without the `../..` it ends with, if it does: `see ../..` is
+/// `see `, `a/../..` is `a/`, and `wait..` stays.
+fn before_climb(text: &[u8]) -> &[u8] {
+    let (mut kept, mut rest) = (text, text);
+    while let Some(before) = rest.strip_suffix(b"..") {
+        match before.split_last() {
+            Some((b'/', up)) => (kept, rest) = (before, up),
+            // The end of a name.
+            Some((c, _)) if c.is_ascii_alphanumeric() || b"._-".contains(c) || *c >= 0x80 => break,
+            _ => return before,
+        }
+    }
+    kept
+}
+
+/// `bytes` with `to` wherever the path `from` stands. A `../..` right before
+/// it goes too: the program worked out where `from` is from its folder
+/// (`os.path.relpath`), how deep that is differs on every machine, and next
+/// to the file that is `to` as well.
+fn replace_path(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = bytes.as_slice();
     while let Some(at) = rest.windows(from.len()).position(|w| w == from) {
-        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(before_climb(&rest[..at]));
         out.extend_from_slice(to);
         rest = &rest[at + from.len()..];
     }
@@ -90,16 +108,46 @@ fn replace_all(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `text` in ASCII, the rest as `json.dumps` writes it: `\ud55c`.
+fn ascii_escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for unit in text.encode_utf16() {
+        match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii() => out.push(byte.into()),
+            _ => out.push_str(&format!("\\u{unit:04x}")),
+        }
+    }
+    out
+}
+
+/// The ways a program may write the path of `script`, each with the file's
+/// name in it: as it is, in ASCII ([`ascii_escaped`]) and as in a file URL
+/// (`import.meta.url`), which are the same for most paths.
+fn spellings(script: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = script.as_os_str().as_bytes();
+    let mut all = vec![path.to_vec()];
+    all.extend(script.to_str().map(|text| ascii_escaped(text).into_bytes()));
+    all.push(percent_encoded(path).into_bytes());
+    all.dedup();
+    all.into_iter()
+        .filter_map(|path| {
+            let name = path.rsplit(|b| *b == b'/').next()?.to_vec();
+            (!name.is_empty()).then_some((path, name))
+        })
+        .collect()
+}
+
 /// How the programs of one command run: confined with a Landlock ABI, or
 /// not, what they may read besides the system folders, the name a built
 /// program sees as its own, and the script whose path is left out of what a
-/// case shows.
+/// case shows ([`spellings`]).
 #[derive(Debug, Clone)]
 pub struct Jail {
     abi: Option<u32>,
     policy: Policy,
     name: Option<String>,
-    script: Option<PathBuf>,
+    script: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Jail {
@@ -113,7 +161,7 @@ impl Jail {
             },
             policy,
             name: None,
-            script: None,
+            script: Vec::new(),
         }
     }
 
@@ -132,19 +180,15 @@ impl Jail {
     /// on every machine; `python3 main.py` typed next to the file gives
     /// `main.py`, and so does the converted program.
     pub fn script(mut self, script: Option<PathBuf>) -> Jail {
-        self.script = script;
+        self.script = script.as_deref().map(spellings).unwrap_or_default();
         self
     }
 
     /// `bytes` as a case shows them ([`Jail::script`]).
     fn shown(&self, bytes: Vec<u8>) -> Vec<u8> {
-        use std::os::unix::ffi::OsStrExt;
-        match self.script.as_deref().map(|path| (path, path.file_name())) {
-            Some((path, Some(name))) => {
-                replace_all(bytes, path.as_os_str().as_bytes(), name.as_bytes())
-            }
-            _ => bytes,
-        }
+        self.script
+            .iter()
+            .fold(bytes, |bytes, (path, name)| replace_path(bytes, path, name))
     }
 
     /// No confinement (resource limits still apply).
@@ -153,7 +197,7 @@ impl Jail {
             abi: None,
             policy: Policy::default(),
             name: None,
-            script: None,
+            script: Vec::new(),
         }
     }
 
@@ -720,7 +764,7 @@ pub enum CaseError {
 impl fmt::Display for CaseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CaseError::Setup(message) => f.write_str(message),
+            CaseError::Setup(message) => f.write_str(&escape_controls(message)),
             CaseError::Run(err) => err.fmt(f),
             CaseError::Workdir(err) => write!(f, "실행 뒤 작업 폴더를 읽지 못했습니다: {err}"),
         }
@@ -1053,8 +1097,45 @@ mod tests {
         }
     }
 
+    /// Issue #225: a program that writes the path in ASCII, as a URL or as
+    /// the way to it from its folder shows the file's name too.
     #[test]
-    fn replace_all_takes_every_place_and_leaves_the_rest() {
+    fn a_script_is_its_name_however_its_path_is_written() {
+        let jail = Jail::open().script(Some("/home/나/a b/src/main.py".into()));
+        for (text, shown) in [
+            ("/home/나/a b/src/main.py", "main.py"),
+            (r#"["/home/\ub098/a b/src/main.py"]"#, r#"["main.py"]"#),
+            (
+                "file:///home/%EB%82%98/a%20b/src/main.py:1:7",
+                "file://main.py:1:7",
+            ),
+            ("../../../home/나/a b/src/main.py", "main.py"),
+            (r#""../../home/\ub098/a b/src/main.py""#, r#""main.py""#),
+            // Another file of the folder keeps its path.
+            ("/home/나/a b/src/util.py", "/home/나/a b/src/util.py"),
+        ] {
+            let got = jail.shown(text.into());
+            assert_eq!(String::from_utf8_lossy(&got), shown, "{text}");
+        }
+        // The file's own name is written the same way.
+        let jail = Jail::open().script(Some("/p/src/가.ts".into()));
+        for (text, shown) in [
+            ("/p/src/가.ts", "가.ts"),
+            (r"/p/src/\uac00.ts", r"\uac00.ts"),
+            ("/p/src/%EA%B0%80.ts", "%EA%B0%80.ts"),
+        ] {
+            assert_eq!(String::from_utf8_lossy(&jail.shown(text.into())), shown);
+        }
+        // Most paths have one spelling.
+        assert_eq!(
+            spellings(Path::new("/p/src/main.py")),
+            [(b"/p/src/main.py".to_vec(), b"main.py".to_vec())]
+        );
+        assert!(Jail::open().script(None).script.is_empty());
+    }
+
+    #[test]
+    fn replace_path_takes_every_place_and_leaves_the_rest() {
         for (text, want) in [
             ("", ""),
             ("/a", "/a"),
@@ -1062,8 +1143,21 @@ mod tests {
             ("/a/b/a/b", "bb"),
             ("x/a/b\n/a/bc/a/", "xb\nbc/a/"),
             ("//a/b", "/b"),
+            // The way up from the program's folder is part of the path.
+            ("../a/b", "b"),
+            ("../../../a/b.bak", "b.bak"),
+            ("\"../../a/b\" ../a/b", "\"b\" b"),
+            ("x/../../a/b", "x/b"),
+            ("./../a/b", "./b"),
+            ("../..\n/a/b", "../..\nb"),
+            ("../../a/c", "../../a/c"),
+            // The end of a name or a sentence is not.
+            ("x../a/b", "x..b"),
+            (".../a/b", "...b"),
+            ("가../a/b", "가..b"),
+            ("../x../a/b", "../x..b"),
         ] {
-            let got = replace_all(text.into(), b"/a/b", b"b");
+            let got = replace_path(text.into(), b"/a/b", b"b");
             assert_eq!(String::from_utf8_lossy(&got), want, "{text}");
         }
     }

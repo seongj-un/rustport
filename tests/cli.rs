@@ -374,6 +374,47 @@ fn record_warns_when_the_sandbox_may_have_shaped_the_original() {
     assert!(stderr_text(&check).contains("reads-outside"));
 }
 
+/// Issue #225: only the path of the script itself is replaced. Its folder
+/// or a file next to it is recorded with the path this machine has.
+#[test]
+fn record_warns_when_a_result_has_the_path_of_the_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("shell");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"shell\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nrun = [\"sh\", \"{src}/main.sh\"]\n\n[rust]\nbin = \"shell\"\n",
+    );
+    write(
+        &sample.join("src/main.sh"),
+        "case \"$1\" in\nname) echo \"$0\" ;;\nfolder) echo \"${0%/*}\" ;;\nfailed) echo \"${0%/*}/util.sh: bad\" >&2 ;;\nfile) echo \"${0%/*}/util.sh\" > log ;;\nesac\n",
+    );
+    for case in ["name", "folder", "failed", "file"] {
+        write(
+            &sample.join("cases").join(case).join("case.toml"),
+            &format!("args = [\"{case}\"]\n"),
+        );
+    }
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let warning = stderr_text(&out);
+    assert!(
+        warning.contains("이 컴퓨터의 소스 폴더 경로가 있습니다")
+            && warning.ends_with(": failed, file, folder\n"),
+        "{warning}"
+    );
+    // Without those cases there is nothing to say.
+    for case in ["folder", "failed", "file"] {
+        fs::remove_dir_all(sample.join("cases").join(case)).unwrap();
+    }
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    assert!(
+        !stderr_text(&out).contains("소스 폴더 경로"),
+        "{}",
+        stderr_text(&out)
+    );
+}
+
 #[test]
 fn record_warns_on_node_refusals_too() {
     // Node (libuv) words refusals in lower case after the error code:
@@ -1042,8 +1083,8 @@ fn a_source_folder_without_a_source_file_is_a_usage_error() {
 
 /// Issue #145: `os.walk` passes over a folder it may not open; both of the
 /// Python scripts stop and name it instead, as the other languages'
-/// frontends always did. (Root may open every folder: there is nothing to
-/// see then.)
+/// frontends always did. A folder `src` in `src` is not the top one (issue
+/// #187). (Root may open every folder: there is nothing to see then.)
 #[test]
 fn a_source_folder_that_cannot_be_read_stops() {
     use std::os::unix::fs::PermissionsExt;
@@ -1051,10 +1092,15 @@ fn a_source_folder_that_cannot_be_read_stops() {
     let src = tmp.path().join("app/src");
     write(&src.join("main.py"), "from pkg import a\n\nprint(a.X)\n");
     write(&src.join("pkg/a.py"), "X = 1\n");
+    write(&src.join("src/b.py"), "Y = 1\n");
     let lock = |dir: &Path, mode: u32| {
         fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
     };
-    for (locked, name) in [(src.join("pkg"), "pkg"), (src.clone(), "src")] {
+    for (locked, name) in [
+        (src.join("pkg"), "src/pkg"),
+        (src.join("src"), "src/src"),
+        (src.clone(), "src"),
+    ] {
         lock(&locked, 0o000);
         if fs::read_dir(&locked).is_ok() {
             lock(&locked, 0o755);
@@ -1113,6 +1159,58 @@ fn a_source_folder_that_cannot_be_read_stops() {
         assert!(err.contains("shut"), "{lang}: {err}");
         assert!(!to.exists(), "{lang}");
     }
+}
+
+/// Issue #187: `convert` and `suggest` pass over the same folders of a
+/// Python project. `suggest` named the functions of the packages in a
+/// `venv`, and stopped at one it could not open.
+#[test]
+fn both_python_scripts_pass_over_the_same_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("app");
+    let code = "def twice(x: int) -> int:\n    return x * 2\n";
+    let skipped = [
+        "__pycache__",
+        "venv",
+        ".venv",
+        "node_modules",
+        "target",
+        ".git",
+        "pkg/venv",
+    ];
+    for dir in skipped.iter().chain(&["pkg", "vendor"]) {
+        write(&app.join("src").join(dir).join("a.py"), code);
+    }
+    write(&app.join("src/main.py"), code);
+    let read = || {
+        let facts = rustport::partial::read_facts(&app.join("src")).unwrap();
+        let program = rustport::frontend::extract_py(&app.join("src"), None).unwrap();
+        let ids: Vec<String> = facts.functions.iter().map(|f| f.id.clone()).collect();
+        let files: Vec<String> = program.modules.iter().map(|m| m.file.clone()).collect();
+        (ids, files)
+    };
+    let want = (
+        ["main.py:twice", "pkg/a.py:twice", "vendor/a.py:twice"].map(String::from),
+        ["main.py", "pkg/a.py", "vendor/a.py"].map(String::from),
+    );
+    let sorted = |(mut ids, mut files): (Vec<String>, Vec<String>)| {
+        ids.sort();
+        files.sort();
+        (ids, files)
+    };
+    assert_eq!(sorted(read()), (want.0.to_vec(), want.1.to_vec()));
+
+    let lock = |mode: u32| {
+        for dir in skipped {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(app.join("src").join(dir), mode).unwrap();
+        }
+    };
+    lock(0o000);
+    let shut = std::panic::catch_unwind(read);
+    lock(0o755);
+    assert_eq!(sorted(shut.unwrap()), (want.0.to_vec(), want.1.to_vec()));
 }
 
 /// Issue #330: without `--out`, `suggest` writes into the working folder,
@@ -1292,7 +1390,7 @@ fn help_and_version_exit_0() {
         "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
         "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
         "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
-        "           Java는 아직 받지 않습니다. Java 샘플은 record와 compare만 됩니다.",
+        "           Java와 Kotlin은 아직 받지 않습니다. 샘플의 record와 compare만 됩니다.",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}\n{text}");
     }
@@ -1302,9 +1400,9 @@ fn help_and_version_exit_0() {
 }
 
 /// The source file does not parse, so a run that reads the project first
-/// ends with another error (as does one without the Go or Java toolchain).
+/// ends with another error (as does one without the language's toolchain).
 #[test]
-fn a_partial_conversion_refuses_a_go_or_java_project_before_reading_it() {
+fn a_partial_conversion_refuses_a_go_java_or_kotlin_project_before_reading_it() {
     refuses_a_partial_conversion(
         "go",
         &[
@@ -1317,6 +1415,11 @@ fn a_partial_conversion_refuses_a_go_or_java_project_before_reading_it() {
         "java",
         &[("src/app/Main.java", "not a Java file\n")],
         "app/Main.java:Main.main",
+    );
+    refuses_a_partial_conversion(
+        "kotlin",
+        &[("src/app/Main.kt", "not a Kotlin file\n")],
+        "app/Main.kt:main",
     );
 }
 
@@ -1360,25 +1463,40 @@ fn refuses_a_partial_conversion(lang: &str, files: &[(&str, &str)], function: &s
     }
 }
 
-/// Issue #344: Java has `record` and `compare` first. `convert` says so
-/// before it writes anything or asks a model, however it learned the
-/// language.
+/// Issues #344 and #345: Java and Kotlin have `record` and `compare` first.
+/// `convert` says so before it writes anything or asks a model, however it
+/// learned the language.
 #[test]
-fn convert_refuses_a_java_project_until_its_frontend_is_here() {
+fn convert_refuses_a_java_or_kotlin_project_until_its_frontend_is_here() {
+    refuses_to_convert(
+        "java",
+        "Java",
+        "app/Main.java",
+        "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n",
+        "java/tabbook",
+    );
+    refuses_to_convert(
+        "kotlin",
+        "Kotlin",
+        "app/Main.kt",
+        "package app\n\nfun main() {}\n",
+        "kotlin/stride",
+    );
+}
+
+fn refuses_to_convert(lang: &str, name: &str, file: &str, main: &str, sample: &str) {
     let tmp = tempfile::tempdir().unwrap();
-    let main =
-        "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n";
     let guessed = tmp.path().join("guessed");
-    write(&guessed.join("src/app/Main.java"), main);
-    // `--lang java` is taken at its word, whatever the files are.
+    write(&guessed.join("src").join(file), main);
+    // `--lang` is taken at its word, whatever the files are.
     let told = tmp.path().join("told");
     write(&told.join("src/main.py"), "LIMIT = 3\n");
-    let sample = repo().join("samples/java/tabbook");
+    let sample = repo().join("samples").join(sample);
     let to = tmp.path().join("out");
     let runs: [(&Path, &[&str]); 4] = [
         (&guessed, &[]),
         (&guessed, &["--skeleton-only"]),
-        (&told, &["--lang", "java"]),
+        (&told, &["--lang", lang]),
         (&sample, &["--skeleton-only"]),
     ];
     for (project, options) in runs {
@@ -1393,14 +1511,14 @@ fn convert_refuses_a_java_project_until_its_frontend_is_here() {
         assert_eq!(
             stderr_text(&out),
             format!(
-                "rustport: Java 변환은 아직 지원하지 않습니다. Java 샘플은 record와 compare만 됩니다: {}\n",
+                "rustport: {name} 변환은 아직 지원하지 않습니다. {name} 샘플은 record와 compare만 됩니다: {}\n",
                 project.display()
             ),
-            "{options:?}"
+            "{lang} {options:?}"
         );
-        assert_eq!(out.status.code(), Some(2), "{options:?}");
-        assert_eq!(stdout_text(&out), "", "{options:?}");
-        assert!(!to.exists(), "{options:?}");
+        assert_eq!(out.status.code(), Some(2), "{lang} {options:?}");
+        assert_eq!(stdout_text(&out), "", "{lang} {options:?}");
+        assert!(!to.exists(), "{lang} {options:?}");
     }
 }
 

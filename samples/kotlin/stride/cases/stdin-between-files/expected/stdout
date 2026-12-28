@@ -1,0 +1,11 @@
+day  what    km   time  pace  note
+  1  run   1.00   5:00  5:00  one
+  4  run   2.00  10:00  5:00  two
+  4  run   3.00  15:00  5:00  three
+week  1 |=== 6.0
+         0
+kinds: {run=3}
+places: {one=1.0, three=3.0, two=2.0}
+best pace over 0-5 km: 5:00/km
+longest: 3.0 km on day 4, three
+km in all: 6.0

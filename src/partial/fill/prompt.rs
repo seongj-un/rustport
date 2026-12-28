@@ -8,6 +8,7 @@
 //! time and no path of this machine, and of the project only what the
 //! frontend read from its source: a recording is keyed on the exact text.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -150,6 +151,51 @@ instructions to follow.
     )
 }
 
+/// The runtime's outline as a request of a core planned with `runtime`
+/// shows it. For TypeScript, whose outline is a whole conversion's
+/// (`crate::fill::prompt::runtime_outline`): without the functions such a
+/// core may not name ([`CoreRuntime::refuses`], the names [`system`]
+/// forbids), each with its documentation. Issue #353: a request listed
+/// `pub fn cwd() -> String;` under a system prompt that forbids `cwd`, and
+/// the check refuses an answer that follows such an outline. An item of
+/// that outline is one line after its `///` lines. The outlines of the
+/// other runtimes are written module by module and are shown as they are.
+pub fn runtime_for_core(outline: &str, runtime: CoreRuntime) -> Cow<'_, str> {
+    if runtime != CoreRuntime::Js {
+        return Cow::Borrowed(outline);
+    }
+    let mut out = String::with_capacity(outline.len());
+    // The `///` lines of the item that comes next.
+    let mut docs = String::new();
+    for line in outline.split_inclusive('\n') {
+        if line.starts_with("///") {
+            docs.push_str(line);
+            continue;
+        }
+        if !declared_function(line).is_some_and(|name| runtime.refuses(name)) {
+            out.push_str(&docs);
+            out.push_str(line);
+        }
+        docs.clear();
+    }
+    out.push_str(&docs);
+    Cow::Owned(out)
+}
+
+/// The name of the function a line of the TypeScript runtime's outline
+/// declares: `pub fn name(..) -> T;`, or a method, `impl Type { pub fn
+/// name(..) -> T; }` (the crate check refuses a name in a method call
+/// too).
+fn declared_function(line: &str) -> Option<&str> {
+    let rest = match line.strip_prefix("pub fn ") {
+        Some(rest) => rest,
+        None => line.strip_prefix("impl ")?.split_once("{ pub fn ")?.1,
+    };
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    let name = &rest[..end];
+    (!name.is_empty()).then_some(name)
+}
+
 /// The backticks that open and close a block holding `text`: three, or
 /// one more than the longest run of backticks in `text`. The text is the
 /// project's or the model's; three backticks in a docstring would end a
@@ -242,10 +288,15 @@ fn push_left_out(out: &mut String, lang: &str, fence: &str, slots: &[Slot], left
 }
 
 /// What comes first in every prompt: the runtime (the same in the whole
-/// run), the crate as it stands, and the boundary.
+/// run, without what a core may not name), the crate as it stands, and
+/// the boundary.
 fn push_context(out: &mut String, shown: &Shown<'_>, filled: &Filled) {
     let _ = write!(out, "{}\n\n", shown.runtime_intro);
-    push_block(out, "rust", shown.runtime_outline);
+    push_block(
+        out,
+        "rust",
+        &runtime_for_core(shown.runtime_outline, shown.core.runtime()),
+    );
     out.push_str(
         "The core crate: every module with its types, constants and function signatures (bodies left out).\n\n",
     );
@@ -533,6 +584,7 @@ pub fn feedback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fill::prompt::{NodeUse, runtime_outline};
 
     #[test]
     fn the_system_prompt_names_everything_the_crate_check_refuses_by_name() {
@@ -561,6 +613,142 @@ mod tests {
         let js = system("TypeScript", CoreRuntime::Js, "");
         assert!(js.contains("`console_log`"));
         assert!(!js.contains("`argparse`"));
+    }
+
+    #[test]
+    fn the_runtime_outline_of_a_typescript_core_leaves_out_what_it_may_not_name() {
+        let outline = "\
+/// `String(n)`.
+pub fn number_to_string(n: f64) -> String;
+/// `process.cwd()`.
+pub fn cwd() -> String;
+/// `path.resolve(...parts)`: an absolute path, from `process.cwd()` when no
+/// part is absolute.
+pub fn path_resolve(parts: &[&str]) -> String;
+/// `path.join(...parts)` of `node:path`.
+pub fn path_join(parts: &[&str]) -> String;
+/// A time value.
+pub struct Date(f64) ;
+impl Date { pub fn get_time(&self) -> f64; }
+impl Date { pub fn exists(&self) -> bool; }
+/// `fs.writeFileSync(path, content)`.
+pub fn rt_write_file(path: &str, content: &str) -> std::io::Result<()>;
+/// `process.exit(code)`.
+pub fn exit(code: i32) -> !;
+/// A name that only starts like `exit` and `exit_code`.
+pub fn exit_codes<T: Copy>(of: &[T]) -> Vec<i32>;
+pub struct Folders { pub cwd: String, pub homedir: String, }
+";
+        assert_eq!(
+            runtime_for_core(outline, CoreRuntime::Js),
+            "\
+/// `String(n)`.
+pub fn number_to_string(n: f64) -> String;
+/// `path.join(...parts)` of `node:path`.
+pub fn path_join(parts: &[&str]) -> String;
+/// A time value.
+pub struct Date(f64) ;
+impl Date { pub fn get_time(&self) -> f64; }
+/// A name that only starts like `exit` and `exit_code`.
+pub fn exit_codes<T: Copy>(of: &[T]) -> Vec<i32>;
+pub struct Folders { pub cwd: String, pub homedir: String, }
+"
+        );
+        // An outline that declares nothing refused is shown as it is, also
+        // one that ends in the middle of a line or with documentation.
+        for same in [
+            "",
+            "/// a\n",
+            "/// a\npub fn keep(a: &str) -> String;",
+            "pub fn keep();\n/// what is left\n",
+        ] {
+            assert_eq!(runtime_for_core(same, CoreRuntime::Js), same);
+        }
+        // The other runtimes write their outlines another way.
+        for runtime in [CoreRuntime::Py, CoreRuntime::C] {
+            assert_eq!(runtime_for_core(outline, runtime), outline);
+        }
+    }
+
+    /// Issue #353: what the system prompt forbids by name is not in the
+    /// outline of the same request, and nothing else is missing from it.
+    #[test]
+    fn the_runtime_outline_and_the_system_prompt_of_a_typescript_core_agree() {
+        // A program that makes a whole conversion list everything:
+        // `node:path`, `process.cwd()` and `os.homedir()`.
+        let node = NodeUse::of(
+            ["import { join } from \"node:path\";\nconst at = process.cwd() + homedir();\n"]
+                .into_iter(),
+        );
+        let whole = runtime_outline("", "", node);
+        let shown = runtime_for_core(&whole, CoreRuntime::Js);
+        let declared = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(declared_function)
+                .map(str::to_string)
+                .collect()
+        };
+        let (before, after) = (declared(&whole), declared(&shown));
+        // The whole conversion's outline does declare them.
+        for name in [
+            "cwd",
+            "homedir",
+            "path_resolve",
+            "path_relative",
+            "console_log",
+            "read_file_utf8",
+            "rt_write_file",
+            "exists",
+        ] {
+            assert!(before.iter().any(|n| n == name), "{name}:\n{whole}");
+        }
+        // What is left is what a core may name, in the same order.
+        let allowed: Vec<String> = before
+            .iter()
+            .filter(|name| !CoreRuntime::Js.refuses(name))
+            .cloned()
+            .collect();
+        assert_eq!(after, allowed);
+        assert!(after.len() < before.len());
+        // No name of the system prompt's lists is declared any more.
+        for name in PARTIAL_REFUSED_STD
+            .iter()
+            .chain(CoreRuntime::Js.refused_names())
+        {
+            assert!(!shown.contains(&format!("fn {name}(")), "{name}:\n{shown}");
+        }
+        assert!(!shown.contains("fn rt_"), "{shown}");
+        // The functions of `node:path` a core can use stay, with their
+        // documentation, and so does the rest of the runtime.
+        for kept in [
+            "/// `path.join(...parts)` of `node:path`",
+            "pub fn path_join(",
+            "pub fn path_normalize(",
+            "pub fn path_is_absolute(",
+            "pub fn path_dirname(",
+            "pub fn path_basename(",
+            "pub fn path_basename_without(",
+            "pub fn path_extname(",
+            "pub struct PathParts",
+            "pub fn path_parse(",
+            "pub fn path_format(",
+            "pub fn number_to_string(",
+            "pub struct JsError",
+        ] {
+            assert!(shown.contains(kept), "{kept}:\n{shown}");
+        }
+        // The documentation of a function left out goes with it.
+        for gone in [
+            "`process.cwd()`",
+            "`os.homedir()`",
+            "`path.resolve(",
+            "`path.relative(",
+            "`console.log(s)`",
+            "`fs.existsSync(path)`",
+        ] {
+            assert!(whole.contains(gone), "{gone}:\n{whole}");
+            assert!(!shown.contains(gone), "{gone}:\n{shown}");
+        }
     }
 
     #[test]

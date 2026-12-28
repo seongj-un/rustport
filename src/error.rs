@@ -39,9 +39,9 @@ impl Error {
     }
 
     fn new(kind: ErrorKind, message: String) -> Self {
-        // Callers escape the values they put into a message; this only keeps
-        // the message itself on one line.
-        let message = message.replace(['\n', '\r'], " ");
+        // One line, whatever a path or a name from outside puts in it: a
+        // value the caller escaped already stays as it is.
+        let message = escape_controls(&message.replace(['\n', '\r'], " "));
         Self {
             kind,
             message,
@@ -111,6 +111,16 @@ mod tests {
         let err = Error::failed("a\nb\rc").with_log("  \n");
         assert_eq!(err.message(), "a b c");
         assert_eq!(err.log(), None);
+        // Issue #206: what a caller did not escape does not reach the
+        // screen, and what it did is not escaped twice.
+        for (given, shown) in [
+            ("run: \u{1b}[2Ja\u{202e}b", "run: \\u{1b}[2Ja\\u{202e}b"),
+            ("run: \\u{1b}[2Ja\\nb", "run: \\u{1b}[2Ja\\nb"),
+            ("종류 `x` 'y'", "종류 `x` 'y'"),
+        ] {
+            assert_eq!(Error::usage(given).message(), shown);
+            assert_eq!(Error::failed(given).to_string(), shown);
+        }
         assert_eq!(
             Error::failed("x").with_log("cargo said").log(),
             Some("cargo said")

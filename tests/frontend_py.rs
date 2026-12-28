@@ -3154,6 +3154,35 @@ fn the_reason_of_a_case_without_a_record_is_one_plain_line() {
     );
 }
 
+/// Issue #206: the version that ran the cases is what the original left in
+/// `sys.version_info`. The screen shows it, and so does the report.
+#[test]
+fn the_version_of_the_cases_python_is_one_plain_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("turned");
+    let write = |rel: &str, text: &str| {
+        let path = sample.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "sample.toml",
+        "name = \"turned\"\nlang = \"python\"\ndescription = \"version\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"turned\"\n",
+    );
+    write("cases/basic/case.toml", "args = []\n");
+    write(
+        "src/main.py",
+        "import sys\n\nsys.version_info = (3, \"\\x1b[2J\\u202e12\", \"3\\n\")\n",
+    );
+    let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let observed = input.observed.expect("a Python sample is observed");
+    assert_eq!(observed.missing, Vec::<String>::new());
+    assert_eq!(
+        observed.python.as_deref(),
+        Some("3.\\u{1b}[2J\\u{202e}12.3\\n")
+    );
+}
+
 #[test]
 fn types_without_hints_come_from_the_cases_and_values_do_not() {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py-observe");
