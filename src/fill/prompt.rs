@@ -941,7 +941,7 @@ fn describe(slot: &Slot, words: &Words) -> String {
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
         SlotKind::SharedConstant => {
-            let state = crate::skeleton::shared_state_name(&slot.ts_name);
+            let state = slot.state_name();
             let declared = if slot.signature.is_some() {
                 "the module declares".to_string()
             } else {

@@ -16,7 +16,7 @@ use crate::crate_check::{
 };
 use crate::fill::accept::Problem;
 use crate::ir::{Item, Program};
-use crate::skeleton::{Filled, Skeleton, Slot, SlotKind, shared_state_name};
+use crate::skeleton::{Filled, Skeleton, Slot, SlotKind};
 
 /// A class of the original that the core holds whole: an exception class
 /// of a file the core keeps, of which the rules cut no member
@@ -361,7 +361,7 @@ fn describe(slot: &Slot, lang: &str) -> String {
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
         SlotKind::SharedConstant => {
-            let state = shared_state_name(&slot.ts_name);
+            let state = slot.state_name();
             let declared = if slot.signature.is_some() {
                 "the module declares".to_string()
             } else {

@@ -422,16 +422,6 @@ fn string_table(element: &Type, entries: &[serde_json::Value]) -> Option<Constan
     })
 }
 
-/// The names of the thread-locals of a module's changed variables.
-fn states(module: &ir::Module) -> BTreeSet<String> {
-    module
-        .items
-        .iter()
-        .filter(|i| matches!(i, Item::Const(c) if c.mutated))
-        .map(|i| super::shared_state_name(i.name()))
-        .collect()
-}
-
 /// The Rust name of a C function, field or parameter, when no other name in
 /// its place gives the same.
 pub(super) fn value_name(name: &str) -> String {
@@ -997,16 +987,6 @@ impl Gen<'_> {
         // and constants live in the value namespace, the declared types in
         // the type namespace: only values can clash.
         let mut used: Vec<BTreeMap<String, &str>> = vec![BTreeMap::new(); program.modules.len()];
-        // The thread-locals' names follow from the C names.
-        for (file, item) in items() {
-            if let Item::Const(c) = item
-                && c.mutated
-            {
-                for at in &seen_by[&(file, c.name.as_str())] {
-                    used[*at].insert(super::shared_state_name(&c.name), &c.name);
-                }
-            }
-        }
         // The model reads calls of `is_empty` in the C code: the function C
         // calls so keeps the name, and `isEmpty` is `is_empty2`.
         for as_written in [true, false] {
@@ -1019,15 +999,22 @@ impl Gen<'_> {
                 if (names::bare(&rust) == name) != as_written {
                     continue;
                 }
+                // A changed variable has a thread-local too.
+                let changed = matches!(item, Item::Const(c) if c.mutated);
+                let state = |n: &str| changed.then(|| super::state_name_of(name, n));
                 // One C name twice is no clash: a file's own function hides
                 // the one of another file, and is not imported over.
                 let seen_by = &seen_by[&(file, name)];
-                let rust = names::unique(rust, |n| {
+                let taken = |n: &str| {
                     let other = |at: &usize| used[*at].get(n).is_some_and(|of| *of != name);
                     seen_by.iter().any(other)
+                };
+                let rust = names::unique(rust, |n| {
+                    taken(n) || state(n).is_some_and(|state| taken(&state))
                 });
                 for at in seen_by {
                     used[*at].insert(rust.clone(), name);
+                    used[*at].extend(state(&rust).map(|state| (state, name)));
                 }
                 self.values
                     .insert((file.to_string(), name.to_string()), rust);
@@ -1037,6 +1024,11 @@ impl Gen<'_> {
 }
 
 impl Gen<'_> {
+    /// The thread-local of a changed variable.
+    fn state(&self, file: &str, name: &str) -> String {
+        super::state_name_of(name, &self.values[&(file.to_string(), name.to_string())])
+    }
+
     /// The Rust module of a C module and its slots.
     fn module(&mut self, module: &ir::Module) -> (RustModule, Vec<Slot>) {
         let rust_mod = self.modules[&module.file].clone();
@@ -1051,7 +1043,12 @@ impl Gen<'_> {
             .filter(|((file, _), _)| *file == module.file)
             .map(|(_, rust)| rust)
             .collect();
-        let own_states = states(module);
+        let own_states: BTreeSet<String> = module
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Const(c) if c.mutated))
+            .map(|i| self.state(&module.file, i.name()))
+            .collect();
         let mut imported = BTreeSet::new();
         for import in &module.imports {
             let Some(target) = &import.file else { continue };
@@ -1069,7 +1066,7 @@ impl Gen<'_> {
                         && c.mutated
                         && self.variable_ty(c).is_some()
                     {
-                        return Some(super::shared_state_name(&c.name));
+                        return Some(self.state(target, &c.name));
                     }
                     self.declared
                         .get(&key)
