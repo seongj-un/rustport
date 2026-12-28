@@ -368,7 +368,8 @@ pub struct Plan {
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkModule {
     pub file: String,
-    pub extension: String,
+    /// The extension module it imports; none when it only defines records.
+    pub extension: Option<String>,
     pub functions: Vec<LinkFunction>,
     /// The records this file defines: the linking code registers each
     /// class right after its class statement (`sys._rustport_classes`).
@@ -413,7 +414,7 @@ impl Plan {
             *index.entry(file.to_string()).or_insert_with(|| {
                 modules.push(LinkModule {
                     file: file.to_string(),
-                    extension: bind_py::extension_of(file),
+                    extension: None,
                     functions: Vec::new(),
                     records: Vec::new(),
                 });
@@ -422,6 +423,7 @@ impl Plan {
         };
         for f in &self.functions {
             let i = module(&f.file, &mut modules);
+            modules[i].extension = Some(f.extension.clone());
             modules[i].functions.push(LinkFunction {
                 id: f.id.clone(),
                 name: f.name.clone(),

@@ -137,8 +137,9 @@ pub fn snake_plain(name: &str) -> String {
 
 /// The module of a source file, from its path without the extension (`a/b`
 /// gives `a_b`). rustc loads no file for a `mod` whose name is not ASCII
-/// (E0754, issue #213), so other letters are left out: `2024년/결산_v2`
-/// gives `n2024_v2`, and a path without an ASCII letter or digit `module`.
+/// (E0754, issue #213), so any other letter parts the words as `_` does:
+/// `naïve` gives `na_ve`, `2024년/결산_v2` gives `n2024_v2`, and a path
+/// without an ASCII letter or digit `module`.
 /// Two files can give one name; the callers number them ([`unique`]).
 pub fn module(path: &str) -> String {
     let ascii: String = path
