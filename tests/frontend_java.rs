@@ -2625,6 +2625,75 @@ public class Main {
     );
 }
 
+/// An option is told by what the method asks for: a `Boolean` or a value of
+/// type `T` that goes there may well mean to add to the file.
+#[test]
+fn a_write_names_an_option_of_any_type() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Map;
+
+public class Main {
+    static void boxed(Boolean more, Map<String, Boolean> set) throws IOException {
+        new FileWriter("a", Boolean.TRUE).close();
+        new FileWriter(new File("b"), more).close();
+        new FileOutputStream("c", set.get("k")).close();
+        new FileOutputStream("d").close();
+    }
+
+    static <B extends Boolean, T extends OpenOption> void generic(Path p, B more, T how, T[] all) throws IOException {
+        new FileWriter("e", more).close();
+        Files.writeString(p, "x", how);
+        Files.writeString(p, "x", all);
+        Files.writeString(p, "x", StandardCharsets.UTF_8, how, StandardOpenOption.APPEND);
+        Files.writeString(p, "x", StandardCharsets.UTF_8);
+    }
+
+    public static void main(String[] args) throws IOException {
+        boxed(args.length > 1, Map.of("k", true));
+        generic(Path.of("f"), Boolean.FALSE, StandardOpenOption.APPEND, new StandardOpenOption[0]);
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let options = |signature: &str| -> Vec<Option<String>> {
+        let all = function(&program, "Main", signature).file_modes;
+        all.into_iter().map(|m| m.options).collect()
+    };
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(
+        options("boxed(java.lang.Boolean,java.util.Map)"),
+        [
+            some("Boolean.TRUE"),
+            some("more"),
+            some("set.get(\"k\")"),
+            None
+        ]
+    );
+    assert_eq!(
+        options(
+            "generic(java.nio.file.Path,java.lang.Boolean,java.nio.file.OpenOption,java.nio.file.OpenOption[])"
+        ),
+        [
+            some("more"),
+            some("how"),
+            some("all"),
+            some("how, StandardOpenOption.APPEND"),
+            None
+        ]
+    );
+}
+
 #[test]
 fn half_a_character_that_joins_a_text_is_listed() {
     let program = read_files(&[(
