@@ -659,6 +659,8 @@ const classItems = new Map();
 const extendedClasses = new Set();
 /** The getters for `name` and `message` in error classes. */
 const errorGetters = [];
+/** The error classes with type parameters (issue #226). */
+const genericErrors = [];
 /** The code that gives constants their first values (an initializer, with
  * the defaults of a pattern), and the constants it is for. */
 const constValues = [];
@@ -3927,6 +3929,9 @@ function classItem(node, module, topLevel) {
     methods,
     snippet: snippetOf(node),
   };
+  // What a function throws is one Rust type for the whole program, with a
+  // variant for each error class and no place for a type argument.
+  if (item.type_params.length > 0 && item.error_chain.length > 0) genericErrors.push(node);
   classItems.set(node, item);
   module.items.push(item, ...statics);
 }
@@ -5131,6 +5136,10 @@ const classUses = [
   ...errorGetters.map((node) => ({
     node, why: "a getter for the name or message of an error", what: "오류 클래스의 name이나 message를 정하는 getter",
     runs: named.has(node.parent),
+  })),
+  ...genericErrors.map((node) => ({
+    node, why: "an error class with type parameters", what: "타입 매개변수가 있는 오류 클래스",
+    runs: named.has(node),
   })),
 ];
 for (const { node, why, what, runs } of classUses) {

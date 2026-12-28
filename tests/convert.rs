@@ -1253,6 +1253,28 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
+    // Issue #226: an error class with type parameters and the class that
+    // extends it are not written (`src/thrown.rs` named the first without
+    // its argument, E0107), nor is a function type with type parameters of
+    // its own; the plain error class is the only variant.
+    let thrown = fs::read_to_string(dir.path().join("generic-errors/src/thrown.rs")).unwrap();
+    assert!(
+        thrown.contains(
+            "pub enum Exception {\n    Plain(crate::main_ts::Plain),\n    /// A runtime error"
+        ),
+        "{thrown}"
+    );
+    let code = fs::read_to_string(dir.path().join("generic-errors/src/main_ts.rs")).unwrap();
+    assert!(code.contains("pub struct Plain {"), "{code}");
+    for gone in [
+        "Failure",
+        "struct Sub",
+        "Pick1",
+        "struct Ops",
+        "struct Report",
+    ] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
     // Issue #150: a type that names a refused one is refused with it, and a
     // refused one leaves no unnamed struct behind.
     let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
@@ -2691,12 +2713,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     )
     .unwrap();
     // Issue #156: a subclass gets a static field of its own. Issue #297: a
-    // method of an object literal has no way to the object.
+    // method of an object literal has no way to the object. Issue #226: what
+    // is thrown has no place for the type argument of an error class.
     let classes = dir.path().join("classes");
     fs::create_dir_all(classes.join("src")).unwrap();
     fs::write(
         classes.join("src/main.ts"),
-        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\n",
+        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\nclass Failure<T> extends Error { constructor(public value: T) { super(\"failure\"); } }\ntry { throw new Failure<number>(1); } catch (e) { console.log((e as Error).message); }\n",
     )
     .unwrap();
     let node = dir.path().join("node");
@@ -2736,6 +2759,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
                 "main.ts:8: class use outside the v1 range (this in a function that is no class member)",
+                "main.ts:10: class use outside the v1 range (an error class with type parameters)",
             ],
         ),
         (
@@ -3735,6 +3759,117 @@ func main() {
         "{stdout}"
     );
     assert!(!stdout.contains("docs/convert-c.md"), "{stdout}");
+}
+
+/// Issue #344: what the Java frontend lists, what the rules cannot write and
+/// what the runtime does not have yet stop even `--skeleton-only`, each with
+/// its place (`docs/convert-java.md`). Needs a JDK, as the frontend does.
+#[test]
+fn java_constructs_outside_the_range_stop_before_a_skeleton() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("spin");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/Main.java"),
+        r#"import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+public class Main {
+    enum Op {
+        ADD { int uses; int apply(int a) { return a + ++uses; } };
+        abstract int apply(int a);
+    }
+    public static void main(String[] args) throws IOException {
+        new Thread(() -> System.out.println("x")).start();
+        System.out.println(Math.sin(Op.ADD.apply(1)));
+        Files.delete(Path.of("x"));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&project)
+        .args(["--skeleton-only", "--out"])
+        .arg(&out)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(!out.join("Cargo.toml").exists());
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    // Each once: what has a list of its own in every language is not here too.
+    assert_eq!(
+        report["java_outside_range"],
+        serde_json::json!([
+            r#"Main.java:10: threads and the running JVM (java.lang.Thread): new Thread(() -> System.out.println("x")).start();"#,
+            "Main.java:6: a constant of the enum Main.Op with fields of its own: ADD { int uses; int apply(int a) { return a + ++uses; } };",
+            "Main.java:11: the JVM runtime has no java.lang.Math.sin(double): System.out.println(Math.sin(Op.ADD.apply(1)));",
+            r#"Main.java:12: the JVM runtime has no java.nio.file.Path.of(String,String[]): Files.delete(Path.of("x"));"#,
+        ])
+    );
+    assert_eq!(
+        report["file_operations_outside_v1"],
+        serde_json::json!([
+            r#"Main.java:12: file operation outside the v1 range (java.nio.file.Files.delete(Path)): Files.delete(Path.of("x"));"#
+        ])
+    );
+    assert_eq!(
+        report["stopped"],
+        "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖); Java 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(스레드, 리플렉션, 런타임에 아직 없는 JDK 멤버, 규칙이 뼈대로 쓰지 못하는 타입 등, docs/convert-java.md)"
+    );
+}
+
+/// A Java program within the range becomes a crate that `cargo check`
+/// takes, with the runtime and `todo!()` for every body.
+#[test]
+fn the_skeleton_of_a_java_program_is_checked_in_the_sandbox() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("greeter");
+    fs::create_dir_all(project.join("src/greet")).unwrap();
+    fs::write(
+        project.join("src/greet/Main.java"),
+        "package greet;\n\npublic class Main {\n    record Name(String first, int times) {}\n    public static void main(String[] args) {\n        Name name = new Name(\"x\", 2);\n        System.out.println(name);\n    }\n}\n",
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&project)
+        .args(["--skeleton-only", "--out"])
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(shared_target("convert-skeleton-java"))
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(stdout.contains("cargo check 통과"), "{stdout}");
+    let main = fs::read_to_string(out.join("src/main_java.rs")).unwrap();
+    assert!(
+        main.contains("pub struct Name {\n    pub first: jvm::JString,\n    pub times: i32,\n}"),
+        "{main}"
+    );
+    assert!(out.join("src/jvm/string.rs").exists());
 }
 
 /// The recorded real conversion of the Go sample (stage 4B): replayed, it

@@ -182,9 +182,9 @@ impl Object for () {
     }
 }
 
-/// `None` is `null`, and so is a `Some` of what is `null` itself: it equals
-/// only itself, its hash code is 0, and its text is `null`. Natural order
-/// has no place for it.
+/// `None` is `null`, and so is a `Some` of what is `null` itself (the `T?` of
+/// a generic class used with `String?`): it equals only itself, its hash code
+/// is 0, and its text is `null`. Natural order has no place for it.
 impl<T: Object> Object for Option<T> {
     const PLAIN: bool = T::PLAIN;
 

@@ -4711,6 +4711,79 @@ fn error_classes_have_the_names_they_set() {
     assert_eq!(body("Named"), None);
 }
 
+/// Issue #226: `Exception` has a variant for each error class and no type
+/// parameters of its own, so `class Failure<T> extends Error` stood in
+/// `src/thrown.rs` without its argument (E0107) and the whole crate failed.
+/// It is refused with the reason, and so is a class that extends it, which
+/// has its fields. A plain error class and a generic class that is no error
+/// stay as they were.
+#[test]
+fn an_error_class_with_type_parameters_is_refused_with_the_reason() {
+    let value = || {
+        serde_json::json!({"name": "value", "ty": {"kind": "type_param", "name": "T"},
+            "optional": false, "readonly": false, "is_static": false, "private": false,
+            "initializer": null})
+    };
+    let error = |name: &str, line: usize, above: &[&str], fields| {
+        let mut class = ir_class(name, line, fields);
+        let chain: Vec<&str> = [name].into_iter().chain(above.iter().copied()).collect();
+        class["error_chain"] = serde_json::json!(chain);
+        class["extends"] = match above {
+            ["Failure", ..] => ir_applied("Failure", vec![ir_kind("number")]),
+            [parent, _, ..] => ir_named("a.ts", parent),
+            _ => serde_json::json!({"kind": "error"}),
+        };
+        class
+    };
+    let items = vec![
+        ir_generic(error("Failure", 1, &["Error"], vec![value()]), &["T"]),
+        error("Sub", 2, &["Failure", "Error"], vec![]),
+        error("Deep", 3, &["Sub", "Failure", "Error"], vec![]),
+        error("Plain", 4, &["Error"], vec![]),
+        ir_generic(ir_class("Holder", 5, vec![value()]), &["T"]),
+        ir_function(
+            "describe",
+            6,
+            ir_applied("Failure", vec![ir_kind("string")]),
+        ),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let refused = "타입 매개변수가 있는 오류 클래스는 지원하지 않습니다";
+    for note in [
+        format!("a.ts: Failure: 클래스 Failure: {refused}"),
+        format!("a.ts: Sub: 클래스 Sub: 상위 클래스 Failure: {refused}"),
+        format!("a.ts: Deep: 클래스 Deep: 상위 클래스 Failure: {refused}"),
+        format!(
+            "a.ts: describe의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 a: 클래스 Failure: {refused}"
+        ),
+    ] {
+        assert!(s.notes.contains(&note), "{note}\n{:?}", s.notes);
+    }
+    assert_eq!(s.notes.len(), 4, "{:?}", s.notes);
+    let files = s.render_alone().files;
+    let thrown = &files["src/thrown.rs"];
+    assert!(
+        thrown
+            .contains("pub enum Exception {\n    Plain(crate::a::Plain),\n    /// A runtime error"),
+        "{thrown}"
+    );
+    let code = &files["src/a.rs"];
+    for expect in [
+        "pub struct Plain {\n    pub name: String,\n    pub message: String,\n}",
+        "pub struct Holder<T> {\n    pub value: T,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    for gone in ["Failure", "Sub", "Deep"] {
+        assert!(
+            !code.contains(gone) && !thrown.contains(gone),
+            "{gone}\n{code}"
+        );
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// Issue #156: the method written in the source keeps `set_size`, and a
 /// class brings its static fields along where it is imported.
 #[test]

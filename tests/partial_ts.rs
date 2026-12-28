@@ -6357,6 +6357,350 @@ fn ts_facts_of_2000_module_names_read_in_time() {
     );
 }
 
+/// What `/proc` showed of one `node` process while it ran.
+#[derive(Debug, Default)]
+struct NodeSeen {
+    /// Its command line.
+    argv: Vec<String>,
+    /// Its soft `RLIMIT_DATA` in bytes, 0 when it could not be read.
+    data_limit: u64,
+    /// The largest `VmData` read, in kB: what `RLIMIT_DATA` counts.
+    data_kb: u64,
+    /// The largest `VmHWM` read, in kB: the most that was resident.
+    resident_kb: u64,
+    /// The most threads read.
+    threads: u64,
+}
+
+/// The `node` process whose command line has `marker`, with that command
+/// line.
+fn node_with(marker: &str) -> Option<(u32, Vec<String>)> {
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let argv: Vec<String> = raw
+            .split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect();
+        let node = argv
+            .first()
+            .is_some_and(|program| program == "node" || program.ends_with("/node"));
+        if node && argv.iter().any(|arg| arg.contains(marker)) {
+            return Some((pid, argv));
+        }
+    }
+    None
+}
+
+/// `VmData` and `VmHWM` in kB and `Threads` of a running process, from
+/// `/proc/<pid>/status`; `None` once it ended.
+fn status_of(pid: u32) -> Option<(u64, u64, u64)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+    };
+    Some((field("VmData:")?, field("VmHWM:")?, field("Threads:")?))
+}
+
+/// The soft `RLIMIT_DATA` of a running process in bytes, from
+/// `/proc/<pid>/limits` (`Max data size  <soft>  <hard>  bytes`).
+fn data_limit_of(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/limits")).ok()?;
+    let rest = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Max data size"))?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// Runs `read` and, every two milliseconds meanwhile, reads from `/proc`
+/// what the `node` it starts takes. `marker` is a text only that process
+/// has on its command line (the name of the test's own folder).
+fn watching_node<T>(marker: &str, read: impl FnOnce() -> T) -> (T, NodeSeen) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut seen = NodeSeen::default();
+            let mut pid = None;
+            while !done.load(Ordering::Relaxed) {
+                if pid.is_none()
+                    && let Some((found, argv)) = node_with(marker)
+                {
+                    pid = Some(found);
+                    seen.argv = argv;
+                    seen.data_limit = data_limit_of(found).unwrap_or(0);
+                }
+                if let Some(running) = pid {
+                    match status_of(running) {
+                        Some((data, resident, threads)) => {
+                            seen.data_kb = seen.data_kb.max(data);
+                            seen.resident_kb = seen.resident_kb.max(resident);
+                            seen.threads = seen.threads.max(threads);
+                        }
+                        None => pid = None,
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            seen
+        });
+        let out = read();
+        done.store(true, Ordering::Relaxed);
+        (out, watcher.join().unwrap())
+    })
+}
+
+/// Writes a line `cargo test` shows for a passing test too. libtest keeps
+/// what `println!` and `eprintln!` write and shows it for failures only,
+/// and CI runs without `--nocapture`.
+fn show_when_passing(line: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Prints what `node` has before it reads a source: its version, V8's heap
+/// limit and, from `/proc/self`, the memory `RLIMIT_DATA` counts
+/// (`VmData`), how much is mapped writable and executable at once (the
+/// region V8 keeps for compiled code), how much is resident (`VmRSS`) and
+/// the threads.
+const NODE_AT_START: &str = r#"import { readFileSync } from 'node:fs';
+import { getHeapStatistics } from 'node:v8';
+
+const status = readFileSync('/proc/self/status', 'utf8');
+const field = (name) => Number(new RegExp(`^${name}:\\s*(\\d+)`, 'm').exec(status)[1]);
+let rwx = 0;
+for (const line of readFileSync('/proc/self/maps', 'utf8').split('\n')) {
+  const range = /^([0-9a-f]+)-([0-9a-f]+) rwxp /.exec(line);
+  if (range) rwx += parseInt(range[2], 16) - parseInt(range[1], 16);
+}
+console.log(JSON.stringify({
+  node: process.version,
+  heap_limit: getHeapStatistics().heap_size_limit,
+  data_kb: field('VmData'),
+  rwx_kb: rwx / 1024,
+  resident_kb: field('VmRSS'),
+  threads: field('Threads'),
+}));
+"#;
+
+/// Keeps every array it makes, until V8 gives the heap up.
+const NODE_FULL_HEAP: &str =
+    "const kept = [];\nfor (;;) kept.push(new Array(1 << 16).fill(kept.length));\n";
+
+/// Issue #364: `node` did not know the frontends' data limit (1 GiB,
+/// `RLIMIT_DATA`), and a CI runner ended the facts of 4000 module names
+/// with `std::bad_alloc` about once in fourteen runs. Two things were in
+/// the way. This reads both from `/proc` where the tests run (Linux counts
+/// the data limit otherwise than macOS shows memory), and the lines with
+/// the numbers are shown for a passing run too.
+///
+/// - V8 sized its heap from the machine. `read_facts` now runs `node` with
+///   a heap limit of half the frontends' limit
+///   (`frontend::node_memory_flags`).
+/// - Node 24 maps the region V8 keeps for compiled code when it starts,
+///   writable and executable but unused, and the limit counts it: on
+///   x86-64 `node` had 602 MiB of data before it read a source, 511 MiB of
+///   it that region, and the facts of 4000 names took 1018 MiB at most
+///   while 471 MiB were resident. A `node` frontend now has the region on
+///   top of the limit (`frontend::node_limits`).
+///
+/// So what `node` can fill is inside the frontends' limit: the rest of
+/// what it has at start, its heap limit and an eighth of the limit for
+/// what a frontend allocates outside the heap (on macOS the most one took
+/// in all under these options was 616 MB, about 100 MiB over its heap
+/// limit). And a heap that fills ends by Node's own report with that
+/// eighth still free, where the kernel used to refuse memory to whatever
+/// asked next.
+///
+/// Node 22 maps the region as it compiles, not at start. There the region
+/// is room outside the heap, and that it is mapped is not asserted.
+#[test]
+fn ts_facts_run_node_inside_the_data_limit() {
+    const MIB: u64 = 1024 * 1024;
+    // What every frontend may fill, and what a `node` frontend runs under:
+    // that with the region for compiled code on top.
+    let budget = rustport::sandbox::Limits::FRONTEND.data;
+    let limits = rustport::frontend::node_limits();
+    let code = limits.data - budget;
+    let flags = rustport::frontend::node_memory_flags(budget);
+    let dir = tempfile::tempdir().unwrap();
+    // `node` as a frontend starts it: with the options, under the limits.
+    let node_run = |script: &Path| {
+        let mut spec = Run::new("node")
+            .args(&flags)
+            .arg(script)
+            .current_dir(dir.path())
+            .spec(std::time::Duration::from_secs(120));
+        spec.limits = Some(limits);
+        spec
+    };
+
+    let script = dir.path().join("start.mjs");
+    fs::write(&script, NODE_AT_START).unwrap();
+    let out = rustport::exec::run(&node_run(&script)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let start: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let number = |key: &str| {
+        start[key]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{key}: {start}"))
+    };
+    let (heap, start_kb, rwx) = (
+        number("heap_limit"),
+        number("data_kb"),
+        number("rwx_kb") * 1024,
+    );
+    let version = start["node"].as_str().unwrap_or_else(|| panic!("{start}"));
+    let major: u64 = version
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{version}"));
+
+    let src = dir.path().join("src");
+    module_name_shapes(&src, 4000);
+    let marker = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (facts, seen) = watching_node(&marker, || rustport::partial::ts::read_facts(&src));
+    let fill = dir.path().join("fill.mjs");
+    fs::write(&fill, NODE_FULL_HEAP).unwrap();
+    let (full, filled) = watching_node(&marker, || rustport::exec::run(&node_run(&fill)));
+
+    // The numbers first: a run that fails below still shows them.
+    show_when_passing(&format!(
+        "ts facts of 4000 module names: node {version} maps {} MiB of data at start ({} MiB of it writable and executable, {} MiB resident, {} threads) and {} MiB at most while it reads ({} MiB resident, {} threads); data limit {} MiB ({} MiB of it for the region of compiled code), heap limit {} MiB",
+        start_kb / 1024,
+        rwx / MIB,
+        number("resident_kb") / 1024,
+        number("threads"),
+        seen.data_kb / 1024,
+        seen.resident_kb / 1024,
+        seen.threads,
+        seen.data_limit / MIB,
+        code / MIB,
+        heap / MIB,
+    ));
+    let ended = match &full {
+        Ok(out) => format!(
+            "{}: {}",
+            rustport::exec::describe_status(&out.status),
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .find(|line| {
+                    line.starts_with("FATAL ERROR: ")
+                        || line.starts_with("# Fatal ")
+                        || line.contains("std::bad_alloc")
+                })
+                .unwrap_or("no line about memory")
+        ),
+        Err(e) => format!("{e:?}"),
+    };
+    show_when_passing(&format!(
+        "node with a full heap: {} MiB of data at most ({} MiB resident, {} threads) under a data limit of {} MiB; it ended with {ended}",
+        filled.data_kb / 1024,
+        filled.resident_kb / 1024,
+        filled.threads,
+        filled.data_limit / MIB,
+    ));
+
+    let facts = facts.unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        facts
+            .facts
+            .functions
+            .iter()
+            .any(|f| f.id == "aliases.ts:f3999")
+    );
+    assert_eq!(heap, budget / 2, "{start}");
+    // `read_facts` started `node` with the options and under the limit, and
+    // `/proc` showed both.
+    assert_eq!(seen.argv.get(1..3), Some(&flags[..]), "{:?}", seen.argv);
+    assert_eq!(seen.data_limit, limits.data, "{seen:?}");
+    assert!(seen.threads > 0 && seen.data_kb > 0, "{seen:?}");
+
+    // What is on top of the frontends' limit is the region `node` maps for
+    // compiled code: the region is no larger, and from Node 24 on, which
+    // maps all of it at start, no smaller.
+    let slack = 16 * MIB;
+    assert!(
+        rwx <= code + slack,
+        "node {version} maps {} MiB writable and executable at start, more than the {} MiB on top of the data limit for it",
+        rwx / MIB,
+        code / MIB
+    );
+    if major >= 24 {
+        assert!(
+            code <= rwx + slack,
+            "node {version} maps {} MiB writable and executable at start: the {} MiB on top of the data limit are more than that, and room it can fill",
+            rwx / MIB,
+            code / MIB
+        );
+    }
+    // What `node` can fill is inside the frontends' limit: what it has at
+    // start without that region, its heap, and an eighth outside the heap.
+    let outside = budget / 8;
+    let rest = (start_kb * 1024).saturating_sub(rwx);
+    assert!(
+        rest + heap + outside <= budget,
+        "node has {} MiB at start without the region of compiled code: with a heap of {} MiB and {} MiB outside it that is over the {} MiB a frontend has",
+        rest / MIB,
+        heap / MIB,
+        outside / MIB,
+        budget / MIB
+    );
+    assert!(
+        start_kb * 1024 + heap + outside <= limits.data,
+        "node maps {} MiB at start: with a heap of {} MiB and {} MiB outside it that is over the data limit of {} MiB",
+        start_kb / 1024,
+        heap / MIB,
+        outside / MIB,
+        limits.data / MIB
+    );
+
+    // A heap that fills ends by Node's report, having grown by half the
+    // heap limit at least, and with that eighth still free under the data
+    // limit: the kernel did not have to refuse.
+    let full = full.unwrap_or_else(|e| panic!("{e:?}"));
+    let said = String::from_utf8_lossy(&full.stderr);
+    assert_eq!(
+        rustport::exec::describe_status(&full.status),
+        "signal 6",
+        "{said}"
+    );
+    assert!(said.contains("JavaScript heap out of memory"), "{said}");
+    assert!(
+        filled.data_kb * 1024 >= start_kb * 1024 + heap / 2,
+        "{filled:?}"
+    );
+    assert!(
+        filled.data_kb * 1024 + outside <= limits.data,
+        "node with a full heap took {} MiB of data: under {} MiB are left of the data limit of {} MiB",
+        filled.data_kb / 1024,
+        outside / MIB,
+        limits.data / MIB
+    );
+}
+
 /// n functions of the worst shapes for the facts, the boundary and the
 /// linking lookups: a chain of n calls, n classes with a method of one
 /// name, n interfaces each the parameter of its own function, one function

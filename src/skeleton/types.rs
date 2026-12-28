@@ -1832,6 +1832,32 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
             }
         }
+        // `Exception` holds every error class in a variant and has no type
+        // parameters of its own: `Failure(crate::a::Failure)` for a `class
+        // Failure<T> extends Error` is E0107 in `src/thrown.rs`, and the
+        // whole crate fails (issue #226).
+        // A class that extends one has its fields and takes its arguments.
+        let mut above = class;
+        for _ in 0..class.error_chain.len() {
+            if !above.type_params.is_empty() {
+                let whose = if std::ptr::eq(above, class) {
+                    String::new()
+                } else {
+                    format!("상위 클래스 {}: ", above.name)
+                };
+                return Err(format!(
+                    "클래스 {}: {whose}타입 매개변수가 있는 오류 클래스는 지원하지 않습니다",
+                    class.name
+                ));
+            }
+            above = match &above.extends {
+                Some(Type::Named { name, file, .. }) => match self.item(file, name) {
+                    Some(Item::Class(parent)) => parent,
+                    _ => break,
+                },
+                _ => break,
+            };
+        }
         let params = self.params(module, file, &class.name, &class.type_params);
         let (bounded, generics) = (generics(&params.bounded), generics(&params.names));
         let mut flat = Vec::new();
