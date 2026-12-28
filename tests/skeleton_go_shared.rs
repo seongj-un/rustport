@@ -1744,6 +1744,63 @@ fn only_a_use_that_reaches_the_map_stops() {
     }
 }
 
+/// Issue #231: `groups[k]` is another element in every turn, but the same map
+/// may have been put in two of them since they were made.
+#[test]
+fn elements_that_got_the_same_map_later_stop() {
+    const DECLS: &str = "type group struct{ items map[string]int }\nfunc fill(g *group, m map[string]int) { g.items = m }\ntype say struct{ words []string }\nfunc (s *say) Run(args []string) { fmt.Println(s.words) }";
+    const GROUPS: &str =
+        "groups := map[string]*group{\"a\": {}, \"b\": {}}; one := map[string]int{}; ";
+    for (stops, body) in [
+        // A field that is given later, by name, by a variable, in a loop and by a
+        // function.
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS groups[\"a\"].items = one; groups[\"b\"].items = one; for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS a, b := groups[\"a\"], groups[\"b\"]; a.items = one; b.items = one; for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS for _, g := range groups { g.items = one }; for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS fill(groups[\"a\"], one); fill(groups[\"b\"], one); for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS groups[\"a\"].items = one; groups[\"b\"].items = groups[\"a\"].items; for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        // Elements that are maps, slices or structs.
+        (
+            Some("register(k, add{g[\"x\"]}) }"),
+            "all := map[string]map[string]map[string]int{\"a\": {}, \"b\": {}}; one := map[string]int{}; all[\"a\"][\"x\"] = one; all[\"b\"][\"x\"] = one; for k := range all { g := all[k]; register(k, add{g[\"x\"]}) }",
+        ),
+        (
+            Some("register(fmt.Sprint(i), add{g.items}) }"),
+            "groups := []*group{{}, {}}; one := map[string]int{}; groups[0].items = one; groups[1].items = one; for i := range groups { g := groups[i]; register(fmt.Sprint(i), add{g.items}) }",
+        ),
+        (
+            Some("register(fmt.Sprint(i), add{g.items}) }"),
+            "groups := []group{{}, {}}; one := map[string]int{}; groups[0].items = one; groups[1].items = one; for i := range groups { g := groups[i]; register(fmt.Sprint(i), add{g.items}) }",
+        ),
+        // Nothing is in the elements that two could have.
+        (
+            None,
+            "groups := map[string]map[string]int{\"a\": {}, \"b\": {}}; for k := range groups { g := groups[k]; register(k, add{g}) }",
+        ),
+        (
+            None,
+            "words := map[string][]string{}; words[\"a\"] = append(words[\"a\"], \"x\"); words[\"b\"] = append(words[\"b\"], \"z\", \"y\"); for k := range words { ws := words[k]; sort.Strings(ws); register(k, &say{ws}) }",
+        ),
+    ] {
+        kept_stops_at(stops, DECLS, &body.replace("GROUPS ", GROUPS));
+    }
+}
+
 /// Issue #231: more ways for a local variable to have the map of another
 /// one, or to be used after the map was given away.
 #[test]
