@@ -101,7 +101,7 @@ final class FileWrites extends TreeScanner<Void, Void> {
         List<? extends VariableElement> params = called.getParameters();
         String options = IntStream.range(0, args.size()).filter(i -> isOption(params.get(Math.min(i, params.size() - 1)).asType()))
                 .mapToObj(i -> shown(args.get(i))).collect(Collectors.joining(", "));
-        if (at instanceof MemberReferenceTree && takesOption(called, project.functionalMethod(Project.element(project.typeOf(unit, at))))) {
+        if (at instanceof MemberReferenceTree && takesOption(called, Project.element(project.typeOf(unit, at)))) {
             // Who calls it gives the options.
             options = shown(at);
         }
@@ -117,9 +117,11 @@ final class FileWrites extends TreeScanner<Void, Void> {
         return type.getKind() == TypeKind.BOOLEAN || element != null && project.isSubtype(element, "java.nio.file.OpenOption");
     }
 
-    private boolean takesOption(ExecutableElement called, ExecutableElement asked) {
+    /** Whether a method of {@code function} hands on an option; null is a reference cast to several types, which may. */
+    private boolean takesOption(ExecutableElement called, TypeElement function) {
+        ExecutableElement asked = function == null ? null : project.functionalMethod(function);
         List<? extends VariableElement> params = called.getParameters();
-        return asked != null && asked.getParameters().size() >= params.size() && params.stream().anyMatch(p -> isOption(p.asType()));
+        return function == null || asked != null && asked.getParameters().size() >= params.size() && params.stream().anyMatch(p -> isOption(p.asType()));
     }
 
     private String shown(Tree tree) {

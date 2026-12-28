@@ -2044,6 +2044,33 @@ public class Main {
     );
 }
 
+/// `(Opens & Serializable) FileWriter::new`: no one interface says what the
+/// reference is called with, so it may add to the file.
+#[test]
+fn a_write_by_a_reference_cast_to_several_types_is_listed() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.io.FileWriter;
+import java.io.IOException;
+import java.io.Serializable;
+
+public class Main {
+    interface Opens { FileWriter open(String name, boolean more) throws IOException; }
+
+    public static void main(String[] args) throws IOException {
+        Opens opens = (Opens & Serializable) FileWriter::new;
+        opens.open("a", args.length > 0).close();
+    }
+}
+"#,
+    )]);
+    let listed = unsupported(&program);
+    assert!(listed.contains(&(9, "cast to several types")), "{listed:?}");
+    let main = function(&program, "Main", "main(java.lang.String[])");
+    let options: Vec<_> = main.file_modes.into_iter().map(|m| m.options).collect();
+    assert_eq!(options, [Some("FileWriter::new".to_string())]);
+}
+
 #[test]
 fn a_static_field_read_before_its_step_is_not_set_yet() {
     let program = read_files(&[(
