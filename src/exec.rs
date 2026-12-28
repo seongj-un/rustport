@@ -720,7 +720,7 @@ pub enum CaseError {
 impl fmt::Display for CaseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CaseError::Setup(message) => f.write_str(message),
+            CaseError::Setup(message) => f.write_str(&escape_controls(message)),
             CaseError::Run(err) => err.fmt(f),
             CaseError::Workdir(err) => write!(f, "실행 뒤 작업 폴더를 읽지 못했습니다: {err}"),
         }

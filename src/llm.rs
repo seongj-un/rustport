@@ -332,7 +332,7 @@ impl ReplayBackend {
                 } else {
                     rank
                 };
-                let cut = |s: &str| s.chars().take(200).collect::<String>();
+                let cut = |s: &str| escape_controls(&s.chars().take(200).collect::<String>());
                 out.push(format!(
                     "  가장 비슷한 녹화: {}\n  {part} {line}번째 줄부터 다릅니다.\n    녹화: {}\n    요청: {}",
                     show_path(&path),
@@ -741,6 +741,17 @@ mod tests {
         assert_eq!(missed.len(), 1);
         let kept = fs::read_to_string(missed[0].path()).unwrap();
         assert!(kept.contains("fn sub"), "{kept}");
+
+        // Issue #206: both lines hold the source, and the recorded one may
+        // come from someone else.
+        let turned = backend
+            .complete(&request("convert", "fn \u{202e}add\u{1b}[2J"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            turned.ends_with("요청: fn \\u{202e}add\\u{1b}[2J"),
+            "{turned:?}"
+        );
     }
 
     /// Issue #191: a `<key>.missed.json` that was a link was written
