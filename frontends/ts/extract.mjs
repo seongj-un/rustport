@@ -2379,6 +2379,8 @@ function scanUnit(body, params, unit) {
       }
     }
   };
+  // `function mark({ todos }: Store)`: members of the parameter.
+  unit?.parameters.forEach((p, i) => ts.isIdentifier(p.name) || bind(p.name, { who: `arg${i}`, copy: false }));
   // The node being read, for where a use of a given value is.
   let at;
   const usesGiven = (v, how) => {

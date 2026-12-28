@@ -5668,6 +5668,64 @@ class Top {{ meta = new Meta(); run(d: Day): number {{ return this.meta.first().
     assert_eq!(told, [(15, "get".to_string(), vec!["d".to_string()])]);
 }
 
+/// Review of PR #324: `function mark({ todos }: Store)` that changes `todos`
+/// changes its argument.
+#[test]
+fn a_change_of_what_a_parameter_pattern_names_changes_the_argument() {
+    let base = "type T = { done: boolean };
+type Store = { todos: T[]; cols: T[] };
+const store: Store = { todos: [{ done: false }], cols: [] };
+";
+    let second = "second top-level name for an object that changes";
+    for (function, argument, changes) in [
+        (
+            "{ todos }: Store): T[] { todos[0]!.done = true; return todos; }",
+            "store",
+            true,
+        ),
+        (
+            "{ todos: list }: Store): T[] { list.pop(); return list; }",
+            "store",
+            true,
+        ),
+        (
+            "{ todos: list = [] }: Partial<Store>): T[] { list.pop(); return list; }",
+            "store",
+            true,
+        ),
+        (
+            "{ todos: [one] }: Store): T { one!.done = true; return one!; }",
+            "store",
+            true,
+        ),
+        (
+            "[one]: T[]): T { one!.done = true; return one!; }",
+            "store.todos",
+            true,
+        ),
+        (
+            "{ todos }: Store): number { return todos.length; }",
+            "store",
+            false,
+        ),
+        (
+            "{ todos }: Store): T[] { const own = [...todos]; own.pop(); return own; }",
+            "store",
+            false,
+        ),
+    ] {
+        let program = read_main(&format!(
+            "{base}function mark({function}\nconst {{ todos }} = store;\nconst all = mark({argument});\nconsole.log(todos, all);\n"
+        ));
+        let Some(Item::Function(mark)) = program.item("main.ts", "mark") else {
+            panic!("{:?}", program.modules[0].items);
+        };
+        assert_eq!(mark.params[0].mutated, changes, "{function}");
+        let lines: Vec<(u32, &str)> = listed(&program);
+        assert_eq!(lines.contains(&(5, second)), changes, "{function}");
+    }
+}
+
 /// Issue #278, for a method called through an interface (issue #157): told
 /// only where the method of each class gives a part of the argument.
 #[test]
