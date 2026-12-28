@@ -676,6 +676,12 @@ mod tests {
             "java.lang.System.out",
             "java.io.PrintStream.println(Object)",
             "java.io.PrintStream.println(char[])",
+            "java.io.PrintStream.write(int)",
+            "java.lang.System.in",
+            "java.lang.System.arraycopy(Object,int,Object,int,int)",
+            "java.io.BufferedReader.new(Reader,int)",
+            "java.util.Scanner.new(String)",
+            "java.util.Scanner.nextInt()",
         ] {
             assert!(has(member), "{member}");
         }
@@ -689,9 +695,7 @@ mod tests {
             "java.lang.Math.log(double)",
             "java.lang.String.chars()",
             "java.lang.String.replaceAll(String,String)",
-            "java.io.PrintStream.write(int)",
-            "java.lang.System.arraycopy(Object,int,Object,int,int)",
-            "java.util.Scanner.nextInt()",
+            "java.util.Scanner.new(File)",
             "java.util.stream.Stream.map(Function)",
             "java.lang.IndexOutOfBoundsException.new(int)",
             "nothing",
@@ -760,12 +764,6 @@ mod tests {
         assert_eq!(
             absent.into_iter().collect::<Vec<_>>(),
             [
-                "java.io.InputStream.read(byte[]) read_into",
-                "java.io.PrintStream.append(CharSequence) append@print_stream",
-                "java.io.PrintStream.append(char) append@print_stream",
-                "java.io.PrintStream.close() close@print_stream",
-                "java.io.PrintStream.write(int) write@print_stream",
-                "java.io.Reader.read(char[]) read_into",
                 "java.lang.String.new(char[],int,int) from_char_array_range",
                 "java.lang.StringBuilder.append(CharSequence,int,int) append_range",
                 "java.lang.StringBuilder.indexOf(String,int) index_of_from",
@@ -795,11 +793,8 @@ mod tests {
             "jvm::Func2<i64, i64, i64>"
         );
         assert_eq!(ty("java.lang.Exception", &[]).unwrap(), "jvm::Throwable");
-        for java in [
-            "java.util.Scanner",
-            "java.lang.Integer",
-            "java.lang.CharSequence",
-        ] {
+        assert_eq!(ty("java.util.Scanner", &[]).unwrap(), "jvm::Scanner");
+        for java in ["java.lang.Integer", "java.lang.CharSequence"] {
             assert_eq!(
                 ty(java, &[]).unwrap_err(),
                 format!("the JVM runtime has no {java}")

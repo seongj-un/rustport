@@ -101,7 +101,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 따옴표·역슬래시·줄바꿈이 되는 이스케이프(주석 안도), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
   - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
 - 위에 프로그램의 타입이 한 줄로 25개를 넘는 타입. 타입마다 아래의 모든 타입을 담는 enum과 위의 모든 타입으로 가는 변환을 쓰므로 뼈대가 깊이의 세제곱으로 커집니다(200단이면 139 MB).
-- 런타임에 아직 없는 JDK 멤버와 타입(지금은 스트림과 파일, 표준 입력): `the JVM runtime has no java.lang.Math.sin(double)`.
+- 런타임에 아직 없는 JDK 멤버와 타입(지금은 스트림과 파일): `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴의 값을 모르면 프런트엔드가 `regular expression outside the v1 range`로 멈춥니다.

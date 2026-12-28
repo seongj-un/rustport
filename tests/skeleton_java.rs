@@ -2991,6 +2991,78 @@ let _ = Dot::new();"#,
     );
 }
 
+/// The rules read the words of the source: the frontend stops at those that
+/// Java reads in another way, so no field gets the value of a text that is
+/// none, and no `this(..)` and no `instanceof` goes unseen.
+#[test]
+fn an_escape_hides_nothing_from_the_rules() {
+    let source = r#"
+import java.util.ArrayList;
+import java.util.List;
+public class Main {
+    static final List<Object> ALL = new ArrayList<>();
+    static String secret() { return "secret"; }
+    static class Upper {
+        int seen;
+        Upper() { ALL.add(this); seen = 1; }
+    }
+    static class Lower extends Upper {
+        String text = "\u0022 + secret() + \u0022";
+        double rate = 010;
+        String plain = "p";
+    }
+    static class Plain {
+        String text = "\u0022 + secret() + \u0022";
+        double rate = 010;
+    }
+    static class Two extends Upper {
+        int of;
+        Two(int of) { this.of = of; }
+        Two() { \u0074his(4); }
+    }
+    static boolean is(Object o) { return o \u0069nstanceof ArrayList; }
+    public static void main(String[] args) {
+        Lower x = new Lower();
+        Plain y = new Plain();
+        System.out.println(x.text + " " + x.rate + " " + y.text + y.rate + new Two().of + is(ALL));
+    }
+}
+"#;
+    let made = Made::from(source);
+    let found = made.stops();
+    let (literal, word) = (
+        "Unicode escape of a quote, a backslash or a line break",
+        "Unicode escape outside of a literal and a comment",
+    );
+    let found: Vec<&str> = found.iter().map(String::as_str).collect();
+    assert_eq!(
+        found,
+        [
+            format!("Main.java:12: {literal}"),
+            format!("Main.java:17: {literal}"),
+            format!("Main.java:23: {word}"),
+            format!("Main.java:25: {word}"),
+        ]
+    );
+    // `010` is 8: the rules leave it to the model.
+    let plain = source.replace("\\u0022 + secret() + \\u0022", "x");
+    let made = Made::from(
+        &plain
+            .replace("\\u0074his", "this")
+            .replace("\\u0069n", "in"),
+    );
+    assert_eq!(
+        made.stops(),
+        [
+            "Main.java:25: instanceof java.util.ArrayList: the JVM runtime tells List, Set and Map only"
+        ]
+    );
+    let open = made.open();
+    for constructor in ["Lower::construct", "Plain::new"] {
+        assert!(open.contains(&constructor), "{constructor}: {open:?}");
+    }
+}
+
 /// A constructor is told of those it can call: of a thousand, not all.
 #[test]
 fn the_constructors_of_a_class_are_told_in_proportion() {
@@ -4059,6 +4131,71 @@ fn a_long_line_is_shown_by_its_start() {
     assert_eq!(shown, [(3, 120, true), (4, 120, true)]);
 }
 
+/// `System.in` and those that read from it or from a text are what the table
+/// says they are. The standard input is empty here.
+#[test]
+fn what_reads_the_input_runs() {
+    let made = Made::good(
+        r#"
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.io.StringReader;
+import java.util.Scanner;
+public class Main {
+    static int sum(String text) {
+        Scanner in = new Scanner(text);
+        int all = 0;
+        while (in.hasNextInt()) all += in.nextInt();
+        return all;
+    }
+    static String last(Reader from) throws IOException {
+        BufferedReader in = new BufferedReader(from, 4);
+        String last = "none";
+        for (String line = in.readLine(); line != null; line = in.readLine()) last = line;
+        return last;
+    }
+    public static void main(String[] args) throws IOException {
+        System.out.println(sum("1 20\n300 x 4") + last(new StringReader("a\nlonger")));
+        System.out.println(last(new InputStreamReader(System.in)));
+        System.out.write('w');
+        System.out.println(new char[] {'o', 'k'});
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&jvm::concat!(Main::sum(&"1 20\n300 x 4".into()), Main::last(&jvm::StringReader::new("a\nlonger"))?));
+jvm::system::out_println(&Main::last(&jvm::InputStreamReader::new(jvm::system::input()))?);
+jvm::system::out().write('w' as i32);
+jvm::system::out_println_chars(&jvm::Array::from(vec!['o' as u16, 'k' as u16]));
+Ok(())"#,
+        ),
+        (
+            "Main::sum",
+            r#"let scanner = jvm::Scanner::from_text(text);
+let mut all = 0;
+while scanner.has_next_int() {
+    all += scanner.next_int().or_throw();
+}
+all"#,
+        ),
+        (
+            "Main::last",
+            r#"let reader = jvm::BufferedReader::with_size(from.clone(), 4)?;
+let mut last: jvm::JString = "none".into();
+while let Some(line) = reader.read_line()? {
+    last = line;
+}
+Ok(last)"#,
+        ),
+    ]);
+    assert_eq!(printed, "321longer\nnone\nwok\n");
+}
+
 /// The sample goes through the rules as a whole, and compiles. The runtime
 /// does not have all it needs yet: this list gets shorter as it grows.
 #[test]
@@ -4075,12 +4212,8 @@ fn the_sample_compiles_and_tells_what_the_runtime_lacks() {
     assert_eq!(
         made.stops(),
         [
-            "tabbook/BookReader.java:28: the JVM runtime has no java.io.BufferedReader.new(Reader)",
-            "tabbook/BookReader.java:28: the JVM runtime has no java.io.InputStreamReader.new(InputStream)",
-            "tabbook/BookReader.java:28: the JVM runtime has no java.lang.System.in",
             "tabbook/BookReader.java:29: the JVM runtime has no java.nio.file.Files.newBufferedReader(Path)",
             "tabbook/BookReader.java:29: the JVM runtime has no java.nio.file.Path.of(String,String[])",
-            "tabbook/BookReader.java:32: the JVM runtime has no java.io.BufferedReader.readLine()",
             "tabbook/BookReader.java:52: the JVM runtime has no String.split with the pattern \"\\\\s+\"",
             "tabbook/Main.java:45: the JVM runtime has no java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])",
             "tabbook/Main.java:48: the JVM runtime has no java.util.Collection.stream()",
