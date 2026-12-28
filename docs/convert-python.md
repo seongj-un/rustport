@@ -346,7 +346,7 @@ issue #271의 규칙입니다. 전에는 알림만 남기고 모델을 불렀습
 | `io` | `StringIO` |
 | `datetime` | `timedelta`, `date`(`today`와 `fromtimestamp` 제외) |
 
-- 첫 인자를 바꾸는 함수(`heappush`, `heappop`, `insort` 등)는 `h.append(x)`처럼 그 인자를 바꾸는 것으로 봅니다. 그래서 `def push(h, x): heapq.heappush(h, x)`의 `h`는 `&mut`로 받습니다. 규칙이 그 호출을 알아보지 못하면 멈춥니다: 함수를 값으로 쓰는 것(`push = heapq.heappush`), `heappush(*pair)`, 프로젝트의 다른 모듈을 거쳐 받은 이름.
+- 첫 인자를 바꾸는 함수(`heappush`, `heappop`, `insort` 등)는 `h.append(x)`처럼 그 인자를 바꾸는 것으로 봅니다. 그래서 `def push(h, x): heapq.heappush(h, x)`의 `h`는 `&mut`로 받습니다. 프로젝트의 다른 모듈을 거쳐 부른 것(`util.heapq.heappush(h, x)`, `from util import heappush`)도 같습니다. 규칙이 그 호출을 알아보지 못하면 멈춥니다: 함수를 값으로 쓰는 것(`push = heapq.heappush`), `heappush(*pair)`.
 - `operator.setitem`, `iadd`처럼 인자를 바꾸는 함수와 `methodcaller`(부르는 메서드가 받은 값을 바꿀 수 있음)는 멈춥니다. `attrgetter`는 제 이름으로 바로 부를 때만 됩니다.
 - `date`는 부르거나(`date(2024, 1, 2)`, `date.fromisoformat(s)`) 타입으로 쓸 때(`isinstance(x, date)`, `list[date]`)만 됩니다. `D = date`처럼 값으로 쓰면 뒤에서 `D.today()`를 부를 수 있어 멈춥니다.
 - 이 이름을 기반 클래스로 쓰면(`class Log(io.StringIO)`) 멈춥니다.
