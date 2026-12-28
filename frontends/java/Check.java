@@ -23,6 +23,7 @@ import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -87,6 +88,8 @@ final class Check extends TreePathScanner<Void, Void> {
     private static final int PLACES = 3;
     /** The longest regular expression that is read, which each of its places is written with. */
     private static final int LONGEST_REGEX = 1000;
+    /** The same for all of them, each counted once. */
+    private static final int ALL_REGEXES = 100_000;
 
     /** A member of the JDK; {@code regex}: the regular expression it is given, empty for one that takes none. */
     record Used(String member, Optional<String> regex) {}
@@ -99,6 +102,9 @@ final class Check extends TreePathScanner<Void, Void> {
     /** What the program uses of the JDK, each member with the first places that do. */
     final Map<Used, TreeSet<Use>> uses = new TreeMap<>(Comparator.comparing(Used::member).thenComparing(u -> u.regex().isPresent())
             .thenComparing(u -> u.regex().orElse("")));
+    /** The regular expressions so far, and whether each is one: it takes long to find out. */
+    private final Map<String, Boolean> regexes = new HashMap<>();
+    private long regexLength;
     private Source.Unit unit;
 
     Check(Project project) {
@@ -510,7 +516,17 @@ final class Check extends TreePathScanner<Void, Void> {
             outside(at, Report.REGEX + ": longer than " + LONGEST_REGEX + " characters");
             return null;
         }
-        if (!Formats.isRegex(known)) {
+        Boolean compiles = regexes.get(known);
+        if (compiles == null) {
+            regexLength += known.length();
+            if (regexLength > ALL_REGEXES) {
+                outside(at, Report.REGEX + ": more than " + ALL_REGEXES + " characters in all of them");
+                return null;
+            }
+            compiles = Formats.isRegex(known);
+            regexes.put(known, compiles);
+        }
+        if (!compiles) {
             outside(at, Report.REGEX + ": not a regular expression");
         }
         return known;

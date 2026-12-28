@@ -3482,6 +3482,36 @@ fn a_regular_expression_has_an_end_to_its_length() {
     assert_eq!(given(&longer), [0; 0]);
 }
 
+/// All of them have an end too, each counted once: 100 of 1000 characters
+/// are read however often they are used, and one more is not.
+#[test]
+fn all_regular_expressions_have_an_end_to_their_length() {
+    let read = |count: usize| {
+        let line =
+            |i: usize| format!("        System.out.println(args[0].matches(LONG + \"{i:03}\"));\n");
+        let lines = [0, 1, 2].iter().copied().chain(0..count).map(line);
+        read_files(&[(
+            "Main.java",
+            &format!(
+                "public class Main {{\n    static final String LONG = \"{}\";\n    public static void main(String[] args) {{\n{}    }}\n}}\n",
+                "a".repeat(997),
+                lines.collect::<String>()
+            ),
+        )])
+    };
+    let given = |program: &Program| -> usize {
+        let all = program.library_uses.iter().filter_map(|u| u.regex.clone());
+        all.collect::<std::collections::BTreeSet<_>>().len()
+    };
+    let most = read(100);
+    assert_eq!(unsupported(&most), []);
+    assert_eq!(given(&most), 100);
+    let more = read(101);
+    let why = "regular expression outside the v1 range: more than 100000 characters in all of them";
+    assert_eq!(unsupported(&more), [(107, why)]);
+    assert_eq!(given(&more), 100);
+}
+
 /// What stands before the `::` is a value unless it names a type: it is what
 /// the method is called on, and not the first argument.
 #[test]
