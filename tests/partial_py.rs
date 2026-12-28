@@ -5372,6 +5372,97 @@ fn record_and_convert(sample: &Path, functions: &str, out_dir: &Path) {
     }
 }
 
+/// Issue #233: files whose extension modules had one name (`a_b.py` and
+/// `a/b.py`, two paths whose letters are outside ASCII), each with its own
+/// `rate`, and `plain.py`, which shares its name with none. The linked
+/// program called the function of one file for both, so the case printed
+/// `6 6 25 25 -5`.
+#[test]
+fn files_spelled_alike_call_their_own_functions() {
+    let dir = tempfile::tempdir().unwrap();
+    // The file, what its `rate` returns, and its extension module.
+    let files = [
+        ("a_b.py", "n + 1", "_rustport_a_b2"),
+        ("a/b.py", "n * 10", "_rustport_a_b"),
+        ("도구/계산.py", "n - 3", "_rustport______"),
+        ("도구/출력.py", "n * n", "_rustport______2"),
+        ("plain.py", "-n", "_rustport_plain"),
+    ];
+    let mut sources: Vec<(&str, String)> = files
+        .iter()
+        .map(|(file, value, _)| {
+            let text = format!("def rate(n: int) -> int:\n    return {value}\n");
+            (*file, text)
+        })
+        .collect();
+    let main = "import a.b\nimport a_b\nimport plain\nfrom 도구 import 계산, 출력\n\nif __name__ == \"__main__\":\n    print(a_b.rate(5), a.b.rate(5), 계산.rate(5), 출력.rate(5), plain.rate(5))\n";
+    sources.push(("main.py", main.to_string()));
+    let sources: Vec<(&str, &str)> = sources.iter().map(|(f, t)| (*f, t.as_str())).collect();
+    let sample = py_sample(dir.path(), "alike", &sources, &[("basic", "[]")]);
+    let out_dir = dir.path().join("out");
+    let ids: Vec<String> = files
+        .iter()
+        .map(|(file, ..)| format!("{file}:rate"))
+        .collect();
+    record_and_convert(&sample, &ids.join(","), &out_dir);
+    assert_eq!(
+        fs::read_to_string(sample.join("cases/basic/expected/stdout")).unwrap(),
+        "6 50 2 25 -5\n"
+    );
+
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    let given: BTreeMap<&str, &str> = plan["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["file"].as_str().unwrap(),
+                f["extension"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let want: BTreeMap<&str, &str> = files.iter().map(|(f, _, name)| (*f, *name)).collect();
+    assert_eq!(given, want);
+    for (file, _, name) in files {
+        let linked = fs::read_to_string(out_dir.join("python").join(file)).unwrap();
+        assert!(
+            linked.contains(&format!("    from . import {name} as _rustport_ext\n")),
+            "{linked}"
+        );
+    }
+
+    let mut filled = 0;
+    for entry in fs::read_dir(out_dir.join("core/src")).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let from = |file: &str| text.starts_with(&format!("//! Converted from `{file}` "));
+        if let Some((_, value, _)) = files.iter().find(|(file, ..)| from(file)) {
+            assert_eq!(text.matches("todo!()").count(), 1, "{text}");
+            fs::write(&path, text.replace("todo!()", value)).unwrap();
+            filled += 1;
+        }
+    }
+    assert_eq!(filled, files.len());
+    let report = run_json(
+        &compare_partial_on(&sample, &out_dir),
+        "compare --partial alike",
+    );
+    assert_eq!(report["passed"], 1, "{report}");
+    for id in &ids {
+        let f = &report["functions"][id];
+        assert_eq!(
+            (&f["calls"], &f["same"], &f["compared"]),
+            (&1.into(), &1.into(), &1.into()),
+            "{id}: {f}"
+        );
+    }
+}
+
 /// Review of PR #179: a chosen function that reads a constant of another
 /// module left that module out of the core, so nothing of the constant
 /// was there to show the model or to ask it for. The module now comes
