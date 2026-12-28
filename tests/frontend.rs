@@ -4263,6 +4263,75 @@ fn static_fields_change_by_whatever_way_they_are_reached() {
     }
 }
 
+/// Issue #240: a pattern that makes a name again, and one of so many names
+/// that writing all of them for each would fill the output.
+#[test]
+fn patterns_that_repeat_a_name_or_bind_too_many_are_refused() {
+    let cases: &[(&str, &[&str], &[u32])] = &[
+        ("var [a, b] = [1, 2];\nvar [a, c] = [3, 4];\n", &[], &[1, 2]),
+        ("var a;\nvar [a, c] = [3, 4];\n", &[], &[1, 2]),
+        ("var { d } = { d: 1 };\nvar d = 2;\n", &[], &[1, 2]),
+        (
+            "var [b, b] = [1, 2];\nconst [e, f] = [1, 2];\n",
+            &["e", "f"],
+            &[1],
+        ),
+    ];
+    for (text, kept, refused) in cases {
+        let program = read_main(text);
+        let names: Vec<String> = constants(&program).into_iter().map(|c| c.0).collect();
+        assert_eq!(names, *kept, "{text}");
+        let why = "top-level var declared more than once";
+        let expect: Vec<(u32, &str)> = refused.iter().map(|line| (*line, why)).collect();
+        assert_eq!(listed(&program), expect, "{text}");
+    }
+    let many = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+        read_main(&format!("const [{}] = process.argv;\n", names.join(", ")))
+    };
+    assert_eq!(constants(&many(100)).len(), 100);
+    let program = many(101);
+    assert!(constants(&program).is_empty());
+    let why = "top-level destructuring that binds more than 100 names";
+    assert_eq!(listed(&program), [(1, why)]);
+}
+
+/// Issue #240: a function of the library under another name gives what it
+/// gives under its own: `random` and `now` another value every time, `parse`
+/// maybe an error. `const { count } = Shop` reads a field that changes.
+#[test]
+fn first_values_of_functions_with_another_name_are_computed_in_order() {
+    let program = read_main(
+        "const { random, floor } = Math;\nconst { now } = Date;\nconst { parse } = JSON;\nconst quiet = floor(1.5);\nconst timed1 = floor(random() * 6);\nconst timed2 = now();\nconst timed3 = parse(process.argv[2] ?? \"1\");\nconst clock = Date.now;\nconst timed4 = clock();\nconst { count } = Shop;\nclass Shop { static count = 0; }\nfunction up(): void { Shop.count += 1; }\nup();\n",
+    );
+    let order: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, _, in_order)| (name, in_order))
+        .collect();
+    let expect = [
+        ("quiet", false),
+        ("timed1", true),
+        ("timed2", true),
+        ("timed3", true),
+        ("clock", true),
+        ("timed4", true),
+        ("count", true),
+        ("Shop.count", false),
+    ]
+    .map(|(name, in_order)| (name.to_string(), in_order));
+    assert_eq!(order, expect);
+    let now = "local time outside the v1 range (Date.now)";
+    assert_eq!(
+        listed(&program),
+        [
+            (1, "Node feature outside the v1 range (Math.random)"),
+            (6, now),
+            (8, now),
+            (9, now),
+        ]
+    );
+}
+
 /// Declarations the rules have no place for are listed with their reason.
 #[test]
 fn top_level_variables_without_a_place_are_listed() {

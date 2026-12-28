@@ -1107,7 +1107,17 @@ function readsLocalText(arg) {
   });
 }
 
-/** What local-time or current-time `Date` use a call is
+/** `now` or `parse` where `e` is that function of `Date`, also by another
+ * name (`const { now } = Date`). */
+function dateFunction(e) {
+  const callee = bare(e);
+  if (isAccess(callee) && isGlobalDate(bare(callee.expression))) return keyOf(callee);
+  const [signature, other] = checker.getTypeAtLocation(callee).getCallSignatures();
+  const made = other === undefined ? signature?.declaration : undefined;
+  return made && isLibFile(made.getSourceFile()) && made.parent?.name?.text === "DateConstructor" ? made.name?.text : undefined;
+}
+
+/** What local-time or current-time `Date` use a node is
  * (`Date.getFullYear`, `new Date()`, `Date.now`), or undefined.
  * `new Date(ms)` is UTC; `new Date(text)` and `Date.parse(text)` are
  * local time when the code itself writes such text (`readsLocalText`). */
@@ -1118,15 +1128,20 @@ function localTimeUse(node) {
     if (n >= 2) return LOCAL_DATE;
     return readsLocalText(node.arguments[0]) ? "new Date(text)" : undefined;
   }
+  // `function stamp(clock = Date.now)`: what it is given to calls it.
+  if (isAccess(node)) {
+    const outer = wrapped(node);
+    const isCalled = ts.isCallExpression(outer.parent) && outer.parent.expression === outer;
+    return keyOf(node) === "now" && !isCalled && isGlobalDate(bare(node.expression)) ? "Date.now" : undefined;
+  }
   if (!ts.isCallExpression(node)) return undefined;
   if (isGlobalDate(node.expression)) return "Date()";
   const callee = node.expression;
+  const read = dateFunction(callee);
+  if (read === "now") return "Date.now";
+  if (read === "parse") return node.arguments.length > 0 && readsLocalText(node.arguments[0]) ? "Date.parse(text)" : undefined;
   if (!ts.isPropertyAccessExpression(callee)) return undefined;
   const name = callee.name.text;
-  if (name === "now" && isGlobalDate(callee.expression)) return "Date.now";
-  if (name === "parse" && isGlobalDate(callee.expression)) {
-    return node.arguments.length > 0 && readsLocalText(node.arguments[0]) ? "Date.parse(text)" : undefined;
-  }
   if (LOCAL_DATE_METHODS.has(name) && isDate(callee.expression)) return `Date.${name}`;
   return undefined;
 }
@@ -2015,9 +2030,8 @@ function onlyGivesValue(call) {
   // Of what the runtime has of Node only `process.argv.slice(..)`, whatever
   // name it is called through (`const { stdout } = process; stdout.write(..)`).
   if (isNodeFile(made.getSourceFile())) return made.name.text === "slice";
-  if (isLibFile(made.getSourceFile())) {
-    return !(ts.isPropertyAccessExpression(callee) && callee.name.text === "random" && isGlobalName(callee.expression, "Math"));
-  }
+  // `Math.random`, also of `const { random } = Math`.
+  if (isLibFile(made.getSourceFile())) return !(made.name?.text === "random" && made.parent.name?.text === "Math");
   return callsLocalName(callee);
 }
 
@@ -2622,6 +2636,8 @@ function scanUnit(body, params, unit) {
         if (!caught && ts.isFunctionLike(d) && isHandedOn(node)) facts.callees.add(d);
       }
     }
+    const local = localTimeUse(node);
+    if (local !== undefined) facts.localTime.push({ node, name: local });
     // Where no name says it: `Shop["count"]`, `(Shop as any).count`.
     for (const field of staticFields(node)) facts.reads.add(field);
     if (ts.isAwaitExpression(node)) facts.effects = true;
@@ -2632,10 +2648,7 @@ function scanUnit(body, params, unit) {
         if (!onlyGivesValue(node)) facts.effects = true;
         if (runsGiven(node)) facts.given = true;
       }
-      const local = localTimeUse(node);
-      if (local !== undefined) {
-        facts.localTime.push({ node, name: local });
-      } else {
+      if (localTimeUse(node) === undefined) {
         const locale = localeUse(node);
         if (locale !== undefined) facts.localTime.push({ node, ...locale, locale: true });
       }
@@ -3971,6 +3984,14 @@ function orUndefined(ty) {
   return types.some((t) => t.kind === "undefined") ? ty : { kind: "union", types: [...types, { kind: "undefined" }] };
 }
 
+const DECLARED_TWICE = "top-level var declared more than once";
+/** Whether a `var` or a pattern makes the name of `decl` a second time. */
+const isDeclaredTwice = (decl) => (checker.getSymbolAtLocation(decl.name)?.declarations ?? [])
+  .filter((d) => ts.isVariableDeclaration(d) || ts.isBindingElement(d)).length > 1;
+/** The most names of one pattern that are converted: each of them is written
+ * with the names of all. */
+const MAX_BOUND = 100;
+
 /** A variable of a module's top level (issue #155): a `const`, `let` or
  * `var` is one item, a destructuring one for each name it binds. A `let`
  * the program never assigns again is as good as a `const`; another one is
@@ -3986,9 +4007,7 @@ function topLevelVariable(statement, decl, module, topLevel) {
   };
   if ((flags & ts.NodeFlags.Using) !== 0) return refuse("top-level using");
   if (!ts.isIdentifier(decl.name)) return topLevelPattern(statement, decl, module, topLevel);
-  if ((checker.getSymbolAtLocation(decl.name)?.declarations ?? []).filter(ts.isVariableDeclaration).length > 1) {
-    return refuse("top-level var declared more than once");
-  }
+  if (isDeclaredTwice(decl)) return refuse(DECLARED_TWICE);
   const changes = !isConst && reassigned(decl);
   if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && !changes) {
     module.items.push(functionOf(init, decl.name.text, isExported(statement), statement, true));
@@ -4036,6 +4055,12 @@ function topLevelPattern(statement, decl, module, topLevel) {
   };
   walk(decl.name, [{ from: decl.initializer }]);
   topLevel.push(...code);
+  const refused = bound.some(isDeclaredTwice) ? DECLARED_TWICE
+    : bound.length > MAX_BOUND ? `top-level destructuring that binds more than ${MAX_BOUND} names` : undefined;
+  if (refused !== undefined) {
+    markUnsupported(statement, refused);
+    return;
+  }
   // `const { floor } = Math`, `const { readFileSync } = fs`: another name
   // for the runtime's function, as an import gives it. Its calls are read
   // where they are.
