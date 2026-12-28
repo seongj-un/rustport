@@ -80,7 +80,7 @@ pub fn read_input_with(
     lang: Option<Lang>,
     stdout_is_json: bool,
 ) -> Result<Input, Error> {
-    read_input_inner(project, lang, stdout_is_json, None)
+    read_input_inner(project, lang, stdout_is_json, None, false)
 }
 
 /// [`read_input_with`] for a C project's partial conversion: the input
@@ -92,7 +92,7 @@ pub fn read_input_c_partial(
     stdout_is_json: bool,
 ) -> Result<(Input, crate::partial::c::facts::CFacts), Error> {
     let mut facts = None;
-    let input = read_input_inner(project, lang, stdout_is_json, Some(&mut facts))?;
+    let input = read_input_inner(project, lang, stdout_is_json, Some(&mut facts), false)?;
     match facts {
         Some(facts) => Ok((input, facts)),
         None => Err(Error::usage(format!(
@@ -102,11 +102,14 @@ pub fn read_input_c_partial(
     }
 }
 
+/// `for_bodies`: the model is to write the bodies, which it cannot for every
+/// language yet.
 fn read_input_inner(
     project: &Path,
     lang: Option<Lang>,
     stdout_is_json: bool,
     c_facts: Option<&mut Option<crate::partial::c::facts::CFacts>>,
+    for_bodies: bool,
 ) -> Result<Input, Error> {
     let progress = |line: String| {
         if stdout_is_json {
@@ -192,13 +195,14 @@ fn read_input_inner(
             program
         }
         Lang::Go => crate::frontend_go::extract_go(&src)?,
-        // Issue #344: the original's side (`record`, `compare`) comes first.
-        Lang::Java => {
+        // Issue #344: the rules are here, the model's part is not yet.
+        Lang::Java if for_bodies => {
             return Err(Error::usage(format!(
-                "Java 변환은 아직 지원하지 않습니다. Java 샘플은 record와 compare만 됩니다: {}",
+                "Java는 아직 뼈대까지만 변환합니다. 함수의 본문을 모델이 채우는 변환은 준비 중이니 --skeleton-only를 주세요(docs/convert-java.md): {}",
                 show_path(project)
             )));
         }
+        Lang::Java => crate::frontend_jvm::extract_java(&src)?,
     };
     // An empty crate would build and be called done (issue #145).
     if program.modules.is_empty() {
@@ -492,7 +496,8 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     }
     check_record_dir(options)?;
     let isolation = isolation()?;
-    let input = read_input(&options.project, options.lang)?;
+    let bodies = !options.skeleton_only;
+    let input = read_input_inner(&options.project, options.lang, false, None, bodies)?;
     let mut skeleton = skeleton::generate(&input.program, &input.package);
     // Issue #72: a cap below the bits a recorded case shows the original
     // gives would stop the right conversion at that write; lift it (the
@@ -539,12 +544,26 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     } else {
         Vec::new()
     };
+    // Java: the same, with what the rules cannot write and what the runtime
+    // does not have yet (`docs/convert-java.md`).
+    let java_constructs = if skeleton.is_java() {
+        let own = crate::skeleton::java_outside(&input.program);
+        let all = input.program.unsupported.iter().chain(&own);
+        all.filter(|u| {
+            !u.construct.starts_with(ir::FILE_OPERATION_OUTSIDE_V1)
+                && !u.construct.starts_with(ir::FILE_MODE_UNKNOWN)
+        })
+        .map(listed_line)
+        .collect()
+    } else {
+        Vec::new()
+    };
     // The lists with another language's reason (the C runtime's standard
-    // functions, TypeScript's UTC-only `Date`) stay empty for Go: its
-    // entries of those kinds are in `go` already, with the Go reason, and
-    // each line is listed once (issue #76).
+    // functions, TypeScript's UTC-only `Date`) stay empty for Go and Java:
+    // their entries of those kinds are in `go` and `java` already, with the
+    // reason of the language, and each line is listed once (issue #76).
     let not_go = |prefix: &str| -> Vec<String> {
-        if input.program.lang == "go" {
+        if skeleton.is_go() || skeleton.is_java() {
             Vec::new()
         } else {
             listed(prefix)
@@ -578,6 +597,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         half_names: listed(ir::HALF_A_CHARACTER_NAME),
         uses: input.program.outside_names(),
         go: go_constructs,
+        java: java_constructs,
     };
     // The frontend's notes (c2rust missing, what `qsort` keeps) on every
     // path, the real conversion too (issue #35).
@@ -585,8 +605,12 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         say!("  프런트엔드  {}", escape_controls(note));
     }
     // A value the skeleton itself cannot hold stops `--skeleton-only` too
-    // (issue #135).
-    if (!options.skeleton_only && !outside.is_empty()) || !outside.surrogates.is_empty() {
+    // (issue #135). So does all of Java's: a skeleton without the runtime's
+    // part would only look as if it could be filled.
+    if (!options.skeleton_only && !outside.is_empty())
+        || !outside.surrogates.is_empty()
+        || skeleton.is_java() && !outside.is_empty()
+    {
         return stop_outside_v1(&input, options, &outside);
     }
     if options.skeleton_only {
@@ -670,6 +694,9 @@ struct Outside<'a> {
     /// Go: every other construct the frontend lists (goroutines, packages
     /// the runtime lacks, package variables the rules cannot keep).
     go: Vec<String>,
+    /// Java: every other construct of the frontend's list, with those of
+    /// [`crate::skeleton::java_outside`] (issue #344).
+    java: Vec<String>,
 }
 
 impl Outside<'_> {
@@ -690,6 +717,7 @@ impl Outside<'_> {
             && self.half_names.is_empty()
             && self.uses.is_empty()
             && self.go.is_empty()
+            && self.java.is_empty()
     }
 }
 
@@ -720,6 +748,7 @@ fn stop_outside_v1(
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
     let half_names = "짝 없는 서러게이트가 든 멤버 이름이 있어 모델을 부르지 않고 멈췄습니다(Rust String에 담을 수 없어 JSON의 키로 쓸 수 없습니다, docs/convert.md)";
     let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
+    let java = "Java 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(스레드, 리플렉션, 런타임에 아직 없는 JDK 멤버, 규칙이 뼈대로 쓰지 못하는 타입 등, docs/convert-java.md)";
     let stopped: Vec<&str> = [
         (files, &outside.files),
         (modes, &outside.file_modes),
@@ -736,6 +765,7 @@ fn stop_outside_v1(
         (surrogates, &outside.surrogates),
         (half_names, &outside.half_names),
         (go, &outside.go),
+        (java, &outside.java),
     ]
     .into_iter()
     .filter(|(_, found)| !found.is_empty())
@@ -809,6 +839,9 @@ fn stop_outside_v1(
     if !outside.go.is_empty() {
         report["go_outside_range"] = serde_json::json!(outside.go);
     }
+    if !outside.java.is_empty() {
+        report["java_outside_range"] = serde_json::json!(outside.java);
+    }
     if let (Some(report), serde_json::Value::Object(extra)) =
         (report.as_object_mut(), frontend_report(input))
     {
@@ -841,6 +874,7 @@ fn stop_outside_v1(
         .chain(&outside.surrogates)
         .chain(&outside.half_names)
         .chain(&outside.go)
+        .chain(&outside.java)
     {
         say!("  범위 밖  {line}");
     }

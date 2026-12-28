@@ -1292,7 +1292,8 @@ fn help_and_version_exit_0() {
         "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
         "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
         "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
-        "           Java는 아직 받지 않습니다. Java 샘플은 record와 compare만 됩니다.",
+        "           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다. Java는",
+        "           --skeleton-only로 뼈대까지만 받습니다(docs/convert-java.md).",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}\n{text}");
     }
@@ -1360,11 +1361,11 @@ fn refuses_a_partial_conversion(lang: &str, files: &[(&str, &str)], function: &s
     }
 }
 
-/// Issue #344: Java has `record` and `compare` first. `convert` says so
-/// before it writes anything or asks a model, however it learned the
-/// language.
+/// Issue #344: the model's part of a Java conversion is not here yet.
+/// `convert` says so before it writes anything or asks a model, however it
+/// learned the language.
 #[test]
-fn convert_refuses_a_java_project_until_its_frontend_is_here() {
+fn convert_writes_only_the_skeleton_of_a_java_project() {
     let tmp = tempfile::tempdir().unwrap();
     let main =
         "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n";
@@ -1375,11 +1376,10 @@ fn convert_refuses_a_java_project_until_its_frontend_is_here() {
     write(&told.join("src/main.py"), "LIMIT = 3\n");
     let sample = repo().join("samples/java/tabbook");
     let to = tmp.path().join("out");
-    let runs: [(&Path, &[&str]); 4] = [
+    let runs: [(&Path, &[&str]); 3] = [
         (&guessed, &[]),
-        (&guessed, &["--skeleton-only"]),
         (&told, &["--lang", "java"]),
-        (&sample, &["--skeleton-only"]),
+        (&sample, &[]),
     ];
     for (project, options) in runs {
         let out = rustport()
@@ -1393,7 +1393,7 @@ fn convert_refuses_a_java_project_until_its_frontend_is_here() {
         assert_eq!(
             stderr_text(&out),
             format!(
-                "rustport: Java 변환은 아직 지원하지 않습니다. Java 샘플은 record와 compare만 됩니다: {}\n",
+                "rustport: Java는 아직 뼈대까지만 변환합니다. 함수의 본문을 모델이 채우는 변환은 준비 중이니 --skeleton-only를 주세요(docs/convert-java.md): {}\n",
                 project.display()
             ),
             "{options:?}"
