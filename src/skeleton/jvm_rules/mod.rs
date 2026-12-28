@@ -217,6 +217,7 @@ impl<'p> Gen<'p> {
             owner: Some(put.owner.to_string()),
             name: put.name.to_string(),
             ts_name: put.java,
+            state: None,
             kind: put.kind,
             signature: Some(put.signature),
             unmapped: None,

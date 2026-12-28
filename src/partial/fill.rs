@@ -3012,6 +3012,7 @@ Cases whose calls could not be recorded: b
     /// A slot of module `m` as the skeleton holds one.
     fn slot(name: &str, original: &str, kind: SlotKind, source: &str) -> Slot {
         Slot {
+            state: None,
             id: format!("m::{name}"),
             module: "m".to_string(),
             ts_file: "m.py".to_string(),

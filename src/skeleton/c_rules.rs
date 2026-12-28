@@ -1420,6 +1420,7 @@ impl Gen<'_> {
                     self.within_limits(|left| self.value_text(&c.ty, value, left))
                 });
             return Slot {
+                state: None,
                 id: format!("{rust_mod}::{rust}"),
                 module: rust_mod.to_string(),
                 ts_file: module.file.clone(),
@@ -1452,6 +1453,7 @@ impl Gen<'_> {
             _ => why,
         };
         Slot {
+            state: None,
             id: format!("{rust_mod}::{rust}"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -1479,6 +1481,7 @@ impl Gen<'_> {
             self.signature(f, &rust)
         };
         Slot {
+            state: None,
             id: format!("{rust_mod}::{rust}"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
