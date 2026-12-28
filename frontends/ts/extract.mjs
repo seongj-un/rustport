@@ -15,6 +15,7 @@ import ts from "typescript";
 import { classObjects } from "./objects.mjs";
 
 import { readsDates } from "./date_reads.mjs";
+import { reachedUnits } from "./reach.mjs";
 import { shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
 
@@ -39,7 +40,12 @@ const MUTATING_METHODS = new Set([
 const REMOVING_METHODS = new Set(["pop", "shift", "splice", "delete", "clear"]);
 
 /** Runtime modules whose synchronous calls throw on failure. */
-const THROWING_MODULES = new Set(["node:fs", "fs"]);
+const PROMISING_MODULES = new Set(["node:fs/promises", "fs/promises"]);
+const THROWING_MODULES = new Set(["node:fs", "fs", ...PROMISING_MODULES]);
+/** The functions of `fs/promises` that the runtime has: awaited, they do what
+ * their `Sync` forms do (issue #269), which is the name they are known by. */
+const PROMISED = new Set(["readFile", "writeFile", "appendFile", "mkdir"]);
+const promisedName = (name, promised) => (promised && PROMISED.has(name) ? `${name}Sync` : name);
 
 function fail(message) {
   process.stderr.write(`extract: ${message}\n`);
@@ -289,10 +295,25 @@ function convert(type, depth = 0, expandAlias = undefined) {
   // `this` as a type (`add(n: number): this`): the class it is written in.
   if (f & ts.TypeFlags.TypeParameter && type.isThisType) return next(checker.getBaseConstraintOfType(type));
   if (f & ts.TypeFlags.TypeParameter) return { kind: "type_param", name: type.symbol?.name ?? checker.typeToString(type) };
-  if (type.isUnion()) return writtenOut(type, 2, () => ({ kind: "union", types: unionMembers(type.types, next) }));
+  if (type.isUnion()) {
+    const types = waitedFor(type.types);
+    if (types.length === 1) return next(types[0]);
+    return writtenOut(type, 2, () => {
+      const members = unionMembers(types, next);
+      return members.length === 1 ? members[0] : { kind: "union", types: members };
+    });
+  }
   if (type.isIntersection()) return writtenOut(type, 2, () => ({ kind: "intersection", types: type.types.map(next) }));
   if (f & ts.TypeFlags.Object) return convertObject(type, depth, next);
   return onlyNamed(type);
+}
+
+/** The members of a union once its promises are waited for: `void |
+ * Promise<void>` is `void` (issue #269). */
+function waitedFor(types) {
+  if (!namesAsync || !types.some(isPromise)) return types;
+  const values = types.map((t) => (isPromise(t) ? checker.getTypeArguments(t)[0] ?? t : t)).flatMap((t) => (t.isUnion() ? t.types : [t]));
+  return values.filter((t, i) => values.indexOf(t) === i);
 }
 
 /** Union members, with `true | false` folded back into `boolean`. */
@@ -338,6 +359,10 @@ function convertObject(type, depth, next) {
   }
   if (decl && isLibFile(decl.getSourceFile())) {
     switch (symbol.name) {
+      // What waits for it gets its value.
+      case "Promise":
+      case "PromiseLike":
+        return next(typeArgs[0]);
       case "Map":
       case "ReadonlyMap":
         return writtenOut(type, 1, () => ({ kind: "map", key: next(typeArgs[0]), value: next(typeArgs[1]) }));
@@ -519,6 +544,7 @@ function convertNode(node, expandAlias = undefined) {
 }
 
 function convertUnionNode(node) {
+  if (namesAsync && node.types.some((t) => isPromise(checker.getTypeFromTypeNode(t)))) return convert(checker.getTypeFromTypeNode(node));
   const types = [];
   let hasTrue = false;
   let hasFalse = false;
@@ -769,6 +795,10 @@ function markFsWriteValue(node) {
     return;
   }
   if (!ts.isPropertyAccessExpression(node) && !ts.isIdentifier(node)) return;
+  if (ts.isPropertyAccessExpression(node) && fsModule(node)) {
+    if (moduleAsValue(node)) markFileOperationOnce(node, "fs.promises as a value");
+    return;
+  }
   if (ts.isIdentifier(node)) {
     const p = node.parent;
     // `{ mkdirSync }`, `{ fs }`: the imported function or module as a
@@ -1021,8 +1051,14 @@ function localTimeUse(node) {
  * `ASYNC_OUTSIDE_V1 (<form>)`. */
 const ASYNC_OUTSIDE_V1 = "asynchronous code outside the v1 range";
 const PROMISE_METHODS = new Set(["then", "catch", "finally"]);
+/** What Node tells the program of when nothing catches a rejection. */
+const REJECTION_EVENTS = new Set(["unhandledRejection", "uncaughtException", "uncaughtExceptionMonitor"]);
+/** Where a promise is waited for (`settled`), by `file:line`. */
+const waits = new Map();
+/** Whether the program ends with a call whose error nothing catches. */
+let unhandled = false;
 /** Without one of these words nothing is asked of the checker. */
-const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|promises|then)\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
+const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|promises|then)\b|\bimport\s*\(/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
 
 /** Whether `type` is a `Promise`, or may be one. */
 function isPromise(type) {
@@ -1031,65 +1067,435 @@ function isPromise(type) {
   return (symbol?.name === "Promise" || symbol?.name === "PromiseLike") && isLibFile(declarationOf(symbol)?.getSourceFile());
 }
 
+/** Whether `e` has a stack to report, or nothing tells what it is. */
+function isError(e) {
+  const type = checker.getTypeAtLocation(e);
+  return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || checker.getPropertyOfType(type, "stack") !== undefined;
+}
+
+/** The type of what `fn` gives what waits for it. */
+function returnedType(fn) {
+  const type = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(fn));
+  return isPromise(type) ? promisedValue(type) : type;
+}
+
 /** Whether calling `e`, a function, gives a promise. */
 function givesPromise(e) {
   return checker.getTypeAtLocation(e).getCallSignatures().some((signature) => isPromise(checker.getReturnTypeOfSignature(signature)));
 }
 
-/** The form in which `node` is asynchronous, if it is. */
+/** The form in which `node` may do things in another order than the text, if
+ * it does. `async` functions whose promise is waited for where it is made do
+ * not: they are plain functions (`settled`). What is not waited for there is
+ * found by its type, so a value whose type tells of a promise may only go
+ * where the type of the place tells of it too (`losesPromise`). */
 function asyncUse(node) {
-  if (!namesAsync) return undefined;
+  return namesAsync ? asyncForm(node) ?? misplaced(node) : undefined;
+}
+
+function asyncForm(node) {
   if (ts.isFunctionLike(node)) {
     if (!hasModifier(node, ts.SyntaxKind.AsyncKeyword)) return undefined;
-    return node.asteriskToken ? "async generator" : "async function";
+    return node.asteriskToken ? "async generator" : settled(node);
+  }
+  if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing) return "await using";
+  if (ts.isBindingElement(node)) return isPromise(checker.getTypeAtLocation(node.name)) ? "a promise kept for later" : undefined;
+  if (ts.isTaggedTemplateExpression(node)) {
+    const given = ts.isTemplateExpression(node.template) ? node.template.templateSpans.map((span) => span.expression) : [];
+    return [node, ...given].some((e) => mentionsPromise(checker.getTypeAtLocation(e))) ? "a tagged template with a promise" : undefined;
+  }
+  // `store.rows`, a getter that gives a promise.
+  if (ts.isPropertyAccessExpression(node) && checker.getSymbolAtLocation(node.name)?.flags & ts.SymbolFlags.Accessor) {
+    return isPromise(checker.getTypeAtLocation(node)) ? unawaited(node) : undefined;
   }
   if (ts.isForOfStatement(node)) {
     if (!node.awaitModifier) return undefined;
     return readsLines(node.expression) ? "for await over the lines of readline" : "for await";
   }
-  // One in a function is told by the function.
-  if (ts.isAwaitExpression(node)) return ts.findAncestor(node, ts.isFunctionLike) === undefined ? "await at the top level" : undefined;
+  if (ts.isAwaitExpression(node)) {
+    const waited = withoutParens(node.expression);
+    const type = checker.getTypeAtLocation(waited);
+    if (type.flags & ts.TypeFlags.Any && !(ts.isCallExpression(waited) && promisedFile(waited))) {
+      return "await of a value whose type is not known";
+    }
+    if (hasOwnThen(type)) return OWN_THEN;
+    if (ts.findAncestor(node, ts.isFunctionLike) !== undefined || !isImported(node.getSourceFile())) return settled(node);
+    return "await at the top level of an imported file";
+  }
   if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
-  const callee = bare(node.expression);
+  const callee = withoutParens(node.expression);
   if (isGlobalName(callee, "Promise")) return "new Promise";
+  if (callee.kind === ts.SyntaxKind.ImportKeyword) return "import() of a file";
   if (ts.isPropertyAccessExpression(callee)) {
     if (isGlobalName(callee.expression, "Promise")) return `Promise.${callee.name.text}`;
-    if (PROMISE_METHODS.has(callee.name.text) && isPromise(checker.getTypeAtLocation(callee.expression))) return handledPromise(node, callee);
+    if (PROMISE_METHODS.has(callee.name.text) && makesPromise(callee.expression)) return handledPromise(node, callee) ?? settled(node);
+    // It says how the program ends, not the runtime.
+    const [event] = node.arguments ?? [];
+    if (isProcessObject(callee.expression) && event && ts.isStringLiteralLike(event) && REJECTION_EVENTS.has(event.text)) {
+      return `process.${callee.name.text} of ${event.text}`;
+    }
   }
-  if ((node.arguments ?? []).some((a) => !ts.isSpreadElement(a) && givesPromise(a))) return "a callback that gives a promise";
-  return isPromise(checker.getTypeAtLocation(node)) || isPromised(callee) ? unawaited(node) : undefined;
+  if (ts.isNewExpression(node) && givenTypes(checker.getTypeAtLocation(node)).some(mentionsPromise)) return "a class of a type that gives a promise";
+  if (resolvedDeclaration(node) === undefined && (node.arguments ?? []).some((a) => !ts.isSpreadElement(a) && givesPromise(a))) {
+    return "a callback that gives a promise";
+  }
+  return makesPromise(node) ? unawaited(node) : undefined;
 }
 
-/** Whether `callee` is of `fs/promises` or of `promises` of `fs`: a project
- * without `@types/node` does not know that it gives a promise. */
-function isPromised(callee) {
-  if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "promises" || isPromised(bare(callee.expression));
-  const decl = ts.isIdentifier(callee) ? declarationOf(checker.getSymbolAtLocation(callee)) : undefined;
-  const from = decl && ts.findAncestor(decl, ts.isImportDeclaration);
-  return from !== undefined && (from.moduleSpecifier.text.endsWith("/promises") || (ts.isImportSpecifier(decl) && (decl.propertyName ?? decl.name).text === "promises"));
+/** Notes that `node` waits, or is waited for: the prompt says there that this
+ * is a plain call. */
+function settled(node) {
+  const file = relOf(node.getSourceFile());
+  const { line } = spanOf(node);
+  waits.set(`${file}:${line}`, { file, line });
+  return undefined;
 }
+
+/** Whether `call` is one of a function of `fs/promises` that the runtime has. */
+const promisedFile = (call) => callsPromisedFs(call) && fsFunctionName(call)?.endsWith("Sync") === true;
+
+/** Whether the value of `e` is a promise, or may be one. */
+const makesPromise = (e) => isPromise(checker.getTypeAtLocation(e)) || (ts.isCallExpression(withoutParens(e)) && callsPromisedFs(withoutParens(e)));
+
+const OWN_THEN = "await of an object with a then of its own";
+const hasOwnThen = (type) => !isPromise(type) && checker.getPropertyOfType(type, "then") !== undefined;
+const PLAIN_EXPECTED = "an async function where a plain one is expected";
+
+/** What `node` is when its type tells of a promise and the place it goes to
+ * does not: `const run: () => void = f`, or a method that stands for one of
+ * the parent class that gives `void`. What calls `run` cannot wait. */
+function misplaced(node) {
+  // What it gives on is looked at instead (`placesOf`).
+  if (isChoice(withoutParens(node)) && outermostChoice(node) !== node) return undefined;
+  const from = ts.isSpreadElement(node) ? node.expression : node;
+  const places = ts.isClassElement(node) ? inheritedTypes(node) : ts.isExpression(node) || ts.isSpreadElement(node) ? placesOf(node) : [];
+  const overloads = ts.isFunctionLike(node) && node.body ? (node.symbol?.declarations ?? []).filter((d) => ts.isFunctionLike(d) && !d.body) : [];
+  if (places.length === 0 && overloads.length === 0) return undefined;
+  const type = ts.isClassElement(node) ? checker.getTypeOfSymbol(node.symbol) : typeOnce(from);
+  // An `async` function gives its caller the value of a promise it returns.
+  const waits = returnedBy(node)?.async === true;
+  if (waits && hasOwnThen(type)) return OWN_THEN;
+  const given = waits && isPromise(type) ? promisedValue(type) : type;
+  const returns = (fn) => checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(fn));
+  if (!places.some((place) => losesPromise(given, place)) && !overloads.some((fn) => losesPromise(returns(node), returns(fn)))) return undefined;
+  if (isPromise(given)) return "a promise where a plain value is expected";
+  const called = ts.isCallExpression(node.parent) || ts.isNewExpression(node.parent);
+  return called ? "a callback that gives a promise" : PLAIN_EXPECTED;
+}
+
+/** What a promise of `type` gives. */
+function promisedValue(type) {
+  const promise = type.isUnionOrIntersection() ? type.types.find(isPromise) : type;
+  return checker.getTypeArguments(promise)[0] ?? checker.getAnyType();
+}
+
+/** The function that gives its caller the value of `e`, and whether it is
+ * `async`. */
+function returnedBy(e) {
+  const { parent } = e;
+  const fn = ts.isReturnStatement(parent) ? ts.findAncestor(parent, ts.isFunctionLike) : ts.isArrowFunction(parent) && parent.body === e ? parent : undefined;
+  return fn && { fn, async: hasModifier(fn, ts.SyntaxKind.AsyncKeyword) };
+}
+
+/** The type arguments that a project class and its parents have in `type`. */
+function givenTypes(type) {
+  const { symbol, target } = type;
+  if (symbol === undefined || !(symbol.flags & ts.SymbolFlags.Class) || isLibraryType(type)) return [];
+  const own = argumentsOfType(type).slice(0, target?.typeParameters?.length ?? 0);
+  return [...own, ...(checker.getBaseTypes(type) ?? []).flatMap(givenTypes)];
+}
+
+/** The types the parent classes and interfaces have for `member`, there and
+ * as they declare them. */
+function inheritedTypes(member) {
+  const name = member.name && checker.getSymbolAtLocation(member.name)?.name;
+  if (name === undefined || !ts.isClassLike(member.parent)) return [];
+  return (member.parent.heritageClauses ?? []).flatMap((c) => [...c.types]).flatMap((t) => {
+    const inherited = checker.getPropertyOfType(checker.getTypeAtLocation(t), name);
+    const declared = inherited?.valueDeclaration;
+    return inherited === undefined ? [] : [checker.getTypeOfSymbol(inherited), ...(declared ? [checker.getTypeAtLocation(declared)] : [])];
+  });
+}
+
+/** The type of `node`, asked for once: the checker works out that of a
+ * literal anew each time, and each element of one asks for it. */
+const typesOnce = new Map();
+function typeOnce(node) {
+  if (!typesOnce.has(node)) typesOnce.set(node, checker.getTypeAtLocation(node));
+  return typesOnce.get(node);
+}
+
+/** Whether `e` is `a ? b : c`, `a || b`, `a && b` or `a ?? b`. */
+const isChoice = (e) => ts.isConditionalExpression(e)
+  || (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) && !ASSIGNMENTS.has(e.operatorToken.kind));
+
+/** The outermost choice that may give the value of `e`, itself or through
+ * others in it: `e` where there is none, `undefined` where the value is only
+ * tested. Its type is made of all that they give; asking for the types of
+ * those inside takes the cube of the length of a chain. */
+function outermostChoice(e) {
+  let choice = e;
+  for (let at = e; ; at = at.parent) {
+    const { parent } = at;
+    if (isChoice(parent)) {
+      // `a && b` has nothing of `a` but what is false.
+      const tested = ts.isConditionalExpression(parent) ? parent.condition === at
+        : parent.left === at && parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken;
+      if (tested) return undefined;
+      choice = parent;
+    } else if (!ts.isParenthesizedExpression(parent)) return choice;
+  }
+}
+
+/** The types of the place that the value of `e` goes to, where that place has
+ * one of its own: here, and as it is declared (`() => T`). */
+function placesOf(e) {
+  const { parent } = e;
+  const any = checker.getAnyType();
+  const typeOf = typeOnce;
+  if ((ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent))
+    && parent.initializer === e) {
+    const own = parent.type ? [checker.getTypeFromTypeNode(parent.type)] : ts.isIdentifier(parent.name) ? [typeOf(parent.name)] : [];
+    return ts.isPropertyDeclaration(parent) ? [...own, ...inheritedTypes(parent)] : own;
+  }
+  const returned = returnedBy(e);
+  if (returned !== undefined) {
+    if (returned.fn.asteriskToken) return [checker.getContextualType(e) ?? any];
+    const signature = checker.getSignatureFromDeclaration(returned.fn);
+    const type = signature === undefined ? any : checker.getReturnTypeOfSignature(signature);
+    return [returned.async && isPromise(type) ? promisedValue(type) : type];
+  }
+  if (ts.isYieldExpression(parent)) return [checker.getContextualType(e) ?? any];
+  if (ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent)) {
+    return ts.isConstTypeReference(parent.type) ? [] : [checker.getTypeFromTypeNode(parent.type)];
+  }
+  // One type for both sides: that of `ok ? f : () => {}` is `() => void`.
+  if (isChoice(parent)) {
+    const choice = outermostChoice(e);
+    return choice === undefined ? [] : [typeOf(choice)];
+  }
+  if (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind)) {
+    if (parent.left === e) return [];
+    const left = withoutParens(parent.left);
+    if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) return [any];
+    const declared = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(left) ? left.name : left)?.valueDeclaration;
+    return declared === undefined ? [typeOf(left)] : [typeOf(left), typeOf(declared)];
+  }
+  if (ts.isArrayLiteralExpression(parent)) {
+    if (isPattern(parent)) return [];
+    const type = typeOf(parent);
+    if (ts.isSpreadElement(e)) return [type];
+    return [checker.isTupleType(type) ? checker.getTypeArguments(type)[parent.elements.indexOf(e)] ?? any : checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? any];
+  }
+  if (ts.isForOfStatement(parent)) return parent.expression === e && !ts.isVariableDeclarationList(parent.initializer) ? [any] : [];
+  if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(e)) return argumentPlaces(parent, e);
+  return [];
+}
+
+/** Whether `e`, an array or object literal, is assigned to. */
+function isPattern(e) {
+  let at = e;
+  while (ts.isArrayLiteralExpression(at.parent) || ts.isObjectLiteralExpression(at.parent) || ts.isPropertyAssignment(at.parent)
+    || ts.isSpreadElement(at.parent) || ts.isSpreadAssignment(at.parent)) at = at.parent;
+  const { parent } = at;
+  return (ts.isBinaryExpression(parent) && ASSIGNMENTS.has(parent.operatorToken.kind) && parent.left === at)
+    || (ts.isForOfStatement(parent) && parent.initializer === at);
+}
+
+/** `placesOf` an argument of `call`. */
+function argumentPlaces(call, e) {
+  const any = checker.getAnyType();
+  const signature = checker.getResolvedSignature(call);
+  const decl = signature?.declaration;
+  const index = call.arguments.indexOf(e);
+  let name = withoutParens(call.expression);
+  while (ts.isPropertyAccessExpression(name)) name = withoutParens(name.expression);
+  // Nothing declares `console`.
+  const undeclared = ts.isIdentifier(name) && checker.getSymbolAtLocation(name) === undefined;
+  if (decl === undefined && !undeclared) return [any];
+  if (undeclared || !isProjectFile(decl.getSourceFile())) {
+    // A function is told of by the call (`asyncForm`). What only holds one
+    // is not called by `Object.keys(commands)` and `console.log(store)`.
+    if (undeclared || (!ts.isSpreadElement(e) && givesPromise(e))) return [];
+    if (index > 0 && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "assign" && isGlobalName(call.expression.expression, "Object")) return [any];
+    const type = ts.isSpreadElement(e) ? undefined : parameterType(signature, index);
+    return type === undefined || takesAnything(type) || type.flags & ts.TypeFlags.Instantiable ? [] : [type];
+  }
+  if (ts.isSpreadElement(e)) return [any];
+  const declared = [...new Set([decl, withBody(decl)])].map((d) => parameterType(checker.getSignatureFromDeclaration(d), index));
+  return [parameterType(signature, index), ...declared].filter((t) => t !== undefined);
+}
+
+/** The type of the argument at `index` of a call of `signature`. */
+function parameterType(signature, index) {
+  const { parameters } = signature;
+  const last = parameters.at(-1);
+  const rest = last?.valueDeclaration !== undefined && ts.isParameter(last.valueDeclaration) && last.valueDeclaration.dotDotDotToken !== undefined;
+  if (!rest || index < parameters.length - 1) return parameters[index] && checker.getTypeOfSymbol(parameters[index]);
+  const type = checker.getTypeOfSymbol(last);
+  if (checker.isTupleType(type)) return checker.getTypeArguments(type)[index - parameters.length + 1];
+  return checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? checker.getAnyType();
+}
+
+/** Whether `type` is an interface or a class of the library, known by its
+ * name and its type arguments. */
+function isLibraryType(type) {
+  const { symbol } = type;
+  const file = symbol && symbol.flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.Class) ? declarationOf(symbol)?.getSourceFile() : undefined;
+  return file !== undefined && (isLibFile(file) || isNodeFile(file));
+}
+const argumentsOfType = (type) => (type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : []);
+const signaturesOf = (type) => [ts.SignatureKind.Call, ts.SignatureKind.Construct].map((kind) => checker.getSignaturesOfType(type, kind));
+
+/** Whether a promise is `type`, or a part of it, or what a function in it
+ * takes or gives. It counts as one when it has more than `MOST_TYPES` parts,
+ * or parts that hold ever larger versions of themselves (`Filter<T>` with a
+ * `Filter<WithId<T>>` in it): those have no end. Not for an array in an array
+ * in an array: only a type of the project can go on for ever. */
+const MOST_TYPES = 5000;
+const promising = new Map();
+function mentionsPromise(type) {
+  if (promising.has(type)) return promising.get(type);
+  const parts = (t) => {
+    if (t.isUnionOrIntersection()) return t.types;
+    if (t.flags & ts.TypeFlags.Instantiable) return [checker.getBaseConstraintOfType(t)];
+    if (!(t.flags & ts.TypeFlags.Object)) return [];
+    if (isLibraryType(t)) return argumentsOfType(t);
+    return [
+      ...signaturesOf(t).flat().flatMap((s) => [checker.getReturnTypeOfSignature(s), ...s.parameters.map((p) => checker.getTypeOfSymbol(p))]),
+      ...checker.getPropertiesOfType(t).map((p) => checker.getTypeOfSymbol(p)), ...checker.getIndexInfosOfType(t).map((info) => info.type),
+    ];
+  };
+  // Each type, with the one it is a part of.
+  const seen = new Map([[type, undefined]]);
+  const nested = (t) => {
+    const name = isLibraryType(t) ? undefined : t.aliasSymbol ?? t.symbol;
+    let versions = 0;
+    for (let of = seen.get(t); name !== undefined && of !== undefined; of = seen.get(of)) if ((of.aliasSymbol ?? of.symbol) === name) versions += 1;
+    return versions > 3;
+  };
+  for (const t of seen.keys()) {
+    if (promising.get(t) === false) continue;
+    if (promising.get(t) || isPromise(t) || seen.size > MOST_TYPES || nested(t)) {
+      promising.set(type, true);
+      return true;
+    }
+    for (const part of parts(t)) if (part !== undefined && !seen.has(part)) seen.set(part, t);
+  }
+  for (const t of seen.keys()) promising.set(t, false);
+  return false;
+}
+
+/** Whether `type` is `any`, `unknown`, `object` or `{}`. */
+function takesAnything(type) {
+  if (type.flags & (ts.TypeFlags.AnyOrUnknown | ts.TypeFlags.NonPrimitive)) return true;
+  return (type.flags & ts.TypeFlags.Object) !== 0 && checker.getPropertiesOfType(type).length === 0
+    && checker.getIndexInfosOfType(type).length === 0 && signaturesOf(type).flat().length === 0;
+}
+
+/** Whether a value of type `from` is or gives a promise that `to`, the type
+ * of the place it goes to, does not tell of. A place that takes anything
+ * tells of nothing. Types so deep or so large that this looks no further
+ * count as one that does not. */
+const DEEPEST = 20;
+const MOST_PAIRS = 1000;
+const typeNumbers = new Map();
+const numberOf = (type) => typeNumbers.get(type) ?? typeNumbers.set(type, typeNumbers.size).get(type);
+function losesPromise(from, to, asked = new Set(), depth = 0) {
+  if (from === to || (!mentionsPromise(from) && !mentionsPromise(to))) return false;
+  if (depth > DEEPEST) return true;
+  const lost = (a, b) => losesPromise(a, b, asked, depth + 1);
+  if (from.flags & ts.TypeFlags.Instantiable) {
+    const bound = checker.getBaseConstraintOfType(from);
+    return bound !== undefined && bound !== from && lost(bound, to);
+  }
+  if (from.isUnion()) return from.types.some((t) => lost(t, to));
+  if (!(from.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection))) return false;
+  if (takesAnything(to)) return mentionsPromise(from);
+  if (to.flags & ts.TypeFlags.Instantiable) {
+    // `T extends string ? void : Promise<void>` is `void` to some callers.
+    const bound = to.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(to) : undefined;
+    return bound === undefined || bound === to ? mentionsPromise(from) : lost(from, bound);
+  }
+  if (to.isUnion()) {
+    const takes = to.types.filter((t) => checker.isTypeAssignableTo(from, t));
+    return (takes.length > 0 ? takes : to.types).every((t) => lost(from, t));
+  }
+  if (isPromise(from)) return !isPromise(to) || lost(promisedValue(from), promisedValue(to));
+  if (isPromise(to)) return mentionsPromise(from);
+  // What it gives is thrown away (`() => void`), or it is no value at all.
+  if (!(to.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection))) return false;
+  const pair = `${numberOf(from)} ${numberOf(to)}`;
+  if (asked.has(pair)) return false;
+  if (asked.add(pair).size > MOST_PAIRS) return true;
+  const typeOf = (symbol) => checker.getTypeOfSymbol(symbol);
+  if (isLibraryType(to)) {
+    const [given, taken] = [argumentsOfType(from), argumentsOfType(to)];
+    const list = checker.isArrayType(from) || checker.isTupleType(from);
+    if (from.symbol === to.symbol || (isLibraryType(from) && given.length === taken.length)) return given.some((t, i) => lost(t, taken[i] ?? to));
+    if (list && taken.length > 0) return given.some((t) => lost(t, taken[0]));
+    if (taken.length > 0 || to.symbol.name === "Function" || to.symbol.name === "Object") return mentionsPromise(from);
+  }
+  if (checker.isTupleType(to)) {
+    const taken = argumentsOfType(to);
+    return argumentsOfType(from).some((t, i) => lost(t, taken[i] ?? taken.at(-1) ?? checker.getAnyType()));
+  }
+  const own = checker.getPropertiesOfType(from);
+  const taken = checker.getPropertiesOfType(to);
+  const [signatures, indexes] = [signaturesOf(to), checker.getIndexInfosOfType(to)];
+  const known = checker.getIndexInfosOfType(from).map((info) => info.type);
+  return signaturesOf(from).some((given, kind) => given.some((a) => signatures[kind].some((b) => signatureLoses(a, b, lost))))
+    || taken.some((p) => {
+      const same = checker.getPropertyOfType(from, p.name);
+      return (same === undefined ? known : [typeOf(same)]).some((t) => lost(t, typeOf(p)));
+    })
+    || indexes.some(({ type }) => [...own.map(typeOf), ...known].some((t) => lost(t, type)));
+}
+
+/** `losesPromise` for a function called by the signature `to`, which gives
+ * `from` its arguments. */
+function signatureLoses(from, to, lost) {
+  if (lost(checker.getReturnTypeOfSignature(from), checker.getReturnTypeOfSignature(to))) return true;
+  return to.parameters.some((p, i) => {
+    const taken = parameterType(from, i);
+    const given = parameterType(to, i);
+    return taken !== undefined && given !== undefined && lost(given, taken);
+  });
+}
+
+/** Whether another file runs `file` before itself. `import { type Row }`
+ * does, `import type { Row }` does not. */
+const importedFiles = new Set(files.flatMap((rel) => (program.getSourceFile(path.join(root, rel))?.statements ?? [])
+  .filter((s) => (ts.isImportDeclaration(s) && !s.importClause?.isTypeOnly) || (ts.isExportDeclaration(s) && !s.isTypeOnly))
+  .filter((s) => s.moduleSpecifier?.text.startsWith("."))
+  .map((s) => resolveImport(path.relative(root, path.resolve(root, path.dirname(rel), s.moduleSpecifier.text)).split(path.sep).join("/")))));
+const isImported = (file) => importedFiles.has(relOf(file));
 
 /** Whether `e` is an interface of `node:readline`, or the name of one. */
 function readsLines(e) {
-  e = bare(e);
+  e = withoutParens(e);
   if (ts.isIdentifier(e)) {
     const decl = declarationOf(namedSymbol(e));
-    e = decl && ts.isVariableDeclaration(decl) && decl.initializer ? bare(decl.initializer) : e;
+    e = decl && ts.isVariableDeclaration(decl) && decl.initializer ? withoutParens(decl.initializer) : e;
   }
   if (!ts.isCallExpression(e)) return false;
-  const callee = bare(e.expression);
+  const callee = withoutParens(e.expression);
   return (ts.isPropertyAccessExpression(callee) ? callee.name.text : callee.text) === "createInterface";
 }
+
+/** Whether `call` is `f().catch(h)`, which has the value of `f()`. */
+const handlesRejection = (call) => ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "catch" && makesPromise(call.expression.expression);
 
 /** What `call`, `f().catch(h)`, is. Awaited, or at the end of the program,
  * it is a `try` around `f()` when `f` is `async`: what another function
  * throws before it gives its promise does not come to `h`. */
 function handledPromise(call, callee) {
   const name = `Promise.prototype.${callee.name.text}`;
-  const from = bare(callee.expression);
+  const from = withoutParens(callee.expression);
   if (callee.name.text !== "catch" || call.arguments.length !== 1 || !ts.isCallExpression(from)
     || givesPromise(call.arguments[0]) || unawaited(call) !== undefined) return name;
-  const direct = bare(from.expression);
+  const direct = withoutParens(from.expression);
+  if (promisedFile(from)) return undefined;
   const called = ts.isFunctionLike(direct) ? direct : resolvedDeclaration(from);
   if (called === undefined || !ts.isFunctionLike(called)) return name;
   return hasModifier(called, ts.SyntaxKind.AsyncKeyword) ? undefined : `${name} of a function that is not async`;
@@ -1101,16 +1507,25 @@ function handledPromise(call, callee) {
 function unawaited(call) {
   let at = call;
   let { parent } = at;
-  const passesOn = () => bare(parent) !== parent || ts.isVoidExpression(parent)
+  let dropped = false;
+  const passesOn = () => withoutParens(parent) !== parent || ts.isVoidExpression(parent)
     || (ts.isConditionalExpression(parent) && parent.condition !== at)
-    || (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind));
-  while (passesOn()) [at, parent] = [parent, parent.parent];
+    || (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind) && !ASSIGNMENTS.has(parent.operatorToken.kind) && parent.right === at);
+  while (passesOn()) {
+    dropped ||= ts.isVoidExpression(parent);
+    [at, parent] = [parent, parent.parent];
+  }
+  // `() => void f()` gives `undefined`.
+  if (dropped && !ts.isExpressionStatement(parent)) return "a call that nothing waits for";
+  // A promise is never `null` or `false`: `f() || g()` does not call `g`.
+  if (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind)) return "a promise kept for later";
   if (ts.isAwaitExpression(parent)) return undefined;
   if (ts.isReturnStatement(parent)) {
-    // `try { return f(); } catch { .. }` does not catch what `f` rejects.
-    const around = ts.findAncestor(parent, (n) => ts.isFunctionLike(n) || (ts.isBlock(n) && ts.isTryStatement(n.parent)
-      && (n.parent.tryBlock === n || (n.parent.catchClause !== undefined && n.parent.finallyBlock !== undefined))));
-    return around !== undefined && ts.isBlock(around) ? "a promise returned out of a try" : undefined;
+    // `try { return f(); } catch { .. }` does not catch what `f` rejects, and
+    // `finally` runs before `f` is over, also after a `catch` that returns.
+    const around = ts.findAncestor(parent, (n) => ts.isFunctionLike(n) || (ts.isTryStatement(n.parent) && n.parent.tryBlock === n)
+      || (ts.isCatchClause(n) && n.parent.finallyBlock !== undefined));
+    return around === undefined || ts.isFunctionLike(around) ? undefined : "a promise returned out of a try";
   }
   if (ts.isArrowFunction(parent)) return undefined;
   // `f().catch(h)` and `Promise.all([f(), g()])` tell of it themselves.
@@ -1119,7 +1534,10 @@ function unawaited(call) {
   if (ts.isCallExpression(given) && ts.isPropertyAccessExpression(given.expression)
     && isGlobalName(given.expression.expression, "Promise")) return undefined;
   if (!ts.isExpressionStatement(parent)) return "a promise kept for later";
-  return endsProgram(parent) ? undefined : "a call that nothing waits for";
+  if (!endsProgram(parent)) return "a call that nothing waits for";
+  // `f().catch(h)` handles what `f` rejects.
+  if (!(ts.isPropertyAccessExpression(call.expression) && PROMISE_METHODS.has(call.expression.name.text))) unhandled = true;
+  return settled(call);
 }
 
 /** Whether nothing of the program runs after `statement`: it is the last one
@@ -1137,8 +1555,7 @@ function endsProgram(statement) {
   const file = at.parent;
   const runs = (s) => !(ts.isFunctionDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)
     || ts.isExportDeclaration(s) || ts.isImportDeclaration(s) || s.kind === ts.SyntaxKind.EmptyStatement);
-  return !file.statements.slice(file.statements.indexOf(at) + 1).some(runs)
-    && !modules.some((m) => m.imports.some((i) => i.file === relOf(file) && !(i.names.length > 0 && i.names.every((n) => n.type_only))));
+  return !file.statements.slice(file.statements.indexOf(at) + 1).some(runs) && !isImported(file);
 }
 
 /** Text functions whose result depends on ICU's locale and Unicode data
@@ -1321,13 +1738,15 @@ function fsFunctionOf(callee) {
  * function (or nothing), `{ next, decl }` where it is a `const` alias. */
 function fsFunctionStep(callee) {
   callee = bare(callee);
-  if (ts.isPropertyAccessExpression(callee)) return { name: fsModule(callee.expression) ? callee.name.text : undefined };
+  if (ts.isPropertyAccessExpression(callee)) {
+    return { name: fsModule(callee.expression) ? promisedName(callee.name.text, givesPromises(callee.expression)) : undefined };
+  }
   if (!ts.isIdentifier(callee)) return {};
   const symbol = checker.getSymbolAtLocation(callee);
   const decl = declarationOf(symbol);
   if (!decl) return {};
   if (ts.isImportSpecifier(decl)) {
-    if (fsImport(decl)) return { name: (decl.propertyName ?? decl.name).text };
+    if (fsImport(decl)) return { name: promisedName((decl.propertyName ?? decl.name).text, givesPromises(decl)) };
     // From a project module (issue #47): what it re-exports from fs
     // (`export { writeFileSync as save } from "node:fs"`), or the `const`
     // it exports (`export const save = fs.writeFileSync`).
@@ -1340,7 +1759,7 @@ function fsFunctionStep(callee) {
   if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && ts.isVariableDeclaration(decl.parent.parent)) {
     const key = decl.propertyName ?? decl.name;
     const from = decl.parent.parent.initializer;
-    return { name: ts.isIdentifier(key) && from !== undefined && fsModule(from) ? key.text : undefined };
+    return { name: ts.isIdentifier(key) && from !== undefined && fsModule(from) ? promisedName(key.text, givesPromises(from)) : undefined };
   }
   if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined && ts.isVariableDeclarationList(decl.parent)
     && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
@@ -1355,9 +1774,9 @@ function fsFunctionStep(callee) {
 function reexportedFsName(symbol) {
   for (let i = 0; symbol !== undefined && i < FS_ALIAS_DEPTH; i++) {
     for (const d of symbol.declarations ?? []) {
-      if (ts.isImportSpecifier(d) && fsImport(d)) return (d.propertyName ?? d.name).text;
+      if (ts.isImportSpecifier(d) && fsImport(d)) return promisedName((d.propertyName ?? d.name).text, givesPromises(d));
       const from = ts.isExportSpecifier(d) ? d.parent.parent.moduleSpecifier : undefined;
-      if (from !== undefined && ts.isStringLiteral(from) && THROWING_MODULES.has(from.text)) return (d.propertyName ?? d.name).text;
+      if (from !== undefined && ts.isStringLiteral(from) && THROWING_MODULES.has(from.text)) return promisedName((d.propertyName ?? d.name).text, PROMISING_MODULES.has(from.text));
     }
     if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return undefined;
     symbol = checker.getImmediateAliasedSymbol(symbol);
@@ -1376,9 +1795,32 @@ function fsImport(decl) {
  * import, `fs` in `fs.mkdirSync`). */
 function fsModule(e) {
   e = bare(e);
+  // `fs.promises`
+  if (ts.isPropertyAccessExpression(e)) return e.name.text === "promises" && fsModule(e.expression);
   if (!ts.isIdentifier(e)) return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
   return decl !== undefined && fsImport(decl);
+}
+
+/** Whether `of`, an fs module or a name imported from one, is of
+ * `fs/promises`: that module, or `promises` of `fs`. */
+function givesPromises(of) {
+  if (!ts.isImportSpecifier(of)) {
+    of = bare(of);
+    if (ts.isPropertyAccessExpression(of)) return of.name.text === "promises";
+    of = declarationOf(checker.getSymbolAtLocation(of));
+  }
+  if (ts.isImportSpecifier(of) && (of.propertyName ?? of.name).text === "promises") return true;
+  return PROMISING_MODULES.has(ts.findAncestor(of, ts.isImportDeclaration)?.moduleSpecifier.text);
+}
+
+/** Whether `call` is one of a function of `fs/promises`, whose type a project
+ * without `@types/node` does not have. */
+function callsPromisedFs(call) {
+  const callee = bare(call.expression);
+  if (ts.isPropertyAccessExpression(callee)) return fsModule(callee.expression) && givesPromises(callee.expression);
+  const decl = ts.isIdentifier(callee) ? declarationOf(checker.getSymbolAtLocation(callee)) : undefined;
+  return decl !== undefined && ts.isImportSpecifier(decl) && fsImport(decl) && givesPromises(decl);
 }
 
 /** A `const` at the top of a module whose value is not a function. */
@@ -1555,7 +1997,7 @@ function returnsThis(method) {
  * `undefined`: `move(n: number): Point { ..; return this; }` of a class that
  * implements `Point` gives a value of another Rust type. */
 function givesOwnClass(method) {
-  const type = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(method));
+  const type = returnedType(method);
   return (type.isUnion() ? type.types : [type]).every((t) => (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0
     || t.isThisType || t.symbol === method.parent.symbol);
 }
@@ -1715,6 +2157,8 @@ function scanUnit(body, params, unit) {
     classes: new Set(), subclassCalls: new Set(), staticSets: [],
     // What of it is asynchronous, as `asyncUse` has it.
     asyncUses: [],
+    // The `throw` statements of a value that is no error.
+    throwsOther: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1799,8 +2243,7 @@ function scanUnit(body, params, unit) {
     return unchangeable(type) ? undefined : byType(partOf(e), type);
   };
   const partOf = (e) => {
-    if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
-      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
+    if (bare(e) !== e) return value(bare(e));
     if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
     if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
     if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false, read: e.pos };
@@ -1836,6 +2279,7 @@ function scanUnit(body, params, unit) {
     }
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
       const callee = e.expression;
+      if (handlesRejection(e)) return value(callee.expression);
       if (ts.isIdentifier(callee.expression) && e.arguments.length > 0
         && ((callee.expression.text === "Object" && ["values", "entries"].includes(callee.name.text))
           || (callee.expression.text === "Array" && callee.name.text === "from"))) {
@@ -2057,7 +2501,10 @@ function scanUnit(body, params, unit) {
     if (ts.isReturnStatement(node) && node.expression && unit !== undefined && ts.findAncestor(node, ts.isFunctionLike) === unit) {
       gives(node.expression);
     }
-    if (ts.isThrowStatement(node) && !caught) facts.throws = true;
+    if (ts.isThrowStatement(node)) {
+      if (!caught) facts.throws = true;
+      if (!isError(node.expression)) facts.throwsOther.push(node);
+    }
     markUmaskValue(node);
     const later = asyncUse(node);
     if (later !== undefined) facts.asyncUses.push({ node, name: later });
@@ -2391,6 +2838,11 @@ function joinPart(into, m) {
 }
 
 function bare(e) {
+  // What waits for a promise has its value (issue #269).
+  while (ts.isAwaitExpression(e = withoutParens(e))) e = e.expression;
+  return e;
+}
+function withoutParens(e) {
   while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
     || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) e = e.expression;
   return e;
@@ -3495,6 +3947,10 @@ function importOf(node, fromFile) {
   }
   const clause = node.importClause;
   const typeOnly = clause?.isTypeOnly ?? false;
+  // The types of the frontend do not have what `node:timers/promises` gives.
+  if (from.endsWith("/promises") && !PROMISING_MODULES.has(from) && !from.startsWith(".") && !typeOnly) {
+    markUnsupported(node, `${ASYNC_OUTSIDE_V1} (${from})`);
+  }
   const names = [];
   if (clause?.name) names.push({ name: "default", alias: clause.name.text, type_only: typeOnly });
   const bindings = clause?.namedBindings;
@@ -3765,7 +4221,7 @@ const changedCopies = copyChanges();
 /** Whether a function gives an instance of a project class that is no error,
  * maybe `null` or `undefined`. */
 function givesClass(decl) {
-  const type = checker.getNonNullableType(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(decl)));
+  const type = checker.getNonNullableType(returnedType(decl));
   const cls = declarationOf((type.isThisType ? checker.getBaseConstraintOfType(type) : type)?.symbol);
   return cls !== undefined && ts.isClassDeclaration(cls) && isProjectFile(cls.getSourceFile()) && errorChain(cls).length === 0;
 }
@@ -3799,6 +4255,7 @@ function partsOf(e) {
   }
   if (ts.isArrayLiteralExpression(e)) return e.elements.filter(ts.isSpreadElement).flatMap((x) => copied(partsOf(x.expression)));
   if (!ts.isCallExpression(e)) return [];
+  if (handlesRejection(e)) return partsOf(e.expression.expression);
   const own = resolvedDeclaration(e);
   // `const same = table.addRow(1)`, whose method returns `this`.
   if (own !== undefined && ts.isMethodDeclaration(own) && returnsThis(own)) return partsOf(e.expression.expression);
@@ -3976,6 +4433,10 @@ for (let before = -1; before !== left.length;) {
 // call that follows the machine's locale is converted as `en-US`, with a
 // note where it runs. A local date is a note too when the program reads no
 // `Date` at all (issue #236).
+const reached = reachedUnits({
+  checker, units, isProjectFile, namedSymbol, targetSymbol, constructionUnit,
+  topLevel: topLevelBodies.map((code, i) => ({ code, calls: topLevelFacts[i].calls })),
+});
 function reachedFrom(pending) {
   const found = new Set();
   while (pending.length > 0) {
@@ -3986,15 +4447,18 @@ function reachedFrom(pending) {
   }
   return found;
 }
-const startsAt = topLevelFacts.flatMap((facts) => [...facts.calls]);
-const reached = reachedFrom([...startsAt]);
 for (const [decl, { facts }] of units) {
   const form = asyncUse(decl);
   if (form !== undefined) facts.asyncUses.push({ node: decl, name: form });
 }
-// What runs a method without its name (an interface, a parent class, `any`, a
-// `for..of` over `[Symbol.iterator]`) is not known to reach it.
-const mayRun = reachedFrom([...startsAt, ...[...units.keys()].filter(ts.isClassElement)]);
+// Node tells of a rejected value that is no error in other words than of the
+// same value thrown.
+if (unhandled) {
+  for (const facts of allFacts) for (const node of facts.throwsOther) facts.asyncUses.push({ node, name: "a rejection that is not an Error" });
+}
+// Asynchronous code counts in every method, whoever calls it, and in what
+// `reached` finds besides (the function of a static field).
+const mayRun = reachedFrom([...reached, ...[...units.keys()].filter(ts.isClassElement)]);
 const asyncUses = [
   ...topLevelFacts.flatMap((facts) => facts.asyncUses.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.asyncUses.map((use) => ({ ...use, runs: mayRun.has(decl) }))),
@@ -4245,6 +4709,7 @@ const out = {
   unsupported,
   ...(notes.length > 0 ? { notes } : {}),
   ...(enumUses.length > 0 ? { enum_values: enumUses } : {}),
+  ...(waits.size > 0 ? { waits: [...waits.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line)) } : {}),
   ...(reads.length > 0 ? { json_reads: reads } : {}),
   ...(changedCopies.length > 0 ? { copy_changes: changedCopies } : {}),
 };

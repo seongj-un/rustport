@@ -1815,19 +1815,20 @@ fn unsupported_constructs_are_listed_not_dropped() {
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
     }
-    assert!(program.notes[0].starts_with("odd.ts:16: async function: 비동기 코드"));
+    // An `async` function is a plain one (issue #269).
+    assert_eq!((program.waits.len(), program.waits[0].line), (1, 16));
 }
 
 /// Issue #269: code that may go on after what follows it is listed where the
-/// entry point reaches it, by its form, and is a note elsewhere.
+/// entry point reaches it, by its form, and is a note elsewhere. A promise
+/// that is waited for where it is made is not: that code runs in order.
 #[test]
 fn asynchronous_code_is_listed_by_its_form() {
     let base = "async function f(n: number): Promise<number> { if (n < 0) throw new Error(\"below\"); return n; }
 function hands(n: number): Promise<number> { return f(n); }
 ";
     for (text, want) in [
-        // Awaited, handed on, or the last thing the program does: only the
-        // functions themselves.
+        // Awaited, handed on, or the last thing the program does.
         (
             "async function main() { console.log(await f(1), await (f(2)), await hands(3)); }\nmain();\n",
             vec![],
@@ -1842,6 +1843,18 @@ function hands(n: number): Promise<number> { return f(n); }
         ),
         (
             "(async () => { await f(1); })().catch(console.error);\n",
+            vec![],
+        ),
+        (
+            "export {};\nconsole.log(await f(1));\nconsole.log(await hands(2));\n",
+            vec![],
+        ),
+        (
+            "async function twice<T>(work: () => Promise<T>) { await work(); return await work(); }\ntwice(async () => { await f(1); });\n",
+            vec![],
+        ),
+        (
+            "const run: Record<string, () => void | Promise<void>> = { a: async () => { await f(1); }, b() {} };\nawait run.a!();\nexport {};\n",
             vec![],
         ),
         // A `try` does not catch what is returned out of it.
@@ -1907,16 +1920,50 @@ function hands(n: number): Promise<number> { return f(n); }
             vec![(3, "a callback that gives a promise")],
         ),
         (
-            "export {};\nconsole.log(await f(1));\n",
-            vec![(4, "await at the top level")],
-        ),
-        (
             "async function* g() { yield 1; }\nasync function h() { for await (const n of g()) console.log(n); }\nh();\n",
             vec![(3, "async generator"), (4, "for await")],
         ),
         (
             "import { createInterface } from \"node:readline\";\nasync function g() {\n  const lines = createInterface({ input: process.stdin });\n  for await (const line of lines) console.log(line);\n}\ng();\n",
             vec![(6, "for await over the lines of readline")],
+        ),
+        // What calls it does not know that it gives a promise.
+        (
+            "function now(work: () => void) { work(); }\nnow(async () => { await f(1); });\n",
+            vec![(4, "a callback that gives a promise")],
+        ),
+        (
+            "const run: Record<string, () => void> = { a: async () => { await f(1); } };\nrun.a!();\n",
+            vec![(3, "an async function where a plain one is expected")],
+        ),
+        (
+            "class Shape { draw(): void {} }\nclass Dot extends Shape { async draw(): Promise<void> { await f(1); } }\nconst s: Shape = new Dot();\ns.draw();\nnew Dot().draw();\n",
+            vec![
+                (4, "an async function where a plain one is expected"),
+                (5, "an async function where a plain one is expected"),
+            ],
+        ),
+        (
+            "async function g(x: any) { await x; }\ng(1);\n",
+            vec![(3, "await of a value whose type is not known")],
+        ),
+        // Node tells of `\"text\"` in other words than of a thrown one, but
+        // not where it is caught or thrown by an `await` at the top level.
+        (
+            "async function g() { throw \"text\"; }\ng();\n",
+            vec![(3, "a rejection that is not an Error")],
+        ),
+        (
+            "async function g() { throw \"text\"; }\ng().catch(console.error);\n",
+            vec![],
+        ),
+        (
+            "async function g() { throw \"text\"; }\nawait g();\nexport {};\n",
+            vec![],
+        ),
+        (
+            "async function g() { try { await f(1); } catch (e) { throw e; } }\ng();\n",
+            vec![],
         ),
         // Without `@types/node` nothing tells that these give a promise.
         (
@@ -1929,7 +1976,7 @@ function hands(n: number): Promise<number> { return f(n); }
         ),
     ] {
         let program = read_main(&format!("{base}{text}"));
-        let mut others: Vec<(u32, &str)> = program
+        let found: Vec<(u32, &str)> = program
             .unsupported
             .iter()
             .filter_map(|u| {
@@ -1937,71 +1984,606 @@ function hands(n: number): Promise<number> { return f(n); }
                 Some((u.line, form.strip_prefix(" (")?.strip_suffix(')')?))
             })
             .collect();
-        let all = others.len();
-        others.retain(|(_, form)| *form != "async function");
-        assert!(others.len() < all, "{text}: no async function listed");
-        assert_eq!(others, want, "{text}");
+        assert_eq!(found, want, "{text}");
     }
     // Nothing calls it.
     let program = read_main(&format!(
         "{base}export function g() {{ f(1); }}\nconsole.log(1);\n"
     ));
     assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
-    let lines: Vec<&str> = program
-        .notes
-        .iter()
-        .map(|n| n.split(": 비동기 코드(v1 범위 밖)").next().unwrap())
-        .collect();
-    assert_eq!(
-        lines,
-        [
-            "main.ts:1: async function",
-            "main.ts:3: a call that nothing waits for"
-        ]
+    assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
+    assert!(
+        program.notes[0]
+            .starts_with("main.ts:3: a call that nothing waits for: 비동기 코드(v1 범위 밖)"),
+        "{:?}",
+        program.notes
     );
     // A program without any.
     let program = read_main("const then = [1].map((n) => n + 1);\nconsole.log(then);\n");
     assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
+    assert!(program.waits.is_empty());
+}
+
+/// Issue #269: what waits for a promise has its value, so a function that
+/// gives one returns the value, and throws where it rejects. The functions of
+/// `fs/promises` that the runtime has are those of their `Sync` forms.
+#[test]
+fn a_function_that_gives_a_promise_returns_its_value() {
+    let program = read_main(
+        "import { readFile, writeFile as save } from \"node:fs/promises\";
+import { promises as fs } from \"node:fs\";
+type Row = { n: number };
+async function load(path: string): Promise<Row[]> {
+  return JSON.parse(await readFile(path, \"utf8\")) as Row[];
+}
+async function quiet(path: string) {
+  try { await load(path); return true; } catch { return false; }
+}
+function hands(path: string): Promise<Row[]> { return load(path); }
+class Log {
+  rows: Row[] = [];
+  async add(row: Row): Promise<void> { this.rows.push(row); }
+  write(path: string) { return save(path, String(this.rows.length), { mode: 0o600 }); }
+}
+async function main(run: () => void | Promise<void>): Promise<void> {
+  const log = new Log();
+  await log.add({ n: 1 });
+  await log.write(\"n.txt\");
+  await fs.mkdir(\"d\");
+  await run();
+}
+main(() => {});
+function plain(n: number): number { return n + 1; }
+",
+    );
+    assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
+    let facts = |f: &rustport::ir::Function| (shown(&f.returns), f.throws, f.is_async);
+    let of = |name: &str| facts(function_of(&program, name));
+    assert_eq!(of("load"), ("@Row[]".to_string(), true, true));
+    assert_eq!(of("quiet"), ("boolean".to_string(), false, true));
+    assert_eq!(of("hands"), ("@Row[]".to_string(), true, false));
+    assert_eq!(of("main"), ("void".to_string(), true, true));
+    let main = function_of(&program, "main");
+    assert_eq!(shown(&main.params[0].ty), "() => void");
+    let modes = |f: &rustport::ir::Function| {
+        let calls = f.file_modes.iter();
+        calls.map(|m| m.call.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(modes(main), ["mkdirSync"]);
+    let log = class_of(&program, "Log");
+    let method = |name: &str| {
+        log.methods
+            .iter()
+            .find(|m| m.function.name == name)
+            .unwrap()
+    };
+    assert!(method("add").mutates_this && !method("add").function.throws);
+    assert!(!method("write").mutates_this && method("write").function.throws);
+    assert_eq!(modes(&method("write").function), ["writeFileSync"]);
+    let lines: Vec<u32> = program.waits.iter().map(|at| at.line).collect();
+    assert_eq!(lines, [4, 5, 7, 8, 13, 16, 18, 19, 20, 21, 23]);
+
+    // The skeleton has plain functions, and the prompts say so.
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let slot = |id: &str| skeleton.slots.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(
+        slot("main_ts::load").signature.as_deref(),
+        Some("pub fn load(path: &str) -> Result<Vec<Row>, Exception>")
+    );
+    assert_eq!(
+        slot("main_ts::quiet").signature.as_deref(),
+        Some("pub fn quiet(path: &str) -> bool")
+    );
+    for (id, waits) in [
+        ("main_ts::load", true),
+        ("main_ts::main", true),
+        ("main_ts::module_init", true),
+        ("main_ts::hands", false),
+        ("main_ts::plain", false),
+    ] {
+        let hints = &slot(id).hints;
+        let told = hints
+            .iter()
+            .any(|h| h.starts_with("Everything here runs in order"));
+        assert_eq!(told, waits, "{id}: {hints:?}");
+    }
+    // The module as a value may be called under any name.
+    let text = "import * as fs from \"node:fs\";\nconst later = fs.promises;\nconsole.log(typeof later);\n";
+    assert_eq!(
+        listed(&read_main(text)),
+        [(
+            2,
+            "file operation outside the v1 range (fs.promises as a value)"
+        )]
+    );
+    // Once, however many statements wait.
+    let text = "export {};\nasync function f() {}\nawait f();\nawait f();\nawait f();\n";
+    let skeleton = rustport::skeleton::generate(&read_main(text), "app");
+    let mut slots = skeleton.slots.iter();
+    let init = slots.find(|s| s.id == "main_ts::module_init").unwrap();
+    assert_eq!(init.hints.len(), 1, "{:?}", init.hints);
+}
+
+/// Issue #269: a promise, or what gives one, goes only where the type of the
+/// place tells of it. Elsewhere nothing says at the call that Node goes on
+/// before it is over. Each program is a file of its own.
+#[test]
+fn a_promise_goes_only_where_the_type_tells_of_it() {
+    let base = "async function f(): Promise<number> { await null; return 1; }
+const add = async () => { await null; };
+";
+    let cases: &[(&str, &[u32])] = &[
+        (
+            "const commands: Record<string, () => void> = { add };\ncommands.add!();\n",
+            &[3],
+        ),
+        (
+            "const commands: Record<string, () => void> = { add: () => add() };\ncommands.add!();\n",
+            &[3],
+        ),
+        ("const h: () => void = f;\nh();\n", &[3]),
+        ("let h: () => void = () => {};\nh = f;\nh();\n", &[4]),
+        (
+            "const a: { cb: () => void } = { cb() {} };\na.cb = f;\na.cb();\n",
+            &[4],
+        ),
+        (
+            "const hs = [f, () => {}];\nfor (const h of hs) h();\nconsole.log(0);\n",
+            &[3],
+        ),
+        (
+            "function each(o: { onDone: () => void }) { o.onDone(); }\neach({ onDone: f });\n",
+            &[4],
+        ),
+        (
+            "function pick(): () => void { return f; }\npick()();\n",
+            &[3],
+        ),
+        (
+            "const r: { run(): void } = { async run() { await null; console.log(\"r\"); } };\nr.run();\n",
+            &[3],
+        ),
+        (
+            "interface Runner { run(): void }\nclass A { async run() { await null; console.log(\"a\"); } }\nfunction go(r: Runner) { r.run(); }\ngo(new A());\n",
+            &[6],
+        ),
+        ("const h: () => unknown = f;\nh();\n", &[3]),
+        ("const h: Function = f;\nh();\n", &[3]),
+        ("function g(): unknown { return f(); }\ng();\n", &[3]),
+        ("const g = () => void f();\ng();\n", &[3]),
+        ("[1, 2].forEach((n) => void f(n));\n", &[3]),
+        (
+            "function timed<T>(label: string, work: () => T): T { const r = work(); console.log(label); return r; }\nasync function main() { await timed(\"x\", f); }\nmain();\n",
+            &[4],
+        ),
+        (
+            "const h = process.argv.length > 5 ? () => {} : f;\nh();\n",
+            &[3],
+        ),
+        (
+            "function pick(b: boolean) { if (b) return f; return () => {}; }\npick(true)();\n",
+            &[3],
+        ),
+        (
+            "function g({ cb = f }: { cb?: () => void }) { cb(); }\ng({});\n",
+            &[3],
+        ),
+        (
+            "class Store { async save() { await null; console.log(\"s\"); } }\nfunction g(s: any) { s.save(); }\ng(new Store());\n",
+            &[5],
+        ),
+        ("const h = f as unknown as () => void;\nh();\n", &[3]),
+        (
+            "const m = new Map<string, () => void>([[\"a\", f]]);\nm.get(\"a\")!();\n",
+            &[3],
+        ),
+        (
+            "const hs: { run: () => void }[] = [];\nhs.push({ run: f });\nhs[0]!.run();\n",
+            &[4],
+        ),
+        (
+            "function all(...hs: (() => void)[]) { for (const h of hs) h(); }\nconst fs = [f];\nall(...fs);\n",
+            &[5],
+        ),
+        (
+            "const table = { add };\nconst commands: Record<string, () => void> = table;\ncommands.add!();\n",
+            &[4],
+        ),
+        (
+            "const o = { cb: () => {} };\nObject.assign(o, { cb: f });\no.cb();\n",
+            &[4],
+        ),
+        (
+            "function twice(cb: () => void) { cb(); }\nconst t: (cb: () => Promise<number>) => void = twice;\nt(f);\n",
+            &[4, 5],
+        ),
+        (
+            "function g(): void;\nfunction g(): Promise<void>;\nfunction g(): Promise<void> { return add(); }\ng();\n",
+            &[5],
+        ),
+        (
+            "class Shape { draw(): void {} paint() { this.draw(); } }\nclass Dot extends Shape { async draw() { await null; console.log(\"d\"); } }\nnew Dot().paint();\n",
+            &[4],
+        ),
+        (
+            "abstract class Base<T> { abstract run(): T; go() { this.run(); } }\nclass D extends Base<Promise<void>> { async run() { await null; console.log(\"d\"); } }\nnew D().go();\n",
+            &[4, 5],
+        ),
+        (
+            "class Q<T> { work: (() => T) | undefined; go() { this.work?.(); } }\nconst q = new Q<Promise<number>>();\nq.work = f;\nq.go();\n",
+            &[4],
+        ),
+        (
+            "interface Cmd<T> { run(): T }\nclass C implements Cmd<Promise<void>> { async run() { await null; console.log(\"c\"); } }\nfunction exec<T>(c: Cmd<T>) { c.run(); }\nexec(new C());\n",
+            &[4, 6],
+        ),
+        (
+            "function wrap<F extends (...a: any[]) => any>(fn: F) { fn(); }\nwrap(f);\n",
+            &[4],
+        ),
+        (
+            "function id<T>(x: T): T { return x; }\nconst h: () => void = id(f);\nh();\n",
+            &[4],
+        ),
+        ("let h: () => void = () => {};\n[h] = [f];\nh();\n", &[4]),
+        (
+            "let h: () => void = () => {};\nfor (h of [f]) h();\nconsole.log(0);\n",
+            &[4],
+        ),
+        (
+            "class S { get data(): Promise<number> { return f(); } }\nconst s = new S();\ns.data; console.log(\"after\");\n",
+            &[5],
+        ),
+        (
+            "class S { get data(): Promise<number> { return f(); } }\nconst { data } = new S();\nconsole.log(0);\n",
+            &[4],
+        ),
+        (
+            "function* g(): Generator<() => void> { yield f; }\nfor (const h of g()) h();\nconsole.log(0);\n",
+            &[3],
+        ),
+        (
+            "class Job { async run() { await null; console.log(\"j\"); } }\nfunction go(C: new () => { run(): void }) { new C().run(); }\ngo(Job);\n",
+            &[5],
+        ),
+        (
+            "import { writeFile } from \"node:fs/promises\";\nwriteFile(\"a.txt\", \"x\"); console.log(\"after\");\n",
+            &[4],
+        ),
+        (
+            "async function g() { try { throw new Error(\"x\"); } catch { return f(); } finally { console.log(\"fin\"); } }\ng();\n",
+            &[3],
+        ),
+        ("async function g() { await (f() && f(2)); }\ng();\n", &[3]),
+        (
+            "class T { then(done: (n: number) => void) { console.log(\"then\"); done(1); } }\nasync function g() { console.log(await new T()); }\ng();\n",
+            &[4],
+        ),
+        (
+            "async function t(s: TemplateStringsArray) { await null; console.log(\"t\"); }\nt`x`;\n",
+            &[4],
+        ),
+        (
+            "process.on(\"unhandledRejection\", () => { process.exit(4); });\nasync function main() { await f(); throw new Error(\"x\"); }\nmain();\n",
+            &[3],
+        ),
+        (
+            "async function g(): Promise<any> { return f; }\nasync function main() { (await g())(); }\nmain();\n",
+            &[3],
+        ),
+        (
+            "class A { cb: () => void = () => {}; constructor() { this.cb = f; } go() { this.cb(); } }\nnew A().go();\n",
+            &[3],
+        ),
+        (
+            "interface Hooks { done?(): void }\nfunction go(h: Hooks = {}) { h.done?.(); }\ngo({ async done() { await null; console.log(\"d\"); } });\n",
+            &[5],
+        ),
+        ("import(\"./main.ts\");\n", &[3]),
+        (
+            "async function g() { console.log(await (f(0) || f(2))); }\ng();\n",
+            &[3],
+        ),
+        (
+            "async function g() { console.log(await (f(0) ?? f(2))); }\ng();\n",
+            &[3],
+        ),
+        ("f(0) || f(2);\nconsole.log(0);\n", &[3]),
+        (
+            "let p: Promise<number> | undefined;\nasync function g() { return await (p ??= f()); }\ng();\n",
+            &[4],
+        ),
+        (
+            "async function g() { await using h = { async [Symbol.asyncDispose]() { console.log(\"d\"); } }; console.log(\"b\"); }\ng();\n",
+            &[3],
+        ),
+        (
+            "type R<T> = T extends string ? void : Promise<void>;\nfunction run<T>(x: T): R<T> { return add() as R<T>; }\nrun(\"a\");\nconsole.log(1);\n",
+            &[4],
+        ),
+        (
+            "class It { *[Symbol.iterator](): Generator<() => void> { yield add; } }\nfor (const h of new It()) h();\nconsole.log(1);\n",
+            &[3],
+        ),
+        ("async function g() { await (f(), f(2)); }\ng();\n", &[3]),
+        ("try { f(9); } catch { console.log(\"c\"); }\n", &[3]),
+        (
+            "abstract class S { abstract go(): void; run() { this.go(); console.log(\"after\"); } }\nclass T extends S { async go() { await null; console.log(\"go\"); } }\nnew T().run();\n",
+            &[4],
+        ),
+        (
+            "type H = { a: () => Promise<void> };\ntype V = { [K in keyof H]: () => void };\nconst h: H = { a: add };\nconst v: V = h;\nv.a();\nconsole.log(1);\n",
+            &[6],
+        ),
+        (
+            "import { setTimeout as sleep } from \"node:timers/promises\";\nsleep(10);\nconsole.log(0);\n",
+            &[3],
+        ),
+        (
+            "const commands: Record<string, (a: string[]) => Promise<void> | void> = { add, list() { console.log(\"l\"); } };\nasync function main() { const c = commands[process.argv[2] ?? \"add\"]; if (!c) { console.log(Object.keys(commands).join()); return; } await c([]); }\nmain();\n",
+            &[],
+        ),
+        (
+            "interface Repo { all(): Promise<number[]>; name: string }\nclass Mem implements Repo { name = \"m\"; async all() { return [1]; } }\nasync function show(r: Repo) { console.log(r.name, await r.all()); }\nshow(new Mem());\n",
+            &[],
+        ),
+        (
+            "async function retry<T>(n: number, work: () => Promise<T>): Promise<T> { try { return await work(); } catch (e) { if (n < 1) throw e; return retry(n - 1, work); } }\nasync function main() { console.log(await retry(2, () => f(1))); }\nmain();\n",
+            &[],
+        ),
+        (
+            "class Store { async load() { return 1; } }\nconst stores = [new Store(), new Store()];\nconst byName = new Map([[\"a\", new Store()]]);\nasync function main() { for (const s of stores) await s.load(); await byName.get(\"a\")?.load(); }\nmain();\n",
+            &[],
+        ),
+        (
+            "function pick(name: string): (() => Promise<unknown>) | undefined { return name === \"a\" ? f : undefined; }\nasync function main() { await pick(\"a\")?.(); }\nmain();\n",
+            &[],
+        ),
+        (
+            "async function main() { const o: any = JSON.parse(\"{}\"); console.log(JSON.stringify(o), String(await f())); }\nmain();\n",
+            &[],
+        ),
+        (
+            "function group<T>(xs: T[], key: (x: T) => string): Record<string, T[]> { const out: Record<string, T[]> = {}; for (const x of xs) (out[key(x)] ??= []).push(x); return out; }\nasync function main() { console.log(group([1, 2], (n) => String(n % 2)), await f()); }\nmain();\n",
+            &[],
+        ),
+        (
+            "class S { get data(): Promise<number> { return f(); } }\nasync function main() { console.log(await new S().data); }\nmain();\n",
+            &[],
+        ),
+        (
+            "async function main(done?: () => void | Promise<void>) { await done?.(); console.log(\"m\"); }\nmain(add);\n",
+            &[],
+        ),
+        (
+            "class A { async run(): Promise<void> { console.log(\"a\"); } }\nclass B extends A { override async run(): Promise<void> { await super.run(); console.log(\"b\"); } }\nasync function main() { const a: A = new B(); await a.run(); }\nmain();\n",
+            &[],
+        ),
+        (
+            "class Store { n = 1; async load() {} }\nconst s = new Store();\nconsole.log(s, JSON.stringify(s));\n",
+            &[],
+        ),
+        (
+            "class Bad extends Error { constructor(m: string) { super(m); this.name = \"Bad\"; } }\nasync function main() { try { throw new Bad(\"x\"); } catch (e) { if (e instanceof Bad) console.log(e.message); } await f(); }\nmain().catch((e: unknown) => { console.error(e); process.exit(1); });\n",
+            &[],
+        ),
+        (
+            "interface Repo { all(): Promise<string[]>; add(s: string): Promise<void> }\nclass Mem implements Repo { private xs: string[] = []; async all() { return this.xs; } async add(s: string) { this.xs.push(s); } }\nclass Service { constructor(private readonly repo: Repo) {} async run(s: string) { await this.repo.add(s); return (await this.repo.all()).length; } }\nasync function main(): Promise<void> { const s = new Service(new Mem()); console.log(await s.run(\"a\")); }\nmain().catch((err) => { console.error(err); process.exitCode = 1; });\n",
+            &[],
+        ),
+        (
+            "interface Command { name: string; help?: string; run(args: string[]): Promise<void> }\nconst commands: Command[] = [{ name: \"add\", run: async (a) => { console.log(a.length); } }, { name: \"ls\", async run() { await f(); } }];\nasync function main(argv: string[]) { const c = commands.find((c) => c.name === argv[0]) ?? commands[0]!; await c.run(argv.slice(1)); }\nawait main(process.argv.slice(2));\nexport {};\n",
+            &[],
+        ),
+        (
+            "const handlers = new Map<string, (a: string[]) => Promise<void>>([[\"add\", async (a) => { console.log(a); }]]);\nasync function main() { const h = handlers.get(\"add\"); if (h) await h([]); console.log([...handlers.keys()]); }\nmain();\n",
+            &[],
+        ),
+        (
+            "class Store { async load() { return [1]; } }\ntype Ctx = { store: Store; log: (s: string) => void };\nasync function show(ctx: Ctx) { ctx.log(String((await ctx.store.load()).length)); }\nasync function main() { const ctx: Ctx = { store: new Store(), log: (s) => console.log(s) }; await show(ctx); }\nmain();\n",
+            &[],
+        ),
+        (
+            "type Result<T> = { ok: true; value: T } | { ok: false; error: string };\nasync function attempt<T>(work: () => Promise<T>): Promise<Result<T>> { try { return { ok: true, value: await work() }; } catch (e) { return { ok: false, error: String(e) }; } }\nasync function main() { const r = await attempt(() => f(2)); if (r.ok) console.log(r.value); }\nmain();\n",
+            &[],
+        ),
+        (
+            "async function main() { const out: number[] = []; for (const n of [1, 2]) out.push(await f(n)); console.log(out.map((n) => n * 2).filter((n) => n > 1)); }\nmain();\n",
+            &[],
+        ),
+        (
+            "import process from \"node:process\";\nprocess.on(\"unhandledRejection\", () => { process.exit(4); });\nasync function main() { await f(); throw new Error(\"x\"); }\nmain();\n",
+            &[4],
+        ),
+        (
+            "class Bus { on(name: string, h: () => void): void { if (name !== \"\") h(); } }\nnew Bus().on(\"uncaughtException\", () => console.log(1));\n",
+            &[],
+        ),
+        (
+            "interface Tag { names: string[] }\ninterface Opt { tags: Tag[] }\ninterface Q { opts: Opt[] }\ninterface Sec { qs: Q[] }\ninterface Quiz { secs: Sec[] }\ninterface School { quizzes: Quiz[] }\nfunction clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)) as T; }\nfunction show(x: unknown): void { console.log(x); }\nasync function main() { const all: School = { quizzes: [] }; show(clone(all)); }\nmain();\n",
+            &[],
+        ),
+        (
+            "interface Tag { run: () => Promise<void> }\ninterface Opt { tags: Tag[] }\ninterface Q { opts: Opt[] }\ninterface Sec { qs: Q[] }\ninterface Quiz { secs: Sec[] }\ninterface School { quizzes: Quiz[] }\nfunction clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)) as T; }\nfunction show(x: unknown): void { console.log(x); }\nasync function main() { const all: School = { quizzes: [] }; show(clone(all)); }\nmain();\n",
+            &[11],
+        ),
+        (
+            "function show(x: unknown): void { console.log(x); }\nconst all: Map<string, Map<string, Map<string, Map<string, Map<string, number>>>>> = new Map();\nshow(all);\n",
+            &[],
+        ),
+        (
+            "interface Box<T> { v: T; pair: Box<[T, T]> | null }\nfunction show(x: unknown): void { console.log(x); }\nconst boxes: Box<number>[] = [];\nshow(boxes);\n",
+            &[6],
+        ),
+        (
+            "function go(n: number) { const h = n > 3 ? f : (n > 2 ? add : () => {}); h(); }\ngo(1);\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void) { const h = g ?? (g || f); h(); }\ngo();\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void) { if ((g || f) && 1 > 0) console.log(1); }\ngo();\n",
+            &[],
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (text, _)) in cases.iter().enumerate() {
+        let text = format!("{base}{text}export {{}};\n");
+        fs::write(dir.path().join(format!("case{i}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, (text, want)) in cases.iter().enumerate() {
+        let file = format!("case{i}.ts");
+        let mut lines: Vec<u32> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.file == file && u.construct.starts_with(rustport::ir::ASYNC_OUTSIDE_V1))
+            .map(|u| u.line)
+            .collect();
+        lines.dedup();
+        assert_eq!(lines, *want, "{text}");
+    }
+}
+
+/// Review of PR #311: a list of any length is read. The checker works out the
+/// type of a literal anew each time it is asked, so it is asked once and not
+/// for each element: that takes longer than a frontend may.
+#[test]
+fn a_long_list_beside_asynchronous_code_is_read() {
+    let words: Vec<String> = (0..20_000).map(|n| format!("\"w{n}\"")).collect();
+    let program = read_main(&format!(
+        "const words = new Set([{}]);\nasync function main() {{ console.log(words.size); }}\nmain();\n",
+        words.join(", ")
+    ));
+    assert_eq!(listed(&program), []);
+}
+
+/// Issue #269: an object that is waited for where an interface is expected is
+/// one of that interface's, as it is without `await` (issue #157).
+#[test]
+fn an_object_that_is_waited_for_is_one_of_its_interface() {
+    let base = "interface Shape { area(): number }
+class Square implements Shape {
+  side = 2;
+  static async open(): Promise<Square> { return new Square(); }
+  area(): number { return this.side * this.side; }
+}
+async function make(): Promise<Shape> { return new Square(); }
+function show(shape: Shape): void { console.log(shape.area()); }
+";
+    for text in [
+        "async function main() { const shape: Shape = await Square.open(); show(shape); }\nawait main();\n",
+        "async function main() { const shape: Shape = await make(); show(shape); }\nawait main();\n",
+        "async function main() { show(await Square.open()); }\nawait main();\n",
+        "async function main() { const all: Shape[] = []; all.push(await Square.open()); show(all[0]!); }\nawait main();\n",
+        "class Kept { shape: Shape | null = null; async load() { this.shape = await Square.open(); } }\nasync function main() { const kept = new Kept(); await kept.load(); if (kept.shape) show(kept.shape); }\nawait main();\n",
+        "async function pass(): Promise<Shape> { return Square.open(); }\nasync function main() { show(await pass()); }\nawait main();\n",
+        "async function pass(): Promise<Shape> { return await Square.open(); }\nasync function main() { show(await pass()); }\nawait main();\n",
+    ] {
+        let text = format!("{base}{text}");
+        let plain = text.replace("async ", "").replace("await ", "");
+        let plain = plain
+            .replace("Promise<Square>", "Square")
+            .replace("Promise<Shape>", "Shape");
+        for text in [&text, &plain] {
+            let program = read_main(text);
+            assert_eq!(listed(&program), [], "{text}");
+            let shapes = interface(&program, "Shape").objects.as_ref().expect(text);
+            assert_eq!(shapes.refused, None, "{text}");
+            let classes: Vec<&str> = shapes.classes.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(classes, ["Square"], "{text}");
+        }
+    }
 }
 
 /// Issue #269: a method may run where the code does not name it, so its
 /// asynchronous code is a stop and no note.
 #[test]
-fn an_asynchronous_method_is_listed_whoever_calls_it() {
-    let form = "asynchronous code outside the v1 range (async function)";
-    for (text, line) in [
+fn asynchronous_code_in_a_method_is_listed_whoever_calls_it() {
+    let base = "async function f(): Promise<void> { await null; }\n";
+    for (text, want) in [
         (
-            "type Command = { run: () => void };\nclass Add {\n  async run() { await null; }\n}\nfunction go(c: Command) { c.run(); console.log(\"after\"); }\ngo(new Add());\n",
-            3,
-        ),
-        (
-            "class Shape { draw(): void {} paint() { this.draw(); } }\nclass Dot extends Shape { async draw() { await null; } }\nnew Dot().paint();\n",
+            "class Jobs { *[Symbol.iterator]() { f(); yield 1; } }\nfor (const n of new Jobs()) console.log(n);\n",
             2,
         ),
         (
-            "class Job { async run() { await null; } }\nfunction go(job: any) { job.run(); }\ngo(new Job());\n",
-            1,
+            "class Job { run() { f(); console.log(1); } }\nfunction go(job: any) { job.run(); }\ngo(new Job());\n",
+            2,
         ),
         (
-            "async function save() { await null; }\nclass Box { get saved(): Promise<void> { return save(); } }\nnew Box().saved;\n",
-            1,
+            "class Job { run() { later(); } }\nfunction later() { f(); console.log(1); }\nfunction go(job: { run(): void }) { job.run(); }\ngo(new Job());\n",
+            3,
         ),
+        // Not a method: the walk of issue #263 finds it.
         (
-            "class Jobs {\n  *[Symbol.iterator](): Generator<() => void> { yield async () => { await null; }; }\n}\nfor (const job of new Jobs()) job();\n",
+            "class Jobs { static run = () => { f(); }; }\nfunction go(jobs: any) { jobs.run(); }\ngo(Jobs);\n",
             2,
         ),
     ] {
-        let program = read_main(text);
-        assert_eq!(listed(&program), [(line, form)], "{text}");
-        assert!(program.notes.is_empty(), "{:?}", program.notes);
+        let program = read_main(&format!("{base}{text}"));
+        let form = "asynchronous code outside the v1 range (a call that nothing waits for)";
+        assert_eq!(listed(&program), [(want, form)], "{text}");
     }
-    let text = "class Job { run() { return 1; } }\nfunction go(job: Job) { return job.run(); }\nconsole.log(go(new Job()));\n";
-    let program = read_main(text);
-    assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
 }
 
-/// Issue #269: only the entry file does its last call last. What a file
-/// waits for nothing before is over goes on while its importer runs.
+/// Issue #269: what waits for a value has that value, so everything known of
+/// the program without its `async` and `await` is known of it too: what
+/// throws, what changes, and what a function gives as a copy (issue #156).
+#[test]
+fn waiting_for_a_value_keeps_what_is_known_of_it() {
+    fn facts(program: &rustport::ir::Program) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for text in ["is_async", "waits", "span", "source", "excerpt", "column"] {
+                        map.remove(text);
+                    }
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(program).unwrap();
+        strip(&mut value);
+        value
+    }
+    let mut copies = Vec::new();
+    for text in [
+        "type Task = { id: number; done: boolean };\nconst tasks: Task[] = [{ id: 1, done: false }];\nasync function find(id: number) { return tasks.find((t) => t.id === id)!; }\nasync function hands(id: number) { return find(id); }\nasync function main() {\n  const task = await find(1);\n  task.done = true;\n  (await hands(1)).done = true;\n  for (const t of await open()) t.done = true;\n  const other = (await find(2)) ?? tasks[0]!;\n  other.done = true;\n}\nasync function open() { return tasks.filter((t) => !t.done); }\nawait main();\n",
+        "type Task = { id: number; done: boolean };\nconst tasks: Task[] = [{ id: 1, done: false }];\nasync function mark(all: Task[]) { for (const t of all) t.done = true; }\nasync function all() { return tasks; }\nasync function main() {\n  await mark(tasks);\n  (await all()).push({ id: 2, done: true });\n  mark2(await all());\n}\nfunction mark2(all: Task[]) { all.pop(); }\nawait main();\n",
+        "class Sum {\n  n = 0;\n  async add(x: number) { this.n += x; return this; }\n}\nconst sum = new Sum();\nasync function main() {\n  await (await sum.add(1)).add(2);\n  const same = await sum.add(3);\n  console.log(same.n);\n}\nawait main();\n",
+        "const rows = [{ n: 1 }];\nasync function pick() { return rows[0]!; }\nconst best = await pick();\nrows[0]!.n = 2;\nconsole.log(best.n, rows);\n",
+        "class Config {\n  static one: Config | null = null;\n  mode = \"a\";\n  static async get() { if (Config.one === null) Config.one = new Config(); return Config.one; }\n  set(mode: string) { this.mode = mode; }\n}\nasync function main() { (await Config.get()).set(\"b\"); }\nawait main();\n",
+        "async function check(n: number) { if (n < 0) throw new Error(\"below\"); return n; }\nasync function hands(n: number) { return await check(n); }\nasync function quiet() { try { return await check(-1); } catch { return 0; } }\nasync function main() { console.log(await hands(1), await quiet()); }\nawait main();\n",
+        "let n = 0;\nasync function next() { n += 1; return n; }\nconst first = await next();\nconst last = await next();\nconsole.log(first, last);\n",
+    ] {
+        let waiting = read_main(text);
+        let plain = read_main(&text.replace("async ", "").replace("await ", ""));
+        assert!(!waiting.waits.is_empty() && plain.waits.is_empty());
+        assert_eq!(facts(&waiting), facts(&plain), "{text}");
+        copies.push(waiting.copy_changes.len());
+    }
+    assert_eq!(copies, [4, 2, 0, 0, 1, 0, 0]);
+    // `catch` gives what the call gives.
+    let text = "const rows = [{ n: 1 }];
+async function pick() { return rows[0]!; }
+async function main() {
+  const row = await pick().catch(() => ({ n: 0 }));
+  row.n = 2;
+}
+await main();
+export {};
+";
+    let program = read_main(text);
+    let lines: Vec<u32> = program.copy_changes.iter().map(|c| c.line).collect();
+    assert_eq!(lines, [5], "{:?}", program.copy_changes);
+}
+
+/// Issue #269: only the entry file does its last call last. What another
+/// file waits for at its top level may go on while a third one runs.
 #[test]
 fn only_the_entry_file_may_end_with_an_unawaited_call() {
     let dir = tempfile::tempdir().unwrap();
@@ -2012,6 +2594,11 @@ fn only_the_entry_file_may_end_with_an_unawaited_call() {
     .unwrap();
     for (import, lines) in [
         ("import { load } from \"./lib.ts\";", vec![("lib.ts", 3)]),
+        (
+            "import { type Row } from \"./lib.ts\";",
+            vec![("lib.ts", 3)],
+        ),
+        ("export * from \"./lib.ts\";", vec![("lib.ts", 3)]),
         ("import type { Row } from \"./lib.ts\";", vec![]),
     ] {
         let main = format!("{import}\nconsole.log(1);\n");
@@ -2025,6 +2612,21 @@ fn only_the_entry_file_may_end_with_an_unawaited_call() {
             .collect();
         assert_eq!(listed, lines, "{import}");
     }
+    fs::write(
+        dir.path().join("lib.ts"),
+        "async function load(): Promise<number> { return 1; }\nexport const n = await load();\n",
+    )
+    .unwrap();
+    let main = "import { n } from \"./lib.ts\";\nconsole.log(n);\n";
+    fs::write(dir.path().join("main.ts"), main).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        listed(&program),
+        [(
+            2,
+            "asynchronous code outside the v1 range (await at the top level of an imported file)"
+        )]
+    );
 }
 
 /// Issue #156: a getter and a setter are methods, reading or assigning the
