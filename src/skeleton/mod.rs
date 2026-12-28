@@ -112,6 +112,7 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/maps.rs", include_str!("runtime_go/maps.rs")),
     ("src/go/math.rs", include_str!("runtime_go/math.rs")),
     ("src/go/os.rs", include_str!("runtime_go/os.rs")),
+    (RUNTIME_GO_SCAN, include_str!("runtime_go/scan.rs")),
     ("src/go/slices.rs", include_str!("runtime_go/slices.rs")),
     ("src/go/sort.rs", include_str!("runtime_go/sort.rs")),
     ("src/go/strconv.rs", include_str!("runtime_go/strconv.rs")),
@@ -120,6 +121,12 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/unicode.rs", include_str!("runtime_go/unicode.rs")),
     ("src/go/utf8.rs", include_str!("runtime_go/utf8.rs")),
 ];
+
+/// The module of [`RUNTIME_GO`] the prompts describe only when the program
+/// calls `fmt.Scan` or one of its forms ([`Program::library_calls`], issue
+/// #312): every other program's prompt stays as it was, and recordings are
+/// keyed by the prompt.
+pub const RUNTIME_GO_SCAN: &str = "src/go/scan.rs";
 
 /// The functions of [`RUNTIME_GO`] that change files (see
 /// [`RUNTIME_JS_WRITES`]).
@@ -368,6 +375,9 @@ struct GoEntry {
     /// or `module::STATE.with(|_| ())` for one the code changes), then its
     /// `init` functions (`module::init()`).
     inits: Vec<String>,
+    /// The program calls `fmt.Scan` or one of its forms
+    /// ([`Program::library_calls`]).
+    scans: bool,
 }
 
 /// How a Python crate starts (see [`Skeleton::main_rs`]).
@@ -1185,8 +1195,9 @@ impl Gen<'_> {
     }
 
     /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses, the copies it changes, and the runtime
-    /// functions of `os`, `os.path` and `time` it calls.
+    /// `file` makes or uses, the copies it changes, the runtime functions
+    /// of `os`, `os.path` and `time` it calls, and the enums of other files
+    /// it names.
     fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
         let here = |line: &u32| (span.line..=span.end_line).contains(line);
         let calls: BTreeSet<&str> = self
@@ -1218,6 +1229,34 @@ impl Gen<'_> {
             .chain(folders)
             .chain(self.copy_hints(file, span))
             .chain(self.system_calls(file, here))
+            .chain(self.enum_values(file, here))
+            .collect()
+    }
+
+    /// Issue #271: what the members of enums of other files that the code
+    /// `here` names are, one sentence for each enum.
+    fn enum_values(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
+        let mut enums: Vec<((&str, &str), Vec<String>)> = Vec::new();
+        for v in &self.program.enum_values {
+            if v.file != file || !here(&v.line) {
+                continue;
+            }
+            let key = (v.declared.as_str(), v.enum_name.as_str());
+            let shown = format!("`{}` is {}", v.member, v.value);
+            match enums.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, values)) if values.contains(&shown) => {}
+                Some((_, values)) => values.push(shown),
+                None => enums.push((key, vec![shown])),
+            }
+        }
+        enums
+            .into_iter()
+            .map(|((declared, name), values)| {
+                escape_controls(&format!(
+                    "Of the enum `{name}` of `{declared}`, {}.",
+                    values.join(", ")
+                ))
+            })
             .collect()
     }
 
@@ -2166,7 +2205,9 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body,
             regex_helper: self.class_body_regex_helper(&module.file, class),
-            hints: Vec::new(),
+            hints: self.enum_values(&module.file, |line| {
+                (class.snippet.span.line..=class.snippet.span.end_line).contains(line)
+            }),
         });
     }
 
@@ -2690,6 +2731,11 @@ impl Skeleton {
     /// Whether the crate is converted from Go.
     pub fn is_go(&self) -> bool {
         self.go.is_some()
+    }
+
+    /// Whether the prompts describe [`RUNTIME_GO_SCAN`].
+    pub fn shows_runtime_go_scan(&self) -> bool {
+        self.go.as_ref().is_some_and(|go| go.scans)
     }
 
     /// The runtime of the crate's language: the runtime files

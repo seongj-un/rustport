@@ -69,6 +69,9 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
   - 제약이 정확히 `//go:build ignore` 하나인 파일은 `go build`가 절대 넣지 않으므로 읽지 않고 노트만 남깁니다. 다른 빌드 제약은 범위 밖입니다.
 - 본문 없는 함수(어셈블리나 `go:linkname`)와 소스 폴더 안의 `.s`, `.S`, `.syso` 파일
 - 런타임에 없는 패키지(`encoding/json`, `time` 등)와 런타임에 없는 함수
+- `fmt.Scan`, `Scanln`, `Scanf`와 `Fscan`, `Sscan` 계열(issue #312) 중 다음 호출. 무엇 때문인지 괄호에 적습니다(`fmt.Fscan from io.Reader`, `fmt.Scan into *[]string`).
+  - `Fscan` 계열이 `os.Stdin`도 `*bufio.Reader`도 아닌 것에서 읽는 호출(`io.Reader`, `*strings.Reader`, `os.Stdin`을 담은 `*os.File` 변수). `*bufio.Reader`는 타입만 보고 받습니다. 읽다 만 글자를 그 리더가 돌려받는 방식이 무엇을 감쌌는지와 상관없이 같기 때문입니다.
+  - 읽어 넣을 곳이 bool, 정수, 실수, 문자열, `[]byte`나 그것을 바탕으로 한 정의 타입의 주소가 아닌 호출, 대상을 슬라이스로 펼친 호출(`fmt.Scan(args...)`), 함수를 값으로 쓰는 것
 - `uintptr`, `complex64`, `complex128`
 - os 파일 함수를 값으로 쓰는 것(`write := os.WriteFile`), 내장 `print`/`println`
 - 패키지 변수 중 뼈대가 따로 둘 수 없거나 `main` 전에 계산할 수 없는 것(아래 "패키지 변수 초기화"): 호출 동안 빌려주는 것 말고 다른 곳에 남는 패키지 변수의 주소, 코드가 바꾸는 슬라이스·map을 나눠 갖는 초기값, 한 식으로 여러 변수를 정하는 것(`var a, b = f()`, `var v, ok = m["k"]`), `var _ = f()`, 규칙이 타입을 정하지 못하는 변수(함수 값, `any`, 표준 라이브러리의 인터페이스 등. 프로젝트 인터페이스는 아래 "패키지 변수가 담는 인터페이스"대로 옮깁니다)
@@ -140,7 +143,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
   - "바꾼다"는 다른 패키지의 쓰기도 셉니다: `conf.Base = 1`, `conf.Count++`, `conf.Items[0] = 9`, `conf.Table["k"] = 1`, `&conf.Ptr`(issue #64, PR #54부터 있던 빈틈). 다음도 바꾸는 것으로 셉니다(PR #66 리뷰).
     - 배열 자르기(`arr[:]`): 주소를 가져가는 것과 같아서, 그 슬라이스로 쓰면(`utf8.EncodeRune(buf[:], r)`) 배열이 바뀝니다.
     - range 절 대입(`for idx, last = range items`)
-    - 슬라이스나 map을 런타임이 `&mut`로 받는 표준 함수(정렬과 `slices.Reverse`, `utf8.EncodeRune`, 파일의 `Read`)에 넘긴 것, 보관하는 표준 함수(아래 목록)·함수 값·인터페이스 메서드·다른 슬라이스나 map 타입으로의 변환에 넘긴 것. `strings.Join`, `fmt.Println`처럼 읽기만 하는 표준 함수는 바꾸는 것으로 세지 않습니다(PR #66 2차 리뷰). 패키지 변수에만 적용하므로 매개변수 타입은 그대로입니다.
+    - 슬라이스나 map을 런타임이 `&mut`로 받는 표준 함수(정렬과 `slices.Reverse`, `utf8.EncodeRune`, 파일의 `Read`, `fmt.Scan` 계열이 읽어 넣는 인자)에 넘긴 것, 보관하는 표준 함수(아래 목록)·함수 값·인터페이스 메서드·다른 슬라이스나 map 타입으로의 변환에 넘긴 것. `strings.Join`, `fmt.Println`처럼 읽기만 하는 표준 함수는 바꾸는 것으로 세지 않습니다(PR #66 2차 리뷰). 패키지 변수에만 적용하므로 매개변수 타입은 그대로입니다.
   - 패키지 변수의 주소는 호출 동안 빌려줄 때만 변환합니다(PR #66 리뷰 1·2차, `checkAddresses`). 뼈대는 패키지 변수마다 셀이나 상태를 따로 두고 `go::Ptr`은 자기 값을 가지므로, 주소가 호출 밖에 남으면 별칭이 깨지기 때문입니다. 예: `var x = start(); var p = &x`나 `var p = addr()`(`addr`가 `&x`를 돌려줌)에서 `*p = 5`면 Go는 `5 5`인데 변환하면 `10 5`가 됩니다.
     - 대상: 패키지 변수나 그 일부(필드, 원소, 포인터 너머)의 `&`, 배열 자르기(`arr[:]`, 배열 포인터 `ptr[:]`), 포인터 리시버 메서드를 변수에 묶은 것(`ctr.Inc`는 `&ctr`). `&T{..}`는 새 값이라 대상이 아닙니다.
     - 허용(빌려주기): 메서드 호출의 리시버(`ctr.Inc()`), 인자를 보관하지 않는 표준 함수에 바로 넘긴 인자(`utf8.EncodeRune(buf[:], r)`, `fmt.Println(&cfg)`, 내장 `copy`·`len`·`cap`·`clear`, `append(dst, arr[:]...)`, 문자열로의 변환), 그 매개변수를 보관하지 않는 프로젝트 함수에 바로 넘긴 인자(`sum(&items)`). 이런 주소는 호출 동안 상태를 빌려주는 Rust 참조(`&mut T`, `&mut [T]` 등)로 옮길 수 있습니다.
@@ -162,10 +165,14 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 변환된 크레이트에 `src/go.rs`와 `src/go/*.rs`로 들어갑니다. 허용 크레이트만 쓰고 `unsafe`가 없습니다. 크레이트가 edition 2021이므로 let chain을 쓰지 않습니다.
 
 - `fmt`: `go::printf!`, `go::sprintf!`, `go::fprintf!`, `go::println!`, `go::errorf!`. 인자는 `go::v(&x)`로 넘깁니다. 동사, 플래그, 폭, 정밀도, `%v`/`%+v`/`%#v`/`%T`/`%q`/`%x`, 잘못된 동사(`%!d(string=x)`), 인자 부족과 남음을 Go와 같게 찍습니다. map은 키 순서로 찍습니다.
+  - 읽기(`scan.rs`, issue #312): `go::fmt::fscan`, `fscanln`, `fscanf`와 `sscan`, `sscanln`, `sscanf`. Go의 `fmt/scan.go`를 순서대로 옮긴 것이라 돌려주는 개수, 오류 문구, 값을 읽지 못했을 때 읽다 만 자리가 같습니다. `fmt.Scan(&n)`은 Go에서도 `fmt.Fscan(os.Stdin, &n)`이므로 `go::fmt::fscan(&mut go::os::stdin(), &mut [&mut n])`입니다.
+  - `os.Stdin`에서 바로 읽으면 호출마다 한 글자를 더 읽고 버립니다(`5,6`을 `fmt.Scan` 두 번으로 읽으면 5와 6). `bufio.Reader`에서는 그 글자가 남습니다. 둘 다 Go와 같습니다.
+  - 이 모듈과 쓰는 법은 `fmt.Scan` 계열을 부르는 프로그램의 프롬프트에만 넣습니다(IR의 `library_calls`, `skeleton::RUNTIME_GO_SCAN`). 다른 프로그램의 프롬프트는 그대로입니다.
+  - `tests/go_scan.rs`가 Go로 기록한 원본과 런타임을 비교합니다. 고정한 씨앗으로 만든 입력 6000줄을 문자열과 `bufio.Reader`에서 읽어 개수, 오류, 값, 남은 바이트를 보고, `os.Stdin`과 `bufio.Reader`, `bufio.Scanner`를 번갈아 읽는 케이스 40개와 이름 붙인 케이스를 봅니다.
 - `strconv`: `Itoa`, `Atoi`, `ParseInt`/`ParseUint`/`ParseFloat`/`ParseBool`(Go의 `NumError` 문구), `FormatInt`, `FormatFloat`(최단 표현 포함. 최단 표현 둘이 똑같이 가까우면 끝자리가 짝수인 쪽, issue #196), `Quote`, `QuoteRune`, `Unquote`, `AppendInt` 등
 - `strings`, `unicode`, `unicode/utf8`: Unicode 17.0.0 표(`tables.rs`, `gen_tables.go`로 Go 1.27.5에서 생성)
 - `bufio`: `Scanner`(Go의 버퍼 성장, `ErrTooLong`, 마지막 줄 처리), `Reader`, `Writer`. `Writer`는 drop하거나 exit해도 flush하지 않습니다(Go와 같습니다).
-- `os`: `Args`, `Exit`, `Getenv`, `ReadFile`, `Open`, `Stdin`/`Stdout`/`Stderr`(버퍼링 없음)와 `rt_` 쓰기 함수. 오류 문구는 Go의 `PathError`(`open x: no such file or directory`)와 같습니다.
+- `os`: `Args`, `Exit`, `Getenv`, `ReadFile`, `Open`, `Stdin`/`Stdout`/`Stderr`(버퍼링 없음. `Stdin`도 `std::io::stdin`의 8 KiB 버퍼를 거치지 않아, 리더나 스캐너를 새로 만들 때 이어지는 자리가 Go와 같습니다)와 `rt_` 쓰기 함수. 오류 문구는 Go의 `PathError`(`open x: no such file or directory`)와 같습니다.
 - `errors`: `New`, `Is`, `As`, `Unwrap`, `Join`, `fmt.Errorf`의 `%w`. 오류 값은 `Rc<dyn ErrorValue>`이고 sentinel은 키로 같은 값을 돌려줍니다.
 - `flag`: Go의 사용법 문구와 오류 문구, 오류면 종료 코드 2, `-h`는 0. 사용자 정의 `flag.Usage`를 지원합니다.
   - `flag.CommandLine`은 `go::flag::command_line()`이고, 그 `Output()`과 `SetOutput(w)`가 있습니다(issue #78). 다른 메서드(`flag.CommandLine.Parse` 등)는 런타임에 없어 멈춥니다.
@@ -188,10 +195,12 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 
 - UTF-8이 아닌 글자(issue #103): Go의 `string`은 바이트열이라 UTF-8이 아닌 바이트(Latin-1, CP949로 저장한 파일 등)를 그대로 둡니다. 런타임은 `string`을 Rust `String`으로 옮기므로 담지 못합니다. 입력이 올바른 UTF-8이고 글자 중간에서 자르지 않으면 차이가 없습니다. 예외는 둘입니다: 소스에 쓴 UTF-8이 아닌 상수(`"\x89PNG"`의 첫 바이트가 U+FFFD가 되어 길이도 달라집니다)와 `strconv.Unquote`에 준 `"\xff"`(Go는 1바이트 문자열, 런타임은 `invalid syntax`). 정한 크기로 나눠 읽은 조각을 글로 바꾸면(`n, _ := r.Read(buf)` 뒤의 `string(buf[:n])`) 올바른 UTF-8도 조각 경계에 걸린 글자가 U+FFFD 여러 개가 됩니다(3바이트인 `가`가 1바이트와 2바이트로 나뉘면 셋).
   - `Scanner.Text`, `Reader.ReadString`, `os.Args`(`flag.Parse`가 읽는 인자도 같습니다), `[]byte`를 `%s`나 `%q`로 찍기: 잘못된 바이트가 U+FFFD(`ef bf bd`)로 바뀝니다(뒤가 잘린 글자는 묶어서 하나). 그래서 출력 바이트, `%q`와 `strconv` 오류의 문구, `len`이 원본과 다르고, 그렇게 읽은 글에 `utf8.ValidString`은 언제나 `true`입니다. `os.Getenv`와 `os.LookupEnv`의 값, `strings.Builder`에 `Write`나 `WriteByte`로 모은 바이트의 `String()`도 같습니다.
+  - `fmt.Scan` 계열은 Go도 잘못된 바이트를 U+FFFD로 읽으므로 차이가 없습니다. `Scanf` 계열의 `%x`와 `%q`로 문자열을 읽을 때만 UTF-8이 아닌 글을 만들 수 있습니다.
   - 서로 다른 바이트가 같은 글이 됩니다. `caf\xe9`와 `caf\xe8`은 둘 다 `caf` 뒤에 U+FFFD가 붙은 글이라 `==`, map의 키, 허용 목록 비교에서 같은 값이 되고, `os.Args`로 받은 두 파일 이름은 한 파일을 가리킵니다. 비교 결과로 접근을 막거나 파일을 지우는 프로그램이면 UTF-8이 아닌 입력을 먼저 거절하도록 원본을 고친 뒤 옮깁니다. 거절은 `strings.ContainsRune(s, utf8.RuneError)`로 합니다. `utf8.ValidString(s)`은 옮긴 뒤 언제나 `true`라 막지 못합니다.
   - `string(b)`(`b`는 `[]byte`)와 글자 중간을 자르는 `s[:n]`은 모델이 옮깁니다. 어떻게 옮겨도 결과가 `String`이라 원본의 바이트를 담지 못합니다.
   - 바이트로만 다루는 것은 같습니다: `Scanner.Bytes`, `os.ReadFile`, `io.ReadAll`로 읽어 `Write`로 쓰기.
-  - 케이스가 UTF-8뿐이면 `compare`로 드러나지 않습니다. 그래서 `Scanner.Text`, `Reader.ReadString`, `os.Args`, `flag.Parse`, `os.Getenv`, `os.LookupEnv`, `strings.Builder`의 `Write`와 `WriteByte`(0x80보다 작은 상수만 쓰면 제외), `[]byte`에서 문자열로의 변환 중 하나라도 쓰는 프로젝트에는 프런트엔드가 쓴 것의 이름을 `frontend_notes`와 화면에 한 줄로 알립니다. `%s`나 `%q`로 찍는 `[]byte`, `s[:n]`, 타입 매개변수를 거친 변환, 프로젝트의 인터페이스로 부른 `Text()`, `strings.Builder`를 `io.Writer`나 `bufio.Writer`로 넘겨 쓴 바이트는 알리지 않습니다. 파일과 표준 입력으로 그런 입력을 받는 프로그램이면 그 입력을 케이스로 넣어 확인합니다. 인자와 환경 변수는 `case.toml`이 UTF-8만 담아서 케이스로 확인할 수 없습니다.
+  - 케이스가 UTF-8뿐이면 `compare`로 드러나지 않습니다. 그래서 `Scanner.Text`, `Reader.ReadString`, `os.Args`, `flag.Parse`, `os.Getenv`, `os.LookupEnv`, `strings.Builder`의 `Write`와 `WriteByte`(0x80보다 작은 상수만 쓰면 제외), `[]byte`에서 문자열로의 변환, `%x`나 `%q`로 문자열이나 `[]byte`를 읽는 `Scanf` 계열(형식이 상수가 아니면 포함) 중 하나라도 쓰는 프로젝트에는 프런트엔드가 쓴 것의 이름을 `frontend_notes`와 화면에 한 줄로 알립니다. `%s`나 `%q`로 찍는 `[]byte`, `s[:n]`, 타입 매개변수를 거친 변환, 프로젝트의 인터페이스로 부른 `Text()`, `strings.Builder`를 `io.Writer`나 `bufio.Writer`로 넘겨 쓴 바이트는 알리지 않습니다. 파일과 표준 입력으로 그런 입력을 받는 프로그램이면 그 입력을 케이스로 넣어 확인합니다. 인자와 환경 변수는 `case.toml`이 UTF-8만 담아서 케이스로 확인할 수 없습니다.
+- 실수를 바탕으로 한 정의 타입(`type temp float64`)에 `Scanf`의 `%d`처럼 실수가 아닌 동사를 쓰면 Go는 값을 읽고, 런타임은 `float64`에 쓴 것처럼 `bad verb '%d' for float64`를 돌려줍니다.
 - `math.Exp`는 시스템의 `exp`를 씁니다. Go의 amd64 어셈블리와 일부 입력에서 마지막 비트가 다를 수 있습니다.
 - 정렬이 불안정한 `sort.Slice`에서 같은 키의 순서, map 순회 순서에 따라 출력이 달라지는 프로그램은 범위 밖입니다(Go 자체도 실행마다 다를 수 있습니다).
 - 트레이트 객체의 슬라이스를 읽기만 하는 매개변수(`&[Box<dyn T>]`)에서는 `&mut self` 메서드를 부를 수 없습니다. 이런 함수는 4단계 B에서 모델 응답 검사로 드러납니다.

@@ -750,7 +750,7 @@ func (s *receiverScan) argument(call *ast.CallExpr, k int, t types.Type, pointer
 	sig := fn.Type().(*types.Signature)
 	if s.x.stdPkg(fn.Pkg()) {
 		key := stdKey(fn)
-		if k == 0 && mutatingStd[key] || keepsArgs[key] && !printStd[key] || pointer && !printStd[key] {
+		if k == 0 && mutatingStd[key] || scanWrites(key, k) || keepsArgs[key] && !printStd[key] || pointer && !printStd[key] {
 			s.write(target)
 		}
 		return
