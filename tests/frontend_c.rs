@@ -2755,6 +2755,43 @@ int main(void) { o.x++; return draw(&o); }
     }
 }
 
+/// Issue #316: an `extern` declaration with a comment above it, or with an
+/// attribute, was read as the definition: the variable came twice, once
+/// zero, and the `use` of one of them did not build (E0252).
+#[test]
+fn a_documented_extern_declaration_defines_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "limits_of.h",
+            "/** The most rows. */
+extern const int MAX_ROWS;
+/** The rows read. */
+extern int rows __attribute__((aligned(16)));
+",
+        ),
+        (
+            "rows.c",
+            "#include \"limits_of.h\"\nconst int MAX_ROWS = 40;\nint rows = 2;\n",
+        ),
+        (
+            "main.c",
+            "#include \"limits_of.h\"\nint main(void) { return ++rows > MAX_ROWS; }\n",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let variables: Vec<(&str, &str)> = program
+        .modules
+        .iter()
+        .flat_map(|m| m.items.iter().map(|i| (m.file.as_str(), i)))
+        .filter(|(_, i)| matches!(i, Item::Const(_)))
+        .map(|(file, i)| (file, i.name()))
+        .collect();
+    assert_eq!(variables, [("rows.c", "MAX_ROWS"), ("rows.c", "rows")]);
+}
+
 /// Issue #181: an enum whose values the program combines as bits, or that
 /// has two names for one value, is the integer it is in C, with its
 /// constants; any other stays a Rust enum.

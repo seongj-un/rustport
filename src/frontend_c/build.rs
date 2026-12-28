@@ -1802,8 +1802,9 @@ impl Builder<'_> {
                 }))
             }
             "VarDecl" => {
+                // Its children may be a comment or an attribute.
                 if node.get("storageClass").and_then(Value::as_str) == Some("extern")
-                    && clang::children(node).is_empty()
+                    && node.get("init").is_none()
                 {
                     return None;
                 }
