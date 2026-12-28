@@ -197,17 +197,12 @@ impl<'p> Gen<'p> {
     }
 
     fn stop(&mut self, id: Id, line: u32, reason: String) {
-        let excerpt = self.decls[id]
-            .snippet()
-            .source
-            .lines()
-            .nth((line.max(self.decls[id].line()) - self.decls[id].line()) as usize);
         self.stops.push(ir::Unsupported {
             file: self.decls[id].file.to_string(),
             line,
             column: 1,
             construct: reason,
-            excerpt: excerpt.unwrap_or_default().trim().to_string(),
+            excerpt: self.decls[id].excerpt(line),
         });
     }
 

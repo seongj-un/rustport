@@ -58,18 +58,12 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
 }
 
 fn at(decls: &Decls, id: Id, line: u32, construct: String) -> Unsupported {
-    let from = decls[id].line();
-    let excerpt = decls[id]
-        .snippet()
-        .source
-        .lines()
-        .nth(line.saturating_sub(from) as usize);
     Unsupported {
         file: decls[id].file.to_string(),
         line,
         column: 1,
         construct,
-        excerpt: excerpt.unwrap_or_default().trim().to_string(),
+        excerpt: decls[id].excerpt(line),
     }
 }
 

@@ -2892,6 +2892,27 @@ fn static_fields_and_methods_take_time_in_proportion() {
     panic!("{took:?}");
 }
 
+/// The line beside a reason is cut where the frontend cuts it.
+#[test]
+fn a_long_line_is_shown_by_its_start() {
+    let long = "\u{d55c}".repeat(200);
+    let made = Made::from(&format!(
+        "public class Main {{\n    static class A {{}}\n    static class B implements Comparable<A> {{ public int compareTo(A a) {{ return \"{long}\".length(); }} }}\n    static double f(double x) {{ return Math.sin(x) + \"{long}\".length(); }}\n    static int g() {{ return new B().compareTo(new A()); }}\n    public static void main(String[] args) {{}}\n}}\n"
+    ));
+    let own = skeleton::java_outside(&made.program);
+    let shown: Vec<(u32, usize, bool)> = own
+        .iter()
+        .map(|u| {
+            (
+                u.line,
+                u.excerpt.chars().count(),
+                u.excerpt.starts_with("static "),
+            )
+        })
+        .collect();
+    assert_eq!(shown, [(3, 120, true), (4, 120, true)]);
+}
+
 /// The sample goes through the rules as a whole, and compiles. The runtime
 /// does not have all it needs yet: this list gets shorter as it grows.
 #[test]

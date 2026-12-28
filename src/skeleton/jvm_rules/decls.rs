@@ -135,6 +135,16 @@ impl<'p> Decl<'p> {
         snippet(self.item)
     }
 
+    /// The start of a line of its source, as long as the frontend shows one
+    /// (`EXCERPT` in `frontends/java/Source.java`).
+    pub fn excerpt(&self, line: u32) -> String {
+        const CHARS: usize = 120;
+        let at = line.saturating_sub(self.line()) as usize;
+        let text = self.snippet().source.lines().nth(at).unwrap_or_default();
+        let start: String = text.trim().chars().take(CHARS).collect();
+        start.trim_end().to_string()
+    }
+
     /// `Row` of `Main.Row`, `Longest` of `Main.1Longest`; `None` for an
     /// anonymous class.
     pub fn simple(&self) -> Option<&'p str> {
