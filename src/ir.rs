@@ -117,6 +117,10 @@ pub struct Program {
     /// Rust gives as a copy (issue #156), sorted by file and line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_changes: Vec<CopyChange>,
+    /// TypeScript: the calls of `console.log` and its like that print more
+    /// than one text, and how Node shows the values (issue #268).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prints: Vec<Print>,
     /// Python: the version that ran the sample's cases (`3.12.3`), set by
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,6 +282,28 @@ pub struct CopyChange {
     /// ([`Interface::objects`]), which shows no field of the object.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_interface: bool,
+}
+
+/// TypeScript: a call of `console.log`, `info`, `debug`, `error` or `warn`
+/// that prints something other than one text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Print {
+    pub file: String,
+    pub line: u32,
+    /// The arguments that are not of a plain text, number or boolean type.
+    pub shapes: Vec<PrintedShape>,
+}
+
+/// How Node shows an argument, as a type: `Task { id: number, note?:
+/// string }` with the keys in the order they are made and the name of the
+/// class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintedShape {
+    /// The argument as it is written.
+    pub text: String,
+    pub shape: String,
 }
 
 /// A constant of a module, by the name of its item (`Config.instance`).

@@ -94,7 +94,7 @@ jobs:
       # The steps of the samples run the program itself.
       - name: cargo build
         if: matrix.part == 'rest'
-        run: cargo build --locked
+        run: cargo build --locked --bins --examples
       - name: rustport record --check
         if: matrix.part == 'rest'
         run: |

@@ -21,15 +21,18 @@ case "${1:-}" in
   slow-1) for name in "${slow_1[@]}"; do files+=(--test "$name"); done; run "${files[@]}" ;;
   slow-2) for name in "${slow_2[@]}"; do files+=(--test "$name"); done; run "${files[@]}" ;;
   rest)
-    for path in tests/*.rs; do
-      name=$(basename "$path" .rs)
+    shopt -s nullglob
+    for path in tests/*.rs tests/*/main.rs; do
+      name=${path#tests/}; name=${name%/main.rs}; name=${name%.rs}
       case " ${slow_1[*]} ${slow_2[*]} " in
         *" $name "*) ;;
         *) files+=(--test "$name") ;;
       esac
     done
-    run --lib --bins "${files[@]}"
-    run --doc
+    failed=0
+    run --lib --bins "${files[@]}" || failed=1
+    run --doc || failed=1
+    exit "$failed"
     ;;
   *) echo "usage: $0 slow-1|slow-2|rest" >&2; exit 2 ;;
 esac
