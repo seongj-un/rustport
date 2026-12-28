@@ -471,14 +471,19 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
    * the checker keeps the type of one: what gets into that type gets in. So
    * does what gets into another type whose values do. */
   function valuesOf(key, first = []) {
-    const literals = new Set([...first, ...(made.get(key) ?? [])]);
+    const literals = new Set();
     const keys = new Set([key]);
+    // Its type at once, and not those of all literals again for each key.
+    const add = (literal) => {
+      literals.add(literal);
+      keys.add(literal.symbol);
+    };
+    [...first, ...(made.get(key) ?? [])].forEach(add);
     let open;
     for (const one of keys) {
       if (!step()) break;
       open ??= unknown.get(one);
-      for (const literal of made.get(one) ?? []) literals.add(literal);
-      for (const { symbol } of literals) keys.add(symbol);
+      (made.get(one) ?? []).forEach(add);
       for (const [from, at] of typed.get(one) ?? []) {
         // Read from a file, given a key later, or made where nothing shows.
         if (from !== key && (parsed.has(from) || later.has(from) || !(made.has(from) || typed.has(from)))) open ??= at;

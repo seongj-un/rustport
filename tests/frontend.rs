@@ -7,9 +7,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-use rustport::frontend::extract_ts;
+use rustport::frontend::{extract_ts, ts_frontend_dir};
 use rustport::ir::{Accessor, Item, Program, Type};
 
 fn fixture(name: &str) -> PathBuf {
@@ -1364,6 +1365,47 @@ const rows: Rows = { b: 1, a: 2, *[Symbol.iterator]() { yield 1; } }; console.lo
     assert_eq!(order(&chain(101, &once)), is("a b c", 1));
     let twice = |i: usize| format!("...v{i}, ...v{i}");
     assert_eq!(order(&chain(60, &twice)), is("b a c", 0));
+}
+
+/// How often the frontend puts something into a set, which does not depend
+/// on how busy the machine is: twice as many literals of one type took four
+/// times as many, and the time grew with them.
+#[test]
+fn the_literals_of_a_type_are_gone_through_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let counter = dir.path().join("count.mjs");
+    let count = "const { add } = Set.prototype;
+let times = 0;
+Set.prototype.add = function (value) {
+  times += 1;
+  return add.call(this, value);
+};
+process.on(\"exit\", () => process.stderr.write(String(times)));
+";
+    fs::write(&counter, count).unwrap();
+    let times = |literals: usize| -> usize {
+        let src = dir.path().join(literals.to_string());
+        fs::create_dir(&src).unwrap();
+        let rows: String = (0..literals)
+            .map(|i| format!("list.push({{ b: {i}, a: {i} }});\n"))
+            .collect();
+        let text = format!(
+            "interface Todo {{ a: number; b: number }}\nconst list: Todo[] = [];\n{rows}console.log(list);\nexport {{}};\n"
+        );
+        fs::write(src.join("main.ts"), text).unwrap();
+        let out = Command::new("node")
+            .arg("--import")
+            .arg(&counter)
+            .arg(ts_frontend_dir().join("extract.mjs"))
+            .arg(&src)
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{said}");
+        said.parse().unwrap()
+    };
+    let (some, twice) = (times(400), times(800));
+    assert!(twice < 3 * some, "{some} for 400 literals, {twice} for 800");
 }
 
 /// A table of literals: the checker reads all of it each time it is asked
