@@ -97,6 +97,13 @@ pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
     ("strtof", &["strtof"]),
     ("atof", &["atof"]),
     ("atol", &["atol", "atoll"]),
+    ("SEEK_SET", &["fseek", "fseeko"]),
+    ("SEEK_CUR", &["fseek", "fseeko"]),
+    ("SEEK_END", &["fseek", "fseeko"]),
+    ("fseek", &["fseek", "fseeko"]),
+    ("ftell", &["ftell", "ftello"]),
+    ("rewind", &["rewind"]),
+    ("ungetc", &["ungetc"]),
 ];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
@@ -112,6 +119,7 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/maps.rs", include_str!("runtime_go/maps.rs")),
     ("src/go/math.rs", include_str!("runtime_go/math.rs")),
     ("src/go/os.rs", include_str!("runtime_go/os.rs")),
+    (RUNTIME_GO_SCAN, include_str!("runtime_go/scan.rs")),
     ("src/go/slices.rs", include_str!("runtime_go/slices.rs")),
     ("src/go/sort.rs", include_str!("runtime_go/sort.rs")),
     ("src/go/strconv.rs", include_str!("runtime_go/strconv.rs")),
@@ -120,6 +128,12 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/unicode.rs", include_str!("runtime_go/unicode.rs")),
     ("src/go/utf8.rs", include_str!("runtime_go/utf8.rs")),
 ];
+
+/// The module of [`RUNTIME_GO`] the prompts describe only when the program
+/// calls `fmt.Scan` or one of its forms ([`Program::library_calls`], issue
+/// #312): every other program's prompt stays as it was, and recordings are
+/// keyed by the prompt.
+pub const RUNTIME_GO_SCAN: &str = "src/go/scan.rs";
 
 /// The functions of [`RUNTIME_GO`] that change files (see
 /// [`RUNTIME_JS_WRITES`]).
@@ -368,6 +382,9 @@ struct GoEntry {
     /// or `module::STATE.with(|_| ())` for one the code changes), then its
     /// `init` functions (`module::init()`).
     inits: Vec<String>,
+    /// The program calls `fmt.Scan` or one of its forms
+    /// ([`Program::library_calls`]).
+    scans: bool,
 }
 
 /// How a Python crate starts (see [`Skeleton::main_rs`]).
@@ -1136,6 +1153,15 @@ impl Gen<'_> {
         )
     }
 
+    /// What the prompt says where the code at the lines `here` of `file` waits
+    /// for a promise or gives one (issue #269).
+    fn wait_hint(&self, file: &str, here: impl Fn(&u32) -> bool) -> Option<String> {
+        let mut waits = self.program.waits.iter();
+        waits.any(|at| at.file == file && here(&at.line)).then(|| {
+            "Everything here runs in order, without promises: an `async` function is a plain function that returns its value, `await f()`, `return f()` and `f()` are plain calls, and `f().catch(h)` handles the `Err` of that call. `readFile`, `writeFile`, `appendFile` and `mkdir` of `fs/promises` are the runtime functions of `readFileSync`, `writeFileSync`, `appendFileSync` and `mkdirSync`. An error of the last call that nothing catches ends the program with exit code 1.".to_string()
+        })
+    }
+
     /// What the prompt says where the code at the lines `here` of `file` changes
     /// what a function gave it, a copy in Rust (issue #156). The code can
     /// reach what it names from any module: the thread-locals and all
@@ -1264,6 +1290,7 @@ impl Gen<'_> {
                 )
             })
             .chain(folders)
+            .chain(self.wait_hint(file, here))
             .chain(self.copy_hints(file, here))
             .chain(self.system_calls(file, here))
             .chain(self.enum_values(file, here))
@@ -2762,6 +2789,11 @@ impl Skeleton {
     /// Whether the crate is converted from Go.
     pub fn is_go(&self) -> bool {
         self.go.is_some()
+    }
+
+    /// Whether the prompts describe [`RUNTIME_GO_SCAN`].
+    pub fn shows_runtime_go_scan(&self) -> bool {
+        self.go.as_ref().is_some_and(|go| go.scans)
     }
 
     /// The runtime of the crate's language: the runtime files
