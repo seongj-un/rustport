@@ -79,8 +79,9 @@ pub struct Program {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
     /// Java: the first places, at most three, that use each member of
-    /// `library_calls`, sorted by member and place. A member that takes a
-    /// regular expression has them for each expression it is given.
+    /// `library_calls`, sorted by member, regular expression and place: a
+    /// member that takes a regular expression has them for each expression
+    /// it is given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_uses: Vec<LibraryUse>,
     /// C: the functions that run before `main` without a call

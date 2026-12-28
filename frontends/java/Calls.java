@@ -8,7 +8,6 @@ import com.sun.source.tree.CatchTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompoundAssignmentTree;
 import com.sun.source.tree.EnhancedForLoopTree;
-import com.sun.source.tree.ExpressionStatementTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
@@ -20,7 +19,6 @@ import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewArrayTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParenthesizedTree;
-import com.sun.source.tree.StatementTree;
 import com.sun.source.tree.ThrowTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.TryTree;
@@ -443,12 +441,12 @@ final class Calls extends TreePathScanner<Void, Void> {
         }
         in(body(info.element), () -> {
             if (info.isConstructor()) {
-                String first = firstCall(tree.getBody());
-                if (first.isEmpty() && project.type(Project.element(type.element.getSuperclass())) != null) {
+                MethodInvocationTree first = Construction.constructorCall(tree.getBody());
+                if (first == null && project.type(Project.element(type.element.getSuperclass())) != null) {
                     project.type(Project.element(type.element.getSuperclass())).methods.stream()
                             .filter(m -> m.isConstructor() && m.element.getParameters().isEmpty()).forEach(m -> calls(tree, m, true));
                 }
-                if (!first.equals("this")) {
+                if (first == null || Construction.constructor(first).equals("super")) {
                     current.calls(null, instance(type.element), "sets the fields of " + type.name + line(tree));
                 }
             }
@@ -458,18 +456,6 @@ final class Calls extends TreePathScanner<Void, Void> {
             iterated = outer;
         });
         return null;
-    }
-
-    /** {@code super} or {@code this} where the constructor calls another one. */
-    private static String firstCall(BlockTree body) {
-        for (StatementTree statement : body.getStatements()) {
-            if (statement instanceof ExpressionStatementTree expression && expression.getExpression() instanceof MethodInvocationTree call
-                    && call.getMethodSelect() instanceof IdentifierTree name
-                    && (name.getName().contentEquals("super") || name.getName().contentEquals("this"))) {
-                return name.getName().toString();
-            }
-        }
-        return "";
     }
 
     // Exceptions.

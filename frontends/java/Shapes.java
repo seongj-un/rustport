@@ -32,6 +32,9 @@ final class Shapes {
      * the argument of the use has its own.
      */
     private static final int OF_ALL_USES = Graph.ALL & ~Graph.SHOWN;
+    /** They get values of their {@code T} and never give one, so what an object holds is not in them. */
+    private static final Set<String> TAKES_ONLY = Set.of("java.lang.Comparable", "java.util.Comparator", "java.util.function.Consumer",
+            "java.util.function.Predicate");
 
     /** A type, the node of its value, and the shapes of its arguments (an array: its element). */
     record Shape(TypeMirror type, int node, Shape[] args, boolean generic) {
@@ -307,23 +310,8 @@ final class Shapes {
     }
 
     private int written(TypeElement type) {
-        Integer known = written.get(type);
-        if (known == null) {
-            List<Integer> all = new ArrayList<>();
-            for (Shape above : supertypes(type)) {
-                gather(above.args(), all);
-                if (project.type(element(above)) != null) {
-                    all.add(written(element(above)));
-                }
-            }
-            all.removeIf(node -> node == Graph.NONE);
-            known = all.isEmpty() ? Graph.NONE : graph.node();
-            for (int node : all) {
-                graph.edge(node, known, Graph.SHOWN);
-            }
-            written.put(type, known);
-        }
-        return known;
+        supertypes(type);
+        return written.get(type);
     }
 
     /** All but the type parameters, which the value has arguments for. */
@@ -332,6 +320,9 @@ final class Shapes {
             if (core(arg.type()).getKind() != TypeKind.TYPEVAR) {
                 all.add(arg.node());
                 gather(arg.args(), all);
+                if (project.type(element(arg)) != null) {
+                    all.add(written(element(arg)));
+                }
             }
         }
     }
@@ -342,7 +333,7 @@ final class Shapes {
             if (named == null || !names(named, arg)) {
                 graph.edge(arg.node(), value, Graph.SHOWN);
                 graph.holds(value, arg.node());
-                hide(arg.args(), null, value);
+                show(arg, value);
             }
         }
     }
@@ -407,6 +398,9 @@ final class Shapes {
         if (from.args().length == 0 && to.args().length == 0) {
             if (element(from) != element(to)) {
                 hideWritten(from, to.node());
+                if (both) {
+                    hideWritten(to, from.node());
+                }
             }
             return;
         }
@@ -434,6 +428,13 @@ final class Shapes {
                     hide(to.args(), below, from.node());
                 }
                 return;
+            }
+        }
+        if (both && to.args().length == 0 && element(from) != null) {
+            // A List<Box<Item>> given as a List<? super Low>: a Low goes in where a Box<Item> comes out.
+            Shape below = asSuper(to, element(from));
+            if (below != null) {
+                pair(from, below);
             }
         }
         show(from, to.node());
@@ -515,8 +516,25 @@ final class Shapes {
         if (known == null) {
             known = new ArrayList<>();
             supertypes.put(type, known);
+            // Reading Comparable<Row> above Row already asks for it: the edges come when all are read.
+            int held = graph.node();
+            written.put(type, held);
             for (TypeMirror above : project.types.directSupertypes(type.asType())) {
                 known.add(fresh(above));
+            }
+            List<Integer> all = new ArrayList<>();
+            for (Shape above : known) {
+                if (!TAKES_ONLY.contains(element(above).getQualifiedName().toString())) {
+                    gather(above.args(), all);
+                }
+                if (project.type(element(above)) != null) {
+                    all.add(written(element(above)));
+                }
+            }
+            all.removeIf(node -> node == Graph.NONE);
+            all.forEach(node -> graph.edge(node, held, Graph.SHOWN));
+            if (all.isEmpty()) {
+                written.put(type, Graph.NONE);
             }
         }
         return known;
