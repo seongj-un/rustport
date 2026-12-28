@@ -9227,6 +9227,401 @@ fn a_chain_of_names_reads_within_256_mib() {
     assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
 }
 
+/// A method called on an element (`self.rows[0].mark()`) is that of the class
+/// the hints say, one for each class of a union. Of an object of a class
+/// that nothing says (`min(rows, key=..).mark()`) any part may change.
+const CHANGED_BY_ELEMENTS: &str = r#"from __future__ import annotations
+from typing import Callable, Optional
+
+runs: list[Callable[[], object]] = []
+
+
+class Base:
+    def __init__(self) -> None:
+        self.n = 0
+        self.done = False
+
+    def mark(self) -> None:
+        self.done = True
+
+    def shown(self) -> str:
+        return f"{self.n}"
+
+
+class Row(Base):
+    pass
+
+
+class Bag:
+    def __init__(self) -> None:
+        self.done = False
+
+    def mark(self) -> None:
+        self.done = True
+
+
+class Store:
+    def __init__(self) -> None:
+        self.path = "a"
+        self.count = 0
+        self.rows: list[Row] = [Row()]
+        self.table: dict[str, Row] = {"a": Row()}
+        self.first = Row()
+        self.last: Optional[Row] = None
+        self.what: Row | Bag = Row()
+
+    def by_item(self) -> None:
+        self.count += 1
+        self.rows[0].mark()
+
+    def by_key(self, key: str) -> None:
+        self.count += 1
+        self.table[key].mark()
+
+    def by_get(self, key: str) -> None:
+        self.count += 1
+        row = self.table.get(key)
+        if row is not None:
+            row.mark()
+
+    def by_values(self) -> None:
+        self.count += 1
+        for row in self.table.values():
+            row.mark()
+
+    def by_items(self) -> None:
+        self.count += 1
+        for _, row in self.table.items():
+            row.mark()
+
+    def by_name(self) -> None:
+        self.count += 1
+        row = self.rows[0]
+        row.mark()
+
+    def by_order(self) -> None:
+        self.count += 1
+        for i, row in enumerate(reversed(sorted(self.rows[0:], key=lambda row: row.n))):
+            row.mark()
+
+    def by_either(self) -> None:
+        self.count += 1
+        (self.last or self.first).mark()
+
+    def by_kind(self) -> None:
+        self.count += 1
+        self.what.mark()
+
+    # Of a class that nothing says.
+    def by_least(self) -> None:
+        self.count += 1
+        min(self.rows, key=lambda row: row.n).mark()
+
+    def by_pairs(self) -> None:
+        self.count += 1
+        for row, _ in zip(self.rows, [1]):
+            row.mark()
+
+    def by_sum(self) -> None:
+        self.count += 1
+        for row in self.rows + [self.first]:
+            row.mark()
+
+    # Changes the count alone.
+    def by_reading(self) -> None:
+        self.count += 1
+        print(self.rows[0].shown(), min(self.rows, key=lambda row: row.n).shown())
+
+
+def item(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_item()
+
+
+def key(store: Store) -> None:
+    runs.append(lambda: store.table["a"].done)  # refused
+    store.by_key("a")
+
+
+def get(store: Store) -> None:
+    runs.append(lambda: store.table["a"].done)  # refused
+    store.by_get("a")
+
+
+def values(store: Store) -> None:
+    runs.append(lambda: store.table["a"].done)  # refused
+    store.by_values()
+
+
+def items(store: Store) -> None:
+    runs.append(lambda: store.table["a"].done)  # refused
+    store.by_items()
+
+
+def name(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_name()
+
+
+def order(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_order()
+
+
+def either(store: Store) -> None:
+    runs.append(lambda: store.first.done)  # refused
+    store.by_either()
+
+
+def kind(store: Store) -> None:
+    runs.append(lambda: store.what.done)  # refused
+    store.by_kind()
+
+
+def least(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_least()
+
+
+def pairs(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_pairs()
+
+
+def both(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_sum()
+
+
+def itself(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.rows[0].mark()
+
+
+def method(store: Store) -> None:
+    runs.append(store.first.mark)  # refused
+
+
+# Another part.
+def other_part(store: Store) -> None:
+    runs.append(lambda: store.path)
+    store.by_item()
+    store.by_key("a")
+    store.by_least()
+
+
+def only_read(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)
+    store.by_reading()
+
+
+class App:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.menu: dict[str, Callable[[], None]] = {}
+
+    def run(self) -> None:
+        self.menu["rows"] = lambda: print(self.store.table["a"].done)  # refused
+        self.menu["path"] = lambda: print(self.store.path)
+        self.store.by_key("a")
+        self.menu["rows"]()
+
+
+for each in (item, key, get, values, items, name, order, either, kind, least, pairs, both, itself, method, other_part, only_read):
+    each(Store())
+App().run()
+print([run() for run in runs])
+"#;
+
+#[test]
+fn a_method_of_an_element_changes_what_holds_it() {
+    let (found, expected) = refused_lines(CHANGED_BY_ELEMENTS);
+    assert_eq!(expected.len(), 15);
+    assert_eq!(found, expected);
+}
+
+/// What a field of `self` holds changes by way of a variable that may hold
+/// something else, and by a library function, next to a change that is seen.
+const CHANGED_IN_FIELDS: &str = r#"from __future__ import annotations
+import heapq
+from typing import Callable
+
+
+class Row:
+    def __init__(self) -> None:
+        self.n = 0
+
+
+class Store:
+    def __init__(self) -> None:
+        self.path = "a"
+        self.count = 1
+        self.heap: list[int] = [2]
+        self.rows: list[Row] = [Row()]
+
+
+class App0:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.runs: list[Callable[[], object]] = []
+
+    def start(self) -> None:
+        self.runs.append(lambda: self.store.rows[0].n)  # refused
+        self.runs.append(lambda: self.store.path)
+
+    def change(self) -> None:
+        self.store.count += 1
+        last = self.store.rows[0] if self.store.count > 0 else Row()
+        last.n = 5
+
+
+class App1:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.runs: list[Callable[[], object]] = []
+
+    def start(self) -> None:
+        self.runs.append(lambda: self.store.rows[0].n)  # refused
+        self.runs.append(lambda: self.store.path)
+
+    def change(self) -> None:
+        self.store.count += 1
+        last = Row()
+        if self.store.count > 0:
+            last = self.store.rows[0]
+        last.n = 5
+
+
+class App2:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.runs: list[Callable[[], object]] = []
+
+    def start(self) -> None:
+        self.runs.append(lambda: self.store.rows[0].n)  # refused
+        self.runs.append(lambda: self.store.path)
+
+    def change(self) -> None:
+        self.store.count += 1
+        if last := self.store.rows[0]:
+            last.n = 5
+
+
+class App3:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.runs: list[Callable[[], object]] = []
+
+    def start(self) -> None:
+        self.runs.append(lambda: self.store.heap[0])  # refused
+        self.runs.append(lambda: self.store.path)
+
+    def change(self) -> None:
+        self.store.count += 1
+        heapq.heappush(self.store.heap, 1)
+
+
+app0 = App0()
+app0.start()
+app0.change()
+print([run() for run in app0.runs])
+app1 = App1()
+app1.start()
+app1.change()
+print([run() for run in app1.runs])
+app2 = App2()
+app2.start()
+app2.change()
+print([run() for run in app2.runs])
+app3 = App3()
+app3.start()
+app3.change()
+print([run() for run in app3.runs])
+"#;
+
+#[test]
+fn a_change_by_way_of_a_variable_is_seen_in_a_field() {
+    let (found, expected) = refused_lines(CHANGED_IN_FIELDS);
+    assert_eq!(expected.len(), 4);
+    assert_eq!(found, expected);
+}
+
+/// Variables bound to each other in a loop: what is changed through one is
+/// followed to all it may be a part of, and to nothing else (`other`).
+const CHANGED_IN_A_RING: &str = r#"from __future__ import annotations
+from typing import Callable
+
+runs: list[Callable[[], int]] = []
+
+
+class Link:
+    def __init__(self, n: int) -> None:
+        self.n = n
+        self.w = 0
+        self.next: Link = self
+
+
+def pair(a: Link, b: Link, other: Link) -> None:
+    runs.append(lambda: a.next.n)  # refused
+    runs.append(lambda: b.n)  # refused
+    runs.append(lambda: other.n)
+    a.w = 1
+    b.w = 1
+    other.w = 1
+    x = a
+    y = b
+    for _ in range(3):
+        x = y
+        y = a.next if x.n > 0 else x
+        y.n += 1
+
+
+def ring(a: Link, other: Link) -> None:
+    runs.append(lambda: a.next.next.n)  # refused
+    runs.append(lambda: other.n)
+    a.w = 1
+    other.w = 1
+    x = a
+    y = x
+    z = y
+    for _ in range(3):
+        x = z.next
+        y = x
+        z = y
+    z.n = 9
+
+
+def itself(a: Link, other: Link) -> None:
+    runs.append(lambda: a.next.next.n)  # refused
+    runs.append(lambda: other.n)
+    a.w = 1
+    other.w = 1
+    x = a
+    while x.next is not x:
+        x = x.next
+    x.n = 9
+
+
+def made(n: int) -> Link:
+    a = Link(n)
+    a.next = Link(n + 1)
+    a.next.next = Link(n + 2)
+    return a
+
+
+pair(made(1), made(4), made(7))
+ring(made(1), made(4))
+itself(made(1), made(4))
+print([run() for run in runs])
+"#;
+
+#[test]
+fn a_change_through_names_bound_to_each_other_is_followed() {
+    let (found, expected) = refused_lines(CHANGED_IN_A_RING);
+    assert_eq!(expected.len(), 4);
+    assert_eq!(found, expected);
+}
+
 /// A method that changes its object only by a method of an element changes
 /// it (issue #347): it had `&self`, which the body cannot be written with.
 #[test]
@@ -9311,6 +9706,51 @@ print(shop.count("tea"), shop.sold_copy(), first(shop.rows))
         ]
     );
     assert_eq!(functions, [("sell_first", true), ("first", false)]);
+}
+
+/// A chain of variables is walked once, however many of them are changed:
+/// each change was followed from its own variable, so a chain of 2000 took
+/// over a minute. `again` binds every variable twice, `ring` to two others,
+/// and `calls` asks for the class of the object at each of 40 calls.
+#[test]
+fn chains_of_changed_names_read_in_time() {
+    for (shape, n, stops) in [
+        ("names", 2000, 0),
+        ("again", 2000, 1),
+        ("ring", 1000, 1),
+        ("calls", 40, 0),
+    ] {
+        let mut main = String::from(
+            "from __future__ import annotations\nfrom typing import Callable\n\nkept: list[Callable[[], int]] = []\n\n\nclass Link:\n    def __init__(self) -> None:\n        self.v = 0\n        self.w = 0\n        self.next: Link = self\n\n    def add(self) -> Link:\n        self.v += 1\n        return self\n\n\ndef keep(a: Link) -> None:\n    kept.append(lambda: a.w)\n\n\ndef main(a0: Link, other: Link) -> None:\n    keep(a0)\n    keep(other)\n    a0.v = 1\n    other.v = 1\n",
+        );
+        if shape == "ring" {
+            main.extend((1..=n).map(|i| format!("    a{i} = a0\n")));
+        }
+        if shape == "calls" {
+            main.push_str(&format!("    a0.next{}\n", ".add()".repeat(n)));
+        }
+        for i in 1..=n {
+            let last = i - 1;
+            match shape {
+                "names" => main.push_str(&format!("    a{i} = a{last}.next\n    a{i}.v = 1\n")),
+                "again" => main.push_str(&format!(
+                    "    a{i} = a{last}.next\n    a{i} = a{last}\n    a{i}.next.v = 1\n"
+                )),
+                "ring" => main.push_str(&format!(
+                    "    a{i} = a{}.next\n    a{i} = a{}\n    a{i}.v = 1\n",
+                    i % n + 1,
+                    i * 7 % n + 1
+                )),
+                _ => {}
+            }
+        }
+        main.push_str("\n\nmain(Link(), Link())\nprint(len(kept))\n");
+        let started = std::time::Instant::now();
+        let (found, _) = refused_lines(&main);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 30, "{shape}: {took:?}");
+        assert_eq!(found.len(), stops, "{shape}: {found:?}");
+    }
 }
 
 /// `rows += [..]` changes the list a kept function holds (issue #292), also

@@ -6579,6 +6579,238 @@ fn a_chain_of_names_reads_within_the_memory_of_the_frontend() {
     assert_eq!(found, Vec::<usize>::new());
 }
 
+/// What a field of `this` holds changes by way of a variable that is
+/// assigned later, as a target of a pattern and by `Object.assign`, next to
+/// a change that is seen; a method of a union is that of each of its types.
+const CHANGED_IN_FIELDS: &str = r#"class Row { n = 0; }
+class Store { path = "a"; count = 0; items: string[] = ["a"]; rows: Row[] = [new Row()]; }
+class Left { path = "a"; items: string[] = []; add(x: string): void { this.items.push(x); } }
+class Right { path = "a"; items: string[] = []; add(x: string): void { this.path = x; } }
+type Side = Left | Right;
+class App0 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.items.length); // refused
+    this.runs.push(() => this.store.path); // refused
+  }
+  change(): void { this.store.count += 1; Object.assign(this.store, { items: [] }); }
+}
+class App1 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; [this.store.rows[0].n] = [5]; }
+}
+class App2 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; ({ n: this.store.rows[0].n } = { n: 5 }); }
+}
+class App3 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; let last: Row; last = this.store.rows[0]; last.n = 5; }
+}
+class App4 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; let last = new Row(); if (this.store.count > 0) last = this.store.rows[0]; last.n = 5; }
+}
+class App5 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; const last = this.store.count > 0 ? this.store.rows[0] : new Row(); last.n = 5; }
+}
+class App6 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; for (this.store.rows[0].n of [5]) { } }
+}
+const runs: (() => unknown)[] = [];
+function right(side: Side): void {
+  runs.push(() => side.path); // refused
+  side.add("new");
+}
+function left(side: Side): void {
+  runs.push(() => side.items.length); // refused
+  side.add("new");
+}
+function neither(side: Left | Store): void {
+  runs.push(() => side.path);
+  if (side instanceof Left) side.add("new");
+}
+right(new Right());
+left(new Left());
+neither(new Left());
+const app0 = new App0();
+app0.start();
+app0.change();
+runs.push(...app0.runs);
+const app1 = new App1();
+app1.start();
+app1.change();
+runs.push(...app1.runs);
+const app2 = new App2();
+app2.start();
+app2.change();
+runs.push(...app2.runs);
+const app3 = new App3();
+app3.start();
+app3.change();
+runs.push(...app3.runs);
+const app4 = new App4();
+app4.start();
+app4.change();
+runs.push(...app4.runs);
+const app5 = new App5();
+app5.start();
+app5.change();
+runs.push(...app5.runs);
+const app6 = new App6();
+app6.start();
+app6.change();
+runs.push(...app6.runs);
+console.log(runs.map((run) => run()));
+"#;
+
+#[test]
+fn a_change_by_way_of_a_variable_is_seen_in_a_field() {
+    let (found, expected) = refused_lines(CHANGED_IN_FIELDS);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(found, expected);
+}
+
+/// Variables bound to each other in a loop: what is changed through one is
+/// followed to all it may be a part of, and to nothing else (`other`).
+const CHANGED_IN_A_RING: &str = r#"class Link {
+  w = 0;
+  next: Link = this;
+  constructor(public n: number) {}
+}
+const runs: (() => number)[] = [];
+function pair(a: Link, b: Link, other: Link): void {
+  runs.push(() => a.next.n); // refused
+  runs.push(() => b.n); // refused
+  runs.push(() => other.n);
+  a.w = b.w = other.w = 1;
+  let x = a;
+  let y = b;
+  for (let i = 0; i < 3; i++) {
+    x = y;
+    y = x.n > 0 ? a.next : x;
+    y.n += 1;
+  }
+}
+function ring(a: Link, other: Link): void {
+  runs.push(() => a.next.next.n); // refused
+  runs.push(() => other.n);
+  a.w = other.w = 1;
+  let x = a;
+  let y = x;
+  let z = y;
+  for (let i = 0; i < 3; i++) {
+    x = z.next;
+    y = x;
+    z = y;
+  }
+  z.n = 9;
+}
+function itself(a: Link, other: Link): void {
+  runs.push(() => a.next.next.n); // refused
+  runs.push(() => other.n);
+  a.w = other.w = 1;
+  let x = a;
+  while (x.next !== x) x = x.next;
+  x.n = 9;
+}
+function made(n: number): Link {
+  const a = new Link(n);
+  a.next = new Link(n + 1);
+  a.next.next = new Link(n + 2);
+  return a;
+}
+pair(made(1), made(4), made(7));
+ring(made(1), made(4));
+itself(made(1), made(4));
+console.log(runs.map((run) => run()));
+"#;
+
+#[test]
+fn a_change_through_names_bound_to_each_other_is_followed() {
+    let (found, expected) = refused_lines(CHANGED_IN_A_RING);
+    assert_eq!(expected.len(), 4);
+    assert_eq!(found, expected);
+}
+
+/// A chain of variables is walked once, however many of them are changed:
+/// each change was followed from its own variable, so a chain of 2000 took
+/// over a minute. `again` binds every variable twice, `ring` to two others,
+/// and `calls` asks for the class of the object at each of 40 calls.
+#[test]
+fn chains_of_changed_names_read_in_time() {
+    for (shape, n, stops) in [
+        ("names", 2000, 0),
+        ("again", 2000, 1),
+        ("ring", 1000, 1),
+        ("calls", 40, 0),
+    ] {
+        let mut main = String::from(
+            "class Link {\n  v = 0;\n  w = 0;\n  next: Link = this;\n  add(): Link { this.v += 1; return this; }\n}\nconst kept: (() => number)[] = [];\nfunction keep(a: Link): void { kept.push(() => a.w); }\nfunction main(a0: Link, other: Link): void {\n  keep(a0);\n  keep(other);\n  a0.v = 1;\n  other.v = 1;\n",
+        );
+        if shape == "ring" {
+            main.extend((1..=n).map(|i| format!("  let a{i} = a0;\n")));
+        }
+        if shape == "calls" {
+            main.push_str(&format!("  a0.next{};\n", ".add()".repeat(n)));
+        }
+        for i in 1..=n {
+            let last = i - 1;
+            match shape {
+                "names" => main.push_str(&format!("  const a{i} = a{last}.next;\n  a{i}.v = 1;\n")),
+                "again" => main.push_str(&format!(
+                    "  let a{i} = a{last}.next;\n  a{i} = a{last};\n  a{i}.next.v = 1;\n"
+                )),
+                "ring" => main.push_str(&format!(
+                    "  a{i} = a{}.next;\n  a{i} = a{};\n  a{i}.v = 1;\n",
+                    i % n + 1,
+                    i * 7 % n + 1
+                )),
+                _ => {}
+            }
+        }
+        main.push_str("}\nmain(new Link(), new Link());\nconsole.log(kept.length);\n");
+        let started = std::time::Instant::now();
+        let (found, _) = refused_lines(&main);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 30, "{shape}: {took:?}");
+        assert_eq!(found.len(), stops, "{shape}: {found:?}");
+    }
+}
+
 /// Functions a method gives back: they stay, whatever the callers do with
 /// them, where what they use changes.
 const GIVEN_BACK: &str = r#"class Shop {
