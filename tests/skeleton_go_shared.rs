@@ -610,6 +610,100 @@ func main() {
     );
 }
 
+/// Issue #231: a command also calls itself again through a function literal
+/// that is a package variable's value, a function that is one, or a method
+/// taken from a value of the registry. Function values that reach no
+/// command leave the ones that call them alone.
+#[test]
+fn a_command_that_calls_itself_through_a_function_value_gets_the_pointer() {
+    let text = "package main
+
+import \"fmt\"
+
+type Command interface {
+	Run()
+	Help() string
+}
+
+var commands = map[string]Command{}
+
+VARS
+
+type help struct{ n int }
+
+func (h *help) Run() {
+	h.n++
+	if h.n < 3 {
+		CALL
+	}
+}
+func (h *help) Help() string { return fmt.Sprint(h.n) }
+
+func main() {
+	commands[\"help\"] = &help{}
+	commands[\"help\"].Run()
+}
+";
+    for (again, vars, call) in [
+        (
+            true,
+            "var dispatch = func(name string) { commands[name].Run() }",
+            "dispatch(\"help\")",
+        ),
+        (
+            true,
+            "func runAll() { for _, c := range commands { c.Run() } }\n\nvar actions = map[string]func(){\"all\": runAll}",
+            "actions[\"all\"]()",
+        ),
+        (
+            true,
+            "var hooks = []func(){func() { func() { fmt.Println(commands[\"help\"].Help()) }() }}",
+            "for _, hook := range hooks { hook() }",
+        ),
+        (
+            true,
+            "",
+            "show := commands[\"help\"].Help; fmt.Println(show())",
+        ),
+        (
+            false,
+            "var twice = func(n int) int { return n * 2 }",
+            "h.n = twice(h.n)",
+        ),
+        (
+            false,
+            "type point struct{ x int }\n\nfunc (p point) get() int { return p.x }",
+            "get := point{4}.get; h.n = get()",
+        ),
+    ] {
+        let program = extract(&[("main.go", &text.replace("VARS", vars).replace("CALL", call))]);
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+        let run = program.modules[0].items.iter().find_map(|i| match i {
+            Item::Class(c) if c.name == "help" => c
+                .methods
+                .iter()
+                .find(|m| m.function.name == "Run")
+                .map(|m| (m.function.reentrant, m.writes_receiver)),
+            _ => None,
+        });
+        assert_eq!(run, Some((again, true)), "{vars}\n{call}");
+    }
+    let s = rendered(&[(
+        "main.go",
+        &text
+            .replace(
+                "VARS",
+                "var dispatch = func(name string) { commands[name].Run() }",
+            )
+            .replace("CALL", "dispatch(\"help\")"),
+    )])
+    .0;
+    assert_eq!(
+        signature(&s, "main_go::Help::run"),
+        "pub fn run(this: &go::Ptr<Help>)"
+    );
+}
+
 /// A struct that holds the commands and is a package variable itself is
 /// borrowed again by the commands it calls: its methods, too, follow what
 /// they do. One that only functions hold keeps `&mut self`.
