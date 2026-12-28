@@ -4917,7 +4917,7 @@ class Extractor:
         for key in firsts:
             if program.consts[key]["mutated"]:
                 found.extend(waiting.pop(("value", key), []))
-        found.extend(("value", key) for key in self.reach_states(firsts, scopes))
+        found.extend(("value", key) for key in self.reach_states(firsts, scopes, states))
         done = set()
         while found:
             cause = found.pop()
@@ -4935,8 +4935,9 @@ class Extractor:
                 typed.append(unit)
         self.loosen_globals(typed)
 
-    def reach_states(self, firsts, scopes):
-        """The first values that may use a value that changes, or make an
+    def reach_states(self, firsts, scopes, states):
+        """The first values that may use a value that changes (`states`: the
+        attributes of classes that do, `Task.next_id += 1`), or make an
         `io.StringIO`, also where `callee` does not tell what runs: an
         inherited method, `cls()`, a property (review of PR #342). Made at
         every read, `DOG = Dog.make()` took one more number of `IDS` each
@@ -4977,7 +4978,9 @@ class Extractor:
             places = [rest[0]] if rest and not rest[0].startswith("__") else [(rel, head), head]
             if unit.node is not None:
                 wait(rel, places, unit.node)
-            if any(program.consts.get(key, {}).get("mutated") for key in unit.timing.reads | unit.later.reads | unit.consts_mutated):
+            if not states.isdisjoint(unit.timing.attrs | unit.later.attrs) or any(
+                program.consts.get(key, {}).get("mutated") for key in unit.timing.reads | unit.later.reads | unit.consts_mutated
+            ):
                 found.extend(places)
         for rel, tree in program.trees.items():
             for node in tree.body:

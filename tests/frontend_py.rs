@@ -8157,6 +8157,36 @@ fn a_state_of_another_file_is_followed_through_imports() {
     }
 }
 
+/// Review of PR #342: `Task.next_id += 1` is a state as `next(IDS)` is, so
+/// what `cls()`, a property or an inherited method makes with it is made
+/// once. The controls read a class attribute that nothing changes, or have
+/// the counter in a method that nothing calls.
+#[test]
+fn a_number_counted_by_a_class_attribute_is_taken_once() {
+    let task = "class Task:\n    next_id = 1\n    kind = 'task'\n\n    def __init__(self):\n        self.id = Task.next_id\n        Task.next_id += 1\n\n    @classmethod\n    def make(cls):\n        return cls()\n";
+    let property = "class Task:\n    count = 0\n\n    @property\n    def id(self):\n        Task.count += 1\n        return Task.count\n";
+    let base = "class Base:\n    count = 0\n\n    def take(self):\n        Base.count += 1\n        return Base.count\n\n\nclass Task(Base):\n    def __init__(self):\n        self.id = self.take()\n";
+    let quiet = "class Task:\n    next_id = 1\n    kind = 'task'\n\n    def __init__(self):\n        self.name = Task.kind\n\n    @classmethod\n    def make(cls):\n        return cls()\n\n    @property\n    def label(self):\n        return Task.kind\n\n    def number(self):\n        Task.next_id += 1\n        return Task.next_id\n";
+    let rows = [
+        (task, "Task.make()", true),
+        (property, "Task().id", true),
+        (task, "[Task.make().id]", true),
+        (base, "Task()", true),
+        (quiet, "Task.make()", false),
+        (quiet, "Task().label", false),
+        (quiet, "[Task.make().name]", false),
+    ];
+    for (classes, value, once) in rows {
+        let code = format!("{classes}\n\nMADE = {value}\n\n\ndef show():\n    print(MADE)\n");
+        let program = program_of(&[("main.py", &code)]);
+        let found: Vec<(&str, bool)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, [("MADE", once)], "{code}");
+    }
+}
+
 /// Review of PR #342: `n` of the `for` may still be what `print(n)` reads
 /// when the statement in between sets `n` only on some way, so all of them
 /// must be one Rust function, with `a` in it. The controls set `n` on every
