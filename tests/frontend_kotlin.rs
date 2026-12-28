@@ -374,7 +374,7 @@ class Early changed
   .before: String?
   .name: String? mutated
   each: before name
-  Early() void implicit
+  Early() void leaks implicit
   text() String?
 "
     );
@@ -406,6 +406,115 @@ fn what_changes_and_is_told_apart_is_the_same_as_in_java() {
         ],
     );
     assert_eq!(unsupported(&kotlin), []);
+}
+
+/// The constructors of a program that give their object out, and those that
+/// do not.
+fn leaks(program: &Program) -> (Vec<&str>, Vec<&str>) {
+    let items = program.modules.iter().flat_map(|m| &m.items);
+    let all = items.flat_map(|i| &i.jvm().unwrap().constructors);
+    let (mut out, mut kept) = (Vec::new(), Vec::new());
+    for each in all.map(|f| f.jvm.as_ref().unwrap()) {
+        let to = if each.leaks_this { &mut out } else { &mut kept };
+        to.push(each.signature.as_str());
+    }
+    (out, kept)
+}
+
+/// To read a property is to call a method when it has code of its own, and
+/// a `by lazy` runs its function where it is read first.
+#[test]
+fn a_kotlin_constructor_says_whether_it_gives_the_object_out() {
+    let program = extract_kotlin(&fixture("given")).unwrap();
+    assert_eq!(unsupported(&program), []);
+    let (out, kept) = leaks(&program);
+    assert_eq!(
+        out,
+        [
+            "LazyRead(int)",
+            "LazyBelow()",
+            "Extended(int)",
+            "Computed(int)",
+            "Asked()",
+            "Answered()",
+            "Shown(int)",
+            "Referred(int)",
+            "ScopedCall(int)",
+            "Applied(int)",
+            "LocalCall(int)",
+            "UnnamedWith(int)",
+            "Named()",
+            "Hashed(int)",
+        ]
+    );
+    assert_eq!(
+        kept,
+        [
+            "LazyUnread(int)",
+            "LazyAlone(int)",
+            "LazyAbove(int)",
+            "Stored(int)",
+            "Scoped(int)",
+            "Local(int)",
+            "Unnamed(int)",
+            // The two classes without a name.
+            "()",
+            "()",
+            "Shared(int)",
+            "Color(int)",
+            "Point(int,int)",
+        ]
+    );
+}
+
+/// The regular expressions of a program: the line and what is known of each.
+fn regexes(program: &Program) -> Vec<(u32, Option<&str>)> {
+    let makes = [
+        "kotlin.text.Regex.new(String)",
+        "kotlin.text.toRegex(String)",
+    ];
+    let all = program.library_uses.iter();
+    all.filter(|u| makes.contains(&u.member.as_str()))
+        .map(|u| (u.line, u.regex.as_deref()))
+        .collect()
+}
+
+/// A program that stops for one it does not know still lists the empty one
+/// as its own.
+#[test]
+fn an_empty_regular_expression_is_not_an_unknown_one() {
+    let program = read(
+        r#"fun main(args: Array<String>) {
+    println(Regex(args[0]).containsMatchIn("a"))
+    println(Regex("").containsMatchIn("a"))
+}
+"#,
+    );
+    let why = "regular expression outside the v1 range: made at run time";
+    assert_eq!(unsupported(&program), [(2, why)]);
+    assert_eq!(regexes(&program), [(2, None), (3, Some(""))]);
+}
+
+/// As in Java, a longer one stops the program and is written nowhere.
+#[test]
+fn a_regular_expression_has_an_end_to_its_length() {
+    let read_long = |length: usize| {
+        let text = "a".repeat(length);
+        read(&format!(
+            "const val LONG = \"{text}\"\n\nfun main(args: Array<String>) {{\n    println(Regex(LONG).matches(args[0]))\n    println(args[0].contains(LONG.toRegex()))\n    println(args[0].contains(LONG))\n}}\n"
+        ))
+    };
+    let longest = read_long(1000);
+    let text = "a".repeat(1000);
+    assert_eq!(unsupported(&longest), []);
+    assert_eq!(
+        regexes(&longest),
+        [(4, Some(text.as_str())), (5, Some(text.as_str()))]
+    );
+    let longer = read_long(1001);
+    let why = "regular expression outside the v1 range: longer than 1000 characters";
+    assert_eq!(unsupported(&longer), [(4, why), (5, why)]);
+    assert_eq!(regexes(&longer), [(4, None), (5, None)]);
 }
 
 #[test]

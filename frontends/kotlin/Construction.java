@@ -39,9 +39,11 @@ final class Construction {
         final Set<Project.FieldInfo> touches = new HashSet<>();
         /** Fields set after others may have looked. */
         final Set<Project.FieldInfo> late = new HashSet<>();
+        /** It hands the object on: anything may have seen it from there on. */
         boolean gives;
+        /** It calls a method of the object. What that one does with it counts above. */
+        boolean calls;
     }
-
 
     private final Project project;
     private final Map<Project.MethodInfo, Effect> methods = new HashMap<>();
@@ -72,9 +74,10 @@ final class Construction {
         return all;
     }
 
-    /** Whether code outside the constructors can get the object before the constructor is done. */
+    /** Whether code outside the constructors runs on the object, or can get it, before the constructor is done. */
     boolean givesOut(Project.MethodInfo constructor) {
-        return effect(constructor).gives;
+        Effect effect = effect(constructor);
+        return effect.gives || effect.calls;
     }
 
     private Effect effect(Project.MethodInfo method) {
@@ -129,6 +132,7 @@ final class Construction {
             other.touches.forEach(this::touches);
             effect.sets.addAll(other.sets);
             effect.gives |= other.gives;
+            effect.calls |= other.calls;
         }
 
         /** Runs code that may not run at all: what it sets counts for the code in it only. */
@@ -202,13 +206,19 @@ final class Construction {
 
         /** Code that runs later, or somewhere else: with the object in it, it is given out. */
         private void uses(IrElement code) {
-            Walk finder = new Walk() {
+            effect.gives |= names(code);
+        }
+
+        /** Whether the object is anywhere in the code. */
+        private boolean names(IrElement code) {
+            boolean[] found = {false};
+            new Walk() {
                 @Override
                 public void visitGetValue(IrGetValue tree) {
-                    effect.gives |= isSelf(tree);
+                    found[0] |= isSelf(tree);
                 }
-            };
-            finder.children(code);
+            }.children(code);
+            return found[0];
         }
 
         @Override
@@ -275,6 +285,7 @@ final class Construction {
             }
             Project.MethodInfo method = project.method(called);
             boolean above = tree instanceof IrDelegatingConstructorCall && called instanceof IrConstructor;
+            effect.calls |= self == 0 && !above;
             if (method == null || self < 0 && !above) {
                 return;
             }
@@ -284,9 +295,13 @@ final class Construction {
             }
         }
 
-        /** The first read of a {@code by lazy} runs its function. */
+        /** The first read of a {@code by lazy} runs its function, which is a method of the object when it uses that. */
         private void lazily(Project.FieldInfo field) {
-            if (field.isLazy() && field.owner == type && ran.add(field) && Code.lazy(field.initializer()) instanceof IrFunctionExpression function) {
+            if (!field.isLazy()) {
+                return;
+            }
+            effect.calls |= field.owner != type || names(field.initializer());
+            if (field.owner == type && ran.add(field) && Code.lazy(field.initializer()) instanceof IrFunctionExpression function) {
                 scan(function.getFunction().getBody());
             }
         }

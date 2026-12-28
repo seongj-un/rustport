@@ -380,7 +380,8 @@ final class Changes extends Walk {
             return List.of();
         }
         if (on != null && isMap(on) && !member.name().equals("containsValue")) {
-            return List.of(Types.arguments(on).get(0));
+            all.add(Types.arguments(on).get(0));
+            return all;
         }
         if (on != null && isKeyed(on)) {
             return List.of(on);
@@ -430,7 +431,8 @@ final class Changes extends Walk {
 
     private void equalled(IrType of, int depth) {
         if (of == null) {
-            allEqualled |= depth > 0;
+            // A *: it can be any of them.
+            allEqualled = true;
             return;
         }
         if (depth > MAX_DEPTH || Types.unboxed(of) != null || Types.isString(of) || Types.isNothing(of)) {

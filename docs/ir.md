@@ -149,7 +149,7 @@ Kotlin 프런트엔드(issue #345)는 위의 "Java 필드"를 같은 뜻으로 �
 - 문서
   - `main_class`: `fun main()`이나 `fun main(args: Array<String>)`이 있는 클래스. 최상위 함수면 파일의 클래스(`MainKt`)이고, `object`나 `companion object`의 `@JvmStatic` 함수도 봅니다. 한 클래스에 둘 다 있으면 JVM은 `args`를 받는 쪽을 시작합니다. 여러 클래스 가운데 고르는 규칙은 Java와 같습니다.
   - `library_calls`: JDK 멤버와 Kotlin 표준 라이브러리의 멤버. 클래스 밖의 함수는 패키지 이름 아래에, 받는 값을 첫 매개변수로 적습니다(`kotlin.text.trim(String)`). JDK 멤버는 Java의 표를, `kotlin.*`는 `frontends/kotlin/KotlinTable.java`를 봅니다.
-  - `library_uses`: 멤버마다 쓰는 자리(`file`, `line`) 앞의 세 곳. 정규식을 받는 멤버는 정규식(`regex`)마다 세 곳입니다.
+  - `library_uses`: 멤버마다 쓰는 자리(`file`, `line`) 앞의 세 곳. 정규식을 받는 멤버(`Regex(..)`, `toRegex()`와 JDK의 것)는 정규식(`regex`)마다 세 곳입니다. 값을 모르거나 1000자가 넘으면 `unsupported`이고 `regex`는 비웁니다.
 - 클래스의 `jvm`
   - `file`: 파일에서 클래스 밖에 있는 함수와 값을 담는, JVM이 만드는 클래스(`MainKt`, `@file:JvmName`이면 그 이름). 멤버는 모두 정적이고 `snippet`은 파일 전체입니다.
   - `kind`가 `data`: `data class`, `data object`, 값 클래스(`@JvmInline value class`). 컴파일러가 더하는 `equals`, `hashCode`, `toString`, `copy`, `component1()`은 메서드로 적지 않고, 그것들이 쓰는 필드를 `components`에 순서대로 적습니다. `toString`은 `Row(name=a, qty=1)` 모양이고, `data object`는 이름만입니다.
@@ -160,7 +160,7 @@ Kotlin 프런트엔드(issue #345)는 위의 "Java 필드"를 같은 뜻으로 �
   - `property`(`name`, `kind`): 프로퍼티의 접근자(`getArea()`는 `{"name": "area", "kind": "get"}`). 접근자를 따로 쓰지 않은 프로퍼티는 필드만 적습니다. 그 접근자가 재정의하거나 재정의되거나 추상이면 `implicit`으로 적습니다.
   - `extension`: 확장 함수와 확장 프로퍼티. 받는 값은 이름이 `this`인 첫 매개변수입니다.
   - `sets`(기본 생성자): 필드이기도 한 매개변수(`class Row(val name: String)`). 필드에 넣는 코드가 원문에 없습니다.
-  - `leaks_this`(생성자): 생성자가 끝나기 전에 다른 코드가 그 객체를 가질 수 있습니다.
+  - `leaks_this`(생성자): 뜻은 Java와 같습니다. 접근자를 직접 쓴 프로퍼티나 추상 프로퍼티를 읽는 것은 메서드를 부르는 것이고, 필드만 있는 프로퍼티를 읽는 것은 아닙니다. `by lazy`의 람다는 생성자가 그 값을 읽을 때만 셉니다. 객체를 쓰지 않는 `object : ..`와 람다는 세지 않습니다(Java에서는 이름 없는 클래스가 언제나 바깥 객체를 가집니다).
   - 기본값이 있는 매개변수는 원문을 `default`에 적습니다. 인자를 빼고 부르는 메서드(`shout$default`)는 적지 않습니다.
 - `raises`와 `traps`는 Java와 같습니다. Kotlin에는 검사하는 예외가 없으므로 `declared_throws`는 `@Throws`가 적은 것입니다. `inline` 함수와 표준 라이브러리에 준 람다는 부른 자리에서 도는 것으로 셉니다.
 - 타입
