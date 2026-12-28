@@ -175,6 +175,14 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ("src/jvm/deque.rs", include_str!("runtime_jvm/deque.rs")),
     ("src/jvm/disk.rs", include_str!("runtime_jvm/disk.rs")),
     ("src/jvm/double.rs", include_str!("runtime_jvm/double.rs")),
+    (
+        "src/jvm/double_stream.rs",
+        include_str!("runtime_jvm/double_stream.rs"),
+    ),
+    (
+        "src/jvm/double_summary_statistics.rs",
+        include_str!("runtime_jvm/double_summary_statistics.rs"),
+    ),
     ("src/jvm/entry.rs", include_str!("runtime_jvm/entry.rs")),
     (
         "src/jvm/enum_map.rs",
@@ -251,6 +259,14 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/input_stream_reader.rs",
         include_str!("runtime_jvm/input_stream_reader.rs"),
     ),
+    (
+        "src/jvm/int_stream.rs",
+        include_str!("runtime_jvm/int_stream.rs"),
+    ),
+    (
+        "src/jvm/int_summary_statistics.rs",
+        include_str!("runtime_jvm/int_summary_statistics.rs"),
+    ),
     ("src/jvm/integer.rs", include_str!("runtime_jvm/integer.rs")),
     (
         "src/jvm/iterator.rs",
@@ -266,13 +282,37 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/list_iterator.rs"),
     ),
     ("src/jvm/long.rs", include_str!("runtime_jvm/long.rs")),
+    (
+        "src/jvm/long_stream.rs",
+        include_str!("runtime_jvm/long_stream.rs"),
+    ),
+    (
+        "src/jvm/long_summary_statistics.rs",
+        include_str!("runtime_jvm/long_summary_statistics.rs"),
+    ),
     ("src/jvm/map.rs", include_str!("runtime_jvm/map.rs")),
     ("src/jvm/math.rs", include_str!("runtime_jvm/math.rs")),
+    (
+        "src/jvm/number_stream.rs",
+        include_str!("runtime_jvm/number_stream.rs"),
+    ),
     ("src/jvm/object.rs", include_str!("runtime_jvm/object.rs")),
     ("src/jvm/objects.rs", include_str!("runtime_jvm/objects.rs")),
     (
         "src/jvm/optional.rs",
         include_str!("runtime_jvm/optional.rs"),
+    ),
+    (
+        "src/jvm/optional_double.rs",
+        include_str!("runtime_jvm/optional_double.rs"),
+    ),
+    (
+        "src/jvm/optional_int.rs",
+        include_str!("runtime_jvm/optional_int.rs"),
+    ),
+    (
+        "src/jvm/optional_long.rs",
+        include_str!("runtime_jvm/optional_long.rs"),
     ),
     (
         "src/jvm/output_stream.rs",
@@ -287,6 +327,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/past_arrays.rs"),
     ),
     ("src/jvm/path.rs", include_str!("runtime_jvm/path.rs")),
+    (
+        "src/jvm/pipeline.rs",
+        include_str!("runtime_jvm/pipeline.rs"),
+    ),
     (
         "src/jvm/print_stream.rs",
         include_str!("runtime_jvm/print_stream.rs"),
@@ -321,9 +365,15 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ),
     ("src/jvm/sorting.rs", include_str!("runtime_jvm/sorting.rs")),
     ("src/jvm/stack.rs", include_str!("runtime_jvm/stack.rs")),
+    ("src/jvm/stages.rs", include_str!("runtime_jvm/stages.rs")),
     (
         "src/jvm/standard_open_option.rs",
         include_str!("runtime_jvm/standard_open_option.rs"),
+    ),
+    ("src/jvm/stream.rs", include_str!("runtime_jvm/stream.rs")),
+    (
+        "src/jvm/stream_sources.rs",
+        include_str!("runtime_jvm/stream_sources.rs"),
     ),
     (
         "src/jvm/strict_math.rs",

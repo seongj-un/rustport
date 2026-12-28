@@ -8,7 +8,9 @@ use super::collection::{Action, CollectionOps, Test};
 use super::comparator::natural;
 use super::exceptions::{concurrent_modification, illegal_state, no_such_element, null_pointer};
 use super::past_arrays::{PastArrays, Work};
+use super::pipeline::{Facts, Source, Step};
 use super::queue::QueueOps;
+use super::stream_sources::Start;
 use super::{
     Collection, Comparator, Iterate, Iterator, Object, OrThrow, Queue, Throwable, ToCollection,
     throw, unsupported,
@@ -222,14 +224,18 @@ impl<T: Object> Heap<T> {
     }
 
     /// What is at `i` of the array that a method works with.
-    fn seen(&self, work: &Work<'_, Vec<Option<T>>>, i: usize) -> T {
-        let x = match work.is_current() {
+    fn place(&self, work: &Work<'_, Vec<Option<T>>>, i: usize) -> Option<T> {
+        match work.is_current() {
             true => self.at(i),
             false => work
                 .past(|places| places.get(i).cloned().flatten())
                 .flatten(),
-        };
-        x.or_else(T::null)
+        }
+    }
+
+    fn seen(&self, work: &Work<'_, Vec<Option<T>>>, i: usize) -> T {
+        self.place(work, i)
+            .or_else(T::null)
             .unwrap_or_else(|| unsupported("the null in a place that has no element"))
     }
 
@@ -342,6 +348,14 @@ impl<T: Object> CollectionOps<T> for Heap<T> {
         self.size.set(0);
     }
 
+    fn source(self: Rc<Self>) -> Start<T> {
+        let source = Streamed {
+            heap: self,
+            left: None,
+        };
+        (Box::new(source), Facts::default())
+    }
+
     fn for_each(self: Rc<Self>, action: &mut Action<'_, T>) -> Result<(), Throwable> {
         let (changes, work) = (self.changes.get(), self.arrays.work());
         for i in 0..self.size.get() {
@@ -351,6 +365,59 @@ impl<T: Object> CollectionOps<T> for Heap<T> {
             return Err(concurrent_modification());
         }
         Ok(())
+    }
+}
+
+/// A stream over the places of the heap.
+struct Streamed<T: Object> {
+    heap: Rc<Heap<T>>,
+    /// The next place, the end and the changes there were by then, since it
+    /// was looked at.
+    left: Option<(usize, usize, u32)>,
+}
+
+impl<T: Object> Streamed<T> {
+    fn left(&mut self) -> (usize, usize, u32) {
+        let heap = &self.heap;
+        *self
+            .left
+            .get_or_insert_with(|| (0, heap.size.get(), heap.changes.get()))
+    }
+}
+
+impl<T: Object> Source<T> for Streamed<T> {
+    fn size(&mut self) -> Option<i64> {
+        let (at, end, _) = self.left();
+        Some((end - at) as i64)
+    }
+
+    fn all(&mut self, to: &mut Action<'_, T>) -> Step {
+        let (at, end, changes) = self.left();
+        self.left = Some((end, end, changes));
+        let work = self.heap.arrays.work();
+        for i in at..end {
+            // A free place says that the queue was changed.
+            let Some(x) = self.heap.place(&work, i) else {
+                break;
+            };
+            to(x)?;
+        }
+        match self.heap.changes.get() == changes {
+            true => Ok(()),
+            false => Err(concurrent_modification()),
+        }
+    }
+
+    fn one(&mut self, to: &mut Action<'_, T>) -> Result<bool, Throwable> {
+        let (at, end, changes) = self.left();
+        if at >= end {
+            return Ok(false);
+        }
+        self.left = Some((at + 1, end, changes));
+        let x = self.heap.at(at);
+        let x = x.filter(|_| self.heap.changes.get() == changes);
+        to(x.ok_or_else(concurrent_modification)?)?;
+        Ok(true)
     }
 }
 

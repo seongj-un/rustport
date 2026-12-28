@@ -59,6 +59,8 @@ mod decimal;
 mod deque;
 mod disk;
 pub mod double;
+mod double_stream;
+mod double_summary_statistics;
 mod entry;
 mod enum_map;
 mod enum_set;
@@ -84,21 +86,30 @@ mod hash_table;
 mod hash_trees;
 mod input_stream;
 mod input_stream_reader;
+mod int_stream;
+mod int_summary_statistics;
 pub mod integer;
 mod iterator;
 mod linked_list;
 mod list;
 mod list_iterator;
 pub mod long;
+mod long_stream;
+mod long_summary_statistics;
 mod map;
 pub mod math;
+mod number_stream;
 mod object;
 pub mod objects;
 mod optional;
+mod optional_double;
+mod optional_int;
+mod optional_long;
 mod output_stream;
 mod output_stream_writer;
 mod past_arrays;
 mod path;
+mod pipeline;
 mod print_stream;
 mod print_writer;
 mod priority_queue;
@@ -115,7 +126,10 @@ pub mod short;
 mod sorted_set;
 mod sorting;
 mod stack;
+mod stages;
 mod standard_open_option;
+mod stream;
+mod stream_sources;
 pub mod strict_math;
 mod string;
 mod string_builder;
@@ -153,6 +167,10 @@ pub use deque::Deque;
 
 pub(crate) use disk::seal_mode_caps;
 #[allow(unused_imports)]
+pub use double_stream::DoubleStream;
+#[allow(unused_imports)]
+pub use double_summary_statistics::DoubleSummaryStatistics;
+#[allow(unused_imports)]
 pub use entry::{Entry, SimpleEntry};
 #[allow(unused_imports)]
 pub use enum_map::EnumMap;
@@ -181,11 +199,19 @@ pub use input_stream::InputStream;
 #[allow(unused_imports)]
 pub use input_stream_reader::InputStreamReader;
 #[allow(unused_imports)]
+pub use int_stream::IntStream;
+#[allow(unused_imports)]
+pub use int_summary_statistics::IntSummaryStatistics;
+#[allow(unused_imports)]
 pub use iterator::{Iterable, Iterate, Iterator};
 #[allow(unused_imports)]
 pub use linked_list::LinkedList;
 #[allow(unused_imports)]
 pub use list::List;
+#[allow(unused_imports)]
+pub use long_stream::LongStream;
+#[allow(unused_imports)]
+pub use long_summary_statistics::LongSummaryStatistics;
 #[allow(unused_imports)]
 pub use map::Map;
 #[allow(unused_imports)]
@@ -194,6 +220,12 @@ pub use math::{Int, Num};
 pub use object::{Object, V, Value, identity_text};
 #[allow(unused_imports)]
 pub use optional::Optional;
+#[allow(unused_imports)]
+pub use optional_double::OptionalDouble;
+#[allow(unused_imports)]
+pub use optional_int::OptionalInt;
+#[allow(unused_imports)]
+pub use optional_long::OptionalLong;
 #[allow(unused_imports)]
 pub use output_stream::OutputStream;
 #[allow(unused_imports)]
@@ -220,6 +252,8 @@ pub use set::Set;
 pub use stack::Stack;
 #[allow(unused_imports)]
 pub use standard_open_option::StandardOpenOption;
+#[allow(unused_imports)]
+pub use stream::Stream;
 #[allow(unused_imports)]
 #[cfg(test)]
 pub use string::COPIES;
