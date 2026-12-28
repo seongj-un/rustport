@@ -2068,6 +2068,30 @@ pub fn tolower(c: i32) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------- bsearch
+
+/// `bsearch(key, base, n, size, compare)`: the index in `base` of the
+/// element C finds, or `None` for `NULL`. When several elements equal the
+/// key, or `base` is not sorted, C finds one element and `binary_search_by`
+/// another or none, so do not use `binary_search_by` for it. `compare` takes
+/// an element and gives what the C function gives for the key and that
+/// element, in this order (an `Ordering` goes `as i32`): `bsearch(&k, t, n,
+/// sizeof *t, by_id)` is `c::bsearch_by(&t[..n], |e| by_id(&k, e))`.
+pub fn bsearch_by<T>(base: &[T], compare: impl FnMut(&T) -> i32) -> Option<usize> {
+    let mut compare = compare;
+    // The loop of glibc's `bits/stdlib-bsearch.h`.
+    let (mut low, mut high) = (0, base.len());
+    while low < high {
+        let at = low + (high - low) / 2;
+        match compare(&base[at]) {
+            0 => return Some(at),
+            c if c < 0 => high = at,
+            _ => low = at + 1,
+        }
+    }
+    None
+}
+
 // ------------------------------- scanf, getline and the position of a FILE
 
 // `fseek`, `ftell`, `rewind` and `ungetc` move in the same buffer (issue

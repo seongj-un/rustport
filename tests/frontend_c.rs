@@ -438,6 +438,22 @@ fn moves_in_a_file_are_in_the_range() {
     );
 }
 
+/// Issue #219: a program that calls `bsearch` is told of the runtime's
+/// (`library_calls`), one with a `bsearch` of its own is not.
+#[test]
+fn bsearch_is_told_to_the_programs_that_call_the_library_s() {
+    let calls = |head: &str| {
+        let (program, outside) = outside_calls(&format!(
+            "{head}static int by_id(const void *a, const void *b)\n{{\n    return *(const int *)a - *(const int *)b;\n}}\nint main(void)\n{{\n    static const int ids[] = {{1, 2, 2, 2, 5}};\n    int key = 2;\n    const int *hit = bsearch(&key, ids, 5, sizeof *ids, by_id);\n    return hit ? (int)(hit - ids) : 9;\n}}\n"
+        ));
+        assert_eq!(outside, []);
+        program.library_calls
+    };
+    assert_eq!(calls("#include <stdlib.h>\n"), ["bsearch"]);
+    let own = "#include <stddef.h>\nstatic void *bsearch(const void *k, const void *t, size_t n, size_t size, int (*by)(const void *, const void *))\n{\n    return n && size && by(k, t) == 0 ? (void *)t : NULL;\n}\n";
+    assert_eq!(calls(own), [""; 0]);
+}
+
 /// Issue #184: `rand` gives glibc's numbers for a seed the program knows.
 /// Where the seed may change from run to run the call that gives it is
 /// listed: `time` always, `getpid` and its kin only in a program that calls
@@ -2298,6 +2314,127 @@ double at(struct point p) { return p.at; }
             names.len(),
             "{file}: {names:?}\n---\n{code}"
         );
+    }
+}
+
+/// Issue #242: C tells `n` from `N` and `isEmpty` from `is_empty`, which are
+/// one name in Rust. Fields of a struct (`E0124`), parameters of a function
+/// (`E0415`) and what a module declares or takes from two headers (`E0252`)
+/// get numbers. The one C writes as Rust does keeps its name, whatever the
+/// order: the model calls what the C code calls `is_empty` by that name. A
+/// file's own `twice` hides that of another file, as in C. A variable that
+/// changes has its number in its thread-local: `Count` of `main.c` and
+/// `count` of a header were one, with no error where a file has both.
+#[test]
+fn c_names_that_are_one_in_rust_get_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "left.h",
+            "extern const int maxSize;\nextern int count;\nint isEmpty(int n);\n",
+        ),
+        (
+            "left.c",
+            "#include \"left.h\"
+const int maxSize = 3;
+int count = 7;
+static int Twice(int n) { return n + n; }
+int isEmpty(int n) { return Twice(n) > maxSize; }
+int twice(int n) { return 2 * n; }
+",
+        ),
+        (
+            "right.h",
+            "extern const int MAX_SIZE;\nint is_empty(int n);\n",
+        ),
+        (
+            "right.c",
+            "#include \"right.h\"
+const int MAX_SIZE = 4;
+static int total, Total;
+int is_empty(int n) { total++; Total += 2; return n == total + Total; }
+",
+        ),
+        (
+            "main.c",
+            "#include \"left.h\"
+#include \"right.h\"
+struct size { int N; int n; int type; int Type; int type2; };
+static const struct size unit = {1, 2, 3, 4, 5};
+static int Count = 8;
+static int area(struct size s, int W, int w) { return s.n * w + s.N * W; }
+static int twice(int n) { return n * 2; }
+int main(int n, char **N)
+{
+    Count += count++;
+    return area(unit, n, N[0][0]) + twice(n) + isEmpty(maxSize) + is_empty(MAX_SIZE);
+}
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "named");
+    let files = skeleton.render_alone().files;
+    for (file, wants) in [
+        (
+            "src/main_c.rs",
+            &[
+                "use crate::left::{COUNT_STATE, MAX_SIZE2, is_empty2};\n",
+                "use crate::right::{MAX_SIZE, is_empty};\n",
+                "pub struct Size {
+    /// C `N`.
+    pub n2: i32,
+    pub n: i32,
+    pub r#type: i32,
+    /// C `Type`.
+    pub type3: i32,
+    pub type2: i32,
+}
+",
+                "pub const UNIT: Size = Size { n2: 1, n: 2, r#type: 3, type3: 4, type2: 5 };\n",
+                "    /// `Count`, which functions change. Read it with `COUNT2_STATE.with_borrow(",
+                "    pub static COUNT2_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(COUNT2());\n",
+                "pub fn COUNT2() -> i32 {\n    8\n}",
+                "fn area(mut s: Size, mut w2: i32, mut w: i32) -> i32 {",
+                "fn twice(mut n: i32) -> i32 {",
+                "pub fn main(mut n: i32, mut n2: &[Vec<u8>]) -> i32 {",
+            ][..],
+        ),
+        (
+            "src/left.rs",
+            &[
+                "pub const MAX_SIZE2: i32 = 3;\n",
+                "    pub static COUNT_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(COUNT());\n",
+                "fn twice2(mut n: i32) -> i32 {",
+                "pub fn is_empty2(mut n: i32) -> i32 {",
+                "pub fn twice(mut n: i32) -> i32 {",
+            ],
+        ),
+        (
+            "src/right.rs",
+            &[
+                "pub const MAX_SIZE: i32 = 4;\n",
+                "    pub static TOTAL_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(TOTAL());\n",
+                "    pub static TOTAL2_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(TOTAL2());\n",
+                "pub fn is_empty(mut n: i32) -> i32 {",
+            ],
+        ),
+    ] {
+        let code = &files[file];
+        for want in wants {
+            assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+        }
+    }
+    // The prompts say which C function a number is for, and nothing of a
+    // name without one.
+    let outline = skeleton.outline(&skeleton::Filled::default());
+    for want in [
+        "pub fn is_empty2(mut n: i32) -> i32 { ... } // C `isEmpty`\n",
+        "pub fn is_empty(mut n: i32) -> i32 { ... }\n",
+    ] {
+        assert!(outline.contains(want), "{want}\n---\n{outline}");
     }
 }
 

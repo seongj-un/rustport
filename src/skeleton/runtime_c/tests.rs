@@ -463,6 +463,82 @@ fn position_hash(bytes: &[u8]) -> u32 {
     bytes.iter().fold(2_166_136_261, mix)
 }
 
+/// What a C program prints, built with this machine's `cc` in `dir` and run
+/// there.
+fn output_of_c(dir: &std::path::Path, source: &str, args: &[&str]) -> String {
+    let run = |argv: &[&str]| {
+        let run = crate::exec::run(&crate::exec::Spec {
+            argv: argv.iter().map(std::ffi::OsString::from).collect(),
+            cwd: dir.to_path_buf(),
+            env: crate::exec::Env::Inherit {
+                remove: Vec::new(),
+                remove_prefixes: Vec::new(),
+            },
+            stdin: crate::exec::Stdin::Null,
+            timeout: std::time::Duration::from_secs(120),
+            output_cap: 16 * 1024 * 1024,
+            limits: None,
+            confine: None,
+        })
+        .unwrap();
+        let errors = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{argv:?}: {:?} {errors}", run.status);
+        String::from_utf8(run.stdout).unwrap()
+    };
+    std::fs::write(dir.join("program.c"), source).unwrap();
+    run(&["cc", "-O2", "-o", "program", "program.c"]);
+    let program = dir.join("program");
+    let mut argv = vec![program.to_str().unwrap()];
+    argv.extend(args);
+    run(&argv)
+}
+
+/// Issue #219: of several elements equal to the key `bsearch_by` gives the
+/// one the C library of this machine gives (`c_bsearch.c`, built with
+/// `cc`), after the same comparisons: every table of up to 64 elements with
+/// one run of keys, or none, and tables that are not sorted.
+/// `binary_search_by` gives the third of three equal ones.
+#[test]
+fn bsearch_by_finds_what_the_c_library_finds() {
+    let by_id = |key: i32| move |e: &(i32, char)| key - e.0;
+    let table = [(7, 'a'), (7, 'b'), (7, 'c'), (9, 'd')];
+    assert_eq!(c::bsearch_by(&table[..3], by_id(7)), Some(1));
+    assert_eq!(c::bsearch_by(&table, by_id(9)), Some(3));
+    assert_eq!(c::bsearch_by(&table, by_id(8)), None);
+    assert_eq!(c::bsearch_by(&table[..0], by_id(7)), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = output_of_c(dir.path(), include_str!("c_bsearch.c"), &[]);
+    let mut theirs = theirs.lines();
+    let mut same = |table: &[i32], key: i32| {
+        let table: Vec<(usize, i32)> = table.iter().copied().enumerate().collect();
+        let mut ours = String::new();
+        let found = c::bsearch_by(&table, |&(at, value)| {
+            ours += &format!("{at} ");
+            key - value
+        });
+        ours += &format!("= {}", found.map_or(-1, |at| at as i64));
+        assert_eq!(Some(ours.as_str()), theirs.next(), "{key} in {table:?}");
+    };
+    for n in 0..=64usize {
+        for from in 0..=n {
+            for to in from..=n {
+                let number = |i: usize| match i {
+                    _ if i < from => 0,
+                    _ if i < to => 1,
+                    _ => 2,
+                };
+                same(&(0..n).map(number).collect::<Vec<i32>>(), 1);
+            }
+        }
+    }
+    for n in 1..=64 {
+        let table: Vec<i32> = (0..n).map(|i| i * 7 % n).collect();
+        (0..n).for_each(|key| same(&table, key));
+    }
+    assert_eq!(theirs.next(), None);
+}
+
 /// Issue #318: `fseek`, `ftell`, `rewind` and `ungetc` among the other calls
 /// on a file give what the C library of this machine gives: 600 random
 /// cases of 16 calls, made here on the runtime and by `c_positions.c`, built
@@ -574,31 +650,9 @@ fn positions_match_the_c_library() {
         ours.push((start, end));
     }
 
-    let run = |argv: &[&str]| {
-        let run = crate::exec::run(&crate::exec::Spec {
-            argv: argv.iter().map(std::ffi::OsString::from).collect(),
-            cwd: dir.path().to_path_buf(),
-            env: crate::exec::Env::Inherit {
-                remove: Vec::new(),
-                remove_prefixes: Vec::new(),
-            },
-            stdin: crate::exec::Stdin::Null,
-            timeout: std::time::Duration::from_secs(120),
-            output_cap: 4 * 1024 * 1024,
-            limits: None,
-            confine: None,
-        })
-        .unwrap();
-        let errors = String::from_utf8_lossy(&run.stderr);
-        assert!(run.status.success(), "{argv:?}: {:?} {errors}", run.status);
-        String::from_utf8(run.stdout).unwrap()
-    };
     std::fs::write(dir.path().join("script"), &script).unwrap();
-    let source = dir.path().join("positions.c");
-    std::fs::write(source, include_str!("c_positions.c")).unwrap();
-    run(&["cc", "-O2", "-o", "positions", "positions.c"]);
-    let program = dir.path().join("positions");
-    let theirs = run(&[program.to_str().unwrap(), "theirs", "script"]);
+    let source = include_str!("c_positions.c");
+    let theirs = output_of_c(dir.path(), source, &["theirs", "script"]);
     assert_eq!(theirs.lines().count(), ours.len());
     let mut before = Vec::new();
     for ((start, ours), theirs) in ours.iter().zip(theirs.lines()) {
