@@ -3288,6 +3288,68 @@ fn a_regular_expression_is_there_by_its_value() {
     );
 }
 
+/// What stands before the `::` is a value unless it names a type: it is what
+/// the method is called on, and not the first argument.
+#[test]
+fn a_method_reference_is_called_on_any_value_before_it() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.List;
+import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
+
+public class Main {
+    interface Size { int get(); }
+    static class Item { }
+    static class Box<T> {
+        T v;
+        Box(T v) { this.v = v; }
+        T get() { return v; }
+        T swap(T next) { T old = v; v = next; return old; }
+    }
+
+    static int sizes(Object o, String[] all, boolean first) {
+        Size literal = "abc"::length;
+        Size sum = ("abc" + o)::length;
+        Size cast = ((String) o)::length;
+        Size chosen = (first ? "a" : "bc")::length;
+        String text;
+        Size set = (text = "abcd")::length;
+        Size switched = (switch (all.length) { case 1 -> "one"; default -> "other"; })::length;
+        IntSupplier element = all[0]::length;
+        return literal.get() + sum.get() + cast.get() + chosen.get() + set.get() + switched.get()
+                + element.getAsInt() + text.length();
+    }
+
+    static int types() {
+        Function<List<String>, Integer> size = List<String>::size;
+        IntFunction<int[]> numbers = int[]::new;
+        IntFunction<List<?>[]> lists = List<?>[]::new;
+        Function<String, Integer> length = String::length;
+        return size.apply(List.of("a")) + numbers.apply(2).length + lists.apply(3).length + length.apply("abcd");
+    }
+
+    static void texts(Box<Item> item, boolean first) {
+        Supplier<Item> get = (first ? item : item)::get;
+        System.out.println(get.get());
+        UnaryOperator<Item> swap = (first ? item : item)::swap;
+        System.out.println(swap.apply(new Item()));
+    }
+
+    public static void main(String[] args) {
+        System.out.println(sizes("xy", new String[] {"abc"}, args.length > 0) + types());
+        texts(new Box<>(new Item()), args.length > 0);
+    }
+}
+"#,
+    )]);
+    let text = "text that differs from run to run (toString of Main.Item)";
+    assert_eq!(unsupported(&program), [(41, text), (43, text)]);
+}
+
 /// `outer.super(..)` is the call of a constructor, as `super(..)` is.
 #[test]
 fn a_constructor_of_an_inner_class_is_called_on_the_object_around_it() {
