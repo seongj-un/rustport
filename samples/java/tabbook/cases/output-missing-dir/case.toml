@@ -1,0 +1,1 @@
+args = ["-o", "reports/today.txt", "tabs.txt"]

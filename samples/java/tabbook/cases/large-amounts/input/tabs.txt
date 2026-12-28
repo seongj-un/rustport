@@ -1,0 +1,5 @@
+order a rent 1 12345678.9
+order b rent 2147483647 1000
+order b rent 1 0.001
+order c rent 1 1e7
+order d dust 1 0.0005
