@@ -1,12 +1,15 @@
-//! The frontends that run on the JVM. Java (issue #344, `docs/ir.md`): a
+//! The frontends that run on the JVM (`docs/ir.md`). Java (issue #344): a
 //! Java program in `frontends/java` that reads a source folder with the
 //! compiler of the installed JDK (`com.sun.source`) and writes the
-//! intermediate representation. A frontend for another language of the JVM
-//! is another [`Frontend`].
+//! intermediate representation. Kotlin (issue #345): a Java program in
+//! `frontends/kotlin` that does the same with the compiler of the installed
+//! `kotlinc`, whose own representation it reads as a plugin of it. It takes
+//! what is no part of a language from `frontends/java`.
 //!
 //! - The frontend is compiled with the `javac` found on `PATH` the first
 //!   time it is needed, and kept in rustport's cache under a key made of its
-//!   source files and the JDK version (`java-frontend/<key>/extract.jar`).
+//!   source files and the JDK version (`java-frontend/<key>/extract.jar`),
+//!   for Kotlin also the version of `kotlinc`.
 //! - The build and every run go through [`exec::run`] with the clean
 //!   environment and resource limits, confined when the kernel offers
 //!   Landlock: the build reads the frontend's sources and the JDK, a run the
@@ -40,6 +43,12 @@ const OUTPUT_CAP: usize = 64 * 1024 * 1024;
 const LOG_LINES: usize = 40;
 /// The oldest JDK whose compiler has what the frontends use.
 const OLDEST_JDK: u32 = 17;
+/// The first JDK that warns when a program uses `sun.misc.Unsafe`, as the
+/// Kotlin compiler does, and has the option that stops it.
+const WARNS_OF_UNSAFE: u32 = 24;
+/// The Kotlin compiler whose representation the frontend knows. It has no
+/// promise from one version to the next.
+const KOTLIN: &str = "2.5.0";
 /// The options of every JVM started here, as for the samples
 /// (`docs/sandbox.md`), and no optimising compiler: a run is over before it
 /// pays. The heap's limit is given with each run, since the JVM would take
@@ -63,6 +72,10 @@ struct Frontend {
     cache: &'static str,
     /// The variable that names another folder of its sources.
     variable: &'static str,
+    /// The files it is built with from the folder of another frontend.
+    shared: Option<(&'static Frontend, &'static [&'static str])>,
+    /// It is a plugin of the Kotlin compiler.
+    plugin: bool,
 }
 
 const JAVA: Frontend = Frontend {
@@ -71,6 +84,28 @@ const JAVA: Frontend = Frontend {
     lang: "java",
     cache: "java-frontend",
     variable: "RUSTPORT_JAVA_FRONTEND",
+    shared: None,
+    plugin: false,
+};
+
+const KOTLIN_FRONTEND: Frontend = Frontend {
+    language: "Kotlin",
+    what: "Kotlin 프런트엔드",
+    lang: "kotlin",
+    cache: "kotlin-frontend",
+    variable: "RUSTPORT_KOTLIN_FRONTEND",
+    shared: Some((
+        &JAVA,
+        &[
+            "CallGraph.java",
+            "Graph.java",
+            "Json.java",
+            "Known.java",
+            "LibraryTable.java",
+            "Refused.java",
+        ],
+    )),
+    plugin: true,
 };
 
 impl Frontend {
@@ -152,6 +187,66 @@ fn feature(version: &str) -> Option<u32> {
         .ok()
 }
 
+/// The installed Kotlin compiler: the `lib` folder beside the `bin/` of the
+/// `kotlinc` on `PATH`, links resolved.
+#[derive(Debug, Clone)]
+pub struct Kotlinc {
+    pub lib: PathBuf,
+    pub version: String,
+}
+
+impl Kotlinc {
+    /// The compiler. Its manifest names the jar files beside it.
+    fn jar(&self) -> PathBuf {
+        self.lib.join("kotlin-compiler.jar")
+    }
+}
+
+/// Finds the Kotlin compiler on `PATH`. Another version than [`KOTLIN`] is
+/// an error.
+pub fn find_kotlinc() -> Result<Kotlinc, Error> {
+    let path_var = sandbox::host_path();
+    let missing = || {
+        Error::failed(format!(
+            "Kotlin 컴파일러가 PATH에 없습니다. Kotlin {KOTLIN}을 설치하고 kotlinc가 PATH에 있게 하세요"
+        ))
+    };
+    let found = sandbox::find_program(Some(&path_var), "kotlinc".as_ref()).ok_or_else(missing)?;
+    let program = found.canonicalize().map_err(|_| missing())?;
+    kotlinc_of(&program)
+}
+
+/// The compiler that the script `program` starts.
+fn kotlinc_of(program: &Path) -> Result<Kotlinc, Error> {
+    let root = program.parent().and_then(Path::parent);
+    let lib = root.map(|r| r.join("lib")).unwrap_or_default();
+    // A script of another kind named `kotlinc` has no compiler beside it.
+    if !lib.join("kotlin-compiler.jar").is_file() {
+        return Err(Error::failed(format!(
+            "PATH의 kotlinc가 Kotlin 배포본 안에 있지 않습니다. 배포본의 bin 폴더를 PATH에 넣으세요: {}",
+            show_path(program)
+        )));
+    }
+    let build = root.map(|r| r.join("build.txt")).unwrap_or_default();
+    let version = fs::read_to_string(build).unwrap_or_default();
+    let version = version.trim();
+    if version != KOTLIN {
+        let shown = if version.is_empty() {
+            "알 수 없는 판"
+        } else {
+            version
+        };
+        return Err(Error::failed(format!(
+            "Kotlin {KOTLIN}이 필요합니다. PATH의 kotlinc는 {shown}입니다: {}",
+            show_path(program)
+        )));
+    }
+    Ok(Kotlinc {
+        lib,
+        version: version.to_string(),
+    })
+}
+
 /// The work folder of one frontend call and its environment.
 struct Work {
     dir: tempfile::TempDir,
@@ -170,10 +265,25 @@ fn work_folder() -> Result<Work, Error> {
     Ok(Work { dir, env })
 }
 
+/// The tools a frontend is built and run with. `kotlinc` is there for a
+/// plugin of it only.
+struct Tools {
+    jdk: Jdk,
+    kotlinc: Option<Kotlinc>,
+}
+
+impl Tools {
+    fn of(frontend: &Frontend) -> Result<Tools, Error> {
+        let jdk = find_jdk()?;
+        let kotlinc = frontend.plugin.then(find_kotlinc).transpose()?;
+        Ok(Tools { jdk, kotlinc })
+    }
+}
+
 /// Runs a program of the JDK's `bin/`, confined to the JDK and `read`,
 /// writing `work` only.
 fn run_jdk(
-    jdk: &Jdk,
+    tools: &Tools,
     work: &Work,
     program: &str,
     args: Vec<OsString>,
@@ -186,6 +296,7 @@ fn run_jdk(
         // with the limits and the clean environment only.
         Support::Missing(_) => Isolation::Off,
     };
+    let jdk = &tools.jdk;
     let mut policy = Policy::base(Some(&sandbox::host_path()));
     policy.read_exec(&jdk.root);
     for path in read {
@@ -212,11 +323,24 @@ fn run_jdk(
 }
 
 /// The frontend's jar file, built into the cache when it is not there yet.
-fn frontend_jar(frontend: &Frontend, jdk: &Jdk) -> Result<PathBuf, Error> {
+fn frontend_jar(frontend: &Frontend, tools: &Tools) -> Result<PathBuf, Error> {
     let what = frontend.what;
     let dir = frontend.dir();
     let names = tool_cache::sources(what, &dir, |n| n.ends_with(".java"), "Extract.java")?;
-    let key = tool_cache::key(what, &dir, &names, &jdk.version)?;
+    let mut version = tools.jdk.version.clone();
+    if let Some(kotlinc) = &tools.kotlinc {
+        version = format!("{version} kotlinc {}", kotlinc.version);
+    }
+    let mut read = vec![dir.clone()];
+    let mut sources: Vec<PathBuf> = names.iter().map(|name| dir.join(name)).collect();
+    if let Some((other, shared)) = frontend.shared {
+        let from = other.dir();
+        let shared: Vec<String> = shared.iter().map(|name| (*name).to_string()).collect();
+        version = tool_cache::key(what, &from, &shared, &version)?;
+        sources.extend(shared.iter().map(|name| from.join(name)));
+        read.push(from);
+    }
+    let key = tool_cache::key(what, &dir, &names, &version)?;
     let cache = fsutil::cache_dir(frontend.cache)
         .map_err(|e| Error::failed(format!("캐시 폴더를 만들지 못했습니다: {e}")))?;
     let jar = cache.join(&key).join("extract.jar");
@@ -235,13 +359,17 @@ fn frontend_jar(frontend: &Frontend, jdk: &Jdk) -> Result<PathBuf, Error> {
     let mut compile = options();
     compile.extend(["-proc:none", "-encoding", "UTF-8", "-d"].map(OsString::from));
     compile.push(classes.clone().into());
-    compile.extend(names.iter().map(|name| dir.join(name).into()));
+    if let Some(kotlinc) = &tools.kotlinc {
+        compile.extend(["-cp".into(), kotlinc.jar().into()]);
+    }
+    compile.extend(sources.into_iter().map(OsString::from));
     let mut pack = options();
     pack.extend(["--create", "--no-manifest", "--file"].map(OsString::from));
     pack.push(built.clone().into());
     pack.extend(["-C".into(), classes.into(), ".".into()]);
+    let read: Vec<&Path> = read.iter().map(PathBuf::as_path).collect();
     for (program, args) in [("javac", compile), ("jar", pack)] {
-        let output = run_jdk(jdk, &work, program, args, &[&dir], Limits::BUILD)
+        let output = run_jdk(tools, &work, program, args, &read, Limits::BUILD)
             .map_err(|e| Error::failed(format!("{what} 빌드가 끝나지 않았습니다: {e}")))?;
         if !output.status.success() {
             let mut log = output.stderr;
@@ -266,15 +394,27 @@ fn extract(
     data: u64,
 ) -> Result<Program, Error> {
     let src = source_folder(src)?;
-    let jdk = find_jdk()?;
-    let jar = frontend_jar(frontend, &jdk)?;
+    let tools = Tools::of(frontend)?;
+    let jar = frontend_jar(frontend, &tools)?;
     let work = work_folder()?;
     let mut args: Vec<OsString> = JVM_OPTIONS.iter().map(|o| (*o).into()).collect();
+    let mut class_path = jar.clone().into_os_string();
+    let read = [jar.as_path(), src.as_path()];
+    if let Some(kotlinc) = &tools.kotlinc {
+        if feature(&tools.jdk.version).is_some_and(|version| version >= WARNS_OF_UNSAFE) {
+            args.push("--sun-misc-unsafe-memory-access=allow".into());
+        }
+        let mut tmp = OsString::from("-Djava.io.tmpdir=");
+        tmp.push(work.dir.path().join("tmp"));
+        args.push(tmp);
+        class_path.push(":");
+        class_path.push(kotlinc.jar());
+    }
     // The JVM needs memory of its own beside the heap: the compiler's
     // classes, what it compiles from them, the stacks.
     args.push(format!("-Xmx{}k", data / 2 / 1024).into());
     args.push("-cp".into());
-    args.push(jar.clone().into());
+    args.push(class_path);
     args.push("Extract".into());
     args.extend(options);
     args.push(src.clone().into());
@@ -283,7 +423,7 @@ fn extract(
         ..Limits::FRONTEND
     };
     let language = frontend.language;
-    let output = run_jdk(&jdk, &work, "java", args, &[&jar, &src], limits)
+    let output = run_jdk(&tools, &work, "java", args, &read, limits)
         .map_err(|e| Error::failed(format!("{language} 프런트엔드가 끝나지 않았습니다: {e}")))?;
     if !output.status.success() {
         return Err(Error::failed(format!(
@@ -326,11 +466,35 @@ pub fn extract_java_within(
     main_class: Option<&str>,
     data: u64,
 ) -> Result<Program, Error> {
-    let options = match main_class {
+    extract(&JAVA, src, main_option(main_class), data)
+}
+
+fn main_option(main_class: Option<&str>) -> Vec<OsString> {
+    match main_class {
         Some(name) => vec!["--main".into(), name.into()],
         None => Vec::new(),
-    };
-    extract(&JAVA, src, options, data)
+    }
+}
+
+/// Reads the Kotlin sources in `src` into the intermediate representation.
+/// The program starts from the only `main` there is.
+pub fn extract_kotlin(src: &Path) -> Result<Program, Error> {
+    extract_kotlin_from(src, None)
+}
+
+/// [`extract_kotlin`] with the class whose `main` the program starts from
+/// (`shop.MainKt` for the functions of `Main.kt`), for a folder with several.
+pub fn extract_kotlin_from(src: &Path, main_class: Option<&str>) -> Result<Program, Error> {
+    extract_kotlin_within(src, main_class, Limits::FRONTEND.data)
+}
+
+/// [`extract_kotlin_from`] with the limits of [`extract_java_within`].
+pub fn extract_kotlin_within(
+    src: &Path,
+    main_class: Option<&str>,
+    data: u64,
+) -> Result<Program, Error> {
+    extract(&KOTLIN_FRONTEND, src, main_option(main_class), data)
 }
 
 #[cfg(test)]
@@ -345,6 +509,41 @@ mod tests {
         assert_eq!(release_version("JAVA_VERSION=\"\"\n"), None);
         assert_eq!(release_version("JAVA_VERSION_DATE=\"2026-10-20\"\n"), None);
         assert_eq!(release_version(""), None);
+    }
+
+    #[test]
+    fn only_the_kotlin_compiler_the_frontend_knows_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for sub in ["bin", "lib"] {
+            fs::create_dir(root.join(sub)).unwrap();
+        }
+        let program = root.join("bin/kotlinc");
+        fs::write(&program, "").unwrap();
+        let refused = || kotlinc_of(&program).unwrap_err().to_string();
+        assert!(
+            refused().contains("배포본 안에 있지 않습니다"),
+            "{}",
+            refused()
+        );
+
+        fs::write(root.join("lib/kotlin-compiler.jar"), "").unwrap();
+        assert!(refused().contains("알 수 없는 판"), "{}", refused());
+        for other in ["2.4.21\n", "2.5.0-RC2\n", "2.5.01"] {
+            fs::write(root.join("build.txt"), other).unwrap();
+            let message = refused();
+            let named = format!(
+                "Kotlin 2.5.0이 필요합니다. PATH의 kotlinc는 {}입니다",
+                other.trim()
+            );
+            assert!(message.contains(&named), "{message}");
+        }
+
+        fs::write(root.join("build.txt"), "2.5.0\n").unwrap();
+        let kotlinc = kotlinc_of(&program).unwrap();
+        assert_eq!(kotlinc.version, "2.5.0");
+        assert_eq!(kotlinc.lib, root.join("lib"));
+        assert_eq!(kotlinc.jar(), root.join("lib/kotlin-compiler.jar"));
     }
 
     #[test]
