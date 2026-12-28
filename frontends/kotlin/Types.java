@@ -331,7 +331,8 @@ final class Types {
                 json.field("kind", "named").field("name", info.name).field("file", info.unit.file);
             }
             json.key("args").open('[');
-            ((IrSimpleType) type).getArguments().forEach(a -> argument(json, a, false));
+            // Behind its own an inner class has those of the class around it, which Java does not write.
+            ((IrSimpleType) type).getArguments().stream().limit(found.getTypeParameters().size()).forEach(a -> argument(json, a, false));
             json.close(']');
         }
         json.close('}');

@@ -331,6 +331,10 @@ final class Check extends Walk {
             }
         }
         IrClass of = Types.classOf(type);
+        if (of != null && Types.arguments(type).stream().skip(of.getTypeParameters().size()).anyMatch(a -> a != null && Types.isNullable(a))) {
+            outside(at, "inner class of a generic class whose type argument can be null");
+            return false;
+        }
         if (of == null || project.type(of) != null || Types.isArray(of) || Types.unboxed(type) != null || Types.isUnit(type) || Types.isNothing(type)
                 || Types.isFunction(type)) {
             return true;
