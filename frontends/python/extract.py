@@ -436,6 +436,12 @@ def objects_class(node):
     return isinstance(node, ast.Attribute) and node.attr == "__class__"
 
 
+def first_parameter(function):
+    """The name of the first parameter, the `self` of a method, also of `def
+    put(self, /, n)`; None when it has none."""
+    return next((a.arg for a in function.args.posonlyargs + function.args.args), None)
+
+
 def sets_globals(node):
     """Whether `node` changes the module's names through `globals()`:
     `globals()["MODE"] = 5`, `del globals()["MODE"]`,
@@ -1505,6 +1511,13 @@ class Program:
         names = list_files(root)
         self.files = [rel for rel in names if not SURROGATE.search(rel)]
         self.by_module = {module_name_of(rel): rel for rel in self.files}
+        # Every module and every folder of one (`pkg` of `pkg/util.py`).
+        self.packages = {name[:i] for name in self.by_module for i in [*(i for i, c in enumerate(name) if c == "."), len(name)]}
+        self.named_methods = None
+        # file -> Scope, and what `origin` found.
+        self.scopes = {}
+        self.origins = {}
+        self.star_tables = {}
         self.sources = {}
         self.trees = {}
         self.tables = {}
@@ -2627,6 +2640,116 @@ class Program:
         """The project file an import names, or None for a standard module."""
         return self.by_module.get(self.dotted_module(name, rel, level))
 
+    def module_called(self, dotted):
+        """What `dotted`, a module or a folder of modules, is as a value:
+        ("project", file, None), ("package", dotted, None) for a folder
+        without an `__init__.py`, or None."""
+        if dotted in self.by_module:
+            return ("project", self.by_module[dotted], None)
+        return ("package", dotted, None) if dotted in self.packages else None
+
+    def own_names(self, rel):
+        """The names that statements at the top of module `rel` define:
+        functions, classes, values."""
+        cache = self.__dict__.setdefault("_own_names", {})
+        if rel not in cache:
+            names = cache[rel] = set()
+            for node in self.trees[rel].body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(node.name)
+                elif isinstance(node, ast.TypeAlias):
+                    names.add(node.name.id)
+                elif isinstance(node, ast.Assign) or isinstance(node, ast.AnnAssign) and node.value is not None:
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        names.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+        return cache[rel]
+
+    def handed(self, rel, name):
+        """Where module `rel` has `name` from when it does not define it: what
+        an import of its own code says (`from .animal import Dog` in the
+        `__init__.py` of a package), as `Scope.lookup` gives it, the module
+        that a `from .animal import *` takes it from, or a module of the
+        package. One step; None when `rel` defines the name or has none."""
+        scope = self.scopes[rel]
+        if name in self.own_names(rel):
+            return None
+        if name in scope.handed:
+            return scope.handed[name]
+        if self.module_bindings(rel).get(name):
+            return None  # a statement or a function sets it
+        return self.starred(rel, name) or (
+            self.module_called(f"{module_name_of(rel)}.{name}") if rel.endswith("__init__.py") and module_name_of(rel) else None)
+
+    def starred(self, rel, name):
+        """The module that gives `rel` the name `name` by a `from .. import
+        *`, as ("project", file, name): the last one that has it."""
+        source = self.star_table(rel).get(name) if self.scopes[rel].stars else None
+        return source and ("project", source, name)
+
+    def star_table(self, rel):
+        """Every name that the star imports of `rel` bring -> the file that
+        binds it. Each module is read once, after those it takes from; of two
+        in a circle one lacks what the other has from further on."""
+        todo, begun = [rel], set()
+        while todo:
+            at = todo[-1]
+            stars = self.scopes[at].stars
+            if at not in self.star_tables and at not in begun:
+                begun.add(at)
+                todo.extend(source for source in stars if source not in begun)
+                continue
+            todo.pop()
+            if at in self.star_tables:
+                continue
+            table = self.star_tables[at] = {}
+            for source in stars:
+                given = {**self.star_tables.get(source, {}), **dict.fromkeys(self.module_bindings(source), source)}
+                table.update((name, file) for name, file in given.items() if self.gives_with_star(source, name))
+        return self.star_tables[rel]
+
+    def origin(self, rel, name):
+        """What `name` of module `rel` is, as `Scope.lookup` gives it, where
+        it is defined: through every module that only hands it on. A name in
+        a circle of imports, or that no module has, stays what it is. Each
+        name is followed once."""
+        at, way = ("project", rel, name), []
+        while at not in self.origins:
+            self.origins[at] = at
+            way.append(at)
+            found = self.handed(at[1], at[2])
+            if found is None:
+                break
+            at = found
+            if at[0] != "project" or at[2] is None:
+                break
+        end = self.origins.get(at, at)
+        for each in way:
+            self.origins[each] = end
+        return end
+
+    def parent(self, cls):
+        """The project class (file, name) that a project class comes from."""
+        extends = (self.classes.get(cls) or {}).get("extends") or {}
+        return (extends["file"], extends["name"]) if extends.get("kind") == "named" else None
+
+    def inherited(self, cls, name):
+        """The unit of the method `name` of a class, its own or a parent's."""
+        for _ in range(64):
+            if cls is None:
+                break
+            if (cls[0], f"{cls[1]}.{name}") in self.units:
+                return cls[0], f"{cls[1]}.{name}"
+            cls = self.parent(cls)
+        return None
+
+    def methods_by_name(self):
+        """name -> the unit keys of the methods of that name on an object."""
+        if self.named_methods is None:
+            self.named_methods = {}
+            for key in sorted(key for key, unit in self.units.items() if unit.method is not None and not unit.method["is_static"]):
+                self.named_methods.setdefault(key[1].rsplit(".", 1)[-1], []).append(key)
+        return self.named_methods
+
     def changes_argument(self, scope, call):
         """Whether `call` is seen to be one of a standard function that
         changes its first argument: `heapq.heappush(h, x)`, but not `*args`
@@ -2696,6 +2819,17 @@ def json_literal(value):
     return value
 
 
+def module_code_of(tree):
+    """The nodes of a module's own code, also inside its `if` and `try`: not
+    those of functions, lambdas and classes."""
+    todo = list(tree.body)
+    while todo:
+        node = todo.pop()
+        yield node
+        if not isinstance(node, SCOPE_KINDS):
+            todo.extend(ast.iter_child_nodes(node))
+
+
 def type_vars_of(tree):
     """The type variables a module makes at its top level: name to its
     `TypeVar(...)` call. Read from the module's own imports, before any
@@ -2754,43 +2888,57 @@ class Scope:
         self.rel = rel
         # local name -> (module, name or None) for standard modules
         self.std = {}
-        # local name -> (file, name) for project names; (file, None) for a module
+        # local name -> (file, name) for project names, as the import says;
+        # (file, None) for a module
         self.project = {}
+        # local name -> `shop` for the `shop` that `import shop.cart` binds
+        self.packages = {}
+        # What the imports in the module's own code bind, which other modules
+        # can take from here: name -> what `lookup` gives, one step on.
+        self.handed = {}
         # The files that `from x import *` takes every name of.
         self.stars = []
         self.local_types = set()
 
     def lookup(self, local):
-        """(kind, a, b): ("std", module, name), ("project", file, name),
-        ("local", rel, name) or None."""
+        """What a name of the module is where it is defined, however many
+        modules hand it on: (kind, a, b), ("std", module, name), ("project",
+        file, name), ("local", rel, name) or None. A module of the project is
+        ("project", file, None), and ("package", dotted name, None) without a
+        file."""
+        if local in self.packages:
+            return self.program.module_called(self.packages[local])
         if local in self.project:
             file, name = self.project[local]
-            return ("project", file, name)
+            return ("project", file, None) if name is None else self.program.origin(file, name)
         if local in self.std:
             module, name = self.std[local]
             return ("std", module, name)
         if local in self.local_types:
             return ("local", self.rel, local)
+        if self.stars and not self.program.module_bindings(self.rel).get(local):
+            found = self.program.starred(self.rel, local)
+            return found and self.program.origin(*found[1:])
         return None
 
     def dotted(self, node):
         """For `a.b.c`: the resolved (kind, module or file, name)."""
         if isinstance(node, ast.Name):
-            found = self.lookup(node.id)
-            if found:
-                return found
-            return ("builtin", None, node.id)
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            base = self.lookup(node.value.id)
-            if base and base[0] == "std" and base[2] is None:
-                return ("std", base[1], node.attr)
-            if base and base[0] == "project" and base[2] is None:
-                return ("project", base[1], node.attr)
-        if isinstance(node, ast.Attribute):
-            inner = self.dotted(node.value)
-            if inner and inner[0] == "std" and inner[2] is not None:
-                return ("std", f"{inner[1]}.{inner[2]}", node.attr)
-        return None
+            return self.lookup(node.id) or ("builtin", None, node.id)
+        taken = self.taken(node)
+        return self.program.origin(*taken[1:]) if taken and taken[0] == "project" and taken[2] is not None else taken
+
+    def taken(self, node):
+        """The same for an attribute, a name of a project module as that
+        module has it: ("project", "util.py", "os") for `util.os`."""
+        if not isinstance(node, ast.Attribute):
+            return None
+        kind, where, name = self.dotted(node.value) or (None, None, None)
+        if kind == "std":
+            return ("std", where if name is None else f"{where}.{name}", node.attr)
+        if name is None and kind == "project":
+            return ("project", where, node.attr)
+        return self.program.module_called(f"{where}.{node.attr}") if kind == "package" else None
 
 
 class TypeReader:
@@ -3083,80 +3231,171 @@ class Extractor:
                 return node.targets[0].id
         return None
 
+    def bind_imports(self, rel, scope):
+        """What each import of a module, also one inside a function, gives the
+        name it binds. Every module's are read before the first one is
+        followed (`Program.origin`)."""
+        program = self.program
+        in_module = {id(node) for node in module_code_of(program.trees[rel])}
+        for node in ast.walk(program.trees[rel]):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                package = None
+                if isinstance(node, ast.Import):
+                    target = program.resolve_module(alias.name, rel, 0)
+                    named = alias.name if alias.asname else local
+                    if target:
+                        found = program.module_called(named)
+                        scope.project[local] = (target, None)
+                        package = None if alias.asname else local
+                    else:
+                        found = ("std", named, None)
+                        scope.std[local] = (named, None)
+                elif alias.name == "*":
+                    target = program.resolve_module(node.module, rel, node.level)
+                    if target:
+                        scope.stars.append(target)
+                    continue
+                else:
+                    target, sub = self.import_of(rel, node, alias)
+                    if sub:
+                        found = ("project", sub, None)
+                        scope.project[local] = (sub, None)
+                    elif target:
+                        found = ("project", target, alias.name)
+                        scope.project[local] = (target, alias.name)
+                    else:
+                        found = None if node.level else ("std", node.module, alias.name)
+                        scope.std[local] = (node.module, alias.name)
+                scope.packages.pop(local, None)
+                if package:
+                    scope.packages[local] = package
+                if id(node) in in_module and found:
+                    scope.handed[local] = found
+
+    def import_of(self, rel, node, alias):
+        """The file `from pkg import name` reads, and the one of the submodule
+        pkg/name.py when that is what the name is: unless pkg/__init__.py
+        binds it itself, which Python finds first (issue #53). Its own `from
+        . import name` is the submodule."""
+        program = self.program
+        target = program.resolve_module(node.module, rel, node.level)
+        sub = program.resolve_module(f"{node.module}.{alias.name}" if node.module else alias.name, rel, node.level)
+        bound = () if target is None else program.own_names(rel) if target == rel else program.top_names(target)
+        return target, sub if alias.name not in bound else None
+
     def read_imports(self, rel, scope, module):
+        """The imports at the top of a module for the IR: each name from the
+        file that defines it, after the file that the statement names, which
+        it loads (`from zoo import Dog` with `from .animal import Dog` in
+        zoo/__init__.py)."""
         program = self.program
         # The project module each top-level module import binds to a name:
         # two of them binding one name (`import app` and `import app.klass`
         # both bind `app`) would be two `use .. as app;` lines, which do
         # not compile (issue #83), so that is outside the supported range.
         module_names = {}
+        top_nodes = {id(node) for node in program.trees[rel].body}
+        last_star = next((
+            node for node in reversed(program.trees[rel].body)
+            if isinstance(node, ast.ImportFrom) and node.names[0].name == "*" and program.resolve_module(node.module, rel, node.level)
+        ), None)
 
         def bind_module(node, local, target):
             if module_names.setdefault(local, target) != target:
                 program.mark_unsupported(rel, node, f"two module imports bind the name {local}")
 
+        def whole(spec, target, local):
+            return {"from": spec, "file": target, "names": [{"name": "*", "alias": local, "type_only": False}]}
+
+        def add(entries, spec, file, name, local):
+            """One name of `file`, but for one that only annotations use
+            (the converted module has no `T = TypeVar("T")`) and one of
+            this module that comes back to it."""
+            if (file, name) not in program.type_vars and (file, name) != (rel, local):
+                entry = entries.setdefault(file, {"from": spec, "file": file, "names": []})
+                entry["names"].append({"name": name, "alias": local, "type_only": False})
+
         for node in ast.walk(program.trees[rel]):
+            top = id(node) in top_nodes
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     target = program.resolve_module(alias.name, rel, 0)
                     local = alias.asname or alias.name.split(".")[0]
-                    if target:
-                        scope.project[local] = (target, None)
-                    else:
+                    if not target:
                         self.check_module(rel, node, alias.name)
-                        scope.std[local] = (alias.name if alias.asname else alias.name.split(".")[0], None)
-                    if node in program.trees[rel].body:
+                    if top:
                         if target:
                             bind_module(node, local, target)
-                        module["imports"].append({
-                            "from": alias.name,
-                            "file": target,
-                            "names": [{"name": "*", "alias": local, "type_only": False}],
-                        })
+                        module["imports"].append(whole(alias.name, target, local))
             elif isinstance(node, ast.ImportFrom):
                 target = program.resolve_module(node.module, rel, node.level)
                 spec = "." * node.level + (node.module or "")
-                top = node in program.trees[rel].body
-                names = []
+                entries = {target: {"from": spec, "file": target, "names": []}}
+                modules = []
                 submodules = 0
                 for alias in node.names:
                     if alias.name == "*":
                         program.mark_unsupported(rel, node, "star import")
-                        if target:
-                            scope.stars.append(target)
+                        if node is last_star:
+                            for local, file, name in self.star_names(rel, scope):
+                                add(entries, spec, file, name, local)
                         continue
                     local = alias.asname or alias.name
-                    sub = program.resolve_module(f"{node.module}.{alias.name}" if node.module else alias.name, rel, node.level)
-                    # `from pkg import mod` is the submodule pkg/mod.py
-                    # unless pkg/__init__.py binds `mod` itself, which
-                    # Python finds first (issue #53): imported like
-                    # `import pkg.mod as mod`.
-                    if sub and (target is None or alias.name not in program.top_names(target)):
-                        scope.project[local] = (sub, None)
+                    dotted = f"{spec}.{alias.name}" if node.module else f"{spec}{alias.name}"
+                    _, sub = self.import_of(rel, node, alias)
+                    if sub:
                         if top:
                             bind_module(node, local, sub)
-                            dotted = f"{spec}.{alias.name}" if node.module else f"{spec}{alias.name}"
-                            module["imports"].append({
-                                "from": dotted,
-                                "file": sub,
-                                "names": [{"name": "*", "alias": local, "type_only": False}],
-                            })
+                            module["imports"].append(whole(dotted, sub, local))
                         submodules += 1
                         continue
-                    if target:
-                        scope.project[local] = (target, alias.name)
-                        if (target, alias.name) in program.type_vars:
-                            # Only annotations use it: the converted
-                            # module has nothing of that name.
-                            continue
-                    else:
-                        scope.std[local] = (node.module, alias.name)
-                    names.append({"name": alias.name, "alias": local, "type_only": False})
+                    if not target:
+                        entries[None]["names"].append({"name": alias.name, "alias": local, "type_only": False})
+                        continue
+                    kind, file, name = program.origin(target, alias.name)
+                    if kind == "project" and name is None:
+                        if top:
+                            bind_module(node, local, file)
+                            modules.append(whole(dotted, file, local))
+                    elif kind == "project":
+                        add(entries, spec, file, name, local)
+                    elif kind == "std":
+                        modules.append({"from": file, "file": None, "names": [{"name": name or "*", "alias": local, "type_only": False}]})
                 if target is None and not node.level:
                     self.check_module(rel, node, node.module or "")
                 # Only submodules: their own entries above say it all.
                 if top and not (submodules and submodules == len(node.names)):
-                    module["imports"].append({"from": spec, "file": target, "names": names})
+                    module["imports"] += [*entries.values(), *modules]
+        # `from zoo import Dog` and `from zoo.animal import Dog` give one name
+        # twice: Python keeps the last, and two `use` lines do not compile.
+        given = set()
+        for entry in reversed(module["imports"]):
+            kept = []
+            for name in reversed(entry["names"]):
+                key = (name["alias"], entry["file"]) if name["name"] == "*" else name["alias"]
+                if entry["file"] is None or key not in given:
+                    given.add(key)
+                    kept.insert(0, name)
+            entry["names"] = kept
+
+    def star_names(self, rel, scope):
+        """The names of the project that a module uses and a `from .. import
+        *` of it brings: (name, file that defines it, its name there)."""
+        program = self.program
+        bound = program.module_bindings(rel)
+        found, out = {}, set()
+        for node in ast.walk(program.trees[rel]):
+            if not isinstance(node, ast.Name) or bound.get(node.id) or node.id in scope.project or node.id in scope.std:
+                continue
+            if node.id not in found:
+                found[node.id] = scope.lookup(node.id)
+            kind, file, name = found[node.id] or (None, None, None)
+            if kind == "project" and name in program.own_names(file) and not program.bound_here_at(rel, node, node.id):
+                out.add((node.id, file, name))
+        return sorted(out)
 
     def note_ordered_compares(self, rel, scope):
         """A note for `a == b` of two `OrderedDict`s: Python looks at the
@@ -3307,9 +3546,9 @@ class Extractor:
         `program.rebound_outside` (never constants for a bound) and
         returns the stores as (file, name) for mark_outside_rebinds.
 
-        It runs before the imports are read (pass 2 reads them module by
-        module, and a module's bounds are made with it), so it reads the
-        import statements itself, in any scope of the file (issue #79):
+        It runs before the modules are read (a module's bounds are made
+        with it) and reads the import statements itself, in any scope of the
+        file (issue #79); what a module hands on is `Program.origin`:
         `import consts`, `import consts as c`, `import app.dotted` (binds
         `app`), `from app import consts` and `from .pkg import consts` (a
         submodule, at any level). A store through an attribute chain
@@ -3352,33 +3591,15 @@ class Extractor:
         for name in by_module:
             parts = name.split(".")
             packages.update(".".join(parts[:i]) for i in range(1, len(parts)))
-        aliases = {}
-        for rel in program.files:
-            owner = module_name_of(rel)
-            if not owner:
-                continue
-            for node in program.trees[rel].body:
-                if isinstance(node, ast.ImportFrom):
-                    for a in node.names:
-                        if a.name == "*":
-                            continue
-                        spec = f"{node.module}.{a.name}" if node.module else a.name
-                        sub = program.resolve_module(spec, rel, node.level)
-                        key = f"{owner}.{a.asname or a.name}"
-                        if sub and key not in by_module and key != module_name_of(sub):
-                            aliases[key] = module_name_of(sub)
-                elif isinstance(node, ast.Import):
-                    for a in node.names:
-                        key = f"{owner}.{a.asname}"
-                        if a.asname and a.name in by_module and key not in by_module:
-                            aliases[key] = a.name
 
         def real(dotted):
-            """The module a dotted name is, through the aliases."""
-            for _ in range(8):
-                if dotted in by_module or dotted not in aliases:
-                    break
-                dotted = aliases[dotted]
+            """The module a dotted name is: `app.settings` is app/consts.py
+            when app/__init__.py has it from there (`Program.origin`)."""
+            module, _, name = dotted.rpartition(".")
+            if dotted not in by_module and module in by_module:
+                kind, file, name = program.origin(by_module[module], name)
+                if kind == "project" and name is None:
+                    return module_name_of(file)
             return dotted
 
         def dotted_of(name, rel, level):
@@ -3428,32 +3649,25 @@ class Extractor:
                 if key in by_module and all(each and each[0] == key and not gives_module(*each) for each in given):
                     covered.add(key)
 
-        # The top-level names, (file, name), that are a class: a project
-        # class's own, one a module imports (re-exports followed, the last
-        # import of a name) and, since issue #120, one it assigns such a
-        # name or an object's class (`kind = Config`, `kind = type(shop)`).
-        # Each statement is read once and each name followed once, so n
-        # names cost n (scanning a module per name looked up cost n²,
-        # issue #86).
+        # The top-level names, (file, name), that are a class where they are
+        # defined: a project class's own and, since issue #120, one that a
+        # module assigns a class or an object's class (`kind = Config`,
+        # `kind = type(shop)`). Each statement is read once and each name
+        # followed once, so n names cost n (scanning a module per name
+        # looked up cost n², issue #86).
         classes = {rel: set() for rel in program.files}
         pending, given = [], {}
         for rel in program.files:
-            imported = {}
             for node in program.trees[rel].body:
                 if isinstance(node, ast.ClassDef):
                     classes[rel].add(node.name)
                     pending.append((rel, node.name))
-                elif isinstance(node, ast.ImportFrom):
-                    source = program.resolve_module(node.module, rel, node.level)
-                    imported.update({a.asname or a.name: (source, a.name) for a in node.names if a.name != "*"})
                 elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                     for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                         if isinstance(target, ast.Name) and objects_class(node.value):
                             pending.append((rel, target.id))
                         elif isinstance(target, ast.Name) and isinstance(node.value, ast.Name):
-                            given.setdefault((rel, node.value.id), []).append((rel, target.id))
-            for name, original in imported.items():
-                given.setdefault(original, []).append((rel, name))
+                            given.setdefault(program.origin(rel, node.value.id)[1:], []).append((rel, target.id))
         class_names = set()
         while pending:
             key = pending.pop()
@@ -3491,8 +3705,14 @@ class Extractor:
                             bound[a.asname or a.name] = module_name_of(sub)
                         elif real(dotted_of(spec, rel, node.level)) in by_module:
                             bound[a.asname or a.name] = real(dotted_of(spec, rel, node.level))
-                        elif (source, a.name) in class_names:
+                        elif source and program.origin(source, a.name)[1:] in class_names:
                             class_bound.add(a.asname or a.name)
+                elif isinstance(node, ast.Name) and program.scopes[rel].stars and node.id not in bound:
+                    kind, file, name = program.scopes[rel].lookup(node.id) or (None, None, None)
+                    if kind == "project" and name is None:
+                        bound[node.id] = module_name_of(file)
+                    elif (file, name) in class_names:
+                        class_bound.add(node.id)
             # A store to an object's class, whichever it is (issue #86):
             # `type(self).count += 1`, `obj.__class__.MODE = 3`. In any
             # file, also one that names no project class. A name given an
@@ -3644,7 +3864,7 @@ class Extractor:
                 for part in parts:
                     name = real(f"{name}.{part}")
                 file = by_module.get(name)
-                return (file, target.attr) in class_names
+                return bool(file) and program.origin(file, target.attr)[1:] in class_names
 
             # The aliases: names assigned a class directly, then the names
             # assigned one of those (`b = a`), followed once each in any
@@ -3745,7 +3965,7 @@ class Extractor:
                     name = got.get(id(node))
                     item = real(f"{full}.{name}")
                     read = name is not None and item not in by_module and item not in packages and (
-                        (by_module.get(full), name) not in class_names)
+                        full not in by_module or program.origin(by_module[full], name)[1:] not in class_names)
                     if id(node) in asked or read:
                         program.mark_unsupported(rel, node, "project module only tested or read by name (nothing changes it here)")
                     else:
@@ -3887,37 +4107,38 @@ class Extractor:
         program = self.program
         if isinstance(node, ast.Subscript):
             node = node.value
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            # `abc.ABC` after `import abc`.
-            if program.module_bindings(rel).get(node.value.id) == 1 and any(
-                    isinstance(stmt, ast.Import) and (a.asname or a.name) == node.value.id and program.resolve_module(a.name, rel, 0) is None
-                    for stmt in program.trees[rel].body if isinstance(stmt, ast.Import) for a in stmt.names):
-                return "other" if node.attr in PLAIN_BASES else "library class"
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or not program.global_at(rel, root, root.id):
             return None
-        if not isinstance(node, ast.Name) or not program.global_at(rel, node, node.id):
+        if root is node:
+            return self.class_of_name(rel, node.id)
+        if program.module_bindings(rel).get(root.id, 0) > 1:
             return None
-        return self.class_of_name(rel, node.id)
+        kind, where, name = program.scopes[rel].taken(node) or (None, None, None)
+        if kind == "std":  # `abc.ABC` after `import abc`
+            return "other" if name in PLAIN_BASES else "library class"
+        return self.class_of_name(where, name) if kind == "project" and name is not None else None
 
-    def class_of_name(self, rel, name, depth=0):
-        """`class_at` for global `name` of module `rel`."""
+    def class_of_name(self, rel, name):
+        """`class_at` for global `name` of module `rel`. A name that a
+        module on the way binds twice may be another class."""
         program = self.program
-        count = program.module_bindings(rel).get(name, 0)
-        if count == 0:
+        if not program.module_bindings(rel).get(name) and not program.starred(rel, name):
             return "other" if name == "object" else "library class" if name in BUILTIN_EXCEPTIONS or name in LIBRARY_BASES else None
-        if count != 1 or depth > 8:
-            return None
-        for stmt in program.trees[rel].body:
-            if isinstance(stmt, ast.ClassDef) and stmt.name == name:
-                return rel, name
-            if isinstance(stmt, ast.ImportFrom):
-                for a in stmt.names:
-                    if (a.asname or a.name) == name:
-                        source = program.resolve_module(stmt.module, rel, stmt.level)
-                        if source:
-                            return self.class_of_name(source, a.name, depth + 1)
-                        if stmt.level:
-                            return None
-                        return "other" if a.name in PLAIN_BASES else "library class"
+        kind, seen = "project", set()
+        while kind == "project" and name is not None and (rel, name) not in seen:
+            seen.add((rel, name))
+            if program.module_bindings(rel).get(name, 0) > 1:
+                return None
+            found = program.handed(rel, name)
+            if found is None:
+                defined = any(isinstance(stmt, ast.ClassDef) and stmt.name == name for stmt in program.trees[rel].body)
+                return (rel, name) if defined else None
+            kind, rel, name = found
+        if kind == "std" and name is not None:
+            return "other" if name in PLAIN_BASES else "library class"
         return None
 
     def state_owner(self, rel, node, by_node, derived):
@@ -4601,7 +4822,7 @@ class Extractor:
                 error_chain = [node.name, EXCEPTION_ALIASES.get(found[2], found[2])]
             elif found[0] == "std" and (found[1], found[2]) in MODULE_EXCEPTIONS:
                 error_chain = [node.name, MODULE_EXCEPTIONS[(found[1], found[2])]]
-            elif found[0] in ("project", "local"):
+            elif found[1:] in program.declared:
                 extends = {"kind": "named", "name": found[2], "file": found[1], "args": []}
             elif found[0] == "std" and (found[1], found[2]) in RUNTIME_TYPES:
                 extends = {"kind": "runtime", "name": RUNTIME_TYPES[(found[1], found[2])], "args": []}
@@ -4936,6 +5157,11 @@ class Extractor:
             waiting.setdefault(("function", (rel, f"{name}.__post_init__")), []).append(made)
             if base and base.get("kind") == "named":
                 waiting.setdefault(("function", (base["file"], f"{base['name']}.__init__")), []).append(made)
+        for key, unit in units.items():
+            # `self.ask()` in a class runs the `ask` of one derived from it.
+            over = program.inherited(program.parent(unit.cls), key[1].rsplit(".", 1)[-1]) if unit.cls else None
+            if over is not None:
+                waiting.setdefault(("function", key), []).append(("function", over))
         for key, unit in firsts.items():
             wait(("value", key), unit.timing)
             if self.can_raise(unit):
@@ -5020,27 +5246,19 @@ class Extractor:
                 if isinstance(node, ast.ClassDef):
                     for part in [*node.bases, *(stmt.value for stmt in node.body if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value)]:
                         wait(rel, [(rel, node.name), node.name], part)
-            # `from .animal import Dog` in the `__init__.py` of a package.
-            for name, target in scopes[rel].project.items():
-                waiting.setdefault(target, []).extend([(rel, name), name])
+            # `x.Hound` after `from .animal import Dog as Hound`.
+            for name in scopes[rel].project:
+                found_name = scopes[rel].lookup(name)
+                if found_name and found_name[0] == "project":
+                    waiting.setdefault(found_name[1:], []).append(name)
         for (rel, name), unit in firsts.items():
             wait(rel, [(rel, name), name], unit.node.value)
-        # `from zoo import *`: what is said of a name of `zoo.py` is said of
-        # that name here, and a value that changes there does so here
-        # (`lookup` finds neither).
-        stars = {}
-        for rel, scope in scopes.items():
-            for source in scope.stars:
-                stars.setdefault(source, []).append(rel)
-        found.extend((rel, name) for (source, name), item in program.consts.items() if item["mutated"] for rel in stars.get(source, []))
         done = set()
         while found:
             cause = found.pop()
             if cause not in done:
                 done.add(cause)
                 found.extend(waiting.pop(cause, []))
-                if isinstance(cause, tuple):
-                    found.extend((rel, cause[1]) for rel in stars.get(cause[0], []))
         return [key for key in firsts if key in done]
 
     def keep_together(self, modules):
@@ -5136,7 +5354,8 @@ class Extractor:
                     if isinstance(node, ast.Name) and (rel, node.id) in inside and program.global_at(rel, node, node.id):
                         used.add((rel, node.id))
             for node in walk_without_hints(program.trees[rel]):
-                if isinstance(node, ast.Attribute) and node.attr in attributes:
+                if isinstance(node, ast.Attribute) and node.attr in attributes or (
+                        isinstance(node, ast.Name) and node.id in attributes and scopes[rel].stars and program.global_at(rel, node, node.id)):
                     found = scopes[rel].dotted(node)
                     if found and found[0] == "project" and found[1:] in inside:
                         used.add(found[1:])
@@ -5456,14 +5675,18 @@ class Analyzer:
         self.slices = set()
         node = unit.node
         self.self_name = None
+        # The name of the class in a classmethod.
+        self.class_name = None
         if unit.cls is not None and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             method = unit.method
             static = method is not None and method["is_static"]
-            if node.args.args and not static:
-                self.self_name = node.args.args[0].arg
+            if not static:
+                self.self_name = first_parameter(node)
+            elif "classmethod" in method.get("decorators", ()):
+                self.class_name = first_parameter(node)
         self.params = {p["name"] for p in unit.fn["params"]}
         self.immutable = {
-            a.arg for a in list(node.args.args) + list(node.args.kwonlyargs)
+            a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs
             if a.annotation is not None and ast.unparse(a.annotation).split("[")[0] in IMMUTABLE_HINTS
         } if not isinstance(node, ast.Lambda) else set()
         self.hints = {a.arg: a.annotation for a in ast.walk(node.args) if isinstance(a, ast.arg) and a.annotation is not None}
@@ -5492,12 +5715,16 @@ class Analyzer:
         """Names the function binds itself (symtable), so a module constant
         is only one when the function does not shadow it. Its block is
         looked up in the module's index (`scope_index`, the same search
-        order), not searched for once per function (review of #57)."""
+        order), not searched for once per function (review of #57). A name
+        that only an import inside binds is what `lookup` says."""
         key = ("function", node.lineno, getattr(node, "name", "lambda"))
         found = self.program.scope_index(self.unit.rel).get(key)
         if not found:
             return set()
-        return {s.get_name() for s in found[0].get_symbols() if s.is_local() and not s.is_global()}
+        return {
+            s.get_name() for s in found[0].get_symbols()
+            if s.is_local() and not s.is_global() and (s.is_assigned() or not s.is_imported())
+        }
 
     def reader_names(self, node):
         """Parameters annotated with a runtime reader type that raises when
@@ -5510,6 +5737,28 @@ class Analyzer:
             if ty.get("kind") == "runtime" and ty["name"] in RAISING_ITERATION:
                 out[p["name"]] = ty["name"]
         return out
+
+    # ---- names
+
+    def named(self, node):
+        """What `scope.dotted` says a name or an attribute of a module is;
+        None where its first name is a parameter or a local here."""
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or root.id == self.self_name or root.id in self.params or root.id in self.locals:
+            return None
+        return self.scope.dotted(node)
+
+    def unit_of(self, found):
+        """The unit that a call of the project name `found` (`named`) goes
+        to: a function, or the `__init__` of a class."""
+        if not found or found[0] not in ("project", "local") or found[2] is None:
+            return None
+        for name in (found[2], f"{found[2]}.__init__"):
+            if (found[1], name) in self.program.units:
+                return found[1], name
+        return None
 
     # ---- what values are part of
 
@@ -5531,10 +5780,10 @@ class Analyzer:
             const = self.constant(e.id)
             return (const, False) if const else None
         if isinstance(e, (ast.Attribute, ast.Subscript)):
-            if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
-                found = self.scope.lookup(e.value.id)
-                if found and found[0] == "project" and found[2] is None and (found[1], e.attr) in self.program.consts:
-                    return ((found[1], e.attr), False)
+            if isinstance(e, ast.Attribute):
+                found = self.named(e)
+                if found and found[0] == "project" and found[1:] in self.program.consts:
+                    return (found[1:], False)
             inner = self.value(e.value)
             return (inner[0], False) if inner else None
         if isinstance(e, ast.Call):
@@ -5724,12 +5973,23 @@ class Analyzer:
 
     # ---- calls
 
+    def is_own_class(self, e):
+        """Whether `e` is the class of the object that the method runs on:
+        `cls` in a classmethod, `type(self)`, `self.__class__`."""
+        if isinstance(e, ast.Name):
+            return e.id == self.class_name
+        if self.self_name is None or not objects_class(e):
+            return False
+        of = e.args[0] if isinstance(e, ast.Call) else e.value
+        return isinstance(of, ast.Name) and of.id == self.self_name
+
     def callee(self, call):
         """The unit key a call goes to, when it is a project function,
         class or method this analysis can name."""
         func = call.func
         rel = self.unit.rel
-        units = self.program.units
+        if self.is_own_class(func):
+            return self.program.inherited(self.unit.cls, "__init__")
         if isinstance(func, ast.Name):
             if func.id in self.locals and func.id not in self.aliases:
                 return None
@@ -5737,37 +5997,30 @@ class Analyzer:
             if found and found[0] == "local":
                 return (rel, f"{func.id}.__init__")
             if found and found[0] == "project" and found[2] is not None:
-                file, name = found[1], found[2]
-                if (file, name) in units:
-                    return (file, name)
-                if (file, f"{name}.__init__") in units:
-                    return (file, f"{name}.__init__")
-                return None
-            if (rel, func.id) in units:
-                return (rel, func.id)
-            return None
+                return self.unit_of(found)
+            return (rel, func.id) if (rel, func.id) in self.program.units else None
         if isinstance(func, ast.Attribute):
-            if isinstance(func.value, ast.Name) and func.value.id == self.self_name and self.unit.cls:
-                cls_rel, cls_name = self.unit.cls
-                return (cls_rel, f"{cls_name}.{func.attr}") if (cls_rel, f"{cls_name}.{func.attr}") in units else None
-            if isinstance(func.value, ast.Name):
-                found = self.scope.lookup(func.value.id)
-                if found and found[0] == "project" and found[2] is None and (found[1], func.attr) in units:
-                    return (found[1], func.attr)
+            if isinstance(func.value, ast.Name) and func.value.id == self.self_name and self.unit.cls or self.is_own_class(func.value):
+                return self.program.inherited(self.unit.cls, func.attr)
+            key = self.unit_of(self.named(func))
+            if key is None:
+                found = self.named(func.value)
                 if found and found[0] in ("local", "project") and found[2] is not None:
-                    key = (found[1], f"{found[2]}.{func.attr}")
-                    if key in units:
-                        return key
-            cls = self.class_of(func.value)
-            if cls and (cls[0], f"{cls[1]}.{func.attr}") in units:
-                return (cls[0], f"{cls[1]}.{func.attr}")
+                    key = self.program.inherited(found[1:], func.attr)
+            if key is None:
+                cls = self.class_of(func.value)
+                key = self.program.inherited(cls, func.attr) if cls else None
+            return key
         return None
 
     def class_of(self, e):
         """The project class of a receiver: a parameter by its hint, a
         local made from a class or annotated with one, or `self.attr` by
         the field's type."""
-        ty = self.type_of(e)
+        return self.class_in(self.type_of(e))
+
+    def class_in(self, ty):
+        """The project class of a type, also of one `| None`."""
         if ty is not None and ty.get("kind") == "union":
             named = [t for t in ty["types"] if t.get("kind") == "named"]
             ty = named[0] if len(named) == 1 else ty
@@ -6010,22 +6263,13 @@ class Analyzer:
         unit = self.program.units.get(callee) if callee is not None else None
         if unit is None or unit.fn is None:
             return None
-        ty = unit.fn.get("returns")
-        if ty is not None and ty.get("kind") == "union":
-            named = [t for t in ty["types"] if t.get("kind") == "named"]
-            ty = named[0] if len(named) == 1 else ty
-        if ty is not None and ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
-            return (ty["file"], ty["name"])
-        return None
+        return self.class_in(unit.fn.get("returns"))
 
     def methods_named(self, attr):
         """Project methods called `attr`, for a receiver of unknown class."""
         if attr.startswith("__") or attr in BUILTIN_METHOD_NAMES:
             return []
-        return sorted(
-            key for key, unit in self.program.units.items()
-            if unit.method is not None and not unit.method["is_static"] and key[1].split(".")[-1] == attr
-        )
+        return self.program.methods_by_name().get(attr, [])
 
     def unknown_receiver(self, e):
         """A receiver this analysis cannot type: a parameter without a
@@ -7258,8 +7502,7 @@ class FunctionValues:
         return [callee, *others], 0
 
     def parent(self, cls):
-        extends = (self.program.classes.get(cls) or {}).get("extends") or {}
-        return (extends["file"], extends["name"]) if extends.get("kind") == "named" else None
+        return self.program.parent(cls)
 
     def is_below(self, cls, over):
         """Whether a class comes from another."""
@@ -7270,14 +7513,7 @@ class FunctionValues:
         return cls == over
 
     def inherited(self, cls, name):
-        """The unit of the method `name` of a class, its own or a parent's."""
-        for _ in range(64):
-            if cls is None:
-                break
-            if (cls[0], f"{cls[1]}.{name}") in self.program.units:
-                return cls[0], f"{cls[1]}.{name}"
-            cls = self.parent(cls)
-        return None
+        return self.program.inherited(cls, name)
 
     def is_partial(self, an, node):
         return isinstance(node, ast.Call) and an.scope.dotted(node.func) == ("std", "functools", "partial")
@@ -9200,7 +9436,7 @@ class SystemCalls:
                         if source is not None:
                             self.taken.setdefault(source, set()).update(a.name for a in node.names)
                     elif isinstance(node, ast.Attribute):
-                        found = scope.dotted(node)
+                        found = scope.taken(node)
                         if found and found[0] == "project":
                             self.taken.setdefault(found[1], set()).add(found[2])
         return self.taken.get(rel, ())
@@ -9322,6 +9558,40 @@ DYNAMIC_ATTRIBUTES = DYNAMIC_DUNDERS - {"__slots__"}
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
+def all_reached(start, step, known):
+    """All that is found from the place `start` on, where `step(place)` gives
+    what is found there and the places to look at next. `known` keeps the
+    answers: names that one module after another hands on are walked once
+    for all of them, not once for each."""
+    way, place, found = [], start, set()
+    walked = set()
+    while place not in known:
+        if place in walked:  # a circle
+            found = set().union(*(here for _, here in way))
+            break
+        walked.add(place)
+        here, onward = step(place)
+        way.append((place, here))
+        if len(onward) != 1:
+            seen, todo = {place}, list(onward)
+            while todo:
+                each = todo.pop()
+                if each in known:
+                    found |= known[each]
+                elif each not in seen:
+                    seen.add(each)
+                    more, further = step(each)
+                    found |= more
+                    todo.extend(further)
+            break
+        place = onward[0]
+    else:
+        found = known[place]
+    for place, here in reversed(way):
+        found = known[place] = found | here if here else found
+    return known[start]
+
+
 class Reach:
     """The code that can run from the entry point: the top-level code of
     the entry file and of each module such code imports, then each function
@@ -9346,13 +9616,13 @@ class Reach:
         self.stars = {}  # file -> project files it star-imports
         self.modules = {}  # (file, name) -> dotted names of the modules it is
         self.modules_found = {}  # what `modules_of` gives
-        # Every module and every folder of one (`pkg` of `pkg/util.py`).
-        self.packages = {name[:i] for name in program.by_module for i in [*(i for i, c in enumerate(name) if c == "."), len(name)]}
+        self.classes_found = {}  # (file, name) -> the classes it means
         for rel in program.files:
             self.define(rel, program.trees[rel].body, None)
             self.bind_modules(rel)
         self.loaded = set()
         self.seen = set()  # ids of the functions reached
+        self.followed = set()  # the (file, name) that `name` was asked
         self.named = {}  # id of a class reached -> (file, class)
         self.inside = set()  # ids of classes without a base from outside
         self.attributes = set()
@@ -9418,31 +9688,22 @@ class Reach:
             else:
                 continue
             for local, dotted in given:
-                if dotted in self.packages:
+                if dotted in program.packages:
                     self.modules.setdefault((rel, local), set()).add(dotted)
 
     def modules_of(self, rel, name):
         """The modules of the project that `name` may be in module `rel`,
         also through the module that `rel` has it from."""
-        key = (rel, name)
-        if key not in self.modules_found:
-            self.modules_found[key] = self.follow_modules(rel, name, set())
-        return self.modules_found[key]
+        return all_reached((rel, name), self.next_modules, self.modules_found)
 
-    def follow_modules(self, rel, name, tried):
-        if (rel, name) in tried:
-            return set()
-        tried.add((rel, name))
-        found = set(self.modules.get((rel, name), ()))
-        source, other = self.scopes[rel].project.get(name, (None, None))
-        if other is not None:
-            found |= self.follow_modules(source, other, tried)
-        for source in self.stars.get(rel, ()):
-            found |= self.follow_modules(source, name, tried)
+    def next_modules(self, place):
+        rel, name = place
+        found = set(self.modules.get(place, ()))
         inner = f"{module_name_of(rel)}.{name}"
-        if rel.endswith("/__init__.py") and inner in self.packages and name not in self.program.top_names(rel):
+        if rel.endswith("/__init__.py") and inner in self.program.packages and name not in self.program.top_names(rel):
             found.add(inner)
-        return found
+        source, other = self.scopes[rel].project.get(name, (None, None))
+        return found, [(source, other)] * (other is not None) + [(star, name) for star in self.stars.get(rel, ())]
 
     def modules_at(self, rel, node):
         """The modules of the project that the expression `node` is
@@ -9463,7 +9724,7 @@ class Reach:
             for module in modules:
                 if module in by_module:
                     inner |= self.modules_of(by_module[module], part)
-                elif f"{module}.{part}" in self.packages:
+                elif f"{module}.{part}" in self.program.packages:
                     inner.add(f"{module}.{part}")
             modules = inner
         return set() if modules and self.program.bound_here_at(rel, node, node.id) else modules
@@ -9523,14 +9784,14 @@ class Reach:
                 self.reach_all()
             elif (rel, n.id) in self.functions or (rel, n.id) in self.classes or n.id in self.scopes[rel].project or rel in self.stars:
                 if not program.bound_here_at(rel, n, n.id):
-                    self.name(rel, n.id, set())
+                    self.name(rel, n.id)
         elif isinstance(n, ast.Attribute):
             self.module_value(rel, n)
             found = self.members(rel, n)
             if found:
                 self.through[id(n)] = found
                 for file, name in found:
-                    self.name(file, name, set())
+                    self.name(file, name)
             elif n.attr == "__dict__":
                 self.reach_all()
             else:
@@ -9593,20 +9854,22 @@ class Reach:
             for i in range(1, len(parts) + 1):
                 self.load(program.resolve_module(".".join(parts[:i]) or None, rel, level))
 
-    def name(self, rel, name, tried):
+    def name(self, rel, name):
         """Reaches what module `rel` means by `name`, also through its
-        imports."""
-        if (rel, name) in tried or name is None:
-            return
-        tried.add((rel, name))
-        for function in self.functions.get((rel, name), ()):
-            self.function(rel, function)
-        for each in self.classes.get((rel, name), ()):
-            self.reach_class(rel, each)
-        if name in self.scopes[rel].project:
-            self.name(*self.scopes[rel].project[name], tried)
-        for source in self.stars.get(rel, ()):
-            self.name(source, name, tried)
+        imports. Each name is followed once."""
+        todo = [(rel, name)]
+        while todo:
+            rel, name = todo.pop()
+            if (rel, name) in self.followed or name is None:
+                continue
+            self.followed.add((rel, name))
+            for function in self.functions.get((rel, name), ()):
+                self.function(rel, function)
+            for each in self.classes.get((rel, name), ()):
+                self.reach_class(rel, each)
+            todo.extend((source, name) for source in self.stars.get(rel, ()))
+            if name in self.scopes[rel].project:
+                todo.append(self.scopes[rel].project[name])
 
     def function(self, rel, node):
         if id(node) not in self.seen:
@@ -9649,7 +9912,7 @@ class Reach:
                         return True
                     continue
                 names = [(rel, b.id)] if isinstance(b, ast.Name) else self.members(rel, b)
-                own = [each for file, name in names for each in self.classes_named(file, name, set())]
+                own = [each for place in names for each in all_reached(place, self.next_classes, self.classes_found)]
                 if not own and found is None:
                     return True
                 todo.extend(each for each in own if id(each[1]) not in tried)
@@ -9657,17 +9920,12 @@ class Reach:
         self.inside |= tried
         return False
 
-    def classes_named(self, rel, name, tried):
-        """(file, class) for the classes module `rel` means by `name`."""
-        if (rel, name) in tried or name is None:
-            return []
-        tried.add((rel, name))
-        found = [(rel, each) for each in self.classes.get((rel, name), ())]
-        if name in self.scopes[rel].project:
-            found += self.classes_named(*self.scopes[rel].project[name], tried)
-        for source in self.stars.get(rel, ()):
-            found += self.classes_named(source, name, tried)
-        return found
+    def next_classes(self, place):
+        """(file, class) for the classes that a module means by a name."""
+        rel, name = place
+        source, other = self.scopes[rel].project.get(name, (None, None))
+        onward = [(source, other)] * (other is not None) + [(star, name) for star in self.stars.get(rel, ())]
+        return {(rel, each) for each in self.classes.get(place, ())}, onward
 
     def attribute(self, name):
         if name in self.attributes:
@@ -9716,7 +9974,7 @@ class OutsideUses:
         self.system = system
         self.found = set()
         self.imports = {}  # file -> what `imported` gives for it
-        self.names_given = {}  # (file, name) -> what `given` gives for it
+        self.names_given = {}  # (file, name, by a star) -> what `given` gives for it
         # Every folder and module name of the project: an import of one of
         # these that finds no file is no package.
         self.own = {part for rel in program.files for part in rel[: -len(".py")].split("/")}
@@ -9780,27 +10038,22 @@ class OutsideUses:
         """What `name` of module `rel` is that comes from no module of the
         project, also where another module of it imports that: `from util
         import random`, `from common import *`."""
-        key = (rel, name)
-        if key not in self.names_given:
-            self.names_given[key] = self.follow(rel, name, False, set())
-        return self.names_given[key]
+        return all_reached((rel, name, False), self.next_given, self.names_given)
 
-    def follow(self, rel, name, starred, tried):
-        if (rel, name) in tried or name is None:
-            return set()
-        tried.add((rel, name))
+    def next_given(self, place):
+        rel, name, starred = place
         if rel not in self.imports:
             self.imports[rel] = self.imported(rel)
         # `SystemCalls` reads the `os` a file imports itself and marks the
         # one it takes by name; what comes with a star is left to here.
         found = {what for what in self.imports[rel].get(name, ()) if starred or what.split(".")[0] not in SYSTEM_MODULES}
+        onward = []
         if name in self.scopes[rel].project:
-            found |= self.follow(*self.scopes[rel].project[name], starred, tried)
+            source, other = self.scopes[rel].project[name]
+            onward = [(source, other, starred)] * (other is not None)
         elif not found and not self.program.module_bindings(rel).get(name):
-            for source in self.reach.stars.get(rel, ()):
-                if self.program.gives_with_star(source, name):
-                    found |= self.follow(source, name, True, tried)
-        return found
+            onward = [(source, name, True) for source in self.reach.stars.get(rel, ()) if self.program.gives_with_star(source, name)]
+        return found, onward
 
     def imported(self, rel):
         """Name -> what it is, for the imports of no project module that
@@ -9979,7 +10232,9 @@ def main(argv):
         fail(f"not a folder: {root}")
     program = Program(root)
     extractor = Extractor(program)
-    scopes = {rel: extractor.bind_names(rel) for rel in program.files}
+    scopes = program.scopes = {rel: extractor.bind_names(rel) for rel in program.files}
+    for rel, scope in scopes.items():
+        extractor.bind_imports(rel, scope)
     rebinds = extractor.outside_rebinds()
     modules = [extractor.module(rel, scopes[rel]) for rel in program.files]
     extractor.mark_outside_rebinds(rebinds)

@@ -6157,10 +6157,26 @@ fn a_base_class_that_is_not_known_is_kept() {
             "import app.models\n\n\ndef made(n: int):\n    return object\n\n\nclass A(app.models.Base):\n    pass\n\n\nclass B(made(1)):\n    pass\n\n\nclass C(object):\n    pass\n",
         ),
     ]);
-    for (name, base) in [("A", "app.models.Base"), ("B", "made(1)")] {
+    for (name, base) in [
+        // Issue #315: a name of three parts is followed now.
+        (
+            "A",
+            Type::Named {
+                name: "Base".into(),
+                file: "app/models.py".into(),
+                args: vec![],
+            },
+        ),
+        (
+            "B",
+            Type::Other {
+                text: "made(1)".into(),
+            },
+        ),
+    ] {
         assert_eq!(
             class(&program, "main.py", name).extends,
-            Some(Type::Other { text: base.into() }),
+            Some(base),
             "{name}"
         );
     }
@@ -10339,7 +10355,8 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
                 "Standard operator.setitem main.py:21",
             ],
         ),
-        // Through a module of the project the rules do not see the change.
+        // Through a module of the project the rules see the change too (issue
+        // #315).
         (
             &[
                 (
@@ -10352,10 +10369,7 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
                 ),
             ],
             Some("main.py"),
-            &[
-                "Standard heapq.heappop main.py:6",
-                "Standard heapq.heappush main.py:5",
-            ],
+            &[],
         ),
         // What the runtime has of `os` and `time`, but came with a star: the file
         // has to import it itself. What the runtime lacks has its own reason.
@@ -11060,4 +11074,465 @@ fn a_name_that_is_perhaps_set_again_keeps_the_values_since_its_first_place() {
         marks,
         ["module value between a name set inside a statement and its use (price)"]
     );
+}
+
+/// `zoo/animal.py` of the tests of issue #315: a class, an error class, a
+/// list, and functions that raise, ask and change what they are given.
+const ANIMAL: &str = r#"class Animal:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.age = 0
+
+    def grow(self) -> None:
+        self.age += 1
+
+
+class ZooError(Exception):
+    pass
+
+
+LOG: list[str] = []
+
+
+def parse(text: str) -> int:
+    if not text:
+        raise ZooError("empty")
+    return int(text)
+
+
+def ask() -> str:
+    return input()
+
+
+def push(xs: list[str]) -> None:
+    xs.append("a")
+"#;
+
+/// A program that uses all of [`ANIMAL`], with `@name#` for each name.
+const ZOO_USES: &str = r#"
+
+class Dog(@Animal#):
+    def birthday(self) -> None:
+        self.grow()
+
+
+class Missing(@ZooError#):
+    pass
+
+
+b = @ask#()
+
+
+def total(text: str) -> int:
+    return @parse#(text) + 1
+
+
+def safe(text: str) -> int:
+    try:
+        return @parse#(text)
+    except @ZooError#:
+        return 0
+
+
+def note(who: @Animal#) -> None:
+    who.grow()
+    @LOG#.append(who.name)
+
+
+def fill(names: list[str]) -> None:
+    @push#(names)
+
+
+def made(name: str) -> int:
+    who = @Animal#(name)
+    who.grow()
+    return who.age
+
+
+print(b, b, total("3"), @LOG#)
+"#;
+
+/// What the frontend says about the names of `main.py`, a line each.
+fn facts_of_main(program: &Program) -> Vec<String> {
+    let named = |ty: &Type| match ty {
+        Type::Named { name, file, .. } => format!("{name} of {file}"),
+        other => format!("{other:?}"),
+    };
+    let signature = |f: &Function| {
+        let params: Vec<String> = (f.params.iter())
+            .map(|p| format!("{}{}", if p.mutated { "mut " } else { "" }, p.name))
+            .collect();
+        format!("{}({}) raises {:?}", f.name, params.join(", "), f.raises)
+    };
+    let mut lines = Vec::new();
+    for item in &program.module("main.py").unwrap().items {
+        match item {
+            Item::Class(c) => {
+                let base = c.extends.as_ref().map(named).unwrap_or_default();
+                lines.push(format!("{}: {base} {:?}", c.name, c.error_chain));
+                for m in &c.methods {
+                    let this = if m.mutates_this { "&mut self" } else { "&self" };
+                    lines.push(format!("{this} {}", signature(&m.function)));
+                }
+            }
+            Item::Function(f) => lines.push(signature(f)),
+            Item::Const(c) => lines.push(format!("{} {:?} in order: {}", c.name, c.ty, c.in_order)),
+            other => panic!("{other:?}"),
+        }
+    }
+    lines
+}
+
+/// Issue #315: a name that `pkg/__init__.py` takes from another file and
+/// hands on was looked for in `pkg/__init__.py` only. Nothing said so: the
+/// class had no base of the program, the caller of a function that raises
+/// had no `Result`, a value that asks was asked for at every read. However
+/// the name comes, it is the one where it is defined.
+#[test]
+fn a_name_handed_on_by_another_module_is_the_defined_one() {
+    let by_name = "from .animal import Animal, ZooError, LOG, parse, ask, push\n";
+    let taken = "from zoo import Animal, ZooError, LOG, parse, ask, push\n";
+    let renamed = "from .animal import Animal as Animal2, ZooError as ZooError2, LOG as LOG2\nfrom .animal import parse as parse2, ask as ask2, push as push2\n";
+    let expected = [
+        "Dog: Animal of zoo/animal.py []",
+        "&mut self birthday() raises []",
+        "Missing: ZooError of zoo/animal.py [\"Missing\", \"ZooError\", \"Exception\"]",
+        "b String in order: true",
+        "total(text) raises [\"ValueError\", \"ZooError\"]",
+        "safe(text) raises [\"ValueError\"]",
+        "note(mut who) raises []",
+        "fill(mut names) raises []",
+        "made(name) raises []",
+    ];
+    for (init, import, before, after) in [
+        (
+            "",
+            "from zoo.animal import Animal, ZooError, LOG, parse, ask, push\n",
+            "",
+            "",
+        ),
+        (by_name, taken, "", ""),
+        ("from .animal import *\n", taken, "", ""),
+        (by_name, "from zoo import *\n", "", ""),
+        ("from .animal import *\n", "from zoo import *\n", "", ""),
+        (by_name, "import zoo\n", "zoo.", ""),
+        ("", "import zoo.animal\n", "zoo.animal.", ""),
+        ("", "import zoo.animal as pets\n", "pets.", ""),
+        (
+            "from . import animal\n",
+            "from zoo import animal\n",
+            "animal.",
+            "",
+        ),
+        (
+            "from . import animal\n",
+            "import zoo as park\n",
+            "park.animal.",
+            "",
+        ),
+        (
+            renamed,
+            "from zoo import Animal2, ZooError2, LOG2, parse2, ask2, push2\n",
+            "",
+            "2",
+        ),
+    ] {
+        let uses = ZOO_USES.replace('@', before).replace('#', after);
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/animal.py", ANIMAL),
+            ("main.py", &format!("{import}{uses}")),
+        ]);
+        assert_eq!(facts_of_main(&program), expected, "{init}{import}");
+        // `note` changes the list, so it is no constant.
+        match program.item("zoo/animal.py", "LOG") {
+            Some(Item::Const(log)) => assert!(log.mutated, "{init}{import}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// What the modules of a program import from each other: the file, and
+/// each name with the one it has there.
+fn project_imports(program: &Program, file: &str) -> Vec<String> {
+    let imports = &program.module(file).unwrap().imports;
+    let line = |i: &rustport::ir::Import| {
+        let names = i.names.iter().map(|n| format!(" {}={}", n.name, n.alias));
+        Some(format!(
+            "{}:{}",
+            i.file.as_ref()?,
+            names.collect::<String>()
+        ))
+    };
+    imports.iter().filter_map(line).collect()
+}
+
+/// Issue #315: the skeleton writes a `use` per name and module, so a name
+/// that comes through others is listed under the file that defines it, and
+/// one that two imports bind only once: Rust refuses the second.
+#[test]
+fn imports_name_the_file_that_defines_and_each_name_once() {
+    let zoo = |init: &str, main: &str| {
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/one.py", "from .animal import *\n"),
+            ("zoo/animal.py", ANIMAL),
+            ("main.py", main),
+        ]);
+        assert!(
+            (program.unsupported.iter()).all(|u| u.construct == "star import"),
+            "{:?}",
+            program.unsupported
+        );
+        project_imports(&program, "main.py")
+    };
+    // Two steps, the second a star.
+    assert_eq!(
+        zoo(
+            "from .one import parse as read\n",
+            "from zoo import read\n\nprint(read(\"1\"))\n"
+        ),
+        ["zoo/__init__.py:", "zoo/animal.py: parse=read"]
+    );
+    // The same name from the package and from its file.
+    assert_eq!(
+        zoo(
+            "from .animal import ask, parse\n",
+            "from zoo import ask, parse\nfrom zoo.animal import parse, parse as read\n\nprint(parse(ask()), read(\"1\"))\n"
+        ),
+        [
+            "zoo/__init__.py:",
+            "zoo/animal.py: ask=ask",
+            "zoo/animal.py: parse=parse parse=read"
+        ]
+    );
+    // Of a star, what the file uses.
+    assert_eq!(
+        zoo(
+            "from .one import *\n",
+            "from zoo import *\n\nprint(parse(ask()))\n"
+        ),
+        ["zoo/__init__.py:", "zoo/animal.py: ask=ask parse=parse"]
+    );
+    // A name the package defines itself stays its own.
+    assert_eq!(
+        zoo(
+            "from .animal import ask\n\n\ndef parse(text: str) -> int:\n    return 1\n",
+            "from zoo import ask, parse\n\nprint(parse(ask()))\n"
+        ),
+        ["zoo/__init__.py: parse=parse", "zoo/animal.py: ask=ask"]
+    );
+}
+
+/// Issue #315: two modules that take a name from each other define it
+/// nowhere. The frontend ends, and the name that is defined is found.
+#[test]
+fn names_handed_on_in_a_circle_end() {
+    let program = program_of(&[
+        ("a.py", "from b import x\nfrom b import y\n"),
+        (
+            "b.py",
+            "from a import x\nfrom a import *\n\n\ndef y() -> str:\n    return input()\n",
+        ),
+        ("main.py", "from a import x, y\n\nv = y()\nprint(v, v, x)\n"),
+    ]);
+    assert_eq!(facts_of_main(&program), ["v String in order: true"]);
+}
+
+/// Issue #315: a class attribute that is changed through a name another
+/// module hands on is state, as with the class's own name.
+#[test]
+fn class_state_is_found_through_a_name_handed_on() {
+    let dog = "class Dog:\n    made = 0\n";
+    for (init, import, class_name) in [
+        ("", "from zoo.dog import Dog\n", "Dog"),
+        ("from .dog import Dog\n", "from zoo import Dog\n", "Dog"),
+        ("from .dog import *\n", "from zoo import *\n", "Dog"),
+        (
+            "from .dog import Dog as Hound\n",
+            "from zoo import Hound\n",
+            "Hound",
+        ),
+    ] {
+        let main = format!(
+            "{import}\n\ndef go() -> int:\n    {class_name}.made += 1\n    return {class_name}.made\n\n\nprint(go(), go())\n"
+        );
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/dog.py", dog),
+            ("main.py", &main),
+        ]);
+        let made = &class(&program, "zoo/dog.py", "Dog").fields[0];
+        assert_eq!(
+            (made.name.as_str(), made.is_static, made.mutated),
+            ("made", true, true),
+            "{init}{import}"
+        );
+        assert!(
+            (program.unsupported.iter()).all(|u| u.construct == "star import"),
+            "{:?}",
+            program.unsupported
+        );
+    }
+}
+
+/// Issue #205: a type variable that comes through another module was a name
+/// without a meaning, so the class had no type parameter.
+#[test]
+fn a_type_variable_handed_on_is_a_type_parameter() {
+    let program = program_of(&[
+        ("pkg/__init__.py", "from .kinds import T\n"),
+        (
+            "pkg/kinds.py",
+            "from typing import TypeVar\n\nT = TypeVar(\"T\")\n",
+        ),
+        (
+            "main.py",
+            "from typing import Generic\n\nfrom pkg import T\n\n\nclass Stack(Generic[T]):\n    def __init__(self, first: T) -> None:\n        self.first = first\n\n    def top(self) -> T:\n        return self.first\n\n\nprint(Stack(1).top())\n",
+        ),
+    ]);
+    let stack = class(&program, "main.py", "Stack");
+    let t = Type::TypeParam { name: "T".into() };
+    assert_eq!(stack.type_params, ["T"]);
+    assert_eq!(
+        (&stack.fields[0].ty, &method(stack, "top").returns),
+        (&t, &t)
+    );
+}
+
+/// Issue #315: a base class whose name is a value of another file was
+/// written as a class of that file, which declares none. It is a base the
+/// rules do not know, as `class B(made(1))` is.
+#[test]
+fn a_base_class_that_is_a_value_is_not_a_declared_one() {
+    let base = "def made():\n    class A:\n        pass\n    return A\n\n\nBase = made()\n";
+    let program = program_of(&[
+        ("base.py", base),
+        (
+            "main.py",
+            "from base import Base\n\n\nclass Dog(Base):\n    pass\n",
+        ),
+    ]);
+    assert_eq!(
+        class(&program, "main.py", "Dog").extends,
+        Some(Type::Other {
+            text: "Base".into()
+        })
+    );
+}
+
+/// Issue #315: a module value whose first value asks is asked for once, at
+/// its place. The question was not found in a method of the base class, in
+/// what `cls()` and `type(self)()` make, and in the method a derived class
+/// has in place of the base's. A number a class gives out was.
+#[test]
+fn a_value_that_asks_through_a_class_keeps_its_place() {
+    let asks = "class Base:\n    def ask(self) -> str:\n        return input()\n\n    def still(self) -> str:\n        return \"\"\n\n\n";
+    let kit = "class Kit:\n    def __init__(self) -> None:\n        self.n = input()\n\n    @classmethod\n    def make(cls) -> \"Kit\":\n        return cls()\n\n    def again(self) -> \"Kit\":\n        return type(self)()\n\n    def twin(self) -> \"Kit\":\n        return self.__class__()\n\n    def me(self) -> \"Kit\":\n        return self\n\n\n";
+    let ids = "import itertools\n\n\nclass Dog:\n    ids = itertools.count(1)\n\n    def __init__(self) -> None:\n        self.n = next(self.ids)\n\n\nclass Pup(Dog):\n    pass\n\n\n";
+    let over = "class Base:\n    def __init__(self) -> None:\n        self.n = self.first()\n\n    def first(self) -> str:\n        return \"\"\n\n\nclass Card(Base):\n    def first(self) -> str:\n        return input()\n\n\n";
+    for (text, expected) in [
+        (
+            format!(
+                "{asks}class Card(Base):\n    def __init__(self) -> None:\n        self.n = self.ask()\n\n\nclass Plain(Base):\n    def __init__(self) -> None:\n        self.n = self.still()\n\n\nA = Card()\nB = Plain()\nprint(A.n, A.n, B.n)\n"
+            ),
+            vec![("A", true), ("B", false)],
+        ),
+        (
+            format!(
+                "{kit}A = Kit.make()\nB = A.again()\nC = A.twin()\nprint(A.n, A.n, B.n, C.n)\n"
+            ),
+            vec![("A", true), ("B", true), ("C", true)],
+        ),
+        (
+            format!("{ids}A = Dog()\nB = Pup()\nprint(B.n, A.n, A.n)\n"),
+            vec![("A", true), ("B", true)],
+        ),
+        (
+            format!("{over}A = Card()\nprint(A.n, A.n)\n"),
+            vec![("A", true)],
+        ),
+    ] {
+        let program = program_of(&[("main.py", &text)]);
+        let found: Vec<(&str, bool)> = (constants(&program).iter())
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, expected, "{text}");
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    }
+}
+
+/// Issue #315: the names of a module are followed once each. A chain of
+/// modules each of which hands on the name of the next, and a program whose
+/// names go around in a circle, cost their number; a chain of 1,000 ended
+/// the frontend before (Python's recursion limit).
+#[test]
+fn long_chains_of_handed_on_names_read_in_time() {
+    let chain = |n: usize| -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = (0..n)
+            .map(|i| (format!("m{i}.py"), format!("from m{} import ask\n", i + 1)))
+            .collect();
+        files.push((
+            format!("m{n}.py"),
+            "def ask() -> str:\n    return input()\n".into(),
+        ));
+        files.push((
+            "main.py".into(),
+            "from m0 import ask\n\nv = ask()\nprint(v, v)\n".into(),
+        ));
+        files
+    };
+    let circle = |n: usize| -> Vec<(String, String)> {
+        let side = |other: &str, at: usize| -> String {
+            (0..n)
+                .map(|i| format!("from {other} import n{} as n{i}\n", (i + at) % n))
+                .collect()
+        };
+        vec![
+            ("a.py".into(), side("b", 0)),
+            ("b.py".into(), side("a", 1)),
+            (
+                "main.py".into(),
+                "from a import n0\n\nv = input()\nprint(v, v, n0)\n".into(),
+            ),
+        ]
+    };
+    type Files<'a> = &'a dyn Fn(usize) -> Vec<(String, String)>;
+    for (what, n, files) in [
+        ("chain", 600usize, &chain as Files),
+        ("circle", 1000, &circle),
+    ] {
+        let mut took = Vec::new();
+        for n in [n, 4 * n] {
+            let files = files(n);
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(f, t)| (f.as_str(), t.as_str()))
+                .collect();
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                fs::write(dir.path().join(name), text).unwrap();
+            }
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = std::time::Instant::now();
+                let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+                fastest = fastest.min(started.elapsed().as_secs_f64());
+                assert_eq!(
+                    facts_of_main(&program),
+                    ["v String in order: true"],
+                    "{what} {n}"
+                );
+            }
+            took.push(fastest);
+        }
+        // Four times the names: twice as long as their number would take, and
+        // a second for the start of the frontend.
+        assert!(
+            took[1] < 8.0 * took[0] + 1.0,
+            "{what}: {:.2}s, then {:.2}s",
+            took[0],
+            took[1]
+        );
+    }
 }
