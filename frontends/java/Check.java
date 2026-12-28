@@ -544,8 +544,12 @@ final class Check extends TreePathScanner<Void, Void> {
         raw(tree, target);
         if (target.getKind() == TypeKind.INTERSECTION) {
             outside(tree, "cast to several types");
-        } else if (!target.getKind().isPrimitive() && value != null && !isChecked(tree, value, target)) {
-            outside(tree, "cast that Java does not check (" + target + ")");
+        } else if (!target.getKind().isPrimitive() && value != null) {
+            // The type of the cast itself has a captured type where a ? is written.
+            TypeMirror written = type(tree.getType());
+            if (!isChecked(tree, value, written)) {
+                outside(tree, "cast that Java does not check (" + written + ")");
+            }
         }
         return super.visitTypeCast(tree, null);
     }
@@ -574,7 +578,7 @@ final class Check extends TreePathScanner<Void, Void> {
         return switch (type.getKind()) {
             case TYPEVAR -> false;
             case ARRAY -> isReifiable(((ArrayType) type).getComponentType());
-            case DECLARED -> ((DeclaredType) type).getTypeArguments().stream().allMatch(a -> a instanceof WildcardType w
+            case DECLARED -> Shapes.arguments((DeclaredType) type).stream().allMatch(a -> a instanceof WildcardType w
                     && w.getExtendsBound() == null && w.getSuperBound() == null);
             default -> true;
         };

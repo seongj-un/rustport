@@ -1984,6 +1984,66 @@ public class Main {
     assert_eq!(header(&kept), "(Main.Opt<String?>) -> String?");
 }
 
+/// `(Box<?>) o` asks for nothing the JVM does not look at; javac warns of the
+/// others.
+#[test]
+fn a_cast_to_a_type_with_only_wildcards_is_checked() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+public class Main {
+    static class Box<T> {
+        T v;
+        class In { }
+        @Override public boolean equals(Object o) {
+            if (!(o instanceof Box)) { return false; }
+            Box<?> other = (Box<?>) o;
+            return v == null ? other.v == null : v.equals(other.v);
+        }
+        @Override public int hashCode() { return 1; }
+    }
+    static int sure(Object o, List<String> l) {
+        Map<?, ?>[] all = (Map<?, ?>[]) o;
+        ArrayList<String> same = (ArrayList<String>) l;
+        Box<?>.In in = (Box<?>.In) o;
+        return ((List<?>) (o)).size() + all.length + same.size() + (in == null ? 1 : 0);
+    }
+    static void not(Object o) {
+        Box<String> a = (Box<String>) o;
+        Box<? extends Number> b = (Box<? extends Number>) o;
+        Map<String, ?> c = (Map<String, ?>) o;
+        Box<String>.In d = (Box<String>.In) o;
+    }
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    assert_eq!(
+        unsupported(&program),
+        [
+            (
+                23,
+                "cast that Java does not check (Main.Box<java.lang.String>)"
+            ),
+            (
+                24,
+                "cast that Java does not check (Main.Box<? extends java.lang.Number>)"
+            ),
+            (
+                25,
+                "cast that Java does not check (java.util.Map<java.lang.String,?>)"
+            ),
+            (
+                26,
+                "cast that Java does not check (Main.Box<java.lang.String>.In)"
+            ),
+        ]
+    );
+}
+
 #[test]
 fn a_static_field_read_before_its_step_is_not_set_yet() {
     let program = read_files(&[(
