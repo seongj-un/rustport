@@ -1806,6 +1806,7 @@ impl Gen<'_> {
                 machine_translation: None,
                 file_modes: c.file_modes.clone(),
                 returns_fresh: false,
+                returns_kept: false,
                 may_be_nil: false,
                 reentrant: false,
             };

@@ -1698,6 +1698,7 @@ impl Builder<'_> {
                     machine_translation: None,
                     file_modes: Vec::new(),
                     returns_fresh: false,
+                    returns_kept: false,
                     may_be_nil: false,
                     reentrant: false,
                 }))

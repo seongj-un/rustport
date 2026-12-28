@@ -4705,6 +4705,9 @@ function orderFields() {
   if (seen.length === 0) return;
   const inOrder = createdOrder(ts, checker, sourceFiles(), isProjectFile, isRead);
   const place = (node) => `${relOf(node.getSourceFile())}:${spanOf(node).line}`;
+  // They were found in an order that follows what the checker was asked before.
+  const fileOf = (node) => files.indexOf(relOf(node.getSourceFile()));
+  const inSource = (nodes) => [...nodes].sort((a, b) => fileOf(a) - fileOf(b) || a.pos - b.pos);
   const said = new Map();
   for (const { type, fields } of seen) {
     const names = fields.map((f) => f.name);
@@ -4714,7 +4717,7 @@ function orderFields() {
     const tagLater = tag !== undefined && (keys ?? names)[0] !== tag;
     if (!places && !tagLater) continue;
     said.set(node, places
-      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(places.map(place))].join(", ")}) 선언 순서로 둡니다`
+      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(inSource(places).map(place))].join(", ")}) 선언 순서로 둡니다`
       : `유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다(${tag}, ${place(made)})`);
   }
   for (const [node, why] of said) {
