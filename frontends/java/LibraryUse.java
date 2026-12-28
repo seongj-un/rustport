@@ -431,7 +431,7 @@ final class LibraryUse {
         for (int i = 0; i < args.length; i++) {
             args[i] = args[i].at(graph.without(args[i].node(), Graph.NULL));
         }
-        return new Shapes.Env(env.params(), args, env.next());
+        return new Shapes.Env(env.params(), args, env.own(), env.next());
     }
 
     private Shapes.Shape toArray(ExecutableElement called, Shapes.Shape receiver, List<Shapes.Shape> args,

@@ -1,7 +1,10 @@
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.TypeElement;
@@ -23,6 +26,12 @@ final class Shapes {
     private static final Shape[] NO_ARGS = {};
     /** Deeper than any written type: ends types that name themselves. */
     private static final int MAX_DEPTH = 12;
+    /**
+     * What a place declared as {@code T} tells each use: not the text and the
+     * order, which it has from every type that stands for {@code T} anywhere;
+     * the argument of the use has its own.
+     */
+    private static final int OF_ALL_USES = Graph.ALL & ~Graph.SHOWN;
 
     /** A type, the node of its value, and the shapes of its arguments (an array: its element). */
     record Shape(TypeMirror type, int node, Shape[] args, boolean generic) {
@@ -40,8 +49,12 @@ final class Shapes {
         }
     }
 
-    /** What type parameters stand for in one use of a generic declaration. */
-    record Env(List<? extends TypeParameterElement> params, Shape[] args, Env next) {
+    /**
+     * What type parameters stand for in one use of a generic declaration. The
+     * first {@code own} are its own, the others those of the classes around
+     * it, which the IR does not name where it names the inner class.
+     */
+    record Env(List<? extends TypeParameterElement> params, Shape[] args, int own, Env next) {
         static Shape get(Env env, Element param) {
             for (Env at = env; at != null; at = at.next) {
                 int i = at.params.indexOf(param);
@@ -51,6 +64,16 @@ final class Shapes {
             }
             return null;
         }
+
+        static boolean isAround(Env env, Element param) {
+            for (Env at = env; at != null; at = at.next) {
+                int i = at.params.indexOf(param);
+                if (i >= 0 && i < at.args.length) {
+                    return i >= at.own;
+                }
+            }
+            return false;
+        }
     }
 
     final Graph graph;
@@ -58,6 +81,11 @@ final class Shapes {
     /** Everything a type parameter stands for anywhere in the program. */
     private final Map<Element, Integer> instances = new HashMap<>();
     private final Map<Element, List<Shape>> bounds = new HashMap<>();
+    /** The nulls of an object that goes on as itself: its class has them wherever it names the parameter. */
+    private final Map<Element, Integer> nulls = new HashMap<>();
+    private final Map<TypeElement, List<? extends TypeParameterElement>> parameters = new HashMap<>();
+    /** The arguments of {@code this} in its class, where a type parameter means itself. */
+    private final Set<Shape[]> selves = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<TypeElement, List<Shape>> supertypes = new HashMap<>();
     private final Map<TypeElement, Map<TypeElement, List<? extends TypeMirror>>> libraryArguments = new HashMap<>();
     /** Whether a type parameter means itself where the scan is. */
@@ -121,18 +149,20 @@ final class Shapes {
             }
             case TYPEVAR -> {
                 graph.edge(instance(((TypeVariable) core).asElement()), node, Graph.SHOWN);
+                graph.edge(nulls(((TypeVariable) core).asElement()), node, Graph.NULL);
                 return new Shape(type, node, NO_ARGS, true);
             }
             case DECLARED -> {
-                List<? extends TypeMirror> written = ((DeclaredType) core).getTypeArguments();
+                List<? extends TypeMirror> written = arguments((DeclaredType) core);
                 Shape[] args = new Shape[written.size()];
                 boolean generic = false;
                 for (int i = 0; i < args.length; i++) {
                     args[i] = fresh(written.get(i), depth + 1);
                     generic |= args[i].generic();
                 }
-                stands(Project.element(core).getTypeParameters(), args);
-                return new Shape(type, node, args, generic);
+                Shape made = new Shape(type, node, args, generic);
+                stands(env(Project.element(core), made));
+                return made;
             }
             default -> {
                 return new Shape(type, node, NO_ARGS, false);
@@ -145,23 +175,90 @@ final class Shapes {
         return instances.computeIfAbsent(param, p -> graph.node());
     }
 
+    private int nulls(Element param) {
+        return nulls.computeIfAbsent(param, p -> graph.node());
+    }
+
+    /** The arguments of a type, and after them those of the classes around it: {@code Chain<String>.Node} has one. */
+    static List<? extends TypeMirror> arguments(DeclaredType type) {
+        List<? extends TypeMirror> own = type.getTypeArguments();
+        if (type.getEnclosingType().getKind() != TypeKind.DECLARED) {
+            return own;
+        }
+        List<TypeMirror> all = new ArrayList<>(own);
+        all.addAll(arguments((DeclaredType) type.getEnclosingType()));
+        return all;
+    }
+
+    /** The type parameters of a type, in the order of {@link #arguments}. */
+    List<? extends TypeParameterElement> parameters(TypeElement type) {
+        List<? extends TypeParameterElement> known = parameters.get(type);
+        if (known == null) {
+            known = type.getTypeParameters();
+            if (((DeclaredType) type.asType()).getEnclosingType() instanceof DeclaredType around) {
+                List<TypeParameterElement> all = new ArrayList<>(known);
+                all.addAll(parameters((TypeElement) around.asElement()));
+                known = all;
+            }
+            parameters.put(type, known);
+        }
+        return known;
+    }
+
+    /** {@code shape} is {@code this} in the code of its class. */
+    Shape itself(Shape shape) {
+        if (shape.args().length > 0) {
+            selves.add(shape.args());
+            for (Shape arg : shape.args()) {
+                graph.edge(arg.node(), nulls(((TypeVariable) core(arg.type())).asElement()), Graph.NULL);
+            }
+        }
+        return shape;
+    }
+
     /** Notes what the parameters stand for in one use. */
-    void stands(List<? extends TypeParameterElement> params, Shape[] args) {
-        for (int i = 0; i < Math.min(params.size(), args.length); i++) {
-            int all = instance(params.get(i));
-            graph.edge(args[i].node(), all);
-            TypeMirror core = core(args[i].type());
+    void stands(Env env) {
+        if (env == null) {
+            return;
+        }
+        for (int i = 0; i < Math.min(env.params().size(), env.args().length); i++) {
+            Shape arg = env.args()[i];
+            int all = instance(env.params().get(i));
+            graph.edge(arg.node(), all);
+            TypeMirror core = core(arg.type());
             if (core.getKind() == TypeKind.TYPEVAR) {
                 graph.edge(instance(((TypeVariable) core).asElement()), all);
             }
-            show(args[i], all);
+            show(arg, all);
+            List<Shape> above = boundsOf(env.params().get(i));
+            for (int j = 0; j < above.size(); j++) {
+                fits(arg, above.get(j), env);
+            }
+        }
+    }
+
+    /** What is known of the arguments of a bound and of the type that stands for the parameter goes both ways. */
+    private void fits(Shape arg, Shape bound, Env env) {
+        Shape above = bound.args().length == 0 || element(bound) == null ? null : asSuper(arg, element(bound));
+        if (above == null) {
+            return;
+        }
+        boolean compares = element(bound).getQualifiedName().contentEquals("java.lang.Comparable");
+        for (int i = 0; i < Math.min(above.args().length, bound.args().length); i++) {
+            Shape wanted = inside(bound.args()[i], env);
+            if (compares || wanted.type() instanceof WildcardType wildcard && wildcard.getSuperBound() != null) {
+                // Its values only go in.
+                flow(wanted, above.args()[i]);
+            } else {
+                unify(wanted, above.args()[i]);
+            }
         }
     }
 
     /** The shape with the type an expression has; a type it does not fit may be anything. */
     Shape retype(Shape shape, TypeMirror type) {
         TypeMirror core = core(type);
-        int args = core.getKind() == TypeKind.ARRAY ? 1 : core.getKind() == TypeKind.DECLARED ? ((DeclaredType) core).getTypeArguments().size() : 0;
+        int args = core.getKind() == TypeKind.ARRAY ? 1 : core.getKind() == TypeKind.DECLARED ? arguments((DeclaredType) core).size() : 0;
         if (args == shape.args().length) {
             return shape.as(type);
         }
@@ -287,7 +384,8 @@ final class Shapes {
         return null;
     }
 
-    private List<Shape> boundsOf(Element param) {
+    /** The bounds of a type parameter, one shape for the whole program. */
+    List<Shape> boundsOf(Element param) {
         List<Shape> known = bounds.get(param);
         if (known == null) {
             known = new ArrayList<>();
@@ -312,6 +410,17 @@ final class Shapes {
         return known;
     }
 
+    /** The one of them that {@code named} is, as it is written. */
+    Shape supertype(TypeElement type, TypeMirror named) {
+        TypeElement wanted = Project.element(named);
+        for (Shape above : supertypes(type)) {
+            if (element(above) == wanted) {
+                return above.at(Graph.NONE);
+            }
+        }
+        throw new IllegalStateException("no supertype " + named + " of " + type);
+    }
+
     /** The arguments of every supertype of a JDK type, in its own type parameters. */
     private Map<TypeElement, List<? extends TypeMirror>> argumentsAbove(TypeElement type) {
         Map<TypeElement, List<? extends TypeMirror>> known = libraryArguments.get(type);
@@ -322,7 +431,7 @@ final class Shapes {
             for (int i = 0; i < queue.size(); i++) {
                 for (TypeMirror above : project.types.directSupertypes(queue.get(i))) {
                     TypeElement element = Project.element(above);
-                    if (element != null && known.putIfAbsent(element, ((DeclaredType) above).getTypeArguments()) == null) {
+                    if (element != null && known.putIfAbsent(element, arguments((DeclaredType) above)) == null) {
                         queue.add(above);
                     }
                 }
@@ -331,10 +440,11 @@ final class Shapes {
         return known;
     }
 
-    /** What the type parameters of {@code type} stand for in {@code shape}, which is one of it. */
+    /** What the type parameters of {@code type} stand for in {@code shape}, which is one of it; null in {@code this}: themselves. */
     Env env(TypeElement type, Shape shape) {
-        List<? extends TypeParameterElement> params = type.getTypeParameters();
-        return params.isEmpty() || shape.args().length == 0 ? null : new Env(params, shape.args(), null);
+        List<? extends TypeParameterElement> params = parameters(type);
+        return params.isEmpty() || shape.args().length == 0 || selves.contains(shape.args()) ? null
+                : new Env(params, shape.args(), type.getTypeParameters().size(), null);
     }
 
     /** The type of a JDK declaration in one use of it. */
@@ -352,7 +462,7 @@ final class Shapes {
                 return new Shape(type, graph.node(), new Shape[] {substitute(((ArrayType) core).getComponentType(), env)}, false);
             }
             case DECLARED -> {
-                Shape[] args = ((DeclaredType) core).getTypeArguments().stream().map(a -> substitute(a, env)).toArray(Shape[]::new);
+                Shape[] args = arguments((DeclaredType) core).stream().map(a -> substitute(a, env)).toArray(Shape[]::new);
                 return new Shape(type, graph.node(), args, false);
             }
             default -> {
@@ -368,7 +478,7 @@ final class Shapes {
             return declared.generic() ? inside(declared, env) : declared;
         }
         int node = graph.node();
-        graph.edge(declared.node(), node);
+        graph.edge(declared.node(), node, OF_ALL_USES);
         graph.edge(stood.node(), node);
         return stood.at(node);
     }
@@ -376,7 +486,12 @@ final class Shapes {
     /** Where a value given to a project declaration of this shape goes in one use of it. */
     Shape write(Shape declared, Env env) {
         Shape stood = standsFor(declared, env);
-        return stood != null ? stood : declared.generic() ? inside(declared, env) : declared;
+        if (stood == null) {
+            return declared.generic() ? inside(declared, env) : declared;
+        }
+        Element param = ((TypeVariable) core(declared.type())).asElement();
+        // Where no argument in the IR can say that there is a null, the declaration does.
+        return Env.get(env, param) == null || Env.isAround(env, param) ? stood.at(declared.node()) : stood;
     }
 
     /** The shape as an argument of another one: reading and writing go both ways. */
@@ -386,7 +501,11 @@ final class Shapes {
         }
         Shape stood = standsFor(declared, env);
         if (stood != null) {
-            graph.edge(declared.node(), stood.node());
+            graph.edge(declared.node(), stood.node(), OF_ALL_USES);
+            Element param = ((TypeVariable) core(declared.type())).asElement();
+            if (Env.isAround(env, param) && core(stood.type()) instanceof TypeVariable same && same.asElement() == param) {
+                graph.edge(stood.node(), declared.node());
+            }
             return stood;
         }
         Shape[] args = declared.args().clone();

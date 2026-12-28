@@ -325,30 +325,32 @@ final class Filling extends TreeScanner<Void, Void> {
     public Void visitNewClass(NewClassTree tree, Void unused) {
         scan(tree.getEnclosingExpression(), null);
         scan(tree.getArguments(), null);
-        makes(project.element(type.unit, tree));
+        if (isInside(project.element(type.unit, tree))) {
+            gives();
+        }
         return null;
     }
 
     @Override
     public Void visitMemberReference(MemberReferenceTree tree, Void unused) {
         scan(tree.getQualifierExpression(), null);
-        if (tree.getMode() == MemberReferenceTree.ReferenceMode.NEW) {
-            makes(project.element(type.unit, tree));
+        if (tree.getMode() == MemberReferenceTree.ReferenceMode.NEW && isInside(project.element(type.unit, tree))) {
+            gives();
         }
         return null;
     }
 
-    /** An object of a class inside this one gets this object. */
-    private void makes(Element constructor) {
+    /** Whether what the constructor makes gets this object: its class is inside this one, or inside a class above it. */
+    private boolean isInside(Element constructor) {
         Project.TypeInfo made = constructor == null ? null : project.type(Project.owner(constructor));
         if (made != null && !made.element.getModifiers().contains(Modifier.STATIC) && !made.isRecord() && !made.isInterface()) {
             for (Project.TypeInfo around = made.outer; around != null; around = around.outer) {
-                if (around == type) {
-                    gives();
-                    return;
+                if (project.isSubtype(type.element, around.element)) {
+                    return true;
                 }
             }
         }
+        return false;
     }
 
     /** Its code runs when it is called; that it names the object is what counts. */
@@ -365,6 +367,22 @@ final class Filling extends TreeScanner<Void, Void> {
                 Element element = project.element(type.unit, name);
                 return Construction.isSelf(name) || element != null && !element.getModifiers().contains(Modifier.STATIC)
                         && (element.getKind().isField() || element instanceof ExecutableElement);
+            }
+
+            @Override
+            public Boolean visitMemberSelect(MemberSelectTree select, Void unused) {
+                return isNamedSelf(select) || reduce(super.visitMemberSelect(select, null), false);
+            }
+
+            @Override
+            public Boolean visitNewClass(NewClassTree made, Void unused) {
+                return isInside(project.element(type.unit, made)) || reduce(super.visitNewClass(made, null), false);
+            }
+
+            @Override
+            public Boolean visitMemberReference(MemberReferenceTree named, Void unused) {
+                return named.getMode() == MemberReferenceTree.ReferenceMode.NEW && isInside(project.element(type.unit, named))
+                        || reduce(super.visitMemberReference(named, null), false);
             }
         }.scan(tree.getBody(), null));
         if (names) {
