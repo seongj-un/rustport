@@ -1463,6 +1463,8 @@ type desk struct {
 	num *int
 	seat *seat
 	buf []byte
+	refs []ref[App]
+	more refs[App]
 }
 
 type holder struct {
@@ -1504,6 +1506,12 @@ type box[T any] struct {
 }
 
 func (b *box[T]) Take(a *App) { b.app = a }
+
+type ref[T any] struct{ p *T }
+
+type refs[T any] struct{ list []ref[T] }
+
+func (d *desk) refer(r ref[App]) { d.refs = append(d.refs, r) }
 
 func keep(a *App, d *desk) { d.app = a }
 
@@ -1813,6 +1821,14 @@ func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); f
         ("kept", "keep(second(two(a)), d)"),
         ("kept", "var t taker = plain{}; t.Take(a)"),
         ("kept", "a.enroll(d)"),
+        // A pointer to the type parameter is one to the argument.
+        ("kept", "r := ref[App]{p: a}; d.refs = append(d.refs, r)"),
+        ("kept", "r := ref[App]{p: a}; d.refer(r)"),
+        (
+            "kept",
+            "r := refs[App]{}; r.list = []ref[App]{{a}}; d.more = r",
+        ),
+        ("fresh", "r := ref[App]{p: a}; r.p.n = 2"),
         ("kept", "d.key[a] = true"),
         (
             "fresh",

@@ -147,7 +147,7 @@ func (m *mayHold) search(t, of types.Type, generic bool, seen map[*types.TypeNam
 		return false
 	case *types.Pointer:
 		if _, param := types.Unalias(u.Elem()).(*types.TypeParam); param {
-			return !generic
+			return true // the argument is looked at as itself, not as `*A`
 		}
 		// A pointer to a pointer has that one in it.
 		return m.be(u.Elem(), of) || m.search(u.Elem(), of, generic, seen)
