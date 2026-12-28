@@ -2900,6 +2900,306 @@ fn a_write_has_its_path_and_the_bits_of_a_new_file() {
     );
 }
 
+/// Each member of `library_calls` with its first places: the line with the
+/// name, not the one where the expression starts.
+#[test]
+fn a_use_of_the_jdk_has_its_places() {
+    let program = read_files(&[
+        (
+            "Main.java",
+            r#"import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> all = new ArrayList<>();
+        all.add("a");
+        all.add("b"); all.add("c");
+        all.forEach(System.out::println);
+        System.out.println(all
+            .get(0)
+            .trim()
+            .length());
+        all.add("d");
+        all.add("e");
+        System.out.println(Other.size(all) + args.clone().length);
+    }
+}
+"#,
+        ),
+        (
+            "Other.java",
+            "import java.util.List;\n\nclass Other {\n    static int size(List<String> all) {\n        return all.get(0).trim().length();\n    }\n}\n",
+        ),
+    ]);
+    assert_eq!(unsupported(&program), []);
+    let used: Vec<(&str, &str, u32)> = program
+        .library_uses
+        .iter()
+        .map(|u| {
+            let name = u.member.strip_prefix("java.").unwrap_or(&u.member);
+            (name, u.file.as_str(), u.line)
+        })
+        .collect();
+    let (main, other) = ("Main.java", "Other.java");
+    assert_eq!(
+        used,
+        [
+            ("array.clone()", main, 16),
+            ("io.PrintStream.println(String)", main, 9),
+            ("io.PrintStream.println(int)", main, 10),
+            ("io.PrintStream.println(int)", main, 16),
+            ("lang.Iterable.forEach(Consumer)", main, 9),
+            ("lang.String.length()", main, 13),
+            ("lang.String.length()", other, 5),
+            ("lang.String.trim()", main, 12),
+            ("lang.String.trim()", other, 5),
+            ("lang.System.out", main, 9),
+            ("lang.System.out", main, 10),
+            ("lang.System.out", main, 16),
+            ("util.ArrayList.new()", main, 6),
+            // Two on one line are one place, and three are enough.
+            ("util.List.add(Object)", main, 7),
+            ("util.List.add(Object)", main, 8),
+            ("util.List.add(Object)", main, 14),
+            ("util.List.get(int)", main, 11),
+            ("util.List.get(int)", other, 5),
+        ]
+    );
+    let mut members: Vec<&str> = program
+        .library_uses
+        .iter()
+        .map(|u| u.member.as_str())
+        .collect();
+    members.dedup();
+    assert_eq!(members, program.library_calls);
+}
+
+/// Every regular expression the program gives a method, by its value,
+/// however many places come before it.
+#[test]
+fn a_regular_expression_is_there_by_its_value() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static final String COMMA = "," + "\\s*";
+
+    public static void main(String[] args) {
+        String text = args[0];
+        System.out.println(text.split("\\s+").length);
+        System.out.println(text.split(" ").length + text.split(" ").length);
+        System.out.println(text.split(" ").length);
+        System.out.println(text.split(" ").length);
+        System.out.println(text.split(" ").length);
+        System.out.println(text.split(COMMA).length + text.split("", 2).length);
+        System.out.println(text.replaceAll("[a-z]", "x").matches("x*"));
+        System.out.println(text.replace("a", "b"));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let given: Vec<(&str, u32, &str)> = program
+        .library_uses
+        .iter()
+        .filter_map(|u| {
+            let name = u.member.strip_prefix("java.lang.String.").unwrap_or("");
+            Some((name, u.line, u.regex.as_deref()?))
+        })
+        .collect();
+    assert_eq!(
+        given,
+        [
+            ("matches(String)", 12, "x*"),
+            ("replaceAll(String,String)", 12, "[a-z]"),
+            ("split(String)", 7, " "),
+            ("split(String)", 8, " "),
+            ("split(String)", 9, " "),
+            ("split(String)", 11, ",\\s*"),
+            ("split(String)", 6, "\\s+"),
+            ("split(String,int)", 11, ""),
+        ]
+    );
+    let split = "java.lang.String.split(String)".to_string();
+    let calls = program.library_calls.iter().filter(|c| **c == split);
+    assert_eq!(calls.count(), 1);
+
+    let unknown = read_files(&[(
+        "Main.java",
+        "class Main { public static void main(String[] args) { System.out.println(\"a\".split(args[0]).length); } }\n",
+    )]);
+    assert_eq!(
+        unsupported(&unknown),
+        [(
+            1,
+            "regular expression outside the v1 range: made at run time"
+        )]
+    );
+}
+
+#[test]
+fn an_interface_says_whether_a_lambda_is_one() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.function.Supplier;
+
+public class Main {
+    interface Local { int run(int a); }
+    interface Above { int run(int a); }
+    interface Below extends Above { }
+    interface Referred<T> { boolean is(T t); }
+    interface Made { List<String> make(); }
+    interface Held { void go(); }
+    interface Fixed { void go(); }
+    interface Given { int get(); }
+    interface Passed { int get(); }
+    interface Within { String get(); }
+    interface Chosen { int get(); }
+    interface Listed { int get(); }
+    interface Sorted extends Comparator<String> { }
+    interface Written { int get(); }
+    interface Unnamed { int get(); }
+    interface Unused { int get(); }
+
+    static class Whole implements Written {
+        final Held held = () -> { };
+        static final Fixed FIXED = () -> { };
+        public int get() { return 1; }
+    }
+
+    static Given give() { return () -> 1; }
+    static int take(Passed p) { return p.get(); }
+    static boolean empty(String s) { return s.isEmpty(); }
+
+    public static void main(String[] args) {
+        Local local = a -> a + 1;
+        Below below = a -> a;
+        Referred<String> referred = Main::empty;
+        Made made = ArrayList::new;
+        Supplier<Within> within = () -> () -> "x";
+        Chosen chosen = args.length > 0 ? () -> 1 : () -> 2;
+        Listed[] listed = { () -> 1 };
+        List<String> all = made.make();
+        all.sort((Sorted) (a, b) -> a.compareTo(b));
+        Unnamed unnamed = new Unnamed() { public int get() { return 2; } };
+        System.out.println(local.run(1) + below.run(2) + take(() -> 3) + give().get() + chosen.get());
+        System.out.println(within.get().get() + referred.is("") + listed[0].get() + unnamed.get());
+        System.out.println(new Whole().get());
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let lambdas: Vec<&str> = program.modules[0]
+        .items
+        .iter()
+        .filter(|i| jvm(&program, i.name()).lambda)
+        .map(|i| i.name().trim_start_matches("Main."))
+        .collect();
+    assert_eq!(
+        lambdas,
+        [
+            "Local", "Below", "Referred", "Made", "Held", "Fixed", "Given", "Passed", "Within",
+            "Chosen", "Listed", "Sorted"
+        ]
+    );
+}
+
+#[test]
+fn a_constructor_says_whether_it_gives_the_object_out() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    static final List<Object> ALL = new ArrayList<>();
+
+    static int next(Object of) { ALL.add(of); return ALL.size(); }
+
+    static class Quiet {
+        int n; int m;
+        Quiet(int n) { this.n = n; m = this.n + n; m += Math.max(n, twice(m)); }
+        static int twice(int n) { return n * 2; }
+    }
+    static class Two {
+        String name = "x";
+        Two() { }
+        Two(int n) { show(); }
+        Two(String s) { this(1); }
+        Two(boolean b) { this(); }
+        private void show() { System.out.println(name); }
+    }
+    static class Below extends Two {
+        Below() { super(true); }
+        Below(int n) { super(n); }
+    }
+    static class Plain { int n = 1; }
+    static class Counted { final int id = next(this); }
+    static class Above extends Counted { }
+    static class Lazy {
+        Runnable show; int n;
+        Lazy() { show = () -> System.out.println(n); }
+        Lazy(int n) { show = () -> System.out.println("x"); }
+    }
+    static class Whole {
+        class Part { }
+        Whole() { new Part(); }
+    }
+    record Range(int lo, int hi) {
+        Range { if (lo > hi) throw new IllegalArgumentException(); }
+        Range(int n) { this(n, n); }
+    }
+    enum Color {
+        RED, BLUE("b");
+        final String text;
+        Color() { text = name(); }
+        Color(String text) { this.text = text; }
+    }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let made: Vec<(String, bool)> = program.modules[0]
+        .items
+        .iter()
+        .flat_map(|i| &jvm(&program, i.name()).constructors)
+        .map(|f| (facts(f).signature.clone(), facts(f).leaks_this))
+        .collect();
+    let made: Vec<(&str, bool)> = made.iter().map(|(s, l)| (s.as_str(), *l)).collect();
+    assert_eq!(
+        made,
+        [
+            ("Main()", false),
+            ("Quiet(int)", false),
+            ("Two()", false),
+            ("Two(int)", true),
+            ("Two(java.lang.String)", true),
+            ("Two(boolean)", false),
+            ("Below()", false),
+            ("Below(int)", true),
+            ("Plain()", false),
+            ("Counted()", true),
+            ("Above()", true),
+            ("Lazy()", true),
+            ("Lazy(int)", false),
+            ("Whole()", true),
+            ("Part()", false),
+            ("Range(int,int)", false),
+            ("Range(int)", false),
+            ("Color()", true),
+            ("Color(java.lang.String)", false),
+        ]
+    );
+    let methods = methods(&program, "Main.Two");
+    assert!(methods.iter().all(|m| !facts(m).leaks_this));
+}
+
 /// A folder is told apart by the record, not by the name of the call, and a
 /// file that is added to is not one that is written anew.
 #[test]

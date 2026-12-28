@@ -9,7 +9,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
-import java.util.TreeSet;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.VariableElement;
@@ -84,15 +83,14 @@ public final class Extract {
     }
 
     private void write(Json json, Source source, String named) throws Refused {
-        Set<String> used = new TreeSet<>();
+        Check check = null;
         Project.MethodInfo main = null;
         Items items = null;
         if (!source.units.isEmpty()) {
             Project project = new Project(source);
             main = main(project, named != null ? named : source.manifestMain);
-            Check check = new Check(project);
+            check = new Check(project);
             check.run();
-            used.addAll(check.libraryCalls);
             items = analysed(json, project);
         }
         json.open('{').field("schema_version", 2).field("lang", "java").field("frontend", "javac " + System.getProperty("java.version"));
@@ -109,11 +107,28 @@ public final class Extract {
         if (main != null) {
             json.field("entry", main.owner.unit.file());
         }
-        json.optional("library_calls", used);
+        if (check != null) {
+            uses(json, check);
+        }
         if (items != null) {
             json.key("main_class").open('{').field("name", main.owner.name).field("file", main.owner.unit.file()).close('}');
         }
         json.close('}');
+    }
+
+    private static void uses(Json json, Check check) {
+        json.optional("library_calls", check.uses.keySet().stream().map(Check.Used::member).distinct().toList());
+        if (!check.uses.isEmpty()) {
+            json.key("library_uses").open('[');
+            check.uses.forEach((used, places) -> {
+                for (Check.Use use : places) {
+                    json.open('{').field("member", used.member()).field("file", use.file()).field("line", use.line());
+                    used.regex().ifPresent(r -> json.field("regex", r));
+                    json.close('}');
+                }
+            });
+            json.close(']');
+        }
     }
 
     /**
@@ -149,7 +164,7 @@ public final class Extract {
         changes.run();
         Nesting nesting = new Nesting(project);
         nesting.run();
-        return new Items(json, project, shapes, flow, statics, calls, changes, nesting);
+        return new Items(json, project, shapes, construction, flow, statics, calls, changes, nesting);
     }
 
     /** The {@code public static void main(String[])} the program starts from. */

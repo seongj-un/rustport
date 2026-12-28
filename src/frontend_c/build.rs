@@ -1498,6 +1498,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         enum_values: Vec::new(),
         json_reads: Vec::new(),
         library_calls: b.library_calls.into_iter().collect(),
+        library_uses: Vec::new(),
         before_main,
         at_exit,
         regex_patterns: Vec::new(),
