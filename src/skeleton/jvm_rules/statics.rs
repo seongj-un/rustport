@@ -229,7 +229,7 @@ impl<'p> Gen<'p> {
         let (gives, end) = if raises { (true, "?") } else { (false, "") };
         let mut lines = Vec::new();
         if let Some(above) = self.decls.superclass(id).filter(|a| self.needs_init(*a)) {
-            let above = self.names.path(&self.decls, &self.module(id), above, "");
+            let above = naming::static_path(&self.decls, &self.names, &self.module(id), above);
             lines.push(format!("{above}::class_init();"));
         }
         let variants = self.variants_of(id);

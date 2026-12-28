@@ -611,8 +611,14 @@ impl<'p> Gen<'p> {
         };
         self.put(id, put);
         let args = sig.arguments();
+        let init = if self.guards(id) {
+            let side = naming::static_side(&self.decls, &self.names, id);
+            format!("{side}::class_init();\n")
+        } else {
+            String::new()
+        };
         if guarded {
-            let body = format!("{ty}::class_init();\n{ty}::{inner}({args})");
+            let body = format!("{init}{ty}::{inner}({args})");
             self.put(
                 id,
                 Put::rule(&ty, &name, &java, sig.text(true, &name, false), &body),
@@ -622,11 +628,6 @@ impl<'p> Gen<'p> {
             let whole = Sig {
                 returns: format!("{ty}{plain}"),
                 ..sig.clone()
-            };
-            let init = if self.guards(id) {
-                format!("{ty}::class_init();\n")
-            } else {
-                String::new()
             };
             let variants = self.variants(id)?;
             let own = variants

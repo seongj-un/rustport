@@ -355,13 +355,14 @@ fn modules(program: &Program) -> BTreeMap<String, String> {
 /// own for a generic one, whose type arguments a static call would leave
 /// open.
 pub(super) fn static_side(decls: &Decls, names: &Names, id: Id) -> String {
-    let name = &names.types[id];
+    static_path(decls, names, names.module(decls, id), id)
+}
+
+/// [`static_side`] as the module `from` writes it.
+pub(super) fn static_path(decls: &Decls, names: &Names, from: &str, id: Id) -> String {
     let generic = !decls[id].type_params().is_empty();
-    if generic && decls[id].jvm.kind != JvmKind::Enum {
-        format!("{name}Class")
-    } else {
-        name.clone()
-    }
+    let beside = generic && decls[id].jvm.kind != JvmKind::Enum;
+    names.path(decls, from, id, if beside { "Class" } else { "" })
 }
 
 #[cfg(test)]

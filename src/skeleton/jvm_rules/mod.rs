@@ -323,7 +323,7 @@ impl<'p> Gen<'p> {
         let Some(id) = main.and_then(|m| self.decls.find(&m.file, &m.name)) else {
             return Vec::new();
         };
-        let class = self.names.path(&self.decls, "", id, "");
+        let class = naming::static_path(&self.decls, &self.names, "", id);
         let mut start = Vec::new();
         if self.needs_init(id) {
             start.push(format!("{class}::class_init();"));

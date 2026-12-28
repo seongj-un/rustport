@@ -545,6 +545,76 @@ public class Main {
     );
 }
 
+/// What a generic class has without an object is of a type beside it, and so
+/// is its initialiser, whoever calls it: its constructors, the class below
+/// it and the start of the program.
+#[test]
+fn a_generic_class_is_initialised_by_the_type_beside_it() {
+    let made = Made::good(
+        r#"
+public class Main<M> {
+    static class Base<T> {
+        static int made;
+        static { System.out.println("base"); }
+        final T value;
+        Base(T value) { this.value = value; made++; }
+    }
+    static class Loud<T> extends Base<T> {
+        static { System.out.println("loud"); }
+        Loud(T value) { super(value); }
+    }
+    static class Alone<T> {
+        static int made;
+        static { System.out.println("alone"); }
+        final T value;
+        Alone(T value) { this.value = value; made++; }
+        static String kind() { return "kind"; }
+    }
+    static { System.out.println("main"); }
+    public static void main(String[] args) {
+        System.out.println("start");
+        System.out.println(new Loud<>("a").value + new Base<>(1).value + Base.made);
+        System.out.println(new Alone<>("b").value + Alone.made + Alone.kind());
+    }
+}
+"#,
+    );
+    let main = &made.rendered.files["src/main.rs"];
+    let start = "        crate::main_java::MainClass::class_init();\n        crate::main_java::MainClass::main(&args)";
+    assert!(main.contains(start), "{main}");
+    let say = |text: &str| format!("jvm::system::out_println({text:?});");
+    let printed = made.runs(&[
+        ("BaseClass::init_static", &say("base")),
+        (
+            "BaseFields::new",
+            "BaseClass::set_made(BaseClass::made() + 1); BaseFields { value }",
+        ),
+        ("LoudClass::init_static", &say("loud")),
+        (
+            "Loud::new_body",
+            "Loud(Rc::new(LoudFields { base: BaseFields::new(value) }))",
+        ),
+        ("AloneClass::init_static", &say("alone")),
+        (
+            "Alone::new_body",
+            "AloneClass::set_made(AloneClass::made() + 1); Alone(Rc::new(AloneFields { value }))",
+        ),
+        ("AloneClass::kind_body", "\"kind\".into()"),
+        ("MainClass::init_static", &say("main")),
+        (
+            "MainClass::main",
+            r#"jvm::system::out_println("start");
+let loud = Loud::new(jvm::JString::from("a"));
+let base = Base::new(1);
+jvm::system::out_println(&jvm::concat!(loud.value, base.value, BaseClass::made()));
+let alone = Alone::new(jvm::JString::from("b"));
+jvm::system::out_println(&jvm::concat!(alone.value, AloneClass::made(), AloneClass::kind()));"#,
+        ),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "main\nstart\nbase\nloud\na12\nalone\nb1kind\n");
+}
+
 #[test]
 fn an_enum_has_its_fields_and_the_bodies_of_its_constants() {
     let made = Made::good(
