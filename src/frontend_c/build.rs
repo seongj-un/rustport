@@ -1498,6 +1498,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         enum_values: Vec::new(),
         json_reads: Vec::new(),
         library_calls: b.library_calls.into_iter().collect(),
+        library_uses: Vec::new(),
         before_main,
         at_exit,
         regex_patterns: Vec::new(),
@@ -1507,6 +1508,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         copy_changes: Vec::new(),
         prints: Vec::new(),
         python: None,
+        main_class: None,
     }
 }
 
@@ -1730,6 +1732,7 @@ impl Builder<'_> {
                     snippet: self.snippet(file, node),
                     defined: false,
                     methods: Vec::new(),
+                    by_effect: false,
                 }))
             }
             "FunctionDecl" => {
@@ -1814,6 +1817,7 @@ impl Builder<'_> {
                     returns_kept: false,
                     may_be_nil: false,
                     reentrant: false,
+                    jvm: None,
                 }))
             }
             "VarDecl" => {
@@ -1978,6 +1982,7 @@ impl Builder<'_> {
                 snippet: self.snippet(file, node),
                 defined: false,
                 methods: Vec::new(),
+                by_effect: false,
             }));
         }
         for (at, (member, value)) in members.into_iter().enumerate() {
@@ -2202,6 +2207,7 @@ impl Builder<'_> {
             methods: Vec::new(),
             objects: None,
             shared: false,
+            jvm: None,
         })
     }
 

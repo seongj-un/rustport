@@ -1,6 +1,6 @@
 # 중간 표현
 
-언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
+언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. Java 프런트엔드(`frontends/java`)도 같고, 아직 `convert`가 부르지 않습니다(issue #344). 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
 
 ## 원칙
 
@@ -39,7 +39,7 @@
 - `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부), `by_interface`(trait이 된 interface로 부른 메서드가 줌, issue #157. `false`면 빠짐). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 준 함수가 그 값을 꺼내고 비웠으면(`const all = this.rows; this.rows = []; return all;`) 더는 객체의 일부가 아니므로 넣지 않습니다. 다른 열쇠를 지우거나, 지운 뒤 다른 `return`이나 `throw`로 끝나는 가지는 세지 않습니다. 꺼냈는지 알 수 없는 것(`this.rows = this.rows.filter(..)`)이 있으므로 프롬프트는 "값이 아직 그 안에 있으면"이라고 적습니다. 한 문장에는 값 5개, 한 슬롯에는 문장 8개까지만 적고 나머지는 개수와 줄 번호로 적습니다. 없으면 빠집니다.
 - `prints`(TypeScript만, 비어 있으면 빠짐, issue #268): `console.log`, `info`, `debug`, `error`, `warn`이 문자열 하나가 아닌 것을 찍는 자리. `file`, `line`, `shapes`(문자열, 숫자, 불리언이 아닌 인자마다 `text`는 인자의 소스, `shape`는 Node가 보여 주는 모양)
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
-- `library_calls`: C와 Go만 채우고, 비어 있으면 JSON에서 빠집니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(C는 `sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184. Go는 `fmt.Scan`과 `Fscan`, `Sscan` 계열, `skeleton::RUNTIME_GO_SCAN`, issue #312).
+- `library_calls`: C와 Go, Java만 채우고, 비어 있으면 JSON에서 빠집니다. Java는 아래 "Java 필드"에 적은 대로 쓰고, 다음은 C와 Go의 설명입니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(C는 `sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184. Go는 `fmt.Scan`과 `Fscan`, `Sscan` 계열, `skeleton::RUNTIME_GO_SCAN`, issue #312).
 - `before_main`, `at_exit`: C만 채우고, 비어 있으면 빠집니다(issue #316). C가 `main` 앞과 프로그램이 끝날 때 저절로 부르는 함수(`constructor`, `destructor` 속성)의 모듈 `file`과 `name`을 실행되는 순서로 적습니다. `src/main.rs`가 이 순서로 부릅니다. 원본처럼 부를 수 없는 함수는 여기에 넣지 않고 `unsupported`에 적습니다.
 - 모든 선언과 함수에는 `snippet`(`span`과 원문 `source`)이 있습니다. 모델에게 보내는 원문이 이것입니다.
 
@@ -50,7 +50,7 @@
   - 프로그램이 클래스의 객체를 넣는, 메서드가 있는 TypeScript interface에는 `objects`가 있습니다(issue #157). `classes`(`name`, `file`), `changed`(interface로 바꿀 수 있는 속성), `lent`(여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리면서 빌리기만 하는 함수에 주는 자리. 없으면 빠짐), `refused`(옮길 수 없는 이유와 자리. 없으면 빠짐)입니다. 거절하지 않은 interface의 메서드는 `fields`가 아니라 `methods`이고, 클래스들의 메서드 가운데 하나라도 던지거나 `this`를 바꾸면 `throws`나 `mutates_this`가 참입니다. 거절한 interface는 `unsupported`에도 `object of a class as the interface Sink: ..`로 적습니다.
 - `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`. 생성자 매개변수 속성도 필드이고, 선언한 필드보다 앞이며 `initializer`가 `null`입니다(issue #157).
   - 필드의 `mutated`(Python만, issue #182): 프로그램이 바꾸는 클래스 속성이고, 바꾸는 자리를 프런트엔드가 모두 압니다. `initializer`는 숫자, `True`/`False`, JSON 문자열, 빈 컬렉션 중 하나입니다. `false`면 빠집니다.
-  - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다. Go는 `writes_receiver`(부르면 같은 값을 가진 다른 곳에서 보이는 것이 바뀔 수 있음. `shared` 인터페이스가 있는 프로그램에서만)와 `keeps_receiver`(부르면 그 포인터가 다른 곳에 남을 수 있음. 여러 곳이 `go::Ptr`로 함께 가지는 타입에서만)도 채웁니다.
+  - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다. Go는 `writes_receiver`(부르면 같은 값을 가진 다른 곳에서 보이는 것이 바뀔 수 있음. `shared` 인터페이스가 있는 프로그램에서만)와 `keeps_receiver`(부르면 그 포인터가 다른 곳에 남을 수 있음. 여러 곳이 `go::Ptr`로 함께 가지는 타입에서만)도 채웁니다. 클래스와 정의 타입(`type_alias`)의 `by_effect`(Go만, 거짓이면 빠짐, issue #231)는 리시버가 `&self`인지 `&mut self`인지를 소스의 리시버 종류가 아니라 `writes_receiver`로 정하는 타입이라는 뜻입니다. 그 메서드를 부르는 매개변수의 `mutated`도 같은 판단으로 채우므로 뼈대는 이 값을 읽고 따로 정하지 않습니다.
   - TypeScript에서 자기 객체를 돌려주는 메서드는 `returns_this`가 참입니다(issue #156): 모든 `return`이 `this`나 `undefined`, `null`, 또는 그런 메서드를 자기 객체에서 부른 값(`return this.add(x)`)입니다. 반환 타입 `this`는 같은 클래스라는 뜻일 뿐이라 보지 않습니다(`plus(m): this { return new Money(..) as this; }`는 다른 객체). 반환 타입이 그 클래스가 아니면(`move(n): Point`) 참이 아닙니다. 받은 쪽이 그 객체를 바꿀 수 있으므로 `mutates_this`도 참입니다.
   - `sets_name`(TypeScript): 다른 클래스가 상속한 오류 클래스의 생성자가 `name`에 주는 값의 원문(`"AppError"`)입니다. 만들어지는 클래스의 이름이면(`this.constructor.name`, `new.target.name`) `constructor.name`입니다.
   - TypeScript의 접근자는 메서드이고 `accessor`가 `get`이나 `set`입니다(issue #156). 속성을 읽으면 getter를, 대입하면 setter를, `b.size += 1`이면 둘 다 부른 것으로 보아 `throws`와 `mutates_this`가 호출처럼 퍼집니다.
@@ -105,8 +105,46 @@ Python 프런트엔드만 채우고, 비어 있으면 JSON에서 빠집니다.
 - 문서의 `system_calls`: 런타임의 `py::ospath`와 `py::time`이 맡는 `os.path`, `os.getcwd`, `time.sleep`을 쓰는 곳의 `file`, `line`, `call`(issue #256).
 - 문서의 `outside_uses`: 진입 파일에서 닿는 코드가 쓰는데 변환한 프로그램에는 없는 것(issue #271). `file`, `line`, `kind`(`standard`, `star_import`(런타임에 있는 `os`, `time`의 함수를 `from .. import *`로 받은 것), `package`, `project_module`, `run_time_code`, `construct`), `name`(`datetime.datetime.now`처럼 원래 이름). 진입 파일은 프런트엔드의 `--entry`로 받습니다. `convert`는 이 목록이 있으면 모델을 부르지 않습니다([convert-python.md](convert-python.md)). 프로젝트 폴더에서 `src` 옆에 있는 모듈은 `convert`가 `package`를 `project_module`로 바꿉니다.
 
+## Java 필드
+
+Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSON에서 빠집니다. 확실하지 않은 사실은 언제나 안전한 쪽으로 적습니다(null이 올 수 있음, 바뀜, 던짐).
+
+- 문서
+  - `main_class`: 시작하는 클래스(`name`, `file`). `entry`는 그 파일입니다. `public static void main(String[])`만 봅니다. 하나도 없거나 여럿인데 고를 수 없으면 거절합니다(이름을 받았거나 `MANIFEST.MF`의 `Main-Class`가 있으면 그것).
+  - `library_calls`: 프로그램이 쓰는 JDK 멤버 전부. 허용 목록(`frontends/java/LibraryTable.java`)의 표기입니다(`java.util.List.get(int)`). 목록에 있다는 것은 프런트엔드가 동작을 안다는 뜻이고, 런타임에 있다는 뜻은 아닙니다.
+  - `library_uses`: 그 멤버를 쓰는 자리의 `member`, `file`, `line`. 멤버마다 앞의 세 곳까지 적고, `line`은 멤버의 이름이 있는 줄입니다(여러 줄에 걸친 이어 부르기에서도). 정규식을 받는 멤버(`split`, `replaceAll`, `replaceFirst`, `matches`)에는 `regex`에 그 값이 있고(`"\\s+"`가 아니라 `\s+`), 이때는 정규식마다 세 곳까지 적으므로 쓰인 정규식이 모두 나옵니다. 순서는 멤버, 정규식, 자리입니다. 값을 모르거나 1000자가 넘으면 `unsupported`이고 `regex`는 비웁니다.
+  - `unsupported`: 범위 밖 구문, 목록에 없는 라이브러리, 실행마다 달라지는 순서와 글(`Set.of`, `Map.of`, 키에 자기 `hashCode`가 없는 `HashMap`, `Object`의 `toString`). 한 파일에서 같은 구문은 5개까지 적고 나머지는 `notes`에 셉니다. 이런 구문 때문에 분석이 끝까지 가지 못하면 `modules`가 비고 `main_class`가 없습니다.
+- 항목: 클래스, 레코드, 열거형은 `class`, 인터페이스는 `interface`이고 둘 다 `jvm`이 있습니다. 이름은 바깥 클래스를 붙여 적습니다(`Main.Row`). 메서드 안의 클래스는 `Main.1Local`, 이름 없는 클래스는 `Main.1`입니다. `constructor`는 언제나 `null`이고, 인터페이스의 상수는 `fields`가 아니라 `jvm.fields`에 있습니다. `error_chain`은 `java.lang.Throwable`에서 끝나는 바이너리 이름입니다.
+- `jvm`(클래스와 인터페이스)
+  - `kind`(`class`, `record`, `enum`, `interface`), `binary_name`(`shop.Main$Row`), `modifiers`(언어가 붙이는 것 포함), `type_bounds`(타입 매개변수의 상한), `implements`, `permits`(봉인된 타입을 잇는 클래스, 적지 않았어도 채움).
+  - `outer`(둘러싼 클래스), `holds_outer`(바깥 객체를 정말 쓸 때만 참), `local`(선언한 메서드의 `signature`), `anonymous`, `captures`(가져다 쓰는 지역 변수).
+  - `changed`: 만들어진 뒤에, 또는 다른 코드가 볼 수 있게 된 뒤에 필드가 바뀌는 객체가 있음. 이때 뼈대는 공유 손잡이를 씁니다. 상속으로 이어진 클래스는 함께 참입니다. 필드가 담은 컬렉션이나 배열을 바꾸는 것은 세지 않습니다(그 컬렉션이 따로 객체입니다). `changed_because`에 이유를 5개까지 적습니다.
+  - `identity`: 두 객체가 같은 객체인지 묻는 코드가 있음(`==`, `Object`의 `equals`나 `hashCode`). 자기 `equals`가 없는 클래스를 집합이나 맵이 견주는 것(원소와 키를 넣거나 찾는 호출, `Collectors.toSet()`, `Set.copyOf`)과 `super.equals(o)`도 셉니다. `Collections.singleton`과 `singletonMap`은 만들 때 견주지 않으므로, 그 뒤에 `contains`나 `get`처럼 견주는 호출이 있을 때만 셉니다.
+  - `lambda`: 이 인터페이스의 객체가 되는 람다나 메서드 참조가 있음. `(Sorted) (a, b) -> 0`처럼 JDK에 넘기는 것도 셉니다. 그 위의 인터페이스에는 따로 적지 않습니다(`interface Named extends Op`의 람다는 `Named`에만).
+  - `constants`(열거형: `name`, `source`, `line`, 몸이 있는 상수면 그 클래스 `body`), `constructors`.
+  - `static_init`: 클래스를 처음 쓸 때 한 번 도는 것을 도는 순서로. 열거형의 상수, 그 뒤에 컴파일 시점 상수가 아닌 정적 필드와 `static { .. }`. `field`가 없으면 블록입니다. `static_plain`이 참이면 값만 만들어서 언제 돌아도 차이가 없습니다. `static_raises`는 그 코드가 끝날 수 있는 예외이고, 그때 클래스를 처음 쓴 자리는 `ExceptionInInitializerError`로 끝납니다. `instance_init`은 `super(..)` 뒤에 객체마다 도는 것입니다.
+- 필드의 `literal`: 컴파일 시점 상수의 값(`char`는 숫자). NaN과 무한대는 JSON에 쓸 수 없어 빠집니다. `mutated`: 바뀌는 것이 다른 코드에 보임. 객체(정적 필드는 클래스)가 만들어진 뒤에 바뀌거나, 값을 넣기 전에 읽습니다(생성자가 부른 메서드, 정적 초기화 도중에 부른 코드). 넣기 전에 읽을 수 있는 필드에는 `jvm_nullable`도 붙습니다.
+- `jvm`(메서드와 생성자)
+  - `signature`: 이름과 지운 매개변수 타입(`add(java.lang.String,int)`). 이름이 같은 메서드가 여럿이라 이것으로 구분합니다. `type_bounds`, `modifiers`, `overrides`(재정의한 메서드), `overridden`(프로그램의 다른 메서드가 재정의함. 원문에 없는 메서드가 대신하는 것도 셈: 레코드의 접근자, 열거형의 `name()`, JDK 클래스에서 물려받은 `getMessage()`), `compact`(레코드의 짧은 생성자), `implicit`(Java가 만든 생성자. 원문이 비어 있음), `leaks_this`(생성자가 끝나기 전에 다른 코드가 객체를 볼 수 있음: `this`를 넘기거나, 그 메서드를 부르거나, `this`를 쓰는 람다나 안쪽 클래스의 객체를 만듦. 필드 초기식과 초기화 블록, 먼저 부르는 `super(..)`와 `this(..)`가 그러는 것도 셈. 자기 필드를 읽고 넣기만 하면 아님). 레코드의 접근자처럼 Java가 만든 메서드는 적지 않습니다.
+  - `mutates_this`(메서드의 필드): 자기 객체의 필드에 대입하거나, 그런 메서드를 자기 객체에서 부르거나, 그런 메서드가 재정의함. 필드가 담은 컬렉션을 바꾸는 것과 바깥 객체의 필드에 대입하는 것은 세지 않습니다.
+  - `declared_throws`: `throws` 절.
+  - `raises`(함수의 필드)와 `traps`: 잡히지 않고 밖으로 나갈 수 있는 예외의 바이너리 이름. `traps`는 함수의 코드와 그 안의 람다에서 연산과 JDK 호출이 내는 검사하지 않는 예외(`a[i]`, `list.get(i)`, null) 가운데 프로그램의 어떤 코드도 알아차릴 수 없는 것입니다. 위로 올라가는 길에 잡는 `catch`도, 도는 `finally`나 `close()`도 없어서 그 자리에서 스택 추적과 상태 1로 끝납니다. `throw`가 던지는 것과 나머지는 `raises`이고, `raises`가 있을 때만 `throws`가 참입니다. 재정의되는 메서드의 `raises`는 재정의한 메서드들의 것을 합칩니다.
+- `file_modes`: 파일이나 폴더를 만드는 호출. `target`은 경로의 원문이고, 권한을 줄 수 있는 호출은 범위 밖이라 `mode`는 언제나 `null`, `bound`는 파일 438(0666), 폴더 511(0777)입니다. `folder`가 참이면 폴더를 만드는 호출입니다(`Files.createDirectory`는 이름에 `mkdir`가 없어 이름으로는 모릅니다). `options`는 파일을 어떻게 여는지 정하는 인자의 원문입니다: 여는 옵션(그 배열을 담은 변수 포함), 덧쓸지 정하는 참과 거짓(`new FileWriter(name, true)`의 `true`), 부르는 쪽이 정하는 메서드 참조이면 그 참조. 인자의 타입이 아니라 불리는 메서드가 무엇을 받는지로 정하므로 `Boolean`이나 `T`인 값도 적힙니다. 원문만 있으니 값을 모르는 식(`more`, `set.get("k")`)이면 덧쓰는지는 모르는 것입니다. 그런 인자가 없을 때만 `null`이고 새로 씁니다. 메서드 말고도 `jvm.constructors`와, `static_init`과 `instance_init`의 단계에 있습니다.
+- 타입
+  - `jvm_int`(`bits` 8, 16, 32, 64), `jvm_float`(`bits` 32, 64), `jvm_char`(UTF-16 단위). `jvm_int`는 부호가 있습니다. Kotlin의 `UInt`가 필요해지면 `unsigned: true`를 더할 수 있고, 없으면 부호가 있는 것입니다.
+  - `jvm_boxed`(`of`): `Integer` 같은 객체. `jvm_array`(`element`). `jvm_wildcard`(`bound`: `none`, `extends`, `super`. `none`이 아니면 `target`).
+  - `jvm_nullable`(`target`): null이 올 수 있음. 이것이 없는 참조 타입에는 null이 오지 않음을 프로그램 전체의 값 흐름으로 확인했습니다. 제네릭에서는 null을 넣은 쪽에 붙습니다.
+    - 클래스나 메서드가 스스로 넣으면 `T`에 붙습니다(`return all.isEmpty() ? null : all.get(0)`, `this.held = null`). 이때 그 클래스를 쓰는 모든 곳에서 null이 올 수 있습니다.
+    - 쓰는 쪽이 넣으면 쓰는 쪽의 타입 인자에 붙습니다: `Box<String?>`, `extends Base<String?>`, `implements Visitor<String?>`, `<B extends Base<String?>>`. `T`로 적힌 멤버에 null이 오는지는 `T` 자리의 인자까지 봐야 압니다. 하위 클래스는 `extends`와 `implements`의 인자를 봅니다.
+    - 재정의한 메서드와 재정의된 메서드의 타입은 언제나 서로 맞습니다. 재정의한 쪽 하나가 null을 만들면 위의 메서드에도 붙습니다.
+    - 안쪽 클래스의 타입에는 바깥 클래스의 인자가 적히지 않습니다. 그래서 다른 객체의 안쪽 객체에 null을 넣으면(`b.new In(..).kept = null`) 안쪽 클래스의 `T`에 붙습니다.
+    - 값이 `Object`처럼 안에 든 것을 말하지 않는 타입을 거쳐 `Box<?>`나 `List<?>`로 되돌아오면(`instanceof`, 형 변환, 레코드 패턴) 안에 든 것에는 언제나 null이 올 수 있다고 봅니다. 실행마다 달라지는 순서와 글은 그 값을 따라가므로 되돌아온 뒤에도 `unsupported`에 적힙니다.
+  - JDK의 클래스는 `runtime`(`java.util.List`), `String`은 `string`입니다.
+- 알려진 빈틈(적지 않습니다): `StackOverflowError`와 `OutOfMemoryError`, 더 좁은 타입의 배열을 넓은 타입으로 받아 넣을 때의 `ArrayStoreException`, 도는 중인 컬렉션을 다른 메서드가 바꾸거나 다른 이름으로 바꿀 때의 `ConcurrentModificationException`, 기본 로캘에 따라 달라지는 서식(C 로캘로 봅니다).
+
 ## 프런트엔드 실행
 
 - `rustport convert`가 `node frontends/ts/extract.mjs <src>`를 실행합니다. 다른 자식 프로세스와 같이 `exec::run`으로 만들고, Landlock이 있으면 격리 안에서(소스 폴더, 프런트엔드, 런타임 읽기, 빈 임시 폴더 쓰기만), 빌드 자원 상한과 깨끗한 환경으로 돕니다.
 - TypeScript 컴파일러는 npm `typescript` 6.0.3으로 고정합니다(`frontends/ts/package-lock.json`). 먼저 `npm ci --prefix frontends/ts`가 필요합니다. `RUSTPORT_TS_FRONTEND`에 절대 경로를 주면 다른 위치의 프런트엔드를 씁니다.
 - 시험: `tests/fixtures/ts/<이름>/src`의 작은 픽스처마다 중간 표현을 `ir.json` 스냅숏과 비교합니다(`tests/frontend.rs`). `RUSTPORT_UPDATE_SNAPSHOTS=1`이면 스냅숏을 새로 씁니다.
+- Java 프런트엔드(`frontends/java`, issue #344)는 JDK만 쓰는 Java 프로그램이고 `frontend_jvm::extract_java`가 부릅니다(`convert`에는 아직 잇지 않았습니다). `PATH`의 JDK 17 이상으로 처음 쓸 때 빌드해 rustport 캐시(`java-frontend/<키>`)에 두고, 키는 프런트엔드 소스와 JDK 버전으로 만듭니다. 프로젝트의 클래스를 싣거나 실행하지 않고, 애너테이션 처리기도 돌리지 않습니다(`-proc:none`). `RUSTPORT_JAVA_FRONTEND`에 절대 경로를 주면 다른 위치의 소스를 씁니다. 시험은 `tests/frontend_java.rs`이고 픽스처는 `tests/fixtures/java/<이름>`입니다.

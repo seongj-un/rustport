@@ -132,6 +132,197 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/utf8.rs", include_str!("runtime_go/utf8.rs")),
 ];
 
+/// The JVM runtime every converted Java or Kotlin crate gets, by the path it
+/// gets: `src/jvm.rs` and its modules in `src/jvm/`.
+pub const RUNTIME_JVM: &[(&str, &str)] = &[
+    ("src/jvm.rs", include_str!("runtime_jvm/mod.rs")),
+    ("src/jvm/array.rs", include_str!("runtime_jvm/array.rs")),
+    (
+        "src/jvm/array_deque.rs",
+        include_str!("runtime_jvm/array_deque.rs"),
+    ),
+    (
+        "src/jvm/array_list.rs",
+        include_str!("runtime_jvm/array_list.rs"),
+    ),
+    ("src/jvm/arrays.rs", include_str!("runtime_jvm/arrays.rs")),
+    (
+        "src/jvm/buffered_reader.rs",
+        include_str!("runtime_jvm/buffered_reader.rs"),
+    ),
+    ("src/jvm/byte.rs", include_str!("runtime_jvm/byte.rs")),
+    (
+        "src/jvm/character.rs",
+        include_str!("runtime_jvm/character.rs"),
+    ),
+    (
+        "src/jvm/collection.rs",
+        include_str!("runtime_jvm/collection.rs"),
+    ),
+    (
+        "src/jvm/collections.rs",
+        include_str!("runtime_jvm/collections.rs"),
+    ),
+    (
+        "src/jvm/comparator.rs",
+        include_str!("runtime_jvm/comparator.rs"),
+    ),
+    ("src/jvm/decimal.rs", include_str!("runtime_jvm/decimal.rs")),
+    ("src/jvm/deque.rs", include_str!("runtime_jvm/deque.rs")),
+    ("src/jvm/double.rs", include_str!("runtime_jvm/double.rs")),
+    ("src/jvm/entry.rs", include_str!("runtime_jvm/entry.rs")),
+    (
+        "src/jvm/enum_map.rs",
+        include_str!("runtime_jvm/enum_map.rs"),
+    ),
+    (
+        "src/jvm/enum_set.rs",
+        include_str!("runtime_jvm/enum_set.rs"),
+    ),
+    ("src/jvm/enums.rs", include_str!("runtime_jvm/enums.rs")),
+    ("src/jvm/erased.rs", include_str!("runtime_jvm/erased.rs")),
+    (
+        "src/jvm/exceptions.rs",
+        include_str!("runtime_jvm/exceptions.rs"),
+    ),
+    (
+        "src/jvm/fixed_list.rs",
+        include_str!("runtime_jvm/fixed_list.rs"),
+    ),
+    (
+        "src/jvm/fixed_map.rs",
+        include_str!("runtime_jvm/fixed_map.rs"),
+    ),
+    (
+        "src/jvm/fixed_set.rs",
+        include_str!("runtime_jvm/fixed_set.rs"),
+    ),
+    ("src/jvm/float.rs", include_str!("runtime_jvm/float.rs")),
+    ("src/jvm/format.rs", include_str!("runtime_jvm/format.rs")),
+    (
+        "src/jvm/function.rs",
+        include_str!("runtime_jvm/function.rs"),
+    ),
+    ("src/jvm/hash.rs", include_str!("runtime_jvm/hash.rs")),
+    (
+        "src/jvm/hash_map.rs",
+        include_str!("runtime_jvm/hash_map.rs"),
+    ),
+    (
+        "src/jvm/hash_set.rs",
+        include_str!("runtime_jvm/hash_set.rs"),
+    ),
+    (
+        "src/jvm/hash_table.rs",
+        include_str!("runtime_jvm/hash_table.rs"),
+    ),
+    (
+        "src/jvm/hash_trees.rs",
+        include_str!("runtime_jvm/hash_trees.rs"),
+    ),
+    (
+        "src/jvm/input_stream.rs",
+        include_str!("runtime_jvm/input_stream.rs"),
+    ),
+    (
+        "src/jvm/input_stream_reader.rs",
+        include_str!("runtime_jvm/input_stream_reader.rs"),
+    ),
+    ("src/jvm/integer.rs", include_str!("runtime_jvm/integer.rs")),
+    (
+        "src/jvm/iterator.rs",
+        include_str!("runtime_jvm/iterator.rs"),
+    ),
+    (
+        "src/jvm/linked_list.rs",
+        include_str!("runtime_jvm/linked_list.rs"),
+    ),
+    ("src/jvm/list.rs", include_str!("runtime_jvm/list.rs")),
+    (
+        "src/jvm/list_iterator.rs",
+        include_str!("runtime_jvm/list_iterator.rs"),
+    ),
+    ("src/jvm/long.rs", include_str!("runtime_jvm/long.rs")),
+    ("src/jvm/map.rs", include_str!("runtime_jvm/map.rs")),
+    ("src/jvm/math.rs", include_str!("runtime_jvm/math.rs")),
+    ("src/jvm/object.rs", include_str!("runtime_jvm/object.rs")),
+    ("src/jvm/objects.rs", include_str!("runtime_jvm/objects.rs")),
+    (
+        "src/jvm/optional.rs",
+        include_str!("runtime_jvm/optional.rs"),
+    ),
+    (
+        "src/jvm/past_arrays.rs",
+        include_str!("runtime_jvm/past_arrays.rs"),
+    ),
+    (
+        "src/jvm/print_stream.rs",
+        include_str!("runtime_jvm/print_stream.rs"),
+    ),
+    (
+        "src/jvm/priority_queue.rs",
+        include_str!("runtime_jvm/priority_queue.rs"),
+    ),
+    ("src/jvm/queue.rs", include_str!("runtime_jvm/queue.rs")),
+    ("src/jvm/radix.rs", include_str!("runtime_jvm/radix.rs")),
+    ("src/jvm/random.rs", include_str!("runtime_jvm/random.rs")),
+    ("src/jvm/reader.rs", include_str!("runtime_jvm/reader.rs")),
+    (
+        "src/jvm/red_black.rs",
+        include_str!("runtime_jvm/red_black.rs"),
+    ),
+    (
+        "src/jvm/reversed_list.rs",
+        include_str!("runtime_jvm/reversed_list.rs"),
+    ),
+    ("src/jvm/scanned.rs", include_str!("runtime_jvm/scanned.rs")),
+    ("src/jvm/scanner.rs", include_str!("runtime_jvm/scanner.rs")),
+    ("src/jvm/set.rs", include_str!("runtime_jvm/set.rs")),
+    ("src/jvm/short.rs", include_str!("runtime_jvm/short.rs")),
+    (
+        "src/jvm/sorted_set.rs",
+        include_str!("runtime_jvm/sorted_set.rs"),
+    ),
+    ("src/jvm/sorting.rs", include_str!("runtime_jvm/sorting.rs")),
+    ("src/jvm/stack.rs", include_str!("runtime_jvm/stack.rs")),
+    (
+        "src/jvm/strict_math.rs",
+        include_str!("runtime_jvm/strict_math.rs"),
+    ),
+    ("src/jvm/string.rs", include_str!("runtime_jvm/string.rs")),
+    (
+        "src/jvm/string_builder.rs",
+        include_str!("runtime_jvm/string_builder.rs"),
+    ),
+    (
+        "src/jvm/string_reader.rs",
+        include_str!("runtime_jvm/string_reader.rs"),
+    ),
+    (
+        "src/jvm/sub_list.rs",
+        include_str!("runtime_jvm/sub_list.rs"),
+    ),
+    ("src/jvm/sub_map.rs", include_str!("runtime_jvm/sub_map.rs")),
+    ("src/jvm/system.rs", include_str!("runtime_jvm/system.rs")),
+    ("src/jvm/tables.rs", include_str!("runtime_jvm/tables.rs")),
+    ("src/jvm/throw.rs", include_str!("runtime_jvm/throw.rs")),
+    (
+        "src/jvm/throwable.rs",
+        include_str!("runtime_jvm/throwable.rs"),
+    ),
+    ("src/jvm/tree.rs", include_str!("runtime_jvm/tree.rs")),
+    (
+        "src/jvm/tree_map.rs",
+        include_str!("runtime_jvm/tree_map.rs"),
+    ),
+    (
+        "src/jvm/tree_set.rs",
+        include_str!("runtime_jvm/tree_set.rs"),
+    ),
+    ("src/jvm/utf8.rs", include_str!("runtime_jvm/utf8.rs")),
+    ("src/jvm/views.rs", include_str!("runtime_jvm/views.rs")),
+];
+
 /// The module of [`RUNTIME_GO`] the prompts describe only when the program
 /// calls `fmt.Scan` or one of its forms ([`Program::library_calls`], issue
 /// #312): every other program's prompt stays as it was, and recordings are
@@ -1928,6 +2119,7 @@ impl Gen<'_> {
                 returns_kept: false,
                 may_be_nil: false,
                 reentrant: false,
+                jvm: None,
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);
