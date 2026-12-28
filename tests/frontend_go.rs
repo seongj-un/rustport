@@ -472,6 +472,65 @@ fn reading_outside_bytes_as_text_is_noted() {
     );
 }
 
+/// Issue #166: a string constant whose bytes are not UTF-8 is another text
+/// in Rust, of another length. It stops where it is written, unless only its
+/// bytes are taken; the name of such a constant is not listed again.
+#[test]
+fn a_string_constant_that_is_not_utf8_stops() {
+    // (declarations, body of `main`, what stops and its column)
+    let cases: [(&str, &str, &[u32]); 9] = [
+        (
+            r#"const magic = "\x89PNG""#,
+            "fmt.Println(len(magic), []byte(magic))",
+            &[15],
+        ),
+        (
+            r#"var t = map[string]string{"a": "\x80"}"#,
+            "fmt.Println(t)",
+            &[32],
+        ),
+        ("", r#"fmt.Printf("%s\xff\n", "x" + "\xfe")"#, &[26, 38]),
+        (
+            "type word string",
+            r#"s := word("\xff"); fmt.Println(s == "\377")"#,
+            &[20, 51],
+        ),
+        // Its bytes, a number, and bytes that are UTF-8 together.
+        ("", r#"fmt.Println([]byte("\x89PNG"), len("\xff"))"#, &[]),
+        (
+            "type blob []byte",
+            r#"fmt.Println(blob("\x89" + "\xff"), append([]byte{}, "\xff"...))"#,
+            &[],
+        ),
+        (
+            "",
+            r#"b := make([]byte, 1); fmt.Println(copy(b, "\xff"), b)"#,
+            &[],
+        ),
+        (
+            r#"const han = "\xea\xb0\x80""#,
+            r#"fmt.Println(han, "\xea" + "\xb0\x80")"#,
+            &[],
+        ),
+        ("", r#"fmt.Println("\u00ff", '\xff', `\xff`, "\\xff")"#, &[]),
+    ];
+    for (decls, body, columns) in cases {
+        let program = program_of(&format!(
+            "import \"fmt\"\n\n{decls}\n\nfunc main() {{ {body} }}\n"
+        ));
+        let found: Vec<(&str, u32)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.construct.as_str(), u.column))
+            .collect();
+        let want: Vec<(&str, u32)> = columns
+            .iter()
+            .map(|c| ("string constant that is not UTF-8", *c))
+            .collect();
+        assert_eq!(found, want, "{decls}\n{body}");
+    }
+}
+
 /// Issue #60: a file is skipped as a generator only when Go leaves it out
 /// too and every constraint line Go reads is the tag `ignore`, so a
 /// generator with the old `// +build ignore` (with or without

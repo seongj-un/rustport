@@ -7,6 +7,7 @@ import (
 	"go/types"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // useFlags is what a function does with a variable (a parameter, a local,
@@ -1336,7 +1337,17 @@ func (x *extractor) scan(p *pkg, f *file) {
 			m.unsupported(f.rel, fd.Pos(), "function without a body (assembly or linkname)")
 		}
 	}
+	bytes := map[ast.Expr]bool{} // what is taken as bytes, not as text
+	whole := token.NoPos         // the end of the last constant expression
 	ast.Inspect(f.ast, func(n ast.Node) bool {
+		if e, ok := n.(ast.Expr); ok {
+			if v := p.info.Types[e].Value; v != nil && inExpr(e) >= whole {
+				whole = e.End()
+				if !bytes[e] && notText(e, v) {
+					m.unsupported(f.rel, e.Pos(), textOutside)
+				}
+			}
+		}
 		switch n := n.(type) {
 		case *ast.GoStmt:
 			m.unsupported(f.rel, n.Pos(), "goroutine (go statement)")
@@ -1389,6 +1400,9 @@ func (x *extractor) scan(p *pkg, f *file) {
 			if textOfBytes(p, n) {
 				x.lossy["string([]byte)"] = true
 			}
+			if e := bytesOfText(p, n); e != nil {
+				bytes[e] = true
+			}
 			if se, ok := unparen(n.Fun).(*ast.SelectorExpr); ok && len(n.Args) == 1 && asciiByte(p, n.Args[0]) {
 				x.ascii[se] = true
 			}
@@ -1426,6 +1440,47 @@ func textOfBytes(p *pkg, call *ast.CallExpr) bool {
 	}
 	e, ok := s.Elem().Underlying().(*types.Basic)
 	return ok && e.Kind() == types.Uint8
+}
+
+// textOutside: a Go string keeps any bytes, a Rust one only UTF-8. The
+// constant would be another text, of another length (issue #166).
+const textOutside = "string constant that is not UTF-8"
+
+// inExpr is a position in e. The start of `"a" + "b" + ..` is as many
+// levels down as it has terms.
+func inExpr(e ast.Expr) token.Pos {
+	if sum, ok := e.(*ast.BinaryExpr); ok {
+		return sum.OpPos
+	}
+	return e.Pos()
+}
+
+// notText: e, whose value is v, is one of textOutside. A name is not: what
+// declares it is.
+func notText(e ast.Expr, v constant.Value) bool {
+	switch e.(type) {
+	case *ast.Ident, *ast.SelectorExpr:
+		return false
+	}
+	return v.Kind() == constant.String && !utf8.ValidString(constant.StringVal(v))
+}
+
+// bytesOfText is the string of which call only takes the bytes, or nil:
+// `[]byte("\x89PNG")`, `append(b, "\xff"...)`, `copy(b, "\xff")`.
+func bytesOfText(p *pkg, call *ast.CallExpr) ast.Expr {
+	if to := p.info.Types[call.Fun]; to.IsType() && len(call.Args) == 1 {
+		if s, ok := to.Type.Underlying().(*types.Slice); ok {
+			if b, ok := s.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Uint8 {
+				return call.Args[0]
+			}
+		}
+		return nil
+	}
+	name := builtinName(call, p.info)
+	if len(call.Args) == 2 && (name == "copy" || name == "append" && call.Ellipsis.IsValid()) {
+		return call.Args[1]
+	}
+	return nil
 }
 
 // asciiByte: e is a constant below 0x80 (`' '`), a character by itself.
