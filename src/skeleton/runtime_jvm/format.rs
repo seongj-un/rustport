@@ -427,7 +427,7 @@ impl Spec {
         } else {
             0
         };
-        format!("{digits:0>width$}")
+        "0".repeat(width.saturating_sub(digits.len())) + digits
     }
 
     /// A number with its sign, the thousands apart for `,` and the zeros.
@@ -532,6 +532,13 @@ fn round(value: &Decimal, count: i32) -> Decimal {
     }
 }
 
+/// `digits` with zeros after them, `all` in all. (`format!` has no width
+/// past 65,535.)
+fn padded(digits: String, all: usize) -> String {
+    let zeros = "0".repeat(all.saturating_sub(digits.len()));
+    digits + &zeros
+}
+
 /// `d.ddd` with `places` digits after the point.
 fn fixed(value: &Decimal, places: i32) -> String {
     let value = round(
@@ -542,8 +549,7 @@ fn fixed(value: &Decimal, places: i32) -> String {
     let lead = (-value.exponent).max(0) as usize;
     let whole = value.exponent.max(0) as usize + 1;
     let all = whole + places as usize;
-    let digits = format!("{}{}", "0".repeat(lead.min(all)), value.digits);
-    let digits = format!("{digits:0<all$}");
+    let digits = padded("0".repeat(lead.min(all)) + &value.digits, all);
     if places == 0 {
         digits
     } else {
@@ -555,7 +561,7 @@ fn fixed(value: &Decimal, places: i32) -> String {
 fn scientific(value: &Decimal, places: i32) -> String {
     let value = round(value, places.saturating_add(1));
     let all = places as usize + 1;
-    let digits = format!("{:0<all$}", value.digits);
+    let digits = padded(value.digits, all);
     let point = if places == 0 { "" } else { "." };
     let sign = if value.exponent < 0 { '-' } else { '+' };
     format!(

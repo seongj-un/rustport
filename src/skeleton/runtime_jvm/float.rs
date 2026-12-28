@@ -39,21 +39,14 @@ pub(super) fn text(x: f32) -> String {
 /// `1e-3`, `1.5f`, `1.5d`, `NaN`, `-Infinity` and `0x1.8p3`; else
 /// `NumberFormatException`. (`null` is a `NullPointerException` in Java.)
 pub fn parse_float(s: impl Into<JString>) -> Result<f32, Throwable> {
-    let trimmed = s.into().trim();
-    if trimmed.length() == 0 {
-        return Err(super::radix::number_format("empty String"));
-    }
+    let given = s.into();
     let sign = |x: f32, negative: bool| if negative { -x } else { x };
-    match decimal::parse(&trimmed.to_string()) {
+    match decimal::parse(&given.trim().to_string()) {
         Some(Number::Decimal(text)) => Ok(text.parse().unwrap_or(f32::NAN)),
         Some(Number::NaN(_)) => Ok(f32::NAN),
         Some(Number::Infinity(negative)) => Ok(sign(f32::INFINITY, negative)),
         Some(Number::Hex(hex)) => Ok(sign(hex.round(24, -149) as f32, hex.negative)),
-        None => Err(super::radix::number_format(
-            JString::new("For input string: \"")
-                .concat(trimmed)
-                .concat("\""),
-        )),
+        None => Err(decimal::not_a_number(&given)),
     }
 }
 

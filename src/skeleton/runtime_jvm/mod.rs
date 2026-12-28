@@ -153,6 +153,9 @@ pub use set::Set;
 #[allow(unused_imports)]
 pub use stack::Stack;
 #[allow(unused_imports)]
+#[cfg(test)]
+pub use string::COPIES;
+#[allow(unused_imports)]
 pub use string::{JString, Needle, Text};
 #[allow(unused_imports)]
 pub use string_builder::StringBuilder;

@@ -23,6 +23,21 @@ struct Inner {
     fields: RefCell<Vec<Rc<dyn Any>>>,
 }
 
+/// Lets go of the causes one after another: a program that wraps an
+/// exception at every try makes a chain too long for a call for each.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let mut rest = std::mem::take(self.suppressed.get_mut());
+        rest.extend(self.cause.take());
+        while let Some(next) = rest.pop() {
+            if let Ok(mut inner) = Rc::try_unwrap(next.0) {
+                rest.append(inner.suppressed.get_mut());
+                rest.extend(inner.cause.take());
+            }
+        }
+    }
+}
+
 impl Throwable {
     /// `new X(message)` for the exception class `class` of the JDK, by its
     /// full name (`"java.lang.IllegalStateException"`). A `None` is the

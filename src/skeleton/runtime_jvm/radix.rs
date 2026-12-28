@@ -39,24 +39,29 @@ fn input(text: impl Text, radix: i32) -> Result<JString, Throwable> {
     Ok(text)
 }
 
-/// The value of `digits`, up to `limit`; `None` for no digits, for a
-/// character that is no digit and for a value past `limit`.
-fn magnitude(digits: &[u16], radix: i32, limit: u64) -> Option<u64> {
+/// Why digits have no value, whichever is met first.
+enum Bad {
+    /// No digit where one has to be.
+    Digit,
+    /// The value is past the limit.
+    Range,
+}
+
+/// The value of `digits`, up to `limit`.
+fn magnitude(digits: &[u16], radix: i32, limit: u64) -> Result<u64, Bad> {
     if digits.is_empty() {
-        return None;
+        return Err(Bad::Digit);
     }
     let mut value = 0u64;
     for unit in digits {
-        let digit = character::digit(*unit, radix);
-        if digit < 0 {
-            return None;
-        }
+        let digit = u64::try_from(character::digit(*unit, radix)).map_err(|_| Bad::Digit)?;
         value = value
-            .checked_mul(radix as u64)?
-            .checked_add(digit as u64)
-            .filter(|v| *v <= limit)?;
+            .checked_mul(radix as u64)
+            .and_then(|v| v.checked_add(digit))
+            .filter(|v| *v <= limit)
+            .ok_or(Bad::Range)?;
     }
-    Some(value)
+    Ok(value)
 }
 
 /// `parseInt` and `parseLong`: `max` is the type's `MAX_VALUE`.
@@ -67,9 +72,9 @@ pub fn parse(text: impl Text, radix: i32, max: i64) -> Result<i64, Throwable> {
     let signed = negative || units.first() == Some(&(b'+' as u16));
     let limit = max as u64 + u64::from(negative);
     match magnitude(&units[usize::from(signed)..], radix, limit) {
-        Some(value) if negative => Ok((value as i64).wrapping_neg()),
-        Some(value) => Ok(value as i64),
-        None => Err(bad_input(&text, radix)),
+        Ok(value) if negative => Ok((value as i64).wrapping_neg()),
+        Ok(value) => Ok(value as i64),
+        Err(_) => Err(bad_input(&text, radix)),
     }
 }
 
@@ -99,17 +104,14 @@ pub fn parse_unsigned(text: impl Text, radix: i32, max: u64, name: &str) -> Resu
         ));
     }
     let digits = &units[usize::from(units.first() == Some(&(b'+' as u16)))..];
-    if let Some(value) = magnitude(digits, radix, max) {
-        return Ok(value);
-    }
-    if !digits.is_empty() && digits.iter().all(|u| character::digit(*u, radix) >= 0) {
-        return Err(number_format(
+    magnitude(digits, radix, max).map_err(|bad| match bad {
+        Bad::Digit => bad_input(&text, radix),
+        Bad::Range => number_format(
             JString::new("String value ")
                 .concat(&text)
                 .concat(format!(" exceeds range of unsigned {name}.")),
-        ));
-    }
-    Err(bad_input(&text, radix))
+        ),
+    })
 }
 
 /// `Integer.decode` and `Long.decode`: `0x`, `0X`, `#` and a leading `0`
