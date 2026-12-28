@@ -1,6 +1,6 @@
 # 중간 표현
 
-언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. Java 프런트엔드(`frontends/java`)도 같고, 아직 `convert`가 부르지 않습니다(issue #344). 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
+언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. Java 프런트엔드(`frontends/java`)도 같습니다(issue #344). 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
 
 ## 원칙
 
@@ -138,4 +138,4 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
 - `rustport convert`가 `node frontends/ts/extract.mjs <src>`를 실행합니다. 다른 자식 프로세스와 같이 `exec::run`으로 만들고, Landlock이 있으면 격리 안에서(소스 폴더, 프런트엔드, 런타임 읽기, 빈 임시 폴더 쓰기만), 빌드 자원 상한과 깨끗한 환경으로 돕니다.
 - TypeScript 컴파일러는 npm `typescript` 6.0.3으로 고정합니다(`frontends/ts/package-lock.json`). 먼저 `npm ci --prefix frontends/ts`가 필요합니다. `RUSTPORT_TS_FRONTEND`에 절대 경로를 주면 다른 위치의 프런트엔드를 씁니다.
 - 시험: `tests/fixtures/ts/<이름>/src`의 작은 픽스처마다 중간 표현을 `ir.json` 스냅숏과 비교합니다(`tests/frontend.rs`). `RUSTPORT_UPDATE_SNAPSHOTS=1`이면 스냅숏을 새로 씁니다.
-- Java 프런트엔드(`frontends/java`, issue #344)는 JDK만 쓰는 Java 프로그램이고 `frontend_jvm::extract_java`가 부릅니다(`convert`에는 아직 잇지 않았습니다). `PATH`의 JDK 17 이상으로 처음 쓸 때 빌드해 rustport 캐시(`java-frontend/<키>`)에 두고, 키는 프런트엔드 소스와 JDK 버전으로 만듭니다. 프로젝트의 클래스를 싣거나 실행하지 않고, 애너테이션 처리기도 돌리지 않습니다(`-proc:none`). `RUSTPORT_JAVA_FRONTEND`에 절대 경로를 주면 다른 위치의 소스를 씁니다. 시험은 `tests/frontend_java.rs`이고 픽스처는 `tests/fixtures/java/<이름>`입니다.
+- Java 프런트엔드(`frontends/java`, issue #344)는 JDK만 쓰는 Java 프로그램이고 `convert --skeleton-only`가 `frontend_jvm::extract_java`로 부릅니다([convert-java.md](convert-java.md)). `PATH`의 JDK 17 이상으로 처음 쓸 때 빌드해 rustport 캐시(`java-frontend/<키>`)에 두고, 키는 프런트엔드 소스와 JDK 버전으로 만듭니다. 프로젝트의 클래스를 싣거나 실행하지 않고, 애너테이션 처리기도 돌리지 않습니다(`-proc:none`). `RUSTPORT_JAVA_FRONTEND`에 절대 경로를 주면 다른 위치의 소스를 씁니다. 시험은 `tests/frontend_java.rs`이고 픽스처는 `tests/fixtures/java/<이름>`입니다.
