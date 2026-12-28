@@ -292,13 +292,14 @@ macro_rules! error_print_format {
 }
 
 /// `a + b + ...` where one of the first two is a string: `jvm::concat!(a, 1,
-/// "x")`. Numbers before the first string are added first in Java.
+/// "x")`. Numbers before the first string are added first in Java. Each value
+/// becomes text before the next one is worked out, which may change it.
 macro_rules! concat_values {
     ($($arg:expr),+ $(,)?) => {{
+        #[allow(unused_imports)]
+        use jvm::Value as _;
         let text = jvm::StringBuilder::new();
-        for value in &jvm::values!($($arg),+) {
-            text.append(value);
-        }
+        $(text.append(&($arg).value());)+
         text.to_jstring()
     }};
 }
