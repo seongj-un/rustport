@@ -2713,12 +2713,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     )
     .unwrap();
     // Issue #156: a subclass gets a static field of its own. Issue #297: a
-    // method of an object literal has no way to the object.
+    // method of an object literal has no way to the object. Issue #226: what
+    // is thrown has no place for the type argument of an error class.
     let classes = dir.path().join("classes");
     fs::create_dir_all(classes.join("src")).unwrap();
     fs::write(
         classes.join("src/main.ts"),
-        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\n",
+        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\nclass Failure<T> extends Error { constructor(public value: T) { super(\"failure\"); } }\ntry { throw new Failure<number>(1); } catch (e) { console.log((e as Error).message); }\n",
     )
     .unwrap();
     let node = dir.path().join("node");
@@ -2758,6 +2759,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
                 "main.ts:8: class use outside the v1 range (this in a function that is no class member)",
+                "main.ts:10: class use outside the v1 range (an error class with type parameters)",
             ],
         ),
         (

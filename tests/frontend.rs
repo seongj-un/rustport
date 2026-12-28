@@ -5724,6 +5724,59 @@ class Tag { get name() { return \"tag\"; } }
     }
 }
 
+/// Issue #226: what a function throws is one Rust enum with a variant for
+/// each error class and no type parameters, so `class Failure<T> extends
+/// Error` cannot be one of them. Where the program names the class, or one
+/// that extends it, the conversion stops before a model is asked; elsewhere
+/// it is a note. A plain error class and a generic class that is no error
+/// stay as they were.
+#[test]
+fn an_error_class_with_type_parameters_is_listed_where_it_runs() {
+    const GENERIC: &str = "class use outside the v1 range (an error class with type parameters)";
+    let failure =
+        "class Failure<T> extends Error { constructor(public value: T) { super(\"failure\"); } }\n";
+    let caught = "catch (e) { console.log((e as Error).message); }\n";
+    for (before, more, want, noted) in [
+        (
+            failure,
+            format!("try {{ throw new Failure<number>(1); }} {caught}"),
+            vec![(1, GENERIC)],
+            vec![],
+        ),
+        // Nothing calls the function that throws it.
+        (
+            failure,
+            "function unused() { throw new Failure<string>(\"x\"); }\nconsole.log(\"ok\");\n"
+                .to_string(),
+            vec![],
+            vec![1],
+        ),
+        // A class that extends it has no parameters of its own.
+        (
+            failure,
+            format!("class Sub extends Failure<number> {{}}\ntry {{ throw new Sub(1); }} {caught}"),
+            vec![(1, GENERIC)],
+            vec![],
+        ),
+        (
+            "class Plain extends Error {}\nclass Box<T> { constructor(public value: T) {} }\n",
+            format!("try {{ throw new Plain(String(new Box<number>(1).value)); }} {caught}"),
+            vec![],
+            vec![],
+        ),
+    ] {
+        let program = read_main(&format!("{before}{more}"));
+        assert_eq!(listed(&program), want, "{more}");
+        let lines: Vec<u32> = program
+            .notes
+            .iter()
+            .filter(|n| n.contains("타입 매개변수가 있는 오류 클래스(v1 범위 밖)"))
+            .map(|n| n.split(':').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(lines, noted, "{more}: {:?}", program.notes);
+    }
+}
+
 /// Review of PR #249: the prompt of the code that changes what a function
 /// gave it says so, and what to change instead. Where the value may be a new
 /// one, or is only read, no prompt says anything.
