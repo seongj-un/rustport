@@ -11583,3 +11583,127 @@ fn a_name_a_module_defines_twice_is_marked() {
         []
     );
 }
+
+/// Issue #347: `self._items = {}` says nothing of what it holds, so
+/// `self._items[name].finish()` took `&self`, and the object was changed in
+/// a copy. A method that the program defines and that changes its object
+/// changes the one it is called on, whose class is not known, too; so does
+/// one called on what a method or `min` gives. A method that changes
+/// nothing, or that only the standard library has, does not.
+#[test]
+fn a_method_that_changes_an_object_of_an_unknown_class_changes_its_owner() {
+    let program = program_of(&[(
+        "main.py",
+        r#"class Item:
+    def __init__(self) -> None:
+        self.n = 0
+        self.tags = []
+
+    def finish(self) -> None:
+        self.n += 1
+
+    def label(self) -> str:
+        return str(self.n)
+
+
+class Store:
+    def __init__(self) -> None:
+        self._items = {}
+        self.rows: list[Item] = []
+
+    def find(self, name: str) -> Item:
+        return self._items[name]
+
+    def by_key(self, name: str) -> None:
+        self._items[name].finish()
+
+    def by_get(self, name: str) -> None:
+        self._items.get(name).finish()
+
+    def each(self) -> None:
+        for item in self._items.values():
+            item.finish()
+
+    def found(self, name: str) -> None:
+        self.find(name).finish()
+
+    def found_first(self, name: str) -> None:
+        item = self.find(name)
+        item.finish()
+
+    def tagged(self, name: str) -> None:
+        self.find(name).tags.append("a")
+
+    def least(self) -> None:
+        min(self.rows, key=lambda r: r.n).finish()
+
+    def first(self) -> None:
+        next(r for r in self.rows if r.n).finish()
+
+    def shown(self, name: str) -> str:
+        return self._items[name].label() + self.find(name).label()
+
+    def text(self, name: str) -> str:
+        return self._items[name].strip().upper()
+
+    def fresh(self) -> int:
+        item = Item()
+        item.finish()
+        return item.n
+
+
+def outside(store: Store) -> None:
+    store.find("a").finish()
+
+
+def given(item) -> None:
+    item.finish()
+
+
+def named(store: Store) -> str:
+    return store.find("a").label()
+
+
+s = Store()
+print(s.fresh())
+"#,
+    )]);
+    let store = class(&program, "main.py", "Store");
+    let changing: Vec<&str> = (store.methods.iter())
+        .filter(|m| m.mutates_this)
+        .map(|m| m.function.name.as_str())
+        .collect();
+    assert_eq!(
+        changing,
+        [
+            "by_key",
+            "by_get",
+            "each",
+            "found",
+            "found_first",
+            "tagged",
+            "least",
+            "first"
+        ]
+    );
+    for (name, mutated) in [("outside", true), ("given", true), ("named", false)] {
+        let f = function(&program, "main.py", name);
+        assert_eq!(f.params[0].mutated, mutated, "{name}");
+    }
+}
+
+/// Issue #347: the rule goes by the name of the method, so it holds only
+/// where the class is not known. An object of a known class whose method of
+/// that name changes nothing is not changed.
+#[test]
+fn a_known_class_is_asked_for_its_own_method() {
+    let program = program_of(&[(
+        "main.py",
+        "class Pen:\n    def __init__(self) -> None:\n        self.ink = 9\n\n    def draw(self) -> int:\n        self.ink -= 1\n        return self.ink\n\n\nclass Stamp:\n    def draw(self) -> int:\n        return 1\n\n\nclass Case:\n    def __init__(self) -> None:\n        self.pens: list[Pen] = []\n        self.stamps: list[Stamp] = []\n        self.loose = []\n\n    def pen(self) -> int:\n        return self.pens[0].draw()\n\n    def stamp(self) -> int:\n        return self.stamps[0].draw()\n\n    def any(self) -> int:\n        return self.loose[0].draw()\n\n\nprint(Case())\n",
+    )]);
+    let case = class(&program, "main.py", "Case");
+    let changes: Vec<(&str, bool)> = (case.methods.iter())
+        .map(|m| (m.function.name.as_str(), m.mutates_this))
+        .collect();
+    assert_eq!(changes, [("pen", true), ("stamp", false), ("any", true)]);
+}

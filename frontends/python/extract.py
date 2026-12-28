@@ -921,6 +921,8 @@ CHANGING_FUNCTIONS = {
 # leaves the receiver as it was, changing one of its elements does not.
 COPYING_METHODS = {"copy", "items", "keys", "values", "most_common", "elements"}
 COPYING_FUNCTIONS = {"list", "tuple", "set", "frozenset", "dict", "sorted", "reversed", "enumerate", "zip", "iter", "filter", "map"}
+# Functions that give one item of what they are given.
+ITEM_FUNCTIONS = {"min", "max", "next"}
 # Methods whose result is a new value unrelated to the receiver (strings).
 FRESH_METHODS = {
     "split", "rsplit", "splitlines", "strip", "lstrip", "rstrip", "lower", "upper",
@@ -5496,6 +5498,15 @@ class Extractor:
         program = self.program
         units = self.every_unit()
 
+        # The names of the methods that change their object: ("<name>",
+        # "finish") is a call of `finish` on an object of unknown class.
+        changing = {key[1].rsplit(".", 1)[-1] for key, unit in units.items() if unit.method and unit.method["mutates_this"]}
+
+        def changes_object(callee):
+            if callee[0] == "<name>":
+                return callee[1] in changing
+            return callee in units and units[callee].method and units[callee].method["mutates_this"]
+
         def callee_changes(callee, index):
             unit = units.get(callee)
             if unit is None:
@@ -5511,18 +5522,19 @@ class Extractor:
             for unit in units.values():
                 method = unit.method
                 if method is not None and not method["is_static"] and not method["mutates_this"]:
-                    if unit.mutates_self or any(
-                        units[c].method and units[c].method["mutates_this"] for c in unit.self_calls if c in units
-                    ) or any(use[0] == "self" and callee_changes(use[1], use[2]) for use in unit.arg_uses):
+                    if unit.mutates_self or any(map(changes_object, unit.self_calls)) or any(
+                        use[0] == "self" and callee_changes(use[1], use[2]) for use in unit.arg_uses
+                    ):
                         method["mutates_this"] = True
+                        changing.add(unit.qualname.rsplit(".", 1)[-1])
                         changed = True
                 for p in unit.fn["params"]:
                     if p["mutated"]:
                         continue
                     calls = unit.param_calls.get(p["name"], set())
-                    if p["name"] in unit.mutated_params or any(
-                        units[c].method and units[c].method["mutates_this"] for c in calls if c in units
-                    ) or any(use[0] == p["name"] and callee_changes(use[1], use[2]) for use in unit.arg_uses):
+                    if p["name"] in unit.mutated_params or any(map(changes_object, calls)) or any(
+                        use[0] == p["name"] and callee_changes(use[1], use[2]) for use in unit.arg_uses
+                    ):
                         p["mutated"] = True
                         changed = True
                 raises = {}
@@ -5551,7 +5563,7 @@ class Extractor:
                 if const in program.consts:
                     program.consts[const]["mutated"] = True
             for const, callees in unit.const_calls.items():
-                if const in program.consts and any(units[c].method and units[c].method["mutates_this"] for c in callees if c in units):
+                if const in program.consts and any(map(changes_object, callees)):
                     program.consts[const]["mutated"] = True
             for who, callee, index in unit.arg_uses:
                 if isinstance(who, tuple) and who in program.consts and callee_changes(callee, index):
@@ -5812,16 +5824,28 @@ class Analyzer:
             return (inner[0], False) if inner else None
         if isinstance(e, ast.Call):
             if isinstance(e.func, ast.Attribute):
-                if e.func.attr in FRESH_METHODS:
+                # `find` of a string, not one that the program writes.
+                if e.func.attr in FRESH_METHODS and self.callee(e) is None:
                     return None
                 inner = self.value(e.func.value)
                 if inner is None:
                     return None
                 return (inner[0], e.func.attr in COPYING_METHODS)
-            if isinstance(e.func, ast.Name) and e.func.id in COPYING_FUNCTIONS and e.args:
+            if isinstance(e.func, ast.Name) and e.func.id in COPYING_FUNCTIONS | ITEM_FUNCTIONS and e.args:
                 inner = self.value(e.args[0])
-                return (inner[0], True) if inner else None
+                return (inner[0], e.func.id in COPYING_FUNCTIONS) if inner else None
             return None
+        if isinstance(e, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and isinstance(e.elt, ast.Name):
+            # `[row for row in self.rows if row.done]`
+            for gen in e.generators:
+                if e.elt.id in {n.id for n in ast.walk(gen.target) if isinstance(n, ast.Name)}:
+                    inner = self.value(gen.iter)
+                    return (inner[0], True) if inner else None
+            return None
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
+            # `(self.rows + more)[0]`: a new list of what is in both.
+            inner = self.value(e.left) or self.value(e.right)
+            return (inner[0], True) if inner else None
         if isinstance(e, ast.IfExp):
             return self.value(e.body) or self.value(e.orelse)
         if isinstance(e, ast.BoolOp):
@@ -6592,6 +6616,11 @@ class Analyzer:
         callee = self.program.function_values.callee(self, node)
         if callee is not None:
             self.given_to(callee, node)
+        elif isinstance(func, ast.Attribute) and self.program.function_values.methods_at(self, node) is None:
+            # An object of unknown class (`self._items[name].finish()` with
+            # `_items = {}`): any method of the name may be the one called,
+            # so one that changes its object is enough (issue #347).
+            self.run_on(func.value, ("<name>", func.attr))
         self.outside_call(node, handlers, line)
         given = self.function_given(node)
         if given is not None and self.callee(given) is not None:
@@ -6617,21 +6646,25 @@ class Analyzer:
     def given_to(self, callee, node):
         """Notes the objects that a call of `callee` runs on or is given,
         which it may change."""
-        unit = self.unit
         if isinstance(node.func, ast.Attribute):
-            v = self.value(node.func.value)
-            if v is not None and not v[1]:
-                who = v[0]
-                if who == "self":
-                    unit.self_calls.add(callee)
-                elif isinstance(who, str):
-                    unit.param_calls.setdefault(who, set()).add(callee)
-                else:
-                    unit.const_calls.setdefault(who, set()).add(callee)
+            self.run_on(node.func.value, callee)
         for index, arg in enumerate(node.args):
             v = self.value(arg)
             if v is not None and not v[1]:
-                unit.arg_uses.append((v[0], callee, index))
+                self.unit.arg_uses.append((v[0], callee, index))
+
+    def run_on(self, e, callee):
+        """Notes that `callee` runs on the object `e`."""
+        unit = self.unit
+        v = self.value(e)
+        if v is None or v[1]:
+            return
+        if v[0] == "self":
+            unit.self_calls.add(callee)
+        elif isinstance(v[0], str):
+            unit.param_calls.setdefault(v[0], set()).add(callee)
+        else:
+            unit.const_calls.setdefault(v[0], set()).add(callee)
 
     def outside_call(self, node, handlers, line):
         """Notes what a call can raise that goes to no project function
