@@ -27,7 +27,7 @@ const TEXTS = new Set([
   "process.argv", "os.homedir", "os.tmpdir", "os.platform", "os.EOL", "url.fileURLToPath",
 ]);
 /** Objects of Node of which only a part is one of these. */
-const PARTS = new Set(["process.env", "process.stdout", "process.stderr", "fs.statSync", "fs.lstatSync", "readline.createInterface", "crypto.createHash"]);
+const PARTS = new Set(["path.parse", "process.env", "process.stdout", "process.stderr", "fs.statSync", "fs.lstatSync", "readline.createInterface", "crypto.createHash"]);
 /** The name of what already stops the conversion where it is used. */
 export const STOPS = "stops";
 /** Functions of `Object` and `Array` that give the parts of an object. */
@@ -409,6 +409,7 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isOnlyErr
       // A second argument of `JSON.parse` may make dates.
       if (callee.expression.getText() === "JSON") return isJsonTaken && method === "parse" && e.arguments.length === 1;
       if (method === "update") return within && isKnown(callee.expression, true);
+      if (method === "toString" && isBytes(callee.expression)) return true;
       // `text.trim()`, `rows.map((row) => row.name)`; `hash.digest()` gives bytes.
       return (PLAIN_METHODS.has(method) || (method === "digest" && e.arguments.length > 0)) && isKnown(callee.expression, true)
         && e.arguments.every((arg) => (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg) ? givesPlain(arg)
@@ -433,6 +434,14 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isOnlyErr
       outer = outer.parent.parent;
     }
     return isDeclaredOutside(outer, within || outer !== decl);
+  };
+  /** `readFileSync(path)`, or a name for it: Node shows a `Buffer`, but
+   * `.toString()` makes a text of it. */
+  const isBytes = (e) => {
+    const decl = ts.isIdentifier(bare(e)) ? symbolOf(bare(e))?.valueDeclaration : undefined;
+    const isConst = decl !== undefined && ts.isVariableDeclaration(decl) && (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0;
+    const from = bare(isConst && decl.initializer !== undefined ? decl.initializer : e);
+    return ts.isCallExpression(from) && memberOf(bare(from.expression)) === "fs.readFileSync";
   };
   const isDeclaredOutside = (decl, within) => {
     if (ts.isParameter(decl)) {

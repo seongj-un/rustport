@@ -2014,7 +2014,25 @@ all.filter((s): s is Extract<Shape, { kind: "a" }> => s.kind...: { kind: string,
 type Shape = { kind: "a"; r: number } | { kind: "b"; w: number }; const all: Shape[] = [{ kind: "a", r: 1 }, { kind: "b", w: 2 }]; console.log(all.filter((s): s is Extract<Shape, { kind: "a" }> => s.kind === "a"));
 ---
 all.filter((x): x is T => x !== undefined): { id: number }[], all.filter(has): { id: number }[]
-interface T { id: number } const all: (T | undefined)[] = [{ id: 1 }, undefined]; const has = <V>(v: V | undefined): v is V => v !== undefined; console.log(all.filter((x): x is T => x !== undefined), all.filter(has));"##;
+interface T { id: number } const all: (T | undefined)[] = [{ id: 1 }, undefined]; const has = <V>(v: V | undefined): v is V => v !== undefined; console.log(all.filter((x): x is T => x !== undefined), all.filter(has));
+---
+text: any; text.split("\n").length: any, text.split("\n"): any
+import fs from "fs"; const text = fs.readFileSync("a").toString(); console.log(text); console.log(text.split("\n").length, text.split("\n"));
+---
+text: any, bytes.toString().trim(): any
+import { readFileSync } from "node:fs"; const bytes = readFileSync("a"); const text = bytes.toString("utf8"); console.log(text, bytes.toString().trim());
+---
+path.parse(p).name: any, base: any, ext: any
+import path from "path"; const p = process.argv[2] ?? "a.txt"; const { base, ext } = path.parse(p); console.log(path.parse(p).name, base, ext);
+---
+stop console.log of a value of the type any
+import fs from "fs"; console.log(fs.readFileSync("a"));
+---
+stop console.log of a value of the type any; stop console.log of a value of the type any
+import fs from "fs"; const bytes = fs.readFileSync("a"); console.log(bytes.slice(0, 2)); console.log(bytes);
+---
+stop console.log of a value of the type any
+import path from "path"; console.log(path.parse("a/b.txt"));"##;
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for (i, program) in programs.split("\n---\n").enumerate() {
