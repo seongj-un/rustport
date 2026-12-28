@@ -192,6 +192,12 @@ const cfg = JSON.parse(text) as Config;
             true,
             "const c = { ...cfg, at: 1, server: { ...cfg.server, up: true } }; console.log(c.name, c.at, c.server.up);",
         ),
+        // Each part of the type declares some of the keys.
+        (
+            "intersection",
+            true,
+            "type Sized = Config & { size: number }; const s = JSON.parse(text) as Sized; console.log(s.name, s.server.port, s.size);",
+        ),
         ("stringify", false, "console.log(JSON.stringify(cfg));"),
         (
             "stringify_part",
@@ -414,7 +420,7 @@ const cfg = JSON.parse(text) as Config;
             "const { note = 'x', server: { host } = { host: 'h', port: 1 } } = cfg; console.log(note, host);",
         ),
         (
-            "undeclared_key",
+            "undeclared_key_of_record",
             false,
             "type Flat = { name: string }; const all: Record<string, string> = cfg as Flat; console.log(all.note);",
         ),
