@@ -1115,6 +1115,55 @@ fn a_source_folder_that_cannot_be_read_stops() {
     }
 }
 
+/// Issue #330: without `--out`, `suggest` writes into the working folder,
+/// which may be a repository of someone else. A link under the name of its
+/// file is replaced, and the file it names stays. The control: a link the
+/// user gives to `--out` is written through.
+#[test]
+fn suggest_writes_its_default_file_through_no_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let victim = tmp.path().join("victim");
+    let c = "int twice(int x) { return x * 2; }\n\nint main(void) { return twice(0); }\n";
+    for (lang, file, text) in [
+        (
+            "python",
+            "main.py",
+            "def twice(x: int) -> int:\n    return x * 2\n",
+        ),
+        (
+            "ts",
+            "main.ts",
+            "export function twice(x: number): number {\n  return x * 2;\n}\n",
+        ),
+        ("c", "main.c", c),
+    ] {
+        let project = tmp.path().join(lang);
+        write(&project.join("src").join(file), text);
+        let link = project.join("rustport-suggest.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let suggest = |out: &[&str]| {
+            write(&victim, "KEEP");
+            let run = rustport()
+                .args(["suggest", ".", "--lang", lang])
+                .args(out)
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(0), "{lang}: {}", stderr_text(&run));
+            fs::read_to_string(&victim).unwrap()
+        };
+        let answer = format!("\"lang\": \"{lang}\"");
+        let given = suggest(&["--out", "rustport-suggest.json"]);
+        assert!(given.contains(&answer), "{lang}: {given}");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink(), "{lang}");
+
+        assert_eq!(suggest(&[]), "KEEP", "{lang}");
+        assert!(fs::symlink_metadata(&link).unwrap().is_file(), "{lang}");
+        let written = fs::read_to_string(&link).unwrap();
+        assert!(written.contains(&answer), "{lang}: {written}");
+    }
+}
+
 #[test]
 fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();

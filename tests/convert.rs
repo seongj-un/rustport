@@ -737,6 +737,118 @@ pub fn module_init() {
     assert!(run.complete, "{:#}", run.report);
 }
 
+/// Runs `answer` as the bodies of the fixture `name`, whose cases Node
+/// recorded: all three must match.
+fn fills_like_node(name: &'static str, answer: &str) {
+    let limits = Limits {
+        fix_rounds: 0,
+        ..rustport::fill::DEFAULT_LIMITS
+    };
+    let setup = Setup {
+        fixture: Some(name),
+        ..Setup::default()
+    };
+    let run = convert_shout_with(&[answer], limits, setup);
+    assert_eq!(run.report["build_ok"], true, "{:#}", run.report);
+    assert_eq!(run.report["compare"]["passed"], 3, "{:#}", run.report);
+    assert!(run.complete, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains("Everything here runs in order, without promises"),
+        "{}",
+        run.prompts[0]
+    );
+}
+
+/// Issue #269: `async` functions, `await` and `fs/promises` are plain
+/// functions and calls. The file is read, changed and written, and the
+/// `.catch` of the last call gets what a function below it threw.
+#[test]
+fn async_functions_run_as_plain_ones() {
+    let answer = r#"```rust
+pub fn load(path: &str) -> Result<Vec<Task>, Exception> {
+    let text = js::read_file_utf8(path).unwrap_or_else(|_| "[]".to_string());
+    Ok(js::json_as::<Vec<Task>>(js::json_parse(&text)?))
+}
+
+pub fn save(path: &str, tasks: &[Task]) -> Result<(), Exception> {
+    let text = format!("{}\n", js::json_stringify(tasks, 0));
+    js::rt_write_file(path, &text, None)?;
+    Ok(())
+}
+
+pub fn finish(tasks: &mut Vec<Task>, title: &str) -> Result<(), Exception> {
+    match tasks.iter_mut().find(|t| t.title == title) {
+        Some(task) => {
+            task.done = true;
+            Ok(())
+        }
+        None => Err(js::JsError::new("Error", &format!("no task {title}")).into()),
+    }
+}
+
+pub fn main(command: &str, title: &str) -> Result<(), Exception> {
+    let mut tasks = load("tasks.json")?;
+    if command == "add" {
+        tasks.push(Task { title: title.to_string(), done: false });
+    } else if command == "done" {
+        finish(&mut tasks, title)?;
+    } else {
+        return Err(js::JsError::new("Error", &format!("unknown command {command}")).into());
+    }
+    save("tasks.json", &tasks)?;
+    for task in &tasks {
+        js::console_log(&format!("{} {}", if task.done { "x" } else { "-" }, task.title));
+    }
+    Ok(())
+}
+
+pub fn module_init() {
+    let args = js::argv();
+    let at = |i: usize| args.get(i).map_or("", String::as_str);
+    if let Err(error) = main(at(2), at(3)) {
+        js::console_error(&format!("error: {}", error.message()));
+        js::set_exit_code(1);
+    }
+}
+```"#;
+    fills_like_node("async-tasks", answer);
+}
+
+/// Issue #269: a last call that nothing catches ends the program with exit
+/// code 1, after what it printed before it failed.
+#[test]
+fn an_uncaught_rejection_ends_with_exit_code_1() {
+    let answer = r#"```rust
+pub fn total(path: &str) -> Result<f64, Exception> {
+    let text = js::read_file_utf8(path)?;
+    let mut sum = 0.0;
+    for line in js::trim(&text).split('\n') {
+        let n = js::parse_number(line);
+        if n.is_nan() {
+            return Err(js::JsError::new("Error", &format!("not a number: {line}")).into());
+        }
+        sum += n;
+    }
+    Ok(sum)
+}
+
+pub fn main() -> Result<(), Exception> {
+    for path in &js::argv()[2..] {
+        js::console_log(&format!("{path}: {}", js::number_to_string(total(path)?)));
+    }
+    Ok(())
+}
+
+pub fn module_init() {
+    if let Err(error) = main() {
+        js::console_error(&format!("{}: {}", error.name(), error.message()));
+        js::set_exit_code(1);
+    }
+}
+```"#;
+    fills_like_node("async-fails", answer);
+}
+
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,
@@ -2555,7 +2667,7 @@ fn asynchronous_typescript_stops_before_any_model_call() {
     fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("src/main.ts"),
-        "async function twice(n: number): Promise<number> {\n  return n * 2;\n}\nexport async function unused(): Promise<number> {\n  return twice(1);\n}\ntwice(2).then((n) => console.log(n));\nconsole.log(1);\n",
+        "async function twice(n: number): Promise<number> {\n  return n * 2;\n}\nexport function unused(): void {\n  twice(1);\n}\ntwice(2).then((n) => console.log(n));\nconsole.log(await twice(3));\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -2580,12 +2692,12 @@ fn asynchronous_typescript_stops_before_any_model_call() {
     );
     assert!(
         stdout.contains(
-            "비동기 코드(async 함수, await, Promise)가 있어 모델을 부르지 않고 멈췄습니다"
+            "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다"
         ),
         "{stdout}"
     );
     assert!(
-        stdout.contains("main.ts:4: async function: 비동기 코드(v1 범위 밖)이지만"),
+        stdout.contains("main.ts:5: a call that nothing waits for: 비동기 코드(v1 범위 밖)이지만"),
         "{stdout}"
     );
     let report: serde_json::Value =
@@ -2593,10 +2705,7 @@ fn asynchronous_typescript_stops_before_any_model_call() {
             .unwrap();
     assert_eq!(report["llm"]["calls"], 0);
     let listed = report["async_outside_v1"].as_array().unwrap();
-    let starts = [
-        "main.ts:1: asynchronous code outside the v1 range (async function)",
-        "main.ts:7: asynchronous code outside the v1 range (Promise.prototype.then)",
-    ];
+    let starts = ["main.ts:7: asynchronous code outside the v1 range (Promise.prototype.then)"];
     assert_eq!(listed.len(), starts.len(), "{listed:?}");
     for (line, start) in listed.iter().zip(starts) {
         assert!(line.as_str().unwrap().starts_with(start), "{line}");
@@ -3008,6 +3117,52 @@ fn what_nothing_reaches_goes_on_to_the_model() {
         "{stdout}"
     );
     assert!(dir.path().join("out/src/main.rs").exists(), "{stdout}");
+}
+
+/// Issue #271: what only computes goes on to the model, with the note of
+/// its import. A function the runtime has, but that came with a star, stops
+/// with a sentence of its own: not that the runtime does not have it.
+#[test]
+fn what_only_computes_goes_on_and_a_star_import_has_its_own_reason() {
+    let _serial = serial();
+    let heap = "import heapq\nimport operator\n\n\ndef first(h: list[int]) -> int:\n    heapq.heapify(h)\n    return operator.add(h[0], 1)\n\n\nif __name__ == \"__main__\":\n    print(first([2, 1]))\n";
+    let star =
+        "from common import *\n\nif __name__ == \"__main__\":\n    print(os.path.exists(\"a\"))\n";
+    let missing = "런타임에 없는 표준 모듈의 이름";
+    let own = "쓰는 파일에서 직접 import os, import time으로";
+    for (files, stops) in [
+        (vec![("main.py", heap)], false),
+        (vec![("main.py", star), ("common.py", "import os\n")], true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &files,
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{stdout}");
+        assert_eq!(
+            stdout.contains("녹화된 응답이 없습니다"),
+            !stops,
+            "{stdout}"
+        );
+        assert!(!stdout.contains(missing), "{stdout}");
+        assert_eq!(stdout.contains(own), stops, "{stdout}");
+        let uses = report.get("outside_uses");
+        assert_eq!(uses.is_some(), stops, "{report}");
+        if let Some(uses) = uses {
+            assert_eq!(
+                *uses,
+                serde_json::json!([{
+                    "kind": "star_import",
+                    "name": "os.path.exists",
+                    "places": ["main.py:4"],
+                }])
+            );
+        }
+    }
 }
 
 /// Issue #271: a TypeScript member name with half a character is another

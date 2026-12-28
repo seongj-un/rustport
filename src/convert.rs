@@ -676,7 +676,7 @@ impl Outside<'_> {
 /// Stops before any model call: the program changes files in a way v1
 /// cannot convert (`unlinkSync`, `Path.unlink`, `remove`), uses local time
 /// where the entry point reaches it (`getFullYear`, `new Date()`), calls
-/// a standard C function the runtime does not have (`time`, `fseek`), or
+/// a standard C function the runtime does not have (`time`, `system`), or
 /// has another kind of [`Outside`].
 /// Writes a report with the calls and returns `false` (the conversion is
 /// not complete).
@@ -687,8 +687,8 @@ fn stop_outside_v1(
 ) -> Result<bool, Error> {
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
-    let asynchronous = "비동기 코드(async 함수, await, Promise)가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 적힌 순서대로만 실행합니다, docs/convert.md)";
-    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, fseek 등은 v1 범위 밖, docs/convert-c.md)";
+    let asynchronous = "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 적힌 순서대로만 실행합니다, docs/convert.md)";
+    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, system 등은 v1 범위 밖, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
@@ -822,6 +822,9 @@ fn why_outside(kind: ir::OutsideKind) -> &'static str {
     match kind {
         ir::OutsideKind::Standard => {
             "실행되는 코드가 런타임에 없는 표준 모듈의 이름을 써서 모델을 부르지 않고 멈췄습니다(쓸 수 있는 모듈과 바꾸는 방법은 docs/convert-python.md)"
+        }
+        ir::OutsideKind::StarImport => {
+            "실행되는 코드가 os나 time의 함수를 from .. import *로 받아 써서 모델을 부르지 않고 멈췄습니다(쓰는 파일에서 직접 import os, import time으로 받게 바꿔 주세요)"
         }
         ir::OutsideKind::Package => {
             "실행되는 코드가 외부 패키지를 써서 모델을 부르지 않고 멈췄습니다(변환한 프로그램에는 그 패키지가 없습니다. 프로젝트의 모듈이면 그 파일이 src 폴더에 있어야 합니다, docs/convert-python.md)"

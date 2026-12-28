@@ -21,7 +21,7 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 
 ## suggest
 
-`rustport suggest <프로젝트> [--lang ts|python|c] [--out <파일>] [--json]`은 함수마다 옮길 수 있는지 판정하고, 옮길 수 있는 함수에 점수를 매겨 표와 `rustport-suggest.json`(기본은 작업 폴더)으로 냅니다. 프로젝트를 바꾸지 않고 모델도 부르지 않습니다.
+`rustport suggest <프로젝트> [--lang ts|python|c] [--out <파일>] [--json]`은 함수마다 옮길 수 있는지 판정하고, 옮길 수 있는 함수에 점수를 매겨 표와 `rustport-suggest.json`(기본은 작업 폴더)으로 냅니다. `--out`을 주지 않았고 작업 폴더의 그 이름이 심볼릭 링크이면, 링크가 가리키는 파일에 쓰지 않고 링크를 결과 파일로 바꿉니다(issue #330). `--out`에 준 경로는 링크나 `/dev/stdout`이어도 그대로 씁니다. 프로젝트를 바꾸지 않고 모델도 부르지 않습니다.
 
 **읽는 것**
 
