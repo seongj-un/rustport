@@ -1370,6 +1370,16 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         ("console.log(new globalThis.Function(\"return 1\")());".to_string(), &["Function"]),
         ("const f: Function = () => 1;\nconsole.log(f instanceof Function);".to_string(), &[]),
         ("const d = JSON.parse(\"{}\");\nconsole.log(d, d.stack, [d.error]);".to_string(), &[]),
+        // Issue #229: a built-in function the program replaces or adds.
+        ("String.prototype.trim = () => \"T\";\nDate.parse = (s: string): number => s.length;\nconsole.log(\" a \".trim(), Date.parse(\"b\"));".to_string(), &["String.prototype.trim set by the program", "Date.parse set by the program"]),
+        ("Object.defineProperty(Array.prototype, \"last\", { value: 1 });\nObject.assign(String.prototype, { trim: () => \"T\" });\nReflect.set(Math, \"max\", () => 1);".to_string(), &["Array.prototype changed by Object.defineProperty", "String.prototype changed by Object.assign", "Math changed by Reflect.set", "Math as a value"]),
+        ("const lines: string[] = [];\nconsole.log = (s: string): void => { lines.push(s); };\nconst { stdout } = process;\nstdout.write = () => true;\n(process as any).exit = () => {};\nconsole.log(\"a\");".to_string(), &["console.log set by the program", "stdout.write set by the program", "process.exit set by the program"]),
+        ("const proto = String.prototype;\nproto.trim = () => \"T\";\n(Math as any)[\"max\"] = () => 7;\ndelete (Array.prototype as any).at;\n[JSON.parse] = [() => 1];\n(globalThis as any).total = 1;".to_string(), &["proto.trim set by the program", "Math[max] set by the program", "Array.prototype.at set by the program", "JSON.parse set by the program", "globalThis.total set by the program"]),
+        ("(Array.prototype as any).__proto__ = null;\n([] as any).__proto__.last = () => 1;".to_string(), &["Array.prototype.__proto__ set by the program", "(..).__proto__.last set by the program"]),
+        ("class NotFound extends Error {}\nNotFound.prototype.name = \"NotFound\";\nconsole.log(new NotFound(\"a\").name);".to_string(), &["NotFound.prototype.name set by the program"]),
+        ("import fs from \"node:fs\";\n(fs as any).existsSync = () => true;\nconsole.log(fs.existsSync(\"a\"));".to_string(), &["fs.existsSync set by the program"]),
+        ("process.exitCode = 0;\nprocess.env.A = \"1\";\nprocess.title = \"a\";\nError.stackTraceLimit = 0;\nconst xs = [1, 2];\nxs.length = 1;\nconst re = /a/g;\nre.lastIndex = 0;\nconst e = new Error(\"a\");\ne.message = \"b\";\ne.name = \"C\";\nconsole.log(xs.length, e.message);".to_string(), &[]),
+        ("class E extends Error { constructor() { super(\"m\"); Object.setPrototypeOf(this, new.target.prototype); (this as any).__proto__ = new.target.prototype; } }\nclass Box { static make: () => number = () => 1; on: (() => void) | null = null; }\nBox.make = () => 2;\nnew Box().on = () => {};\nconst o: { prototype: string; parse: () => number } = { prototype: \"a\", parse: () => 1 };\no.prototype = \"b\";\no.parse = () => 2;\nObject.defineProperty(o, \"z\", { value: 1 });\nObject.assign(o, { parse: () => 3 });\nconsole.log(new E().message, Box.make(), o.parse());".to_string(), &[]),
     ];
     let dir = tempfile::tempdir().unwrap();
     let wrong: Vec<String> = (0..)
@@ -1407,6 +1417,15 @@ test(\"x\", () => { console.log(x, Math.random()); });
     );
     assert!(
         notes[0].contains("진입점에서 닿지 않는 함수에만"),
+        "{notes:?}"
+    );
+
+    let never = "export function never(): void { Date.parse = () => 1; }\nconsole.log(1);\n";
+    let (stops, notes) = node_only(&dir.path().join("never"), &[("main.ts", never)]);
+    assert_eq!(stops, [] as [&str; 0]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("main.ts:1: Date.parse set by the program: "),
         "{notes:?}"
     );
 

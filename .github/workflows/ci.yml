@@ -63,6 +63,21 @@ jobs:
         with:
           distribution: temurin
           java-version: "25.0.5.1+2"
+          verify-signature: true
+      # The compiler for the Kotlin sample (issue #345), from its official
+      # release; pinned because the sample's recorded results come from this
+      # version's standard library. The job stops when the download fails or
+      # is not the file that was checked. The runner has a kotlinc of its own,
+      # which this one goes before.
+      - name: kotlinc 2.5.0
+        env:
+          KOTLIN_ZIP: https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip
+          KOTLIN_SHA256: eed3e0c994d7588d27f74e80c5623a97118006d78ed2c5bb756af97903815a27
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kotlin-compiler.zip" "$KOTLIN_ZIP"
+          echo "$KOTLIN_SHA256  $RUNNER_TEMP/kotlin-compiler.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/kotlin-compiler.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
       - name: Tool versions
         run: |
           rustc --version
@@ -74,6 +89,7 @@ jobs:
           go version
           java --version
           javac --version
+          kotlinc -version
           uname -r
           cat /sys/kernel/security/lsm; echo
       # The TypeScript frontend's pinned compiler (typescript 6.0.3).
@@ -107,8 +123,9 @@ jobs:
           PATH="$py312_bin:$PATH" python3 --version
           PATH="$py312_bin:$PATH" target/debug/rustport record samples/python/csvsum --check
       # The Go sample has no hand-written reference (stage 4A): its
-      # conversion is compared in stage 4B. Neither has the Java sample
-      # (issue #344); tests/java.rs compares a small crate with a Java original.
+      # conversion is compared in stage 4B. Neither have the Java and the
+      # Kotlin sample (issues #344 and #345); tests/java.rs compares a small
+      # crate with a Java original.
       - name: rustport compare with reference-rust
         if: matrix.part == 'rest'
         run: |

@@ -112,7 +112,7 @@ const SYSTEM_READ: &[&str] = &[
 const DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/full"];
 
 /// The paths a confined program may use. Every other file is out of reach.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Policy {
     rules: Vec<(PathBuf, u64)>,
 }

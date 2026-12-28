@@ -57,7 +57,7 @@ impl Decl {
                 .map(|f| (Some(f.ts_name.as_str()), f.ty.owned()))
                 .collect(),
             DeclBody::Tagged { variants, .. } => (variants.iter())
-                .flat_map(|(_, _, fields)| fields)
+                .flat_map(|variant| &variant.fields)
                 .map(|f| (Some(f.ts_name.as_str()), f.ty.owned()))
                 .collect(),
         }
@@ -151,6 +151,7 @@ impl Types<'_> {
         self.phantoms.clear();
         self.left_behind = false;
         self.taken.clear();
+        self.numbers = Default::default();
         for (key, declared) in &mut self.declared {
             (self.taken).insert((declared.module.clone(), declared.name.clone()));
             (declared.kind, declared.result) = match refused.remove(key) {

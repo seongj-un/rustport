@@ -80,7 +80,7 @@ impl<'d> Uses<'d> {
             .collect();
         while let Some((ty, way)) = open.pop() {
             let names: Vec<&str> = match ty {
-                RTy::Param(name, _) => vec![name],
+                RTy::Param(name) => vec![name],
                 // Text already: every name in it.
                 RTy::Fn(args, ret) => (args.iter().chain([ret]))
                     .flat_map(|text| named_in(text, module).map(|(_, name)| name))

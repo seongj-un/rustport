@@ -42,7 +42,8 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
            --target-dir  cargo 빌드 폴더. 주지 않으면 매번 새 임시 폴더에 빌드합니다.
   convert  프로젝트의 src/를 Rust 크레이트로 변환해 --out 폴더에 씁니다
            (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가
-           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다.
+           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다. Java는
+           --skeleton-only로 뼈대까지만 받습니다(docs/convert-java.md).
            --lang           생략하면 sample.toml이나 파일 확장자로 정합니다.
            --model          함수를 채울 모델(기본 sonnet).
            --record-llm     모델에 보낸 요청과 응답을 이 폴더에 남깁니다.
@@ -55,7 +56,7 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
                             compare --partial과 같은 비교로 확인합니다(케이스가 있는
                             샘플이어야 합니다).
            격리를 쓸 수 없으면 변환하지 않습니다(--no-sandbox 없음).
-           Java는 아직 받지 않습니다. Java 샘플은 record와 compare만 됩니다.
+           Kotlin은 아직 받지 않습니다. 샘플의 record와 compare만 됩니다.
   suggest  Rust로 옮길 만한 함수를 점수 순으로 추천하고, 나머지 함수는 빼는
            이유를 붙입니다(docs/partial.md). 샘플이면 케이스를 격리 안에서
            프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.
@@ -481,11 +482,19 @@ mod tests {
                 ..base.clone()
             })
         );
-        // So does Java; convert stops it until its frontend is here.
+        // So does Java; convert writes only its skeleton so far.
         assert_eq!(
             parse_str(&["convert", "p", "--out", "o", "--lang", "java"]).unwrap(),
             Command::Convert(ConvertOptions {
                 lang: Some(Lang::Java),
+                ..base.clone()
+            })
+        );
+        // And Kotlin.
+        assert_eq!(
+            parse_str(&["convert", "p", "--out", "o", "--lang", "kotlin"]).unwrap(),
+            Command::Convert(ConvertOptions {
+                lang: Some(Lang::Kotlin),
                 ..base.clone()
             })
         );

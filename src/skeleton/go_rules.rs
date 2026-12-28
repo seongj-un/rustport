@@ -345,6 +345,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             inits,
             scans: !program.library_calls.is_empty(),
         }),
+        java: None,
         references: BTreeMap::new(),
         includes,
         mode_caps: super::mode_caps(program),
@@ -1626,6 +1627,7 @@ impl Gen<'_> {
             Err(why) => (None, Some(why)),
         };
         Slot {
+            state: None,
             id,
             module: module.to_string(),
             ts_file: snippet.file.clone().unwrap_or_else(|| file.file.clone()),
@@ -1900,7 +1902,7 @@ impl Gen<'_> {
             let _ = write!(
                 out.header,
                 "\n{}\n",
-                super::shared_state_decl(&c.name, &rust, &ty)
+                super::shared_state_decl(&c.name, &shared_state_name(&c.name), &rust, &ty)
             );
             out.slots.push(self.slot(
                 &rust_mod,

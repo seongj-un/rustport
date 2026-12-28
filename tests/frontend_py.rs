@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustport::frontend::{self, extract_py};
-use rustport::ir::{Function, Item, Program, Type};
+use rustport::ir::{CALLBACK_OUTSIDE_V1, Function, Item, Program, Type};
 use rustport::sandbox::Limits;
 
 fn fixture(name: &str) -> PathBuf {
@@ -3154,6 +3154,35 @@ fn the_reason_of_a_case_without_a_record_is_one_plain_line() {
     );
 }
 
+/// Issue #206: the version that ran the cases is what the original left in
+/// `sys.version_info`. The screen shows it, and so does the report.
+#[test]
+fn the_version_of_the_cases_python_is_one_plain_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("turned");
+    let write = |rel: &str, text: &str| {
+        let path = sample.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "sample.toml",
+        "name = \"turned\"\nlang = \"python\"\ndescription = \"version\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"turned\"\n",
+    );
+    write("cases/basic/case.toml", "args = []\n");
+    write(
+        "src/main.py",
+        "import sys\n\nsys.version_info = (3, \"\\x1b[2J\\u202e12\", \"3\\n\")\n",
+    );
+    let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let observed = input.observed.expect("a Python sample is observed");
+    assert_eq!(observed.missing, Vec::<String>::new());
+    assert_eq!(
+        observed.python.as_deref(),
+        Some("3.\\u{1b}[2J\\u{202e}12.3\\n")
+    );
+}
+
 #[test]
 fn types_without_hints_come_from_the_cases_and_values_do_not() {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py-observe");
@@ -6157,10 +6186,26 @@ fn a_base_class_that_is_not_known_is_kept() {
             "import app.models\n\n\ndef made(n: int):\n    return object\n\n\nclass A(app.models.Base):\n    pass\n\n\nclass B(made(1)):\n    pass\n\n\nclass C(object):\n    pass\n",
         ),
     ]);
-    for (name, base) in [("A", "app.models.Base"), ("B", "made(1)")] {
+    for (name, base) in [
+        // Issue #315: a name of three parts is followed now.
+        (
+            "A",
+            Type::Named {
+                name: "Base".into(),
+                file: "app/models.py".into(),
+                args: vec![],
+            },
+        ),
+        (
+            "B",
+            Type::Other {
+                text: "made(1)".into(),
+            },
+        ),
+    ] {
         assert_eq!(
             class(&program, "main.py", name).extends,
-            Some(Type::Other { text: base.into() }),
+            Some(base),
             "{name}"
         );
     }
@@ -7311,6 +7356,2741 @@ fn a_number_of_a_constant_raises_only_when_python_does() {
     }
 }
 
+const CALLBACK_USES: &str = r#"from __future__ import annotations
+from dataclasses import dataclass
+from functools import reduce
+from typing import Callable, Optional
+
+Fn = Callable[[int], int]
+table: dict[str, Callable[[int], int]] = {}
+items: list[Callable[[int], int]] = []
+
+
+def kept1(f: Callable[[int], int]) -> None: items.append(f)
+def kept2(f: Callable[[int], int]) -> None: table["x"] = f
+def kept3(f: Callable[[int], int]) -> dict[str, Callable[[int], int]]: return {"g": f}
+def kept4(f: Callable[[int], int]) -> list[Callable[[int], int]]:
+    every = [f]
+    return every
+def kept5(f: Callable[[int], int]) -> Callable[[int], int]:
+    g = f
+    return g
+def kept6(f: Callable[[int], int]) -> Callable[[int], int]: return lambda n: f(n)
+def kept7(f: Callable[[int], int]) -> Callable[[int], int]:
+    def inner(n: int) -> int:
+        return f(n) + 1
+    return inner
+def kept8(f: Callable[[int], int]) -> None: kept1(f)
+def kept9(f: Optional[Callable[[int], int]] = None) -> Callable[[int], int]: return f or (lambda n: n)
+def kept10(f: Callable[[int], int]) -> None: every(f)
+def kept11(f: Callable[[int], int]) -> None: use_alias(f)
+def kept12(f: Callable[[int], int]) -> None:
+    run = lambda n: f(n)
+    items.append(run)
+def kept13(f: Callable[[int], int], on: bool) -> None:
+    g = None
+    if on:
+        g = f
+    if g:
+        items.append(g)
+def kept14(f: Callable[[int], int]) -> bool: return f in items
+def kept15(f: Callable[[int], int]) -> None: kept1(f=f)
+def kept16(f: Callable[[int], int]) -> Job: return Job(f)
+
+
+def called1(f: Callable[[int], int]) -> int: return f(1)
+def called2(f: Callable[[int], int] | None = None) -> int: return f(1) if f else 0
+def called3(f: Callable[[int], int] | None) -> int:
+    if f is None:
+        return 0
+    return f(1)
+def called4(f: Callable[[int], int]) -> list[int]: return list(map(f, [1, 2]))
+def called5(f: Callable[[int], int]) -> list[int]: return [f(n) + 1 for n in [1, 2]]
+def called6(f: Callable[[int], int]) -> int: return called1(f)
+def called7(f: Callable[[int], int]) -> int:
+    twice = lambda n: f(f(n))
+    return twice(2)
+def called8(f: Callable[[int], int]) -> int:
+    def walk(n: int) -> int:
+        return n if n > 3 else walk(f(n))
+    return walk(0)
+def called9(f: Callable[[int], int]) -> int:
+    g = f
+    return g(2)
+def called10(key: Callable[[int], int]) -> list[int]: return sorted([3, 1], key=key)
+def called11(key: Callable[[int], int]) -> int: return max([3, 1], key=key)
+def called12(key: Callable[[int], int]) -> list[int]:
+    xs = [3, 1]
+    xs.sort(key=key)
+    return xs
+def called13(f: Callable[[int, int], int]) -> int: return reduce(f, [1, 2, 3])
+def called14(f: Callable[[int], int]) -> int: return called1(lambda n: f(n))
+def called15(f: Callable[[int], int], n: int) -> int: return 0 if n == 0 else called15(f, n - 1)
+def called16(f: Callable[[int], int]) -> int: return called1(f=f)
+
+
+def every(*fs: Callable[[int], int]) -> None: items.extend(fs)
+def use_alias(f: Fn) -> int: return f(1)
+
+
+@dataclass
+class Job:
+    work: Callable[[int], int]
+
+
+class Late:
+    def __init__(self, work: Callable[[int], int]) -> None:
+        self.work = work
+"#;
+
+/// A function parameter is `kept` when the function may be there after the
+/// call: in a container, a field (a dataclass's too), a result, another
+/// function that is, a library call that is not known to be done with it,
+/// or a parameter that is kept or shares its value (`Rc`). One that is only
+/// called, asked for or given to a parameter that only calls it is not
+/// (issue #158).
+#[test]
+fn function_parameters_that_outlive_the_call_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), CALLBACK_USES).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut seen = 0;
+    for item in &program.modules[0].items {
+        let Item::Function(f) = item else { continue };
+        let kept = f.name.starts_with("kept");
+        if kept || f.name.starts_with("called") {
+            assert_eq!(f.params[0].kept, kept, "{}", f.name);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 32);
+    for name in ["Job", "Late"] {
+        let Some(Item::Class(class)) = program.item("main.py", name) else {
+            panic!("no {name}")
+        };
+        let constructor = class.constructor.as_ref().unwrap();
+        assert!(constructor.params[0].kept, "{name}");
+    }
+}
+
+/// What the functions of a type do, a call through the type does: they
+/// change their arguments and raise. A table of functions gets its type
+/// from their hints, also of functions of another module; one of functions
+/// of different types, or without hints, stays unknown (issue #158).
+#[test]
+fn a_function_type_does_what_its_functions_do() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from dataclasses import dataclass
+from typing import Callable
+from words import clear
+
+
+@dataclass
+class Row:
+    n: int
+
+
+def up(row: Row, by: int) -> None:
+    row.n += by
+
+
+def stop(row: Row, by: int) -> None:
+    if by > 9:
+        raise ValueError("stop")
+
+
+def loose(row, by):
+    return None
+
+
+TABLE = {"up": up, "stop": stop}
+FAR = [clear]
+MIXED = {"up": up, "clear": clear}
+LOOSE = {"loose": loose}
+
+
+def change(row: Row, f: Callable[[Row], None]) -> None: f(row)
+def each(rows: list[Row], visit: Callable[[Row, int], int]) -> None:
+    for i, r in enumerate(rows):
+        visit(r, i)
+def look(row: Row, f: Callable[[Row, str], int]) -> int: return f(row, "a")
+def risky(run: Callable[[], str]) -> str: return run()
+def safe(run: Callable[[], bool]) -> bool: return run()
+def caught(run: Callable[[], str]) -> str:
+    try:
+        return run()
+    except ValueError:
+        return ""
+def play(row: Row, name: str) -> None: TABLE[name](row, 1)
+def bump(r: Row) -> None: r.n += 1
+def fail() -> str: raise ValueError("no")
+def fine() -> bool:
+    try:
+        raise ValueError("no")
+    except ValueError:
+        return True
+
+
+def main() -> None:
+    row = Row(1)
+    change(row, bump)
+    each([row], lambda r, i: r.n)
+    look(row, lambda r, s: r.n)
+    risky(fail)
+    safe(fine)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("words.py"),
+        "def clear(items: list[str]) -> int:\n    items.clear()\n    return 0\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let of_type = |ty: &Type| match ty {
+        Type::Function { params, throws, .. } => {
+            Some((params.first().is_some_and(|p| p.mutated), *throws))
+        }
+        _ => None,
+    };
+    // (function, whether it changes its first parameter, whether it raises,
+    // the same of the type of its function parameter).
+    for (name, mutated, throws, expected) in [
+        ("change", true, false, Some((true, false))),
+        ("each", false, false, Some((false, false))),
+        ("look", false, false, Some((false, false))),
+        ("risky", false, true, Some((false, true))),
+        ("safe", false, false, Some((false, false))),
+        ("caught", false, false, Some((false, true))),
+        ("play", true, true, None),
+    ] {
+        let f = function(&program, "main.py", name);
+        assert_eq!((f.params[0].mutated, f.throws), (mutated, throws), "{name}");
+        let found = f.params.iter().find_map(|p| of_type(&p.ty));
+        assert_eq!(found, expected, "{name}");
+    }
+    let held = |name: &str| match program.item("main.py", name) {
+        Some(Item::Const(c)) => match &c.ty {
+            Type::Map { value, .. } => value.as_ref().clone(),
+            Type::Array { element } => element.as_ref().clone(),
+            other => panic!("{name}: {other:?}"),
+        },
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(of_type(&held("TABLE")), Some((true, true)));
+    assert_eq!(of_type(&held("FAR")), Some((true, false)));
+    assert_eq!(held("MIXED"), Type::Unknown);
+    assert_eq!(held("LOOSE"), Type::Unknown);
+}
+
+const KEPT_OVER_CHANGES: &str = r#"from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import Callable
+
+
+@dataclass
+class Store:
+    items: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Config:
+    verbose: bool = False
+
+
+Command = Callable[[], str]
+
+
+def changed(store: Store) -> dict[str, Command]:
+    def add() -> str:  # refused
+        store.items.append("x")
+        return "ok"
+    return {"add": add, "list": lambda: ",".join(store.items)}  # refused
+
+
+def through(store: Store) -> Command:
+    items = store.items
+    def push() -> str:  # refused
+        items.append("x")
+        return ""
+    return push
+
+
+def bound(store: Store) -> Callable[[str], None]: return store.items.append  # refused
+def lister(store: Store) -> Command: return lambda: ",".join(store.items)
+def twice(store: Store) -> Command: return lister(store)
+def logger(config: Config) -> Callable[[str], str]: return lambda s: s if config.verbose else ""
+def prefixed(prefix: str, n: int) -> Command: return lambda: prefix + str(n)
+def fill(store: Store) -> None: store.items.append("f")
+def local(store: Store) -> None:
+    def add(s: str) -> None:
+        store.items.append(s)
+    add("z")
+
+
+class App:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.name = "app"
+        self.commands: dict[str, Command] = {"add": self.add, "name": lambda: self.name}  # refused
+        self.commands["again"] = lambda: self.add()  # refused
+
+    def add(self) -> str:
+        self.store.items.append("a")
+        return ""
+
+    def list(self) -> Command:
+        return lister(self.store)  # refused
+
+
+class Greeter:
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+    def maker(self) -> Callable[[str], str]:
+        return lambda s: self.greet(s)
+
+    def taken(self) -> Callable[[str], str]:
+        return self.greet
+
+    def greet(self, s: str) -> str:
+        return self.prefix + s
+
+
+class Holder:
+    def __init__(self, store: Store) -> None:
+        self.run = lister(store)
+
+    def go(self) -> str:
+        return self.run()
+
+
+def after() -> str:
+    store = Store()
+    show = twice(store=store)  # refused
+    store.items.append("a")
+    return show()
+
+
+def given() -> str:
+    store = Store()
+    h = Holder(store)  # refused
+    fill(store)
+    return h.go()
+
+
+def looped() -> str:
+    out = ""
+    store = Store()
+    for x in ["a", "b"]:
+        store.items.append(x)
+        out += lister(store)()  # refused
+    return out
+
+
+def typed(make: Callable[[Store], Command]) -> str:
+    store = Store()
+    show = make(store)  # refused
+    fill(store)
+    return show()
+
+
+def before() -> str:
+    store = Store()
+    fill(store)
+    return lister(store)()
+
+
+def made() -> str:
+    config = Config()
+    config.verbose = True
+    return logger(config)("x")
+
+
+def fresh() -> str:
+    out = ""
+    for x in ["a", "b"]:
+        store = Store()
+        store.items.append(x)
+        out += lister(store)()
+    return out
+
+
+shared = Store()
+
+
+def main() -> None:
+    show = lister(shared)  # refused
+    fill(shared)
+    local(shared)
+    app = App()
+    print(changed(Store())["add"](), through(Store())(), bound(Store())("w"), prefixed("a", 1)(), app.list()())
+    print(app.commands["name"](), Greeter("a").maker()("b"), Greeter("a").taken()("c"))
+    print(after(), given(), looped(), typed(lister), before(), made(), fresh(), show())
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+/// A kept function holds a copy of the parameters and the object it uses, a
+/// method taken off its object (`self.add`) holds that object. Where those
+/// change (in the function that makes it, in the class, or after the call
+/// that gives them), the copy would not show it, so each is marked as
+/// outside v1; where they do not, nothing is (issue #158).
+/// The lines of `source` with a stored callback outside the v1 range, and
+/// those it marks with `# refused`.
+fn refused_lines(source: &str) -> (Vec<usize>, Vec<usize>) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), source).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let found = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with(CALLBACK_OUTSIDE_V1))
+        .map(|u| u.line as usize)
+        .collect();
+    let expected = (1..)
+        .zip(source.lines())
+        .filter(|(_, line)| line.contains("# refused"))
+        .map(|(n, _)| n)
+        .collect();
+    (found, expected)
+}
+
+#[test]
+fn kept_functions_over_what_changes_are_refused() {
+    let (found, expected) = refused_lines(KEPT_OVER_CHANGES);
+    assert_eq!(expected.len(), 12);
+    assert_eq!(found, expected);
+}
+
+/// Functions seen to stay by other ways than a field or the result alone,
+/// and changes further down or in a function written further up.
+const SEEN_TO_STAY: &str = r#"from __future__ import annotations
+from functools import partial
+from typing import Callable
+
+Command = Callable[[], str]
+shown: list[Command] = []
+
+
+class Store:
+    def __init__(self) -> None:
+        self.items: list[str] = []
+        self.name = "s"
+
+
+def keep(store: Store) -> None:
+    shown.append(lambda: ",".join(store.items))
+
+
+class Shell:
+    def __init__(self, store: Store) -> None:
+        self.n = 0
+        self.title = ["t"]
+        self.title.append("u")
+        self.runs: dict[str, list[Command]] = {}
+        self.count: Callable[[int], None] = partial(self.add, 1)  # refused
+
+    def add(self, by: int, more: int = 0) -> None:
+        self.n += by + more
+
+    def all(self) -> dict[str, Command]:
+        return {"n": lambda: str(self.n)}  # refused
+
+    def table(self) -> list[Command]:
+        table = []
+        table.append(lambda: str(self.n))  # refused
+        return table
+
+    def each(self, names: list[str]) -> list[Command]:
+        return [lambda: str(self.n) for _ in names]  # refused
+
+    def late(self, name: str) -> None:
+        every = self.runs.setdefault(name, [])
+        every.append(lambda: str(self.n))  # refused
+
+    def own(self) -> None:
+        shown.append(lambda: "".join(self.title))
+
+
+def before(store: Store) -> Command:
+    store.items.append("x")
+    return lambda: ",".join(store.items)
+
+
+def after(store: Store) -> Command:
+    show = lambda: ",".join(store.items)  # refused
+    store.items.append("x")
+    return show
+
+
+def renamed(store: Store, other: Store) -> None:
+    store.name = other.name
+    keep(store)  # refused
+    store.items.append("y")
+
+
+def earlier() -> None:
+    store = Store()
+
+    def fill() -> None:
+        store.items.append("z")
+
+    keep(store)  # refused
+    fill()
+
+
+def main() -> None:
+    shell = Shell(Store())
+    shell.count(2)
+    shell.late("a")
+    shell.own()
+    table, rows, each = shell.all(), shell.table(), shell.each(["a"])
+    shell.count(1)
+    print(table["n"](), rows[0](), each[0](), shell.runs["a"][0]())
+    print(before(Store())(), after(Store())())
+    renamed(Store(), Store())
+    earlier()
+    print(";".join(f() for f in shown))
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+#[test]
+fn functions_seen_to_stay_are_refused_where_what_they_use_changes_later() {
+    let (found, expected) = refused_lines(SEEN_TO_STAY);
+    assert_eq!(expected.len(), 8);
+    assert_eq!(found, expected);
+}
+
+/// More ways to stay: `+=`, `yield`, `super().__init__`, a function in a function,
+/// and functions over an object the program can reach by another name. No
+/// matter who made the object, a function that changes its copy stops.
+const MORE_WAYS_TO_STAY: &str = r#"from __future__ import annotations
+from collections import deque
+from functools import partial
+from typing import Callable, Iterator, Optional, Protocol
+
+Handler = Callable[[int], object]
+
+
+class Store:
+    def __init__(self) -> None:
+        self.items: list[int] = []
+        self.size = 0
+
+    def add(self, n: int) -> None:
+        self.items.append(n)
+        self.size += 1
+
+
+class Bus(Protocol):
+    def on(self, handler: Handler) -> None: ...
+
+
+class Base:
+    def __init__(self, handler: Handler) -> None:
+        self.handler = handler
+
+
+class Hub(Base):
+    def __init__(self) -> None:
+        self.n = 0
+        self.own: list[Handler] = []
+        super().__init__(lambda n: self.add(n))  # refused
+
+    def add(self, n: int) -> None:
+        self.n += n
+
+    def on(self, handler: Handler) -> None:
+        self.own.append(handler)
+
+    def plus(self) -> None:
+        self.own += [lambda n: self.add(n)]  # refused
+
+    def longer(self) -> None:
+        self.own = self.own + [lambda n: self.add(n)]  # refused
+
+    def queue(self) -> None:
+        self.queued = deque([lambda n: self.add(n)])  # refused
+
+    def each(self) -> Iterator[Handler]:
+        yield lambda n: self.add(n)  # refused
+
+    def pairs(self) -> Iterator[tuple[str, Handler]]:
+        yield ("a", lambda n: self.add(n))  # refused
+
+    def start(self, bus: Bus) -> None:
+        bus.on(lambda n: self.add(n))  # refused
+
+    def inner(self) -> None:
+        def make() -> Handler:
+            return lambda n: self.add(n)  # refused
+
+        self.own.append(make())
+
+    def inner_once(self) -> None:
+        def make() -> Handler:
+            return lambda n: self.add(n)
+
+        make()(1)
+
+    def again(self) -> None:
+        Base.__init__(self, lambda n: self.add(n))  # refused
+
+
+def show(store: Store) -> str:
+    return f"{len(store.items)} items"
+
+
+def put(store: Store, n: int) -> None:
+    store.add(n)
+
+
+shows: list[Callable[[], object]] = []
+shared = Store()
+
+
+class App:
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        shows.append(lambda: store.add(1))  # refused
+
+
+def options(**given: Store) -> None:
+    shows.append(lambda: given["store"].add(1))  # refused
+
+
+def partly(store: Store) -> None:
+    shows.append(partial(put, store, 1))  # refused
+
+
+def rebound(store: Optional[Store] = None) -> None:
+    if store is None:
+        store = shared
+    shows.append(lambda: store.add(1))  # refused
+
+
+def held(store: Store) -> None:
+    shows.append(partial(show, store))
+
+
+def held_by_default(store: Store) -> None:
+    shows.append(lambda s=store: show(s))
+
+
+def held_by_its_name(store: Store) -> None:
+    shows.append(lambda store=store: show(store))
+
+
+def held_part(store: Store) -> None:
+    shows.append(lambda size=store.size: size)
+    shows.append(partial(str, store.size))
+
+
+hub = Hub()
+hub.plus()
+hub.longer()
+hub.queue()
+hub.start(hub)
+hub.inner()
+hub.inner_once()
+hub.again()
+for handler in [*hub.own, *hub.queued, hub.handler, *hub.each(), *(f for _, f in hub.pairs())]:
+    handler(1)
+app = App(Store())
+options(store=shared)
+partly(shared)
+rebound()
+first = Store()
+second = Store()
+third = Store()
+fourth = Store()
+held(first)  # refused
+held_by_default(second)  # refused
+held_by_its_name(third)  # refused
+held_part(fourth)
+for store in [first, second, third, fourth]:
+    store.add(2)
+first.add(3)
+second.add(3)
+third.add(3)
+fourth.add(3)
+print(hub.n, [f() for f in shows], shared.items, app.store.items)
+"#;
+
+#[test]
+fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
+    let (found, expected) = refused_lines(MORE_WAYS_TO_STAY);
+    assert_eq!(expected.len(), 16);
+    assert_eq!(found, expected);
+}
+
+/// Functions a method gives back: they stay, whatever the callers do with
+/// them, where what they use changes.
+const GIVEN_BACK: &str = r#"from __future__ import annotations
+from typing import Callable, Iterator
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.prices: dict[str, int] = {}
+        self.seen = 0
+        self.title = "shop"
+
+    def add(self, name: str, price: int) -> None:
+        self.prices[name] = price
+
+    def by_price(self) -> Callable[[str], int]:
+        return lambda name: self.prices[name]  # refused
+
+    def cheapest(self) -> list[str]:
+        return sorted(self.prices, key=self.by_price())
+
+    def columns(self) -> dict[str, Callable[[str], str]]:
+        return {"name": lambda n: n.upper(), "price": lambda n: str(self.prices[n])}  # refused
+
+    def lines(self) -> list[str]:
+        columns = self.columns()
+        return [" ".join(show(name) for show in columns.values()) for name in self.prices]
+
+    def heading(self) -> Callable[[], str]:
+        return lambda: self.title
+
+    def size(self) -> Callable[[], int]:
+        def count() -> int:  # refused
+            return len(self.prices)
+
+        return count
+
+    def counting(self) -> Callable[[str], int]:
+        def count(name: str) -> int:  # refused
+            self.seen += 1
+            return self.seen
+
+        return count
+
+    def count(self) -> list[int]:
+        return list(map(self.counting(), self.prices))
+
+    def eager(self) -> Callable[[str], int]:
+        return lambda name: self.prices[name]  # refused
+
+    def total(self) -> int:
+        price = self.eager()
+        return sum(price(name) for name in self.prices)
+
+    def lazy(self) -> Callable[[str], int]:
+        return lambda name: self.prices[name]  # refused
+
+    def lazily(self, names: list[str]) -> Iterator[int]:
+        return map(self.lazy(), names)
+
+    def late(self) -> Callable[[str], int]:
+        return lambda name: self.prices[name]  # refused
+
+    def use(self) -> int:
+        late = self.late()
+        self.add("late", 9)
+        return late("late")
+
+    def held(self) -> Callable[[], int]:
+        return lambda: len(self.prices)  # refused
+
+    def twice(self) -> Callable[[], int]:
+        return lambda: len(self.prices)  # refused
+
+    def passed(self) -> Callable[[], int]:
+        return self.twice()
+
+
+def adder(shop: Shop) -> Callable[[str], None]:
+    return lambda name: shop.add(name, 1)  # refused
+
+
+shop = Shop()
+held = shop.held()
+passed = shop.passed()
+adder(shop)("milk")
+lazily = shop.lazily(["milk"])
+shop.add("milk", 2)
+shop.add("mint", 0)
+print(list(lazily), shop.total(), shop.cheapest(), shop.lines(), shop.size()(), shop.heading()(), shop.count(), shop.use(), held(), passed())
+"#;
+
+#[test]
+fn a_function_given_back_is_kept_whatever_its_caller_does() {
+    let (found, expected) = refused_lines(GIVEN_BACK);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(found, expected);
+}
+
+/// `other.text = ".."` on an object of unknown type is no proof that a class
+/// with a `text` changes: the place is noted. What a function in a function
+/// gives back stays where the call's result does.
+const THROUGH_UNKNOWN: &str = r#"from __future__ import annotations
+from typing import Callable, Optional
+
+shown: list[Callable[[], object]] = []
+
+
+class Text:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.note = ""
+
+    def format(self) -> None:
+        shown.append(lambda: self.text)
+
+    def noted(self) -> None:
+        shown.append(lambda: self.note)  # refused
+
+
+def edit(other) -> None:
+    other.text = "x"
+
+
+def note(other: Text) -> None:
+    other.note = "n"
+
+
+class Mock:
+    def __init__(self, rebuild: Callable[[], object]) -> None:
+        self.rebuild = rebuild
+
+
+class Model:
+    def __init__(self) -> None:
+        self.mock: Optional[Mock] = None
+        self.name = ""
+
+
+def mocks(model: Model) -> None:
+    def attempt(read: Callable[[Model], object]) -> Callable[[], object]:
+        def handler() -> object:  # refused
+            return read(model)
+
+        return handler
+
+    model.mock = Mock(rebuild=attempt(lambda m: m.name))
+    model.name = "late"
+
+
+text = Text("t")
+text.format()
+text.noted()
+edit(Text("a"))
+note(text)
+model = Model()
+mocks(model)
+print([f() for f in shown], model.mock.rebuild())
+"#;
+
+#[test]
+fn an_assignment_through_an_unknown_type_is_noted_and_not_refused() {
+    let (found, expected) = refused_lines(THROUGH_UNKNOWN);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(found, expected);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), THROUGH_UNKNOWN).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let notes: Vec<&String> = program
+        .notes
+        .iter()
+        .filter(|n| n.starts_with("담아 두는 콜백은"))
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].ends_with(": main.py:13 self"), "{notes:?}");
+}
+
+/// Local variables with what a method or a function took out of an object
+/// that changes. A text, a list of its own and a value no one changes any
+/// more are not the object; `rows = self.rows` is the same list, and a copied
+/// list still has the same objects in it.
+const TAKEN_OUT: &str = r#"from __future__ import annotations
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+
+class Color(Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class User:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class Tag:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class Named(Protocol):
+    def label(self) -> str: ...
+
+
+class Counter:
+    def __init__(self) -> None:
+        self.n = 0
+
+    def label(self) -> str:
+        self.n += 1
+        return str(self.n)
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.name = "a"
+        self.count = 0
+        self.color = Color.RED
+        self.home = Path("a")
+        self.rows: list[str] = ["r"]
+        self.grid: list[list[str]] = [["r"]]
+        self.fixed: list[str] = ["f"]
+        self.more: list[str] = ["m"]
+        self.last: list[str] = ["l"]
+        self.table: dict[str, int] = {"k": 1}
+        self.loose: dict[str, Any] = {"k": [1]}
+        self.users: dict[str, User] = {"u": User("u")}
+        self.tags: list[Tag] = [Tag("t")]
+        self.named: Named = Counter()
+        self.kept: list[Callable[[], object]] = []
+
+    def bump(self) -> None:
+        self.name += "b"
+        self.count += 1
+        self.color = Color.BLUE
+        self.home = Path("b")
+        self.rows.append("s")
+        self.more += ["n"]
+        self.last = []
+        self.grid[0].append("s")
+        self.table["k"] = 9
+        self.loose["k"].append(2)
+        self.users["u"].name = "v"
+        self.tags.append(Tag("s"))
+        self.named.label()
+
+    def own_values(self) -> None:
+        name, count = self.name, self.count
+        color = self.color
+        home = self.home
+        first = self.rows[0]
+        k = self.table.get("k", 0)
+        tag = self.tags[0]
+        fixed = self.fixed
+        last = self.last
+        self.kept.append(lambda: (name, count, color.value, str(home), first, k, tag.text, len(fixed), len(last)))
+
+    def own_lists(self) -> None:
+        rows = list(self.rows)
+        part = self.rows[1:]
+        table = dict(self.table)
+        both = self.rows.copy() or []
+        last = self.grid.pop()
+        tags = sorted(self.tags, key=lambda t: t.text)
+        self.kept.append(lambda: (len(rows), len(part), table["k"], len(both), len(last), len(tags)))
+        self.grid.append(["r"])
+
+    def of_no_known_type(self) -> None:
+        loose = self.loose.get("k")
+        self.kept.append(lambda: str(loose))  # noted
+
+    def same_list(self) -> None:
+        rows = self.rows
+        self.kept.append(lambda: len(rows))  # refused
+
+    def added_to(self) -> None:
+        more = self.more
+        self.kept.append(lambda: len(more))  # refused
+
+    def maybe_same_list(self) -> None:
+        rows = self.rows if self.count else []
+        self.kept.append(lambda: len(rows))  # refused
+
+    def view(self) -> None:
+        values = self.table.values()
+        self.kept.append(lambda: sum(values))  # refused
+
+    def inner_list(self) -> None:
+        grid = list(self.grid)
+        self.kept.append(lambda: len(grid[0]))  # refused
+
+    def object_of_a_table(self) -> None:
+        user = self.users["u"]
+        self.kept.append(lambda: user.name)  # refused
+
+    def object_by_get(self) -> None:
+        user = self.users.get("u")
+        self.kept.append(lambda: user.name if user else "")  # refused
+
+    def objects_of_a_copy(self) -> None:
+        users = list(self.users.values())
+        self.kept.append(lambda: users[0].name)  # refused
+
+    def behind_a_protocol(self) -> None:
+        named = self.named
+        self.kept.append(lambda: named.label())  # refused
+
+    def itself(self) -> None:
+        me = self
+        self.kept.append(lambda: me.count)  # refused
+
+
+kept: list[Callable[[str], str]] = []
+
+
+def command(name: str, **options: Any) -> Callable[[str], str]:
+    loud = options.pop("loud", False)
+    return lambda x: f"{name} {x} {loud} {len(options)}"
+
+
+def first_word(words: list[str]) -> Callable[[str], str]:
+    first = words.pop(0)
+    mine = list(words)
+    return lambda x: x + first + str(len(mine))
+
+
+def before(options: dict[str, str]) -> Callable[[str], str]:
+    options["k"] = "v"
+    shared = options
+    return lambda x: x + shared["k"]
+
+
+def after(options: dict[str, list[str]]) -> None:
+    row = options["k"]
+    kept.append(lambda x: x + str(len(row)))  # refused
+    options["k"].append("late")
+
+
+def after_get(options: dict[str, list[str]]) -> None:
+    row = options.get("k") or []
+    kept.append(lambda x: x + str(len(row)))  # refused
+    options["k"].append("late")
+
+
+def named_self(self: dict[str, list[str]]) -> None:
+    row = self["k"]
+    kept.append(lambda x: x + str(len(row)))  # refused
+    self["k"].append("late")
+
+
+def named_self_before(self: dict[str, list[str]]) -> None:
+    self["k"].append("early")
+    row = self["k"]
+    kept.append(lambda x: x + str(len(row)))
+
+
+shop = Shop()
+for add in (shop.own_values, shop.own_lists, shop.of_no_known_type, shop.same_list, shop.added_to, shop.maybe_same_list, shop.view, shop.inner_list,
+            shop.object_of_a_table, shop.object_by_get, shop.objects_of_a_copy, shop.behind_a_protocol, shop.itself):
+    add()
+kept.append(command("a", loud=True, size=1))
+kept.append(first_word(["b", "c"]))
+kept.append(before({}))
+after({"k": ["a"]})
+after_get({"k": ["a"]})
+named_self({"k": ["a"]})
+named_self_before({"k": ["a"]})
+old = [f() for f in shop.kept]
+shop.bump()
+new = [f() for f in shop.kept]
+print(new)
+print([a == b for a, b in zip(old, new)])
+print([f("x") for f in kept])
+"#;
+
+#[test]
+fn a_kept_function_over_a_value_taken_out_of_an_object_is_refused_where_that_changes() {
+    let (found, expected) = refused_lines(TAKEN_OUT);
+    assert_eq!(expected.len(), 13);
+    assert_eq!(found, expected);
+    // What `get` gives has no type here, so it is only said.
+    let line = 1 + TAKEN_OUT
+        .lines()
+        .position(|l| l.contains("# noted"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), TAKEN_OUT).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let noted = format!(": main.py:{line} loose, ");
+    assert!(
+        program
+            .notes
+            .iter()
+            .any(|n| n.starts_with("담아 두는 콜백은") && n.contains(&noted)),
+        "{:?}",
+        program.notes
+    );
+}
+
+/// Functions given back that change an item of their parameter, or give
+/// back one more function: used at once by their caller, and still refused.
+const CHANGES_AN_ITEM: &str = r#"from __future__ import annotations
+from typing import Callable, Iterator
+
+
+class Item:
+    def __init__(self, id: int) -> None:
+        self.id = id
+        self.done = False
+
+
+class Store:
+    def __init__(self) -> None:
+        self.items: list[Item] = []
+        self.by: dict[str, list[int]] = {}
+
+
+def mark_all(store: Store) -> Callable[[int], None]:
+    def run(id: int) -> None:  # refused
+        for t in store.items:
+            t.done = True
+
+    return run
+
+
+def mark_next(store: Store) -> Callable[[int], None]:
+    def run(id: int) -> None:  # refused
+        t = next(t for t in store.items if t.id == id)
+        t.done = True
+
+    return run
+
+
+def add(store: Store) -> Callable[[int], None]:
+    def run(id: int) -> None:  # refused
+        store.by.get("a", []).append(id)
+
+    return run
+
+
+def finish(item: Item) -> None:
+    item.done = True
+
+
+def give(store: Store) -> Callable[[int], None]:
+    def run(id: int) -> None:  # refused
+        finish(store.items[0])
+
+    return run
+
+
+def read(store: Store) -> Callable[[int], bool]:
+    return lambda id: any(t.id == id for t in store.items)
+
+
+class App:
+    def __init__(self) -> None:
+        self.n = 0
+
+    def up(self) -> None:
+        self.n += 1
+
+    def mk(self) -> Callable[[str], Callable[[], str]]:
+        return lambda s: lambda: f"{s}{self.n}"  # refused
+
+    def mks(self) -> list[Callable[[], str]]:
+        return [lambda: str(self.n)]  # refused
+
+    def fmt(self) -> Callable[[str], str]:
+        return lambda r: f"{self.n}:{r}"  # refused
+
+    def lines(self, rows: list[str]) -> Iterator[str]:
+        yield from map(self.fmt(), rows)
+
+
+store = Store()
+store.items.append(Item(1))
+mark_all(store)(1)
+mark_next(store)(1)
+add(store)(1)
+give(store)(1)
+print(read(store)(1))
+app = App()
+f = app.mk()("n=")
+app.up()
+print(f(), max(app.mks(), key=lambda g: g())(), list(app.lines(["a"])))
+setattr(name=lambda: 1) if app.n > 9 else None
+"#;
+
+#[test]
+fn a_function_that_changes_an_item_of_its_parameter_is_refused() {
+    let (found, expected) = refused_lines(CHANGES_AN_ITEM);
+    assert_eq!(expected.len(), 7);
+    assert_eq!(found, expected);
+}
+
+/// What a kept function uses against what changes, part by part: another
+/// member of the same object may change, the one it uses may not, by
+/// whatever name.
+const OTHER_PARTS: &str = r#"from __future__ import annotations
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any, Callable, Optional
+
+kept: list[Callable[[], object]] = []
+
+
+@dataclass
+class Row:
+    n: int = 0
+
+
+@dataclass
+class Tool:
+    show: Callable[[], str]
+    n: int = 0
+
+
+@dataclass
+class Config:
+    rows: list[str] = field(default_factory=list)
+    items: list[Row] = field(default_factory=list)
+    name: str = ""
+    n: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.n
+
+    def show(self) -> str:
+        return self.name
+
+
+class Hashes:
+    def __init__(self) -> None:
+        self.known: dict[str, tuple[None, None] | tuple[int, bytes]] = {}
+
+    def add(self, name: str, digest: bytes) -> None:
+        self.known[name] = (len(digest), digest)
+
+    def check(self, name: str) -> None:
+        size, digest = self.known[name]
+        kept.append(lambda: (size, digest))
+
+
+class Door:
+    def __init__(self) -> None:
+        self.open = False
+        self.label = "front"
+
+    def toggle(self) -> None:
+        self.open = not self.open
+
+    def give_label(self) -> None:
+        keep_label(self)
+
+    def give_open(self) -> None:
+        keep_open(self)  # refused
+
+
+def show(*names: object, **options: object) -> object:
+    return names, options
+
+
+def keep(rows: list[str]) -> None:
+    kept.append(lambda: len(rows))
+
+
+def keep_name(cfg: Config) -> None:
+    kept.append(lambda: cfg.name)
+
+
+def keep_deep(cfg: Config) -> None:
+    keep_name(cfg)
+
+
+def keep_label(door: Door) -> None:
+    kept.append(lambda: door.label)
+
+
+def keep_open(door: Door) -> None:
+    kept.append(lambda: door.open)
+
+
+def options_given(show_all: bool, **options: object) -> None:
+    kept.append(partial(show, **options))
+    options["late"] = show_all
+
+
+def names_given(names: list[str]) -> None:
+    kept.append(partial(show, *names))
+    names.append("late")
+
+
+def rows_given(rows: list[Row]) -> None:
+    kept.append(partial(show, *rows))  # refused
+    rows[0].n = 5
+
+
+def popped(**options: Any) -> None:
+    tags = options.pop("tags", [])
+    loop = options.pop("loop", None)
+    last = loop
+    kept.append(lambda: (tags, last))
+    options.pop("unix", None)
+
+
+def other_field(cfg: Config) -> None:
+    kept.append(lambda: cfg.name)
+    cfg.n += 1
+
+
+def same_field(cfg: Config) -> None:
+    kept.append(lambda: cfg.name)  # refused
+    cfg.name = "late"
+
+
+def by_property(cfg: Config) -> None:
+    kept.append(lambda: cfg.total)  # refused
+    cfg.n += 1
+
+
+def by_method(cfg: Config) -> None:
+    kept.append(lambda: cfg.show())  # refused
+    cfg.name = "late"
+
+
+def by_bound(cfg: Config) -> None:
+    kept.append(cfg.show)  # refused
+    cfg.name = "late"
+
+
+def through_loop(cfg: Config) -> None:
+    kept.append(lambda: cfg.items[0].n)  # refused
+    cfg.n += 1
+    for item in cfg.items:
+        item.n = 5
+
+
+def mark(item: Row) -> int:
+    item.n = 5
+    return item.n
+
+
+def by_map(cfg: Config) -> None:
+    kept.append(lambda: cfg.items[0].n)  # refused
+    cfg.n += 1
+    print(list(map(mark, cfg.items)))
+
+
+def runs(show: Callable[[], str]) -> str:
+    return show()
+
+
+def by_function(tool: Tool) -> None:
+    kept.append(lambda: runs(tool.show))  # refused
+    tool.n += 1
+
+
+def by_item(cfg: Config) -> None:
+    first = cfg.items[0]
+    kept.append(lambda: first.n)
+    cfg.name = "late"
+
+
+def by_loop(cfg: Config) -> None:
+    for item in cfg.items:
+        kept.append(lambda item=item: item.n)
+    cfg.name = "late"
+
+
+def rebound(cfg: Config) -> None:
+    rows = cfg.rows
+    kept.append(lambda: len(rows))
+    cfg.rows = []
+
+
+def grown(cfg: Config) -> None:
+    rows = cfg.rows
+    kept.append(lambda: len(rows))  # refused
+    cfg.rows += ["late"]
+
+
+def main() -> None:
+    cfg = Config(["a"], [Row()], "n")
+    keep(cfg.rows)
+    cfg.n = 2
+    two = Config(["a"], [Row()], "n")
+    keep(two.rows)  # refused
+    two.rows.append("late")
+    three = Config(["a"], [Row()], "n")
+    keep(three.rows)
+    three.rows = []
+    four = Config(["a"], [Row()], "n")
+    keep_deep(four)
+    four.n = 3
+    five = Config(["a"], [Row()], "n")
+    keep_deep(five)  # refused
+    five.name = "late"
+    hashes = Hashes()
+    hashes.add("a", b"1")
+    hashes.check("a")
+    door = Door()
+    door.give_label()
+    door.give_open()
+    door.toggle()
+
+
+main()
+"#;
+
+#[test]
+fn a_kept_function_is_refused_only_where_the_part_it_uses_changes() {
+    let (found, expected) = refused_lines(OTHER_PARTS);
+    assert_eq!(expected.len(), 12);
+    assert_eq!(found, expected);
+}
+
+/// A parameter bound to a part of itself is that parameter: what the program
+/// changes elsewhere (`make().size = 1`) is not a change of it.
+const PART_OF_ITSELF: &str = r#"from __future__ import annotations
+from typing import Callable
+
+shown: list[Callable[[], object]] = []
+
+
+class Box:
+    def __init__(self) -> None:
+        self.size = 0
+
+
+def make() -> Box:
+    return Box()
+
+
+def named(path) -> None:
+    make().size = 1
+    path = path[1:]
+    shown.append(lambda: path)
+    make().size = 2
+
+
+def swapped(first: list[str], second: list[str]) -> None:
+    first = second
+    second = first
+    shown.append(lambda: first + second)
+
+
+def changed(names: list[str]) -> None:
+    names = names[1:]
+    shown.append(lambda: ",".join(names))  # refused
+    names.append("late")
+
+
+def before(names: list[str]) -> None:
+    names = names[1:]
+    names.append("early")
+    shown.append(lambda: ",".join(names))
+
+
+named(["a", "b"])
+swapped(["a"], ["b"])
+changed(["a", "b"])
+before(["a", "b"])
+print([f() for f in shown])
+"#;
+
+#[test]
+fn a_parameter_bound_to_a_part_of_itself_changes_where_its_name_says() {
+    let (found, expected) = refused_lines(PART_OF_ITSELF);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(found, expected);
+}
+
+/// Functions over what changes that are called and done with, and properties
+/// with a setter, which are values.
+const ONLY_CALLED: &str = r##"from __future__ import annotations
+import heapq
+import itertools
+import re
+import sys
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Callable
+
+WORD = re.compile(r"[a-z]+")
+Visitor = Callable[["Tree", int], None]
+
+
+@dataclass
+class Tree:
+    value: int
+    children: list[Tree] = field(default_factory=list)
+
+
+class Meter:
+    def __init__(self) -> None:
+        self._celsius = 0.0
+        self.count = 0
+        self.items: list[str] = []
+        self.weights: dict[str, int] = {"b": 2}
+
+    @property
+    def celsius(self) -> float:
+        return self._celsius
+
+    @celsius.setter
+    def celsius(self, value: float) -> None:
+        self._celsius = value
+
+    def report(self) -> str:
+        return f"{self.celsius:.1f} C"
+
+    def shown(self) -> list[float]:
+        return [self.celsius, self.celsius]
+
+    def collect(self, root: Tree) -> None:
+        def visit(node: Tree, depth: int) -> None:
+            self.count += node.value
+        walk(root, visit)
+        walk(root, lambda node, depth: self.items.append(str(depth)))
+
+    def total(self) -> int:
+        return self.count
+
+    def size(self) -> int:
+        return len(self.items)
+
+    def rank(self, name: str) -> int:
+        return self.weights.get(name, 0)
+
+    def masked(self, m: re.Match[str]) -> str:
+        self.count += 1
+        return "*" * len(m.group(0))
+
+    def run(self, what: str) -> int:
+        table = {"total": self.total, "size": self.size}
+        return table[what]()
+
+    def menu(self, what: str) -> str:
+        table = {"add": lambda: self.items.append(what), "clear": lambda: self.items.clear()}
+        action = table.get(what)
+        if action is not None:
+            action()
+        for name, each in table.items():
+            if name == what:
+                each()
+        steps = []
+        steps.append(lambda: self.items.append("s"))
+        for step in steps:
+            step()
+        return ",".join(self.items)
+
+    def top(self, names: list[str]) -> list[str]:
+        return heapq.nlargest(1, names, key=self.rank) + [k for k, _ in itertools.groupby(names, key=self.rank)][:0]
+
+    def mask(self, text: str) -> str:
+        return WORD.sub(self.masked, text) + re.sub("[0-9]", self.masked, text)
+
+
+def walk(node: Tree, visit: Visitor, depth: int = 0) -> None:
+    visit(node, depth)
+    for child in node.children:
+        walk(child, visit, depth + 1)
+
+
+def prepared(rows: list[int]) -> Callable[[], int]:
+    rows.append(3)
+    return lambda: len(rows)
+
+
+def pick(rows: list[int], what: str) -> int:
+    table = {"push": lambda: rows.append(1), "drop": lambda: rows.clear()}
+    table[what]()
+    return len(rows)
+
+
+def main() -> None:
+    m = Meter()
+    m.celsius = 21.5
+    m.collect(Tree(1, [Tree(2)]))
+    print(m.report(), m.shown(), m.run("total"), m.run("size"), m.menu("add"))
+    print(m.top(["a", "b"]), m.mask("ab 12"), pick([1, 2], "push"), prepared([1])())
+    print(sorted(["b", "a"], key=partial(str.upper)), file=sys.stdout)
+
+
+if __name__ == "__main__":
+    main()
+"##;
+
+#[test]
+fn functions_that_are_only_called_stop_nothing() {
+    let (found, _) = refused_lines(ONLY_CALLED);
+    assert_eq!(found, Vec::<usize>::new());
+}
+
+#[test]
+fn functions_in_class_bodies_and_default_values_are_of_their_type() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from typing import Callable
+
+
+def add(a: int, b: int) -> int:
+    return a + b
+
+
+def divide(a: int, b: int) -> int:
+    if b == 0:
+        raise ValueError("zero")
+    return a // b
+
+
+def fail(why: str) -> None:
+    raise ValueError(why)
+
+
+def quiet(why: int) -> None:
+    pass
+
+
+class Calc:
+    OPS: dict[str, Callable[[int, int], int]] = {"+": add, "/": divide}
+
+    def go(self, op: str) -> int:
+        return self.OPS[op](1, 0)
+
+    def told(self, told: Callable[[str], None] = fail) -> None:
+        told("a")
+
+
+def run(told: Callable[[str], None] = fail) -> None:
+    told("b")
+
+
+def still(*, told: Callable[[int], None] = quiet) -> None:
+    told(1)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let throws = |ty: &Type| matches!(ty, Type::Function { throws: true, .. });
+    let run = function(&program, "main.py", "run");
+    assert!(run.throws && throws(&run.params[0].ty));
+    let still = function(&program, "main.py", "still");
+    assert!(!still.throws && !throws(&still.params[0].ty));
+    let Some(Item::Class(calc)) = program.item("main.py", "Calc") else {
+        panic!("no Calc")
+    };
+    for method in &calc.methods {
+        assert!(method.function.throws, "{}", method.function.name);
+    }
+    assert_eq!(calc.methods.len(), 2);
+}
+
+#[test]
+fn the_reason_of_a_stored_callback_shows_an_argument_in_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!(
+        r#"shown = []
+every: dict[str, list[int]] = {{}}
+
+
+def keep(s: list[int]) -> None:
+    shown.append(lambda: len(s))
+
+
+def run() -> None:
+    keep(every["{}"])
+    every["b"].append(1)
+"#,
+        "long".repeat(20_000)
+    );
+    fs::write(dir.path().join("main.py"), source).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let reasons: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .filter(|c| c.starts_with(CALLBACK_OUTSIDE_V1))
+        .collect();
+    let shown = format!("every['{}", "long".repeat(30));
+    assert_eq!(
+        reasons,
+        [format!(
+            "{CALLBACK_OUTSIDE_V1} (a function that stays uses {}, which changes)",
+            &shown[..120]
+        )]
+    );
+}
+
+/// What a call changes of what it is given, or of its object, part by part:
+/// what the function it calls changes there, however far down.
+const CHANGED_BY_CALLS: &str = r#"from __future__ import annotations
+import heapq
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+runs: list[Callable[[], object]] = []
+
+
+@dataclass
+class Row:
+    name: str = ""
+    n: int = 0
+    after: Optional[Row] = None
+
+
+class Store:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.items: list[str] = []
+        self.rows: list[Row] = []
+        self.heap: list[int] = []
+        self.count = 0
+
+    def add(self, x: str) -> None:
+        self.items.append(x)
+
+    def add_twice(self, x: str) -> None:
+        self.add(x)
+        self.add(x)
+
+    def count_down(self, n: int) -> None:
+        if n > 0:
+            self.count += 1
+            self.count_down(n - 1)
+
+    def mark_rows(self) -> None:
+        for row in self.rows:
+            row.n = 1
+
+    def reset(self) -> None:
+        self.items = []
+
+
+class Child(Store):
+    def add(self, x: str) -> None:
+        self.count += 1
+        self.items.append(x)
+
+
+def add(store: Store, x: str) -> None:
+    store.items.append(x)
+
+
+def add_on(store: Store, x: str) -> None:
+    add(store, x)
+
+
+def grow(store: Store) -> None:
+    store.count += 1
+    rows = store.items
+    rows += ["a"]
+
+
+def mark(row: Row) -> int:
+    row.n = 1
+    return row.n
+
+
+def mark_all(store: Store) -> None:
+    store.count += 1
+    print(list(map(mark, store.rows)))
+
+
+def push(store: Store) -> None:
+    store.count += 1
+    heapq.heappush(store.heap, 1)
+
+
+def walk(row: Row) -> None:
+    row.n += 1
+    if row.after:
+        walk(row.after)
+
+
+def first(*stores: Store) -> None:
+    stores[0].count = 1
+
+
+ADDERS: dict[str, Callable[[Store, str], None]] = {"add": add, "on": add_on}
+
+
+# Another part: by a method, a function, one that calls it, one that calls
+# itself, and one from a table.
+def by_method(store: Store) -> None:
+    runs.append(lambda: store.path)
+    store.add("milk")
+
+
+def by_function(store: Store) -> None:
+    runs.append(lambda: store.path)
+    add(store, "milk")
+
+
+def by_two(store: Store) -> None:
+    runs.append(lambda: store.path)
+    add_on(store, "milk")
+
+
+def by_itself(store: Store) -> None:
+    runs.append(lambda: store.path)
+    store.count_down(2)
+
+
+def by_walk(row: Row) -> None:
+    runs.append(lambda: row.name)
+    walk(row)
+
+
+def by_table(store: Store) -> None:
+    runs.append(lambda: store.path)
+    ADDERS["add"](store, "milk")
+
+
+# The list that was taken out stays what it is.
+def by_reset(store: Store) -> None:
+    items = store.items
+    runs.append(lambda: len(items))
+    store.reset()
+
+
+# The part it uses, by the same ways.
+def method_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    store.add("milk")
+
+
+def function_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    add(store, "milk")
+
+
+def two_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    add_on(store, "milk")
+
+
+def twice_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    store.add_twice("milk")
+
+
+def itself_same(store: Store) -> None:
+    runs.append(lambda: store.count)  # refused
+    store.count_down(2)
+
+
+def table_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    ADDERS["add"](store, "milk")
+
+
+def loop_same(store: Store) -> None:
+    runs.append(lambda: store.rows[0].n)  # refused
+    store.mark_rows()
+
+
+def map_same(store: Store) -> None:
+    runs.append(lambda: store.rows[0].n)  # refused
+    mark_all(store)
+
+
+def grow_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    grow(store)
+
+
+def heap_same(store: Store) -> None:
+    runs.append(lambda: len(store.heap))  # refused
+    push(store)
+
+
+def rest_same(store: Store) -> None:
+    runs.append(lambda: store.count)  # refused
+    first(store)
+
+
+# A class below writes the method anew.
+def below(store: Store) -> None:
+    runs.append(lambda: store.count)  # refused
+    store.add("milk")
+
+
+class App:
+    def __init__(self) -> None:
+        self.store = Store("a")
+
+    def start(self) -> None:
+        runs.append(lambda: self.store.path)
+        runs.append(lambda: len(self.store.items))  # refused
+
+    def add(self) -> None:
+        self.store.items.append("milk")
+
+    def more(self) -> None:
+        self.store.add("milk")
+
+
+app = App()
+app.start()
+app.add()
+app.more()
+for f in (by_method, by_function, by_two, by_itself, by_table, by_reset):
+    f(Child("a"))
+for f in (method_same, function_same, two_same, twice_same, itself_same, table_same):
+    f(Child("a"))
+for f in (loop_same, map_same, grow_same, heap_same, rest_same, below):
+    f(Child("a"))
+by_walk(Row("r"))
+print(len(runs))
+"#;
+
+#[test]
+fn a_call_changes_the_parts_that_the_function_it_calls_changes() {
+    let (found, expected) = refused_lines(CHANGED_BY_CALLS);
+    assert_eq!(expected.len(), 13);
+    assert_eq!(found, expected);
+}
+
+/// Every name of a chain added a step to the path of a change, for every
+/// change: 600 names took 0.5 GB, 1,000 names 2.1 GB.
+#[test]
+fn a_chain_of_names_reads_within_256_mib() {
+    let names: String = (1..=600)
+        .map(|i| format!("a{i} = a{}.next\n", i - 1))
+        .collect();
+    let source = format!(
+        "from __future__ import annotations\nfrom typing import Callable\n\nkept: list[Callable[[], int]] = []\n\n\nclass Link:\n    def __init__(self) -> None:\n        self.v = 0\n        self.w = 0\n        self.next: Link = self\n\n\ndef keep(a: Link) -> None:\n    kept.append(lambda: a.w)\n\n\na0 = Link()\nkeep(a0)\na0.v = 1\n{names}{}print(len(kept))\n",
+        "a600.v = 1\n".repeat(600)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), source).unwrap();
+    let program = extract_py_within(dir.path(), 256 << 20);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+}
+
+/// A method called on an element (`self.rows[0].mark()`) is that of the class
+/// the hints say, one for each class of a union. Of an object of a class
+/// that nothing says (`min(rows, key=..).mark()`) any part may change.
+const CHANGED_BY_ELEMENTS: &str = r#"from __future__ import annotations
+from typing import Callable, Optional
+
+runs: list[Callable[[], object]] = []
+
+
+class Base:
+    def __init__(self) -> None:
+        self.n = 0
+        self.done = False
+
+    def mark(self) -> None:
+        self.done = True
+
+    def shown(self) -> str:
+        return f"{self.n}"
+
+
+class Row(Base):
+    pass
+
+
+class Bag:
+    def __init__(self) -> None:
+        self.done = False
+
+    def mark(self) -> None:
+        self.done = True
+
+
+class Store:
+    def __init__(self) -> None:
+        self.path = "a"
+        self.count = 0
+        self.rows: list[Row] = [Row()]
+        self.table: dict[str, Row] = {"a": Row()}
+        self.first = Row()
+        self.last: Optional[Row] = None
+        self.what: Row | Bag = Row()
+
+    def by_item(self) -> None:
+        self.count += 1
+        self.rows[0].mark()
+
+    def by_key(self, key: str) -> None:
+        self.count += 1
+        self.table[key].mark()
+
+    def by_get(self, key: str) -> None:
+        self.count += 1
+        row = self.table.get(key)
+        if row is not None:
+            row.mark()
+
+    def by_values(self) -> None:
+        self.count += 1
+        for row in self.table.values():
+            row.mark()
+
+    def by_items(self) -> None:
+        self.count += 1
+        for _, row in self.table.items():
+            row.mark()
+
+    def by_name(self) -> None:
+        self.count += 1
+        row = self.rows[0]
+        row.mark()
+
+    def by_order(self) -> None:
+        self.count += 1
+        for i, row in enumerate(reversed(sorted(self.rows[0:], key=lambda row: row.n))):
+            row.mark()
+
+    def by_either(self) -> None:
+        self.count += 1
+        (self.last or self.first).mark()
+
+    def by_kind(self) -> None:
+        self.count += 1
+        self.what.mark()
+
+    # Of a class that nothing says.
+    def by_least(self) -> None:
+        self.count += 1
+        min(self.rows, key=lambda row: row.n).mark()
+
+    def by_pairs(self) -> None:
+        self.count += 1
+        for row, _ in zip(self.rows, [1]):
+            row.mark()
+
+    def by_sum(self) -> None:
+        self.count += 1
+        for row in self.rows + [self.first]:
+            row.mark()
+
+    # Changes the count alone.
+    def by_reading(self) -> None:
+        self.count += 1
+        print(self.rows[0].shown(), min(self.rows, key=lambda row: row.n).shown())
+
+
+def item(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_item()
+
+
+def key(store: Store) -> None:
+    runs.append(lambda: store.table["a"].done)  # refused
+    store.by_key("a")
+
+
+def get(store: Store) -> None:
+    runs.append(lambda: store.table["a"].done)  # refused
+    store.by_get("a")
+
+
+def values(store: Store) -> None:
+    runs.append(lambda: store.table["a"].done)  # refused
+    store.by_values()
+
+
+def items(store: Store) -> None:
+    runs.append(lambda: store.table["a"].done)  # refused
+    store.by_items()
+
+
+def name(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_name()
+
+
+def order(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_order()
+
+
+def either(store: Store) -> None:
+    runs.append(lambda: store.first.done)  # refused
+    store.by_either()
+
+
+def kind(store: Store) -> None:
+    runs.append(lambda: store.what.done)  # refused
+    store.by_kind()
+
+
+def least(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_least()
+
+
+def pairs(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_pairs()
+
+
+def both(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.by_sum()
+
+
+def itself(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)  # refused
+    store.rows[0].mark()
+
+
+def method(store: Store) -> None:
+    runs.append(store.first.mark)  # refused
+
+
+# Another part.
+def other_part(store: Store) -> None:
+    runs.append(lambda: store.path)
+    store.by_item()
+    store.by_key("a")
+    store.by_least()
+
+
+def only_read(store: Store) -> None:
+    runs.append(lambda: store.rows[0].done)
+    store.by_reading()
+
+
+class App:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.menu: dict[str, Callable[[], None]] = {}
+
+    def run(self) -> None:
+        self.menu["rows"] = lambda: print(self.store.table["a"].done)  # refused
+        self.menu["path"] = lambda: print(self.store.path)
+        self.store.by_key("a")
+        self.menu["rows"]()
+
+
+for each in (item, key, get, values, items, name, order, either, kind, least, pairs, both, itself, method, other_part, only_read):
+    each(Store())
+App().run()
+print([run() for run in runs])
+"#;
+
+#[test]
+fn a_method_of_an_element_changes_what_holds_it() {
+    let (found, expected) = refused_lines(CHANGED_BY_ELEMENTS);
+    assert_eq!(expected.len(), 15);
+    assert_eq!(found, expected);
+}
+
+/// What a field of `self` holds changes by way of a variable that may hold
+/// something else, and by a library function, next to a change that is seen.
+const CHANGED_IN_FIELDS: &str = r#"from __future__ import annotations
+import heapq
+from typing import Callable
+
+
+class Row:
+    def __init__(self) -> None:
+        self.n = 0
+
+
+class Store:
+    def __init__(self) -> None:
+        self.path = "a"
+        self.count = 1
+        self.heap: list[int] = [2]
+        self.rows: list[Row] = [Row()]
+
+
+class App0:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.runs: list[Callable[[], object]] = []
+
+    def start(self) -> None:
+        self.runs.append(lambda: self.store.rows[0].n)  # refused
+        self.runs.append(lambda: self.store.path)
+
+    def change(self) -> None:
+        self.store.count += 1
+        last = self.store.rows[0] if self.store.count > 0 else Row()
+        last.n = 5
+
+
+class App1:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.runs: list[Callable[[], object]] = []
+
+    def start(self) -> None:
+        self.runs.append(lambda: self.store.rows[0].n)  # refused
+        self.runs.append(lambda: self.store.path)
+
+    def change(self) -> None:
+        self.store.count += 1
+        last = Row()
+        if self.store.count > 0:
+            last = self.store.rows[0]
+        last.n = 5
+
+
+class App2:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.runs: list[Callable[[], object]] = []
+
+    def start(self) -> None:
+        self.runs.append(lambda: self.store.rows[0].n)  # refused
+        self.runs.append(lambda: self.store.path)
+
+    def change(self) -> None:
+        self.store.count += 1
+        if last := self.store.rows[0]:
+            last.n = 5
+
+
+class App3:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.runs: list[Callable[[], object]] = []
+
+    def start(self) -> None:
+        self.runs.append(lambda: self.store.heap[0])  # refused
+        self.runs.append(lambda: self.store.path)
+
+    def change(self) -> None:
+        self.store.count += 1
+        heapq.heappush(self.store.heap, 1)
+
+
+app0 = App0()
+app0.start()
+app0.change()
+print([run() for run in app0.runs])
+app1 = App1()
+app1.start()
+app1.change()
+print([run() for run in app1.runs])
+app2 = App2()
+app2.start()
+app2.change()
+print([run() for run in app2.runs])
+app3 = App3()
+app3.start()
+app3.change()
+print([run() for run in app3.runs])
+"#;
+
+#[test]
+fn a_change_by_way_of_a_variable_is_seen_in_a_field() {
+    let (found, expected) = refused_lines(CHANGED_IN_FIELDS);
+    assert_eq!(expected.len(), 4);
+    assert_eq!(found, expected);
+}
+
+/// Variables bound to each other in a loop: what is changed through one is
+/// followed to all it may be a part of, and to nothing else (`other`).
+const CHANGED_IN_A_RING: &str = r#"from __future__ import annotations
+from typing import Callable
+
+runs: list[Callable[[], int]] = []
+
+
+class Link:
+    def __init__(self, n: int) -> None:
+        self.n = n
+        self.w = 0
+        self.next: Link = self
+
+
+def pair(a: Link, b: Link, other: Link) -> None:
+    runs.append(lambda: a.next.n)  # refused
+    runs.append(lambda: b.n)  # refused
+    runs.append(lambda: other.n)
+    a.w = 1
+    b.w = 1
+    other.w = 1
+    x = a
+    y = b
+    for _ in range(3):
+        x = y
+        y = a.next if x.n > 0 else x
+        y.n += 1
+
+
+def ring(a: Link, other: Link) -> None:
+    runs.append(lambda: a.next.next.n)  # refused
+    runs.append(lambda: other.n)
+    a.w = 1
+    other.w = 1
+    x = a
+    y = x
+    z = y
+    for _ in range(3):
+        x = z.next
+        y = x
+        z = y
+    z.n = 9
+
+
+def itself(a: Link, other: Link) -> None:
+    runs.append(lambda: a.next.next.n)  # refused
+    runs.append(lambda: other.n)
+    a.w = 1
+    other.w = 1
+    x = a
+    while x.next is not x:
+        x = x.next
+    x.n = 9
+
+
+def made(n: int) -> Link:
+    a = Link(n)
+    a.next = Link(n + 1)
+    a.next.next = Link(n + 2)
+    return a
+
+
+pair(made(1), made(4), made(7))
+ring(made(1), made(4))
+itself(made(1), made(4))
+print([run() for run in runs])
+"#;
+
+#[test]
+fn a_change_through_names_bound_to_each_other_is_followed() {
+    let (found, expected) = refused_lines(CHANGED_IN_A_RING);
+    assert_eq!(expected.len(), 4);
+    assert_eq!(found, expected);
+}
+
+/// A method that changes its object only by a method of an element changes
+/// it (issue #347): it had `&self`, which the body cannot be written with.
+#[test]
+fn a_method_that_changes_an_element_changes_its_object() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from __future__ import annotations
+
+
+class Item:
+    def __init__(self, left: int) -> None:
+        self.left = left
+
+    def sell(self, n: int) -> None:
+        self.left -= n
+
+    def count(self) -> int:
+        return self.left
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.items: dict[str, Item] = {"tea": Item(3)}
+        self.rows: list[Item] = [Item(1)]
+
+    def sell(self, name: str, n: int) -> None:
+        self.items[name].sell(n)
+
+    def sell_all(self) -> None:
+        for row in self.rows:
+            row.sell(row.count())
+
+    def count(self, name: str) -> int:
+        return self.items[name].count()
+
+    def sold_copy(self) -> int:
+        item = Item(self.items["tea"].left)
+        item.sell(1)
+        return item.count()
+
+
+def sell_first(rows: list[Item]) -> None:
+    rows[0].sell(1)
+
+
+def first(rows: list[Item]) -> int:
+    return rows[0].count()
+
+
+shop = Shop()
+shop.sell("tea", 1)
+shop.sell_all()
+sell_first(shop.rows)
+print(shop.count("tea"), shop.sold_copy(), first(shop.rows))
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut methods = Vec::new();
+    let mut functions = Vec::new();
+    for item in &program.modules[0].items {
+        match item {
+            Item::Class(c) if c.name == "Shop" => {
+                methods.extend(
+                    c.methods
+                        .iter()
+                        .map(|m| (m.function.name.as_str(), m.mutates_this)),
+                );
+            }
+            Item::Function(f) => functions.push((f.name.as_str(), f.params[0].mutated)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        methods,
+        [
+            ("sell", true),
+            ("sell_all", true),
+            ("count", false),
+            ("sold_copy", false)
+        ]
+    );
+    assert_eq!(functions, [("sell_first", true), ("first", false)]);
+}
+
+/// A chain of variables is walked once, however many of them are changed:
+/// each change was followed from its own variable, in the square of their
+/// number (23 seconds for the 2000 of `names`, now one). `again` binds every
+/// variable twice, `ring` to two others, and `calls` asks for the class of
+/// the object at each of 40 calls.
+#[test]
+fn chains_of_changed_names_read_in_time() {
+    for (shape, n, stops) in [
+        ("names", 3000, 0),
+        ("again", 3000, 1),
+        ("ring", 2000, 1),
+        ("calls", 40, 0),
+    ] {
+        let mut main = String::from(
+            "from __future__ import annotations\nfrom typing import Callable\n\nkept: list[Callable[[], int]] = []\n\n\nclass Link:\n    def __init__(self) -> None:\n        self.v = 0\n        self.w = 0\n        self.next: Link = self\n\n    def add(self) -> Link:\n        self.v += 1\n        return self\n\n\ndef keep(a: Link) -> None:\n    kept.append(lambda: a.w)\n\n\ndef main(a0: Link, other: Link) -> None:\n    keep(a0)\n    keep(other)\n    a0.v = 1\n    other.v = 1\n",
+        );
+        if shape == "ring" {
+            main.extend((1..=n).map(|i| format!("    a{i} = a0\n")));
+        }
+        if shape == "calls" {
+            main.push_str(&format!("    a0.next{}\n", ".add()".repeat(n)));
+        }
+        for i in 1..=n {
+            let last = i - 1;
+            match shape {
+                "names" => main.push_str(&format!("    a{i} = a{last}.next\n    a{i}.v = 1\n")),
+                "again" => main.push_str(&format!(
+                    "    a{i} = a{last}.next\n    a{i} = a{last}\n    a{i}.next.v = 1\n"
+                )),
+                "ring" => main.push_str(&format!(
+                    "    a{i} = a{}.next\n    a{i} = a{}\n    a{i}.v = 1\n",
+                    i % n + 1,
+                    i * 7 % n + 1
+                )),
+                _ => {}
+            }
+        }
+        main.push_str("\n\nmain(Link(), Link())\nprint(len(kept))\n");
+        let started = std::time::Instant::now();
+        let (found, _) = refused_lines(&main);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 30, "{shape}: {took:?}");
+        assert_eq!(found.len(), stops, "{shape}: {found:?}");
+    }
+}
+
+/// `rows += [..]` changes the list a kept function holds (issue #292), also
+/// where the type of the list is known only from its value, computed at its
+/// place among the statements (issue #294); a number is only bound anew.
+const GROWN: &str = r#"from __future__ import annotations
+from typing import Callable
+
+
+def counter(rows: list[str]) -> Callable[[], int]:
+    return lambda: len(rows)
+
+
+def above(limit: int) -> Callable[[int], bool]:
+    return lambda n: n > limit
+
+
+def inside(rows: list[str]) -> Callable[[], int]:
+    count = lambda: len(rows)  # refused
+    rows += ["late"]
+    return count
+
+
+def grow(rows: list[str]) -> None:
+    rows += ["late"]
+
+
+def local() -> None:
+    rows = ["a"]
+    count = counter(rows)  # refused
+    rows += ["late"]
+    limit = 3
+    over = above(limit)
+    limit += 1
+    print(count(), over(4), limit)
+
+
+def given() -> None:
+    rows = ["a"]
+    count = counter(rows)  # refused
+    grow(rows)
+    print(count())
+
+
+words = input().split()
+count = counter(words)  # refused
+words += ["late"]
+limit = int(input())
+over = above(limit)
+limit += 1
+print(count(), over(4), inside(["a"])(), limit)
+local()
+given()
+"#;
+
+#[test]
+fn an_operator_that_changes_a_list_in_place_changes_what_a_kept_function_holds() {
+    let (found, expected) = refused_lines(GROWN);
+    assert_eq!(expected.len(), 4);
+    assert_eq!(found, expected);
+}
+
+/// The type of a parameter without a hint comes from the run: only then is
+/// `rows += more` known to change the list, for the type of a table too.
+#[test]
+fn a_list_the_run_shows_to_grow_changes_what_a_kept_function_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from typing import Callable
+
+
+def grow(rows, more) -> None:
+    rows += more
+
+
+def counter(rows: list[str]) -> Callable[[], int]:
+    return lambda: len(rows)
+
+
+STEPS: list[Callable[[list[str], list[str]], None]] = [grow]
+
+
+def main() -> None:
+    rows = ["a"]
+    count = counter(rows)
+    grow(rows, ["b"])
+    STEPS[0](rows, ["c"])
+    print(count())
+
+
+main()
+"#,
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {"main.py:grow": {
+                "params": {"rows": ["list[str]"], "more": ["list[str]"]},
+                "returns": ["None"],
+            }},
+            "classes": {}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let Some(Item::Const(steps)) = program.item("main.py", "STEPS") else {
+        panic!("no STEPS")
+    };
+    let Type::Array { element } = &steps.ty else {
+        panic!("{:?}", steps.ty)
+    };
+    let Type::Function { params, .. } = &**element else {
+        panic!("{element:?}")
+    };
+    let mutated: Vec<bool> = params.iter().map(|p| p.mutated).collect();
+    assert_eq!(mutated, [true, false]);
+    let stops: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    let reason = format!("{CALLBACK_OUTSIDE_V1} (a function that stays uses rows, which changes)");
+    assert_eq!(stops, [(17, reason.as_str())]);
+}
+
+/// A call of a function value says when a module value is computed as any
+/// call of a function in a variable does (issue #294), and raises what the
+/// functions of its type raise (issue #158).
+#[test]
+fn a_module_value_that_a_function_value_gives_is_computed_at_its_place() {
+    let reads_what_changes = r#"from typing import Callable
+
+SEEN: list[int] = []
+
+
+def note(n: int) -> int:
+    SEEN.append(n)
+    return len(SEEN)
+
+
+TABLE: dict[str, Callable[[int], int]] = {"a": note}
+first = TABLE["a"](3)
+print(first)
+"#;
+    let raises = r#"from typing import Callable
+
+
+def size(text: str) -> int:
+    if not text:
+        raise ValueError("empty")
+    return len(text)
+
+
+TABLE: dict[str, Callable[[str], int]] = {"a": size}
+print("start")
+first = TABLE["a"]("")
+print(first)
+"#;
+    let always_the_same = r#"from typing import Callable
+
+
+def size(text: str) -> int:
+    return len(text)
+
+
+TABLE: dict[str, Callable[[str], int]] = {"a": size}
+first = TABLE["a"]("x")
+print(first)
+"#;
+    // The table of a function that changes a value is made at its place too:
+    // the rule for such values follows every name that is read (PR #342).
+    for (source, table, first) in [
+        (reads_what_changes, true, true),
+        (raises, false, true),
+        (always_the_same, false, false),
+    ] {
+        let program = program_of(&[("main.py", source)]);
+        let consts = constants(&program);
+        let found = |name: &str| consts.iter().find(|c| c.name == name).unwrap().in_order;
+        assert_eq!((found("TABLE"), found("first")), (table, first), "{source}");
+    }
+}
+
+/// The hint of a parameter says whether `xs += more` changes the caller's
+/// value (issue #292), also after a call through a local name of a function.
+#[test]
+fn a_hint_still_counts_after_a_call_of_a_function_value() {
+    let program = program_of(&[(
+        "main.py",
+        r#"from typing import Callable, Optional
+
+
+def run(xs: Optional[tuple[int, ...]], more: tuple[int, ...], f: Callable[[int], int]) -> int:
+    g = f
+    n = g(1)
+    xs += more
+    return len(xs) + n
+
+
+print(run((1,), (2,), lambda n: n + 1))
+"#,
+    )]);
+    let run = function(&program, "main.py", "run");
+    assert!(!run.params[0].mutated);
+}
+
+/// Every shape took minutes, or seconds in the square or cube of its size,
+/// when each name, loop or function was read again for every use.
+#[test]
+fn names_loops_and_callbacks_of_a_function_read_in_time() {
+    const KEEP: &str = "from typing import Callable\n\nkept = []\n\n\nclass Store:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n\n\ndef keep(s: Store) -> None:\n    kept.append(lambda: len(s.items))\n\n\n";
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    let shapes = [
+        (
+            "replace",
+            format!(
+                "def slug(line: str) -> str:\n    s = line.strip()\n{}    return s\n",
+                "    s = s.replace('a', '-')\n".repeat(26)
+            ),
+        ),
+        (
+            "members",
+            format!(
+                "def init(ctx):\n{}",
+                lines(500, &|i| format!("    ctx.a{i} = ctx.make({i})\n"))
+            ),
+        ),
+        (
+            "loop",
+            format!(
+                "{KEEP}def run() -> None:\n    for i in range(3):\n        t = Store()\n{}{}",
+                "        t.items.append(1)\n".repeat(200),
+                "        keep(t)\n".repeat(200)
+            ),
+        ),
+        (
+            "parameters",
+            format!(
+                "from typing import Callable\n\n\ndef run({}) -> int:\n    n = 0\n{}    return n\n",
+                lines(3_000, &|i| format!("f{i}: Callable[[int], int], ")),
+                lines(3_000, &|i| format!("    n += f{i}(1)\n"))
+            ),
+        ),
+        (
+            "variables",
+            format!(
+                "from typing import Callable\n\n\ndef run(g0: Callable[[int], int]) -> int:\n{}    return g3000(1)\n",
+                lines(3_000, &|i| format!("    g{} = g{i}\n", i + 1))
+            ),
+        ),
+        (
+            "tables",
+            format!(
+                "class A:\n    def go(self) -> None:\n        a = b = c = d = self.x\n{}",
+                "        a = b.p(c, d)\n        b = a.p(c, d)\n        c = a.p(b, d)\n        d = a.p(b, c)\n        a.x.append(1)\n".repeat(40)
+            ),
+        ),
+    ];
+    for (name, source) in shapes {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), source).unwrap();
+        let started = std::time::Instant::now();
+        extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let took = started.elapsed();
+        assert!(took.as_secs() < 10, "{name}: {took:?}");
+    }
+}
+
+/// `Callable[..., R]` is a function of any arguments, which has no Rust
+/// type; it is no function without arguments (issue #158).
+#[test]
+fn a_callable_of_any_arguments_is_no_function_type() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "from typing import Callable\n\n\ndef run(f: Callable[..., int], g: Callable[[], int]) -> int:\n    return f(1, 2) + g()\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let run = function(&program, "main.py", "run");
+    assert_eq!(
+        run.params[0].ty,
+        Type::Other {
+            text: "Callable[..., int]".into()
+        }
+    );
+    assert!(matches!(&run.params[1].ty, Type::Function { params, .. } if params.is_empty()));
+}
+
 /// Issue #271: what the code that the entry point reaches uses and the
 /// converted program would not have, one entry for each name and line. The
 /// controls next to them: what only unreached code uses, an import nothing
@@ -7604,7 +10384,8 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
                 "Standard operator.setitem main.py:21",
             ],
         ),
-        // Through a module of the project the rules do not see the change.
+        // Through a module of the project the rules see the change too (issue
+        // #315).
         (
             &[
                 (
@@ -7617,10 +10398,7 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
                 ),
             ],
             Some("main.py"),
-            &[
-                "Standard heapq.heappop main.py:6",
-                "Standard heapq.heappush main.py:5",
-            ],
+            &[],
         ),
         // What the runtime has of `os` and `time`, but came with a star: the file
         // has to import it itself. What the runtime lacks has its own reason.
@@ -8108,10 +10886,11 @@ fn an_object_whose_making_uses_a_state_is_made_once() {
 
 /// Review of PR #342: an alias that takes the name of a dataclass ended the
 /// frontend, which looked for the fields in the assignment. It gives the
-/// program now, and the check of it names what stops: a file with two items
-/// of one name.
+/// program with the alias alone, and a mark at the alias that names what
+/// stops the conversion: two items of one name (issue #315). Before, the
+/// check of the program refused it, with the name and no line.
 #[test]
-fn an_alias_with_the_name_of_a_dataclass_is_refused_with_the_name() {
+fn an_alias_with_the_name_of_a_dataclass_is_marked_with_the_name() {
     for alias in [
         "A = Optional[A]",
         "A = A | None",
@@ -8121,12 +10900,19 @@ fn an_alias_with_the_name_of_a_dataclass_is_refused_with_the_name() {
         let code = format!(
             "from dataclasses import dataclass, field\nfrom typing import Optional, TypeAlias\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\n{alias}\n"
         );
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("main.py"), code).unwrap();
-        let err = extract_py(dir.path(), None).unwrap_err();
+        let program = program_of(&[("main.py", &code)]);
+        let marks: Vec<(&str, u32, &str)> = (program.unsupported.iter())
+            .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+            .collect();
+        assert_eq!(
+            marks,
+            [("main.py", 10, "module name defined twice (A)")],
+            "{alias}"
+        );
+        let items = &program.modules[0].items;
         assert!(
-            err.message().ends_with("main.py: 이름이 두 번 나옵니다: A"),
-            "{alias}: {err:?}"
+            matches!(items.as_slice(), [Item::TypeAlias(a)] if a.name == "A"),
+            "{alias}: {items:?}"
         );
     }
 }
@@ -8325,4 +11111,809 @@ fn a_name_that_is_perhaps_set_again_keeps_the_values_since_its_first_place() {
         marks,
         ["module value between a name set inside a statement and its use (price)"]
     );
+}
+
+/// `zoo/animal.py` of the tests of issue #315: a class, an error class, a
+/// list, and functions that raise, ask and change what they are given.
+const ANIMAL: &str = r#"class Animal:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.age = 0
+
+    def grow(self) -> None:
+        self.age += 1
+
+
+class ZooError(Exception):
+    pass
+
+
+LOG: list[str] = []
+
+
+def parse(text: str) -> int:
+    if not text:
+        raise ZooError("empty")
+    return int(text)
+
+
+def ask() -> str:
+    return input()
+
+
+def push(xs: list[str]) -> None:
+    xs.append("a")
+"#;
+
+/// A program that uses all of [`ANIMAL`], with `@name#` for each name.
+const ZOO_USES: &str = r#"
+
+class Dog(@Animal#):
+    def birthday(self) -> None:
+        self.grow()
+
+
+class Missing(@ZooError#):
+    pass
+
+
+b = @ask#()
+
+
+def total(text: str) -> int:
+    return @parse#(text) + 1
+
+
+def safe(text: str) -> int:
+    try:
+        return @parse#(text)
+    except @ZooError#:
+        return 0
+
+
+def note(who: @Animal#) -> None:
+    who.grow()
+    @LOG#.append(who.name)
+
+
+def fill(names: list[str]) -> None:
+    @push#(names)
+
+
+def made(name: str) -> int:
+    who = @Animal#(name)
+    who.grow()
+    return who.age
+
+
+print(b, b, total("3"), @LOG#)
+"#;
+
+/// What the frontend says about the names of `main.py`, a line each.
+fn facts_of_main(program: &Program) -> Vec<String> {
+    let named = |ty: &Type| match ty {
+        Type::Named { name, file, .. } => format!("{name} of {file}"),
+        other => format!("{other:?}"),
+    };
+    let signature = |f: &Function| {
+        let params: Vec<String> = (f.params.iter())
+            .map(|p| format!("{}{}", if p.mutated { "mut " } else { "" }, p.name))
+            .collect();
+        format!("{}({}) raises {:?}", f.name, params.join(", "), f.raises)
+    };
+    let mut lines = Vec::new();
+    for item in &program.module("main.py").unwrap().items {
+        match item {
+            Item::Class(c) => {
+                let base = c.extends.as_ref().map(named).unwrap_or_default();
+                lines.push(format!("{}: {base} {:?}", c.name, c.error_chain));
+                for m in &c.methods {
+                    let this = if m.mutates_this { "&mut self" } else { "&self" };
+                    lines.push(format!("{this} {}", signature(&m.function)));
+                }
+            }
+            Item::Function(f) => lines.push(signature(f)),
+            Item::Const(c) => lines.push(format!("{} {:?} in order: {}", c.name, c.ty, c.in_order)),
+            other => panic!("{other:?}"),
+        }
+    }
+    lines
+}
+
+/// Issue #315: a name that `pkg/__init__.py` takes from another file and
+/// hands on was looked for in `pkg/__init__.py` only. Nothing said so: the
+/// class had no base of the program, the caller of a function that raises
+/// had no `Result`, a value that asks was asked for at every read. However
+/// the name comes, it is the one where it is defined.
+#[test]
+fn a_name_handed_on_by_another_module_is_the_defined_one() {
+    let by_name = "from .animal import Animal, ZooError, LOG, parse, ask, push\n";
+    let taken = "from zoo import Animal, ZooError, LOG, parse, ask, push\n";
+    let renamed = "from .animal import Animal as Animal2, ZooError as ZooError2, LOG as LOG2\nfrom .animal import parse as parse2, ask as ask2, push as push2\n";
+    let expected = [
+        "Dog: Animal of zoo/animal.py []",
+        "&mut self birthday() raises []",
+        "Missing: ZooError of zoo/animal.py [\"Missing\", \"ZooError\", \"Exception\"]",
+        "b String in order: true",
+        "total(text) raises [\"ValueError\", \"ZooError\"]",
+        "safe(text) raises [\"ValueError\"]",
+        "note(mut who) raises []",
+        "fill(mut names) raises []",
+        "made(name) raises []",
+    ];
+    for (init, import, before, after) in [
+        (
+            "",
+            "from zoo.animal import Animal, ZooError, LOG, parse, ask, push\n",
+            "",
+            "",
+        ),
+        (by_name, taken, "", ""),
+        ("from .animal import *\n", taken, "", ""),
+        (by_name, "from zoo import *\n", "", ""),
+        ("from .animal import *\n", "from zoo import *\n", "", ""),
+        (by_name, "import zoo\n", "zoo.", ""),
+        ("", "import zoo.animal\n", "zoo.animal.", ""),
+        ("", "import zoo.animal as pets\n", "pets.", ""),
+        (
+            "from . import animal\n",
+            "from zoo import animal\n",
+            "animal.",
+            "",
+        ),
+        (
+            "from . import animal\n",
+            "import zoo as park\n",
+            "park.animal.",
+            "",
+        ),
+        (
+            renamed,
+            "from zoo import Animal2, ZooError2, LOG2, parse2, ask2, push2\n",
+            "",
+            "2",
+        ),
+    ] {
+        let uses = ZOO_USES.replace('@', before).replace('#', after);
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/animal.py", ANIMAL),
+            ("main.py", &format!("{import}{uses}")),
+        ]);
+        assert_eq!(facts_of_main(&program), expected, "{init}{import}");
+        // `note` changes the list, so it is no constant.
+        match program.item("zoo/animal.py", "LOG") {
+            Some(Item::Const(log)) => assert!(log.mutated, "{init}{import}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// What the modules of a program import from each other: the file, and
+/// each name with the one it has there.
+fn project_imports(program: &Program, file: &str) -> Vec<String> {
+    let imports = &program.module(file).unwrap().imports;
+    let line = |i: &rustport::ir::Import| {
+        let names = i.names.iter().map(|n| format!(" {}={}", n.name, n.alias));
+        Some(format!(
+            "{}:{}",
+            i.file.as_ref()?,
+            names.collect::<String>()
+        ))
+    };
+    imports.iter().filter_map(line).collect()
+}
+
+/// Issue #315: the skeleton writes a `use` per name and module, so a name
+/// that comes through others is listed under the file that defines it, and
+/// one that two imports bind only once: Rust refuses the second.
+#[test]
+fn imports_name_the_file_that_defines_and_each_name_once() {
+    let zoo = |init: &str, main: &str| {
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/one.py", "from .animal import *\n"),
+            ("zoo/animal.py", ANIMAL),
+            ("main.py", main),
+        ]);
+        assert!(
+            (program.unsupported.iter()).all(|u| u.construct == "star import"),
+            "{:?}",
+            program.unsupported
+        );
+        project_imports(&program, "main.py")
+    };
+    // Two steps, the second a star.
+    assert_eq!(
+        zoo(
+            "from .one import parse as read\n",
+            "from zoo import read\n\nprint(read(\"1\"))\n"
+        ),
+        ["zoo/__init__.py:", "zoo/animal.py: parse=read"]
+    );
+    // The same name from the package and from its file.
+    assert_eq!(
+        zoo(
+            "from .animal import ask, parse\n",
+            "from zoo import ask, parse\nfrom zoo.animal import parse, parse as read\n\nprint(parse(ask()), read(\"1\"))\n"
+        ),
+        [
+            "zoo/__init__.py:",
+            "zoo/animal.py: ask=ask",
+            "zoo/animal.py: parse=parse parse=read"
+        ]
+    );
+    // Of a star, what the file uses.
+    assert_eq!(
+        zoo(
+            "from .one import *\n",
+            "from zoo import *\n\nprint(parse(ask()))\n"
+        ),
+        ["zoo/__init__.py:", "zoo/animal.py: ask=ask parse=parse"]
+    );
+    // A name the package defines itself stays its own.
+    assert_eq!(
+        zoo(
+            "from .animal import ask\n\n\ndef parse(text: str) -> int:\n    return 1\n",
+            "from zoo import ask, parse\n\nprint(parse(ask()))\n"
+        ),
+        ["zoo/__init__.py: parse=parse", "zoo/animal.py: ask=ask"]
+    );
+}
+
+/// Issue #315: two modules that take a name from each other define it
+/// nowhere. The frontend ends, and the name that is defined is found.
+#[test]
+fn names_handed_on_in_a_circle_end() {
+    let program = program_of(&[
+        ("a.py", "from b import x\nfrom b import y\n"),
+        (
+            "b.py",
+            "from a import x\nfrom a import *\n\n\ndef y() -> str:\n    return input()\n",
+        ),
+        ("main.py", "from a import x, y\n\nv = y()\nprint(v, v, x)\n"),
+    ]);
+    assert_eq!(facts_of_main(&program), ["v String in order: true"]);
+}
+
+/// Issue #315: a class attribute that is changed through a name another
+/// module hands on is state, as with the class's own name.
+#[test]
+fn class_state_is_found_through_a_name_handed_on() {
+    let dog = "class Dog:\n    made = 0\n";
+    for (init, import, class_name) in [
+        ("", "from zoo.dog import Dog\n", "Dog"),
+        ("from .dog import Dog\n", "from zoo import Dog\n", "Dog"),
+        ("from .dog import *\n", "from zoo import *\n", "Dog"),
+        (
+            "from .dog import Dog as Hound\n",
+            "from zoo import Hound\n",
+            "Hound",
+        ),
+    ] {
+        let main = format!(
+            "{import}\n\ndef go() -> int:\n    {class_name}.made += 1\n    return {class_name}.made\n\n\nprint(go(), go())\n"
+        );
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/dog.py", dog),
+            ("main.py", &main),
+        ]);
+        let made = &class(&program, "zoo/dog.py", "Dog").fields[0];
+        assert_eq!(
+            (made.name.as_str(), made.is_static, made.mutated),
+            ("made", true, true),
+            "{init}{import}"
+        );
+        assert!(
+            (program.unsupported.iter()).all(|u| u.construct == "star import"),
+            "{:?}",
+            program.unsupported
+        );
+    }
+}
+
+/// Issue #205: a type variable that comes through another module was a name
+/// without a meaning, so the class had no type parameter.
+#[test]
+fn a_type_variable_handed_on_is_a_type_parameter() {
+    let program = program_of(&[
+        ("pkg/__init__.py", "from .kinds import T\n"),
+        (
+            "pkg/kinds.py",
+            "from typing import TypeVar\n\nT = TypeVar(\"T\")\n",
+        ),
+        (
+            "main.py",
+            "from typing import Generic\n\nfrom pkg import T\n\n\nclass Stack(Generic[T]):\n    def __init__(self, first: T) -> None:\n        self.first = first\n\n    def top(self) -> T:\n        return self.first\n\n\nprint(Stack(1).top())\n",
+        ),
+    ]);
+    let stack = class(&program, "main.py", "Stack");
+    let t = Type::TypeParam { name: "T".into() };
+    assert_eq!(stack.type_params, ["T"]);
+    assert_eq!(
+        (&stack.fields[0].ty, &method(stack, "top").returns),
+        (&t, &t)
+    );
+}
+
+/// Issue #315: a base class whose name is a value of another file was
+/// written as a class of that file, which declares none. It is a base the
+/// rules do not know, as `class B(made(1))` is.
+#[test]
+fn a_base_class_that_is_a_value_is_not_a_declared_one() {
+    let base = "def made():\n    class A:\n        pass\n    return A\n\n\nBase = made()\n";
+    let program = program_of(&[
+        ("base.py", base),
+        (
+            "main.py",
+            "from base import Base\n\n\nclass Dog(Base):\n    pass\n",
+        ),
+    ]);
+    assert_eq!(
+        class(&program, "main.py", "Dog").extends,
+        Some(Type::Other {
+            text: "Base".into()
+        })
+    );
+}
+
+/// Issue #315: a module value whose first value asks is asked for once, at
+/// its place. The question was not found in a method of the base class, in
+/// what `cls()` and `type(self)()` make, and in the method a derived class
+/// has in place of the base's. A number a class gives out was.
+#[test]
+fn a_value_that_asks_through_a_class_keeps_its_place() {
+    let asks = "class Base:\n    def ask(self) -> str:\n        return input()\n\n    def still(self) -> str:\n        return \"\"\n\n\n";
+    let kit = "class Kit:\n    def __init__(self) -> None:\n        self.n = input()\n\n    @classmethod\n    def make(cls) -> \"Kit\":\n        return cls()\n\n    def again(self) -> \"Kit\":\n        return type(self)()\n\n    def twin(self) -> \"Kit\":\n        return self.__class__()\n\n    def me(self) -> \"Kit\":\n        return self\n\n\n";
+    let ids = "import itertools\n\n\nclass Dog:\n    ids = itertools.count(1)\n\n    def __init__(self) -> None:\n        self.n = next(self.ids)\n\n\nclass Pup(Dog):\n    pass\n\n\n";
+    let over = "class Base:\n    def __init__(self) -> None:\n        self.n = self.first()\n\n    def first(self) -> str:\n        return \"\"\n\n\nclass Card(Base):\n    def first(self) -> str:\n        return input()\n\n\n";
+    for (text, expected) in [
+        (
+            format!(
+                "{asks}class Card(Base):\n    def __init__(self) -> None:\n        self.n = self.ask()\n\n\nclass Plain(Base):\n    def __init__(self) -> None:\n        self.n = self.still()\n\n\nA = Card()\nB = Plain()\nprint(A.n, A.n, B.n)\n"
+            ),
+            vec![("A", true), ("B", false)],
+        ),
+        (
+            format!(
+                "{kit}A = Kit.make()\nB = A.again()\nC = A.twin()\nprint(A.n, A.n, B.n, C.n)\n"
+            ),
+            vec![("A", true), ("B", true), ("C", true)],
+        ),
+        (
+            format!("{ids}A = Dog()\nB = Pup()\nprint(B.n, A.n, A.n)\n"),
+            vec![("A", true), ("B", true)],
+        ),
+        (
+            format!("{over}A = Card()\nprint(A.n, A.n)\n"),
+            vec![("A", true)],
+        ),
+    ] {
+        let program = program_of(&[("main.py", &text)]);
+        let found: Vec<(&str, bool)> = (constants(&program).iter())
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, expected, "{text}");
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    }
+}
+
+/// Issue #315: the names of a module are followed once each. A chain of
+/// modules each of which hands on the name of the next, and a program whose
+/// names go around in a circle, cost their number; a chain of 1,000 ended
+/// the frontend before (Python's recursion limit).
+#[test]
+fn long_chains_of_handed_on_names_read_in_time() {
+    let chain = |n: usize| -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = (0..n)
+            .map(|i| (format!("m{i}.py"), format!("from m{} import ask\n", i + 1)))
+            .collect();
+        files.push((
+            format!("m{n}.py"),
+            "def ask() -> str:\n    return input()\n".into(),
+        ));
+        files.push((
+            "main.py".into(),
+            "from m0 import ask\n\nv = ask()\nprint(v, v)\n".into(),
+        ));
+        files
+    };
+    let circle = |n: usize| -> Vec<(String, String)> {
+        let side = |other: &str, at: usize| -> String {
+            (0..n)
+                .map(|i| format!("from {other} import n{} as n{i}\n", (i + at) % n))
+                .collect()
+        };
+        vec![
+            ("a.py".into(), side("b", 0)),
+            ("b.py".into(), side("a", 1)),
+            (
+                "main.py".into(),
+                "from a import n0\n\nv = input()\nprint(v, v, n0)\n".into(),
+            ),
+        ]
+    };
+    type Files<'a> = &'a dyn Fn(usize) -> Vec<(String, String)>;
+    for (what, n, files) in [
+        ("chain", 600usize, &chain as Files),
+        ("circle", 1000, &circle),
+    ] {
+        let mut took = Vec::new();
+        for n in [n, 4 * n] {
+            let files = files(n);
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(f, t)| (f.as_str(), t.as_str()))
+                .collect();
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                fs::write(dir.path().join(name), text).unwrap();
+            }
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = std::time::Instant::now();
+                let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+                fastest = fastest.min(started.elapsed().as_secs_f64());
+                assert_eq!(
+                    facts_of_main(&program),
+                    ["v String in order: true"],
+                    "{what} {n}"
+                );
+            }
+            took.push(fastest);
+        }
+        // Four times the names: twice as long as their number would take, and
+        // a second for the start of the frontend.
+        assert!(
+            took[1] < 8.0 * took[0] + 1.0,
+            "{what}: {:.2}s, then {:.2}s",
+            took[0],
+            took[1]
+        );
+    }
+}
+
+/// Issue #315: of two functions, classes or values of one name the later
+/// one was dropped or both were written, and the reader refused the whole
+/// program with a message about the frontend. The last stays, with a mark
+/// that stops the conversion.
+#[test]
+fn a_name_a_module_defines_twice_is_marked() {
+    let twice = |text: &str| {
+        let program = program_of(&[("main.py", text)]);
+        let marks: Vec<(u32, String)> = (program.unsupported.iter())
+            .map(|u| (u.line, u.construct.clone()))
+            .collect();
+        (marks, facts_of_main(&program))
+    };
+    let mark = |line: u32, name: &str| {
+        let construct = format!("{} ({name})", rustport::ir::NAME_DEFINED_TWICE);
+        (line, construct)
+    };
+    assert_eq!(
+        twice(
+            "def size(x: int) -> int:\n    return x\n\n\ndef size(x: int, y: int) -> int:\n    return x + y\n\n\nclass B:\n    pass\n\n\nclass B:\n    def go(self) -> int:\n        return size(1, 2)\n\n\nprint(B().go())\n"
+        ),
+        (
+            vec![mark(5, "size"), mark(13, "B")],
+            vec![
+                "size(x, y) raises []".to_string(),
+                "B:  []".to_string(),
+                "&self go() raises []".to_string(),
+            ]
+        )
+    );
+    // `@overload` only says types; the function is the one with the body.
+    let (marks, facts) = twice(
+        "from typing import overload\n\n\n@overload\ndef pick(x: int) -> int: ...\n@overload\ndef pick(x: str) -> str: ...\ndef pick(x):\n    return x\n\n\nprint(pick(1))\n",
+    );
+    let overloads: Vec<&str> = marks.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(overloads, ["decorator overload"; 2]);
+    assert_eq!(facts, ["pick(x) raises []"]);
+    // One name each, a method of the same name and a name of a function.
+    assert_eq!(
+        twice(
+            "class B:\n    def size(self) -> int:\n        return 1\n\n\ndef size(x: int) -> int:\n    B = x\n    return B\n\n\nprint(B().size(), size(1))\n"
+        )
+        .0,
+        []
+    );
+}
+
+/// Issue #347: `self._items = {}` says nothing of what it holds, so
+/// `self._items[name].finish()` took `&self`, and the object was changed in
+/// a copy. A method that the program defines and that changes its object
+/// changes the one it is called on, whose class is not known, too; so does
+/// one called on what a method or `min` gives. A method that changes
+/// nothing, or that only the standard library has, does not.
+#[test]
+fn a_method_that_changes_an_object_of_an_unknown_class_changes_its_owner() {
+    let program = program_of(&[(
+        "main.py",
+        r#"class Item:
+    def __init__(self) -> None:
+        self.n = 0
+        self.tags = []
+
+    def finish(self) -> None:
+        self.n += 1
+
+    def label(self) -> str:
+        return str(self.n)
+
+
+class Store:
+    def __init__(self) -> None:
+        self._items = {}
+        self.rows: list[Item] = []
+
+    def find(self, name: str) -> Item:
+        return self._items[name]
+
+    def by_key(self, name: str) -> None:
+        self._items[name].finish()
+
+    def by_get(self, name: str) -> None:
+        self._items.get(name).finish()
+
+    def each(self) -> None:
+        for item in self._items.values():
+            item.finish()
+
+    def found(self, name: str) -> None:
+        self.find(name).finish()
+
+    def found_first(self, name: str) -> None:
+        item = self.find(name)
+        item.finish()
+
+    def tagged(self, name: str) -> None:
+        self.find(name).tags.append("a")
+
+    def least(self) -> None:
+        min(self.rows, key=lambda r: r.n).finish()
+
+    def first(self) -> None:
+        next(r for r in self.rows if r.n).finish()
+
+    def shown(self, name: str) -> str:
+        return self._items[name].label() + self.find(name).label()
+
+    def text(self, name: str) -> str:
+        return self._items[name].strip().upper()
+
+    def fresh(self) -> int:
+        item = Item()
+        item.finish()
+        return item.n
+
+
+def outside(store: Store) -> None:
+    store.find("a").finish()
+
+
+def given(item) -> None:
+    item.finish()
+
+
+def named(store: Store) -> str:
+    return store.find("a").label()
+
+
+s = Store()
+print(s.fresh())
+"#,
+    )]);
+    let store = class(&program, "main.py", "Store");
+    let changing: Vec<&str> = (store.methods.iter())
+        .filter(|m| m.mutates_this)
+        .map(|m| m.function.name.as_str())
+        .collect();
+    assert_eq!(
+        changing,
+        [
+            "by_key",
+            "by_get",
+            "each",
+            "found",
+            "found_first",
+            "tagged",
+            "least",
+            "first"
+        ]
+    );
+    for (name, mutated) in [("outside", true), ("given", true), ("named", false)] {
+        let f = function(&program, "main.py", name);
+        assert_eq!(f.params[0].mutated, mutated, "{name}");
+    }
+}
+
+/// Issue #347: the rule goes by the name of the method, so it holds only
+/// where the class is not known. An object of a known class whose method of
+/// that name changes nothing is not changed.
+#[test]
+fn a_known_class_is_asked_for_its_own_method() {
+    let program = program_of(&[(
+        "main.py",
+        "class Pen:\n    def __init__(self) -> None:\n        self.ink = 9\n\n    def draw(self) -> int:\n        self.ink -= 1\n        return self.ink\n\n\nclass Stamp:\n    def draw(self) -> int:\n        return 1\n\n\nclass Case:\n    def __init__(self) -> None:\n        self.pens: list[Pen] = []\n        self.stamps: list[Stamp] = []\n        self.loose = []\n\n    def pen(self) -> int:\n        return self.pens[0].draw()\n\n    def stamp(self) -> int:\n        return self.stamps[0].draw()\n\n    def any(self) -> int:\n        return self.loose[0].draw()\n\n\nprint(Case())\n",
+    )]);
+    let case = class(&program, "main.py", "Case");
+    let changes: Vec<(&str, bool)> = (case.methods.iter())
+        .map(|m| (m.function.name.as_str(), m.mutates_this))
+        .collect();
+    assert_eq!(changes, [("pen", true), ("stamp", false), ("any", true)]);
+}
+
+/// The `outside_uses` of a program, a line each.
+fn uses_of(files: &[(&str, &str)], entry: Option<&str>) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let program =
+        frontend::extract_py_from(dir.path(), None, entry).unwrap_or_else(|e| panic!("{e:?}"));
+    let line =
+        |u: &rustport::ir::OutsideUse| format!("{:?} {} {}:{}", u.kind, u.name, u.file, u.line);
+    program.outside_uses.iter().map(line).collect()
+}
+
+/// Issue #229: a program that gives a name of a standard module or a
+/// built-in function another value reads its own value from there on, and
+/// the runtime has the standard one. It stops where the value is given.
+/// Where Python looks for modules has no meaning in Rust, and a name of the
+/// program's own is no standard module.
+#[test]
+fn a_standard_name_given_another_value_stops() {
+    let own = "def own(*args: object) -> str:\n    return \"\"\n\n\n";
+    for (import, statement, expected) in [
+        ("import json", "json.dumps = own", Some("json.dumps = ..")),
+        ("import json as j", "j.dumps = own", Some("json.dumps = ..")),
+        (
+            "import json",
+            "setattr(json, \"dumps\", own)",
+            Some("json.dumps = .."),
+        ),
+        ("import json", "del json.dumps", Some("del json.dumps")),
+        (
+            "import json",
+            "delattr(json, \"dumps\")",
+            Some("del json.dumps"),
+        ),
+        (
+            "import string",
+            "string.digits += \"a\"",
+            Some("string.digits = .."),
+        ),
+        ("import sys", "sys.argv = [\"a\"]", Some("sys.argv = ..")),
+        ("import sys", "sys.path = [\"a\"]", None),
+        ("import sys", "sys.dont_write_bytecode = True", None),
+        ("import shapes", "shapes.SIDE = 5", None),
+        (
+            "import builtins",
+            "builtins.print = own",
+            Some("builtins.print = .."),
+        ),
+        (
+            "import json",
+            "def put(json: object) -> None:\n    json.dumps = own",
+            None,
+        ),
+    ] {
+        let main = format!("{import}\n\n\n{own}{statement}\nprint(1)\n");
+        let files = [("main.py", main.as_str()), ("shapes.py", "SIDE = 1\n")];
+        let found = uses_of(&files, Some("main.py"));
+        let expected: Vec<String> = (expected.iter())
+            .map(|name| format!("Construct {name} main.py:8"))
+            .collect();
+        assert_eq!(found, expected, "{import}\n{statement}");
+    }
+}
+
+/// Issue #237: a function handed over as `partial(rank)` is called where
+/// `rank` would be, so its caller raises what it raises. One that raises
+/// and makes the values of a `defaultdict` raises at a read of the table,
+/// which the runtime's cannot: the conversion stops there.
+#[test]
+fn a_function_handed_over_in_a_wrapper_raises() {
+    let start = "from collections import defaultdict\nfrom functools import partial\n\n\ndef rank(text: str) -> int:\n    if not text:\n        raise KeyError(text)\n    return 1\n\n\ndef size(text: str) -> int:\n    return len(text)\n\n\ndef make() -> int:\n    raise KeyError(\"none\")\n\n\ndef zero() -> int:\n    return 0\n\n\n";
+    let program = program_of(&[(
+        "main.py",
+        &format!(
+            "{start}def ranks(xs: list[str]) -> list[int]:\n    return list(map(partial(rank), xs))\n\n\ndef ordered(xs: list[str]) -> list[str]:\n    return sorted(xs, key=partial(rank))\n\n\ndef sizes(xs: list[str]) -> list[int]:\n    return list(map(partial(size), xs))\n\n\nprint(ranks([]), ordered([]), sizes([]))\n"
+        ),
+    )]);
+    for (name, raises) in [
+        ("ranks", &["KeyError"][..]),
+        ("ordered", &["KeyError"]),
+        ("sizes", &[]),
+    ] {
+        assert_eq!(function(&program, "main.py", name).raises, raises, "{name}");
+    }
+    let stops = |maker: &str| {
+        let text = format!(
+            "{start}def table() -> dict[str, int]:\n    return defaultdict({maker})\n\n\nprint(table()[\"a\"])\n"
+        );
+        uses_of(&[("main.py", &text)], None)
+    };
+    assert_eq!(stops("make"), ["Construct defaultdict(make) main.py:24"]);
+    for maker in ["zero", "int", "lambda: 0"] {
+        assert_eq!(stops(maker), [] as [&str; 0], "{maker}");
+    }
+}
+
+/// Issue #205: `NamedTuple(made(), ..)` calls `made`, and `namedtuple` may
+/// be a function of the program: both were read as the standard one. The
+/// first parameter of a method is its `self` also before a `/`. A default
+/// `None` that no run took left the field without it.
+#[test]
+fn a_named_tuple_call_that_is_another_one_keeps_its_base() {
+    let program = program_of(&[(
+        "main.py",
+        r#"from collections import namedtuple
+from typing import NamedTuple
+
+
+def made() -> str:
+    print("made")
+    return "A"
+
+
+class A(NamedTuple(made(), [("x", int)])):
+    pass
+
+
+class B(NamedTuple("B", [("x", int)])):
+    def put(self, /, n: int) -> int:
+        return self.x + n
+
+
+class C(NamedTuple("C", [("x", int)])):
+    def put(self, /, n: int) -> None:
+        self.kept = n
+
+
+print(A(1), B(1).put(2), C(1))
+"#,
+    )]);
+    let fields = |name: &str| -> Vec<&str> {
+        let fields = &class(&program, "main.py", name).fields;
+        fields.iter().map(|f| f.name.as_str()).collect()
+    };
+    assert_eq!(fields("A"), [] as [&str; 0]);
+    assert_eq!(fields("B"), ["x"]);
+    assert!(!class(&program, "main.py", "C").named_tuple);
+    let own = "from collections import namedtuple\n\n\ndef namedtuple(name: str, fields: str) -> type:\n    return object\n\n\nclass P(namedtuple(\"P\", \"x y\")):\n    pass\n\n\nprint(P())\n";
+    let program = program_of(&[("main.py", own)]);
+    let p = class(&program, "main.py", "P");
+    assert!(!p.named_tuple && p.fields.is_empty(), "{p:?}");
+}
+
+/// Issue #205: see above.
+#[test]
+fn a_default_none_that_no_run_took_stays_in_the_field() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "from collections import namedtuple\n\n\nclass P(namedtuple(\"P\", [\"x\", \"y\", \"z\"], defaults=(None, 0))):\n    pass\n\n\nprint(P(1, 2))\n",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {},
+            "classes": {"main.py:P": {"x": ["int"], "y": ["int"], "z": ["int"]}}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let fields: Vec<&Type> = (class(&program, "main.py", "P").fields.iter())
+        .map(|f| &f.ty)
+        .collect();
+    let or_null = Type::Union {
+        types: vec![Type::Int, Type::Null],
+    };
+    assert_eq!(fields, [&Type::Int, &or_null, &Type::Int]);
 }

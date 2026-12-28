@@ -1,0 +1,7 @@
+run 59.99 6:00:00
+day 10
+run 60 5:59:59
+day 15
+run 121 14:00:00 mountain
+day 40
+run 1.99 10:00

@@ -485,20 +485,20 @@ mod tests {
     #[test]
     fn a_filled_core_raises_the_limit_of_rustc_as_the_skeleton_does() {
         let root = |rendered: BTreeMap<String, String>| rendered["src/lib.rs"].clone();
-        // 49 interfaces are 98 deep, over the 96 the rules allow: four
-        // times that.
-        let deep = ring(49);
+        // 9 interfaces are 18 deep, over the 16 that need no line: rustc's
+        // own 128 and four times that.
+        let deep = ring(9);
         let skeleton = root(library_files(&deep));
         assert!(
-            skeleton.contains("#![forbid(unsafe_code)]\n#![recursion_limit = \"392\"]\n#![allow("),
+            skeleton.contains("#![forbid(unsafe_code)]\n#![recursion_limit = \"200\"]\n#![allow("),
             "{skeleton}"
         );
         assert_eq!(
             root(filled_library(&deep, &Filled::default()).files),
             skeleton
         );
-        // One interface fewer is 96 deep: no line in either.
-        let flat = ring(48);
+        // One interface fewer is 16 deep: no line in either.
+        let flat = ring(8);
         let skeleton = root(library_files(&flat));
         assert!(!skeleton.contains("recursion_limit"), "{skeleton}");
         assert_eq!(

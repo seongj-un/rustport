@@ -1,0 +1,2 @@
+stride: unknown option: --json
+usage: stride [--by day|km|pace] [--goal KM] [--csv] [-o FILE] [-k] [FILE ...]

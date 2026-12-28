@@ -26,6 +26,7 @@ Linux의 Landlock으로 프로세스가 열 수 있는 파일을 허용 목록�
     - `~/.ssh`, `~/.gnupg`, `~/.claude`, `~/.config`와 그 아래 모든 폴더
     - `~/.local`, `~/.cargo`, `~/.hermes`, `CARGO_HOME` 폴더 자체(그 아래 도구 폴더, 예를 들어 `~/.cargo/bin`, `~/.hermes/tools/node-*/bin`은 넣습니다). `~/.hermes` 아래에는 도구와 함께 `~/.hermes/.env` 같은 비밀 파일이 있어서 폴더 자체만 뺍니다.
   - 실행하는 프로그램의 설치 폴더. `python3`, `node`, `cc`처럼 명령의 첫 단어를 `PATH`에서 찾아 그 파일과, 그 파일이 든 `bin/`의 상위 폴더를 허용합니다. 링크를 따라간 실제 위치와 링크 자체의 위치에서 각각 찾습니다(가상 환경의 `pyvenv.cfg`는 링크 쪽에 있습니다). 폴더는 위와 같이 실제 폴더로 판단해서, 상위 폴더가 위에서 뺀 폴더이면 `bin/` 폴더만 넣습니다.
+  - Kotlin 원본의 빌드에만: `PATH`에서 찾은 `java`의 설치 폴더. 이유는 아래 "5. JVM"에 있습니다.
   - 원본 실행: 원본에 빌드 단계가 있으면 그 빌드 결과 폴더
   - Rust 실행: 빌드한 실행 파일 하나. 샘플 폴더(`src/`, `cases/*/expected/`)는 읽을 수 없습니다.
   - cargo 빌드에만: `RUSTUP_HOME`(툴체인), `CARGO_HOME/bin`
@@ -90,11 +91,11 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
 
 ### 5. JVM
 
-Java 샘플(`samples/java/*`)의 `javac`와 `java`도 위의 규칙 그대로 돕니다. JVM 때문에 넓힌 규칙은 없고, 아래 옵션을 `sample.toml`의 명령에 적습니다. 이유는 OpenJDK 25의 소스에서 확인했습니다.
+Java 샘플(`samples/java/*`)의 `javac`와 `java`, Kotlin 샘플(`samples/kotlin/*`)의 `java`도 위의 규칙 그대로 돕니다. JVM 때문에 더한 허용은 아래 "Kotlin 빌드"의 하나뿐이고, 나머지는 아래 옵션을 `sample.toml`의 명령에 적어 맞춥니다. 이유는 OpenJDK 25의 소스에서 확인했습니다.
 
 | 옵션 | 이유 |
 |---|---|
-| `-Xmx256m`, 빌드는 `-J-Xmx512m` | JVM은 힙의 최댓값을 컴퓨터 메모리의 1/4로 정합니다. 메모리가 8GiB를 넘으면 `RLIMIT_DATA`(2GiB)보다 커집니다. |
+| `-Xmx256m`, 빌드는 `-J-Xmx512m`(`javac`)와 `-J-Xmx1g`(`kotlinc`) | JVM은 힙의 최댓값을 컴퓨터 메모리의 1/4로 정합니다. 메모리가 8GiB를 넘으면 `RLIMIT_DATA`(2GiB)보다 커집니다. |
 | `-XX:ActiveProcessorCount=2` | GC와 컴파일러의 스레드 수가 컴퓨터마다 달라지지 않습니다. |
 | `-XX:+UseSerialGC` | GC 스레드와 GC용 메모리가 가장 적습니다. |
 | `-XX:-UsePerfData` | JVM은 `/tmp/hsperfdata_<계정>/<pid>`에 성능 자료를 씁니다. 격리 안에서는 쓰지 못하고, `--no-sandbox`에서는 실행 폴더 밖에 파일이 남습니다. |
@@ -104,7 +105,16 @@ Java 샘플(`samples/java/*`)의 `javac`와 `java`도 위의 규칙 그대로 �
 - **소켓**: 파일을 처음 열 때 함께 올라오는 네트워크 라이브러리가 IPv4와 IPv6를 쓸 수 있는지 소켓을 만들어 봅니다. 거절되면 없는 것으로 보고 넘어갑니다.
 - **신호**: JVM이 자기 스레드에 보내는 신호는 rustport가 띄운 프로세스 안의 것이라 ABI 5 이하의 신호 규칙에서도 됩니다. `java`를 셸 스크립트로 감싸면 자손이 되어 거절됩니다.
 - **임시 폴더**: `java.io.tmpdir`은 `TMPDIR`을 따르지 않고 늘 `/tmp`입니다. 폴더를 정하지 않은 `Files.createTempFile`은 케이스 실행에서 `AccessDeniedException`으로 끝납니다.
+- **홈 폴더와 계정**: `user.home`과 `user.name`은 `HOME`을 따르지 않고 계정 정보에서 옵니다. 격리 안에서는 실제 홈을 읽거나 쓰는 것이 거절되고, `--no-sandbox`에서는 실제 홈에 씁니다. 이 값을 출력하면 녹화에 계정 이름이 남습니다.
 - **시험**: `tests/java.rs`가 커널의 ABI와 ABI 4의 규칙에서 `tabbook`과 같은 옵션으로 작은 Java 프로그램을 짓고 실행합니다. 메모리 100MiB와 스레드 64개를 쓰는 것, stderr가 비어 있는 것, `HOME`과 `TMPDIR`에 아무것도 남기지 않는 것, 밖의 파일과 소켓이 거절되는 것을 봅니다.
+
+**Kotlin 빌드**: `kotlinc`는 `PATH`의 `java`를 띄우는 bash 스크립트입니다. 명령의 첫 단어로 열리는 것은 `kotlinc`의 설치 폴더이고, JDK는 `PATH`에 있는 `bin/`만 열려서 `java`가 `lib/`의 자기 라이브러리를 읽지 못하고 끝납니다. 그래서 `lang = "kotlin"`인 원본의 `build`에만 `PATH`에서 처음 찾은 `java`의 설치 폴더를 읽기와 실행으로 더 엽니다(`src/commands.rs`의 `build_policy`). Java 샘플의 `java`가 받는 것과 같은 범위이고, 홈 폴더나 비밀 폴더를 빼는 위의 판단도 똑같이 거칩니다. 쓰기, 소켓, 신호, 자원 상한은 그대로이고, Kotlin 원본의 케이스 실행과 다른 언어의 빌드에는 더하지 않습니다.
+
+- `JAVA_HOME`은 보지 않습니다. 환경 변수가 가리키는 폴더를 열지 않고, 빌드의 환경에도 넣지 않습니다. `kotlinc`는 `JAVA_HOME`이 있으면 그쪽 `java`를 먼저 쓰므로, 넣으면 연 것과 다른 JDK를 부르게 됩니다.
+- `java`를 `kotlinc`가 띄우므로 컴파일러의 JVM은 rustport가 띄운 프로세스가 아니라 그 자손입니다. ABI 5 이하에서는 자기 스레드로 보내는 신호가 거절됩니다. 케이스 실행은 `java`를 바로 부르므로 해당하지 않습니다.
+- `kotlinc`는 컴파일 전에 `java -version`을 한 번 더 부릅니다. 이 실행에는 `sample.toml`의 `-J` 옵션이 가지 않습니다.
+- 컴파일러는 메시지에 색을 넣으려고 네이티브 라이브러리를 `/tmp`에 풉니다. 격리가 거절하면 빌드는 되지만 stderr에 그 말이 한 줄 섞이므로 `-Dkotlin.colors.enabled=false`로 끕니다.
+- 시험: `src/commands.rs`의 단위 시험이 언어마다 빌드의 허용 목록을 견주어, Kotlin에만 그 JDK가 읽기와 실행으로 더해지는 것을 봅니다. `tests/kotlin.rs`는 격리 안에서 `kotlinc`로 짓고, 같은 빌드가 JDK 폴더와 샘플의 `src/`에 쓰지 못하는 것, rustport의 `JAVA_HOME`이 빌드에 닿지 않는 것, ABI 4의 규칙에서 `stride`가 기록과 같은 것을 봅니다.
 
 ## 신뢰 구분과 Landlock이 없을 때
 
