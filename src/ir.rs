@@ -1504,6 +1504,13 @@ pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set insi
 /// another module uses (issue #315).
 pub const NAME_INSIDE_STATEMENT: &str = "module name set inside a statement";
 
+/// The start of the `construct` of an [`Unsupported`] entry for the second
+/// of two functions, classes, types or values of one name in a Python module
+/// (`module name defined twice (size)`, issue #315): which one a use reads
+/// depends on when it runs, and a Rust module has one. The frontend keeps
+/// the last, and `convert` stops before any model call.
+pub const NAME_DEFINED_TWICE: &str = "module name defined twice";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the

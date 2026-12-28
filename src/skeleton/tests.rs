@@ -439,6 +439,7 @@ fn impl_blocks_follow_the_first_slot_of_each_owner() {
     ];
     for (owner, name) in owned {
         s.slots.push(Slot {
+            state: None,
             id: format!("a::{owner}::{name}"),
             owner: Some(owner.to_string()),
             name: name.to_string(),
@@ -529,6 +530,7 @@ fn an_untyped_shared_constant_gets_its_state_from_the_models_return_type() {
     assert!(return_type_of("pub fn marks(x: f64) -> f64 { x }").is_none());
     assert!(return_type_of("pub fn marks<T>() -> Vec<T> { vec![] }").is_none());
     let slot = Slot {
+        state: None,
         id: "a::marks".into(),
         module: "a".into(),
         ts_file: "a.ts".into(),
@@ -1390,6 +1392,38 @@ fn a_type_parameter_hides_no_other_type() {
         code.contains("pub struct Client<Options> {\n    pub o: Options,\n}"),
         "{code}"
     );
+}
+
+/// Issue #205: Python's `class T[T]` has a parameter of its own name. In
+/// `impl<T> T<T>` the type is the parameter, which takes no argument
+/// (E0109), so the parameter gets another name.
+#[test]
+fn a_type_parameter_named_like_its_own_class_is_renamed() {
+    use serde_json::json;
+    let t = || json!({"kind": "type_param", "name": "T"});
+    let mut class = ir_generic_class("T", 1, &["T"], &[("held", t())]);
+    let mut get = ir_function("get", 1, json!({"kind": "int"}));
+    get.as_object_mut().unwrap().remove("item");
+    get["returns"] = t();
+    class["methods"] =
+        json!([{"function": get, "is_static": false, "private": false, "mutates_this": false}]);
+    let own = json!({"kind": "named", "name": "T", "file": "main.py", "args": [t()]});
+    let items = vec![
+        class,
+        ir_generic_class("Pair", 2, &["T"], &[("left", t()), ("right", own)]),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = &s.render_alone().files["src/main_py.rs"];
+    for expect in [
+        "pub struct T<T2> {\n    pub held: T2,\n}",
+        "> T<T2> {",
+        "pub fn get(&self, a: i64) -> T2 {",
+        "pub struct Pair<T2> {\n    pub left: T2,\n    pub right: T<T2>,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
 }
 
 /// Review of PR #172: a generic type that holds itself gets its `Box` and,
@@ -4566,7 +4600,10 @@ fn an_imported_value_takes_another_name_where_its_own_is_taken() {
                 ]),
                 module("d.ts", vec![
                     import("a.ts", vec![name("Color", "Color"), name("Seen", "Paint")]),
-                ], vec![]),
+                ], vec![
+                    // Nothing changes it: it has no `SEEN_STATE` (issue #223).
+                    ir_const("SEEN", 1, number(), r#"{"literal": 1}"#),
+                ]),
             ],
         })
         .to_string(),
@@ -5829,6 +5866,111 @@ fn main_runs_statements_and_the_constants_between_them_in_source_order() {
         asked(&run.id).contains(&format!("and no others, in order; main() calls it once at start, between the constants computed before and after them:\n```ts\n{}\n```", run.ts_source)),
         "{}",
         asked(&run.id)
+    );
+}
+
+/// Issues #240 and #252: the names the rules make (`_STATE`, `_CELL`,
+/// `_VALUES`, `init_value_of_`) are not names the module has already, nor
+/// one another's. The first to ask for a name has it.
+#[test]
+fn names_the_rules_make_are_declared_once() {
+    let string = || serde_json::json!({"kind": "string"});
+    let number = || serde_json::json!({"kind": "number"});
+    let changes = r#"{"mutated": true}"#;
+    let in_order = r#"{"in_order": true}"#;
+    let one = r#"{"pattern": ["x", "y_z"]}"#;
+    let two = r#"{"pattern": ["x_y", "z"]}"#;
+    let items = vec![
+        ir_const("count", 1, number(), changes),
+        ir_const("Count", 2, number(), changes),
+        ir_const("COUNT_STATE", 3, number(), r#"{"literal": 7}"#),
+        ir_const("Id.next", 4, number(), changes),
+        ir_const("idNext", 5, number(), changes),
+        ir_const("lines", 6, string(), in_order),
+        ir_const("LINES_CELL", 7, string(), r#"{"literal": "a"}"#),
+        ir_const("initValueOfLines", 8, string(), "{}"),
+        ir_const("x", 9, string(), one),
+        ir_const("y_z", 9, string(), one),
+        ir_const("x_y", 10, string(), two),
+        ir_const("z", 10, string(), two),
+        // Computed at its place, with no state of its own.
+        ir_const("shelf", 11, string(), in_order),
+        ir_const("Shelf", 12, string(), changes),
+    ];
+    let program = ir_main(items, &[], &["count", "Count", "COUNT_STATE", "idNext"]);
+    let s = generate(&program, "app");
+    let main = &s.render_alone().files["src/main_ts.rs"];
+    let mut declared: Vec<&str> = main
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let line = line.strip_prefix("pub ").unwrap_or(line);
+            let name = ["static ", "const ", "fn "]
+                .iter()
+                .find_map(|kind| line.strip_prefix(kind))?;
+            name.split([':', '(']).next()
+        })
+        .collect();
+    declared.sort_unstable();
+    assert_eq!(
+        declared,
+        [
+            "COUNT_STATE",
+            "COUNT_STATE2",
+            "COUNT_STATE3",
+            "ID_NEXT_STATE",
+            "ID_NEXT_STATE2",
+            "LINES_CELL",
+            "LINES_CELL2",
+            "SHELF_CELL",
+            "SHELF_STATE",
+            "X_Y_Z_VALUES",
+            "X_Y_Z_VALUES2",
+            "count",
+            "count2",
+            "id_next",
+            "id_next2",
+            "init_value_of_lines",
+            "init_value_of_lines2",
+            "init_value_of_shelf",
+            "init_values_of_x_y_z",
+            "init_values_of_x_y_z2",
+            "lines",
+            "shelf",
+            "shelf2",
+            "x",
+            "x_y",
+            "y_z",
+            "z",
+        ],
+        "{main}"
+    );
+    for expect in [
+        "pub const COUNT_STATE: f64 = 7.0;",
+        "pub static COUNT_STATE2: std::cell::RefCell<f64> = std::cell::RefCell::new(count());",
+        "pub static COUNT_STATE3: std::cell::RefCell<f64> = std::cell::RefCell::new(count2());",
+        "pub static ID_NEXT_STATE2: std::cell::RefCell<f64> = std::cell::RefCell::new(id_next2());",
+        "LINES_CELL2.with(|cell| cell.get_or_init(init_value_of_lines2).clone())",
+        "X_Y_Z_VALUES2.with(|cell| cell.get_or_init(init_values_of_x_y_z2).0.clone())",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    let user = &s
+        .modules
+        .iter()
+        .find(|m| m.name == "use_ts")
+        .unwrap()
+        .header;
+    assert!(
+        user.contains(
+            "use crate::main_ts::{COUNT_STATE, COUNT_STATE2, COUNT_STATE3, ID_NEXT_STATE2, count, count2, id_next2};"
+        ),
+        "{user}"
+    );
+    let asked = crate::fill::prompt::describe_slot(s.slot("main_ts::count2").unwrap());
+    assert!(
+        asked.contains("The value lives in the thread-local `COUNT_STATE3` the module declares"),
+        "{asked}"
     );
 }
 

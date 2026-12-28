@@ -1618,6 +1618,7 @@ impl Gen<'_> {
             Err(why) => (None, Some(why)),
         };
         Slot {
+            state: None,
             id,
             module: module.to_string(),
             ts_file: snippet.file.clone().unwrap_or_else(|| file.file.clone()),

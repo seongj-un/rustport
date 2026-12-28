@@ -8680,3 +8680,52 @@ fn linking_2000_functions_reads_in_time() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
 }
+
+/// Review of PR #370: a file with two functions of one name, or a value
+/// with the name of a class in it, is read since the last one stays. The
+/// facts have both functions as `main.py:size`, so `suggest` judged the
+/// first by the signature of the last. Both commands end with the place.
+#[test]
+fn a_name_defined_twice_ends_suggest_and_convert_partial() {
+    let size = "def size(x: int) -> int:\n    return x\n\n\ndef size(x: int, y: int = 1) -> int:\n    return x + y\n\n\nprint(size(1))\n";
+    let alias = "from dataclasses import dataclass\nfrom typing import Optional\n\n\n@dataclass\nclass A:\n    n: int\n\n\nA = Optional[A]\n\n\ndef size(x: int) -> int:\n    return x\n\n\nprint(size(1))\n";
+    for (source, place) in [
+        (
+            size,
+            "main.py:5: module name defined twice (size): def size(x: int, y: int = 1) -> int:",
+        ),
+        (
+            alias,
+            "main.py:10: module name defined twice (A): A = Optional[A]",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("twice");
+        write(&project.join("src/main.py"), source);
+        let (report, out_dir) = (dir.path().join("suggest.json"), dir.path().join("out"));
+        let suggest = rustport()
+            .arg("suggest")
+            .arg(&project)
+            .arg("--out")
+            .arg(&report)
+            .output()
+            .unwrap();
+        let convert = rustport()
+            .arg("convert")
+            .arg(&project)
+            .args(["--partial", "main.py:size", "--skeleton-only", "--out"])
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        for out in [&suggest, &convert] {
+            let text = stderr_text(out);
+            assert_eq!(out.status.code(), Some(1), "{text}");
+            assert!(
+                text.contains("같은 이름의 함수, 클래스, 값을 두 번 정해 멈췄습니다")
+                    && text.contains(&format!("  | {place}\n")),
+                "{text}"
+            );
+        }
+        assert!(!report.exists() && !out_dir.exists());
+    }
+}

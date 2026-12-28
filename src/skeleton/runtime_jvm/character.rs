@@ -3,7 +3,7 @@
 //! case mappings are the JDK's (`tables.rs`).
 
 use super::tables;
-use super::{JString, Throwable};
+use super::{Array, JString, Throwable};
 
 /// `Character.MIN_RADIX`.
 pub const MIN_RADIX: i32 = super::radix::MIN_RADIX;
@@ -166,12 +166,15 @@ pub fn compare(a: u16, b: u16) -> i32 {
 /// `Character.toString(codePoint)`: `IllegalArgumentException` for an `int`
 /// that is no code point.
 pub fn to_string(c: impl Into<i32>) -> Result<JString, Throwable> {
-    Ok(JString::from_units(&to_chars(c)?))
+    Ok(JString::from_units(&units_of(c.into())?))
 }
 
 /// `Character.toChars(codePoint)`: one or two units.
-pub fn to_chars(c: impl Into<i32>) -> Result<Vec<u16>, Throwable> {
-    let code = c.into();
+pub fn to_chars(c: impl Into<i32>) -> Result<Array<u16>, Throwable> {
+    units_of(c.into()).map(Array::from)
+}
+
+pub(super) fn units_of(code: i32) -> Result<Vec<u16>, Throwable> {
     match code {
         0..=0xFFFF => Ok(vec![code as u16]),
         0x1_0000..=0x10_FFFF => {

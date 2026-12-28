@@ -370,6 +370,34 @@ mod tests {
         assert_eq!(out[..5], ["a", "a3", "a2", "a4", "a5"]);
     }
 
+    /// Issue #205: the type names are the ones `unique` counts up to, and
+    /// each of 8,192 of one name is looked for twice, not from 2 on.
+    #[test]
+    fn a_name_counted_on_is_the_unique_one() {
+        let mut numbers = Numbers::default();
+        let mut out: Vec<String> = Vec::new();
+        for name in ["A", "A3", "A", "A", "A", "r#type", "type", "r#type", "A2"] {
+            let want = unique(name.into(), |n| out.iter().any(|o| o == n));
+            let got = numbers.unique(name.into(), (), |n| out.iter().any(|o| o == n));
+            assert_eq!(got, want);
+            out.push(want);
+        }
+        assert_eq!(out[..5], ["A", "A3", "A2", "A4", "A5"]);
+
+        let asked = std::cell::Cell::new(0);
+        let mut given = BTreeSet::new();
+        let mut numbers = Numbers::default();
+        for _ in 0..8192 {
+            let name = numbers.unique("A".into(), (), |n| {
+                asked.set(asked.get() + 1);
+                given.contains(n)
+            });
+            given.insert(name);
+        }
+        assert_eq!(asked.get(), 1 + 2 * 8191);
+        assert!(given.contains("A8192") && !given.contains("A8193"));
+    }
+
     /// Each scope counts by itself, from the number after its last one.
     #[test]
     fn numbers_go_on_in_each_scope() {

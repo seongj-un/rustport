@@ -1086,6 +1086,32 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // Issue #315: names that a package hands on are used from the files that
+    // define them, each once, with what their definitions say.
+    let out = dir.path().join("reexported-names/src");
+    for (file, expected) in [
+        (
+            "main_py.rs",
+            &[
+                "use crate::zoo_animal::{Herd, oldest};\nuse crate::zoo_errors::{MissingError, ZooError};\nuse crate::zoo_animal::{Animal};\n",
+                "pub fn feed_all(herd: &mut crate::zoo_animal::Herd, names: &[String]) -> i64 {",
+                "pub fn birthday(animal: &mut crate::zoo_animal::Animal) {",
+                "pub fn checked(herd: &crate::zoo_animal::Herd, name: &str) -> Result<String, Exception> {",
+            ][..],
+        ),
+        (
+            "zoo_animal.rs",
+            &[
+                "pub fn feed(&mut self, name: &str) -> Result<(), Exception> {",
+                "pub fn show(&self, name: &str) -> Result<String, Exception> {",
+            ],
+        ),
+    ] {
+        let code = fs::read_to_string(out.join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // Issue #256: a program that looks for its file and waits. Only the
     // functions that may raise give a `Result`: `getsize`, and `sleep` with
     // a number that may be negative.
@@ -3373,6 +3399,77 @@ fn what_only_computes_goes_on_and_a_star_import_has_its_own_reason() {
                 }])
             );
         }
+    }
+}
+
+/// Issues #229 and #315: a name of a standard module that the program gives
+/// another value, two functions of one name in a file, and an alias with the
+/// name of the class in it, stop before any model call, each with its place.
+/// The skeleton is made before the stop, so an alias left with only itself
+/// inside has to end there too. A package that hands on the names of
+/// its files goes on: it stopped as an answer of the frontend that the
+/// reader does not take.
+#[test]
+fn a_replaced_standard_name_and_a_name_defined_twice_stop() {
+    let _serial = serial();
+    let replaced = "import json\n\n\ndef own(x: object) -> str:\n    return \"\"\n\n\njson.dumps = own\nprint(json.dumps(1))\n";
+    let twice = "def size(x: int) -> int:\n    return x\n\n\ndef size(x: int) -> int:\n    return x + 1\n\n\nprint(size(1))\n";
+    let alias = "from dataclasses import dataclass, field\nfrom typing import Optional\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\nA = Optional[A]\n\n\ndef first(rows: list[A], a: A) -> A:\n    return rows[0] if rows else a\n\n\nprint(first([], None))\n";
+    let main = "from zoo import Dog\n\n\nclass Pup(Dog):\n    pass\n\n\ndef name(d: Dog) -> str:\n    return d.name\n\n\nprint(name(Pup(\"a\")))\n";
+    let dog = "class Dog:\n    def __init__(self, name: str) -> None:\n        self.name = name\n";
+    let uses = serde_json::json!([{
+        "kind": "construct", "name": "json.dumps = ..", "places": ["main.py:8"],
+    }]);
+    let names = serde_json::json!([
+        "main.py:5: module name defined twice (size): def size(x: int) -> int:"
+    ]);
+    let aliases = serde_json::json!(["main.py:10: module name defined twice (A): A = Optional[A]"]);
+    for (files, why, key, listed) in [
+        (
+            vec![("main.py", replaced)],
+            "표준 모듈의 이름을 바꾸는 대입",
+            "outside_uses",
+            Some(uses),
+        ),
+        (
+            vec![("main.py", twice)],
+            "같은 이름의 함수, 클래스, 값을 두 번 정해",
+            "names_defined_twice",
+            Some(names),
+        ),
+        (
+            vec![("main.py", alias)],
+            "같은 이름의 함수, 클래스, 값을 두 번 정해",
+            "names_defined_twice",
+            Some(aliases),
+        ),
+        (
+            vec![
+                ("main.py", main),
+                ("zoo/__init__.py", "from .dog import Dog\n"),
+                ("zoo/dog.py", dog),
+            ],
+            "녹화된 응답이 없습니다",
+            "names_defined_twice",
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &files,
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains(why), "{why}: {stdout}");
+        assert_eq!(
+            stdout.contains("녹화된 응답이 없습니다"),
+            listed.is_none(),
+            "{stdout}"
+        );
+        assert_eq!(report.get(key), listed.as_ref(), "{report}");
     }
 }
 
