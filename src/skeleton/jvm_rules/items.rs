@@ -7,7 +7,7 @@ use crate::ir::{self, ClassField, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
 use super::decls::{Decl, Form, Id};
-use super::source::{self, Kind};
+use super::source;
 use super::types::{Sig, angle, default_value, literal};
 use super::{Gen, Put, naming};
 

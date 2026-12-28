@@ -74,11 +74,12 @@ fn at(decls: &Decls, id: Id, line: u32, construct: String) -> Unsupported {
     }
 }
 
-/// `o instanceof ArrayList`, `(LinkedList<String>) o` and `case TreeMap m`
-/// with a class of the JDK that has type parameters. Java looks at the class
-/// alone. The runtime has one type for all lists, sets and maps, and takes
-/// an object for a `List`, a `Set` or a `Map` when it is one; anything else
-/// it could only answer wrongly.
+/// `o instanceof ArrayList`, `(LinkedList<String>) o` and `case Runnable r`,
+/// where the runtime cannot tell what the object is. It knows the one Rust
+/// type of an object. That is not the class that Java looks at for a list, a
+/// set or a map, which are a `List`, a `Set` or a `Map` whatever made them,
+/// and it says nothing of the interfaces of the JDK and of the arrays that
+/// the object also is.
 fn asked(program: &Program, decls: &Decls, id: Id, tokens: &[Token]) -> Vec<Unsupported> {
     let mut found = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
@@ -94,29 +95,93 @@ fn asked(program: &Program, decls: &Decls, id: Id, tokens: &[Token]) -> Vec<Unsu
         let Some((name, end)) = type_name(&tokens[from..]) else {
             continue;
         };
-        let next = tokens.get(from + end);
-        let is_type = match word {
-            "instanceof" => true,
-            "a case of" => next.is_some_and(|n| n.kind == Kind::Word && !n.is("when")),
-            _ => {
-                let value = tokens.get(from + end + 1);
-                next.is_some_and(|n| n.is(")"))
-                    && value.is_some_and(|v| v.is("(") || matches!(v.kind, Kind::Word | Kind::Text))
-            }
+        let after = &tokens[from + end..];
+        let reason = if word == "a cast to" {
+            wrong_cast(program, decls, id, &name, after)
+        } else {
+            let binds = |n: &Token| n.is("[") || n.kind == Kind::Word && !n.is("when");
+            let is_type = word == "instanceof" || after.first().is_some_and(binds);
+            is_type
+                .then(|| untold(program, decls, id, &name, after))
+                .flatten()
         };
-        let java = library::with_parameters(&name).filter(|_| is_type);
-        let Some(java) = java.filter(|java| !shadowed(program, decls, id, &name, java)) else {
-            continue;
-        };
-        let kept = matches!(java, "java.util.List" | "java.util.Set" | "java.util.Map");
-        // `(Comparator<String>) (a, b) -> 0` says what a lambda is.
-        let lambda = word == "a cast to" && library::is_function(java);
-        if !kept && !lambda {
-            let reason = format!("{word} {java}: the JVM runtime tells List, Set and Map only");
-            found.push(at(decls, id, t.line, reason));
+        if let Some(reason) = reason {
+            found.push(at(decls, id, t.line, format!("{word} {reason}")));
         }
     }
     found
+}
+
+const COLLECTIONS: &str = "the JVM runtime tells List, Set and Map only";
+const OTHERS: &str = "the JVM runtime cannot tell whether an object is one";
+
+fn is_told(java: &str) -> bool {
+    matches!(java, "java.util.List" | "java.util.Set" | "java.util.Map")
+}
+
+/// Why `(name) value` cannot be written, where `after` starts at the `)`.
+fn wrong_cast(
+    program: &Program,
+    decls: &Decls,
+    id: Id,
+    name: &str,
+    after: &[Token],
+) -> Option<String> {
+    let value = after.get(1).filter(|_| after[0].is(")"))?;
+    if !value.is("(") && !matches!(value.kind, Kind::Word | Kind::Text) {
+        return None;
+    }
+    let java = library::java_type(name).filter(|j| !shadowed(program, decls, id, name, j))?;
+    let reason = match library::is_function(java) {
+        // `(Comparator<String>) (a, b) -> 0` says what a lambda is.
+        true if is_lambda(&after[1..]) => return None,
+        true => OTHERS,
+        false if library::has_parameters(java) && !is_told(java) => COLLECTIONS,
+        false => return None,
+    };
+    Some(format!("{java}: {reason}"))
+}
+
+/// Why nothing can say whether an object is a `name`, where `after` is what
+/// follows it.
+fn untold(program: &Program, decls: &Decls, id: Id, name: &str, after: &[Token]) -> Option<String> {
+    if after.first().is_some_and(|t| t.is("[")) {
+        // `int[]` is no other array, and `Object[]` is every array of
+        // objects.
+        let deep = after.get(2).is_some_and(|t| t.is("["));
+        let plain = is_primitive(name) && !deep;
+        return (!plain).then(|| format!("{name}[]: {OTHERS}"));
+    }
+    let Some(java) = library::java_type(name) else {
+        let first = name.split('.').next();
+        let own = decls.ids().any(|i| decls[i].simple() == first);
+        let error = name.ends_with("Exception") || name.ends_with("Error");
+        let known = own || error || is_primitive(name);
+        return (!known).then(|| format!("{name}: {OTHERS}"));
+    };
+    if shadowed(program, decls, id, name, java) || is_told(java) || library::is_exact(java) {
+        return None;
+    }
+    let collection = library::has_parameters(java) && !library::is_function(java);
+    let reason = if collection { COLLECTIONS } else { OTHERS };
+    Some(format!("{java}: {reason}"))
+}
+
+/// `x -> ..`, `(a, b) -> ..` or `Main::run`, with parentheses around it too.
+fn is_lambda(tokens: &[Token]) -> bool {
+    let mut depth = 0usize;
+    for t in tokens {
+        match t.text {
+            "(" => depth += 1,
+            ")" if depth == 0 => return false,
+            ")" => depth -= 1,
+            "->" | "::" => return true,
+            _ if depth == 0 && t.kind != Kind::Word && !t.is(".") => return false,
+            ";" | "{" => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `Map.Entry` of `Map.Entry<?, ?> e`, and how many tokens it has with its
@@ -130,24 +195,26 @@ fn type_name(tokens: &[Token]) -> Option<(String, usize)> {
         end += 2;
     }
     let mut depth = 0;
-    loop {
-        let token = tokens.get(end);
-        let text = token.map_or("", |t| t.text);
-        let part = |t: &Token| t.kind == Kind::Word || "<>>>.,?&[]".contains(t.text);
-        if depth > 0 && !token.is_some_and(part) {
-            return None;
+    while depth > 0 || tokens.get(end).is_some_and(|t| t.is("<")) {
+        let t = tokens.get(end)?;
+        match t.text {
+            "<" => depth += 1,
+            ">" => depth -= 1,
+            "." | "," | "?" | "&" | "[" | "]" => {}
+            _ if t.kind == Kind::Word => {}
+            _ => return None,
         }
-        depth += text.matches('<').count();
-        let closed = text.matches('>').count();
-        if depth == 0 || closed > depth {
-            return Some((name, end));
-        }
-        depth -= closed;
         end += 1;
         if depth == 0 {
-            return Some((name, end));
+            break;
         }
     }
+    Some((name, end))
+}
+
+fn is_primitive(name: &str) -> bool {
+    let names = "boolean byte short char int long float double";
+    names.split(' ').any(|n| n == name)
 }
 
 /// Whether `name` in the code of `id` is a type of the program and not the

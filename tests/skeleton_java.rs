@@ -3290,6 +3290,55 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:10: a cast to java.util.LinkedList: the JVM runtime tells List, Set and Map only",
         ],
     );
+    // An object of the runtime has one type, and none of its interfaces.
+    stops(
+        r#"    record Pair(int a, int b) { }
+    static class Job implements Runnable { public void run() { } }
+    static void call(java.util.function.IntSupplier s) { }
+    static String of(Object o) {
+        if (o instanceof Runnable r) r.run();
+        if (o instanceof java.util.function.Supplier<?>) return "s";
+        if (o instanceof Comparable<?>) return "c";
+        if (o instanceof CharSequence) return "t";
+        if (o instanceof Number) return "n";
+        if (o instanceof Record) return "r";
+        if (o instanceof Object[]) return "a";
+        if (o instanceof int[][]) return "i";
+        ((Runnable) o).run();
+        ((java.util.function.Consumer<String>) o).accept("x");
+        return switch (o) { case Runnable r -> "r"; case String[] a -> "a"; default -> ""; };
+    }
+    static String kept(Object o) {
+        if (o instanceof int[] a) return "i" + a.length;
+        if (o instanceof Integer i) return "n" + i;
+        if (o instanceof Boolean b && b) return "b";
+        if (o instanceof String s) return s;
+        if (o instanceof StringBuilder s) return "s" + s;
+        if (o instanceof IllegalStateException e) return e.getMessage();
+        if (o instanceof Pair p) return "p" + p.a();
+        if (o instanceof Pair(int a, int b)) return "p" + a + b;
+        call((java.util.function.IntSupplier) () -> 3);
+        Runnable r = (Runnable) Main::none;
+        r = (Runnable) new Job()::run;
+        return switch (o) { case Long l when l > 3 -> "l"; case Pair p -> "p"; case char[] c -> "c"; default -> ""; };
+    }
+    static void none() { }"#,
+        &[
+            "Main.java:15: cast that Java does not check (java.util.function.Consumer<java.lang.String>)",
+            "Main.java:6: instanceof java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+            "Main.java:7: instanceof java.util.function.Supplier: the JVM runtime cannot tell whether an object is one",
+            "Main.java:8: instanceof java.lang.Comparable: the JVM runtime cannot tell whether an object is one",
+            "Main.java:9: instanceof java.lang.CharSequence: the JVM runtime cannot tell whether an object is one",
+            "Main.java:10: instanceof java.lang.Number: the JVM runtime cannot tell whether an object is one",
+            "Main.java:11: instanceof Record: the JVM runtime cannot tell whether an object is one",
+            "Main.java:12: instanceof Object[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:13: instanceof int[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:14: a cast to java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+            "Main.java:15: a cast to java.util.function.Consumer: the JVM runtime cannot tell whether an object is one",
+            "Main.java:16: a case of String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:16: a case of java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
     // Rust ends the program where Java throws these.
     stops(
         r#"    static int deep(int n) {

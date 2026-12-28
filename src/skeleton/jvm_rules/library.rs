@@ -324,16 +324,26 @@ pub(super) fn rust_type(java: &str, args: &[String]) -> Result<String, String> {
     Ok(rust)
 }
 
-/// The JDK type with type parameters that `name` is in a source: `ArrayList`,
-/// `Map.Entry`, `java.util.List`.
-pub(super) fn with_parameters(name: &str) -> Option<&'static str> {
+/// The JDK type that `name` is in a source: `ArrayList`, `Map.Entry`,
+/// `java.util.List`.
+pub(super) fn java_type(name: &str) -> Option<&'static str> {
     let is = |java: &str| {
         let rest = java.strip_suffix(name);
         rest.is_some_and(|r| r.is_empty() || r.ends_with('.'))
     };
-    let mut rows = table().iter();
-    let row = rows.find(|(java, row)| row.rust.is_some_and(|r| r.contains('$')) && is(java));
-    row.map(|(java, _)| *java)
+    table().keys().copied().find(|java| is(java))
+}
+
+/// Whether the JDK type has type parameters.
+pub(super) fn has_parameters(java: &str) -> bool {
+    row(java).is_some_and(|row| row.rust.is_some_and(|r| r.contains('$')))
+}
+
+/// Whether the objects of the JDK type are those of one Rust type: a
+/// `String`, an `Integer`, and no interface.
+pub(super) fn is_exact(java: &str) -> bool {
+    let rust = row(java).and_then(|row| row.rust);
+    java == "java.lang.Boolean" || rust.is_some_and(|_| !has_parameters(java) && !is_function(java))
 }
 
 /// Whether a lambda can be an object of the JDK type.
