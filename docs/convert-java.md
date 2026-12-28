@@ -23,7 +23,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 ### 이름
 
 - 파일 하나가 모듈 하나입니다. 모든 파일에 공통인 앞 폴더는 뺍니다(`tabbook/Line.java`는 `line`). `Main.java`는 `main_java`입니다.
-- 타입은 자기 이름입니다. 안쪽 클래스 `Main.Row`는 `Row`이고, 같은 이름이 있으면 `MainRow`입니다. 나머지는 snake_case입니다.
+- 타입은 자기 이름입니다. 안쪽 클래스 `Main.Row`는 `Row`이고, 같은 이름이 있으면 `Row2`입니다. 나머지는 snake_case입니다.
 - Rust의 예약어는 `r#match`로, `self`와 `crate`처럼 그것도 안 되는 것은 `self_`로 씁니다. 규칙이나 Rust가 모든 타입에 주는 메서드의 이름(`clone`, `into`, `new`, `from`, `class_init` 등, `naming.rs`의 `OWN_METHODS`)도 뒤에 `_`를 붙입니다.
 - 이름이 같은 메서드가 둘 이상이면 **모두** 매개변수 타입을 붙입니다(`add(int)`는 `add_int`, `add(Object)`는 `add_object`). 하나라도 원래 이름을 남기면, `remove(int)`와 `remove(Integer)`처럼 Rust에서 인자 타입이 같은 둘 중 틀린 것을 불러도 컴파일되기 때문입니다. 재정의한 메서드는 언제나 같은 이름입니다. 생성자는 `new`이고 여럿이면 `new_int_int`입니다.
 
@@ -96,6 +96,10 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 멈출 때 적는 이유와 함께 봅니다.
 
 - 프런트엔드가 멈추는 것: 스레드, 리플렉션, 시각, 허용 목록(`frontends/java/LibraryTable.java`)에 없는 JDK 멤버와 라이브러리, 실행마다 달라지는 순서와 글. [ir.md](ir.md)의 `unsupported`에 있습니다.
+- 원문을 쓰인 그대로 읽으면 Java와 다른 낱말이 되는 글자(`frontends/java/Escapes.java`). Java는 낱말을 나누기 전에 유니코드 이스케이프를 그 글자로 바꾸므로 `"\u0022 + f() + \u0022"`는 `f()`를 부르는 코드인데, 규칙은 원문을 그대로 읽습니다.
+  - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 따옴표·역슬래시·줄바꿈이 되는 이스케이프(주석 안도), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
+  - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
+- 위에 프로그램의 타입이 한 줄로 25개를 넘는 타입. 타입마다 아래의 모든 타입을 담는 enum과 위의 모든 타입으로 가는 변환을 쓰므로 뼈대가 깊이의 세제곱으로 커집니다(200단이면 139 MB).
 - 런타임에 아직 없는 JDK 멤버와 타입(지금은 스트림과 파일, 표준 입력): `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
