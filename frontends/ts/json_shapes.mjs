@@ -419,8 +419,10 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
   const enclosingFunction = (node) => ts.findAncestor(node.parent, ts.isFunctionLike);
 
   /** Whether an object type in `type` does not declare `name`, which reading
-   * it then shows (`r.extra` of a `Record<string, string>`). */
-  const lacks = (type, name) => pieces(type).some((piece) => isRecord(piece) && !checker.getPropertyOfType(piece, name));
+   * it then shows (`r.extra` of a `Record<string, string>`). Of `A & B`,
+   * the type of `Object.assign(a, b)`, one that does is enough. */
+  const lacks = (type, name) => (type.isUnion() ? type.types.some((each) => lacks(each, name))
+    : pieces(type).some(isRecord) && !checker.getPropertyOfType(type, name));
 
   /** What the name or pattern of `element` takes of the value around it, by
    * the type of that value. */
