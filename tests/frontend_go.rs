@@ -572,6 +572,27 @@ fn a_large_file_of_one_construct_reads_in_little_memory() {
     );
 }
 
+/// Issue #231: an alias (`ys := xs`) makes the frontend look up what is
+/// done with it. It kept the nodes around every use of a variable for that,
+/// which is the square of a long expression: 855 MB for this one.
+#[test]
+fn a_long_expression_beside_an_alias_reads_in_little_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+    let text = format!(
+        "package main\n\nimport \"fmt\"\n\nfunc sum(xs []int, x int) int {{\n\tys := xs\n\tys[0] = 1\n\treturn ys[0]{}\n}}\n\nfunc main() {{ fmt.Println(sum([]int{{1}}, 2)) }}\n",
+        " + x".repeat(10_000)
+    );
+    fs::write(src.join("main.go"), text).unwrap();
+    let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let sum = function(&program, "main.go", "sum");
+    assert!(sum.params[0].mutated, "the alias writes into xs");
+}
+
 /// Issue #71: the most bits each call can give, for the runtime's cap.
 /// Constants and conversions, every value a local gets, what every call
 /// of a function passes for its parameter, os.Create's 0666; none for a

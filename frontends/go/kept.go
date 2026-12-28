@@ -255,6 +255,7 @@ func (x *extractor) checkKept() {
 		pos token.Pos
 	}
 	var hits []hit
+	x.aliasFlags = nil // read again, with all that is known now
 	files := map[*ast.File]string{}
 	for _, p := range x.m.order {
 		for _, f := range p.files {

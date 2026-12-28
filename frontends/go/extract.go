@@ -118,11 +118,10 @@ type extractor struct {
 	// litFlags is what the literals do with their parameters, for the
 	// analysis of keepers only (analyzeParams).
 	litFlags map[*types.Var]useFlags
-	// aliasUses are the uses of every variable in aliasRoot, the function
-	// whose aliases are followed, and aliasFlags what was read of them for
-	// the variable that is asked about (usesOf).
-	aliasRoot  ast.Node
-	aliasUses  map[types.Object][]pkgVarUse
+	// bodies are the functions in which aliases are followed, and
+	// aliasFlags what was read of each alias since a variable was last
+	// asked about (usesOf).
+	bodies     map[ast.Node]*bodyUses
 	aliasFlags map[aliasAt]useFlags
 }
 
