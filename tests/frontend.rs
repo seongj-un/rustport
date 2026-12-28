@@ -5897,12 +5897,12 @@ fn what_is_done_to_a_copy_is_not_done_to_the_original() {
     }
 }
 
-/// Review of PR #324: `rel.get(row)` gives a part of `row` only, so a change
-/// of it is no change of `rel`, and what has `rel` is not told of. A method
-/// that may give something of its own is told of, by whatever way it comes to
-/// give that. What is marked as changed, for `&mut`, is the same for both.
+/// Review of PR #324: `rel.get(row)` gives a part of `row`, so a change of it
+/// is one of `row`. It is told of as one of `rel` too: whether a method may
+/// give something of its own, by whatever way, is not known, and a change that
+/// is not told of is lost.
 #[test]
-fn a_method_that_gives_a_part_of_its_argument_is_not_told_of() {
+fn a_change_of_what_a_method_gave_is_told_of_for_its_object_and_its_argument() {
     const LOST: &str = "returned top-level value or field that the caller changes";
     let before = "type Row = { n: number };
 function bump(r: Row): void { r.n = 9; }
@@ -5918,16 +5918,17 @@ rel.touch({ n: 1 });
 function go(r: Rel): void { r.touch({ n: 1 }); }
 go(rel);
 ";
-    for (get, touch, below, told) in [
+    for (get, touch, below, argument) in [
         // Only a part of the argument.
-        ("return e;", "const r = this.get(e); bump(r);", "", false),
-        ("return e;", "bump(same(this.get(e)));", "", false),
+        ("return e;", "const r = this.get(e); bump(r);", "", true),
+        ("return e;", "bump(same(this.get(e)));", "", true),
+        // What is in a new list is not seen to be the argument.
         ("return e;", "this.list([e]).forEach(bump);", "", false),
         (
             "if (this.rows.length > 5) return e; return e;",
             "bump(this.get(e));",
             "",
-            false,
+            true,
         ),
         // A part of its own too, in one of the branches or by another name.
         (
@@ -5967,10 +5968,11 @@ go(rel);
             true,
         ),
         (
+            // Of the two that `r` may be, only the later is seen: not the argument.
             "let r = e; this.rows.forEach((x) => { if (x.n === e.n) r = x; }); return r;",
             "bump(this.get(e));",
             "",
-            true,
+            false,
         ),
         (
             "return e.n === 1 ? super.own() : e;",
@@ -5996,14 +5998,19 @@ go(rel);
             before.count() as u32 + 1
         };
         let refused = listed(&program).contains(&(line("class Holder"), LOST));
-        assert_eq!(refused, told, "{text}");
+        assert!(refused, "{text}");
         let call = line("holder.first()");
         let mut copies = program.copy_changes.iter();
         let hinted = copies.any(|c| c.line == call && c.from == "first");
-        assert_eq!(hinted, told, "{text}");
+        assert!(hinted, "{text}");
+        let mut copies = program.copy_changes.iter();
+        let hinted = copies.any(|c| c.from == "get" && c.of_params == ["e"]);
+        assert_eq!(hinted, argument, "{text}");
         let rel = class_of(&program, "Rel");
         let touch = rel.methods.iter().find(|m| m.function.name == "touch");
         assert!(touch.unwrap().mutates_this, "{text}");
+        let of_touch = &touch.unwrap().function;
+        assert_eq!(of_touch.params[0].mutated, argument, "{text}");
         let Some(Item::Function(go)) = program.item("main.ts", "go") else {
             panic!("{:?}", program.modules[0].items);
         };
@@ -6020,8 +6027,8 @@ const REL_GIVEN: &str = "class Holder { all = [new Rel()]; first(): Rel { return
 const holder = new Holder();
 const REG = new Rel();
 function reg(): Rel { return REG; }
-holder.first().touch({ n: 1 });
-reg().touch({ n: 1 });
+holder.first().touch({ n: 1 }, []);
+reg().touch({ n: 1 }, []);
 ";
 
 /// Whether the changes of the two `Rel` of [`REL_GIVEN`] are told of: in the
@@ -6048,10 +6055,9 @@ fn assert_told_of_rel(text: &str, own: bool) {
     let state = constants(&program);
     let reg = state.iter().find(|(name, ..)| name == "REG");
     assert_eq!(reg.unwrap().2, own, "{text}");
-    // `&mut self` for both: that it is missing would not be seen.
     let rel = class_of(&program, "Rel");
     let touch = rel.methods.iter().find(|m| m.function.name == "touch");
-    assert!(touch.unwrap().mutates_this, "{text}");
+    assert_eq!(touch.unwrap().mutates_this, own, "{text}");
 }
 
 /// Review of PR #324: `this.collect(out)` may put something of the object in
@@ -6073,53 +6079,26 @@ class Rel {
   index(m: Map<number, Row>): void { for (const r of this.rows) m.set(r.n, r); }
   link(e: Row): void { e.next = this.rows[0]!; }
   log(n: number): void { console.log(n); }
-  touch(e: Row): void { bump(this.get(e)); }
+  touch(e: Row, es: Row[]): void { bump(this.get(e)); }
 ";
-    for (get, own) in [
-        (
-            "const out: Row[] = []; this.collect(out); return out[0] ?? e;",
-            true,
-        ),
-        (
-            "const found: Row[] = []; this.walk(0, found); return found[0] ?? e;",
-            true,
-        ),
-        (
-            "let best = e; this.each((r) => { best = r; }); return best;",
-            true,
-        ),
-        (
-            "const out: Row[] = []; if (this.has(e.n, out)) return out[0]!; return e;",
-            true,
-        ),
-        (
-            "const out: Row[] = []; this.store.copy(out); return out[0] ?? e;",
-            true,
-        ),
-        (
-            "const m = new Map<number, Row>(); this.index(m); return m.get(1) ?? e;",
-            true,
-        ),
-        ("this.link(e); return e;", true),
+    for get in [
+        "const out: Row[] = []; this.collect(out); return out[0] ?? e;",
+        "const found: Row[] = []; this.walk(0, found); return found[0] ?? e;",
+        "let best = e; this.each((r) => { best = r; }); return best;",
+        "const out: Row[] = []; if (this.has(e.n, out)) return out[0]!; return e;",
+        "const out: Row[] = []; this.store.copy(out); return out[0] ?? e;",
+        "const m = new Map<number, Row>(); this.index(m); return m.get(1) ?? e;",
+        "this.link(e); return e;",
         // A function that a field has.
-        (
-            "const out: Row[] = []; this.take(out); return out[0] ?? e;",
-            true,
-        ),
+        "const out: Row[] = []; this.take(out); return out[0] ?? e;",
         // The last of a comma is what it gives.
-        (
-            "let i = 0; let r = e; r = (i++, this.rows[0]!); return r;",
-            true,
-        ),
-        // Only a part of the argument.
-        ("this.log(1); return e;", false),
-        (
-            "if (this.rows.indexOf(e) > 5) return e; return (this.rows.length, e);",
-            false,
-        ),
+        "let i = 0; let r = e; r = (i++, this.rows[0]!); return r;",
+        // Only a part of the argument: told of all the same.
+        "this.log(1); return e;",
+        "if (this.rows.indexOf(e) > 5) return e; return (this.rows.length, e);",
     ] {
         let text = format!("{before}  get(e: Row): Row {{ {get} }}\n}}\n{REL_GIVEN}");
-        assert_told_of_rel(&text, own);
+        assert_told_of_rel(&text, true);
     }
 }
 
@@ -6128,11 +6107,12 @@ class Rel {
 /// gives what it caught.
 #[test]
 fn a_part_of_an_object_in_an_argument_or_an_error_is_told_of() {
-    let before = "type Row = { n: number };
+    let before = "type Row = { n: number; next?: Row };
 class Hit extends Error { row: Row; constructor(row: Row) { super(\"hit\"); this.row = row; } }
 class Box { row: Row; constructor(row: Row) { this.row = row; } open(): Row { return this.row; } }
 function bump(r: Row): void { r.n = 9; }
 function pick(rows: Row[], e: Row): Row { let r: Row; if (e.n === 1) { r = rows[0]!; } else { r = e; } return r; }
+function tie(e: Row, rel: Rel): void { e.next = rel.rows[0]!; }
 class Rel {
   rows: Row[] = [{ n: 1 }];
   get(e: Row): Row { return e; }
@@ -6140,7 +6120,11 @@ class Rel {
   orMake(e: Row, make: () => Row): Row { if (e.n > 5) return e; return make(); }
   seek(n: number): void { for (const r of this.rows) if (r.n === n) throw new Hit(r); }
   tried(e: Row): Row { try { this.seek(e.n); } catch (x) { if (x instanceof Hit) return x.row; } return e; }
-  logged(e: Row): Row { try { this.seek(5); } catch (x) { console.log((x as Error).message); } return e; }
+  next(e: Row): Row { return e.next!; }
+  last(rows: Row[]): Row { return rows[rows.length - 1]!; }
+  link(e: Row): void { e.next = this.rows[0]!; }
+  collect(out: Row[]): void { out.push(this.rows[0]!); }
+  late(r: Row = this.rows[0]!): void { bump(this.get(r)); }
 ";
     for (touch, own) in [
         ("bump(this.orMake(e, () => this.rows[0]!));", true),
@@ -6156,11 +6140,38 @@ class Rel {
             "const box = new Box(this.rows[0]!); bump(this.get(box.open()));",
             true,
         ),
-        // Nothing of the object in the argument, nor in the error.
-        ("bump(this.first([e], e));", false),
-        ("bump(this.logged(e));", false),
+        // One of two values.
+        ("bump(this.get(e.next ?? this.rows[0]!));", true),
+        ("bump(this.get(e.n === 9 ? e : this.rows[0]!));", true),
+        (
+            "const hit = es.find((r) => r.n === 1) ?? this.rows.find((r) => r.n === 1); if (hit) bump(this.get(hit));",
+            true,
+        ),
+        (
+            "const { next = this.rows[0]! } = e; bump(this.get(next));",
+            true,
+        ),
+        ("this.late();", true),
+        ("bump(this.first(es.concat(this.rows), e));", true),
+        (
+            "for (let i = 0; i < 2; i++) { bump(this.get(e)); e = this.rows[0]!; }",
+            true,
+        ),
+        // Put in the argument before.
+        ("e.next = this.rows[0]!; bump(this.next(e));", true),
+        ("this.link(e); bump(this.next(e));", true),
+        ("tie(e, this); bump(this.next(e));", true),
+        ("es.push(this.rows[0]!); bump(this.last(es));", true),
+        ("this.collect(es); bump(this.last(es));", true),
+        ("const f = es; this.collect(f); bump(this.last(es));", true),
+        // What no method of the object gave.
+        (
+            "bump(e); es.forEach(bump); console.log(this.get(e).n);",
+            false,
+        ),
     ] {
-        let text = format!("{before}  touch(e: Row): void {{ {touch} }}\n}}\n{REL_GIVEN}");
+        let text =
+            format!("{before}  touch(e: Row, es: Row[]): void {{ {touch} }}\n}}\n{REL_GIVEN}");
         assert_told_of_rel(&text, own);
     }
 }
