@@ -251,14 +251,30 @@ export function madeObjects({ checker, sources, inProgram, symbolOf, memberOf })
       add(puts, symbol, type);
     }
   };
+  /** What is a `declared` is used as a `type`, which may be one of its parts. */
+  const becomes = (declared, type) => {
+    const all = partsOf(declared);
+    for (const part of partsOf(type)) if (isObject(part) && !all.includes(part)) flow(declared, part);
+  };
   /** A name or a property whose type a check made another one. */
   const narrowed = (node, type) => {
     const symbol = ts.isIdentifier(node) ? symbolOf(node) : checker.getSymbolAtLocation(node);
     if (symbol === undefined || isUntyped(symbol.valueDeclaration)) return;
     const declared = checker.getTypeOfSymbol(symbol);
-    if (declared === type) return;
-    const all = partsOf(declared);
-    for (const part of partsOf(type)) if (isObject(part) && !all.includes(part)) flow(declared, part);
+    if (declared !== type) becomes(declared, type);
+  };
+  /** `tasks.filter((t): t is Done => ..)`: what the function `node` is given
+   * is a `Done` for the library too. */
+  const visitCheck = (node, asked) => {
+    for (const own of typeAt(node).getCallSignatures()) {
+      const check = checker.getTypePredicateOfSignature(own);
+      if (check?.type === undefined || check.parameterIndex === undefined) continue;
+      const signatures = asked?.getCallSignatures() ?? [];
+      for (const from of signatures.length > 0 ? signatures : [own]) {
+        const given = parameter(from, check.parameterIndex);
+        if (given !== undefined) becomes(given, check.type);
+      }
+    }
   };
   /** A name that is declared, or the one of a property. */
   const isName = (node) => ts.isIdentifier(node) && (node.parent.propertyName === node || (node.parent.name === node && !ts.isShorthandPropertyAssignment(node.parent)));
@@ -269,6 +285,7 @@ export function madeObjects({ checker, sources, inProgram, symbolOf, memberOf })
   const visitValue = (node) => {
     if (isSum(node) || ts.isLiteralExpression(node) || isName(node)) return;
     const [asked, whole] = [isSpread(node) ? undefined : checker.getContextualType(node), joined(node)];
+    if (ts.isCallExpression(node.parent) && node.parent.expression !== node && (ts.isFunctionLike(node) || !isWritten(node))) visitCheck(node, asked);
     if (isWritten(node) && !hasSpread(node)) {
       if (ts.isObjectLiteralExpression(node)) {
         for (const to of [asked, whole]) if (to !== undefined) for (const t of partsOf(to)) if (isObject(t) && isClass(t)) unsure.add(idOf(t));

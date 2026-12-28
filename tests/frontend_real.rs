@@ -1999,7 +1999,22 @@ this.info(): { id: number }
 class Account { info() { return { id: 1 }; } show() { console.log(this.info()); } } class Savings extends Account { rate = 5; info() { return { id: 2 }; } } new Savings().show();
 ---
 this.info(): { id: number }; s.more(): { id: number, rate: number }
-class Account { info() { return { id: 1 }; } show() { console.log(this.info()); } } class Savings extends Account { more() { return { id: 1, rate: 5 }; } } const s = new Savings(); s.show(); console.log(s.more());"##;
+class Account { info() { return { id: 1 }; } show() { console.log(this.info()); } } class Savings extends Account { more() { return { id: 1, rate: 5 }; } } const s = new Savings(); s.show(); console.log(s.more());
+---
+stop console.log of an object that may be made where its keys are not known
+interface Narrow { id: number; tag: "x" } interface Wide { id: number; tag: string; more?: number } const w: Wide[] = [{ id: 1, tag: "x", more: 3 }]; const mine: Narrow = { id: 2, tag: "x" }; console.log(w.filter((x): x is Narrow => x.tag === "x"), mine);
+---
+stop console.log of an object that may be made where its keys are not known
+interface Narrow { id: number; tag: "x" } interface Wide { id: number; tag: string; more?: number } const isX = (x: Wide): x is Narrow => x.tag === "x"; const w: Wide[] = [{ id: 1, tag: "x", more: 3 }]; const mine: Narrow = { id: 2, tag: "x" }; console.log(w.find(isX), mine);
+---
+stop console.log of an object that may be made where its keys are not known
+interface T { id: number } const isT = (x: unknown): x is T => typeof x === "object" && x !== null && "id" in x; const all: unknown[] = JSON.parse("[{\"id\":1,\"b\":2}]"); const mine: T = { id: 2 }; console.log(all.filter(isT), mine);
+---
+all.filter((s): s is Extract<Shape, { kind: "a" }> => s.kind...: { kind: string, r: number }[]
+type Shape = { kind: "a"; r: number } | { kind: "b"; w: number }; const all: Shape[] = [{ kind: "a", r: 1 }, { kind: "b", w: 2 }]; console.log(all.filter((s): s is Extract<Shape, { kind: "a" }> => s.kind === "a"));
+---
+all.filter((x): x is T => x !== undefined): { id: number }[], all.filter(has): { id: number }[]
+interface T { id: number } const all: (T | undefined)[] = [{ id: 1 }, undefined]; const has = <V>(v: V | undefined): v is V => v !== undefined; console.log(all.filter((x): x is T => x !== undefined), all.filter(has));"##;
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for (i, program) in programs.split("\n---\n").enumerate() {
