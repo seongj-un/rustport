@@ -1151,11 +1151,13 @@ const PLAIN_EXPECTED = "an async function where a plain one is expected";
  * does not: `const run: () => void = f`, or a method that stands for one of
  * the parent class that gives `void`. What calls `run` cannot wait. */
 function misplaced(node) {
+  // What it gives on is looked at instead (`placesOf`).
+  if (isChoice(withoutParens(node)) && outermostChoice(node) !== node) return undefined;
   const from = ts.isSpreadElement(node) ? node.expression : node;
   const places = ts.isClassElement(node) ? inheritedTypes(node) : ts.isExpression(node) || ts.isSpreadElement(node) ? placesOf(node) : [];
   const overloads = ts.isFunctionLike(node) && node.body ? (node.symbol?.declarations ?? []).filter((d) => ts.isFunctionLike(d) && !d.body) : [];
   if (places.length === 0 && overloads.length === 0) return undefined;
-  const type = ts.isClassElement(node) ? checker.getTypeOfSymbol(node.symbol) : checker.getTypeAtLocation(from);
+  const type = ts.isClassElement(node) ? checker.getTypeOfSymbol(node.symbol) : typeOnce(from);
   // An `async` function gives its caller the value of a promise it returns.
   const waits = returnedBy(node)?.async === true;
   if (waits && hasOwnThen(type)) return OWN_THEN;
@@ -1201,12 +1203,42 @@ function inheritedTypes(member) {
   });
 }
 
+/** The type of `node`, asked for once: the checker works out that of a
+ * literal anew each time, and each element of one asks for it. */
+const typesOnce = new Map();
+function typeOnce(node) {
+  if (!typesOnce.has(node)) typesOnce.set(node, checker.getTypeAtLocation(node));
+  return typesOnce.get(node);
+}
+
+/** Whether `e` is `a ? b : c`, `a || b`, `a && b` or `a ?? b`. */
+const isChoice = (e) => ts.isConditionalExpression(e)
+  || (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) && !ASSIGNMENTS.has(e.operatorToken.kind));
+
+/** The outermost choice that may give the value of `e`, itself or through
+ * others in it: `e` where there is none, `undefined` where the value is only
+ * tested. Its type is made of all that they give; asking for the types of
+ * those inside takes the cube of the length of a chain. */
+function outermostChoice(e) {
+  let choice = e;
+  for (let at = e; ; at = at.parent) {
+    const { parent } = at;
+    if (isChoice(parent)) {
+      // `a && b` has nothing of `a` but what is false.
+      const tested = ts.isConditionalExpression(parent) ? parent.condition === at
+        : parent.left === at && parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken;
+      if (tested) return undefined;
+      choice = parent;
+    } else if (!ts.isParenthesizedExpression(parent)) return choice;
+  }
+}
+
 /** The types of the place that the value of `e` goes to, where that place has
  * one of its own: here, and as it is declared (`() => T`). */
 function placesOf(e) {
   const { parent } = e;
   const any = checker.getAnyType();
-  const typeOf = (node) => checker.getTypeAtLocation(node);
+  const typeOf = typeOnce;
   if ((ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent))
     && parent.initializer === e) {
     const own = parent.type ? [checker.getTypeFromTypeNode(parent.type)] : ts.isIdentifier(parent.name) ? [typeOf(parent.name)] : [];
@@ -1224,11 +1256,12 @@ function placesOf(e) {
     return ts.isConstTypeReference(parent.type) ? [] : [checker.getTypeFromTypeNode(parent.type)];
   }
   // One type for both sides: that of `ok ? f : () => {}` is `() => void`.
-  if (ts.isConditionalExpression(parent)) return parent.condition === e ? [] : [typeOf(parent)];
+  if (isChoice(parent)) {
+    const choice = outermostChoice(e);
+    return choice === undefined ? [] : [typeOf(choice)];
+  }
   if (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind)) {
-    // `a && b` has nothing of `a` but what is false.
-    if (parent.left === e && (ASSIGNMENTS.has(parent.operatorToken.kind) || parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)) return [];
-    if (!ASSIGNMENTS.has(parent.operatorToken.kind)) return [typeOf(parent)];
+    if (parent.left === e) return [];
     const left = withoutParens(parent.left);
     if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) return [any];
     const declared = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(left) ? left.name : left)?.valueDeclaration;

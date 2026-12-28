@@ -1452,6 +1452,18 @@ const add = async () => { await null; };
             "async function main() { const out: number[] = []; for (const n of [1, 2]) out.push(await f(n)); console.log(out.map((n) => n * 2).filter((n) => n > 1)); }\nmain();\n",
             &[],
         ),
+        (
+            "function go(n: number) { const h = n > 3 ? f : (n > 2 ? add : () => {}); h(); }\ngo(1);\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void) { const h = g ?? (g || f); h(); }\ngo();\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void) { if ((g || f) && 1 > 0) console.log(1); }\ngo();\n",
+            &[],
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     for (i, (text, _)) in cases.iter().enumerate() {
@@ -1470,6 +1482,19 @@ const add = async () => { await null; };
         lines.dedup();
         assert_eq!(lines, *want, "{text}");
     }
+}
+
+/// Review of PR #311: a list of any length is read. The checker works out the
+/// type of a literal anew each time it is asked, so it is asked once and not
+/// for each element: that takes longer than a frontend may.
+#[test]
+fn a_long_list_beside_asynchronous_code_is_read() {
+    let words: Vec<String> = (0..20_000).map(|n| format!("\"w{n}\"")).collect();
+    let program = read_main(&format!(
+        "const words = new Set([{}]);\nasync function main() {{ console.log(words.size); }}\nmain();\n",
+        words.join(", ")
+    ));
+    assert_eq!(listed(&program), []);
 }
 
 /// Issue #269: a method may run where the code does not name it, so its
