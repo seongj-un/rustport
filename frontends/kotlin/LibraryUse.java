@@ -125,7 +125,8 @@ final class LibraryUse {
             if (arg == null) {
                 continue;
             }
-            if (member.is("text")) {
+            boolean isReceiver = i == 0 && called.getDispatchReceiverParameter() != null;
+            if (member.is("text") && (!isReceiver || name.equals("toString"))) {
                 IrValueParameter param = params(called, i);
                 // The function shows what is in a vararg, not the array.
                 boolean isWhole = param.getVarargElementType() == null && isText(member, param.getType(), i);
@@ -136,7 +137,7 @@ final class LibraryUse {
             if (member.is("hash") && name.equals("hashCode")) {
                 flow.hash(tree, arg);
             }
-            if (i > 0 || called.getDispatchReceiverParameter() == null) {
+            if (!isReceiver) {
                 nulls(tree, called, member, args, i);
             }
         }
