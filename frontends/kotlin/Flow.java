@@ -305,6 +305,14 @@ final class Flow {
                 || above.contains("kotlin.Lazy") || above.contains("java.lang.CharSequence") || above.contains("java.lang.Number")) {
             return true;
         }
+        if (method.equals("toString") && (above.contains("java.lang.Throwable") || above.contains("java.lang.Enum"))) {
+            // Kotlin's own classes for these do not say so.
+            return true;
+        }
+        if (project.library.field(types.name(type), method + "()") != null) {
+            // The compiler drops what a Java interface repeats of Object: Path.toString().
+            return true;
+        }
         List<IrClass> queue = new ArrayList<>(List.of(type));
         for (int i = 0; i < queue.size(); i++) {
             for (IrDeclaration each : queue.get(i).getDeclarations()) {

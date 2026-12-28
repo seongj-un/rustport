@@ -157,7 +157,7 @@ final class Library {
      * null for what is called on nothing. Null when no type has it.
      */
     Member method(IrClass start, IrFunction method) {
-        return found.computeIfAbsent(new Lookup(start, method), this::find).orElse(null);
+        return found.computeIfAbsent(new Lookup(start, own(method)), this::find).orElse(null);
     }
 
     /** The member a call names; null when no type has it. */
@@ -165,6 +165,11 @@ final class Library {
         IrFunction called = call.getSymbol().getOwner();
         boolean onValue = called.getDispatchReceiverParameter() != null && call.getArguments().get(0) != null;
         return method(onValue ? Types.classOf(Types.bound(call.getArguments().get(0).getType())) : null, called);
+    }
+
+    /** The library's own declaration of what a class of the program has from it. */
+    private static IrFunction own(IrFunction method) {
+        return Project.isInFile(method) ? Project.target(method) : method;
     }
 
     private Optional<Member> find(Lookup lookup) {
@@ -223,7 +228,8 @@ final class Library {
 
     /** {@code java.lang.Object.toString()}. */
     String path(IrFunction method) {
-        return owner(method) + "." + signature(method);
+        IrFunction own = own(method);
+        return owner(own) + "." + signature(own);
     }
 
     /** The name on the JVM. */

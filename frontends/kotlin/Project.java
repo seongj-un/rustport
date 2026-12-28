@@ -352,7 +352,7 @@ final class Project {
     /** What a call names, not what a class inherits without a word. */
     static IrFunction target(IrFunction called) {
         if (called instanceof IrSimpleFunction function && function.isFakeOverride()) {
-            IrFunction real = (IrFunction) IrFakeOverrideUtilsKt.resolveFakeOverrideMaybeAbstract(function, f -> false);
+            IrSimpleFunction real = IrFakeOverrideUtilsKt.resolveFakeOverrideMaybeAbstract(function, IrSimpleFunction::isFakeOverride);
             return real == null ? called : real;
         }
         return called;
@@ -417,6 +417,11 @@ final class Project {
 
     /** Whether the project declares it, in a class, a file or a body. */
     boolean isProject(IrDeclaration declaration) {
+        return isInFile(declaration);
+    }
+
+    /** The same: only the project's files are read as files. */
+    static boolean isInFile(IrDeclaration declaration) {
         Object at = declaration;
         while (at instanceof IrDeclaration inner) {
             at = inner.getParent();
