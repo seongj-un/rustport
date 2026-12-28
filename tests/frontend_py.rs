@@ -6490,6 +6490,772 @@ def outer(a: OrderedDict[str, int]) -> bool:
     );
 }
 
+/// The constants of `main.py`, by name.
+fn constants(program: &Program) -> Vec<&rustport::ir::Const> {
+    let items = &program.module("main.py").unwrap().items;
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #294: `name = input()` read twice asked twice. A first value that
+/// reads or writes outside the program, takes the next value of something,
+/// can raise, or reads a value that changes or is such a one itself, is
+/// computed once, at its place. One that is the same at every read is not.
+#[test]
+fn a_first_value_that_depends_on_its_time_is_computed_at_its_place() {
+    let head = r#"import argparse
+import itertools
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+NAMES = ["b", "a"]
+TABLE = {"a": 1}
+COUNT = itertools.count()
+
+
+class Cart:
+    made = 0
+
+    def __init__(self, owner):
+        Cart.made += 1
+        self.owner = owner
+
+
+class Point:
+    def __init__(self, x):
+        self.x = x
+
+
+def ask(text):
+    return input(text).strip()
+
+
+def say(x):
+    print(x)
+    return x
+
+
+def double(x):
+    out = [x]
+    return out.pop() * 2
+
+
+def port(text):
+    if not text:
+        raise ValueError("no port")
+    return text
+
+
+def remember(x):
+    TABLE[x] = 1
+    return x
+
+
+def asked():
+    return ASKED
+
+
+ASKED = input()
+TOTAL = 0
+for _ in NAMES:
+    TOTAL += 1
+"#;
+    let rows: &[(&str, bool)] = &[
+        (r#"input("q").strip()"#, true),
+        ("list(map(input, NAMES))", true),
+        ("sys.stdin.read()", true),
+        ("[line for line in sys.stdin]", true),
+        (r#"open("a.txt").read()"#, true),
+        (r#"Path("a.txt").read_text()"#, true),
+        (r#"Path("a.txt").exists()"#, true),
+        (r#"print("x")"#, true),
+        (r#"sys.stdout.write("x")"#, true),
+        ("argparse.ArgumentParser().parse_args()", true),
+        ("next(COUNT)", true),
+        ("NAMES.pop()", true),
+        // Through functions: named, given and held by a value.
+        (r#"ask("q")"#, true),
+        ("sorted(NAMES, key=say)", true),
+        (r#"(lambda: input("q"))()"#, true),
+        (r#"{"a": ask}["a"]("q")"#, true),
+        // What changes, or is computed at its place itself.
+        (r#"remember("k")"#, true),
+        (r#"TABLE["a"]"#, true),
+        (r#"Cart("x")"#, true),
+        ("TOTAL / 2", true),
+        ("Point(ASKED)", true),
+        ("asked()", true),
+        // An error comes where the original's does.
+        ("int(sys.argv[1])", true),
+        ("json.loads(sys.argv[1])", true),
+        ("port(sys.argv[0])", true),
+        // The same at every read.
+        ("1", false),
+        ("Point(2)", false),
+        ("double(2)", false),
+        ("sorted(LETTERS, key=lambda n: -len(n))", false),
+        (r#"{"a": ask, "b": lambda: input("q")}"#, false),
+        ("next(n for n in LETTERS if n)", false),
+        ("sys.argv[1:]", false),
+        ("math.sqrt(2)", false),
+        (r#"re.compile("a+")"#, false),
+        (r#"Path("a") / "b""#, false),
+        (r#"" a b ".strip().split()"#, false),
+        ("range(1, 6)", false),
+    ];
+    let mut source = format!("{head}LETTERS = [\"x\", \"y\"]\n");
+    for (i, (value, _)) in rows.iter().enumerate() {
+        source.push_str(&format!("B{i} = {value}\n"));
+    }
+    let program = program_of(&[("main.py", &source)]);
+    let consts = constants(&program);
+    let found = |name: String| consts.iter().find(|c| c.name == name).unwrap().in_order;
+    let got: Vec<(&str, bool)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (value, _))| (*value, found(format!("B{i}"))))
+        .collect();
+    assert_eq!(got, rows);
+    // A project function named like a built-in is what it does itself.
+    let own = "def input(text):\n    return text\n\n\nB = input(\"q\")\n";
+    let program = program_of(&[("main.py", own)]);
+    assert!(!constants(&program)[0].in_order);
+}
+
+/// Issue #294: such a value has a cell of its own, whose type the rules
+/// write where it is plain: numbers and texts, and what a hint says that a
+/// project function returns. Not one that later code gives another type.
+#[test]
+fn a_value_computed_at_its_place_has_its_plain_type() {
+    let text = || Type::String;
+    let list = |element| Type::Array {
+        element: Box::new(element),
+    };
+    let head = "def pick(x: str) -> list[int]:\n    print(x)\n    return []\n\n\n";
+    for (code, ty) in [
+        ("B = input(\"a\").strip().lower()", text()),
+        ("B = int(input())", Type::Int),
+        ("B = float(input()) / 2", Type::Float),
+        ("B = input().split()", list(text())),
+        ("B = pick(input())", list(Type::Int)),
+        ("A = int(input())\nB = A * A", Type::Int),
+        ("A = float(input())\nC = 2\nB = A * C", Type::Unknown),
+        ("B = int(input())\nif B > 3:\n    B = 4", Type::Int),
+        ("B = int(input())\nif B > 3:\n    B = \"x\"", Type::Unknown),
+        ("B = open(\"a\").read()", Type::Unknown),
+    ] {
+        let program = program_of(&[("main.py", &format!("{head}{code}\n"))]);
+        let consts = constants(&program);
+        let b = consts.iter().find(|c| c.name == "B").unwrap();
+        assert_eq!((&b.ty, b.in_order), (&ty, true), "{code}");
+    }
+}
+
+/// Issue #294: what a module's own code changes is changed as well: inside
+/// its statements, in the main guard and by a first value. Read through a
+/// function that gives the first value, `items` was empty at every read.
+#[test]
+fn a_modules_own_code_changes_its_values() {
+    for (code, changed) in [
+        ("A = []\nA.append(1)\n", true),
+        ("A = []\nfor i in range(3):\n    A.append(i)\n", true),
+        ("A = 0\nwhile A < 3:\n    A += 1\n", true),
+        ("A = 0\nB = 1\nwhile A < 3:\n    A, B = B, A + B\n", true),
+        (
+            "A = {}\nif __name__ == \"__main__\":\n    A[\"x\"] = 1\n",
+            true,
+        ),
+        ("A = [[1]]\nfor row in A:\n    row.append(2)\n", true),
+        ("A = [1]\nB = A.pop()\n", true),
+        ("A = Bag()\nif len(\"a\"):\n    A.put(1)\n", true),
+        ("A = []\nput_in(A, 1)\n", true),
+        ("A = []\nB = sorted(A)\nB.append(1)\n", false),
+        ("A = 1\nprint([A for A in range(3)])\n", false),
+        (
+            "A = 1\n\n\ndef f(A):\n    A += 1\n    return A\n\n\nprint(f(2))\n",
+            false,
+        ),
+        ("A = Bag()\nprint(A.items)\n", false),
+    ] {
+        let head = "class Bag:\n    def __init__(self) -> None:\n        self.items = []\n\n    def put(self, x: int) -> None:\n        self.items.append(x)\n\n\ndef put_in(xs: list[int], x: int) -> None:\n    xs.append(x)\n\n\n";
+        let program = program_of(&[("main.py", &format!("{head}{code}"))]);
+        assert_eq!(constants(&program)[0].mutated, changed, "{code}");
+    }
+}
+
+/// Review of PR #308: `balance = 0` to which a loop at the top level adds
+/// `float(input())` was an `i64`. An int that gets something not plain has
+/// no type of its own; one with a hint, or that only gets ints, keeps it.
+#[test]
+fn an_int_that_gets_an_unknown_number_has_no_type_of_its_own() {
+    let each = "for x in [1.5, 2.5]:\n";
+    let rows: &[(String, Type)] = &[
+        (
+            "total = 0\nwhile total < 9:\n    amount = float(input())\n    total += amount\n".into(),
+            Type::Unknown,
+        ),
+        (format!("total = 0\n{each}    total += x\n"), Type::Unknown),
+        (format!("total = 0\n{each}    if x > total:\n        total = x\n"), Type::Unknown),
+        (format!("total = 0\n{each}    total, y = x, 1\n"), Type::Unknown),
+        ("total = 0\nfor total in [1.5]:\n    pass\n".into(), Type::Unknown),
+        ("total = 0\nP = {\"a\": 1.5}\nfor k in P:\n    total += P[k]\n".into(), Type::Unknown),
+        (
+            "def price(i: int) -> float:\n    return i / 2\n\n\ntotal = 0\nfor i in range(3):\n    total += price(i)\n".into(),
+            Type::Unknown,
+        ),
+        (format!("total = int(input())\n{each}    total += x\n"), Type::Unknown),
+        // Another int of the module, as long as that is one.
+        ("total = 0\nstep = 2\nwhile total < 9:\n    total += step\n".into(), Type::Int),
+        (
+            format!("total = 0\na = 1\nb = 2\n{each}    total += a\n    a = b\n    b = x\n"),
+            Type::Unknown,
+        ),
+        ("total = 0\nwhile total < 9:\n    total += 1\n".into(), Type::Int),
+        ("total = 0\nfor w in [\"a\"]:\n    total += len(w)\n".into(), Type::Int),
+        (format!("total: int = 0\n{each}    total += int(x)\n    total += x\n"), Type::Int),
+        // Only a number of another kind is lost: a float holds an int.
+        (format!("total = 0.0\n{each}    total += x\n"), Type::Float),
+        ("total = \"\"\nfor w in [\"a\"]:\n    total += w\n".into(), Type::String),
+    ];
+    for (code, ty) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let total = constants(&program).into_iter().find(|c| c.name == "total");
+        assert_eq!(
+            total.map(|c| (&c.ty, c.mutated)),
+            Some((ty, true)),
+            "{code}"
+        );
+    }
+    // The model writes the function of the first value, with its type.
+    let program = program_of(&[("main.py", &rows[0].0)]);
+    let skeleton = rustport::skeleton::generate(&program, "bank");
+    let slot = skeleton
+        .slots
+        .iter()
+        .find(|s| s.ts_name == "total")
+        .unwrap();
+    assert!(slot.signature.is_none() && slot.rule_body.is_none());
+}
+
+/// Second review of PR #308: a number, string or bool of the module that a
+/// `with` item binds again (`with open(file) as file:`) ended the frontend
+/// with an error, as the item has no line. It is read like a `for` target.
+#[test]
+fn a_with_item_binds_a_module_name_again() {
+    let rows = [
+        (
+            "file = \"a\"\nwith open(file) as file:\n    print(file.read())\n",
+            Type::String,
+        ),
+        (
+            "file = 3\nwith open(\"a\") as file:\n    print(file)\n",
+            Type::Unknown,
+        ),
+        (
+            "file = True\nwith open(\"a\") as file:\n    print(file)\n",
+            Type::Boolean,
+        ),
+        (
+            "file = \"a\"\nwith (open(file) as file, open(\"b\") as other):\n    print(file, other)\n",
+            Type::String,
+        ),
+        (
+            "file = \"a\"\nwith (open(\"b\") as other, open(file) as file):\n    print(file, other)\n",
+            Type::String,
+        ),
+        (
+            "file = 3\n\n\ndef f() -> None:\n    global file\n    with open(\"a\") as file:\n        print(file)\n\n\nf()\n",
+            Type::Unknown,
+        ),
+        (
+            "file = 3\n\n\nasync def f(lock):\n    global file\n    async with lock as file:\n        print(file)\n",
+            Type::Unknown,
+        ),
+        // The same names bound by a `for`, and by a comprehension of its own.
+        (
+            "file = \"a\"\nfor file in [\"b\"]:\n    print(file)\n",
+            Type::String,
+        ),
+        (
+            "file = 3\nfor file in [4]:\n    print(file)\n",
+            Type::Unknown,
+        ),
+        (
+            "file = 3\nfile += 1\nprint([file for file in \"ab\"])\n",
+            Type::Int,
+        ),
+    ];
+    for (code, ty) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let found: Vec<(&str, &Type)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), &c.ty))
+            .collect();
+        assert_eq!(found, [("file", &ty)], "{code}");
+    }
+}
+
+/// Third review of PR #308: `balance = int(input())` that gets a float has no
+/// type, but `fee = balance * 2` was an `i64`. A value whose type comes from
+/// what it reads has one only as long as that does.
+#[test]
+fn a_value_made_from_a_name_without_a_type_has_none_either() {
+    let rows = [
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee = balance * 2\nprint(fee)\n",
+            "fee",
+            Type::Unknown,
+        ),
+        (
+            "start = int(input())\nwhile start < 9:\n    start += float(input())\nend = start\nprint(end)\n",
+            "end",
+            Type::Unknown,
+        ),
+        (
+            "start = int(input())\nwhile start < 9:\n    start += float(input())\nend = start + 1\nprint(end)\n",
+            "end",
+            Type::Unknown,
+        ),
+        (
+            "start = int(input())\nwhile start < 9:\n    start += float(input())\na = start\nb = a\nprint(b)\n",
+            "b",
+            Type::Unknown,
+        ),
+        (
+            "def ask(n=0) -> int:\n    return int(input())\n\n\nbalance = ask()\nwhile balance < 9:\n    balance += float(input())\nfee = balance * 2\nprint(fee)\n",
+            "fee",
+            Type::Unknown,
+        ),
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee = balance * 2\ntotal = int(input())\ntotal += fee\nprint(total)\n",
+            "total",
+            Type::Unknown,
+        ),
+        (
+            "start = int(input())\nwhile start < 9:\n    start += float(input())\ntwo = 2\nend = start + two\nprint(end)\n",
+            "end",
+            Type::Unknown,
+        ),
+        (
+            "name = input()\nif name == \"\":\n    name = 3\nshown = name\nprint(shown)\n",
+            "shown",
+            Type::Unknown,
+        ),
+        // Still a number or a text, whatever that one is.
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee = int(balance)\nprint(fee)\n",
+            "fee",
+            Type::Int,
+        ),
+        (
+            "def ask(n=0) -> int:\n    return int(input())\n\n\nbalance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee = ask(balance)\nprint(fee)\n",
+            "fee",
+            Type::Int,
+        ),
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee: int = balance * 2\nprint(fee)\n",
+            "fee",
+            Type::Int,
+        ),
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nshown = str(balance)\nprint(shown)\n",
+            "shown",
+            Type::String,
+        ),
+        // Of an int that only gets ints.
+        (
+            "count = int(input())\nwhile count < 9:\n    count += 1\nlast = count\nprint(last)\n",
+            "last",
+            Type::Int,
+        ),
+        (
+            "count = int(input())\nwhile count < 9:\n    count += 1\nother = int(input())\nwhile other < 9:\n    other += float(input())\nlast = count\nprint(last)\n",
+            "last",
+            Type::Int,
+        ),
+        (
+            "count = int(input())\nwhile count < 9:\n    count += len(input())\na = count\nlast = a + 1\nprint(last)\n",
+            "last",
+            Type::Int,
+        ),
+        (
+            "balance = float(input())\nwhile balance < 9:\n    balance += float(input())\nfee = balance * 2\nprint(fee)\n",
+            "fee",
+            Type::Float,
+        ),
+    ];
+    for (code, name, ty) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let found = constants(&program).into_iter().find(|c| c.name == name);
+        assert_eq!(found.map(|c| &c.ty), Some(&ty), "{code}");
+    }
+}
+
+/// Issue #315: `for ..: last = i` makes `last` a local of the Rust function
+/// of the statements. A function that reads it was written without it and
+/// without a word.
+#[test]
+fn a_name_set_inside_a_statement_and_used_by_other_code_stops() {
+    let last = "for i in range(3):\n    last = i\n";
+    let show = "\n\ndef show():\n    print(last)\n\n\nshow()\n";
+    // The marked name and the line that sets it.
+    let rows: &[(String, &[(&str, u32)])] = &[
+        (format!("{last}{show}"), &[("last", 2)]),
+        (format!("last: int\n{last}{show}"), &[("last", 3)]),
+        ("with open(\"a\") as f:\n    last = f.read()\n\n\nclass A:\n    def show(self):\n        print(last, f)\n".into(), &[("f", 1), ("last", 2)]),
+        ("if len(\"a\"):\n    def last():\n        return 1\n\n\ndef show():\n    print(last())\n".into(), &[("last", 2)]),
+        (format!("last = first = 0{show}"), &[("last", 1)]),
+        (format!("print(last := 3){show}"), &[("last", 1)]),
+        (format!("{last}\n\ndef put():\n    global last\n    last = 5\n"), &[("last", 2)]),
+        (format!("{last}\n\ndef show(n=last):\n    print(n)\n"), &[("last", 2)]),
+        (format!("{last}show = lambda: last\n"), &[("last", 2)]),
+        // Between the main guard and the other code.
+        (
+            format!("{last}if __name__ == \"__main__\":\n    print(last)\n"),
+            &[("last", 2)],
+        ),
+        (
+            "def show():\n    print(last)\n\n\nif __name__ == \"__main__\":\n    last = 1\n    show()\n".into(),
+            &[("last", 6)],
+        ),
+        // Only the statements use it, or it is another name.
+        (format!("{last}print(last)\n"), &[]),
+        (
+            format!("{last}if __name__ == \"__main__\":\n    for i in range(2):\n        print(i)\n"),
+            &[],
+        ),
+        (
+            format!("{last}\n\ndef show(last):\n    print(last, [i for i in range(2)])\n"),
+            &[],
+        ),
+        (
+            format!("{last}\n\ndef show():\n    last = 1\n\n    def inner():\n        return last\n    return inner()\n"),
+            &[],
+        ),
+        // It has a place of its own: a constant, an import, a built-in.
+        (format!("last = 0\n{last}{show}"), &[]),
+        (
+            format!("try:\n    import json as last\nexcept ImportError:\n    last = None\n{show}"),
+            &[],
+        ),
+        (
+            "try:\n    input = raw_input\nexcept NameError:\n    pass\n\n\ndef show():\n    print(input())\n".into(),
+            &[],
+        ),
+    ];
+    let marks = |files: &[(&str, &str)]| -> Vec<(String, u32)> {
+        let program = program_of(files);
+        let found = program.unsupported.iter();
+        found.map(|u| (u.construct.clone(), u.line)).collect()
+    };
+    let expected = |names: &[(&str, u32)]| -> Vec<(String, u32)> {
+        let mark =
+            |name| format!("module name set inside a statement and used by other code ({name})");
+        names
+            .iter()
+            .map(|(name, line)| (mark(name), *line))
+            .collect()
+    };
+    for (code, names) in rows {
+        assert_eq!(marks(&[("main.py", code)]), expected(names), "{code}");
+    }
+    // Another module reads it, by an import or as an attribute.
+    let state = "for i in range(3):\n    last = i\n    other = i\n";
+    let main =
+        "import state\nfrom state import other\n\n\ndef show():\n    print(state.last, other)\n";
+    assert_eq!(
+        marks(&[("state.py", state), ("main.py", main)]),
+        expected(&[("last", 2), ("other", 3)])
+    );
+}
+
+/// Review of PR #327: a name that only hints use (`if TYPE_CHECKING: Rows =
+/// list[int]`) is not needed when the program runs, so it does not stop the
+/// conversion.
+#[test]
+fn a_name_set_inside_a_statement_and_used_only_by_hints_does_not_stop() {
+    let rows = [
+        (
+            "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    Rows = list[int]\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "import typing as t\n\nif t.TYPE_CHECKING:\n    Rows = list[int]\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "from typing import TYPE_CHECKING, Protocol\n\nif TYPE_CHECKING:\n    class Rows(Protocol):\n        def size(self) -> int: ...\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "from typing import TYPE_CHECKING, TypeVar\n\nif TYPE_CHECKING:\n    Rows = TypeVar(\"Rows\")\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    Rows = list[int]\n\n\nclass A:\n    rows: Rows\n\n    def put(self, *rows: Rows, **more: Rows) -> None:\n        self.rows = rows\n",
+            false,
+        ),
+        (
+            "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    Rows = list[int]\n\n\nasync def f(rows: Rows) -> Rows:\n    return rows\n",
+            false,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\nif __name__ == \"__main__\":\n    got: Rows = []\n    print(got)\n",
+            false,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\nif __name__ == \"__main__\":\n    def f(rows: Rows) -> None:\n        print(rows)\n    f([])\n",
+            false,
+        ),
+        // Code that runs uses it.
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\ndef f(rows: Rows) -> bool:\n    return isinstance(rows, Rows)\n",
+            true,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\ndef f(rows=Rows) -> None:\n    print(rows)\n",
+            true,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\nclass A(Rows):\n    pass\n",
+            true,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\nif __name__ == \"__main__\":\n    print(Rows)\n",
+            true,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\ndef f() -> None:\n    got: list = Rows()\n    print(got)\n",
+            true,
+        ),
+    ];
+    let stops = |files: &[(&str, &str)]| {
+        let program = program_of(files);
+        let mut found = program.unsupported.iter();
+        found.any(|u| u.construct.starts_with(rustport::ir::NAME_INSIDE_STATEMENT))
+    };
+    for (code, used) in rows {
+        assert_eq!(stops(&[("main.py", code)]), used, "{code}");
+    }
+    let state = "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n";
+    for (code, used) in [
+        (
+            "import state\n\n\ndef f(rows: state.Rows) -> None:\n    print(rows)\n",
+            false,
+        ),
+        (
+            "import state\n\n\ndef f(rows) -> None:\n    print(state.Rows)\n",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            stops(&[("state.py", state), ("main.py", code)]),
+            used,
+            "{code}"
+        );
+    }
+}
+
+/// Issue #294: the statements before and after a value computed at its
+/// place are functions of their own, so a name that a statement sets inside
+/// is lost between them. The value stays one of the statements then, or the
+/// conversion stops when another function reads it.
+#[test]
+fn a_name_set_inside_a_statement_keeps_the_statements_together() {
+    let ask = "while True:\n    n = int(input())\n    if n > 0:\n        break\n";
+    let f = "\n\ndef f():\n    print(who)\n\n\n";
+    // The constants and the lines of the statements that are left.
+    let rows: &[(String, &[&str], &[u32], bool)] = &[
+        (format!("{ask}xs = [input()] * n\nprint(xs)\n"), &[], &[1, 5, 6], false),
+        (format!("{ask}who = input()\nprint(n, who)\n"), &[], &[1, 5, 6], false),
+        (format!("{ask}a = [n]\nb = len(a)\nprint(b)\n"), &[], &[1, 5, 6, 7], false),
+        (
+            "if len(\"a\"):\n    p = \"a\"\nelse:\n    p = \"b\"\nq = p + \".txt\"\nprint(q)\n".into(),
+            &[],
+            &[1, 5, 6],
+            false,
+        ),
+        // Not needed any more, set again first, or its own scope's.
+        (format!("{ask}print(n)\nwho = input()\nprint(who)\n"), &["who"], &[1, 5, 7], false),
+        (
+            "for i in range(3):\n    print(i)\nwho = [i for i in input()]\nfor i in range(3):\n    print(i, who)\n".into(),
+            &["who"],
+            &[1, 4],
+            false,
+        ),
+        // Read by a function, by the main guard.
+        (format!("{ask}who = input(){f}print(n)\n"), &["who"], &[1, 11], true),
+        (
+            format!("{ask}who = [input()] * n\nif __name__ == \"__main__\":\n    print(who)\n"),
+            &["who"],
+            &[1],
+            true,
+        ),
+        (format!("{ask}print(n)\nwho = input(){f}"), &["who"], &[1, 5], false),
+    ];
+    for (code, names, lines, stops) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let found: Vec<&str> = constants(&program)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let statements = &program.module("main.py").unwrap().statements;
+        let at: Vec<u32> = statements.iter().map(|s| s.span.line).collect();
+        assert_eq!(
+            (found.as_slice(), at.as_slice()),
+            (*names, *lines),
+            "{code}"
+        );
+        let marks: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        let expected: &[&str] = if *stops {
+            &["module value between a name set inside a statement and its use (n)"]
+        } else {
+            &[]
+        };
+        assert_eq!(marks, expected, "{code}");
+    }
+}
+
+/// Issue #292: `x += [1]` puts an item into the caller's list, as
+/// `x.append(1)` does, and `x += 1` gives `x` another number. The type
+/// decides: of the hint, of what the name stands for, or of the right side.
+#[test]
+fn an_operator_that_changes_its_value_in_place_is_a_change() {
+    for (hint, body, changed) in [
+        ("list[int]", "x += [1]", true),
+        ("list[int]", "x *= 2", true),
+        ("'list[int]'", "x += [1]", true),
+        ("Items", "x += [1]", true),
+        ("list[int] | None", "x += [1]", true),
+        ("Optional[List[int]]", "x += [1]", true),
+        ("set[int]", "x |= {1}", true),
+        ("set[int]", "x &= {1}", true),
+        ("set[int]", "x -= {1}", true),
+        ("set[int]", "x ^= {1}", true),
+        ("dict[str, int]", "x |= {'a': 1}", true),
+        ("deque[int]", "x += [1]", true),
+        ("bytearray", "x += b'a'", true),
+        ("Counter[str]", "x += Counter('a')", true),
+        ("Any", "x += [1]", true),
+        ("Any", "x += 'a b'.split()", true),
+        ("int", "x += 1", false),
+        ("float", "x *= 2", false),
+        ("str", "x += 'a'", false),
+        ("bytes", "x += b'a'", false),
+        ("bool", "x |= True", false),
+        ("tuple[int, ...]", "x += (1,)", false),
+        ("Optional[Tuple[int, ...]]", "x += (1,)", false),
+        ("frozenset[int]", "x |= {1}", false),
+        ("Decimal", "x += 1", false),
+        ("Any", "x += 1", false),
+        ("Any", "x += len('a')", false),
+        // Another name for the value, or for a part of it.
+        ("list[int]", "y = x\n    y += [1]", true),
+        ("list[int]", "y = x[0]\n    y += 1", false),
+        ("list[int]", "y = x[1:]\n    y += [1]", false),
+        ("list[int]", "y = x.copy()\n    y += [1]", false),
+        ("list[int]", "x = list(x)\n    x += [1]", false),
+        ("list[list[int]]", "y = x[0]\n    y += [1]", true),
+        ("list[list[int]]", "for y in x:\n        y += [1]", true),
+        ("list[int]", "for y in x:\n        y += 1", false),
+        (
+            "list[int]",
+            "for i, y in enumerate(x):\n        y += i",
+            false,
+        ),
+        ("dict[str, list[int]]", "y = x['a']\n    y += [1]", true),
+        (
+            "dict[str, list[int]]",
+            "for k, y in x.items():\n        y += [1]",
+            true,
+        ),
+        (
+            "dict[str, int]",
+            "for k, y in x.items():\n        y += 1\n        k += 'a'",
+            false,
+        ),
+        // The value of a field, and a function that changes its argument.
+        ("Cart", "x.items += [1]", true),
+        ("Cart", "y = x.items\n    y += [1]", true),
+        ("Cart", "y = x.total\n    y += x.total", false),
+        ("list[int]", "extend(x)", true),
+    ] {
+        let head = "from collections import Counter, deque\nfrom decimal import Decimal\nfrom typing import Any, List, Optional, Tuple\n\nItems = list[int]\n\n\nclass Cart:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n        self.total = 0\n\n    def add(self) -> None:\n        items = self.items\n        items += [1]\n\n    def sum(self) -> int:\n        total = self.total\n        total += 1\n        return total\n\n\ndef extend(xs: list[int]) -> None:\n    xs += [1]\n\n\n";
+        let code = format!("{head}def f(x: {hint}) -> None:\n    {body}\n");
+        let program = program_of(&[("main.py", &code)]);
+        let f = function(&program, "main.py", "f");
+        assert_eq!(f.params[0].mutated, changed, "x: {hint}, {body}");
+        assert!(program.notes.is_empty(), "{:?}", program.notes);
+        let Some(Item::Class(cart)) = program.item("main.py", "Cart") else {
+            panic!("no class Cart");
+        };
+        let mutates: Vec<bool> = cart.methods.iter().map(|m| m.mutates_this).collect();
+        assert_eq!(mutates, [true, false]);
+    }
+
+    let program = program_of(&[(
+        "main.py",
+        "ROWS = [[0]]\nNAMES = [\"a\"]\n\n\ndef f() -> None:\n    row = ROWS[0]\n    row += [1]\n    name = NAMES[0]\n    name += \"b\"\n",
+    )]);
+    let mutated: Vec<bool> = constants(&program).iter().map(|c| c.mutated).collect();
+    assert_eq!(mutated, [true, false]);
+}
+
+/// Issue #292: without a hint the types of the run decide, and without a
+/// run a note says what is not known.
+#[test]
+fn the_run_says_what_an_operator_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("main.py"), "def f(x, y):\n    x += y\n").unwrap();
+    let changed = |seen: &[&str]| {
+        let observed = frontend::Observations {
+            json: serde_json::json!({
+                "functions": {
+                    "main.py:f": {"params": {"x": seen, "y": seen}, "returns": ["None"]}
+                },
+                "classes": {}
+            }),
+            python: None,
+            python_path: None,
+            cases: 1,
+            missing: vec![],
+        };
+        let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(program.notes.is_empty(), "{:?}", program.notes);
+        function(&program, "main.py", "f").params[0].mutated
+    };
+    assert!(changed(&["list[int]"]));
+    assert!(changed(&["set[str]"]));
+    assert!(!changed(&["int"]));
+    assert!(!changed(&["str"]));
+    assert!(!changed(&["tuple[int, int]"]));
+
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!function(&program, "main.py", "f").params[0].mutated);
+    assert_eq!(
+        program.notes,
+        ["main.py: f: x의 타입을 몰라 2줄의 대입 연산자가 부른 쪽의 값을 바꾸는지 정하지 못합니다"]
+    );
+}
+
 #[test]
 fn a_number_of_a_constant_raises_only_when_python_does() {
     let calls = [

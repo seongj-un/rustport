@@ -22,7 +22,8 @@ const EITHER = new Set([ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestio
  * `fn` (`.catch(fn)`, `.then(.., fn)`, `.on("error", fn)`).
  * `isMessageFirst(e)`: `e` is `error.message || error`, which is the error
  * only where the message is empty. `isOnlyError(decl)`: what the variable or
- * parameter holds is an error or no object at all. */
+ * parameter holds is an error or no object at all. `follow()`: finds the
+ * names an error is given to, and comes before all of these but `isHanded`. */
 export function errorValues({ checker, sources, inProgram, symbolOf }) {
   const isErrorType = (type) => {
     const stack = (type.flags & ts.TypeFlags.Object) !== 0 ? checker.getPropertyOfType(type, "stack") : undefined;
@@ -221,19 +222,9 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     }
     ts.forEachChild(node, collect);
   };
-  sources.forEach(collect);
-  for (const decl of caught) if (decl !== undefined) held.add(decl);
-  for (let left = given, before = -1; left.length !== before;) {
-    before = left.length;
-    left = left.filter(({ to, value }) => {
-      if (!isError(value)) return true;
-      for (const decl of to()) if (decl !== undefined && inProgram(decl)) held.add(decl);
-      return false;
-    });
-  }
 
   /** Those of `held` that get another object too. */
-  const mixed = new Set(passed);
+  const mixed = new Set();
   const isOther = (e) => {
     e = bare(e);
     if (ts.isSpreadElement(e)) return isOther(e.expression);
@@ -245,11 +236,24 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     const type = checker.getTypeAtLocation(e);
     return !(type.isUnion() ? type.types : [type]).every((t) => (t.flags & PLAIN) !== 0 || isErrorType(t));
   };
-  for (let before = -1; mixed.size !== before;) {
-    before = mixed.size;
-    if (thrown.some(isOther)) caught.forEach((decl) => mixed.add(decl));
-    for (const { to, value } of given) for (const decl of to()) if (held.has(decl) && isOther(value)) mixed.add(decl);
-  }
+  const follow = () => {
+    sources.forEach(collect);
+    for (const decl of caught) if (decl !== undefined) held.add(decl);
+    for (let left = given, before = -1; left.length !== before;) {
+      before = left.length;
+      left = left.filter(({ to, value }) => {
+        if (!isError(value)) return true;
+        for (const decl of to()) if (decl !== undefined && inProgram(decl)) held.add(decl);
+        return false;
+      });
+    }
+    passed.forEach((decl) => mixed.add(decl));
+    for (let before = -1; mixed.size !== before;) {
+      before = mixed.size;
+      if (thrown.some(isOther)) caught.forEach((decl) => mixed.add(decl));
+      for (const { to, value } of given) for (const decl of to()) if (held.has(decl) && isOther(value)) mixed.add(decl);
+    }
+  };
   const isOnlyError = (decl) => isHeld(decl) && !mixed.has(decl) && !mixed.has(askedFor(decl));
-  return { isError, isOneError, isHanded, isHeld, isOnlyError, isMessageFirst };
+  return { follow, isError, isOneError, isHanded, isHeld, isOnlyError, isMessageFirst };
 }
