@@ -1535,3 +1535,43 @@ fn an_exception_comes_through_everything_that_runs_code() {
         );
     }
 }
+
+/// After `x is String` the value is a text, whatever else `x` can be: the
+/// object that has none of its own is not shown.
+#[test]
+fn a_value_that_was_asked_for_its_type_has_the_text_of_it() {
+    let program = read(
+        r#"class Item(val n: Int)
+
+fun added(a: Any, b: Any): Any {
+    if (a is Int && b is Int) return a + b
+    if (a is String && b is String) return a + b
+    return 0
+}
+
+fun shown(a: Any): String = if (a is String) "<$a>" else if (a is Int) a.toString() else "other"
+
+fun summed(all: Array<Any>): Int {
+    var sum = 0
+    for (each in all) if (each is Int) sum += each
+    return sum
+}
+
+fun asked(a: Any?): String = a as? String ?: "none"
+
+fun told(a: Any): String = "" + a
+
+fun main() {
+    println(added(Item(1), "b") == 0)
+    println(shown(Item(2)))
+    println(summed(arrayOf(1, Item(3))))
+    println(asked(Item(4)))
+    println(told(Item(5)))
+}
+"#,
+    );
+    assert_eq!(
+        unsupported(&program),
+        [(19, "text that differs from run to run (toString of Item)")]
+    );
+}

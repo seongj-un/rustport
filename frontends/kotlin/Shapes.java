@@ -55,6 +55,11 @@ final class Shapes {
         return fresh(type, NOTHING);
     }
 
+    /** Whether each value of the type is a number or a text itself. */
+    static boolean isUnmarked(IrType type) {
+        return Types.unboxed(type) != null || Types.isString(type) || Types.isUnit(type) || Types.isNothing(type);
+    }
+
     /** New places for a value of the type; {@code env} has those of the type parameters that are known. */
     Shape fresh(IrType type, Map<IrTypeParameter, Shape> env) {
         if (type == null) {
@@ -64,8 +69,7 @@ final class Shapes {
         if (known != null) {
             return known;
         }
-        boolean isPlain = Types.unboxed(type) != null || Types.isString(type) || Types.isUnit(type) || Types.isNothing(type);
-        if (isPlain) {
+        if (isUnmarked(type)) {
             return new Shape(type, Types.isFlexible(type) ? graph.node() : Graph.NONE, EMPTY);
         }
         if (Types.isArray(type) && Types.arguments(type).isEmpty()) {

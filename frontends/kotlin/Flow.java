@@ -632,7 +632,8 @@ final class Flow {
                 return given;
             }
             case IMPLICIT_CAST, REINTERPRET_CAST -> {
-                return given;
+                // After `x is String` the marks of what else x can be are no longer there.
+                return Shapes.isUnmarked(tree.getType()) && !Types.isFlexible(tree.getType()) ? shapes.none(tree.getType()) : given;
             }
             case CAST, SAFE_CAST -> {
                 if (!types.isUpcast(tree.getArgument().getType(), tree.getTypeOperand())) {
