@@ -203,6 +203,9 @@ impl<T: Object> Heap<T> {
     /// Takes the element at `i` out. The last one takes its place; it is
     /// given back when it is before `i` then.
     fn remove_at(&self, i: usize) -> Option<T> {
+        if i >= self.size.get() {
+            unsupported("an equals that changes the queue which asks it");
+        }
         self.changed();
         let last = self.size.get() - 1;
         self.size.set(last);

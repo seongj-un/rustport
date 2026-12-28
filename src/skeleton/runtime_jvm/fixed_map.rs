@@ -6,7 +6,7 @@ use super::entry::{Pair, SetValue};
 use super::exceptions::{null_pointer, unsupported_operation};
 use super::fixed_list::Fixed;
 use super::fixed_set::{
-    add_new, empty_set, fixed_iterator, null_called, read_only_iterator, singleton,
+    NO_HASH, add_new, empty_set, fixed_iterator, null_called, read_only_iterator, singleton,
 };
 use super::hash_table::{HashTable, Order, spread};
 use super::map::{Change, Each, MapOps, Refusal, View, Views, When};
@@ -22,11 +22,15 @@ struct FixedMap<K, V> {
 /// `Map.of(entries)`.
 pub(super) fn map_of<K: Object, V: Object>(entries: Vec<(K, V)>) -> Map<K, V> {
     let table = HashTable::new(Order::Bins);
+    let is_one = entries.len() == 1;
     for (key, value) in entries {
         if key.is_null() || value.is_null() {
             null_pointer();
         }
-        add_new(&table, key, value, "duplicate key: ");
+        match is_one {
+            true => _ = table.add(NO_HASH, key, value),
+            false => add_new(&table, key, value, "duplicate key: "),
+        }
     }
     map(Fixed::Of, table)
 }
@@ -65,7 +69,7 @@ pub(super) fn empty_map<K: Object, V: Object>() -> Map<K, V> {
 /// `Collections.singletonMap(key, value)`.
 pub(super) fn singleton_map<K: Object, V: Object>(key: K, value: V) -> Map<K, V> {
     let table = HashTable::new(Order::Bins);
-    table.add(spread(&key), key, value);
+    table.add(NO_HASH, key, value);
     map(Fixed::Single, table)
 }
 
@@ -108,6 +112,10 @@ impl<K: Object, V: Object> MapOps<K, V> for FixedMap<K, V> {
 
     fn find(&self, key: &K) -> Option<Rc<Pair<K, V>>> {
         self.check_null(key.is_null(), None);
+        if self.entries.len() < 2 {
+            let only = self.entries.pairs().into_iter().next();
+            return only.filter(|pair| key.equals(&pair.key()));
+        }
         match self.entries.find(spread(key).0, key) {
             NONE => None,
             at => Some(self.entries.pair(at)),
@@ -131,6 +139,10 @@ impl<K: Object, V: Object> MapOps<K, V> for FixedMap<K, V> {
     fn get(&self, key: &K) -> Option<V> {
         self.check_null(key.is_null(), Some(("hashCode()", "pk")));
         self.find(key).map(|pair| pair.value())
+    }
+
+    fn get_or_default(&self, key: &K, value: V) -> V {
+        self.get(key).unwrap_or(value)
     }
 
     fn contains_value(self: Rc<Self>, value: &V) -> bool {

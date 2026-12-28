@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::array::{bad_copy, bad_index};
-use super::collection::{Action, CollectionOps, Sort, Test, each, remove_where};
+use super::collection::{Action, CollectionOps, ListKind, Sort, Test, each, remove_where};
 use super::deque::DequeOps;
 use super::exceptions::{concurrent_modification, illegal_argument, no_such_element};
 use super::list::{Change, ListOps, check_index, check_position, outside, sort_copy};
@@ -14,7 +14,7 @@ use super::list_iterator::{Manner, Walk};
 use super::past_arrays::{PastArrays, Work};
 use super::queue::QueueOps;
 use super::{Collection, Comparator, Iterator, List, Object, OrThrow, Throwable, ToCollection};
-use super::{sorting, throw, unsupported};
+use super::{attempt, sorting, throw, unsupported};
 
 /// Makes a `List<T>` that is a `java.util.ArrayList`: `ArrayList::new()`.
 pub struct ArrayList;
@@ -179,21 +179,51 @@ impl<T: Object> Growing<T> {
         other: &Collection<T>,
         keep: bool,
     ) -> bool {
-        let gap = Gap {
-            list: self,
-            kept: Cell::new(from),
-            next: Cell::new(from),
-            to,
-        };
-        while gap.next.get() < to {
-            let x = self.elements.borrow()[gap.next.get()].clone();
-            if other.contains(&x) == keep {
-                self.elements.borrow_mut()[gap.kept.get()] = x;
-                gap.kept.set(gap.kept.get() + 1);
+        let changes = self.changes.get();
+        let (mut kept, mut next) = (from, from);
+        // An exception leaves the elements after it as they are, and the
+        // gap is closed all the same.
+        let done = attempt(|| {
+            while next < to && self.changes.get() == changes {
+                let x = self.elements.borrow()[next].clone();
+                if other.contains(&x) == keep && self.changes.get() == changes {
+                    self.elements.borrow_mut()[kept] = x;
+                    kept += 1;
+                }
+                next += 1;
             }
-            gap.next.set(gap.next.get() + 1);
+            Ok(())
+        });
+        if self.changes.get() != changes {
+            unsupported("an equals that changes the list which asks it");
         }
-        gap.kept.get() < to
+        if kept < next {
+            self.elements.borrow_mut().drain(kept..next);
+            let gone = (next - kept) as u32;
+            self.changes.set(changes.wrapping_add(gone));
+        }
+        done.or_throw();
+        kept < next
+    }
+
+    /// The first of the places `among` whose element equals `x`, or -1.
+    fn find(&self, mut among: impl std::iter::Iterator<Item = usize>, x: &T) -> i32 {
+        let found = if T::PLAIN {
+            let elements = self.elements.borrow();
+            among.find(|i| x.equals(&elements[*i]))
+        } else {
+            let changes = self.changes.get();
+            among.find(|i| {
+                let y = self.elements.borrow().get(*i).cloned();
+                let found = y.is_some_and(|y| x.equals(&y));
+                // The JDK goes on from the element, wherever it is now.
+                if !found && self.kind == Kind::Linked && self.changes.get() != changes {
+                    unsupported("an equals that changes the list which asks it");
+                }
+                found
+            })
+        };
+        found.map_or(-1, |i| i as i32)
     }
 
     /// `sort` for the elements `from..to`, in their places.
@@ -235,27 +265,6 @@ impl<T: Object> Growing<T> {
     }
 }
 
-/// Closes the gap that `removeAll` leaves, also when a comparison throws.
-struct Gap<'a, T: Object> {
-    list: &'a Growing<T>,
-    kept: Cell<usize>,
-    next: Cell<usize>,
-    to: usize,
-}
-
-impl<T: Object> Drop for Gap<'_, T> {
-    fn drop(&mut self) {
-        let (kept, next) = (self.kept.get(), self.next.get().min(self.to));
-        if kept < next {
-            self.list.elements.borrow_mut().drain(kept..next);
-            let changes = self.list.changes.get();
-            self.list
-                .changes
-                .set(changes.wrapping_add((next - kept) as u32));
-        }
-    }
-}
-
 /// The exception of a `Vector`.
 fn out_of_range(what: &str) -> Throwable {
     Throwable::new(
@@ -275,6 +284,10 @@ impl<T: Object> CollectionOps<T> for Growing<T> {
 
     fn sort_of(&self) -> Sort {
         Sort::List
+    }
+
+    fn as_list(self: Rc<Self>) -> Option<List<T>> {
+        Some(self.list())
     }
 
     fn size(&self) -> i32 {
@@ -308,8 +321,16 @@ impl<T: Object> CollectionOps<T> for Growing<T> {
         if self.kind == Kind::Vector {
             self.changed();
         }
+        let changes = self.changes.get();
         let at = self.clone().index_of(x);
-        at >= 0 && self.take(at).is_ok()
+        if at < 0 {
+            return false;
+        }
+        let changed = self.changes.get() != changes;
+        if at >= self.size() || changed && self.kind != Kind::Vector {
+            unsupported("an equals that changes the list which asks it");
+        }
+        self.take(at).is_ok()
     }
 
     fn remove_if(self: Rc<Self>, test: &mut Test<'_, T>) -> Result<bool, Throwable> {
@@ -403,6 +424,9 @@ impl<T: Object> ListOps<T> for Growing<T> {
         check_position(index, size)?;
         let added = other.0.clone().to_vec();
         let at = index as usize;
+        if at > self.len() {
+            unsupported("a collection that changes the list it is added to");
+        }
         if self.kind != Kind::Linked || !added.is_empty() {
             self.changed();
         }
@@ -449,11 +473,11 @@ impl<T: Object> ListOps<T> for Growing<T> {
     }
 
     fn index_of(self: Rc<Self>, x: &T) -> i32 {
-        find(0..self.len(), &self.elements, x)
+        self.find(0..self.len(), x)
     }
 
     fn last_index_of(self: Rc<Self>, x: &T) -> i32 {
-        find((0..self.len()).rev(), &self.elements, x)
+        self.find((0..self.len()).rev(), x)
     }
 
     fn sort(self: Rc<Self>, by: Option<&Comparator<T>>) {
@@ -477,6 +501,13 @@ impl<T: Object> ListOps<T> for Growing<T> {
         self.changes.get()
     }
 
+    fn kind(&self) -> ListKind {
+        match self.kind {
+            Kind::Array => ListKind::Array,
+            _ => ListKind::Plain,
+        }
+    }
+
     fn manner(&self) -> Manner {
         match self.kind {
             Kind::Linked => Manner::Linked,
@@ -487,24 +518,6 @@ impl<T: Object> ListOps<T> for Growing<T> {
     fn array_list(self: Rc<Self>) -> Option<Rc<Growing<T>>> {
         (self.kind == Kind::Array).then_some(self)
     }
-}
-
-/// The first of the places `among` whose element equals `x`, or -1.
-fn find<T: Object>(
-    mut among: impl std::iter::Iterator<Item = usize>,
-    elements: &RefCell<VecDeque<T>>,
-    x: &T,
-) -> i32 {
-    let found = if T::PLAIN {
-        let elements = elements.borrow();
-        among.find(|i| x.equals(&elements[*i]))
-    } else {
-        among.find(|i| {
-            let y = elements.borrow().get(*i).cloned();
-            y.is_some_and(|y| x.equals(&y))
-        })
-    };
-    found.map_or(-1, |i| i as i32)
 }
 
 impl<T: Object> QueueOps<T> for Growing<T> {

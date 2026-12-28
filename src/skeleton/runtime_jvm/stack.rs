@@ -10,7 +10,7 @@ use super::{JString, List, Object, Throwable};
 #[derive(Clone)]
 pub struct Stack<T: Object>(List<T>);
 
-wider_handle!(Stack => List);
+wider_handle!(Stack => List, |held| held.is_class(&["java.util.Stack"]));
 
 fn empty_stack() -> Throwable {
     Throwable::without_message("java.util.EmptyStackException")

@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
+use super::erased::{Erased, Family};
 use super::exceptions::unsupported_operation;
 use super::{Comparator, JString, Object, Throwable, hash, throw, unsupported};
 
@@ -196,6 +197,14 @@ impl<K: Object, V: Object> Object for Entry<K, V> {
 
     fn same(&self, other: &Entry<K, V>) -> bool {
         self.same(other)
+    }
+
+    fn erased(&self) -> Option<Erased> {
+        Erased::entry(self.clone())
+    }
+
+    fn narrowed(held: &Erased) -> Option<Entry<K, V>> {
+        (held.family() == Family::Entry).then(|| held.give("Map.Entry"))
     }
 }
 

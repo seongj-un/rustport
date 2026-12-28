@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::Iterate;
 use super::array_list::Growing;
-use super::collection::{CollectionOps, collection_handle};
+use super::collection::{CollectionOps, ListKind, collection_handle};
 use super::exceptions::{
     illegal_argument, index_out_of_bounds, no_such_element, unsupported_operation,
 };
@@ -108,6 +108,11 @@ pub(super) trait ListOps<T: Object>: CollectionOps<T> {
     /// list was changed by other means.
     fn changes(&self) -> u32 {
         0
+    }
+
+    /// How `equals` and `hashCode` go through this list.
+    fn kind(&self) -> ListKind {
+        ListKind::Plain
     }
 
     /// How an iterator of this list does its checks.

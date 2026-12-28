@@ -4,11 +4,13 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::array_list::Growing;
-use super::collection::{CollectionOps, Sort, Test, remove_where};
+use super::collection::{CollectionOps, ListKind, Sort, Test, remove_where};
 use super::exceptions::{concurrent_modification, index_out_of_bounds};
 use super::list::{Change, ListOps, check_index, check_position, check_range, outside, sort_copy};
 use super::list_iterator::{Manner, Walk};
-use super::{Collection, Comparator, Iterator, List, Object, OrThrow, Throwable, throw};
+use super::{
+    Collection, Comparator, Iterator, List, Object, OrThrow, Throwable, throw, unsupported,
+};
 
 /// A part of another list. Once that is changed by other means, nothing
 /// can be done with the part.
@@ -20,6 +22,17 @@ pub(super) struct Sub<T: Object> {
     start: i32,
     size: Cell<i32>,
     changes: Cell<u32>,
+}
+
+/// A part of a part of a part is let go of one by one, not each inside the
+/// other: there may be more of them than the stack has room for.
+impl<T: Object> Drop for Sub<T> {
+    fn drop(&mut self) {
+        let mut parent = self.parent.take();
+        while let Some(part) = parent {
+            parent = Rc::into_inner(part).and_then(|mut part| part.parent.take());
+        }
+    }
 }
 
 impl<T: Object> Sub<T> {
@@ -50,6 +63,28 @@ impl<T: Object> Sub<T> {
             this.changes.set(self.root.0.changes());
             part = this.parent.as_deref();
         }
+    }
+
+    /// The first of the places `among` whose element equals `x`, or -1. In
+    /// an `ArrayList` the JDK does not look for changes.
+    fn find(
+        self: Rc<Self>,
+        mut among: impl std::iter::Iterator<Item = i32>,
+        x: &T,
+        back: bool,
+    ) -> i32 {
+        if self.root_array().is_none() {
+            return self.walk(back).find(x);
+        }
+        let changes = self.root.0.changes();
+        let found = among.find(|i| {
+            let is = x.equals(&self.get(*i).or_throw());
+            if self.root.0.changes() != changes {
+                unsupported("an equals that changes the list which asks it");
+            }
+            is
+        });
+        found.unwrap_or(-1)
     }
 
     /// The `ArrayList` it is a part of. It has methods for a range.
@@ -103,6 +138,10 @@ impl<T: Object> CollectionOps<T> for Sub<T> {
 
     fn sort_of(&self) -> Sort {
         Sort::List
+    }
+
+    fn as_list(self: Rc<Self>) -> Option<List<T>> {
+        Some(self.list())
     }
 
     fn size(&self) -> i32 {
@@ -263,6 +302,23 @@ impl<T: Object> ListOps<T> for Sub<T> {
 
     fn changes(&self) -> u32 {
         self.root.0.changes()
+    }
+
+    fn kind(&self) -> ListKind {
+        match self.root_array() {
+            Some(_) => ListKind::PartOfArray,
+            None => ListKind::Plain,
+        }
+    }
+
+    fn index_of(self: Rc<Self>, x: &T) -> i32 {
+        let end = self.size();
+        self.find(0..end, x, false)
+    }
+
+    fn last_index_of(self: Rc<Self>, x: &T) -> i32 {
+        let end = self.size();
+        self.find((0..end).rev(), x, true)
     }
 
     fn manner(&self) -> Manner {
