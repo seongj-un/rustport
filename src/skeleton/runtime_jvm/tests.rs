@@ -681,6 +681,10 @@ fn formats_match_the_jdk() {
         let values: Vec<V> = args.iter().map(value).collect();
         let got = match *op {
             "format" => res(jvm::format::format(js(format), &values)),
+            "long format" => {
+                let text = jvm::format::format(js(format), &values);
+                res(text.map(|s| format!("{} {}", s.length(), s.hash_code())))
+            }
             "printf" => {
                 let mut text = String::from("=");
                 let print = &mut |piece: &JString| text.push_str(&piece.to_string());
@@ -1687,7 +1691,15 @@ fn what_is_not_known_stops_with_a_message() {
         stops(|| js("a b").split(regex), &what);
     }
     let sigma = "toLowerCase of a capital sigma next to this character";
-    stops(|| js("\u{391}\u{3a3}'s").to_lower_case(), sigma);
+    for word in [
+        "\u{391}\u{3a3}'s",
+        "\u{aa}\u{3a3}",
+        "\u{391}\u{3a3}\u{ba}",
+        "\u{24d0}\u{3a3}",
+        "a\u{10428}\u{3a3}",
+    ] {
+        stops(|| js(word).to_lower_case(), sigma);
+    }
     let wide = || Random::new(1).next_double_in(-f64::MAX, f64::MAX);
     stops(wide, "nextDouble with so wide a range");
     let unknown = Throwable::new("java.sql.SQLException", "x");
@@ -1696,6 +1708,55 @@ fn what_is_not_known_stops_with_a_message() {
     stops(|| unknown.is_instance("java.lang.Exception"), what);
     let what = "the hash code of a java.lang.StringBuilder";
     stops(|| jvm::v(&StringBuilder::from_text("x")).hash_code(), what);
+}
+
+/// A loop over the places of a long text looks at them, and does not copy
+/// the text for each.
+#[test]
+fn looking_in_a_long_text_does_not_copy_it() {
+    let text = JString::new(&"the quick brown fox\n".repeat(50));
+    let copies = || jvm::COPIES.get();
+    let before = copies();
+    let mut found = [0; 4];
+    for i in 0..text.length() {
+        found[0] += i32::from(text.starts_with_at("fox", i));
+        found[1] += i32::from(text.index_of_from(0x0A_u16, i) == i);
+        found[2] += i32::from(text.last_index_of_from("quick", i) == i);
+        found[3] += i32::from(text.starts_with("fox") || text.ends_with("x"));
+    }
+    assert_eq!((found, copies() - before), ([50, 50, 50, 0], 0));
+}
+
+/// Texts with the same `hashCode()` are apart in a map of Rust.
+#[test]
+fn texts_with_the_same_hash_code_hash_apart() {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let hash = |s: &JString| BuildHasherDefault::<DefaultHasher>::default().hash_one(s);
+    let (a, b) = (js("Aa"), js("BB"));
+    assert_eq!(a.hash_code(), b.hash_code());
+    assert_ne!(hash(&a), hash(&b));
+    let wide = |last: u16| JString::from_units(&[0xAC00, last]);
+    assert_eq!(hash(&wide(0x61)), hash(&js("\u{AC00}a")));
+    assert_ne!(hash(&wide(0x61)), hash(&wide(0x62)));
+}
+
+/// Dropping a chain of causes does not go one call deeper for each.
+#[test]
+fn a_long_chain_of_causes_can_be_dropped() {
+    let error = || Throwable::new("java.lang.RuntimeException", "again");
+    let mut last = error();
+    for i in 0..300_000 {
+        let next = error();
+        if i % 2 == 0 {
+            next.add_suppressed(&last).unwrap();
+            last = next;
+        } else {
+            last = next.with_cause(last);
+        }
+    }
+    let shared = last.get_cause().unwrap();
+    drop(last);
+    assert_eq!(shared.get_suppressed().len(), 1);
 }
 
 /// What rows of a table do not reach.

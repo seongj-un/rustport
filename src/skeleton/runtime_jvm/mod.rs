@@ -61,6 +61,9 @@ pub use raw_hash_map::{Cursor, Entry, RawHashMap, Walk};
 #[allow(unused_imports)]
 pub use raw_linked_hash_map::RawLinkedHashMap;
 #[allow(unused_imports)]
+#[cfg(test)]
+pub use string::COPIES;
+#[allow(unused_imports)]
 pub use string::{JString, Needle, Text};
 #[allow(unused_imports)]
 pub use string_builder::StringBuilder;

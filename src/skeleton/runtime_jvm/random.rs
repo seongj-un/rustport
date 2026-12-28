@@ -68,20 +68,20 @@ impl Random {
         if origin >= bound {
             return Err(illegal("bound must be greater than origin"));
         }
-        let Some(range) = bound.checked_sub(origin) else {
-            // More numbers than an `int` counts.
-            loop {
-                let value = self.next_int();
-                if (origin..bound).contains(&value) {
-                    return Ok(value);
-                }
-            }
-        };
-        let first = self.next_int();
-        if range & (range - 1) == 0 {
-            return Ok((first & (range - 1)) + origin);
+        // Negative for more numbers than an `int` counts; 2^31 of them are
+        // still a power of two.
+        let range = bound.wrapping_sub(origin);
+        let mut value = self.next_int();
+        if range & range.wrapping_sub(1) == 0 {
+            return Ok((value & range.wrapping_sub(1)).wrapping_add(origin));
         }
-        let mut bits = super::ushr(first, 1);
+        if range < 0 {
+            while !(origin..bound).contains(&value) {
+                value = self.next_int();
+            }
+            return Ok(value);
+        }
+        let mut bits = super::ushr(value, 1);
         loop {
             let value = bits % range;
             if (bits - value).checked_add(range - 1).is_some() {
@@ -111,19 +111,18 @@ impl Random {
         if origin >= bound {
             return Err(illegal("bound must be greater than origin"));
         }
-        let Some(range) = bound.checked_sub(origin) else {
-            loop {
-                let value = self.next_long();
-                if (origin..bound).contains(&value) {
-                    return Ok(value);
-                }
-            }
-        };
-        let first = self.next_long();
-        if range & (range - 1) == 0 {
-            return Ok((first & (range - 1)) + origin);
+        let range = bound.wrapping_sub(origin);
+        let mut value = self.next_long();
+        if range & range.wrapping_sub(1) == 0 {
+            return Ok((value & range.wrapping_sub(1)).wrapping_add(origin));
         }
-        let mut bits = super::ushr(first, 1);
+        if range < 0 {
+            while !(origin..bound).contains(&value) {
+                value = self.next_long();
+            }
+            return Ok(value);
+        }
+        let mut bits = super::ushr(value, 1);
         loop {
             let value = bits % range;
             if (bits - value).checked_add(range - 1).is_some() {
