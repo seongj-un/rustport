@@ -4975,6 +4975,14 @@ class Extractor:
         tuple itself (`__new__`), hides a field or sets an attribute."""
         if not isinstance(base, ast.Call) or len(node.bases) != 1 or node.decorator_list or len(base.args) != 2:
             return None
+        root = base.func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        # `NamedTuple(made(), ..)` calls `made`, and a name bound twice may
+        # be a function of the program's own.
+        if not isinstance(base.args[0], ast.Constant) or (
+                isinstance(root, ast.Name) and self.program.module_bindings(scope.rel).get(root.id, 0) > 1):
+            return None
         found = scope.dotted(base.func)
         hinted = found is not None and found[:3] == ("std", "typing", "NamedTuple")
         if not hinted and (found is None or found[:3] != ("std", "collections", "namedtuple")):
@@ -5013,9 +5021,9 @@ class Extractor:
             ]
             if any(n in names or n in ("__new__", "__init__") for n in own):
                 return None
-            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.args.args and any(
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
                 isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
-                and isinstance(n.value, ast.Name) and n.value.id == member.args.args[0].arg
+                and isinstance(n.value, ast.Name) and n.value.id == first_parameter(member)
                 for n in ast.walk(member)
             ):
                 return None
@@ -5045,7 +5053,7 @@ class Extractor:
         param_types = {p["name"]: p["ty"] for p in constructor["params"]} if constructor is not None else {}
         members = ([init] if init else []) + [m for m in node.body if isinstance(m, ast.FunctionDef) and m is not init]
         for fn in members:
-            self_name = fn.args.args[0].arg if fn.args.args else "self"
+            self_name = first_parameter(fn) or "self"
             for n in ast.walk(fn):
                 target, annotation, value = None, None, None
                 if isinstance(n, ast.Assign):
@@ -8756,6 +8764,8 @@ def apply_observations(program, observed, scopes, modules):
             names = seen.get(field["name"], [])
             if not names:
                 continue
+            if item.get("named_tuple") and field["initializer"] == "None" and is_unknown(field["ty"]) and "None" not in names:
+                names = [*names, "None"]  # The default that no run took.
             ty = observed.ty(names, scopes[rel])
             if needs_detail(field["ty"], aliases):
                 filled = fill_detail(field["ty"], ty, aliases)

@@ -11804,3 +11804,79 @@ fn a_function_handed_over_in_a_wrapper_raises() {
         assert_eq!(stops(maker), [] as [&str; 0], "{maker}");
     }
 }
+
+/// Issue #205: `NamedTuple(made(), ..)` calls `made`, and `namedtuple` may
+/// be a function of the program: both were read as the standard one. The
+/// first parameter of a method is its `self` also before a `/`. A default
+/// `None` that no run took left the field without it.
+#[test]
+fn a_named_tuple_call_that_is_another_one_keeps_its_base() {
+    let program = program_of(&[(
+        "main.py",
+        r#"from collections import namedtuple
+from typing import NamedTuple
+
+
+def made() -> str:
+    print("made")
+    return "A"
+
+
+class A(NamedTuple(made(), [("x", int)])):
+    pass
+
+
+class B(NamedTuple("B", [("x", int)])):
+    def put(self, /, n: int) -> int:
+        return self.x + n
+
+
+class C(NamedTuple("C", [("x", int)])):
+    def put(self, /, n: int) -> None:
+        self.kept = n
+
+
+print(A(1), B(1).put(2), C(1))
+"#,
+    )]);
+    let fields = |name: &str| -> Vec<&str> {
+        let fields = &class(&program, "main.py", name).fields;
+        fields.iter().map(|f| f.name.as_str()).collect()
+    };
+    assert_eq!(fields("A"), [] as [&str; 0]);
+    assert_eq!(fields("B"), ["x"]);
+    assert!(!class(&program, "main.py", "C").named_tuple);
+    let own = "from collections import namedtuple\n\n\ndef namedtuple(name: str, fields: str) -> type:\n    return object\n\n\nclass P(namedtuple(\"P\", \"x y\")):\n    pass\n\n\nprint(P())\n";
+    let program = program_of(&[("main.py", own)]);
+    let p = class(&program, "main.py", "P");
+    assert!(!p.named_tuple && p.fields.is_empty(), "{p:?}");
+}
+
+/// Issue #205: see above.
+#[test]
+fn a_default_none_that_no_run_took_stays_in_the_field() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "from collections import namedtuple\n\n\nclass P(namedtuple(\"P\", [\"x\", \"y\", \"z\"], defaults=(None, 0))):\n    pass\n\n\nprint(P(1, 2))\n",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {},
+            "classes": {"main.py:P": {"x": ["int"], "y": ["int"], "z": ["int"]}}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let fields: Vec<&Type> = (class(&program, "main.py", "P").fields.iter())
+        .map(|f| &f.ty)
+        .collect();
+    let or_null = Type::Union {
+        types: vec![Type::Int, Type::Null],
+    };
+    assert_eq!(fields, [&Type::Int, &or_null, &Type::Int]);
+}
