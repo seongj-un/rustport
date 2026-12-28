@@ -5777,6 +5777,32 @@ fn an_error_class_with_type_parameters_is_listed_where_it_runs() {
     }
 }
 
+/// Issue #226: a function type with type parameters of its own (`type Fmt =
+/// <D extends Date>(date: D) => string`) has no Rust type, and is told so
+/// wherever it stands: its parameter came out without a declaration (E0425).
+/// A function type without them stays one.
+#[test]
+fn a_function_type_with_its_own_type_parameters_is_no_rust_type() {
+    let (types, unsupported) = types_of(
+        "export type Fmt = <D extends Date>(date: D) => string;
+export interface Ops { fmt: <D extends Date>(date: D) => string; label: string }
+export function make(): <T>(x: T) => T { return (x) => x; }
+export type Plain = (label: string) => string;
+",
+    );
+    let expect = owned(&[
+        ("Fmt", "!Fmt (a call signature with type parameters)"),
+        (
+            "Ops",
+            "{fmt: !<D extends Date>(date: D) => string, label: string}",
+        ),
+        ("make", "!<T>(x: T) => T"),
+        ("Plain", "(string) => string"),
+    ]);
+    assert_eq!(types, expect);
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+}
+
 /// Review of PR #249: the prompt of the code that changes what a function
 /// gave it says so, and what to change instead. Where the value may be a new
 /// one, or is only read, no prompt says anything.
