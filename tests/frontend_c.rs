@@ -1755,6 +1755,43 @@ int main(void) {
     }
 }
 
+/// Issue #285: the constant after the largest `__int128` was counted past the
+/// end of the number that holds it, and one past that was read as 0. No
+/// 64-bit type has these values, so the model writes them; the enum after
+/// them is read as ever.
+#[test]
+fn enum_constants_as_wide_as_an_int128_are_left_to_the_model() {
+    let program = program_of(
+        "enum huge { TOP = (__int128)(~(unsigned __int128)0 >> 1), NEXT };
+enum last { END = (__int128)(~(unsigned __int128)0 >> 1) };
+enum whole { ALL = ~(unsigned __int128)0, MORE };
+enum near { LOW = 1, HIGH };
+int main(void) { return LOW + HIGH; }
+",
+    );
+    let items = &module(&program, "main.c").items;
+    let known: Vec<(&str, bool)> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => Some((c.name.as_str(), c.literal.is_some())),
+            _ => None,
+        })
+        .collect();
+    let unknown = ["TOP", "NEXT", "END", "ALL", "MORE"].map(|name| (name, false));
+    assert_eq!(known, unknown);
+    let near = items.iter().find_map(|item| match item {
+        Item::Enum(e) if e.name == "near" => Some(e),
+        _ => None,
+    });
+    let values: Vec<(&str, Option<i64>)> = near
+        .expect("a Rust enum")
+        .members
+        .iter()
+        .map(|m| (m.name.as_str(), m.value.as_ref().and_then(|v| v.as_i64())))
+        .collect();
+    assert_eq!(values, [("LOW", Some(1)), ("HIGH", Some(2))]);
+}
+
 /// Issue #181: a name is the one its own file declares: a `struct entry`, a
 /// typedef struct, or a typedef enum of another `.c` file is another type.
 #[test]

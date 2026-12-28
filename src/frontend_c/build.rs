@@ -1978,7 +1978,10 @@ impl Builder<'_> {
                 None if fits_int(value) => INT,
                 None => ty,
             });
-            next = (value + 1, ty.and_then(|ty| counted_on(value + 1, ty)));
+            next = match value.checked_add(1) {
+                Some(next) => (next, ty.and_then(|ty| counted_on(next, ty))),
+                None => (value, None),
+            };
             if let Some(name) = clang::name(member) {
                 self.enum_values.insert(name.to_string(), (value, ty));
             }
@@ -2021,7 +2024,12 @@ impl Builder<'_> {
                     // A `_Bool`.
                     "true" => 1,
                     "false" => 0,
-                    value => value.parse().ok()?,
+                    // Past the largest `__int128`: not known, and not left
+                    // out (one more than the constant before).
+                    value => match value.parse() {
+                        Ok(value) => value,
+                        Err(_) => return Some((0, None)),
+                    },
                 };
                 let ty = int_type(node).or_else(|| self.enum_type(node));
                 let ty = if fits_int(value) { Some(INT) } else { ty };
