@@ -308,6 +308,8 @@ struct Body<'a> {
     /// One of those stores was too large to read, or is not in the tree
     /// (assembly, a `cleanup` attribute, a call in a type).
     unread: bool,
+    /// The file has a `bool` of its own ([`makes_bool`]).
+    own_bool: bool,
 }
 
 /// The variables that lead to what a store through a pointer changes
@@ -328,7 +330,7 @@ impl<'a> Body<'a> {
         match stored(base) {
             Some(v) => self.named.push(v),
             None => {
-                let way = Way::to(base);
+                let way = Way::to(base, self.own_bool);
                 self.lead(place, way.item);
                 self.ways.push(way);
             }
@@ -338,7 +340,7 @@ impl<'a> Body<'a> {
     /// The body may store to what `e` leads to.
     fn lead(&mut self, e: &'a Value, item: Option<(&'a str, &'a str)>) {
         self.through = true;
-        match names(e, Depth::Beyond(None), false) {
+        match names(e, Depth::Beyond(None), false, self.own_bool) {
             Some((vars, _)) => {
                 let leads = vars.into_iter().filter(|(_, d)| *d != Depth::Value);
                 let vars = leads.map(|(v, _)| v).collect();
@@ -387,6 +389,8 @@ struct Reach<'a> {
     /// Where its pointers lead.
     points: Points<'a>,
     project: Option<&'a Defined>,
+    /// The file has a `bool` of its own ([`makes_bool`]).
+    own_bool: bool,
 }
 
 /// What one turn of a loop may leave for the next to read, but for its
@@ -430,7 +434,7 @@ struct Carried<'a, 's> {
 impl<'a> Carried<'a, '_> {
     /// Reading `e` reads something carried, or `e` is too large to tell.
     fn read_by(&self, e: &'a Value, depth: Depth<'a>) -> bool {
-        let Some((vars, far)) = names(e, depth, true) else {
+        let Some((vars, far)) = names(e, depth, true, self.reach.own_bool) else {
             return true;
         };
         self.all
@@ -462,9 +466,12 @@ impl<'a> Carried<'a, '_> {
             return false;
         }
         let Reach {
-            points, project, ..
+            points,
+            project,
+            own_bool,
+            ..
         } = self.reach;
-        let Some(ways) = places::reads(e, *project) else {
+        let Some(ways) = places::reads(e, *project, *own_bool) else {
             return true;
         };
         ways.iter().any(|way| {
@@ -675,7 +682,7 @@ impl<'a> Bound<'a> {
                 _ => {}
             }
             if !held
-                && let Some((p, at)) = subscript(n)
+                && let Some((p, at)) = subscript(n, reach.own_bool)
                 && at == self.index
                 && !subscript_parts(n).is_some_and(|(p, _)| carried.read_by(p, Depth::Value))
             {
@@ -741,6 +748,9 @@ pub struct Uses<'a> {
     /// The project's functions: a call to any other is a library call.
     /// None: every call is.
     pub project: Option<&'a Defined>,
+    /// The file, or the body itself, has a `bool` of its own
+    /// ([`makes_bool`]).
+    own_bool: bool,
     /// A local bound to an expression: (its id, the expression's variables
     /// (None when the expression was too large to read), the expression
     /// is one variable as it is).
@@ -841,19 +851,43 @@ pub(super) fn type_of(n: &Value) -> &str {
 /// it: `bool` in C23, and where `<stdbool.h>` is read and clang has had a
 /// remark to make on the file, one turned off too. A type the program
 /// names `bool` itself (`typedef enum { false, true } bool;`) is written
-/// with the same word and holds any number; clang gives it the id of its
-/// declaration (`typeAliasDeclId`), as it does another name for either
-/// (`typedef bool flag_t`), and neither is taken for `_Bool`.
-fn value_type(n: &Value) -> &str {
+/// with the same word and holds any number, so where the file has one
+/// (`own_bool`: [`makes_bool`]) no `bool` is taken for `_Bool`. The node
+/// does not say which of the two it is: clang gives the program's own the
+/// id of its declaration (`typeAliasDeclId`) only where its name was
+/// written, not behind a pointer (`*q` for a `boolp q` of `typedef enum {
+/// .. } bool, *boolp;`) nor through `typeof`. Another name for either
+/// (`typedef bool flag_t`) has an id too, and is not taken for `_Bool`.
+fn value_type(n: &Value, own_bool: bool) -> &str {
     let ty = type_of(n);
     let named = n
         .get("type")
         .is_some_and(|t| t.get("typeAliasDeclId").is_some());
     match unqualified(ty).as_str() {
         "_Bool" => "_Bool",
-        "bool" if !named => "_Bool",
+        "bool" if !named && !own_bool => "_Bool",
         _ => ty,
     }
+}
+
+/// A declaration in `n`, or `n` itself, makes `bool` a type of the
+/// program's own (`typedef enum { no, yes, maybe } bool;`), not another
+/// name for C's (`typedef _Bool bool;`).
+pub fn makes_bool(n: &Value) -> bool {
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        let children = clang::children(n);
+        if clang::kind(n) == "TypedefDecl" && clang::name(n) == Some("bool") {
+            let of_c = children.first().is_some_and(|ty| {
+                clang::kind(ty) == "BuiltinType" && matches!(type_of(ty), "_Bool" | "bool")
+            });
+            if !of_c {
+                return true;
+            }
+        }
+        stack.extend(children);
+    }
+    false
 }
 
 pub(super) fn is_pointer(n: &Value) -> bool {
@@ -944,7 +978,7 @@ fn uncast(mut e: &Value) -> &Value {
 
 /// The variables `e` is made of, read as `how`; None past
 /// [`MAX_EXPR_NODES`] nodes.
-fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
+fn roots(e: &Value, how: As, own_bool: bool) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     let mut stack = vec![e];
     let mut nodes = 0usize;
@@ -964,14 +998,14 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
                             "LValueToRValue" | "NoOp" | "ArrayToPointerDecay"
                         ) || (bitcast && cast_kind(n) == "BitCast")
                     }
-                    As::Count => !narrows(n),
+                    As::Count => !narrows(n, own_bool),
                 };
                 if follow {
                     stack.extend(children.first());
                 }
             }
             // An explicit pointer cast may change the item's size.
-            "CStyleCastExpr" if how == As::Count && !narrows(n) => {
+            "CStyleCastExpr" if how == As::Count && !narrows(n, own_bool) => {
                 stack.extend(children.first());
             }
             "DeclRefExpr" => {
@@ -990,7 +1024,11 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
             }
             "BinaryOperator" => match (how, opcode(n)) {
                 (As::Pointer { forward, .. }, "+") => {
-                    if forward && children.iter().any(|c| !is_pointer(c) && !nonnegative(c)) {
+                    if forward
+                        && children
+                            .iter()
+                            .any(|c| !is_pointer(c) && !nonnegative(c, own_bool))
+                    {
                         return None;
                     }
                     stack.extend(children.iter().filter(|c| is_pointer(c)));
@@ -1010,11 +1048,11 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
 /// An integer added to a pointer that cannot be negative: a literal, or a
 /// value of an unsigned type (`size_t`) or a truth value. `p + off` for an
 /// `int off` may point before `p`.
-fn nonnegative(e: &Value) -> bool {
+fn nonnegative(e: &Value, own_bool: bool) -> bool {
     let e = bare(e);
     clang::kind(e) == "IntegerLiteral"
         || type_of(e).starts_with("unsigned ")
-        || value_type(e) == "_Bool"
+        || value_type(e, own_bool) == "_Bool"
 }
 
 /// An unsigned integer type (`size_t` desugars to `unsigned long`).
@@ -1076,7 +1114,7 @@ fn narrow(ty: &str) -> bool {
 /// unsigned index or a [`wide`] one, so that the chain brings back no
 /// `signed char` index, which may come round below zero (one started by a
 /// literal alone counts all the same: a limit the docs name).
-fn sign_of<'a>(e: &'a Value, to: &str) -> Sign<'a> {
+fn sign_of<'a>(e: &'a Value, to: &str, own_bool: bool) -> Sign<'a> {
     let mut e = e;
     let mut chained = false;
     let (mut unsigned_way, mut wide_way, mut kept) = (true, true, true);
@@ -1093,7 +1131,7 @@ fn sign_of<'a>(e: &'a Value, to: &str) -> Sign<'a> {
         }
         chained |= assignment;
         let children = clang::children(e);
-        let ty = unqualified(value_type(e));
+        let ty = unqualified(value_type(e, own_bool));
         unsigned_way &= unsigned(&ty);
         wide_way &= wide(&ty);
         kept &= (wide(&ty) || narrow(&ty))
@@ -1121,7 +1159,7 @@ fn sign_of<'a>(e: &'a Value, to: &str) -> Sign<'a> {
             _ => Sign::Unknown,
         };
     }
-    match value_type(e) {
+    match value_type(e, own_bool) {
         _ if !unsigned_way => Sign::Unknown,
         "_Bool" => Sign::Truth,
         ty if unsigned(ty) => stored(e).map_or(Sign::Unknown, Sign::Variable),
@@ -1216,6 +1254,7 @@ fn names<'a>(
     e: &'a Value,
     depth: Depth<'a>,
     indexes: bool,
+    own_bool: bool,
 ) -> Option<(Vec<(&'a str, Depth<'a>)>, bool)> {
     let mut out = Vec::new();
     let mut follow = false;
@@ -1252,7 +1291,7 @@ fn names<'a>(
             Depth::Address | Depth::Value if address => Depth::Address,
             Depth::Address => Depth::Value,
             Depth::Value if there => {
-                Depth::Beyond(subscript_parts(n).and_then(|(_, index)| exact_var(index)))
+                Depth::Beyond(subscript_parts(n).and_then(|(_, index)| exact_var(index, own_bool)))
             }
             _ => depth,
         };
@@ -1324,9 +1363,12 @@ pub(super) fn stored(lhs: &Value) -> Option<&str> {
 
 /// A cast that keeps no number past what a type narrower than `int` holds:
 /// `(unsigned char)n` for a `size_t n` counts to 255 at most, whatever n
-/// is. One to `int` is taken for the number itself (`(int)n`).
-fn narrows(cast: &Value) -> bool {
-    let width = |e: &Value| match unqualified(value_type(e)).as_str() {
+/// is. One to `int` is taken for the number itself (`(int)n`). A type the
+/// program names `bool` may hold less than an `int` (a packed enum), so
+/// another number cast to it is cut short.
+fn narrows(cast: &Value, own_bool: bool) -> bool {
+    let named_bool = |e: &Value| unqualified(value_type(e, own_bool)) == "bool";
+    let width = |e: &Value| match unqualified(value_type(e, own_bool)).as_str() {
         "_Bool" => 0,
         "char" | "signed char" | "unsigned char" => 1,
         "short" | "unsigned short" => 2,
@@ -1334,17 +1376,17 @@ fn narrows(cast: &Value) -> bool {
     };
     clang::children(cast)
         .first()
-        .is_some_and(|from| width(cast) < width(from))
+        .is_some_and(|from| width(cast) < width(from) || (named_bool(cast) && !named_bool(from)))
 }
 
 /// One variable as it is, through parentheses and casts (`n`,
 /// `(size_t)n`), not `n - 1` nor a cast that cuts it short ([`narrows`]).
-pub(super) fn exact_var(e: &Value) -> Option<&str> {
+pub(super) fn exact_var(e: &Value, own_bool: bool) -> Option<&str> {
     let mut e = e;
     for _ in 0..MAX_EXPR_NODES {
         match clang::kind(e) {
             "ParenExpr" => {}
-            "ImplicitCastExpr" | "CStyleCastExpr" if narrows(e) => return None,
+            "ImplicitCastExpr" | "CStyleCastExpr" if narrows(e, own_bool) => return None,
             "ImplicitCastExpr" | "CStyleCastExpr" => {}
             _ => break,
         }
@@ -1367,7 +1409,7 @@ fn index_of(e: &Value) -> Option<Index<'_>> {
 }
 
 /// A library count: `n` in bytes, or `n * sizeof(T)` (either order).
-fn count_of(size: &Value) -> Option<(Vec<&str>, Unit)> {
+fn count_of(size: &Value, own_bool: bool) -> Option<(Vec<&str>, Unit)> {
     let size = bare(size);
     if clang::kind(size) == "BinaryOperator" && opcode(size) == "*" {
         let children = clang::children(size);
@@ -1387,11 +1429,12 @@ fn count_of(size: &Value) -> Option<(Vec<&str>, Unit)> {
                 .or_else(|| clang::children(of).first().map(type_of))
                 .unwrap_or("");
             let other = children.get(1 - at.min(1))?;
-            return Some((roots(other, As::Count)?, Unit::TimesSizeOf(unqualified(ty))));
+            let count = roots(other, As::Count, own_bool)?;
+            return Some((count, Unit::TimesSizeOf(unqualified(ty))));
         }
         return None;
     }
-    Some((roots(size, As::Count)?, Unit::Bytes))
+    Some((roots(size, As::Count, own_bool)?, Unit::Bytes))
 }
 
 /// The item an item read names, read forward ([`FORWARD`]): the pointer's
@@ -1399,17 +1442,17 @@ fn count_of(size: &Value) -> Option<(Vec<&str>, Unit)> {
 /// `p->x`; `s[i]`, `*(s + i)`), through the item stored on the way
 /// (`(c = *s++)`). A subscript by anything else names no item: `q[-1]`
 /// lies before the pointer and `q[1]` past the item it is at.
-fn item_of(e: &Value) -> Option<(Vec<&str>, Option<Index<'_>>)> {
+fn item_of(e: &Value, own_bool: bool) -> Option<(Vec<&str>, Option<Index<'_>>)> {
     let e = if clang::kind(e) == "BinaryOperator" && opcode(e) == "=" {
         bare(clang::children(e).get(1)?)
     } else {
         e
     };
     if !is_subscript(e) {
-        return Some((roots(deref_base(e)?, FORWARD)?, None));
+        return Some((roots(deref_base(e)?, FORWARD, own_bool)?, None));
     }
     let (pointer, index) = subscript_parts(e)?;
-    let p = roots(pointer, FORWARD)?;
+    let p = roots(pointer, FORWARD, own_bool)?;
     if is_zero(index) {
         return Some((p, None));
     }
@@ -1419,9 +1462,9 @@ fn item_of(e: &Value) -> Option<(Vec<&str>, Option<Index<'_>>)> {
 /// A loop condition that ends at a string's NUL and nowhere else: an item
 /// of one pointer tested alone (`*p`, `s[i]`, `(c = *s++)`) or compared
 /// unequal to zero (`*p != '\0'`). The item ([`item_of`]).
-fn nul_test(cond: &Value) -> Option<(Vec<&str>, Option<Index<'_>>)> {
+fn nul_test(cond: &Value, own_bool: bool) -> Option<(Vec<&str>, Option<Index<'_>>)> {
     let e = bare(cond);
-    if let Some(item) = item_of(e) {
+    if let Some(item) = item_of(e, own_bool) {
         return Some(item);
     }
     let children = clang::children(e);
@@ -1430,9 +1473,9 @@ fn nul_test(cond: &Value) -> Option<(Vec<&str>, Option<Index<'_>>)> {
     }
     let (lhs, rhs) = (children.first()?, children.get(1)?);
     if is_zero(rhs) {
-        item_of(bare(lhs))
+        item_of(bare(lhs), own_bool)
     } else if is_zero(lhs) {
-        item_of(bare(rhs))
+        item_of(bare(rhs), own_bool)
     } else {
         None
     }
@@ -1467,9 +1510,12 @@ pub(super) fn subscript_parts(n: &Value) -> Option<(&Value, &Value)> {
 
 /// An item reached through a subscript by one variable: `p[i]`, `i[p]`,
 /// `*(p + i)`. The pointer's variables and the index.
-fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
+fn subscript(n: &Value, own_bool: bool) -> Option<(Vec<&str>, &str)> {
     let (pointer, index) = subscript_parts(n)?;
-    Some((roots(pointer, FORWARD)?, exact_var(index)?))
+    Some((
+        roots(pointer, FORWARD, own_bool)?,
+        exact_var(index, own_bool)?,
+    ))
 }
 
 /// What a statement (a `for` loop's start, the statement before a loop)
@@ -1483,7 +1529,7 @@ fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
 /// `i = j = 0`). A store under `&&`, `||` or `?:` may not run and one
 /// inside `sizeof` never does (`flag && (i = 0)`): the index keeps what
 /// it had.
-fn start_in<'a>(stmt: &'a Value, var: &str) -> Start<'a> {
+fn start_in<'a>(stmt: &'a Value, var: &str, own_bool: bool) -> Start<'a> {
     let (mut given, mut touched, mut literal) = (false, false, true);
     let mut from = Vec::new();
     // (node, every node from the statement down to it always runs its
@@ -1515,7 +1561,7 @@ fn start_in<'a>(stmt: &'a Value, var: &str) -> Start<'a> {
             _ => None,
         };
         if let Some(value) = value {
-            match value.map_or(Sign::Unknown, |v| sign_of(v, type_of(n))) {
+            match value.map_or(Sign::Unknown, |v| sign_of(v, type_of(n), own_bool)) {
                 Sign::Literal => {}
                 Sign::Truth => literal = false,
                 Sign::Variable(v) => {
@@ -1871,8 +1917,15 @@ fn decrement(e: &Value, do_loop: bool) -> Option<&str> {
 /// an inner loop or `switch`, or a `continue` inside an inner loop, does
 /// not leave this one; a `case` inside a `switch` of the body does not
 /// enter it from outside.
-fn scan_body<'a>(parts: &[&'a Value], project: Option<&'a Defined>) -> Option<Body<'a>> {
-    let mut body = Body::default();
+fn scan_body<'a>(
+    parts: &[&'a Value],
+    project: Option<&'a Defined>,
+    own_bool: bool,
+) -> Option<Body<'a>> {
+    let mut body = Body {
+        own_bool,
+        ..Body::default()
+    };
     // (node, reached every turn, inside an inner loop, inside a switch)
     let mut stack: Vec<(&'a Value, bool, bool, bool)> =
         parts.iter().map(|p| (*p, true, false, false)).collect();
@@ -1946,10 +1999,13 @@ fn scan_body<'a>(parts: &[&'a Value], project: Option<&'a Defined>) -> Option<Bo
 }
 
 impl<'a> Uses<'a> {
-    /// The uses of one body of a project defining `project`.
-    pub fn new(project: &'a Defined) -> Self {
+    /// The uses of one body of a project defining `project`, `own_bool`
+    /// when its file or the body makes a `bool` of its own
+    /// ([`makes_bool`]).
+    pub fn new(project: &'a Defined, own_bool: bool) -> Self {
         Self {
             project: Some(project),
+            own_bool,
             ..Self::default()
         }
     }
@@ -2008,7 +2064,9 @@ impl<'a> Uses<'a> {
                     self.mutated.push(v);
                     let back = match opcode(n) {
                         "-=" => true,
-                        "+=" => !children.get(1).is_some_and(nonnegative),
+                        "+=" => !children
+                            .get(1)
+                            .is_some_and(|by| nonnegative(by, self.own_bool)),
                         _ => false,
                     };
                     if back && children.first().is_some_and(is_pointer) {
@@ -2023,7 +2081,10 @@ impl<'a> Uses<'a> {
                     // made large: `raised`).
                     let to = children.first().map_or("", |lhs| type_of(bare(lhs)));
                     let up = opcode(n) == "+="
-                        && match children.get(1).map_or(Sign::Unknown, |v| sign_of(v, to)) {
+                        && match children
+                            .get(1)
+                            .map_or(Sign::Unknown, |v| sign_of(v, to, self.own_bool))
+                        {
                             Sign::Literal => unsigned(to) || wide(to),
                             Sign::Truth => unsigned(to),
                             Sign::Variable(added) => {
@@ -2102,16 +2163,18 @@ impl<'a> Uses<'a> {
         } else {
             As::Count
         };
-        let from = roots(e, how);
-        if pointer && from.is_some() && roots(e, FORWARD).is_none() {
+        let from = roots(e, how, self.own_bool);
+        if pointer && from.is_some() && roots(e, FORWARD, self.own_bool).is_none() {
             self.backs.push(id);
         }
         if pointer {
             self.binds.push((id, places::aims(e, self.project)));
         } else {
-            self.starts.push((id, sign_of(e, type_of(to))));
+            self.starts
+                .push((id, sign_of(e, type_of(to), self.own_bool)));
         }
-        self.aliases.push((id, from, exact_var(e).is_some()));
+        let exact = exact_var(e, self.own_bool).is_some();
+        self.aliases.push((id, from, exact));
     }
 
     fn binary(&mut self, n: &'a Value, children: &'a [Value], idle: bool) {
@@ -2131,14 +2194,20 @@ impl<'a> Uses<'a> {
                 } else {
                     (rhs, lhs)
                 };
-                if let (Some(p), Some(k)) = (roots(p, FORWARD), exact_var(k)) {
+                if let (Some(p), Some(k)) = (
+                    roots(p, FORWARD, self.own_bool),
+                    exact_var(k, self.own_bool),
+                ) {
                     self.ends.push((p, k));
                 }
             }
             "<" | "<=" | ">" | ">=" | "==" | "!=" => {
                 if !is_pointer(lhs)
                     && !is_pointer(rhs)
-                    && let (Some(a), Some(b)) = (roots(lhs, As::Count), roots(rhs, As::Count))
+                    && let (Some(a), Some(b)) = (
+                        roots(lhs, As::Count, self.own_bool),
+                        roots(rhs, As::Count, self.own_bool),
+                    )
                 {
                     self.comparisons.push((a, b));
                 }
@@ -2180,7 +2249,7 @@ impl<'a> Uses<'a> {
         };
         if let [start, _, test, _, inside] = children
             && let Some((given, _)) = given_by(start).filter(|(given, _)| !given.is_empty())
-            && let Some(body) = scan_body(&[test, inside], self.project)
+            && let Some(body) = scan_body(&[test, inside], self.project, self.own_bool)
             && !body.leaves
             && !body.unread
             && !body.changes.iter().any(|(v, _, _)| given.contains(v))
@@ -2191,7 +2260,7 @@ impl<'a> Uses<'a> {
         let Some(cond) = cond.filter(|c| !clang::kind(c).is_empty()) else {
             return;
         };
-        let Some(body) = scan_body(&parts, self.project) else {
+        let Some(body) = scan_body(&parts, self.project, self.own_bool) else {
             return;
         };
         if body.leaves || body.enters {
@@ -2206,12 +2275,12 @@ impl<'a> Uses<'a> {
             }
             return;
         }
-        if let Some((p, index)) = nul_test(cond) {
+        if let Some((p, index)) = nul_test(cond, self.own_bool) {
             // The item moves forward one at a time: what walks to it (the
             // pointer, or the index) changes by one `++` every turn (or, a
             // `continue` before it, stays), in the condition (`*s++`) or
             // the body, and no other way.
-            let Some(tested) = scan_body(&[cond], self.project) else {
+            let Some(tested) = scan_body(&[cond], self.project, self.own_bool) else {
                 return;
             };
             let walks: Vec<_> = tested
@@ -2227,7 +2296,7 @@ impl<'a> Uses<'a> {
                 // it starts at, is judged from the whole body.
                 let walk = index.and_then(|i| {
                     let own = match children.first() {
-                        Some(init) if kind == "ForStmt" => start_in(init, i.var),
+                        Some(init) if kind == "ForStmt" => start_in(init, i.var, self.own_bool),
                         _ => Start::Untouched,
                     };
                     match own {
@@ -2263,12 +2332,15 @@ impl<'a> Uses<'a> {
         // body skips.
         let step = match children.get(3) {
             Some(step) if kind == "ForStmt" => {
-                scan_body(&[step], self.project).filter(|s| !s.skips)
+                scan_body(&[step], self.project, self.own_bool).filter(|s| !s.skips)
             }
             _ => None,
         };
         for (index, bound) in pairs {
-            let (Some(i), Some(limit)) = (exact_var(index), exact_var(bound)) else {
+            let (Some(i), Some(limit)) = (
+                exact_var(index, self.own_bool),
+                exact_var(bound, self.own_bool),
+            ) else {
                 continue;
             };
             let in_step = step
@@ -2319,7 +2391,7 @@ impl<'a> Uses<'a> {
             };
             for (i, a) in args.iter().enumerate() {
                 if is_pointer(a) && !write_only.contains(&i) {
-                    self.reads.push(roots(a, read));
+                    self.reads.push(roots(a, read, self.own_bool));
                 }
             }
             if let Some((_, at)) = READ_ONLY_ARGS.iter().find(|(f, _)| *f == name) {
@@ -2336,16 +2408,16 @@ impl<'a> Uses<'a> {
         };
         if let Some((_, at)) = STRING_ARGS.iter().find(|(f, _)| *f == name) {
             for &i in *at {
-                if let Some(p) = args.get(i).and_then(|a| roots(a, library)) {
+                if let Some(p) = args.get(i).and_then(|a| roots(a, library, self.own_bool)) {
                     self.strings.push((p, None, None));
                 }
             }
             return;
         }
         if let Some((_, pointers, size)) = SIZED_ARGS.iter().find(|(f, _, _)| *f == name) {
-            if let Some((count, unit)) = args.get(*size).and_then(count_of) {
+            if let Some((count, unit)) = args.get(*size).and_then(|n| count_of(n, self.own_bool)) {
                 for &i in *pointers {
-                    if let Some(p) = args.get(i).and_then(|a| roots(a, library)) {
+                    if let Some(p) = args.get(i).and_then(|a| roots(a, library, self.own_bool)) {
                         self.counts.push((p, count.clone(), unit.clone()));
                     }
                 }
@@ -2355,7 +2427,10 @@ impl<'a> Uses<'a> {
         for (k, pair) in args.windows(2).enumerate() {
             if is_pointer(&pair[0])
                 && !is_pointer(&pair[1])
-                && let (Some(p), Some(c)) = (roots(&pair[0], FORWARD), roots(&pair[1], As::Count))
+                && let (Some(p), Some(c)) = (
+                    roots(&pair[0], FORWARD, self.own_bool),
+                    roots(&pair[1], As::Count, self.own_bool),
+                )
             {
                 self.pairs.push((name, k, p, c));
             }
@@ -2463,6 +2538,7 @@ impl<'a> Uses<'a> {
             own,
             hidden: self.hidden,
             project: self.project,
+            own_bool: self.own_bool,
         };
         let mut out = vec![ParamUse::default(); params.len()];
         for (p, walk, alone) in &self.strings {
@@ -2692,7 +2768,7 @@ impl<'a> Uses<'a> {
                 && before
                     .get(&std::ptr::from_ref::<Value>(at))
                     .and_then(|earlier| earlier.iter().rev().find(|s| !only_declares(s, index.var)))
-                    .is_some_and(|s| start_in(s, index.var) == Start::Literal)
+                    .is_some_and(|s| start_in(s, index.var, self.own_bool) == Start::Literal)
         }
     }
 
@@ -2762,6 +2838,8 @@ impl<'a> Uses<'a> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -2827,5 +2905,54 @@ mod tests {
         );
         assert_eq!(ty("int[f(n)]", None), Code::Calls);
         assert_eq!(ty("int[12]", None), Code::Reads);
+    }
+
+    /// A `typedef` of `bool` as clang writes it, of the type `of`.
+    fn named_bool(of: &Value) -> Value {
+        json!({"kind": "TypedefDecl", "name": "bool", "inner": [of]})
+    }
+
+    #[test]
+    fn only_a_type_of_the_programs_own_makes_a_bool() {
+        let builtin = |name: &str| json!({"kind": "BuiltinType", "type": {"qualType": name}});
+        let own = json!({"kind": "EnumType", "type": {"qualType": "bool"}});
+        assert!(makes_bool(&named_bool(&own)));
+        assert!(makes_bool(&named_bool(&builtin("int"))));
+        // `typedef _Bool bool;`, written either way.
+        assert!(!makes_bool(&named_bool(&builtin("_Bool"))));
+        assert!(!makes_bool(&named_bool(&builtin("bool"))));
+        let flag = json!({"kind": "TypedefDecl", "name": "flag", "inner": [own.clone()]});
+        assert!(!makes_bool(&flag));
+        // In a function's body.
+        let declared = json!({"kind": "DeclStmt", "inner": [named_bool(&own)]});
+        let body = json!({"kind": "CompoundStmt", "inner": [declared]});
+        assert!(makes_bool(
+            &json!({"kind": "FunctionDecl", "inner": [body]})
+        ));
+    }
+
+    #[test]
+    fn a_bool_is_cs_own_only_in_a_file_without_another() {
+        let read = json!({"type": {"qualType": "enum bool", "desugaredQualType": "bool"}});
+        assert_eq!(value_type(&read, false), "_Bool");
+        assert_eq!(value_type(&read, true), "bool");
+        let named = json!({"type": {"qualType": "bool", "typeAliasDeclId": "0x1"}});
+        assert_eq!(value_type(&named, false), "bool");
+        // C's own keeps its name whatever the file calls `bool`.
+        let of_c = json!({"type": {"qualType": "const _Bool"}});
+        assert_eq!(value_type(&of_c, true), "_Bool");
+    }
+
+    #[test]
+    fn a_cast_to_a_bool_of_the_programs_own_cuts_other_numbers() {
+        let cast = |to: &str, from: &str| {
+            let from = json!({"type": {"qualType": from}});
+            json!({"kind": "CStyleCastExpr", "type": {"qualType": to}, "inner": [from]})
+        };
+        assert!(narrows(&cast("bool", "int"), true));
+        assert!(!narrows(&cast("bool", "bool"), true));
+        assert!(!narrows(&cast("int", "bool"), true));
+        assert!(narrows(&cast("unsigned char", "bool"), true));
+        assert!(!narrows(&cast("unsigned char", "bool"), false));
     }
 }

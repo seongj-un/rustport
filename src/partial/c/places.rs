@@ -200,9 +200,11 @@ pub(super) struct Way<'a> {
 }
 
 impl<'a> Way<'a> {
-    /// The place `e` that follows a pointer ([`follows`]).
-    pub fn to(e: &'a Value) -> Self {
-        let item = subscript_parts(e).and_then(|(p, index)| stored(p).zip(exact_var(index)));
+    /// The place `e` that follows a pointer ([`follows`]). `own_bool`: the
+    /// file has a `bool` of its own ([`super::uses::makes_bool`]).
+    pub fn to(e: &'a Value, own_bool: bool) -> Self {
+        let item =
+            subscript_parts(e).and_then(|(p, index)| stored(p).zip(exact_var(index, own_bool)));
         Self {
             pointer: deref_base(e),
             within: false,
@@ -246,7 +248,11 @@ impl<'a> Way<'a> {
 }
 
 /// The ways `e` reads by; None past [`MAX_EXPR_NODES`] nodes.
-pub(super) fn reads<'a>(e: &'a Value, project: Option<&'a Defined>) -> Option<Vec<Way<'a>>> {
+pub(super) fn reads<'a>(
+    e: &'a Value,
+    project: Option<&'a Defined>,
+    own_bool: bool,
+) -> Option<Vec<Way<'a>>> {
     let mut out = Vec::new();
     let mut stack = vec![e];
     let mut nodes = 0usize;
@@ -256,7 +262,7 @@ pub(super) fn reads<'a>(e: &'a Value, project: Option<&'a Defined>) -> Option<Ve
             return None;
         }
         if follows(n) {
-            out.push(Way::to(n));
+            out.push(Way::to(n, own_bool));
         } else if matches!(clang::kind(n), "CallExpr" | "AtomicExpr") {
             out.extend(Way::by_call(n, false, project));
         }
