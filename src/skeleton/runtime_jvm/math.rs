@@ -1,4 +1,11 @@
-//! `java.lang.Math`, the part whose results are fixed.
+//! `java.lang.Math`, the part whose results are fixed: whole numbers, and of
+//! `double` what is exact or correctly rounded.
+//!
+//! `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`,
+//! `tanh`, `exp`, `expm1`, `log`, `log10`, `log1p`, `cbrt` and `hypot` are
+//! not here: the JDK may be off by one or two units in the last place, by
+//! its own code for each processor, and Rust's functions are off elsewhere.
+//! [`pow`] is here for the arguments whose result is known.
 
 use super::Throwable;
 
@@ -163,6 +170,175 @@ pub fn ceil_div<T: Int>(a: T, b: T) -> Result<T, Throwable> {
     let (q, r) = (super::div(a, b)?, super::rem(a, b)?);
     let up = r != T::ZERO && (r < T::ZERO) == (b < T::ZERO);
     Ok(T::narrow(q.wide() + i128::from(up)).unwrap_or(q))
+}
+
+macro_rules! float {
+    ($t:ty) => {
+        impl Num for $t {
+            fn abs_value(self) -> $t {
+                self.abs()
+            }
+            fn larger(self, other: $t) -> $t {
+                if self.is_nan() || self > other || self == other && other.is_sign_negative() {
+                    self
+                } else {
+                    other
+                }
+            }
+            fn smaller(self, other: $t) -> $t {
+                if self.is_nan() || self < other || self == other && self.is_sign_negative() {
+                    self
+                } else {
+                    other
+                }
+            }
+        }
+
+        impl Real for $t {
+            fn sign(self) -> $t {
+                if self.is_nan() || self == 0.0 {
+                    self
+                } else {
+                    self.signum()
+                }
+            }
+        }
+    };
+}
+
+/// `float` or `double`.
+pub trait Real: Num {
+    fn sign(self) -> Self;
+}
+
+float!(f32);
+float!(f64);
+
+/// `Math.PI`.
+pub const PI: f64 = std::f64::consts::PI;
+/// `Math.E`.
+pub const E: f64 = std::f64::consts::E;
+
+/// `Math.round(x)` of a `double`: a half goes up (`-2.5` gives -2), 0 for
+/// `NaN`, the nearest end of `long` when out of range.
+pub fn round(x: f64) -> i64 {
+    let down = x.floor();
+    if x - down >= 0.5 {
+        (down + 1.0) as i64
+    } else {
+        down as i64
+    }
+}
+
+/// `Math.round(x)` of a `float`, which gives an `int`.
+pub fn round_float(x: f32) -> i32 {
+    round(x.into()).clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
+/// `Math.rint(x)`: a half goes to the even neighbour.
+pub fn rint(x: f64) -> f64 {
+    x.round_ties_even()
+}
+
+/// `Math.floor(x)`.
+pub fn floor(x: f64) -> f64 {
+    x.floor()
+}
+
+/// `Math.ceil(x)`.
+pub fn ceil(x: f64) -> f64 {
+    x.ceil()
+}
+
+/// `Math.sqrt(x)`.
+pub fn sqrt(x: f64) -> f64 {
+    x.sqrt()
+}
+
+/// `Math.signum(x)`: 1.0, -1.0, or `x` for the zeros and `NaN`.
+pub fn signum<T: Real>(x: T) -> T {
+    x.sign()
+}
+
+/// `Math.toRadians(x)`.
+pub fn to_radians(x: f64) -> f64 {
+    x * 0.017453292519943295
+}
+
+/// `Math.toDegrees(x)`.
+pub fn to_degrees(x: f64) -> f64 {
+    x * 57.29577951308232
+}
+
+/// `Math.pow(a, b)` where the result is known: 0, infinities and `NaN`, `b`
+/// 0, 1 or 2 (`a * a`), and two whole numbers whose power is a `double`
+/// exactly (`pow(2, 10)`, `pow(10, 22)`, `pow(2, -3)`). Any other one, as
+/// `pow(1.05, 10)` or `pow(10, 23)`, stops the program with a message: the
+/// JDK's last digit is not known here.
+pub fn pow(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        return 1.0;
+    }
+    if b == 1.0 {
+        return a;
+    }
+    if b == 2.0 {
+        return a * a;
+    }
+    if a.is_nan() || b.is_nan() || b.is_infinite() && a.abs() == 1.0 {
+        return f64::NAN;
+    }
+    let whole = |x: f64| x == x.trunc();
+    if a == 0.0 || a.is_infinite() || b.is_infinite() || a < 0.0 && !whole(b) {
+        // The standard fixes these for every `pow`.
+        return a.powf(b);
+    }
+    if whole(a) && whole(b) {
+        if let Some(value) = exact_power(a, b) {
+            return value;
+        }
+    }
+    super::unsupported(&format!(
+        "Math.pow({}, {})",
+        super::double::text(a),
+        super::double::text(b)
+    ))
+}
+
+/// `a` to `b`, both whole and `a` not 0, when a double holds it exactly.
+fn exact_power(a: f64, b: f64) -> Option<f64> {
+    // |a| as an odd number times a power of two.
+    let mut odd = a.abs();
+    let mut twos = 0.0;
+    while odd % 2.0 == 0.0 {
+        odd /= 2.0;
+        twos += 1.0;
+    }
+    let mut value = 1.0;
+    if odd > 1.0 {
+        if b < 0.0 || b > 34.0 {
+            return None;
+        }
+        for _ in 0..b as i32 {
+            value *= odd;
+            // Past 2^53 an odd number is no double.
+            if value > 9_007_199_254_740_992.0 {
+                return None;
+            }
+        }
+    }
+    let power = twos * b;
+    if !(-1074.0..=1023.0).contains(&(power + value.log2().floor())) {
+        return None;
+    }
+    // In two steps, so that neither factor leaves the range.
+    let half = (power / 2.0).trunc();
+    let value = value * 2f64.powi(half as i32) * 2f64.powi((power - half) as i32);
+    Some(if a < 0.0 && b % 2.0 != 0.0 {
+        -value
+    } else {
+        value
+    })
 }
 
 /// `Math.abs(a)`: `MIN_VALUE` of `int` and `long` stays negative.

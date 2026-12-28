@@ -28,6 +28,9 @@
 
 pub mod byte;
 pub mod character;
+mod decimal;
+pub mod double;
+pub mod float;
 pub mod integer;
 pub mod long;
 pub mod math;

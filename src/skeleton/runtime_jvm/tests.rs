@@ -422,3 +422,208 @@ fn characters_match_the_jdk() {
     }
     assert_eq!(d.0, CHARACTER_SWEEP);
 }
+
+// ---------------------------------------------------- double and float
+
+const TENS: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// A random double of a shape, the same as in `JvmExpected.java`.
+fn some_double(r: &mut Rng, shape: usize) -> f64 {
+    let n = r.next();
+    match shape {
+        0 => f64::from_bits(n),
+        1 => (n >> (11 + r.below(50))) as f64 / TENS[r.below(23) as usize],
+        2 => (n as i64 >> r.below(64)) as f64,
+        3 => f64::from_bits(n >> (12 + r.below(52))),
+        4 => f64::from_bits(((r.below(2046) + 1) << 52) + r.below(5) - 2),
+        _ => (n >> (11 + r.below(20))) as f64 / (1u64 << r.below(63)) as f64,
+    }
+}
+
+fn some_float(r: &mut Rng, shape: usize) -> f32 {
+    let n = r.next();
+    match shape {
+        0 => f32::from_bits(n as u32),
+        1 => (n >> (40 + r.below(20))) as f32 / TENS[r.below(11) as usize] as f32,
+        2 => (n as i64 >> r.below(64)) as f32,
+        3 => f32::from_bits(n as u32 >> (9 + r.below(23))),
+        4 => f32::from_bits(((r.below(254) as u32 + 1) << 23) + r.below(5) as u32 - 2),
+        _ => (n >> (40 + r.below(20))) as f32 / (1u64 << r.below(63)) as f32,
+    }
+}
+
+fn some_number(r: &mut Rng) -> String {
+    let mut b = String::from(if r.below(4) == 0 { "-" } else { "" });
+    let (digits, point) = (1 + r.below(25), r.below(26));
+    for i in 0..digits {
+        if i == point {
+            b.push('.');
+        }
+        b.push(char::from(b'0' + r.below(10) as u8));
+    }
+    if r.below(2) == 0 {
+        b.push(if r.below(2) == 0 { 'e' } else { 'E' });
+        b.push_str(&(r.below(700) as i64 - 350).to_string());
+    }
+    b
+}
+
+fn double_roundings(x: f64) -> String {
+    use jvm::{double, math};
+    let d = |x: f64| double::to_string(x).to_string();
+    [
+        math::round(x).to_string(),
+        d(math::rint(x)),
+        d(math::floor(x)),
+        d(math::ceil(x)),
+        d(math::abs(x)),
+        d(math::signum(x)),
+        d(math::sqrt(x)),
+        jvm::float::to_string(x as f32).to_string(),
+        d(math::to_radians(x)),
+        d(math::to_degrees(x)),
+        format!("{:x}", double::double_to_long_bits(x)),
+        double::is_nan(x).to_string(),
+        double::is_infinite(x).to_string(),
+        double::is_finite(x).to_string(),
+    ]
+    .join(" ")
+}
+
+fn float_roundings(x: f32) -> String {
+    use jvm::{float, math};
+    [
+        math::round_float(x).to_string(),
+        float::to_string(math::abs(x)).to_string(),
+        float::to_string(math::signum(x)).to_string(),
+        jvm::double::to_string(x.into()).to_string(),
+        format!("{:x}", float::float_to_int_bits(x)),
+        float::is_nan(x).to_string(),
+        float::is_infinite(x).to_string(),
+        float::is_finite(x).to_string(),
+    ]
+    .join(" ")
+}
+
+fn double_pair(a: f64, b: f64) -> String {
+    use jvm::{double, math};
+    let d = |x: f64| double::to_string(x).to_string();
+    [
+        d(a % b),
+        d(a / b),
+        d(math::max(a, b)),
+        d(math::min(a, b)),
+        double::compare(a, b).to_string(),
+        double::equals(a, b).to_string(),
+    ]
+    .join(" ")
+}
+
+fn float_pair(a: f32, b: f32) -> String {
+    use jvm::{float, math};
+    let f = |x: f32| float::to_string(x).to_string();
+    [
+        f(a % b),
+        f(a / b),
+        f(math::max(a, b)),
+        f(math::min(a, b)),
+        float::compare(a, b).to_string(),
+        float::equals(a, b).to_string(),
+    ]
+    .join(" ")
+}
+
+#[test]
+fn doubles_match_the_jdk() {
+    use jvm::{double, float};
+    let mut fails = Fails::default();
+    let (d, f) = (f64::from_bits, f32::from_bits);
+    for (op, args, want) in DOUBLES {
+        let got = match (*op, *args) {
+            ("Double.toString", [D(x)]) => ok(double::to_string(d(*x))),
+            ("Float.toString", [F(x)]) => ok(float::to_string(f(*x))),
+            ("double", [D(x)]) => ok(double_roundings(d(*x))),
+            ("float", [F(x)]) => ok(float_roundings(f(*x))),
+            ("double", [D(a), D(b)]) => ok(double_pair(d(*a), d(*b))),
+            ("float", [F(a), F(b)]) => ok(float_pair(f(*a), f(*b))),
+            ("Double.parseDouble", [S(s)]) => {
+                res(double::parse_double(js(s)).map(|x| format!("{:x}", x.to_bits())))
+            }
+            ("Float.parseFloat", [S(s)]) => {
+                res(float::parse_float(js(s)).map(|x| format!("{:x}", x.to_bits())))
+            }
+            other => panic!("{other:?}"),
+        };
+        fails.check((op, args), &got, want);
+    }
+    for (op, args, want) in POWERS {
+        let [D(a), D(b)] = *args else {
+            panic!("{args:?}")
+        };
+        let got = ok(double::to_string(jvm::math::pow(d(*a), d(*b))));
+        fails.check((op, d(*a), d(*b)), &got, want);
+    }
+    fails.report();
+}
+
+/// Random numbers of every shape, as digests.
+#[test]
+fn random_doubles_match_the_jdk() {
+    let (seed, count, shapes) = DOUBLE_SWEEP;
+    let mut r = Rng(seed);
+    // The table's own random rows came first.
+    for shape in 0..shapes.len() {
+        for _ in 0..50 {
+            some_double(&mut r, shape);
+            some_float(&mut r, shape);
+        }
+    }
+    for i in 0..40 {
+        some_double(&mut r, if i % 2 == 0 { 1 } else { 5 });
+    }
+    let mut fails = Fails::default();
+    for (shape, want) in shapes {
+        let mut d = [(); 4].map(|()| Digest::new());
+        for _ in 0..count {
+            let x = some_double(&mut r, *shape);
+            let other = r.below(6) as usize;
+            let y = some_double(&mut r, other);
+            let u = some_float(&mut r, *shape);
+            let other = r.below(6) as usize;
+            let v = some_float(&mut r, other);
+            d[0].add(&jvm::double::to_string(x).to_string());
+            d[1].add(&jvm::float::to_string(u).to_string());
+            d[2].add(&double_roundings(x));
+            d[2].add(&float_roundings(u));
+            d[3].add(&double_pair(x, y));
+            d[3].add(&float_pair(u, v));
+        }
+        let got = d.map(|d| d.0);
+        fails.check(
+            ("shape", shape),
+            &format!("{got:x?}"),
+            &format!("{want:x?}"),
+        );
+    }
+    let (count, want) = PARSE_SWEEP;
+    let mut d = Digest::new();
+    for _ in 0..count {
+        let s = some_number(&mut r);
+        let x = jvm::double::parse_double(&*s).unwrap().to_bits();
+        let y = jvm::float::parse_float(&*s).unwrap().to_bits();
+        d.add(&format!("{s} {x:x} {y:x}"));
+    }
+    fails.check("parse", &format!("{:x}", d.0), &format!("{want:x}"));
+    let (count, want) = SQUARE_SWEEP;
+    let (mut r, mut d) = (Rng(seed), Digest::new());
+    for _ in 0..count {
+        let shape = r.below(6) as usize;
+        let square = jvm::math::pow(some_double(&mut r, shape), 2.0);
+        d.add(&format!("{:x}", jvm::double::double_to_long_bits(square)));
+    }
+    fails.check("squares", &format!("{:x}", d.0), &format!("{want:x}"));
+    fails.report();
+}

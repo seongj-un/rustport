@@ -43,6 +43,30 @@ impl JString {
         }
     }
 
+    /// `s.length()`: UTF-16 units, so 2 for an emoji.
+    pub fn length(&self) -> i32 {
+        self.units() as i32
+    }
+
+    fn units(&self) -> usize {
+        match &self.0 {
+            Repr::Ascii(s) => s.len(),
+            Repr::Wide(units) => units.len(),
+        }
+    }
+
+    /// `s.trim()`: without the characters up to U+0020 at both ends.
+    pub fn trim(&self) -> JString {
+        let units = self.to_char_array();
+        let start = units.iter().take_while(|u| **u <= 0x20).count();
+        let end = units[start..]
+            .iter()
+            .rev()
+            .take_while(|u| **u <= 0x20)
+            .count();
+        JString::from_units(&units[start..units.len() - end])
+    }
+
     /// `s.toCharArray()`.
     pub fn to_char_array(&self) -> Vec<u16> {
         match &self.0 {
