@@ -4547,7 +4547,10 @@ fn an_imported_value_takes_another_name_where_its_own_is_taken() {
                 ]),
                 module("d.ts", vec![
                     import("a.ts", vec![name("Color", "Color"), name("Seen", "Paint")]),
-                ], vec![]),
+                ], vec![
+                    // Nothing changes it: it has no `SEEN_STATE` (issue #223).
+                    ir_const("SEEN", 1, number(), r#"{"literal": 1}"#),
+                ]),
             ],
         })
         .to_string(),

@@ -1620,8 +1620,8 @@ impl Gen<'_> {
             {
                 taken.insert(name.clone(), String::new());
             }
-            if let Item::Const(c) = item {
-                taken.insert(self.state(&module.file, &c.name), String::new());
+            if let Some(state) = self.states.get(&key) {
+                taken.insert(state.clone(), String::new());
             }
         }
         for import in &module.imports {
