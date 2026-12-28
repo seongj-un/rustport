@@ -324,6 +324,23 @@ pub(super) fn rust_type(java: &str, args: &[String]) -> Result<String, String> {
     Ok(rust)
 }
 
+/// The JDK type with type parameters that `name` is in a source: `ArrayList`,
+/// `Map.Entry`, `java.util.List`.
+pub(super) fn with_parameters(name: &str) -> Option<&'static str> {
+    let is = |java: &str| {
+        let rest = java.strip_suffix(name);
+        rest.is_some_and(|r| r.is_empty() || r.ends_with('.'))
+    };
+    let mut rows = table().iter();
+    let row = rows.find(|(java, row)| row.rust.is_some_and(|r| r.contains('$')) && is(java));
+    row.map(|(java, _)| *java)
+}
+
+/// Whether a lambda can be an object of the JDK type.
+pub(super) fn is_function(java: &str) -> bool {
+    java == "java.util.Comparator" || function_arity(java).is_some()
+}
+
 /// How many arguments the function type of a JDK interface takes:
 /// `Func2<..>` two. `None` for every other type.
 pub(super) fn function_arity(java: &str) -> Option<usize> {

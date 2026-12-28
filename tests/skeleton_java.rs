@@ -2960,6 +2960,232 @@ public class Main {
     );
 }
 
+/// The collections of the runtime under the classes of a program: a
+/// `Comparator` and an `Iterable` of its own, functions in a `Deque`, and
+/// the methods of the JDK with more than one name in Rust.
+#[test]
+fn a_program_with_collections_runs() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+import java.util.function.*;
+public class Main {
+    record Item(String name, int price, List<String> tags) {
+        Item { tags = List.copyOf(tags); }
+        boolean has(String tag) { return tags.contains(tag); }
+    }
+    static class ByPrice implements Comparator<Item> {
+        int asked;
+        @Override public int compare(Item a, Item b) { asked++; return Integer.compare(a.price(), b.price()); }
+    }
+    static class Shop implements Iterable<Item> {
+        private final Map<String, List<Item>> byTag = new TreeMap<>();
+        private final List<Item> all = new ArrayList<>();
+        private static int shops;
+        final int id = ++shops;
+        Shop add(Item item) {
+            all.add(item);
+            for (String tag : item.tags()) byTag.computeIfAbsent(tag, k -> new ArrayList<>()).add(item);
+            return this;
+        }
+        @Override public Iterator<Item> iterator() { return all.iterator(); }
+        Optional<Item> cheapest(Predicate<Item> wanted) {
+            Item best = null;
+            for (Item i : this) if (wanted.test(i) && (best == null || i.price() < best.price())) best = i;
+            return Optional.ofNullable(best);
+        }
+        Map<String, Integer> totals() {
+            Map<String, Integer> totals = new LinkedHashMap<>();
+            byTag.forEach((tag, items) -> { for (Item i : items) totals.merge(tag, i.price(), Integer::sum); });
+            return totals;
+        }
+        List<Item> sorted(Comparator<? super Item> by) {
+            List<Item> copy = new ArrayList<>(all);
+            copy.sort(by);
+            return copy;
+        }
+    }
+    static class Undo {
+        private final Deque<Runnable> steps = new ArrayDeque<>();
+        void push(Runnable r) { steps.push(r); }
+        boolean pop() {
+            if (steps.isEmpty()) return false;
+            steps.pop().run();
+            return true;
+        }
+    }
+    static <K, V extends Comparable<V>> K top(Map<K, V> map) {
+        K best = null;
+        V most = null;
+        for (Map.Entry<K, V> e : map.entrySet())
+            if (most == null || e.getValue().compareTo(most) > 0) { best = e.getKey(); most = e.getValue(); }
+        return best;
+    }
+    static String names(Collection<Item> items) {
+        StringBuilder out = new StringBuilder("[");
+        for (Item i : items) out.append(out.length() > 1 ? "," : "").append(i.name());
+        return out.append("]").toString();
+    }
+    public static void main(String[] args) {
+        Shop shop = new Shop();
+        shop.add(new Item("pen", 3, List.of("desk", "small"))).add(new Item("lamp", 20, List.of("desk")))
+            .add(new Item("pin", 1, List.of("small"))).add(new Item("cup", 3, new ArrayList<>()));
+        ByPrice by = new ByPrice();
+        System.out.println(names(shop.sorted(by)) + (by.asked > 2) + names(shop.sorted(by.reversed())));
+        System.out.println(names(shop.sorted(Comparator.comparing(Item::name))) + names(shop.sorted(by.thenComparing((a, b) -> b.name().compareTo(a.name())))));
+        System.out.println(shop.totals() + " " + top(shop.totals()) + " " + top(new HashMap<String, Integer>()));
+        System.out.println(shop.cheapest(i -> i.has("desk")).map(Item::name).orElse("none") + shop.cheapest(i -> i.price() > 99).isPresent() + shop.id);
+        Undo undo = new Undo();
+        List<Integer> log = new ArrayList<>(List.of(1, 2, 3));
+        undo.push(() -> log.add(0, 9));
+        undo.push(log::clear);
+        System.out.println(log + " " + undo.pop() + log + undo.pop() + log + undo.pop());
+        List<Integer> nums = new ArrayList<>(List.of(3, 1, 2));
+        nums.remove(0);
+        nums.remove(Integer.valueOf(2));
+        System.out.println(nums + " " + shop.cheapest(i -> false).orElse(null) + " " + new Random(42L).nextInt(100));
+        Set<Item> seen = new HashSet<>();
+        System.out.println(seen.add(new Item("a", 1, List.of("x"))) + "" + seen.add(new Item("a", 1, List.of("x"))) + seen.size() + new Item("a", 1, List.of("x")));
+    }
+}
+"#,
+    );
+    assert_eq!(
+        made.slot("Main::main").hints[1..],
+        [
+            "`remove` of a list with an `int` takes a place: `remove_at(i)`. With an object, an `Integer` too, it is `remove(&x)`.",
+            "`orElse(null)` is `into_option()`.",
+        ]
+    );
+    assert_eq!(made.slot("Shop::totals").hints, [] as [&str; 0]);
+    let printed = made.runs(&[
+        (
+            "Main::top",
+            r#"let (mut best, mut most): (Option<K>, Option<V>) = (None, None);
+for e in &map.entry_set() {
+    let value = e.get_value();
+    if most.as_ref().is_none_or(|most| value.compare_to(most).unwrap() > 0) {
+        best = Some(e.get_key());
+        most = Some(value);
+    }
+}
+best"#,
+        ),
+        (
+            "Main::names",
+            r#"let out = jvm::StringBuilder::from_text("[");
+for i in items { out.append(if out.length() > 1 { "," } else { "" }).append(&i.name()); }
+out.append("]").to_jstring()"#,
+        ),
+        (
+            "Main::main",
+            r#"let item = |name: &str, price, tags: &[&str]| Item::new(name.into(), price, jvm::List::of(tags.iter().map(|t| jvm::JString::from(*t))));
+let shop = Shop::new();
+shop.add(&item("pen", 3, &["desk", "small"])).add(&item("lamp", 20, &["desk"])).add(&item("pin", 1, &["small"])).add(&item("cup", 3, &[]));
+let by = ByPrice::new();
+let price: jvm::Comparator<Item> = by.clone().into();
+jvm::system::out_println(&jvm::concat!(Main::names(&shop.sorted(&price).into()), by.asked.get() > 2, Main::names(&shop.sorted(&price.reversed()).into())));
+let name = jvm::Comparator::comparing(|i: Item| Ok(i.name()));
+let back = jvm::Comparator::new(|a: Item, b: Item| Ok(b.name().compare_to(&a.name())));
+jvm::system::out_println(&jvm::concat!(Main::names(&shop.sorted(&name).into()), Main::names(&shop.sorted(&price.then_comparing(&back)).into())));
+jvm::system::out_println(&jvm::concat!(shop.totals(), " ", Main::top(&shop.totals()), " ", Main::top(&jvm::HashMap::new::<jvm::JString, i32>())));
+let desk: jvm::Func1<Item, bool> = Rc::new(|i: Item| Ok(i.has(&"desk".into())));
+let dear: jvm::Func1<Item, bool> = Rc::new(|i: Item| Ok(i.price() > 99));
+jvm::system::out_println(&jvm::concat!(shop.cheapest(&desk).map(|i| Ok(i.name())).or_throw().or_else("none".into()), shop.cheapest(&dear).is_present(), shop.id));
+let undo = Undo::new();
+let log = jvm::ArrayList::from(&jvm::List::of([1, 2, 3]));
+let (one, two) = (log.clone(), log.clone());
+undo.push(&(Rc::new(move || one.add_at(0, 9)) as jvm::Func0<()>));
+undo.push(&(Rc::new(move || { two.clear(); Ok(()) }) as jvm::Func0<()>));
+let all = jvm::concat!(log, " ");
+let first = jvm::concat!(undo.pop(), log);
+let second = jvm::concat!(undo.pop(), log);
+jvm::system::out_println(&jvm::concat!(all, first, second, undo.pop()));
+let nums = jvm::ArrayList::from(&jvm::List::of([3, 1, 2]));
+nums.remove_at(0).or_throw();
+nums.remove(&2);
+let none: jvm::Func1<Item, bool> = Rc::new(|_| Ok(false));
+jvm::system::out_println(&jvm::concat!(nums, " ", shop.cheapest(&none).into_option(), " ", jvm::Random::new(42).next_int_below(100).or_throw()));
+let seen = jvm::HashSet::new();
+let a = || item("a", 1, &["x"]);
+jvm::system::out_println(&jvm::concat!(seen.add(a()), "", seen.add(a()), seen.size(), a()));"#,
+        ),
+        (
+            "Item::new",
+            r#"Item { name, price, tags: jvm::List::copy_of(&tags) }"#,
+        ),
+        (
+            "Item::has",
+            r#"self.tags.contains(tag)"#,
+        ),
+        (
+            "ByPrice::compare",
+            r#"self.asked.set(self.asked.get() + 1);
+a.price().cmp(&b.price()) as i32"#,
+        ),
+        (
+            "Shop::new",
+            r#"Shop::set_shops(Shop::shops() + 1);
+Shop(Rc::new(ShopFields { by_tag: jvm::TreeMap::new().into(), all: jvm::ArrayList::new(), id: Shop::shops() }))"#,
+        ),
+        (
+            "Shop::add",
+            r#"self.all.add(item.clone());
+for tag in &item.tags() {
+    self.by_tag.compute_if_absent(tag, |_| Ok(jvm::ArrayList::new())).or_throw().add(item.clone());
+}
+self.clone()"#,
+        ),
+        (
+            "Shop::iterator",
+            r#"self.all.iterator()"#,
+        ),
+        (
+            "Shop::cheapest",
+            r#"let mut best: Option<Item> = None;
+for i in self.iterator() {
+    if wanted(i.clone()).or_throw() && best.as_ref().is_none_or(|best| i.price() < best.price()) {
+        best = Some(i);
+    }
+}
+jvm::Optional::of_nullable(best)"#,
+        ),
+        (
+            "Shop::totals",
+            r#"let totals = jvm::LinkedHashMap::new();
+self.by_tag.for_each(|tag, items| {
+    for i in &items { totals.merge(tag.clone(), i.price(), |a, b| Ok(a + b)).or_throw(); }
+    Ok(())
+}).or_throw();
+totals"#,
+        ),
+        (
+            "Shop::sorted",
+            r#"let copy = jvm::ArrayList::from(&self.all);
+copy.sort(by);
+copy"#,
+        ),
+        (
+            "Undo::new",
+            r#"Undo(Rc::new(UndoFields { steps: jvm::ArrayDeque::new() }))"#,
+        ),
+        (
+            "Undo::push",
+            r#"self.steps.push(r.clone());"#,
+        ),
+        (
+            "Undo::pop",
+            r#"if self.steps.is_empty() { return false; }
+self.steps.pop().or_throw()().or_throw();
+true"#,
+        ),
+    ]);
+    assert_eq!(
+        printed,
+        "[pin,pen,cup,lamp]true[lamp,pen,cup,pin]\n[cup,lamp,pen,pin][pin,pen,cup,lamp]\n{desk=23, small=4} desk null\npenfalse1\n[1, 2, 3] true[]true[9]false\n[1] null 30\ntruefalse1Item[name=a, price=1, tags=[x]]\n"
+    );
+}
+
 /// The places of an array are empty before they are filled, so sorting it
 /// hands null to `compareTo`: `Comparable<Pair?>` is still its own type.
 #[test]
@@ -3044,6 +3270,39 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:3: the JVM runtime has no java.lang.Math.sin(double)",
             "Main.java:4: the JVM runtime has no java.lang.Math.exp(double)",
             "Main.java:4: the JVM runtime has no java.lang.Math.log(double)",
+        ],
+    );
+    // The runtime has one type for every list, and Java asks for the class.
+    stops(
+        r#"    static class Stack { int size; }
+    static String of(Object o, java.util.Collection<String> c) {
+        if (o instanceof java.util.ArrayList<?> l) return "a" + l.size();
+        if (o instanceof java.util.List<?> l) return "l" + l.size();
+        if (o instanceof final java.util.Map.Entry<?, ?> e) return "e" + e.getKey();
+        if (o instanceof Stack s) return "s" + s.size;
+        Runnable none = (Runnable) () -> {};
+        none.run();
+        return "" + ((java.util.LinkedList<String>) c).size();
+    }"#,
+        &[
+            "Main.java:4: instanceof java.util.ArrayList: the JVM runtime tells List, Set and Map only",
+            "Main.java:6: instanceof java.util.Map.Entry: the JVM runtime tells List, Set and Map only",
+            "Main.java:10: a cast to java.util.LinkedList: the JVM runtime tells List, Set and Map only",
+        ],
+    );
+    // Rust ends the program where Java throws these.
+    stops(
+        r#"    static int deep(int n) {
+        try { return deep(n + 1); }
+        catch (StackOverflowError e) { return 1; }
+        catch (IllegalStateException | OutOfMemoryError e) { return 2; }
+        catch (VirtualMachineError e) { return 3; }
+        catch (Error e) { return 4; }
+    }"#,
+        &[
+            "Main.java:4: standard library function outside the v1 runtime (java.lang.StackOverflowError)",
+            "Main.java:5: standard library function outside the v1 runtime (java.lang.OutOfMemoryError)",
+            "Main.java:6: standard library function outside the v1 runtime (java.lang.VirtualMachineError)",
         ],
     );
     // What the runtime asks an exception for has one answer.

@@ -53,6 +53,7 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
     }
     for (id, tokens) in &words {
         found.extend(splits(program, decls, *id, tokens));
+        found.extend(asked(program, decls, *id, tokens));
     }
     found
 }
@@ -71,6 +72,112 @@ fn at(decls: &Decls, id: Id, line: u32, construct: String) -> Unsupported {
         construct,
         excerpt: excerpt.unwrap_or_default().trim().to_string(),
     }
+}
+
+/// `o instanceof ArrayList`, `(LinkedList<String>) o` and `case TreeMap m`
+/// with a class of the JDK that has type parameters. Java looks at the class
+/// alone. The runtime has one type for all lists, sets and maps, and takes
+/// an object for a `List`, a `Set` or a `Map` when it is one; anything else
+/// it could only answer wrongly.
+fn asked(program: &Program, decls: &Decls, id: Id, tokens: &[Token]) -> Vec<Unsupported> {
+    let mut found = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let (word, from) = match t.text {
+            "instanceof" => match tokens.get(i + 1) {
+                Some(n) if n.is("final") => ("instanceof", i + 2),
+                _ => ("instanceof", i + 1),
+            },
+            "case" => ("a case of", i + 1),
+            "(" => ("a cast to", i + 1),
+            _ => continue,
+        };
+        let Some((name, end)) = type_name(&tokens[from..]) else {
+            continue;
+        };
+        let next = tokens.get(from + end);
+        let is_type = match word {
+            "instanceof" => true,
+            "a case of" => next.is_some_and(|n| n.kind == Kind::Word && !n.is("when")),
+            _ => {
+                let value = tokens.get(from + end + 1);
+                next.is_some_and(|n| n.is(")"))
+                    && value.is_some_and(|v| v.is("(") || matches!(v.kind, Kind::Word | Kind::Text))
+            }
+        };
+        let java = library::with_parameters(&name).filter(|_| is_type);
+        let Some(java) = java.filter(|java| !shadowed(program, decls, id, &name, java)) else {
+            continue;
+        };
+        let kept = matches!(java, "java.util.List" | "java.util.Set" | "java.util.Map");
+        // `(Comparator<String>) (a, b) -> 0` says what a lambda is.
+        let lambda = word == "a cast to" && library::is_function(java);
+        if !kept && !lambda {
+            let reason = format!("{word} {java}: the JVM runtime tells List, Set and Map only");
+            found.push(at(decls, id, t.line, reason));
+        }
+    }
+    found
+}
+
+/// `Map.Entry` of `Map.Entry<?, ?> e`, and how many tokens it has with its
+/// arguments.
+fn type_name(tokens: &[Token]) -> Option<(String, usize)> {
+    let word = |i: usize| tokens.get(i).filter(|t| t.kind == Kind::Word);
+    let mut name = word(0)?.text.to_string();
+    let mut end = 1;
+    while tokens.get(end).is_some_and(|t| t.is(".")) {
+        name = format!("{name}.{}", word(end + 1)?.text);
+        end += 2;
+    }
+    let mut depth = 0;
+    loop {
+        let token = tokens.get(end);
+        let text = token.map_or("", |t| t.text);
+        let part = |t: &Token| t.kind == Kind::Word || "<>>>.,?&[]".contains(t.text);
+        if depth > 0 && !token.is_some_and(part) {
+            return None;
+        }
+        depth += text.matches('<').count();
+        let closed = text.matches('>').count();
+        if depth == 0 || closed > depth {
+            return Some((name, end));
+        }
+        depth -= closed;
+        end += 1;
+        if depth == 0 {
+            return Some((name, end));
+        }
+    }
+}
+
+/// Whether `name` in the code of `id` is a type of the program and not the
+/// JDK's `java`.
+fn shadowed(program: &Program, decls: &Decls, id: Id, name: &str, java: &str) -> bool {
+    let first = name.split('.').next().unwrap_or(name);
+    let module = program.modules.iter().find(|m| m.file == decls[id].file);
+    let imported = module.is_some_and(|m| m.imports.iter().any(|i| i.from == java));
+    name != java && !imported && decls.ids().any(|i| decls[i].simple() == Some(first))
+}
+
+/// What the prompt says about methods of the JDK in `source` that have more
+/// than one name in the runtime.
+pub(super) fn facts(program: &Program, source: &str) -> Vec<String> {
+    let tokens = super::source::tokens(source, 1);
+    let calls = |words: &[&str]| {
+        let mut all = tokens.windows(words.len());
+        all.any(|w| w.iter().zip(words).all(|(t, word)| t.is(word)))
+    };
+    let mut facts = Vec::new();
+    let by_place = |m: &String| m.starts_with("java.util.") && m.ends_with("List.remove(int)");
+    if calls(&[".", "remove", "("]) && program.library_calls.iter().any(by_place) {
+        facts.push(
+            "`remove` of a list with an `int` takes a place: `remove_at(i)`. With an object, an `Integer` too, it is `remove(&x)`.".into(),
+        );
+    }
+    if calls(&[".", "orElse", "(", "null", ")"]) {
+        facts.push("`orElse(null)` is `into_option()`.".into());
+    }
+    facts
 }
 
 /// `split` with a pattern that is no fixed text, or that the rules cannot

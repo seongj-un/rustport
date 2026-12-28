@@ -207,7 +207,8 @@ impl<'p> Gen<'p> {
         });
     }
 
-    fn put(&mut self, id: Id, put: Put) {
+    fn put(&mut self, id: Id, mut put: Put) {
+        put.hints.extend(calls::facts(self.program, &put.source));
         let decl = &self.decls[id];
         let module = self.names.module(&self.decls, id).to_string();
         let slot = Slot {
