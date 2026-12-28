@@ -458,7 +458,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 ## 시험
 
 - 뼈대: 타입 매핑 단위 시험(`src/skeleton/tests.rs`, 그 픽스처도 `cargo check`), ledger 뼈대가 `todo!()` 상태로 `cargo check` 통과, `tests/fixtures/ts/*`와 `tests/fixtures/skeleton/*`의 모든 픽스처가 `--skeleton-only`로 `cargo check` 통과(`tests/convert.rs`). `tests/fixtures/skeleton/`에는 뼈대를 깨던 구문이 하나씩 있습니다.
-  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다.
+  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다. `prelude-names-go`는 `Result`, `Vec`, `HashMap`, `option`, `box`라는 타입을 가진 Go 프로그램입니다(issue #326).
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `top-level-names`: 최상위 `let`과 구조 분해, 문장 사이에서 한 번 계산해야 하는 상수(issue #155).
