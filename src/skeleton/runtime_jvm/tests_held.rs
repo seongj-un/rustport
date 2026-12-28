@@ -15,6 +15,74 @@ use jvm::{
     Stack, StringBuilder, ToCollection, TreeMap, TreeSet, V, arrays, collections, objects,
 };
 
+/// Classes of a program with a method `value()`, a name that the runtime
+/// may not call on them.
+#[derive(Clone)]
+struct Token(JString, JString);
+
+#[derive(Clone)]
+struct Price(i32);
+
+#[derive(Clone)]
+struct Label;
+
+#[derive(Clone)]
+struct Counter(Rc<Cell<i32>>);
+
+impl Token {
+    fn value(&self) -> JString {
+        self.1.clone()
+    }
+}
+
+impl Price {
+    fn value(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Label {
+    fn value(&self) -> JString {
+        "inner".into()
+    }
+}
+
+impl Counter {
+    fn value(&self) -> i32 {
+        self.0.set(self.0.get() + 1);
+        self.0.get()
+    }
+}
+
+macro_rules! shown {
+    ($($name:ident, $hash:expr, $text:expr;)*) => {$(
+        impl Object for $name {
+            fn class_name(&self) -> &str {
+                stringify!($name)
+            }
+
+            fn equals(&self, _: &$name) -> bool {
+                unreachable!()
+            }
+
+            fn hash_code(&self) -> i32 {
+                $hash(self)
+            }
+
+            fn to_jstring(&self) -> JString {
+                $text(self).as_str().into()
+            }
+        }
+    )*};
+}
+
+shown! {
+    Token, |_: &_| unreachable!(), |t: &Token| format!("Token[kind={}, value={}]", t.0, t.1);
+    Price, |_: &_| unreachable!(), |p: &Price| format!("Price[value={}]", p.0);
+    Label, |_: &_| 7, |l: &Label| format!("Label<{}>", l.value());
+    Counter, |c: &Counter| c.0.get(), |c: &Counter| format!("at {}", c.0.get());
+}
+
 /// What a program shows for some values, one after another.
 fn row<const N: usize>(values: [&dyn std::fmt::Display; N]) -> String {
     values.map(ToString::to_string).concat()
@@ -483,6 +551,40 @@ fn a_collection_asks_its_elements_as_in_the_jdk() {
         s = jvm::concat!(s, jvm::concat!(text, more(), text));
         s = jvm::concat!(s, text.append("c"), "-", text.append("d"));
         jvm::concat!(all, s).to_string()
+    });
+    c.case("a + b with a method value()", || {
+        let (token, price) = (Token(s("num"), s("42")), Price(3));
+        let (label, counter) = (Label, Counter(Rc::new(Cell::new(5))));
+        let (of_token, of_label) = (token.value(), label.value());
+        let mut all = jvm::concat!(
+            "tok ",
+            token,
+            price,
+            label,
+            counter,
+            of_token,
+            price.value()
+        );
+        all = jvm::concat!(all, of_label, counter.value());
+        all = jvm::concat!(all, token);
+        all = jvm::concat!(all, price);
+        let text = StringBuilder::new();
+        text.append(&label).append(&counter);
+        jvm::concat!(all, text, List::of([token]), Optional::of(price)).to_string()
+    });
+    c.case("printf and hash with a method value()", || {
+        let (token, price) = (Token(s("num"), s("42")), Price(3));
+        let counter = || Counter(Rc::new(Cell::new(5)));
+        let text = jvm::format!(
+            "%s|%s|%s|%5s|%d",
+            token,
+            price,
+            Label,
+            counter(),
+            price.value()
+        );
+        let hash = jvm::hash!(Label, counter());
+        jvm::concat!(text.unwrap(), hash, objects::to_string(&price)).to_string()
     });
     for kind in 0..11 {
         c.case(&format!("what equals of list {kind} asks"), || {

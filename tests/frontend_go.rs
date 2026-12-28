@@ -572,6 +572,203 @@ fn a_large_file_of_one_construct_reads_in_little_memory() {
     );
 }
 
+/// Issue #231: an alias (`ys := xs`) makes the frontend look up what is
+/// done with it. It kept the nodes around every use of a variable for that,
+/// which is the square of a long expression: 855 MB for this one.
+#[test]
+fn a_long_expression_beside_an_alias_reads_in_little_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+    let text = format!(
+        "package main\n\nimport \"fmt\"\n\nfunc sum(xs []int, x int) int {{\n\tys := xs\n\tys[0] = 1\n\treturn ys[0]{}\n}}\n\nfunc main() {{ fmt.Println(sum([]int{{1}}, 2)) }}\n",
+        " + x".repeat(10_000)
+    );
+    fs::write(src.join("main.go"), text).unwrap();
+    let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let sum = function(&program, "main.go", "sum");
+    assert!(sum.params[0].mutated, "the alias writes into xs");
+}
+
+/// Issue #231: so does a map element that is taken out in a loop, and so do
+/// the names of many functions: neither keeps the nodes around every one.
+#[test]
+fn a_long_expression_beside_a_map_element_reads_in_little_memory() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c add) Run() { c.m[\"x\"]++ }
+
+var commands = map[string]Command{}
+
+";
+    let element = "\tg := map[string]map[string]int{\"a\": {}}
+\tfor k := range g {
+\t\tm := g[k]
+\t\tcommands[k] = add{m}
+\t}
+";
+    let functions: String = (0..10_000)
+        .map(|n| format!("func f{n}() int {{ return {n} }}\n"))
+        .collect();
+    let calls: String = (0..10_000).map(|n| format!(" + f{n}()")).collect();
+    for text in [
+        format!(
+            "{HEAD}func main() {{\n\tx := 1\n{element}\tfmt.Println(x{})\n}}\n",
+            " + x".repeat(10_000)
+        ),
+        format!("{HEAD}{functions}\nfunc main() {{\n{element}\tfmt.Println(1{calls})\n}}\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text).unwrap();
+        let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    }
+}
+
+/// Issue #231: type errors do not stop the reading of a module that uses
+/// cgo, which is listed with its reason. An assignment with more values
+/// than names there ended the frontend with a panic instead.
+#[test]
+fn too_many_values_in_a_module_with_cgo_leave_its_reason() {
+    let text = "package main
+
+import \"C\"
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c *add) Run() { c.m[\"x\"]++ }
+
+var commands = map[string]Command{}
+
+BODY
+
+func main() {}
+";
+    for body in [
+        "func f(m, n map[string]int) {\n\tvar a map[string]int\n\ta = n, m\n\tcommands[\"a\"] = &add{a}\n}",
+        "func f(m, n map[string]int) {\n\tvar a = n, m\n\tcommands[\"a\"] = &add{a}\n}",
+        "func (c *add) Set() {\n\tvar d *add\n\td = nil, c\n\td.m[\"y\"]++\n}",
+        "func (c *add) Set() {\n\tvar d = nil, c\n\td.Run()\n}",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
+        let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
+        let found: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert_eq!(found, ["cgo (import \"C\")"], "{body}");
+    }
+}
+
+/// Issue #231: a value of an outside package has no type here. Wherever it
+/// is next to a pointer that is followed, the reason is the import; a method
+/// that gave one to a standard function ended the frontend with a panic.
+#[test]
+fn values_of_an_outside_package_leave_their_reason() {
+    let text = "package main
+
+import (
+	\"errors\"
+	\"fmt\"
+	\"os\"
+	\"slices\"
+
+	\"example.com/style\"
+)
+
+type Command interface{ Run() }
+
+type Registry struct{ cmds []Command }
+
+type line struct {
+	r    *Registry
+	hook func(*Registry)
+	any  any
+}
+
+func (l line) Error() string { return \"line\" }
+
+type App struct{ commands Registry }
+
+var app = &App{}
+
+var lines []line
+
+func (r *Registry) Show() {
+	l := line{r: r}
+	BODY
+}
+
+func made() *Registry {
+	r := &Registry{}
+	l := line{r: r}
+	BODY
+	return r
+}
+
+func main() { app.commands.Show(); fmt.Println(made(), len(lines), errors.New(\"\"), os.Args, slices.Max([]int{1})) }
+";
+    for body in [
+        "fmt.Println(l, style.Bold(\"x\"))",
+        "fmt.Println(style.Bold(\"x\"), l)",
+        "fmt.Fprintln(style.Out, l)",
+        "fmt.Println(fmt.Sprint(style.Bold, l))",
+        "slices.SortFunc([]line{l}, style.Less)",
+        "_ = errors.Join(style.Err, l)",
+        "_ = slices.Index(style.Lines, l)",
+        "lines = append(lines, style.Lines...)",
+        "xs := append(style.Lines, l); fmt.Println(xs)",
+        "t := style.Theme{Of: r}; fmt.Println(t)",
+        "t := style.New(l); t.Of = r; fmt.Println(t, l)",
+        "l.any = style.Default; l.hook = style.Hook; l.hook(r)",
+        "for _, x := range style.Lines { x.r = r; fmt.Println(x, l) }",
+        "switch x := style.Default.(type) { case *Registry: x = r; default: fmt.Println(x, l) }",
+        "f := style.Default.(func(line, int)); f(l, style.N)",
+        "copy(style.Lines, []line{l})",
+        "x, ok := style.Table[r]; fmt.Println(x, ok, l)",
+        "defer style.Close(l); defer fmt.Println(style.N, l)",
+        "func(a any, b ...any) { fmt.Println(a, l) }(style.N, l)",
+        "fmt.Println(l, style.Pair[int, string]{}, [style.N]int{}, map[style.Key]*Registry{style.K: r})",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("go.mod"),
+            "module probe\n\ngo 1.27\n\nrequire example.com/style v1.0.0\n",
+        )
+        .unwrap();
+        fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
+        let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
+        let reason = "import from outside the module and the standard library (example.com/style)";
+        assert!(
+            program.unsupported.iter().any(|u| u.construct == reason),
+            "{body}\n{:?}",
+            program.unsupported
+        );
+    }
+}
+
 /// Issue #71: the most bits each call can give, for the runtime's cap.
 /// Constants and conversions, every value a local gets, what every call
 /// of a function passes for its parameter, os.Create's 0666; none for a
