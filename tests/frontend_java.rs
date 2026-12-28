@@ -2791,6 +2791,35 @@ fn a_long_chain_of_functions_is_read_in_proportion() {
     );
 }
 
+/// What a local class takes goes once to the class that makes its objects,
+/// however often it makes one.
+#[test]
+fn a_local_class_made_often_is_read_in_proportion() {
+    let n = 1000;
+    let program = assert_in_proportion(n, |n| {
+        let mut text =
+            String::from("public class Main {\n    public static void main(String[] args) {\n");
+        for i in 0..n {
+            text.push_str(&format!("        int v{i} = args.length;\n"));
+        }
+        text.push_str("        class L { int f() { int n = 0;\n");
+        for i in 0..n {
+            text.push_str(&format!("            n += v{i};\n"));
+        }
+        text.push_str("            return n; } }\n        class M { void g() {\n");
+        text.push_str(&"            new L();\n".repeat(20 * n));
+        text.push_str("        } }\n        new M().g();\n    }\n}\n");
+        text
+    });
+    let names = |class: &str| -> Vec<String> {
+        let all = &jvm(&program, class).captures;
+        all.iter().map(|c| c.name.clone()).collect()
+    };
+    let all: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+    assert_eq!(names("Main.1L"), all);
+    assert_eq!(names("Main.1M"), all);
+}
+
 #[test]
 fn what_is_outside_the_range_is_listed_with_its_place() {
     let program = read("outside");

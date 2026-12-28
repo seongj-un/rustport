@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -25,14 +26,16 @@ import javax.lang.model.element.VariableElement;
 
 /** What a nested class takes from around it: the object of the class it is in, and variables of a method. */
 final class Nesting extends TreePathScanner<Void, Void> {
-    private record Made(Project.TypeInfo by, Project.TypeInfo made) {}
+    private record Taken(Project.TypeInfo by, VariableElement variable) {}
 
     private final Project project;
     private final Set<Project.TypeInfo> holdsOuter = new HashSet<>();
-    private final Map<Project.TypeInfo, Set<VariableElement>> captures = new HashMap<>();
+    /** In the order of the source, as the output is. */
+    private final Map<Project.TypeInfo, Set<VariableElement>> captures = new LinkedHashMap<>();
     /** The class whose code declares a local variable. */
     private final Map<VariableElement, Project.TypeInfo> places = new HashMap<>();
-    private final List<Made> made = new ArrayList<>();
+    /** The classes whose code makes an object of a local class. */
+    private final Map<Project.TypeInfo, Set<Project.TypeInfo>> makers = new HashMap<>();
     /** The nearest first. */
     private final Deque<Project.TypeInfo> open = new ArrayDeque<>();
     private Source.Unit unit;
@@ -46,18 +49,24 @@ final class Nesting extends TreePathScanner<Void, Void> {
             unit = each;
             scan(each.tree(), null);
         }
-        // Who makes an object of a local class gives it what it takes.
-        boolean more = true;
-        while (more) {
-            more = false;
-            for (Made each : made) {
-                if (each.made().depth <= each.by().depth && holdsOuter.contains(each.made())) {
-                    more |= holdsOuter.add(each.by());
+        // Who makes an object of a local class gives it what it takes: each thing goes once from a class to those that make it.
+        Deque<Project.TypeInfo> outer = new ArrayDeque<>(holdsOuter);
+        while (!outer.isEmpty()) {
+            Project.TypeInfo type = outer.remove();
+            for (Project.TypeInfo by : makers.getOrDefault(type, Set.of())) {
+                if (type.depth <= by.depth && holdsOuter.add(by)) {
+                    outer.add(by);
                 }
-                for (VariableElement variable : List.copyOf(captures(each.made()))) {
-                    if (places.get(variable).depth < each.by().depth) {
-                        more |= captures.computeIfAbsent(each.by(), t -> new LinkedHashSet<>()).add(variable);
-                    }
+            }
+        }
+        Deque<Taken> taken = new ArrayDeque<>();
+        captures.forEach((type, all) -> all.forEach(v -> taken.add(new Taken(type, v))));
+        while (!taken.isEmpty()) {
+            Taken each = taken.remove();
+            for (Project.TypeInfo by : makers.getOrDefault(each.by(), Set.of())) {
+                if (places.get(each.variable()).depth < by.depth
+                        && captures.computeIfAbsent(by, t -> new LinkedHashSet<>()).add(each.variable())) {
+                    taken.add(new Taken(by, each.variable()));
                 }
             }
         }
@@ -176,7 +185,8 @@ final class Nesting extends TreePathScanner<Void, Void> {
 
     private void makes(Project.TypeInfo type) {
         if (type.isLocal()) {
-            open.stream().filter(t -> t != type && t.depth >= type.depth).forEach(t -> made.add(new Made(t, type)));
+            open.stream().filter(t -> t != type && t.depth >= type.depth)
+                    .forEach(t -> makers.computeIfAbsent(type, m -> new LinkedHashSet<>()).add(t));
         } else if (isInner(type.element) && type.outer != null) {
             reaches(type.outer.element);
         }
