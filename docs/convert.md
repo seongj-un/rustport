@@ -290,10 +290,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 객체와 그 배열: 그 타입으로 들어오는 값이 모두 프로그램 안의 객체 리터럴이고, 리터럴들의 키 순서가 같고, `...x`는 모든 필드가 필수인 타입만 펼친 것. 선택 키가 있으면 어디서도 그 키에 `undefined`일 수 있는 값을 넣지 않고, 나중에 대입하지도 않을 때만입니다.
     - 클래스: 모두 `new C()`로 만들고 하위 클래스가 없는 것. `Record<string, T>`는 `T`가 확실할 때
     - `JSON.parse(text)`가 준 `any`나 그 일부: 프로그램이 `any`인 값에 아무것도 넣지 않을 때
-    - 경로, 파일 내용, `process.argv`, 오류의 `message`처럼 Node가 글이나 숫자로 주는 값
+    - 경로, 파일 내용, `process.argv`, 오류의 `message`처럼 Node가 글이나 숫자로 주는 값. 인코딩 없이 읽은 파일은 `readFileSync(path).toString()`처럼 글로 바꾼 것만 됩니다.
   - 나머지는 위의 `node_outside_v1`로 멈추고 이유를 이름에 적습니다. 예: `console.log of an object whose keys main.ts:7 writes in another order`
-    - 출력에 `Map`이나 `Set`이 들어가면 멈춥니다. 그 밖의 라이브러리 객체, 함수, `bigint`, 심볼, 정규식 결과, `import * as x`의 `x`, 자기와 같은 것을 담을 수 있는 객체, 객체 타입 둘 이상의 유니언도 같습니다.
-    - 만든 곳을 다 볼 수 없는 타입: 어떤 값이 어느 타입으로 들어가는지는 `made_objects.mjs`가 대입, 인자, 반환, 배열과 `Map`에 넣기를 따라가며 봅니다. `any`, 타입 단언(`JSON.parse(text) as Task`), 부르는 쪽이 정하는 타입(`load<Task>(path)`), 타입 검사 함수(`x is Task`), 키가 더 많은 객체에서 온 값이 들어가면 멈춥니다.
+    - 출력에 `Map`이나 `Set`이 들어가면 멈춥니다. 그 밖의 라이브러리 객체, 함수, getter나 setter가 있는 객체 리터럴, `bigint`, 심볼, 정규식 결과, `import * as x`의 `x`, 자기와 같은 것을 담을 수 있는 객체, 객체 타입 둘 이상의 유니언도 같습니다.
+    - 만든 곳을 다 볼 수 없는 타입: 어떤 값이 어느 타입으로 들어가는지는 `made_objects.mjs`가 대입, 인자, 반환, 배열과 `Map`에 넣기, 하위 클래스가 다시 쓴 메서드와 필드를 따라가며 봅니다. `any`, 타입 단언(`JSON.parse(text) as Task`), 부르는 쪽이 정하는 타입(`load<Task>(path)`), 타입 검사 함수(`x is Task`), 키가 더 많은 객체에서 온 값이 들어가면 멈춥니다.
     - 키: 리터럴마다 순서가 다르거나, 나중에 새 키를 넣거나(`t.note = note`), 지우거나(`delete t.note`), `Record`나 선택 키가 있는 타입을 펼친 것(`{ a: 1, ...r }`, `{ ...(due && { due }) }`)
     - `JSON.parse`의 결과: 프로그램이 `any`인 값에 키나 항목을 넣거나, `JSON.parse(text, reviver)`로 읽은 것. JSON에서 읽은 타입의 `Date`
     - 빈자리가 있을 수 있는 배열: `new Array(3)`, `delete xs[0]`, `xs.length = n`, 끝을 넘겨 쓸 수 있는 `xs[3] = 1`. `xs[xs.length] = v`, `i < xs.length`까지 도는 반복문의 `xs[i] = v`, `fill`로 만든 배열에 쓰는 것은 됩니다.
