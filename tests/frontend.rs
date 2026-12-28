@@ -5520,6 +5520,17 @@ fn what_is_done_to_a_copy_is_not_done_to_the_original() {
             "",
             vec![],
         ),
+        // `reduce` gives one of the elements, or of an `any[]` maybe what it began with.
+        (
+            "function best(rows: Row[]): Row { return rows.reduce((a, b) => (a.n > b.n ? a : b)); }\nfunction go(rows: Row[]): void { best(rows).n = 5; }\n",
+            "go.rows",
+            vec![told(4, "best", &["rows"])],
+        ),
+        (
+            "function apply(steps: any[], row: Row): Row { return steps.reduce((r, step) => step(r), row); }\nfunction go(steps: any[]): void { apply(steps, { n: 1 }).n = 5; }\n",
+            "",
+            vec![],
+        ),
     ] {
         let program = read_main(&format!("{base}{text}"));
         assert_eq!(listed(&program), [], "{text}");

@@ -2314,7 +2314,9 @@ function scanUnit(body, params, unit) {
       if (own !== undefined) return units.get(own).method?.returns_this ? part : given(part, own, e);
       return part && {
         ...part, deep: whole.deep || !(copies || SAME_METHODS.has(callee.name.text)), free: whole.free || !givesPart(e),
-        unsure: whole.unsure || !isCollectionMethod(callee.name),
+        // Of an `any[]`, `reduce` may give what it began with.
+        unsure: whole.unsure || !isCollectionMethod(callee.name)
+          || (ACCUMULATING_METHODS.has(callee.name.text) && (checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any) !== 0),
       };
     }
     if (ts.isCallExpression(e)) {
