@@ -10441,6 +10441,146 @@ fn a_c_flag_changed_by_another_pointer_ends_the_reading() {
     }
 }
 
+const MIXED_H: &str = r#"#ifndef MIXED_H
+#define MIXED_H
+#include <stddef.h>
+size_t mixed_flag(const char *s, size_t maxlen);
+size_t mixed_skip(const char *s, size_t maxlen);
+size_t mixed_behind(const char *s, size_t maxlen);
+size_t mixed_start(const char *s, int from);
+long mixed_sized(const int *v, size_t n);
+#endif
+"#;
+
+/// Flags of the program's own `bool` that the size of an array sets, which
+/// clang shows as text only. The last changes nothing.
+const MIXED_C: &str = r#"#include "mixed.h"
+
+typedef enum { no, yes, maybe } bool, *boolp;
+
+size_t mixed_flag(const char *s, size_t maxlen)
+{
+    bool done = no;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done) {
+            if (s[i] == 0)
+                (void)(int (*[1])[(done = yes)]){0};
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t mixed_skip(const char *s, size_t maxlen)
+{
+    bool done = no;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (done)
+            continue;
+        if (s[i] == 0)
+            (void)(int (*[1])[(done = yes)]){0};
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t mixed_behind(const char *s, size_t maxlen)
+{
+    bool done = no;
+    boolp stop = &done;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!*stop) {
+            if (s[i] == 0) {
+                int row[(*stop = yes)];
+                row[0] = 0;
+                len += (size_t)row[0];
+            } else
+                len++;
+        }
+    return len;
+}
+
+size_t mixed_start(const char *s, int from)
+{
+    bool held = (bool)from;
+    boolp by = &held;
+    size_t k = 0;
+    for (size_t i = *by; s[i]; i++) {
+        int row[(held = yes)];
+        row[0] = 1;
+        k += (size_t)row[0];
+    }
+    return k;
+}
+
+long mixed_sized(const int *v, size_t n)
+{
+    bool some = (bool)(n > 1);
+    int last[(bool)(n > 1) + 1];
+    long sum = 0;
+    last[0] = 0;
+    for (size_t i = 0; i < n; i++)
+        if (some) {
+            sum += v[i];
+            last[0]++;
+        }
+    return sum + last[0];
+}
+"#;
+
+const MIXED_MAIN: &str = r#"#include <stdio.h>
+#include "mixed.h"
+
+int main(void)
+{
+    const char text[] = "'quoted";
+    const int numbers[3] = {1, 2, 3};
+    printf("%zu %zu %zu\n", mixed_flag(text, sizeof text), mixed_skip(text, sizeof text), mixed_behind(text, sizeof text));
+    printf("%zu %ld\n", mixed_start(text, 1), mixed_sized(numbers, 3));
+    return 0;
+}
+"#;
+
+/// The rules of issues #193 and #214 in one loop: a flag of the program's
+/// own `bool`, by its name and behind a pointer, set in the size of an
+/// array. The store takes the evidence of the function whatever the type
+/// of the flag; a size that only casts to that `bool` (`(bool)(n > 1) +
+/// 1`) neither stores nor calls, and the loop keeps its length.
+#[test]
+fn a_c_flag_of_the_programs_own_bool_set_in_a_type_ends_the_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "mixed",
+        &[
+            ("mixed.h", MIXED_H),
+            ("mixed.c", MIXED_C),
+            ("main.c", MIXED_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "mixed.c",
+        &[
+            ("mixed_flag", "매개변수 maxlen을"),
+            ("mixed_skip", "매개변수 maxlen을"),
+            ("mixed_behind", "매개변수 maxlen을"),
+            ("mixed_start", "char 포인터"),
+        ],
+        &["mixed_sized"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every
