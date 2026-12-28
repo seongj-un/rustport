@@ -91,6 +91,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
   - 정렬용 임시 버퍼를 얻지 못할 때: glibc가 안정 정렬이 아닌 방법으로 바꿉니다. 2.38까지는 버퍼가 실제 메모리의 4분의 1을 넘거나 `malloc`이 실패하면 퀵 정렬, 2.39부터는 `malloc`이 실패하면 힙 정렬입니다. 1024바이트보다 작은 버퍼는 스택에 두므로 해당하지 않습니다.
   - 비교 함수가 출력하거나 입력을 읽을 때: 어느 두 값을 어떤 순서로 비교하는지가 `sort_by`와 다릅니다.
   - 비교 함수의 답이 앞뒤가 맞지 않을 때: 값에 `NaN`이 섞이면 결과가 다릅니다. 작을 때도 0을 돌려주는 `return a > b;`는 glibc에서는 바르게 정렬되지만, 답을 그대로 `Ordering`으로 바꾸면 정렬되지 않습니다. `a.cmp(b)`로 옮겨야 합니다.
+- `bsearch`가 찾는 원소(issue #219): 키와 같은 원소가 여럿이면 C 표준은 어느 것을 찾는지 정하지 않습니다. glibc는 늘 같은 순서로 가운데를 고르므로 원본의 결과는 정해져 있고, Rust의 `binary_search_by`는 다른 원소를 고릅니다. `[k, k, k]`에서 glibc는 1번, Rust 1.100은 2번입니다. 크기 64까지의 표에 같은 키가 둘 이상 이어지는 43,680가지 가운데 39,678가지가 다릅니다. 정렬되지 않은 배열을 찾을 때도 결과가 다를 수 있습니다. 그래서 `bsearch`를 부르는 프로그램에는 glibc와 같은 순서로 찾는 `c::bsearch_by`를 알리고 `binary_search_by`를 쓰지 말라고 적습니다. 모델이 그대로 따르는지는 따로 검사하지 않습니다.
 - 폭이 없는 `%s`와 `%[`(issue #184): 배열보다 긴 값은 C에서 정의되지 않은 동작입니다. 변환은 하고 `frontend_notes`에 남깁니다. 변환한 프로그램은 그런 값을 만나면 `outside rustport v1`이라는 말과 함께 멈춥니다.
 
 ## 뼈대 규칙
@@ -205,7 +206,8 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
   - `rand`, `srand`, `scanf`, `fscanf`, `getline`의 설명이 이 순서를 알리고, 값을 먼저 지역 변수에 담게 합니다. 기준은 x86-64의 gcc이고, 케이스의 출력이 다르면 그쪽을 따릅니다.
   - `t[rand() % n] = rand();`처럼 값이 호출 하나뿐인 대입은 gcc가 첨자를 먼저, clang과 Rust가 값을 먼저 계산합니다. `rand() % m`처럼 값이 식이면 모두 값을 먼저 계산합니다(gcc 14.2와 clang 18로 실행). 이 차이는 프롬프트에 없습니다.
   - 이 함수들을 부르지 않고 `getchar()`만 한 호출에 두 번 쓰는 프로그램의 프롬프트에는 이 안내가 없습니다(녹화한 프롬프트를 바꾸지 않으려는 것입니다).
-- **쓸 때만 보이는 함수**(issue #184): 위의 `scanf` 계열, `getline`, `fseek`, `ftell`, `rewind`, `ungetc`, `rand`, `srand`와 `strtoll`, `strtoul`, `strtof`, `atof`, `atol`은 프로그램이 그 C 함수를 부를 때만 프롬프트에 나옵니다(`skeleton::RUNTIME_C_ON_USE`, IR의 `library_calls`). 다른 프로그램의 프롬프트와 녹화는 그대로입니다. `src/c.rs` 파일은 어느 크레이트에서나 같습니다.
+- **쓸 때만 보이는 함수**(issue #184): 위의 `scanf` 계열, `getline`, `fseek`, `ftell`, `rewind`, `ungetc`, `rand`, `srand`와 `strtoll`, `strtoul`, `strtof`, `atof`, `atol`, `bsearch`는 프로그램이 그 C 함수를 부를 때만 프롬프트에 나옵니다(`skeleton::RUNTIME_C_ON_USE`, IR의 `library_calls`). 다른 프로그램의 프롬프트와 녹화는 그대로입니다. `src/c.rs` 파일은 어느 크레이트에서나 같습니다.
+- **`bsearch_by`**(issue #219): glibc의 `bsearch`와 같은 순서로 비교하고 같은 원소를 찾습니다. 포인터 대신 첨자를 돌려주고, `NULL`은 `None`입니다. 시험 `bsearch_by_finds_what_the_c_library_finds`가 `c_bsearch.c`를 그 자리에서 `cc`로 빌드해, 크기 64까지의 표에 같은 키가 이어지는 모든 경우, 키가 없는 경우, 정렬되지 않은 표의 비교 순서와 결과를 견줍니다.
 - **오류**: `errno`/`set_errno`, `strerror`(glibc 영어 문구, `Unknown error 1000`), `perror`
 - **숫자**: `strtol`/`strtoll`/`strtoul`/`strtod`/`strtof`는 읽은 바이트 수를 함께 돌려줍니다(`end - s`). 잘린 입력, 진법 접두사, 넘침(`ERANGE`와 `LONG_MAX`), `inf`/`nan`, 16진 실수를 다룹니다. `atoi`/`atol`/`atof`는 값만 돌려줍니다. `strtoull`과 `strtoumax`는 `strtoul`로, `strtoimax`는 `strtoll`로, `atoll`은 `atol`로 옮깁니다.
   - 16진 실수는 자릿수를 정확히 모은 뒤 한 번만 반올림합니다(가까운 짝수). 그래서 비정규수와 동률이 glibc와 같고, `ERANGE`는 결과가 비정규수나 0이면서 정확하지 않을 때만 납니다(`0x1p-1074`는 정확하므로 나지 않음).
