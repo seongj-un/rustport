@@ -1,0 +1,9 @@
+name = "async-tasks"
+lang = "ts"
+description = "할 일을 파일에 적는 시험용 CLI: async 함수, await, fs/promises(issue #269)"
+
+[original]
+run = ["node", "--disable-warning=ExperimentalWarning", "{src}/main.ts"]
+
+[rust]
+bin = "async-tasks"

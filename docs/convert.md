@@ -140,7 +140,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - `get size()`는 `pub fn size(&self) -> f64`, `set size(v)`는 `pub fn set_size(&mut self, v: f64)`처럼 메서드입니다. 접근자가 `this`를 바꾸지 않으면 `&self`입니다. 읽기만 해도 값을 바꾸는 getter는 `&mut self`이고, 그 속성을 읽는 함수의 매개변수도 `&mut`가 됩니다. `setSize` 메서드가 이미 있으면 setter가 `set_size2`가 되고 `notes`에 적습니다.
   - 접근자는 struct의 필드가 아니라서 `JSON.stringify`에 나오지 않습니다(JavaScript와 같음).
   - 정적 필드는 모듈의 상수나 상태입니다: `Id.PREFIX`는 `pub const ID_PREFIX`, `Id.next`는 함수 `id_next()`와 스레드 로컬 `ID_NEXT_STATE`. 나머지는 아래의 모듈 상수와 같습니다(프로그램이 바꾸면 상태, 그 자리에서 계산할 값이면 셀). 함수를 담은 정적 필드는 함수 `id_label(..)`입니다. 클래스를 가져오는 모듈은 `private`이 아닌 정적 필드도 함께 가져옵니다.
-  - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드는 상속한 클래스로 부를 때(`NotFound.bump()`) 멈춥니다. `AppError.count += 1`은 표시하지 않습니다.
+  - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드와 정적 setter는 상속한 클래스로 부를 때(`NotFound.bump()`, `NotFound.total = 5`, `NotFound`의 정적 메서드 안의 `this.bump()`) 멈춥니다. 클래스를 변수나 매개변수에 담아 부르는 것(`const K = NotFound; K.bump()`)은 찾지 못합니다. `AppError.count += 1`은 표시하지 않습니다.
   - 오류 클래스의 `get name()`과 `get message()`는 메서드로 옮기지만, 잡은 오류의 `name()`과 `message()`는 필드를 읽으므로 `class use outside the v1 range (a getter for the name or message of an error)`로 표시하고 멈춥니다. 그 클래스나 상속한 클래스의 이름이 진입점에서 닿는 코드에 나올 때입니다.
   - 위의 두 경우를 진입점에서 닿는 코드에서 찾지 못하면 노트만 남기고 멈추지 않습니다.
   - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
@@ -165,7 +165,6 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 다음은 시그니처를 규칙으로 정하지 못합니다. 그 함수는 모델이 시그니처까지 통째로 쓰고, 이유는 보고서의 `notes`와 함수별 `unmapped`에 남습니다.
 
 - 제네릭 함수(타입 매개변수의 제약이 중간 표현에 없음)
-- `async` 함수
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
 - 키가 해시할 수 없는 타입인 `Map`/`Set`
 - 반환 타입이 `unknown`/`any`인 함수
@@ -244,6 +243,19 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
     - 필드 초기값만 있는 클래스를 값으로 넘겨도(`KINDS.push(Circle)`) 콜백으로 보지 않습니다. 전에는 함수로 여겨 프런트엔드가 `TypeError`로 멈췄습니다(issue #35).
     - 아무도 부르지 않는 함수에만 있으면 멈추지 않고 `notes`에 남깁니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
+- 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 약속을 만든 자리에서 기다리는 코드는 원본도 적힌 순서대로 실행하므로 그대로 옮깁니다.
+  - `async` 함수는 보통 함수입니다. `Promise<T>`를 돌려주는 함수의 시그니처는 `T`(던질 수 있으면 `Result<T, Exception>`)를 돌려주고, `await f()`는 그 함수를 부르는 것입니다. 이런 자리가 있는 함수와 최상위 문장의 프롬프트에 그렇게 적습니다(중간 표현의 `waits`).
+  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈추고, `const later = fs.promises`처럼 모듈을 값으로 쓰는 것도 멈춥니다.
+  - 진입 파일이 마지막으로 하는 `main()`, `main().catch(..)`, `(async () => { .. })()`와 진입 파일의 최상위 `await`는 뒤에 이어지는 코드가 없거나 기다리므로 옮깁니다. 아무도 잡지 않은 오류로 끝나면 종료 코드는 1입니다.
+  - 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드는 이름을 적지 않고도 부를 수 있으므로(인터페이스, 부모 클래스, `any`) 그 메서드가 부르는 함수까지 언제나 닿는 것으로 봅니다.
+    - 형태: async 제너레이터, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`, `await using`, `import(..)`, `node:timers/promises`처럼 `fs/promises`가 아닌 `promises` 모듈의 import, `then` 메서드가 있는 객체의 `await`, 약속을 준 태그 템플릿.
+    - 만든 자리에서 기다리지 않는 약속: 뒤에 다른 코드가 이어지는 호출(`save();`)과 게터(`store.rows;`), 변수나 배열에 담아 둔 약속, 배열 메서드에 넘긴 콜백(`rows.forEach(async (r) => ..)`), `f() || g()`의 왼쪽(약속은 언제나 참이므로 `g`를 부르지 않습니다).
+    - 약속을 모르는 자리에 넣은 약속이나 `async` 함수: 약속, 또는 약속을 돌려주는 함수나 메서드가 있는 값은 그 자리의 타입도 약속이라고 적은 곳에만 넣을 수 있습니다. 변수, 매개변수, 필드, 반환값, `as`, 배열과 객체의 자리를 모두 보고, 제네릭은 채운 타입과 선언한 타입을 모두 봅니다. `work: () => Promise<T>`에 넘긴 콜백은 옮기고, `const run: () => void = f`, `Record<string, () => void>`에 담은 `async` 함수, `work: () => T`에 넘긴 `f`, `any`나 `unknown`에 넣은 `f`, `draw(): void`를 `async draw()`로 구현한 메서드는 멈춥니다. 타입이 너무 크거나 끝없이 커져서 끝까지 볼 수 없으면 약속이 있는 것으로 봅니다.
+    - `try { return f(); }`와 `finally`가 있는 `catch { return f(); }`: `f`가 거부한 오류를 그 `try`가 잡지 못하고, `finally`가 `f`보다 먼저 끝납니다. `async`가 아닌 함수에 붙인 `.catch(..)`: 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못합니다.
+    - 타입을 알 수 없는 값을 기다리는 `await`(패키지가 준 값)와, 다른 파일이 가져오는 파일의 최상위 `await`.
+    - 마지막 `main()`의 오류를 아무도 잡지 않는 프로그램에서 `Error`가 아닌 값을 던지는 `throw "text"`: Node가 stderr에 쓰는 글이 `throw`와 다릅니다.
+    - `process.on("unhandledRejection", ..)`과 `"uncaughtException"`: 프로그램이 끝나는 방식을 바꿉니다.
+  - 남는 한계: 프로그램 밖에서 온, 타입이 `any`인 값(패키지가 준 값)이 준 약속을 기다리지 않는 것은 찾지 못합니다.
 - 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 아래 "런타임이 계산하는 호출" 말고는 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
   - 런타임이 계산하는 호출(issue #183)은 표시하지 않습니다. 로캘은 없거나 `undefined`, `"en"`, `"en-US"`여야 하고, 옵션은 그 자리에 쓴 객체여야 합니다(변수에 담은 옵션과 전개는 멈춤).
     - `a.localeCompare(b)`: 옵션은 `numeric`(`true`/`false`)과 `sensitivity`(`"base"`, `"accent"`, `"variant"`)만 됩니다.
@@ -466,6 +478,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
 - 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
+- 비동기 코드: `tests/fixtures/convert/async-tasks`(파일을 읽고 고쳐 쓰며 마지막 `main()`의 오류를 잡음)와 `async-fails`(잡지 않은 오류로 종료 코드 1)를 손으로 채운 답과 가짜 백엔드로 변환해, Node로 기록한 케이스와 비교합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청
   - 받지 않은 컴파일 수정·케이스 수정 응답의 이유가 다음 요청에 들어가고, 그 단락 말고는 앞 프롬프트와 바이트까지 같은 것. 같은 이유로 다시 거절되면 같은 프롬프트를 다시 묻지 않는 것(issue #82)

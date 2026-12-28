@@ -87,6 +87,11 @@ pub struct Program {
     /// only `py::sum` does (issue #188).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float_sums: Vec<SourceLine>,
+    /// TypeScript: where an `async` function starts and where a promise is
+    /// waited for (issue #269), sorted by file and line. All of it runs in
+    /// order, so the skeleton has plain functions and calls there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<SourceLine>,
     /// Python: the lines that name the built-in `input` (issue #250).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<SourceLine>,
@@ -538,8 +543,7 @@ pub struct Function {
     pub returns: Type,
     /// `function*`.
     pub generator: bool,
-    /// `async` functions are not supported in v1; they are listed in
-    /// `unsupported` as well.
+    /// TypeScript: `returns` is what its promise gives ([`Program::waits`]).
     pub is_async: bool,
     /// Defined as `const name = (...) => ...` or `const name = function`.
     pub arrow: bool,
@@ -986,6 +990,16 @@ pub const FILE_MODE_UNKNOWN: &str = "file mode source unknown";
 /// only, so `convert` stops before any model call, as for files. In code
 /// nothing reaches, the frontend writes a note instead.
 pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
+
+/// The start of the `construct` of an [`Unsupported`] entry for asynchronous
+/// TypeScript that the entry point reaches (`asynchronous code outside the
+/// v1 range (Promise.all)`, issue #269): `for await`, `Promise` and its
+/// methods, async generators, and a promise that nothing waits for where it
+/// is made. The program may do things in another order than its text, so
+/// `convert` stops before any model call. In code nothing reaches, the
+/// frontend writes a note instead. `async` functions that are waited for
+/// are none of it ([`Program::waits`]).
+pub const ASYNC_OUTSIDE_V1: &str = "asynchronous code outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a Python `re` call the
 /// regex crate cannot match like Python (`regular expression outside the
