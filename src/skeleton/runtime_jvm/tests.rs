@@ -39,6 +39,9 @@ type Row = (&'static str, &'static [A], &'static str);
 
 include!("expected.rs");
 
+#[path = "tests_collections.rs"]
+mod collections;
+
 /// A string of the tables: U+10D800 to U+10DFFF stand for the unpaired
 /// surrogates, which a Rust string cannot hold.
 fn js(text: &str) -> JString {

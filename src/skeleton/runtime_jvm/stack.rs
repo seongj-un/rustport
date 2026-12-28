@@ -1,6 +1,8 @@
 //! `java.util.Stack`.
 
-use super::array_list::growing;
+use std::rc::Rc;
+
+use super::array_list::{Growing, Kind};
 use super::collection::wider_handle;
 use super::{JString, List, Object, Throwable};
 
@@ -18,7 +20,7 @@ impl<T: Object> Stack<T> {
     /// `new Stack<>()`.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Stack<T> {
-        Stack(growing(super::array_list::Kind::Vector, Vec::new()))
+        Stack(List(Rc::new(Growing::new(Kind::Vector, Vec::new()))))
     }
 
     /// `stack.push(x)`. (Java's gives `x` back.)

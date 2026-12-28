@@ -1,11 +1,18 @@
 //! `java.util.List`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
+use super::Iterate;
+use super::array_list::Growing;
 use super::collection::{CollectionOps, collection_handle};
-use super::exceptions::unsupported_operation;
-use super::sub_list::Reversed;
-use super::{Collection, Comparator, Object, OrThrow, Throwable, ToCollection};
+use super::exceptions::{
+    illegal_argument, index_out_of_bounds, no_such_element, unsupported_operation,
+};
+use super::list_iterator::{Manner, Walk};
+use super::reversed_list::Reversed;
+use super::sub_list::Sub;
+use super::{Collection, Comparator, Object, OrThrow, Throwable, ToCollection, sorting};
 
 /// A `List<T>`, whatever made it: `ArrayList::new()`, `LinkedList::new()`,
 /// [`List::of`], `subList`, `Arrays.asList` or an unmodifiable view. Copies
@@ -19,8 +26,12 @@ collection_handle!(List);
 
 pub(super) type Change<'a, T> = dyn FnMut(T) -> Result<T, Throwable> + 'a;
 
-/// What a kind of list does in its own way.
+/// What a kind of list does in its own way. The rest is as in
+/// `AbstractList`, which cannot be changed, and `List`.
 pub(super) trait ListOps<T: Object>: CollectionOps<T> {
+    /// This same list.
+    fn list(self: Rc<Self>) -> List<T>;
+
     fn get(&self, index: i32) -> Result<T, Throwable>;
 
     fn set(&self, _index: i32, _x: T) -> Result<T, Throwable> {
@@ -31,36 +42,146 @@ pub(super) trait ListOps<T: Object>: CollectionOps<T> {
         unsupported_operation()
     }
 
-    fn insert_all(&self, _index: i32, _other: &Collection<T>) -> Result<bool, Throwable> {
-        unsupported_operation()
+    fn insert_all(&self, index: i32, other: &Collection<T>) -> Result<bool, Throwable> {
+        check_position(index, self.size())?;
+        for (at, x) in (index..).zip(other) {
+            self.insert(at, x)?;
+        }
+        Ok(!other.is_empty())
     }
 
     fn take(&self, _index: i32) -> Result<T, Throwable> {
         unsupported_operation()
     }
 
+    /// Takes out the elements `from..to`.
+    fn remove_range(&self, from: i32, to: i32) {
+        for _ in from..to {
+            self.take(from).or_throw();
+        }
+    }
+
     fn index_of(self: Rc<Self>, x: &T) -> i32 {
-        let mut elements = self.iterator().into_iter();
-        elements.position(|y| x.equals(&y)).map_or(-1, |i| i as i32)
+        self.walk(false).find(x)
     }
 
     fn last_index_of(self: Rc<Self>, x: &T) -> i32 {
-        let mut i = self.size() - 1;
-        while i >= 0 && !x.equals(&self.get(i).or_throw()) {
-            i -= 1;
-        }
-        i
+        self.walk(true).find(x)
     }
 
-    fn sort(self: Rc<Self>, by: Option<&Comparator<T>>);
+    fn sort(self: Rc<Self>, by: Option<&Comparator<T>>) {
+        sort_copy(&self.list(), by);
+    }
 
-    fn replace_all(self: Rc<Self>, change: &mut Change<'_, T>) -> Result<(), Throwable>;
+    fn replace_all(self: Rc<Self>, change: &mut Change<'_, T>) -> Result<(), Throwable> {
+        self.walk(false).replace_all(change)
+    }
 
-    fn sub_list(self: Rc<Self>, from: i32, to: i32) -> Result<List<T>, Throwable>;
+    fn sub_list(self: Rc<Self>, from: i32, to: i32) -> Result<List<T>, Throwable> {
+        Sub::of(self.list(), from, to)
+    }
 
-    /// What an iterator or a sublist compares to see that the list was
-    /// changed by other means.
-    fn changes(&self) -> u32;
+    fn reversed(self: Rc<Self>) -> List<T> {
+        Reversed::of(self.list())
+    }
+
+    /// `listIterator()`, or from the end on `back`wards.
+    fn walk(self: Rc<Self>, back: bool) -> Walk<T> {
+        Walk::new(self.list(), back)
+    }
+
+    /// `removeFirst()` or `removeLast()`.
+    fn take_end(&self, last: bool) -> Result<T, Throwable> {
+        let size = self.size();
+        if size == 0 {
+            return Err(no_such_element());
+        }
+        self.take(if last { size - 1 } else { 0 })
+    }
+
+    /// The size, also of a sublist that must not be used any more.
+    fn length(&self) -> i32 {
+        self.size()
+    }
+
+    /// Counts the changes, for an iterator or a sublist to see that the
+    /// list was changed by other means.
+    fn changes(&self) -> u32 {
+        0
+    }
+
+    /// How an iterator of this list does its checks.
+    fn manner(&self) -> Manner {
+        Manner::Array
+    }
+
+    /// Whether `Collections.unmodifiableList` made it.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// Whether it refuses every change before it looks at anything, as what
+    /// `List.of` makes does.
+    fn refuses_changes(&self) -> bool {
+        false
+    }
+
+    /// The `ArrayList` this is.
+    fn array_list(self: Rc<Self>) -> Option<Rc<Growing<T>>> {
+        None
+    }
+}
+
+/// `IndexOutOfBoundsException` for a place to add at.
+pub(super) fn check_position(index: i32, size: i32) -> Result<(), Throwable> {
+    if index < 0 || index > size {
+        return Err(outside(index, size));
+    }
+    Ok(())
+}
+
+pub(super) fn outside(index: i32, size: i32) -> Throwable {
+    index_out_of_bounds(&format!("Index: {index}, Size: {size}"))
+}
+
+/// Sorts a copy and then puts the elements in their places, so nothing has
+/// changed when a comparison throws.
+pub(super) fn sort_copy<T: Object>(list: &List<T>, by: Option<&Comparator<T>>) {
+    let sorted = RefCell::new(list.0.clone().to_vec());
+    let size = sorted.borrow().len();
+    sorting::sort(&sorted, 0, size, by, &|| ());
+    let it = list.0.clone().walk(false);
+    for x in sorted.take() {
+        it.next().or_throw();
+        it.set(x).or_throw();
+    }
+}
+
+/// `IndexOutOfBoundsException` for an element.
+pub(super) fn check_index(index: i32, size: i32) -> Result<(), Throwable> {
+    if index < 0 || index >= size {
+        return Err(no_element(index, size));
+    }
+    Ok(())
+}
+
+pub(super) fn no_element(index: i32, size: i32) -> Throwable {
+    index_out_of_bounds(&format!("Index {index} out of bounds for length {size}"))
+}
+
+/// The exceptions of `subList(from, to)`.
+pub(super) fn check_range(from: i32, to: i32, size: i32) -> Result<(), Throwable> {
+    if from < 0 {
+        return Err(index_out_of_bounds(&format!("fromIndex = {from}")));
+    }
+    if to > size {
+        return Err(index_out_of_bounds(&format!("toIndex = {to}")));
+    }
+    if from > to {
+        let message = format!("fromIndex({from}) > toIndex({to})");
+        return Err(illegal_argument(&message));
+    }
+    Ok(())
 }
 
 impl<T: Object> List<T> {
@@ -121,7 +242,7 @@ impl<T: Object> List<T> {
 
     /// `list.reversed()`: a view, which changes this list.
     pub fn reversed(&self) -> List<T> {
-        List(Rc::new(Reversed(self.clone())))
+        self.0.clone().reversed()
     }
 
     /// `list.sort(by)`: stable, with the JDK's own steps, so a `by` that
@@ -157,14 +278,12 @@ impl<T: Object> List<T> {
 
     /// `list.removeFirst()`.
     pub fn remove_first(&self) -> Result<T, Throwable> {
-        self.not_empty()?;
-        self.0.take(0)
+        self.0.take_end(false)
     }
 
     /// `list.removeLast()`.
     pub fn remove_last(&self) -> Result<T, Throwable> {
-        self.not_empty()?;
-        self.0.take(self.size() - 1)
+        self.0.take_end(true)
     }
 
     /// `list.addFirst(x)`.
@@ -179,7 +298,7 @@ impl<T: Object> List<T> {
 
     fn not_empty(&self) -> Result<(), Throwable> {
         if self.is_empty() {
-            return Err(super::exceptions::no_such_element());
+            return Err(no_such_element());
         }
         Ok(())
     }

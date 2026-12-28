@@ -57,10 +57,35 @@ pub trait Object: Clone + 'static {
     fn is_null(&self) -> bool {
         false
     }
+
+    /// `null` where the type can hold it.
+    #[doc(hidden)]
+    fn null() -> Option<Self> {
+        None
+    }
+
+    /// The message of the exception that `x.compareTo(null)` is in a class
+    /// of the JDK.
+    #[doc(hidden)]
+    fn compared_to_null(&self) -> &'static str {
+        ""
+    }
+
+    /// The text in `Arrays.deepToString`.
+    #[doc(hidden)]
+    fn deep_text(&self) -> JString {
+        self.to_jstring()
+    }
+
+    /// Whether `Arrays.deepEquals` takes two elements for equal.
+    #[doc(hidden)]
+    fn deep_equals(&self, other: &Self) -> bool {
+        self.equals(other)
+    }
 }
 
 macro_rules! plain_object {
-    ($($t:ty, $variant:ident, $class:literal: $hash:expr, $text:expr, $compare:expr;)*) => {$(
+    ($($t:ty, $variant:ident, $class:literal $other:literal: $hash:expr, $text:expr, $compare:expr;)*) => {$(
         impl Object for $t {
             const PLAIN: bool = true;
 
@@ -91,29 +116,33 @@ macro_rules! plain_object {
             fn to_v(&self) -> V {
                 V::$variant(self.clone())
             }
+
+            fn compared_to_null(&self) -> &'static str {
+                concat!("Cannot read field \"value\" because \"", $other, "\" is null")
+            }
         }
     )*};
 }
 
 plain_object! {
-    bool, Bool, "java.lang.Boolean":
+    bool, Bool, "java.lang.Boolean" "b":
         |b| hash::of_bool(*b), |b| b.to_string().into(), |a, b| a.cmp(b) as i32;
-    i8, Byte, "java.lang.Byte":
+    i8, Byte, "java.lang.Byte" "anotherByte":
         |i| (*i).into(), |i| i.to_string().into(), |a, b| i32::from(*a) - i32::from(*b);
-    i16, Short, "java.lang.Short":
+    i16, Short, "java.lang.Short" "anotherShort":
         |i| (*i).into(), |i| i.to_string().into(), |a, b| i32::from(*a) - i32::from(*b);
-    u16, Char, "java.lang.Character":
+    u16, Char, "java.lang.Character" "anotherCharacter":
         |c| (*c).into(), |c| JString::from_units(&[*c]), |a, b| character::compare(*a, *b);
-    i32, Int, "java.lang.Integer":
+    i32, Int, "java.lang.Integer" "anotherInteger":
         |i| *i, |i| i.to_string().into(), |a, b| a.cmp(b) as i32;
-    i64, Long, "java.lang.Long":
+    i64, Long, "java.lang.Long" "anotherLong":
         |i| hash::of_long(*i), |i| i.to_string().into(), |a, b| a.cmp(b) as i32;
     // `-0.0` is before `0.0`, and `NaN` is after all and equals itself.
-    f32, Float, "java.lang.Float":
+    f32, Float, "java.lang.Float" "anotherFloat":
         |x| float::float_to_int_bits(*x), |x| float::to_string(*x), |a, b| float::compare(*a, *b);
-    f64, Double, "java.lang.Double":
+    f64, Double, "java.lang.Double" "anotherDouble":
         |x| hash::of_double(*x), |x| double::to_string(*x), |a, b| double::compare(*a, *b);
-    JString, Str, "java.lang.String":
+    JString, Str, "java.lang.String" "anotherString":
         JString::hash_code, JString::clone, |a, b| JString::compare_to(a, b);
 }
 
@@ -158,6 +187,26 @@ impl<T: Object> Object for Option<T> {
         self.is_none()
     }
 
+    fn null() -> Option<Self> {
+        Some(None)
+    }
+
+    fn compared_to_null(&self) -> &'static str {
+        self.as_ref().map_or("", Object::compared_to_null)
+    }
+
+    fn deep_text(&self) -> JString {
+        self.as_ref()
+            .map_or_else(|| "null".into(), Object::deep_text)
+    }
+
+    fn deep_equals(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Some(a), Some(b)) => a.deep_equals(b),
+            _ => self.is_none() && other.is_none(),
+        }
+    }
+
     fn to_v(&self) -> V {
         self.as_ref().map_or(V::Null, Object::to_v)
     }
@@ -189,6 +238,7 @@ pub trait AnyObject {
     fn hash_of(&self) -> i32;
     fn text_of(&self) -> JString;
     fn compare_any(&self, other: &V) -> Option<i32>;
+    fn compared_to_none(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -221,6 +271,10 @@ impl<T: Object> AnyObject for T {
 
     fn compare_any(&self, other: &V) -> Option<i32> {
         self.compare_to(other.as_any()?.downcast_ref()?)
+    }
+
+    fn compared_to_none(&self) -> &'static str {
+        self.compared_to_null()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -304,6 +358,14 @@ impl Object for V {
 
     fn is_null(&self) -> bool {
         matches!(self, V::Null)
+    }
+
+    fn null() -> Option<V> {
+        Some(V::Null)
+    }
+
+    fn compared_to_null(&self) -> &'static str {
+        self.object().map_or("", AnyObject::compared_to_none)
     }
 
     fn to_v(&self) -> V {

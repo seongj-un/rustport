@@ -44,6 +44,10 @@ impl<E: Enum> Object for E {
     fn compare_to(&self, other: &E) -> Option<i32> {
         Some(self.ordinal() - other.ordinal())
     }
+
+    fn compared_to_null(&self) -> &'static str {
+        "Cannot invoke \"Object.getClass()\" because \"other\" is null"
+    }
 }
 
 /// `Color.valueOf(name)`: `IllegalArgumentException: No enum constant

@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use super::exceptions::unsupported_operation;
-use super::{Iterator, JString, Object, OrThrow, Throwable, hash};
+use super::{Iterator, JString, List, Object, OrThrow, Throwable, hash};
 
 /// A collection whose static type is `Collection<T>`: a list, a set, a
 /// queue, or the values of a map. Every other handle becomes one with
@@ -36,6 +36,17 @@ pub(super) trait CollectionOps<T: Object> {
         Sort::Other
     }
 
+    /// Whether the JDK has only one object of this class and content, as
+    /// `List.of()`.
+    fn is_shared(&self) -> bool {
+        false
+    }
+
+    /// Itself, when `List.of` made it.
+    fn list_of(self: Rc<Self>) -> Option<List<T>> {
+        None
+    }
+
     fn size(&self) -> i32;
 
     fn iterator(self: Rc<Self>) -> Iterator<T>;
@@ -61,34 +72,19 @@ pub(super) trait CollectionOps<T: Object> {
     }
 
     fn remove(self: Rc<Self>, x: &T) -> bool {
-        let it = self.iterator();
-        for y in &it {
-            if x.equals(&y) {
-                it.remove().or_throw();
-                return true;
-            }
-        }
-        false
+        remove_one(&self.iterator(), x)
     }
 
     fn remove_if(self: Rc<Self>, test: &mut Test<'_, T>) -> Result<bool, Throwable> {
-        let it = self.iterator();
-        let mut changed = false;
-        while it.has_next() {
-            if test(it.next()?)? {
-                it.remove()?;
-                changed = true;
-            }
-        }
-        Ok(changed)
+        remove_where(&self.iterator(), test)
     }
 
     fn remove_all(self: Rc<Self>, other: &Collection<T>) -> bool {
-        self.remove_if(&mut |x| Ok(other.contains(&x))).or_throw()
+        remove_where(&self.iterator(), &mut |x| Ok(other.contains(&x))).or_throw()
     }
 
     fn retain_all(self: Rc<Self>, other: &Collection<T>) -> bool {
-        self.remove_if(&mut |x| Ok(!other.contains(&x))).or_throw()
+        remove_where(&self.iterator(), &mut |x| Ok(!other.contains(&x))).or_throw()
     }
 
     fn clear(self: Rc<Self>) {
@@ -99,12 +95,39 @@ pub(super) trait CollectionOps<T: Object> {
     }
 
     fn for_each(self: Rc<Self>, action: &mut Action<'_, T>) -> Result<(), Throwable> {
-        let it = self.iterator();
-        while it.has_next() {
-            action(it.next()?)?;
-        }
-        Ok(())
+        each(&self.iterator(), action)
     }
+}
+
+/// `remove(x)` by an iterator.
+pub(super) fn remove_one<T: Object>(it: &Iterator<T>, x: &T) -> bool {
+    for y in it {
+        if x.equals(&y) {
+            it.remove().or_throw();
+            return true;
+        }
+    }
+    false
+}
+
+/// `removeIf` by an iterator.
+pub(super) fn remove_where<T>(it: &Iterator<T>, test: &mut Test<'_, T>) -> Result<bool, Throwable> {
+    let mut changed = false;
+    while it.has_next() {
+        if test(it.next()?)? {
+            it.remove()?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// `forEach` by an iterator.
+pub(super) fn each<T>(it: &Iterator<T>, action: &mut Action<'_, T>) -> Result<(), Throwable> {
+    while it.has_next() {
+        action(it.next()?)?;
+    }
+    Ok(())
 }
 
 pub(super) type Test<'a, T> = dyn FnMut(T) -> Result<bool, Throwable> + 'a;
@@ -200,7 +223,9 @@ macro_rules! collection_handle {
 
             /// `c == other`: the same collection.
             pub fn same(&self, other: &$handle<T>) -> bool {
-                std::ptr::addr_eq(Rc::as_ptr(&self.0), Rc::as_ptr(&other.0))
+                let (a, b) = (&self.0, &other.0);
+                std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b))
+                    || a.is_shared() && b.is_shared() && a.class_name() == b.class_name()
             }
         }
 

@@ -1,9 +1,12 @@
 //! `java.util.Collections`.
 
-use super::{
-    Collection, Comparator, List, Map, Object, OrThrow, Random, Set, Throwable, ToCollection,
-};
-use super::{TreeMap, TreeSet};
+use super::arrays::search;
+use super::collection::Sort;
+use super::comparator::natural;
+use super::exceptions::illegal_argument;
+use super::fixed_list::Fixed;
+use super::{Collection, Comparator, List, Map, Object, OrThrow, Random, Set, Throwable};
+use super::{ToCollection, TreeMap, TreeSet, fixed_list};
 
 /// `Collections.sort(list)`: in natural order, stable.
 pub fn sort<T: Object>(list: &List<T>) {
@@ -16,18 +19,25 @@ pub fn sort_with<T: Object>(list: &List<T>, by: &Comparator<T>) {
 }
 
 /// `Collections.reverse(list)`.
-pub fn reverse<T: Object>(_list: &List<T>) {
-    todo!()
+pub fn reverse<T: Object>(list: &List<T>) {
+    let size = list.size();
+    for i in 0..size / 2 {
+        swap(list, i, size - 1 - i).or_throw();
+    }
 }
 
 /// `Collections.swap(list, i, j)`.
-pub fn swap<T: Object>(_list: &List<T>, _i: i32, _j: i32) -> Result<(), Throwable> {
-    todo!()
+pub fn swap<T: Object>(list: &List<T>, i: i32, j: i32) -> Result<(), Throwable> {
+    let x = list.set(j, list.get(i)?)?;
+    list.set(i, x)?;
+    Ok(())
 }
 
 /// `Collections.fill(list, x)`: every place that is there.
-pub fn fill<T: Object>(_list: &List<T>, _x: T) {
-    todo!()
+pub fn fill<T: Object>(list: &List<T>, x: T) {
+    for i in 0..list.size() {
+        list.set(i, x.clone()).or_throw();
+    }
 }
 
 /// `Collections.shuffle(list, random)`.
@@ -41,57 +51,91 @@ pub fn shuffle<T: Object>(list: &List<T>, random: &Random) {
 /// `Collections.addAll(c, a, b)`: `collections::add_all(&c, [a, b])`.
 pub fn add_all<T: Object>(c: &impl ToCollection<T>, elements: impl IntoIterator<Item = T>) -> bool {
     let c = c.to_collection();
-    elements
-        .into_iter()
-        .fold(false, |changed, x| c.add(x) | changed)
+    let mut changed = false;
+    for x in elements {
+        changed |= c.add(x);
+    }
+    changed
 }
 
 /// `Collections.binarySearch(list, x)` in a sorted list: where `x` is, or
 /// `-(where it belongs) - 1`.
 pub fn binary_search<T: Object>(list: &List<T>, x: &T) -> i32 {
-    binary_search_with(list, x, &Comparator::natural_order())
+    search(list.size(), |i| natural(&list.at(i), x, "\"midVal\""))
 }
 
 /// `Collections.binarySearch(list, x, by)`.
-pub fn binary_search_with<T: Object>(_list: &List<T>, _x: &T, _by: &Comparator<T>) -> i32 {
-    todo!()
+pub fn binary_search_with<T: Object>(list: &List<T>, x: &T, by: &Comparator<T>) -> i32 {
+    search(list.size(), |i| by.compare(&list.at(i), x))
 }
 
 /// `Collections.max(c)`: the first of the greatest; `NoSuchElementException`
 /// for an empty collection.
 pub fn max<T: Object>(c: &impl ToCollection<T>) -> Result<T, Throwable> {
-    max_with(c, &Comparator::natural_order())
+    best(c, |next, best| natural(next, best, "\"next\"") > 0)
 }
 
 /// `Collections.max(c, by)`.
-pub fn max_with<T: Object>(_c: &impl ToCollection<T>, _by: &Comparator<T>) -> Result<T, Throwable> {
-    todo!()
+pub fn max_with<T: Object>(c: &impl ToCollection<T>, by: &Comparator<T>) -> Result<T, Throwable> {
+    best(c, |next, best| by.compare(next, best) > 0)
 }
 
 /// `Collections.min(c)`: the first of the least; `NoSuchElementException`
 /// for an empty collection.
 pub fn min<T: Object>(c: &impl ToCollection<T>) -> Result<T, Throwable> {
-    min_with(c, &Comparator::natural_order())
+    best(c, |next, best| natural(next, best, "\"next\"") < 0)
 }
 
 /// `Collections.min(c, by)`.
-pub fn min_with<T: Object>(_c: &impl ToCollection<T>, _by: &Comparator<T>) -> Result<T, Throwable> {
-    todo!()
+pub fn min_with<T: Object>(c: &impl ToCollection<T>, by: &Comparator<T>) -> Result<T, Throwable> {
+    best(c, |next, best| by.compare(next, best) < 0)
+}
+
+fn best<T: Object>(
+    c: &impl ToCollection<T>,
+    better: impl Fn(&T, &T) -> bool,
+) -> Result<T, Throwable> {
+    let it = c.to_collection().iterator();
+    let mut best = it.next()?;
+    while it.has_next() {
+        let next = it.next()?;
+        if better(&next, &best) {
+            best = next;
+        }
+    }
+    Ok(best)
 }
 
 /// `Collections.frequency(c, x)`.
-pub fn frequency<T: Object>(_c: &impl ToCollection<T>, _x: &T) -> i32 {
-    todo!()
+pub fn frequency<T: Object>(c: &impl ToCollection<T>, x: &T) -> i32 {
+    let c = c.to_collection();
+    c.into_iter().filter(|y| x.equals(y)).count() as i32
 }
 
 /// `Collections.disjoint(a, b)`: whether they have no element in common.
-pub fn disjoint<T: Object>(_a: &impl ToCollection<T>, _b: &impl ToCollection<T>) -> bool {
-    todo!()
+pub fn disjoint<T: Object>(a: &impl ToCollection<T>, b: &impl ToCollection<T>) -> bool {
+    let (mut each, mut other) = (a.to_collection(), b.to_collection());
+    // The one that is asked is a set, else the longer one.
+    let turn = if each.0.sort_of() == Sort::Set {
+        true
+    } else if other.0.sort_of() == Sort::Set {
+        false
+    } else {
+        let (size, other_size) = (each.size(), other.size());
+        if size == 0 || other_size == 0 {
+            return true;
+        }
+        size > other_size
+    };
+    if turn {
+        std::mem::swap(&mut each, &mut other);
+    }
+    !each.into_iter().any(|x| other.contains(&x))
 }
 
 /// `Collections.unmodifiableList(list)`: a view that cannot change it.
-pub fn unmodifiable_list<T: Object>(_list: &List<T>) -> List<T> {
-    todo!()
+pub fn unmodifiable_list<T: Object>(list: &List<T>) -> List<T> {
+    fixed_list::read_only(list)
 }
 
 /// `Collections.unmodifiableSet(set)`: a view that cannot change it.
@@ -121,7 +165,7 @@ pub fn unmodifiable_sorted_map<K: Object, V: Object>(_map: &TreeMap<K, V>) -> Tr
 
 /// `Collections.emptyList()`: it cannot be changed.
 pub fn empty_list<T: Object>() -> List<T> {
-    todo!()
+    fixed_list::fixed(Fixed::Empty, Vec::new())
 }
 
 /// `Collections.emptySet()`: it cannot be changed.
@@ -135,8 +179,8 @@ pub fn empty_map<K: Object, V: Object>() -> Map<K, V> {
 }
 
 /// `Collections.singletonList(x)`: it cannot be changed.
-pub fn singleton_list<T: Object>(_x: T) -> List<T> {
-    todo!()
+pub fn singleton_list<T: Object>(x: T) -> List<T> {
+    fixed_list::fixed(Fixed::Single, vec![x])
 }
 
 /// `Collections.singleton(x)`: a set that cannot be changed.
@@ -150,6 +194,9 @@ pub fn singleton_map<K: Object, V: Object>(_key: K, _value: V) -> Map<K, V> {
 }
 
 /// `Collections.nCopies(n, x)`: a list that cannot be changed.
-pub fn n_copies<T: Object>(_n: i32, _x: T) -> Result<List<T>, Throwable> {
-    todo!()
+pub fn n_copies<T: Object>(n: i32, x: T) -> Result<List<T>, Throwable> {
+    let Ok(length) = usize::try_from(n) else {
+        return Err(illegal_argument(&format!("List length = {n}")));
+    };
+    Ok(fixed_list::fixed(Fixed::Copies, vec![x; length]))
 }

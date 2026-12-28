@@ -1,7 +1,29 @@
 //! Maps and sets that cannot be changed: `Map.of`, `Set.of` and those of
 //! `Collections`.
 
-use super::{Collection, Entry, Map, Object, Set};
+use super::exceptions::unsupported_operation;
+use super::{Collection, Entry, Iterate, Iterator, Map, Object, Set, Throwable};
+
+/// The iterator of an unmodifiable view.
+pub(super) fn read_only_iterator<T: 'static>(it: Iterator<T>) -> Iterator<T> {
+    Iterator::new(ReadOnlyIterator(it))
+}
+
+struct ReadOnlyIterator<T>(Iterator<T>);
+
+impl<T> Iterate<T> for ReadOnlyIterator<T> {
+    fn has_next(&self) -> bool {
+        self.0.has_next()
+    }
+
+    fn next(&self) -> Result<T, Throwable> {
+        self.0.next()
+    }
+
+    fn remove(&self) -> Result<(), Throwable> {
+        unsupported_operation()
+    }
+}
 
 /// `Set.of(elements)`.
 pub(super) fn set_of<T: Object>(_elements: Vec<T>) -> Set<T> {
