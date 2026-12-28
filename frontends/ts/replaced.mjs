@@ -1,0 +1,107 @@
+// Built-in functions that the program replaces or adds (issue #229):
+// `String.prototype.trim = ..`, `Date.parse = ..`, `Object.defineProperty(
+// Array.prototype, "last", ..)`. Every other rule takes `x.trim()` for the
+// function of the language, and so does the converted program.
+
+import ts from "typescript";
+
+import { bare, isAccess, keyOf, wrapped } from "./syntax.mjs";
+
+/** Functions that write members of their first argument. */
+const WRITERS = {
+  Object: new Set(["assign", "defineProperties", "defineProperty", "setPrototypeOf"]),
+  Reflect: new Set(["defineProperty", "deleteProperty", "set", "setPrototypeOf"]),
+};
+const DEFINERS = new Set(["__defineGetter__", "__defineSetter__"]);
+/** What a file gives to others the old way (`module.exports = ..`). */
+const EXPORTS = new Set(["exports", "module"]);
+/** Members that are there to be set, and are no functions. The types here do
+ * not declare them all. */
+const SETTINGS = new Set(["Error.stackTraceLimit", "process.exitCode", "process.noDeprecation", "process.title"]);
+/** How many names set to one another are followed. */
+const MAX_NAMES = 8;
+
+/** Whether `node` is written to: assigned, counted up, deleted, or a name in
+ * a pattern that is assigned (`[a.b] = pair`). */
+function isWritten(node) {
+  let e = wrapped(node);
+  let { parent } = e;
+  if (ts.isDeleteExpression(parent)) return true;
+  if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) {
+    return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken;
+  }
+  while (ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) || ts.isSpreadElement(parent)
+    || ts.isSpreadAssignment(parent) || (ts.isPropertyAssignment(parent) && parent.initializer === e)) [e, parent] = [parent, parent.parent];
+  const isAssigned = ts.isBinaryExpression(parent) && parent.left === e
+    && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+  return isAssigned || (ts.isForOfStatement(parent) && parent.initializer === e);
+}
+
+/** `(node) => name`: what the expression `node` replaces, `undefined` when
+ * nothing. Setting what is no function (`process.exitCode`, `regex.lastIndex`,
+ * `error.message`) replaces nothing. `objectOf` names the module of Node or
+ * the global object that an expression is. */
+export function replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, objectOf }) {
+  const isHere = (d) => isProjectFile(d.getSourceFile());
+  const typeAt = (e) => checker.getTypeAtLocation(e);
+  /** The value a `const` stands for, else `e` itself. */
+  const valueOf = (e, names = 0) => {
+    e = bare(e);
+    const decl = ts.isIdentifier(e) && names < MAX_NAMES ? symbolOf(e)?.valueDeclaration : undefined;
+    const isConst = decl !== undefined && isHere(decl) && ts.isVariableDeclaration(decl) && decl.initializer !== undefined
+      && (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0;
+    return isConst ? valueOf(decl.initializer, names + 1) : e;
+  };
+  /** Whether `e` is what the instances of a class take their methods from. */
+  const isPrototype = (e) => {
+    if (ts.isCallExpression(e)) return isAccess(e.expression) && keyOf(e.expression) === "getPrototypeOf" && isGlobal(bare(e.expression.expression), "Object");
+    if (!isAccess(e)) return false;
+    // A field that a type of the program calls `prototype` is not one.
+    const own = checker.getPropertyOfType(typeAt(bare(e.expression)), "prototype");
+    const isField = own?.declarations?.some((d) => isHere(d) && (ts.isClassElement(d) || ts.isTypeElement(d) || ts.isObjectLiteralElementLike(d)));
+    return keyOf(e) === "__proto__" || (keyOf(e) === "prototype" && !isField);
+  };
+  /** Whether `e` is an object of the language or of Node that every file
+   * sees: `Math`, `globalThis.Date`, `process.stdout`. */
+  const isBuiltIn = (e) => {
+    if (objectOf(e) !== undefined) return true;
+    if (isAccess(e)) {
+      const owner = objectOf(e.expression);
+      return owner === "globalThis" || (owner === "process" && /^std(out|err)$/.test(keyOf(e) ?? ""));
+    }
+    if (!ts.isIdentifier(e) || EXPORTS.has(e.text)) return false;
+    const { declarations = [], flags = 0 } = symbolOf(e) ?? {};
+    return declarations.length > 0 && (flags & ts.SymbolFlags.Value) !== 0 && isGlobal(e, e.text) && declarations.some((d) => !isHere(d));
+  };
+  /** The member `key` of `owner`, where the language or Node declares it. */
+  const declared = (owner, key) => {
+    const member = key === undefined ? undefined : checker.getPropertyOfType(checker.getApparentType(typeAt(owner)), key);
+    return member?.declarations?.length > 0 && !member.declarations.some(isHere) ? member : undefined;
+  };
+  const isFunction = (member) => (member.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Function)) !== 0;
+  const nameOf = (e) => {
+    if (isAccess(e)) return `${nameOf(bare(e.expression))}${ts.isPropertyAccessExpression(e) ? `.${e.name.text}` : `[${keyOf(e) ?? ".."}]`}`;
+    return ts.isIdentifier(e) ? e.text : ts.isCallExpression(e) ? `${nameOf(bare(e.expression))}(..)` : "(..)";
+  };
+
+  return (node) => {
+    if (isAccess(node) && isWritten(node)) {
+      const owner = valueOf(node.expression);
+      // `(this as any).__proto__ = new.target.prototype` gives one object a
+      // prototype, as `Object.setPrototypeOf(this, ..)` does.
+      if (keyOf(node) === "__proto__" && !isPrototype(owner) && !isBuiltIn(owner)) return undefined;
+      const member = declared(owner, keyOf(node));
+      const isReplaced = isPrototype(node) || isPrototype(owner)
+        || (member !== undefined ? isFunction(member) : isBuiltIn(owner) && !SETTINGS.has(`${objectOf(owner) ?? nameOf(owner)}.${keyOf(node)}`));
+      return isReplaced ? `${nameOf(node)} set by the program` : undefined;
+    }
+    const callee = ts.isCallExpression(node) ? bare(node.expression) : undefined;
+    if (callee === undefined || !isAccess(callee)) return undefined;
+    const [by, key] = [bare(callee.expression), keyOf(callee)];
+    const isWriter = Object.keys(WRITERS).some((name) => WRITERS[name].has(key) && isGlobal(by, name));
+    const target = isWriter ? node.arguments[0] : DEFINERS.has(key) ? by : undefined;
+    if (target === undefined) return undefined;
+    const owner = valueOf(target);
+    return isPrototype(owner) || isBuiltIn(owner) ? `${nameOf(bare(target))} changed by ${nameOf(callee)}` : undefined;
+  };
+}

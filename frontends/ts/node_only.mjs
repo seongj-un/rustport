@@ -2,8 +2,9 @@
 // that differ on every run, timers and other code that runs later, other
 // processes and the network, code made while it runs, npm packages, the
 // place of the program's own files, an error printed whole (its stack
-// names files and lines of the original), and the ways of `console` to
-// print that the runtime does not have (issue #268).
+// names files and lines of the original), the ways of `console` to print
+// that the runtime does not have (issue #268), and built-in functions the
+// program replaces (issue #229, `replaced.mjs`).
 //
 // Names count where they are mentioned, not only where they are called, so
 // `const id = randomUUID` and `rows.sort(() => Math.random())` count too.
@@ -13,6 +14,7 @@ import ts from "typescript";
 
 import { errorValues } from "./error_values.mjs";
 import { printedShapes, STOPS } from "./print_values.mjs";
+import { replacedFunctions } from "./replaced.mjs";
 import { bare, isAccess, keyOf, wrapped } from "./syntax.mjs";
 
 /** Modules of Node of which nothing can be converted; `x/promises` is also
@@ -221,6 +223,7 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     return !isOther(p.getSourceFile());
   };
 
+  const replacedBy = replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, objectOf });
   const { follow, isError, isOneError, isHanded, isHeld, isOnlyError, isMessageFirst } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
   const { shapesOf, isText } = printedShapes({ checker, sources: [...program], inProgram, symbolOf, isOnlyError, isMessageFirst, memberOf });
   /** The function of `console` that `e` is: `console.error`, a name set to
@@ -417,7 +420,7 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
       if (from !== undefined && isLoaded && isOutside(from)) uses.push({ node, name: from, isTest });
       return;
     }
-    const name = useAt(node);
+    const name = replacedBy(node) ?? useAt(node);
     if (name !== undefined) uses.push({ node, name, isTest });
     if (isMessageFirst(node) && node.operatorToken.kind === ts.SyntaxKind.BarBarToken && isError(node.right)) messages.push(node);
     ts.forEachChild(node, visit);

@@ -8,6 +8,10 @@ import java.util.List;
  * to. A mark set where a value is made reaches every place the value can. An
  * edge may hold marks back. Each node is visited once a mark, so the time is
  * linear in the nodes and edges.
+ *
+ * <p>A mark has a second form for a value whose type does not say what it
+ * holds, like the {@code Object} a list is given as: something in it has the
+ * mark. It goes along with the value until a type names the content again.
  */
 final class Graph {
     /** The value can be null. */
@@ -22,9 +26,13 @@ final class Graph {
     static final int HASH = 16;
     /** A collection that fails on a null: one of {@code List.of}, a TreeMap. */
     static final int REFUSES = 32;
-    static final int ALL = 63;
+    /** A value of a type parameter: null where the argument says so, which its own class does not see. */
+    static final int OPEN = 64;
+    static final int ALL = 127;
     /** What a container shows of what it holds. */
     static final int SHOWN = ORDER | TEXT | HASH;
+    /** How far the second form of a mark is from the first. */
+    private static final int HELD = 7;
 
     /** The node of a value that never has a mark: a number, a literal. */
     static final int NONE = -1;
@@ -35,12 +43,15 @@ final class Graph {
     private int[] first = new int[1024];
     private int[] next = new int[1024];
     private int[] target = new int[1024];
-    private byte[] lets = new byte[1024];
-    private byte[] marks = new byte[1024];
-    /** Why a node has ORDER, TEXT or HASH: a place in {@code reasons}. */
-    private final int[][] why = {new int[1024], new int[1024], new int[1024]};
+    /** The marks an edge lets through, and what it makes of them: how far it moves them up. */
+    private short[] lets = new short[1024];
+    private byte[] moves = new byte[1024];
+    private short[] marks = new short[1024];
+    /** Why a node has ORDER, TEXT or HASH, for itself and for what it holds: a place in {@code reasons}. */
+    private final int[][] why = new int[6][1024];
     private final List<String> reasons = new ArrayList<>();
     private int[] queue = new int[1024];
+    private short[] queued = new short[1024];
 
     int node() {
         if (nodes == first.length) {
@@ -59,23 +70,49 @@ final class Graph {
     }
 
     void edge(int from, int to, int marks) {
-        if (from == NONE || to == NONE || from == to) {
+        edge(from, to, marks | marks << HELD, 0);
+    }
+
+    /** {@code value} shows {@code part}, whose type says what it is. */
+    void shows(int value, int part, int marks) {
+        edge(part, value, marks, 0);
+    }
+
+    /** {@code value} holds {@code content}, and its type does not name it. */
+    void holds(int value, int content) {
+        edge(content, value, SHOWN << HELD, 0);
+        edge(content, value, SHOWN, HELD);
+    }
+
+    /** {@code content} is named again: it can be anything {@code value} holds. */
+    void held(int value, int content) {
+        edge(value, content, SHOWN << HELD, 0);
+        edge(value, content, SHOWN << HELD, -HELD);
+    }
+
+    private void edge(int from, int to, int marks, int moved) {
+        if (from == NONE || to == NONE || from == to && moved == 0) {
             return;
         }
         if (edges == next.length) {
             next = Arrays.copyOf(next, edges * 2);
             target = Arrays.copyOf(target, edges * 2);
             lets = Arrays.copyOf(lets, edges * 2);
+            moves = Arrays.copyOf(moves, edges * 2);
         }
         target[edges] = to;
-        lets[edges] = (byte) marks;
+        lets[edges] = (short) marks;
+        moves[edges] = (byte) moved;
         next[edges] = first[from];
         first[from] = edges++;
-        for (int mark = 1; mark <= REFUSES; mark <<= 1) {
-            if ((marks & mark) != 0 && has(from, mark)) {
-                spread(to, mark, reason(from, mark));
-            }
+        for (int left = this.marks[from] & marks; left != 0; left &= left - 1) {
+            int mark = Integer.lowestOneBit(left);
+            spread(to, moved(mark, moved), reason(from, mark));
         }
+    }
+
+    private static int moved(int mark, int by) {
+        return by < 0 ? mark >> -by : mark << by;
     }
 
     /** A node that gets what both have. */
@@ -86,13 +123,13 @@ final class Graph {
         return node;
     }
 
-    /** A node that gets what {@code from} has but the marks held back. */
-    int without(int from, int marks) {
+    /** A node of the same value where it is known not to be null. */
+    int withoutNull(int from) {
         if (from == NONE) {
             return NONE;
         }
         int node = node();
-        edge(from, node, ALL & ~marks);
+        edge(from, node, ALL & ~(NULL | OPEN));
         return node;
     }
 
@@ -126,6 +163,9 @@ final class Graph {
             case ORDER -> why[0];
             case TEXT -> why[1];
             case HASH -> why[2];
+            case ORDER << HELD -> why[3];
+            case TEXT << HELD -> why[4];
+            case HASH << HELD -> why[5];
             default -> null;
         };
     }
@@ -134,23 +174,28 @@ final class Graph {
         if (has(start, mark)) {
             return;
         }
-        int[] of = reasonsOf(mark);
         int waiting = 0;
-        queue[waiting++] = start;
-        marks[start] |= (byte) mark;
+        queue[waiting] = start;
+        queued[waiting++] = (short) mark;
+        marks[start] |= (short) mark;
         while (waiting > 0) {
             int node = queue[--waiting];
+            int now = queued[waiting];
+            int[] of = reasonsOf(now);
             if (of != null) {
                 of[node] = reason;
             }
             for (int edge = first[node]; edge != -1; edge = next[edge]) {
                 int to = target[edge];
-                if ((lets[edge] & mark) != 0 && (marks[to] & mark) == 0) {
-                    marks[to] |= (byte) mark;
+                int then = moved(now, moves[edge]);
+                if ((lets[edge] & now) != 0 && (marks[to] & then) == 0) {
+                    marks[to] |= (short) then;
                     if (waiting == queue.length) {
                         queue = Arrays.copyOf(queue, waiting * 2);
+                        queued = Arrays.copyOf(queued, waiting * 2);
                     }
-                    queue[waiting++] = to;
+                    queue[waiting] = to;
+                    queued[waiting++] = (short) then;
                 }
             }
         }

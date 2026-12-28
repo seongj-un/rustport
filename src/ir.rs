@@ -80,10 +80,19 @@ pub struct Program {
     /// the first parameter (`kotlin.text.trim(String)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
-    /// Java and Kotlin: the first places, at most three, that use each member
-    /// of `library_calls`, sorted by member and place.
+    /// Java and Kotlin: the first places, at most three, that use each member of
+    /// `library_calls`, sorted by member, regular expression and place: a
+    /// member that takes a regular expression has them for each expression
+    /// it is given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_uses: Vec<LibraryUse>,
+    /// C: the functions that run before `main` without a call
+    /// (`__attribute__((constructor))`), in the order they run (issue #316).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_main: Vec<FunctionName>,
+    /// The same for those that run when the program ends (`destructor`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at_exit: Vec<FunctionName>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -135,6 +144,22 @@ pub struct Program {
     /// starts from. `None` with no `modules`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_class: Option<ClassRef>,
+}
+
+/// Java and Kotlin: a place that uses a member of a standard library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryUse {
+    /// As in [`Program::library_calls`].
+    pub member: String,
+    pub file: String,
+    /// The line with the name of the member.
+    pub line: u32,
+    /// The regular expression the call is given (`\s+` of
+    /// `text.split("\\s+")`): a constant, or the program is outside the
+    /// range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
 }
 
 /// Python: one use of a standard function the runtime has in a module of
@@ -316,6 +341,14 @@ pub struct PrintedShape {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConstRef {
+    pub file: String,
+    pub name: String,
+}
+
+/// A function of the program: the file of its module, and its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionName {
     pub file: String,
     pub name: String,
 }
@@ -512,6 +545,9 @@ pub struct TypeAlias {
     /// Go: the methods of a defined type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
+    /// Go: as [`Class::by_effect`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_effect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -620,6 +656,13 @@ pub struct Class {
     /// `None`; a class may have several, in [`JvmType::constructors`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jvm: Option<Box<JvmType>>,
+    /// Go: the receivers of its methods follow what the methods do with the
+    /// value ([`Method::writes_receiver`]), not what the source says (issue
+    /// #231): package variables may hold its values, or its values hold ones
+    /// of a shared interface. The frontend decides it, for `mutated` of the
+    /// parameters its methods are called on goes with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_effect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -734,7 +777,10 @@ pub struct Function {
     pub observed_returns: Vec<String>,
     /// Python: the function's own decorators by name. C: `static` for a
     /// static function defined in a header, which every file including the
-    /// header calls (the skeleton makes it `pub(crate)` and imports it).
+    /// header calls (the skeleton makes it `pub(crate)` and imports it), and
+    /// `constructor` or `destructor` for one C runs by itself
+    /// ([`Program::before_main`], [`Program::at_exit`]), which `src/main.rs`
+    /// calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
     /// C: c2rust's machine translation of the function (unsafe Rust), a
@@ -797,10 +843,7 @@ pub struct JvmType {
     /// `toString`, `copy` and `component1()` are made of, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
-    /// Java and Kotlin, of an interface: a lambda or a reference to a method
-    /// becomes an object of it somewhere.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub lambda: bool,
+
     /// The type parameters with bounds (`T extends Comparable<T>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_bounds: Vec<TypeBound>,
@@ -840,6 +883,10 @@ pub struct JvmType {
     /// or `hashCode` of `Object`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub identity: bool,
+    /// An interface: a lambda or a method reference is an object of it. Of
+    /// those above it, only the ones that have a lambda of their own say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lambda: bool,
     /// An enum: its constants, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constants: Vec<EnumConstant>,
@@ -987,25 +1034,12 @@ pub struct JvmFunction {
     /// too (`class Row(val name: String)`). No code sets those fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sets: Vec<String>,
-    /// Java and Kotlin, of a constructor: other code can get the object
-    /// before the constructor is done.
+    /// A constructor: other code can have the object before it is done. It
+    /// hands `this` on (a lambda or an object of an inner class has it too)
+    /// or calls a method of it, or an initialiser or the constructor it
+    /// calls first does. To read and set its own fields is none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leaks_this: bool,
-}
-
-/// Java and Kotlin: a place that uses a member of a standard library.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LibraryUse {
-    /// As in [`Program::library_calls`].
-    pub member: String,
-    pub file: String,
-    /// The line with the name of the member.
-    pub line: u32,
-    /// The pattern that a member makes a regular expression of, when it is
-    /// written there or a constant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub regex: Option<String>,
 }
 
 /// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call
@@ -1517,6 +1551,13 @@ pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set insi
 /// another module uses (issue #315).
 pub const NAME_INSIDE_STATEMENT: &str = "module name set inside a statement";
 
+/// The start of the `construct` of an [`Unsupported`] entry for the second
+/// of two functions, classes, types or values of one name in a Python module
+/// (`module name defined twice (size)`, issue #315): which one a use reads
+/// depends on when it runs, and a Rust module has one. The frontend keeps
+/// the last, and `convert` stops before any model call.
+pub const NAME_DEFINED_TWICE: &str = "module name defined twice";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
@@ -1565,6 +1606,13 @@ pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
 /// the model to invent it. A function the project defines under the same
 /// name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
+
+/// The start of the `construct` of an [`Unsupported`] entry for a C function
+/// that runs before `main` or when the program ends without a call, where
+/// `src/main.rs` cannot call it as C does (`function outside the v1 range
+/// that C runs by itself (constructor init: ..)`, issue #316): C leaves its
+/// order open, or gives it arguments. `convert` stops before any model call.
+pub const RUN_BY_ITSELF_OUTSIDE_V1: &str = "function outside the v1 range that C runs by itself";
 
 /// The `construct` of an [`Unsupported`] entry for the first declaration of
 /// a file a C program includes and the frontend does not read (`edit.inc`,

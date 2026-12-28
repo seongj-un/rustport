@@ -1,5 +1,7 @@
+import com.sun.source.tree.AnnotatedTypeTree;
 import com.sun.source.tree.AnnotationTree;
 import com.sun.source.tree.ArrayAccessTree;
+import com.sun.source.tree.ArrayTypeTree;
 import com.sun.source.tree.AssertTree;
 import com.sun.source.tree.AssignmentTree;
 import com.sun.source.tree.BinaryTree;
@@ -29,6 +31,7 @@ import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewArrayTree;
 import com.sun.source.tree.NewClassTree;
+import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.ReturnTree;
 import com.sun.source.tree.StatementTree;
@@ -67,6 +70,7 @@ import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
 import javax.lang.model.type.ExecutableType;
+import javax.lang.model.type.PrimitiveType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.lang.model.type.TypeVariable;
@@ -330,7 +334,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
                 : at instanceof MethodInvocationTree call ? accessed(call) : (VariableElement) element(at);
         if (variable != null && !variable.asType().getKind().isPrimitive()) {
             Integer now = known.get(key);
-            known.put(key, graph.without(now != null ? now : declared(variable).node(), Graph.NULL));
+            known.put(key, graph.withoutNull(now != null ? now : declared(variable).node()));
         }
     }
 
@@ -555,10 +559,10 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     private void holds(Project.TypeInfo record, int node, int marks) {
         for (VariableElement field : record.components()) {
             Shapes.Shape shape = declared(field);
-            graph.edge(shapes.wholeNode(shape), node, marks);
+            graph.shows(node, shapes.wholeNode(shape), marks);
             int inside = graph.node();
             showWhole(shape, inside);
-            graph.edge(inside, node, marks);
+            graph.shows(node, inside, marks);
         }
     }
 
@@ -685,7 +689,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     private void remember(String key, VariableElement variable, Shapes.Shape value) {
         known.forget(key);
         if (value != null && !variable.asType().getKind().isPrimitive()) {
-            known.put(key, value.node());
+            known.put(key, shapes.seenAs(value, declared(variable)));
         }
     }
 
@@ -941,7 +945,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         if (!takesNull) {
             needs(tree, selector, value);
         }
-        Shapes.Shape matched = value.at(graph.without(value.node(), Graph.NULL));
+        Shapes.Shape matched = value.at(graph.withoutNull(value.node()));
         Jump jump = new Jump(label);
         label = null;
         jumps.push(jump);
@@ -985,10 +989,13 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         } else if (Modern.isRecordPattern(pattern)) {
             Project.TypeInfo record = project.type(Project.element(type(Modern.recordType(pattern))));
             List<Tree> parts = Modern.components(pattern);
+            Shapes.Shape whole = record == null ? null : shapes.asSuper(value, record.element);
+            if (record != null && whole == null) {
+                whole = shapes.fresh(type(Modern.recordType(pattern)));
+                shapes.flow(value, whole);
+            }
             for (int i = 0; i < parts.size() && record != null; i++) {
-                Shapes.Shape whole = shapes.asSuper(value, record.element);
-                Shapes.Env env = whole == null ? null : shapes.env(record.element, whole);
-                matches(parts.get(i), shapes.read(declared(record.components().get(i)), env));
+                matches(parts.get(i), shapes.read(declared(record.components().get(i)), shapes.env(record.element, whole)));
             }
         } else {
             new TreeScanner<Void, Void>() {
@@ -1098,7 +1105,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         Shapes.Shape value = scan(tree.getExpression(), null);
         convert(tree, tree.getExpression(), value, type(target));
         shapes.flow(value, place);
-        remember(target, value);
+        remember(target, value, place);
         return value == null ? place : value;
     }
 
@@ -1121,7 +1128,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         return shapes.write(declared(variable), env);
     }
 
-    private void remember(ExpressionTree target, Shapes.Shape value) {
+    private void remember(ExpressionTree target, Shapes.Shape value, Shapes.Shape place) {
         String key = key(target);
         if (element(target) instanceof VariableElement variable && variable.getKind().isField()) {
             known.forgetFields();
@@ -1129,7 +1136,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             known.forget(key);
         }
         if (key != null && value != null && !value.type().getKind().isPrimitive()) {
-            known.put(key, value.node());
+            known.put(key, shapes.seenAs(value, place));
         }
     }
 
@@ -1144,7 +1151,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
                 ranCode();
             }
             Shapes.Shape made = shapes.fresh(type(target)).at(Graph.NONE);
-            remember(target, made);
+            remember(target, made, now);
             return made;
         }
         unbox(tree, target, now);
@@ -1204,7 +1211,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     public Shapes.Shape visitInstanceOf(InstanceOfTree tree, Void unused) {
         Shapes.Shape value = scan(tree.getExpression(), null);
         if (tree.getPattern() != null) {
-            matches(tree.getPattern(), value.at(graph.without(value.node(), Graph.NULL)));
+            matches(tree.getPattern(), value.at(graph.withoutNull(value.node())));
         }
         return shapes.fresh(type(tree));
     }
@@ -1277,7 +1284,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         if (on != null && !isStatic) {
             needs(tree, on, receiver);
         }
-        Shapes.Env env = methodEnv(called, type(select), isStatic ? null
+        Shapes.Env env = methodEnv(called, type(select), args, isStatic ? null
                 : receiver != null ? envOf(receiver, (TypeElement) called.getEnclosingElement())
                 : inherited((TypeElement) called.getEnclosingElement()));
         // The compiler's lists are linked: a place in one takes as long as it is far.
@@ -1288,8 +1295,8 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         return result == null ? null : known(tree, shapes.retype(result, type(tree)));
     }
 
-    /** What the type parameters of a method stand for in one call, after those of its class. */
-    private Shapes.Env methodEnv(ExecutableElement called, TypeMirror used, Shapes.Env ofClass) {
+    /** What the type parameters of a method stand for in one call, after those of its class: as the compiler has it, or as the arguments say. */
+    private Shapes.Env methodEnv(ExecutableElement called, TypeMirror used, List<Shapes.Shape> given, Shapes.Env ofClass) {
         List<? extends TypeParameterElement> params = called.getTypeParameters();
         if (params.isEmpty()) {
             return ofClass;
@@ -1300,6 +1307,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             for (int i = 0; i < called.getParameters().size(); i++) {
                 bind(called.getParameters().get(i).asType(), actual.getParameterTypes().get(i), bound);
             }
+        }
+        for (int i = 0; used == null && i < Math.min(given.size(), called.getParameters().size()); i++) {
+            bind(called.getParameters().get(i).asType(), given.get(i), bound);
         }
         Shapes.Shape[] args = new Shapes.Shape[params.size()];
         for (int i = 0; i < args.length; i++) {
@@ -1323,6 +1333,26 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             List<? extends TypeMirror> b = Shapes.arguments((DeclaredType) given);
             for (int i = 0; i < Math.min(a.size(), b.size()); i++) {
                 bind(a.get(i), b.get(i), bound);
+            }
+        }
+    }
+
+    private void bind(TypeMirror formal, Shapes.Shape given, Map<Element, TypeMirror> bound) {
+        TypeMirror wanted = shapes.core(formal);
+        TypeMirror type = given == null ? null : shapes.core(given.type());
+        if (type == null || type.getKind() == TypeKind.NULL) {
+            return;
+        }
+        if (wanted.getKind() == TypeKind.TYPEVAR) {
+            bound.putIfAbsent(((TypeVariable) wanted).asElement(),
+                    type.getKind().isPrimitive() ? project.types.boxedClass((PrimitiveType) type).asType() : type);
+        } else if (wanted instanceof ArrayType array && type.getKind() == TypeKind.ARRAY) {
+            bind(array.getComponentType(), given.element(), bound);
+        } else if (wanted.getKind() == TypeKind.DECLARED) {
+            List<? extends TypeMirror> args = Shapes.arguments((DeclaredType) wanted);
+            Shapes.Shape above = args.isEmpty() ? null : shapes.asSuper(given, Project.element(wanted));
+            for (int i = 0; above != null && i < Math.min(args.size(), above.args().length); i++) {
+                bind(args.get(i), above.args()[i], bound);
             }
         }
     }
@@ -1424,7 +1454,8 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             uses.construct(constructor, args, trees, env, tree, made);
             return made;
         }
-        pass(constructor, args, trees, env, tree, param -> shapes.write(declared(param), env));
+        Shapes.Env all = methodEnv(constructor, null, args, env);
+        pass(constructor, args, trees, all, tree, param -> shapes.write(declared(param), all));
         known.forgetFields();
         made(made, project.type(type));
         return made;
@@ -1460,7 +1491,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
                 if (info.isConstructor() && info.element.getParameters().size() == args.size()
                         && project.types.isSubsignature((ExecutableType) project.types.erasure(info.element.asType()),
                                 (ExecutableType) project.types.erasure(constructor.asType()))) {
-                    Shapes.Env env = envOf(self(type), above);
+                    Shapes.Env env = methodEnv(info.element, null, args, envOf(self(type), above));
                     pass(info.element, args, trees, env, tree, param -> shapes.write(declared(param), env));
                 }
             }
@@ -1523,10 +1554,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     @Override
     public Shapes.Shape visitMemberReference(MemberReferenceTree tree, Void unused) {
-        boolean onType = isTypeName(tree.getQualifierExpression()) || element(tree.getQualifierExpression()) == null
-                && !(bare(tree.getQualifierExpression()) instanceof MethodInvocationTree)
-                && !(bare(tree.getQualifierExpression()) instanceof NewClassTree);
-        Shapes.Shape receiver = onType ? null : scan(tree.getQualifierExpression(), null);
+        ExpressionTree on = tree.getQualifierExpression();
+        boolean onType = isTypeName(on) || on instanceof ParameterizedTypeTree || on instanceof ArrayTypeTree || on instanceof AnnotatedTypeTree;
+        Shapes.Shape receiver = onType ? null : scan(on, null);
         Value function = function(tree);
         if (function == null) {
             return shapes.unsure(shapes.fresh(type(tree)));
@@ -1555,7 +1585,8 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             if (project.type(type) == null) {
                 uses.construct(called, args, null, env, tree, made);
             } else {
-                pass(called, args, null, env, tree, param -> shapes.write(declared(param), env));
+                Shapes.Env all = methodEnv(called, null, args, env);
+                pass(called, args, null, all, tree, param -> shapes.write(declared(param), all));
                 made(made, project.type(type));
             }
             return made;
@@ -1570,7 +1601,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         if (!isStatic) {
             needs(tree, receiver == null ? null : tree.getQualifierExpression(), on);
         }
-        Shapes.Env env = methodEnv(called, null, isStatic ? null : envOf(on, (TypeElement) called.getEnclosingElement()));
+        Shapes.Env env = methodEnv(called, null, rest, isStatic ? null : envOf(on, (TypeElement) called.getEnclosingElement()));
         return invoke(called, on, rest, null, env, tree);
     }
 

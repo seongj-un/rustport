@@ -32,6 +32,9 @@ final class Shapes {
      * the argument of the use has its own.
      */
     private static final int OF_ALL_USES = Graph.ALL & ~Graph.SHOWN;
+    /** They get values of their {@code T} and never give one, so what an object holds is not in them. */
+    private static final Set<String> TAKES_ONLY = Set.of("java.lang.Comparable", "java.util.Comparator", "java.util.function.Consumer",
+            "java.util.function.Predicate");
 
     /** A type, the node of its value, and the shapes of its arguments (an array: its element). */
     record Shape(TypeMirror type, int node, Shape[] args, boolean generic) {
@@ -87,6 +90,8 @@ final class Shapes {
     /** The arguments of {@code this} in its class, where a type parameter means itself. */
     private final Set<Shape[]> selves = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<TypeElement, List<Shape>> supertypes = new HashMap<>();
+    /** What the types above a class hold by its declaration. */
+    private final Map<TypeElement, Integer> written = new HashMap<>();
     private final Map<TypeElement, Map<TypeElement, List<? extends TypeMirror>>> libraryArguments = new HashMap<>();
     /** Whether a type parameter means itself where the scan is. */
     Predicate<Element> inScope = p -> true;
@@ -150,6 +155,7 @@ final class Shapes {
             case TYPEVAR -> {
                 graph.edge(instance(((TypeVariable) core).asElement()), node, Graph.SHOWN);
                 graph.edge(nulls(((TypeVariable) core).asElement()), node, Graph.NULL);
+                graph.mark(node, Graph.OPEN);
                 return new Shape(type, node, NO_ARGS, true);
             }
             case DECLARED -> {
@@ -239,6 +245,17 @@ final class Shapes {
 
     /** What is known of the arguments of a bound and of the type that stands for the parameter goes both ways. */
     private void fits(Shape arg, Shape bound, Env env) {
+        if (core(bound.type()) instanceof TypeVariable above) {
+            // U extends T: a value of U may go where a T does.
+            Shape stood = standsFor(bound, env);
+            if (stood != null) {
+                flow(arg, stood);
+            }
+            if (stood == null || Env.isAround(env, above.asElement())) {
+                graph.edge(arg.node(), nulls(above.asElement()), Graph.NULL);
+            }
+            return;
+        }
         Shape above = bound.args().length == 0 || element(bound) == null ? null : asSuper(arg, element(bound));
         if (above == null) {
             return;
@@ -262,9 +279,11 @@ final class Shapes {
         if (args == shape.args().length) {
             return shape.as(type);
         }
-        Shape other = unsure(fresh(type));
+        Shape other = fresh(type);
+        graph.mark(other.node(), Graph.NULL);
         graph.edge(shape.node(), other.node());
         show(shape, other.node());
+        recover(other.args(), null, other.node());
         return other;
     }
 
@@ -279,18 +298,90 @@ final class Shapes {
 
     /** {@code target} shows what is inside {@code shape}: its text and hash code are made of it. */
     void show(Shape shape, int target) {
-        for (Shape arg : shape.args()) {
-            graph.edge(arg.node(), target, Graph.SHOWN);
-            show(arg, target);
+        hide(shape.args(), null, target);
+        hideWritten(shape, target);
+    }
+
+    /** {@code class Colors extends Box<Set<Color>>}: the type of the value does not name what is written above it. */
+    private void hideWritten(Shape shape, int value) {
+        if (project.type(element(shape)) != null) {
+            graph.holds(value, written(element(shape)));
         }
+    }
+
+    private int written(TypeElement type) {
+        supertypes(type);
+        return written.get(type);
+    }
+
+    /** All but the type parameters, which the value has arguments for. */
+    private void gather(Shape[] args, List<Integer> all) {
+        for (Shape arg : args) {
+            if (core(arg.type()).getKind() != TypeKind.TYPEVAR) {
+                all.add(arg.node());
+                gather(arg.args(), all);
+                if (project.type(element(arg)) != null) {
+                    all.add(written(element(arg)));
+                }
+            }
+        }
+    }
+
+    /** The value goes on as a type that names only what {@code named} has: the rest goes along with the value. */
+    private void hide(Shape[] args, Shape named, int value) {
+        for (Shape arg : args) {
+            if (named == null || !names(named, arg)) {
+                graph.edge(arg.node(), value, Graph.SHOWN);
+                graph.holds(value, arg.node());
+                show(arg, value);
+            }
+        }
+    }
+
+    /** The other way round: these can be null, and have the text and the order of anything that went along. */
+    private void recover(Shape[] args, Shape named, int value) {
+        for (Shape arg : args) {
+            if (named == null || !names(named, arg)) {
+                graph.mark(arg.node(), Graph.NULL);
+                graph.held(value, arg.node());
+                recover(arg.args(), null, value);
+            }
+        }
+    }
+
+    private static boolean names(Shape shape, Shape wanted) {
+        for (Shape arg : shape.args()) {
+            if (arg.node() == wanted.node() || names(arg, wanted)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** A value of {@code from} goes where {@code to} is expected. */
     void flow(Shape from, Shape to) {
         if (from != null && to != null && from != to) {
-            graph.edge(from.node(), to.node());
-            align(from, to);
+            link(from, to);
+            align(from, to, false);
         }
+    }
+
+    private void link(Shape from, Shape to) {
+        graph.edge(from.node(), to.node());
+        if (graph.has(from.node(), Graph.OPEN) && core(from.type()) instanceof TypeVariable param && core(to.type()).getKind() != TypeKind.TYPEVAR) {
+            // No argument says it where the value goes.
+            graph.edge(instance(param.asElement()), to.node(), Graph.NULL);
+        }
+    }
+
+    /** The node of a value where it is known by the type of {@code place}, which may not name what it holds. */
+    int seenAs(Shape value, Shape place) {
+        if (place == null || element(value) == element(place)) {
+            return value.node();
+        }
+        int node = graph.node();
+        flow(value, place.at(node));
+        return node;
     }
 
     /** One place seen from two sides: what either gets, both have. */
@@ -298,13 +389,19 @@ final class Shapes {
         if (a == b) {
             return;
         }
-        graph.edge(a.node(), b.node());
-        graph.edge(b.node(), a.node());
-        align(a, b);
+        link(a, b);
+        link(b, a);
+        align(a, b, true);
     }
 
-    private void align(Shape from, Shape to) {
+    private void align(Shape from, Shape to, boolean both) {
         if (from.args().length == 0 && to.args().length == 0) {
+            if (element(from) != element(to)) {
+                hideWritten(from, to.node());
+                if (both) {
+                    hideWritten(to, from.node());
+                }
+            }
             return;
         }
         TypeMirror source = core(from.type());
@@ -317,20 +414,36 @@ final class Shapes {
             Shape above = asSuper(from, element(to));
             if (above != null) {
                 pair(above, to);
+                if (above != from) {
+                    hide(from.args(), above, to.node());
+                    hideWritten(from, to.node());
+                }
                 return;
             }
             Shape below = element(from) == null ? null : asSuper(to, element(from));
             if (below != null && from.args().length > 0) {
                 pair(from, below);
+                recover(to.args(), below, from.node());
+                if (both) {
+                    hide(to.args(), below, from.node());
+                }
                 return;
             }
         }
-        if (source.getKind() != TypeKind.NULL) {
-            for (Shape arg : to.args()) {
-                unsure(arg);
+        if (both && to.args().length == 0 && element(from) != null) {
+            // A List<Box<Item>> given as a List<? super Low>: a Low goes in where a Box<Item> comes out.
+            Shape below = asSuper(to, element(from));
+            if (below != null) {
+                pair(from, below);
             }
         }
         show(from, to.node());
+        if (both) {
+            show(to, from.node());
+        }
+        if (source.getKind() != TypeKind.NULL) {
+            recover(to.args(), null, to.node());
+        }
     }
 
     private void pair(Shape a, Shape b) {
@@ -403,8 +516,25 @@ final class Shapes {
         if (known == null) {
             known = new ArrayList<>();
             supertypes.put(type, known);
+            // Reading Comparable<Row> above Row already asks for it: the edges come when all are read.
+            int held = graph.node();
+            written.put(type, held);
             for (TypeMirror above : project.types.directSupertypes(type.asType())) {
                 known.add(fresh(above));
+            }
+            List<Integer> all = new ArrayList<>();
+            for (Shape above : known) {
+                if (!TAKES_ONLY.contains(element(above).getQualifiedName().toString())) {
+                    gather(above.args(), all);
+                }
+                if (project.type(element(above)) != null) {
+                    all.add(written(element(above)));
+                }
+            }
+            all.removeIf(node -> node == Graph.NONE);
+            all.forEach(node -> graph.edge(node, held, Graph.SHOWN));
+            if (all.isEmpty()) {
+                written.put(type, Graph.NONE);
             }
         }
         return known;
@@ -490,8 +620,17 @@ final class Shapes {
             return declared.generic() ? inside(declared, env) : declared;
         }
         Element param = ((TypeVariable) core(declared.type())).asElement();
-        // Where no argument in the IR can say that there is a null, the declaration does.
-        return Env.get(env, param) == null || Env.isAround(env, param) ? stood.at(declared.node()) : stood;
+        if (Env.get(env, param) == null) {
+            return stood.at(declared.node());
+        }
+        if (!Env.isAround(env, param)) {
+            return stood;
+        }
+        // Where no argument in the IR can say that there is a null, the declaration does. The text and the order are of this use.
+        int node = graph.node();
+        graph.edge(node, declared.node());
+        graph.edge(node, stood.node(), Graph.SHOWN);
+        return stood.at(node);
     }
 
     /** The shape as an argument of another one: reading and writing go both ways. */

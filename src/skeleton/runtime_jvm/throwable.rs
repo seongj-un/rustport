@@ -1,10 +1,11 @@
 //! `java.lang.Throwable` as a value.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use super::{JString, Text, tables};
+use super::{Array, JString, Object, Text, hash, tables};
 
 /// A thrown Java exception. Copies are the same exception, as Java's
 /// references are, and `==` tells whether two are.
@@ -18,6 +19,8 @@ struct Inner {
     message: Option<JString>,
     cause: Option<Throwable>,
     suppressed: RefCell<Vec<Throwable>>,
+    /// The fields of the program's classes among `classes`.
+    fields: RefCell<Vec<Rc<dyn Any>>>,
 }
 
 /// Lets go of the causes one after another: a program that wraps an
@@ -70,7 +73,23 @@ impl Throwable {
     pub fn declared_as(self, classes: &[&str]) -> Throwable {
         let mut all: Vec<String> = classes.iter().map(|c| c.to_string()).collect();
         all.extend_from_slice(&self.0.classes);
-        Throwable::build(all, self.0.message.clone(), self.0.cause.clone())
+        let made = Throwable::build(all, self.0.message.clone(), self.0.cause.clone());
+        made.0.fields.replace(self.0.fields.borrow().clone());
+        made
+    }
+
+    /// The exception with the fields that one of its classes declares. Each
+    /// class has a type of its own for them.
+    pub fn with_fields<T: 'static>(self, fields: Rc<T>) -> Throwable {
+        self.0.fields.borrow_mut().push(fields);
+        self
+    }
+
+    /// What [`with_fields`](Throwable::with_fields) gave it for the class
+    /// whose fields are a `T`.
+    pub fn fields<T: 'static>(&self) -> Option<Rc<T>> {
+        let all = self.0.fields.borrow();
+        all.iter().find_map(|f| f.clone().downcast().ok())
     }
 
     fn build(
@@ -83,7 +102,13 @@ impl Throwable {
             message,
             cause,
             suppressed: RefCell::default(),
+            fields: RefCell::default(),
         }))
+    }
+
+    /// `e == other`: the same exception.
+    pub fn same(&self, other: &Throwable) -> bool {
+        self == other
     }
 
     /// `e.getClass().getName()`.
@@ -146,8 +171,8 @@ impl Throwable {
     }
 
     /// `e.getSuppressed()`.
-    pub fn get_suppressed(&self) -> Vec<Throwable> {
-        self.0.suppressed.borrow().clone()
+    pub fn get_suppressed(&self) -> Array<Throwable> {
+        self.0.suppressed.borrow().clone().into()
     }
 
     /// `e.toString()`: `class: message`, or the class alone.
@@ -186,6 +211,28 @@ impl Throwable {
         if let Some(cause) = &self.0.cause {
             cause.describe(indent, "Caused by: ", seen, text);
         }
+    }
+}
+
+impl Object for Throwable {
+    fn class_name(&self) -> &str {
+        self.class_name()
+    }
+
+    fn equals(&self, other: &Throwable) -> bool {
+        self.same(other)
+    }
+
+    fn same(&self, other: &Throwable) -> bool {
+        self.same(other)
+    }
+
+    fn hash_code(&self) -> i32 {
+        hash::identity(&self.0)
+    }
+
+    fn to_jstring(&self) -> JString {
+        self.to_jstring()
     }
 }
 

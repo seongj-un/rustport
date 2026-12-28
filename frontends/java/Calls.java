@@ -8,7 +8,6 @@ import com.sun.source.tree.CatchTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompoundAssignmentTree;
 import com.sun.source.tree.EnhancedForLoopTree;
-import com.sun.source.tree.ExpressionStatementTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
@@ -20,7 +19,6 @@ import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewArrayTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParenthesizedTree;
-import com.sun.source.tree.StatementTree;
 import com.sun.source.tree.ThrowTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.TryTree;
@@ -76,6 +74,8 @@ final class Calls extends TreePathScanner<Void, Void> {
     private final Map<TypeElement, CallGraph.Unit> instances = new HashMap<>();
     private final Map<ExecutableElement, CallGraph.Unit> choices = new HashMap<>();
     private final Map<Tree, CallGraph.Unit> functions = new IdentityHashMap<>();
+    /** The interfaces of the program that they are objects of. */
+    private final Set<Project.TypeInfo> lambdas = new HashSet<>();
     /** By a type of the program and a method of the JDK: what the objects of the type have for it. */
     private final Map<TypeElement, Map<ExecutableElement, CallGraph.Unit>> versions = new HashMap<>();
     /** Runs the functions that streams hold. */
@@ -441,12 +441,12 @@ final class Calls extends TreePathScanner<Void, Void> {
         }
         in(body(info.element), () -> {
             if (info.isConstructor()) {
-                String first = firstCall(tree.getBody());
-                if (first.isEmpty() && project.type(Project.element(type.element.getSuperclass())) != null) {
+                MethodInvocationTree first = Construction.constructorCall(tree.getBody());
+                if (first == null && project.type(Project.element(type.element.getSuperclass())) != null) {
                     project.type(Project.element(type.element.getSuperclass())).methods.stream()
                             .filter(m -> m.isConstructor() && m.element.getParameters().isEmpty()).forEach(m -> calls(tree, m, true));
                 }
-                if (!first.equals("this")) {
+                if (first == null || Construction.constructor(first).equals("super")) {
                     current.calls(null, instance(type.element), "sets the fields of " + type.name + line(tree));
                 }
             }
@@ -456,18 +456,6 @@ final class Calls extends TreePathScanner<Void, Void> {
             iterated = outer;
         });
         return null;
-    }
-
-    /** {@code super} or {@code this} where the constructor calls another one. */
-    private static String firstCall(BlockTree body) {
-        for (StatementTree statement : body.getStatements()) {
-            if (statement instanceof ExpressionStatementTree expression && expression.getExpression() instanceof MethodInvocationTree call
-                    && call.getMethodSelect() instanceof IdentifierTree name
-                    && (name.getName().contentEquals("super") || name.getName().contentEquals("this"))) {
-                return name.getName().toString();
-            }
-        }
-        return "";
     }
 
     // Exceptions.
@@ -728,11 +716,22 @@ final class Calls extends TreePathScanner<Void, Void> {
         return null;
     }
 
+    /** Whether a lambda or a method reference is an object of the interface. */
+    boolean isLambda(Project.TypeInfo type) {
+        return lambdas.contains(type);
+    }
+
     /** A call of the interface's method may run the function, unless only the JDK gets it. */
     private void function(Tree tree, CallGraph.Unit unit) {
         TypeElement asked = Project.element(typeOf(tree));
         ExecutableElement method = asked == null ? null : project.functionalMethod(asked);
-        if (method == null || isRunByLibrary(tree)) {
+        if (method == null) {
+            return;
+        }
+        if (project.type(asked) != null) {
+            lambdas.add(project.type(asked));
+        }
+        if (isRunByLibrary(tree)) {
             return;
         }
         String because = "calls the function" + line(tree);

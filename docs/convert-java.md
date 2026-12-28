@@ -1,0 +1,129 @@
+# Java 변환
+
+Java 프로젝트(`src/`의 `.java` 파일, JDK 표준 라이브러리만)를 Rust로 옮깁니다(issue #344). 지금은 뼈대까지만 합니다. 규칙이 타입, 시그니처, 정적 필드와 초기화 순서를 쓰고, 함수 본문은 모두 `todo!()`입니다. 본문을 모델이 채우는 변환은 아직 없어서, `--skeleton-only` 없이 부르면 소스를 읽거나 무엇을 쓰지 않고 사용법 오류(종료 코드 2)로 멈춥니다.
+
+```
+target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-only --target-dir target/convert
+```
+
+## 단계
+
+1. Java 프런트엔드(`frontends/java`)가 소스를 읽어 IR(JSON)을 만듭니다([ir.md](ir.md)의 "Java 필드").
+2. 범위 밖이 하나라도 있으면 멈춥니다(종료 코드 1). 프런트엔드가 적은 것(`unsupported`), 규칙이 뼈대로 쓰지 못하는 것, 런타임에 아직 없는 JDK 멤버를 모두 `파일:줄: 이유: 발췌`로 적습니다. 보고서에서는 파일 작업이 `file_operations_outside_v1`, 나머지가 `java_outside_range`입니다. 다른 언어와 달리 `--skeleton-only`에서도 멈춥니다. 런타임에 없는 것을 쓰는 뼈대는 채울 수 없는데 채울 수 있는 것처럼 보이기 때문입니다.
+3. 뼈대 규칙(`src/skeleton/jvm_rules/`)이 파일마다 Rust 모듈을 씁니다.
+4. 런타임(`src/jvm.rs`, `src/jvm/*.rs`)을 함께 넣고 격리 안에서 `cargo check`합니다. 다른 언어처럼 그 언어의 런타임 파일을 모두 넣습니다. 외부 크레이트는 쓰지 않습니다.
+
+## 필요한 것
+
+- JDK 17 이상. `PATH`의 `javac`와 `java`를 씁니다. 프로젝트의 클래스를 실행하지 않습니다.
+- 런타임의 동작은 JDK 25에 맞춥니다.
+
+## 뼈대 규칙
+
+### 이름
+
+- 파일 하나가 모듈 하나입니다. 모든 파일에 공통인 앞 폴더는 뺍니다(`tabbook/Line.java`는 `line`). `Main.java`는 `main_java`입니다.
+- 타입은 자기 이름입니다. 안쪽 클래스 `Main.Row`는 `Row`이고, 같은 이름이 있으면 `Row2`입니다. 나머지는 snake_case입니다.
+- Rust의 예약어는 `r#match`로, `self`와 `crate`처럼 그것도 안 되는 것은 `self_`로 씁니다. 규칙이나 Rust가 모든 타입에 주는 메서드의 이름(`clone`, `into`, `new`, `from`, `class_init` 등, `naming.rs`의 `OWN_METHODS`)도 뒤에 `_`를 붙입니다.
+- 이름이 같은 메서드가 둘 이상이면 **모두** 매개변수 타입을 붙입니다(`add(int)`는 `add_int`, `add(Object)`는 `add_object`). 하나라도 원래 이름을 남기면, `remove(int)`와 `remove(Integer)`처럼 Rust에서 인자 타입이 같은 둘 중 틀린 것을 불러도 컴파일되기 때문입니다. 재정의한 메서드는 언제나 같은 이름입니다. 생성자는 `new`이고 여럿이면 `new_int_int`입니다.
+
+### 타입
+
+| Java | Rust |
+|---|---|
+| `int` `long` `short` `byte` | `i32` `i64` `i16` `i8` |
+| `char` | `u16`(UTF-16 단위) |
+| `double` `float` `boolean` | `f64` `f32` `bool` |
+| `Integer` 등 | 같은 기본 타입. null이 올 수 있으면 `Option<i32>` |
+| `String` | `jvm::JString` |
+| `Object` | `jvm::V` |
+| `T[]` | `jvm::Array<T>` |
+| JDK의 클래스 | 런타임의 같은 이름. `ArrayList<T>`와 `List<T>`는 둘 다 `jvm::List<T>` |
+| `java.util.function`의 인터페이스 | `jvm::Func0`, `Func1`, `Func2` |
+| 예외 | `jvm::Throwable` |
+
+- null이 올 수 있는 자리만 `Option<T>`입니다. IR의 `jvm_nullable`이 정하고, 없으면 `T`입니다.
+- 인자는 `Copy`이면 값, 아니면 `&T`입니다. 생성자의 인자는 담아 두는 것이라 값입니다. 돌려주는 것은 값입니다.
+- 예외가 밖으로 나갈 수 있는 함수(IR의 `raises`)는 `Result<T, jvm::Throwable>`을 돌려줍니다. 프로그램의 어떤 코드도 잡지 않는 것(`traps`)뿐이면 `T`를 그대로 돌려주고, 본문이 그 자리에서 `.or_throw()`로 끝냅니다.
+- 제네릭의 매개변수는 `T: jvm::Object`입니다. 타입 인자에 null이 올 수 있으면 그 자리가 `Option`입니다(`Maker<Option<jvm::JString>>`). 이때 제네릭 타입의 `T?`는 `Option` 안의 `Option`이 되는데, 런타임의 `equals`, `is_null`, 글로 바꾸기는 둘을 같은 null로 봅니다.
+
+### 클래스와 레코드
+
+- 클래스의 객체는 손잡이입니다: `struct Tab(pub Rc<TabFields>)`. `Clone`한 것은 같은 객체이고, `Deref`로 필드를 읽습니다. 메서드는 언제나 `&self`를 받습니다.
+- 만들어진 뒤에 바뀌는 필드만 `jvm::Field<T>`입니다. `get()`은 복사한 값을 주고 `set(x)`로 바꿉니다. 빌린 채로 다른 코드를 부르는 일이 없으므로, Java에서 되는 재귀와 콜백이 여기서도 됩니다.
+- 레코드는 값입니다: `#[derive(Clone)] struct Line { .. }`. 규칙이 접근자와 숨은 생성자를 씁니다. 두 객체가 같은 객체인지 묻는 코드가 있거나(`==`) 자기 자신을 담으면 클래스처럼 손잡이입니다.
+- 객체를 만들지 않는 클래스는 이름만 있습니다(`struct Main;`).
+- 타입마다 `impl jvm::Object`가 있습니다. 직접 쓴 `equals`, `hashCode`, `toString`, `compareTo`로 잇고, 없으면 레코드는 필드로, 클래스는 객체 자체로 답합니다. 자기 `toString`이 없는 객체를 글로 만들면(`Tab@1b6d3586`) 실행마다 다르므로 런타임이 프로그램을 멈춥니다.
+- 생성자의 원문에는 필드의 초기값과 `{ .. }` 블록을 도는 순서로 앞에 붙입니다. Java가 만든 생성자는 초기값이 리터럴이면 규칙이 씁니다.
+
+### 열거형
+
+- `Copy`인 Rust enum과 `impl jvm::Enum`입니다. 필드가 있으면 상수마다 필드 묶음(`OpFields`)을 처음 쓸 때 만들고 `Deref`로 읽습니다.
+- 몸이 있는 상수(`PLUS { int apply(..) { .. } }`)의 메서드는 열거형의 `plus_apply`이고, `apply`는 규칙이 `match self`로 씁니다.
+
+### 상속과 인터페이스
+
+프로그램 전체를 읽으므로 한 타입 뒤에 올 수 있는 클래스를 모두 압니다.
+
+- 닫힌 것은 enum입니다. 인터페이스, 추상 클래스, 하위 클래스가 있는 클래스가 `enum Shape { Circle(Circle), Square(Square) }`가 되고, `switch`와 `instanceof`는 `match`가 됩니다. 갈래는 실제로 객체가 있는 클래스마다 하나이고, 중간의 인터페이스는 갈래가 되지 않습니다. 넓히는 것은 `.into()`, 좁히는 것은 `as_circle()`과 `Shape::from_v(&v)`입니다.
+- 열린 것은 `Rc<dyn ..>`를 담은 손잡이입니다. 람다나 메서드 참조가 될 수 있는 인터페이스와, 구현하는 클래스가 타입 인자를 정해 버린 인터페이스(`implements Visitor<Double>`)입니다. 람다는 `Rule::from_fn(|x| ..)`로 만듭니다.
+- 재정의되는 메서드는 함수가 둘입니다. 부르는 쪽이 쓰는 이름(`describe`)은 객체의 클래스를 보고 고르고, 그 클래스 자신의 코드는 `shape_describe`입니다. `super.describe()`는 규칙이 쓴 `super_describe()`입니다.
+- 인터페이스가 선언한 `name()`, `toString()`, `getMessage()`처럼 JDK의 상위 클래스가 이미 가진 메서드는, 프로그램에 코드가 없으면 규칙이 JDK의 것으로 잇습니다.
+- JDK의 인터페이스를 구현하는 클래스는 규칙이 런타임의 타입으로 잇습니다: `Iterator`와 `Iterable`은 `jvm::Iterate`와 `jvm::Iterable`의 구현, `Runnable`과 `java.util.function`의 것은 `.into()`로 `jvm::Func0` 등. 코드가 하위 클래스나 상수의 몸에만 있으면(`enum Op implements IntBinaryOperator { ADD { .. } }`) 위의 타입에 객체를 보고 고르는 메서드를 둡니다.
+- 상위 클래스의 필드는 `base: ShapeFields`에 있고 `Deref`로 이어집니다. 하위 클래스가 있는 클래스의 생성자는 필드 묶음(`ShapeFields::new`)을 만듭니다.
+- 안쪽 클래스가 바깥 객체를 쓰면 `outer`에, 메서드 안의 클래스가 쓰는 지역 변수는 그 이름의 필드에 담습니다. 생성자가 그것을 먼저 받습니다.
+- 안쪽 클래스가 바깥의 타입 매개변수를 쓰면(`class Chain<T> { class Node { T value; } }`) 그 매개변수를 자기 것으로 더합니다: `Node<T>`.
+
+### 정적 필드와 정적 초기화
+
+- 컴파일 시점 상수는 `pub const`입니다(글자는 `&'static str`).
+- 나머지는 `thread_local` 칸입니다. `Main::count()`로 읽고 `Main::set_count(x)`로 바꿉니다. 같은 이름의 메서드가 있으면 필드 쪽에 숫자를 붙입니다(`lines2()`).
+- `class_init()`은 규칙이 씁니다. 처음 쓸 때 한 번, 원본의 순서대로 초기값을 만들고 `static { .. }`을 돕니다. 상위 클래스가 먼저입니다. 도는 중에 다시 부르면 그대로 지나갑니다. 예외로 끝나면 `ExceptionInInitializerError`, 그 뒤로는 `NoClassDefFoundError`입니다. 모두 Java와 같습니다.
+- 초기화가 언제 도는지 보일 수 있는 클래스(출력, 다른 클래스의 상태 등. IR의 `static_plain`이 거짓)는 생성자와 정적 메서드도 `class_init()`을 먼저 부릅니다. 이때 모델이 쓰는 본문은 `hello_body`에 있습니다. `main`이 있는 클래스는 `main`보다 먼저 돕니다.
+
+### 예외
+
+- 프로그램의 예외도 `jvm::Throwable`입니다. 클래스마다 그 `Throwable`을 보는 타입이 있습니다. `NotFound::catch(&e)`는 그 클래스나 하위 클래스의 예외일 때만 `Some`이고, `catch` 절의 순서대로 부르면 됩니다.
+- 예외가 선언한 필드는 `Throwable`에 함께 실려 다니고 `e.fields.code`로 읽습니다.
+- 생성자는 `NotFound::with_super(<super(..)로 만든 것>, NotFoundFields { .. })`입니다. 인자를 `super(..)`에 넘기기만 하는 생성자는 규칙이 씁니다.
+
+### 모델이 채울 자리
+
+본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`).
+
+## 범위 밖
+
+멈출 때 적는 이유와 함께 봅니다.
+
+- 프런트엔드가 멈추는 것: 스레드, 리플렉션, 시각, 허용 목록(`frontends/java/LibraryTable.java`)에 없는 JDK 멤버와 라이브러리, 실행마다 달라지는 순서와 글. [ir.md](ir.md)의 `unsupported`에 있습니다.
+- 원문을 쓰인 그대로 읽으면 Java와 다른 낱말이 되는 글자(`frontends/java/Escapes.java`). Java는 낱말을 나누기 전에 유니코드 이스케이프를 그 글자로 바꾸므로 `"\u0022 + f() + \u0022"`는 `f()`를 부르는 코드인데, 규칙은 원문을 그대로 읽습니다.
+  - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 따옴표·역슬래시·줄바꿈이 되는 이스케이프(주석 안도), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
+  - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
+- 위에 프로그램의 타입이 한 줄로 25개를 넘는 타입. 타입마다 아래의 모든 타입을 담는 enum과 위의 모든 타입으로 가는 변환을 쓰므로 뼈대가 깊이의 세제곱으로 커집니다(200단이면 139 MB).
+- 런타임에 아직 없는 JDK 멤버와 타입(지금은 스트림과 파일, 표준 입력): `the JVM runtime has no java.lang.Math.sin(double)`.
+  - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
+  - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
+- 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴이 리터럴이나 문자열 상수가 아니면 `String.split with a pattern that is no literal`입니다.
+- 규칙이 쓰지 못하는 것
+  - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
+  - 다른 타입과 비교하는 `Comparable`
+  - JDK의 인터페이스를 구현하는 클래스인데, 그 인터페이스의 디폴트 메서드를 하위 클래스만 재정의한 것(`Iterator`의 `remove`)
+  - `getMessage`, `getCause`, `toString` 등을 재정의한 예외
+  - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
+  - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
+  - 하위 클래스가 있는 클래스나 열거형의 생성자가 만들고 있는 객체를 쓰는 것(`register(this)`, 자기 메서드 호출)
+  - 하위 클래스가 제네릭 상위 클래스의 타입 인자를 정하는 것(`class Names extends Bag<String>`)
+  - 필드가 있는 몸을 가진 열거형 상수, 열거형에는 없고 상수의 몸에만 있는 `toString`
+  - 필드를 채우는 것 말고 다른 일을 할 수 있는 열거형의 정적 초기화, 디폴트 메서드가 있는 인터페이스의 정적 초기화
+  - 제네릭 클래스의 안쪽 클래스를 그 클래스 밖에서 이름으로 쓰는 것(`Chain<String>.Node`), `native` 메서드
+
+## 파일 권한
+
+다른 언어와 같은 원칙입니다([convert.md](convert.md)의 파일 권한). Java가 파일을 만드는 호출은 권한 인자가 없어 언제나 0666, 폴더는 0777이고 프로그램의 상한도 그것입니다. 생성자와 초기값 안의 호출도 셉니다. 런타임에 파일 입출력이 아직 없어서 이런 프로그램은 지금은 멈춥니다.
+
+## 시험
+
+- `tests/skeleton_java.rs`: 규칙마다 작은 Java와 기대하는 Rust, 멈추는 이유, 샘플 `tabbook`과 픽스처의 뼈대가 컴파일되는 것. 몇 개는 본문을 손으로 채워 실행하고 JDK 25의 출력과 비교합니다. JDK가 필요합니다.
+- `src/skeleton/jvm_rules/`의 단위 시험: 이름 규칙, 리터럴, 원문 읽기, 런타임에 있는지의 판단
+- `src/skeleton/runtime_jvm/`의 단위 시험: JDK 25 출력 대조 표
+- `tests/convert.rs`: 범위 밖이 뼈대 앞에서 멈추는 것과 보고서
