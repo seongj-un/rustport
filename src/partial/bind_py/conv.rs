@@ -386,6 +386,23 @@ pub fn quiet_panics() {
     });
 }
 
+/// Tells the core's runtime which Python 3 loaded this module (issue
+/// #212). Only what its `sum` does with an int among floats depends on
+/// that: 3.12 and 3.13 drop what such an addition rounds away, 3.14 keeps
+/// it, and the runtime follows 3.14 until it is told. When the version
+/// cannot be read, the runtime stays as it is.
+pub fn follow_python(py: Python<'_>) {
+    let minor = py
+        .import("sys")
+        .ok()
+        .and_then(|sys| sys.getattr("version_info").ok())
+        .and_then(|info| info.getattr("minor").ok())
+        .and_then(|minor| minor.extract::<u32>().ok());
+    if let Some(minor) = minor {
+        partial_core::py::set_python_minor(minor);
+    }
+}
+
 fn answer<'py>(py: Python<'py>, status: i64, value: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     Ok(PyTuple::new(py, [PyInt::new(py, status).into_any(), value])?.into_any())
 }

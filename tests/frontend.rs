@@ -1305,6 +1305,43 @@ declare const title: string; declare const next: number;
 
 /// The notes on the order of keys: other rules note what these programs
 /// declare and never make.
+/// Issue #267: following the errors of a program asks the checker for the type
+/// of every call. Done before the modules are read, it made `"info"` first, and
+/// the fields of a mapped type follow the order in which the literals are made.
+/// A struct with these fields writes other JSON than the original.
+#[test]
+fn following_the_errors_keeps_the_order_of_mapped_fields() {
+    const HEAD: &str = r#"
+type Level = "warn" | "error" | "info";
+function worst(n: number) { return n > 1 ? "info" : "warn"; }
+"#;
+    const MADE: &str = "{ warn: 1, error: 2, info: 3 }";
+    let cases = [
+        ("alias", "type Totals = { [P in Level]: number };", ""),
+        ("optional", "type Totals = { [P in Level]?: number };", ""),
+        (
+            "caught",
+            "type Totals = { [P in Level]: number };",
+            "try { worst(3); } catch (e) { console.error(String(e)); }",
+        ),
+    ];
+    for (name, totals, more) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{HEAD}{totals}\nconst t: Totals = {MADE};\nconsole.log(worst(2), JSON.stringify(t));\n{more}\n"
+        );
+        fs::write(dir.path().join("main.ts"), text).unwrap();
+        let program = extract_ts(dir.path()).unwrap();
+        assert!(
+            program.unsupported.is_empty(),
+            "{name}: {:?}",
+            program.unsupported
+        );
+        let fields = fields_of(&program.modules[0], "Totals");
+        assert_eq!(fields, ["warn", "error", "info"], "{name}");
+    }
+}
+
 fn order_notes(program: &Program) -> impl Iterator<Item = &String> {
     (program.notes.iter()).filter(|n| n.contains("나오는 키 순서가 원본과"))
 }
@@ -2359,6 +2396,163 @@ function plain(n: number): number { return n + 1; }
     let mut slots = skeleton.slots.iter();
     let init = slots.find(|s| s.id == "main_ts::module_init").unwrap();
     assert_eq!(init.hints.len(), 1, "{:?}", init.hints);
+}
+
+/// PR #307 and #311: a call of `fs/promises` is known as one where the module
+/// is imported, is `fs.promises`, or is a `const` set to `require(..)`, and
+/// where the type of a function tells of the promise. Where a program takes it
+/// anywhere else it stops, once for each place: nothing else would tell of
+/// `promises.rm(path)`, or of permissions that no record has.
+#[test]
+fn fs_promises_taken_to_where_its_calls_are_not_known_stops() {
+    let read = |main: &str, io: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.ts"), main).unwrap();
+        if !io.is_empty() {
+            fs::write(dir.path().join("io.ts"), io).unwrap();
+        }
+        extract_ts(dir.path()).unwrap_or_else(|e| panic!("{main}: {e:?}"))
+    };
+    for (main, io, want) in [
+        // Out of `fs`.
+        (
+            "import fs from \"fs\";\nconst { promises } = fs;\nasync function gone(p: string) { return promises.rm(p); }\nawait gone(\"a\");\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+        (
+            "const { promises: fsp } = require(\"fs\");\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 1)],
+        ),
+        (
+            "import fs from \"fs\";\nawait fs[\"promises\"].writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+        // A `require` that is not set to a `const` of this file.
+        (
+            "let fsp = require(\"fs/promises\");\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 1)],
+        ),
+        (
+            "var fsp = require(\"node:fs/promises\");\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 1)],
+        ),
+        (
+            "import { fsp } from \"./io.ts\";\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "export const fsp = require(\"fs/promises\");\n",
+            vec![("io.ts", 1)],
+        ),
+        // An import that goes on.
+        (
+            "import { promises } from \"fs\";\nconst io = { promises };\nio.promises.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 2), ("main.ts", 3)],
+        ),
+        (
+            "import fsp from \"fs/promises\";\nconst of = (io: any) => io.rm(\"a\");\nof(fsp);\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 3)],
+        ),
+        (
+            "const fsp = require(\"fs/promises\");\nconst io = fsp;\nio.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+        // Through another file.
+        (
+            "import { promises } from \"./io.ts\";\nawait promises.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+            "export { promises } from \"fs\";\n",
+            vec![("io.ts", 1)],
+        ),
+        (
+            "import { promises } from \"./io.ts\";\npromises.rm(\"a\");\nconsole.log(1);\n",
+            "import { promises } from \"node:fs\";\nexport { promises };\n",
+            vec![("io.ts", 2)],
+        ),
+        (
+            "import { promises } from \"./io.ts\";\npromises.rm(\"a\");\nconsole.log(1);\n",
+            "export * from \"fs\";\n",
+            vec![("io.ts", 1)],
+        ),
+        (
+            "import { fsp } from \"./io.ts\";\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "export * as fsp from \"fs/promises\";\n",
+            vec![("io.ts", 1)],
+        ),
+        (
+            "import { fs } from \"./io.ts\";\nfs.promises.rm(\"a\");\nconsole.log(1);\n",
+            "import * as fs from \"fs\";\nexport { fs };\n",
+            vec![("main.ts", 2)],
+        ),
+        // A function whose type does not tell of the promise.
+        (
+            "const { writeFile } = require(\"fs/promises\");\nwriteFile(\"a\", \"k\").then(() => console.log(2));\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 1)],
+        ),
+        (
+            "import fs from \"fs\";\nconst { readFile, ...rest } = fs.promises;\nrest.rm(\"a\");\nconsole.log(await readFile(\"b\", \"utf8\"));\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+        (
+            "import { stat } from \"fs/promises\";\nconst look = stat;\nlook(\"a\").then(() => console.log(2));\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+    ] {
+        let program = read(main, io);
+        let found: Vec<(&str, u32)> = (program.unsupported.iter())
+            .filter(|u| {
+                u.construct == "file operation outside the v1 range (fs.promises as a value)"
+            })
+            .map(|u| (u.file.as_str(), u.line))
+            .collect();
+        assert_eq!(found, want, "{main}{io}");
+    }
+    let modes = |program: &Program| {
+        let calls = program.module("main.ts").unwrap().file_modes.iter();
+        calls
+            .map(|m| (m.call.clone(), m.mode.as_ref().map(|m| m.literals.clone())))
+            .collect::<Vec<_>>()
+    };
+    // What stays as it was.
+    for main in [
+        "import fsp from \"node:fs/promises\";\nawait fsp.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+        "import { promises as fsp } from \"fs\";\nawait fsp.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+        "import fs from \"fs\";\nawait fs.promises.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+        "const fsp = require(\"fs/promises\");\nawait fsp.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+        "import fs from \"fs\";\nconst { writeFile: save } = fs.promises;\nawait save(\"a\", \"k\", { mode: 0o600 });\n",
+    ] {
+        let program = read(main, "");
+        assert_eq!(listed(&program), [], "{main}");
+        let want = [("writeFileSync".to_string(), Some(vec![0o600]))];
+        assert_eq!(modes(&program), want, "{main}");
+    }
+    for main in [
+        "const jobs = { promises: [1] };\nconst { promises } = jobs;\nconsole.log({ promises }, jobs[\"promises\"]);\n",
+        "import fsp, { constants } from \"fs/promises\";\nconst { R_OK } = fsp.constants;\nconsole.log(R_OK, constants.F_OK);\n",
+    ] {
+        assert_eq!(listed(&read(main, "")), [], "{main}");
+    }
+    // A function that has its type, under a name that is not followed.
+    let io = "import fs from \"fs\";\nexport const { writeFile: save } = fs.promises;\n";
+    let import = "import { save } from \"./io.ts\";\n";
+    let program = read(
+        &format!("{import}await save(\"a\", \"k\", {{ mode: 0o600 }});\n"),
+        io,
+    );
+    assert_eq!(
+        listed(&program),
+        [(2, "file mode source unknown (writeFileSync)")]
+    );
+    let program = read(&format!("{import}await save(\"a\", \"k\");\n"), io);
+    assert_eq!(listed(&program), []);
+    assert_eq!(modes(&program), [("writeFileSync".to_string(), None)]);
 }
 
 /// Issue #269: a promise, or what gives one, goes only where the type of the
@@ -6577,6 +6771,239 @@ fn a_chain_of_names_reads_within_the_memory_of_the_frontend() {
     );
     let (found, _) = refused_lines(&source);
     assert_eq!(found, Vec::<usize>::new());
+}
+
+/// What a field of `this` holds changes by way of a variable that is
+/// assigned later, as a target of a pattern and by `Object.assign`, next to
+/// a change that is seen; a method of a union is that of each of its types.
+const CHANGED_IN_FIELDS: &str = r#"class Row { n = 0; }
+class Store { path = "a"; count = 0; items: string[] = ["a"]; rows: Row[] = [new Row()]; }
+class Left { path = "a"; items: string[] = []; add(x: string): void { this.items.push(x); } }
+class Right { path = "a"; items: string[] = []; add(x: string): void { this.path = x; } }
+type Side = Left | Right;
+class App0 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.items.length); // refused
+    this.runs.push(() => this.store.path); // refused
+  }
+  change(): void { this.store.count += 1; Object.assign(this.store, { items: [] }); }
+}
+class App1 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; [this.store.rows[0].n] = [5]; }
+}
+class App2 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; ({ n: this.store.rows[0].n } = { n: 5 }); }
+}
+class App3 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; let last: Row; last = this.store.rows[0]; last.n = 5; }
+}
+class App4 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; let last = new Row(); if (this.store.count > 0) last = this.store.rows[0]; last.n = 5; }
+}
+class App5 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; const last = this.store.count > 0 ? this.store.rows[0] : new Row(); last.n = 5; }
+}
+class App6 {
+  store = new Store();
+  runs: (() => unknown)[] = [];
+  start(): void {
+    this.runs.push(() => this.store.rows[0].n); // refused
+    this.runs.push(() => this.store.path);
+  }
+  change(): void { this.store.count += 1; for (this.store.rows[0].n of [5]) { } }
+}
+const runs: (() => unknown)[] = [];
+function right(side: Side): void {
+  runs.push(() => side.path); // refused
+  side.add("new");
+}
+function left(side: Side): void {
+  runs.push(() => side.items.length); // refused
+  side.add("new");
+}
+function neither(side: Left | Store): void {
+  runs.push(() => side.path);
+  if (side instanceof Left) side.add("new");
+}
+right(new Right());
+left(new Left());
+neither(new Left());
+const app0 = new App0();
+app0.start();
+app0.change();
+runs.push(...app0.runs);
+const app1 = new App1();
+app1.start();
+app1.change();
+runs.push(...app1.runs);
+const app2 = new App2();
+app2.start();
+app2.change();
+runs.push(...app2.runs);
+const app3 = new App3();
+app3.start();
+app3.change();
+runs.push(...app3.runs);
+const app4 = new App4();
+app4.start();
+app4.change();
+runs.push(...app4.runs);
+const app5 = new App5();
+app5.start();
+app5.change();
+runs.push(...app5.runs);
+const app6 = new App6();
+app6.start();
+app6.change();
+runs.push(...app6.runs);
+console.log(runs.map((run) => run()));
+"#;
+
+#[test]
+fn a_change_by_way_of_a_variable_is_seen_in_a_field() {
+    let (found, expected) = refused_lines(CHANGED_IN_FIELDS);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(found, expected);
+}
+
+/// Variables bound to each other in a loop: what is changed through one is
+/// followed to all it may be a part of, and to nothing else (`other`).
+const CHANGED_IN_A_RING: &str = r#"class Link {
+  w = 0;
+  next: Link = this;
+  constructor(public n: number) {}
+}
+const runs: (() => number)[] = [];
+function pair(a: Link, b: Link, other: Link): void {
+  runs.push(() => a.next.n); // refused
+  runs.push(() => b.n); // refused
+  runs.push(() => other.n);
+  a.w = b.w = other.w = 1;
+  let x = a;
+  let y = b;
+  for (let i = 0; i < 3; i++) {
+    x = y;
+    y = x.n > 0 ? a.next : x;
+    y.n += 1;
+  }
+}
+function ring(a: Link, other: Link): void {
+  runs.push(() => a.next.next.n); // refused
+  runs.push(() => other.n);
+  a.w = other.w = 1;
+  let x = a;
+  let y = x;
+  let z = y;
+  for (let i = 0; i < 3; i++) {
+    x = z.next;
+    y = x;
+    z = y;
+  }
+  z.n = 9;
+}
+function itself(a: Link, other: Link): void {
+  runs.push(() => a.next.next.n); // refused
+  runs.push(() => other.n);
+  a.w = other.w = 1;
+  let x = a;
+  while (x.next !== x) x = x.next;
+  x.n = 9;
+}
+function made(n: number): Link {
+  const a = new Link(n);
+  a.next = new Link(n + 1);
+  a.next.next = new Link(n + 2);
+  return a;
+}
+pair(made(1), made(4), made(7));
+ring(made(1), made(4));
+itself(made(1), made(4));
+console.log(runs.map((run) => run()));
+"#;
+
+#[test]
+fn a_change_through_names_bound_to_each_other_is_followed() {
+    let (found, expected) = refused_lines(CHANGED_IN_A_RING);
+    assert_eq!(expected.len(), 4);
+    assert_eq!(found, expected);
+}
+
+/// A chain of variables is walked once, however many of them are changed:
+/// each change was followed from its own variable, in the square of their
+/// number (over a minute for `again`, out of memory for `names`). `again`
+/// binds every variable twice, `ring` to two others, and `calls` asks for the
+/// class of the object at each of 40 calls.
+#[test]
+fn chains_of_changed_names_read_in_time() {
+    for (shape, n, stops) in [
+        ("names", 2000, 0),
+        ("again", 2000, 1),
+        ("ring", 1000, 1),
+        ("calls", 40, 0),
+    ] {
+        let mut main = String::from(
+            "class Link {\n  v = 0;\n  w = 0;\n  next: Link = this;\n  add(): Link { this.v += 1; return this; }\n}\nconst kept: (() => number)[] = [];\nfunction keep(a: Link): void { kept.push(() => a.w); }\nfunction main(a0: Link, other: Link): void {\n  keep(a0);\n  keep(other);\n  a0.v = 1;\n  other.v = 1;\n",
+        );
+        if shape == "ring" {
+            main.extend((1..=n).map(|i| format!("  let a{i} = a0;\n")));
+        }
+        if shape == "calls" {
+            main.push_str(&format!("  a0.next{};\n", ".add()".repeat(n)));
+        }
+        for i in 1..=n {
+            let last = i - 1;
+            match shape {
+                "names" => main.push_str(&format!("  const a{i} = a{last}.next;\n  a{i}.v = 1;\n")),
+                "again" => main.push_str(&format!(
+                    "  let a{i} = a{last}.next;\n  a{i} = a{last};\n  a{i}.next.v = 1;\n"
+                )),
+                "ring" => main.push_str(&format!(
+                    "  a{i} = a{}.next;\n  a{i} = a{};\n  a{i}.v = 1;\n",
+                    i % n + 1,
+                    i * 7 % n + 1
+                )),
+                _ => {}
+            }
+        }
+        main.push_str("}\nmain(new Link(), new Link());\nconsole.log(kept.length);\n");
+        let started = std::time::Instant::now();
+        let (found, _) = refused_lines(&main);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 30, "{shape}: {took:?}");
+        assert_eq!(found.len(), stops, "{shape}: {found:?}");
+    }
 }
 
 /// Functions a method gives back: they stay, whatever the callers do with
