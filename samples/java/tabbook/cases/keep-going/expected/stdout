@@ -1,0 +1,6 @@
+tab              orders    charged       owed stamps
+mina                  1       4.50       0.00      0
+people:
+  mina -> mina
+sold: {latte=1}
+owed in all: 0.0

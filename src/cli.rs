@@ -55,6 +55,7 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
                             compare --partial과 같은 비교로 확인합니다(케이스가 있는
                             샘플이어야 합니다).
            격리를 쓸 수 없으면 변환하지 않습니다(--no-sandbox 없음).
+           Java는 아직 받지 않습니다. Java 샘플은 record와 compare만 됩니다.
   suggest  Rust로 옮길 만한 함수를 점수 순으로 추천하고, 나머지 함수는 빼는
            이유를 붙입니다(docs/partial.md). 샘플이면 케이스를 격리 안에서
            프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.
@@ -477,6 +478,14 @@ mod tests {
             parse_str(&["convert", "p", "--out", "o", "--lang", "go"]).unwrap(),
             Command::Convert(ConvertOptions {
                 lang: Some(Lang::Go),
+                ..base.clone()
+            })
+        );
+        // So does Java; convert stops it until its frontend is here.
+        assert_eq!(
+            parse_str(&["convert", "p", "--out", "o", "--lang", "java"]).unwrap(),
+            Command::Convert(ConvertOptions {
+                lang: Some(Lang::Java),
                 ..base.clone()
             })
         );
