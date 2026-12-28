@@ -6204,23 +6204,24 @@ fn the_reference_partial_conversion_passes_every_case() {
 }
 
 /// Whether `took[1]`, the seconds of a project four times the size of the
-/// one read in `took[0]`, grows with the size: less than four times as long
-/// plus a second, or less than five times as long. The first bound is for
-/// short reads, the second for a slow runner, where the larger project does
-/// not fit its caches: CI has timed 3.47 s and 15.50 s (issue #123), 5.17 s
-/// and 23.51 s, and 6.54 s and 27.34 s for rules that did not change. A
-/// slower rule stays past both: PR #90's frontend before `gc.freeze()` takes
-/// 5.1 to 6.1 times as long, and quadratic work sixteen times.
+/// one read in `took[0]`, grows with the size: less than eight times as long,
+/// halfway (in factors) between work in proportion (four times) and quadratic
+/// work (sixteen times). Nearer to four the runner decides: the larger project
+/// does not fit its caches, and CI has timed 3.47 s and 15.50 s (issue #123),
+/// 2.88 s and 14.95 s, 3.14 s and 16.08 s, and 4.47 s and 22.92 s for rules
+/// that did not change (4.1 times on another machine). So a rule slower by a
+/// part (PR #90's frontend before `gc.freeze()`, 5.1 to 6.1 times as long) is
+/// not told apart here.
 fn in_proportion(took: &[f64]) -> bool {
-    took[1] < (4.0 * took[0] + 1.0).max(5.0 * took[0])
+    took[1] < 8.0 * took[0]
 }
 
 #[test]
 fn the_time_bound_parts_a_slow_runner_from_a_slower_rule() {
-    for took in [[3.47, 15.50], [5.17, 23.51], [6.54, 27.34], [0.3, 2.1]] {
+    for took in [[3.47, 15.50], [2.88, 14.95], [4.47, 22.92], [1.0, 7.99]] {
         assert!(in_proportion(&took), "{took:?}");
     }
-    for took in [[0.3, 2.3], [2.0, 10.2], [5.17, 26.4], [1.0, 16.0]] {
+    for took in [[1.0, 8.0], [1.0, 16.0], [4.47, 71.5]] {
         assert!(!in_proportion(&took), "{took:?}");
     }
 }
