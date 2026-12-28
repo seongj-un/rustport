@@ -6745,6 +6745,64 @@ fn an_int_that_gets_an_unknown_number_has_no_type_of_its_own() {
     assert!(slot.signature.is_none() && slot.rule_body.is_none());
 }
 
+/// Second review of PR #308: a number, string or bool of the module that a
+/// `with` item binds again (`with open(file) as file:`) ended the frontend
+/// with an error, as the item has no line. It is read like a `for` target.
+#[test]
+fn a_with_item_binds_a_module_name_again() {
+    let rows = [
+        (
+            "file = \"a\"\nwith open(file) as file:\n    print(file.read())\n",
+            Type::String,
+        ),
+        (
+            "file = 3\nwith open(\"a\") as file:\n    print(file)\n",
+            Type::Unknown,
+        ),
+        (
+            "file = True\nwith open(\"a\") as file:\n    print(file)\n",
+            Type::Boolean,
+        ),
+        (
+            "file = \"a\"\nwith (open(file) as file, open(\"b\") as other):\n    print(file, other)\n",
+            Type::String,
+        ),
+        (
+            "file = \"a\"\nwith (open(\"b\") as other, open(file) as file):\n    print(file, other)\n",
+            Type::String,
+        ),
+        (
+            "file = 3\n\n\ndef f() -> None:\n    global file\n    with open(\"a\") as file:\n        print(file)\n\n\nf()\n",
+            Type::Unknown,
+        ),
+        (
+            "file = 3\n\n\nasync def f(lock):\n    global file\n    async with lock as file:\n        print(file)\n",
+            Type::Unknown,
+        ),
+        // The same names bound by a `for`, and by a comprehension of its own.
+        (
+            "file = \"a\"\nfor file in [\"b\"]:\n    print(file)\n",
+            Type::String,
+        ),
+        (
+            "file = 3\nfor file in [4]:\n    print(file)\n",
+            Type::Unknown,
+        ),
+        (
+            "file = 3\nfile += 1\nprint([file for file in \"ab\"])\n",
+            Type::Int,
+        ),
+    ];
+    for (code, ty) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let found: Vec<(&str, &Type)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), &c.ty))
+            .collect();
+        assert_eq!(found, [("file", &ty)], "{code}");
+    }
+}
+
 /// Issue #315: `for ..: last = i` makes `last` a local of the Rust function
 /// of the statements. A function that reads it was written without it and
 /// without a word.
@@ -7062,5 +7120,285 @@ fn a_number_of_a_constant_raises_only_when_python_does() {
             Some(Item::Const(c)) => assert_eq!(c.ty, ty, "{name}"),
             other => panic!("{name}: {other:?}"),
         }
+    }
+}
+
+/// Issue #271: what the code that the entry point reaches uses and the
+/// converted program would not have, one entry for each name and line. The
+/// controls next to them: what only unreached code uses, an import nothing
+/// reads, names of the project's own, what the runtime has.
+#[test]
+fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>, &'a [&'a str]);
+    let cases: &[Case] = &[
+        // By the module's own name, whatever the program calls it; not the
+        // name in a hint, not `date` in a function nothing calls.
+        (
+            &[(
+                "main.py",
+                "import random as r\nfrom datetime import date, datetime as dt\nimport click\n\n\ndef day(d: date) -> int:\n    return dt.now().year + r.randint(1, 2)\n\n\ndef never() -> date:\n    return date.today()\n\n\nif __name__ == \"__main__\":\n    print(day(None))\n",
+            )],
+            None,
+            &[
+                "Standard datetime.datetime.now main.py:7",
+                "Standard random.randint main.py:7",
+            ],
+        ),
+        // A method nothing names is not reached, one of the same name is.
+        (
+            &[(
+                "main.py",
+                "import random\n\n\nclass Dice:\n    def roll(self):\n        return random.randint(1, 6)\n\n    def cheat(self):\n        return random.choice([6])\n\n\nclass Coin:\n    def roll(self):\n        return random.random()\n\n\nprint(Dice().roll())\n",
+            )],
+            None,
+            &["Standard random.randint main.py:6"],
+        ),
+        // A name computed while the program runs reaches every function.
+        (
+            &[(
+                "main.py",
+                "import random\nimport sys\n\n\nclass Dice:\n    def do_roll(self):\n        return random.randint(1, 6)\n\n\ndef never():\n    return random.random()\n\n\nprint(getattr(Dice(), \"do_\" + sys.argv[1])())\n",
+            )],
+            None,
+            &[
+                "Standard random.randint main.py:7",
+                "Standard random.random main.py:11",
+            ],
+        ),
+        // The entry file says which modules run: not `tool.py`, and not the
+        // main guard of `used.py`. Without it every module counts.
+        (
+            &[
+                ("main.py", "import used\n\nprint(used.A)\n"),
+                (
+                    "used.py",
+                    "import random\n\nA = random.random()\nif __name__ == \"__main__\":\n    print(random.choice([1]))\n",
+                ),
+                (
+                    "tool.py",
+                    "import random\n\nif __name__ == \"__main__\":\n    print(random.random())\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random used.py:3"],
+        ),
+        (
+            &[
+                ("main.py", "import used\n\nprint(used.A)\n"),
+                (
+                    "used.py",
+                    "import random\n\nA = random.random()\nif __name__ == \"__main__\":\n    print(random.choice([1]))\n",
+                ),
+                (
+                    "tool.py",
+                    "import random\n\nif __name__ == \"__main__\":\n    print(random.random())\n",
+                ),
+            ],
+            None,
+            &[
+                "Standard random.random tool.py:4",
+                "Standard random.random used.py:3",
+                "Standard random.choice used.py:5",
+            ],
+        ),
+        // A module that lies in the folder of the file and not in the
+        // source folder, and relative imports of nothing.
+        (
+            &[
+                (
+                    "app/main.py",
+                    "import store\nfrom . import gone\nfrom .lost import x\nfrom .store import y\n\nprint(store.y)\n",
+                ),
+                ("app/store.py", "y = 1\n"),
+            ],
+            Some("app/main.py"),
+            &[
+                "ProjectModule store app/main.py:1",
+                "ProjectModule .gone app/main.py:2",
+                "ProjectModule .lost app/main.py:3",
+            ],
+        ),
+        // An import the type checker alone runs, and one the program does
+        // without; the second is used.
+        (
+            &[(
+                "main.py",
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from gone import Thing\ntry:\n    import yaml\nexcept ImportError:\n    yaml = None\n\nprint(yaml)\n",
+            )],
+            None,
+            &["Package yaml main.py:10"],
+        ),
+        // `eval` of the builtins, not the project's `exec` nor `re.compile`.
+        (
+            &[(
+                "main.py",
+                "from re import compile\n\n\ndef exec(x):\n    return x\n\n\nprint(eval(\"1\"), exec(\"2\"), compile(\"a\"))\n",
+            )],
+            None,
+            &["RunTimeCode eval main.py:8"],
+        ),
+        // Constructs the rules leave out where the crate still compiles;
+        // not an abstract class, an enum with a `str` base, a property.
+        (
+            &[(
+                "main.py",
+                "from abc import ABC, abstractmethod\nfrom enum import Enum\n\n\nclass Shape(ABC):\n    @abstractmethod\n    def area(self): ...\n\n\nclass Color(str, Enum):\n    RED = \"r\"\n\n\nclass Base:\n    @property\n    def x(self):\n        return 1\n\n\nclass Both(Base, Shape):\n    def __getattr__(self, name):\n        return name\n\n    def area(self):\n        return 1\n\n\nclass Unused(Base, Shape):\n    pass\n\n\nprint(Color.RED, Both().q)\n",
+            )],
+            None,
+            &[
+                "Construct Both.__getattr__ main.py:21",
+                "Construct class Both(Base, Shape) main.py:20",
+            ],
+        ),
+        // What `os` and `time` give the runtime, and what they do not.
+        (
+            &[(
+                "main.py",
+                "import os\nimport time\n\nprint(os.getcwd(), os.path.exists(\"a\"), os.environ[\"A\"])\ntime.sleep(0)\nprint(time.time())\n",
+            )],
+            None,
+            &[
+                "Standard os.environ main.py:4",
+                "Standard time.time main.py:6",
+            ],
+        ),
+        // The same for an import inside the main guard.
+        (
+            &[(
+                "main.py",
+                "if __name__ == \"__main__\":\n    import os\n\n    print(os.getcwd(), os.name)\n",
+            )],
+            None,
+            &["Standard os.name main.py:4"],
+        ),
+        // Functions and classes of a module by its dotted name, and of one
+        // that the package's own file imports; not a parameter of that name.
+        (
+            &[
+                (
+                    "main.py",
+                    "import shop.cart\n\nprint(shop.cart.total(\"1\"), shop.cart.Cart().roll())\n",
+                ),
+                (
+                    "shop/cart.py",
+                    "import os\nimport random\n\n\ndef total(x):\n    return x, os.environ[\"HOME\"]\n\n\nclass Cart:\n    def roll(self):\n        return random.random()\n\n    def never(self):\n        return random.choice([1])\n\n\ndef never():\n    return random.choice([1])\n",
+                ),
+            ],
+            Some("main.py"),
+            &[
+                "Standard os.environ shop/cart.py:6",
+                "Standard random.random shop/cart.py:11",
+            ],
+        ),
+        (
+            &[
+                (
+                    "main.py",
+                    "import shop\n\n\ndef name(shop):\n    return shop.cart.go()\n\n\nprint(shop.cart.total(), name)\n",
+                ),
+                ("shop/__init__.py", "from . import cart\n"),
+                (
+                    "shop/cart.py",
+                    "import random\n\n\ndef total():\n    return random.random()\n\n\ndef go():\n    return random.choice([1])\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random shop/cart.py:5"],
+        ),
+        // A class inside a class, and a method that a base of a base may
+        // call; not where every base is the project's own.
+        (
+            &[(
+                "main.py",
+                "import json\nimport random\n\n\nclass Outer:\n    class Dice:\n        def roll(self):\n            return random.random()\n\n    class Unused:\n        def roll(self):\n            return random.choice([1])\n\n\nclass Base(json.JSONEncoder):\n    pass\n\n\nclass Mine(Base):\n    def default(self, o):\n        return random.randint(1, 6)\n\n\nclass Plain(Outer):\n    def default(self, o):\n        return random.choice([1])\n\n\nprint(Outer.Dice().roll(), json.dumps(1, cls=Mine), Plain())\n",
+            )],
+            Some("main.py"),
+            &[
+                "Standard random.random main.py:8",
+                "Standard random.randint main.py:21",
+            ],
+        ),
+        // Names that come through a module of the project; not one that the
+        // file defines itself, and none that `__all__` keeps back.
+        (
+            &[
+                (
+                    "main.py",
+                    "from common import *\nfrom common import uuid as ids\nimport common\n\n\ndef choice(x):\n    return x\n\n\nprint(random.randint(1, 6), ids.uuid4(), common.random.random(), os.name, choice(1), A)\n",
+                ),
+                (
+                    "common.py",
+                    "import os\nimport random\nimport uuid\nfrom random import choice\n\nA = os.getcwd()\n",
+                ),
+            ],
+            Some("main.py"),
+            &[
+                "Standard os.name main.py:10",
+                "Standard random.randint main.py:10",
+                "Standard random.random main.py:10",
+                "Standard uuid.uuid4 main.py:10",
+            ],
+        ),
+        (
+            &[
+                (
+                    "main.py",
+                    "from common import *\n\ntry:\n    print(random, _hidden)\nexcept NameError:\n    print(A)\n",
+                ),
+                (
+                    "common.py",
+                    "import random\nimport random as _hidden\n\n__all__ = [\"A\"]\nA = 1\n",
+                ),
+            ],
+            Some("main.py"),
+            &[],
+        ),
+        // A star of a module the rules know stays a note.
+        (
+            &[(
+                "main.py",
+                "from math import *\nfrom tkinter import *\n\nprint(sqrt(4), pi)\n",
+            )],
+            Some("main.py"),
+            &["Standard tkinter.* main.py:2"],
+        ),
+        // No computed name finds a function of a file nothing imports.
+        (
+            &[
+                (
+                    "main.py",
+                    "import argparse\nimport used\n\nprint(vars(argparse.ArgumentParser().parse_args([])), used.A)\n",
+                ),
+                (
+                    "used.py",
+                    "import random\n\nA = 1\n\n\ndef draw():\n    return random.random()\n",
+                ),
+                (
+                    "tool.py",
+                    "import os\n\n\ndef home():\n    return os.environ[\"HOME\"], eval(\"1\")\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random used.py:7"],
+        ),
+    ];
+    for (files, entry, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in *files {
+            let path = dir.path().join("src").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let program = frontend::extract_py_from(&dir.path().join("src"), None, *entry)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut found: Vec<String> = program
+            .outside_uses
+            .iter()
+            .map(|u| format!("{:?} {} {}:{}", u.kind, u.name, u.file, u.line))
+            .collect();
+        found.sort();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{files:?}");
     }
 }
