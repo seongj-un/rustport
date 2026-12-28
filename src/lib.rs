@@ -36,6 +36,7 @@ pub mod fill;
 pub mod frontend;
 pub mod frontend_c;
 pub mod frontend_go;
+pub mod frontend_jvm;
 pub mod fsutil;
 pub mod ir;
 pub mod lang;
@@ -46,6 +47,7 @@ pub mod sample;
 pub mod sandbox;
 pub mod skeleton;
 pub mod text;
+mod tool_cache;
 pub mod verify;
 
 #[cfg(not(target_os = "linux"))]

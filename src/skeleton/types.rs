@@ -2112,6 +2112,16 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             | Type::GoPointer { .. } => {
                 return Err("Go 타입".into());
             }
+            // The rules for Java come with its skeleton (issue #344).
+            Type::JvmInt { .. }
+            | Type::JvmFloat { .. }
+            | Type::JvmChar
+            | Type::JvmBoxed { .. }
+            | Type::JvmArray { .. }
+            | Type::JvmNullable { .. }
+            | Type::JvmWildcard { .. } => {
+                return Err("Java 타입".into());
+            }
             // Python: neither a hint nor a type seen while running the
             // cases; the model decides (`docs/convert-python.md`).
             Type::Unknown | Type::Any if self.python => {

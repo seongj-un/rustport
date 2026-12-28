@@ -1,0 +1,3820 @@
+//! The Java frontend (`frontends/java`, issue #344) on the fixtures of
+//! `tests/fixtures/java`: classes, records, enums, interfaces and nested
+//! classes with what the skeleton rules need to know of them (where null can
+//! be, what a call can end in, what changes, what is written), the constructs
+//! it lists as unsupported and the folders it refuses. Needs a JDK of 17 or
+//! later on `PATH`; what a JDK writes does not depend on its version, but
+//! for the syntax of `modern`, which needs 21.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rustport::frontend_jvm::{extract_java, extract_java_from, extract_java_within};
+use rustport::ir::{
+    ClassField, FileMode, Function, InitStep, Item, JvmFunction, JvmKind, JvmType, Program, Type,
+    WildcardBound,
+};
+
+const MIB: u64 = 1024 * 1024;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/java")
+        .join(name)
+}
+
+fn read(name: &str) -> Program {
+    extract_java(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// A source folder with these files.
+fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        let path = dir.path().join("src").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn read_files(files: &[(&str, &str)]) -> Program {
+    let dir = folder(files);
+    extract_java(&dir.path().join("src")).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The frontend's own words for why it does not read a folder.
+fn refusal(files: &[(&str, &str)]) -> String {
+    refused(&folder(files).path().join("src"))
+}
+
+fn refused(src: &Path) -> String {
+    let error = extract_java(src).expect_err("the folder is refused");
+    error.log().expect("the frontend says why").to_string()
+}
+
+/// The JDK that read the program: 25 of `javac 25.0.5.1`.
+fn jdk(program: &Program) -> u32 {
+    let version = program.frontend.strip_prefix("javac ").unwrap();
+    version.split('.').next().unwrap().parse().unwrap()
+}
+
+/// Fixtures name no type twice, so an item is found without its file.
+fn item<'a>(program: &'a Program, name: &str) -> &'a Item {
+    let mut items = program.modules.iter().flat_map(|m| &m.items);
+    items
+        .find(|i| i.name() == name)
+        .unwrap_or_else(|| panic!("no item {name}"))
+}
+
+fn jvm<'a>(program: &'a Program, name: &str) -> &'a JvmType {
+    item(program, name).jvm().unwrap()
+}
+
+fn fields<'a>(program: &'a Program, name: &str) -> &'a [ClassField] {
+    match item(program, name) {
+        Item::Class(c) => &c.fields,
+        Item::Interface(i) => &i.jvm.as_ref().unwrap().fields,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn field<'a>(program: &'a Program, class: &str, name: &str) -> &'a ClassField {
+    let mut all = fields(program, class).iter();
+    all.find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no field {class}.{name}"))
+}
+
+fn methods(program: &Program, class: &str) -> Vec<Function> {
+    match item(program, class) {
+        Item::Class(c) => c.methods.iter().map(|m| m.function.clone()).collect(),
+        Item::Interface(i) => i.methods.iter().map(|m| m.function.clone()).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn facts(function: &Function) -> &JvmFunction {
+    function.jvm.as_ref().unwrap()
+}
+
+/// A method or constructor by its signature.
+fn function(program: &Program, class: &str, signature: &str) -> Function {
+    let made = jvm(program, class).constructors.iter().cloned();
+    made.chain(methods(program, class))
+        .find(|f| facts(f).signature == signature)
+        .unwrap_or_else(|| panic!("no {class}.{signature}"))
+}
+
+/// A type on one line: `?` behind what may be null.
+fn shown(ty: &Type) -> String {
+    let all = |types: &[Type]| types.iter().map(shown).collect::<Vec<_>>().join(", ");
+    match ty {
+        Type::Void => "void".into(),
+        Type::Boolean => "boolean".into(),
+        Type::String => "String".into(),
+        Type::JvmInt { bits } => format!("i{bits}"),
+        Type::JvmFloat { bits } => format!("f{bits}"),
+        Type::JvmChar => "char".into(),
+        Type::JvmBoxed { of } => format!("Box({})", shown(of)),
+        Type::JvmArray { element } => format!("{}[]", shown(element)),
+        Type::JvmNullable { target } => format!("{}?", shown(target)),
+        Type::JvmWildcard { bound, target } => match (bound, target) {
+            (WildcardBound::None, None) => "?".into(),
+            (WildcardBound::Extends, Some(t)) => format!("? extends {}", shown(t)),
+            (WildcardBound::Super, Some(t)) => format!("? super {}", shown(t)),
+            other => panic!("{other:?}"),
+        },
+        Type::TypeParam { name } => name.clone(),
+        Type::Named { name, args, .. } | Type::Runtime { name, args } if args.is_empty() => {
+            name.clone()
+        }
+        Type::Named { name, args, .. } | Type::Runtime { name, args } => {
+            format!("{name}<{}>", all(args))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The parameters and the result: `(String?, i32) -> i32`.
+fn header(function: &Function) -> String {
+    let params: Vec<String> = function.params.iter().map(|p| shown(&p.ty)).collect();
+    format!("({}) -> {}", params.join(", "), shown(&function.returns))
+}
+
+fn types(all: &[Type]) -> Vec<String> {
+    all.iter().map(shown).collect()
+}
+
+/// The field or `{}` of each step, with its line.
+fn steps(all: &[InitStep]) -> Vec<(&str, u32)> {
+    all.iter()
+        .map(|s| (s.field.as_deref().unwrap_or("{}"), s.snippet.span.line))
+        .collect()
+}
+
+fn unsupported(program: &Program) -> Vec<(u32, &str)> {
+    let all = program.unsupported.iter();
+    all.map(|u| (u.line, u.construct.as_str())).collect()
+}
+
+#[test]
+fn a_program_reads_into_packages_with_their_types() {
+    let program = read("shapes");
+    assert_eq!(program.lang, "java");
+    assert!(jdk(&program) >= 17, "{}", program.frontend);
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(program.entry.as_deref(), Some("shop/Main.java"));
+    let main = program.main_class.as_ref().unwrap();
+    assert_eq!(
+        (main.name.as_str(), main.file.as_str()),
+        ("Main", "shop/Main.java")
+    );
+    let read: Vec<(&str, Vec<&str>)> = program
+        .modules
+        .iter()
+        .map(|m| (m.file.as_str(), m.items.iter().map(Item::name).collect()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (
+                "shop/Main.java",
+                vec![
+                    "Main",
+                    "Main.Counter",
+                    "Main.Idle",
+                    "Main.Pair",
+                    "Main.Rule",
+                    "Main.1Longest",
+                    "Main.1"
+                ]
+            ),
+            ("shop/model/Free.java", vec!["Free"]),
+            ("shop/model/Money.java", vec!["Money"]),
+            ("shop/model/Price.java", vec!["Price"]),
+            ("shop/model/Unit.java", vec!["Unit", "Unit.1"]),
+        ]
+    );
+    let package = program.modules[1].package.as_ref().unwrap();
+    assert_eq!(
+        (
+            package.dir.as_str(),
+            package.name.as_str(),
+            package.path.as_str()
+        ),
+        ("shop/model", "model", "shop.model")
+    );
+    let imports: Vec<(&str, Option<&str>)> = program.modules[0]
+        .imports
+        .iter()
+        .map(|i| (i.from.as_str(), i.file.as_deref()))
+        .collect();
+    assert_eq!(
+        imports[0],
+        ("shop.model.Money", Some("shop/model/Money.java"))
+    );
+    assert_eq!(imports[1], ("java.util.ArrayList", None));
+    assert_eq!(imports.len(), 7);
+    assert_eq!(program.modules[0].imports[0].names[0].name, "zero");
+
+    let kinds: Vec<(&str, JvmKind, &str, String)> =
+        ["Main", "Main.Rule", "Money", "Unit", "Unit.1"]
+            .into_iter()
+            .map(|name| {
+                let j = jvm(&program, name);
+                (name, j.kind, j.binary_name.as_str(), j.modifiers.join(" "))
+            })
+            .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("Main", JvmKind::Class, "shop.Main", "public".into()),
+            (
+                "Main.Rule",
+                JvmKind::Interface,
+                "shop.Main$Rule",
+                "abstract static".into()
+            ),
+            (
+                "Money",
+                JvmKind::Record,
+                "shop.model.Money",
+                "public final".into()
+            ),
+            (
+                "Unit",
+                JvmKind::Enum,
+                "shop.model.Unit",
+                "public sealed".into()
+            ),
+            (
+                "Unit.1",
+                JvmKind::Class,
+                "shop.model.Unit$1",
+                "final".into()
+            ),
+        ]
+    );
+    assert_eq!(types(&jvm(&program, "Price").permits), ["Money", "Free"]);
+    assert_eq!(types(&jvm(&program, "Money").implements), ["Price"]);
+
+    // What the document holds is what the structs hold.
+    let text = serde_json::to_string(&program).unwrap();
+    assert_eq!(Program::from_json(&text).unwrap(), program);
+}
+
+#[test]
+fn a_nested_class_says_what_it_takes_from_around_it() {
+    let program = read("shapes");
+    let outer = |name: &str| {
+        let j = jvm(&program, name);
+        let outer = j.outer.as_ref().map(|o| o.name.as_str());
+        (outer, j.holds_outer, j.local.as_deref(), j.anonymous)
+    };
+    assert_eq!(outer("Main"), (None, false, None, false));
+    // It sets a field of the outer object; the next one has no use for it.
+    assert_eq!(outer("Main.Counter"), (Some("Main"), true, None, false));
+    assert_eq!(outer("Main.Idle"), (Some("Main"), false, None, false));
+    assert_eq!(outer("Main.Pair"), (Some("Main"), false, None, false));
+    assert_eq!(
+        outer("Main.1Longest"),
+        (Some("Main"), true, Some("limit(int)"), false)
+    );
+    assert_eq!(
+        outer("Main.1"),
+        (
+            Some("Main"),
+            false,
+            Some("starting(java.lang.String)"),
+            true
+        )
+    );
+    let captures = |name: &str| -> Vec<(String, String)> {
+        let all = jvm(&program, name).captures.iter();
+        all.map(|c| (c.name.clone(), shown(&c.ty))).collect()
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(
+        captures("Main.1Longest"),
+        [pair("most", "i32"), pair("spare", "i32")]
+    );
+    assert_eq!(captures("Main.1"), [pair("prefix", "String")]);
+    assert_eq!(captures("Main.Counter"), []);
+}
+
+#[test]
+fn fields_have_their_constants_and_run_in_order() {
+    let program = read("shapes");
+    let shown_field = |class: &str, name: &str| {
+        let f = field(&program, class, name);
+        (shown(&f.ty), f.readonly, f.is_static, f.mutated)
+    };
+    assert_eq!(
+        shown_field("Main", "LIMIT"),
+        ("i32".into(), true, true, false)
+    );
+    assert_eq!(
+        shown_field("Main", "id"),
+        ("i64".into(), true, false, false)
+    );
+    assert_eq!(
+        shown_field("Main", "made"),
+        ("i32".into(), false, true, true)
+    );
+    assert_eq!(
+        shown_field("Main", "NAMES"),
+        ("java.util.List<String>".into(), true, true, false)
+    );
+    let small: Vec<String> = fields(&program, "Main.Idle")
+        .iter()
+        .map(|f| shown(&f.ty))
+        .collect();
+    assert_eq!(small, ["i8", "i16", "f32"]);
+
+    let literal = |class: &str, name: &str| field(&program, class, name).literal.clone();
+    assert_eq!(literal("Main", "LIMIT"), Some(4096.into()));
+    assert_eq!(
+        field(&program, "Main", "LIMIT").initializer.as_deref(),
+        Some("4 * 1024")
+    );
+    assert_eq!(literal("Main", "GREETING"), Some("안녕 4096".into()));
+    assert!(field(&program, "Main", "GREETING").private);
+    assert_eq!(literal("Main", "MARK"), Some(120.into()));
+    // No JSON number is NaN; what is computed is no constant.
+    assert_eq!(literal("Main", "NONE"), None);
+    assert_eq!(literal("Main", "made"), None);
+    assert_eq!(literal("Main.Rule", "DEPTH"), Some(3.into()));
+
+    let main = jvm(&program, "Main");
+    assert_eq!(
+        steps(&main.static_init),
+        [("made", 18), ("NAMES", 19), ("{}", 21)]
+    );
+    assert!(main.static_init[2].snippet.source.starts_with("static {"));
+    // `SQUARES[1] = made` may be out of bounds as far as anybody looked.
+    assert!(!main.static_plain);
+    assert_eq!(
+        main.static_raises,
+        ["java.lang.ArrayIndexOutOfBoundsException"]
+    );
+    assert_eq!(steps(&main.instance_init), [("id", 26), ("{}", 29)]);
+
+    let unit = jvm(&program, "Unit");
+    assert_eq!(steps(&unit.static_init), [("PIECE", 4), ("KILO", 5)]);
+    assert!(unit.static_plain);
+    let constants: Vec<(&str, u32, Option<&str>)> = unit
+        .constants
+        .iter()
+        .map(|c| (c.name.as_str(), c.line, c.body.as_deref()))
+        .collect();
+    assert_eq!(constants, [("PIECE", 4, None), ("KILO", 5, Some("Unit.1"))]);
+    assert_eq!(unit.constants[0].source, "PIECE(\"pc\", 1)");
+}
+
+#[test]
+fn methods_have_a_signature_their_generics_and_what_they_override() {
+    let program = read("shapes");
+    let largest = function(
+        &program,
+        "Main",
+        "largest(java.util.List,java.util.function.Function,java.lang.Comparable)",
+    );
+    assert_eq!(
+        header(&largest),
+        "(java.util.List<? extends T>, java.util.function.Function<? super T, String>, T) -> T"
+    );
+    assert_eq!(largest.type_params, ["T"]);
+    let bounds = &facts(&largest).type_bounds;
+    assert_eq!(bounds[0].name, "T");
+    assert_eq!(types(&bounds[0].bounds), ["java.lang.Comparable<T>"]);
+    assert_eq!(facts(&largest).modifiers, ["static"]);
+
+    let total = function(&program, "Main", "total(Price[])");
+    assert!(total.params[0].rest);
+    assert_eq!(header(&total), "(Price[]) -> i64");
+
+    let pair = item(&program, "Main.Pair");
+    let Item::Class(class) = pair else {
+        panic!("{pair:?}")
+    };
+    assert_eq!(class.type_params, ["A", "B"]);
+    assert_eq!(jvm(&program, "Main.Pair").type_bounds.len(), 1);
+    assert_eq!(
+        header(&function(&program, "Main.Pair", "with(java.lang.Object)")),
+        "(C) -> Main.Pair<A, C>"
+    );
+
+    // Two constructors, one that Java adds, and the short one of a record.
+    let made: Vec<(&str, bool, bool)> = ["Main", "Main.Counter", "Money"]
+        .into_iter()
+        .flat_map(|name| &jvm(&program, name).constructors)
+        .map(facts)
+        .map(|f| (f.signature.as_str(), f.implicit, f.compact))
+        .collect();
+    assert_eq!(
+        made,
+        [
+            ("Main()", false, false),
+            ("Main(java.lang.String)", false, false),
+            ("Counter()", true, false),
+            ("Money(long)", false, true),
+            ("Money(java.lang.String)", false, false),
+        ]
+    );
+    let implicit = function(&program, "Main.Counter", "Counter()");
+    assert_eq!(implicit.snippet.source, "");
+    let Item::Class(class) = item(&program, "Main") else {
+        panic!()
+    };
+    assert_eq!(class.constructor, None);
+
+    let over = |class: &str, signature: &str| {
+        let f = function(&program, class, signature);
+        (facts(&f).overrides.clone(), facts(&f).overridden)
+    };
+    assert_eq!(
+        over("Main.Rule", "allows(java.lang.String)"),
+        (vec![], true)
+    );
+    assert_eq!(
+        over("Main.1", "allows(java.lang.String)"),
+        (vec!["Main.Rule.allows(java.lang.String)".into()], false)
+    );
+    assert_eq!(over("Unit", "factor(int)"), (vec![], true));
+    assert_eq!(
+        over("Unit", "toString()"),
+        (
+            vec![
+                "java.lang.Enum.toString()".into(),
+                "java.lang.Object.toString()".into()
+            ],
+            false
+        )
+    );
+    // A method of the interface with code of its own is no less a method.
+    let both = function(
+        &program,
+        "Main.Rule",
+        "both(java.lang.String,java.lang.String)",
+    );
+    assert_eq!(facts(&both).modifiers, ["public", "default"]);
+
+    assert!(
+        program
+            .library_calls
+            .contains(&"java.lang.Math.max(int,int)".to_string()),
+        "{:?}",
+        program.library_calls
+    );
+    assert!(program.library_calls.is_sorted());
+}
+
+#[test]
+fn a_type_says_whether_null_can_be_there() {
+    let program = read("nulls");
+    assert_eq!(unsupported(&program), []);
+    let ty = |class: &str, name: &str| shown(&field(&program, class, name).ty);
+    assert_eq!(ty("Main", "cached"), "String?");
+    assert_eq!(ty("Main", "title"), "String");
+    assert_eq!(ty("Main", "COUNTS"), "java.util.Map<String, Box(i32)>");
+    // Never set by the constructor.
+    assert_eq!(ty("Main.Node", "next"), "Main.Node?");
+    assert_eq!(ty("Main.Node", "label"), "String");
+    assert_eq!(ty("Main.Entry", "name"), "String");
+    assert_eq!(ty("Main.Entry", "note"), "String?");
+
+    let expected = [
+        ("Main", "count(java.lang.String)", "(String) -> i32"),
+        (
+            "Main",
+            "made(java.util.Map,java.lang.String)",
+            "(java.util.Map<String, Main.Node>, String) -> Main.Node",
+        ),
+        ("Main", "early(java.lang.String)", "(String?) -> String"),
+        ("Main", "upper(java.lang.String)", "(String) -> String"),
+        // Called with a null too: that is in the type `T` stands for there.
+        ("Main", "same(java.lang.Object)", "(T) -> T"),
+        (
+            "Main",
+            "maybe(java.lang.String)",
+            "(String?) -> java.util.Optional<String>",
+        ),
+        (
+            "Main",
+            "through(java.util.function.Function,java.lang.String)",
+            "(java.util.function.Function<String, String?>, String) -> String?",
+        ),
+        ("Main", "holes()", "() -> java.util.List<String?>"),
+        ("Main", "slots(int)", "(i32) -> String?[]"),
+        ("Main", "parts(java.lang.String)", "(String) -> String[]"),
+        ("Main", "day(java.lang.String)", "(String) -> String?"),
+        ("Main", "sorted(java.lang.String)", "(String?) -> i32"),
+        ("Main.Node", "last()", "() -> Main.Node"),
+        ("Main.Node", "find(int)", "(i32) -> Main.Node?"),
+    ];
+    for (class, signature, wanted) in expected {
+        let found = header(&function(&program, class, signature));
+        assert_eq!(found, wanted, "{class}.{signature}");
+    }
+
+    // Where a null ends the program, and nowhere else.
+    let mut fail = Vec::new();
+    for class in ["Main", "Main.Node", "Main.Entry"] {
+        for f in methods(&program, class) {
+            assert!(f.raises.is_empty(), "{class}.{}: {:?}", f.name, f.raises);
+            if facts(&f)
+                .traps
+                .contains(&"java.lang.NullPointerException".to_string())
+            {
+                fail.push(f.name);
+            }
+        }
+    }
+    assert_eq!(fail, ["unboxed", "sorted", "unsafe"]);
+}
+
+#[test]
+fn a_method_says_what_a_call_can_end_in() {
+    let program = read("raises");
+    assert_eq!(unsupported(&program), []);
+    let expected: &[(&str, &[&str], &[&str])] = &[
+        // Nothing on the way out notices: the program ends there.
+        (
+            "unnoticed(int[],int)",
+            &[],
+            &["java.lang.ArrayIndexOutOfBoundsException"],
+        ),
+        // A caller catches it, or runs a `finally`.
+        (
+            "noticed(int[],int)",
+            &["java.lang.ArrayIndexOutOfBoundsException"],
+            &[],
+        ),
+        ("catching(int[],int)", &[], &[]),
+        (
+            "underFinally(int,int)",
+            &["java.lang.ArithmeticException"],
+            &[],
+        ),
+        ("between(int,int)", &["java.lang.ArithmeticException"], &[]),
+        ("cleaning()", &["java.lang.ArithmeticException"], &[]),
+        // A divisor that is a constant, and no whole numbers.
+        ("divided(int)", &[], &[]),
+        ("real(double)", &[], &[]),
+        ("parsed(java.lang.String)", &["Main$Bad"], &[]),
+        ("summed(java.util.List)", &["Main$Bad"], &[]),
+        ("referred(java.util.List)", &["Main$Bad"], &[]),
+        ("stepped(Main.Step,int)", &["Main$Checked"], &[]),
+        ("rethrown(java.lang.String)", &["Main$Bad"], &[]),
+        ("read(java.nio.file.Path)", &["java.io.IOException"], &[]),
+        ("missing(java.nio.file.Path)", &[], &[]),
+        ("swallowed()", &[], &[]),
+        // What the JDK calls back: `compareTo` and `toString`.
+        ("ordered(java.util.List)", &["Main$Bad"], &[]),
+        ("shown(Main.Row)", &["Main$Worse"], &[]),
+        (
+            "asText(java.lang.Object)",
+            &[],
+            &["java.lang.ClassCastException"],
+        ),
+        ("checkedText(java.lang.Object)", &[], &[]),
+        ("fixed()", &[], &["java.lang.UnsupportedOperationException"]),
+        (
+            "removing(java.util.List)",
+            &[],
+            &["java.util.ConcurrentModificationException"],
+        ),
+        ("needed(java.util.Optional)", &["Main$Bad"], &[]),
+        ("down(int)", &["Main$Bad"], &[]),
+        ("loaded()", &[], &["java.lang.ExceptionInInitializerError"]),
+    ];
+    for (signature, raises, traps) in expected {
+        let f = function(&program, "Main", signature);
+        assert_eq!(f.raises, *raises, "{signature}");
+        assert_eq!(facts(&f).traps, *traps, "{signature}");
+        assert_eq!(f.throws, !raises.is_empty(), "{signature}");
+        assert_eq!(f.throws_because.is_empty(), raises.is_empty());
+    }
+    let read = function(&program, "Main", "read(java.nio.file.Path)");
+    assert_eq!(facts(&read).declared_throws, ["java.io.IOException"]);
+    assert_eq!(
+        read.throws_because,
+        [
+            "Files.newBufferedReader raises java.io.IOException (line 142)",
+            "BufferedReader.close raises java.io.IOException (line 142)",
+            "BufferedReader.readLine raises java.io.IOException (line 143)",
+        ]
+    );
+    // A method without code ends as those that override it.
+    let step = function(&program, "Main.Step", "run(int)");
+    assert_eq!(step.raises, ["Main$Checked"]);
+    assert_eq!(step.throws_because, ["calls Main.Failing.run(int)"]);
+
+    let table = jvm(&program, "Main.Table");
+    assert_eq!(table.static_raises, ["java.lang.NumberFormatException"]);
+    let chain = |name: &str| match item(&program, name) {
+        Item::Class(c) => c.error_chain.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        chain("Main.Worse"),
+        [
+            "Main$Bad",
+            "java.lang.RuntimeException",
+            "java.lang.Exception",
+            "java.lang.Throwable"
+        ]
+    );
+    assert!(chain("Main.Row").is_empty());
+}
+
+#[test]
+fn a_class_says_what_changes_and_whether_two_are_told_apart() {
+    let program = read("changes");
+    assert_eq!(unsupported(&program), []);
+    let because = |name: &str| {
+        let j = jvm(&program, name);
+        assert_eq!(j.changed, !j.changed_because.is_empty(), "{name}");
+        j.changed_because.clone()
+    };
+    // Set by the constructor, or nothing but a collection of its own.
+    for name in [
+        "Main",
+        "Main.Point",
+        "Main.Bag",
+        "Main.Builder",
+        "Main.Token",
+        "Main.Holder",
+        "Main.Mode",
+    ] {
+        assert!(because(name).is_empty(), "{name}: {:?}", because(name));
+    }
+    assert_eq!(
+        because("Main.Moved"),
+        ["sets x in Main.Moved.move (line 24)"]
+    );
+    assert_eq!(because("Main.Open"), ["sets width in Main.main (line 140)"]);
+    // Others hold the object before its constructor has set the field.
+    assert_eq!(
+        because("Main.Leaking"),
+        ["sets number in Main.Leaking.new (line 69)"]
+    );
+    // One object may be used by the class above and below it.
+    for name in ["Main.Base", "Main.Derived", "Main.Beside"] {
+        assert_eq!(
+            because(name),
+            ["sets level in Main.Derived.raise (line 79)"],
+            "{name}"
+        );
+    }
+
+    let changing: Vec<String> = ["Main.Moved", "Main.Open", "Main.Bag", "Main.Point"]
+        .into_iter()
+        .filter_map(|name| match item(&program, name) {
+            Item::Class(c) => Some(&c.methods),
+            _ => None,
+        })
+        .flatten()
+        .filter(|m| m.mutates_this)
+        .map(|m| m.function.name.clone())
+        .collect();
+    assert_eq!(changing, ["move", "twice"]);
+    assert!(field(&program, "Main", "total").mutated);
+    assert!(!field(&program, "Main", "untouched").mutated);
+    assert!(!field(&program, "Main.Builder", "size").mutated);
+
+    let all = ["Token", "Key", "Item", "Same", "Holder", "Mode", "Point"];
+    let apart: Vec<&str> = all
+        .into_iter()
+        .filter(|name| jvm(&program, &format!("Main.{name}")).identity)
+        .collect();
+    // `==`; `contains` and the `equals` of a record on a class without one.
+    assert_eq!(apart, ["Token", "Key", "Item", "Same"]);
+}
+
+/// Through what it calls on its own object, and what overrides it.
+#[test]
+fn a_method_that_changes_its_object_is_known_by_its_calls() {
+    let program = read_files(&[(
+        "A.java",
+        r#"class A {
+    int n;
+
+    static class Base {
+        int level;
+        void up() { level++; }
+        void both() { up(); }
+        void hook() { }
+        void none() { new Base().up(); }
+    }
+
+    static class Sub extends Base {
+        void more() { super.up(); }
+        void inherited() { level = 3; }
+        void hook() { this.more(); }
+    }
+
+    class In {
+        int own;
+        void outer() { n++; }
+        void around() { bump(); }
+        void later() { Runnable r = () -> own++; r.run(); }
+    }
+
+    void bump() { n++; }
+    void other(A a) { a.bump(); }
+    void loop(int i) { if (i > 0) back(i - 1); }
+    void back(int i) { loop(i); }
+
+    public static void main(String[] args) { new A().new In().around(); }
+}
+"#,
+    )]);
+    let changing = |class: &str| -> Vec<String> {
+        let Item::Class(class) = item(&program, class) else {
+            panic!("{class}")
+        };
+        let all = class.methods.iter().filter(|m| m.mutates_this);
+        all.map(|m| m.function.name.clone()).collect()
+    };
+    assert_eq!(changing("A"), ["bump"]);
+    assert_eq!(changing("A.Base"), ["up", "both", "hook"]);
+    assert_eq!(changing("A.Sub"), ["more", "inherited", "hook"]);
+    assert_eq!(changing("A.In"), ["later"]);
+}
+
+/// The fields of a type, each with its type on one line.
+fn held(program: &Program, class: &str) -> Vec<String> {
+    let all = fields(program, class).iter();
+    all.map(|f| format!("{}: {}", f.name, shown(&f.ty)))
+        .collect()
+}
+
+#[test]
+fn what_java_adds_to_a_record_stands_for_what_it_implements() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.HashMap;
+import java.util.Map;
+import java.util.function.Supplier;
+
+public class Main {
+    enum Color { RED, BLUE }
+
+    interface Rule {
+        Map<Color, Integer> weights();
+        String note();
+        default String title() { return note(); }
+    }
+
+    record Fixed(Map<Color, Integer> weights, String note) implements Rule {}
+
+    interface Named { String name(); int ordinal(); }
+
+    enum Level implements Named { LOW, HIGH }
+
+    record Lazy(String get) implements Supplier<String> {}
+
+    interface Reason { String getMessage(); String getLocalizedMessage(); }
+
+    static final class Bad extends RuntimeException implements Reason {}
+
+    interface Told { String toString(); int hashCode(); }
+
+    static final class Plain implements Told {}
+
+    record Pair(Bad left) implements Told {}
+
+    static String ask(Supplier<String> from) { return from.get(); }
+
+    static String why(Reason reason) { return reason.getMessage(); }
+
+    static void tell(Told told) {
+        System.out.println(told.toString());
+        System.out.println(told.hashCode());
+    }
+
+    public static void main(String[] args) {
+        Map<Color, Integer> weights = new HashMap<>();
+        weights.put(Color.RED, 1);
+        Rule rule = new Fixed(weights, null);
+        System.out.println(rule.note() + rule.title());
+        for (Color color : rule.weights().keySet()) {
+            System.out.println(color);
+        }
+        Named level = Level.LOW;
+        System.out.println(level.name() + level.ordinal() + ask(new Lazy(null)) + why(new Bad()));
+        tell(new Plain());
+        tell(new Pair(new Bad()));
+    }
+}
+"#,
+    )]);
+    let result = |class: &str, signature: &str| header(&function(&program, class, signature));
+    assert_eq!(result("Main.Rule", "note()"), "() -> String?");
+    assert_eq!(result("Main.Rule", "title()"), "() -> String?");
+    assert_eq!(result("Main.Named", "name()"), "() -> String");
+    assert_eq!(result("Main.Reason", "getMessage()"), "() -> String?");
+    assert_eq!(
+        result("Main", "ask(java.util.function.Supplier)"),
+        "(java.util.function.Supplier<String?>) -> String?"
+    );
+    assert_eq!(
+        result("Main", "why(Main.Reason)"),
+        "(Main.Reason) -> String?"
+    );
+    // A method Java adds is not an item of its own.
+    assert_eq!(methods(&program, "Main.Fixed"), []);
+    let stands = |class: &str| -> Vec<(String, bool)> {
+        let all = methods(&program, class);
+        all.iter()
+            .map(|m| (m.name.clone(), facts(m).overridden))
+            .collect()
+    };
+    let row = |name: &str, overridden: bool| (name.to_string(), overridden);
+    assert_eq!(
+        stands("Main.Rule"),
+        [row("weights", true), row("note", true), row("title", false)]
+    );
+    assert_eq!(
+        stands("Main.Named"),
+        [row("name", true), row("ordinal", true)]
+    );
+    assert_eq!(
+        stands("Main.Reason"),
+        [row("getMessage", true), row("getLocalizedMessage", true)]
+    );
+    for used in ["Enum.name()", "Enum.ordinal()", "Throwable.getMessage()"] {
+        let used = format!("java.lang.{used}");
+        assert!(program.library_calls.contains(&used), "{used}");
+    }
+    assert_eq!(
+        unsupported(&program),
+        [
+            (
+                37,
+                "text that differs from run to run (toString of Main.Plain)"
+            ),
+            (
+                38,
+                "hash code that differs from run to run (hashCode of Main.Plain)"
+            ),
+            (
+                46,
+                "order that differs from run to run (HashMap by the enum Main.Color)"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_method_that_calls_itself_notices_what_it_catches() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static int depth(int n, int[] a) {
+        if (n > 0) {
+            try {
+                return depth(n - 1, a);
+            } catch (ArrayIndexOutOfBoundsException e) {
+                return -n;
+            }
+        }
+        return a[a.length + n];
+    }
+
+    static int plain(int n, int[] a) { return n > 0 ? plain(n - 1, a) : a[a.length + n]; }
+
+    static int closing(int n, int[] a) {
+        if (n == 0) { return a[a.length]; }
+        try { return closing(n - 1, a); } finally { System.out.println(n); }
+    }
+
+    static final class Node {
+        final int depth;
+
+        Node(int n, int[] a) {
+            int below = 0;
+            if (n > 0) {
+                try { below = new Node(n - 1, a).depth; } catch (IndexOutOfBoundsException e) { below = -1; }
+            } else {
+                below = a[a.length];
+            }
+            depth = below + 1;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(depth(3, new int[2]) + new Node(3, new int[2]).depth);
+        System.out.println(plain(3, new int[2]) + closing(3, new int[2]));
+    }
+}
+"#,
+    )]);
+    let ends = |class: &str, signature: &str| {
+        let function = function(&program, class, signature);
+        (function.raises.clone(), facts(&function).traps.clone())
+    };
+    let out = vec!["java.lang.ArrayIndexOutOfBoundsException".to_string()];
+    let noticed = (out.clone(), vec![]);
+    assert_eq!(ends("Main", "depth(int,int[])"), noticed);
+    assert_eq!(ends("Main.Node", "Node(int,int[])"), noticed);
+    assert_eq!(ends("Main", "closing(int,int[])"), noticed);
+    // Nothing on the way catches it: the program ends there.
+    assert_eq!(ends("Main", "plain(int,int[])"), (vec![], out));
+}
+
+#[test]
+fn a_field_is_set_only_when_every_way_through_the_constructor_sets_it() {
+    let classes = [
+        // (name, body, whether `name` can be null)
+        (
+            "Early",
+            "Early(boolean s) { if (s) return; name = \"x\"; }",
+            true,
+        ),
+        (
+            "Both",
+            "Both(boolean s) { if (s) { name = \"y\"; return; } name = \"x\"; }",
+            false,
+        ),
+        (
+            "Thrown",
+            "Thrown(boolean s) { if (s) throw new IllegalStateException(); name = \"x\"; }",
+            false,
+        ),
+        (
+            "Left",
+            "Left(int n) { while (true) { if (n > 3) break; name = \"x\"; n++; } }",
+            true,
+        ),
+        (
+            "After",
+            "After(int n) { while (true) { name = \"x\"; if (n > 3) break; n++; } }",
+            false,
+        ),
+        (
+            "Never",
+            "Never(int n) { for (;;) { if (n++ > 3) return; } }",
+            true,
+        ),
+        (
+            "Labelled",
+            "Labelled(boolean s) { out: { if (s) break out; name = \"x\"; } }",
+            true,
+        ),
+        (
+            "Outer",
+            "Outer(int n) { out: for (;;) { for (;;) { if (n++ > 3) break out; name = \"x\"; } } }",
+            true,
+        ),
+        (
+            "Once",
+            "Once(int n) { for (int i = 0; i < n; i++) { name = \"x\"; } }",
+            true,
+        ),
+        (
+            "Each",
+            "Each(String[] all) { for (String s : all) { name = s; } }",
+            true,
+        ),
+        (
+            "Skipped",
+            "Skipped(int n) { do { if (n > 0) continue; name = \"x\"; } while (n++ < 0); }",
+            true,
+        ),
+        (
+            "Done",
+            "Done(int n) { do { name = \"x\"; if (n > 0) continue; n++; } while (n++ < 0); }",
+            false,
+        ),
+        (
+            "Caught",
+            "Caught(String t) { try { Integer.parseInt(t); name = \"x\"; } catch (NumberFormatException e) { t = \"\"; } }",
+            true,
+        ),
+        (
+            "Handled",
+            "Handled(String t) { try { Integer.parseInt(t); name = \"x\"; } catch (NumberFormatException e) { name = t; } }",
+            false,
+        ),
+        (
+            "Lastly",
+            "Lastly(boolean s) { try { if (s) return; } finally { name = \"x\"; } }",
+            false,
+        ),
+        (
+            "LastlyNot",
+            "LastlyNot(boolean s) { try { if (s) return; name = \"x\"; } finally { s = false; } }",
+            true,
+        ),
+        (
+            "Swallowed",
+            "Swallowed(boolean s) { for (;;) { try { if (s) return; name = \"x\"; return; } finally { break; } } }",
+            true,
+        ),
+        (
+            "Case",
+            "Case(int n) { switch (n) { case 0: name = \"a\"; break; case 1: break; default: name = \"c\"; } }",
+            true,
+        ),
+        (
+            "Cases",
+            "Cases(int n) { switch (n) { case 0: case 1: name = \"a\"; break; default: name = \"c\"; } }",
+            false,
+        ),
+        (
+            "Arrow",
+            "Arrow(int n) { switch (n) { case 0 -> name = \"a\"; case 1 -> throw new IllegalStateException(); default -> name = \"c\"; } }",
+            false,
+        ),
+        (
+            "Some",
+            "Some(int n) { switch (n) { case 0 -> name = \"a\"; } }",
+            true,
+        ),
+        (
+            "Yielded",
+            "Yielded(int n) { int m = switch (n) { case 0 -> { name = \"a\"; yield 1; } default -> { if (n > 3) { yield 2; } name = \"b\"; yield 3; } }; }",
+            true,
+        ),
+        (
+            "Short",
+            "Short(boolean s) { boolean b = s && (name = \"x\") != null; }",
+            true,
+        ),
+        (
+            "Condition",
+            "Condition(boolean s) { if ((name = \"x\") != null && s) return; }",
+            false,
+        ),
+        (
+            "Known",
+            "Known(boolean s) { if (!(s && (name = \"x\") != null)) { name = \"y\"; } }",
+            false,
+        ),
+        (
+            "Choice",
+            "Choice(boolean s) { String t = s ? (name = \"x\") : \"y\"; }",
+            true,
+        ),
+        (
+            "Function",
+            "Function() { Runnable r = () -> { name = \"x\"; }; }",
+            true,
+        ),
+        ("Block", "{ name = \"x\"; } Block() { }", false),
+        (
+            "Shared",
+            "Shared(boolean s) { this(); if (s) return; name = \"y\"; } Shared() { name = \"x\"; }",
+            false,
+        ),
+        (
+            "Reads",
+            "String copied; Reads() { copied = this.name; name = \"x\"; }",
+            true,
+        ),
+        (
+            "Plain",
+            "String copied; Plain() { copied = name; name = \"x\"; }",
+            true,
+        ),
+        (
+            "Later",
+            "String copied; Later() { name = \"x\"; copied = name; }",
+            false,
+        ),
+        ("Adds", "Adds() { name += \"x\"; }", true),
+        (
+            "Asks",
+            "String copied; Asks() { copied = give(); name = \"x\"; } String give() { return name; }",
+            true,
+        ),
+        (
+            "Said",
+            "Said() { name = \"x\"; copied = give(); } String copied; String give() { return name; }",
+            false,
+        ),
+        (
+            "Argument",
+            "String copied; Argument() { copied = give(this, name = \"x\"); } static String give(Argument a, String s) { return a.name; }",
+            true,
+        ),
+        (
+            "Setting",
+            "Setting() { name = give(this); } static String give(Setting a) { return a.name + \"x\"; }",
+            true,
+        ),
+    ];
+    let mut text = String::from("public class Main {\n");
+    for (name, body, _) in &classes {
+        text.push_str(&format!(
+            "    static class {name} {{ String name; {body} }}\n"
+        ));
+    }
+    text.push_str(
+        "    static class First { String copied = this.name; String name = \"x\"; }
+    record Range(String lo, String hi) { Range { check(); } void check() { System.out.println(lo); } }
+    record Whole(String lo, String hi) { Whole { lo = lo.trim(); } }
+    static class Under { void show() { tell(); } void tell() { } }
+    static class Above extends Under { String name; Above() { super.show(); name = \"x\"; } void tell() { System.out.println(name); } }
+    static class Up { Up() { show(); } void show() { } }
+    static class Down extends Up { String name = \"x\"; void show() { System.out.println(name); } }
+    static class Calm extends After { String own = \"x\"; Calm() { super(1); } }
+    public static void main(String[] args) { new Range(\"a\", \"b\"); new Whole(\"a\", \"b\"); }
+}
+",
+    );
+    let program = read_files(&[("Main.java", &text)]);
+    assert_eq!(unsupported(&program), []);
+    for (name, body, expected) in &classes {
+        let shown = shown(&field(&program, &format!("Main.{name}"), "name").ty);
+        let wanted = if *expected { "String?" } else { "String" };
+        assert_eq!(shown, wanted, "{name}: {body}");
+    }
+    let copied = |class: &str| shown(&field(&program, class, "copied").ty);
+    assert_eq!(copied("Main.Reads"), "String?");
+    assert_eq!(copied("Main.Plain"), "String?");
+    assert_eq!(copied("Main.Later"), "String");
+    assert_eq!(
+        held(&program, "Main.First"),
+        ["copied: String?", "name: String?"]
+    );
+    assert_eq!(held(&program, "Main.Range"), ["lo: String?", "hi: String?"]);
+    assert_eq!(held(&program, "Main.Whole"), ["lo: String", "hi: String"]);
+    assert_eq!(held(&program, "Main.Above"), ["name: String?"]);
+    assert_eq!(held(&program, "Main.Down"), ["name: String?"]);
+    assert_eq!(held(&program, "Main.Calm"), ["own: String"]);
+}
+
+/// An object of an inner class has the one around it without a word, also
+/// when a class above declares the inner one or a lambda makes it.
+#[test]
+fn a_constructor_that_makes_an_inner_object_gives_its_own_out() {
+    let classes = [
+        // (name, what is before the braces, body, whether `name` can be null)
+        (
+            "Direct",
+            "",
+            "Direct() { new In(); name = \"x\"; } class In { }",
+            true,
+        ),
+        (
+            "Below",
+            "extends Base",
+            "Below() { new Mine(); name = \"x\"; } String tell() { return name; }",
+            true,
+        ),
+        (
+            "Referred",
+            "extends Base",
+            "Referred() { Supplier<Mine> made = Mine::new; made.get(); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Lazy",
+            "",
+            "Lazy() { Supplier<In> made = () -> new In(); made.get(); name = \"x\"; } class In { }",
+            true,
+        ),
+        (
+            "Lent",
+            "extends Base",
+            "Lent() { Supplier<Object> made = () -> { Supplier<Mine> all = Mine::new; return all.get(); }; made.get(); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Named",
+            "",
+            "Named() { Supplier<Named> self = () -> Named.this; self.get(); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Late",
+            "",
+            "Late() { name = \"x\"; new In(); } class In { }",
+            false,
+        ),
+        (
+            "Local",
+            "",
+            "Local() { class Here { String tell() { return name; } } new Here().tell(); name = \"x\"; }",
+            true,
+        ),
+        // The object itself, by every way there is.
+        (
+            "Held",
+            "",
+            "Held() { new Keeps(this); name = \"x\"; } record Keeps(Held of) { Keeps { System.out.println(of.name); } }",
+            true,
+        ),
+        (
+            "Nested",
+            "",
+            "Nested() { new Part(this); name = \"x\"; } static class Part { Part(Nested of) { System.out.println(of.name); } }",
+            true,
+        ),
+        (
+            "Unnamed",
+            "",
+            "Unnamed() { new Object() { void tell() { System.out.println(name); } }.tell(); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Listed",
+            "",
+            "static final List<Listed> ALL = new ArrayList<>(); Listed() { ALL.add(this); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Last",
+            "",
+            "static Last last; Last() { last = this; name = \"x\"; }",
+            true,
+        ),
+        (
+            "Shown",
+            "",
+            "Shown() { Runnable show = this::show; show.run(); name = \"x\"; } void show() { System.out.println(name); }",
+            true,
+        ),
+        // The same in what runs before the constructor.
+        (
+            "First",
+            "",
+            "Object first = new In(); { name = \"x\"; } class In { }",
+            true,
+        ),
+        (
+            "FirstLazy",
+            "extends Base",
+            "Supplier<Mine> first = () -> new Mine(); { name = \"x\"; }",
+            true,
+        ),
+        (
+            "FirstListed",
+            "",
+            "static final List<FirstListed> ALL = new ArrayList<>(); { ALL.add(this); } { name = \"x\"; }",
+            true,
+        ),
+        (
+            "FirstShown",
+            "",
+            "Runnable show = this::show; { name = \"x\"; } void show() { System.out.println(name); }",
+            true,
+        ),
+        (
+            "FirstNested",
+            "",
+            "Part part = new Part(this); FirstNested() { name = \"x\"; } static class Part { Part(FirstNested of) { System.out.println(of.name); } }",
+            true,
+        ),
+        (
+            "FirstSet",
+            "",
+            "{ name = \"x\"; } Object in = new In(); Runnable show = this::show; FirstSet() { } void show() { } class In { }",
+            false,
+        ),
+        // Objects that have none around them, or another one.
+        (
+            "Apart",
+            "",
+            "Apart() { new On(); name = \"x\"; } static class On { }",
+            false,
+        ),
+        (
+            "Free",
+            "",
+            "Free() { Supplier<On> made = () -> new On(); made.get(); name = \"x\"; } static class On { }",
+            false,
+        ),
+        (
+            "Around",
+            "",
+            "Around() { name = \"x\"; } class Side { } class Own { String own; Own() { new Side(); Supplier<Side> s = () -> new Side(); Supplier<Around> a = () -> Around.this; own = \"y\"; } }",
+            false,
+        ),
+    ];
+    let mut text = String::from(
+        "import java.util.ArrayList;\nimport java.util.List;\nimport java.util.function.Supplier;\n\npublic class Main {\n    static class Base { class Mine { Mine() { tell(); } } String tell() { return \"\"; } }\n",
+    );
+    for (name, above, body, _) in &classes {
+        text.push_str(&format!(
+            "    static class {name} {above} {{ String name; {body} }}\n"
+        ));
+    }
+    text.push_str("    public static void main(String[] args) { }\n}\n");
+    let program = read_files(&[("Main.java", &text)]);
+    assert_eq!(unsupported(&program), []);
+    for (name, _, body, expected) in &classes {
+        let shown = shown(&field(&program, &format!("Main.{name}"), "name").ty);
+        let wanted = if *expected { "String?" } else { "String" };
+        assert_eq!(shown, wanted, "{name}: {body}");
+    }
+    assert_eq!(held(&program, "Main.Around.Own"), ["own: String"]);
+}
+
+/// The types a class names after `extends` and `implements`.
+fn above(program: &Program, name: &str) -> Vec<String> {
+    let extends = match item(program, name) {
+        Item::Class(c) => c.extends.as_ref(),
+        _ => None,
+    };
+    let implements = &jvm(program, name).implements;
+    extends.into_iter().chain(implements).map(shown).collect()
+}
+
+/// A null that a class gives for its type argument is in what it names, by
+/// whatever way it gets there: a result, a parameter, a field, `super(..)`.
+#[test]
+fn a_type_argument_above_says_whether_null_can_be_there() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.function.Supplier;
+
+public class Main {
+    interface Visitor<R> { R visit(int n); }
+    static class Eval implements Visitor<String> { public String visit(int n) { return n > 0 ? "n" : null; } }
+    static class Show implements Visitor<String> { public String visit(int n) { return "s" + n; } }
+    static class Base<T> {
+        T held;
+        Base(T held) { this.held = held; }
+        T get() { return held; }
+        void put(T t) { held = t; }
+    }
+    static class Sub extends Base<String> { Sub() { super(null); } }
+    static class Full extends Base<String> { Full() { super("x"); } }
+    static class Mid extends Base<String> { Mid(String s) { super(s); } }
+    static class Leaf extends Mid { Leaf() { super(null); } }
+    static class Clears extends Base<String> { Clears() { super("x"); } void clear() { this.held = null; } }
+    static class Handed<T> extends Base<T> { Handed(T t) { super(t); } void clear() { put(null); } }
+    static class Outside extends Base<String> { Outside() { super("x"); } }
+    record Point(int x) implements Supplier<String> { public String get() { return x > 0 ? "p" : null; } }
+    enum Color implements Supplier<String> { RED; public String get() { return null; } }
+    interface Named extends Supplier<String> { }
+    interface Sure extends Supplier<String> { }
+
+    static <B extends Base<String>> String take(B b) { return b.get(); }
+    static <B extends Visitor<String>> String ask(B b) { return b.visit(1); }
+
+    public static void main(String[] args) {
+        new Outside().put(args.length > 9 ? "x" : null);
+        Named named = () -> null;
+        Sure sure = () -> "x";
+        Base<String> anonymous = new Base<String>(null) { };
+        Base<String> whole = new Base<String>("x") { };
+        System.out.println(named.get() + sure.get() + anonymous.get() + whole.get() + take(new Sub()) + ask(new Show()));
+        System.out.println(new Leaf().get() + new Eval().visit(0));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    for (class, expected) in [
+        ("Main.Eval", "Main.Visitor<String?>"),
+        ("Main.Show", "Main.Visitor<String>"),
+        ("Main.Sub", "Main.Base<String?>"),
+        ("Main.Full", "Main.Base<String>"),
+        ("Main.Mid", "Main.Base<String?>"),
+        ("Main.Leaf", "Main.Mid"),
+        ("Main.Clears", "Main.Base<String?>"),
+        ("Main.Handed", "Main.Base<T?>"),
+        ("Main.Outside", "Main.Base<String?>"),
+        ("Main.Point", "java.util.function.Supplier<String?>"),
+        ("Main.Color", "java.util.function.Supplier<String?>"),
+        ("Main.Named", "java.util.function.Supplier<String?>"),
+        ("Main.Sure", "java.util.function.Supplier<String>"),
+        ("Main.1", "Main.Base<String?>"),
+        ("Main.2", "Main.Base<String>"),
+    ] {
+        assert_eq!(above(&program, class), [expected], "{class}");
+    }
+    let bound = |signature: &str| {
+        let method = function(&program, "Main", signature);
+        let bounds = types(&facts(&method).type_bounds[0].bounds);
+        (bounds, header(&method))
+    };
+    assert_eq!(
+        bound("take(Main.Base)"),
+        (vec!["Main.Base<String?>".into()], "(B) -> String?".into())
+    );
+    assert_eq!(
+        bound("ask(Main.Visitor)"),
+        (vec!["Main.Visitor<String>".into()], "(B) -> String".into())
+    );
+    let made = function(&program, "Main.1", "(java.lang.String)");
+    assert_eq!(header(&made), "(String?) -> void");
+}
+
+/// `R` of a method and of the one it overrides are one, and `T` in a class
+/// inside a generic one is the `T` around it.
+#[test]
+fn a_type_parameter_means_the_same_where_a_method_is_overridden() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.Comparator;
+import java.util.Iterator;
+import java.util.List;
+import java.util.function.Supplier;
+
+public class Main {
+    interface Visitor<R> { R num(Num n); }
+    interface Expr { <R> R accept(Visitor<R> v); }
+    record Num(int value) implements Expr { public <A> A accept(Visitor<A> v) { return v.num(this); } }
+    interface Maybe { <R> R accept(Visitor<R> v); }
+    record Odd(int value) implements Maybe {
+        public <R> R accept(Visitor<R> v) { return value > 1 ? v.num(new Num(value)) : null; }
+    }
+    static class Show implements Visitor<String> { public String num(Num n) { return "" + n.value(); } }
+    interface Tell { <R> String of(R value); }
+    static class Loud implements Tell { public <R> String of(R value) { return value.toString(); } }
+    static class Sure implements Tell { public <R> String of(R value) { return "" + value; } }
+
+    static class Chain<T> implements Iterable<T> {
+        class Node { T value; Node next; Node(T value) { this.value = value; } }
+        Node head;
+        void add(T v) { Node n = new Node(v); n.next = head; head = n; }
+        public Iterator<T> iterator() {
+            return new Iterator<T>() {
+                private Node at = head;
+                public boolean hasNext() { return at != null; }
+                public T next() { T value = at.value; at = at.next; return value; }
+            };
+        }
+        class First implements Supplier<T> { public T get() { return head.value; } }
+    }
+    static class Holes<T> implements Iterable<T> {
+        public Iterator<T> iterator() {
+            return new Iterator<T>() {
+                private int n = 0;
+                public boolean hasNext() { return n < 1; }
+                public T next() { n++; return null; }
+            };
+        }
+    }
+    static <T> void sort(List<T> all, Comparator<T> by) {
+        class By implements Comparator<T> { public int compare(T a, T b) { return by.compare(a, b); } }
+        all.sort(new By());
+    }
+
+    static String said(Expr e) { return e.accept(new Show()); }
+    static String maybe(Maybe e) { return e.accept(new Show()); }
+    static String each(Chain<String> c) { String last = "x"; for (String s : c) { last = s; } return last; }
+    static String hole(Holes<String> c) { String last = "x"; for (String s : c) { last = s; } return last; }
+
+    public static void main(String[] args) {
+        Chain<String> c = new Chain<>();
+        c.add("a");
+        Tell tell = args.length > 3 ? new Loud() : new Sure();
+        String none = args.length > 5 ? "x" : null;
+        System.out.println(said(new Num(1)) + maybe(new Odd(1)) + each(c) + hole(new Holes<>()) + tell.of(none));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    for (class, signature, expected) in [
+        (
+            "Main.Expr",
+            "accept(Main.Visitor)",
+            "(Main.Visitor<R>) -> R",
+        ),
+        ("Main.Num", "accept(Main.Visitor)", "(Main.Visitor<A>) -> A"),
+        (
+            "Main.Maybe",
+            "accept(Main.Visitor)",
+            "(Main.Visitor<R>) -> R?",
+        ),
+        (
+            "Main.Odd",
+            "accept(Main.Visitor)",
+            "(Main.Visitor<R>) -> R?",
+        ),
+        ("Main", "said(Main.Expr)", "(Main.Expr) -> String"),
+        ("Main", "maybe(Main.Maybe)", "(Main.Maybe) -> String?"),
+        ("Main.Loud", "of(java.lang.Object)", "(R) -> String"),
+        ("Main.Chain.1", "next()", "() -> T"),
+        ("Main.Chain.First", "get()", "() -> T"),
+        ("Main.Holes.1", "next()", "() -> T?"),
+        ("Main", "each(Main.Chain)", "(Main.Chain<String>) -> String"),
+        (
+            "Main",
+            "hole(Main.Holes)",
+            "(Main.Holes<String?>) -> String?",
+        ),
+        (
+            "Main.1By",
+            "compare(java.lang.Object,java.lang.Object)",
+            "(T, T) -> i32",
+        ),
+    ] {
+        let found = header(&function(&program, class, signature));
+        assert_eq!(found, expected, "{class}.{signature}");
+    }
+    assert_eq!(
+        above(&program, "Main.Holes"),
+        ["java.lang.Iterable<T?>"],
+        "what the iterator gives"
+    );
+    // A null that a call gives for the `R` above reaches the code below.
+    let loud = function(&program, "Main.Loud", "of(java.lang.Object)");
+    assert_eq!(facts(&loud).traps, ["java.lang.NullPointerException"]);
+    let sure = function(&program, "Main.Sure", "of(java.lang.Object)");
+    assert_eq!(facts(&sure).traps, Vec::<String>::new());
+}
+
+/// A value goes into a generic class by one way and comes out by another.
+/// Each pair is there twice: with null for `$V` the result can be null, with
+/// the value it had before it cannot.
+#[test]
+fn a_null_is_followed_through_a_generic_class_by_every_way() {
+    let set = "void set(T t) { held = t; }";
+    let inner = "class In { T kept; In(T k) { this.kept = k; } }";
+    let put = "void put(T seed) { held = $V; }";
+    let ways = [
+        // (name, members, what is done with an object `b` of the class)
+        (
+            "Own",
+            "void put(T seed) { this.held = $V; }".to_string(),
+            "return b.held;",
+        ),
+        (
+            "Set",
+            format!("{set} void put(T seed) {{ this.set($V); }}"),
+            "return b.get();",
+        ),
+        (
+            "Alias",
+            "void put(T seed) { $C<T> me = this; me.held = $V; }".to_string(),
+            "return b.get();",
+        ),
+        (
+            "Handed",
+            "static <Z> void give($C<Z> b, Z z) { b.held = z; } void put(T seed) { give(this, $V); }".to_string(),
+            "return b.get();",
+        ),
+        (
+            "Listed",
+            "List<T> all = new ArrayList<>(); void put(T seed) { this.all.add($V); }".to_string(),
+            "return b.all.get(0);",
+        ),
+        (
+            "Reference",
+            format!("{set} void put(T seed) {{ Consumer<T> c = this::set; c.accept($V); }}"),
+            "Supplier<String> s = b::get; return s.get();",
+        ),
+        (
+            "Inner",
+            format!("{inner} void put(T seed) {{ held = new In($V).kept; }}"),
+            "return b.get();",
+        ),
+        (
+            "Around",
+            "class In { void go(T seed) { $C.this.held = $V; } } void put(T seed) { new In().go(seed); }".to_string(),
+            "return b.get();",
+        ),
+        (
+            "Unnamed",
+            "void put(T seed) { held = new Supplier<T>() { public T get() { return $V; } }.get(); }".to_string(),
+            "return b.get();",
+        ),
+        (
+            "Cursor",
+            format!("class Cur implements Supplier<T> {{ public T get() {{ return held; }} }} Cur cur() {{ return new Cur(); }} {put}"),
+            "Supplier<String> s = b.cur(); return s.get();",
+        ),
+        (
+            "Other",
+            format!("{inner} In in() {{ return new In(held); }} T of($C<T> o) {{ return o.in().kept; }} {put}"),
+            "return b.of(b);",
+        ),
+        // Inside the class, but of an object with a type of its own.
+        (
+            "Fixed",
+            format!("{inner} In in() {{ return new In(held); }} static String of($C<String> o) {{ return o.in().kept; }} void put(T seed) {{ }}"),
+            "b.held = $V; return $C.of(b);",
+        ),
+        (
+            "Outside",
+            format!("{inner} void put(T seed) {{ }}"),
+            "$C<String>.In in = b.new In(\"x\"); in.kept = $V; return in.kept;",
+        ),
+        (
+            "Bound",
+            format!("{set} static <Z, B extends $C<Z>> void low(B b, Z z) {{ b.set(z); }} void put(T seed) {{ }}"),
+            "$C.<String, $C<String>>low(b, $V); return b.get();",
+        ),
+    ];
+    let mut text = String::from(
+        "import java.util.ArrayList;\nimport java.util.List;\nimport java.util.function.Consumer;\nimport java.util.function.Supplier;\n\npublic class Main {\n",
+    );
+    for (name, members, does) in &ways {
+        for (kind, value) in [("Null", "null"), ("Full", "seed")] {
+            let class = format!("{name}{kind}");
+            let of = |t: &str| t.replace("$C", &class).replace("$V", value);
+            text.push_str(&format!(
+                "    static class {class}<T> {{ T held; {class}(T seed) {{ held = seed; }} T get() {{ return held; }} {} }}\n    static String read{class}() {{ String seed = \"x\"; {class}<String> b = new {class}<>(seed); b.put(seed); {} }}\n",
+                of(members),
+                of(does)
+            ));
+        }
+    }
+    text.push_str("    public static void main(String[] args) { }\n}\n");
+    let program = read_files(&[("Main.java", &text)]);
+    assert_eq!(unsupported(&program), []);
+    for (name, members, does) in &ways {
+        for (kind, expected) in [("Null", "() -> String?"), ("Full", "() -> String")] {
+            let found = header(&function(&program, "Main", &format!("read{name}{kind}()")));
+            assert_eq!(found, expected, "{name}{kind}: {members} {does}");
+        }
+    }
+    // Where the IR says it: the field of a class that does so by itself.
+    let own = |class: &str, name: &str| shown(&field(&program, class, name).ty);
+    assert_eq!(own("Main.OwnNull", "held"), "T?");
+    assert_eq!(own("Main.OwnFull", "held"), "T");
+    // The IR names no argument of an inner class, so its field has it.
+    assert_eq!(own("Main.OutsideNull.In", "kept"), "T?");
+    assert_eq!(own("Main.OutsideFull.In", "kept"), "T");
+}
+
+/// What a type parameter stands for in one use is no matter of another: the
+/// numbers have an order though the pairs have none.
+#[test]
+fn a_type_that_has_no_order_leaves_the_other_uses_of_a_generic_class_alone() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+public class Main {
+    static class Pair implements Comparable<Pair> {
+        final int n;
+        Pair(int n) { this.n = n; }
+        @Override public int compareTo(Pair o) { return Integer.compare(n, o.n); }
+    }
+    static class Box<T> { T held; Box(T t) { held = t; } T get() { return held; } }
+
+    public static void main(String[] args) {
+        List<Pair> pairs = new ArrayList<>(List.of(new Pair(2), new Pair(1)));
+        Collections.sort(pairs);
+        List<Integer> all = new ArrayList<>(List.of(2, 1));
+        Collections.sort(all);
+        for (int n : new HashSet<>(all)) { System.out.println(n); }
+        Box<Pair> one = new Box<>(pairs.get(0));
+        Box<Integer> two = new Box<>(3);
+        Set<Integer> boxed = new HashSet<>();
+        boxed.add(two.get());
+        for (int n : boxed) { System.out.println(n + one.get().n); }
+        Set<Pair> odd = new HashSet<>();
+        odd.add(one.get());
+        for (Pair p : odd) { System.out.println(p.n); }
+        System.out.println("" + two.get());
+        System.out.println("" + one.get());
+    }
+}
+"#,
+    )]);
+    assert_eq!(
+        unsupported(&program),
+        [
+            (
+                28,
+                "order that differs from run to run (HashSet by the hashCode of Main.Pair)"
+            ),
+            (
+                30,
+                "text that differs from run to run (toString of Main.Pair)"
+            ),
+        ]
+    );
+}
+
+/// Null, a text and an order that differ from run to run go the same ways:
+/// into a parameter below another one, into an object of an inner class, and
+/// along with a value whose type does not say what it holds until one does
+/// again. Each way is there with such a value for `$V` and with another one.
+#[test]
+fn a_null_a_text_and_an_order_go_through_every_type_that_holds_them() {
+    let boxed = "static class Box<T> { T v; Box(T v) { this.v = v; } <U extends T> void with(U u) { v = u; } }";
+    let chain = "static class Chain<T> { Node first; Chain(T t) { first = new Node(t); } class Node { T v; Node(T v) { this.v = v; } void set(T t) { v = t; } } }";
+    let one = "static <T> List<T> one(T t) { List<T> l = new ArrayList<>(); l.add(t); return l; }";
+    // (name, classes, type of the result, whether it is known not to be null
+    // with `$G`, what sets the result)
+    let ways: &[(&str, &str, &str, bool, &str)] = &[
+        (
+            "With",
+            boxed,
+            "$X",
+            true,
+            "Box<$X> b = new Box<>($G); b.with($V); r = b.v;",
+        ),
+        (
+            "Up",
+            "static <T, U extends T, W extends U> T up(W w) { return w; }",
+            "$X",
+            true,
+            "r = Up.<$X, $X, $X>up($V);",
+        ),
+        (
+            "Two",
+            "static class Pair<T, U extends T> { T t; U u; Pair(T t, U u) { this.t = t; this.u = u; } void mix() { t = u; } }",
+            "$X",
+            true,
+            "Pair<$X, $X> p = new Pair<>($G, $V); p.mix(); r = p.t;",
+        ),
+        (
+            "Of",
+            "record P<T>(T v) { static <T, U extends T> P<T> of(U u) { return new P<>(u); } }",
+            "$X",
+            true,
+            "r = P.<$X, $X>of($V).v();",
+        ),
+        (
+            "Made",
+            "static class Hold<T> { T h; <U extends T> Hold(U u) { h = u; } }",
+            "$X",
+            true,
+            "r = new Hold<$X>($V).h;",
+        ),
+        // The type of an inner object does not say what the outer one is made
+        // with, so a null put into one is said of all.
+        (
+            "Inner",
+            chain,
+            "$X",
+            false,
+            "Chain<$X>.Node n = new Chain<$X>($G).new Node($V); r = n.v;",
+        ),
+        (
+            "Field",
+            chain,
+            "$X",
+            false,
+            "Chain<$X> c = new Chain<>($G); c.first.set($V); r = c.first.v;",
+        ),
+        (
+            "Built",
+            "static class L<T> { class B { List<T> v = new ArrayList<>(); B with(T t) { v.add(t); return this; } List<T> build() { return v; } } B b() { return new B(); } }",
+            "$X",
+            false,
+            "for ($X s : new L<$X>().b().with($V).build()) { r = s; }",
+        ),
+        (
+            "Fill",
+            "static <T, C extends Collection<T>> C fill(C c, T t) { c.add(t); return c; }",
+            "$X",
+            true,
+            "r = Fill.<$X, List<$X>>fill(new ArrayList<>(), $V).get(0);",
+        ),
+        (
+            "Many",
+            "@SafeVarargs static <T> List<T> many(T... all) { return Arrays.asList(all); }",
+            "$X",
+            true,
+            "r = Many.<$X>many($G, $V).get(1);",
+        ),
+        (
+            "Same",
+            &format!("{one} static <T> T same(T t) {{ return t; }}"),
+            "$X",
+            true,
+            "Function<List<$X>, List<$X>> f = Same::same; r = f.apply(one($V)).get(0);",
+        ),
+        (
+            "Open",
+            "static <T> Object Low(T t) { return t; } static <T> Object Own(T t) { return t; }",
+            "Object",
+            true,
+            "r = Open.<$X>$C($V);",
+        ),
+        // Nothing is known of what the value holds, so it can be null.
+        (
+            "Found",
+            boxed,
+            "Object",
+            false,
+            "Object o = new Box<$X>($V); if (o instanceof Box<?> b) { r = b.v; }",
+        ),
+        (
+            "Cast",
+            boxed,
+            "Object",
+            false,
+            "Object o = $G; o = new Box<$X>($V); r = ((Box<?>) o).v;",
+        ),
+        (
+            "Some",
+            "interface Shape { } record Full<T>(T v) implements Shape { }",
+            "Object",
+            false,
+            "for (Shape s : List.of(new Full<$X>($V))) { if (s instanceof Full<?> f) { r = f.v(); } }",
+        ),
+        (
+            "Named",
+            "interface Opt<T> { } record Pair<N, T>(N n, T v) implements Opt<T> { }",
+            "Object",
+            false,
+            "Opt<Integer> o = new Pair<$X, Integer>($V, 1); if (o instanceof Pair<?, Integer> p) { r = p.n(); }",
+        ),
+        (
+            "Below",
+            &format!(
+                "{boxed} static class Low extends Box<$X> {{ Low($X x) {{ super(x); }} }} static class Own extends Box<$X> {{ Own($X x) {{ super(x); }} }}"
+            ),
+            "Object",
+            false,
+            "Object o = new $C($V); if (o instanceof Box<?> b) { r = b.v; }",
+        ),
+        (
+            "Listed",
+            one,
+            "Object",
+            false,
+            "Object o = one($V); if (o instanceof List<?> l) { r = l.get(0); }",
+        ),
+        (
+            "Entries",
+            "",
+            "Object",
+            false,
+            "Map<String, $X> m = new HashMap<>(); m.put(\"k\", $V); Object o = m; for (Map.Entry<?, ?> e : ((Map<?, ?>) o).entrySet()) { r = e.getValue(); }",
+        ),
+    ];
+    let marks = [
+        ("Null", "String", "null", "\"x\""),
+        ("Text", "Val", "new Odd()", "new Sure()"),
+        (
+            "Order",
+            "Collection<Color>",
+            "new HashSet<>(List.of(Color.RED, Color.GREEN))",
+            "new ArrayList<>(List.of(Color.RED, Color.GREEN))",
+        ),
+    ];
+    let mut files = vec![(
+        "Main.java".to_string(),
+        "interface Val { }\nclass Odd implements Val { }\nclass Sure implements Val { @Override public String toString() { return \"sure\"; } }\nenum Color { RED, GREEN }\npublic class Main { public static void main(String[] args) { } }\n".to_string(),
+    )];
+    for (name, classes, result, _, does) in ways {
+        for (mark, ty, odd, sure) in marks {
+            let of = |value: &str| {
+                let does = does.replace("$V", value).replace("$G", sure);
+                // A class that is not generic has one place for all its objects,
+                // a method that gives an Object one for all its calls.
+                let does = does.replace("$C", if value == sure { "Own" } else { "Low" });
+                let start = if *result == "Object" { "\"x\"" } else { sure };
+                let (gives, end) = if mark == "Null" {
+                    (*result, "return r;")
+                } else {
+                    ("void", "System.out.println(r);")
+                };
+                (
+                    gives.to_string(),
+                    format!("{result} r = {start}; {does} {end}"),
+                )
+            };
+            let ((gives, marked), (_, plain)) = (of(odd), of(sure));
+            let text = format!(
+                "import java.util.*;\nimport java.util.function.*;\nclass {name}{mark} {{\n    {classes}\n    static {gives} marked() {{ {marked} }}\n    static {gives} plain() {{ {plain} }}\n}}\n"
+            );
+            let text = text
+                .replace("$X", ty)
+                .replace(&format!("{name}."), &format!("{name}{mark}."))
+                .replace(&format!("{name}::"), &format!("{name}{mark}::"));
+            files.push((format!("{name}{mark}.java"), text));
+        }
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let program = read_files(&files);
+    let mut expected = Vec::new();
+    for (name, ..) in ways {
+        for (mark, what) in [
+            (
+                "Order",
+                "order that differs from run to run (HashSet by the enum Color)",
+            ),
+            (
+                "Text",
+                "text that differs from run to run (toString of Odd)",
+            ),
+        ] {
+            expected.push((format!("{name}{mark}.java"), 5, what.to_string()));
+        }
+    }
+    expected.sort();
+    let mut found: Vec<_> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.clone(), u.line, u.construct.clone()))
+        .collect();
+    found.sort();
+    assert_eq!(found, expected);
+    for (name, _, result, known, does) in ways {
+        let ty = result
+            .replace("$X", "String")
+            .replace("Object", "java.lang.Object");
+        let of = |method: &str| header(&function(&program, &format!("{name}Null"), method));
+        assert_eq!(of("marked()"), format!("() -> {ty}?"), "{name}: {does}");
+        let plain = if *known { ty } else { format!("{ty}?") };
+        assert_eq!(of("plain()"), format!("() -> {plain}"), "{name}: {does}");
+    }
+}
+
+/// A pattern of a record says what the record holds, also where the value was
+/// given as a type above it.
+#[test]
+fn a_record_pattern_hands_on_what_the_record_holds() {
+    let old = read_files(&[("A.java", MAIN)]);
+    if jdk(&old) < 21 {
+        return;
+    }
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+public class Main {
+    enum Color { RED, GREEN }
+    static class Item { }
+    static class Sure { @Override public String toString() { return "sure"; } }
+    sealed interface Opt<T> permits Full, Some, Named { }
+    record Full<T>(T v) implements Opt<T> { }
+    record Some<T>(T v) implements Opt<T> { }
+    record Named<N, T>(N n, T v) implements Opt<T> { }
+
+    static String kept(Opt<String> o) { return o instanceof Some<String>(String s) ? s : "x"; }
+
+    public static void main(String[] args) {
+        Opt<Set<Color>> p = new Full<>(new HashSet<>(List.of(Color.RED, Color.GREEN)));
+        if (p instanceof Full<Set<Color>>(Set<Color> s)) { for (Color c : s) { System.out.println(c); } }
+        Opt<Item> q = new Some<>(new Item());
+        System.out.println(switch (q) { case Full<Item>(var v) -> v; case Some<Item>(var v) -> v; case Named<?, Item>(var n, var v) -> v; });
+        Object o = new Some<>(new Some<>(new Item()));
+        if (o instanceof Some<?>(Some<?>(var v))) { System.out.println(v); }
+        Opt<Integer> h = new Named<>(new Item(), 1);
+        if (h instanceof Named<?, Integer>(var n, var v)) { System.out.println(v); System.out.println(n); }
+        Opt<Sure> r = new Some<>(new Sure());
+        if (r instanceof Some<Sure>(Sure s)) { System.out.println(s); }
+        System.out.println(kept(new Some<>(args.length > 0 ? null : "a")));
+    }
+}
+"#,
+    )]);
+    let item = "text that differs from run to run (toString of Main.Item)";
+    assert_eq!(
+        unsupported(&program),
+        [
+            (
+                18,
+                "order that differs from run to run (HashSet by the enum Main.Color)"
+            ),
+            (20, item),
+            (22, item),
+            (24, item),
+        ]
+    );
+    let kept = function(&program, "Main", "kept(Main.Opt)");
+    assert_eq!(header(&kept), "(Main.Opt<String?>) -> String?");
+}
+
+/// `(Box<?>) o` asks for nothing the JVM does not look at; javac warns of the
+/// others.
+#[test]
+fn a_cast_to_a_type_with_only_wildcards_is_checked() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+public class Main {
+    static class Box<T> {
+        T v;
+        class In { }
+        @Override public boolean equals(Object o) {
+            if (!(o instanceof Box)) { return false; }
+            Box<?> other = (Box<?>) o;
+            return v == null ? other.v == null : v.equals(other.v);
+        }
+        @Override public int hashCode() { return 1; }
+    }
+    static int sure(Object o, List<String> l) {
+        Map<?, ?>[] all = (Map<?, ?>[]) o;
+        ArrayList<String> same = (ArrayList<String>) l;
+        Box<?>.In in = (Box<?>.In) o;
+        return ((List<?>) (o)).size() + all.length + same.size() + (in == null ? 1 : 0);
+    }
+    static void not(Object o) {
+        Box<String> a = (Box<String>) o;
+        Box<? extends Number> b = (Box<? extends Number>) o;
+        Map<String, ?> c = (Map<String, ?>) o;
+        Box<String>.In d = (Box<String>.In) o;
+    }
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    assert_eq!(
+        unsupported(&program),
+        [
+            (
+                23,
+                "cast that Java does not check (Main.Box<java.lang.String>)"
+            ),
+            (
+                24,
+                "cast that Java does not check (Main.Box<? extends java.lang.Number>)"
+            ),
+            (
+                25,
+                "cast that Java does not check (java.util.Map<java.lang.String,?>)"
+            ),
+            (
+                26,
+                "cast that Java does not check (Main.Box<java.lang.String>.In)"
+            ),
+        ]
+    );
+}
+
+/// `(Opens & Serializable) FileWriter::new`: no one interface says what the
+/// reference is called with, so it may add to the file.
+#[test]
+fn a_write_by_a_reference_cast_to_several_types_is_listed() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.io.FileWriter;
+import java.io.IOException;
+import java.io.Serializable;
+
+public class Main {
+    interface Opens { FileWriter open(String name, boolean more) throws IOException; }
+
+    public static void main(String[] args) throws IOException {
+        Opens opens = (Opens & Serializable) FileWriter::new;
+        opens.open("a", args.length > 0).close();
+    }
+}
+"#,
+    )]);
+    let listed = unsupported(&program);
+    assert!(listed.contains(&(9, "cast to several types")), "{listed:?}");
+    let main = function(&program, "Main", "main(java.lang.String[])");
+    let options: Vec<_> = main.file_modes.into_iter().map(|m| m.options).collect();
+    assert_eq!(options, [Some("FileWriter::new".to_string())]);
+}
+
+#[test]
+fn a_static_field_read_before_its_step_is_not_set_yet() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Supplier;
+
+public class Main {
+    static final Main ONE = new Main();
+    static final String WORD = "w".trim();
+    static final String CONSTANT = "c";
+    static final int COUNT = "ab".length();
+    static final String LAST = "l".trim();
+    final String copied = WORD;
+    final int count = COUNT;
+    final String constant = CONSTANT;
+
+    static class Forward {
+        static final String FIRST = give();
+        static final String SECOND = "s".trim();
+        static final String THIRD = give();
+        static String give() { return SECOND; }
+    }
+
+    static class Ordered {
+        static final String FIRST = "f".trim();
+        static final String SECOND = FIRST + "s";
+        static final List<String> ALL = new ArrayList<>();
+        static { ALL.add(both()); }
+        static final Supplier<String> LATER = () -> Ordered.AFTER;
+        static final String AFTER = "a".trim();
+        static String both() { return FIRST + SECOND; }
+    }
+
+    static class Itself {
+        static final String COPY = Itself.LATER;
+        static final String LATER = "l".trim();
+    }
+
+    static class Runs {
+        static final Supplier<String> READ = () -> Runs.AFTER;
+        static final String NOW = READ.get();
+        static final String AFTER = "a".trim();
+    }
+
+    enum Kind {
+        A, B;
+        static final List<String> NAMES = new ArrayList<>();
+        final boolean known;
+        Kind() { known = names() != null; }
+        static List<String> names() { return NAMES; }
+    }
+
+    static class Blocks {
+        static final String BEFORE;
+        static final String NAME;
+        static {
+            say();
+            NAME = "n".trim();
+            BEFORE = "b".trim();
+        }
+        static final String SAID = NAME + BEFORE;
+        static void say() { System.out.println(NAME); }
+    }
+
+    static class Set {
+        static final List<String> ALL;
+        static {
+            ALL = new ArrayList<>();
+            fill();
+        }
+        static void fill() { ALL.add("x"); }
+    }
+
+    static class Up {
+        static final String SEEN = Down.NAME;
+        static final String NAME = "u".trim();
+    }
+
+    static class Down extends Up {
+        static final String NAME = "d".trim() + SEEN;
+    }
+
+    static class Here {
+        static final String NAME = There.NAME + "h";
+        static final String OTHER = "o".trim();
+    }
+
+    static class There {
+        static final String NAME = Here.OTHER + "t";
+    }
+
+    static class Quiet {
+        static final Quiet ONE = new Quiet("q");
+        static final List<String> AFTER = List.of("a");
+        final String name;
+        Quiet(String name) { this.name = name; }
+    }
+
+    interface Limits {
+        String LOW = low();
+        String HIGH = "h".trim();
+        static String low() { return HIGH; }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(ONE.copied + ONE.count + WORD + LAST);
+        System.out.println(Forward.FIRST + Ordered.both() + Itself.COPY + Runs.NOW + Kind.A.known);
+        System.out.println(Blocks.SAID + Set.ALL + new Down() + Here.NAME + Quiet.ONE.name + Limits.LOW);
+    }
+}
+"#,
+    )]);
+    let of = |class: &str| held(&program, class);
+    assert_eq!(
+        of("Main"),
+        [
+            "ONE: Main",
+            "WORD: String?",
+            "CONSTANT: String",
+            "COUNT: i32",
+            "LAST: String",
+            "copied: String?",
+            "count: i32",
+            "constant: String",
+        ]
+    );
+    assert_eq!(
+        of("Main.Forward"),
+        ["FIRST: String?", "SECOND: String?", "THIRD: String?"]
+    );
+    // What runs only later reads it when it is there.
+    assert_eq!(
+        of("Main.Ordered"),
+        [
+            "FIRST: String",
+            "SECOND: String",
+            "ALL: java.util.List<String>",
+            "LATER: java.util.function.Supplier<String>",
+            "AFTER: String",
+        ]
+    );
+    assert_eq!(of("Main.Itself"), ["COPY: String?", "LATER: String?"]);
+    assert_eq!(of("Main.Runs")[1..], ["NOW: String?", "AFTER: String?"]);
+    assert_eq!(
+        of("Main.Kind"),
+        ["NAMES: java.util.List<String>?", "known: boolean"]
+    );
+    assert_eq!(
+        of("Main.Blocks"),
+        ["BEFORE: String", "NAME: String?", "SAID: String"]
+    );
+    assert_eq!(of("Main.Set"), ["ALL: java.util.List<String>"]);
+    // The class above starts first, and asks for what is not there.
+    assert_eq!(of("Main.Up"), ["SEEN: String?", "NAME: String"]);
+    assert_eq!(of("Main.Down"), ["NAME: String?"]);
+    // Whichever of the two is used first starts the other in the middle.
+    assert_eq!(of("Main.Here"), ["NAME: String", "OTHER: String?"]);
+    assert_eq!(of("Main.There"), ["NAME: String?"]);
+    assert_eq!(
+        of("Main.Quiet"),
+        [
+            "ONE: Main.Quiet",
+            "AFTER: java.util.List<String>",
+            "name: String"
+        ]
+    );
+    assert_eq!(of("Main.Limits"), ["LOW: String?", "HIGH: String?"]);
+
+    // Read when it is 0 or null, and later with its value: it changes.
+    let changing = |class: &str| -> Vec<&str> {
+        let all = fields(&program, class).iter().filter(|f| f.mutated);
+        all.map(|f| f.name.as_str()).collect()
+    };
+    assert_eq!(changing("Main"), ["WORD", "COUNT"]);
+    assert_eq!(changing("Main.Forward"), ["SECOND"]);
+    assert_eq!(changing("Main.Ordered"), [""; 0]);
+    // It matters when the steps of the first run, not those of the second.
+    assert!(!jvm(&program, "Main").static_plain);
+    assert!(jvm(&program, "Main.Quiet").static_plain);
+}
+
+#[test]
+fn what_the_jdk_runs_of_the_program_counts_as_called() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.TreeSet;
+import java.util.function.Consumer;
+
+public class Main {
+    static final class Count implements Iterable<String> {
+        @Override public Iterator<String> iterator() { throw new IllegalStateException("iterator"); }
+    }
+
+    static final class Quick implements Iterable<String> {
+        @Override public Iterator<String> iterator() { return new Step(); }
+    }
+
+    static final class Step implements Iterator<String> {
+        int at;
+        @Override public boolean hasNext() { return at < 3; }
+        @Override public String next() {
+            if (at == 2) { throw new UnsupportedOperationException("next"); }
+            return "s" + at++;
+        }
+    }
+
+    static final class Bad implements Comparable<Bad> {
+        @Override public int compareTo(Bad other) { throw new ArithmeticException("compareTo"); }
+        @Override public boolean equals(Object other) { throw new IllegalArgumentException("equals"); }
+        @Override public int hashCode() { throw new IllegalArgumentException("hashCode"); }
+        @Override public String toString() { throw new NumberFormatException("toString"); }
+    }
+
+    static final class Quiet extends RuntimeException {
+        @Override public String getMessage() { throw new NegativeArraySizeException("getMessage"); }
+    }
+
+    static final class Out implements AutoCloseable {
+        @Override public void close() { throw new IllegalStateException("close"); }
+    }
+
+    static final class Taker implements Consumer<String> {
+        @Override public void accept(String s) { throw new ArithmeticException(s); }
+    }
+
+    static void each(Count all) { all.forEach(s -> System.out.println(s)); }
+    static void quick(Quick all) { all.forEach(s -> System.out.println(s)); }
+    static void any(Iterable<String> all) { all.forEach(s -> System.out.println(s)); }
+    static void list(List<String> all) { all.forEach(s -> System.out.println(s)); }
+    static void loop(Iterable<String> all) { for (String s : all) { System.out.println(s); } }
+    static String joined(Count all) { return String.join(",", all); }
+    static void written(Path to, Count all) throws IOException { Files.write(to, all); }
+    static void sorted(List<Bad> all) { all.sort(null); }
+    static void tree(TreeSet<Bad> all, Bad one) { all.add(one); }
+    static boolean has(List<Bad> all, Bad one) { return all.contains(one); }
+    static String text(List<Bad> all) { return all.toString(); }
+    static String shown(Quiet quiet) { return quiet.toString(); }
+    static String told(RuntimeException any) { return "told " + any; }
+    static void closes() { try (Out out = new Out()) { System.out.println("in"); } }
+    static void takes(List<String> all, Taker taker) { all.forEach(taker); }
+
+    public static void main(String[] args) throws IOException {
+        each(new Count());
+        quick(new Quick());
+        Iterable<String> made = () -> { throw new ClassCastException("made"); };
+        any(made);
+        loop(made);
+        list(new ArrayList<>());
+        System.out.println(joined(new Count()));
+        written(Path.of("out"), new Count());
+        sorted(new ArrayList<>());
+        tree(new TreeSet<>(), new Bad());
+        System.out.println(has(new ArrayList<>(), new Bad()) + text(new ArrayList<>()));
+        System.out.println(shown(new Quiet()) + told(new Quiet()));
+        closes();
+        takes(List.of("a"), new Taker());
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let raises = |signature: &str| -> Vec<String> {
+        let all = function(&program, "Main", signature).raises;
+        all.iter()
+            .map(|e| e.trim_start_matches("java.lang.").to_string())
+            .collect()
+    };
+    let (iterator, next) = ("IllegalStateException", "UnsupportedOperationException");
+    // The iterator a class gives may be any of the program.
+    assert_eq!(raises("each(Main.Count)"), [iterator, next]);
+    assert_eq!(raises("quick(Main.Quick)"), [next]);
+    let any = ["ClassCastException", iterator, next];
+    assert_eq!(raises("any(java.lang.Iterable)"), any);
+    assert_eq!(raises("loop(java.lang.Iterable)"), any);
+    assert_eq!(raises("list(java.util.List)"), [""; 0]);
+    assert_eq!(raises("joined(Main.Count)"), [iterator, next]);
+    assert_eq!(
+        raises("written(java.nio.file.Path,Main.Count)"),
+        ["java.io.IOException", iterator, next]
+    );
+    assert_eq!(raises("sorted(java.util.List)"), ["ArithmeticException"]);
+    assert_eq!(
+        raises("tree(java.util.TreeSet,Main.Bad)"),
+        ["ArithmeticException"]
+    );
+    assert_eq!(
+        raises("has(java.util.List,Main.Bad)"),
+        ["IllegalArgumentException"]
+    );
+    assert_eq!(raises("text(java.util.List)"), ["NumberFormatException"]);
+    assert_eq!(raises("shown(Main.Quiet)"), ["NegativeArraySizeException"]);
+    // Its text may be the one of any class of the program.
+    assert_eq!(
+        raises("told(java.lang.RuntimeException)"),
+        ["NegativeArraySizeException", "NumberFormatException"]
+    );
+    assert_eq!(raises("closes()"), [iterator]);
+    assert_eq!(
+        raises("takes(java.util.List,Main.Taker)"),
+        ["ArithmeticException"]
+    );
+}
+
+/// What a field held is not known any more once other code of the program
+/// ran, also when the JDK runs it.
+#[test]
+fn code_that_the_jdk_runs_may_set_a_field() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.Iterator;
+import java.util.List;
+import java.util.function.Consumer;
+
+public class Main {
+    private String name = "x";
+
+    final class Clearing implements Iterable<String>, Iterator<String>, AutoCloseable {
+        @Override public Iterator<String> iterator() { name = null; return this; }
+        @Override public boolean hasNext() { return name != null; }
+        @Override public String next() { name = null; return "n"; }
+        @Override public void close() { name = null; }
+        @Override public String toString() { name = null; return "t"; }
+    }
+
+    final class Taking implements Consumer<String> {
+        @Override public void accept(String s) { name = null; }
+    }
+
+    String each(Clearing all) { name = "a"; all.forEach(s -> { }); return name; }
+    String joined(Clearing all) { name = "a"; String.join(",", all); return name; }
+    String next(Iterator<String> all) { name = "a"; all.next(); return name; }
+    String closed() { name = "a"; try (Clearing c = new Clearing()) { name = "b"; } return name; }
+    String told(Clearing all) { name = "a"; String text = "t" + all; return name; }
+    String given(Taking to) { name = "a"; List.of("x").forEach(to); return name; }
+    String kept(List<String> all) { name = "a"; all.size(); return name; }
+
+    public static void main(String[] args) {
+        Main main = new Main();
+        Clearing all = main.new Clearing();
+        System.out.println(main.each(all) + main.joined(all) + main.next(all) + main.closed());
+        System.out.println(main.told(all) + main.given(main.new Taking()) + main.kept(List.of()));
+    }
+}
+"#,
+    )]);
+    let result = |signature: &str| shown(&function(&program, "Main", signature).returns);
+    assert_eq!(result("each(Main.Clearing)"), "String?");
+    assert_eq!(result("joined(Main.Clearing)"), "String?");
+    assert_eq!(result("next(java.util.Iterator)"), "String?");
+    assert_eq!(result("closed()"), "String?");
+    assert_eq!(result("told(Main.Clearing)"), "String?");
+    assert_eq!(result("given(Main.Taking)"), "String?");
+    assert_eq!(result("kept(java.util.List)"), "String");
+}
+
+#[test]
+fn a_record_may_write_what_java_would_add() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.HashSet;
+import java.util.Set;
+
+public class Main {
+    record Money(int cents) {
+        @Override public String toString() { return cents + "c"; }
+    }
+
+    record Name(String text) {
+        @Override public boolean equals(Object o) {
+            return o instanceof Name other && other.text.equalsIgnoreCase(text);
+        }
+        @Override public int hashCode() { return text.toLowerCase().hashCode(); }
+    }
+
+    record Price(Money money, Name name) {}
+
+    public static void main(String[] args) {
+        Set<Name> seen = new HashSet<>();
+        System.out.println(seen.add(new Name("A")) + " " + seen.add(new Name("a")));
+        System.out.println(new Price(new Money(3), new Name("x")));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let written = |class: &str| -> Vec<(String, Vec<String>)> {
+        let all = methods(&program, class);
+        all.iter()
+            .map(|m| (facts(m).signature.clone(), facts(m).overrides.clone()))
+            .collect()
+    };
+    let over = |signature: &str, name: &str| {
+        let of = |class: &str| format!("java.lang.{class}.{name}");
+        (signature.to_string(), vec![of("Object"), of("Record")])
+    };
+    assert_eq!(written("Main.Money"), [over("toString()", "toString()")]);
+    assert_eq!(
+        written("Main.Name"),
+        [
+            over("equals(java.lang.Object)", "equals(Object)"),
+            over("hashCode()", "hashCode()")
+        ]
+    );
+    assert_eq!(written("Main.Price"), []);
+}
+
+/// What a call can end in, also in the lambdas it is given.
+#[test]
+fn a_change_of_a_collection_while_it_is_gone_over_is_an_end() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+
+public class Main {
+    private final List<String> list = new ArrayList<>(List.of("", "a", "b"));
+    private final Map<String, Integer> map = new HashMap<>();
+
+    static void each(List<String> l) { l.forEach(s -> { if (s.isEmpty()) { l.remove(s); } }); }
+    static void given(List<String> l) { l.forEach(l::remove); }
+    static void walked(List<String> l) {
+        Iterator<String> i = l.iterator();
+        while (i.hasNext()) { if (i.next().isEmpty()) { l.remove(""); } }
+    }
+    static void itself(List<String> l) {
+        Iterator<String> i = l.iterator();
+        while (i.hasNext()) { if (i.next().isEmpty()) { i.remove(); } }
+    }
+    void named() { for (String s : list) { if (s.isEmpty()) { this.list.remove(s); } } }
+    void turned() { for (String s : this.list) { if (s.isEmpty()) { list.clear(); } } }
+    void entries() { for (Map.Entry<String, Integer> e : map.entrySet()) { this.map.remove(e.getKey()); } }
+    void piped() { map.keySet().stream().filter(k -> k.isEmpty()).forEach(k -> map.remove(k)); }
+    void computed(String s) { map.computeIfAbsent(s, k -> { map.put("b", 1); return 2; }); }
+    void after(List<String> to) { for (String s : list) { to.add(s); } list.clear(); }
+    void copied() { map.forEach((k, v) -> list.add(k)); map.clear(); }
+    static void filled(List<String> l) { l.removeIf(s -> s.isEmpty()); l.add("x"); }
+    static void divided(List<Integer> l) { l.forEach(n -> System.out.println(1 / n)); }
+    static Runnable later(List<Integer> l) { return () -> System.out.println(1 / l.size()); }
+
+    static boolean run(Runnable task) {
+        try { task.run(); return true; } catch (UnsupportedOperationException e) { return false; }
+    }
+
+    public static void main(String[] args) {
+        Main main = new Main();
+        each(main.list); given(main.list); walked(main.list); itself(main.list);
+        main.named(); main.turned(); main.entries(); main.piped(); main.computed("a");
+        main.after(new ArrayList<>()); main.copied(); filled(new ArrayList<>());
+        divided(List.of(1));
+        System.out.println(run(later(List.of(1))));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let traps = |signature: &str| facts(&function(&program, "Main", signature)).traps.clone();
+    let changed = "java.util.ConcurrentModificationException";
+    let end = "java.util.NoSuchElementException";
+    let state = "java.lang.IllegalStateException";
+    for (signature, ends) in [
+        ("each(java.util.List)", vec![changed]),
+        ("given(java.util.List)", vec![changed]),
+        ("walked(java.util.List)", vec![changed, end]),
+        ("itself(java.util.List)", vec![state, end]),
+        ("named()", vec![changed]),
+        ("turned()", vec![changed]),
+        ("entries()", vec![changed]),
+        ("piped()", vec![changed]),
+        ("computed(java.lang.String)", vec![changed]),
+        // Another collection, and one that nothing goes over any more.
+        ("after(java.util.List)", vec![]),
+        ("copied()", vec![]),
+        ("filled(java.util.List)", vec![]),
+        (
+            "divided(java.util.List)",
+            vec!["java.lang.ArithmeticException"],
+        ),
+        (
+            "later(java.util.List)",
+            vec!["java.lang.ArithmeticException"],
+        ),
+    ] {
+        assert_eq!(traps(signature), ends, "{signature}");
+    }
+}
+
+/// `List.of`, a `TreeMap` or an `ArrayDeque` fails on a null, an `ArrayList`
+/// and a `HashMap` do not.
+#[test]
+fn a_null_for_a_collection_that_takes_none_is_an_end() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeMap;
+import java.util.stream.Collectors;
+
+public class Main {
+    static final List<String> NAMES = List.of("a");
+
+    static boolean listed(String s) { return NAMES.contains(s); }
+    static boolean held(List<String> l, String s) { return l.contains(s); }
+    static boolean keyed(String s) { return Map.of("a", 1).containsKey(s); }
+    static void push(Deque<String> d, String s) { d.push(s); }
+    static void looped(Deque<String> d) {
+        String last = "a";
+        for (int i = 0; i < 2; i++) { d.offer(last); last = null; }
+    }
+    static void put(Map<String, String> m, String s) { m.put(s, "v"); }
+    static void value(Map<String, String> m, String s) { m.put("k", s); }
+    static void hashed(Map<String, String> m, String s) { m.put(s, s); }
+    static void turned(Map<String, String> m, String s) { m.keySet().remove(s); }
+    static List<String> holes(String s) { List<String> all = new ArrayList<>(); all.add(s); all.add("x"); return all; }
+    static List<String> frozen(List<String> l) { return List.copyOf(l); }
+    static List<String> again(List<String> l) { return new ArrayList<>(l); }
+    static void added(Deque<String> d, List<String> l) { d.addAll(l); }
+    static Map<String, String> fixed(Map<String, String> m) { return Map.copyOf(m); }
+    static Map<String, String> tree(Map<String, String> m) { return new TreeMap<>(m); }
+    static Optional<String> first(List<String> l) { return l.stream().findFirst(); }
+    static Map<String, String> mapped(Map<String, String> m) {
+        return List.of("a").stream().collect(Collectors.toMap(x -> x, x -> m.get(x), (a, b) -> a));
+    }
+    static Map<String, List<String>> grouped(Map<String, String> m) {
+        return List.of("a").stream().collect(Collectors.groupingBy(x -> m.get(x)));
+    }
+
+    public static void main(String[] args) {
+        String s = args.length > 0 ? args[0] : null;
+        System.out.println(listed(s) || held(new ArrayList<>(), s) || keyed(s));
+        push(new ArrayDeque<>(), s);
+        looped(new ArrayDeque<>());
+        put(new TreeMap<>(), s);
+        value(new TreeMap<>(), s);
+        hashed(new HashMap<>(), s);
+        turned(new TreeMap<>(), s);
+        added(new ArrayDeque<>(), holes(s));
+        Map<String, String> known = new HashMap<>();
+        known.put("k", s);
+        System.out.println(frozen(holes(s)).size() + again(holes(s)).size() + first(holes(s)).orElse("n"));
+        System.out.println(fixed(known).size() + tree(known).size() + mapped(known).size() + grouped(known).size());
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let fails: Vec<String> = methods(&program, "Main")
+        .into_iter()
+        .filter(|f| {
+            assert!(f.raises.is_empty(), "{}: {:?}", f.name, f.raises);
+            let traps = &facts(f).traps;
+            traps.contains(&"java.lang.NullPointerException".to_string())
+        })
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(
+        fails,
+        [
+            "listed", "keyed", "push", "looped", "put", "turned", "frozen", "added", "fixed",
+            "first", "mapped", "grouped"
+        ]
+    );
+}
+
+/// The calls of the JDK that fail on a null, and those that do not.
+#[test]
+fn a_null_for_a_call_that_takes_none_is_an_end() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+
+public class Main {
+    enum Color { RED }
+
+    static void sorts(String[] a) { Arrays.sort(a); }
+    static void sortsNumbers(int[] a) { Arrays.sort(a); }
+    static void sortsList(List<String> l) { Collections.sort(l); }
+    static void listed(String[] a) { Arrays.asList(a); }
+    static void frozen(String[] a) { List.of(a); }
+    static void added(List<String> l, String[] a) { Collections.addAll(l, a); }
+    static void joined(String[] a) { String.join(",", a); }
+    static void colors(Color c) { EnumSet.of(c); }
+    static void compared(Color c) { Color.RED.compareTo(c); }
+    static <T extends Comparable<T>> void ordered(T a, T b) { a.compareTo(b); }
+    static void flat(Function<String, Optional<String>> f) { Optional.of("a").flatMap(f); }
+    static void mapped(Function<String, String> f) { Optional.of("a").map(f); }
+    static void natural(List<String> l) { l.sort(null); }
+    static void shown(String[] a) { Arrays.toString(a); }
+    static void hashed(Object[] a) { Objects.hash(a); }
+    static void equal(String[] a) { Arrays.equals(a, null); }
+    static void element(String s) { Arrays.asList("a", s); }
+
+    public static void main(String[] args) {
+        sorts(null); sortsNumbers(null); sortsList(null); listed(null); frozen(null);
+        added(new ArrayList<>(), null); joined(null); colors(null); compared(null); ordered("a", null);
+        flat(x -> null); mapped(x -> null); natural(new ArrayList<>()); shown(null); hashed(null); equal(null); element(null);
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let fails: Vec<String> = methods(&program, "Main")
+        .into_iter()
+        .filter(|f| {
+            let traps = &facts(f).traps;
+            traps.contains(&"java.lang.NullPointerException".to_string())
+        })
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(
+        fails,
+        [
+            "sorts",
+            "sortsNumbers",
+            "sortsList",
+            "listed",
+            "frozen",
+            "added",
+            "joined",
+            "colors",
+            "compared",
+            "ordered",
+            "flat"
+        ]
+    );
+}
+
+/// Two objects of a class are told apart when the JDK compares them, in
+/// whatever set or map they come to be, and when the class asks `Object`.
+#[test]
+fn a_class_in_a_set_or_a_key_is_told_apart() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+public class Main {
+    static class Unit {
+        @Override public boolean equals(Object o) { return super.equals(o); }
+        @Override public int hashCode() { return 7; }
+    }
+    static class Below extends Unit {}
+    static class Collected {}
+    static class Part {}
+    record Pair(Part part) {}
+    static class Grouped {}
+    static class Value {}
+    static class Unique {}
+    static class Copied {}
+    static class Given {}
+    static class Keyed {}
+    static class Held {}
+    static class Listed {}
+    static class Kept {}
+    static class Referred {}
+    static class Own {
+        int n;
+        @Override public boolean equals(Object o) { return o instanceof Own p && p.n == n; }
+        @Override public int hashCode() { return n; }
+    }
+    static class Based extends Own {
+        @Override public boolean equals(Object o) { return super.equals(o); }
+        @Override public int hashCode() { return super.hashCode(); }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new Unit().equals(new Below()));
+        System.out.println(List.of(new Collected()).stream().collect(Collectors.toSet()).size());
+        System.out.println(Stream.of(new Pair(new Part())).collect(Collectors.toSet()).size());
+        System.out.println(Stream.of(1)
+            .collect(Collectors.groupingBy(x -> new Grouped(), Collectors.mapping(x -> new Value(), Collectors.toList())))
+            .size());
+        System.out.println(Stream.of(new Unique()).distinct().count());
+        System.out.println(Set.copyOf(List.of(new Copied())).size() + Set.of(new Given()).size());
+        System.out.println(Map.of(new Keyed(), new Held()).size() + List.copyOf(List.of(new Listed())).size());
+        System.out.println(Stream.of(1).map(x -> new Kept()).collect(Collectors.toList()).size());
+        Set<Referred> to = new HashSet<>();
+        List.of(new Referred()).forEach(to::add);
+        System.out.println(to.size() + " " + new Based().equals(new Own()));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let items = program.modules[0].items.iter();
+    let apart: Vec<&str> = items
+        .filter(|i| i.jvm().unwrap().identity)
+        .map(|i| i.name().trim_start_matches("Main."))
+        .collect();
+    assert_eq!(
+        apart,
+        [
+            "Unit",
+            "Below",
+            "Collected",
+            "Part",
+            "Grouped",
+            "Unique",
+            "Copied",
+            "Given",
+            "Keyed",
+            "Referred"
+        ]
+    );
+}
+
+#[test]
+fn a_write_has_its_path_and_the_bits_of_a_new_file() {
+    let program = read("writes");
+    assert_eq!(unsupported(&program), []);
+    let shown = |all: &[FileMode]| -> Vec<(String, u32, Option<String>, u64, String)> {
+        all.iter()
+            .map(|m| {
+                assert_eq!(m.mode, None);
+                let bound = m.bound.unwrap();
+                let target = m.target.clone().unwrap();
+                (m.call.clone(), m.line, m.options.clone(), bound, target)
+            })
+            .collect()
+    };
+    let row = |call: &str, line: u32, options: Option<&str>, bound: u64, target: &str| {
+        (
+            call.to_string(),
+            line,
+            options.map(String::from),
+            bound,
+            target.to_string(),
+        )
+    };
+    let save = function(
+        &program,
+        "Main",
+        "save(java.nio.file.Path,java.lang.String)",
+    );
+    assert_eq!(
+        shown(&save.file_modes),
+        [
+            row(
+                "java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])",
+                26,
+                Some("StandardOpenOption.CREATE, StandardOpenOption.APPEND"),
+                0o666,
+                "out"
+            ),
+            row(
+                "java.nio.file.Files.createDirectories(Path,FileAttribute[])",
+                27,
+                None,
+                0o777,
+                "out.resolve(\"a\") .resolve(\"b\")"
+            ),
+            row(
+                "java.nio.file.Files.newBufferedWriter(Path,Charset,OpenOption[])",
+                29,
+                None,
+                0o666,
+                "out"
+            ),
+            row(
+                "java.io.File.mkdirs()",
+                32,
+                None,
+                0o777,
+                "new File(\"made\")"
+            ),
+            row(
+                "java.io.FileOutputStream.new(File,boolean)",
+                33,
+                Some("true"),
+                0o666,
+                "new File(\"bytes\")"
+            ),
+        ]
+    );
+    assert!(save.file_modes.iter().all(|m| !m.in_function_literal));
+    let each = function(&program, "Main", "each(java.util.List)");
+    assert_eq!(
+        shown(&each.file_modes),
+        [row(
+            "java.io.FileWriter.new(String)",
+            38,
+            None,
+            0o666,
+            "name + \".txt\""
+        )]
+    );
+    assert!(each.file_modes[0].in_function_literal);
+    // `new PrintWriter(System.out)` and a read make no file.
+    let unread = function(&program, "Main", "unread(java.nio.file.Path)");
+    assert!(unread.file_modes.is_empty());
+    let start = &jvm(&program, "Main").static_init[0];
+    assert_eq!(
+        shown(&start.file_modes),
+        [row(
+            "java.io.PrintWriter.new(String)",
+            19,
+            None,
+            0o666,
+            "\"log.txt\""
+        )]
+    );
+}
+
+/// A folder is told apart by the record, not by the name of the call, and a
+/// file that is added to is not one that is written anew.
+#[test]
+fn a_write_says_whether_it_makes_a_folder_and_how_it_opens() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+
+public class Main {
+    interface Opener { FileWriter open(String name, boolean more) throws IOException; }
+    interface Maker { FileWriter make(String name) throws IOException; }
+
+    static final boolean MADE = new File("d0").mkdir();
+    final Path path;
+
+    Main(Path path) throws IOException {
+        this.path = path;
+        Files.writeString(path, "x");
+    }
+
+    static void folders(Path p) throws IOException {
+        Files.createDirectory(p);
+        Files.createDirectories(p);
+    }
+
+    static void opens(Path p, OpenOption[] how, boolean more) throws IOException {
+        Files.writeString(p, "x", how);
+        new FileWriter("a", true).close();
+        new FileOutputStream("b", more).close();
+        new FileWriter("c").close();
+    }
+
+    static void later() throws IOException {
+        Opener opener = FileWriter::new;
+        Maker maker = FileWriter::new;
+        opener.open("d", true).close();
+        maker.make("e").close();
+    }
+
+    public static void main(String[] args) throws IOException {
+        folders(Path.of("d1"));
+        opens(new Main(Path.of("f")).path, new OpenOption[] {StandardOpenOption.APPEND}, MADE);
+        later();
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let row = |mode: &FileMode| {
+        let name = mode.call.split('(').next().unwrap();
+        let call = name.rsplit('.').take(2).collect::<Vec<_>>();
+        let call = format!("{}.{}", call[1], call[0]);
+        (call, mode.options.clone(), mode.folder, mode.bound.unwrap())
+    };
+    let made = |signature: &str| -> Vec<(String, Option<String>, bool, u64)> {
+        let all = function(&program, "Main", signature).file_modes;
+        all.iter().map(row).collect()
+    };
+    let file = |call: &str, options: Option<&str>| {
+        (call.to_string(), options.map(String::from), false, 0o666)
+    };
+    let folder = |call: &str| (call.to_string(), None, true, 0o777);
+    assert_eq!(
+        made("folders(java.nio.file.Path)"),
+        [
+            folder("Files.createDirectory"),
+            folder("Files.createDirectories")
+        ]
+    );
+    assert_eq!(
+        made("opens(java.nio.file.Path,java.nio.file.OpenOption[],boolean)"),
+        [
+            file("Files.writeString", Some("how")),
+            file("FileWriter.new", Some("true")),
+            file("FileOutputStream.new", Some("more")),
+            file("FileWriter.new", None),
+        ]
+    );
+    assert_eq!(
+        made("later()"),
+        [
+            file("FileWriter.new", Some("FileWriter::new")),
+            file("FileWriter.new", None)
+        ]
+    );
+    // Where the rules find those that are in no method.
+    let main = jvm(&program, "Main");
+    let start: Vec<_> = main.static_init[0].file_modes.iter().map(row).collect();
+    assert_eq!(start, [folder("File.mkdir")]);
+    let constructor = &main.constructors[0].file_modes;
+    assert_eq!(
+        constructor.iter().map(row).collect::<Vec<_>>(),
+        [file("Files.writeString", None)]
+    );
+}
+
+/// An option is told by what the method asks for: a `Boolean` or a value of
+/// type `T` that goes there may well mean to add to the file.
+#[test]
+fn a_write_names_an_option_of_any_type() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Map;
+
+public class Main {
+    static void boxed(Boolean more, Map<String, Boolean> set) throws IOException {
+        new FileWriter("a", Boolean.TRUE).close();
+        new FileWriter(new File("b"), more).close();
+        new FileOutputStream("c", set.get("k")).close();
+        new FileOutputStream("d").close();
+    }
+
+    static <B extends Boolean, T extends OpenOption> void generic(Path p, B more, T how, T[] all) throws IOException {
+        new FileWriter("e", more).close();
+        Files.writeString(p, "x", how);
+        Files.writeString(p, "x", all);
+        Files.writeString(p, "x", StandardCharsets.UTF_8, how, StandardOpenOption.APPEND);
+        Files.writeString(p, "x", StandardCharsets.UTF_8);
+    }
+
+    public static void main(String[] args) throws IOException {
+        boxed(args.length > 1, Map.of("k", true));
+        generic(Path.of("f"), Boolean.FALSE, StandardOpenOption.APPEND, new StandardOpenOption[0]);
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let options = |signature: &str| -> Vec<Option<String>> {
+        let all = function(&program, "Main", signature).file_modes;
+        all.into_iter().map(|m| m.options).collect()
+    };
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(
+        options("boxed(java.lang.Boolean,java.util.Map)"),
+        [
+            some("Boolean.TRUE"),
+            some("more"),
+            some("set.get(\"k\")"),
+            None
+        ]
+    );
+    assert_eq!(
+        options(
+            "generic(java.nio.file.Path,java.lang.Boolean,java.nio.file.OpenOption,java.nio.file.OpenOption[])"
+        ),
+        [
+            some("more"),
+            some("how"),
+            some("all"),
+            some("how, StandardOpenOption.APPEND"),
+            None
+        ]
+    );
+}
+
+#[test]
+fn half_a_character_that_joins_a_text_is_listed() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static final String CHAR = "a" + '\ud800' + "b";
+    static final String CAST = "a" + (char) 0xD800;
+    static final char HALF = '\udc00';
+    static final String NAMED = HALF + "b";
+    static final String SUM = "a" + (char) (0xD7FF + 1);
+    static final String WHOLE = "a" + 'b' + (char) 0x20AC + "\uac00";
+    static String joined(String text) { return text + HALF; }
+    static boolean asks(char c) { return c == HALF || Character.isSurrogate('\ud83d'); }
+
+    public static void main(String[] args) {
+        System.out.println(CHAR + CAST + NAMED + SUM + WHOLE + joined("x") + asks('a'));
+    }
+}
+"#,
+    )]);
+    let half = "unpaired surrogate in a string";
+    let all = unsupported(&program);
+    let found: Vec<u32> = all.iter().filter(|u| u.1 == half).map(|u| u.0).collect();
+    assert_eq!(found, [2, 3, 5, 6, 8], "{all:?}");
+}
+
+/// Small inputs whose work once doubled with each step, or grew with the
+/// square of their size.
+#[test]
+fn a_small_program_is_read_in_little_time() {
+    let mut chain = String::from("class C0 { static final C0 ONE = new C0(); }\n");
+    for i in 1..60 {
+        let last = i - 1;
+        chain += &format!(
+            "class C{i} {{ static final C{i} ONE = new C{i}(); final C{last} a = new C{last}(), b = new C{last}(); }}\n"
+        );
+    }
+    let main = format!(
+        "{chain}public class Main {{\n    static C59 all;\n    public static void main(String[] args) {{ all = C59.ONE; {}}}\n}}\n",
+        "new Thread().start(); ".repeat(8000)
+    );
+    let pom = format!("<project>\n{}</project>\n", "<!--".repeat(200_000));
+    let gradle = format!("plugins {{ }}\n{}", "/*".repeat(200_000));
+    let start = Instant::now();
+    let program = read_files(&[
+        ("Main.java", &main),
+        ("pom.xml", &pom),
+        ("build.gradle", &gradle),
+    ]);
+    assert!(start.elapsed() < Duration::from_secs(20), "{start:?}");
+    assert!(jvm(&program, "C59").static_plain);
+    assert!(!unsupported(&program).is_empty());
+}
+
+/// Reads what `text` gives for `n` and for four times as much, which must
+/// take less than eight times as long (work that grows with the square takes
+/// up to sixteen times). Past the bound both are read again, up to four
+/// times, and the fastest counts. Returns the smaller program.
+fn assert_in_proportion(n: usize, text: impl Fn(usize) -> String) -> Program {
+    let dirs = [n, 4 * n].map(|n| folder(&[("Main.java", &text(n))]));
+    let mut took = [f64::MAX; 2];
+    let mut read = Vec::new();
+    for _ in 0..5 {
+        for (dir, fastest) in dirs.iter().zip(&mut took) {
+            let started = Instant::now();
+            let program = extract_java(&dir.path().join("src")).unwrap_or_else(|e| panic!("{e}"));
+            *fastest = fastest.min(started.elapsed().as_secs_f64());
+            read.push(program);
+        }
+        if took[1] < 8.0 * took[0] {
+            return read.swap_remove(0);
+        }
+    }
+    panic!("n={n} {:.2}s, n={} {:.2}s", took[0], 4 * n, took[1]);
+}
+
+/// The collection that a chain goes over is looked up once, not again from
+/// the start for each function that the chain gets.
+#[test]
+fn a_long_chain_of_functions_is_read_in_proportion() {
+    let program = assert_in_proportion(2000, |n| {
+        format!(
+            "import java.util.*;\n\npublic class Main {{\n    static void run(List<String> all) {{\n        all.stream(){}.forEach(x -> all.add(x));\n    }}\n    public static void main(String[] args) {{ run(new ArrayList<>(List.of(args))); }}\n}}\n",
+            ".map(x -> x)".repeat(n)
+        )
+    });
+    // The far end of the chain still knows what it goes over.
+    let run = function(&program, "Main", "run(java.util.List)");
+    assert!(
+        facts(&run)
+            .traps
+            .contains(&"java.util.ConcurrentModificationException".to_string()),
+        "{:?}",
+        facts(&run).traps
+    );
+}
+
+/// What a local class takes goes once to the class that makes its objects,
+/// however often it makes one.
+#[test]
+fn a_local_class_made_often_is_read_in_proportion() {
+    let n = 1000;
+    let program = assert_in_proportion(n, |n| {
+        let mut text =
+            String::from("public class Main {\n    public static void main(String[] args) {\n");
+        for i in 0..n {
+            text.push_str(&format!("        int v{i} = args.length;\n"));
+        }
+        text.push_str("        class L { int f() { int n = 0;\n");
+        for i in 0..n {
+            text.push_str(&format!("            n += v{i};\n"));
+        }
+        text.push_str("            return n; } }\n        class M { void g() {\n");
+        text.push_str(&"            new L();\n".repeat(20 * n));
+        text.push_str("        } }\n        new M().g();\n    }\n}\n");
+        text
+    });
+    let names = |class: &str| -> Vec<String> {
+        let all = &jvm(&program, class).captures;
+        all.iter().map(|c| c.name.clone()).collect()
+    };
+    let all: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+    assert_eq!(names("Main.1L"), all);
+    assert_eq!(names("Main.1M"), all);
+}
+
+/// A sorted set asks its comparator, which may take a null: only the one that
+/// was made without a comparator is sure to fail on it.
+#[test]
+fn a_sorted_set_may_hold_a_null() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+
+public class Main {
+    static String low(String v) {
+        TreeSet<String> all = new TreeSet<>(Comparator.nullsFirst(Comparator.naturalOrder()));
+        all.add("b");
+        all.add(v);
+        return all.first();
+    }
+
+    static String sure(String v) {
+        TreeSet<String> all = new TreeSet<>();
+        all.add(v);
+        return all.first();
+    }
+
+    static int one(int v) {
+        return Collections.singleton(v).size();
+    }
+
+    static class Asked { }
+    static class Kept { }
+
+    public static void main(String[] args) {
+        System.out.println(low(null));
+        System.out.println(sure("a") + one(1));
+        System.out.println(Collections.singleton(new Asked()).contains(new Asked()));
+        for (Kept kept : Collections.singleton(new Kept())) {
+            System.out.println(kept != null);
+        }
+    }
+}
+"#,
+    )]);
+    let of = |signature: &str| header(&function(&program, "Main", signature));
+    assert_eq!(of("low(java.lang.String)"), "(String?) -> String?");
+    assert_eq!(of("sure(java.lang.String)"), "(String) -> String");
+    let ends = function(&program, "Main", "low(java.lang.String)")
+        .jvm
+        .unwrap()
+        .traps;
+    assert!(
+        ends.iter().any(|e| e == "java.lang.NullPointerException"),
+        "{ends:?}"
+    );
+    // One element is never asked for its equals until something looks for it.
+    assert!(jvm(&program, "Main.Asked").identity);
+    assert!(!jvm(&program, "Main.Kept").identity);
+}
+
+/// Its own first, in the order of the source, then those of the classes it
+/// makes as they are found: a prompt lists them, so every JDK has to give one
+/// order.
+#[test]
+fn what_a_local_class_takes_has_one_order() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static int run(int a, int b, int c, int d) {
+        class First { int f() { return b + a; } }
+        class Second { int f() { return d + new First().f(); } }
+        class Third { int f() { return c + new Second().f() + new First().f() + a; } }
+        class Fourth extends Second { int g() { return new Third().f() + b; } }
+        return new Third().f() + new Fourth().g();
+    }
+    public static void main(String[] args) { System.out.println(run(1, 2, 3, 4)); }
+}
+"#,
+    )]);
+    let names = |class: &str| -> Vec<String> {
+        let all = &jvm(&program, class).captures;
+        all.iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names("Main.1First"), ["b", "a"]);
+    assert_eq!(names("Main.1Second"), ["d", "b", "a"]);
+    assert_eq!(names("Main.1Third"), ["c", "a", "b", "d"]);
+    assert_eq!(names("Main.1Fourth"), ["b", "d", "c", "a"]);
+}
+
+#[test]
+fn what_is_outside_the_range_is_listed_with_its_place() {
+    let program = read("outside");
+    assert_eq!(
+        unsupported(&program),
+        [
+            (13, "annotation type"),
+            (16, "annotation (Mark)"),
+            (16, "volatile field"),
+            (19, "synchronized method"),
+            (22, "native method"),
+            (25, "synchronized block"),
+            (31, "threads and the running JVM (java.lang.Thread)"),
+            (32, "threads and the running JVM (java.lang.Runtime)"),
+            (36, "package outside the Java range (java.lang.reflect)"),
+            (36, "reflection (java.lang.Class)"),
+            (36, "reflection (java.lang.Object.getClass())"),
+            (37, "reflection (class literal)"),
+            (40, "raw type (java.util.List)"),
+            (
+                41,
+                "cast that Java does not check (java.util.List<java.lang.String>)"
+            ),
+            (
+                46,
+                "local time outside the v1 range (java.lang.System.currentTimeMillis())"
+            ),
+            (
+                50,
+                "file operation outside the v1 range (java.nio.file.Files.delete(Path))"
+            ),
+            (
+                51,
+                "file operation outside the v1 range (java.io.File.renameTo(File))"
+            ),
+            // A seed makes the numbers the same in every run.
+            (
+                55,
+                "standard library function outside the v1 runtime (java.util.Random.new())"
+            ),
+            (
+                58,
+                "package outside the Java range (java.util.concurrent.atomic)"
+            ),
+            (59, "package outside the Java range (java.net)"),
+            // Not `c == e`, `a == null` and `"x" == "x"` on the same line.
+            (
+                62,
+                "== on objects that are not of a class of the program (java.lang.String, java.lang.String)"
+            ),
+            (
+                62,
+                "== on objects that are not of a class of the program (java.lang.Integer, java.lang.Integer)"
+            ),
+            (66, "format string made at run time"),
+            (
+                66,
+                "format outside the Java range (%d for java.lang.String)"
+            ),
+            (67, "format outside the Java range (%tY)"),
+            (
+                71,
+                "regular expression outside the v1 range: made at run time"
+            ),
+            (
+                71,
+                "regular expression outside the v1 range: not a regular expression"
+            ),
+            (75, "unpaired surrogate in a string"),
+            (
+                78,
+                "a type of the Java runtime the program may not extend (java.util.ArrayList)"
+            ),
+            (
+                81,
+                "standard library function outside the v1 runtime (java.lang.Cloneable)"
+            ),
+            (
+                82,
+                "a method of the Java runtime overridden (java.lang.Object.clone())"
+            ),
+            (
+                83,
+                "standard library function outside the v1 runtime (java.lang.CloneNotSupportedException)"
+            ),
+            (84, "copy by Object.clone (java.lang.Object.clone())"),
+            (
+                90,
+                "standard library function outside the v1 runtime (java.lang.Throwable.printStackTrace())"
+            ),
+            // Five of each in a file, with the one of line 19.
+            (94, "synchronized method"),
+            (95, "synchronized method"),
+            (96, "synchronized method"),
+            (97, "synchronized method"),
+        ]
+    );
+    let first = &program.unsupported[6];
+    assert_eq!((first.file.as_str(), first.column), ("Main.java", 9));
+    assert_eq!(first.excerpt, "new Thread(() -> flag = 2).start();");
+    let notes = &program.notes;
+    assert!(
+        notes.contains(
+            &"Main.java: 2 more of \"synchronized method\" (the first 5 are listed)".to_string()
+        ),
+        "{notes:?}"
+    );
+    assert!(
+        notes.contains(
+            &"Main.java:89: assert is not run, as java runs a program without -ea".to_string()
+        ),
+        "{notes:?}"
+    );
+    // The rest is read all the same.
+    assert_eq!(program.modules[0].items.len(), 5);
+}
+
+/// The compiler numbers what a `?` stands for by chance (`capture#199 of ?`).
+#[test]
+fn the_type_behind_a_wildcard_has_one_name_in_every_run() {
+    let program = read_files(&[(
+        "A.java",
+        r#"import java.util.List;
+
+class A {
+    static void show(List<? extends Integer> all) {
+        System.out.println(String.format("%d", all.get(0)));
+        System.out.println(all.get(0) == all.get(1));
+        System.out.println(String.format("%.1f", all.get(0)));
+    }
+
+    public static void main(String[] args) {
+        show(List.of(1, 2));
+    }
+}
+"#,
+    )]);
+    assert_eq!(
+        unsupported(&program),
+        [
+            (
+                6,
+                "== on objects that are not of a class of the program (java.lang.Integer, java.lang.Integer)"
+            ),
+            (
+                7,
+                "format outside the Java range (%.1f for java.lang.Integer)"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn what_differs_from_run_to_run_is_listed_and_nothing_else() {
+    let program = read("order");
+    let colors = "order that differs from run to run (HashMap by the enum Main.Color)";
+    let plain = "text that differs from run to run (toString of Main.Plain)";
+    assert_eq!(
+        unsupported(&program),
+        [
+            (56, "order that differs from run to run (Set.of)"),
+            (59, colors),
+            (62, colors),
+            (63, colors),
+            (64, colors),
+            // A record is hashed by its parts.
+            (
+                65,
+                "order that differs from run to run (HashSet by the enum Main.Color)"
+            ),
+            (68, "order that differs from run to run (Map.of)"),
+            (69, colors),
+            // Known by what reaches the `T value`.
+            (123, plain),
+            (134, plain),
+            (135, plain),
+            (136, plain),
+            (
+                137,
+                "text that differs from run to run (toString of an array)"
+            ),
+            (
+                138,
+                "text that differs from run to run (toString of a lambda)"
+            ),
+            (139, plain),
+            (
+                141,
+                "hash code that differs from run to run (hashCode of Main.Plain)"
+            ),
+            (
+                142,
+                "hash code that differs from run to run (enum Main.Color)"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn patterns_in_a_switch_are_read_where_the_jdk_has_them() {
+    let read = extract_java(&fixture("modern"));
+    let program = match read {
+        Ok(program) => program,
+        Err(e) => {
+            let log = e.log().unwrap_or_default();
+            assert!(log.contains("the program does not compile"), "{e} {log}");
+            let old = read_files(&[("A.java", MAIN)]);
+            assert!(jdk(&old) < 21, "{}: {log}", old.frontend);
+            return;
+        }
+    };
+    assert_eq!(
+        unsupported(&program),
+        [(
+            58,
+            "record pattern on a record with an accessor of its own (Main.Named)"
+        )]
+    );
+    let expected: &[(&str, &str, &[&str])] = &[
+        ("area(Main.Shape)", "(Main.Shape) -> f64", &[]),
+        // `case null` takes it; without one the switch fails.
+        (
+            "text(java.lang.Object)",
+            "(java.lang.Object?) -> String",
+            &[],
+        ),
+        (
+            "strict(java.lang.Object)",
+            "(java.lang.Object?) -> String",
+            &["java.lang.NullPointerException"],
+        ),
+        (
+            "ends(java.util.List)",
+            "(java.util.List<Box(i32)>) -> i32",
+            &["java.util.NoSuchElementException"],
+        ),
+    ];
+    for (signature, wanted, traps) in expected {
+        let f = function(&program, "Main", signature);
+        assert_eq!(header(&f), *wanted, "{signature}");
+        assert_eq!(facts(&f).traps, *traps, "{signature}");
+    }
+}
+
+const MAIN: &str = "class A { public static void main(String[] args) { } }\n";
+
+/// Reading a program runs none of it: this one would never end, and its
+/// processor is no part of the compilation.
+#[test]
+fn no_code_of_the_program_runs() {
+    let program = read_files(&[
+        (
+            "A.java",
+            "class A { static { while (true) { if (1 > 2) { break; } } } public static void main(String[] args) { } }\n",
+        ),
+        (
+            "META-INF/services/javax.annotation.processing.Processor",
+            "Absent\n",
+        ),
+    ]);
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(steps(&jvm(&program, "A").static_init), [("{}", 1)]);
+}
+
+#[test]
+fn the_main_method_is_found_or_the_folder_refused() {
+    let none = refusal(&[("A.java", "class A { }\n")]);
+    assert!(
+        none.contains("no public static void main(String[]) in the source folder"),
+        "{none}"
+    );
+    let other = refusal(&[(
+        "A.java",
+        "class A {\n    static void main(String[] args) { }\n    public void main() { }\n}\n",
+    )]);
+    assert!(
+        other.contains("a main method in another form is not started: A.java:2, A.java:3"),
+        "{other}"
+    );
+
+    let second = "package b;\npublic class B { static class In { public static void main(String... args) { } } }\n";
+    let two = [("A.java", MAIN), ("b/B.java", second)];
+    let several = refusal(&two);
+    assert!(
+        several.contains("more than one class has a main method, name one of them: A, b.B$In"),
+        "{several}"
+    );
+    let dir = folder(&two);
+    let src = dir.path().join("src");
+    // By the name `java` takes, or as the source writes it.
+    for name in ["b.B$In", "b.B.In"] {
+        let program = extract_java_from(&src, Some(name)).unwrap_or_else(|e| panic!("{e}"));
+        let main = program.main_class.unwrap();
+        assert_eq!(
+            (main.name.as_str(), main.file.as_str()),
+            ("B.In", "b/B.java")
+        );
+        assert_eq!(program.entry.as_deref(), Some("b/B.java"));
+    }
+    let error = extract_java_from(&src, Some("b.B")).unwrap_err();
+    let log = error.log().unwrap();
+    assert!(
+        log.contains(
+            "no public static void main(String[]) in the class b.B; there is one in A, b.B$In"
+        ),
+        "{log}"
+    );
+
+    let manifest = "Manifest-Version: 1.0\r\nMain-Class: A\r\n";
+    let named = read_files(&[two[0], two[1], ("META-INF/MANIFEST.MF", manifest)]);
+    assert_eq!(named.main_class.unwrap().name, "A");
+}
+
+#[test]
+fn a_program_that_does_not_compile_is_refused_with_its_errors() {
+    let log = refusal(&[(
+        "a/A.java",
+        "package a;\nclass A {\n    int f() { return \"x\"; }\n    public static void main(String[] args) { b(); }\n}\n",
+    )]);
+    assert!(
+        log.contains("a/A.java:3: incompatible types: java.lang.String cannot be converted to int"),
+        "{log}"
+    );
+    assert!(log.contains("a/A.java:4: cannot find symbol"), "{log}");
+    // A library the program has not got is a name nobody knows.
+    let log = refusal(&[(
+        "A.java",
+        "import org.example.Tool;\nclass A { public static void main(String[] args) { } }\n",
+    )]);
+    assert!(
+        log.contains("A.java:1: package org.example does not exist"),
+        "{log}"
+    );
+    let log = refusal(&[("A.java", "class A { void f( }\n")]);
+    assert!(log.contains("the program does not compile"), "{log}");
+}
+
+#[test]
+fn a_build_file_that_names_a_dependency_is_refused() {
+    let refused = |name: &str, text: &str| refusal(&[("A.java", MAIN), (name, text)]);
+    let pom = "<project>\n<!-- <dependency/> -->\n<dependencies>\n<dependency>\n</dependency>\n</dependencies>\n</project>\n";
+    let log = refused("pom.xml", pom);
+    assert!(log.contains("a build file names dependencies"), "{log}");
+    assert!(log.contains("pom.xml:4"), "{log}");
+    let gradle =
+        "plugins { id 'java' }\ndependencies {\n    // none\n    implementation 'a:b:1'\n}\n";
+    assert!(refused("app/build.gradle", gradle).contains("app/build.gradle:4"));
+    assert!(refused("lib/tool.jar", "x").contains("lib/tool.jar"));
+    let manifest = "Class-Path: tool.jar\n";
+    assert!(refused("MANIFEST.MF", manifest).contains("MANIFEST.MF (Class-Path)"));
+
+    let program = read_files(&[
+        ("A.java", MAIN),
+        (
+            "pom.xml",
+            "<project>\n<!-- <dependency> -->\n<dependencies></dependencies>\n</project>\n",
+        ),
+        (
+            "build.gradle.kts",
+            "plugins { java }\ndependencies {\n    // implementation(\"a:b:1\")\n}\n",
+        ),
+        ("settings.gradle.kts", "rootProject.name = \"a\"\n"),
+    ]);
+    assert_eq!(unsupported(&program), []);
+}
+
+#[test]
+fn a_link_and_what_is_no_file_are_refused() {
+    let dir = folder(&[("A.java", MAIN)]);
+    let src = dir.path().join("src");
+    let elsewhere = dir.path().join("B.java");
+    fs::write(&elsewhere, "class B { }\n").unwrap();
+    let link = src.join("B.java");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    let log = refused(&src);
+    assert!(
+        log.contains("link in the source folder (links are not followed): B.java"),
+        "{log}"
+    );
+    fs::remove_file(&link).unwrap();
+
+    std::os::unix::fs::symlink(dir.path(), src.join("sub")).unwrap();
+    let log = refused(&src);
+    assert!(log.contains("link in the source folder"), "{log}");
+    fs::remove_file(src.join("sub")).unwrap();
+
+    let socket = std::os::unix::net::UnixListener::bind(src.join("C.java")).unwrap();
+    let log = refused(&src);
+    assert!(log.contains("not a regular file: C.java"), "{log}");
+    drop(socket);
+    fs::remove_file(src.join("C.java")).unwrap();
+
+    fs::write(src.join("D.java"), b"class D { } // \xff\n").unwrap();
+    let log = refused(&src);
+    assert!(log.contains("not a UTF-8 text: D.java"), "{log}");
+    fs::remove_file(src.join("D.java")).unwrap();
+
+    std::os::unix::fs::symlink(&src, dir.path().join("linked")).unwrap();
+    let error = extract_java(&dir.path().join("linked")).unwrap_err();
+    assert!(
+        error.to_string().contains("src 폴더가 링크입니다"),
+        "{error}"
+    );
+    let program = extract_java(&src).unwrap();
+    assert_eq!(program.modules.len(), 1);
+}
+
+/// A backslash is a character of a name like any other: no file is taken for
+/// another one.
+#[test]
+fn a_file_is_read_under_its_own_name() {
+    let program = read_files(&[
+        ("Main.java", MAIN),
+        ("a/B.java", "package a;\nclass B { }\n"),
+        ("a\\B.java", "class Other { }\n"),
+    ]);
+    let read: Vec<(&str, usize)> = program
+        .modules
+        .iter()
+        .map(|m| (m.file.as_str(), m.items.len()))
+        .collect();
+    assert_eq!(read, [("Main.java", 1), ("a/B.java", 1), ("a\\B.java", 1)]);
+
+    for name in ["B\u{1b}.java", "B\n.java", "a\u{7f}/B.java"] {
+        let log = refusal(&[("Main.java", MAIN), (name, "class B { }\n")]);
+        assert!(log.contains("file name with a control character"), "{log}");
+    }
+}
+
+#[test]
+fn only_the_java_sources_of_the_program_are_read() {
+    let nothing = read_files(&[("notes.txt", "x")]);
+    assert_eq!(nothing.modules, []);
+    assert_eq!(nothing.main_class, None);
+    assert_eq!(nothing.entry, None);
+
+    let program = read_files(&[
+        ("main/java/A.java", MAIN),
+        ("test/java/ATest.java", "import org.junit.Test;\n"),
+        (".idea/B.java", "not java"),
+        ("main/java/module-info.java", "module a { }\n"),
+        ("main/kotlin/K.kt", "fun main() { }\n"),
+    ]);
+    assert_eq!(program.modules.len(), 1);
+    let outside: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        outside,
+        [
+            (
+                "main/java/module-info.java",
+                0,
+                "module declaration (module-info.java)"
+            ),
+            (
+                "main/kotlin/K.kt",
+                0,
+                "source file of another language (Kotlin)"
+            ),
+        ]
+    );
+    assert!(
+        program
+            .notes
+            .contains(&"test/java: tests of the project, not read".to_string()),
+        "{:?}",
+        program.notes
+    );
+}
+
+/// A file of 2.3 MB and 2000 classes in half of the frontend's memory, and
+/// far from its time limit: what the frontend keeps and does grows with the
+/// source, not faster. The classes share an interface, a map and the
+/// exceptions of their methods, so that everything is connected.
+#[test]
+fn a_large_program_is_read_in_little_memory() {
+    let mut text = String::from(
+        "import java.util.*;\n\npublic class Main {\n    interface Shape { double area(); }\n    static final Map<String, Integer> SEEN = new HashMap<>();\n",
+    );
+    let count = 2000;
+    for i in 0..count {
+        text.push_str(&format!(
+            r#"    static final class C{i} implements Shape {{
+        private final double side;
+        private String name;
+        int hits;
+        C{i}(double side) {{ this.side = side; }}
+        @Override public double area() {{ hits++; return side * {i} + (name == null ? 0 : name.length()); }}
+        String label(List<String> parts) {{
+            StringBuilder out = new StringBuilder();
+            for (String part : parts) {{
+                if (part == null || part.isEmpty()) {{ continue; }}
+                out.append(part).append(':').append(SEEN.getOrDefault(part, {i}));
+            }}
+            name = out.toString();
+            return SEEN.containsKey(name) ? name : null;
+        }}
+        static int parse{i}(String text) {{
+            try {{ return Integer.parseInt(text) / {i}; }} catch (NumberFormatException e) {{ throw new IllegalArgumentException("bad " + text); }}
+        }}
+    }}
+"#
+        ));
+    }
+    text.push_str("    public static void main(String[] args) {\n        List<Shape> all = new ArrayList<>();\n");
+    text.push_str("        for (String arg : args) { all.add(new C1(C0.parse0(arg))); }\n");
+    text.push_str(
+        "        for (Shape s : all) { System.out.println(s.area()); }\n        new Thread();\n",
+    );
+    text.push_str(&"        System.nanoTime();\n".repeat(20_000));
+    text.push_str("    }\n}\n");
+    let dir = folder(&[("Main.java", &text)]);
+    let started = Instant::now();
+    let program = extract_java_within(&dir.path().join("src"), None, 512 * MIB)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(120), "{took:?}");
+    assert_eq!(program.modules[0].items.len(), count + 2);
+    assert_eq!(
+        function(&program, "Main.C7", "parse7(java.lang.String)").raises,
+        ["java.lang.IllegalArgumentException"]
+    );
+    assert_eq!(program.unsupported.len(), 6, "{:?}", program.unsupported);
+    assert!(
+        program
+            .notes
+            .iter()
+            .any(|n| n.starts_with("Main.java: 19995 more of \"local time")),
+        "{:?}",
+        program.notes
+    );
+}

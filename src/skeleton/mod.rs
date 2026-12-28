@@ -1858,6 +1858,7 @@ impl Gen<'_> {
                 returns_kept: false,
                 may_be_nil: false,
                 reentrant: false,
+                jvm: None,
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);
