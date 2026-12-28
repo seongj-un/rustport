@@ -2900,6 +2900,81 @@ fn a_write_has_its_path_and_the_bits_of_a_new_file() {
     );
 }
 
+/// Each member of `library_calls` with its first places: the line with the
+/// name, not the one where the expression starts.
+#[test]
+fn a_use_of_the_jdk_has_its_places() {
+    let program = read_files(&[
+        (
+            "Main.java",
+            r#"import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> all = new ArrayList<>();
+        all.add("a");
+        all.add("b"); all.add("c");
+        all.forEach(System.out::println);
+        System.out.println(all
+            .get(0)
+            .trim()
+            .length());
+        all.add("d");
+        all.add("e");
+        System.out.println(Other.size(all) + args.clone().length);
+    }
+}
+"#,
+        ),
+        (
+            "Other.java",
+            "import java.util.List;\n\nclass Other {\n    static int size(List<String> all) {\n        return all.get(0).trim().length();\n    }\n}\n",
+        ),
+    ]);
+    assert_eq!(unsupported(&program), []);
+    let used: Vec<(&str, &str, u32)> = program
+        .library_uses
+        .iter()
+        .map(|u| {
+            let name = u.member.strip_prefix("java.").unwrap_or(&u.member);
+            (name, u.file.as_str(), u.line)
+        })
+        .collect();
+    let (main, other) = ("Main.java", "Other.java");
+    assert_eq!(
+        used,
+        [
+            ("array.clone()", main, 16),
+            ("io.PrintStream.println(String)", main, 9),
+            ("io.PrintStream.println(int)", main, 10),
+            ("io.PrintStream.println(int)", main, 16),
+            ("lang.Iterable.forEach(Consumer)", main, 9),
+            ("lang.String.length()", main, 13),
+            ("lang.String.length()", other, 5),
+            ("lang.String.trim()", main, 12),
+            ("lang.String.trim()", other, 5),
+            ("lang.System.out", main, 9),
+            ("lang.System.out", main, 10),
+            ("lang.System.out", main, 16),
+            ("util.ArrayList.new()", main, 6),
+            // Two on one line are one place, and three are enough.
+            ("util.List.add(Object)", main, 7),
+            ("util.List.add(Object)", main, 8),
+            ("util.List.add(Object)", main, 14),
+            ("util.List.get(int)", main, 11),
+            ("util.List.get(int)", other, 5),
+        ]
+    );
+    let mut members: Vec<&str> = program
+        .library_uses
+        .iter()
+        .map(|u| u.member.as_str())
+        .collect();
+    members.dedup();
+    assert_eq!(members, program.library_calls);
+}
+
 /// A folder is told apart by the record, not by the name of the call, and a
 /// file that is added to is not one that is written anew.
 #[test]

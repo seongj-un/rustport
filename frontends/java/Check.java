@@ -23,9 +23,12 @@ import com.sun.source.tree.VariableTree;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
@@ -79,10 +82,17 @@ final class Check extends TreePathScanner<Void, Void> {
             "java.lang.Package", "java.lang.StackWalker");
     private static final Set<String> CLOCK = Set.of("currentTimeMillis()", "nanoTime()");
 
+    /** Places kept of one member. */
+    private static final int PLACES = 3;
+
+    /** A place that uses a member of the JDK. */
+    record Use(String file, int line) {}
+
     private final Project project;
     private final Report report;
     /** The members of the JDK the program uses, as the table names them. */
-    final Set<String> libraryCalls = new TreeSet<>();
+    /** What the program uses of the JDK, each member with the first places that do. */
+    final Map<String, TreeSet<Use>> uses = new TreeMap<>();
     private Source.Unit unit;
 
     Check(Project project) {
@@ -355,7 +365,7 @@ final class Check extends TreePathScanner<Void, Void> {
             TypeElement owner = (TypeElement) variable.getEnclosingElement();
             Library.Member field = project.library.field(owner, variable.getSimpleName().toString());
             if (field != null) {
-                libraryCalls.add(field.path());
+                uses(tree, field.path());
             } else if (isKnown(tree, owner)) {
                 outside(tree, Report.NOT_IN_RUNTIME + " (" + owner.getQualifiedName() + "." + variable.getSimpleName() + ")");
             }
@@ -379,10 +389,10 @@ final class Check extends TreePathScanner<Void, Void> {
             boolean onSuper = on instanceof IdentifierTree name && name.getName().contentEquals("super");
             String signature = project.library.signature(called);
             if (signature.equals("getClass()") && isCompared()) {
-                libraryCalls.add("java.lang.Object.getClass()");
+                uses(tree, "java.lang.Object.getClass()");
             } else if (on != null && type(on) != null && type(on).getKind() == TypeKind.ARRAY) {
                 if (signature.equals("clone()")) {
-                    libraryCalls.add("array.clone()");
+                    uses(tree, "array.clone()");
                 } else {
                     outside(tree, "method of an array (" + signature + ")");
                 }
@@ -398,6 +408,17 @@ final class Check extends TreePathScanner<Void, Void> {
         }
         scan(tree.getArguments(), null);
         return null;
+    }
+
+    private void uses(Tree at, String member) {
+        Tree named = at instanceof MethodInvocationTree call ? call.getMethodSelect() : at;
+        // In a chain over several lines, the line with the name.
+        boolean last = named instanceof MemberSelectTree || named instanceof MemberReferenceTree;
+        TreeSet<Use> places = uses.computeIfAbsent(member, m -> new TreeSet<>(Comparator.comparing(Use::file).thenComparing(Use::line)));
+        places.add(new Use(unit.file(), last ? unit.line(unit.end(named) - 1) : unit.line(named)));
+        if (places.size() > PLACES) {
+            places.pollLast();
+        }
     }
 
     private static boolean isObject(ExecutableElement method) {
@@ -428,7 +449,7 @@ final class Check extends TreePathScanner<Void, Void> {
         TypeElement owner = (TypeElement) called.getEnclosingElement();
         Library.Member member = called.getSimpleName().contentEquals("getClass") ? null : project.library.method(start, called);
         if (member != null) {
-            libraryCalls.add(member.path());
+            uses(at, member.path());
             if (member.is("format")) {
                 format(at, called, args);
             }

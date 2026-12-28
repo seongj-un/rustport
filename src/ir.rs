@@ -78,6 +78,10 @@ pub struct Program {
     /// (`java.util.List.get(int)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
+    /// Java: the first places, at most three, that use each member of
+    /// `library_calls`, sorted by member and place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_uses: Vec<LibraryUse>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -129,6 +133,17 @@ pub struct Program {
     /// starts from. `None` with no `modules`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_class: Option<ClassRef>,
+}
+
+/// Java: a place that uses a member of the JDK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryUse {
+    /// As in [`Program::library_calls`].
+    pub member: String,
+    pub file: String,
+    /// The line with the name of the member.
+    pub line: u32,
 }
 
 /// Python: one use of a standard function the runtime has in a module of
