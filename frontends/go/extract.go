@@ -92,6 +92,11 @@ type extractor struct {
 	reentrant    map[*types.Func]bool
 	declOf       map[*types.Func]funcDecl
 	methodsNamed map[string][]*types.Func
+	// pointedAt are the types a package variable is a pointer to, inPlace
+	// the ones with a value that is such a variable or a part of a value
+	// one may hold (findRegistered).
+	pointedAt map[*types.TypeName]bool
+	inPlace   map[*types.TypeName]bool
 	// genericNamed are the names of the methods of generic types.
 	genericNamed map[string]bool
 	// ifaceFlags is what the implementing methods together do with each
@@ -202,6 +207,7 @@ func extract(src, goroot string) (*Program, error) {
 	}
 	prog.LibraryCalls = x.libraryCalls()
 	x.checkKept()
+	x.checkInPlace()
 	x.settleFlagTargets()
 	if main, ok := m.pkgs[m.path]; ok && main.name == "main" {
 		for _, f := range main.files {
@@ -485,7 +491,8 @@ func (x *extractor) typeItem(p *pkg, f *file, d *ast.GenDecl, s *ast.TypeSpec) I
 	switch u := obj.Type().Underlying().(type) {
 	case *types.Struct:
 		c := &Class{Item: "class", Name: s.Name.Name, Exported: exported, TypeParams: params,
-			ErrorChain: []string{}, Fields: []ClassField{}, Methods: []*Method{}, Snippet: snip, ByEffect: x.followsEffect(obj)}
+			ErrorChain: []string{}, Fields: []ClassField{}, Methods: []*Method{}, Snippet: snip,
+			ByEffect: x.followsEffect(obj), InPlace: x.followsEffect(obj) && x.inPlace[obj]}
 		for i := 0; i < u.NumFields(); i++ {
 			fv := u.Field(i)
 			if fv.Embedded() {
@@ -520,7 +527,8 @@ func (x *extractor) typeItem(p *pkg, f *file, d *ast.GenDecl, s *ast.TypeSpec) I
 		return i
 	default:
 		return &TypeAlias{Item: "type_alias", Name: s.Name.Name, Exported: exported, TypeParams: params,
-			Ty: x.typ(u), Snippet: snip, Defined: true, Methods: methods, ByEffect: x.followsEffect(obj)}
+			Ty: x.typ(u), Snippet: snip, Defined: true, Methods: methods,
+			ByEffect: x.followsEffect(obj), InPlace: x.followsEffect(obj) && x.inPlace[obj]}
 	}
 }
 

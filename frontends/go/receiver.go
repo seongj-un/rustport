@@ -89,6 +89,7 @@ func indexBody(d *ast.FuncDecl, info *types.Info) *bodyIndex {
 func (x *extractor) findRegistered() {
 	x.registered = map[*types.TypeName]bool{}
 	x.registries = map[*types.TypeName]bool{}
+	x.pointedAt, x.inPlace = map[*types.TypeName]bool{}, map[*types.TypeName]bool{}
 	for obj := range x.shared {
 		iface, ok := obj.Type().Underlying().(*types.Interface)
 		if !ok || iface.NumMethods() == 0 {
@@ -99,11 +100,23 @@ func (x *extractor) findRegistered() {
 		}
 	}
 	var todo []types.Type
+	// add: a value that is not a pointer has the types of parts in place.
+	add := func(parts []types.Type, pointer bool) {
+		for _, t := range parts {
+			if named, ok := types.Unalias(t).(*types.Named); ok && !pointer {
+				x.inPlace[named.Obj()] = true
+			}
+			todo = append(todo, t)
+		}
+	}
 	for _, p := range x.m.order {
 		scope := p.types.Scope()
 		for _, name := range scope.Names() {
 			if v, ok := scope.Lookup(name).(*types.Var); ok {
-				todo = append(todo, v.Type())
+				add([]types.Type{v.Type()}, false)
+				if of := pointee(v.Type()); of != nil {
+					x.pointedAt[of] = true
+				}
 			}
 		}
 	}
@@ -129,14 +142,14 @@ func (x *extractor) findRegistered() {
 			}
 			if slices.ContainsFunc(x.namedIn(named), holds) {
 				x.registries[named.Obj()] = true
-			} else {
+			} else if !x.registered[named.Obj()] {
 				continue
 			}
 			if named.TypeArgs().Len() > 0 {
 				continue // the rules do not look into a generic type either
 			}
 		}
-		todo = append(todo, partsOf(t)...)
+		add(partsOf(t), isPointer(t))
 	}
 }
 

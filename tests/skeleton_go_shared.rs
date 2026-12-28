@@ -830,11 +830,12 @@ var app = &App{commands: Registry{cmds: map[string]Command{}}, title: \"app\"}
 
 type help struct{}
 
-func (help) Run() { app.Show() }
+func (help) Run() { fmt.Println(\"help\") }
 
 func main() {
 	app.commands.Add(\"help\", help{})
 	app.Rename(\"tool\")
+	app.Show()
 	app.commands.Run(\"help\")
 	app.commands.Count(\"help\")
 	o, p := &Other{}, &Plain{}
@@ -861,6 +862,131 @@ func main() {
     ] {
         assert_eq!(signature(&s, &format!("main_go::{id}")), want);
     }
+}
+
+/// A registry and one command, before the variable that has the registry.
+const REGISTRY: &str = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type Registry struct {
+	cmds  map[string]Command
+	calls int
+}
+
+func (r *Registry) Add(name string, c Command) { r.cmds[name] = c }
+func (r *Registry) Len() int                   { return len(r.cmds) }
+func (r *Registry) Run(name string)            { r.cmds[name].Run() }
+func (r *Registry) Count(name string)          { r.calls++; r.cmds[name].Run() }
+
+type help struct{}
+
+func (help) Run() { HELP }
+
+type App struct {
+	commands Registry
+	title    string
+}
+
+func (a *App) Show() { fmt.Println(a.title) }
+
+func set(s *string) { *s = \"x\" }
+
+func main() {
+	REG.Add(\"help\", help{})
+	REG.Run(\"help\")
+	REG.Count(\"help\")
+}
+
+";
+
+/// Issue #231: a registry that is a variable or a field itself has no
+/// pointer its methods could take, so what a command does with it while one
+/// of them runs would end the program with `RefCell already borrowed`. That
+/// stops with a reason when one of the two changes it.
+#[test]
+fn a_registry_in_place_that_its_command_uses_again_stops() {
+    const APP: &str = "var app = &App{commands: Registry{cmds: map[string]Command{}}}";
+    const POINTER: &str = "var app = &App{commands: &Registry{cmds: map[string]Command{}}}";
+    const VALUE: &str = "var reg = Registry{cmds: map[string]Command{}}";
+    const SHOWN: &str =
+        "var reg = Registry{cmds: map[string]Command{}}\nfunc usage() { fmt.Println(reg.Len()) }";
+    const HOOKS: &str = "var reg = Registry{cmds: map[string]Command{}}\nvar hooks = map[string]func(){\"a\": func() { fmt.Println(reg.calls) }}";
+    const BOTH: &str = "var reg = &Registry{cmds: map[string]Command{}}\nvar app = &App{}";
+    const ALONE: &str = "var reg = &Registry{cmds: map[string]Command{}}";
+    // (the methods that stop, the variable, what `help` does)
+    let cases: [(&[&str], &str, &str); 20] = [
+        (&[], APP, "fmt.Println(\"help\")"),
+        (&["Count"], APP, "fmt.Println(app.commands.Len())"),
+        // What the registry is in is borrowed with it.
+        (&["Count"], APP, "fmt.Println(app.title)"),
+        (&["Count"], APP, "app.Show()"),
+        (&["Run", "Count"], APP, "app.title = \"x\""),
+        (&["Run", "Count"], APP, "set(&app.title)"),
+        (&["Run", "Count"], APP, "app.commands.Add(\"x\", help{})"),
+        (&["Run", "Count"], APP, "delete(app.commands.cmds, \"x\")"),
+        // Only the registry is, where the field is a pointer.
+        (&["Count"], POINTER, "fmt.Println(app.commands.Len())"),
+        (&[], POINTER, "app.title = \"x\""),
+        (&[], VALUE, "fmt.Println(\"help\")"),
+        (&["Count"], VALUE, "fmt.Println(reg.calls)"),
+        (&["Run", "Count"], VALUE, "reg.calls++"),
+        (&["Run", "Count"], VALUE, "reg = Registry{}"),
+        (&["Count"], SHOWN, "usage()"),
+        (&["Count"], HOOKS, "hooks[\"a\"]()"),
+        // One type both ways: the field has no pointer to give.
+        (&[], BOTH, "fmt.Println(\"help\")"),
+        (&["Count"], BOTH, "fmt.Println(reg.Len())"),
+        (&[], ALONE, "fmt.Println(reg.Len())"),
+        (&[], ALONE, "reg.calls++"),
+    ];
+    for (stops, var, help) in cases {
+        let registry = if var.contains("reg =") {
+            "reg"
+        } else {
+            "app.commands"
+        };
+        let mut text = REGISTRY.replace("HELP", help).replace("REG", registry) + var;
+        if var == POINTER {
+            text = text.replace("commands Registry", "commands *Registry");
+        }
+        let found: Vec<String> = extract(&[("main.go", &text)])
+            .unsupported
+            .into_iter()
+            .map(|u| {
+                assert_eq!(
+                    u.construct,
+                    "registry that is not behind a pointer, used again while one of its methods runs, which one of them changes"
+                );
+                u.excerpt
+            })
+            .collect();
+        let want: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                stops
+                    .iter()
+                    .any(|m| l.contains(&format!("(r *Registry) {m}(")))
+            })
+            .collect();
+        assert_eq!(found, want, "{var}\n{help}");
+    }
+    // No method takes the pointer where a field may be what it is called on.
+    let count = |var: &str, help: &str| {
+        let text = REGISTRY.replace("HELP", help).replace("REG", "reg") + var;
+        let s = rendered(&[("main.go", &text)]).0;
+        signature(&s, "main_go::Registry::count").to_string()
+    };
+    assert_eq!(
+        count(BOTH, "fmt.Println(\"help\")"),
+        "pub fn count(&mut self, mut name: &str)"
+    );
+    assert_eq!(
+        count(ALONE, "fmt.Println(reg.Len())"),
+        "pub fn count(this: &go::Ptr<Registry>, mut name: &str)"
+    );
 }
 
 /// Issue #231: a command that has a pointer to the registry is a type the

@@ -1623,6 +1623,7 @@ impl Builder<'_> {
                     defined: false,
                     methods: Vec::new(),
                     by_effect: false,
+                    in_place: false,
                 }))
             }
             "FunctionDecl" => {
@@ -1863,6 +1864,7 @@ impl Builder<'_> {
                 defined: false,
                 methods: Vec::new(),
                 by_effect: false,
+                in_place: false,
             }));
         }
         for (at, (member, value)) in members.into_iter().enumerate() {
