@@ -17,7 +17,9 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -42,6 +44,8 @@ const RECORD_CAP: usize = 4 * 1024 * 1024;
 /// Type names kept per parameter, return or attribute after merging cases
 /// (the observer keeps 16 per case).
 const MAX_MERGED_NAMES: usize = 32;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
 
 /// Where the TypeScript frontend lives: `RUSTPORT_TS_FRONTEND` when set (an
 /// absolute path), else `frontends/ts` of this source tree.
@@ -235,6 +239,9 @@ pub(crate) fn run_tool(
     let confine = Jail::new(isolation, policy)
         .confine(&writable)
         .map_err(|e| Error::failed(e.to_string()))?;
+    // 1 GiB of data as for Go (issue #60): the server is small and shared,
+    // and a frontend reads source, it builds nothing.
+    let limits = Limits::FRONTEND;
     let spec = Spec {
         argv: argv(&src, work.path()),
         cwd: work.path().to_path_buf(),
@@ -242,23 +249,67 @@ pub(crate) fn run_tool(
         stdin: Stdin::Null,
         timeout: FRONTEND_TIMEOUT,
         output_cap: FRONTEND_OUTPUT_CAP,
-        // 1 GiB of data as for Go (issue #60): the server is small and
-        // shared, and a frontend reads source, it builds nothing.
-        limits: Some(Limits::FRONTEND),
+        limits: Some(limits),
         confine,
     };
     let output = exec::run(&spec)
         .map_err(|e| Error::failed(format!("{language} 프런트엔드가 끝나지 않았습니다: {e}")))?;
     if !output.status.success() {
-        return Err(Error::failed(format!(
-            "{language} 프런트엔드가 소스를 읽지 못했습니다(종료 코드 {}): {}",
-            exec::describe_status(&output.status),
-            show_path(&src)
-        ))
-        .with_log(tail_lines(&output.stderr, FRONTEND_LOG_LINES)));
+        return Err(failure(
+            language,
+            &output.status,
+            &output.stderr,
+            &src,
+            limits.data,
+        ));
     }
     String::from_utf8(output.stdout)
         .map_err(|_| Error::failed(format!("{language} 프런트엔드의 출력이 UTF-8이 아닙니다")))
+}
+
+/// The error of a frontend that ended with `status`. One a signal ended
+/// after the C++ runtime, Node or V8 wrote that memory ran out
+/// ([`memory_sign`]) says so and names the data limit it ran under, and its
+/// log starts at that line: Node's report is longer than the lines shown
+/// and ends in a native stack trace (issue #364).
+fn failure(language: &str, status: &ExitStatus, stderr: &[u8], src: &Path, data: u64) -> Error {
+    let code = exec::describe_status(status);
+    let text = String::from_utf8_lossy(stderr);
+    let Some(at) = status.signal().and_then(|_| memory_sign(&text)) else {
+        return Error::failed(format!(
+            "{language} 프런트엔드가 소스를 읽지 못했습니다(종료 코드 {code}): {}",
+            show_path(src)
+        ))
+        .with_log(tail_lines(stderr, FRONTEND_LOG_LINES));
+    };
+    let log: Vec<&str> = text.lines().skip(at).take(FRONTEND_LOG_LINES).collect();
+    Error::failed(format!(
+        "{language} 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(데이터 메모리 한도 {}, 종료 코드 {code}): {}",
+        show_limit(data),
+        show_path(src)
+    ))
+    .with_log(log.join("\n"))
+}
+
+/// The first line of a frontend's stderr that says memory ran out: the C++
+/// runtime's for an allocation nobody caught (`operator new` under the data
+/// limit), Node's for V8's out-of-memory callback, and V8's own where no
+/// callback is set (a thread outside an isolate).
+fn memory_sign(stderr: &str) -> Option<usize> {
+    stderr.lines().position(|line| {
+        line.starts_with("terminate called after throwing an instance of 'std::bad_alloc'")
+            || ((line.starts_with("FATAL ERROR: ") || line.starts_with("# Fatal "))
+                && line.contains("out of memory"))
+    })
+}
+
+/// A limit as `docs/sandbox.md` writes it: `1GiB`, `768MiB`.
+fn show_limit(bytes: u64) -> String {
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        format!("{}GiB", bytes / GIB)
+    } else {
+        format!("{}MiB", bytes / MIB)
+    }
 }
 
 /// The types a Python sample's cases showed (`observe.py`), merged over
@@ -501,5 +552,119 @@ mod tests {
         // No script inside src: nothing to observe.
         let other: Vec<OsString> = vec!["python3".into(), "-c".into(), "print(1)".into()];
         assert!(observer_argv(&other, &src, Path::new("/f/observe.py"), "r.json").is_none());
+    }
+
+    /// Issue #364: what a frontend out of memory left in CI
+    /// (`std::bad_alloc`, signal 6), what Node writes when its heap is full
+    /// and what V8 writes itself name the cause and the limit, and the log
+    /// starts at that line.
+    #[test]
+    fn a_frontend_out_of_memory_names_the_cause_and_the_limit() {
+        let src = Path::new("/p/src");
+        let aborted = ExitStatus::from_raw(6);
+        let err = failure(
+            "TypeScript 부분 변환 분석",
+            &aborted,
+            b"terminate called after throwing an instance of 'std::bad_alloc'\n  what():  std::bad_alloc\n",
+            src,
+            GIB,
+        );
+        assert_eq!(
+            err.message(),
+            "TypeScript 부분 변환 분석 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(데이터 메모리 한도 1GiB, 종료 코드 signal 6): /p/src"
+        );
+        assert_eq!(
+            err.log(),
+            Some(
+                "terminate called after throwing an instance of 'std::bad_alloc'\n  what():  std::bad_alloc"
+            )
+        );
+
+        // Node's report: the line, then a native stack trace longer than
+        // the lines shown.
+        let mut report = String::from(
+            "\n<--- Last few GCs --->\n\n[7:0x1]      288 ms: Mark-Compact 494.6 (515.5) -> 494.6 (515.5) MB, pooled: 0 MB, 9.71 / 0.00 ms  (average mu = 0.083, current mu = 0.017) allocation failure; scavenge might not succeed\n\nFATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\n----- Native stack trace -----\n\n",
+        );
+        for i in 1..=60 {
+            report.push_str(&format!("{i:2}: 0x10044c83c node::Frame{i}() [node]\n"));
+        }
+        let err = failure("TypeScript", &aborted, report.as_bytes(), src, 768 * MIB);
+        assert_eq!(
+            err.message(),
+            "TypeScript 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(데이터 메모리 한도 768MiB, 종료 코드 signal 6): /p/src"
+        );
+        let log: Vec<&str> = err.log().unwrap().lines().collect();
+        assert_eq!(log.len(), FRONTEND_LOG_LINES);
+        assert_eq!(
+            log[0],
+            "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory"
+        );
+        assert_eq!(log[39], "37: 0x10044c83c node::Frame37() [node]");
+
+        // V8 itself, on a thread without Node's callback, by another signal.
+        let err = failure(
+            "TypeScript",
+            &ExitStatus::from_raw(5),
+            b"\n\n#\n# Fatal process out of memory: Zone\n#\n",
+            src,
+            2 * GIB,
+        );
+        assert_eq!(
+            err.message(),
+            "TypeScript 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(데이터 메모리 한도 2GiB, 종료 코드 signal 5): /p/src"
+        );
+        assert_eq!(err.log(), Some("# Fatal process out of memory: Zone\n#"));
+        assert_eq!(show_limit(3 * GIB / 2), "1536MiB");
+    }
+
+    /// Every other end keeps its message and its last lines: an exit code
+    /// with the same words (a script wrote them), a signal without them,
+    /// and the words in the middle of a line.
+    #[test]
+    fn other_frontend_failures_keep_their_message() {
+        let src = Path::new("/p/src");
+        let said = b"FATAL ERROR: x Allocation failed - JavaScript heap out of memory\n";
+        let err = failure("TypeScript", &ExitStatus::from_raw(1 << 8), said, src, GIB);
+        assert_eq!(
+            err.message(),
+            "TypeScript 프런트엔드가 소스를 읽지 못했습니다(종료 코드 1): /p/src"
+        );
+        assert_eq!(
+            err.log(),
+            Some("FATAL ERROR: x Allocation failed - JavaScript heap out of memory")
+        );
+        for stderr in [
+            "FATAL ERROR: v8::ToLocalChecked Empty MaybeLocal\n",
+            "main.ts(3,1): \"FATAL ERROR: x out of memory\"\n",
+            "  what():  std::bad_alloc\n",
+            "",
+        ] {
+            let err = failure(
+                "TypeScript",
+                &ExitStatus::from_raw(6),
+                stderr.as_bytes(),
+                src,
+                GIB,
+            );
+            assert_eq!(
+                err.message(),
+                "TypeScript 프런트엔드가 소스를 읽지 못했습니다(종료 코드 signal 6): /p/src",
+                "{stderr}"
+            );
+        }
+        let long: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        let err = failure(
+            "Python",
+            &ExitStatus::from_raw(1 << 8),
+            long.as_bytes(),
+            src,
+            GIB,
+        );
+        assert_eq!(
+            err.message(),
+            "Python 프런트엔드가 소스를 읽지 못했습니다(종료 코드 1): /p/src"
+        );
+        let log: Vec<&str> = err.log().unwrap().lines().collect();
+        assert_eq!((log.len(), log[0], log[39]), (40, "line 11", "line 50"));
     }
 }
