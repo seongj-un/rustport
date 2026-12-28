@@ -300,7 +300,7 @@ macro_rules! concat_values {
         #[allow(unused_imports)]
         use jvm::Value as _;
         let text = jvm::StringBuilder::new();
-        $(text.append(&($arg).value());)+
+        $(text.append(&($arg).to_value_v());)+
         text.to_jstring()
     }};
 }

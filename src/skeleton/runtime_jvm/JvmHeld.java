@@ -118,6 +118,37 @@ public class JvmHeld extends JvmCases {
     static Runnable change = () -> { };
 
     /** Equal by the letter, in any case. The hash code is not. */
+    record Token(String kind, String value) {
+    }
+
+    record Price(int value) {
+    }
+
+    static class Label {
+        String value() {
+            return "inner";
+        }
+        @Override public String toString() {
+            return "Label<" + value() + ">";
+        }
+        @Override public int hashCode() {
+            return 7;
+        }
+    }
+
+    static class Counter {
+        private int n = 5;
+        int value() {
+            return ++n;
+        }
+        @Override public String toString() {
+            return "at " + n;
+        }
+        @Override public int hashCode() {
+            return n;
+        }
+    }
+
     static class Asked {
         final String name;
         Asked(String name) {
@@ -199,6 +230,21 @@ public class JvmHeld extends JvmCases {
             s += text + "" + more.get() + text;
             s += text.append("c") + "-" + text.append("d");
             return all + s;
+        });
+        kase("a + b with a method value()", () -> {
+            Token token = new Token("num", "42");
+            Price price = new Price(3);
+            Label label = new Label();
+            Counter counter = new Counter();
+            String s = "tok " + token + price + label + counter + token.value() + price.value() + label.value() + counter.value();
+            s += token;
+            s += price;
+            return s + new StringBuilder().append(label).append(counter) + List.of(token) + Optional.of(price);
+        });
+        kase("printf and hash with a method value()", () -> {
+            Token token = new Token("num", "42");
+            Price price = new Price(3);
+            return String.format("%s|%s|%s|%5s|%d", token, price, new Label(), new Counter(), price.value()) + Objects.hash(new Label(), new Counter()) + Objects.toString(price);
         });
         for (int kind = 0; kind < 11; kind++) {
             int k = kind;
