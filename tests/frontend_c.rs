@@ -824,6 +824,48 @@ fn program_of(source: &str) -> Program {
     extract_c(dir.path(), None).unwrap()
 }
 
+/// Issue #316: `-fopenmp` was left out without a word. The program is read
+/// as one that has no OpenMP, and the notes say so.
+#[test]
+fn a_build_with_openmp_is_read_without_it_and_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.c"),
+        "#include <stdio.h>
+#ifdef _OPENMP
+static int threads(void) { return 8; }
+#else
+static int alone(void) { return 1; }
+#endif
+int main(void) {
+    int sum = 0;
+#pragma omp parallel for reduction(+ : sum)
+    for (int i = 0; i < 4; i++) sum += i;
+    printf(\"%d\\n\", sum);
+    return 0;
+}
+",
+    )
+    .unwrap();
+    let read = |flag: &str| {
+        let build = ["cc", "-std=c11", flag, "-o", "{bin}", "{src}/main.c"].map(String::from);
+        extract_c(dir.path(), Some(&build)).unwrap()
+    };
+    let program = read("-fopenmp");
+    let noted = program
+        .notes
+        .iter()
+        .filter(|n| n.contains("build 명령의 -fopenmp를 빼고 읽습니다"));
+    assert_eq!(noted.count(), 1, "{:?}", program.notes);
+    assert_eq!(program.unsupported, []);
+    let items = module(&program, "main.c").items.iter();
+    let names: Vec<&str> = items.map(|item| item.name()).collect();
+    assert_eq!(names, ["alone", "main"]);
+    let without = read("-O2");
+    let noted = without.notes.iter().any(|n| n.contains("openmp"));
+    assert!(!noted, "{:?}", without.notes);
+}
+
 /// Issue #160: `typedef enum {...} status;` is the enum `status`, as
 /// `typedef struct {...} point;` is the struct `point`; a second name is an
 /// alias of it. An unnamed enum no typedef names directly makes no type,
