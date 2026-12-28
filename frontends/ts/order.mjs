@@ -147,8 +147,8 @@ export function runOrder({ checker, runsAtOnce }) {
     return ts.isCaseClause(p) && at === p.expression ? true : reaches(at, p, ways, b);
   }) ?? true);
 
-  /** The function around `node`. */
-  const functionOf = (node) => ts.findAncestor(node.parent, ts.isFunctionLike);
+  /** The function around `node`, or the file that runs it. */
+  const homeOf = (node) => ts.findAncestor(node.parent, (n) => ts.isFunctionLike(n) || ts.isSourceFile(n));
   /** Whether a loop runs `node` every time: `rows` of `for (const row of
    * rows)` it runs once. */
   const repeats = (loop, node) => ts.isIterationStatement(loop, false) && holds(loop, node)
@@ -168,21 +168,22 @@ export function runOrder({ checker, runsAtOnce }) {
    * where `made` declares the object. */
   const follows = (a, b, made) => leadsTo(a, b) || (a !== b && within(a, b)) || comesRound(a, b, made);
 
-  /** `node` and the calls around it that run it at once, by the function
-   * each is in. */
+  /** `node` and the calls around it that run it at once, by the function,
+   * or the file, each is in. */
   const runsIn = (node) => {
     const places = new Map();
-    for (let fn = functionOf(node); ; fn = functionOf(node)) {
-      places.set(fn, node);
-      if (fn === undefined || !runsAtOnce(fn)) return places;
-      node = fn.parent;
+    for (let home = homeOf(node); ; home = homeOf(node)) {
+      places.set(home, node);
+      if (ts.isSourceFile(home) || !runsAtOnce(home)) return places;
+      node = home.parent;
     }
   };
-  /** The same for any two places: true where nothing tells their order. */
+  /** The same for any two places: true where nothing tells their order. Of
+   * two files the one that makes the object has run when the other uses it. */
   const mayFollow = (a, b, made) => {
-    const places = runsIn(b);
-    for (const [fn, at] of runsIn(a)) if (places.has(fn)) return at === places.get(fn) || follows(at, places.get(fn), made);
-    return true;
+    const [first, second] = [runsIn(a), runsIn(b)];
+    for (const [home, at] of first) if (second.has(home)) return at === second.get(home) || follows(at, second.get(home), made);
+    return !([...first.keys()].some(ts.isSourceFile) && second.has(made?.getSourceFile()));
   };
 
   return { follows, comesRound, mayFollow, within };

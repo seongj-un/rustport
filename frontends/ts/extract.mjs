@@ -5149,13 +5149,13 @@ const shared = sharedObjects({
 /** `Service.store` for a member, `store` for a variable or a member of a type
  * without a name. */
 function placeName(symbol) {
-  const at = symbol.valueDeclaration;
-  const holder = ts.isParameter(at) ? at.parent.parent : at.parent;
-  return shortened(ts.isVariableDeclaration(at) || holder.name?.text === undefined ? symbol.name : `${holder.name.text}${memberText(symbol.name)}`);
+  const at = symbol.valueDeclaration; // none for a member of a mapped type
+  const holder = at && ts.isParameter(at) ? at.parent.parent : at?.parent;
+  return shortened(at === undefined || ts.isVariableDeclaration(at) || holder.name?.text === undefined ? symbol.name : `${holder.name.text}${memberText(symbol.name)}`);
 }
-for (const { node, name, field, isRun } of shared) {
-  if (field === undefined) callbacks.stopsAt(node, name);
-  else if (isRun) markUnsupported(node, `${SHARED_OUTSIDE_V1} (${excerptOf(name)} is also ${placeName(field)})`);
+for (const { node, name, field, isRun, isAny } of shared) {
+  if (field === undefined && !isAny) callbacks.stopsAt(node, name);
+  else if (isRun) markUnsupported(node, `${SHARED_OUTSIDE_V1} (${excerptOf(name)} ${isAny ? "is one of too many objects" : `is also ${placeName(field)}`})`);
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${excerptOf(name)}: 두 곳에 담겨 바뀌는 객체(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
 }
 
