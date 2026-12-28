@@ -198,7 +198,10 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     if (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) {
       given.push({ to: () => {
         const type = checker.getContextualType(node.parent);
-        return [node, type && checker.getPropertyOfType(checker.getNonNullableType(type), node.name.text)?.valueDeclaration];
+        // `{ [key]: error }` has no name, `{ ["cause"]: error }` has one.
+        const name = ts.isComputedPropertyName(node.name) ? node.name.expression : node.name;
+        const key = name === node.name || ts.isStringLiteralLike(name) ? name.text : undefined;
+        return [node, key !== undefined && type ? checker.getPropertyOfType(checker.getNonNullableType(type), key)?.valueDeclaration : undefined];
       }, value: valueOf(node) });
     }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {

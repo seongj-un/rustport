@@ -1359,6 +1359,8 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         (caught("try { run(); } catch (err) { if (err instanceof Error) { console.error(err.message); process.exit(1); } console.error(err); }"), &[]),
         (caught("const o: { message?: string; error?: unknown } = {};\ntry { run(); } catch (err) { if (err instanceof Error) console.error(err.message); console.error(o.message ?? err); o.error = err; }\nconsole.error(o.message ?? o);"), &["console.error(error)", "console.error(error)"]),
         (caught("let last: unknown;\nfunction show(): void { if (last instanceof Error) return; last = new Error(\"y\"); console.error(last); }\nfunction other(): void { if (!(last instanceof Error)) { last = new Error(\"z\"); console.error(last); } }\ntry { run(); } catch (err) { last = err; }\nshow();\nother();"), &["console.error(error)", "console.error(error)"]),
+        (caught("const k = process.argv[2] ?? \"a\";\ntry { run(); } catch (e) { const o: Record<string, unknown> = { [k]: e }; console.log(String(Object.keys(o))); }"), &[]),
+        (caught("interface Kept { why: unknown }\ntry { run(); } catch (e) { const kept: Kept = { [\"why\"]: e }; console.log(kept.why); }"), &["console.log(error)"]),
         (caught("try { run(); } catch (e) { if (e instanceof Error) console.log(e.cause); }\ntry { run(); } catch (e: any) { console.log(e.cause); }"), &["console.log(error)", "console.log(error)"]),
         ("console.log(eval(\"1\"), new Function(\"return 1\")(), run instanceof Function);\nfunction run(): void {}".to_string(), &["eval", "Function"]),
         ("queueMicrotask(() => {});\nprocess.nextTick(() => {});\nprocess.kill(1);\nprocess.abort();".to_string(), &["queueMicrotask", "process.nextTick", "process.kill", "process.abort"]),
