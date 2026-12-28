@@ -1705,6 +1705,10 @@ const grid: number[][] = [[1]]; grid[0][0] = 2; grid[0].length = 0; console.log(
 JSON.parse("[[1]]")[0][last]: any
 const last = [1].length - 1; console.log(JSON.parse("[[1]]")[0][last]);
 ---
+plain; g?.message ?? g: string | undefined
+const err = new Error("x"); console.error(err.message || err); console.error("failed", err.message ?? err);
+const find = (): Error | undefined => undefined; const g = find(); console.log(g?.message ?? g);
+---
 all: any
 const all = JSON.parse("[]"); const words: string[] = ["a"]; all.push(words); console.log(all);"##;
     let dir = tempfile::tempdir().unwrap();

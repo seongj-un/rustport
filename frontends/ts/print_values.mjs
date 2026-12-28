@@ -58,7 +58,7 @@ const refuse = (what) => {
 /** `shapesOf(args)`: `{ shapes }`, the `{ text, shape }` of the arguments of
  * `console.log` whose shape is not plain (none at all for one text), or
  * `{ why }`. `isText(type)`: `console.log` shows it as it is. */
-export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, memberOf }) {
+export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, isMessageFirst, memberOf }) {
   const typeAt = (node) => checker.getTypeAtLocation(node);
   const partsOf = (type) => (type.isUnion() ? type.types : [type]);
   const isObject = (type) => (type.flags & TypeFlags.Object) !== 0;
@@ -477,6 +477,10 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, m
         return written(name, shapeAt(ts.isPropertyAssignment(p) ? p.initializer : p.name));
       });
       return each.length === 0 ? "{}" : `{ ${each.join(", ")} }`;
+    }
+    // The error itself is only printed where its message is empty.
+    if (isMessageFirst(e) && (typeAt(e.right).flags & ANY) === 0) {
+      return [...new Set(["string", ...partsOf(typeAt(e.right)).filter((t) => !isObject(t)).map((t) => shapeOf(t))])].join(" | ");
     }
     if ((typeAt(e).flags & ANY) === 0) return shapeOf(typeAt(e));
     if (!isFromOutside(e)) refuse(`a value of the type ${checker.typeToString(typeAt(e))}`);

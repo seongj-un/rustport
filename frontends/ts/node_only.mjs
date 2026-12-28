@@ -221,7 +221,7 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
   };
 
   const { isError, isOneError, isHanded, isHeld, isMessageFirst } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
-  const { shapesOf, isText } = printedShapes({ checker, sources: [...program], inProgram, symbolOf, isHeld, memberOf });
+  const { shapesOf, isText } = printedShapes({ checker, sources: [...program], inProgram, symbolOf, isHeld, isMessageFirst, memberOf });
   /** The function of `console` that `e` is: `console.error`, a name set to
    * it, `console.error.bind(console)`. */
   const printOf = (e, names = 0) => {
@@ -293,7 +293,8 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
         if (node.arguments.some(isError)) return `console.${print}(error)`;
         const { shapes, why } = shapesOf([...node.arguments]);
         if (why !== undefined) return `console.${print} of ${why}`;
-        if (others.length > 0 || (first !== undefined && (ts.isSpreadElement(first) || !isText(checker.getTypeAtLocation(first))))) prints.push({ node, shapes });
+        const only = first !== undefined && isMessageFirst(bare(first)) ? bare(first).left : first;
+        if (others.length > 0 || (only !== undefined && (ts.isSpreadElement(only) || !isText(checker.getTypeAtLocation(only))))) prints.push({ node, shapes });
       }
     }
     // `main().catch(console.error)`, `errors.forEach(console.error)`
