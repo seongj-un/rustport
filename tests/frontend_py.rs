@@ -12703,3 +12703,330 @@ fn a_method_of_a_class_below_is_one_that_a_call_may_run() {
     assert_eq!(expected.len(), 10);
     assert_eq!(found, expected);
 }
+
+/// Review of PR #381: what a function gives back may hold what it was given:
+/// in a container it filled, in an object, in what a call that nobody knows
+/// gives, or in what a class below gives in its place. A change of that is a
+/// change of the argument; one of the new container, or of a value made for
+/// it, is not.
+const HELD_AND_GIVEN_BACK: &str = r#"from collections.abc import Callable
+
+
+class Task:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.done = False
+        self.tags: list[str] = []
+
+    def finish(self) -> None:  # &mut self
+        self.done = True
+
+    def to_dict(self):  #
+        return {"name": self.name, "done": self.done}
+
+    def shared(self):  #
+        return {"name": self.name, "tags": self.tags}
+
+
+class View:
+    def __init__(self, rows) -> None:
+        self.rows = rows
+
+
+def same(task):  #
+    return task
+
+
+class Board:
+    def __init__(self) -> None:
+        self.tasks: list[Task] = []
+        self.groups: list[list[Task]] = []
+
+    def active(self):  #
+        out = []
+        for t in self.tasks:
+            if not t.done:
+                out.append(t)
+        return out
+
+    def everything(self):  #
+        out = []
+        out.extend(self.tasks)
+        return out
+
+    def by_name(self):  #
+        out = {}
+        for t in self.tasks:
+            out[t.name] = t
+        return out
+
+    def summed(self):  #
+        out = []
+        out += self.tasks
+        return out
+
+    def grouped(self):  #
+        out: dict[bool, list[Task]] = {}
+        for t in self.tasks:
+            out.setdefault(t.done, []).append(t)
+        return out
+
+    def visited(self):  #
+        out = []
+
+        def visit(t):
+            out.append(t)
+
+        for t in self.tasks:
+            visit(t)
+        return out
+
+    def each(self, use) -> None:  #
+        for t in self.tasks:
+            use(t)
+
+    def by_lambda(self):  #
+        out = []
+        self.each(lambda t: out.append(t))
+        return out
+
+    def by_method(self):  #
+        out = []
+        self.each(out.append)
+        return out
+
+    def picked(self):  #
+        def pick(i):
+            return self.tasks[i]
+
+        return pick(0)
+
+    def matched(self):  #
+        match self.tasks:
+            case [first, *_]:
+                return first
+        return Task("a")
+
+    def nested(self):  #
+        row = []
+        out = [row]
+        for t in self.tasks:
+            row.append(t)
+        return out
+
+    def view(self):  #
+        return View(self.tasks)
+
+    def flat(self):  #
+        return sum(self.groups, [])
+
+    def mapped(self):  #
+        return list(map(same, self.tasks))
+
+    def wrapped(self):  #
+        return [same(t) for t in self.tasks]
+
+    def dicts(self):  #
+        out = []
+        for t in self.tasks:
+            out.append(t.to_dict())
+        return out
+
+    def rows(self):  #
+        out = []
+        for t in self.tasks:
+            out.append({"name": t.name, "tags": t.tags})
+        return out
+
+    def finish_active(self) -> None:  # &mut self
+        for t in self.active():
+            t.finish()
+
+    def finish_everything(self) -> None:  # &mut self
+        for t in self.everything():
+            t.finish()
+
+    def finish_named(self, name: str) -> None:  # &mut self
+        self.by_name()[name].done = True
+
+    def finish_summed(self) -> None:  # &mut self
+        self.summed()[0].finish()
+
+    def finish_grouped(self) -> None:  # &mut self
+        for group in self.grouped().values():
+            group[0].finish()
+
+    def finish_visited(self) -> None:  # &mut self
+        self.visited()[0].finish()
+
+    def finish_by_lambda(self) -> None:  # &mut self
+        self.by_lambda()[0].finish()
+
+    def finish_by_method(self) -> None:  # &mut self
+        self.by_method()[0].finish()
+
+    def finish_picked(self) -> None:  # &mut self
+        self.picked().finish()
+
+    def finish_matched(self) -> None:  # &mut self
+        self.matched().finish()
+
+    def finish_nested(self) -> None:  # &mut self
+        self.nested()[0][0].finish()
+
+    def finish_viewed(self) -> None:  # &mut self
+        self.view().rows.append(Task("a"))
+
+    def finish_flat(self) -> None:  # &mut self
+        self.flat()[0].finish()
+
+    def finish_mapped(self) -> None:  # &mut self
+        self.mapped()[0].finish()
+
+    def finish_wrapped(self) -> None:  # &mut self
+        self.wrapped()[0].finish()
+
+    def tag_a_row(self) -> None:  # &mut self
+        self.rows()[0]["tags"].append("a")
+
+    def add_to_active(self):  #
+        found = self.active()
+        found.append(Task("a"))
+        found.sort(key=lambda t: t.name)
+        return found
+
+    def add_to_grouped(self):  #
+        found = self.grouped()
+        found[True] = []
+        found[False].append(Task("a"))
+        return found
+
+    def another_view(self):  #
+        found = self.view()
+        found.rows = []
+        return found
+
+    def count_dicts(self):  #
+        found = self.dicts()
+        for i, row in enumerate(found):
+            row["n"] = i
+        found[0]["n"] = 2
+        return found
+
+    def count_rows(self):  #
+        found = self.rows()
+        for row in found:
+            row["n"] = 1
+        return found
+
+    def count_shared(self):  #
+        found = self.tasks[0].shared()
+        found["n"] = 2
+        return found
+
+
+def finish_all(board: Board) -> None:  # mut board
+    for t in board.active():
+        t.finish()
+
+
+def chosen(tasks: list[Task], names: list[str]):  #
+    out = []
+    for t in tasks:
+        if t.name in names:
+            out.append(t)
+    return out
+
+
+def finish_chosen(tasks: list[Task], names: list[str]) -> None:  # mut tasks
+    chosen(tasks, names)[0].finish()
+
+
+def applied(use: Callable[[list[Task]], list[Task]], tasks: list[Task]):  #
+    return use(tasks)
+
+
+def finish_applied(tasks: list[Task]) -> None:  # mut tasks
+    applied(same, tasks)[0].finish()
+
+
+class Base:
+    def __init__(self, rows: list[Task]) -> None:
+        self.rows = rows
+
+    def pick(self):  # NotImplementedError
+        raise NotImplementedError
+
+    def report(self):  # NotImplementedError
+        raise NotImplementedError
+
+    def close(self) -> None:  # &mut self, NotImplementedError
+        self.pick().done = True
+
+    def count(self):  # NotImplementedError
+        found = self.report()
+        found["n"] = 2
+        return found
+
+
+class First(Base):
+    def pick(self):  #
+        return self.rows[0]
+
+    def report(self):  #
+        return {"n": len(self.rows)}
+
+
+class Lookup:
+    def lookup(self, instance):  # NotImplementedError
+        raise NotImplementedError
+
+    def store(self, instance, value) -> None:  # mut instance, NotImplementedError
+        self.lookup(instance)["value"] = value
+
+
+class Headers(Lookup):
+    def lookup(self, obj):  #
+        return obj.headers
+
+
+def close(base: Base) -> None:  # mut base, NotImplementedError
+    base.pick().done = True
+
+
+print(Board(), First([]), Headers())
+"#;
+
+#[test]
+fn a_change_of_what_is_held_in_what_a_function_gives_back_changes_the_argument() {
+    let (found, expected) = effects(HELD_AND_GIVEN_BACK);
+    assert_eq!(expected.len(), 59);
+    assert_eq!(found, expected);
+    let (found, expected) = effects(NAMED_LIST);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(found, expected);
+}
+
+/// Review of PR #381: the shape of docutils, where a local is named `list`.
+const NAMED_LIST: &str = r#"class Node:
+    def __init__(self) -> None:
+        self.parent = None
+        self.nodes = []
+
+    def walk(self, use) -> None:  #
+        for node in self.nodes:
+            node.walk(use)
+            use(node)
+
+    def everything(self):  #
+        list = []
+        self.walk(lambda node: list.append(node))
+        return list
+
+    def clear(self) -> None:  # &mut self, KeyError, ValueError
+        for node in self.everything():
+            node.parent.nodes.remove(node)
+
+
+print(Node())
+"#;
