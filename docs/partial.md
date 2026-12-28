@@ -95,7 +95,7 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 - `rustport-partial.toml`(고른 함수와 같이 옮겨지는 함수 목록), `rustport-partial.json`(계획, `schema_version` 3: 고른 함수, 묶음, 함수마다 확장 모듈 이름, core 경로, 메서드의 클래스(`owner`)와 종류(`kind`: `function`, `method`, `static`, `class`, `property`), 매개변수마다 종류(`positional`, `keyword_only`, `receiver`, `cls`)와 경계 타입, 그리고 레코드 목록(`records`: id, Python 타입 이름, core 경로, `dataclass`·`named_tuple`, 필드마다 Python 이름, Rust 이름, 경계 타입))
 - `--skeleton-only`면 마지막에 core와 bind를 격리 안에서 `cargo check`합니다. 모델이 채울 때는 답을 넣은 뒤에 같은 확인을 합니다.
 
-**다른 모듈의 상수.** core에 남는 코드가 다른 모듈의 상수를 읽으면(`from consts import RATES as R`과 `R.get(k, 0)`) 그 상수의 모듈도 core에 들어옵니다(PR #179 리뷰). 전에는 묶음의 함수나 레코드 클래스가 있는 모듈만 남겨서, 상수만 있는 `consts.py`가 import와 함께 빠졌습니다. 5B에서 모델은 `R.get(k, 0)`만 보고 `R`이 무엇인지는 보지 못했고, 그 상수를 쓰라는 요청도 받지 못했습니다.
+**다른 모듈의 상수.** core에 남는 코드가 다른 모듈의 상수를 읽으면(`from consts import RATES as R`과 `R.get(k, 0)`) 그 상수의 모듈도 core에 들어옵니다(PR #179 리뷰). 전에는 묶음의 함수나 레코드 클래스가 있는 모듈만 남겨서, 상수만 있는 `consts.py`가 import와 함께 빠졌습니다. 5B에서 모델은 `R.get(k, 0)`만 보고 `R`이 무엇인지는 보지 못했고, 그 상수를 쓰라는 요청도 받지 못했습니다. TypeScript의 부분 변환도 같은 규칙으로 자릅니다(PR #180 리뷰. `import { daysInYear } from "./consts.ts"`와 `days / daysInYear`). TypeScript에서 다른 점은 [docs/partial-ts.md](partial-ts.md)의 "모델이 core를 채움(5B)"에 적습니다.
 
 - 읽는지는 이름으로 봅니다. core에 남는 코드(묶음의 함수, 레코드 클래스와 예외 클래스, 타입 별칭)의 원본에서 세 가지를 낱말로 찾습니다. 자기 모듈 상수의 이름, import가 붙인 이름(`R`), 그리고 통째로 가져온 모듈(`import consts`)의 이름이 글에 있을 때 그 글에 나온 그 모듈 상수의 이름(`consts.STEP`)입니다.
 - 찾은 상수의 원본도 같은 방법으로 읽습니다. 상수가 읽는 상수(`TABLE = [BASE * i for i in range(4)]`의 `BASE`)의 모듈도 들어옵니다.
@@ -104,7 +104,7 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 - 상수 때문에 들어온 모듈이 하는 import와 그 모듈에서 가져오는 import에서는 읽는 상수만 남깁니다. `from consts import RATES as R, UNUSED`에서 `UNUSED`를 읽는 코드가 core에 없으면 `use` 줄은 `use crate::consts::{rates as r};`입니다. 다른 모듈이 `use`로 가져오는 값은 읽는 값으로 쳐서 묻기 때문에, 빼지 않으면 읽지 않는 상수까지 묻게 됩니다.
 - 다른 모듈의 상수를 넘겨주기만 하는 모듈을 거쳐 읽으면(`from pkg import DEEP`, `pkg/__init__.py`에는 `from .inner import DEEP`) 정의한 모듈(`pkg/inner.py`)이 들어오고, 읽는 쪽의 `use` 줄도 그 모듈을 가리킵니다. 넘겨주는 단계는 16번까지 따라갑니다.
 - 레코드 클래스는 고른 함수가 쓰지 않아도 모두 core에 남으므로, 레코드 클래스의 원본에 나온 다른 모듈의 상수도 같은 방법으로 들어옵니다.
-- 남는 코드가 읽는 상수가 모두 원래 남는 모듈의 것이고 넘겨받은 상수도 없으면 전과 똑같이 자릅니다. 시험이 같은 입력에서 두 결과가 같은지 봅니다. TypeScript와 C의 부분 변환은 이 규칙을 쓰지 않습니다.
+- 남는 코드가 읽는 상수가 모두 원래 남는 모듈의 것이고 넘겨받은 상수도 없으면 전과 똑같이 자릅니다. 시험이 같은 입력에서 두 결과가 같은지 봅니다. C의 부분 변환은 이 규칙을 쓰지 않습니다.
 - 글자로 찾으므로 주석이나 문자열에만 나온 이름도 읽는 것으로 칩니다. 실행 중에 이름을 조립해 읽는 상수(`getattr(consts, name)`)는 찾지 못합니다.
 - 함수 안에서 import한 상수는 core에 들어오고 5B에서 묻지만, 읽는 모듈에 규칙이 쓰는 `use` 줄은 없습니다. `use` 줄은 모듈 수준 import에서만 나옵니다. 이 모양을 채우기까지 돌린 시험은 없습니다.
 - 시험: `src/partial/core_crate.rs`(자르는 규칙), `tests/partial_py.rs`(위 모양을 모두 가진 프로젝트를 `--skeleton-only`로 변환해 `use` 줄을 보고, core와 bind가 빌드되는지 확인), `tests/partial_fill.rs`(요청과 수락).

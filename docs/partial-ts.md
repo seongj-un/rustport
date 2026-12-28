@@ -189,6 +189,12 @@ target/debug/rustport convert samples/ts/namematch \
 - `js` 런타임의 이름은 전체 변환의 프롬프트가 쓰는 것 가운데 부분 변환 core가 쓸 수 있는 것만 주의점에 적습니다(출력, 파일, 프로세스는 뺌). 런타임 개요는 전체 변환이 같은 core에 보여 주는 `js` 개요 그대로입니다.
 - 경계 줄은 고른 함수마다 TypeScript 함수가 core의 어느 함수를 부르는지, 인자를 어떤 Rust 타입으로 어떻게 넘기는지(값, 참조, `.as_deref()`, `.as_ref()`), 무엇이 돌아오는지, `Err`가 TypeScript에서 throw되는지를 계획에서 읽어 적습니다.
 - core에 남는 클래스는 core에 남는 파일의 예외 클래스뿐입니다(TypeScript 부분 변환은 다른 클래스를 옮기지 않음). 그 생성자와 메서드를 물을 때 요청은 멤버 대신 클래스 전체를 보여 줍니다([docs/partial.md](partial.md)의 "프롬프트에 들어가는 것").
+- 다른 파일의 상수: core에 남는 코드가 다른 파일의 상수를 읽으면(`import { daysInYear } from "./consts.ts"`와 `days / daysInYear`) 그 파일도 상수, 타입, 예외 클래스만 가지고 core에 들어옵니다(PR #180 리뷰). 자르는 규칙은 [docs/partial.md](partial.md)의 "다른 모듈의 상수" 그대로이고, `--skeleton-only`로 쓰는 뼈대도 같습니다. 전에는 그 파일이 import와 함께 빠져서, 요청의 원본, core 개요, 묻지 않는 값의 문장 어디에도 그 값이 없었습니다.
+  - 수, 문자열, 불리언 리터럴인 상수는 규칙이 값을 써서 core 개요에 보입니다(`pub const DAYS_IN_YEAR: f64 = 365.2425;`). 읽는 모듈에는 `use crate::consts::{DAYS_IN_YEAR};` 줄이 있습니다.
+  - 규칙이 값을 쓰지 못하는 상수(배열, 객체, `Map`)는 그 파일의 요청에서 원본과 함께 묻습니다. 요청은 import된 파일부터 나가므로 읽는 함수의 요청보다 앞섭니다(두 파일이 서로를 import하면 이 순서는 보장되지 않습니다). 다른 이름으로 가져오면(`import { monthDays as md }`) `use` 줄은 `use crate::consts::{month_days as md};`입니다.
+  - 그 파일의 값 가운데 core의 코드가 읽지 않는 것은 묻지 않고, 묻지 않는 값으로 적습니다. 함수를 담은 상수(`export const fmt = makeFormatter()`)는 뼈대가 값이 아니라 함수 자리로 쓰므로, 읽지 않아도 묻습니다(원래 남는 파일에서도 같습니다).
+  - 다른 파일의 이름을 다시 내보내는 문장(`export { x } from "./inner.ts"`)은 변환 범위 밖이라 프런트엔드가 import로 적지 않습니다. 그 문장을 거쳐 가져온 상수는 이 규칙이 따라가지 못합니다. 읽는 모듈에 `use` 줄이 없고, 정의한 파일이 다른 이유로 core에 남지 않으면 그 값은 전과 같이 요청에 없을 수 있습니다. 이 모양을 돌린 시험은 없습니다.
+  - 제자리에서 계산해야 하는 상수(첫 값이 출력, 파일, 예외, 바뀌는 변수에 달린 것)를 다른 이름으로 가져와 그 이름으로만 읽으면 묻지 않는 값이 됩니다. 묻는지는 원본에 나온 상수의 이름이나 `use` 줄의 이름으로 보는데, 이 상수는 값을 계산하는 자리의 이름(`init_value_of_…`)이 `use` 줄의 이름과 다르기 때문입니다. 그 값은 `todo!()`로 남아 읽을 때 패닉이 나고 비교에서 걸립니다.
 - core를 빌드하기 전 검사는 `compare --partial`이 TypeScript core에 하는 검사와 같은 함수입니다(`partial::ts::compare`의 bind 템플릿).
 - 속도 기준은 Python과 같은 `faster`입니다.
 
@@ -200,6 +206,10 @@ target/debug/rustport convert samples/ts/namematch \
   - 모듈마다 요청이 하나씩 나갑니다. 두 번째 요청은 `minihttp.ts`에서 `HttpError` 클래스 전체와 `text`만 보여 주고, `text`가 쓰지 않아도 뼈대가 남긴 그 생성자를 `text`와 함께 묻습니다. 라우터(`Router`)와 다른 파일의 함수는 그 요청에 없습니다.
   - `text`가 돌려주는 객체에는 Rust 예약어와 이름이 같은 필드가 있습니다(`type`, core에서는 `r#type`).
   - 답 두 개로 14/14 수락하고, 답 두 개가 든 녹화를 같은 방식으로 재생합니다.
+- 다른 파일의 상수: 시험이 만들어 기록한 작은 프로젝트에서 `ages.ts`의 `age`가 `consts.ts`의 수(`daysInYear = 365.2425`)와 표(`monthDays`, `md`라는 이름으로 가져옴)를 읽습니다. `age`만 고르고 답은 주지 않아서 첫 요청에서 멈춥니다.
+  - 첫 요청은 `consts.ts`의 `monthDays`를 원본과 함께 묻습니다. core 개요에는 `pub const DAYS_IN_YEAR: f64 = 365.2425;`와 `use crate::consts::{DAYS_IN_YEAR, month_days as md};`가 있습니다.
+  - core의 코드가 읽지 않는 `holidays`(TypeScript에 남는 함수만 읽음)는 묻지 않는 값으로 적히고, 원본도 요청에 없습니다.
+  - 같은 선택의 뼈대(`--skeleton-only`)가 `cargo check`를 통과하는지 봅니다. 채운 core의 수락까지는 보지 않습니다.
 - 되먹임: 틀린 `distance`(바꾸기 비용을 2로 셈)를 먼저 주면 다음 요청에 차이 난 호출의 인자, 원본의 결과(`expected`), 연결된 함수의 결과(`got`)가 들어가고 시간 값은 없습니다. 고친 답으로 수락합니다.
 - `sample.toml`이 없는 프로젝트와 다른 언어의 녹화는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
 
