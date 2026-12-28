@@ -7386,8 +7386,9 @@ int main(void)
 /// itself (an index stepped in the body, a pointer stepped beside a count
 /// going down) and, in a bounded loop, for the items after a `continue`
 /// under a flag the loop sets. `count_words` steps its pointer in two
-/// places, which is no single `++` a turn whatever the `continue` does,
-/// and a `return` still ends a loop early.
+/// places, once on each way through a turn, and the pointer of
+/// `sum_down_for` is stepped where no `continue` skips it. A `return` still
+/// ends a loop early.
 #[test]
 fn a_c_continue_takes_no_evidence_it_cannot_shorten() {
     let dir = tempfile::tempdir().unwrap();
@@ -7408,10 +7409,8 @@ fn a_c_continue_takes_no_evidence_it_cannot_shorten() {
             ("sum_while_skip", "매개변수 n을"),
             ("sum_body_step", "매개변수 n을"),
             ("sum_down_skip", "매개변수 n을"),
-            ("sum_down_for", "매개변수 n을"),
             ("flag_skip", "매개변수 maxlen을"),
             ("flag_skip_later", "매개변수 maxlen을"),
-            ("count_words", "char 포인터"),
             ("find_kept", "char 포인터"),
         ],
         &[
@@ -7422,6 +7421,8 @@ fn a_c_continue_takes_no_evidence_it_cannot_shorten() {
             "count_kept_read",
             "count_kept_do",
             "len_with_rests",
+            "sum_down_for",
+            "count_words",
         ],
     );
     assert!(
@@ -10585,6 +10586,693 @@ fn a_c_flag_of_the_programs_own_bool_set_in_a_type_ends_the_reading() {
     );
 }
 
+const CUT_H: &str = r#"#ifndef CUT_H
+#define CUT_H
+#include <stddef.h>
+long cut_packed(const int *p, int n);
+long cut_packed_held(const int *p, int n);
+long cut_bits(const int *p, int n);
+long kept_long(const int *p, int n);
+long kept_enum_index(const int *p, int n);
+size_t from_signed(const char *s, int from);
+size_t from_less(const char *s, size_t off);
+size_t from_sum(const char *s, size_t base, int from);
+size_t from_minus(const char *s, unsigned off);
+size_t from_step(const char *s, int from);
+size_t from_handed(const char *s, int from);
+size_t past_unsigned(const char *s, unsigned skip, size_t more);
+size_t past_masked(const char *s, int from);
+size_t past_measured(const char *s);
+size_t past_distance(const char *s);
+#endif
+"#;
+
+/// Lengths cut short by a type narrower than `int`, and pointers moved by a
+/// negative number made large.
+const CUT_C: &str = r#"#include "cut.h"
+#include <string.h>
+
+typedef enum __attribute__((packed)) { off, on } tiny;
+enum plain { first, second };
+
+long cut_packed(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < (tiny)n; i++)
+        s += p[i];
+    return s;
+}
+
+long cut_packed_held(const int *p, int n)
+{
+    long s = 0;
+    tiny m = (tiny)n;
+    for (int i = 0; i < m; i++)
+        s += p[i];
+    return s;
+}
+
+long cut_bits(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < (unsigned _BitInt(4))n; i++)
+        s += p[i];
+    return s;
+}
+
+long kept_long(const int *p, int n)
+{
+    long s = 0;
+    for (long i = 0; i < (long)n; i++)
+        s += p[i];
+    return s;
+}
+
+long kept_enum_index(const int *p, int n)
+{
+    long s = 0;
+    for (enum plain i = first; (int)i < n; i++)
+        s += p[i];
+    return s;
+}
+
+static size_t to_end(const char *q)
+{
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t from_signed(const char *s, int from)
+{
+    const char *q = s + (size_t)from;
+    while (*q)
+        q++;
+    return (size_t)(q - s);
+}
+
+size_t from_less(const char *s, size_t off)
+{
+    const char *q = s + (off - 1);
+    while (*q)
+        q++;
+    return (size_t)(q - s);
+}
+
+size_t from_sum(const char *s, size_t base, int from)
+{
+    const char *q = s + (base + from);
+    while (*q)
+        q++;
+    return (size_t)(q - s);
+}
+
+size_t from_minus(const char *s, unsigned off)
+{
+    const char *q = s + -off;
+    while (*q)
+        q++;
+    return (size_t)(q - s);
+}
+
+size_t from_step(const char *s, int from)
+{
+    size_t k = 0;
+    s += (size_t)from;
+    while (*s++)
+        k++;
+    return k;
+}
+
+size_t from_handed(const char *s, int from)
+{
+    return strlen(s + (size_t)from);
+}
+
+size_t past_unsigned(const char *s, unsigned skip, size_t more)
+{
+    const char *q = s + (skip + 2 * more);
+    while (*q)
+        q++;
+    return (size_t)(q - s) + to_end("ab");
+}
+
+size_t past_masked(const char *s, int from)
+{
+    return strlen(s + (size_t)(from & 3));
+}
+
+size_t past_measured(const char *s)
+{
+    const char *q = s + strlen(s) / 2;
+    while (*q)
+        q++;
+    return (size_t)(q - s);
+}
+
+size_t past_distance(const char *s)
+{
+    const char *at = strchr(s, ',');
+    const char *q = s + (size_t)((at ? at : s) - s);
+    while (*q)
+        q++;
+    return (size_t)(q - s);
+}
+"#;
+
+const CUT_MAIN: &str = r#"#include <stdio.h>
+#include "cut.h"
+
+int main(void)
+{
+    const int v[3] = {1, 2, 3};
+    const char text[] = "ab,cd";
+    printf("%ld %ld %ld %ld %ld\n", cut_packed(v, 3), cut_packed_held(v, 3), cut_bits(v, 3), kept_long(v, 3), kept_enum_index(v, 3));
+    printf("%zu %zu %zu %zu %zu %zu\n", from_signed(text + 1, -1), from_less(text + 1, 0), from_sum(text + 1, 0, -1), from_minus(text, 0), from_step(text + 1, -1), from_handed(text + 1, -1));
+    printf("%zu %zu %zu %zu\n", past_unsigned(text, 1, 0), past_masked(text, 5), past_measured(text), past_distance(text));
+    return 0;
+}
+"#;
+
+/// Issue #121: `(tiny)n` for an enum of one byte counts to 255 at most, and
+/// `s + (size_t)from` for a negative `from` starts before the string, where
+/// the bind hands the core nothing. Before the fix the first nine were
+/// candidates: an unknown type was taken for one as wide as an `int`, and
+/// an offset for what its type says. What stays: an offset made of unsigned
+/// values, of a masked one, and of the distance between two pointers.
+#[test]
+fn a_c_number_cut_short_or_made_large_is_no_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "cut",
+        &[("cut.h", CUT_H), ("cut.c", CUT_C), ("main.c", CUT_MAIN)],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "cut.c",
+        &[
+            ("cut_packed", "매개변수 n을"),
+            ("cut_packed_held", "매개변수 n을"),
+            ("cut_bits", "매개변수 n을"),
+            ("from_signed", "char 포인터"),
+            ("from_less", "char 포인터"),
+            ("from_sum", "char 포인터"),
+            ("from_minus", "char 포인터"),
+            ("from_step", "char 포인터"),
+            ("from_handed", "char 포인터"),
+        ],
+        &[
+            "kept_long",
+            "kept_enum_index",
+            "past_unsigned",
+            "past_masked",
+            "past_measured",
+            "past_distance",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+const DOWNS_H: &str = r#"#ifndef DOWNS_H
+#define DOWNS_H
+#include <stddef.h>
+long down_tested(const int *p, int n);
+long down_while(const int *p, size_t n);
+long down_self(const int *p, int n);
+long down_from_last(const int *p, int n);
+long down_below(const int *p, int n);
+long down_below_self(const int *p, int n);
+long down_twice(const int *p, int n);
+long down_both(const int *p, int n);
+long down_both_skip(const int *p, int n);
+long down_beside(const int *p, int n);
+long down_written(const int *p, int n);
+long down_do(const int *p, int n);
+long up_plus(const int *p, int n);
+long up_written(const int *p, int n);
+size_t walk_plus(const char *s);
+size_t walk_else(const char *s);
+size_t walk_index(const char *s);
+long down_half(const int *p, int n);
+long down_short(const int *p, int n);
+long down_past(const int *p, int n);
+long down_two(const int *p, int n);
+long down_grown(const int *p, int n);
+long down_again(const int *p, int n);
+long down_flag(const int *p, int n);
+long down_left(const int *p, int n);
+long down_skipped(const int *p, int n);
+long down_maybe(const int *p, int n, int more);
+long down_early(const int *p, int n);
+size_t walk_escape(const char *s);
+size_t walk_inner(const char *s);
+size_t walk_back(const char *s);
+size_t walk_two(const char *s);
+#endif
+"#;
+
+/// Loops that go through all the n items another way than `for (i = 0; i <
+/// n; i++)`, and loops to a NUL that go one on by more than one way. Then
+/// the same with fewer items, or with a step past the NUL.
+const DOWNS_C: &str = r#"#include "downs.h"
+
+long down_tested(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n; i-- > 0;)
+        s = s * 3 + p[i];
+    return s;
+}
+
+long down_while(const int *p, size_t n)
+{
+    long s = 0;
+    size_t i = n;
+    while (i-- > 0)
+        s = s * 3 + p[i];
+    return s;
+}
+
+long down_self(const int *p, int n)
+{
+    long s = 0;
+    while (n-- > 0)
+        s = s * 3 + p[n];
+    return s;
+}
+
+long down_from_last(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i >= 0; i--)
+        s = s * 3 + p[i];
+    return s;
+}
+
+long down_below(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n; i > 0; --i)
+        s = s * 3 + p[i - 1];
+    return s;
+}
+
+long down_below_self(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        s = s * 3 + p[n - 1];
+        n--;
+    }
+    return s;
+}
+
+long down_twice(const int *p, int n)
+{
+    long s = 0;
+    int i;
+    for (i = n; i-- > 0;)
+        s += p[i];
+    for (i = n - 1; 0 <= i; i--)
+        s = s * 3 + p[i];
+    return s;
+}
+
+long down_both(const int *p, int n)
+{
+    long s = 0;
+    for (; n > 0; n--, p++)
+        s += *p;
+    return s;
+}
+
+long down_both_skip(const int *p, int n)
+{
+    long s = 0;
+    for (; n > 0; n--, p++) {
+        if (*p < 0)
+            continue;
+        s += *p;
+    }
+    return s;
+}
+
+long down_beside(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        s += *p++;
+        n--;
+    }
+    return s;
+}
+
+long down_written(const int *p, int n)
+{
+    long s = 0;
+    while (n != 0) {
+        s += *p;
+        p = p + 1;
+        n = n - 1;
+    }
+    return s;
+}
+
+long down_do(const int *p, int n)
+{
+    long s = 0;
+    if (n <= 0)
+        return 0;
+    do {
+        s += *p++;
+        n -= 1;
+    } while (n > 0);
+    return s;
+}
+
+long up_plus(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < n; i += 1)
+        s += p[i];
+    return s;
+}
+
+long up_written(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < n; i = i + 1)
+        s += p[i];
+    return s;
+}
+
+size_t walk_plus(const char *s)
+{
+    size_t k = 0;
+    while (*s) {
+        k++;
+        s += 1;
+    }
+    return k;
+}
+
+size_t walk_else(const char *s)
+{
+    size_t k = 0;
+    while (*s != '\0') {
+        if (*s == ' ')
+            s++;
+        else {
+            k++;
+            s++;
+        }
+    }
+    return k;
+}
+
+size_t walk_index(const char *s)
+{
+    size_t k = 0;
+    int i = 0;
+    while (s[i]) {
+        if (s[i] == ' ') {
+            i++;
+            continue;
+        }
+        k++;
+        i = i + 1;
+    }
+    return k;
+}
+
+long down_half(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n / 2; i-- > 0;)
+        s += p[i];
+    return s;
+}
+
+long down_short(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i-- > 0;)
+        s += p[i];
+    return s;
+}
+
+long down_past(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n; i >= 0; i--)
+        if (i)
+            s += p[i - 1];
+    return s;
+}
+
+long down_two(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        s += *p++;
+        n -= 2;
+    }
+    return s;
+}
+
+long down_grown(const int *p, int n)
+{
+    long s = 0;
+    int m = n;
+    m -= 2;
+    for (int i = m; i-- > 0;)
+        s += p[i];
+    return s;
+}
+
+long down_again(const int *p, int n)
+{
+    long s = 0;
+    int i = n;
+    if (n > 3)
+        i = 3;
+    while (i-- > 0)
+        s += p[i];
+    return s;
+}
+
+long down_flag(const int *p, int n)
+{
+    long s = 0;
+    int done = 0;
+    for (int i = n; i-- > 0;)
+        if (!done) {
+            s += p[i];
+            done = s > 9;
+        }
+    return s;
+}
+
+long down_left(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        if (p[i] == 0)
+            break;
+        s += p[i];
+    }
+    return s;
+}
+
+long down_skipped(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        n--;
+        if (n & 1)
+            continue;
+        s += *p++;
+    }
+    return s;
+}
+
+long down_maybe(const int *p, int n, int more)
+{
+    long s = 0;
+    int i = 0;
+    for (more && (i = n); i-- > 0;)
+        s += p[i];
+    return s;
+}
+
+long down_early(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        n--;
+        if (n)
+            s += p[n - 1];
+    }
+    return s;
+}
+
+size_t walk_escape(const char *s)
+{
+    size_t k = 0;
+    while (*s) {
+        if (*s == '\\' && s[1])
+            s++;
+        s++;
+        k++;
+    }
+    return k;
+}
+
+size_t walk_inner(const char *s)
+{
+    size_t k = 0;
+    while (*s) {
+        while (*s == ' ' && s[1])
+            s++;
+        s++;
+        k++;
+    }
+    return k;
+}
+
+size_t walk_back(const char *s)
+{
+    size_t k = 0;
+    while (*s) {
+        if (k == 2)
+            s--;
+        else
+            s++;
+        k++;
+    }
+    return k;
+}
+
+size_t walk_two(const char *s)
+{
+    size_t k = 0;
+    while (*s) {
+        if (*s == 'a') {
+            s++;
+            if (*s == 'b') {
+                s++;
+                continue;
+            }
+        } else
+            s++;
+        k++;
+    }
+    return k;
+}
+"#;
+
+const DOWNS_MAIN: &str = r#"#include <stdio.h>
+#include "downs.h"
+
+int main(void)
+{
+    const int v[4] = {4, -1, 7, 2};
+    const char text[] = "ab c";
+    printf("%ld %ld %ld %ld %ld %ld\n", down_tested(v, 4), down_while(v, 4), down_self(v, 4), down_from_last(v, 4), down_below(v, 4), down_below_self(v, 4));
+    printf("%ld %ld %ld %ld %ld %ld\n", down_twice(v, 4), down_both(v, 4), down_both_skip(v, 4), down_beside(v, 4), down_written(v, 4), down_do(v, 4));
+    printf("%ld %ld %zu %zu %zu\n", up_plus(v, 4), up_written(v, 4), walk_plus(text), walk_else(text), walk_index(text));
+    printf("%ld %ld %ld %ld %ld %ld\n", down_half(v, 4), down_short(v, 4), down_past(v, 4), down_two(v, 4), down_grown(v, 4), down_again(v, 4));
+    printf("%ld %ld %ld %ld %ld\n", down_flag(v, 4), down_left(v, 4), down_skipped(v, 4), down_maybe(v, 4, 1), down_early(v, 4));
+    printf("%zu %zu %zu\n", walk_escape(text), walk_inner(text), walk_two(text));
+    return walk_back("") != 0;
+}
+"#;
+
+/// Issue #113: a loop that goes down to zero reaches the n-th item as one
+/// that goes up to n does, `i += 1` and `i = i + 1` are `i++`, and a loop to
+/// a NUL may go one on in two branches. Before the fix the first seventeen
+/// were left out (`boundary`). What reaches fewer items, or may step past
+/// the NUL, still is: a start that is not n or n - 1, a count changed
+/// elsewhere or by two, a flag the loop sets, a way out of the loop, a
+/// `continue` before the pointer's step, a start that may not run, `p[n -
+/// 1]` after `n--`, and two steps on one way through a turn.
+#[test]
+fn a_c_loop_down_from_n_and_a_walk_by_two_ways_are_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "downs",
+        &[
+            ("downs.h", DOWNS_H),
+            ("downs.c", DOWNS_C),
+            ("main.c", DOWNS_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "downs.c",
+        &[
+            ("down_half", "매개변수 n을"),
+            ("down_short", "매개변수 n을"),
+            ("down_past", "매개변수 n을"),
+            ("down_two", "매개변수 n을"),
+            ("down_grown", "매개변수 n을"),
+            ("down_again", "매개변수 n을"),
+            ("down_flag", "매개변수 n을"),
+            ("down_left", "매개변수 n을"),
+            ("down_skipped", "매개변수 n을"),
+            ("down_maybe", "매개변수 n을"),
+            ("down_early", "매개변수 n을"),
+            ("walk_escape", "char 포인터"),
+            ("walk_inner", "char 포인터"),
+            ("walk_back", "char 포인터"),
+            ("walk_two", "char 포인터"),
+        ],
+        &[
+            "down_tested",
+            "down_while",
+            "down_self",
+            "down_from_last",
+            "down_below",
+            "down_below_self",
+            "down_twice",
+            "down_both",
+            "down_both_skip",
+            "down_beside",
+            "down_written",
+            "down_do",
+            "up_plus",
+            "up_written",
+            "walk_plus",
+            "walk_else",
+            "walk_index",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("downs.c:down_early", "매개변수 n을"),
+        ("downs.c:walk_two", "char 포인터"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 const HEADED_H: &str = r#"#ifndef SUMS_H
 #define SUMS_H
 static inline long sum_from(const int *p, int n, bool more)
@@ -11283,5 +11971,36 @@ fn c_places_of_2000_pointers_read_in_time() {
         assert_eq!(walk.name, "walk");
         assert!(walk.params[0].length, "{:?}", walk.params);
         assert!(!walk.params[2].length, "{:?}", walk.params);
+    });
+}
+
+/// One function of n loops, by turns one down from the count and one to a
+/// NUL, whose pointer goes one on by either way. The syntax tree of 2000 is
+/// about 37 MB, which one file may have.
+fn down_shapes(dir: &Path, n: usize) {
+    let mut text =
+        String::from("long walk(const int *p, int n, const char *s)\n{\n    long k = 0;\n");
+    for i in 0..n {
+        text.push_str(if i % 2 == 0 {
+            "    for (int i = n; i-- > 0;)\n        k += p[i];\n"
+        } else {
+            "    while (*s) {\n        if (*s == 'a') {\n            s++;\n            continue;\n        }\n        s++;\n    }\n"
+        });
+    }
+    text.push_str("    return k;\n}\n");
+    write(&dir.join("src/downs.c"), &text);
+}
+
+/// 2000 loops down from one count and to the NUL of one string are read in
+/// linear time, with the evidence of both.
+#[test]
+fn c_loops_down_of_2000_read_in_time() {
+    in_linear_time("downs", down_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert!(walk.params[0].length, "{:?}", walk.params);
+        assert!(walk.params[2].string, "{:?}", walk.params);
     });
 }
