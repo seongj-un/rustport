@@ -239,6 +239,36 @@ fn a_function_that_keeps_failing_goes_back_to_todo_and_the_call_limit_stops() {
     );
 }
 
+/// Issue #206: the report names a function and its file in the characters
+/// the screen would show, as its notes do.
+#[test]
+fn the_report_names_a_function_in_visible_characters() {
+    let fill = format!("```rust\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+    let run = convert_shout_with(
+        &[&fill],
+        rustport::fill::DEFAULT_LIMITS,
+        Setup {
+            edit: Some(|skeleton| {
+                let slot = skeleton
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.id == "main_ts::shout")
+                    .unwrap();
+                slot.ts_name = "sh\u{202e}out".into();
+                slot.ts_file = "ma\u{1b}[2Jin.ts".into();
+            }),
+            ..Setup::default()
+        },
+    );
+    assert!(run.complete, "{:#}", run.report);
+    let shout = function(&run.report, "main_ts::shout");
+    assert_eq!(shout["ts_name"], "sh\\u{202e}out");
+    assert_eq!(shout["ts_file"], "ma\\u{1b}[2Jin.ts");
+    let main = function(&run.report, "main_ts::main");
+    assert_eq!(main["ts_name"], "main");
+    assert_eq!(main["ts_file"], "main.ts");
+}
+
 fn function<'a>(report: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
     report["functions"]
         .as_array()
@@ -852,8 +882,8 @@ pub fn module_init() {
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,
-/// those in Python too), written out with `todo!()` bodies, passes the
-/// confined `cargo check`.
+/// stored callbacks, those in Python too), written out with `todo!()`
+/// bodies, passes the confined `cargo check`.
 #[test]
 fn every_fixture_skeleton_passes_cargo_check() {
     let _serial = serial();
@@ -1155,6 +1185,31 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(order.contains(expect), "{expect}\n{order}");
     }
+    // A function made by a call that prints, or that keeps something
+    // between its calls, is made once (issue #239).
+    let out = dir.path().join("made-functions/src");
+    let main = fs::read_to_string(out.join("main.rs")).unwrap();
+    assert!(
+        main.contains("    counter::shared();\n    main_ts::SAY_CELL.with(|_| ());\n    main_ts::module_init();\n    main_ts::FIB_CELL.with(|_| ());\n    main_ts::next();\n    main_ts::ticks();\n    main_ts::CHECK_CELL.with(|_| ());\n    main_ts::module_init_2();\n"),
+        "{main}"
+    );
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "pub static FIB_CELL: Rc<dyn Fn(f64) -> f64> = init_value_of_fib();",
+        "pub fn fib(n: f64) -> f64 {\n    FIB_CELL.with(|made| made.clone())(n)\n}",
+        "pub fn init_value_of_fib() -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn say(text: &str) {\n    SAY_CELL.with(|made| made.clone())(text)\n}",
+        // One that throws, with a name Rust reserves.
+        "pub fn check(r#type: &str, sizes: &[f64]) -> Result<String, Exception> {\n    CHECK_CELL.with(|made| made.clone())(r#type, sizes)\n}",
+        // Through an alias of its type it is a value.
+        "pub fn next() -> crate::counter::Step {\n    NEXT_CELL.with(|cell| cell.get_or_init(init_value_of_next).clone())\n}",
+        "pub fn ticks() -> Clock {\n    TICKS_CELL.with(",
+        // Nothing is kept here: the function as ever.
+        "pub fn add_two(n: f64) -> f64 {\n    todo!()\n}",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("ADD_TWO"), "{main}");
     // A type parameter no field uses has a field of its own, which the
     // constructors the rules write set.
     let code = fs::read_to_string(dir.path().join("unused-params/src/main_ts.rs")).unwrap();
@@ -1348,6 +1403,15 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub fn fill(sink: &mut dyn crate::sink::Sink, n: f64) -> Result<(), Exception> {",
     ] {
         assert!(logger.contains(expect), "{expect}\n{logger}");
+    }
+    // A function its methods take has one form in all of them (issue #158).
+    let events = fs::read_to_string(out.join("events.rs")).unwrap();
+    for expect in [
+        "    fn on(&mut self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) -> Result<(), Exception>;\n",
+        "    pub fn on(&mut self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) {",
+        "    pub fn on(&self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) -> Result<(), Exception> {",
+    ] {
+        assert!(events.contains(expect), "{expect}\n{events}");
     }
     let shapes = fs::read_to_string(out.join("shapes.rs")).unwrap();
     for expect in [
@@ -1621,6 +1685,50 @@ fn every_fixture_skeleton_passes_cargo_check() {
     );
     let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
     assert!(main.contains("first_of"), "{main}");
+    // Stored callbacks (issue #158): a parameter that outlives the call is
+    // an `Rc`, one that is only called stays borrowed, and a function type
+    // takes and returns what the functions of that type do.
+    let code = fs::read_to_string(dir.path().join("stored-callbacks/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub type Command = Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>;",
+        "pub fn register(name: &str, run: Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>) {",
+        "pub fn dispatch(store: &mut Store, line: &str) -> Result<String, Exception> {",
+        "    pub fn on(&mut self, name: &str, handler: Rc<dyn Fn(f64)>) {",
+        "pub fn compose(f: Rc<dyn Fn(f64) -> f64>, g: Rc<dyn Fn(f64) -> f64>) -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn thrice(f: Rc<dyn Fn(f64) -> f64>) -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn count(list: &[f64], keep: &dyn Fn(f64) -> bool) -> f64 {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("stored-callbacks-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub fn commands() -> IndexMap<String, Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>> {",
+        "pub fn register(name: &str, run: Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>) {",
+        "    pub handlers: IndexMap<String, Vec<Rc<dyn Fn(i64)>>>,\n    pub any: Option<Rc<dyn Fn(&str)>>,",
+        "    pub fn on(&mut self, name: &str, handler: Rc<dyn Fn(i64)>) {",
+        "    pub fn new(times: i64, work: Rc<dyn Fn(i64) -> bool>, on_fail: Option<Rc<dyn Fn(i64)>>) -> Self {",
+        "pub fn compose(f: Rc<dyn Fn(i64) -> i64>, g: Rc<dyn Fn(i64) -> i64>) -> Rc<dyn Fn(i64) -> i64> {",
+        "pub fn count(items: &[i64], keep: &dyn Fn(i64) -> bool) -> i64 {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    // Unions told apart by a boolean or a number, and type parameters that
+    // are keys (issue #162).
+    let code = fs::read_to_string(dir.path().join("literal-tags/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub enum Result2<T> {\n    True {\n        value: T,\n    },\n    False {\n        reason: String,\n    },\n}",
+        "    pub fn ok(&self) -> bool {\n",
+        "pub enum Reply {\n    V200 {\n        body: String,\n    },\n    V301 {\n        to: String,\n    },\n    V302 {\n        to: String,\n    },\n    V404,\n}",
+        "                object.serialize_entry(\"status\", &404.0)?;\n",
+        "pub struct Registry<K: Eq + std::hash::Hash> {\n    pub counts: IndexMap<K, f64>,\n    pub seen: IndexSet<K>,\n}",
+        "impl<K: Clone + Eq + std::hash::Hash + std::fmt::Debug> Registry<K> {\n",
+        "pub struct Shelf<K: Eq + std::hash::Hash, V> {\n",
+        "pub fn parse(text: &str) -> Result2<f64> {\n",
+        "pub fn describe(reply: &Reply) -> String {\n",
+        "pub fn put(shelf: &mut Shelf<String, f64>, key: &str, value: f64) -> f64 {\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Types that hold themselves (issue #154): a `Box` on the fields of the
     // circle and none on the holder outside it, an alias of itself as a
     // struct, and constructors that take what the fields hold.
@@ -1786,7 +1894,7 @@ fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
             let what = format!("convert {}", project.display());
             assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
             let root = fs::read_to_string(out.join("src/main.rs")).unwrap();
-            let raised = root.contains("\n#![recursion_limit = \"4000\"]\n");
+            let raised = root.contains("\n#![recursion_limit = \"4128\"]\n");
             assert_eq!(raised, n == 1000, "{what}:\n{root}");
             let text = fs::read_to_string(out.join(module)).unwrap();
             let last = format!("pub struct E{} {{\n    pub next: Box<E0>,\n}}", n - 1);
@@ -2814,6 +2922,70 @@ fn what_changes_no_constant_goes_on_to_the_model() {
                 stops.then_some(1),
                 "{text}: {report}"
             );
+        }
+    }
+}
+
+/// Issue #158: a kept function that uses what the program changes (the
+/// object of a class, a parameter) would hold a copy in Rust, so the
+/// conversion stops before any model call (an empty replay folder: a call
+/// would fail) and lists each under `callbacks_outside_v1`.
+#[test]
+fn callbacks_outside_v1_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    for (lang, file, source, calls) in [
+        (
+            "ts",
+            "main.ts",
+            "class Counter {\n  private n = 0;\n  private commands = new Map<string, () => number>();\n  constructor() {\n    this.commands.set(\"up\", () => this.up());\n  }\n  up(): number { this.n += 1; return this.n; }\n  run(name: string): number { return this.commands.get(name)?.() ?? -1; }\n}\nconsole.log(new Counter().run(\"up\"));\n",
+            ["main.ts:5: stored callback outside the v1 range (it uses `this`, which changes)"],
+        ),
+        (
+            "python",
+            "main.py",
+            "from typing import Callable\n\n\ndef adder(items: list[str]) -> Callable[[str], None]:\n    return lambda s: items.append(s)\n\n\nif __name__ == \"__main__\":\n    found: list[str] = []\n    adder(found)(\"a\")\n    print(found)\n",
+            [
+                "main.py:5: stored callback outside the v1 range (it uses the parameter items, which adder changes)",
+            ],
+        ),
+    ] {
+        let project = dir.path().join(lang);
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src").join(file), source).unwrap();
+        let out = dir.path().join(format!("{lang}-out"));
+        let run = rustport()
+            .arg("convert")
+            .arg(&project)
+            .arg("--out")
+            .arg(&out)
+            .arg("--replay")
+            .arg(&replay)
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        let stdout = stdout_text(&run);
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "{stdout}\n{}",
+            stderr_text(&run)
+        );
+        assert!(
+            stdout
+                .contains("담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다"),
+            "{stdout}"
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["llm"]["calls"], 0);
+        let listed = report["callbacks_outside_v1"].as_array().unwrap();
+        assert_eq!(listed.len(), calls.len(), "{lang}: {listed:?}");
+        for (line, want) in listed.iter().zip(calls) {
+            assert!(line.as_str().unwrap().starts_with(want), "{lang}: {line}");
         }
     }
 }
@@ -3952,6 +4124,203 @@ fn a_c_program_that_scans_its_input_converts_and_passes_its_cases() {
     assert!(!prompts[0].contains("pub fn fscanf("), "{}", prompts[0]);
     assert_eq!(report["compare"]["passed"], 2, "{report:#}");
     assert!(complete, "{report:#}");
+}
+
+/// Issue #316: a program with functions C runs by itself, around `main` and
+/// around an `exit` in it, prints what the C program prints. The cases hold
+/// what this machine's `cc` builds. Needs clang.
+#[test]
+fn a_c_program_with_constructors_converts_and_passes_its_cases() {
+    const SOURCE: &str = "#include <stdio.h>
+#include <stdlib.h>
+static int step;
+static void closing(void) __attribute__((destructor));
+static void closing(void) { printf(\"closing %d\\n\", ++step); }
+static void __attribute__((destructor(200))) closed(void) { printf(\"closed %d\\n\", ++step); }
+static void later(void) { printf(\"later %d\\n\", ++step); }
+static void bye(void) { atexit(later); printf(\"bye %d\\n\", ++step); }
+__attribute__((constructor)) static void opened(void) { printf(\"opened %d\\n\", ++step); }
+__attribute__((constructor(200))) static void opening(void)
+{
+    atexit(bye);
+    printf(\"opening %d\\n\", ++step);
+}
+int main(int argc, char **argv)
+{
+    (void)argv;
+    printf(\"main %d\\n\", ++step);
+    if (argc > 1)
+        exit(3);
+    return 0;
+}
+";
+    let step = |what: &str| {
+        format!(
+            "    let n = STEP_STATE.with_borrow_mut(|n| {{ *n += 1; *n }});\n    c::printf(b\"{what} %d\\n\", &[Arg::Int(i64::from(n))]);\n"
+        )
+    };
+    let answer = format!(
+        "```rust
+pub(crate) fn closing() {{
+{}}}
+
+pub(crate) fn closed() {{
+{}}}
+
+fn later() {{
+{}}}
+
+fn bye() {{
+    c::atexit(later);
+{}}}
+
+pub(crate) fn opened() {{
+{}}}
+
+pub(crate) fn opening() {{
+    c::atexit(bye);
+{}}}
+
+pub fn main(argc: i32, argv: &[Vec<u8>]) -> i32 {{
+{}    if argc > 1 {{
+        c::exit(3);
+    }}
+    0
+}}
+```",
+        step("closing"),
+        step("closed"),
+        step("later"),
+        step("bye"),
+        step("opened"),
+        step("opening"),
+        step("main"),
+    );
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("startup");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("src/main.c"), SOURCE).unwrap();
+    fs::write(
+        project.join("sample.toml"),
+        "name = \"startup\"\nlang = \"c\"\ndescription = \"startup\"\n\n[original]\nbuild = [\"cc\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"startup\"\n",
+    )
+    .unwrap();
+    let program = dir.path().join("program");
+    let built = common::Run::new("cc")
+        .args(["-O2", "-o"])
+        .arg(&program)
+        .arg(project.join("src/main.c"))
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", stderr_text(&built));
+    for (case, args, code) in [("returns", &[][..], 0), ("exits", &["now"][..], 3)] {
+        let run = common::Run::new(&program).args(args).output().unwrap();
+        assert_eq!(run.status.code(), Some(code), "{case}");
+        assert_eq!(
+            stdout_text(&run),
+            "opening 1\nopened 2\nmain 3\nbye 4\nlater 5\nclosing 6\nclosed 7\n"
+        );
+        let expected = project.join("cases").join(case).join("expected");
+        fs::create_dir_all(&expected).unwrap();
+        fs::write(expected.join("stdout"), &run.stdout).unwrap();
+        fs::write(expected.join("stderr"), &run.stderr).unwrap();
+        fs::write(expected.join("exit_code"), format!("{code}\n")).unwrap();
+        fs::write(
+            project.join("cases").join(case).join("case.toml"),
+            format!("args = {args:?}\n"),
+        )
+        .unwrap();
+    }
+    let options = ConvertOptions {
+        project,
+        out: dir.path().join("startup-rs"),
+        lang: None,
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(shared_target("convert-headers")),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let backend = Scripted::new(&[&answer]);
+    let complete = rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(options.out.join("rustport-report.json")).unwrap(),
+    )
+    .unwrap();
+    let prompts = backend.prompts.borrow();
+    assert_eq!(prompts.len(), 1, "{report:#}");
+    assert!(
+        prompts[0].contains("pub fn atexit(f: fn()) -> i32;"),
+        "{}",
+        prompts[0]
+    );
+    assert_eq!(report["compare"]["passed"], 2, "{report:#}");
+    assert!(complete, "{report:#}");
+}
+
+/// Issue #316: two constructors without a priority have no order in C: the
+/// conversion stops before any model call and says what to do.
+#[test]
+fn c_constructors_without_an_order_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("startup");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/main.c"),
+        "__attribute__((constructor)) static void a(void) { }\n__attribute__((constructor)) static void b(void) { }\nint main(void) { return 0; }\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&project)
+        .args(["--out"])
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains("원본과 같은 순서나 인자로 부를 수 없어 모델을 부르지 않고 멈췄습니다"),
+        "{stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let listed = report["run_by_itself_outside_v1"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let first = listed[0].as_str().unwrap();
+    assert!(
+        first.starts_with("main.c:1:")
+            && first.contains("(constructor a: C leaves the order of a, b open)"),
+        "{first}"
+    );
 }
 
 const SCAN_ANSWER: &str = r#"```rust

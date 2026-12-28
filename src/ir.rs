@@ -83,6 +83,13 @@ pub struct Program {
     /// regular expression has them for each expression it is given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_uses: Vec<LibraryUse>,
+    /// C: the functions that run before `main` without a call
+    /// (`__attribute__((constructor))`), in the order they run (issue #316).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_main: Vec<FunctionName>,
+    /// The same for those that run when the program ends (`destructor`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at_exit: Vec<FunctionName>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -331,6 +338,14 @@ pub struct PrintedShape {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConstRef {
+    pub file: String,
+    pub name: String,
+}
+
+/// A function of the program: the file of its module, and its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionName {
     pub file: String,
     pub name: String,
 }
@@ -749,7 +764,10 @@ pub struct Function {
     pub observed_returns: Vec<String>,
     /// Python: the function's own decorators by name. C: `static` for a
     /// static function defined in a header, which every file including the
-    /// header calls (the skeleton makes it `pub(crate)` and imports it).
+    /// header calls (the skeleton makes it `pub(crate)` and imports it), and
+    /// `constructor` or `destructor` for one C runs by itself
+    /// ([`Program::before_main`], [`Program::at_exit`]), which `src/main.rs`
+    /// calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
     /// C: c2rust's machine translation of the function (unsafe Rust), a
@@ -1060,10 +1078,14 @@ pub struct Param {
     /// properties or calls a changing method on it). Java: always false; see
     /// [`JvmType::changed`].
     pub mutated: bool,
-    /// TypeScript, for the type of an interface with `objects`: the function
-    /// takes an `Rc` of the object and does not borrow it, because it keeps
-    /// the object (in a field or a container, as its result, in a closure)
-    /// or runs other code of the program, which may use the same one.
+    /// The function takes the value itself, not a borrow of it. TypeScript,
+    /// Python, for a function type: the function given is there after the
+    /// call has returned (put in a field, a module's state or a container,
+    /// given back, used by a function that is). TypeScript, for the type of
+    /// an interface with `objects`: an `Rc` of the object, because the
+    /// function keeps it (in a field or a container, as its result, in a
+    /// closure) or runs other code of the program, which may use the same
+    /// one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool,
     /// Python: the types seen for this parameter while running the cases
@@ -1242,9 +1264,13 @@ pub enum Type {
     Object {
         fields: Vec<Field>,
     },
+    /// A function type. A parameter's `mutated` and `throws` say what some
+    /// function of that type in the program does.
     Function {
         params: Vec<Param>,
         returns: Box<Type>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        throws: bool,
     },
     /// A type declared in the project (interface, class or type alias).
     Named {
@@ -1483,6 +1509,11 @@ pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the
 /// any model call; elsewhere it is a note.
 pub const NODE_OUTSIDE_V1: &str = "Node feature outside the v1 range";
 
+/// How the frontends mark a function kept past the call it is made in that
+/// uses what Rust can only copy into it, though the program changes it: a
+/// parameter of that call, the object its method runs on (issue #158).
+pub const CALLBACK_OUTSIDE_V1: &str = "stored callback outside the v1 range";
+
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
 /// use of a class that would go another way in Rust (issue #156): `class use
 /// outside the v1 range (a static field assigned through a subclass)`, which
@@ -1510,6 +1541,13 @@ pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
 /// the model to invent it. A function the project defines under the same
 /// name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
+
+/// The start of the `construct` of an [`Unsupported`] entry for a C function
+/// that runs before `main` or when the program ends without a call, where
+/// `src/main.rs` cannot call it as C does (`function outside the v1 range
+/// that C runs by itself (constructor init: ..)`, issue #316): C leaves its
+/// order open, or gives it arguments. `convert` stops before any model call.
+pub const RUN_BY_ITSELF_OUTSIDE_V1: &str = "function outside the v1 range that C runs by itself";
 
 /// The `construct` of an [`Unsupported`] entry for the first declaration of
 /// a file a C program includes and the frontend does not read (`edit.inc`,
@@ -1784,7 +1822,9 @@ pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
             types.iter().for_each(|t| walk_type(t, f))
         }
         Type::Object { fields } => fields.iter().for_each(|x| walk_type(&x.ty, f)),
-        Type::Function { params, returns } => {
+        Type::Function {
+            params, returns, ..
+        } => {
             params.iter().for_each(|p| walk_type(&p.ty, f));
             walk_type(returns, f);
         }

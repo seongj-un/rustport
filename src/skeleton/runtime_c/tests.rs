@@ -463,6 +463,82 @@ fn position_hash(bytes: &[u8]) -> u32 {
     bytes.iter().fold(2_166_136_261, mix)
 }
 
+/// What a C program prints, built with this machine's `cc` in `dir` and run
+/// there.
+fn output_of_c(dir: &std::path::Path, source: &str, args: &[&str]) -> String {
+    let run = |argv: &[&str]| {
+        let run = crate::exec::run(&crate::exec::Spec {
+            argv: argv.iter().map(std::ffi::OsString::from).collect(),
+            cwd: dir.to_path_buf(),
+            env: crate::exec::Env::Inherit {
+                remove: Vec::new(),
+                remove_prefixes: Vec::new(),
+            },
+            stdin: crate::exec::Stdin::Null,
+            timeout: std::time::Duration::from_secs(120),
+            output_cap: 16 * 1024 * 1024,
+            limits: None,
+            confine: None,
+        })
+        .unwrap();
+        let errors = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{argv:?}: {:?} {errors}", run.status);
+        String::from_utf8(run.stdout).unwrap()
+    };
+    std::fs::write(dir.join("program.c"), source).unwrap();
+    run(&["cc", "-O2", "-o", "program", "program.c"]);
+    let program = dir.join("program");
+    let mut argv = vec![program.to_str().unwrap()];
+    argv.extend(args);
+    run(&argv)
+}
+
+/// Issue #219: of several elements equal to the key `bsearch_by` gives the
+/// one the C library of this machine gives (`c_bsearch.c`, built with
+/// `cc`), after the same comparisons: every table of up to 64 elements with
+/// one run of keys, or none, and tables that are not sorted.
+/// `binary_search_by` gives the third of three equal ones.
+#[test]
+fn bsearch_by_finds_what_the_c_library_finds() {
+    let by_id = |key: i32| move |e: &(i32, char)| key - e.0;
+    let table = [(7, 'a'), (7, 'b'), (7, 'c'), (9, 'd')];
+    assert_eq!(c::bsearch_by(&table[..3], by_id(7)), Some(1));
+    assert_eq!(c::bsearch_by(&table, by_id(9)), Some(3));
+    assert_eq!(c::bsearch_by(&table, by_id(8)), None);
+    assert_eq!(c::bsearch_by(&table[..0], by_id(7)), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = output_of_c(dir.path(), include_str!("c_bsearch.c"), &[]);
+    let mut theirs = theirs.lines();
+    let mut same = |table: &[i32], key: i32| {
+        let table: Vec<(usize, i32)> = table.iter().copied().enumerate().collect();
+        let mut ours = String::new();
+        let found = c::bsearch_by(&table, |&(at, value)| {
+            ours += &format!("{at} ");
+            key - value
+        });
+        ours += &format!("= {}", found.map_or(-1, |at| at as i64));
+        assert_eq!(Some(ours.as_str()), theirs.next(), "{key} in {table:?}");
+    };
+    for n in 0..=64usize {
+        for from in 0..=n {
+            for to in from..=n {
+                let number = |i: usize| match i {
+                    _ if i < from => 0,
+                    _ if i < to => 1,
+                    _ => 2,
+                };
+                same(&(0..n).map(number).collect::<Vec<i32>>(), 1);
+            }
+        }
+    }
+    for n in 1..=64 {
+        let table: Vec<i32> = (0..n).map(|i| i * 7 % n).collect();
+        (0..n).for_each(|key| same(&table, key));
+    }
+    assert_eq!(theirs.next(), None);
+}
+
 /// Issue #318: `fseek`, `ftell`, `rewind` and `ungetc` among the other calls
 /// on a file give what the C library of this machine gives: 600 random
 /// cases of 16 calls, made here on the runtime and by `c_positions.c`, built
@@ -574,31 +650,9 @@ fn positions_match_the_c_library() {
         ours.push((start, end));
     }
 
-    let run = |argv: &[&str]| {
-        let run = crate::exec::run(&crate::exec::Spec {
-            argv: argv.iter().map(std::ffi::OsString::from).collect(),
-            cwd: dir.path().to_path_buf(),
-            env: crate::exec::Env::Inherit {
-                remove: Vec::new(),
-                remove_prefixes: Vec::new(),
-            },
-            stdin: crate::exec::Stdin::Null,
-            timeout: std::time::Duration::from_secs(120),
-            output_cap: 4 * 1024 * 1024,
-            limits: None,
-            confine: None,
-        })
-        .unwrap();
-        let errors = String::from_utf8_lossy(&run.stderr);
-        assert!(run.status.success(), "{argv:?}: {:?} {errors}", run.status);
-        String::from_utf8(run.stdout).unwrap()
-    };
     std::fs::write(dir.path().join("script"), &script).unwrap();
-    let source = dir.path().join("positions.c");
-    std::fs::write(source, include_str!("c_positions.c")).unwrap();
-    run(&["cc", "-O2", "-o", "positions", "positions.c"]);
-    let program = dir.path().join("positions");
-    let theirs = run(&[program.to_str().unwrap(), "theirs", "script"]);
+    let source = include_str!("c_positions.c");
+    let theirs = output_of_c(dir.path(), source, &["theirs", "script"]);
     assert_eq!(theirs.lines().count(), ours.len());
     let mut before = Vec::new();
     for ((start, ours), theirs) in ours.iter().zip(theirs.lines()) {
@@ -655,6 +709,56 @@ fn a_move_that_fails_leaves_the_stream_where_it_was() {
     assert_eq!((c::fread(100, &f), c::feof(&f)), (b"xb".to_vec(), true));
     c::stdin::rewind(&f);
     assert!(!c::feof(&f));
+}
+
+/// Issue #316: `fread` may be handed any size, as C code with a size of its
+/// own does; after a byte was read the sum overflowed.
+#[test]
+fn a_read_of_any_size_after_a_byte_gives_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "abc").unwrap();
+    let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+    assert_eq!(c::getc(&f), i32::from(b'a'));
+    assert_eq!(
+        (c::fread(usize::MAX, &f), c::feof(&f)),
+        (b"bc".to_vec(), true)
+    );
+}
+
+/// Issue #316: a file on tmpfs may be at `LONG_MAX`, and a byte that waits
+/// to be written is past every position.
+#[test]
+fn a_position_past_the_last_one_is_an_error() {
+    let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+    let path = dir.path().join("a.txt");
+    let f = c::rt_fopen_write(path.to_str().unwrap().as_bytes(), b"w").unwrap();
+    assert_eq!(c::stdin::fseek(&f, i64::MAX, c::stdin::SEEK_SET), 0);
+    assert_eq!(c::stdin::ftell(&f), i64::MAX);
+    assert_eq!(c::fputc(i32::from(b'x'), &f), i32::from(b'x'));
+    c::set_errno(0);
+    assert_eq!((c::stdin::ftell(&f), c::errno()), (-1, c::EINVAL));
+}
+
+/// Issue #316: each byte put back before the first one moved all the others,
+/// so the time grew with the square of their number. They come back last
+/// first, then the file.
+#[test]
+fn a_million_bytes_put_back_do_not_move_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "end").unwrap();
+    let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+    let bytes: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    let started = std::time::Instant::now();
+    for &byte in &bytes {
+        assert_eq!(c::stdin::ungetc(i32::from(byte), &f), i32::from(byte));
+    }
+    let took = started.elapsed();
+    let mut wanted: Vec<u8> = bytes.into_iter().rev().collect();
+    wanted.extend_from_slice(b"end");
+    assert!(c::fread(2_000_000, &f) == wanted);
+    assert!(took.as_secs() < 2, "{took:?}");
 }
 
 /// `rand` gives glibc's numbers for a seed, and those of seed 1 without

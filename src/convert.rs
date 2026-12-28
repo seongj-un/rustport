@@ -564,6 +564,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         local_time: not_go(ir::LOCAL_TIME_OUTSIDE_V1),
         asynchronous: not_go(ir::ASYNC_OUTSIDE_V1),
         std_functions: not_go(ir::STD_FUNCTION_OUTSIDE_V1),
+        run_by_itself: listed(ir::RUN_BY_ITSELF_OUTSIDE_V1),
         regex: not_go(ir::REGEX_OUTSIDE_V1),
         locale: not_go(ir::LOCALE_OUTSIDE_V1),
         node: not_go(ir::NODE_OUTSIDE_V1),
@@ -583,6 +584,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             .flat_map(not_go)
             .collect(),
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
+        callbacks: not_go(ir::CALLBACK_OUTSIDE_V1),
         half_names: listed(ir::HALF_A_CHARACTER_NAME),
         uses: input.program.outside_names(),
         go: go_constructs,
@@ -650,6 +652,8 @@ struct Outside<'a> {
     asynchronous: Vec<String>,
     /// [`ir::STD_FUNCTION_OUTSIDE_V1`] (C).
     std_functions: Vec<String>,
+    /// [`ir::RUN_BY_ITSELF_OUTSIDE_V1`] (C, issue #316).
+    run_by_itself: Vec<String>,
     /// [`ir::REGEX_OUTSIDE_V1`] (Python, issue #50).
     regex: Vec<String>,
     /// [`ir::LOCALE_OUTSIDE_V1`] (TypeScript, issue #51).
@@ -671,6 +675,8 @@ struct Outside<'a> {
     names_inside: Vec<String>,
     /// [`ir::UNPAIRED_SURROGATE`] (Python, issue #135).
     surrogates: Vec<String>,
+    /// [`ir::CALLBACK_OUTSIDE_V1`] (TypeScript and Python, issue #158).
+    callbacks: Vec<String>,
     /// [`ir::HALF_A_CHARACTER_NAME`] (TypeScript).
     half_names: Vec<String>,
     /// Python: [`ir::Program::outside_uses`] (issue #271).
@@ -687,6 +693,7 @@ impl Outside<'_> {
             && self.local_time.is_empty()
             && self.asynchronous.is_empty()
             && self.std_functions.is_empty()
+            && self.run_by_itself.is_empty()
             && self.regex.is_empty()
             && self.locale.is_empty()
             && self.node.is_empty()
@@ -695,6 +702,7 @@ impl Outside<'_> {
             && self.changed_constants.is_empty()
             && self.names_inside.is_empty()
             && self.surrogates.is_empty()
+            && self.callbacks.is_empty()
             && self.half_names.is_empty()
             && self.uses.is_empty()
             && self.go.is_empty()
@@ -717,6 +725,7 @@ fn stop_outside_v1(
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
     let asynchronous = "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 적힌 순서대로만 실행합니다, docs/convert.md)";
     let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, system 등은 v1 범위 밖, docs/convert-c.md)";
+    let run_by_itself = "C가 main의 앞이나 뒤에서 저절로 부르는 함수(constructor, destructor)를 원본과 같은 순서나 인자로 부를 수 없어 모델을 부르지 않고 멈췄습니다(우선순위를 서로 다른 숫자로 적으면 순서가 정해집니다, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
@@ -726,6 +735,7 @@ fn stop_outside_v1(
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
     let names_inside = "모듈의 문장이 안에서 정한 이름이 그 문장을 옮긴 Rust 함수 밖에서도 필요한 코드가 있어 모델을 부르지 않고 멈췄습니다(그 이름은 함수의 지역 변수가 됩니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
+    let callbacks = "담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다(Rust에서는 콜백이 그 객체의 사본만 담을 수 있어 바뀐 것이 서로 보이지 않습니다, docs/convert.md)";
     let half_names = "짝 없는 서러게이트가 든 멤버 이름이 있어 모델을 부르지 않고 멈췄습니다(Rust String에 담을 수 없어 JSON의 키로 쓸 수 없습니다, docs/convert.md)";
     let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
     let stopped: Vec<&str> = [
@@ -734,6 +744,7 @@ fn stop_outside_v1(
         (time, &outside.local_time),
         (asynchronous, &outside.asynchronous),
         (std, &outside.std_functions),
+        (run_by_itself, &outside.run_by_itself),
         (regex, &outside.regex),
         (locale, &outside.locale),
         (node, &outside.node),
@@ -742,6 +753,7 @@ fn stop_outside_v1(
         (changed_constants, &outside.changed_constants),
         (names_inside, &outside.names_inside),
         (surrogates, &outside.surrogates),
+        (callbacks, &outside.callbacks),
         (half_names, &outside.half_names),
         (go, &outside.go),
     ]
@@ -773,6 +785,10 @@ fn stop_outside_v1(
     // Only C has these; the TypeScript and Python reports stay as they were.
     if !outside.std_functions.is_empty() {
         report["std_functions_outside_v1"] = serde_json::json!(outside.std_functions);
+    }
+    // Only when there are some, as above (issue #316).
+    if !outside.run_by_itself.is_empty() {
+        report["run_by_itself_outside_v1"] = serde_json::json!(outside.run_by_itself);
     }
     // Only when there are some, as above (issue #45).
     if !outside.file_modes.is_empty() {
@@ -807,6 +823,9 @@ fn stop_outside_v1(
     }
     if !outside.surrogates.is_empty() {
         report["unpaired_surrogates"] = serde_json::json!(outside.surrogates);
+    }
+    if !outside.callbacks.is_empty() {
+        report["callbacks_outside_v1"] = serde_json::json!(outside.callbacks);
     }
     if !outside.half_names.is_empty() {
         report["half_a_character_names"] = serde_json::json!(outside.half_names);
@@ -847,6 +866,7 @@ fn stop_outside_v1(
         .chain(&outside.changed_constants)
         .chain(&outside.names_inside)
         .chain(&outside.surrogates)
+        .chain(&outside.callbacks)
         .chain(&outside.half_names)
         .chain(&outside.go)
     {
