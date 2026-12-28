@@ -258,14 +258,15 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 타이머와 `console.time`, 다른 프로세스와 스레드(`child_process`, `worker_threads`), 네트워크(`fetch`, `http`, `net`), `vm`, `sqlite` 등
     - `process.stdin.on(..)`처럼 조각으로 오는 표준 입력. `readFileSync(process.stdin.fd)`와 `readline.createInterface({ input: process.stdin })`은 해당하지 않습니다.
     - npm 패키지. 파일마다 이름 하나에 한 번만 적습니다. `import type`은 해당하지 않습니다. `node:`를 붙이지 않은 Node 모듈(`import fs from "fs"`)은 패키지가 아니라 붙인 것과 같게 봅니다.
-    - `fs/promises`(`fs.promises`). `await`를 옮기는 규칙(issue #269)이 생길 때까지 이유를 남기고 멈춥니다.
+    - `fs/promises`(`fs.promises`). `await`를 옮기는 규칙이 없으므로 이유를 남기고 멈춥니다. 위의 비동기 코드로도 표시합니다.
     - 원본 파일의 위치: `__dirname`, `__filename`, `import.meta`
     - 오류를 통째로 찍는 출력: `console.error(err)`, `util.inspect(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다.
   - 이름은 부르는 자리만이 아니라 나오는 자리에서 봅니다. import(별칭, `import x = require(..)`, 다른 파일을 거친 것), `require`, `globalThis`, 별칭(`const m = Math`), 구조 분해(`const { random } = Math`)를 따라갑니다. `Math`나 `process.stdin`을 함수에 넘기거나 필드에 담으면 따라갈 수 없어서 그 자리에서 멈춥니다.
   - 오류인지는 타입으로 봅니다. `Error`가 든 객체와 배열도 오류로 봅니다. 잡은 오류는 타입이 `unknown`이나 `any`이므로, 그 값을 받은 매개변수(인터페이스와 콜백을 거친 것 포함), 변수, 필드를 따라갑니다. `if (e instanceof Error)`의 `else`에서는 오류로 보지 않습니다.
   - "이 파일을 직접 실행했는가"를 묻는 식은 답이 정해져 있으면 옮깁니다. `require.main === module`, `import.meta.main`, `import.meta.url === pathToFileURL(process.argv[1]).href`, `fileURLToPath(import.meta.url) === process.argv[1]`, `__filename === process.argv[1]` 같은 식이고, 다른 파일이 불러오지 않는 파일이 하나뿐이면 프로그램은 그 파일에서 시작하므로 모델이 보는 소스에 식 대신 `true`(`!==`이면 `false`)를 씁니다. 노트를 남깁니다. 시작하는 파일이 확실하지 않으면 `import.meta`, `__filename`, `require.main`으로 멈춥니다.
   - 파일을 바꾸는 함수는 `import fs = require("fs")`와 `require("fs")`를 거쳐도 위의 파일 작업 규칙으로 봅니다.
-  - 남는 한계: `for await (.. of process.stdin)`, `process.on("SIGINT", ..)`은 표시하지 않습니다. 이름으로 넘긴 함수(`run({ onError: report })`)가 받은 오류를 찍는 것은 찾지 못합니다. `.catch(report)`, `.then(.., report)`, `.on("error", report)`는 찾습니다.
+  - `for await (.. of process.stdin)`은 여기가 아니라 위의 비동기 코드로 표시합니다.
+  - 남는 한계: `process.on("SIGINT", ..)`은 표시하지 않습니다. 이름으로 넘긴 함수(`run({ onError: report })`)가 받은 오류를 찍는 것은 찾지 못합니다. `.catch(report)`, `.then(.., report)`, `.on("error", report)`는 찾습니다.
 - 값 없이 선언만 한 이름(issue #265): `declare const`, `declare let`, `declare var`, `declare function`, `declare class`와 `declare global`, `.d.ts` 파일의 전역은 실행 환경이 값을 주는 이름이라 뼈대에 자리를 두지 않습니다.
   - 진입점에서 닿는 코드가 그 이름을 읽으면 `name declared without a value (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `declared_without_value`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 선언만 하고 읽지 않으면 아무것도 적지 않습니다.
   - `process`와 `console`은 런타임에 있으므로 직접 선언했어도 멈추지 않고 Node의 것으로 봅니다. 타입은 적은 선언을 따릅니다(`declare const process: any`면 `process.argv`도 `any`).
