@@ -184,6 +184,7 @@ mod tests {
             in_function_literal: false,
             bound,
             target: None,
+            folder: false,
         }
     }
 

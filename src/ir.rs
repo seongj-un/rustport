@@ -928,8 +928,11 @@ pub struct FileMode {
     pub call: String,
     pub line: u32,
     /// The options argument as written (one line, cut at 120 characters);
-    /// `None` without one. Go: the permission argument. Java: the open
-    /// options (`StandardOpenOption.APPEND`).
+    /// `None` without one. Go: the permission argument. Java: what says how
+    /// the file is opened: open options (`StandardOpenOption.APPEND`, a
+    /// variable with an array of them) or whether to append (the `true` of
+    /// `new FileWriter(name, true)`); of a method reference whose caller
+    /// says it, the reference.
     pub options: Option<String>,
     /// `None` when the call gives no mode: no options argument, a string
     /// as an encoding, an object whose type or value has no `mode`. Go:
@@ -954,6 +957,10 @@ pub struct FileMode {
     /// Java: the path as written (one line, cut at 120 characters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Java: the call makes a folder, not a file: `Files.createDirectory` has
+    /// no `mkdir` in its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
 }
 
 /// Where a call's permission bits come from. The answer meets it by

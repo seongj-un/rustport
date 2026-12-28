@@ -250,6 +250,7 @@ final class Check extends TreePathScanner<Void, Void> {
         Element element = project.source.trees.getElement(getCurrentPath());
         if (element != null) {
             raw(tree, element.asType());
+            surrogate(tree, ((VariableElement) element).getConstantValue());
         }
         return super.visitVariable(tree, null);
     }
@@ -525,10 +526,15 @@ final class Check extends TreePathScanner<Void, Void> {
 
     @Override
     public Void visitLiteral(LiteralTree tree, Void unused) {
-        if (tree.getValue() instanceof String text && text.codePoints().anyMatch(c -> c >= 0xD800 && c <= 0xDFFF)) {
-            outside(tree, Report.UNPAIRED_SURROGATE + " in a string");
-        }
+        surrogate(tree, tree.getValue());
         return null;
+    }
+
+    /** Half a character: no string of the converted program can hold it. */
+    private void surrogate(Tree at, Object value) {
+        if (value instanceof String text && text.codePoints().anyMatch(c -> c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE)) {
+            outside(at, Report.UNPAIRED_SURROGATE + " in a string");
+        }
     }
 
     @Override
@@ -607,7 +613,18 @@ final class Check extends TreePathScanner<Void, Void> {
                         + project.plain(right) + ")");
             }
         }
+        if (tree.getKind() == Tree.Kind.PLUS && !type(tree).getKind().isPrimitive()) {
+            joins(tree.getLeftOperand());
+            joins(tree.getRightOperand());
+        }
         return super.visitBinary(tree, null);
+    }
+
+    /** {@code text + '\ud83d'}. */
+    private void joins(ExpressionTree operand) {
+        if (type(operand).getKind() == TypeKind.CHAR && Formats.constant(project, unit, operand) instanceof Character unit) {
+            surrogate(operand, unit.toString());
+        }
     }
 
     /** Strings and boxed numbers: whether two are one object is the JVM's choice. */

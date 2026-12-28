@@ -34,12 +34,16 @@ final class Report {
 
     void unsupported(Source.Unit unit, long offset, String construct) {
         int line = unit.line(offset);
-        add(new Entry(unit.file(), line, unit.column(offset), construct, unit.excerpt(line)));
+        if (isNew(unit.file(), line, construct)) {
+            add(new Entry(unit.file(), line, unit.column(offset), construct, unit.excerpt(line)));
+        }
     }
 
     /** For a file that is not read. */
     void unsupported(String file, String construct) {
-        add(new Entry(file, 0, 0, construct, file));
+        if (isNew(file, 0, construct)) {
+            add(new Entry(file, 0, 0, construct, file));
+        }
     }
 
     boolean isEmpty() {
@@ -50,11 +54,12 @@ final class Report {
         notes.add(text);
     }
 
+    /** One construct counts once a line, wherever it stands on it. */
+    private boolean isNew(String file, int line, String construct) {
+        return seen.add(new Entry(file, line, 0, construct, ""));
+    }
+
     private void add(Entry entry) {
-        // One construct counts once a line, wherever it stands on it.
-        if (!seen.add(new Entry(entry.file(), entry.line(), 0, entry.construct(), ""))) {
-            return;
-        }
         if (counts.merge(new Kind(entry.file(), entry.construct()), 1, Integer::sum) <= LISTED) {
             entries.add(entry);
         }
