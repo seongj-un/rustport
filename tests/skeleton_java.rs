@@ -3764,6 +3764,53 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:17: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
         ],
     );
+    // A pattern in a pattern asks too, unless it is of the type that is there.
+    stops(
+        r#"    record Box(Object in) { }
+    record Full(java.util.ArrayList<String> list, Runnable run, String[] names, Box box) { }
+    record Any<T>(T in) { }
+    static String of(Object o) {
+        if (o instanceof Box(java.util.ArrayList<?> a)) return "a" + a.size();
+        if (o instanceof Any<?>(final Runnable r) && r != null) return "r";
+        return switch (o) {
+            case Box(java.util.LinkedList<?> l) -> "l" + l.size();
+            case Box(String[] s) -> "s" + s.length;
+            case Full(java.util.ArrayList<String> a, var r, String[] s,
+                Box(CharSequence c)) -> "f";
+            default -> "";
+        };
+    }
+    static String kept(Object o) {
+        return switch (o) {
+            case Full(java.util.ArrayList<String> a, Runnable r, String[] s, Box(String t)) -> t;
+            case Full(var a, var r, var s, var b) -> "v";
+            case Box(Box(Integer i)) -> "i" + i;
+            case Box(java.util.List<?> l) -> "l" + l.size();
+            case Box(int[] l) -> "n" + l.length;
+            case Any<?>(Object in) -> "o" + in;
+            default -> "";
+        };
+    }"#,
+        &[
+            "Main.java:6: instanceof java.util.ArrayList: the JVM runtime tells List, Set and Map only",
+            "Main.java:7: instanceof java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+            "Main.java:9: a case of java.util.LinkedList: the JVM runtime tells List, Set and Map only",
+            "Main.java:10: a case of String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:12: a case of java.lang.CharSequence: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
+    // A cast asks what `instanceof` asks.
+    stops(
+        r#"    static int of(Object o) {
+        CharSequence c = (CharSequence) o;
+        Number n = (Number) o;
+        return ((Object) c).hashCode() + ((String) o).length() + (Integer) o;
+    }"#,
+        &[
+            "Main.java:3: a cast to java.lang.CharSequence: the JVM runtime cannot tell whether an object is one",
+            "Main.java:4: a cast to java.lang.Number: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
     // Rust ends the program where Java throws these.
     stops(
         r#"    static int deep(int n) {
@@ -3826,6 +3873,48 @@ fn what_cannot_be_written_stops_with_its_place() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The name of a type is the JDK's unless the program's own is what Java
+/// finds: one of the same package, one around it, or one that is imported.
+#[test]
+fn a_type_of_another_package_hides_none_of_the_jdk() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, text: &str| {
+        let path = dir.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "a/ArrayList.java",
+        "package a;\npublic class ArrayList { public static class Vector { } }\n",
+    );
+    write(
+        "a/TreeMap.java",
+        "package a;\npublic class TreeMap { boolean f(Object o) { return o instanceof ArrayList; } }\n",
+    );
+    write(
+        "b/Main.java",
+        "package b;\nimport java.util.*;\nimport a.TreeMap;\npublic class Main {\n    static class Stack { }\n    static boolean asked(Object o) {\n        return o instanceof ArrayList\n            || o instanceof Vector || o instanceof HashSet;\n    }\n    static boolean kept(Object o) {\n        return o instanceof TreeMap || o instanceof LinkedList || o instanceof Stack || o instanceof a.ArrayList;\n    }\n    public static void main(String[] args) { }\n}\n",
+    );
+    write(
+        "b/LinkedList.java",
+        "package b;\nimport a.ArrayList.*;\nclass LinkedList { boolean f(Object o) { return o instanceof Vector || o instanceof Main.Stack; } }\n",
+    );
+    write(
+        "c/Below.java",
+        "package c;\nimport a.*;\nclass Below extends a.ArrayList { boolean f(Object o) { return o instanceof Vector || o instanceof ArrayList; } }\nclass Beside { boolean f(Object o) { return o instanceof java.util.Stack; } }\n",
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        Made::of(dir.path()).stops(),
+        [
+            format!("b/Main.java:7: instanceof java.util.ArrayList: {only}"),
+            format!("b/Main.java:8: instanceof java.util.HashSet: {only}"),
+            format!("b/Main.java:8: instanceof java.util.Vector: {only}"),
+            format!("c/Below.java:4: instanceof java.util.Stack: {only}"),
+        ]
+    );
+}
+
 /// Every type with others below it is an enum of all of them, and each is
 /// made into those above it: in a line of `n` classes that is `n * n * n`
 /// lines (200 of them, 5 KB of Java, took 139 MB).
@@ -3877,6 +3966,40 @@ fn static_fields_and_methods_take_time_in_proportion() {
             *fastest = fastest.min(started.elapsed().as_secs_f64());
             let guarded = made.slots.iter().filter(|s| s.name.ends_with("_body"));
             assert_eq!(guarded.count() * 4 + 3, made.slots.len());
+        }
+        if took[1] < 8.0 * took[0] {
+            return;
+        }
+    }
+    panic!("{took:?}");
+}
+
+/// Whether a name is always that of an array is found once: a cast of each
+/// of four times as many takes less than eight times as long.
+#[test]
+fn casts_of_arrays_take_time_in_proportion() {
+    let program = |count: usize| {
+        let body: String = (0..count)
+            .map(|i| {
+                format!(
+                    "        Object[] a{i} = names;\n        String[] b{i} = (String[]) a{i};\n"
+                )
+            })
+            .collect();
+        let source = format!(
+            "public class Main {{\n    static void f(String[] names) {{\n{body}    }}\n    public static void main(String[] args) {{ f(args); }}\n}}\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Main.java"), source).unwrap();
+        extract_java(dir.path()).unwrap()
+    };
+    let programs = [program(500), program(2000)];
+    let mut took = [f64::MAX; 2];
+    for _ in 0..5 {
+        for (program, fastest) in programs.iter().zip(&mut took) {
+            let started = Instant::now();
+            assert_eq!(skeleton::java_outside(program), []);
+            *fastest = fastest.min(started.elapsed().as_secs_f64());
         }
         if took[1] < 8.0 * took[0] {
             return;
