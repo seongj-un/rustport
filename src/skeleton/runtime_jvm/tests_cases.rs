@@ -317,6 +317,19 @@ fn a_callback_may_change_what_called_it() {
             + &then(|| quiet(|| part.clear()), &[])
             + &a.shown()
     });
+    c.case("an iterator that gives an element late", || {
+        let q = PriorityQueue::from(&List::of([0, 10, 1, 11, 12, 2, 3]));
+        let it = q.iterator();
+        let mut text = String::new();
+        while it.has_next() {
+            let x = it.next().or_throw();
+            text += &format!("{x} ");
+            if x == 11 {
+                it.remove().or_throw();
+            }
+        }
+        text + &q.shown() + &then(|| it.next(), &[]) + &then(|| unit(it.remove()), &[&q])
+    });
     c.case("an iterator out of turn", || {
         let a = ArrayList::from(&List::of([1, 2]));
         let it = a.iterator();

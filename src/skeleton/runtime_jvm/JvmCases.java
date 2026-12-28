@@ -208,6 +208,17 @@ public class JvmCases extends JvmMaps {
             a.add(5);
             return got + then(() -> part.size()) + then(() -> part.get(0)) + quiet(() -> part.clear()) + a;
         });
+        kase("an iterator that gives an element late", () -> {
+            Queue<Integer> q = new PriorityQueue<>(List.of(0, 10, 1, 11, 12, 2, 3));
+            Iterator<Integer> it = q.iterator();
+            StringBuilder b = new StringBuilder();
+            while (it.hasNext()) {
+                int x = it.next();
+                b.append(x).append(' ');
+                if (x == 11) it.remove(); // 3 takes its place, and goes up to one before it
+            }
+            return b + "" + q + then(() -> it.next()) + quiet(() -> it.remove(), q);
+        });
         kase("an iterator out of turn", () -> {
             List<Integer> a = new ArrayList<>(List.of(1, 2));
             Iterator<Integer> it = a.iterator();

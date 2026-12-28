@@ -403,9 +403,10 @@ impl<T: Object> Iterate<T> for Places<T> {
             return self.heap.at(at).ok_or_else(concurrent_modification);
         }
         let missed = self.missed.borrow_mut().pop_front();
+        // Past the end there is nothing left to remove either.
+        self.missed_last.replace(missed.clone());
         let missed = missed.ok_or_else(no_such_element)?;
         self.last.set(None);
-        self.missed_last.replace(Some(missed.clone()));
         Ok(missed)
     }
 
