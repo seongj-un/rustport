@@ -74,6 +74,20 @@ pub fn excerpt(line: &[u8], max: usize) -> String {
     out
 }
 
+/// The path `bytes` as in a file URL: every byte but ASCII letters, digits
+/// and `/-._~` as `%EA`.
+pub fn percent_encoded(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(byte) {
+            out.push(char::from(*byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// `text` up to `most` bytes, then `...`.
 pub fn cut(text: &str, most: usize) -> String {
     if text.len() <= most {
