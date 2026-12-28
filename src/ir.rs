@@ -606,8 +606,9 @@ pub struct ClassField {
     /// Python: a class attribute the program changes, all of whose stores
     /// the frontend knows (issue #182): state of the class's module, not a
     /// constant. Its `initializer` is a number, `True`, `False`, a JSON
-    /// string or an empty container. Java: code sets the field after the
-    /// object (a static field: the class) was made.
+    /// string or an empty container. Java: code can see the field change: it
+    /// is set after the object (a static field: the class) was made, or read
+    /// before it was set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mutated: bool,
     /// Java: the value of a compile-time constant (`static final int MAX =
@@ -883,9 +884,10 @@ pub struct JvmFunction {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_throws: Vec<String>,
     /// The unchecked exceptions that an operation or a call of the JDK in
-    /// its own code can end in (`a[i]`, `list.get(i)`) and that no code of
-    /// the program could notice: nothing between it and the end of the
-    /// program catches them, and no `finally` or `close()` runs on the way.
+    /// its own code, lambdas included, can end in (`a[i]`, `list.get(i)`)
+    /// and that no code of the program could notice: nothing between it and
+    /// the end of the program catches them, and no `finally` or `close()`
+    /// runs on the way.
     /// The program ends there with a stack trace and status 1. All others
     /// are in [`Function::raises`], and so is what a `throw` names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -894,7 +896,9 @@ pub struct JvmFunction {
     /// `java.lang.Object.toString()`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<String>,
-    /// A method of the program overrides it.
+    /// A method of the program overrides it, or one that is not in the text
+    /// stands for it: the accessor of a record, the `name()` of an enum, a
+    /// method inherited from a class of the JDK.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overridden: bool,
     /// The constructor of a record without its parameters (`Range { .. }`).

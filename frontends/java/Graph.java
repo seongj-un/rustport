@@ -20,7 +20,9 @@ final class Graph {
     static final int TEXT = 8;
     /** A value whose hash code differs from run to run: the {@code hashCode} of Object. */
     static final int HASH = 16;
-    static final int ALL = 31;
+    /** A collection that fails on a null: one of {@code List.of}, a TreeMap. */
+    static final int REFUSES = 32;
+    static final int ALL = 63;
     /** What a container shows of what it holds. */
     static final int SHOWN = ORDER | TEXT | HASH;
 
@@ -69,7 +71,7 @@ final class Graph {
         lets[edges] = (byte) marks;
         next[edges] = first[from];
         first[from] = edges++;
-        for (int mark = 1; mark <= HASH; mark <<= 1) {
+        for (int mark = 1; mark <= REFUSES; mark <<= 1) {
             if ((marks & mark) != 0 && has(from, mark)) {
                 spread(to, mark, reason(from, mark));
             }
