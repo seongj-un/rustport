@@ -83,19 +83,20 @@ func deletes(body ast.Node, info *types.Info) (found bool) {
 
 // localUses are the uses of the variables of one function's body, the names
 // that declare them, and what every node is in: one map for all the uses,
-// which may be deep in one long expression. loops and made hold what loopOf
-// and madeInPlace found.
+// which may be deep in one long expression. loops, once and made hold what
+// loopOf, onceEach and madeInPlace found.
 type localUses struct {
 	x        *extractor
 	info     *types.Info
 	parent   map[ast.Node]ast.Node
 	of, defs map[*types.Var][]*ast.Ident
 	loops    map[*types.Var]*ast.RangeStmt
+	once     map[*types.Var]bool
 	made     map[*types.Var]bool
 }
 
 func (x *extractor) usesInBody(body ast.Node, info *types.Info) *localUses {
-	u := &localUses{x, info, map[ast.Node]ast.Node{}, map[*types.Var][]*ast.Ident{}, map[*types.Var][]*ast.Ident{}, map[*types.Var]*ast.RangeStmt{}, map[*types.Var]bool{}}
+	u := &localUses{x, info, map[ast.Node]ast.Node{}, map[*types.Var][]*ast.Ident{}, map[*types.Var][]*ast.Ident{}, map[*types.Var]*ast.RangeStmt{}, map[*types.Var]bool{}, map[*types.Var]bool{}}
 	var stack []ast.Node
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
@@ -190,7 +191,22 @@ func (u *localUses) onceEach(e ast.Expr) bool {
 		return true
 	}
 	v := localOf(e, info)
-	if v == nil || len(u.defs[v]) != 1 {
+	if v == nil {
+		return false
+	}
+	once, known := u.once[v]
+	if !known {
+		once = u.gathersOnce(v, gathered)
+		u.once[v] = once
+	}
+	return once
+}
+
+// gathersOnce is onceEach for a variable; gathered tells of a value that it
+// is a slice of all the keys.
+func (u *localUses) gathersOnce(v *types.Var, gathered func(ast.Expr) bool) bool {
+	info := u.info
+	if len(u.defs[v]) != 1 {
 		return false
 	}
 	def := u.defs[v][0]
