@@ -87,7 +87,9 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
       if (read && typeNode(b)) parsed.add(keyOf(b));
       else note(unknown, keyOf(b), place);
       const held = typeNode(b) ? checker.getPropertiesOfType(b).map((p) => checker.getTypeOfSymbol(p)) : checker.getTypeArguments(b);
-      for (const inner of held) unseen(inner, read, depth + 1);
+      // `Record<string, Todo>` holds its values under no key it names.
+      const values = checker.getIndexInfosOfType(b).map(({ type }) => type);
+      for (const inner of [...held, ...values]) unseen(inner, read, depth + 1);
     }
   }
 
@@ -320,15 +322,16 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
   }
   /** Whether a literal keeps a type of its own: where such a value goes is
    * not always seen (a function or an object of a class used as an
-   * interface). One that is written as a value of a named type, or as `any`,
-   * gets into another type as a value of that one. */
+   * interface, or `any` that a check or a `(t: Todo) => ..` gives a type
+   * again). One that is written as a value of a named type gets into another
+   * type as a value of that one; one that is only shown gets into none. */
   function isUnnamed(literal) {
     const type = checker.getContextualType(literal);
     const kinds = type ? members(type).filter(isObject) : [];
     // `T | PromiseLike<T>` of `Promise.resolve({ .. })` has the literal's too.
     if (kinds.length > 0 && !kinds.some(literalOf)) return false;
-    const around = checker.getContextualType(whole(literal));
-    return !(around && around.flags & (TypeFlags.Any | TypeFlags.Unknown | TypeFlags.NonPrimitive));
+    const { parent } = whole(literal);
+    return !(ts.isCallExpression(parent) && /^(JSON\.stringify|console\.\w+)$/.test(parent.expression.getText()));
   }
 
   /** One file for all those that imports join: a folder may hold more than

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustport::frontend::extract_ts;
-use rustport::ir::{Accessor, Item, Type};
+use rustport::ir::{Accessor, Item, Program, Type};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1221,6 +1221,44 @@ declare const title: string; declare const next: number;
             "name id tag note",
             "",
             "interface Todo { id: number; name: string; tag?: string; note?: string } const t: Todo = { name: 'a', id: 1 } as any; console.log(t);",
+        ),
+        // What an index signature holds.
+        (
+            "any_into_a_record",
+            "id name",
+            "1 2",
+            "interface Todo { id: number; name: string } const empty: Todo = { name: '', id: 0 }; const NAMES = ['a', 'b'];\nconst all: Record<string, Todo> = NAMES.reduce((acc: any, s) => { const old = acc[s] ?? empty; acc[s] = { id: old.id + 1, name: s }; return acc; }, {});\nconsole.log(all);",
+        ),
+        (
+            "any_into_a_field",
+            "id name",
+            "1 2",
+            "interface Todo { id: number; name: string } interface Book { rows: { [key: string]: Todo } } const u: Todo = { name: 'a', id: 1 };\nconst raw: any = { rows: {} }; const book: Book = raw; console.log(book, u);",
+        ),
+        (
+            "record_of_literals",
+            "name id",
+            "",
+            "interface Todo { id: number; name: string } const all: Record<string, Todo> = {}; all.a = { name: 'a', id: 1 }; console.log(all);",
+        ),
+        // A literal written as `any` or `unknown`.
+        (
+            "any_with_a_type_again",
+            "id name",
+            "1 3",
+            "interface Todo { id: number; name: string } const u: Todo = { name: 'a', id: 1 }; console.log(u);\nfunction each(data: any): void { data.forEach((t: Todo) => console.log(t)); }\neach([{ id: 1, name: 'x' }]);",
+        ),
+        (
+            "unknown_that_is_checked",
+            "id name",
+            "1 3",
+            "interface Todo { id: number; name: string } const u: Todo = { name: 'a', id: 1 }; console.log(u);\nfunction isTodo(v: unknown): v is Todo { return typeof v === 'object'; }\nconst v: unknown = { id: 1, name: 'x' }; if (isTodo(v)) console.log(v);",
+        ),
+        (
+            "any_only_shown",
+            "name id",
+            "",
+            "interface Todo { id: number; name: string } const u: Todo = { name: 'a', id: 1 }; console.log(u); console.log({ id: 1, name: 'x' }, JSON.stringify([{ id: 2, name: 'y' }]));",
         ),
     ];
     let dir = tempfile::tempdir().unwrap();
