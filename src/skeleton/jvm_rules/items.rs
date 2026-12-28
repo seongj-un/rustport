@@ -1,13 +1,15 @@
 //! What each type of the program becomes: its struct or enum, what Java
 //! gives every object, and its constructors.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::ir::{ClassField, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
 use super::decls::{Form, Id, leaks_this};
-use super::source;
+use super::source::{self, Kind};
+use super::statics::constant;
 use super::types::{Sig, angle, default_value, literal};
 use super::{Gen, Put, naming};
 
@@ -186,12 +188,13 @@ impl<'p> Gen<'p> {
         }
         for (name, field) in own {
             let ty = types.owned(&field.ty)?;
+            let empty = default_value(&field.ty).is_none();
             members.push(Member {
                 name,
                 ty,
                 what: What::Own(field),
                 cell: match decl.late {
-                    true if default_value(&field.ty).is_none() => Some("jvm::Late"),
+                    true if empty && self.held(id, field)?.is_none() => Some("jvm::Late"),
                     late => (late || field.mutated).then_some("jvm::Field"),
                 },
             });
@@ -266,9 +269,9 @@ impl<'p> Gen<'p> {
             let args: Vec<String> = before.iter().map(|(n, ty)| format!("{n}: {ty}")).collect();
             let _ = write!(
                 text,
-                "\nimpl{bounds} {name}Fields{plain} {{\n    /// As Java has them before a constructor runs: 0, false and null.\n    pub fn blank({}) -> {name}Fields{plain} {{\n        {}\n    }}\n}}\n",
+                "\nimpl{bounds} {name}Fields{plain} {{\n    /// As Java has them before a constructor runs: 0, false and null, and\n    /// the value of a constant.\n    pub fn blank({}) -> {name}Fields{plain} {{\n        {}\n    }}\n}}\n",
                 args.join(", "),
-                indented(&self.blank(id, &members), 8)
+                indented(&self.blank(id, &members)?, 8)
             );
         }
         self.header(id).push_str(&text);
@@ -276,22 +279,30 @@ impl<'p> Gen<'p> {
     }
 
     /// The fields of an object whose constructor has not run.
-    fn blank(&self, id: Id, members: &[Member]) -> String {
-        let value = |m: &Member| match (m.what, m.cell) {
-            (What::Base(above), _) => {
-                let module = self.module(id);
-                let fields = self.names.path(&self.decls, &module, above, "Fields");
-                format!("{fields}::blank()")
+    fn blank(&self, id: Id, members: &[Member]) -> Result<String, String> {
+        let value = |m: &Member| -> Result<String, String> {
+            if let What::Own(field) = m.what
+                && let Some(constant) = self.held(id, field)?
+            {
+                return Ok(m.hold(&constant));
             }
-            (What::Own(field), Some("jvm::Field")) => {
-                m.hold(default_value(&field.ty).unwrap_or_default())
-            }
-            (What::Own(_), _) => "jvm::Late::unset()".into(),
-            (What::Unused, _) => "std::marker::PhantomData".into(),
-            (What::Outer | What::Capture, _) => m.name.clone(),
+            Ok(match (m.what, m.cell) {
+                (What::Base(above), _) => {
+                    let module = self.module(id);
+                    let fields = self.names.path(&self.decls, &module, above, "Fields");
+                    format!("{fields}::blank()")
+                }
+                (What::Own(field), Some("jvm::Field")) => {
+                    m.hold(default_value(&field.ty).unwrap_or_default())
+                }
+                (What::Own(_), _) => "jvm::Late::unset()".into(),
+                (What::Unused, _) => "std::marker::PhantomData".into(),
+                (What::Outer | What::Capture, _) => m.name.clone(),
+            })
         };
-        let values: Vec<_> = members.iter().map(|m| (m.name.clone(), value(m))).collect();
-        made_of(&format!("{}Fields", self.names.types[id]), &values)
+        let values = members.iter().map(|m| Ok((m.name.clone(), value(m)?)));
+        let values = values.collect::<Result<Vec<_>, String>>()?;
+        Ok(made_of(&format!("{}Fields", self.names.types[id]), &values))
     }
 
     /// The handle of a class: `struct Tab(Rc<TabFields>)`. The one of a class
@@ -702,6 +713,18 @@ impl<'p> Gen<'p> {
         let mut source = self.constructor_source(id, f);
         let mut hints = super::body::facts(f, self.decls[id].type_params());
         hints.push("The object is made already, with 0, false and null in its fields, so other code can see it: give each field its value with `self.field.set(..)`, in the order of Java.".into());
+        // A field that cannot be written has its own stop.
+        let members = self.members(id).unwrap_or_default().into_iter();
+        let constants: Vec<String> = members
+            .filter(|m| matches!(m.what, What::Own(f) if matches!(self.held(id, f), Ok(Some(_)))))
+            .map(|m| format!("`{}`", m.name))
+            .collect();
+        if !constants.is_empty() {
+            hints.push(format!(
+                "Its constants have their values already: {}.",
+                constants.join(", ")
+            ));
+        }
         if let Some(above) = self.decls.superclass(id)
             && !calls(f, "this")
         {
@@ -817,6 +840,9 @@ impl<'p> Gen<'p> {
                 What::Own(f) if f.name == field => Some((&m.name, f)),
                 _ => None,
             })?;
+            if self.held(id, field).ok()?.is_some() {
+                continue;
+            }
             let java = field.initializer.as_deref()?;
             let value = literal(&field.ty, &source::tokens(java, 1))?;
             lines.push(format!("self.{name}.set({value});"));
@@ -824,15 +850,70 @@ impl<'p> Gen<'p> {
         Some(lines.join("\n"))
     }
 
+    /// The value that a field has before the constructor runs, where the
+    /// object is there first: that of a compile-time constant (`final int n =
+    /// 3;`). Java writes it wherever the name is, so nobody sees the field
+    /// without it.
+    fn held(&self, id: Id, field: &ClassField) -> Result<Option<String>, String> {
+        if !self.decls[id].late || !field.readonly {
+            return Ok(None);
+        }
+        let (ty, nullable) = match &field.ty {
+            Type::JvmNullable { target } => (&**target, true),
+            ty => (ty, false),
+        };
+        if field.literal.is_none() && !self.is_endless(ty, field) {
+            return Ok(None);
+        }
+        let (_, mut value) = constant(ty, field)?;
+        if *ty == Type::String {
+            value += ".into()";
+        }
+        Ok(Some(match nullable {
+            true => format!("Some({value})"),
+            false => value,
+        }))
+    }
+
+    /// Whether the value is made of numbers and constants only. It is one too
+    /// then, and has no `literal` when it is NaN or an infinity.
+    fn is_endless(&self, ty: &Type, field: &ClassField) -> bool {
+        const NAMES: &str =
+            "Double Float double float MAX_VALUE MIN_VALUE NaN POSITIVE_INFINITY NEGATIVE_INFINITY";
+        let java = field.initializer.as_deref().unwrap_or_default();
+        let tokens = source::tokens(java, 1);
+        let named = |name: &str| {
+            let mut all = self.decls.ids().flat_map(|id| {
+                let decl = &self.decls[id];
+                decl.fields().into_iter().chain(decl.statics())
+            });
+            NAMES.split(' ').any(|n| n == name)
+                || all.any(|f| f.name == name && f.literal.is_some())
+        };
+        let known = |(i, t): (usize, &source::Token)| match t.kind {
+            Kind::Word => tokens.get(i + 1).is_some_and(|t| t.is(".")) || named(t.text),
+            kind => kind != Kind::Text,
+        };
+        matches!(ty, Type::JvmFloat { .. })
+            && !tokens.is_empty()
+            && tokens.iter().enumerate().all(known)
+    }
+
     /// The Java code a constructor runs: the initialisers of the fields,
     /// then its own.
     fn constructor_source(&self, id: Id, f: &Function) -> String {
         let calls_other = calls(f, "this");
+        let fields = self.decls[id].fields().into_iter();
+        let held: BTreeSet<&str> = fields
+            .filter(|f| matches!(self.held(id, f), Ok(Some(_))))
+            .map(|f| f.name.as_str())
+            .collect();
+        let held = |s: &InitStep| s.field.as_deref().is_some_and(|f| held.contains(f));
         let steps: Vec<&str> = self.decls[id]
             .jvm
             .instance_init
             .iter()
-            .filter(|_| !calls_other)
+            .filter(|s| !calls_other && !held(s))
             .map(|s: &InitStep| s.snippet.source.as_str())
             .collect();
         let own = f.snippet.source.as_str();

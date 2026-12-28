@@ -2883,6 +2883,114 @@ self.log.set(jvm::concat!(self.log.get(), self.words.get()));"#,
     );
 }
 
+/// Java writes the value of a compile-time constant wherever its name is, so
+/// nobody sees a field with one empty, whichever object it is read from.
+#[test]
+fn a_constant_is_there_before_the_constructor_has_run() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static final double BIG = Double.MAX_VALUE;
+    static abstract class Shape {
+        Shape() { System.out.println("made " + name() + " " + sides() + " " + seen(this)); }
+        abstract String name();
+        abstract int sides();
+    }
+    static class Tri extends Shape {
+        final String label = "tri";
+        final int n = 1 + 2;
+        final char c = 'c';
+        final boolean closed = true;
+        final double far = 1 / 0.0;
+        final Integer boxed = 3;
+        final int count;
+        String plain = "p";
+        Tri(int count) { this.count = count; }
+        String name() { return label + this.label + plain + c + closed + far + boxed; }
+        int sides() { return n + this.n + count; }
+    }
+    static class Low extends Tri {
+        final long wide = 1L << 40;
+        Low() { super(1); }
+        String name() { return wide + super.name(); }
+    }
+    static class Dot extends Shape {
+        final int n = 0x10;
+        final String none = "";
+        String name() { return none; }
+        int sides() { return n; }
+    }
+    static String seen(Shape s) {
+        return s instanceof Tri t ? t.n + t.label + t.count : "-";
+    }
+    public static void main(String[] args) {
+        Tri t = new Tri(5);
+        System.out.println(t.name() + " " + t.sides() + " " + seen(t));
+        System.out.println(new Low().name());
+        new Dot();
+    }
+}
+"#,
+    );
+    made.has(&[
+        "            label: jvm::Field::new(Some(\"tri\".into())),\n            n: jvm::Field::new(3),\n            c: jvm::Field::new(99),\n            closed: jvm::Field::new(true),\n            far: jvm::Field::new(f64::INFINITY),\n            boxed: jvm::Field::new(None),\n            count: jvm::Field::new(0),\n",
+        "            wide: jvm::Field::new(1099511627776),\n",
+        // Nothing is left to do.
+        "    pub fn construct(&self) {\n        Shape::from(self.clone()).construct();\n    }\n",
+    ]);
+    let tri = made.slot("Tri::construct");
+    assert!(
+        tri.ts_source
+            .contains("For each object, after super(..):\nfinal Integer boxed = 3;\nString plain = \"p\";\n// Then"),
+        "{}",
+        tri.ts_source
+    );
+    let hints = tri.hints.join("\n");
+    assert!(
+        hints.contains(
+            "Its constants have their values already: `label`, `n`, `c`, `closed`, `far`."
+        ),
+        "{hints}"
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let t = Tri::new(5);
+jvm::system::out_println(&jvm::concat!(t.name(), " ", t.sides(), " ", Main::seen(&t.clone().into())));
+jvm::system::out_println(&Low::new().name());
+let _ = Dot::new();"#,
+        ),
+        (
+            "Main::seen",
+            r#"match s.as_tri() {
+    Some(t) => jvm::concat!(t.n.get(), t.label.get(), t.count.get()),
+    None => "-".into(),
+}"#,
+        ),
+        (
+            "Shape::construct",
+            r#"jvm::system::out_println(&jvm::concat!("made ", self.name(), " ", self.sides(), " ", Main::seen(self)));"#,
+        ),
+        (
+            "Tri::construct",
+            "Shape::from(self.clone()).construct();\nself.boxed.set(Some(3));\nself.plain.set(Some(\"p\".into()));\nself.count.set(count);",
+        ),
+        (
+            "Tri::tri_name",
+            "Some(jvm::concat!(self.label.get(), self.label.get(), self.plain.get(), self.c.get(), self.closed.get(), self.far.get(), self.boxed.get()))",
+        ),
+        ("Tri::sides", "self.n.get() + self.n.get() + self.count.get()"),
+        ("Low::construct", "Tri::from(self.clone()).construct(1);"),
+        ("Dot::name", "self.none.get()"),
+        ("Dot::sides", "self.n.get()"),
+        ("Low::name", "Some(jvm::concat!(self.wide.get(), Tri::from(self.clone()).tri_name()))"),
+    ]);
+    assert_eq!(
+        printed,
+        "made tritrinullctrueInfinitynull 6 3tri0\ntritripctrueInfinity3 11 3tri5\nmade 1099511627776tritrinullctrueInfinitynull 6 3tri0\n1099511627776tritripctrueInfinity3\nmade  16 -\n"
+    );
+}
+
 /// The same with type parameters, a constructor that throws, and a Java
 /// method that has the name of the one that the rules add.
 #[test]

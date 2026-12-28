@@ -71,7 +71,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 인터페이스가 선언한 `name()`, `toString()`, `getMessage()`처럼 JDK의 상위 클래스가 이미 가진 메서드는, 프로그램에 코드가 없으면 규칙이 JDK의 것으로 잇습니다.
 - JDK의 인터페이스를 구현하는 클래스는 규칙이 런타임의 타입으로 잇습니다: `Iterator`와 `Iterable`은 `jvm::Iterate`와 `jvm::Iterable`의 구현, `Runnable`과 `java.util.function`의 것은 `.into()`로 `jvm::Func0` 등. 코드가 하위 클래스나 상수의 몸에만 있으면(`enum Op implements IntBinaryOperator { ADD { .. } }`) 위의 타입에 객체를 보고 고르는 메서드를 둡니다.
 - 상위 클래스의 필드는 `base: ShapeFields`에 있고 `Deref`로 이어집니다. 하위 클래스가 있는 클래스의 생성자는 필드 묶음(`ShapeFields::new`)을 만듭니다.
-- 하위 클래스가 있는 클래스의 생성자가 만들고 있는 객체를 쓰면(`ALL.add(this)`, 자기 메서드 호출, 람다, 안쪽 객체) 다른 코드가 하위 클래스의 생성자보다 먼저 그 객체를 봅니다. 그래서 상속으로 이어진 클래스 모두가 Java와 같은 순서로 만들어집니다. 규칙이 쓴 `new`가 `ShapeFields::blank()`(0, `false`, null)로 객체를 먼저 만들고 `construct`를 부르며, 모델은 `construct`에서 필드를 `set`으로 채웁니다. `super(..)`는 `Shape::from(self.clone()).construct(..)`입니다. 값을 받기 전에는 null인데 타입이 null을 모르는 필드는 `jvm::Late<T>`이고, 값을 받기 전에 읽으면 프로그램이 멈춥니다.
+- 하위 클래스가 있는 클래스의 생성자가 만들고 있는 객체를 쓰면(`ALL.add(this)`, 자기 메서드 호출, 람다, 안쪽 객체) 다른 코드가 하위 클래스의 생성자보다 먼저 그 객체를 봅니다. 그래서 상속으로 이어진 클래스 모두가 Java와 같은 순서로 만들어집니다. 규칙이 쓴 `new`가 `ShapeFields::blank()`(0, `false`, null. 컴파일 시점 상수인 `final int n = 3`은 처음부터 3)로 객체를 먼저 만들고 `construct`를 부르며, 모델은 `construct`에서 필드를 `set`으로 채웁니다. `super(..)`는 `Shape::from(self.clone()).construct(..)`입니다. 값을 받기 전에는 null인데 타입이 null을 모르는 필드는 `jvm::Late<T>`이고, 값을 받기 전에 읽으면 프로그램이 멈춥니다.
 - 안쪽 클래스가 바깥 객체를 쓰면 `outer`에, 메서드 안의 클래스가 쓰는 지역 변수는 그 이름의 필드에 담습니다. 생성자가 그것을 먼저 받습니다.
 - 안쪽 클래스가 바깥의 타입 매개변수를 쓰면(`class Chain<T> { class Node { T value; } }`) 그 매개변수를 자기 것으로 더합니다: `Node<T>`.
 
