@@ -278,16 +278,12 @@ type Change<'a> = (&'a str, bool, By);
 /// changes none (a part of one, or what lies behind a pointer, is none).
 fn change_of(n: &Value) -> Option<(&str, By)> {
     let children = clang::children(n);
-    let one = |e: &Value| {
-        let e = bare(e);
-        clang::kind(e) == "IntegerLiteral" && e.get("value").and_then(Value::as_str) == Some("1")
-    };
     let by = match (clang::kind(n), opcode(n)) {
         ("UnaryOperator", "++") => By::Up,
         ("UnaryOperator", "--") => By::Down,
         ("UnaryOperator", "&") => By::Other,
-        ("CompoundAssignOperator", "+=") if children.get(1).is_some_and(one) => By::Up,
-        ("CompoundAssignOperator", "-=") if children.get(1).is_some_and(one) => By::Down,
+        ("CompoundAssignOperator", "+=") if children.get(1).is_some_and(is_one) => By::Up,
+        ("CompoundAssignOperator", "-=") if children.get(1).is_some_and(is_one) => By::Down,
         ("CompoundAssignOperator", _) => By::Other,
         ("BinaryOperator", "=") => {
             let sum = bare(children.get(1)?);
@@ -297,8 +293,10 @@ fn change_of(n: &Value) -> Option<(&str, By)> {
             };
             let itself = |e: &Value| stored(e) == Some(to);
             match (clang::kind(sum), opcode(sum)) {
-                ("BinaryOperator", "+") if (itself(a) && one(b)) || (one(a) && itself(b)) => By::Up,
-                ("BinaryOperator", "-") if itself(a) && one(b) => By::Down,
+                ("BinaryOperator", "+") if (itself(a) && is_one(b)) || (is_one(a) && itself(b)) => {
+                    By::Up
+                }
+                ("BinaryOperator", "-") if itself(a) && is_one(b) => By::Down,
                 _ => By::Other,
             }
         }
@@ -839,15 +837,38 @@ impl<'a> Bound<'a> {
     }
 }
 
-/// The variable `i` of `i - 1`.
+/// The variable `i` of `i - 1`. One cut to a type narrower than `int` is
+/// the variable's less one only when that is the variable's own type
+/// (`uint8_t i = n - 1` for a `uint8_t n`, not for an `int n`).
 fn less_one(e: &Value, own_bool: bool) -> Option<&str> {
-    let e = uncast(e);
-    let children = clang::children(e);
-    let one = bare(children.get(1)?);
-    let is_one = clang::kind(one) == "IntegerLiteral"
-        && one.get("value").and_then(Value::as_str) == Some("1");
-    (clang::kind(e) == "BinaryOperator" && opcode(e) == "-" && is_one)
-        .then(|| exact_var(&children[0], own_bool))?
+    let less = uncast(e);
+    let [i, one] = clang::children(less) else {
+        return None;
+    };
+    let own = unqualified(type_of(uncast(i)));
+    let mut cuts = casts(e).filter(|cast| narrows(cast, own_bool));
+    (clang::kind(less) == "BinaryOperator"
+        && opcode(less) == "-"
+        && is_one(one)
+        && cuts.all(|cut| unqualified(type_of(cut)) == own))
+    .then(|| exact_var(i, own_bool))?
+}
+
+/// The casts around what [`uncast`] finds in `e`.
+fn casts(e: &Value) -> impl Iterator<Item = &Value> {
+    let cast = |e: &Value| matches!(clang::kind(e), "ImplicitCastExpr" | "CStyleCastExpr");
+    std::iter::successors(Some(e), move |e| {
+        let through = cast(e) || clang::kind(e) == "ParenExpr";
+        clang::children(e).first().filter(|_| through)
+    })
+    .take(MAX_EXPR_NODES)
+    .filter(move |e| cast(e))
+}
+
+/// The literal 1.
+fn is_one(e: &Value) -> bool {
+    let e = bare(e);
+    clang::kind(e) == "IntegerLiteral" && e.get("value").and_then(Value::as_str) == Some("1")
 }
 
 /// A loop counting a variable down (`while (n--)`): the variable and what
@@ -1202,9 +1223,10 @@ fn nonnegative(e: &Value, own_bool: bool) -> bool {
 /// value it reads for what its type says: a signed one may be negative
 /// (`(size_t)from` for an `int from`), and so may a difference of two
 /// numbers (`off - 1`), `-n` and `~n`. The distance between two pointers is
-/// taken for a step forward (`(size_t)(end - s)`). A variable is not
-/// followed to what it was given. None past [`MAX_EXPR_NODES`] nodes, and
-/// for a kind not listed.
+/// taken for a step forward (`(size_t)(end - s)`), and so is the size of
+/// something less one (`sizeof("ab") - 1`). A variable is not followed to
+/// what it was given. None past [`MAX_EXPR_NODES`] nodes, and for a kind
+/// not listed.
 fn upward(e: &Value, own_bool: bool) -> bool {
     let mut stack = vec![e];
     let mut nodes = 0usize;
@@ -1238,7 +1260,10 @@ fn upward(e: &Value, own_bool: bool) -> bool {
                     .and_then(Value::as_u64)
                     .is_some_and(|c| c < 128),
                 "BinaryOperator" => match opcode(n) {
-                    "-" => children.iter().all(is_pointer),
+                    "-" => {
+                        children.iter().all(is_pointer)
+                            || matches!(children, [size, one] if takes_a_byte(size) && is_one(one))
+                    }
                     // `c & 7` holds no more than the 7.
                     "&" if children
                         .iter()
@@ -1284,6 +1309,25 @@ fn upward(e: &Value, own_bool: bool) -> bool {
         }
     }
     true
+}
+
+/// The `sizeof` of a number, a pointer or an array of those with a written
+/// number of items: at least 1. A struct may have no members, which GNU C
+/// gives the size 0.
+fn takes_a_byte(e: &Value) -> bool {
+    let e = bare(e);
+    if e.get("name").and_then(Value::as_str) != Some("sizeof") {
+        return false;
+    }
+    let of = e.get("argType");
+    let of = of.or_else(|| clang::children(e).first()?.get("type"));
+    let Some(ty) = of.and_then(|ty| forms(ty).last()) else {
+        return false;
+    };
+    let (item, sizes) = ty.split_once('[').unwrap_or((ty, "1]"));
+    let mut sizes = sizes.trim_end_matches(']').split("][");
+    (number(item) || item.contains('*'))
+        && sizes.all(|size| size.parse::<u64>().is_ok_and(|size| size > 0))
 }
 
 /// An unsigned integer type (`size_t` desugars to `unsigned long`).
@@ -2141,7 +2185,8 @@ fn decrement(e: &Value, do_loop: bool) -> Option<&str> {
 /// The variable a loop condition only tests on its way down to zero, and
 /// whether every turn finds it at one or above: `n`, `n > 0`, `n >= 1`, `n !=
 /// 0`; or at zero too: `i >= 0`, `i > -1`, `i != -1`. Either side may be the
-/// number.
+/// number. An unsigned one is never above the largest there is (`i > -1`),
+/// and a -1 cut short is another number (`i != (unsigned char)-1`).
 fn above_zero(cond: &Value, own_bool: bool) -> Option<(&str, bool)> {
     let e = bare(cond);
     if clang::kind(e) == "DeclRefExpr" {
@@ -2165,8 +2210,11 @@ fn above_zero(cond: &Value, own_bool: bool) -> Option<(&str, bool)> {
             (rhs, op, literal(lhs)?)
         }
     };
+    let other = if std::ptr::eq(var, lhs) { rhs } else { lhs };
     let positive = match (op, to) {
         (">" | "!=", 0) | (">=", 1) => true,
+        (">", -1) if casts(other).any(|to| unsigned(type_of(to))) => return None,
+        ("!=", -1) if casts(other).any(|to| narrows(to, own_bool)) => return None,
         (">" | "!=", -1) | (">=", 0) => false,
         _ => return None,
     };
@@ -3482,6 +3530,10 @@ mod tests {
         json!({"kind": "IntegerLiteral", "type": {"qualType": "int"}, "value": value})
     }
 
+    fn cast(to: &str, from: &Value) -> Value {
+        json!({"kind": "CStyleCastExpr", "type": {"qualType": to}, "inner": [from]})
+    }
+
     fn op(kind: &str, opcode: &str, inner: &[&Value]) -> Value {
         json!({"kind": kind, "opcode": opcode, "type": {"qualType": "int"}, "inner": inner})
     }
@@ -3551,6 +3603,72 @@ mod tests {
         ] {
             assert_eq!(of(o, a, b), None, "{o} {a} {b}");
         }
+        // Compared as a `size_t` it is never above -1; as a byte -1 is 255.
+        let (large, byte) = (cast("unsigned long", &less), cast("unsigned char", &less));
+        assert_eq!(of(">", &n, &large), None);
+        assert_eq!(of("<", &large, &n), None);
+        assert_eq!(of("!=", &n, &large), ends(false));
+        assert_eq!(of("!=", &n, &byte), None);
+    }
+
+    #[test]
+    fn a_number_less_one_is_not_one_cut_short() {
+        let (n, one) = (var("n"), one_of("1"));
+        let less = op("BinaryOperator", "-", &[&n, &one]);
+        assert_eq!(less_one(&less, false), Some("n"));
+        assert_eq!(less_one(&cast("unsigned long", &less), false), Some("n"));
+        assert_eq!(less_one(&cast("unsigned char", &less), false), None);
+        // Cut to a byte once, it is not made whole again.
+        let twice = cast("int", &cast("unsigned char", &less));
+        assert_eq!(less_one(&twice, false), None);
+        // A byte less one is a byte, but no `signed char`.
+        let mut byte = var("n");
+        byte["type"] = json!({"qualType": "unsigned char"});
+        let less = op("BinaryOperator", "-", &[&cast("int", &byte), &one]);
+        assert_eq!(less_one(&cast("unsigned char", &less), false), Some("n"));
+        assert_eq!(less_one(&cast("signed char", &less), false), None);
+        for no in [
+            op("BinaryOperator", "-", &[&n, &one_of("2")]),
+            op("BinaryOperator", "-", &[&one, &n]),
+            op("BinaryOperator", "+", &[&n, &one]),
+            op("UnaryOperator", "-", &[&n]),
+            n,
+        ] {
+            assert_eq!(less_one(&no, false), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_what_may_be_empty_is_not_above_zero() {
+        let size = |of: Value| json!({"kind": "UnaryExprOrTypeTraitExpr", "name": "sizeof", "argType": of});
+        for ty in [
+            "int",
+            "char *",
+            "char[3]",
+            "int *[2][4]",
+            "int (*)[3]",
+            "const unsigned char[1]",
+        ] {
+            assert!(takes_a_byte(&size(json!({"qualType": ty}))), "{ty}");
+        }
+        for ty in [
+            "struct none",
+            "struct none[3]",
+            "char[0]",
+            "char[n]",
+            "int[2][n]",
+            "int[2][0]",
+            "int[]",
+        ] {
+            assert!(!takes_a_byte(&size(json!({"qualType": ty}))), "{ty}");
+        }
+        let named = json!({"qualType": "word", "desugaredQualType": "struct none"});
+        assert!(!takes_a_byte(&size(named)));
+        // `sizeof buf` says its type in what it is asked about.
+        let of = |ty: &str| json!({"kind": "UnaryExprOrTypeTraitExpr", "name": "sizeof", "inner": [{"kind": "DeclRefExpr", "type": {"qualType": ty}}]});
+        assert!(takes_a_byte(&of("char[3]")));
+        assert!(!takes_a_byte(&of("char[n]")));
+        assert!(!takes_a_byte(&one_of("3")));
     }
 
     #[test]

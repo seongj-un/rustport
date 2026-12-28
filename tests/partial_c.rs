@@ -11231,6 +11231,7 @@ size_t past_unsigned(const char *s, unsigned skip, size_t more);
 size_t past_masked(const char *s, int from);
 size_t past_measured(const char *s);
 size_t past_distance(const char *s);
+size_t past_prefix(const char *s);
 #endif
 "#;
 
@@ -11368,6 +11369,14 @@ size_t past_distance(const char *s)
         q++;
     return (size_t)(q - s);
 }
+
+size_t past_prefix(const char *s)
+{
+    const char *q = s + (sizeof("ab") - 1);
+    while (*q)
+        q++;
+    return (size_t)(q - s);
+}
 "#;
 
 const CUT_MAIN: &str = r#"#include <stdio.h>
@@ -11379,7 +11388,7 @@ int main(void)
     const char text[] = "ab,cd";
     printf("%ld %ld %ld %ld %ld\n", cut_packed(v, 3), cut_packed_held(v, 3), cut_bits(v, 3), kept_long(v, 3), kept_enum_index(v, 3));
     printf("%zu %zu %zu %zu %zu %zu\n", from_signed(text + 1, -1), from_less(text + 1, 0), from_sum(text + 1, 0, -1), from_minus(text, 0), from_step(text + 1, -1), from_handed(text + 1, -1));
-    printf("%zu %zu %zu %zu\n", past_unsigned(text, 1, 0), past_masked(text, 5), past_measured(text), past_distance(text));
+    printf("%zu %zu %zu %zu %zu\n", past_unsigned(text, 1, 0), past_masked(text, 5), past_measured(text), past_distance(text), past_prefix(text));
     return 0;
 }
 "#;
@@ -11389,7 +11398,8 @@ int main(void)
 /// the bind hands the core nothing. Before the fix the first nine were
 /// candidates: an unknown type was taken for one as wide as an `int`, and
 /// an offset for what its type says. What stays: an offset made of unsigned
-/// values, of a masked one, and of the distance between two pointers.
+/// values, of a masked one, of the distance between two pointers, and of a
+/// size less one.
 #[test]
 fn a_c_number_cut_short_or_made_large_is_no_evidence() {
     let dir = tempfile::tempdir().unwrap();
@@ -11419,6 +11429,7 @@ fn a_c_number_cut_short_or_made_large_is_no_evidence() {
             "past_masked",
             "past_measured",
             "past_distance",
+            "past_prefix",
         ],
     );
     assert!(
@@ -11460,6 +11471,10 @@ long down_left(const int *p, int n);
 long down_skipped(const int *p, int n);
 long down_maybe(const int *p, int n, int more);
 long down_early(const int *p, int n);
+long down_small(const int *p, unsigned char n);
+long down_cut_last(const int *p, int n);
+long down_cut_index(const int *p, int n);
+long down_never(const int *p, int n);
 size_t walk_escape(const char *s);
 size_t walk_inner(const char *s);
 size_t walk_back(const char *s);
@@ -11752,6 +11767,38 @@ long down_early(const int *p, int n)
     return s;
 }
 
+long down_small(const int *p, unsigned char n)
+{
+    long s = 0;
+    for (unsigned char i = n - 1; i >= 1; i--)
+        s = s * 3 + p[i];
+    return s;
+}
+
+long down_cut_last(const int *p, int n)
+{
+    long s = 0;
+    for (unsigned char i = (unsigned char)(n - 1); i > 0; i--)
+        s = s * 3 + p[i];
+    return s;
+}
+
+long down_cut_index(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n; i > 0; i--)
+        s = s * 3 + p[(unsigned char)(i - 1)];
+    return s;
+}
+
+long down_never(const int *p, int n)
+{
+    long s = 0;
+    for (unsigned i = (unsigned)n - 1; i > -1; i--)
+        s = s * 3 + p[i];
+    return s;
+}
+
 size_t walk_escape(const char *s)
 {
     size_t k = 0;
@@ -11819,6 +11866,7 @@ int main(void)
     printf("%ld %ld %zu %zu %zu\n", up_plus(v, 4), up_written(v, 4), walk_plus(text), walk_else(text), walk_index(text));
     printf("%ld %ld %ld %ld %ld %ld\n", down_half(v, 4), down_short(v, 4), down_past(v, 4), down_two(v, 4), down_grown(v, 4), down_again(v, 4));
     printf("%ld %ld %ld %ld %ld\n", down_flag(v, 4), down_left(v, 4), down_skipped(v, 4), down_maybe(v, 4, 1), down_early(v, 4));
+    printf("%ld %ld %ld %ld\n", down_small(v, 4), down_cut_last(v, 4), down_cut_index(v, 4), down_never(v, 4));
     printf("%zu %zu %zu\n", walk_escape(text), walk_inner(text), walk_two(text));
     return walk_back("") != 0;
 }
@@ -11826,12 +11874,13 @@ int main(void)
 
 /// Issue #113: a loop that goes down to zero reaches the n-th item as one
 /// that goes up to n does, `i += 1` and `i = i + 1` are `i++`, and a loop to
-/// a NUL may go one on in two branches. Before the fix the first seventeen
-/// were left out (`boundary`). What reaches fewer items, or may step past
-/// the NUL, still is: a start that is not n or n - 1, a count changed
-/// elsewhere or by two, a flag the loop sets, a way out of the loop, a
-/// `continue` before the pointer's step, a start that may not run, `p[n -
-/// 1]` after `n--`, and two steps on one way through a turn.
+/// a NUL may go one on in two branches. Before the fix the eighteen of the
+/// second list were left out (`boundary`). What reaches fewer items, or may
+/// step past the NUL, still is: a start that is not n or n - 1, a count
+/// changed elsewhere or by two, a flag the loop sets, a way out of the loop,
+/// a `continue` before the pointer's step, a start that may not run, `p[n -
+/// 1]` after `n--`, an n - 1 cut to a byte, an unsigned number tested
+/// against -1, and two steps on one way through a turn.
 #[test]
 fn a_c_loop_down_from_n_and_a_walk_by_two_ways_are_evidence() {
     let dir = tempfile::tempdir().unwrap();
@@ -11859,6 +11908,9 @@ fn a_c_loop_down_from_n_and_a_walk_by_two_ways_are_evidence() {
             ("down_skipped", "매개변수 n을"),
             ("down_maybe", "매개변수 n을"),
             ("down_early", "매개변수 n을"),
+            ("down_cut_last", "매개변수 n을"),
+            ("down_cut_index", "매개변수 n을"),
+            ("down_never", "매개변수 n을"),
             ("walk_escape", "char 포인터"),
             ("walk_inner", "char 포인터"),
             ("walk_back", "char 포인터"),
@@ -11877,6 +11929,7 @@ fn a_c_loop_down_from_n_and_a_walk_by_two_ways_are_evidence() {
             "down_beside",
             "down_written",
             "down_do",
+            "down_small",
             "up_plus",
             "up_written",
             "walk_plus",
