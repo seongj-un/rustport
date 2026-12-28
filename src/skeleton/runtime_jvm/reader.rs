@@ -49,8 +49,10 @@ impl Reader {
     /// the end.
     pub fn read_into(&self, chars: &Array<u16>) -> Result<i32, Throwable> {
         let (mut units, most) = (Vec::new(), chars.length() as usize);
-        self.0.fetch(&mut units, most)?;
+        let read = self.0.fetch(&mut units, most);
+        // Also what came before the reading failed.
         chars.with(|chars| chars[..units.len()].copy_from_slice(&units));
+        read?;
         Ok(if units.is_empty() && most > 0 {
             -1
         } else {

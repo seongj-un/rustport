@@ -556,6 +556,27 @@ public class JvmIo extends JvmCases {
             }));
             return b.append(result(after::ready)).append(result(after::read)).append(result(() -> after.read(new char[0]))).toString();
         });
+        kase("an array of char when the reading fails", () -> {
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < 5; i++) {
+                // The last one is cut off: more has to be read for it.
+                byte[] all = "\uD83D\uDE00abc\uAC00".getBytes(StandardCharsets.UTF_8);
+                InputStream in = new Source(Arrays.copyOf(all, i == 0 ? 5 : i == 1 ? 8 : all.length), 0).in();
+                Reader below = new InputStreamReader(in);
+                Reader r = i < 2 ? below : i < 4 ? new BufferedReader(below, 3) : new BufferedReader(new BufferedReader(below, 4), 3);
+                b.append(result(r::read));
+                Closeable closed = i == 3 ? in : below;
+                b.append(result(() -> {
+                    closed.close();
+                    return ' ';
+                }));
+                for (int n = 0; n < 3; n++) {
+                    char[] c = new char[5];
+                    b.append(result(() -> r.read(c))).append(Arrays.hashCode(c)).append(' ').append((int) c[0]).append(' ');
+                }
+            }
+            return b.toString();
+        });
         kase("bytes", () -> {
             InputStream in = new Source("a\uAC00\n", 0).in();
             byte[] b = new byte[2];

@@ -863,6 +863,31 @@ fn small_inputs_are_read_as_by_the_jdk() {
         ]);
         first + &closed + &late + &end
     });
+    c.case("an array of char when the reading fails", || {
+        let mut b = String::new();
+        for (i, end) in [5, 8, 10, 10, 10].into_iter().enumerate() {
+            let from = source(&"\u{1F600}abc\u{AC00}".as_bytes()[..end], 0).0;
+            let below = InputStreamReader::new(from.clone());
+            let over = |r: Reader, size| BufferedReader::with_size(r, size).unwrap();
+            let r: Reader = match i {
+                0 | 1 => below.clone(),
+                2 | 3 => over(below.clone(), 3).into(),
+                _ => over(over(below.clone(), 4).into(), 3).into(),
+            };
+            b += &res(r.read());
+            match i {
+                3 => from.close().unwrap(),
+                _ => below.close().unwrap(),
+            }
+            b += "= ";
+            for _ in 0..3 {
+                let c = Array::new(5).unwrap();
+                b += &res(r.read_into(&c));
+                b += &format!("{} {} ", jvm::arrays::hash_code(&c), c.at(0));
+            }
+        }
+        b
+    });
     c.case("bytes", || {
         let from = input("a\u{AC00}\n");
         let b = Array::new(2).unwrap();
