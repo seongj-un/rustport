@@ -145,7 +145,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 뒤인지는 적힌 자리가 아니라 실행 순서로 봅니다. `return`, `throw`, `break`, `process.exit()` 다음에 적힌 코드와 `if`의 다른 갈래, 다른 `case`는 뒤에 돌지 않습니다(반복문 안의 `if (bad) return { flags, error };` 다음에 적은 `flags[key] = value`). `finally`, `break` 없이 이어지는 `case`, 반복문의 다음 회차와 `forEach` 같은 배열 메서드의 다음 원소는 뒤에 돕니다.
   - 객체는 이름과 필드로 구분합니다. 같은 클래스의 객체 둘에 서로 다른 `repo`를 담아도 `Service.repo` 하나로 보고, 이름이 같은 변수에 담긴 것만 견줍니다. 부르는 곳을 모두 알 수 없는 함수(값으로 넘긴 함수, interface의 메서드) 안의 코드는 언제든 실행될 수 있는 것으로 봅니다.
   - 멈추지 않게 고치는 방법: 객체를 필드에 담지 않고 메서드의 매개변수로 넘기거나(`service.add(repo, 1)`), 담은 쪽의 메서드로만 읽고 바꿉니다(`service.size()`).
-  - 보지 못하는 것: 배열이나 맵의 원소로 넣은 객체를 옛 이름으로 바꾸는 것(`this.tasks.push(task); task.done = true`).
+  - 보지 못하는 것: 배열이나 맵의 원소로 넣은 객체를 옛 이름으로 바꾸는 것(`this.tasks.push(task); task.done = true`), 펼쳐서 만든 객체가 원래 객체와 함께 갖는 필드(`const next = { ...state, n: 1 }` 다음의 `state.rows.push("a")`).
 - TypeScript의 접근자와 정적 필드(issue #156):
   - `get size()`는 `pub fn size(&self) -> f64`, `set size(v)`는 `pub fn set_size(&mut self, v: f64)`처럼 메서드입니다. 접근자가 `this`를 바꾸지 않으면 `&self`입니다. 읽기만 해도 값을 바꾸는 getter는 `&mut self`이고, 그 속성을 읽는 함수의 매개변수도 `&mut`가 됩니다. `setSize` 메서드가 이미 있으면 setter가 `set_size2`가 되고 `notes`에 적습니다.
   - 접근자는 struct의 필드가 아니라서 `JSON.stringify`에 나오지 않습니다(JavaScript와 같음).
