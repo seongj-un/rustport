@@ -4233,6 +4233,79 @@ console.log(best.n, sorted.length);
     }
 }
 
+/// Review of PR #324: `const { todos } = store` is there before the value of
+/// a later name changes what is in `store`, which nothing else names. Refused
+/// where the change may be in the part both have, or in one the first has.
+#[test]
+fn a_name_is_refused_when_the_value_of_a_later_one_changes_its_object() {
+    let base = "type T = { done: boolean };
+type Store = { todos: T[]; cols: T[] };
+const store: Store = { todos: [{ done: false }], cols: [{ done: false }] };
+function mark(t: T): T { t.done = true; return t; }
+function markAll(ts: T[]): T[] { for (const t of ts) t.done = true; return ts; }
+function markOne(a: T[], b: T[]): T[] { a[0]!.done = true; return b; }
+function sizeOf(ts: T[]): number { return ts.length; }
+";
+    let second = "second top-level name for an object that changes";
+    for (first, later, refused) in [
+        (
+            "const { todos: one } = store;",
+            "markAll(store.todos)",
+            true,
+        ),
+        (
+            "const { todos: one = [] } = store;",
+            "markAll(store.todos)",
+            true,
+        ),
+        (
+            "const { todos: [one] } = store;",
+            "markAll(store.todos)",
+            true,
+        ),
+        ("const [one] = store.todos;", "markAll(store.todos)", true),
+        ("const one = store.todos;", "markAll(store.todos)", true),
+        (
+            "const one = store.todos[0]!;",
+            "mark(store.todos[0]!)",
+            true,
+        ),
+        ("const one = store.todos;", "store.todos.shift()", true),
+        // It changes one part and gives another.
+        (
+            "const one = store.todos;",
+            "markOne(store.todos, store.cols)",
+            true,
+        ),
+        (
+            "const one = store.todos;",
+            "markOne(store[\"todos\"], store[\"cols\"])",
+            true,
+        ),
+        // Another part, or no change.
+        ("const one = store.cols;", "markAll(store.todos)", false),
+        (
+            "const one = store.cols;",
+            "markAll(store[\"todos\"])",
+            false,
+        ),
+        ("const one = store.todos;", "sizeOf(store.todos)", false),
+    ] {
+        let text = format!("{base}{first}\nconst all = {later};\nconsole.log(one, all);\n");
+        let want = if refused {
+            vec![(8, second), (9, second)]
+        } else {
+            vec![]
+        };
+        assert_eq!(listed(&read_main(&text)), want, "{text}");
+    }
+    // The change comes before the name.
+    let text = format!(
+        "{base}const all = markAll(store.todos);\nconst {{ todos }} = store;\nconsole.log(todos, all);\n"
+    );
+    assert_eq!(listed(&read_main(&text)), [], "{text}");
+}
+
 /// Review of PR #215: `const best = rows[0]` is a value of its own while
 /// only `rows` changes (`rows.push(..)`), or what changed `rows[0]` ran
 /// before there was a `best`; a change of the element itself is refused, by

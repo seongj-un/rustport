@@ -4540,6 +4540,21 @@ function partsOf(e) {
   return COPYING_METHODS.has(method) && method !== "map" && method !== "flatMap" ? copied(partsOf(receiver)) : [];
 }
 
+/** Whether `node` has the top-level value `root` only to read its member
+ * `key`. */
+function readsOnly(node, root, key) {
+  if (ts.isIdentifier(node) && namedSymbol(node)?.valueDeclaration === root) {
+    // Also `data.store` of `import * as data`.
+    let at = node.parent.name === node && ts.isPropertyAccessExpression(node.parent) ? node.parent : node;
+    while (bare(at.parent) !== at.parent) at = at.parent;
+    const { parent } = at;
+    if (ts.isPropertyAccessExpression(parent)) return parent.name.text === key;
+    const index = ts.isElementAccessExpression(parent) && parent.expression === at ? parent.argumentExpression : undefined;
+    return index !== undefined && ts.isLiteralExpression(index) && index.text === key;
+  }
+  return ts.forEachChild(node, (child) => !readsOnly(child, root, key)) !== true;
+}
+
 /** Whether a function in `node` may run after `node` did. */
 function holdsLater(node) {
   if (ts.isFunctionLike(node) && !runsAtOnce(node)) return true;
@@ -4576,9 +4591,10 @@ function refuseSecondNames() {
       for (const { from, key } of sources) {
         for (const part of partsOf(from)) {
           if ((part.copy && key === undefined) || part.root === decl) continue;
-          links.push({ decl, value, root: part.root, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) });
-          if (!roots.has(from)) roots.set(from, new Set());
-          roots.get(from).add(part.root);
+          const link = { decl, value, from, root: part.root, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) };
+          links.push(link);
+          if (!roots.has(from)) roots.set(from, new Map());
+          roots.get(from).set(part.root, link.key);
         }
       }
     }
@@ -4603,6 +4619,9 @@ function refuseSecondNames() {
     // (`const best = rows[0]; const all = touch(rows);`).
     if (own === undefined || code === undefined) return;
     const inside = new Set([...facts.constsInside, ...changesOf(facts, none)]);
+    // It may change another part than the one it gives: `cols` of
+    // `both(data.rows, data.cols)`.
+    for (const [root, key] of own) if (inside.has(root) && typeof key === "string" && !readsOnly(code, root, key)) used.add(root);
     if (inside.size > 0 || facts.constsMutated.size > 0) whileComputed.push({ changed: facts.constsMutated, inside, code });
   };
   for (const { facts } of units.values()) look(facts);
@@ -4648,7 +4667,8 @@ function refuseSecondNames() {
     if (!changes.some(({ changed, inside, code }) => !above(code)
       && group.some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))
       && !whileComputed.some(({ changed, inside, code }) => {
-        const deep = group.some((decl) => inside.has(decl));
+        // `data` itself is in no group of `data.rows`.
+        const deep = group.some((decl) => inside.has(decl)) || own.some((link) => link.from === code && inside.has(link.root));
         return (deep || group.some((decl) => changed.has(decl))) && own.some((link) => (deep || link.key === undefined) && isBefore(link, code));
       })) continue;
     for (const { value, root } of own) {
