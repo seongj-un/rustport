@@ -3254,6 +3254,35 @@ public class Main {
     assert!(!jvm(&program, "Main.Kept").identity);
 }
 
+/// Its own first, in the order of the source, then those of the classes it
+/// makes as they are found: a prompt lists them, so every JDK has to give one
+/// order.
+#[test]
+fn what_a_local_class_takes_has_one_order() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static int run(int a, int b, int c, int d) {
+        class First { int f() { return b + a; } }
+        class Second { int f() { return d + new First().f(); } }
+        class Third { int f() { return c + new Second().f() + new First().f() + a; } }
+        class Fourth extends Second { int g() { return new Third().f() + b; } }
+        return new Third().f() + new Fourth().g();
+    }
+    public static void main(String[] args) { System.out.println(run(1, 2, 3, 4)); }
+}
+"#,
+    )]);
+    let names = |class: &str| -> Vec<String> {
+        let all = &jvm(&program, class).captures;
+        all.iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names("Main.1First"), ["b", "a"]);
+    assert_eq!(names("Main.1Second"), ["d", "b", "a"]);
+    assert_eq!(names("Main.1Third"), ["c", "a", "b", "d"]);
+    assert_eq!(names("Main.1Fourth"), ["b", "d", "c", "a"]);
+}
+
 #[test]
 fn what_is_outside_the_range_is_listed_with_its_place() {
     let program = read("outside");
