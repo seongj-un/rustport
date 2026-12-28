@@ -117,6 +117,21 @@ pub fn bundle_of(
     Ok(seen.into_iter().collect())
 }
 
+/// The module state the functions of `bundle` read, as the facts name it
+/// (`reads_state`): each as the file that defines the name, and the name.
+/// [`core_crate::prune_with_constants`] follows the imports of the program
+/// and is told of the rest by this: an import inside a function.
+pub fn reads_of(bundle: &[String], facts: &[FunctionFacts]) -> BTreeSet<(String, String)> {
+    let by_id: BTreeMap<&str, &FunctionFacts> = facts.iter().map(|f| (f.id.as_str(), f)).collect();
+    bundle
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()))
+        .flat_map(|f| f.reads_state.iter())
+        .filter_map(|state| state.split_once(':'))
+        .map(|(file, name)| (file.to_string(), name.to_string()))
+        .collect()
+}
+
 /// `rustport convert --partial`: the skeleton core, the bind crate and
 /// the linked copy; then, unless `--skeleton-only`, the model writes the
 /// core's bodies (stage 5B, [`fill`]). Returns whether the result is
@@ -141,21 +156,23 @@ pub fn convert_partial_with(
     let lang = crate::partial::ts::suggest::project_lang(&options.project, options.lang)?;
     let selected = read_selection(partial)?;
     if !options.skeleton_only {
-        if matches!(lang, Lang::Ts | Lang::C) {
-            return Err(Error::usage(
-                "--partial로 본문을 채우는 것은 아직 Python 프로젝트만 됩니다. TypeScript와 C는 --skeleton-only와 함께 쓰세요",
-            ));
-        }
         // Before anything is written: a fill needs cases to judge with.
         fill::precheck(options)?;
     }
     match lang {
-        Lang::Ts => return crate::partial::ts::convert::convert_partial(options, selected),
-        Lang::C => return crate::partial::c::convert::convert_partial(options, selected),
+        Lang::Ts => {
+            return crate::partial::ts::convert::convert_partial(options, selected, model);
+        }
+        Lang::C => return crate::partial::c::convert::convert_partial(options, selected, model),
         _ => {}
     }
     let isolation = convert::isolation()?;
-    let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;
+    let Planned {
+        plan,
+        core,
+        others,
+        classes,
+    } = plan_for(&options.project, options.lang, selected, false)?;
     let (selected, bundle) = (&plan.selected, &plan.bundle);
     if !options.skeleton_only
         && let Some(dir) = &options.replay
@@ -225,6 +242,7 @@ pub fn convert_partial_with(
             runtime_outline: crate::fill::prompt::runtime_outline_py(&hints),
             boundary: fill::python::boundary(&plan.functions),
             extra: Vec::new(),
+            classes,
             speed: fill::SpeedRule::Faster,
             check_core: crate::partial::compare::check_core,
         },
@@ -232,12 +250,14 @@ pub fn convert_partial_with(
     )
 }
 
-/// What the rules make of a selection: the plan, the core skeleton and
-/// the bundle's functions beyond the selection.
+/// What the rules make of a selection: the plan, the core skeleton, the
+/// bundle's functions beyond the selection, and the exception classes the
+/// core holds whole, for a fill's prompts.
 pub struct Planned {
     pub plan: Plan,
     pub core: Skeleton,
     pub others: Vec<String>,
+    pub classes: Vec<fill::prompt::ClassSource>,
 }
 
 /// The rules' plan for `selected` in `project` (`convert --partial`
@@ -278,13 +298,7 @@ pub fn plan_for(
     // model is shown the constant and asked for it like one of the
     // function's own module. The facts name what a function reads by the
     // file that defines it, an import inside the function included.
-    let reads: BTreeSet<(String, String)> = bundle
-        .iter()
-        .filter_map(|id| by_id.get(id.as_str()))
-        .flat_map(|f| f.reads_state.iter())
-        .filter_map(|state| state.split_once(':'))
-        .map(|(file, name)| (file.to_string(), name.to_string()))
-        .collect();
+    let reads = reads_of(&bundle, &facts.functions);
     let pruned = core_crate::prune_with_constants(&input.program, &keep, &record_classes, &reads);
     let core = skeleton::generate_partial(&pruned, bind_py::CORE_LIB);
     let records = records::records(&facts, &core);
@@ -442,7 +456,13 @@ pub fn plan_for(
         functions,
         records: records.records.into_values().collect(),
     };
-    Ok(Planned { plan, core, others })
+    let classes = fill::prompt::exception_classes(&pruned, &core);
+    Ok(Planned {
+        plan,
+        core,
+        others,
+        classes,
+    })
 }
 
 /// Runs `partial_link.py` on the copy, confined, writing only there.

@@ -5764,6 +5764,130 @@ fn a_function_the_core_never_answered_fails_the_comparison() {
     assert_eq!(scale["fallbacks"], serde_json::json!({}), "{scale}");
 }
 
+/// Re-review of PR #179: the report keeps three calls of each kind, and a
+/// call the program makes again and again filled all three places, so a
+/// model was shown one example. `twice` is called four times with 3, then
+/// with 5 and with 7. The core is still `todo!()`: all six calls fail in
+/// it and are counted, and the three shown are the three different ones.
+/// With a core that answers wrongly the same holds for the calls whose
+/// result differs.
+#[test]
+fn a_call_made_again_takes_one_place_among_the_calls_a_report_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let calc = "def twice(n: int) -> int:\n    return n * 2\n";
+    let main = "import calc\n\n\nif __name__ == \"__main__\":\n    print([calc.twice(n) for n in (3, 3, 3, 3, 5, 7)])\n";
+    let sample = py_sample(
+        dir.path(),
+        "again",
+        &[("calc.py", calc), ("main.py", main)],
+        &[("six", "[]")],
+    );
+    let out_dir = dir.path().join("out");
+    record_and_convert(&sample, "calc.py:twice", &out_dir);
+    let shown_args = |list: &Value| -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["args"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let different = [
+        "[[\"int\", \"3\"]]",
+        "[[\"int\", \"5\"]]",
+        "[[\"int\", \"7\"]]",
+    ];
+
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let twice = &report["functions"]["calc.py:twice"];
+    assert_eq!(
+        (&twice["calls"], &twice["same"], &twice["core_failed"]),
+        (&6.into(), &6.into(), &6.into()),
+        "{twice}"
+    );
+    assert_eq!(
+        twice["core_failed_kinds"],
+        serde_json::json!({"panic": 6}),
+        "{twice}"
+    );
+    assert_eq!(
+        shown_args(&twice["core_failed_shown"]),
+        different,
+        "{twice}"
+    );
+
+    let core = out_dir.join("core/src/calc.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert_eq!(skeleton.matches("todo!()").count(), 1, "{skeleton}");
+    fs::write(&core, skeleton.replacen("todo!()", "n * 2 + 1", 1)).unwrap();
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let twice = &report["functions"]["calc.py:twice"];
+    assert_eq!(
+        (&twice["calls"], &twice["same"], &twice["different"]),
+        (&6.into(), &0.into(), &6.into()),
+        "{twice}"
+    );
+    assert_eq!(shown_args(&twice["shown"]), different, "{twice}");
+    assert_eq!(
+        twice["shown"][2]["linked"], "{\"result\": [\"int\", \"15\"]}",
+        "{twice}"
+    );
+}
+
+/// Issue #212: a partial core has no `main` to tell the runtime which
+/// Python the original runs with, and the runtime's `sum` adds an int
+/// among floats as 3.14 does until it is told. The bind crate tells it
+/// when a module is loaded, from the Python that loads it. `bill` adds
+/// two ints among floats, which 3.12 and 3.13 round to
+/// 653.8199999999999 and 3.14 to 653.82 (the runtime's
+/// `SUMS_BEFORE_3_14`); its core calls `py::sum`, as the fill's prompt
+/// says to, and gives what the original gives under the Python that runs
+/// the case. Under 3.14 the runtime agrees untold, so there only the
+/// lines of the bind crate tell a crate that says nothing.
+#[test]
+fn a_core_sums_floats_as_the_python_that_loads_it_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let calc = "def bill(a: float, b: int, c: int, d: float, e: float) -> float:\n    return sum([a, b, c, d, e])\n";
+    let main = "import calc\n\n\nif __name__ == \"__main__\":\n    print(calc.bill(98.81, 63, 437, 48.35, 6.66))\n";
+    let sample = py_sample(
+        dir.path(),
+        "sums",
+        &[("calc.py", calc), ("main.py", main)],
+        &[("bill", "[]")],
+    );
+    let out_dir = dir.path().join("out");
+    record_and_convert(&sample, "calc.py:bill", &out_dir);
+    // A module says the version first, with the runtime's function.
+    let bind = fs::read_to_string(out_dir.join("bind/src/lib.rs")).unwrap();
+    assert!(
+        bind.contains("    conv::quiet_panics();\n    conv::follow_python(m.py());\n"),
+        "{bind}"
+    );
+    let conv = fs::read_to_string(out_dir.join("bind/src/conv.rs")).unwrap();
+    assert!(
+        conv.contains("        partial_core::py::set_python_minor(minor);\n"),
+        "{conv}"
+    );
+
+    let core = out_dir.join("core/src/calc.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert_eq!(skeleton.matches("todo!()").count(), 1, "{skeleton}");
+    let body = "py::sum([py::Num::from(a), py::Num::from(b), py::Num::from(c), py::Num::from(d), py::Num::from(e)], 0).as_f64()";
+    fs::write(&core, skeleton.replacen("todo!()", body, 1)).unwrap();
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let bill = &report["functions"]["calc.py:bill"];
+    assert_eq!(
+        (&bill["calls"], &bill["same"], &bill["different"]),
+        (&1.into(), &1.into(), &0.into()),
+        "{bill}"
+    );
+}
+
 /// The reference selection converted (skeleton), its core filled with
 /// `reference-partial/core/src/textcore.rs`, then compared: every case
 /// passes, the calls that cannot cross go back to Python and are counted
