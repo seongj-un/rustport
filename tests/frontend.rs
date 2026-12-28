@@ -4245,6 +4245,28 @@ console.log(last() === last());
     }
 }
 
+/// Second security review of PR #273: the same two types inside a generic
+/// type with many arguments are compared once. Compared for every argument
+/// at every depth, these took all the memory there is.
+#[test]
+fn types_with_many_arguments_in_each_other_are_compared_once() {
+    let params: Vec<String> = (0..10).map(|i| format!("T{i}")).collect();
+    let mut code = format!("{SINKS}interface P<{}> {{ v: T0 }}\n", params.join(", "));
+    for name in ["Memory", "Sink"] {
+        let mut held = name.to_string();
+        for i in 0..8 {
+            code += &format!("type {name}{i} = P<{}>;\n", vec![held; 10].join(", "));
+            held = format!("{name}{i}");
+        }
+    }
+    code += "function use(p: Sink7): void {}\nuse({} as Memory7);\n";
+    let program = read_main(&code);
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    let line = code.lines().count();
+    let other = format!("a value of another type, main.ts:{line}");
+    assert_eq!(objects.refused, Some(other));
+}
+
 /// Issue #157: an interface with functions stays an object with functions
 /// in it where no object of a class goes to it.
 #[test]

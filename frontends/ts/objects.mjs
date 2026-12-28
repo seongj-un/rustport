@@ -131,9 +131,15 @@ export function classObjects({
   }
 
   /** The interfaces that a value of type `from` holds as another type where
-   * `to` is expected, with those types: `Circle[]` as `Shape[]`. */
-  function lost(from, to, depth = 0) {
+   * `to` is expected, with those types: `Circle[]` as `Shape[]`. `seen`:
+   * how deep the types were compared already, so that `P<A, A, A>` in
+   * `P<.., .., ..>` is not compared again for each argument. */
+  function lost(from, to, depth = 0, seen = new Map()) {
     if (from === to || depth > 8 || parts(from).every((t) => t.flags & NO_OBJECT)) return [];
+    if (!seen.has(from)) seen.set(from, new Map());
+    // Less deep than before: `depth` ends the comparison further down.
+    if (seen.get(from).get(to) <= depth) return [];
+    seen.get(from).set(to, depth);
     const reference = (t) => t.flags & ts.TypeFlags.Object && t.objectFlags & ts.ObjectFlags.Reference;
     const [a, b] = [parts(from), parts(to)];
     if (a.length === 1 && b.length === 1 && reference(a[0]) && reference(b[0]) && a[0].target === b[0].target) {
@@ -141,7 +147,7 @@ export function classObjects({
       return checker.getTypeArguments(b[0]).flatMap((wanted, i) => {
         const own = parts(wanted).map(interfaceOf).find(Boolean);
         const same = own === undefined || parts(given[i]).every((t) => interfaceOf(t) === own);
-        return same ? lost(given[i], wanted, depth + 1) : [{ to: own, given: parts(given[i]) }];
+        return same ? lost(given[i], wanted, depth + 1, seen) : [{ to: own, given: parts(given[i]) }];
       });
     }
     const held = mentions(from);
