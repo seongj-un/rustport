@@ -1706,6 +1706,9 @@ function scanUnit(body, params, unit) {
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
   const aliases = new Map();
+  // Where a parameter or a local name got a new value (`o = { ...DEFAULTS,
+  // ...o };`), by its symbol, and what that has of the one before (`v`).
+  const renewed = new Map();
   // Assignment targets, and whether they are read too (`x += 1`).
   const targets = new Map();
   // Where it takes something out of a field or a constant (`place`), and the
@@ -1801,6 +1804,8 @@ function scanUnit(body, params, unit) {
     if (ts.isIdentifier(e)) {
       const symbol = checker.getSymbolAtLocation(e);
       if (symbol === undefined) return undefined;
+      const last = (renewed.get(symbol) ?? []).filter(({ node }) => node.end <= e.pos && holds(node.parent, e)).at(-1);
+      if (last !== undefined) return last.v;
       if (aliases.has(symbol)) return aliases.get(symbol);
       if (paramSymbols.has(symbol)) return { who: paramSymbols.get(symbol), copy: false, read: e.pos };
       const read = constant(symbol);
@@ -1876,6 +1881,7 @@ function scanUnit(body, params, unit) {
       const symbol = checker.getSymbolAtLocation(name);
       // `let p = head; while (p) { p.n = 1; p = p.next; }`
       const moves = assignedIn(name.getSourceFile()).has(symbol);
+      renewed.delete(symbol);
       if (symbol !== undefined) aliases.set(symbol, moves ? { ...v, inner: true } : v);
     } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
       for (const part of name.elements) {
@@ -2010,7 +2016,15 @@ function scanUnit(body, params, unit) {
       bind(node.name, value(node.initializer));
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
+      const symbol = checker.getSymbolAtLocation(node.left);
+      const old = value(node.left);
       bind(node.left, value(node.right));
+      // What follows in the block has the new value, whatever ran before.
+      // `o = { ...o }` still has the members of the old one.
+      if (isNew(node.right) && constant(symbol) === undefined && ts.isExpressionStatement(node.parent) && ts.isBlock(node.parent.parent)) {
+        const v = old && !ts.isCallExpression(bare(node.right)) && mentions(node.right, symbol) ? { ...old, copy: true, inner: true } : undefined;
+        renewed.set(symbol, [...(renewed.get(symbol) ?? []), { node: node.parent, v }]);
+      }
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && resolvedDeclaration(node) === undefined) {
       const elements = element(value(node.expression.expression), node);
@@ -2102,14 +2116,20 @@ function scanUnit(body, params, unit) {
     }
     ts.forEachChild(node, (child) => visit(child, caught));
   };
-  const gives = (e) => {
+  const sidesOf = (e) => (ts.isConditionalExpression(e) ? [e.whenTrue, e.whenFalse]
+    : ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) ? [e.left, e.right] : undefined);
+  // `name`: what the `return` has where `e` is a side of what it names.
+  const gives = (e, name) => {
     e = bare(e);
     // Each side of `return options ?? DEFAULTS`.
-    const sides = ts.isConditionalExpression(e) ? [e.whenTrue, e.whenFalse]
-      : ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) ? [e.left, e.right] : undefined;
-    if (sides !== undefined) return sides.forEach(gives);
+    const sides = sidesOf(e);
+    if (sides !== undefined) return sides.forEach((side) => gives(side, name));
+    // Of `const larger = a.n > b.n ? a : b; return larger;` too.
+    const decl = ts.isIdentifier(e) && name === undefined ? declarationOf(checker.getSymbolAtLocation(e)) : undefined;
+    if (decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer && sidesOf(bare(decl.initializer)) && !reassigned(decl)
+      && ts.findAncestor(decl, ts.isFunctionLike) === unit) return gives(decl.initializer, e);
     const v = value(e);
-    if (v !== undefined && !v.free) facts.gives.push(isTakenOut(e, v) ? { ...v, unsure: true } : v);
+    if (v !== undefined && !v.free) facts.gives.push(isTakenOut(name ?? e, v) ? { ...v, unsure: true } : v);
   };
   for (const node of [].concat(body ?? [])) visit(node, false);
   if (unit !== undefined && ts.isArrowFunction(unit) && !ts.isBlock(unit.body)) gives(unit.body);
@@ -2130,6 +2150,13 @@ function goesOnTo(node, end) {
 }
 
 const holds = (whole, part) => whole.pos <= part.pos && part.end <= whole.end;
+
+/** Whether `e` makes a new object or array of its own. */
+function isNew(e) {
+  e = bare(e);
+  return ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e) || ts.isNewExpression(e)
+    || (ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "structuredClone");
+}
 
 /** Whether `node` names `symbol`. */
 function mentions(node, symbol) {
@@ -3822,7 +3849,8 @@ function copyChanges() {
       const lost = (decl) => {
         const { values, self, params } = lostOf(decl, handedOutSurely, given !== first || first.deep);
         // Not of an argument that only this call has (`first([a, b])`).
-        const kept = params.filter((i) => given.args?.[i] !== undefined && isKept(given.args[i].node));
+        const inside = given !== first || first.deep;
+        const kept = params.filter((i) => given.args?.[i] !== undefined && isKept(given.args[i], inside || handedOutSurely.get(decl).params.get(i).deep));
         return { values, self, kept, any: values.length > 0 || self || kept.length > 0 };
       };
       const { values, self, kept, any } = lost(given.from);
@@ -3844,14 +3872,23 @@ function copyChanges() {
 }
 const changedCopies = copyChanges();
 
-/** Whether something else than the call has the value of its argument `e`
- * after it. What the call gives takes its place in `tree = insert(tree, 1)`. */
-function isKept(e) {
-  let call = e.parent;
+/** Whether something else than the call has the value `v` of its argument
+ * `node` after it, or what is in it (`inside`): not a new one (`rows.slice()`,
+ * `text.split(",")`), nor where what the call gives takes its place (`tree =
+ * insert(tree, 1)`). */
+function isKept({ node, v }, inside) {
+  let call = node.parent;
   while (bare(call.parent) !== call.parent) call = call.parent;
   const { parent } = call;
-  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === call && sameText(parent.left, bare(e))) return false;
-  while (ts.isPropertyAccessExpression(e = bare(e)) || ts.isElementAccessExpression(e) || ts.isCallExpression(e)) e = e.expression;
+  let e = bare(node);
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === call && sameText(parent.left, e)) return false;
+  if (ts.isIdentifier(e)) return true;
+  if (v?.free || (v?.copy && !inside)) return false;
+  if (v?.from !== undefined) {
+    const { values, self, params } = handedOutSurely.get(v.from);
+    if (values.size === 0 && self === undefined && params.size === 0) return false;
+  }
+  while (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || (v !== undefined && ts.isCallExpression(e))) e = bare(e.expression);
   return ts.isIdentifier(e) || e.kind === ts.SyntaxKind.ThisKeyword;
 }
 

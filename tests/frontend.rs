@@ -3573,7 +3573,8 @@ touch();
 }
 
 /// Review of PR #324: `[...rows].sort()` gives the new array, so what is done
-/// to it is not done to `rows`.
+/// to it is not done to `rows`, and a function that gave its parameter a new
+/// value gives nothing of its argument.
 #[test]
 fn what_is_done_to_a_copy_is_not_done_to_the_original() {
     let base = "type Row = { n: number }; type Day = { rows: Row[] };\nconst all: Row[] = [{ n: 2 }, { n: 1 }];\n";
@@ -3649,6 +3650,60 @@ fn what_is_done_to_a_copy_is_not_done_to_the_original() {
             "function go(): void { all.sort((a, b) => a.n - b.n).shift(); }\n",
             "all",
             vec![],
+        ),
+        // A parameter that has a new value, surely or maybe, or another one again.
+        (
+            "function next(r: Row): Row { r = { ...r }; r.n += 1; return r; }\nfunction go(r: Row): void { next(r).n = 0; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function next(r: Row, copy: boolean): Row { if (copy) { r = { ...r }; } return r; }\nfunction go(r: Row): void { next(r, false).n = 0; }\n",
+            "go.r",
+            vec![told(4, "next", &["r"])],
+        ),
+        (
+            "function next(r: Row, other: Row): Row { r = { ...r }; r = other; return r; }\nfunction go(a: Row, b: Row): void { next(a, b).n = 0; }\n",
+            "go.b",
+            vec![told(4, "next", &["other"])],
+        ),
+        // What is in a new value that is made of the old one is still the argument's.
+        (
+            "function go(rows: Row[]): void { rows = [...rows]; rows[0]!.n = 1; }\n",
+            "go.rows",
+            vec![],
+        ),
+        (
+            "function next(day: Day): Day { day = { ...day }; return day; }\nfunction go(day: Day): void { next(day).rows.pop(); }\n",
+            "go.day",
+            vec![told(4, "next", &["day"])],
+        ),
+        (
+            "function go(day: Day): void { day = { rows: [] }; day.rows.push({ n: 1 }); }\n",
+            "",
+            vec![],
+        ),
+        // One of two by a name.
+        (
+            "function larger(a: Row, b: Row): Row { const best = a.n > b.n ? a : b; return best; }\nfunction go(x: Row, y: Row): void { larger(x, y).n = 0; }\n",
+            "go.x go.y",
+            vec![told(4, "larger", &["a", "b"])],
+        ),
+        // Only the call has the new array, and then a name has it too.
+        (
+            "function same(rows: Row[]): Row[] { return rows; }\nfunction go(rows: Row[]): void { same(rows.slice()).pop(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function same(rows: Row[]): Row[] { return rows; }\nfunction go(text: string): void { same(JSON.parse(text)).pop(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function same(rows: Row[]): Row[] { return rows; }\nfunction go(rows: Row[]): void { const own = rows.slice(); same(own).pop(); console.log(own.length); }\n",
+            "",
+            vec![told(4, "same", &["rows"])],
         ),
     ] {
         let program = read_main(&format!("{base}{text}"));
