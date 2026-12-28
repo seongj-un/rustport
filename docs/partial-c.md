@@ -1,6 +1,6 @@
 # 부분 변환: C(5A-c)
 
-[docs/partial.md](partial.md)의 부분 변환을 C 프로젝트에 씁니다. 후보 판정, `core` 크레이트, 계획, 판정 구조는 Python·TypeScript와 같습니다. `bind` 크레이트는 `extern "C"` 함수를 내보내는 정적 라이브러리(`librustport_bind.a`)이고, 연결된 원본 복사본이 원래 이름의 C 함수에서 그 함수를 부릅니다. 모델은 부르지 않습니다(`--skeleton-only`).
+[docs/partial.md](partial.md)의 부분 변환을 C 프로젝트에 씁니다. 후보 판정, `core` 크레이트, 계획, 판정 구조는 Python·TypeScript와 같습니다. `bind` 크레이트는 `extern "C"` 함수를 내보내는 정적 라이브러리(`librustport_bind.a`)이고, 연결된 원본 복사본이 원래 이름의 C 함수에서 그 함수를 부릅니다. 아래 절들은 뼈대만 쓰는 5A(`--skeleton-only`, 모델을 부르지 않음)이고, 모델이 core 본문을 채우는 5B는 "모델이 core를 채움(5B)"에 적습니다.
 
 ```sh
 target/debug/rustport suggest samples/c/blockpack
@@ -124,7 +124,40 @@ core 시그니처는 전체 변환의 규칙(`c_rules`)이 쓴 것이고, C 타�
 
 reference core의 결과(이 서버): suggest 상위 3은 `pack_block`, `rle_encode`, `unpack_block`이고, compare는 14/14, 함수 대조 차이 0, 되돌아간 호출 0, bench는 원본 312.8ms, 부분 변환 333.0ms(+6.5%)입니다.
 
+## 모델이 core를 채움(5B)
+
+`--skeleton-only`를 빼면 모델이 core 본문을 채웁니다. 순서, 답 검사, 수락 조건, 채우기 보고서, 녹화와 재생은 [docs/partial.md](partial.md)의 "모델이 core를 채움(5B)" 그대로이고, C에서 다른 것만 여기 적습니다.
+
+```sh
+target/debug/rustport convert samples/c/blockpack \
+    --partial pack.c:pack_block,pack.c:rle_encode,pack.c:unpack_block \
+    --out /tmp/blockpack-filled --record-llm /tmp/blockpack-rec --target-dir target/partial-c   # 실제 모델 호출(구독 한도 사용)
+```
+
+- 시스템 프롬프트의 주의점(`src/partial/fill/c.rs`)은 다음과 같습니다.
+  - 대상과 경계: 원본을 x86_64 Linux(glibc)에서 `cc`로 빌드한 것처럼 움직여야 하고, 경계의 인자 검사(널 포인터, 길이 범위, 정렬, 겹치는 버퍼)를 지난 호출만 core에 닿습니다.
+  - 정수: C의 폭과 부호를 그대로 쓰고, 부호 없는 연산은 `wrapping_*`로 씁니다(core는 넘침 검사를 켜고 빌드하므로 그러지 않으면 패닉). `char`는 부호가 있습니다.
+  - 포인터 근거: `const T *`와 그 길이는 `&[T]`이고, 슬라이스는 길이 매개변수가 말하는 만큼만 닿습니다. 포인터 연산은 슬라이스의 첨자로 씁니다.
+  - 출력 버퍼: 고른 함수가 쓰는 버퍼는 `&mut [std::mem::MaybeUninit<T>]`입니다. 쓰기만 하고 읽지 않으며, 원본이 쓴 바이트만 씁니다(비교가 호출마다 버퍼 전체를 봄). 쓴 것을 다시 읽어야 하면 자기 `Vec`이나 배열에 계산한 뒤 결과를 옮겨 씁니다. 고르지 않은 함수는 `&mut [T]`를 받으므로, 고른 함수가 자기 출력 버퍼를 그런 함수에 넘길 수 없습니다.
+  - `malloc`은 `Vec`으로 쓰고, C 코드의 범위 검사는 순서까지 그대로 둡니다.
+- 원본에서 더 넣는 것: 함수 본문이 이름으로 쓰지만 뼈대의 어느 자리에도 없는 것입니다. 모듈 파일(`.c`와 같은 이름의 헤더)의 `#define`을 프런트엔드가 읽은 그대로 넣고(포함 가드는 뺌), 그 파일들이 포함하는 다른 프로젝트 헤더는 포함한 순서대로, 모두 합쳐 32768바이트까지 넣습니다. blockpack에서는 `ADLER_MOD`, `PACK_HEADER`, `PACK_FAILED` 세 줄이고, `pack.h`의 다른 선언은 들어가지 않습니다.
+  - 헤더의 한도(PR #180 보안 리뷰): 헤더는 요청마다 들어가므로, 큰 표가 든 헤더 하나가 모든 요청에 그 크기만큼 듭니다. 한도에 다 들어가지 않는 헤더는 들어가는 마지막 줄까지만 넣고 제목에 보여 준 바이트 수와 전체 바이트 수를 적습니다. 한 줄도 들어가지 않는 헤더는 마지막 블록에 이름만 적습니다. 모듈 파일의 `#define`은 전과 같이 한도 없이 넣습니다.
+  - 잘린 부분은 모델이 보지 못합니다. 그 부분이 필요한 함수의 답이 틀리면 다른 틀린 답과 같이 컴파일이나 비교에서 걸립니다.
+- 경계 줄은 고른 함수마다 C 함수가 core의 어느 함수를 부르는지, 포인터마다 어느 매개변수가 길이인지와 읽는 슬라이스인지 쓰기만 하는 `MaybeUninit` 버퍼인지, 무엇이 돌아오는지를 계획에서 읽어 적습니다.
+- 모듈 합계 `g_total_raw`, `g_total_packed`는 규칙이 타입과 처음 값을 씁니다(전체 변환의 전역 변수 규칙, [docs/convert-c.md](convert-c.md)). 모델에 묻지 않고, 묻지 않은 값으로 적지도 않습니다. 요청에는 core 개요에만 나옵니다(합계마다 thread-local 하나와 그 처음 값을 주는 함수). 전에는 규칙이 타입을 정하지 못해 모델이 시그니처까지 썼습니다.
+- core를 빌드하기 전 검사는 `compare --partial`이 C core에 하는 검사와 같은 함수입니다(`partial::c::compare`의 bind 템플릿).
+- 속도 기준은 `within-10-percent`입니다: 케이스 시간의 합이 원본의 1.1배 이하여야 기준을 채운 것으로 적습니다(수락 조건은 아님).
+- 되먹임은 함수별 횟수뿐입니다. C의 대조 빌드는 고른 함수의 호출을 프로그램 안에서 판정하고 횟수만 보고서에 남기므로, 다음 요청에는 "어느 함수가 몇 번 달랐는지"와 케이스 차이만 들어가고 호출의 인자와 결과는 없습니다(아래 "한계").
+
+**시험**(`tests/partial_fill.rs`). `claude`는 실행하지 않습니다. 가짜 백엔드가 손으로 쓴 답(`tests/fixtures/partial-fill/blockpack/pack.rs`. `pack.c`와 `pack.h`만 보고 쓴 것)을 돌려주고, 샘플은 `reference-partial/` 없이 복사해 씁니다. 고른 함수는 `pack_block`, `rle_encode`, `unpack_block`으로 고정합니다(함께 옮기는 함수 `adler32`, `rle_decode`, `put_le32`, `get_le32`).
+
+- 수락과 재생: 요청 한 번으로 14/14, 다섯 조건을 채웁니다. 모델이 쓰는 항목은 함수 일곱 개이고, 모두 `signature_by`가 `rules`이며 `not_asked`는 비어 있습니다. 두 합계는 답에 없어도 core에 규칙이 쓴 대로 있습니다. `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청과 녹화 파일에 표식, 두 폴더의 이름, 이 머신의 경로가 없는지 봅니다. 그 녹화를 참조 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다.
+- 되먹임: 틀린 `rle_encode`(런 길이를 하나 길게 씀)를 먼저 줍니다. 원본에서 `rle_encode`를 부르는 것은 `pack_block`뿐이고, 연결된 프로그램에서는 그 `pack_block`이 core로 넘어가는데 손으로 쓴 `pack_block`은 압축을 자기 안에서 합니다. 그래서 케이스는 14/14 그대로이지만, 대조 빌드가 `rle_encode`의 호출이 다르다고 세어 수락하지 않습니다. 다음 요청에는 그 함수의 횟수가 들어가고 호출의 인자는 없습니다. 고친 답으로 수락합니다.
+- `sample.toml`이 없는 프로젝트와 다른 언어의 녹화는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
+
 ## 한계
+
+- 5B의 되먹임에는 호출의 인자가 없습니다. 대조 빌드가 함수별 횟수만 남기기 때문에, 모델은 어느 함수가 몇 번 달랐는지와 케이스 차이만 보고 고쳐야 합니다. 케이스가 모두 같은데 한 함수의 대조만 다른 경우(위 시험의 `rle_encode`)에는 고칠 단서가 횟수뿐입니다.
 
 - `[original] build`는 링크까지 하는 `cc`·`gcc`·`clang[-N]` 한 번이어야 합니다. 뒤에 프로파일러·연결 파일과 `librustport_bind.a`, 시스템 라이브러리를 더해야 하므로 `make`나 셸 스크립트는 받지 않습니다.
 - x86_64 Linux의 ABI만 계산합니다(구조체 배치, `char`의 부호, `long`의 폭). 구조체의 크기, 정렬, 필드 위치나 `char`의 부호가 이와 다른 빌드는 `_Static_assert`가 컴파일 단계에서 멈춥니다. `char`의 부호는 rustport가 `-fsigned-char`로 맞추므로, 연결된 복사본을 aarch64에서 직접 빌드할 때도 이 플래그를 주어야 합니다.
