@@ -224,8 +224,10 @@ impl Spec {
     /// The conversion as messages write it.
     fn text(&self) -> String {
         let mut text = String::from("%") + &self.flags.replace('^', "");
-        if let Index::At(n) = self.index {
-            text += &format!("{n}$");
+        match self.index {
+            // `%%` takes no argument, so the JDK forgets which one it was.
+            Index::At(n) if self.conversion != '%' => text += &format!("{n}$"),
+            _ => {}
         }
         if let Some(width) = self.width {
             text += &width.to_string();

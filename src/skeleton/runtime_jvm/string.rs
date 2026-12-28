@@ -84,17 +84,18 @@ fn push_code_point(units: &mut Vec<u16>, code: i32) {
     units.extend(character::to_chars(code).unwrap_or_default());
 }
 
-/// The code point that the unit at `i` is, or is half of.
-fn code_point_with(units: &[u16], i: usize) -> i32 {
+/// The code point that the unit at `i` is, or is half of, and where its last
+/// unit is.
+fn code_point_with(units: &[u16], i: usize) -> (i32, usize) {
     let pair = |i: usize| match units.get(i..i + 2) {
         Some([a, b]) if character::is_surrogate_pair(*a, *b) => {
-            Some(character::to_code_point(*a, *b))
+            Some((character::to_code_point(*a, *b), i + 1))
         }
         _ => None,
     };
     pair(i)
         .or_else(|| i.checked_sub(1).and_then(pair))
-        .unwrap_or(units[i].into())
+        .unwrap_or((units[i].into(), i))
 }
 
 impl JString {
@@ -292,19 +293,25 @@ impl JString {
         // The JDK looks at whole pairs only when each string has a
         // character past U+00FF.
         let pairs = [&a, &b].iter().all(|s| s.iter().any(|u| *u > 0xFF));
-        let fold = |units: &[u16], i: usize| {
-            let code = if pairs {
-                code_point_with(units, i)
-            } else {
-                units[i].into()
-            };
-            character::to_lower_case(character::to_upper_case(code))
-        };
-        (0..a.len().min(b.len()))
-            .filter(|i| a[*i] != b[*i])
-            .map(|i| fold(&a, i) - fold(&b, i))
-            .find(|difference| *difference != 0)
-            .unwrap_or(self.length() - other.length())
+        let fold = |code: i32| character::to_lower_case(character::to_upper_case(code));
+        let (mut i, mut k) = (0, 0);
+        while i < a.len() && k < b.len() {
+            if a[i] != b[k] {
+                let (mut x, mut y) = (a[i].into(), b[k].into());
+                if pairs {
+                    // Each side goes past the pair it is at the start of.
+                    (x, i) = code_point_with(&a, i);
+                    (y, k) = code_point_with(&b, k);
+                }
+                let difference = fold(x) - fold(y);
+                if difference != 0 {
+                    return difference;
+                }
+            }
+            i += 1;
+            k += 1;
+        }
+        self.length() - other.length()
     }
 
     /// `s.hashCode()`.

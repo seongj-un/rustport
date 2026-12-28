@@ -739,7 +739,7 @@ public class JvmExpected {
             format("%c", v);
             format("%C|%5c|%-5c|", v, v, v);
         }
-        for (String f : new String[] {"", "plain", "100%%", "%n", "a%nb%%c", "%5%|%-5%|%05%|", "%-%", "%.2%", "%5n", "%-n", "%-5n",
+        for (String f : new String[] {"", "plain", "100%%", "%n", "a%nb%%c", "%5%|%-5%|%05%|", "%-%", "%.2%", "%1$-%", "%5n", "%-n", "%-5n",
             "%.1n", "%#n", "%", "%%%", "abc %", "% ", "%5", "%-", "%.", "%.d", "%1$", "%$d", "%1", "%q", "%y", "%i", "%D", "%F",
             "%N", "%5q", "%-5q", "%\u00e9", "%\ud83d\ude00", "%0", "%<", "%1$2$d", "%.5.5f", "%l", "%ld", "%5.d", "%u", "%*d"}) {
             format(f, 1, 2);
@@ -884,6 +884,12 @@ public class JvmExpected {
                 "title", "\ud801\udc00\ud801\udc28", "\uffff", "i\u0307stanbul", "\u00b5\u0178"}) {
                 row("pair", () -> pair(a, b), a, b);
             }
+        }
+        // A pair that meets the lower half of the same pair.
+        for (String[] p : new String[][] {{"\ud83d\ud83d\ude00\uac00", "\ud83d\ude00a"}, {"\ud801\ud801\udc28x", "\ud801\udc00Y"},
+            {"\ud83d\ud83d\ude00\ud83dB", "\ud83d\ude00\ud83d"}, {"z\ud801\udc28A", "Z\ud801\udc00b"}}) {
+            row("pair", () -> pair(p[0], p[1]), p[0], p[1]);
+            row("pair", () -> pair(p[1], p[0]), p[1], p[0]);
         }
         for (int from : new int[] {Integer.MIN_VALUE, -1, 0, 1, 3, 4, 7, Integer.MAX_VALUE}) {
             row("indexOf", () -> "abcabca".indexOf("a", from), "abcabca", "a", from);
