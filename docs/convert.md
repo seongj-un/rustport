@@ -241,7 +241,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
 - 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 약속을 만든 자리에서 기다리는 코드는 원본도 적힌 순서대로 실행하므로 그대로 옮깁니다.
   - `async` 함수는 보통 함수입니다. `Promise<T>`를 돌려주는 함수의 시그니처는 `T`(던질 수 있으면 `Result<T, Exception>`)를 돌려주고, `await f()`는 그 함수를 부르는 것입니다. 이런 자리가 있는 함수와 최상위 문장의 프롬프트에 그렇게 적습니다(중간 표현의 `waits`).
-  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈추고, `const later = fs.promises`처럼 모듈을 값으로 쓰는 것도 멈춥니다.
+  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈춥니다.
+    - 모듈은 네 가지 모양에서 알아봅니다: import(`import fsp from "fs/promises"`), 이름을 바꾼 import(`import { promises as fsp } from "fs"`), `fs.promises.readFile(..)`, `const fsp = require("fs/promises")`. 다른 자리에 쓰면 부르는 곳을 따라갈 수 없으므로 그 자리에서 `file operation outside the v1 range (fs.promises as a value)`로 멈춥니다. `const later = fs.promises`, `const { promises } = fs`, `fs["promises"]`, `let fsp = require("fs/promises")`, `{ fsp }`, 다른 파일로 내보내는 `export { promises } from "fs"`와 `export * from "fs"`가 그렇습니다.
+    - 모듈에서 함수를 꺼내는 것(`const { readFile } = fs.promises`)은 프런트엔드가 타입을 아는 위의 네 함수만 옮깁니다. `stat`처럼 타입을 모르는 함수나 `require`로 받은 모듈의 함수를 꺼내면 같은 이유로 멈춥니다. 따라갈 수 없는 이름(다른 파일의 `export const { writeFile: save } = fs.promises`)으로 부르면서 권한을 주면 `file mode source unknown (writeFileSync)`으로 멈춥니다.
   - 진입 파일이 마지막으로 하는 `main()`, `main().catch(..)`, `(async () => { .. })()`와 진입 파일의 최상위 `await`는 뒤에 이어지는 코드가 없거나 기다리므로 옮깁니다. 아무도 잡지 않은 오류로 끝나면 종료 코드는 1입니다.
   - 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드는 이름을 적지 않고도 부를 수 있으므로(인터페이스, 부모 클래스, `any`) 그 메서드가 부르는 함수까지 언제나 닿는 것으로 봅니다.
     - 형태: async 제너레이터, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`, `await using`, `import(..)`, `node:timers/promises`처럼 `fs/promises`가 아닌 `promises` 모듈의 import, `then` 메서드가 있는 객체의 `await`, 약속을 준 태그 템플릿.
@@ -260,6 +262,23 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 타입 검사기로 라이브러리 함수인지 확인합니다. 같은 이름의 프로젝트 메서드는 해당하지 않습니다. 받는 값이 `any`/`unknown`이라 선언을 알 수 없으면(`JSON.parse`로 읽은 값) 라이브러리 함수로 봅니다.
   - 진입점에서 닿는 코드에 있으면 `locale or Unicode data function outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `locale_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
   - 남는 한계: 메서드를 값으로 꺼내 부르는 형태(`const f = s.localeCompare; f.call(..)`, `s["normalize"]()`)는 찾지 못합니다.
+- Node에서만 되는 것(issue #267): 변환한 프로그램이 Node와 똑같이 할 수 없는 것은 진입점에서 닿는 코드에 있으면 `Node feature outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `node_outside_v1`). 닿지 않는 함수나 프로그램이 불러오지 않는 시험 파일에만 있으면 노트만 남깁니다.
+  - 멈추는 것
+    - 실행할 때마다 달라지는 값: `Math.random`, `crypto`의 `randomUUID`·`randomBytes`·`randomInt`·키 만들기, `performance`, `process`의 `hrtime`·`uptime`·`memoryUsage`·`pid`, `os`의 `hostname`·`cpus`·`freemem`·`userInfo` 등
+    - 타이머와 `console.time`, 나중에 부르는 함수(`process.nextTick`, `queueMicrotask`), 다른 프로세스와 스레드(`child_process`, `worker_threads`, `process.kill`), 네트워크(`fetch`, `http`, `net`), `vm`, `sqlite` 등
+    - 실행 중에 만든 코드: `eval`, `new Function(..)`, `new globalThis.Function(..)`. `x instanceof Function`은 해당하지 않습니다.
+    - 읽은 것을 콜백으로 주는 `fs` 함수: `readFile`, `readdir`, `stat`, `watch`, `createReadStream` 등. 파일을 바꾸는 `writeFile` 등은 위의 파일 작업 규칙으로 멈춥니다. `readline.createInterface({ input: fs.createReadStream(p) })`에만 쓰는 스트림은 변수에 담았어도 해당하지 않습니다.
+    - `process.stdin.on(..)`처럼 조각으로 오는 표준 입력. `readFileSync(process.stdin.fd)`와 `readline.createInterface({ input: process.stdin })`은 해당하지 않습니다.
+    - npm 패키지. 파일마다 이름 하나에 한 번만 적습니다. `import type`은 해당하지 않습니다. `node:`를 붙이지 않은 Node 모듈(`import fs from "fs"`)은 패키지가 아니라 붙인 것과 같게 봅니다.
+    - 원본 파일의 위치: `__dirname`, `__filename`, `import.meta`
+    - `path.win32`, `path.matchesGlob`, 작업 폴더를 바꾸는 `process.chdir`
+    - 오류를 통째로 찍는 출력: `console.error(err)`, `console.error(err.cause)`, `util.inspect(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다. `err.message ?? err`도 해당하지 않습니다. `err.message || err`는 메시지가 빈 오류에서만 오류를 찍으므로 멈추지 않고 노트를 남깁니다.
+  - 이름은 부르는 자리만이 아니라 나오는 자리에서 봅니다. import(별칭, `import x = require(..)`, 다른 파일을 거친 것), `require`, `globalThis`, 별칭(`const m = Math`), 구조 분해(`const { random } = Math`)를 따라갑니다. `Math`나 `process.stdin`을 함수에 넘기거나 필드에 담으면 따라갈 수 없어서 그 자리에서 멈춥니다.
+  - 오류인지는 타입으로 봅니다. `Error`가 든 객체와 배열도 오류로 봅니다. 잡은 오류는 타입이 `unknown`이나 `any`이므로, 그 값을 받은 매개변수(인터페이스와 콜백을 거친 것 포함), 변수, 필드를 따라갑니다. `if (e instanceof Error)`의 `else`, `if (!(e instanceof Error))`의 안, `if (e instanceof Error) { ..; process.exit(1); }`처럼 끝에서 나가는 블록의 뒤에서는 오류로 보지 않습니다.
+  - "이 파일을 직접 실행했는가"를 묻는 식은 답이 정해져 있으면 옮깁니다. `require.main === module`, `import.meta.main`, `import.meta.url === pathToFileURL(process.argv[1]).href`, `fileURLToPath(import.meta.url) === process.argv[1]`, `__filename === process.argv[1]` 같은 식이고, 다른 파일이 불러오지 않는 파일이 하나뿐이면 프로그램은 그 파일에서 시작하므로 모델이 보는 소스에 식 대신 `true`(`!==`이면 `false`)를 씁니다. 노트를 남깁니다. 시작하는 파일이 확실하지 않으면 `import.meta`, `__filename`, `require.main`으로 멈춥니다.
+  - 파일을 바꾸는 함수는 `import fs = require("fs")`와 `require("fs")`를 거쳐도 위의 파일 작업 규칙으로 봅니다.
+  - `for await (.. of process.stdin)`은 여기가 아니라 위의 비동기 코드로 표시합니다.
+  - 남는 한계: `process.on("SIGINT", ..)`은 표시하지 않습니다. 이름으로 넘긴 함수(`run({ onError: report })`)가 받은 오류를 찍는 것은 찾지 못합니다. `.catch(report)`, `.then(.., report)`, `.on("error", report)`는 찾습니다.
 - 값 없이 선언만 한 이름(issue #265): `declare const`, `declare let`, `declare var`, `declare function`, `declare class`와 `declare global`, `.d.ts` 파일의 전역은 실행 환경이 값을 주는 이름이라 뼈대에 자리를 두지 않습니다.
   - 진입점에서 닿는 코드가 그 이름을 읽으면 `name declared without a value (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `declared_without_value`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 선언만 하고 읽지 않으면 아무것도 적지 않습니다.
   - `process`와 `console`은 런타임에 있으므로 직접 선언했어도 멈추지 않고 Node의 것으로 봅니다. 타입은 적은 선언을 따릅니다(`declare const process: any`면 `process.argv`도 `any`).
@@ -316,6 +335,10 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 - 날짜(UTC): `Date::from_ms`(`new Date(ms)`, TimeClip), `get_time`, `get_utc_full_year`/`month`/`date`/`day`/`hours`/`minutes`/`seconds`/`milliseconds`, `to_iso_string`(`+010000`, `-000001` 형식, 잘못된 날짜는 `RangeError: Invalid time value`), `date_utc`(`Date.UTC`, 인자 7개, 0~99년은 1900년대, ±8.64e15 ms 밖이면 `NaN`). Node 26.12.1의 출력 표와 대조합니다.
   - `date_parse`(`Date.parse(text)`, `new Date(text)`, issue #183): V8의 날짜 읽기를 그대로 옮긴 것이라, ISO 형식과 옛 형식(`Fri, 05 Jan 2024 10:00:00 GMT`)에서 날짜로 읽는 글자와 읽지 않는 글자가 같습니다. 읽지 못하는 글자는 `NaN`입니다. 시간대가 없는 글자(`2024-01-05T10:00`, `Jan 5 2024`, `2024/01/05`)는 지역 시각이 필요하므로 "outside rustport v1" 문구로 멈춥니다. 날짜만 있는 ISO 글자(`2024-01-05`)는 UTC입니다. 위의 Node 24.24.0 표와 대조합니다.
   - `date_parse`와 위 `en-US` 함수 넷은 프롬프트에 보이는 TypeScript가 그 호출을 쓸 때만 런타임 개요에 나옵니다. 다른 프로그램의 프롬프트는 바뀌지 않습니다.
+- 경로(issue #266): `path_join`, `path_resolve`, `path_relative`, `path_normalize`, `path_dirname`, `path_basename`, `path_basename_without`(확장자 인자), `path_extname`, `path_is_absolute`, `path_parse`, `path_format`은 `node:path`와 같은 결과를 냅니다. `std::path::Path::join`은 `..`을 정리하지 않고, 둘째 인자가 `/`로 시작하면 앞을 버려서 결과가 다릅니다.
+  - `cwd`는 `process.cwd()`, `homedir`은 `os.homedir()`입니다. 케이스는 원본과 변환한 프로그램을 서로 다른 임시 폴더에서 돌리므로, 작업 폴더의 절대 경로를 찍는 케이스는 비교에서 늘 다르다고 나옵니다.
+  - 이 함수들의 설명은 쓰는 프로그램의 프롬프트에만 들어갑니다. `path`를 불러오는 파일이 하나라도 있거나 소스에 `cwd`, `homedir`이라는 글자가 있으면 넣습니다.
+  - Node 24.14.0의 출력 표 `src/skeleton/runtime_js_node/expected_path.rs`와 대조합니다. 표는 `node_path.mjs`가 만듭니다.
 - 프로세스: `argv`, `stdout_write`, `stderr_write`, `console_log`, `console_error`, `set_exit_code`, `exit_code`, `exit`
 - 파일: 읽기는 `read_file_utf8`, `read_stdin_utf8`, `exists`입니다. 파일을 바꾸는 함수는 이름이 `rt_`로 시작합니다: `rt_write_file(path, data, mode)`(`writeFileSync`), `rt_append_file(path, data, mode)`(`appendFileSync`), `rt_mkdir(path, recursive, mode)`(`mkdirSync`, `{ recursive: true }`). `mode`는 원본의 `{ mode: 0o600 }`(또는 `mkdirSync(p, 0o700)`의 숫자)를 `Some(0o600)`으로 옮긴 것이고, 원본에 없으면 `None`(Node 기본값 0o666, 0o777)입니다. Node처럼 umask가 적용되고, 이미 있는 파일은 권한을 그대로 두며, `recursive`면 새로 만든 폴더 모두가 그 권한을 받습니다(Node 26.12.1에서 확인, issue #21). 오류 문구는 Node 26의 실제 출력과 같습니다(`EEXIST: file already exists, mkdir 'd'`, `ENOTDIR: not a directory, open 'f/a.txt'`). `recursive`일 때 Node가 돌려주는 값(처음 만든 폴더)은 v1 범위 밖입니다.
 

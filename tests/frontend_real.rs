@@ -1297,3 +1297,150 @@ fn dates_are_the_runtime_date_and_object_stays_the_models() {
     let main = &rendered.files["src/main_ts.rs"];
     assert!(main.contains("pub at: js::Date,"), "{main}");
 }
+
+/// The names of what only Node can do that `convert` stops for in the
+/// program `files`, and the notes about it.
+fn node_only(src: &Path, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+    for (file, text) in files {
+        write(src, file, text);
+    }
+    let program = extract_ts(src).unwrap_or_else(|e| panic!("{files:?}: {e:?}"));
+    let name = |u: &rustport::ir::Unsupported| {
+        let rest = u.construct.strip_prefix(rustport::ir::NODE_OUTSIDE_V1)?;
+        let name = rest.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+        Some(name.to_string())
+    };
+    let stops = program.unsupported.iter().filter_map(name).collect();
+    (stops, program.notes)
+}
+
+/// Issue #267: what only Node can do (random values, timers, other
+/// processes, npm packages, the place of the source files, an error printed
+/// whole) stops the conversion in code the program runs. The names follow
+/// imports, `require`, aliases, patterns and `globalThis`, and a caught
+/// error follows the parameters and fields it is given to.
+#[test]
+fn what_only_node_can_do_stops_where_the_program_runs_it() {
+    let run = "function run(): void { throw new Error(\"x\"); }\n";
+    let caught = |code: &str| format!("{run}{code}");
+    let cases: Vec<(String, &[&str])> = vec![
+        ("console.log(Math.random());".to_string(), &["Math.random"]),
+        ("const m = Math;\nconst f = (): number => { const { random } = m; return random(); };\nconsole.log(f(), m[\"random\"](), Math.max(1, 2));".to_string(), &["Math.random", "Math.random"]),
+        ("const f = (m: { random(): number }): number => m.random();\nconsole.log(f(Math));".to_string(), &["Math as a value"]),
+        ("const f = (Math: { random(): number }): number => Math.random();\nconsole.log(f({ random: () => 1 }));".to_string(), &[]),
+        ("import { randomUUID as id, createHash } from \"crypto\";\nconsole.log(id(), createHash(\"sha256\").update(\"a\").digest(\"hex\"));".to_string(), &["crypto.randomUUID"]),
+        ("import crypto = require(\"crypto\");\nconsole.log(crypto.randomBytes(4));".to_string(), &["crypto.randomBytes"]),
+        ("const { hostname, EOL } = require(\"node:os\");\nconsole.log(hostname(), EOL);".to_string(), &["os.hostname"]),
+        ("import { execSync } from \"child_process\";\nconsole.log(execSync(\"ls\").toString());".to_string(), &["child_process.execSync"]),
+        ("import { writeFile } from \"node:fs/promises\";\nimport fs from \"fs\";\nawait writeFile(\"a\", \"b\");\nawait fs.promises.rm(\"a\");".to_string(), &[]),
+        ("setTimeout(() => {}, 1);\nglobalThis.setInterval(() => {}, 1);\nconsole.log(performance.now());".to_string(), &["setTimeout", "setInterval", "performance"]),
+        ("console.log(process.pid, process.platform, process.argv.length);\nconst { env } = process;\nconsole.log(env.HOME);".to_string(), &["process.pid"]),
+        ("const input = process.stdin;\ninput.on(\"data\", () => {});".to_string(), &["process.stdin"]),
+        ("import * as readline from \"readline\";\nconst rl = readline.createInterface({ input: process.stdin });\nrl.close();".to_string(), &[]),
+        ("import path from \"path\";\nconsole.log(path.join(__dirname, \"data\"), import.meta.url);".to_string(), &["__dirname", "import.meta"]),
+        ("import path, { posix } from \"node:path\";\nconsole.log(path.join(\"a\", \"b\"), posix.sep, path.posix.win32.sep, path.win32.join(\"a\", \"b\"));".to_string(), &["path.win32", "path.win32"]),
+        ("process.chdir(\"a\");\nconsole.log(process.cwd());".to_string(), &["process.chdir"]),
+        ("import chalk from \"chalk\";\nimport type { Command } from \"commander\";\nconsole.log(chalk.red(\"a\"), chalk.blue(\"b\"), null as Command | null);".to_string(), &["chalk"]),
+        ("import \"dotenv/config\";\nconsole.log(1);".to_string(), &["dotenv/config"]),
+        (caught("try { run(); } catch (e) { console.error(\"bad\", e); }"), &["console.error(error)"]),
+        (caught("function report(e: unknown): void { console.error(e); }\ntry { run(); } catch (e) { report(e); }"), &["console.error(error)"]),
+        (caught("interface Log { fail(e: unknown): void }\nclass Out implements Log { fail(e: unknown): void { console.error(e); } }\nconst log: Log = new Out();\ntry { run(); } catch (e) { log.fail(e); }"), &["console.error(error)"]),
+        (caught("const r: { ok: boolean; error?: unknown } = { ok: true };\ntry { run(); } catch (e) { r.error = e; }\nconsole.log(r);"), &["console.log(error)"]),
+        (caught("const log = console.error;\ntry { run(); } catch (e) { log(e); }"), &["console.error(error)"]),
+        (caught("try { run(); } catch (e) { const { stack } = e as Error; console.log(stack, (e as Error).stack); }"), &["Error.stack", "Error.stack"]),
+        ("async function main(): Promise<void> {}\nmain().catch(console.error);".to_string(), &["console.error(error)"]),
+        (caught("try { run(); } catch (e) { console.error(e instanceof Error ? e.message : e, String(e)); }"), &[]),
+        (caught("function log(x: unknown): void { console.log(x); }\ntry { run(); } catch (e) { log((e as Error).message); }\nlog(1);"), &[]),
+        (caught("try { run(); } catch (err: any) { console.error(err?.message ?? err); }"), &[]),
+        (caught("try { run(); } catch (err) { if (!(err instanceof Error)) console.error(err); }"), &[]),
+        (caught("try { run(); } catch (err) { if (err instanceof Error) { console.error(err.message); process.exit(1); } console.error(err); }"), &[]),
+        (caught("const o: { message?: string; error?: unknown } = {};\ntry { run(); } catch (err) { if (err instanceof Error) console.error(err.message); console.error(o.message ?? err); o.error = err; }\nconsole.error(o.message ?? o);"), &["console.error(error)", "console.error(error)"]),
+        (caught("let last: unknown;\nfunction show(): void { if (last instanceof Error) return; last = new Error(\"y\"); console.error(last); }\nfunction other(): void { if (!(last instanceof Error)) { last = new Error(\"z\"); console.error(last); } }\ntry { run(); } catch (err) { last = err; }\nshow();\nother();"), &["console.error(error)", "console.error(error)"]),
+        (caught("const k = process.argv[2] ?? \"a\";\ntry { run(); } catch (e) { const o: Record<string, unknown> = { [k]: e }; console.log(String(Object.keys(o))); }"), &[]),
+        (caught("interface Kept { why: unknown }\ntry { run(); } catch (e) { const kept: Kept = { [\"why\"]: e }; console.log(kept.why); }"), &["console.log(error)"]),
+        (caught("try { run(); } catch (e) { if (e instanceof Error) console.log(e.cause); }\ntry { run(); } catch (e: any) { console.log(e.cause); }"), &["console.log(error)", "console.log(error)"]),
+        ("console.log(eval(\"1\"), new Function(\"return 1\")(), run instanceof Function);\nfunction run(): void {}".to_string(), &["eval", "Function"]),
+        ("queueMicrotask(() => {});\nprocess.nextTick(() => {});\nprocess.kill(1);\nprocess.abort();".to_string(), &["queueMicrotask", "process.nextTick", "process.kill", "process.abort"]),
+        ("import fs, { readdir } from \"fs\";\nfs.readFile(\"a\", \"utf8\", (_: unknown, text: string) => { console.log(text); });\nreaddir(\".\", () => {});\nfs.createReadStream(\"a\").on(\"data\", () => {});\nconsole.log(fs.readFileSync(\"a\", \"utf8\"));".to_string(), &["fs.readFile", "fs.readdir", "fs.createReadStream"]),
+        ("import fs from \"fs\";\nimport { createInterface } from \"readline\";\nconst file = fs.createReadStream(\"a\");\ncreateInterface({ input: file, crlfDelay: Infinity }).close();\ncreateInterface({ input: fs.createReadStream(\"b\") }).close();\nconst both = fs.createReadStream(\"c\");\ncreateInterface({ input: both }).close();\nboth.on(\"end\", () => {});".to_string(), &["fs.createReadStream"]),
+        ("const F = Function;\nconst make: Function = new F(\"return 1\");\nconsole.log(typeof make);".to_string(), &["Function"]),
+        ("console.log(new globalThis.Function(\"return 1\")());".to_string(), &["Function"]),
+        ("const f: Function = () => 1;\nconsole.log(f instanceof Function);".to_string(), &[]),
+        ("const d = JSON.parse(\"{}\");\nconsole.log(d, d.stack, [d.error]);".to_string(), &[]),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let wrong: Vec<String> = (0..)
+        .zip(&cases)
+        .filter_map(|(i, (code, want)): (u32, _)| {
+            let (stops, notes) = node_only(&dir.path().join(i.to_string()), &[("main.ts", code)]);
+            (stops != *want || !notes.is_empty()).then(|| format!("{code}\n{stops:?} {notes:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+}
+
+/// Issue #267: the same in a function nothing calls or in a test file is a
+/// note. "Was this file started directly?" is always true in the only file
+/// no other imports, so the model gets `true` instead of the question; in
+/// any other program the place of the file stops the conversion.
+#[test]
+fn unreached_node_features_are_notes_and_the_entry_question_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = "import { pathToFileURL } from \"node:url\";
+export const x = 1;
+if (import.meta.url === pathToFileURL(process.argv[1]!).href) console.log(x);
+";
+    let test = "import { test } from \"vitest\";
+import { x } from \"./main.ts\";
+test(\"x\", () => { console.log(x, Math.random()); });
+";
+    let unused = "export function id(): number { return Math.random(); }\nconsole.log(1);\n";
+    let (stops, notes) = node_only(&dir.path().join("unused"), &[("main.ts", unused)]);
+    assert_eq!(stops, [] as [&str; 0]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("main.ts:1: Math.random: "),
+        "{notes:?}"
+    );
+    assert!(
+        notes[0].contains("진입점에서 닿지 않는 함수에만"),
+        "{notes:?}"
+    );
+
+    // The message is printed, or the error where that is empty.
+    let first = "try { JSON.parse(\"{\"); } catch (e: any) { console.error(e.message || e); }\n";
+    let (stops, notes) = node_only(&dir.path().join("first"), &[("main.ts", first)]);
+    assert_eq!(stops, [] as [&str; 0]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("main.ts:1: error.message || error: "),
+        "{notes:?}"
+    );
+
+    let src = dir.path().join("alone");
+    let (stops, notes) = node_only(&src, &[("main.ts", guard), ("main.test.ts", test)]);
+    assert_eq!(stops, [] as [&str; 0]);
+    let about = |text: &str| notes.iter().filter(|n| n.contains(text)).count();
+    assert_eq!(about("시험 파일에만 있어 멈추지 않습니다"), 2, "{notes:?}");
+    assert_eq!(
+        about("직접 실행했는지 묻는 식을 true로 옮깁니다"),
+        1,
+        "{notes:?}"
+    );
+    let program = extract_ts(&src).unwrap();
+    let main = program.module("main.ts").unwrap();
+    assert_eq!(main.statements[0].source, "if (true) console.log(x);");
+
+    let other = "import { x } from \"./main.ts\";\nconsole.log(x);\n";
+    let (stops, _) = node_only(
+        &dir.path().join("imported"),
+        &[("main.ts", guard), ("cli.ts", other)],
+    );
+    assert_eq!(stops, ["import.meta"]);
+    let guard = "export const x = 1;\nif (require.main === module) console.log(x);\n";
+    let (stops, _) = node_only(
+        &dir.path().join("cjs"),
+        &[("main.ts", guard), ("cli.ts", other)],
+    );
+    assert_eq!(stops, ["require.main"]);
+}
