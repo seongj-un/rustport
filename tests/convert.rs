@@ -944,6 +944,34 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // Issue #256: a program that looks for its file and waits. Only the
+    // functions that may raise give a `Result`: `getsize`, and `sleep` with
+    // a number that may be negative.
+    let out = dir.path().join("py-todo/src");
+    for (file, expected) in [
+        (
+            "store.rs",
+            &[
+                "pub fn load(path: &str) -> Result<Vec<IndexMap<String, String>>, Exception> {",
+                "pub fn backup_name(path: &str) -> String {",
+                "pub fn size(path: &str) -> Result<i64, Exception> {",
+            ][..],
+        ),
+        (
+            "main_py.rs",
+            &[
+                "pub fn wait(ticks: i64) {",
+                "pub fn pause(seconds: f64) -> Result<(), Exception> {",
+            ],
+        ),
+        ("py/ospath.rs", &["pub fn exists(path: &str) -> bool {"]),
+        ("py/time.rs", &["pub fn sleep("]),
+    ] {
+        let code = fs::read_to_string(out.join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // Dictionaries by an index signature or a named `Record`, and types
     // declared in functions (issues #148, #149).
     let out = dir.path().join("index-types/src");
@@ -1121,6 +1149,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
     }
+    // Values from `process` and `node:fs` have types (issue #159).
+    let code = fs::read_to_string(dir.path().join("node-values/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub fn args() -> Vec<String> {",
+        "pub fn command() -> Option<String> {",
+        "pub fn init_values_of_path_others() -> (String, Vec<String>) {",
+        "pub fn init_value_of_lines() -> Vec<String> {",
+        "pub fn init_value_of_there() -> bool {",
+        "pub fn log(line: &str) -> Result<(), Exception> {",
+        "pub fn say(line: &str) -> bool {",
+        "pub fn option(at: f64) -> Option<String> {",
+        "pub fn fail(message: &str) {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Getters, setters, static fields, methods that return `this` and the
     // names of error classes (issue #156).
     let out = dir.path().join("class-members/src");
@@ -1166,6 +1209,49 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "        Plain {\n            name: \"Error\".to_string(),\n",
     ] {
         assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
+    // An interface that stands for objects of classes is a trait, and a
+    // parameter property a field (issue #157).
+    let out = dir.path().join("class-interfaces/src");
+    let sink = fs::read_to_string(out.join("sink.rs")).unwrap();
+    for expect in [
+        "pub trait Sink {\n    fn name(&self) -> String;\n    fn lines(&self) -> &Vec<String>;\n    fn lines_mut(&mut self) -> &mut Vec<String>;\n    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception>;\n    fn flush(&mut self) -> f64;\n}",
+        "impl Sink for Memory {\n    fn name(&self) -> String {\n        self.name.clone()\n    }",
+        "    fn lines_mut(&mut self) -> &mut Vec<String> {\n        &mut self.lines\n    }",
+        "    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception> {\n        Memory::write(self, line);\n        Ok(())\n    }",
+        "impl Sink for Strict {\n    fn name(&self) -> String {\n        Strict::name(self)\n    }",
+        "        Strict::write(self, line, level)\n",
+        "    pub fn write(&mut self, line: &str) {",
+        "pub struct Memory {\n    pub name: String,\n    pub lines: Vec<String>,\n}",
+    ] {
+        assert!(sink.contains(expect), "{expect}\n{sink}");
+    }
+    let logger = fs::read_to_string(out.join("logger.rs")).unwrap();
+    for expect in [
+        "    pub sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>,\n    pub prefix: String,\n    pub count: f64,",
+        "pub fn new(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, prefix: &str) -> Self {",
+        "pub fn log(&mut self, text: &str) -> Result<(), Exception> {",
+        "pub fn both(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, logger: &mut Logger) -> Result<f64, Exception> {",
+        "pub fn report(sink: &dyn crate::sink::Sink) -> String {",
+        "pub fn fill(sink: &mut dyn crate::sink::Sink, n: f64) -> Result<(), Exception> {",
+    ] {
+        assert!(logger.contains(expect), "{expect}\n{logger}");
+    }
+    let shapes = fs::read_to_string(out.join("shapes.rs")).unwrap();
+    for expect in [
+        "    fn kind(&self) -> String;\n    fn corners(&self) -> &Vec<f64>;\n    fn area(&self) -> f64;\n    fn name(&self) -> String;\n}",
+        "pub fn shapes() -> Vec<Rc<dyn Shape>> {\n    SHAPES_CELL.with(",
+        "pub fn largest(all: &[Rc<dyn Shape>]) -> Option<Rc<dyn Shape>> {",
+    ] {
+        assert!(shapes.contains(expect), "{expect}\n{shapes}");
+    }
+    let props = fs::read_to_string(out.join("props.rs")).unwrap();
+    for expect in [
+        "    pub id: f64,\n    pub label: String,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub note: Option<String>,\n    pub tags: Vec<String>,\n    pub count: f64,\n    pub twice: f64,\n}",
+        "pub struct Failure {\n    pub name: String,\n    pub message: String,\n    pub code: f64,\n}",
+        "pub struct Refused {\n    pub name: String,\n    pub message: String,\n    pub retry: bool,\n}",
+    ] {
+        assert!(props.contains(expect), "{expect}\n{props}");
     }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
@@ -2365,6 +2451,14 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
     )
     .unwrap();
+    // Issue #265: a name without a value in the source.
+    let declared = dir.path().join("declared");
+    fs::create_dir_all(declared.join("src")).unwrap();
+    fs::write(
+        declared.join("src/main.ts"),
+        "declare const VERSION: string;\nexport function banner(): string {\n  return `v${VERSION}`;\n}\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconsole.log(banner());\n",
+    )
+    .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
@@ -2376,6 +2470,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
             ],
+        ),
+        (
+            &declared,
+            "ts",
+            "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다",
+            "declared_without_value",
+            vec!["main.ts:3: name declared without a value (VERSION)"],
         ),
         (
             &ts,
@@ -2736,6 +2837,207 @@ fn an_unpaired_surrogate_stops_the_skeleton_too() {
         assert_eq!(report["llm"]["calls"], 0);
         assert!(!dir.path().join("out/src").exists(), "a crate was written");
     }
+}
+
+/// Issue #271: names of standard modules and packages the converted program
+/// would not have, project modules that are not in `src`, code made while
+/// the program runs and dropped constructs stop `convert` before any model
+/// call (an empty replay folder: a call would fail). Each name has one line
+/// with its first three places and the number of the rest, each kind one
+/// reason, and the report every place.
+#[test]
+fn what_the_converted_program_would_not_have_stops_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // A module beside `src` is the project's, not a package.
+    fs::create_dir_all(dir.path().join("project/shop")).unwrap();
+    let main = "import click\nimport random as r\nfrom datetime import datetime\n\nfrom shop.cart import total\nimport store\nfrom . import gone\n\n\ndef log(f):\n    return f\n\n\n@log\ndef roll() -> int:\n    return r.randint(1, 6) + r.randint(1, 6)\n\n\ndef three() -> None:\n    r.randint(1, 1)\n    r.randint(1, 2)\n    r.randint(1, 3)\n\n\nif __name__ == \"__main__\":\n    three()\n    click.echo(datetime.now())\n    click.echo(datetime.now())\n    print(eval(\"1\"), roll(), total(), store.now())\n";
+    let store =
+        "from datetime import datetime\n\n\ndef now() -> str:\n    return str(datetime.now())\n";
+    let files = [("main.py", main), ("store.py", store)];
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let (code, stdout, report) = convert_python(
+        dir.path(),
+        &files,
+        &["--replay".as_ref(), replay.as_os_str()],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(!stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("  범위 밖  "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "random.randint: main.py:16, main.py:20, main.py:21 외 1곳",
+            "datetime.datetime.now: main.py:27, main.py:28, store.py:5",
+            "click.echo: main.py:27, main.py:28",
+            ".gone: main.py:7",
+            "shop.cart.total: main.py:29",
+            "eval: main.py:29",
+            "@log: main.py:14",
+        ]
+    );
+    let stopped = report["stopped"].as_str().unwrap();
+    for why in [
+        "런타임에 없는 표준 모듈의 이름",
+        "외부 패키지를 써서",
+        "src가 프로그램을 실행하는 폴더가 맞는지",
+        "실행 중에 만드는 코드",
+        "빠져도 컴파일 오류로 드러나지 않는 구문",
+    ] {
+        assert_eq!(stopped.matches(why).count(), 1, "{why}: {stopped}");
+        assert!(stdout.contains(why), "{why}: {stdout}");
+    }
+    assert_eq!(report["llm"]["calls"], 0);
+    let uses = report["outside_uses"].as_array().unwrap();
+    assert_eq!(uses.len(), lines.len(), "{report}");
+    assert_eq!(
+        uses[0],
+        serde_json::json!({
+            "kind": "standard",
+            "name": "random.randint",
+            "places": ["main.py:16", "main.py:20", "main.py:21", "main.py:22"],
+        })
+    );
+    assert_eq!(uses[4]["kind"], "project_module", "{report}");
+}
+
+/// The controls of the test above: what only code that nothing reaches
+/// uses, an import nothing reads and what the runtime has go on to the
+/// model, and `--skeleton-only` writes the skeleton and says in a note what
+/// the real conversion would stop for.
+#[test]
+fn what_nothing_reaches_goes_on_to_the_model() {
+    let _serial = serial();
+    let unused = "import os\nimport random\nimport tkinter\n\n\ndef never() -> int:\n    return random.randint(1, 6)\n\n\ndef here() -> str:\n    return os.getcwd()\n\n\nif __name__ == \"__main__\":\n    print(here())\n";
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let (_, stdout, report) = convert_python(
+        dir.path(),
+        &[("main.py", unused)],
+        &["--replay".as_ref(), replay.as_os_str()],
+    );
+    assert!(stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+    assert!(!stdout.contains("범위 밖  "), "{stdout}");
+    assert!(report.get("outside_uses").is_none(), "{report}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let used = unused.replace("print(here())", "print(here(), never())");
+    let (_, stdout, report) = convert_python(
+        dir.path(),
+        &[("main.py", used.as_str())],
+        &["--skeleton-only".as_ref()],
+    );
+    let notes: Vec<&str> = report["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n.as_str())
+        .filter(|n| n.contains("실제 변환은"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "random.randint: main.py:7: 변환한 프로그램에 없는 것이라 실제 변환은 모델을 부르지 않고 멈춥니다"
+        ],
+        "{stdout}"
+    );
+    assert!(dir.path().join("out/src/main.rs").exists(), "{stdout}");
+}
+
+/// Issue #271: a TypeScript member name with half a character is another
+/// name in the skeleton, and compiles; it stops before any model call. The
+/// prompt of code shows its own file, so what the members of an enum of
+/// another file are is said beside the code that names them, and beside no
+/// other.
+#[test]
+fn half_character_names_stop_and_enum_values_of_other_files_reach_the_prompt() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("scores");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/result.ts"),
+        "export enum MatchResult { HomeWin = \"H\", AwayWin = \"A\", Draw = \"D\" }\nexport enum Level { Low, High = 5, \"odd one\", Now = Date.now() }\nexport function low(): Level {\n  return Level.Low;\n}\n",
+    )
+    .unwrap();
+    let main = "import { MatchResult as Result, Level, low } from \"./result.ts\";\n\nexport function won(r: Result): boolean {\n  return r === Result.HomeWin || r === Result[\"AwayWin\"] || r === Result.HomeWin;\n}\n\nexport function levels(): number {\n  return Object.keys(Level).length;\n}\n\nexport function draw(r: Result): Result {\n  return r;\n}\n\nconsole.log(won(draw(Result.Draw)), levels(), low());\n";
+    fs::write(project.join("src/main.ts"), main).unwrap();
+    let input = convert::read_input(&project, None).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let hints = |id: &str| -> Vec<String> {
+        let slot = skeleton.slots.iter().find(|s| s.id == id);
+        slot.unwrap_or_else(|| panic!("{id}: {:?}", skeleton.slots))
+            .hints
+            .clone()
+    };
+    assert_eq!(
+        hints("main_ts::won"),
+        [
+            "Of the enum `MatchResult` of `result.ts`, `Result.HomeWin` is \"H\", `Result[\"AwayWin\"]` is \"A\"."
+        ]
+    );
+    // The enum itself: every member but the one computed at run time.
+    assert_eq!(
+        hints("main_ts::levels"),
+        [
+            "Of the enum `Level` of `result.ts`, `Level.Low` is 0, `Level.High` is 5, `Level[\"odd one\"]` is 6."
+        ]
+    );
+    // Code of the module itself, one that names nothing of an enum but its
+    // type, and one that names an enum of its own file.
+    assert_eq!(
+        hints("main_ts::module_init"),
+        ["Of the enum `MatchResult` of `result.ts`, `Result.Draw` is \"D\"."]
+    );
+    assert_eq!(hints("main_ts::draw"), Vec::<String>::new());
+    assert_eq!(hints("result::low"), Vec::<String>::new());
+
+    fs::write(
+        project.join("src/main.ts"),
+        "interface Row { \"\\uD800\": number }\n\nexport function f(r: Row): number {\n  return Object.keys(r).length;\n}\n\nconsole.log(f({ \"\\uD800\": 1 }));\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--out")
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains("멈춘 이유: 짝 없는 서러게이트가 든 멤버 이름이 있어"),
+        "{stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let names = report["half_a_character_names"].as_array().unwrap();
+    assert!(
+        names[0]
+            .as_str()
+            .unwrap()
+            .starts_with("main.ts:1: member name with half a character"),
+        "{report}"
+    );
 }
 
 /// A C program that calls a standard function the runtime does not have
@@ -3461,6 +3763,150 @@ pub fn main() -> i32 {
     i32::from(bad > 0)
 }
 ```"#;
+
+/// The bodies of `tests/fixtures/skeleton/asks-input`, written by hand.
+const ASKS_INPUT: &str = r#"```rust
+pub fn ask_count(label: &str) -> Result<i64, Exception> {
+    loop {
+        let text = py::input(&format!("{label}의 개수: "))?;
+        match py::int_parse(&text) {
+            Ok(count) => return Ok(count),
+            Err(e) => py::print(&format!("다시: {}", e.message)),
+        }
+    }
+}
+
+pub fn ask_pair() -> Result<(i64, i64), Exception> {
+    let words = py::split(&py::input("")?, None, -1)?;
+    let mut numbers = Vec::new();
+    for word in &words {
+        numbers.push(py::int_parse(word)?);
+    }
+    match numbers[..] {
+        [a, b] => Ok((a, b)),
+        _ => Err(py::PyErr::value_error(format!(
+            "not enough values to unpack (expected 2, got {})",
+            numbers.len()
+        ))
+        .into()),
+    }
+}
+
+pub fn ask_price() -> Result<f64, Exception> {
+    Ok(py::float_parse(&py::input("가격 → ")?)?)
+}
+
+pub fn read_rest() -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Ok(line) = py::input("") {
+        lines.push(line);
+    }
+    lines
+}
+
+pub fn main() -> Result<(), Exception> {
+    let title = py::rstrip(&py::sys::stdin().readline()?, Some("\n"));
+    py::print(&format!("== {title}"));
+    let count = ask_count(&title)?;
+    let (a, b) = ask_pair()?;
+    let price = ask_price()?;
+    let total = (count * (a + b)) as f64 * price;
+    py::print(&format!("{title}: {}", py::format(&total, ".2f")?));
+    for line in read_rest() {
+        py::print(&py::repr(&line));
+    }
+    Ok(())
+}
+
+pub fn main_guard() {
+    if let Err(e) = main() {
+        py::eprint(&format!("{}: {}", e.class_name(), e.message()));
+        py::sys::exit(1);
+    }
+}
+```"#;
+
+/// Issue #250: a program that calls `input()` with and without a prompt,
+/// next to `sys.stdin.readline()`, writes the same and ends the same as
+/// under CPython: with all it asks for, with a number that is none, and
+/// where the input ends early (`EOFError`, caught and not). The bodies are
+/// written by hand, on the signatures the frontend's `EOFError` gives.
+#[test]
+fn a_program_that_asks_for_input_runs_like_the_original() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = repo().join("tests/fixtures/skeleton/asks-input");
+    let target = shared_target("convert-asks-input");
+    let options = ConvertOptions {
+        project: project.clone(),
+        out: dir.path().join("asks-input-rs"),
+        lang: Some(rustport::lang::Lang::Python),
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(target.clone()),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let backend = Scripted::new(&[ASKS_INPUT]);
+    rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report = fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["build_ok"], true, "{report:#}");
+    assert_eq!(report["counts"]["failed"], 0, "{report:#}");
+    let prompts = backend.prompts.borrow();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
+
+    let program = target.join("release").join(&skeleton.package);
+    let end = "EOFError: EOF when reading a line";
+    for (stdin, code, error) in [
+        ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
+        ("사과\nx3\n\n 4 \r\n1 2\n1e3\n", 0, ""),
+        (
+            "사과\n3\n1 z\n",
+            1,
+            "ValueError: invalid literal for int() with base 10: 'z'",
+        ),
+        (
+            "사과\n3\n1 2\nabc",
+            1,
+            "ValueError: could not convert string to float: 'abc'",
+        ),
+        ("사과\nx", 1, end),
+        ("사과\n3", 1, end),
+        ("사과\n3\n1 2\n", 1, end),
+        ("", 1, end),
+    ] {
+        let run = |program: &mut common::Run| {
+            let mut spec = program
+                .env("LC_ALL", "C.UTF-8")
+                .spec(std::time::Duration::from_secs(60));
+            spec.stdin = rustport::exec::Stdin::Bytes(stdin.as_bytes().to_vec());
+            let out = rustport::exec::run(&spec).unwrap();
+            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+            let last = text(&out.stderr).lines().last().unwrap_or("").to_string();
+            (out.status.code(), text(&out.stdout), last)
+        };
+        let original = run(common::Run::new("python3").arg(project.join("src/main.py")));
+        assert_eq!(original.0, Some(code), "{stdin:?}: {original:?}");
+        assert_eq!(original.2, error, "{stdin:?}");
+        let ours = run(&mut common::Run::new(&program));
+        assert_eq!(ours, original, "{stdin:?}");
+    }
+}
 
 /// Issue #35 (Cassandra): a recording says whether c2rust's translations
 /// were in its prompts (`rustport-recording.json`); `--replay` stops

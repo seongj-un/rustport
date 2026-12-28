@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1994,6 +1995,9 @@ fn methods_named_like_keywords_are_functions_of_one_name() {
             ("include.Str", "main_go::include_str_"),
             ("Set.Union", "main_go::set_union"),
             ("Set.Len", "main_go::set_len"),
+            // `table` has a function of this name for its first value.
+            ("initValue.OfTable", "main_go::init_value_of_table2"),
+            ("_۰a.N", "main_go::v۰a_n"),
         ]
     );
     assert!(s.slots.iter().any(|slot| slot.id == "main_go::client_type"));
@@ -2003,7 +2007,45 @@ fn methods_named_like_keywords_are_functions_of_one_name() {
         "pub fn r#in() -> go::Ptr<String> {",
         "pub fn init_value_of_in() -> go::Ptr<String>",
         "pub static MATCH_STATE: ",
+        // Names beside the variables' own ones (issue #274).
+        "static TABLE_CELL: ",
+        "pub fn init_value_of_table() -> go::Ptr<String>",
+        "pub const TABLE_CELL2: i64 = 3;",
+        "pub const MATCH_STATE2: i64 = 4;",
     ] {
         assert!(module.contains(want), "lacks {want:?}:\n{module}");
     }
+}
+
+/// Issue #274: a name that thousands of functions and methods share in Rust
+/// is numbered without counting up from 2 for each of them. 16,384 took 19
+/// seconds.
+#[test]
+fn thousands_of_names_that_become_one_are_numbered_in_seconds() {
+    let mut text = "package main\n\ntype s struct{ f func() }\n".to_string();
+    for n in 0..1 << 13 {
+        let name: String = ('b'..='n')
+            .enumerate()
+            .map(|(i, c)| format!("{}{c}", if n >> i & 1 == 1 { "__" } else { "_" }))
+            .collect();
+        text += &format!("\nfunc a{name}() {{}}\n\nfunc (*s) a{name}() {{}}\n");
+    }
+    text += "\nfunc main() {}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(&src, &[("main.go", &text)]);
+    let program = extract_go(&src).unwrap();
+    let started = std::time::Instant::now();
+    let s = skeleton::generate(&program, "probe");
+    let took = started.elapsed();
+    let ids: BTreeSet<&str> = s.slots.iter().map(|slot| slot.id.as_str()).collect();
+    assert_eq!(ids.len(), 2 * (1 << 13) + 1);
+    for want in [
+        "main_go::a_b_c_d_e_f_g_h_i_j_k_l_m_n",
+        "main_go::a_b_c_d_e_f_g_h_i_j_k_l_m_n8192",
+        "main_go::s_a_b_c_d_e_f_g_h_i_j_k_l_m_n8192",
+    ] {
+        assert!(ids.contains(want), "{want}");
+    }
+    assert!(took.as_secs() < 5, "{took:?}");
 }
