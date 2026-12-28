@@ -1351,6 +1351,16 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         ("async function main(): Promise<void> {}\nmain().catch(console.error);".to_string(), &["console.error(error)"]),
         (caught("try { run(); } catch (e) { console.error(e instanceof Error ? e.message : e, String(e)); }"), &[]),
         (caught("function log(x: unknown): void { console.log(x); }\ntry { run(); } catch (e) { log((e as Error).message); }\nlog(1);"), &["console.log of a value of the type unknown"]),
+        (caught("try { run(); } catch (err: any) { console.error(err?.message ?? err); }"), &[]),
+        (caught("try { run(); } catch (err) { if (!(err instanceof Error)) console.error(err); }"), &[]),
+        (caught("try { run(); } catch (err) { if (err instanceof Error) { console.error(err.message); process.exit(1); } console.error(err); }"), &[]),
+        (caught("const o: { message?: string; error?: unknown } = {};\ntry { run(); } catch (err) { if (err instanceof Error) console.error(err.message); console.error(o.message ?? err); o.error = err; }\nconsole.error(o.message ?? o);"), &["console.error(error)", "console.error(error)"]),
+        (caught("let last: unknown;\nfunction show(): void { if (last instanceof Error) return; last = new Error(\"y\"); console.error(last); }\nfunction other(): void { if (!(last instanceof Error)) { last = new Error(\"z\"); console.error(last); } }\ntry { run(); } catch (err) { last = err; }\nshow();\nother();"), &["console.error(error)", "console.error(error)"]),
+        (caught("try { run(); } catch (e) { if (e instanceof Error) console.log(e.cause); }\ntry { run(); } catch (e: any) { console.log(e.cause); }"), &["console.log(error)", "console.log(error)"]),
+        ("console.log(eval(\"1\"), new Function(\"return 1\")(), run instanceof Function);\nfunction run(): void {}".to_string(), &["eval", "Function"]),
+        ("queueMicrotask(() => {});\nprocess.nextTick(() => {});\nprocess.kill(1);\nprocess.abort();".to_string(), &["queueMicrotask", "process.nextTick", "process.kill", "process.abort"]),
+        ("import fs, { readdir } from \"fs\";\nfs.readFile(\"a\", \"utf8\", (_: unknown, text: string) => { console.log(text); });\nreaddir(\".\", () => {});\nfs.createReadStream(\"a\").on(\"data\", () => {});\nconsole.log(fs.readFileSync(\"a\", \"utf8\"));".to_string(), &["fs.readFile", "fs.readdir", "fs.createReadStream"]),
+        ("import fs from \"fs\";\nimport { createInterface } from \"readline\";\nconst file = fs.createReadStream(\"a\");\ncreateInterface({ input: file, crlfDelay: Infinity }).close();\ncreateInterface({ input: fs.createReadStream(\"b\") }).close();\nconst both = fs.createReadStream(\"c\");\ncreateInterface({ input: both }).close();\nboth.on(\"end\", () => {});".to_string(), &["fs.createReadStream"]),
         ("const d = JSON.parse(\"{}\");\nconsole.log(d, d.stack, [d.error]);".to_string(), &[]),
     ];
     let dir = tempfile::tempdir().unwrap();
@@ -1389,6 +1399,16 @@ test(\"x\", () => { console.log(x, Math.random()); });
     );
     assert!(
         notes[0].contains("진입점에서 닿지 않는 함수에만"),
+        "{notes:?}"
+    );
+
+    // The message is printed, or the error where that is empty.
+    let first = "try { JSON.parse(\"{\"); } catch (e: any) { console.error(e.message || e); }\n";
+    let (stops, notes) = node_only(&dir.path().join("first"), &[("main.ts", first)]);
+    assert_eq!(stops, [] as [&str; 0]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("main.ts:1: error.message || error: "),
         "{notes:?}"
     );
 

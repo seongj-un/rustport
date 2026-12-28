@@ -4075,6 +4075,9 @@ for (const { node, name, isTest } of onlyInNode.uses) {
   if (isRun) markUnsupported(node, `${NODE_OUTSIDE_V1} (${name})`);
   else notes.push(`${file}:${spanOf(node).line}: ${name}: Node에서만 되는 것(v1 범위 밖)이지만 ${isTest ? "시험 파일에만" : "진입점에서 닿지 않는 함수에만"} 있어 멈추지 않습니다`);
 }
+for (const node of onlyInNode.messages) {
+  notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: error.message || error: 메시지가 빈 오류면 원본은 오류 자체를 씁니다. 그것을 찍으면 스택까지 나오는데 스택은 옮길 수 없어서 그때는 출력이 다릅니다`);
+}
 for (const { node, answer } of onlyInNode.answers) {
   notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: 이 파일을 직접 실행했는지 묻는 식을 ${answer}로 옮깁니다. 다른 파일이 불러오지 않는 유일한 파일이라 프로그램은 늘 이 파일에서 시작합니다`);
 }
@@ -4218,7 +4221,32 @@ for (const decl of belowOwn) for (const callee of units.get(decl).facts.thisCall
 // one below it, is enough for a getter.
 const named = new Set([...running].flatMap((facts) => [...facts.classes]));
 for (const cls of named) if (parentClass(cls) !== undefined) named.add(parentClass(cls));
+/** The functions that use `this` and are no members of a class: methods and
+ * accessors of object literals, `function` declarations and expressions
+ * (issue #297). `this` is the object they are called on, and in Rust a
+ * function in a field cannot reach the others. An arrow function has the
+ * `this` around it. */
+function functionsWithThis() {
+  const found = new Set();
+  const visit = (node) => {
+    if (node.kind === ts.SyntaxKind.ThisKeyword) {
+      const home = ts.findAncestor(node.parent, (at) => ts.isClassLike(at) || (ts.isFunctionLike(at) && !ts.isArrowFunction(at)));
+      if (home !== undefined && !ts.isClassLike(home) && !ts.isClassLike(home.parent)) found.add(home);
+    }
+    ts.forEachChild(node, visit);
+  };
+  program.getSourceFiles().filter(isProjectFile).forEach(visit);
+  return [...found];
+}
 const classUses = [
+  ...functionsWithThis().map((node) => {
+    // A method may be called through an interface: its class is enough.
+    const unit = ts.findAncestor(node, (at) => units.has(at));
+    return {
+      node, why: "this in a function that is no class member", what: "클래스의 멤버가 아닌 함수가 this를 쓰는 코드",
+      runs: unit === undefined || reached.has(unit) || named.has(ts.findAncestor(unit, ts.isClassLike)),
+    };
+  }),
   ...allFacts.flatMap((facts) => facts.staticSets.map(({ node, below }) => ({
     node, why: "a static field assigned through a subclass", what: "상속한 클래스로 정적 필드에 대입하는 코드",
     runs: running.has(facts) && (below || ts.findAncestor(node, (n) => belowOwn.has(n)) !== undefined),
