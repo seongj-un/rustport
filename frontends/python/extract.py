@@ -36,6 +36,7 @@ from source_dirs import is_source_dir, shown_dir
 
 SCHEMA_VERSION = 2
 EXCERPT_CHARS = 120
+LONG_NAME = re.compile(rf"([\w.]{{{EXCERPT_CHARS}}})[\w.]+")
 
 # Standard modules in the v1 range (docs/convert-python.md).
 SUPPORTED_MODULES = {
@@ -1537,7 +1538,8 @@ class Program:
         # file -> Scope, and what `origin` found.
         self.scopes = {}
         self.origins = {}
-        self.star_tables = {}
+        self.known_names = None
+        self.star_sources = {}  # (file, name) -> the module a star import has it from
         self.sources = {}
         self.trees = {}
         self.tables = {}
@@ -1635,6 +1637,8 @@ class Program:
         (issue #83)."""
         line = getattr(node, "lineno", 1)
         col = getattr(node, "col_offset", 0) + 1
+        # A name in it is as long as the program makes it (issue #372).
+        construct = LONG_NAME.sub(r"\1...", construct)
         key = (rel, line, col, construct)
         if key in self.unsupported_seen:
             return
@@ -2707,30 +2711,38 @@ class Program:
 
     def starred(self, rel, name):
         """The module that gives `rel` the name `name` by a `from .. import
-        *`, as ("project", file, name): the last one that has it."""
-        source = self.star_table(rel).get(name) if self.scopes[rel].stars else None
+        *`, as ("project", file, name): the last one that has it. Only what
+        is asked for is kept: a table of every name for each of n modules
+        in a chain grew with n² (issue #372)."""
+        if not self.scopes[rel].stars or name not in self.names_anywhere():
+            return None
+        if (rel, name) not in self.star_sources:
+            way, seen, source = [(rel, reversed(self.scopes[rel].stars))], {rel}, None
+            while way and source is None:
+                star = next((each for each in way[-1][1] if self.gives_with_star(each, name)), None)
+                if star is None:
+                    way.pop()
+                elif self.module_bindings(star).get(name):
+                    source = star
+                elif star not in seen:
+                    seen.add(star)
+                    way.append((star, reversed(self.scopes[star].stars)))
+            for each in seen if source is None else (each for each, _ in way):
+                self.star_sources[(each, name)] = source
+        source = self.star_sources[(rel, name)]
         return source and ("project", source, name)
 
-    def star_table(self, rel):
-        """Every name that the star imports of `rel` bring -> the file that
-        binds it. Each module is read once, after those it takes from; of two
-        in a circle one lacks what the other has from further on."""
-        todo, begun = [rel], set()
-        while todo:
-            at = todo[-1]
-            stars = self.scopes[at].stars
-            if at not in self.star_tables and at not in begun:
-                begun.add(at)
-                todo.extend(source for source in stars if source not in begun)
-                continue
-            todo.pop()
-            if at in self.star_tables:
-                continue
-            table = self.star_tables[at] = {}
-            for source in stars:
-                given = {**self.star_tables.get(source, {}), **dict.fromkeys(self.module_bindings(source), source)}
-                table.update((name, file) for name, file in given.items() if self.gives_with_star(source, name))
-        return self.star_tables[rel]
+    def names_anywhere(self):
+        """Every name that a module of the project binds or imports, also in
+        a function, and each part of the names of the modules."""
+        if self.known_names is None:
+            self.known_names = {part for dotted in self.packages for part in dotted.split(".")}
+            for rel, tree in self.trees.items():
+                self.known_names.update(self.module_bindings(rel))
+                for n in ast.walk(tree):
+                    if isinstance(n, (ast.Import, ast.ImportFrom)):
+                        self.known_names.update(a.asname or a.name.split(".")[0] for a in n.names)
+        return self.known_names
 
     def origin(self, rel, name):
         """What `name` of module `rel` is, as `Scope.lookup` gives it, where
@@ -2939,8 +2951,9 @@ class Scope:
         # What the imports in the module's own code bind, which other modules
         # can take from here: name -> what `lookup` gives, one step on.
         self.handed = {}
-        # The files that `from x import *` takes every name of.
-        self.stars = []
+        # The files that `from x import *` takes every name of, each once, in
+        # order of the last import.
+        self.stars = {}
         self.local_types = set()
 
     def lookup(self, local):
@@ -2969,19 +2982,34 @@ class Scope:
         if isinstance(node, ast.Name):
             return self.lookup(node.id) or ("builtin", None, node.id)
         taken = self.taken(node)
-        return self.program.origin(*taken[1:]) if taken and taken[0] == "project" and taken[2] is not None else taken
+        return self.defined(taken) if taken else None
+
+    def defined(self, found):
+        """A name of a project module, where it is defined."""
+        return self.program.origin(*found[1:]) if found[0] == "project" and found[2] is not None else found
 
     def taken(self, node):
         """The same for an attribute, a name of a project module as that
-        module has it: ("project", "util.py", "os") for `util.os`."""
-        if not isinstance(node, ast.Attribute):
+        module has it: ("project", "util.py", "os") for `util.os`. A loop: a
+        chain is as long as the program makes it."""
+        names = []
+        while isinstance(node, ast.Attribute):
+            names.append(node.attr)
+            node = node.value
+        if not names or not isinstance(node, ast.Name):
             return None
-        kind, where, name = self.dotted(node.value) or (None, None, None)
-        if kind == "std":
-            return ("std", where if name is None else f"{where}.{name}", node.attr)
-        if name is None and kind == "project":
-            return ("project", where, node.attr)
-        return self.program.module_called(f"{where}.{node.attr}") if kind == "package" else None
+        found = self.dotted(node)
+        for i, attr in enumerate(reversed(names)):
+            kind, where, name = self.defined(found) if i else found
+            if kind == "std":
+                found = ("std", where if name is None else f"{where}.{name}", attr)
+            elif name is None and kind == "project":
+                found = ("project", where, attr)
+            else:
+                found = self.program.module_called(f"{where}.{attr}") if kind == "package" else None
+            if found is None:
+                return None
+        return found
 
 
 class TypeReader:
@@ -3310,7 +3338,8 @@ class Extractor:
                 elif alias.name == "*":
                     target = program.resolve_module(node.module, rel, node.level)
                     if target:
-                        scope.stars.append(target)
+                        scope.stars.pop(target, None)
+                        scope.stars[target] = None
                     continue
                 else:
                     target, sub = self.import_of(rel, node, alias)
@@ -9974,7 +10003,7 @@ class Reach:
         self.methods = {}  # id of a class -> name -> its methods and classes
         self.owners = {}  # name of one of these -> classes that define it
         self.defined = set()  # ids of all these functions
-        self.stars = {}  # file -> project files it star-imports
+        self.stars = {}  # file -> project files it star-imports, each once
         self.modules = {}  # (file, name) -> dotted names of the modules it is
         self.modules_found = {}  # what `modules_of` gives
         self.classes_found = {}  # (file, name) -> the classes it means
@@ -10023,7 +10052,7 @@ class Reach:
                 if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names):
                     source = self.program.resolve_module(n.module, rel, n.level)
                     if source is not None:
-                        self.stars.setdefault(rel, []).append(source)
+                        self.stars.setdefault(rel, {})[source] = None
                 for field in ("body", "orelse", "finalbody", "handlers", "cases"):
                     inner = getattr(n, field, None)
                     if isinstance(inner, list):
@@ -10057,6 +10086,26 @@ class Reach:
         also through the module that `rel` has it from."""
         return all_reached((rel, name), self.next_modules, self.modules_found)
 
+    def by_star(self, rel, name, given=lambda star: True, has=lambda star: False):
+        """The modules that the star imports of `rel` may have `name` from.
+        One that has nothing of that name and one star import itself only
+        hands it on, and is passed by: kept for each name, n modules in a
+        chain grew with n² (issue #372). `given` says whether a module gives
+        the name with a star, `has` whether it has more to it than here."""
+        program, found = self.program, {}
+        if name not in program.names_anywhere():
+            return found
+        for star in self.stars.get(rel, ()):
+            passed = set()
+            while star not in passed and given(star):
+                own = program.module_bindings(star).get(name) or name in self.scopes[star].project or (star, name) in self.modules
+                if own or has(star) or star.endswith("__init__.py") or len(self.stars.get(star, ())) != 1:
+                    found[star] = None
+                    break
+                passed.add(star)
+                star = next(iter(self.stars[star]))
+        return found
+
     def next_modules(self, place):
         rel, name = place
         found = set(self.modules.get(place, ()))
@@ -10064,7 +10113,7 @@ class Reach:
         if rel.endswith("/__init__.py") and inner in self.program.packages and name not in self.program.top_names(rel):
             found.add(inner)
         source, other = self.scopes[rel].project.get(name, (None, None))
-        return found, [(source, other)] * (other is not None) + [(star, name) for star in self.stars.get(rel, ())]
+        return found, [(source, other)] * (other is not None) + [(star, name) for star in self.by_star(rel, name)]
 
     def modules_at(self, rel, node):
         """The modules of the project that the expression `node` is
@@ -10228,7 +10277,7 @@ class Reach:
                 self.function(rel, function)
             for each in self.classes.get((rel, name), ()):
                 self.reach_class(rel, each)
-            todo.extend((source, name) for source in self.stars.get(rel, ()))
+            todo.extend((source, name) for source in self.by_star(rel, name))
             if name in self.scopes[rel].project:
                 todo.append(self.scopes[rel].project[name])
 
@@ -10285,7 +10334,7 @@ class Reach:
         """(file, class) for the classes that a module means by a name."""
         rel, name = place
         source, other = self.scopes[rel].project.get(name, (None, None))
-        onward = [(source, other)] * (other is not None) + [(star, name) for star in self.stars.get(rel, ())]
+        onward = [(source, other)] * (other is not None) + [(star, name) for star in self.by_star(rel, name)]
         return {(rel, each) for each in self.classes.get(place, ())}, onward
 
     def attribute(self, name):
@@ -10329,9 +10378,13 @@ def root_of(e):
 
 def with_root(e, root):
     """`e` with another root: `sys.stdout` for `s.stdout`."""
-    if not isinstance(e, ast.Attribute):
-        return root
-    return ast.copy_location(ast.Attribute(value=with_root(e.value, root), attr=e.attr, ctx=ast.Load()), e)
+    parts = []
+    while isinstance(e, ast.Attribute):
+        parts.append(e)
+        e = e.value
+    for part in reversed(parts):
+        root = ast.copy_location(ast.Attribute(value=root, attr=part.attr, ctx=ast.Load()), part)
+    return root
 
 
 class OutsideUses:
@@ -10477,18 +10530,24 @@ class OutsideUses:
 
     def next_given(self, place):
         rel, name, starred = place
-        if rel not in self.imports:
-            self.imports[rel] = self.imported(rel)
         # `SystemCalls` reads the `os` a file imports itself and marks the
         # one it takes by name; what comes with a star is left to here.
-        found = {what for what in self.imports[rel].get(name, ()) if starred or what.split(".")[0] not in SYSTEM_MODULES}
+        found = {what for what in self.imports_of(rel).get(name, ()) if starred or what.split(".")[0] not in SYSTEM_MODULES}
         onward = []
         if name in self.scopes[rel].project:
             source, other = self.scopes[rel].project[name]
             onward = [(source, other, starred)] * (other is not None)
         elif not found and not self.program.module_bindings(rel).get(name):
-            onward = [(source, name, True) for source in self.reach.stars.get(rel, ()) if self.program.gives_with_star(source, name)]
+            onward = [
+                (source, name, True) for source in self.reach.by_star(
+                    rel, name, lambda star: self.program.gives_with_star(star, name), lambda star: name in self.imports_of(star))
+            ]
         return found, onward
+
+    def imports_of(self, rel):
+        if rel not in self.imports:
+            self.imports[rel] = self.imported(rel)
+        return self.imports[rel]
 
     def imported(self, rel):
         """Name -> what it is, for the imports of no project module that

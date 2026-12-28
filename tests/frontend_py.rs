@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustport::frontend::{self, extract_py};
-use rustport::ir::{CALLBACK_OUTSIDE_V1, Function, Item, Program, Type};
+use rustport::ir::{CALLBACK_OUTSIDE_V1, Function, Item, OutsideKind, Program, Type};
 use rustport::sandbox::Limits;
 
 fn fixture(name: &str) -> PathBuf {
@@ -12397,5 +12397,165 @@ fn a_standard_name_changed_through_a_variable_stops() {
         let found = uses_of(&[("main.py", &format!("{start}{code}\nprint(1)\n"))], None);
         let expected: Vec<String> = expected.iter().map(|e| format!("Construct {e}")).collect();
         assert_eq!(found, expected, "{code}");
+    }
+}
+
+/// Issue #372: a chain of 900 names is read as one of three is, and so is a
+/// store to its end, by another name of the module and through a module of
+/// the project too. From about 500 names on it was a `RecursionError`.
+#[test]
+fn a_long_attribute_chain_is_read() {
+    let util = ("util.py", "import os\n");
+    for (start, root, end, line) in [
+        ("import os\nx = ", "os", "", 1),
+        (
+            "import os\n\n\ndef f():\n    return ",
+            "os",
+            "()\n\n\nf()",
+            1,
+        ),
+        ("import os\n", "os", " = 1", 1),
+        ("import os\no = os\n", "o", " = 1", 1),
+        ("import util\n", "util.os", " = 1", 0),
+    ] {
+        let read = |depth: usize| -> (Vec<String>, Vec<(u32, OutsideKind, String)>) {
+            let names: String = (0..depth).map(|i| format!(".a{}", i % 7)).collect();
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(util.0), util.1).unwrap();
+            fs::write(
+                dir.path().join("main.py"),
+                format!("{start}{root}{names}{end}\n"),
+            )
+            .unwrap();
+            let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+            let marks = program.unsupported.iter().filter(|u| u.file == "main.py");
+            (
+                marks
+                    .map(|u| format!("{} {}", u.line, u.construct))
+                    .collect(),
+                (program.outside_uses.iter())
+                    .map(|u| (u.line, u.kind, u.name.chars().take(11).collect()))
+                    .collect(),
+            )
+        };
+        let (marks, uses) = read(900);
+        assert_eq!((&marks, &uses), (&read(3).0, &read(3).1), "{start}{root}");
+        assert_eq!(marks.len(), line, "{start}{root}: {marks:?}");
+        let stores = uses
+            .iter()
+            .filter(|(_, kind, name)| *kind == OutsideKind::Construct && name == "os.a0.a1.a2");
+        assert_eq!(stores.count(), usize::from(end == " = 1"), "{uses:?}");
+    }
+}
+
+/// Issue #372: 1600 modules that each star-import the next, in a circle, are
+/// read in 256 MiB (before: 723), and a name of the last one is found where
+/// it is defined.
+#[test]
+fn star_imports_in_a_long_circle_stay_small() {
+    let n = 1600;
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let text = format!(
+            "from m{next} import *\n\n\ndef take{i}(xs):\n    take{next}(xs)\n    lost{i}(xs)\n"
+        );
+        fs::write(dir.path().join(format!("m{i}.py")), text).unwrap();
+    }
+    fs::write(
+        dir.path().join(format!("m{}.py", n - 1)),
+        "from m0 import *\n\n\ndef last(xs):\n    xs.append(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "from m0 import *\n\n\ndef go(xs):\n    last(xs)\n\n\ngo([])\n",
+    )
+    .unwrap();
+    let program = extract_py_within(dir.path(), 256 << 20);
+    assert_eq!(facts_of_main(&program), ["go(mut xs) raises []"]);
+}
+
+/// Issue #372: a file star-imported again brings nothing new, only its place
+/// in the order: the last import of a name counts. Each import used to copy
+/// every name of the file.
+#[test]
+fn a_file_star_imported_again_is_read_once() {
+    let one = "def take(xs):\n    xs.append(1)\n";
+    let two = "def take(xs):\n    return len(xs)\n";
+    for (imports, expected) in [
+        ("from one import *\nfrom two import *\n", "go(xs) raises []"),
+        (
+            "from one import *\nfrom two import *\nfrom one import *\n",
+            "go(mut xs) raises []",
+        ),
+        (
+            "from two import *\nfrom one import *\nfrom two import *\n",
+            "go(xs) raises []",
+        ),
+    ] {
+        let main = format!("{imports}\n\ndef go(xs):\n    take(xs)\n\n\ngo([])\n");
+        let program = program_of(&[("one.py", one), ("two.py", two), ("main.py", &main)]);
+        assert_eq!(facts_of_main(&program), [expected], "{imports}");
+    }
+    let mut took = Vec::new();
+    for n in [2000, 8000] {
+        let names: Vec<String> = (0..n).map(|i| format!("g{i}")).collect();
+        let mut big = "def last(xs):\n    xs.append(1)\n\n\nif True:\n".to_string();
+        for line in names.chunks(100) {
+            big.push_str(&format!("    {} = 0\n", line.join(" = ")));
+        }
+        let main = format!(
+            "{}\n\ndef go(xs):\n    last(xs)\n\n\ngo([])\n",
+            "from big import *\n".repeat(n)
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let program = program_of(&[("big.py", &big), ("main.py", &main)]);
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+            assert_eq!(facts_of_main(&program), ["go(mut xs) raises []"]);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 8.0 * took[0] + 1.0,
+        "{:.2}s, then {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Issue #372: a name of 5000 letters stands in a mark by its first 120.
+#[test]
+fn a_long_name_in_a_mark_is_cut() {
+    let (long, cut) = ("n".repeat(5000), "n".repeat(120));
+    for (source, expected) in [
+        (
+            format!("def {long}():\n    return 1\n\n\ndef {long}():\n    return 2\n"),
+            format!("5 module name defined twice ({cut}...)"),
+        ),
+        (
+            format!("import a as {long}\nimport b as {long}\n"),
+            format!("2 two module imports bind the name {cut}..."),
+        ),
+        (
+            format!("import {long}\n"),
+            format!("1 import from a package ({cut}...)"),
+        ),
+        (
+            "def twice():\n    return 1\n\n\ndef twice():\n    return 2\n".to_string(),
+            "5 module name defined twice (twice)".to_string(),
+        ),
+    ] {
+        let program = program_of(&[
+            ("a.py", "x = 1\n"),
+            ("b.py", "x = 2\n"),
+            ("main.py", &source),
+        ]);
+        let marks: Vec<String> = (program.unsupported.iter())
+            .map(|u| format!("{} {}", u.line, u.construct))
+            .collect();
+        assert_eq!(marks, [expected]);
     }
 }
