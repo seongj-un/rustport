@@ -8555,6 +8555,82 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
             Some("main.py"),
             &["Standard random.random used.py:7"],
         ),
+        // What only computes stays a note: the model writes it itself.
+        (
+            &[(
+                "main.py",
+                "import bisect\nimport heapq\nimport io\nimport operator\nfrom datetime import date, timedelta\nfrom heapq import heappush as put\n\nOPS = {\"+\": operator.add}\n\n\ndef push(h):\n    put(h, 1)\n    heapq.heapify(h)\n    bisect.insort(h, 2)\n\n\npush([])\nprint(heapq.nlargest(1, [1]), bisect.bisect([1], 1), io.StringIO(\"a\").read(), OPS)\nprint(date(2024, 1, 2) + timedelta(days=1), date.fromisoformat(\"2024-01-02\"))\nDays = dict[str, list[date | None]]\nprint(isinstance(1, (date, int)), type(1) is date, operator.attrgetter(\"real\")(1))\n",
+            )],
+            Some("main.py"),
+            &[],
+        ),
+        // The clock and the time zone, a class that may be asked for them later,
+        // what the rules cannot follow (a function that changes its argument or
+        // reads an attribute by name, under another name), a base class, a name
+        // that is not listed, and the module itself.
+        (
+            &[(
+                "main.py",
+                "import datetime\nimport heapq\nimport io\nimport operator\nfrom datetime import date\nfrom operator import attrgetter as get\n\nDAY = date\nPUSH = [heapq.heappush]\nMODULE = heapq\nCALL = operator.methodcaller(\"clear\")\nTODAY = [date][0].today()\n\n\nclass Log(io.StringIO):\n    pass\n\n\ndef both(pair, d):\n    heapq.heappush(*pair)\n    operator.setitem(d, 1, 2)\n\n\nboth(([], 1), {})\nprint(date.today(), datetime.date.fromtimestamp(0), datetime.datetime(2024, 1, 2))\nprint(get(\"today\")(DAY), io.BytesIO(), Log())\n",
+            )],
+            Some("main.py"),
+            &[
+                "Standard datetime.date main.py:12",
+                "Standard datetime.date main.py:8",
+                "Standard datetime.date.fromtimestamp main.py:25",
+                "Standard datetime.date.today main.py:25",
+                "Standard datetime.datetime main.py:25",
+                "Standard heapq main.py:10",
+                "Standard heapq.heappush main.py:20",
+                "Standard heapq.heappush main.py:9",
+                "Standard io.BytesIO main.py:26",
+                "Standard io.StringIO main.py:15",
+                "Standard operator.attrgetter main.py:26",
+                "Standard operator.methodcaller main.py:11",
+                "Standard operator.setitem main.py:21",
+            ],
+        ),
+        // Through a module of the project the rules do not see the change.
+        (
+            &[
+                (
+                    "main.py",
+                    "from common import *\nimport common\n\nh = []\nheappush(h, 1)\nprint(heappop(h), nlargest(1, h), common.operator.add(1, 2))\n",
+                ),
+                (
+                    "common.py",
+                    "import operator\nfrom heapq import heappop, heappush, nlargest\n",
+                ),
+            ],
+            Some("main.py"),
+            &[
+                "Standard heapq.heappop main.py:6",
+                "Standard heapq.heappush main.py:5",
+            ],
+        ),
+        // What the runtime has of `os` and `time`, but came with a star: the file
+        // has to import it itself. What the runtime lacks has its own reason.
+        (
+            &[
+                (
+                    "main.py",
+                    "from common import *\nfrom os.path import *\n\nprint(os.path.exists(\"a\"), os.getcwd(), os.name, time.time())\ntime.sleep(1)\nos.makedirs(\"d\")\n",
+                ),
+                ("common.py", "import os\nimport time\n"),
+                ("other.py", "from time import *\n\nsleep(1)\n"),
+            ],
+            None,
+            &[
+                "StarImport os.getcwd main.py:4",
+                "StarImport os.makedirs main.py:6",
+                "StarImport os.path.* main.py:2",
+                "StarImport os.path.exists main.py:4",
+                "StarImport time.* other.py:1",
+                "StarImport time.sleep main.py:5",
+                "Standard os.name main.py:4",
+                "Standard time.time main.py:4",
+            ],
+        ),
     ];
     for (files, entry, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -8574,5 +8650,72 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
         let mut expected = expected.to_vec();
         expected.sort_unstable();
         assert_eq!(found, expected, "{files:?}");
+    }
+}
+
+/// Issue #271: a `date` made of literals is made here to see whether it can
+/// raise. Only by the names that are known to: the module itself, called as
+/// the rules read a name that two imports bind, and the other class methods
+/// ended the frontend.
+#[test]
+fn only_known_names_are_called_to_see_whether_a_date_is_one() {
+    for text in [
+        "def make():\n    from datetime import datetime\n    return datetime(1970, 1, 1)\n\n\ndef day():\n    import datetime\n    return datetime.date(2024, 1, 2)\n\n\nprint(make().year, day())\n",
+        "from datetime import date\n\n\ndef make():\n    return date.fromtimestamp(100000000000000000)\n\n\nprint(date(2024, 1, 2))\n",
+        "from datetime import date\n\n\ndef make():\n    return date.__getattribute__(\"x\", \"y\")\n\n\nprint(date(2024, 1, 2))\n",
+    ] {
+        let program = program_of(&[("main.py", text)]);
+        let raises = &function(&program, "main.py", "make").raises;
+        assert_eq!(*raises, Vec::<String>::new(), "{text}");
+    }
+}
+
+/// Issue #271: `heapq` and `bisect` stay a note, so the rules know which of
+/// their functions change the argument, and what a direct call can raise.
+/// The controls: those that only read, and a parameter of the same name.
+#[test]
+fn standard_functions_that_change_their_argument_or_raise_are_known() {
+    let text = "import bisect\nimport heapq\nimport operator\nfrom bisect import insort as put\nfrom datetime import date\n\nQUEUE: list[int] = []\nSORTED: list[int] = [1]\n\n\nclass Box:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n\n    def push(self, x: int) -> None:\n        heapq.heappush(self.items, x)\n\n    def first(self, n: int) -> list[int]:\n        return heapq.nsmallest(n, self.items)\n\n\ndef push(h: list[int], x: int) -> None:\n    heapq.heappush(h, x)\n\n\ndef insert(xs: list[int], x: int) -> None:\n    put(xs, x)\n\n\ndef both(h: list[int]) -> None:\n    push(h, 1)\n\n\ndef find(xs: list[int], x: int) -> int:\n    return bisect.bisect_left(xs, x)\n\n\ndef own(put, xs: list[int]) -> None:\n    put(xs, 1)\n\n\ndef queue(x: int) -> int:\n    heapq.heappush(QUEUE, x)\n    return bisect.bisect(SORTED, x)\n\n\ndef take(h: list[int]) -> int:\n    return heapq.heappop(h)\n\n\ndef day(text: str) -> date:\n    return date.fromisoformat(text)\n\n\ndef leap() -> date:\n    return date(2024, 2, 29)\n\n\ndef no_leap() -> date:\n    return date(2023, 2, 29)\n\n\ndef divide(a: int, b: int) -> float:\n    return operator.truediv(a, b)\n\n\ndef add(a: int, b: int) -> int:\n    return operator.add(a, b)\n\n\ndef size(x: int) -> int:\n    if x < 0:\n        raise ValueError(x)\n    return x\n\n\ndef top(xs: list[int]) -> list[int]:\n    return heapq.nlargest(2, xs, size)\n\n\ndef low(xs: list[int]) -> list[int]:\n    return heapq.nsmallest(2, xs)\n\n\ndef place(xs: list[int], x: int) -> None:\n    put(xs, x, key=size)\n\n\nif __name__ == \"__main__\":\n    try:\n        print(take([]), divide(1, 0))\n    except (IndexError, ZeroDivisionError):\n        print(\"none\")\n";
+    let program = program_of(&[("main.py", text)]);
+    let f = |name: &str| function(&program, "main.py", name);
+    for (name, changes) in [
+        ("push", true),
+        ("insert", true),
+        ("both", true),
+        ("take", true),
+        ("place", true),
+        ("find", false),
+        ("top", false),
+        ("own", false),
+    ] {
+        let given = f(name).params.iter().find(|p| p.name.len() < 3).unwrap();
+        assert_eq!(given.mutated, changes, "{name}");
+    }
+    for (name, raises) in [
+        ("take", vec!["IndexError"]),
+        ("day", vec!["ValueError"]),
+        ("leap", vec![]),
+        ("no_leap", vec!["ValueError"]),
+        ("divide", vec!["ZeroDivisionError"]),
+        ("top", vec!["ValueError"]),
+        ("place", vec!["ValueError"]),
+        ("low", vec![]),
+        ("add", vec![]),
+        ("push", vec![]),
+        ("find", vec![]),
+    ] {
+        assert_eq!(f(name).raises, raises, "{name}");
+    }
+    let methods = &class(&program, "main.py", "Box").methods;
+    let changes: Vec<(&str, bool)> = methods
+        .iter()
+        .map(|m| (m.function.name.as_str(), m.mutates_this))
+        .collect();
+    assert_eq!(changes, [("push", true), ("first", false)]);
+    for (name, changes) in [("QUEUE", true), ("SORTED", false)] {
+        let Some(Item::Const(c)) = program.item("main.py", name) else {
+            panic!("no {name}")
+        };
+        assert_eq!(c.mutated, changes, "{name}");
     }
 }

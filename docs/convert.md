@@ -285,6 +285,23 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
   - 타입 검사기로 라이브러리 함수인지 확인합니다. 같은 이름의 프로젝트 메서드는 해당하지 않습니다. 받는 값이 `any`/`unknown`이라 선언을 알 수 없으면(`JSON.parse`로 읽은 값) 라이브러리 함수로 봅니다.
   - 진입점에서 닿는 코드에 있으면 `locale or Unicode data function outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `locale_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
   - 남는 한계: 메서드를 값으로 꺼내 부르는 형태(`const f = s.localeCompare; f.call(..)`, `s["normalize"]()`)는 찾지 못합니다.
+- Node에서만 되는 것(issue #267): 변환한 프로그램이 Node와 똑같이 할 수 없는 것은 진입점에서 닿는 코드에 있으면 `Node feature outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `node_outside_v1`). 닿지 않는 함수나 프로그램이 불러오지 않는 시험 파일에만 있으면 노트만 남깁니다.
+  - 멈추는 것
+    - 실행할 때마다 달라지는 값: `Math.random`, `crypto`의 `randomUUID`·`randomBytes`·`randomInt`·키 만들기, `performance`, `process`의 `hrtime`·`uptime`·`memoryUsage`·`pid`, `os`의 `hostname`·`cpus`·`freemem`·`userInfo` 등
+    - 타이머와 `console.time`, 나중에 부르는 함수(`process.nextTick`, `queueMicrotask`), 다른 프로세스와 스레드(`child_process`, `worker_threads`, `process.kill`), 네트워크(`fetch`, `http`, `net`), `vm`, `sqlite` 등
+    - 실행 중에 만든 코드: `eval`, `new Function(..)`. `x instanceof Function`은 해당하지 않습니다.
+    - 읽은 것을 콜백으로 주는 `fs` 함수: `readFile`, `readdir`, `stat`, `watch`, `createReadStream` 등. 파일을 바꾸는 `writeFile` 등은 위의 파일 작업 규칙으로 멈춥니다. `readline.createInterface({ input: fs.createReadStream(p) })`에만 쓰는 스트림은 변수에 담았어도 해당하지 않습니다.
+    - `process.stdin.on(..)`처럼 조각으로 오는 표준 입력. `readFileSync(process.stdin.fd)`와 `readline.createInterface({ input: process.stdin })`은 해당하지 않습니다.
+    - npm 패키지. 파일마다 이름 하나에 한 번만 적습니다. `import type`은 해당하지 않습니다. `node:`를 붙이지 않은 Node 모듈(`import fs from "fs"`)은 패키지가 아니라 붙인 것과 같게 봅니다.
+    - 원본 파일의 위치: `__dirname`, `__filename`, `import.meta`
+    - `path.win32`, `path.matchesGlob`, 작업 폴더를 바꾸는 `process.chdir`
+    - 오류를 통째로 찍는 출력: `console.error(err)`, `console.error(err.cause)`, `util.inspect(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다. `err.message ?? err`도 해당하지 않습니다. `err.message || err`는 메시지가 빈 오류에서만 오류를 찍으므로 멈추지 않고 노트를 남깁니다.
+  - 이름은 부르는 자리만이 아니라 나오는 자리에서 봅니다. import(별칭, `import x = require(..)`, 다른 파일을 거친 것), `require`, `globalThis`, 별칭(`const m = Math`), 구조 분해(`const { random } = Math`)를 따라갑니다. `Math`나 `process.stdin`을 함수에 넘기거나 필드에 담으면 따라갈 수 없어서 그 자리에서 멈춥니다.
+  - 오류인지는 타입으로 봅니다. `Error`가 든 객체와 배열도 오류로 봅니다. 잡은 오류는 타입이 `unknown`이나 `any`이므로, 그 값을 받은 매개변수(인터페이스와 콜백을 거친 것 포함), 변수, 필드를 따라갑니다. `if (e instanceof Error)`의 `else`, `if (!(e instanceof Error))`의 안, `if (e instanceof Error) { ..; process.exit(1); }`처럼 끝에서 나가는 블록의 뒤에서는 오류로 보지 않습니다.
+  - "이 파일을 직접 실행했는가"를 묻는 식은 답이 정해져 있으면 옮깁니다. `require.main === module`, `import.meta.main`, `import.meta.url === pathToFileURL(process.argv[1]).href`, `fileURLToPath(import.meta.url) === process.argv[1]`, `__filename === process.argv[1]` 같은 식이고, 다른 파일이 불러오지 않는 파일이 하나뿐이면 프로그램은 그 파일에서 시작하므로 모델이 보는 소스에 식 대신 `true`(`!==`이면 `false`)를 씁니다. 노트를 남깁니다. 시작하는 파일이 확실하지 않으면 `import.meta`, `__filename`, `require.main`으로 멈춥니다.
+  - 파일을 바꾸는 함수는 `import fs = require("fs")`와 `require("fs")`를 거쳐도 위의 파일 작업 규칙으로 봅니다.
+  - `for await (.. of process.stdin)`은 여기가 아니라 위의 비동기 코드로 표시합니다.
+  - 남는 한계: `process.on("SIGINT", ..)`은 표시하지 않습니다. 이름으로 넘긴 함수(`run({ onError: report })`)가 받은 오류를 찍는 것은 찾지 못합니다. `.catch(report)`, `.then(.., report)`, `.on("error", report)`는 찾습니다.
 - 값 없이 선언만 한 이름(issue #265): `declare const`, `declare let`, `declare var`, `declare function`, `declare class`와 `declare global`, `.d.ts` 파일의 전역은 실행 환경이 값을 주는 이름이라 뼈대에 자리를 두지 않습니다.
   - 진입점에서 닿는 코드가 그 이름을 읽으면 `name declared without a value (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `declared_without_value`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 선언만 하고 읽지 않으면 아무것도 적지 않습니다.
   - `process`와 `console`은 런타임에 있으므로 직접 선언했어도 멈추지 않고 Node의 것으로 봅니다. 타입은 적은 선언을 따릅니다(`declare const process: any`면 `process.argv`도 `any`).
@@ -327,7 +344,7 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - interface와 객체 타입의 구조체는 필드를 적힌 순서로 출력합니다. JavaScript 객체는 키를 넣은 순서로 보여 주므로, 프런트엔드(`key_order.mjs`)가 필드를 프로그램이 객체를 만드는 순서로 놓습니다(issue #224). `interface Todo { id; title }`을 늘 `{ title, id }`로 만들면 구조체도 `title`, `id` 순서입니다.
     - 그 타입으로 쓰이는 객체 리터럴을 모두 봅니다. 타입 이름 없이 만들어 나중에 넣은 것(`const t = { title, id }; todos.push(t)`)과 함수의 결과도 들어갑니다. 타입을 적지 않은 함수, 배열, `let`, `const rows = []`가 리터럴을 둘 이상 담으면 하나하나 모두 봅니다. TypeScript는 키가 같은 리터럴들의 타입을 첫 리터럴의 것 하나로 합치므로, 타입만 보면 나머지의 순서를 놓칩니다. 스프레드는 펼친 객체가 만들어진 순서로 읽습니다. 자기 타입의 값을 펼친 리터럴(`{ ...todo, due }`)에서는 앞에 쓴 키가 맨 앞, 처음 넣는 키가 맨 뒤입니다. 어느 리터럴에도 없는 선택 필드는 순서를 정하지 않고 선언 순서를 따릅니다.
     - 선언 순서를 바꾸는 것은 늘 있는 키의 자리를 리터럴이 모두 보여 주고 리터럴끼리 어긋나지 않을 때뿐입니다. 하나라도 모르면 선언 순서로 둡니다: 만드는 리터럴을 찾지 못한 값의 스프레드(`Omit`, `Pick`, `Record`, 교차 타입, `const { id, ...rest }`의 `rest`, class)에서 자리를 모르는 키가 둘 이상 오는 것, 어떤 키가 들었는지 모르는 값(`object`, `Record<string, T>`, 타입 매개변수)의 스프레드 뒤에 쓴 키, 이름을 계산하는 키(`{ [name]: value }`), 조건마다 순서가 다른 스프레드, 서로 다른 리터럴이 맨 뒤에 붙이는 키(`{ ...todo, due }`와 `{ ...todo, tags }`), 만드는 리터럴을 찾지 못한 값(`any`, class, `rest`)이 그 타입으로 들어오는 것, `Object.assign`과 `delete`의 대상. `JSON.parse`로 읽은 값은 `js::json_as`가 키 순서를 검사하므로 예외입니다.
-    - 함수의 인자와 결과, class의 메서드와 필드, `Set`이나 `Map`처럼 다른 이름의 제네릭 타입이 담은 값도 따라갑니다. 다른 이름의 타입(`Readonly<T>`, `Pick<T, K>` 포함)에서 온 값은 그 타입을 만드는 리터럴까지 따라갑니다. `any`나 class에서 온 값처럼 만드는 리터럴을 찾지 못하면 선언 순서로 두고 알립니다. 그 값이 `Record<string, Todo>`에 들어가면 안에 담긴 `Todo`도 같습니다. 그래도 놓치는 길이 있습니다(`yield*`, 펼쳐서 이어 붙인 배열, 결과 타입을 부르는 쪽이 정하는 `load<Todo>(path)` 등). 그래서 타입 이름 없이 쓴 리터럴 가운데 그 타입에 들어맞고 순서가 다른 것이 있는지도 봅니다. 있으면 그 값이 실제로 그 타입으로 쓰이는지 모르므로 옮기지 않고 알립니다. `JSON.stringify({ id, title })`나 `console.log({ id, title })`에 바로 넘긴 리터럴, 다른 이름의 타입으로 쓴 리터럴, import로 이어지지 않은 파일의 리터럴은 세지 않습니다.
+    - 함수의 인자와 결과, class의 메서드와 필드, `Set`이나 `Map`처럼 다른 이름의 제네릭 타입이 담은 값도 따라갑니다. 다른 이름의 타입(`Readonly<T>`, `Pick<T, K>` 포함)에서 온 값은 그 타입을 만드는 리터럴까지 따라갑니다. `any`나 class에서 온 값처럼 만드는 리터럴을 찾지 못하면 선언 순서로 두고 알립니다. 그 값이 `Record<string, Todo>`에 들어가면 안에 담긴 `Todo`도 같습니다. 값의 타입에 없는 키를 가진 타입으로 바꿔 쓰면(`base as Derived`) 그 키 아래의 값도 만드는 리터럴을 모르는 것으로 봅니다. 인덱스 시그니처가 있는 타입의 값을 `{ first: Todo }`로 쓰는 것, 직접 만든 `[Symbol.iterator]`, 이미 있는 변수로 도는 `for (todo of todos)`는 따라갑니다. 그래도 놓치는 길이 있습니다(`yield*`, 펼쳐서 이어 붙인 배열, 결과 타입을 부르는 쪽이 정하는 `load<Todo>(path)` 등). 그래서 타입 이름 없이 쓴 리터럴 가운데 그 타입에 들어맞고 순서가 다른 것이 있는지도 봅니다. 있으면 그 값이 실제로 그 타입으로 쓰이는지 모르므로 옮기지 않고 알립니다. `JSON.stringify({ id, title })`나 `console.log({ id, title })`에 바로 넘긴 리터럴, 다른 이름의 타입으로 쓴 리터럴, import로 이어지지 않은 파일의 리터럴은 세지 않습니다.
     - 스프레드는 리터럴 100개까지 따라갑니다. 견주는 일이 한 프로그램에서 100만 번(제네릭 타입 하나의 인스턴스끼리는 5,000번)을 넘으면, 그 뒤에 보는 타입은 선언 순서로 둡니다. 이때는 알림이 빠질 수 있습니다.
     - 키가 드러날 자리(위 `js::json_as`의 기준)를 찾지 못한 타입은 선언 순서 그대로입니다. 결과에 차이가 보이지 않는 타입의 뼈대를 바꾸지 않기 위해서입니다.
     - 리터럴마다 순서가 다르거나, 리터럴에 없는 키를 나중에 대입해(`t.due = day`, `t["due"] ??= day`, 구조 분해 대입) 맨 뒤에 붙거나, 자리를 모르는 키나 값이 있으면 순서를 짐작하지 않습니다. 선언 순서로 두고 보고서의 `frontend_notes`에 타입 이름과 그렇게 본 자리를 하나나 둘 적습니다. 함수가 아닌 필드가 둘보다 적은 타입은 JSON에 순서 차이가 없으므로, 순서가 다른 리터럴이 있을 때만 알립니다. 이런 프로그램은 JSON과 `console.log`의 키 순서가 원본과 다를 수 있습니다. 나중에 대입하는 키가 하나이고 선언에서도 리터럴의 키들보다 뒤에 있으면 선언 순서가 맞으므로 알리지 않습니다.
@@ -341,6 +358,10 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 - 날짜(UTC): `Date::from_ms`(`new Date(ms)`, TimeClip), `get_time`, `get_utc_full_year`/`month`/`date`/`day`/`hours`/`minutes`/`seconds`/`milliseconds`, `to_iso_string`(`+010000`, `-000001` 형식, 잘못된 날짜는 `RangeError: Invalid time value`), `date_utc`(`Date.UTC`, 인자 7개, 0~99년은 1900년대, ±8.64e15 ms 밖이면 `NaN`). Node 26.12.1의 출력 표와 대조합니다.
   - `date_parse`(`Date.parse(text)`, `new Date(text)`, issue #183): V8의 날짜 읽기를 그대로 옮긴 것이라, ISO 형식과 옛 형식(`Fri, 05 Jan 2024 10:00:00 GMT`)에서 날짜로 읽는 글자와 읽지 않는 글자가 같습니다. 읽지 못하는 글자는 `NaN`입니다. 시간대가 없는 글자(`2024-01-05T10:00`, `Jan 5 2024`, `2024/01/05`)는 지역 시각이 필요하므로 "outside rustport v1" 문구로 멈춥니다. 날짜만 있는 ISO 글자(`2024-01-05`)는 UTC입니다. 위의 Node 24.24.0 표와 대조합니다.
   - `date_parse`와 위 `en-US` 함수 넷은 프롬프트에 보이는 TypeScript가 그 호출을 쓸 때만 런타임 개요에 나옵니다. 다른 프로그램의 프롬프트는 바뀌지 않습니다.
+- 경로(issue #266): `path_join`, `path_resolve`, `path_relative`, `path_normalize`, `path_dirname`, `path_basename`, `path_basename_without`(확장자 인자), `path_extname`, `path_is_absolute`, `path_parse`, `path_format`은 `node:path`와 같은 결과를 냅니다. `std::path::Path::join`은 `..`을 정리하지 않고, 둘째 인자가 `/`로 시작하면 앞을 버려서 결과가 다릅니다.
+  - `cwd`는 `process.cwd()`, `homedir`은 `os.homedir()`입니다. 케이스는 원본과 변환한 프로그램을 서로 다른 임시 폴더에서 돌리므로, 작업 폴더의 절대 경로를 찍는 케이스는 비교에서 늘 다르다고 나옵니다.
+  - 이 함수들의 설명은 쓰는 프로그램의 프롬프트에만 들어갑니다. `path`를 불러오는 파일이 하나라도 있거나 소스에 `cwd`, `homedir`이라는 글자가 있으면 넣습니다.
+  - Node 24.14.0의 출력 표 `src/skeleton/runtime_js_node/expected_path.rs`와 대조합니다. 표는 `node_path.mjs`가 만듭니다.
 - 프로세스: `argv`, `stdout_write`, `stderr_write`, `console_log`, `console_error`, `set_exit_code`, `exit_code`, `exit`
 - 파일: 읽기는 `read_file_utf8`, `read_stdin_utf8`, `exists`입니다. 파일을 바꾸는 함수는 이름이 `rt_`로 시작합니다: `rt_write_file(path, data, mode)`(`writeFileSync`), `rt_append_file(path, data, mode)`(`appendFileSync`), `rt_mkdir(path, recursive, mode)`(`mkdirSync`, `{ recursive: true }`). `mode`는 원본의 `{ mode: 0o600 }`(또는 `mkdirSync(p, 0o700)`의 숫자)를 `Some(0o600)`으로 옮긴 것이고, 원본에 없으면 `None`(Node 기본값 0o666, 0o777)입니다. Node처럼 umask가 적용되고, 이미 있는 파일은 권한을 그대로 두며, `recursive`면 새로 만든 폴더 모두가 그 권한을 받습니다(Node 26.12.1에서 확인, issue #21). 오류 문구는 Node 26의 실제 출력과 같습니다(`EEXIST: file already exists, mkdir 'd'`, `ENOTDIR: not a directory, open 'f/a.txt'`). `recursive`일 때 Node가 돌려주는 값(처음 만든 폴더)은 v1 범위 밖입니다.
 
@@ -496,7 +517,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 ## 시험
 
 - 뼈대: 타입 매핑 단위 시험(`src/skeleton/tests.rs`, 그 픽스처도 `cargo check`), ledger 뼈대가 `todo!()` 상태로 `cargo check` 통과, `tests/fixtures/ts/*`와 `tests/fixtures/skeleton/*`의 모든 픽스처가 `--skeleton-only`로 `cargo check` 통과(`tests/convert.rs`). `tests/fixtures/skeleton/`에는 뼈대를 깨던 구문이 하나씩 있습니다.
-  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다.
+  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다. `prelude-names-go`는 `Result`, `Vec`, `HashMap`, `option`, `box`라는 타입을 가진 Go 프로그램입니다(issue #326).
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `top-level-names`: 최상위 `let`과 구조 분해, 문장 사이에서 한 번 계산해야 하는 상수(issue #155).

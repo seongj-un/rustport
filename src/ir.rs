@@ -168,6 +168,10 @@ pub struct OutsideUse {
 pub enum OutsideKind {
     /// A name of a standard module the runtime does not have.
     Standard,
+    /// A function of `os`, `os.path` or `time` the runtime has, but that
+    /// came with a star (`from common import *`, `from time import *`): the
+    /// rules read only what a file imports from them itself.
+    StarImport,
     /// A name of a package.
     Package,
     /// An import of the project's own that no source file answers.
@@ -1139,6 +1143,14 @@ pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and s
 /// but for the `en-US` calls the runtime answers (issue #183). `convert`
 /// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
+
+/// The `construct` of an [`Unsupported`] entry for what only Node can do
+/// (`Node feature outside the v1 range (Math.random)`, issue #267) in
+/// TypeScript code the entry point reaches: values that differ on every
+/// run, timers, other processes and the network, npm packages, the place of
+/// the program's own files, an error printed whole. `convert` stops before
+/// any model call; elsewhere it is a note.
+pub const NODE_OUTSIDE_V1: &str = "Node feature outside the v1 range";
 
 /// How the frontends mark a function kept past the call it is made in that
 /// uses what Rust can only copy into it, though the program changes it: a
