@@ -184,6 +184,7 @@ public class JvmExpected {
         "-9223372036854775808", "-9223372036854775809", "18446744073709551615", "18446744073709551616",
         "99999999999999999999999999", "1 ", " 1", "1_000", "1,000", "0x10", "1.0", "1L", "1e3", "abc", "12a", "\"q\"",
         "a\nb", "\uFF11\uFF12", "\u0663\u0664", "-\u0967", "\uD835\uDFD8", "\uD83D\uDE00", "\uD83D", "\u00B2", "\uFF21",
+        "4294967296 ", "+4294967296L", "429496729x9999", "18446744073709551616L", "18446744073709551615L",
     };
 
     static final int[] INTS = {
@@ -530,6 +531,8 @@ public class JvmExpected {
         "3.4028236e38", "16777217", "16777219", "1.4e-45", "0.7e-45", "7.006492321624085e-46", "9007199254740993",
         "9007199254740992.99999999999999999", "0.500000000000000166533453693773481063544750213623046875",
         "0.50000000000000016653345369377348106354475021362304687499", "\"1\"", "\uD83D\uDE00",
+        "1.2.3", "192.168.0.1", "2024.12.28", " -1.2.3 ", "1.2.3abc", "1.2x.3", "..", "1..", "1e5.5.5", " abc", "abc\n",
+        "\t1 2 ", "0x1.2.3p1", "+0X1.a.b", "0x1.2x.3", "0x1.g.3", "1.a.3",
     };
 
     static void doubles() {
@@ -674,6 +677,14 @@ public class JvmExpected {
         row("format", () -> String.format(format, args), all);
     }
 
+    /** A long text as its length and its hash code. */
+    static void longFormat(String format, Object arg) {
+        row("long format", () -> {
+            String s = String.format(format, arg);
+            return s.length() + " " + s.hashCode();
+        }, format, arg);
+    }
+
     /** `System.out.printf`: what was printed before an exception stays. */
     static void printf(String format, Object... args) {
         Object[] all = new Object[args.length + 1];
@@ -786,6 +797,12 @@ public class JvmExpected {
         format("%.340f|%.20e|%.17g|%.30f", 4.9e-324, 1.0 / 3, 0.1, 123.456);
         format("%.15f %.16f %.17f %.18f", 0.1, 0.1, 0.1, 0.1);
         format("%,d %,d %,d %,.3f", 999, 1000, 1234567890123L, 1e15);
+        for (String f : new String[] {"%.65535f", "%.70000f", "%.70000e", "%070000.1f", "%,070000.1f", "%-70000.65536f", "%#.70000g"}) {
+            longFormat(f, -1234.5);
+        }
+        for (String f : new String[] {"%065535d", "%065536d", "%070000d", "%070000x", "%#070000o", "%70000d", "%+,070000d"}) {
+            longFormat(f, 1234567);
+        }
         format("%-10s|%10s|%-3s|%3s|", "\uac00\ub098", "\uac00\ub098", "abcdef", "abcdef");
         format("[%6.2f] [%-8s] [%08.3f] [%+d]", 3.14159, "ab", -3.14159, 5);
         printf("a %d b %d c\n", 1, "x");
@@ -914,7 +931,11 @@ public class JvmExpected {
             row("indexOf", () -> "xa\ud83d\ude00\ud83d".indexOf(c), "xa\ud83d\ude00\ud83d", c);
             row("lastIndexOf", () -> "xa\ud83d\ude00\ud83d".lastIndexOf(c), "xa\ud83d\ude00\ud83d", c);
         }
-        for (int n : new int[] {-1, 0, 1, 3}) row("repeat", () -> "ab".repeat(n), "ab", n);
+        for (int n : new int[] {-1, 0, 1, 3, 1 << 30, Integer.MAX_VALUE}) row("repeat", () -> "ab".repeat(n), "ab", n);
+        // Two bytes for each `char` past U+00FF.
+        for (int n : new int[] {1 << 30, Integer.MAX_VALUE}) row("repeat", () -> "\uac00".repeat(n), "\uac00", n);
+        row("repeat", () -> "\u00e9\u00e9\u00e9".repeat(1 << 30), "\u00e9\u00e9\u00e9", 1 << 30);
+        row("repeat", () -> "".repeat(Integer.MAX_VALUE), "", Integer.MAX_VALUE);
         row("replace", () -> "aXbXc".replace('X', '-'), "aXbXc", 'X', '-');
         row("replace", () -> "a\ud83d\ude00".replace('\ud83d', '-'), "a\ud83d\ude00", '\ud83d', '-');
         row("replace", () -> "aaa".replace("aa", "b"), "aaa", "aa", "b");
@@ -1280,7 +1301,8 @@ public class JvmExpected {
     static void randoms() {
         table("RANDOM_ROWS");
         long[][] bounds = {{0, 10}, {-5, 5}, {0, 16}, {3, 1 << 30}, {1, (1 << 30) + 1}, {-2, Integer.MAX_VALUE}, {Integer.MIN_VALUE, Integer.MAX_VALUE},
-            {-2000000000, 2000000000}, {Long.MIN_VALUE, Long.MAX_VALUE}, {-1L << 40, 1L << 40}, {0, 3L << 60}, {0, 1}, {3, 3}, {5, -1}, {0, 0}};
+            {-2000000000, 2000000000}, {Long.MIN_VALUE, Long.MAX_VALUE}, {-1L << 40, 1L << 40}, {0, 3L << 60}, {0, 1}, {3, 3}, {5, -1}, {0, 0},
+            {Integer.MIN_VALUE, 0}, {-1, Integer.MAX_VALUE}, {Long.MIN_VALUE, 0}, {-1, Long.MAX_VALUE}};
         for (long s : new long[] {0, 42, -1, 1L << 48, Long.MAX_VALUE}) {
             for (String op : RANDOM_OPS) {
                 boolean bounded = op.contains("b)");

@@ -702,6 +702,7 @@ fn hidden_without_use(name: &str, ts: &str, node: NodeUse) -> bool {
     match name {
         "cwd" => !node.cwd,
         "homedir" => !node.homedir,
+        "format_log" => !node.prints,
         _ if name.starts_with("path_") => !node.path,
         "locale_compare" | "locale_compare_with" => !ts.contains("localeCompare"),
         "to_locale_string" | "to_locale_string_with" => {
@@ -722,7 +723,8 @@ fn hidden_without_use(name: &str, ts: &str, node: NodeUse) -> bool {
 }
 
 /// What a TypeScript program uses of Node whose runtime functions only its
-/// prompts show (`node:path`, `process.cwd()`, `os.homedir()`, issue #266).
+/// prompts show (`node:path`, `process.cwd()`, `os.homedir()`, issue #266;
+/// `console.log` of more than one text, issue #268).
 /// Asked of the whole program: a function that calls `join(dir, name)` does
 /// not show where `join` is from.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -730,6 +732,8 @@ pub struct NodeUse {
     path: bool,
     cwd: bool,
     homedir: bool,
+    /// Set from the notes on the slots ([`Slot::hints`]).
+    pub prints: bool,
 }
 
 impl NodeUse {
@@ -738,6 +742,7 @@ impl NodeUse {
             path: found.path || names_path_module(ts),
             cwd: found.cwd || ts.contains("cwd"),
             homedir: found.homedir || ts.contains("homedir"),
+            prints: false,
         })
     }
 }
@@ -770,10 +775,14 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str, node: NodeUse) -> St
         return String::new();
     };
     let number_map = names_number_map(ts_shown);
-    let hidden = |name: &str| {
-        RUNTIME_JS_ON_USE.contains(&name)
-            && !crate_outline.contains(&format!("js::{name}"))
-            && !(name == "NumKey" && number_map)
+    let hidden = |name: &str| match name {
+        "PathParts" => !node.path,
+        "Shown" => !node.prints,
+        _ => {
+            RUNTIME_JS_ON_USE.contains(&name)
+                && !crate_outline.contains(&format!("js::{name}"))
+                && !(name == "NumKey" && number_map)
+        }
     };
     let mut out = String::new();
     for item in &file.items {
@@ -782,7 +791,6 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str, node: NodeUse) -> St
                 continue;
             }
             syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
-            syn::Item::Struct(s) if s.ident == "PathParts" && !node.path => continue,
             syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown, node) => {
                 continue;
             }
@@ -1051,7 +1059,11 @@ fn push_context(
     let outline = skeleton.outline(filled);
     out.push_str(&outline);
     out.push_str("```\n\nThe runtime module `crate::js` (src/js.rs), imported in every module as `js`:\n\n```rust\n");
-    let node = NodeUse::of(sources.values().map(String::as_str));
+    let mut hints = skeleton.slots.iter().flat_map(|slot| &slot.hints);
+    let node = NodeUse {
+        prints: hints.any(|hint| hint.contains("js::format_log")),
+        ..NodeUse::of(sources.values().map(String::as_str))
+    };
     out.push_str(&runtime_outline(&outline, ts_shown, node));
     out.push_str("```\n\n");
     out.push_str(&json_rule(&skeleton.json_reads));

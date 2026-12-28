@@ -7689,7 +7689,7 @@ fn only_known_names_are_called_to_see_whether_a_date_is_one() {
 /// The controls: those that only read, and a parameter of the same name.
 #[test]
 fn standard_functions_that_change_their_argument_or_raise_are_known() {
-    let text = "import bisect\nimport heapq\nimport operator\nfrom bisect import insort as put\nfrom datetime import date\n\nQUEUE: list[int] = []\nSORTED: list[int] = [1]\n\n\nclass Box:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n\n    def push(self, x: int) -> None:\n        heapq.heappush(self.items, x)\n\n    def first(self, n: int) -> list[int]:\n        return heapq.nsmallest(n, self.items)\n\n\ndef push(h: list[int], x: int) -> None:\n    heapq.heappush(h, x)\n\n\ndef insert(xs: list[int], x: int) -> None:\n    put(xs, x)\n\n\ndef both(h: list[int]) -> None:\n    push(h, 1)\n\n\ndef find(xs: list[int], x: int) -> int:\n    return bisect.bisect_left(xs, x)\n\n\ndef own(put, xs: list[int]) -> None:\n    put(xs, 1)\n\n\ndef queue(x: int) -> int:\n    heapq.heappush(QUEUE, x)\n    return bisect.bisect(SORTED, x)\n\n\ndef take(h: list[int]) -> int:\n    return heapq.heappop(h)\n\n\ndef day(text: str) -> date:\n    return date.fromisoformat(text)\n\n\ndef leap() -> date:\n    return date(2024, 2, 29)\n\n\ndef no_leap() -> date:\n    return date(2023, 2, 29)\n\n\ndef divide(a: int, b: int) -> float:\n    return operator.truediv(a, b)\n\n\ndef add(a: int, b: int) -> int:\n    return operator.add(a, b)\n\n\ndef size(x: int) -> int:\n    if x < 0:\n        raise ValueError(x)\n    return x\n\n\ndef top(xs: list[int]) -> list[int]:\n    return heapq.nlargest(2, xs, size)\n\n\ndef low(xs: list[int]) -> list[int]:\n    return heapq.nsmallest(2, xs)\n\n\ndef place(xs: list[int], x: int) -> None:\n    put(xs, x, key=size)\n\n\nif __name__ == \"__main__\":\n    try:\n        print(take([]), divide(1, 0))\n    except (IndexError, ZeroDivisionError):\n        print(\"none\")\n";
+    let text = "import bisect\nimport heapq\nimport operator\nfrom bisect import insort as put\nfrom datetime import date\n\nQUEUE: list[int] = []\nSORTED: list[int] = [1]\n\n\nclass Box:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n\n    def push(self, x: int) -> None:\n        heapq.heappush(self.items, x)\n\n    def first(self, n: int) -> list[int]:\n        return heapq.nsmallest(n, self.items)\n\n\ndef push(h: list[int], x: int) -> None:\n    heapq.heappush(h, x)\n\n\ndef insert(xs: list[int], x: int) -> None:\n    put(xs, x)\n\n\ndef both(h: list[int]) -> None:\n    push(h, 1)\n\n\ndef find(xs: list[int], x: int) -> int:\n    return bisect.bisect_left(xs, x)\n\n\ndef own(put, xs: list[int]) -> None:\n    put(xs, 1)\n\n\ndef queue(x: int) -> int:\n    heapq.heappush(QUEUE, x)\n    return bisect.bisect(SORTED, x)\n\n\ndef take(h: list[int]) -> int:\n    return heapq.heappop(h)\n\n\ndef day(text: str) -> date:\n    return date.fromisoformat(text)\n\n\ndef leap() -> date:\n    return date(2024, 2, 29)\n\n\ndef no_leap() -> date:\n    return date(2023, 2, 29)\n\n\ndef divide(a: int, b: int) -> float:\n    return operator.truediv(a, b)\n\n\ndef index(xs: list[int], x: int) -> int:\n    return operator.indexOf(xs, x)\n\n\ndef add(a: int, b: int) -> int:\n    return operator.add(a, b)\n\n\ndef size(x: int) -> int:\n    if x < 0:\n        raise ValueError(x)\n    return x\n\n\ndef top(xs: list[int]) -> list[int]:\n    return heapq.nlargest(2, xs, size)\n\n\ndef low(xs: list[int]) -> list[int]:\n    return heapq.nsmallest(2, xs)\n\n\ndef place(xs: list[int], x: int) -> None:\n    put(xs, x, key=size)\n\n\nif __name__ == \"__main__\":\n    try:\n        print(take([]), divide(1, 0))\n    except (IndexError, ZeroDivisionError):\n        print(\"none\")\n";
     let program = program_of(&[("main.py", text)]);
     let f = |name: &str| function(&program, "main.py", name);
     for (name, changes) in [
@@ -7711,6 +7711,7 @@ fn standard_functions_that_change_their_argument_or_raise_are_known() {
         ("leap", vec![]),
         ("no_leap", vec!["ValueError"]),
         ("divide", vec!["ZeroDivisionError"]),
+        ("index", vec!["ValueError"]),
         ("top", vec!["ValueError"]),
         ("place", vec!["ValueError"]),
         ("low", vec![]),
@@ -7732,4 +7733,596 @@ fn standard_functions_that_change_their_argument_or_raise_are_known() {
         };
         assert_eq!(c.mutated, changes, "{name}");
     }
+}
+
+/// Review of PR #332: a buffer or a counter made at the top of a module is
+/// one object for all who read it, also inside an object, and also when the
+/// class only inherits the `__init__` that makes it, is another module's, or
+/// is a dataclass with a default factory. Read through a function that makes
+/// a new one, the text was empty and the number 1 at every read. The
+/// controls: what is the same at every read stays such a function.
+#[test]
+fn top_level_buffers_and_counters_are_one_object() {
+    let base = r#"import io
+from dataclasses import dataclass, field
+
+
+class Report:
+    def __init__(self) -> None:
+        self.out = io.StringIO()
+
+
+class Longer(Report):
+    def text(self) -> str:
+        return self.out.getvalue()
+
+
+class Longest(Longer):
+    pass
+
+
+@dataclass
+class Log:
+    out: io.StringIO = field(default_factory=io.StringIO)
+
+
+class Plain:
+    def __init__(self) -> None:
+        self.size = 1
+
+
+class Plainer(Plain):
+    pass
+
+
+@dataclass
+class Names:
+    names: list[str] = field(default_factory=list)
+"#;
+    let head = r#"import base
+import csv
+import io
+import itertools
+from base import Log, Longer, Longest, Names, Plainer, Report
+
+
+class Ids:
+    def __init__(self) -> None:
+        self.ids = itertools.count(1)
+
+    def new(self) -> int:
+        return next(self.ids)
+
+
+def table(text: str) -> list[dict[str, str]]:
+    return list(csv.DictReader(io.StringIO(text)))
+
+
+def joined(rows: list[str]) -> str:
+    buf = io.StringIO()
+    csv.writer(buf).writerow(rows)
+    return buf.getvalue()
+
+
+"#;
+    let tail = r#"
+
+def new_id() -> int:
+    return next(IDS) + MADE.new()
+
+
+def take(numbers) -> int:
+    return next(numbers)
+
+
+print(new_id(), take(GIVEN), next(iter(LETTERS)))
+"#;
+    // The value, and whether it is computed once at its place or changed.
+    let rows: &[(&str, &str, bool, bool)] = &[
+        ("BUF", "io.StringIO()", true, false),
+        ("W", "csv.writer(BUF)", true, false),
+        ("REPORT", "Report()", true, false),
+        ("LONGER", "Longer()", true, false),
+        ("LONGEST", "Longest()", true, false),
+        ("OF_MODULE", "base.Longer()", true, false),
+        ("LOG", "Log()", true, false),
+        ("LOGS", "[base.Log()]", true, false),
+        ("IDS", "itertools.count(1)", false, true),
+        ("GIVEN", "itertools.count(1)", false, true),
+        ("MADE", "Ids()", false, true),
+        // A function with a buffer of its own.
+        ("TABLE", r#"table("a,b\n1,2\n")"#, true, false),
+        ("TEXT", r#"joined(["a", "b"])"#, true, false),
+        // The same at every read.
+        ("PLAIN", "Plainer()", false, false),
+        ("NAMES", "Names()", false, false),
+        ("LETTERS", r#"["a", "b"]"#, false, false),
+    ];
+    let mut main = head.to_string();
+    for (name, value, ..) in rows {
+        main.push_str(&format!("{name} = {value}\n"));
+    }
+    main.push_str(tail);
+    let program = program_of(&[("base.py", base), ("main.py", &main)]);
+    assert!(
+        program.outside_uses.is_empty(),
+        "{:?}",
+        program.outside_uses
+    );
+    let found: Vec<(&str, bool, bool)> = constants(&program)
+        .iter()
+        .map(|c| (c.name.as_str(), c.in_order, c.mutated))
+        .collect();
+    let expected: Vec<(&str, bool, bool)> = rows
+        .iter()
+        .map(|(name, _, in_order, mutated)| (*name, *in_order, *mutated))
+        .collect();
+    assert_eq!(found, expected);
+}
+
+/// Review of PR #308: `n` is set inside the loop, so it is a local of the
+/// function with the loop. A value computed at its place after it would end
+/// that function; when a later value reads `n`, both stay statements, or the
+/// conversion stops where a function reads one of them. They were moved
+/// away from `n` without a mark.
+#[test]
+fn a_value_that_reads_a_name_set_inside_a_loop_keeps_those_before_it() {
+    let ask = "while True:\n    n = int(input())\n    if n >= 0:\n        break\n";
+    // The constants, the lines of the statements, and whether it stops.
+    let rows: &[(&str, &[&str], &[u32], bool)] = &[
+        (
+            "a = int(input())\nb = n * a\nprint(b)\n",
+            &[],
+            &[1, 5, 6, 7],
+            false,
+        ),
+        (
+            "a = int(input())\nb = n * a\nc = int(input())\nd = b + c\nprint(d)\n",
+            &[],
+            &[1, 5, 6, 7, 8, 9],
+            false,
+        ),
+        (
+            "a = int(input())\nb = int(input()) + n\nprint(a, b)\n",
+            &[],
+            &[1, 5, 6, 7],
+            false,
+        ),
+        (
+            "a = int(input())\nb = n * a\n\n\ndef show():\n    print(a)\n\n\nshow()\nprint(b)\n",
+            &["a"],
+            &[1, 6, 13, 14],
+            true,
+        ),
+        // `n` is not needed any more after `a`.
+        (
+            "print(n)\na = int(input())\nb = a * 2\nprint(b)\n",
+            &["a", "b"],
+            &[1, 5, 8],
+            false,
+        ),
+    ];
+    for (code, names, lines, stops) in rows {
+        let program = program_of(&[("main.py", &format!("{ask}{code}"))]);
+        let found: Vec<&str> = constants(&program)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let statements = &program.module("main.py").unwrap().statements;
+        let at: Vec<u32> = statements.iter().map(|s| s.span.line).collect();
+        assert_eq!(
+            (found.as_slice(), at.as_slice()),
+            (*names, *lines),
+            "{code}"
+        );
+        let marks: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        let expected: &[&str] = if *stops {
+            &["module value between a name set inside a statement and its use (n)"]
+        } else {
+            &[]
+        };
+        assert_eq!(marks, expected, "{code}");
+    }
+}
+
+/// Review of PR #332: what functions print goes to the stream that the
+/// program put in `sys.stdout`, and the runtime's `print` goes to the real
+/// one, so the conversion stops. The controls: another object of that name,
+/// a stream that is only read or handed on, and code that does not run.
+#[test]
+fn putting_another_stream_in_sys_stops() {
+    let text = r#"import csv
+import sys
+import sys as system
+
+
+class Box:
+    stdout = 0
+
+
+def quiet(path):
+    with open(path) as sys.stdin:
+        pass
+    sys.stdout = open(path)
+    system.stderr = system.stdout
+    setattr(sys, "stdout", sys.__stdout__)
+
+
+def local():
+    import sys as s
+    s.stdout, kept = s.stderr, s.stdout
+    return kept
+
+
+def own(sys):
+    sys.stdout = 1
+    Box.stdout = 2
+
+
+def never():
+    sys.stdout = None
+
+
+csv.writer(sys.stdout).writerow(["a"])
+print("b", file=sys.stderr)
+quiet("a")
+local()
+own(Box())
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), text).unwrap();
+    let program = frontend::extract_py_from(dir.path(), None, Some("main.py"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<String> = program
+        .outside_uses
+        .iter()
+        .map(|u| format!("{:?} {} {}:{}", u.kind, u.name, u.file, u.line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "Construct sys.stdin = .. main.py:11",
+            "Construct sys.stdout = .. main.py:13",
+            "Construct sys.stderr = .. main.py:14",
+            "Construct sys.stdout = .. main.py:15",
+            "Construct sys.stdout = .. main.py:20",
+        ]
+    );
+}
+
+/// Review of PR #342: making `DOG` takes a number of `IDS`, which is one
+/// object for the whole program, so `DOG` must be made once. Made at every
+/// read, it had the number 1, then 2. Where no call names the function that
+/// takes the number, names are followed. The controls: a number is only
+/// taken in a method that nothing calls, or by another function of the name.
+#[test]
+fn an_object_whose_making_uses_a_state_is_made_once() {
+    let head = "import io\nimport itertools\nimport re\nfrom dataclasses import dataclass, field\n\nIDS = itertools.count(1)\n\n\ndef new_id():\n    return next(IDS)\n\n\n";
+    let animal = "class Animal:\n    def __init__(self):\n        self.id = next(IDS)\n\n\n";
+    let rows: &[(&str, String, &str, bool)] = &[
+        (
+            "super().__init__()",
+            format!("{animal}class Dog(Animal):\n    def __init__(self, name):\n        super().__init__()\n        self.name = name\n"),
+            "Dog('a')",
+            true,
+        ),
+        (
+            "a factory of the base",
+            "@dataclass\nclass Animal:\n    id: int = field(default_factory=new_id)\n\n\n@dataclass\nclass Dog(Animal):\n    name: str = 'a'\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "__post_init__ of the base",
+            "@dataclass\nclass Animal:\n    size: int = 1\n\n    def __post_init__(self):\n        self.id = next(IDS)\n\n\n@dataclass\nclass Dog(Animal):\n    name: str = 'a'\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "cls()",
+            "class Dog:\n    def __init__(self):\n        self.id = next(IDS)\n\n    @classmethod\n    def make(cls):\n        return cls()\n".into(),
+            "Dog.make()",
+            true,
+        ),
+        (
+            "cls() of the base",
+            "class Animal:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nclass Dog(Animal):\n    def __init__(self):\n        self.id = next(IDS)\n".into(),
+            "Dog.make()",
+            true,
+        ),
+        (
+            "an inherited method",
+            "class Animal:\n    def setup(self):\n        self.id = next(IDS)\n\n\nclass Dog(Animal):\n    def __init__(self):\n        self.setup()\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "a method of the subclass",
+            "class Animal:\n    def __init__(self):\n        self.setup()\n\n    def setup(self):\n        self.id = 0\n\n\nclass Dog(Animal):\n    def setup(self):\n        self.id = next(IDS)\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "a property",
+            "class Dog:\n    @property\n    def id(self):\n        return next(IDS)\n".into(),
+            "Dog().id",
+            true,
+        ),
+        (
+            "a buffer of the base",
+            "class Animal:\n    def __init__(self):\n        self.out = io.StringIO()\n\n\nclass Dog(Animal):\n    def __init__(self):\n        super().__init__()\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "super().take()",
+            "class Animal:\n    def take(self):\n        return next(IDS)\n\n\nclass Dog(Animal):\n    def take(self):\n        return super().take()\n\n\ndef made():\n    dog = Dog()\n    return [dog.take()]\n".into(),
+            "made()",
+            true,
+        ),
+        (
+            "control: another function of the name",
+            "def compile(text):\n    return next(IDS)\n\n\nclass Dog:\n    def compile(self):\n        return next(IDS)\n".into(),
+            "re.compile('a')",
+            false,
+        ),
+        (
+            "control: super().__init__()",
+            "class Animal:\n    def __init__(self):\n        self.size = 1\n\n    def number(self):\n        return next(IDS)\n\n\nclass Dog(Animal):\n    def __init__(self):\n        super().__init__()\n".into(),
+            "Dog()",
+            false,
+        ),
+        (
+            "control: cls()",
+            "class Dog:\n    @classmethod\n    def make(cls):\n        return cls()\n\n    def number(self):\n        return next(IDS)\n".into(),
+            "Dog.make()",
+            false,
+        ),
+        (
+            "control: a dataclass",
+            "@dataclass\nclass Animal:\n    size: int = 1\n\n\n@dataclass\nclass Dog(Animal):\n    names: list = field(default_factory=list)\n\n    def __post_init__(self):\n        self.size += 1\n\n    def number(self):\n        return next(IDS)\n".into(),
+            "Dog()",
+            false,
+        ),
+    ];
+    for (what, classes, value, once) in rows {
+        let code = format!(
+            "{head}{classes}\n\nDOG = {value}\n\n\ndef show():\n    print(DOG)\n\n\nshow()\nshow()\n"
+        );
+        let program = program_of(&[("main.py", &code)]);
+        let found: Vec<(&str, bool, bool)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), c.in_order, c.mutated))
+            .collect();
+        assert_eq!(
+            found,
+            [("IDS", false, true), ("DOG", *once, false)],
+            "{what}"
+        );
+    }
+}
+
+/// Review of PR #342: an alias that takes the name of a dataclass ended the
+/// frontend, which looked for the fields in the assignment. It gives the
+/// program now, and the check of it names what stops: a file with two items
+/// of one name.
+#[test]
+fn an_alias_with_the_name_of_a_dataclass_is_refused_with_the_name() {
+    for alias in [
+        "A = Optional[A]",
+        "A = A | None",
+        "A = dict[str, int]",
+        "A: TypeAlias = Optional[A]",
+    ] {
+        let code = format!(
+            "from dataclasses import dataclass, field\nfrom typing import Optional, TypeAlias\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\n{alias}\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), code).unwrap();
+        let err = extract_py(dir.path(), None).unwrap_err();
+        assert!(
+            err.message().ends_with("main.py: 이름이 두 번 나옵니다: A"),
+            "{alias}: {err:?}"
+        );
+    }
+}
+
+/// The same with the counter in another file, whatever way its class or
+/// function comes to `main.py`.
+#[test]
+fn a_state_of_another_file_is_followed_through_imports() {
+    let animal = "import itertools\n\nIDS = itertools.count(1)\n\n\ndef take():\n    return next(IDS)\n\n\nclass Animal:\n    def __init__(self):\n        self.id = take()\n";
+    for (package, main) in [
+        (
+            "from .animal import take as fresh\n",
+            "from zoo import fresh\n\n\nclass Dog:\n    def __init__(self):\n        self.id = fresh()\n\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nDOG = Dog.make()\nprint(DOG)\n",
+        ),
+        (
+            "",
+            "import zoo.animal\n\n\nclass Dog(zoo.animal.Animal):\n    def __init__(self):\n        super().__init__()\n\n\nDOG = Dog()\nprint(DOG)\n",
+        ),
+        (
+            "",
+            "class Dog:\n    def __init__(self):\n        from zoo.animal import take as fresh\n        self.id = fresh()\n\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nDOG = Dog.make()\nprint(DOG)\n",
+        ),
+    ] {
+        let program = program_of(&[
+            ("main.py", main),
+            ("zoo/__init__.py", package),
+            ("zoo/animal.py", animal),
+        ]);
+        let found: Vec<(&str, bool)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, [("DOG", true)], "{main}");
+    }
+}
+
+/// Review of PR #342: `Task.next_id += 1` is a state as `next(IDS)` is, so
+/// what `cls()`, a property or an inherited method makes with it is made
+/// once. The controls read a class attribute that nothing changes, or have
+/// the counter in a method that nothing calls.
+#[test]
+fn a_number_counted_by_a_class_attribute_is_taken_once() {
+    let task = "class Task:\n    next_id = 1\n    kind = 'task'\n\n    def __init__(self):\n        self.id = Task.next_id\n        Task.next_id += 1\n\n    @classmethod\n    def make(cls):\n        return cls()\n";
+    let property = "class Task:\n    count = 0\n\n    @property\n    def id(self):\n        Task.count += 1\n        return Task.count\n";
+    let base = "class Base:\n    count = 0\n\n    def take(self):\n        Base.count += 1\n        return Base.count\n\n\nclass Task(Base):\n    def __init__(self):\n        self.id = self.take()\n";
+    let quiet = "class Task:\n    next_id = 1\n    kind = 'task'\n\n    def __init__(self):\n        self.name = Task.kind\n\n    @classmethod\n    def make(cls):\n        return cls()\n\n    @property\n    def label(self):\n        return Task.kind\n\n    def number(self):\n        Task.next_id += 1\n        return Task.next_id\n";
+    let rows = [
+        (task, "Task.make()", true),
+        (property, "Task().id", true),
+        (task, "[Task.make().id]", true),
+        (base, "Task()", true),
+        (quiet, "Task.make()", false),
+        (quiet, "Task().label", false),
+        (quiet, "[Task.make().name]", false),
+    ];
+    for (classes, value, once) in rows {
+        let code = format!("{classes}\n\nMADE = {value}\n\n\ndef show():\n    print(MADE)\n");
+        let program = program_of(&[("main.py", &code)]);
+        let found: Vec<(&str, bool)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, [("MADE", once)], "{code}");
+    }
+}
+
+/// The same for the names that `from zoo import *` brings, also through the
+/// `__init__.py` of a package.
+#[test]
+fn a_state_is_followed_through_star_imports() {
+    let zoo = "import itertools\n\nIDS = itertools.count(1)\nSEEN = [0]\nLIMIT = 3\n\n\ndef take():\n    return next(IDS)\n\n\ndef add():\n    SEEN.append(1)\n\n\ndef top():\n    return LIMIT\n\n\nclass Dog:\n    next_id = 1\n\n    @classmethod\n    def make(cls):\n        Dog.next_id += 1\n        return cls()\n\n\nclass Cat:\n    @classmethod\n    def new(cls):\n        return cls()\n";
+    for (package, import, value, once) in [
+        ("", "from zoo.animal import *", "take()", true),
+        ("", "from zoo.animal import *", "Dog.make()", true),
+        ("", "from zoo.animal import *", "len(SEEN)", true),
+        (
+            "from .animal import *\n",
+            "from zoo import take",
+            "take()",
+            true,
+        ),
+        (
+            "from .animal import *\n",
+            "from zoo import *",
+            "take()",
+            true,
+        ),
+        ("from .animal import *\n", "import zoo", "zoo.take()", true),
+        ("", "from zoo.animal import *", "top()", false),
+        ("", "from zoo.animal import *", "Cat.new()", false),
+        (
+            "from .animal import *\n",
+            "from zoo import *",
+            "top()",
+            false,
+        ),
+        // Two files that take each other's names.
+        (
+            "from .animal import *\nfrom .loop import *\n",
+            "from zoo import *",
+            "take()",
+            true,
+        ),
+    ] {
+        let main = format!("{import}\n\nMADE = {value}\nprint(MADE)\n");
+        let program = program_of(&[
+            ("main.py", &main),
+            ("zoo/__init__.py", package),
+            ("zoo/animal.py", zoo),
+            ("zoo/loop.py", "from zoo import *\n"),
+        ]);
+        let found: Vec<(&str, bool)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, [("MADE", once)], "{package}{main}");
+        // The list itself is the same whenever it is made.
+        let animal = &program.module("zoo/animal.py").unwrap().items;
+        let timed = |item: &Item| matches!(item, Item::Const(c) if c.in_order);
+        assert!(!animal.iter().any(timed), "{package}{main}");
+    }
+}
+
+/// Review of PR #342: `n` of the `for` may still be what `print(n)` reads
+/// when the statement in between sets `n` only on some way, so all of them
+/// must be one Rust function, with `a` in it. The controls set `n` on every
+/// way: `a` can stay a value of the module.
+#[test]
+fn a_name_that_is_perhaps_set_again_keeps_the_values_since_its_first_place() {
+    let rows = [
+        ("if a > 2:\n    n = 5\n", true),
+        ("if a > 2:\n    n = 5\nelif a > 1:\n    n = 4\n", true),
+        ("for n in range(a):\n    print(a)\n", true),
+        ("while a > 2:\n    n = 5\n    break\n", true),
+        (
+            "while True:\n    if a > 2:\n        break\n    n = 5\n    break\n",
+            true,
+        ),
+        (
+            "while True:\n    for i in range(2):\n        print(i)\n    else:\n        break\n    n = 5\n    break\n",
+            true,
+        ),
+        (
+            "try:\n    n = int(input())\nexcept ValueError:\n    print(a)\n",
+            true,
+        ),
+        (
+            "match a:\n    case 1:\n        n = 5\n    case _:\n        print(a)\n",
+            true,
+        ),
+        ("if a > 2:\n    n = 5\nelse:\n    n = 6\n", false),
+        (
+            "while True:\n    n = int(input())\n    if n > a:\n        break\n",
+            false,
+        ),
+        (
+            "while True:\n    try:\n        n = int(input())\n        break\n    except ValueError:\n        print(a)\n",
+            false,
+        ),
+        (
+            "try:\n    n = int(input())\nexcept ValueError:\n    sys.exit(1)\n",
+            false,
+        ),
+        ("try:\n    print(a)\nfinally:\n    n = 5\n", false),
+    ];
+    for (again, perhaps) in rows {
+        let code = format!(
+            "import sys\n\nfor n in range(3):\n    print(n)\na = int(input())\n{again}print(n)\n"
+        );
+        let program = program_of(&[("main.py", &code)]);
+        let names: Vec<&str> = constants(&program)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let statements = &program.module("main.py").unwrap().statements;
+        let at: Vec<u32> = statements.iter().take(3).map(|s| s.span.line).collect();
+        let last = 6 + again.lines().count() as u32;
+        let expected = if perhaps {
+            (vec![], vec![3, 5, 6])
+        } else {
+            (vec!["a"], vec![3, 6, last])
+        };
+        assert_eq!((names, at), expected, "{again}");
+        assert!(program.unsupported.is_empty(), "{again}");
+    }
+
+    // The function reads `member`, which cannot stay a value of the module.
+    let code = "age = int(input())\nif age < 13:\n    price = 5\nelse:\n    price = 10\nmember = input()\n\n\ndef show():\n    print(member)\n\n\nshow()\nif member == 'y':\n    price = 3\nprint(price)\n";
+    let program = program_of(&[("main.py", code)]);
+    let marks: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert_eq!(
+        marks,
+        ["module value between a name set inside a statement and its use (price)"]
+    );
 }

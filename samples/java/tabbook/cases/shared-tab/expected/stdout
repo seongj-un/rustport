@@ -1,0 +1,8 @@
+tab              orders    charged       owed stamps
+mina+theo+nari        3      18.50       0.00      3
+people:
+  theo -> mina+theo+nari
+  nari -> mina+theo+nari
+  mina -> mina+theo+nari
+sold: {cake=2, latte=1, tea=1}
+owed in all: 0.0

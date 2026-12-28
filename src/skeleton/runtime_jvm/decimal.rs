@@ -1,6 +1,9 @@
 //! The decimal digits of `double` and `float`, for `Double.toString`,
 //! `Float.toString` and `String.format`, and number text read back.
 
+use super::radix::number_format;
+use super::{JString, Throwable};
+
 /// A positive number as its decimal digits `d.ddd` times ten to
 /// `exponent`: no zeros at either end.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +134,27 @@ pub fn parse(text: &str) -> Option<Number> {
         "{}{number}",
         if negative { "-" } else { "" }
     )))
+}
+
+/// The exception for a text that is no number, before its ends are trimmed.
+pub fn not_a_number(given: &JString) -> Throwable {
+    let text = given.trim().to_string();
+    if text.is_empty() {
+        return number_format("empty String");
+    }
+    let body = text.strip_prefix(['+', '-']).unwrap_or(&text);
+    let hex = body.strip_prefix("0x").or(body.strip_prefix("0X"));
+    let (body, radix) = hex.map_or((body, 10), |hex| (hex, 16));
+    // Whatever comes after the second point.
+    let start = body.split(|c: char| c != '.' && !c.is_digit(radix)).next();
+    if start.is_some_and(|start| start.matches('.').count() > 1) {
+        return number_format("multiple points");
+    }
+    number_format(
+        JString::new("For input string: \"")
+            .concat(given)
+            .concat("\""),
+    )
 }
 
 /// Digits with at most one point among them, and at least one digit.

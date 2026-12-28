@@ -1,0 +1,8 @@
+order BBBB tea 1 1
+order Q tea 1 1
+order AaAa tea 1 1
+order BBAa tea 1 1
+order a tea 1 1
+order AaBB tea 1 1
+order Aa tea 1 1
+order BB tea 1 1

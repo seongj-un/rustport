@@ -124,7 +124,7 @@ fn parts<'t>(ty: &'t Type, named: &mut Vec<Key<'t>>) -> bool {
 /// The text of a type for the line of the prompt that names it between
 /// backticks: a text type of the program may hold a backtick, or characters
 /// that end or turn the line.
-fn on_a_line(text: &str) -> String {
+pub(super) fn on_a_line(text: &str) -> String {
     escape_controls(text).replace('`', "\\u{60}")
 }
 

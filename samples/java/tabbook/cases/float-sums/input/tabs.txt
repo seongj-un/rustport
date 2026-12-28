@@ -1,0 +1,16 @@
+order a gum 1 0.1
+order a gum 1 0.1
+order a gum 1 0.1
+order a gum 1 0.1
+order a gum 1 0.1
+order a gum 1 0.1
+order a gum 1 0.1
+order a gum 1 0.1
+order a gum 1 0.1
+order a gum 1 0.1
+order b gum 1 0.1
+order b gum 1 0.2
+order b gum 1 0.3
+pay b 0.2
+order c gum 3 1.1
+pay c 0.0003

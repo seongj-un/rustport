@@ -57,20 +57,26 @@ pub(super) fn range(
 }
 
 /// Where `what` first is in `units` at `from` or later.
-pub(super) fn find(units: &[u16], what: &[u16], from: usize) -> Option<usize> {
-    if what.is_empty() {
-        return (from <= units.len()).then_some(from);
-    }
+pub(super) fn find<U: PartialEq>(units: &[U], what: &[U], from: usize) -> Option<usize> {
     let rest = units.get(from..)?;
-    rest.windows(what.len())
-        .position(|w| w == what)
-        .map(|i| from + i)
+    let at = match what {
+        [] => Some(0),
+        [unit] => rest.iter().position(|u| u == unit),
+        _ => rest.windows(what.len()).position(|w| w == what),
+    };
+    at.map(|i| from + i)
 }
 
 /// Where `what` last is in `units` at `from` or earlier.
-pub(super) fn find_last(units: &[u16], what: &[u16], from: usize) -> Option<usize> {
+pub(super) fn find_last<U: PartialEq>(units: &[U], what: &[U], from: usize) -> Option<usize> {
     let last = units.len().checked_sub(what.len())?.min(from);
     (0..=last).rev().find(|i| units[*i..].starts_with(what))
+}
+
+/// The units as bytes when all are ASCII, as those of an ASCII string are.
+fn ascii(units: &[u16]) -> Option<Vec<u8>> {
+    let byte = |u: &u16| u8::try_from(*u).ok().filter(u8::is_ascii);
+    units.iter().map(byte).collect()
 }
 
 /// -1 for `None`, as `indexOf` gives it.
@@ -96,6 +102,12 @@ fn code_point_with(units: &[u16], i: usize) -> (i32, usize) {
     pair(i)
         .or_else(|| i.checked_sub(1).and_then(pair))
         .unwrap_or((units[i].into(), i))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread copied a string to look at its units.
+    pub static COPIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl JString {
@@ -124,6 +136,10 @@ impl JString {
     }
 
     pub(super) fn units(&self) -> Cow<'_, [u16]> {
+        #[cfg(test)]
+        if let Repr::Ascii(_) = self.0 {
+            COPIES.set(COPIES.get() + 1);
+        }
         match &self.0 {
             Repr::Ascii(s) => s.bytes().map(u16::from).collect(),
             Repr::Wide(units) => Cow::Borrowed(units),
@@ -225,9 +241,10 @@ impl JString {
     /// `s.indexOf(what, from)`.
     pub fn index_of_from(&self, what: impl Needle, from: i32) -> i32 {
         let from = (from.max(0) as usize).min(self.len());
-        let found = what
-            .needle()
-            .and_then(|what| find(&self.units(), &what, from));
+        let found = what.needle().and_then(|what| match &self.0 {
+            Repr::Ascii(s) => find(s.as_bytes(), &ascii(&what)?, from),
+            Repr::Wide(units) => find(units, &what, from),
+        });
         index_or_minus_one(found)
     }
 
@@ -238,10 +255,14 @@ impl JString {
 
     /// `s.lastIndexOf(what, from)`: at `from` or earlier.
     pub fn last_index_of_from(&self, what: impl Needle, from: i32) -> i32 {
+        let from = usize::try_from(from).ok();
         let found = what
             .needle()
-            .zip(usize::try_from(from).ok())
-            .and_then(|(what, from)| find_last(&self.units(), &what, from));
+            .zip(from)
+            .and_then(|(what, from)| match &self.0 {
+                Repr::Ascii(s) => find_last(s.as_bytes(), &ascii(&what)?, from),
+                Repr::Wide(units) => find_last(units, &what, from),
+            });
         index_or_minus_one(found)
     }
 
@@ -257,16 +278,33 @@ impl JString {
 
     /// `s.startsWith(prefix, offset)`.
     pub fn starts_with_at(&self, prefix: impl Into<JString>, offset: i32) -> bool {
-        let units = self.units();
-        usize::try_from(offset)
-            .ok()
-            .and_then(|i| units.get(i..))
-            .is_some_and(|rest| rest.starts_with(&prefix.into().units()))
+        usize::try_from(offset).is_ok_and(|at| self.has_at(at, &prefix.into()))
+    }
+
+    /// Whether the units from `at` on begin with those of `part`.
+    fn has_at(&self, at: usize, part: &JString) -> bool {
+        match (&self.0, &part.0) {
+            (Repr::Ascii(s), Repr::Ascii(part)) => s
+                .as_bytes()
+                .get(at..)
+                .is_some_and(|rest| rest.starts_with(part.as_bytes())),
+            (Repr::Wide(units), Repr::Wide(part)) => {
+                units.get(at..).is_some_and(|rest| rest.starts_with(part))
+            }
+            (Repr::Wide(units), Repr::Ascii(part)) => {
+                let units = units.get(at..at + part.len());
+                units.is_some_and(|units| units.iter().copied().eq(part.bytes().map(u16::from)))
+            }
+            // The part has a unit that is not ASCII.
+            (Repr::Ascii(_), Repr::Wide(_)) => false,
+        }
     }
 
     /// `s.endsWith(suffix)`.
     pub fn ends_with(&self, suffix: impl Into<JString>) -> bool {
-        self.units().ends_with(&suffix.into().units())
+        let suffix = suffix.into();
+        let at = self.len().checked_sub(suffix.len());
+        at.is_some_and(|at| self.has_at(at, &suffix))
     }
 
     /// `s.equals(other)`: `false` for `null`.
@@ -342,7 +380,8 @@ impl JString {
         JString::from_units(&[&*self.units(), &*other.units()].concat())
     }
 
-    /// `s.repeat(count)`.
+    /// `s.repeat(count)`: `OutOfMemoryError` when the JVM has no array of
+    /// that length.
     pub fn repeat(&self, count: i32) -> Result<JString, Throwable> {
         let Ok(times) = usize::try_from(count) else {
             return Err(Throwable::new(
@@ -350,6 +389,15 @@ impl JString {
                 format!("count is negative: {count}"),
             ));
         };
+        // Its strings have one byte for each unit while all are below 256.
+        let wide = matches!(&self.0, Repr::Wide(units) if units.iter().any(|u| *u > 0xFF));
+        let bytes = self.len() * if wide { 2 } else { 1 };
+        if bytes.saturating_mul(times) > i32::MAX as usize {
+            return Err(Throwable::new(
+                "java.lang.OutOfMemoryError",
+                "Required length exceeds implementation limit",
+            ));
+        }
         Ok(match &self.0 {
             Repr::Ascii(s) => JString(Repr::Ascii(s.repeat(times).into())),
             Repr::Wide(units) => JString::from_units(&units.repeat(times)),
@@ -541,11 +589,40 @@ impl JString {
     }
 }
 
+/// Characters that are upper or lower case and still no letters of a word
+/// for the JDK, at least on one side of a sigma: it looks past them, or
+/// ends the word there.
+const NO_LETTERS: [(i32, i32); 19] = [
+    (0xAA, 0xAA),
+    (0xBA, 0xBA),
+    (0x345, 0x345),
+    (0x10FC, 0x10FC),
+    (0x1D62, 0x1D6A),
+    (0x1D78, 0x1D78),
+    (0x1D9B, 0x1DBF),
+    (0x2071, 0x2071),
+    (0x207F, 0x207F),
+    (0x2090, 0x209C),
+    (0x24B6, 0x24E9),
+    (0x2C7C, 0x2C7D),
+    (0xA69C, 0xA69D),
+    (0xA770, 0xA770),
+    (0xA7F2, 0xA7F4),
+    (0xA7F8, 0xA7F9),
+    (0xAB5C, 0xAB5F),
+    (0xAB69, 0xAB69),
+    // It looks at one half of a pair only.
+    (0x10000, 0x10FFFF),
+];
+
 /// Whether the character next to a capital sigma belongs to its word.
 fn is_letter_of_word(code: Option<i32>) -> bool {
     let Some(code) = code else {
         return false;
     };
+    if NO_LETTERS.iter().any(|(a, b)| (a..=b).contains(&&code)) {
+        super::unsupported("toLowerCase of a capital sigma next to this character");
+    }
     if character::is_upper_case(code) || character::is_lower_case(code) {
         return true;
     }
@@ -640,7 +717,12 @@ impl PartialOrd for JString {
 
 impl Hash for JString {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash_code().hash(state);
+        // Not `hashCode()`: texts with the same one are easy to find, and
+        // would all be in one place of a map of Rust.
+        match &self.0 {
+            Repr::Ascii(s) => s.hash(state),
+            Repr::Wide(units) => units.hash(state),
+        }
     }
 }
 
