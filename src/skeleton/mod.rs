@@ -106,6 +106,7 @@ pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
     ("rewind", &["rewind"]),
     ("ungetc", &["ungetc"]),
     ("bsearch_by", &["bsearch"]),
+    ("atexit", &["atexit"]),
 ];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
@@ -372,6 +373,11 @@ struct CEntry {
     /// The program's calls of the functions in [`RUNTIME_C_ON_USE`]
     /// ([`Program::library_calls`]).
     library_calls: Vec<String>,
+    /// The Rust module and name of each function of
+    /// [`Program::before_main`], in that order.
+    before_main: Vec<(String, String)>,
+    /// The same for [`Program::at_exit`].
+    at_exit: Vec<(String, String)>,
 }
 
 /// How a Go crate starts (see [`Skeleton::main_rs`]).
@@ -2989,6 +2995,11 @@ impl Skeleton {
     /// `src/main.rs` of a C crate: the modules, and `main`, which calls the
     /// C `main` with the arguments as bytes and exits with its status
     /// (stdout and open files written out first, as `exit` does).
+    ///
+    /// Around it run the functions C runs by itself. glibc registers those
+    /// for the end with `atexit` before anything of the program runs
+    /// (`csu/libc-start.c`), so they come after all that the program gives
+    /// `atexit`, and an `exit` anywhere runs them too.
     fn main_rs_c(&self, entry: &CEntry) -> String {
         let mut code = String::from(
             "//! Converted from C by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unused_assignments,\n    unreachable_code,\n    non_snake_case,\n    non_camel_case_types,\n    non_upper_case_globals,\n    clippy::all\n)]\n\nmod c;\n",
@@ -2999,6 +3010,12 @@ impl Skeleton {
             let _ = writeln!(code, "mod {name};");
         }
         code.push_str("\nfn main() {\n");
+        if !entry.at_exit.is_empty() {
+            code.push_str("    c::atexit(at_exit);\n");
+        }
+        for (module, name) in &entry.before_main {
+            let _ = writeln!(code, "    {module}::{name}();");
+        }
         match (&entry.module, entry.argv) {
             (Some(module), true) => {
                 code.push_str("    let args = c::args();\n");
@@ -3015,6 +3032,13 @@ impl Skeleton {
             (None, _) => code.push_str("    c::exit(0);\n"),
         }
         code.push_str("}\n");
+        if !entry.at_exit.is_empty() {
+            code.push_str("\n/// What C runs by itself when the program ends.\nfn at_exit() {\n");
+            for (module, name) in &entry.at_exit {
+                let _ = writeln!(code, "    {module}::{name}();");
+            }
+            code.push_str("}\n");
+        }
         code
     }
 
@@ -3255,7 +3279,8 @@ impl Skeleton {
                 match sig {
                     Some(sig) => {
                         let c_name = self.numbered_c_name(slot);
-                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}{c_name}");
+                        let called = self.called_by_main_rs(slot);
+                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}{c_name}{called}");
                     }
                     None => {
                         let lang = if self.c.is_some() {
@@ -3344,6 +3369,19 @@ impl Skeleton {
             return String::new();
         }
         format!(" // C `{}`", escape_controls(&slot.ts_name))
+    }
+
+    /// C: what the outline says after a function that C runs by itself, so
+    /// that no answer adds the call `src/main.rs` makes (issue #316).
+    /// Nothing for any other function.
+    fn called_by_main_rs(&self, slot: &Slot) -> &'static str {
+        let is = |(module, name): &(String, String)| *module == slot.module && *name == slot.name;
+        match &self.c {
+            Some(c) if c.before_main.iter().chain(&c.at_exit).any(is) => {
+                " // src/main.rs calls it where C runs it by itself: call it only where the C code does"
+            }
+            _ => "",
+        }
     }
 }
 

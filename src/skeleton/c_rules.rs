@@ -129,9 +129,23 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         })?;
         Some((module, !main.params.is_empty()))
     });
+    let by_itself = |functions: &[ir::FunctionName]| -> Vec<(String, String)> {
+        let rust = |f: &ir::FunctionName| {
+            let name = g.values.get(&(f.file.clone(), f.name.clone()))?;
+            Some((g.modules.get(&f.file)?.clone(), name.clone()))
+        };
+        functions.iter().filter_map(rust).collect()
+    };
+    let (before_main, at_exit) = (by_itself(&program.before_main), by_itself(&program.at_exit));
     if entry.is_none() {
-        g.notes
-            .push("main 함수가 없습니다: src/main.rs는 아무것도 하지 않고 끝납니다".into());
+        let what = if before_main.is_empty() && at_exit.is_empty() {
+            "아무것도 하지 않고"
+        } else {
+            "C가 저절로 부르는 함수(constructor, destructor)만 부르고"
+        };
+        g.notes.push(format!(
+            "main 함수가 없습니다: src/main.rs는 {what} 끝납니다"
+        ));
     }
     // The project files each module's prompts show besides its source and
     // own header: everything its files include, directly or not, as the
@@ -169,6 +183,8 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             module: entry.as_ref().map(|(m, _)| m.clone()),
             argv: entry.is_some_and(|(_, argv)| argv),
             library_calls: program.library_calls.clone(),
+            before_main,
+            at_exit,
         }),
         references,
         includes,
@@ -1434,11 +1450,11 @@ impl Gen<'_> {
                 }
             },
         };
-        // A header's static function is called by every module that
-        // includes the header: visible in the crate, not public.
+        // A static function of a header or one that `src/main.rs` calls
+        // ([`ir::Function::decorators`]): visible in the crate, not public.
         let vis = if f.exported {
             "pub "
-        } else if f.decorators.iter().any(|d| d == "static") {
+        } else if !f.decorators.is_empty() {
             "pub(crate) "
         } else {
             ""

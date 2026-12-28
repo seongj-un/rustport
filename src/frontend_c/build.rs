@@ -32,9 +32,10 @@ use super::ctype::{self, Base, CType};
 // stops on it before any model call, as for Python and TypeScript.
 // `STD_FUNCTION_OUTSIDE_V1`, a standard function the runtime lacks, too.
 use crate::ir::{
-    DECLARATION_NOT_READ, EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function, Import,
-    ImportedName, Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1,
-    Snippet, Span, Type, TypeAlias, Unsupported,
+    DECLARATION_NOT_READ, EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function,
+    FunctionName, Import, ImportedName, Interface, Item, Module, Param, Program,
+    RUN_BY_ITSELF_OUTSIDE_V1, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1, Snippet, Span, Type,
+    TypeAlias, Unsupported,
 };
 use crate::skeleton::RUNTIME_C_ON_USE;
 use crate::text::cut;
@@ -445,18 +446,66 @@ fn runs_by_itself(function: &Value) -> bool {
         .any(|c| matches!(clang::kind(c), "ConstructorAttr" | "DestructorAttr"))
 }
 
+/// The text of the attribute `name`, which clang's tree gives no values of:
+/// where it is written in the file `text`, else in any file of the program.
+/// It is in another one, which the tree does not name here, when a macro
+/// writes it (`#define AUTO __attribute__((cleanup(drop)))`) or an earlier
+/// declaration of the function does.
+fn attribute_texts<'a>(
+    attribute: &Value,
+    name: &str,
+    text: &'a str,
+    sources: &'a BTreeMap<String, String>,
+) -> Vec<&'a str> {
+    let is = |t: &&str| {
+        let word = t.split('(').next().unwrap_or("");
+        let word = word.rsplit(':').next().unwrap_or("");
+        word.trim().trim_matches('_') == name
+    };
+    let places = [
+        clang::byte_range(attribute),
+        clang::spelled_range(attribute),
+    ];
+    let inherited = attribute.get("inherited").is_some();
+    let own = places[0].and_then(|(start, end)| text.get(start..end));
+    if let Some(own) = own.filter(|t| !inherited && is(t)) {
+        return vec![own];
+    }
+    let places = places.into_iter().flatten();
+    places
+        .flat_map(|(start, end)| sources.values().filter_map(move |t| t.get(start..end)))
+        .filter(is)
+        .collect()
+}
+
 /// The function C calls at the end of a variable's scope, for a `cleanup`
 /// attribute of it in the file `text`. A clang whose tree does not name it
 /// leaves the words of the attribute.
-fn cleanup_names<'a>(attribute: &'a Value, text: &'a str) -> Vec<&'a str> {
+fn cleanup_names<'a>(
+    attribute: &'a Value,
+    text: &'a str,
+    sources: &'a BTreeMap<String, String>,
+) -> Vec<&'a str> {
     if let Some(function) = attribute.get("cleanup_function").and_then(clang::name) {
         return vec![function];
     }
-    let written = clang::byte_range(attribute).and_then(|(start, end)| text.get(start..end));
-    written
-        .unwrap_or("")
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
+    attribute_texts(attribute, "cleanup", text, sources)
+        .into_iter()
+        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric() && c != '_'))
         .collect()
+}
+
+/// The priority in the text of a `constructor` or `destructor` attribute:
+/// without a number it is 65535 (gcc's "Common Attributes").
+/// `None` when it is not a plain number (`constructor(FIRST)`; `0101` is 65
+/// in C).
+fn priority(text: &str) -> Option<u16> {
+    let Some((_, rest)) = text.split_once('(') else {
+        return Some(u16::MAX);
+    };
+    let number = rest.trim_end().strip_suffix(')')?.trim();
+    let plain = !number.starts_with(['0', '+']) || number == "0";
+    number.parse().ok().filter(|_| plain)
 }
 
 /// The functions `main` reaches: those its body names (a call, a function
@@ -478,7 +527,7 @@ fn reached_from_main(
         while let Some(node) = stack.pop() {
             named.extend(callee_name(node));
             if clang::kind(node) == "CleanupAttr" {
-                named.extend(cleanup_names(node, text));
+                named.extend(cleanup_names(node, text, sources));
             }
             stack.extend(clang::children(node));
         }
@@ -1304,6 +1353,10 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
                 .extend(found);
         }
     }
+    let before_main = b.run_by_itself(&decls, "constructor");
+    let mut at_exit = b.run_by_itself(&decls, "destructor");
+    // "The opposite relationship holds for destructors" (gcc).
+    at_exit.reverse();
     let mut modules = Vec::new();
     let exported: BTreeMap<String, Vec<(String, bool)>> = items
         .iter()
@@ -1430,6 +1483,8 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         enum_values: Vec::new(),
         json_reads: Vec::new(),
         library_calls: b.library_calls.into_iter().collect(),
+        before_main,
+        at_exit,
         regex_patterns: Vec::new(),
         float_sums: Vec::new(),
         waits: Vec::new(),
@@ -1713,11 +1768,16 @@ impl Builder<'_> {
                 let is_static = node.get("storageClass").and_then(Value::as_str) == Some("static");
                 // A static function in a header is a copy in every file that
                 // includes it: one item, visible in the crate (issue #28).
-                let decorators = if is_static && file.ends_with(".h") {
-                    vec!["static".to_string()]
-                } else {
-                    Vec::new()
-                };
+                let copied = is_static && file.ends_with(".h");
+                let has = |kind: &str| clang::children(node).iter().any(|c| clang::kind(c) == kind);
+                let decorators = [
+                    (copied, "static"),
+                    // `src/main.rs` calls it (issue #316).
+                    (has("ConstructorAttr"), "constructor"),
+                    (has("DestructorAttr"), "destructor"),
+                ];
+                let decorators = decorators.into_iter().filter(|(is, _)| *is);
+                let decorators = decorators.map(|(_, name)| name.to_string()).collect();
                 Some(Item::Function(Function {
                     name,
                     exported: !is_static,
@@ -2332,6 +2392,105 @@ impl Builder<'_> {
             let seen = self.seen_from(places, c_name, module);
             (*typedefs || seen.len() == 1) && seen.first().is_some_and(|p| p.module == target)
         })
+    }
+
+    /// The functions with the attribute `attribute` (`constructor`,
+    /// `destructor`), which C runs without a call, the lowest priority first
+    /// (issue #316). One that `src/main.rs` cannot call as C does is marked
+    /// instead.
+    ///
+    /// Only the priority gives an order: gcc keeps the order of a file at
+    /// `-O0` alone (`-fno-toplevel-reorder`), LLVM leaves that of equal
+    /// priorities open (`llvm.global_ctors`), and between files it is the
+    /// linker's.
+    fn run_by_itself(&mut self, decls: &[Decl], attribute: &str) -> Vec<FunctionName> {
+        let kind = match attribute {
+            "constructor" => "ConstructorAttr",
+            _ => "DestructorAttr",
+        };
+        let mut found: Vec<(u16, &Decl, &str)> = Vec::new();
+        let mut why: Vec<(&Decl, &str, String)> = Vec::new();
+        for decl in decls {
+            let Some(name) = clang::name(decl.node) else {
+                continue;
+            };
+            let inner = clang::children(decl.node);
+            let has = |kind: &str| inner.iter().any(|c| clang::kind(c) == kind);
+            let attributes = inner.iter().filter(|c| clang::kind(c) == kind);
+            // A prototype alone runs nothing.
+            let defined = has("CompoundStmt") || has("AliasAttr") || has("IFuncAttr");
+            if clang::kind(decl.node) != "FunctionDecl"
+                || attributes.clone().count() == 0
+                || !defined
+            {
+                continue;
+            }
+            let text = self.sources.get(&decl.file).map_or("", String::as_str);
+            let priorities: BTreeSet<Option<u16>> = attributes
+                .flat_map(|a| {
+                    let texts = attribute_texts(a, attribute, text, self.sources);
+                    let none = texts.is_empty().then_some(None);
+                    texts.into_iter().map(priority).chain(none)
+                })
+                .collect();
+            let returns = clang::qual_type(decl.node).and_then(|(q, _)| ctype::parse(q));
+            let returns = match returns {
+                Some(CType::Function { returns, .. }) => self.ty(&returns),
+                _ => Type::Other { text: "?".into() },
+            };
+            let plain = matches!(
+                returns,
+                Type::Void | Type::CInt { .. } | Type::CFloat { .. } | Type::Boolean
+            );
+            let readers = self
+                .readers
+                .get(decl.file.as_str())
+                .map_or(1, BTreeSet::len);
+            let problem = if !has("CompoundStmt") {
+                Some("another name of a function".to_string())
+            } else if name == "main" {
+                Some("main runs twice".to_string())
+            } else if has("ParmVarDecl") {
+                Some("it takes arguments".to_string())
+            } else if !plain {
+                Some("it returns something other than a number".to_string())
+            } else if readers > 1 {
+                Some(format!(
+                    "it runs once for each of the {readers} files that include it"
+                ))
+            } else {
+                None
+            };
+            match (problem, priorities.first(), priorities.len()) {
+                (Some(problem), ..) => why.push((decl, name, problem)),
+                (None, Some(Some(priority)), 1) => found.push((*priority, decl, name)),
+                _ => why.push((
+                    decl,
+                    name,
+                    "a priority that is not one plain number".to_string(),
+                )),
+            }
+        }
+        found.sort_by_key(|(priority, ..)| *priority);
+        let mut alone = Vec::new();
+        for same in found.chunk_by(|a, b| a.0 == b.0) {
+            let names: Vec<&str> = same.iter().map(|(.., name)| *name).collect();
+            match same {
+                [(_, decl, name)] => alone.push(FunctionName {
+                    file: module_of(&decl.file, self.c_files),
+                    name: name.to_string(),
+                }),
+                _ => why.extend(same.iter().map(|(_, decl, name)| {
+                    let order = format!("C leaves the order of {} open", names.join(", "));
+                    (*decl, *name, order)
+                })),
+            }
+        }
+        for (decl, name, why) in why {
+            let construct = format!("{RUN_BY_ITSELF_OUTSIDE_V1} ({attribute} {name}: {why})");
+            self.mark(&decl.file, decl.node, construct);
+        }
+        alone
     }
 
     /// Calls in a function body that v1 does not convert, and the facts

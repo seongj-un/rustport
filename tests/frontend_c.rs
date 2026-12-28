@@ -2,11 +2,17 @@
 //! skeleton rules on what it reads. Needs clang (`clang-18` or `clang`);
 //! c2rust is used when it is installed (`docs/convert-c.md`).
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::Run;
 use rustport::frontend_c::extract_c;
-use rustport::ir::{Function, Item, Module, Program, STD_FUNCTION_OUTSIDE_V1, Type};
+use rustport::ir::{
+    Function, FunctionName, Item, Module, Program, RUN_BY_ITSELF_OUTSIDE_V1,
+    STD_FUNCTION_OUTSIDE_V1, Type,
+};
 use rustport::skeleton;
 
 fn repo() -> PathBuf {
@@ -585,6 +591,273 @@ fn a_function_c_runs_by_itself_is_reached() {
             assert!(note.contains(want), "{note}");
         }
     }
+}
+
+/// What each `unsupported` entry of a project of one file says of a
+/// function C runs by itself, as (line, what the parentheses hold).
+fn startup_marks(source: &str) -> (Program, Vec<(u32, String)>) {
+    let program = program_of(source);
+    let marks = program.unsupported.iter().filter_map(|u| {
+        let rest = u.construct.strip_prefix(RUN_BY_ITSELF_OUTSIDE_V1)?;
+        let what = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
+        Some((u.line, what.to_string()))
+    });
+    let marks = marks.collect();
+    (program, marks)
+}
+
+/// Issue #316: C runs a `constructor` before `main` and a `destructor`
+/// after it, by priority; the converted program ran neither and said
+/// nothing. The order is the one the program itself prints, built with this
+/// machine's `cc`.
+#[test]
+fn functions_c_runs_by_itself_are_called_in_the_order_c_runs_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for (name, source) in [
+        (
+            "log.h",
+            "#define START __attribute__((constructor))
+void open_log(void) __attribute__((constructor(300)));
+void close_log(void) __attribute__((destructor(300)));
+void tell(const char *what);
+",
+        ),
+        (
+            "log.c",
+            "#include <stdio.h>
+#include \"log.h\"
+void tell(const char *what) { puts(what); }
+void open_log(void) { tell(\"open_log\"); }
+void close_log(void) { tell(\"close_log\"); }
+static void START lastInit(void) { tell(\"lastInit\"); }
+static int __attribute__((__constructor__(101))) first(void) { tell(\"first\"); return 1; }
+",
+        ),
+        ("rows.h", "int rows(void);\n"),
+        (
+            "rows.c",
+            "#include \"log.h\"
+#include \"rows.h\"
+static void __attribute__((constructor(102))) first(void) { tell(\"first\"); }
+int rows(void) { return 0; }
+",
+        ),
+        (
+            "main.c",
+            "#include <stdlib.h>
+#include \"log.h\"
+#include \"rows.h\"
+static void bye(void) { tell(\"bye\"); }
+__attribute__((constructor( 299 ), destructor)) static void both(void) { tell(\"both\"); }
+static void __attribute__((__destructor__(65534))) middle(void) { tell(\"middle\"); }
+int main(void)
+{
+    atexit(bye);
+    tell(\"main\");
+    return rows();
+}
+",
+        ),
+    ] {
+        fs::write(src.join(name), source).unwrap();
+    }
+    let program = extract_c(&src, None).unwrap();
+    assert_eq!(program.unsupported, []);
+    let names = |functions: &[FunctionName]| -> Vec<(String, String)> {
+        let pairs = functions.iter().map(|f| (f.file.clone(), f.name.clone()));
+        pairs.collect()
+    };
+    let named = |all: &[(&str, &str)]| -> Vec<(String, String)> {
+        all.iter()
+            .map(|(f, n)| (f.to_string(), n.to_string()))
+            .collect()
+    };
+    let before = names(&program.before_main);
+    let after = names(&program.at_exit);
+    let wanted = [
+        ("log.c", "first"),
+        ("rows.c", "first"),
+        ("main.c", "both"),
+        ("log.c", "open_log"),
+        ("log.c", "lastInit"),
+    ];
+    assert_eq!(before, named(&wanted));
+    let wanted = [
+        ("main.c", "both"),
+        ("main.c", "middle"),
+        ("log.c", "close_log"),
+    ];
+    assert_eq!(after, named(&wanted));
+
+    let run = |program: &Path, args: &[&str]| {
+        let out = Run::new(program).args(args).current_dir(&src).output();
+        let out = out.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(
+        Path::new("cc"),
+        &["-O2", "-o", "program", "log.c", "rows.c", "main.c"],
+    );
+    let printed = run(&src.join("program"), &[]);
+    let name = |(_, name): &(String, String)| name.clone();
+    let mut wanted: Vec<String> = before.iter().map(name).collect();
+    wanted.extend(["main".to_string(), "bye".to_string()]);
+    wanted.extend(after.iter().map(name));
+    assert_eq!(printed.lines().collect::<Vec<_>>(), wanted);
+
+    // `src/main.rs` calls them so, and may: a static function is visible in
+    // the crate. An answer is told not to add the call.
+    let skeleton = skeleton::generate(&program, "startup");
+    let files = skeleton.render_alone().files;
+    let main = "
+fn main() {
+    c::atexit(at_exit);
+    log::first();
+    rows::first();
+    main_c::both();
+    log::open_log();
+    log::last_init();
+    let status = main_c::main();
+    c::exit(status);
+}
+
+/// What C runs by itself when the program ends.
+fn at_exit() {
+    main_c::both();
+    main_c::middle();
+    log::close_log();
+}
+";
+    assert!(
+        files["src/main.rs"].ends_with(main),
+        "{}",
+        files["src/main.rs"]
+    );
+    // Another file does not import it: two may have one name.
+    for import in [
+        "use crate::log::{close_log, open_log, tell};\n",
+        "use crate::rows::{rows};\n",
+    ] {
+        let code = &files["src/main_c.rs"];
+        assert!(code.contains(import), "{import}\n---\n{code}");
+    }
+    let outline = skeleton.outline(&skeleton::Filled::default());
+    const CALLED: &str =
+        " // src/main.rs calls it where C runs it by itself: call it only where the C code does\n";
+    for (function, remark) in [
+        ("pub(crate) fn first() -> i32 { ... }", CALLED),
+        ("pub(crate) fn last_init() { ... }", CALLED),
+        ("pub fn open_log() { ... }", CALLED),
+        ("pub(crate) fn both() { ... }", CALLED),
+        ("fn bye() { ... }", "\n"),
+        ("pub fn main() -> i32 { ... }", "\n"),
+    ] {
+        let line = format!("{function}{remark}");
+        assert!(outline.contains(&line), "{line}\n---\n{outline}");
+    }
+}
+
+/// Issue #316: where C leaves the order open or `src/main.rs` cannot make
+/// the call, the conversion stops with the reason.
+#[test]
+fn a_function_c_runs_by_itself_in_no_known_order_is_marked() {
+    let open = |attribute: &str, name: &str, names: &str| {
+        format!("{attribute} {name}: C leaves the order of {names} open")
+    };
+    let number =
+        |name: &str| format!("constructor {name}: a priority that is not one plain number");
+    for (source, wanted) in [
+        // One file, no priority: gcc orders these at -O0 only.
+        (
+            "__attribute__((constructor)) static void a(void) { }
+__attribute__((constructor(65535))) static void b(void) { }
+",
+            vec![
+                (1, open("constructor", "a", "a, b")),
+                (2, open("constructor", "b", "a, b")),
+            ],
+        ),
+        (
+            "__attribute__((destructor(200))) static void a(void) { }
+__attribute__((destructor(200))) static void b(void) { }
+",
+            vec![
+                (1, open("destructor", "a", "a, b")),
+                (2, open("destructor", "b", "a, b")),
+            ],
+        ),
+        // The same number, but one before `main` and one after it.
+        (
+            "__attribute__((constructor(200))) static void a(void) { }
+__attribute__((destructor(200))) static void b(void) { }
+",
+            vec![],
+        ),
+        (
+            "#define FIRST 101
+__attribute__((constructor(FIRST))) static void a(void) { }
+__attribute__((constructor(0101))) static void b(void) { }
+",
+            vec![(2, number("a")), (3, number("b"))],
+        ),
+        (
+            "#define AT(n) __attribute__((constructor(n)))
+AT(101) static void a(void) { }
+",
+            vec![(2, number("a"))],
+        ),
+        (
+            "__attribute__((constructor)) static void a(int argc, char **argv) { (void)argc; (void)argv; }
+",
+            vec![(1, "constructor a: it takes arguments".to_string())],
+        ),
+        (
+            "__attribute__((constructor)) static char *a(void) { return 0; }
+",
+            vec![(
+                1,
+                "constructor a: it returns something other than a number".to_string(),
+            )],
+        ),
+        // A declaration alone runs nothing.
+        ("void a(void) __attribute__((constructor));\n", vec![]),
+    ] {
+        let source = format!("{source}int main(void) {{ return 0; }}\n");
+        let (program, marks) = startup_marks(&source);
+        assert_eq!(marks, wanted, "{source}");
+        if !marks.is_empty() {
+            assert_eq!((program.before_main, program.at_exit), (vec![], vec![]));
+        }
+    }
+    // A header's function runs once for each file that includes the header.
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "a.h",
+            "static void __attribute__((constructor)) a(void) { }\n",
+        ),
+        ("a_user.c", "#include \"a.h\"\n"),
+        ("main.c", "#include \"a.h\"\nint main(void) { return 0; }\n"),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let marks: Vec<(&str, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.construct.as_str()))
+        .collect();
+    let why = format!(
+        "{RUN_BY_ITSELF_OUTSIDE_V1} (constructor a: it runs once for each of the 2 files that include it)"
+    );
+    assert_eq!(marks, [("a.h", why.as_str())]);
 }
 
 /// Issue #317: starting a thread is listed where `main` reaches it and a
