@@ -3441,11 +3441,54 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:10: instanceof java.lang.Number: the JVM runtime cannot tell whether an object is one",
             "Main.java:11: instanceof Record: the JVM runtime cannot tell whether an object is one",
             "Main.java:12: instanceof Object[]: the JVM runtime cannot tell whether an object is one",
-            "Main.java:13: instanceof int[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:13: instanceof int[][]: the JVM runtime cannot tell whether an object is one",
             "Main.java:14: a cast to java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
             "Main.java:15: a cast to java.util.function.Consumer: the JVM runtime cannot tell whether an object is one",
             "Main.java:16: a case of String[]: the JVM runtime cannot tell whether an object is one",
             "Main.java:16: a case of java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
+    // A cast that Java does without a look at the object is none of these.
+    stops(
+        r#"    static class Ring<T> {
+        T[] items;
+        Ring(int n) { items = (T[]) new Object[n]; }
+        T[] copy() { return (T[]) items.clone(); }
+        T[] own() { return (T[]) this.items; }
+    }
+    static class Node<K> { K key; }
+    static <K> Node<K>[] nodes(int n) { return (Node<K>[]) new Node[n]; }
+    static void of(Object o, java.util.Map<String, Object> map, Object... all) {
+        Object[] a = (Object[]) o;
+        String[] b = (String[]) map.get("a");
+        String[] c = (String[]) all[0];
+        int[][] d = (int[][]) (o);
+        Object[] e = (Object[]) made();
+        String[] f = (String[]) new java.util.ArrayList<Object>().get(0);
+        Object[] g = (Object[]) (all == null ? o : made());
+    }
+    static Object made() { return null; }
+    static void kept(Object o, String[] names, java.util.List<String> list, int[]... grid) {
+        int[] a = (int[]) o;
+        String[] b = (String[]) null;
+        Object[] c = (Object[]) names;
+        String[] d = (String[]) (names).clone();
+        String[] e = (String[]) list.toArray(new String[0]);
+        String[] f = (String[]) java.util.Arrays.copyOf(names, 1);
+        int[][] g = (int[][]) grid.clone();
+        int[] h = (int[]) grid[0];
+        String[][] deep = { names };
+        String[] i = (String[]) deep[a[0]];
+    }"#,
+        &[
+            "Main.java:9: cast that Java does not check (Main.Node<K>[])",
+            "Main.java:11: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:12: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:13: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:14: a cast to int[][]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:15: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:16: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:17: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
         ],
     );
     // Rust ends the program where Java throws these.
