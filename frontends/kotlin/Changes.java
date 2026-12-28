@@ -431,8 +431,8 @@ final class Changes extends Walk {
             return;
         }
         String name = project.types.name(at);
-        allEqualled |= name != null && (name.equals(Types.OBJECT) && Types.parameter(of) == null || project.library.is(name, "implement")
-                || project.library.is(name, "extend"));
+        // A T can be any of them.
+        allEqualled |= name != null && (name.equals(Types.OBJECT) || project.library.is(name, "implement") || project.library.is(name, "extend"));
         Types.arguments(at).forEach(a -> equalled(a, depth + 1));
     }
 }
