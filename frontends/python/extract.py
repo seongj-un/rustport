@@ -4825,7 +4825,7 @@ class Extractor:
                     code.visit(ast.copy_location(ast.Call(func=k.value, args=[], keywords=[]), k.value), [])
         unit.timing, unit.later, unit.consts_mutated = made.timing, made.later, made.consts_mutated
 
-    def mark_in_order(self):
+    def mark_in_order(self, scopes):
         """Issue #294: a value of a module that depends on when it is
         computed is computed once, at its place among the statements, as
         TypeScript's are (issue #155): it reads or writes outside the
@@ -4875,7 +4875,7 @@ class Extractor:
         for key in firsts:
             if program.consts[key]["mutated"]:
                 found.extend(waiting.pop(("value", key), []))
-        found.extend(("value", key) for key in self.reach_states(firsts))
+        found.extend(("value", key) for key in self.reach_states(firsts, scopes))
         done = set()
         while found:
             cause = found.pop()
@@ -4893,42 +4893,60 @@ class Extractor:
                 typed.append(unit)
         self.loosen_globals(typed)
 
-    def reach_states(self, firsts):
+    def reach_states(self, firsts, scopes):
         """The first values that may use a value that changes, or make an
         `io.StringIO`, also where `callee` does not tell what runs: an
         inherited method, `cls()`, a property (review of PR #342). Made at
         every read, `DOG = Dog.make()` took one more number of `IDS` each
-        time. Every name in the code is followed, whatever it stands for, so
-        this errs toward more; a name computed while the program runs
-        (`getattr(self, "do_" + word)`) is not seen."""
+        time. A name of a module is followed to what it stands for, and
+        `x.take` to every `take` of the program, so this errs toward more. A
+        name that only a string holds (`getattr(self, "take")`) is not seen."""
         program = self.program
+        # A place is (file, name) for a name of a module and a name alone for
+        # what is read from an object, or from a module as if it were one.
+        buffer = ("std", "io", "StringIO")
         waiting = {}
-        found = ["StringIO"]
+        found = [buffer]
 
-        def wait(who, node):
-            for n in ast.walk(node):
-                if isinstance(n, (ast.Name, ast.Attribute)):
-                    waiting.setdefault(n.id if isinstance(n, ast.Name) else n.attr, []).append(who)
+        def wait(rel, places, node):
+            nodes = list(ast.walk(node))
+            own = {n.arg for n in nodes if isinstance(n, ast.arg)} | {n.id for n in nodes if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+            for n in nodes:
+                causes = []
+                if isinstance(n, ast.Name):
+                    kind, module, name = scopes[rel].dotted(n)
+                    causes = [buffer] if (kind, module, name) == buffer else [(module if kind == "project" else rel, name)]
+                elif isinstance(n, ast.Attribute):
+                    read = None if isinstance(n.value, ast.Name) and n.value.id in own else scopes[rel].dotted(n)
+                    if read is None:
+                        causes = [n.attr]
+                    elif read[0] == "project" or read == buffer:
+                        causes = [read if read == buffer else read[1:]]
+                elif isinstance(n, ast.ImportFrom):
+                    # Inside a function, where the names are its own.
+                    causes = [alias.name for alias in n.names]
+                    found.extend(place for place in places if n.module == "io" and "StringIO" in causes)
+                for cause in causes:
+                    waiting.setdefault(cause, []).extend(places)
 
-        for unit in program.units.values():
-            *owner, name = unit.qualname.split(".")
+        for (rel, qualname), unit in program.units.items():
+            head, *rest = qualname.split(".")
             # Python calls `__init__` and the like of a class that is named.
-            who = owner[-1] if owner and name.startswith("__") else name
+            places = [rest[0]] if rest and not rest[0].startswith("__") else [(rel, head), head]
             if unit.node is not None:
-                wait(who, unit.node)
+                wait(rel, places, unit.node)
             if any(program.consts.get(key, {}).get("mutated") for key in unit.timing.reads | unit.later.reads | unit.consts_mutated):
-                found.append(who)
-        for tree in program.trees.values():
+                found.extend(places)
+        for rel, tree in program.trees.items():
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
                     for part in [*node.bases, *(stmt.value for stmt in node.body if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value)]:
-                        wait(node.name, part)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.alias) and node.asname:
-                    waiting.setdefault(node.name.split(".")[-1], []).append(node.asname)
-        for key, unit in firsts.items():
-            wait(key, unit.node.value)
-            wait(key[1], unit.node.value)
+                        wait(rel, [(rel, node.name), node.name], part)
+            # `from .animal import Dog` in the `__init__.py` of a package.
+            for name, target in scopes[rel].project.items():
+                waiting.setdefault(target, []).extend([(rel, name), name])
+        for (rel, name), unit in firsts.items():
+            wait(rel, [(rel, name), name], unit.node.value)
         done = set()
         while found:
             cause = found.pop()
@@ -8115,7 +8133,7 @@ def main(argv):
         apply_observations(program, Observed(program, data), scopes, modules)
         if extractor.settle_in_place(type_aliases(modules)):
             extractor.fixpoints()
-    extractor.mark_in_order()
+    extractor.mark_in_order(scopes)
     extractor.keep_together(modules)
     extractor.mark_names_inside(modules, scopes)
     inputs = program.builtin_lines("input")

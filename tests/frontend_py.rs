@@ -7997,10 +7997,10 @@ own(Box())
 /// object for the whole program, so `DOG` must be made once. Made at every
 /// read, it had the number 1, then 2. Where no call names the function that
 /// takes the number, names are followed. The controls: a number is only
-/// taken in a method that nothing calls.
+/// taken in a method that nothing calls, or by another function of the name.
 #[test]
 fn an_object_whose_making_uses_a_state_is_made_once() {
-    let head = "import io\nimport itertools\nfrom dataclasses import dataclass, field\n\nIDS = itertools.count(1)\n\n\ndef new_id():\n    return next(IDS)\n\n\n";
+    let head = "import io\nimport itertools\nimport re\nfrom dataclasses import dataclass, field\n\nIDS = itertools.count(1)\n\n\ndef new_id():\n    return next(IDS)\n\n\n";
     let animal = "class Animal:\n    def __init__(self):\n        self.id = next(IDS)\n\n\n";
     let rows: &[(&str, String, &str, bool)] = &[
         (
@@ -8058,6 +8058,18 @@ fn an_object_whose_making_uses_a_state_is_made_once() {
             true,
         ),
         (
+            "super().take()",
+            "class Animal:\n    def take(self):\n        return next(IDS)\n\n\nclass Dog(Animal):\n    def take(self):\n        return super().take()\n\n\ndef made():\n    dog = Dog()\n    return [dog.take()]\n".into(),
+            "made()",
+            true,
+        ),
+        (
+            "control: another function of the name",
+            "def compile(text):\n    return next(IDS)\n\n\nclass Dog:\n    def compile(self):\n        return next(IDS)\n".into(),
+            "re.compile('a')",
+            false,
+        ),
+        (
             "control: super().__init__()",
             "class Animal:\n    def __init__(self):\n        self.size = 1\n\n    def number(self):\n        return next(IDS)\n\n\nclass Dog(Animal):\n    def __init__(self):\n        super().__init__()\n".into(),
             "Dog()",
@@ -8110,5 +8122,37 @@ fn an_alias_with_the_name_of_a_dataclass_is_read() {
         let fields = &class(&program, "main.py", "A").fields;
         let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["names"], "{alias}");
+    }
+}
+
+/// The same with the counter in another file, whatever way its class or
+/// function comes to `main.py`.
+#[test]
+fn a_state_of_another_file_is_followed_through_imports() {
+    let animal = "import itertools\n\nIDS = itertools.count(1)\n\n\ndef take():\n    return next(IDS)\n\n\nclass Animal:\n    def __init__(self):\n        self.id = take()\n";
+    for (package, main) in [
+        (
+            "from .animal import Animal as Beast\n",
+            "from zoo import Beast\n\n\nclass Dog(Beast):\n    def __init__(self):\n        super().__init__()\n\n\nDOG = Dog()\nprint(DOG)\n",
+        ),
+        (
+            "",
+            "import zoo.animal\n\n\nclass Dog(zoo.animal.Animal):\n    def __init__(self):\n        super().__init__()\n\n\nDOG = Dog()\nprint(DOG)\n",
+        ),
+        (
+            "",
+            "class Dog:\n    def __init__(self):\n        from zoo.animal import take as fresh\n        self.id = fresh()\n\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nDOG = Dog.make()\nprint(DOG)\n",
+        ),
+    ] {
+        let program = program_of(&[
+            ("main.py", main),
+            ("zoo/__init__.py", package),
+            ("zoo/animal.py", animal),
+        ]);
+        let found: Vec<(&str, bool)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, [("DOG", true)], "{main}");
     }
 }
