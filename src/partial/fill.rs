@@ -186,14 +186,7 @@ fn write_recording_info(dir: &Path, lang: &str, selected: &[String]) -> Result<(
         selected: selected.to_vec(),
     };
     let text = serde_json::to_string_pretty(&info).unwrap_or_default();
-    fs::create_dir_all(dir)
-        .and_then(|()| fs::write(dir.join(RECORDING_INFO), format!("{text}\n")))
-        .map_err(|e| {
-            Error::failed(format!(
-                "녹화 정보를 쓰지 못했습니다: {}: {e}",
-                show_path(&dir.join(RECORDING_INFO))
-            ))
-        })
+    verify::write_recording_file(dir, &text)
 }
 
 /// `--replay`: stops before anything is written when the recording is a
