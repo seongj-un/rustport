@@ -9926,19 +9926,17 @@ TABLE: dict[str, Callable[[str], int]] = {"a": size}
 first = TABLE["a"]("x")
 print(first)
 "#;
-    for (source, in_order) in [
-        (reads_what_changes, true),
-        (raises, true),
-        (always_the_same, false),
+    // The table of a function that changes a value is made at its place too:
+    // the rule for such values follows every name that is read (PR #342).
+    for (source, table, first) in [
+        (reads_what_changes, true, true),
+        (raises, false, true),
+        (always_the_same, false, false),
     ] {
         let program = program_of(&[("main.py", source)]);
         let consts = constants(&program);
         let found = |name: &str| consts.iter().find(|c| c.name == name).unwrap().in_order;
-        assert_eq!(
-            (found("TABLE"), found("first")),
-            (false, in_order),
-            "{source}"
-        );
+        assert_eq!((found("TABLE"), found("first")), (table, first), "{source}");
     }
 }
 
