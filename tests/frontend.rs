@@ -7,9 +7,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rustport::frontend::extract_ts;
-use rustport::ir::{Accessor, Item, NODE_OUTSIDE_V1, Type};
+use rustport::ir::{Accessor, Item, NODE_OUTSIDE_V1, Program, Type};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -43,6 +44,20 @@ fn function<'a>(
         Some(Item::Function(f)) => f,
         other => panic!("{file}: {name} is not a function: {other:?}"),
     }
+}
+
+/// The names of the fields of an interface or an object type, in order.
+fn fields_of<'a>(module: &'a rustport::ir::Module, name: &str) -> Vec<&'a str> {
+    let fields = (module.items.iter()).find_map(|item| match item {
+        Item::Interface(i) if i.name == name => Some(&i.fields),
+        Item::TypeAlias(t) if t.name == name => match &t.ty {
+            Type::Object { fields } => Some(fields),
+            _ => None,
+        },
+        _ => None,
+    });
+    let fields = fields.unwrap_or_else(|| panic!("{}: no type {name}", module.file));
+    fields.iter().map(|f| f.name.as_str()).collect()
 }
 
 /// Issue #189 (`tests/fixtures/ts/jsonreads`): the lines where a value of
@@ -472,6 +487,930 @@ declare const lines: string[];
     }
 }
 
+/// Issue #224: a struct shows its fields in the order they are written in it,
+/// a JavaScript object its keys in the order they were put in. The fields of
+/// `Todo` in one module per rule, and the note: `3 4` are the lines of two
+/// places that do not agree or of a literal and a value whose keys nothing
+/// shows (`2`: both in one, or no literal), `k 2` a key that tells the members
+/// of a union apart and the line that puts it in later.
+#[test]
+fn fields_stand_in_the_order_the_program_makes_the_object() {
+    const HEAD: &str = "
+interface Todo { id: number; title: string; done: boolean; due?: string; tags?: string[] }
+declare const title: string; declare const next: number;
+";
+    const DECLARED: &str = "id title done due tags";
+    const MADE: &str = "title id done due tags";
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "annotated",
+            MADE,
+            "",
+            "const t: Todo = { title, id: next, done: false }; console.log(JSON.stringify(t));",
+        ),
+        (
+            "declared_order",
+            DECLARED,
+            "",
+            "const t: Todo = { id: next, title, done: false }; console.log(JSON.stringify(t));",
+        ),
+        (
+            "no_literal",
+            DECLARED,
+            "",
+            "const t = JSON.parse(title) as Todo; console.log(JSON.stringify(t));",
+        ),
+        (
+            "returned",
+            MADE,
+            "",
+            "function make(): Todo { return { title, id: next, done: false }; } console.log(make());",
+        ),
+        (
+            "pushed",
+            MADE,
+            "",
+            "const all: Todo[] = []; all.push({ title, id: next, done: false }); console.log(all);",
+        ),
+        (
+            "mapped",
+            MADE,
+            "",
+            "const all: Todo[] = [title].map((t) => ({ title: t, id: next, done: false })); console.log(all);",
+        ),
+        (
+            "awaited",
+            MADE,
+            "",
+            "async function make() { return { title, id: next, done: false }; } async function f(): Promise<Todo> { return make(); } f().then(console.log);",
+        ),
+        (
+            "in_a_map",
+            MADE,
+            "",
+            "const m = new Map<string, Todo>(); m.set(title, { title, id: next, done: false }); console.log(m);",
+        ),
+        // Made without the name of the type.
+        (
+            "variable_first",
+            MADE,
+            "",
+            "const t = { title, id: next, done: false }; const all: Todo[] = []; all.push(t); console.log(all);",
+        ),
+        (
+            "function_first",
+            MADE,
+            "",
+            "function make() { return { title, id: next, done: false }; } const all: Todo[] = [make()]; console.log(all);",
+        ),
+        // The checker keeps the type of the first of two literals with the same
+        // keys: the other one counts too.
+        (
+            "returned_two",
+            DECLARED,
+            "4 5",
+            "function make(n: number) {\nif (n > 1) return { title, id: next, done: false };\nreturn { id: next, title, done: false }; }\nconst all: Todo[] = [make(next)]; console.log(all);",
+        ),
+        (
+            "listed_two",
+            DECLARED,
+            "4 5",
+            "const rows = [\n{ title, id: next, done: false },\n{ id: next, title, done: false }]; const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "pushed_two",
+            DECLARED,
+            "3 4",
+            "const rows = [{ title, id: next, done: false }];\nrows.push({ id: next, title, done: false }); const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "set_again",
+            DECLARED,
+            "3 4",
+            "let t = { title, id: next, done: false };\nif (next > 1) t = { id: next, title, done: false }; const all: Todo[] = [t]; console.log(all);",
+        ),
+        (
+            "map_of_two",
+            DECLARED,
+            "3 4",
+            "const m = new Map([['a', { title, id: next, done: false }],\n['b', { id: next, title, done: false }]]); const all: Todo[] = [...m.values()]; console.log(all);",
+        ),
+        (
+            "two_functions",
+            DECLARED,
+            "3 5",
+            "function one() { return { title, id: next, done: false }; }\nfunction two(n: number) { if (n > 1) return one();\nreturn { id: next, title, done: false }; } const all: Todo[] = [two(next)]; console.log(all);",
+        ),
+        (
+            "returned_same",
+            MADE,
+            "",
+            "function make(n: number) { if (n > 1) return { title, id: next, done: false }; return { title, id: next, done: false }; } const all: Todo[] = [make(next)]; console.log(all);",
+        ),
+        (
+            "set_to_any",
+            DECLARED,
+            "3 4",
+            "let t = { title, id: next, done: false }; declare const o: any;\nt = o; const all: Todo[] = [t]; console.log(all);",
+        ),
+        (
+            "set_to_itself",
+            MADE,
+            "",
+            "let t = { title, id: next, done: false }; const all: Todo[] = [t]; t = all[0]; console.log(all);",
+        ),
+        // No type is written for these variables, and what is put in stands
+        // where the checker sees `any`.
+        (
+            "empty_pushed",
+            DECLARED,
+            "3 4",
+            "const rows = []; rows.push({ title, id: next, done: false });\nrows.push({ id: next, title, done: false }); const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "empty_unshifted",
+            DECLARED,
+            "3 4",
+            "const rows = []; rows.push({ title, id: next, done: false });\nrows.unshift({ id: next, title, done: false }); const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "empty_set",
+            DECLARED,
+            "3 4",
+            "const rows = []; rows[0] = { title, id: next, done: false };\nrows[1] = { id: next, title, done: false }; const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "empty_same",
+            MADE,
+            "",
+            "const rows = []; rows.push({ title, id: next, done: false }); rows.push({ title, id: next, done: false }); const all: Todo[] = rows; console.log(all);",
+        ),
+        (
+            "let_without_type",
+            DECLARED,
+            "3 4",
+            "let t; if (next > 1) t = { title, id: next, done: false };\nelse t = { id: next, title, done: false }; const all: Todo[] = [t]; console.log(all);",
+        ),
+        // A value gets in as the result of a function, from an object of a
+        // class or out of a generic type, and has another type before.
+        (
+            "function_of_another",
+            DECLARED,
+            "5 3",
+            "interface Same { id: number; title: string; done: boolean } const make = (): Same => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "function_of_any",
+            DECLARED,
+            "5 4",
+            "const make = (): any => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "function_of_readonly",
+            DECLARED,
+            "5 3",
+            "const make = (): Readonly<Todo> => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "generic_function",
+            DECLARED,
+            "3 5",
+            "function make<A, B>(id: A, title: B) { return { id, title, done: false }; }\nconst show = (f: (id: number, title: string) => Todo) => console.log(f(next, title)); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "callback_parameter",
+            DECLARED,
+            "5 3",
+            "interface Same { id: number; title: string; done: boolean } const all: Same[] = [{ id: next, title, done: false }]; const show = (t: Todo) => console.log(t);\nall.forEach(show);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "class_of_another",
+            DECLARED,
+            "5 3",
+            "interface Same { id: number; title: string; done: boolean } interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class Made { get(): Same { return { id: next, title, done: false }; } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "class_instance",
+            DECLARED,
+            "5 4",
+            "interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class One { done = false; constructor(public id: number, public title: string) {} } class Made { get() { return new One(next, title); } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "class_passed",
+            DECLARED,
+            "5 4",
+            "class One { done = false; constructor(public id: number, public title: string) {} } const show = (C: new (id: number, title: string) => Todo) => console.log(new C(next, title));\nshow(One);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "set_of_another",
+            DECLARED,
+            "5 3",
+            "interface Same { id: number; title: string; done: boolean } const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<Same>([{ id: next, title, done: false }]);\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "set_of_any",
+            DECLARED,
+            "5 4",
+            "const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<any>(); all.add({ id: next, title, done: false });\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "set_of_literals",
+            DECLARED,
+            "3 5",
+            "const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set([{ id: next, title, done: false }]);\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "record_of_another",
+            DECLARED,
+            "5 3",
+            "interface Same { id: number; title: string; done: boolean } const show = (r: Record<string, Todo>) => console.log(Object.values(r)); const all: { [k: string]: Same } = { a: { id: next, title, done: false } };\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "only_another",
+            MADE,
+            "",
+            "interface Same { id: number; title: string; done: boolean } const one: Same = { title, id: next, done: false };\nconst t: Todo = one; console.log(t);",
+        ),
+        (
+            "function_made",
+            MADE,
+            "",
+            "const make = () => ({ title, id: next, done: false }); const f = (g: () => Todo) => console.log(g()); f(make); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "class_made",
+            MADE,
+            "",
+            "interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class Made { get() { return { title, id: next, done: false }; } } show(new Made()); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "set_made",
+            MADE,
+            "",
+            "const show = (s: ReadonlySet<Todo>) => console.log([...s]); show(new Set([{ title, id: next, done: false }])); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "map_as_pairs",
+            MADE,
+            "",
+            "const show = (m: Iterable<[string, Todo]>) => { for (const [, t] of m) console.log(t); }; show(new Map([[title, { title, id: next, done: false }]])); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "generic_class",
+            MADE,
+            "",
+            "class Store<V> { items: V[] = []; add(v: V): this { this.items.push(v); return this; } } console.log(new Store<Todo>().add({ title, id: next, done: false }).items); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        // Where these literals go is not followed: one in another order that
+        // could be a Todo is enough to leave the declared one.
+        (
+            "yielded",
+            DECLARED,
+            "3 5",
+            "function* one() { yield { id: next, title, done: false }; }\nfunction* each() {\nyield { title, id: next, done: false }; yield* one(); } const all: Todo[] = [...each()]; console.log(all);",
+        ),
+        (
+            "function_passed",
+            DECLARED,
+            "3 5",
+            "const make = () => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "method_passed",
+            DECLARED,
+            "3 5",
+            "class Made { get() { return { id: next, title, done: false }; } }\nconst show = (f: { get(): Todo }) => console.log(f.get()); show(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "function_same",
+            MADE,
+            "",
+            "const make = () => ({ title, id: next, done: false }); const show = (f: () => Todo) => console.log(f()); show(make); const t: Todo = { title, id: next, done: false }; console.log(t);",
+        ),
+        (
+            "could_not_be_one",
+            MADE,
+            "",
+            "const less = { id: next, title }; const other = { id: title, title, done: false }; const t: Todo = { title, id: next, done: false }; console.log(t, less, other);",
+        ),
+        (
+            "only_shown",
+            MADE,
+            "",
+            "const t: Todo = { title, id: next, done: false }; console.log(t, JSON.stringify([{ id: t.id, title: t.title, done: t.done }]));",
+        ),
+        (
+            "of_another_type",
+            MADE,
+            "",
+            "interface Other { id: number; title: string; done: boolean } const o: Other = { id: next, title, done: false }; const t: Todo = { title: o.title, id: o.id, done: o.done }; console.log(t);",
+        ),
+        // No key of these objects is seen.
+        (
+            "not_shown",
+            DECLARED,
+            "",
+            "const t: Todo = { title, id: next, done: false }; console.log(t.title, t.id);",
+        ),
+        (
+            "mixed_not_shown",
+            DECLARED,
+            "",
+            "const t: Todo = { title, id: next, done: false }; const u: Todo = { id: next, title, done: false }; console.log(t.id + u.id);",
+        ),
+        // Two orders.
+        (
+            "mixed",
+            DECLARED,
+            "3 4",
+            "const t: Todo = { title, id: next, done: false };\nconst u: Todo = { id: next, title, done: false }; console.log(t, u);",
+        ),
+        (
+            "against_two",
+            DECLARED,
+            "3 5",
+            "const t: Todo = { title, id: next, done: false };\nconst u: Todo = { title, id: next, done: false, tags: [] };\nconst v: Todo = { id: next, done: false, title }; console.log(t, u, v);",
+        ),
+        (
+            "agree_together",
+            "title id done tags due",
+            "",
+            "const t: Todo = { title, id: next, done: false }; const u: Todo = { title, id: next, done: false, tags: [], due: title }; console.log(t, u);",
+        ),
+        // A key put in later stands at the end.
+        (
+            "added_later",
+            DECLARED,
+            "3 4",
+            "const t: Todo = { title, id: next, done: false };\nt.due = title; console.log(t);",
+        ),
+        (
+            "added_in_place",
+            DECLARED,
+            "",
+            "const t: Todo = { id: next, title, done: false }; t.due = title; console.log(t);",
+        ),
+        (
+            "two_added",
+            DECLARED,
+            "3 5",
+            "const t: Todo = { id: next, title, done: false };\nt.tags = [];\nt.due = title; console.log(t);",
+        ),
+        (
+            "added_before_last",
+            DECLARED,
+            "4 5",
+            "const t: Todo = { id: next, title, done: false };\nconst u: Todo = { id: next, title, done: false, tags: [] };\nu.due = title; console.log(t, u);",
+        ),
+        (
+            "changed_later",
+            MADE,
+            "",
+            "const t: Todo = { title, id: next, done: false }; t.id = 3; console.log(t);",
+        ),
+        // What is spread in brings the order in which it was made.
+        (
+            "spread_same",
+            MADE,
+            "",
+            "const t: Todo = { title, id: next, done: false }; const u: Todo = { ...t, done: true }; console.log(u);",
+        ),
+        (
+            "spread_after",
+            "done id title due tags",
+            "",
+            "const t = JSON.parse(title) as Todo; const u: Todo = { done: true, ...t }; console.log(u);",
+        ),
+        (
+            "spread_other",
+            "title done id due tags",
+            "",
+            "interface Draft { done: boolean; title: string } const d: Draft = { title, done: false }; const t: Todo = { ...d, id: next }; console.log(t);",
+        ),
+        (
+            "spread_literal",
+            "done title id due tags",
+            "",
+            "const inner = { done: false }; const base = { ...inner, title }; const t: Todo = { ...base, id: next }; console.log(t);",
+        ),
+        (
+            "spread_added",
+            "id title done tags due",
+            "",
+            "const t: Todo = { id: next, title, done: false, tags: [] };\nconst u: Todo = { ...t, due: title }; console.log(u);",
+        ),
+        (
+            "spread_added_last",
+            MADE,
+            "",
+            "const t: Todo = { title, id: next, done: false, due: title }; const u: Todo = { ...t, tags: [] }; console.log(u);",
+        ),
+        (
+            "spread_maybe",
+            MADE,
+            "",
+            "declare const due: string | undefined; const t: Todo = { title, id: next, done: false, ...(due ? { due } : {}) }; console.log(t);",
+        ),
+    ];
+    // What is spread in may have been made in any order: the rest of a value,
+    // an `Omit`, a `Pick`.
+    const LETTERS: &str =
+        "type Key = 'c' | 'b'; interface Todo { a: number; b: number; c: number; d: number } ";
+    let letters: &[(&str, &str, &str, &str)] = &[
+        (
+            "omit",
+            "a b c d",
+            "",
+            "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); console.log(add({ b: 2, c: 3 }));",
+        ),
+        (
+            "omit_made",
+            "a c b d",
+            "",
+            "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); console.log(add({ c: 3, b: 2 }));",
+        ),
+        (
+            "omit_of_json",
+            "a b c d",
+            "1",
+            "declare const s: string; const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); console.log(add(JSON.parse(s)));",
+        ),
+        (
+            "omit_unknown",
+            "a b c d",
+            "1",
+            "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Omit<Todo, 'a' | 'd'>; console.log(add(some));",
+        ),
+        (
+            "omit_two_orders",
+            "a b c d",
+            "2 3",
+            "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 });\nconsole.log(add({ b: 2, c: 3 }));\nconsole.log(add({ c: 3, b: 2 }));",
+        ),
+        (
+            "omit_other_way",
+            "a b c d",
+            "2",
+            "\nconst add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ d: 4, ...o, a: 1 }); declare const some: Omit<Todo, 'a' | 'd'>; console.log(add(some));",
+        ),
+        (
+            "pick",
+            "a b c d",
+            "1",
+            "const add = (o: Pick<Todo, Key>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Pick<Todo, Key>; console.log(add(some));",
+        ),
+        (
+            "record",
+            "a b c d",
+            "1",
+            "const add = (o: Record<'b' | 'c', number>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Record<'b' | 'c', number>; console.log(add(some));",
+        ),
+        (
+            "required",
+            "a b c d",
+            "1",
+            "interface Part { c?: number; b?: number } const add = (o: Required<Part>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Required<Part>; console.log(add(some));",
+        ),
+        (
+            "intersection",
+            "a b c d",
+            "1",
+            "const add = (o: { c: number } & { b: number }): Todo => ({ a: 1, ...o, d: 4 }); declare const some: { c: number } & { b: number }; console.log(add(some));",
+        ),
+        (
+            "intersection_made",
+            "a c b d",
+            "",
+            "const add = (o: { b: number } & { c: number }): Todo => ({ a: 1, ...o, d: 4 }); console.log(add({ c: 3, b: 2 }));",
+        ),
+        (
+            "partial",
+            "d a c b",
+            "",
+            "const make = (o: Partial<Todo>): Todo => ({ d: 4, a: 1, c: 3, b: 2, ...o }); console.log(make({ b: 5, c: 6 }));",
+        ),
+        (
+            "partial_of_itself",
+            "d a c b",
+            "",
+            "const t: Todo = { d: 4, a: 1, c: 3, b: 2 }; const change = (o: Partial<Todo>): Todo => ({ ...t, ...o }); console.log(change({ b: 5, a: 6 }));",
+        ),
+        (
+            "partial_filled",
+            "a b c d",
+            "1 2",
+            "const p: Partial<Todo> = {};\np.c = 3; p.b = 2; const q = p as Required<Todo>; const t: Todo = { a: 1, d: 4, ...p, b: 0, c: 0 };\nconsole.log(t, q);",
+        ),
+        (
+            "readonly_of_itself",
+            "d a c b",
+            "",
+            "const t: Todo = { d: 4, a: 1, c: 3, b: 2 }; const copy = (o: Readonly<Todo>): Todo => ({ ...o, a: 9 }); console.log(copy(t));",
+        ),
+        (
+            "no_literal_of_it",
+            "a b c d",
+            "1",
+            "interface Draft { c: number; b: number } const add = (o: Draft): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Draft; console.log(add(some));",
+        ),
+        (
+            "rest_of_a_value",
+            "a b c d",
+            "1",
+            "const again = (t: Todo): Todo => { const { a, d, ...o } = t; return { a, ...o, d }; }; declare const some: Todo; console.log(again(some));",
+        ),
+        (
+            "one_key_left",
+            "a b d c",
+            "",
+            "const add = (o: Omit<Todo, 'a' | 'b' | 'd'>): Todo => ({ a: 1, b: 2, d: 4, ...o }); declare const some: Omit<Todo, 'a' | 'b' | 'd'>; console.log(add(some));",
+        ),
+        (
+            "either_of_two",
+            "a b c d",
+            "1",
+            "const add = (x: boolean): Todo => ({ a: 1, ...(x ? { b: 2, c: 3 } : { c: 3, b: 2 }), d: 4 }); console.log(add(true));",
+        ),
+        (
+            "computed_key",
+            "a b c d",
+            "1",
+            "const add = (k: Key): Todo => ({ a: 1, b: 2, c: 3, [k]: 4, d: 4 }); console.log(add('b'));",
+        ),
+        (
+            "spread_unknown",
+            "a b c d",
+            "1",
+            "declare const o: object; const t = { c: 1, ...o, a: 1, b: 2, d: 3 } as Todo; console.log(t);",
+        ),
+        (
+            "spread_unknown_last",
+            "d c b a",
+            "",
+            "declare const o: object; const t: Todo = { d: 1, c: 1, b: 2, a: 3, ...o }; console.log(t);",
+        ),
+        (
+            "spread_index",
+            "a b c d",
+            "1",
+            "declare const o: Record<string, number>; const t: Todo = { ...o, b: 1, a: 1, c: 2, d: 3 }; console.log(t);",
+        ),
+        (
+            "from_a_class",
+            "a b c d",
+            "1 2",
+            "class Made implements Todo { a = 1; b = 2; c = 3; d = 4; } const t: Todo = { d: 1, c: 1, b: 2, a: 3 };\nconst u: Todo = new Made(); console.log(t, u);",
+        ),
+        (
+            "from_json",
+            "d c b a",
+            "",
+            "const t: Todo = { d: 1, c: 1, b: 2, a: 3 }; const u: Todo = JSON.parse('{}'); console.log(t, u);",
+        ),
+        (
+            "assign_function",
+            "a b c d",
+            "1 2",
+            "const t: Todo = { d: 1, c: 1, b: 2, a: 3 };\nconsole.log(Object.assign(t, { a: 1 }));",
+        ),
+    ];
+    let own: &[(&str, &str, &str, &str)] = &[
+        (
+            "alias",
+            "b a",
+            "",
+            "type Todo = { a: number; b: number }; const t: Todo = { b: 1, a: 2 }; console.log(t);",
+        ),
+        (
+            "generic",
+            "b a",
+            "",
+            "interface Todo<T> { a: T; b: T } const t: Todo<number> = { b: 1, a: 2 }; console.log(t);",
+        ),
+        (
+            "inherited",
+            "b a",
+            "",
+            "interface Base { a: number } interface Todo extends Base { b: number } const t: Todo = { b: 1, a: 2 }; console.log(t);",
+        ),
+        (
+            "const_of_its_name",
+            "b a",
+            "",
+            "const Todo = (a: number): Todo => ({ b: 1, a }); interface Todo { a: number; b: number } console.log(Todo(2));",
+        ),
+        (
+            "inside_itself",
+            "b a",
+            "",
+            "interface Todo { a?: Todo; b: number } const t: Todo = { b: 1, a: { b: 2 } }; console.log(t);",
+        ),
+        // The Rust enum of a union writes that key first.
+        (
+            "tag_later",
+            "x k w",
+            "k 2",
+            "interface Todo { k: 'a'; x: number; w: number } interface Other { k: 'b'; y: number }\nconst t: Todo | Other = { x: 1, k: 'a', w: 2 }; console.log(t);",
+        ),
+        (
+            "tag_first",
+            "k w x",
+            "",
+            "interface Todo { k: 'a'; x: number; w: number } interface Other { k: 'b'; y: number } const t: Todo | Other = { k: 'a', w: 2, x: 1 }; console.log(t);",
+        ),
+        (
+            "tag_is_second_text",
+            "v x k",
+            "k 2",
+            "interface Todo { v: '1'; k: 'a'; x: number } interface Other { v: '1'; k: 'b'; y: number }\nconst t: Todo | Other = { v: '1', x: 1, k: 'a' }; console.log(t);",
+        ),
+        (
+            "no_union",
+            "x k",
+            "",
+            "interface Todo { k: 'a'; x: number } const t: Todo = { x: 1, k: 'a' }; console.log(t);",
+        ),
+        // Issue #224: values that get in through another type, and spreads of the
+        // type itself.
+        (
+            "spread_of_itself",
+            "note name id tag",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } interface Same { id: number; name: string; tag?: string; note?: string }\nconst s: Same = { name: 'a', id: 1 };\nconst more: Same = { note: 'n', ...s };\nconst t: Todo = { ...more, tag: 't' }; console.log(t);",
+        ),
+        (
+            "spread_added_two",
+            "id name tag note",
+            "3 4",
+            "interface Todo { id: number; name: string; tag?: string; note?: string }\nlet t: Todo = { name: 'a', id: 1 };\nt = { ...t, note: 'n' };\nt = { ...t, tag: 't' }; console.log(t);",
+        ),
+        (
+            "spread_added_both",
+            "name id note tag",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } let t: Todo = { name: 'a', id: 1 }; t = { ...t, note: 'n' }; t = { ...t, note: 'm', tag: 't' }; console.log(t);",
+        ),
+        (
+            "spread_before_two",
+            "id name tag note",
+            "2 4",
+            "interface Todo { id: number; name: string; tag?: string; note?: string }\nlet t: Todo = { name: 'a', id: 1 };\nt = { note: 'n', ...t };\nt = { tag: 't', ...t }; console.log(t);",
+        ),
+        (
+            "pick_of_another",
+            "name id tag note",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } interface Same { id: number; name: string; tag?: string; note?: string }\nconst s: Pick<Same, 'id' | 'name'> = { name: 'a', id: 1 }; const t: Todo = s; console.log(t);",
+        ),
+        (
+            "rest_of_another",
+            "id name tag note",
+            "3",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } interface Same { id: number; name: string; tag?: string; note?: string }\nconst s: Same = { tag: 't', name: 'a', id: 1 }; const { tag, ...rest } = s;\nconst t: Todo = rest; console.log(t);",
+        ),
+        (
+            "class_is_unknown",
+            "id name tag note",
+            "2",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } class Item { name = 'a'; id = 1; }\nconst t: Todo = new Item(); console.log(t);",
+        ),
+        (
+            "class_beside_a_literal",
+            "id name tag note",
+            "2 3",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } class Item { name = 'a'; id = 1; }\nconst u: Todo = { id: 1, name: 'b' };\nconst t: Todo = new Item(); console.log(t, u);",
+        ),
+        (
+            "class_with_methods",
+            "run stop id",
+            "",
+            "interface Todo { run(): number; stop(): void; id: number } class Item implements Todo { id = 1; run() { return 1; } stop() {} } const t: Todo = new Item(); console.log(t);",
+        ),
+        (
+            "assign_to_another",
+            "id name tag note",
+            "2 3",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } interface Same { id: number; name: string; tag?: string; note?: string }\nconst s: Todo = { id: 1, name: 'b' };\nconst t: Todo = Object.assign({ note: 'n' }, s); console.log(t);",
+        ),
+        (
+            "assign_to_new",
+            "name id tag note",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } const s: Todo = { name: 'a', id: 1 }; const t: Todo = Object.assign({}, s, { id: 2 }); console.log(t);",
+        ),
+        (
+            "assign_adds",
+            "id name tag note",
+            "1 2",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } const s: Todo = { name: 'a', id: 1 };\nconst t: Todo = Object.assign({}, s, { note: 'n' }, { tag: 't' }); console.log(t);",
+        ),
+        (
+            "later_one_of_two",
+            "id name tag note",
+            "2 3",
+            "interface Todo { id: number; name: string; tag?: string; note?: string }\nconst t: Todo = { name: 'a', id: 1 };\nfor (const k of ['name', 'note'] as const) t[k] = 'x'; console.log(t);",
+        ),
+        (
+            "later_one_that_is_there",
+            "name id tag note",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } const t: Todo = { name: 'a', id: 1 }; for (const k of ['id'] as const) t[k] += 1; console.log(t);",
+        ),
+        (
+            "literal_as_any",
+            "name id tag note",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } const t: Todo = { name: 'a', id: 1 } as any; console.log(t);",
+        ),
+        // What an index signature holds.
+        (
+            "any_into_a_record",
+            "id name",
+            "1 2",
+            "interface Todo { id: number; name: string } const empty: Todo = { name: '', id: 0 }; const NAMES = ['a', 'b'];\nconst all: Record<string, Todo> = NAMES.reduce((acc: any, s) => { const old = acc[s] ?? empty; acc[s] = { id: old.id + 1, name: s }; return acc; }, {});\nconsole.log(all);",
+        ),
+        (
+            "any_into_a_field",
+            "id name",
+            "1 2",
+            "interface Todo { id: number; name: string } interface Book { rows: { [key: string]: Todo } } const u: Todo = { name: 'a', id: 1 };\nconst raw: any = { rows: {} }; const book: Book = raw; console.log(book, u);",
+        ),
+        (
+            "record_of_literals",
+            "name id",
+            "",
+            "interface Todo { id: number; name: string } const all: Record<string, Todo> = {}; all.a = { name: 'a', id: 1 }; console.log(all);",
+        ),
+        // A literal written as `any` or `unknown`.
+        (
+            "any_with_a_type_again",
+            "id name",
+            "1 3",
+            "interface Todo { id: number; name: string } const u: Todo = { name: 'a', id: 1 }; console.log(u);\nfunction each(data: any): void { data.forEach((t: Todo) => console.log(t)); }\neach([{ id: 1, name: 'x' }]);",
+        ),
+        (
+            "unknown_that_is_checked",
+            "id name",
+            "1 3",
+            "interface Todo { id: number; name: string } const u: Todo = { name: 'a', id: 1 }; console.log(u);\nfunction isTodo(v: unknown): v is Todo { return typeof v === 'object'; }\nconst v: unknown = { id: 1, name: 'x' }; if (isTodo(v)) console.log(v);",
+        ),
+        (
+            "any_only_shown",
+            "name id",
+            "",
+            "interface Todo { id: number; name: string } const u: Todo = { name: 'a', id: 1 }; console.log(u); console.log({ id: 1, name: 'x' }, JSON.stringify([{ id: 2, name: 'y' }]));",
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let all = || {
+        let cases = cases.iter().map(|case| (HEAD.trim_start(), case));
+        let letters = letters.iter().map(|case| (LETTERS, case));
+        cases
+            .chain(letters)
+            .chain(own.iter().map(|case| ("", case)))
+    };
+    for (head, (name, _, _, body)) in all() {
+        let text = format!("{head}{body}\nexport {{}};\n");
+        fs::write(dir.path().join(format!("{name}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap();
+    let mut notes = Vec::new();
+    for (_, (name, order, note, _)) in all() {
+        let file = format!("{name}.ts");
+        let module = program.modules.iter().find(|m| m.file == file).unwrap();
+        assert_eq!(fields_of(module, "Todo").join(" "), *order, "{name}");
+        let words: Vec<&str> = note.split_whitespace().collect();
+        let why = match words[..] {
+            [] => continue,
+            [key, line] if key.parse::<u32>().is_err() => format!(
+                "유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다({key}, {file}:{line})"
+            ),
+            _ => {
+                let places: Vec<String> = words.iter().map(|n| format!("{file}:{n}")).collect();
+                let places = places.join(", ");
+                format!("객체의 키 순서가 하나로 정해지지 않아({places}) 선언 순서로 둡니다")
+            }
+        };
+        notes.push(format!(
+            "{file}:1: Todo: {why}. JSON과 console.log에 나오는 키 순서가 원본과 다를 수 있습니다"
+        ));
+    }
+    notes.sort();
+    let mut got: Vec<String> = order_notes(&program).cloned().collect();
+    got.sort();
+    assert_eq!(got, notes);
+}
+
+/// The notes on the order of keys: other rules note what these programs
+/// declare and never make.
+fn order_notes(program: &Program) -> impl Iterator<Item = &String> {
+    (program.notes.iter()).filter(|n| n.contains("나오는 키 순서가 원본과"))
+}
+
+/// Issue #224, one program each: a value nobody knows the literals of leaves
+/// the declared order with a note, and so does a chain of spreads that is too
+/// long to follow. A value that is spread in twice is looked at once.
+#[test]
+fn an_order_that_no_literal_shows_is_left_as_declared() {
+    let order = |body: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "interface Todo {{ a: number; b: number; c?: number }}
+{body}
+"
+        );
+        fs::write(dir.path().join("main.ts"), text).unwrap();
+        let program = extract_ts(dir.path()).unwrap();
+        let fields = fields_of(&program.modules[0], "Todo").join(" ");
+        (fields, order_notes(&program).count())
+    };
+    let is = |fields: &str, notes: usize| (fields.to_string(), notes);
+    let made = "const t: Todo = { b: 1, a: 2 }; console.log(t);";
+    assert_eq!(order(made), is("b a c", 0));
+    let from_any = format!("{made} declare const o: any; const u: Todo = o; console.log(u);");
+    assert_eq!(order(&from_any), is("a b c", 1));
+    let from_json = format!("{made} const u: Todo = JSON.parse('{{}}'); console.log(u);");
+    assert_eq!(order(&from_json), is("b a c", 0));
+    let parameter = "const make = <T extends object>(o: T): Todo => ({ ...o, b: 1, a: 1 });
+console.log(make({ a: 1 }));";
+    assert_eq!(order(parameter), is("a b c", 1));
+    // Two types spread into each other, which shows `c b a`: a note for each.
+    let each_other = "interface Same { a: number; b: number; c?: number }
+let s: Same = { b: 1, a: 1 }; let t: Todo = { ...s };
+s = { c: 1, ...t }; t = s; console.log(t);";
+    assert_eq!(order(each_other), is("a b c", 2));
+    // The checker finds no property by the name of such a key.
+    let symbol = "interface Rows extends Todo { [Symbol.iterator](): Iterator<number> }
+const rows: Rows = { b: 1, a: 2, *[Symbol.iterator]() { yield 1; } }; console.log(rows);";
+    assert_eq!(order(symbol), is("a b c", 1));
+
+    let chain = |values: usize, spread: &dyn Fn(usize) -> String| {
+        let next = |i: usize| {
+            format!(
+                "const v{i} = {{ {} }};
+",
+                spread(i - 1)
+            )
+        };
+        let rest: String = (1..values).map(next).collect();
+        let last = values - 1;
+        format!(
+            "const v0 = {{ b: 1, a: 2 }};
+{rest}const t: Todo = {{ ...v{last}, c: 1 }}; console.log(t);"
+        )
+    };
+    let once = |i: usize| format!("...v{i}");
+    assert_eq!(order(&chain(100, &once)), is("b a c", 0));
+    assert_eq!(order(&chain(101, &once)), is("a b c", 1));
+    let twice = |i: usize| format!("...v{i}, ...v{i}");
+    assert_eq!(order(&chain(60, &twice)), is("b a c", 0));
+}
+
+/// A table of literals: the checker reads all of it each time it is asked
+/// for the type, so it is asked once and not once for each row. Asked for
+/// each row, these tables take longer than the limit here.
+#[test]
+fn the_order_of_a_large_table_is_found_in_time() {
+    let rows = |start: &str, row: &dyn Fn(usize) -> String, count: usize, end: &str| {
+        let rows: Vec<String> = (0..count).map(row).collect();
+        format!("{start}{}{end}", rows.join(",\n"))
+    };
+    let literal = |i: usize| format!("{{ b: {i}, a: {i} }}");
+    let text = [
+        "interface Todo { a: number; b: number }\n".to_string(),
+        rows("const list: Todo[] = [", &literal, 1500, "];\n"),
+        rows(
+            "const map = new Map<string, Todo>([",
+            &|i| format!("['k{i}', {}]", literal(i)),
+            300,
+            "]);\n",
+        ),
+        "console.log(list, map);\nexport {};\n".to_string(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.ts"), text.concat()).unwrap();
+    let start = Instant::now();
+    let program = extract_ts(dir.path()).unwrap();
+    let took = start.elapsed();
+    assert_eq!(fields_of(&program.modules[0], "Todo").join(" "), "b a");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// The recorded `ledger` sample makes a `Posting` in another order than
+/// it declares, and no key of one is ever seen: its skeleton, which the
+/// recordings hang on, stays as it was.
+#[test]
+fn the_recorded_ledger_keeps_its_declared_order() {
+    let program =
+        extract_ts(&Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/ts/ledger/src")).unwrap();
+    let ledger = (program.modules.iter()).find(|m| m.file == "ledger.ts");
+    assert_eq!(
+        fields_of(ledger.unwrap(), "Posting").join(" "),
+        "date line seq account kind delta counterparty memo"
+    );
+    assert_eq!(program.notes, Vec::<String>::new());
+}
+
 #[test]
 fn types_match_their_snapshot() {
     let program = check_snapshot("types");
@@ -876,19 +1815,20 @@ fn unsupported_constructs_are_listed_not_dropped() {
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
     }
-    assert!(program.notes[0].starts_with("odd.ts:16: async function: 비동기 코드"));
+    // An `async` function is a plain one (issue #269).
+    assert_eq!((program.waits.len(), program.waits[0].line), (1, 16));
 }
 
 /// Issue #269: code that may go on after what follows it is listed where the
-/// entry point reaches it, by its form, and is a note elsewhere.
+/// entry point reaches it, by its form, and is a note elsewhere. A promise
+/// that is waited for where it is made is not: that code runs in order.
 #[test]
 fn asynchronous_code_is_listed_by_its_form() {
     let base = "async function f(n: number): Promise<number> { if (n < 0) throw new Error(\"below\"); return n; }
 function hands(n: number): Promise<number> { return f(n); }
 ";
     for (text, want) in [
-        // Awaited, handed on, or the last thing the program does: only the
-        // functions themselves.
+        // Awaited, handed on, or the last thing the program does.
         (
             "async function main() { console.log(await f(1), await (f(2)), await hands(3)); }\nmain();\n",
             vec![],
@@ -903,6 +1843,18 @@ function hands(n: number): Promise<number> { return f(n); }
         ),
         (
             "(async () => { await f(1); })().catch(console.error);\n",
+            vec![],
+        ),
+        (
+            "export {};\nconsole.log(await f(1));\nconsole.log(await hands(2));\n",
+            vec![],
+        ),
+        (
+            "async function twice<T>(work: () => Promise<T>) { await work(); return await work(); }\ntwice(async () => { await f(1); });\n",
+            vec![],
+        ),
+        (
+            "const run: Record<string, () => void | Promise<void>> = { a: async () => { await f(1); }, b() {} };\nawait run.a!();\nexport {};\n",
             vec![],
         ),
         // A `try` does not catch what is returned out of it.
@@ -968,16 +1920,50 @@ function hands(n: number): Promise<number> { return f(n); }
             vec![(3, "a callback that gives a promise")],
         ),
         (
-            "export {};\nconsole.log(await f(1));\n",
-            vec![(4, "await at the top level")],
-        ),
-        (
             "async function* g() { yield 1; }\nasync function h() { for await (const n of g()) console.log(n); }\nh();\n",
             vec![(3, "async generator"), (4, "for await")],
         ),
         (
             "import { createInterface } from \"node:readline\";\nasync function g() {\n  const lines = createInterface({ input: process.stdin });\n  for await (const line of lines) console.log(line);\n}\ng();\n",
             vec![(6, "for await over the lines of readline")],
+        ),
+        // What calls it does not know that it gives a promise.
+        (
+            "function now(work: () => void) { work(); }\nnow(async () => { await f(1); });\n",
+            vec![(4, "a callback that gives a promise")],
+        ),
+        (
+            "const run: Record<string, () => void> = { a: async () => { await f(1); } };\nrun.a!();\n",
+            vec![(3, "an async function where a plain one is expected")],
+        ),
+        (
+            "class Shape { draw(): void {} }\nclass Dot extends Shape { async draw(): Promise<void> { await f(1); } }\nconst s: Shape = new Dot();\ns.draw();\nnew Dot().draw();\n",
+            vec![
+                (4, "an async function where a plain one is expected"),
+                (5, "an async function where a plain one is expected"),
+            ],
+        ),
+        (
+            "async function g(x: any) { await x; }\ng(1);\n",
+            vec![(3, "await of a value whose type is not known")],
+        ),
+        // Node tells of `\"text\"` in other words than of a thrown one, but
+        // not where it is caught or thrown by an `await` at the top level.
+        (
+            "async function g() { throw \"text\"; }\ng();\n",
+            vec![(3, "a rejection that is not an Error")],
+        ),
+        (
+            "async function g() { throw \"text\"; }\ng().catch(console.error);\n",
+            vec![],
+        ),
+        (
+            "async function g() { throw \"text\"; }\nawait g();\nexport {};\n",
+            vec![],
+        ),
+        (
+            "async function g() { try { await f(1); } catch (e) { throw e; } }\ng();\n",
+            vec![],
         ),
         // Without `@types/node` nothing tells that these give a promise.
         (
@@ -990,7 +1976,7 @@ function hands(n: number): Promise<number> { return f(n); }
         ),
     ] {
         let program = read_main(&format!("{base}{text}"));
-        let mut others: Vec<(u32, &str)> = program
+        let found: Vec<(u32, &str)> = program
             .unsupported
             .iter()
             .filter_map(|u| {
@@ -998,76 +1984,606 @@ function hands(n: number): Promise<number> { return f(n); }
                 Some((u.line, form.strip_prefix(" (")?.strip_suffix(')')?))
             })
             .collect();
-        let all = others.len();
-        others.retain(|(_, form)| *form != "async function");
-        assert!(others.len() < all, "{text}: no async function listed");
-        assert_eq!(others, want, "{text}");
+        assert_eq!(found, want, "{text}");
     }
     // Nothing calls it.
     let program = read_main(&format!(
         "{base}export function g() {{ f(1); }}\nconsole.log(1);\n"
     ));
     assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
-    let lines: Vec<&str> = program
-        .notes
-        .iter()
-        .map(|n| n.split(": 비동기 코드(v1 범위 밖)").next().unwrap())
-        .collect();
-    assert_eq!(
-        lines,
-        [
-            "main.ts:1: async function",
-            "main.ts:3: a call that nothing waits for"
-        ]
+    assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
+    assert!(
+        program.notes[0]
+            .starts_with("main.ts:3: a call that nothing waits for: 비동기 코드(v1 범위 밖)"),
+        "{:?}",
+        program.notes
     );
     // A program without any.
     let program = read_main("const then = [1].map((n) => n + 1);\nconsole.log(then);\n");
     assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
+    assert!(program.waits.is_empty());
+}
+
+/// Issue #269: what waits for a promise has its value, so a function that
+/// gives one returns the value, and throws where it rejects. The functions of
+/// `fs/promises` that the runtime has are those of their `Sync` forms.
+#[test]
+fn a_function_that_gives_a_promise_returns_its_value() {
+    let program = read_main(
+        "import { readFile, writeFile as save } from \"node:fs/promises\";
+import { promises as fs } from \"node:fs\";
+type Row = { n: number };
+async function load(path: string): Promise<Row[]> {
+  return JSON.parse(await readFile(path, \"utf8\")) as Row[];
+}
+async function quiet(path: string) {
+  try { await load(path); return true; } catch { return false; }
+}
+function hands(path: string): Promise<Row[]> { return load(path); }
+class Log {
+  rows: Row[] = [];
+  async add(row: Row): Promise<void> { this.rows.push(row); }
+  write(path: string) { return save(path, String(this.rows.length), { mode: 0o600 }); }
+}
+async function main(run: () => void | Promise<void>): Promise<void> {
+  const log = new Log();
+  await log.add({ n: 1 });
+  await log.write(\"n.txt\");
+  await fs.mkdir(\"d\");
+  await run();
+}
+main(() => {});
+function plain(n: number): number { return n + 1; }
+",
+    );
+    assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
+    let facts = |f: &rustport::ir::Function| (shown(&f.returns), f.throws, f.is_async);
+    let of = |name: &str| facts(function_of(&program, name));
+    assert_eq!(of("load"), ("@Row[]".to_string(), true, true));
+    assert_eq!(of("quiet"), ("boolean".to_string(), false, true));
+    assert_eq!(of("hands"), ("@Row[]".to_string(), true, false));
+    assert_eq!(of("main"), ("void".to_string(), true, true));
+    let main = function_of(&program, "main");
+    assert_eq!(shown(&main.params[0].ty), "() => void");
+    let modes = |f: &rustport::ir::Function| {
+        let calls = f.file_modes.iter();
+        calls.map(|m| m.call.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(modes(main), ["mkdirSync"]);
+    let log = class_of(&program, "Log");
+    let method = |name: &str| {
+        log.methods
+            .iter()
+            .find(|m| m.function.name == name)
+            .unwrap()
+    };
+    assert!(method("add").mutates_this && !method("add").function.throws);
+    assert!(!method("write").mutates_this && method("write").function.throws);
+    assert_eq!(modes(&method("write").function), ["writeFileSync"]);
+    let lines: Vec<u32> = program.waits.iter().map(|at| at.line).collect();
+    assert_eq!(lines, [4, 5, 7, 8, 13, 16, 18, 19, 20, 21, 23]);
+
+    // The skeleton has plain functions, and the prompts say so.
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let slot = |id: &str| skeleton.slots.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(
+        slot("main_ts::load").signature.as_deref(),
+        Some("pub fn load(path: &str) -> Result<Vec<Row>, Exception>")
+    );
+    assert_eq!(
+        slot("main_ts::quiet").signature.as_deref(),
+        Some("pub fn quiet(path: &str) -> bool")
+    );
+    for (id, waits) in [
+        ("main_ts::load", true),
+        ("main_ts::main", true),
+        ("main_ts::module_init", true),
+        ("main_ts::hands", false),
+        ("main_ts::plain", false),
+    ] {
+        let hints = &slot(id).hints;
+        let told = hints
+            .iter()
+            .any(|h| h.starts_with("Everything here runs in order"));
+        assert_eq!(told, waits, "{id}: {hints:?}");
+    }
+    // The module as a value may be called under any name.
+    let text = "import * as fs from \"node:fs\";\nconst later = fs.promises;\nconsole.log(typeof later);\n";
+    assert_eq!(
+        listed(&read_main(text)),
+        [(
+            2,
+            "file operation outside the v1 range (fs.promises as a value)"
+        )]
+    );
+    // Once, however many statements wait.
+    let text = "export {};\nasync function f() {}\nawait f();\nawait f();\nawait f();\n";
+    let skeleton = rustport::skeleton::generate(&read_main(text), "app");
+    let mut slots = skeleton.slots.iter();
+    let init = slots.find(|s| s.id == "main_ts::module_init").unwrap();
+    assert_eq!(init.hints.len(), 1, "{:?}", init.hints);
+}
+
+/// Issue #269: a promise, or what gives one, goes only where the type of the
+/// place tells of it. Elsewhere nothing says at the call that Node goes on
+/// before it is over. Each program is a file of its own.
+#[test]
+fn a_promise_goes_only_where_the_type_tells_of_it() {
+    let base = "async function f(): Promise<number> { await null; return 1; }
+const add = async () => { await null; };
+";
+    let cases: &[(&str, &[u32])] = &[
+        (
+            "const commands: Record<string, () => void> = { add };\ncommands.add!();\n",
+            &[3],
+        ),
+        (
+            "const commands: Record<string, () => void> = { add: () => add() };\ncommands.add!();\n",
+            &[3],
+        ),
+        ("const h: () => void = f;\nh();\n", &[3]),
+        ("let h: () => void = () => {};\nh = f;\nh();\n", &[4]),
+        (
+            "const a: { cb: () => void } = { cb() {} };\na.cb = f;\na.cb();\n",
+            &[4],
+        ),
+        (
+            "const hs = [f, () => {}];\nfor (const h of hs) h();\nconsole.log(0);\n",
+            &[3],
+        ),
+        (
+            "function each(o: { onDone: () => void }) { o.onDone(); }\neach({ onDone: f });\n",
+            &[4],
+        ),
+        (
+            "function pick(): () => void { return f; }\npick()();\n",
+            &[3],
+        ),
+        (
+            "const r: { run(): void } = { async run() { await null; console.log(\"r\"); } };\nr.run();\n",
+            &[3],
+        ),
+        (
+            "interface Runner { run(): void }\nclass A { async run() { await null; console.log(\"a\"); } }\nfunction go(r: Runner) { r.run(); }\ngo(new A());\n",
+            &[6],
+        ),
+        ("const h: () => unknown = f;\nh();\n", &[3]),
+        ("const h: Function = f;\nh();\n", &[3]),
+        ("function g(): unknown { return f(); }\ng();\n", &[3]),
+        ("const g = () => void f();\ng();\n", &[3]),
+        ("[1, 2].forEach((n) => void f(n));\n", &[3]),
+        (
+            "function timed<T>(label: string, work: () => T): T { const r = work(); console.log(label); return r; }\nasync function main() { await timed(\"x\", f); }\nmain();\n",
+            &[4],
+        ),
+        (
+            "const h = process.argv.length > 5 ? () => {} : f;\nh();\n",
+            &[3],
+        ),
+        (
+            "function pick(b: boolean) { if (b) return f; return () => {}; }\npick(true)();\n",
+            &[3],
+        ),
+        (
+            "function g({ cb = f }: { cb?: () => void }) { cb(); }\ng({});\n",
+            &[3],
+        ),
+        (
+            "class Store { async save() { await null; console.log(\"s\"); } }\nfunction g(s: any) { s.save(); }\ng(new Store());\n",
+            &[5],
+        ),
+        ("const h = f as unknown as () => void;\nh();\n", &[3]),
+        (
+            "const m = new Map<string, () => void>([[\"a\", f]]);\nm.get(\"a\")!();\n",
+            &[3],
+        ),
+        (
+            "const hs: { run: () => void }[] = [];\nhs.push({ run: f });\nhs[0]!.run();\n",
+            &[4],
+        ),
+        (
+            "function all(...hs: (() => void)[]) { for (const h of hs) h(); }\nconst fs = [f];\nall(...fs);\n",
+            &[5],
+        ),
+        (
+            "const table = { add };\nconst commands: Record<string, () => void> = table;\ncommands.add!();\n",
+            &[4],
+        ),
+        (
+            "const o = { cb: () => {} };\nObject.assign(o, { cb: f });\no.cb();\n",
+            &[4],
+        ),
+        (
+            "function twice(cb: () => void) { cb(); }\nconst t: (cb: () => Promise<number>) => void = twice;\nt(f);\n",
+            &[4, 5],
+        ),
+        (
+            "function g(): void;\nfunction g(): Promise<void>;\nfunction g(): Promise<void> { return add(); }\ng();\n",
+            &[5],
+        ),
+        (
+            "class Shape { draw(): void {} paint() { this.draw(); } }\nclass Dot extends Shape { async draw() { await null; console.log(\"d\"); } }\nnew Dot().paint();\n",
+            &[4],
+        ),
+        (
+            "abstract class Base<T> { abstract run(): T; go() { this.run(); } }\nclass D extends Base<Promise<void>> { async run() { await null; console.log(\"d\"); } }\nnew D().go();\n",
+            &[4, 5],
+        ),
+        (
+            "class Q<T> { work: (() => T) | undefined; go() { this.work?.(); } }\nconst q = new Q<Promise<number>>();\nq.work = f;\nq.go();\n",
+            &[4],
+        ),
+        (
+            "interface Cmd<T> { run(): T }\nclass C implements Cmd<Promise<void>> { async run() { await null; console.log(\"c\"); } }\nfunction exec<T>(c: Cmd<T>) { c.run(); }\nexec(new C());\n",
+            &[4, 6],
+        ),
+        (
+            "function wrap<F extends (...a: any[]) => any>(fn: F) { fn(); }\nwrap(f);\n",
+            &[4],
+        ),
+        (
+            "function id<T>(x: T): T { return x; }\nconst h: () => void = id(f);\nh();\n",
+            &[4],
+        ),
+        ("let h: () => void = () => {};\n[h] = [f];\nh();\n", &[4]),
+        (
+            "let h: () => void = () => {};\nfor (h of [f]) h();\nconsole.log(0);\n",
+            &[4],
+        ),
+        (
+            "class S { get data(): Promise<number> { return f(); } }\nconst s = new S();\ns.data; console.log(\"after\");\n",
+            &[5],
+        ),
+        (
+            "class S { get data(): Promise<number> { return f(); } }\nconst { data } = new S();\nconsole.log(0);\n",
+            &[4],
+        ),
+        (
+            "function* g(): Generator<() => void> { yield f; }\nfor (const h of g()) h();\nconsole.log(0);\n",
+            &[3],
+        ),
+        (
+            "class Job { async run() { await null; console.log(\"j\"); } }\nfunction go(C: new () => { run(): void }) { new C().run(); }\ngo(Job);\n",
+            &[5],
+        ),
+        (
+            "import { writeFile } from \"node:fs/promises\";\nwriteFile(\"a.txt\", \"x\"); console.log(\"after\");\n",
+            &[4],
+        ),
+        (
+            "async function g() { try { throw new Error(\"x\"); } catch { return f(); } finally { console.log(\"fin\"); } }\ng();\n",
+            &[3],
+        ),
+        ("async function g() { await (f() && f(2)); }\ng();\n", &[3]),
+        (
+            "class T { then(done: (n: number) => void) { console.log(\"then\"); done(1); } }\nasync function g() { console.log(await new T()); }\ng();\n",
+            &[4],
+        ),
+        (
+            "async function t(s: TemplateStringsArray) { await null; console.log(\"t\"); }\nt`x`;\n",
+            &[4],
+        ),
+        (
+            "process.on(\"unhandledRejection\", () => { process.exit(4); });\nasync function main() { await f(); throw new Error(\"x\"); }\nmain();\n",
+            &[3],
+        ),
+        (
+            "async function g(): Promise<any> { return f; }\nasync function main() { (await g())(); }\nmain();\n",
+            &[3],
+        ),
+        (
+            "class A { cb: () => void = () => {}; constructor() { this.cb = f; } go() { this.cb(); } }\nnew A().go();\n",
+            &[3],
+        ),
+        (
+            "interface Hooks { done?(): void }\nfunction go(h: Hooks = {}) { h.done?.(); }\ngo({ async done() { await null; console.log(\"d\"); } });\n",
+            &[5],
+        ),
+        ("import(\"./main.ts\");\n", &[3]),
+        (
+            "async function g() { console.log(await (f(0) || f(2))); }\ng();\n",
+            &[3],
+        ),
+        (
+            "async function g() { console.log(await (f(0) ?? f(2))); }\ng();\n",
+            &[3],
+        ),
+        ("f(0) || f(2);\nconsole.log(0);\n", &[3]),
+        (
+            "let p: Promise<number> | undefined;\nasync function g() { return await (p ??= f()); }\ng();\n",
+            &[4],
+        ),
+        (
+            "async function g() { await using h = { async [Symbol.asyncDispose]() { console.log(\"d\"); } }; console.log(\"b\"); }\ng();\n",
+            &[3],
+        ),
+        (
+            "type R<T> = T extends string ? void : Promise<void>;\nfunction run<T>(x: T): R<T> { return add() as R<T>; }\nrun(\"a\");\nconsole.log(1);\n",
+            &[4],
+        ),
+        (
+            "class It { *[Symbol.iterator](): Generator<() => void> { yield add; } }\nfor (const h of new It()) h();\nconsole.log(1);\n",
+            &[3],
+        ),
+        ("async function g() { await (f(), f(2)); }\ng();\n", &[3]),
+        ("try { f(9); } catch { console.log(\"c\"); }\n", &[3]),
+        (
+            "abstract class S { abstract go(): void; run() { this.go(); console.log(\"after\"); } }\nclass T extends S { async go() { await null; console.log(\"go\"); } }\nnew T().run();\n",
+            &[4],
+        ),
+        (
+            "type H = { a: () => Promise<void> };\ntype V = { [K in keyof H]: () => void };\nconst h: H = { a: add };\nconst v: V = h;\nv.a();\nconsole.log(1);\n",
+            &[6],
+        ),
+        (
+            "import { setTimeout as sleep } from \"node:timers/promises\";\nsleep(10);\nconsole.log(0);\n",
+            &[3],
+        ),
+        (
+            "const commands: Record<string, (a: string[]) => Promise<void> | void> = { add, list() { console.log(\"l\"); } };\nasync function main() { const c = commands[process.argv[2] ?? \"add\"]; if (!c) { console.log(Object.keys(commands).join()); return; } await c([]); }\nmain();\n",
+            &[],
+        ),
+        (
+            "interface Repo { all(): Promise<number[]>; name: string }\nclass Mem implements Repo { name = \"m\"; async all() { return [1]; } }\nasync function show(r: Repo) { console.log(r.name, await r.all()); }\nshow(new Mem());\n",
+            &[],
+        ),
+        (
+            "async function retry<T>(n: number, work: () => Promise<T>): Promise<T> { try { return await work(); } catch (e) { if (n < 1) throw e; return retry(n - 1, work); } }\nasync function main() { console.log(await retry(2, () => f(1))); }\nmain();\n",
+            &[],
+        ),
+        (
+            "class Store { async load() { return 1; } }\nconst stores = [new Store(), new Store()];\nconst byName = new Map([[\"a\", new Store()]]);\nasync function main() { for (const s of stores) await s.load(); await byName.get(\"a\")?.load(); }\nmain();\n",
+            &[],
+        ),
+        (
+            "function pick(name: string): (() => Promise<unknown>) | undefined { return name === \"a\" ? f : undefined; }\nasync function main() { await pick(\"a\")?.(); }\nmain();\n",
+            &[],
+        ),
+        (
+            "async function main() { const o: any = JSON.parse(\"{}\"); console.log(JSON.stringify(o), String(await f())); }\nmain();\n",
+            &[],
+        ),
+        (
+            "function group<T>(xs: T[], key: (x: T) => string): Record<string, T[]> { const out: Record<string, T[]> = {}; for (const x of xs) (out[key(x)] ??= []).push(x); return out; }\nasync function main() { console.log(group([1, 2], (n) => String(n % 2)), await f()); }\nmain();\n",
+            &[],
+        ),
+        (
+            "class S { get data(): Promise<number> { return f(); } }\nasync function main() { console.log(await new S().data); }\nmain();\n",
+            &[],
+        ),
+        (
+            "async function main(done?: () => void | Promise<void>) { await done?.(); console.log(\"m\"); }\nmain(add);\n",
+            &[],
+        ),
+        (
+            "class A { async run(): Promise<void> { console.log(\"a\"); } }\nclass B extends A { override async run(): Promise<void> { await super.run(); console.log(\"b\"); } }\nasync function main() { const a: A = new B(); await a.run(); }\nmain();\n",
+            &[],
+        ),
+        (
+            "class Store { n = 1; async load() {} }\nconst s = new Store();\nconsole.log(s, JSON.stringify(s));\n",
+            &[],
+        ),
+        (
+            "class Bad extends Error { constructor(m: string) { super(m); this.name = \"Bad\"; } }\nasync function main() { try { throw new Bad(\"x\"); } catch (e) { if (e instanceof Bad) console.log(e.message); } await f(); }\nmain().catch((e: unknown) => { console.error(e); process.exit(1); });\n",
+            &[],
+        ),
+        (
+            "interface Repo { all(): Promise<string[]>; add(s: string): Promise<void> }\nclass Mem implements Repo { private xs: string[] = []; async all() { return this.xs; } async add(s: string) { this.xs.push(s); } }\nclass Service { constructor(private readonly repo: Repo) {} async run(s: string) { await this.repo.add(s); return (await this.repo.all()).length; } }\nasync function main(): Promise<void> { const s = new Service(new Mem()); console.log(await s.run(\"a\")); }\nmain().catch((err) => { console.error(err); process.exitCode = 1; });\n",
+            &[],
+        ),
+        (
+            "interface Command { name: string; help?: string; run(args: string[]): Promise<void> }\nconst commands: Command[] = [{ name: \"add\", run: async (a) => { console.log(a.length); } }, { name: \"ls\", async run() { await f(); } }];\nasync function main(argv: string[]) { const c = commands.find((c) => c.name === argv[0]) ?? commands[0]!; await c.run(argv.slice(1)); }\nawait main(process.argv.slice(2));\nexport {};\n",
+            &[],
+        ),
+        (
+            "const handlers = new Map<string, (a: string[]) => Promise<void>>([[\"add\", async (a) => { console.log(a); }]]);\nasync function main() { const h = handlers.get(\"add\"); if (h) await h([]); console.log([...handlers.keys()]); }\nmain();\n",
+            &[],
+        ),
+        (
+            "class Store { async load() { return [1]; } }\ntype Ctx = { store: Store; log: (s: string) => void };\nasync function show(ctx: Ctx) { ctx.log(String((await ctx.store.load()).length)); }\nasync function main() { const ctx: Ctx = { store: new Store(), log: (s) => console.log(s) }; await show(ctx); }\nmain();\n",
+            &[],
+        ),
+        (
+            "type Result<T> = { ok: true; value: T } | { ok: false; error: string };\nasync function attempt<T>(work: () => Promise<T>): Promise<Result<T>> { try { return { ok: true, value: await work() }; } catch (e) { return { ok: false, error: String(e) }; } }\nasync function main() { const r = await attempt(() => f(2)); if (r.ok) console.log(r.value); }\nmain();\n",
+            &[],
+        ),
+        (
+            "async function main() { const out: number[] = []; for (const n of [1, 2]) out.push(await f(n)); console.log(out.map((n) => n * 2).filter((n) => n > 1)); }\nmain();\n",
+            &[],
+        ),
+        (
+            "import process from \"node:process\";\nprocess.on(\"unhandledRejection\", () => { process.exit(4); });\nasync function main() { await f(); throw new Error(\"x\"); }\nmain();\n",
+            &[4],
+        ),
+        (
+            "class Bus { on(name: string, h: () => void): void { if (name !== \"\") h(); } }\nnew Bus().on(\"uncaughtException\", () => console.log(1));\n",
+            &[],
+        ),
+        (
+            "interface Tag { names: string[] }\ninterface Opt { tags: Tag[] }\ninterface Q { opts: Opt[] }\ninterface Sec { qs: Q[] }\ninterface Quiz { secs: Sec[] }\ninterface School { quizzes: Quiz[] }\nfunction clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)) as T; }\nfunction show(x: unknown): void { console.log(x); }\nasync function main() { const all: School = { quizzes: [] }; show(clone(all)); }\nmain();\n",
+            &[],
+        ),
+        (
+            "interface Tag { run: () => Promise<void> }\ninterface Opt { tags: Tag[] }\ninterface Q { opts: Opt[] }\ninterface Sec { qs: Q[] }\ninterface Quiz { secs: Sec[] }\ninterface School { quizzes: Quiz[] }\nfunction clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)) as T; }\nfunction show(x: unknown): void { console.log(x); }\nasync function main() { const all: School = { quizzes: [] }; show(clone(all)); }\nmain();\n",
+            &[11],
+        ),
+        (
+            "function show(x: unknown): void { console.log(x); }\nconst all: Map<string, Map<string, Map<string, Map<string, Map<string, number>>>>> = new Map();\nshow(all);\n",
+            &[],
+        ),
+        (
+            "interface Box<T> { v: T; pair: Box<[T, T]> | null }\nfunction show(x: unknown): void { console.log(x); }\nconst boxes: Box<number>[] = [];\nshow(boxes);\n",
+            &[6],
+        ),
+        (
+            "function go(n: number) { const h = n > 3 ? f : (n > 2 ? add : () => {}); h(); }\ngo(1);\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void) { const h = g ?? (g || f); h(); }\ngo();\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void) { if ((g || f) && 1 > 0) console.log(1); }\ngo();\n",
+            &[],
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (text, _)) in cases.iter().enumerate() {
+        let text = format!("{base}{text}export {{}};\n");
+        fs::write(dir.path().join(format!("case{i}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, (text, want)) in cases.iter().enumerate() {
+        let file = format!("case{i}.ts");
+        let mut lines: Vec<u32> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.file == file && u.construct.starts_with(rustport::ir::ASYNC_OUTSIDE_V1))
+            .map(|u| u.line)
+            .collect();
+        lines.dedup();
+        assert_eq!(lines, *want, "{text}");
+    }
+}
+
+/// Review of PR #311: a list of any length is read. The checker works out the
+/// type of a literal anew each time it is asked, so it is asked once and not
+/// for each element: that takes longer than a frontend may.
+#[test]
+fn a_long_list_beside_asynchronous_code_is_read() {
+    let words: Vec<String> = (0..20_000).map(|n| format!("\"w{n}\"")).collect();
+    let program = read_main(&format!(
+        "const words = new Set([{}]);\nasync function main() {{ console.log(words.size); }}\nmain();\n",
+        words.join(", ")
+    ));
+    assert_eq!(listed(&program), []);
+}
+
+/// Issue #269: an object that is waited for where an interface is expected is
+/// one of that interface's, as it is without `await` (issue #157).
+#[test]
+fn an_object_that_is_waited_for_is_one_of_its_interface() {
+    let base = "interface Shape { area(): number }
+class Square implements Shape {
+  side = 2;
+  static async open(): Promise<Square> { return new Square(); }
+  area(): number { return this.side * this.side; }
+}
+async function make(): Promise<Shape> { return new Square(); }
+function show(shape: Shape): void { console.log(shape.area()); }
+";
+    for text in [
+        "async function main() { const shape: Shape = await Square.open(); show(shape); }\nawait main();\n",
+        "async function main() { const shape: Shape = await make(); show(shape); }\nawait main();\n",
+        "async function main() { show(await Square.open()); }\nawait main();\n",
+        "async function main() { const all: Shape[] = []; all.push(await Square.open()); show(all[0]!); }\nawait main();\n",
+        "class Kept { shape: Shape | null = null; async load() { this.shape = await Square.open(); } }\nasync function main() { const kept = new Kept(); await kept.load(); if (kept.shape) show(kept.shape); }\nawait main();\n",
+        "async function pass(): Promise<Shape> { return Square.open(); }\nasync function main() { show(await pass()); }\nawait main();\n",
+        "async function pass(): Promise<Shape> { return await Square.open(); }\nasync function main() { show(await pass()); }\nawait main();\n",
+    ] {
+        let text = format!("{base}{text}");
+        let plain = text.replace("async ", "").replace("await ", "");
+        let plain = plain
+            .replace("Promise<Square>", "Square")
+            .replace("Promise<Shape>", "Shape");
+        for text in [&text, &plain] {
+            let program = read_main(text);
+            assert_eq!(listed(&program), [], "{text}");
+            let shapes = interface(&program, "Shape").objects.as_ref().expect(text);
+            assert_eq!(shapes.refused, None, "{text}");
+            let classes: Vec<&str> = shapes.classes.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(classes, ["Square"], "{text}");
+        }
+    }
 }
 
 /// Issue #269: a method may run where the code does not name it, so its
 /// asynchronous code is a stop and no note.
 #[test]
-fn an_asynchronous_method_is_listed_whoever_calls_it() {
-    let form = "asynchronous code outside the v1 range (async function)";
-    for (text, line) in [
+fn asynchronous_code_in_a_method_is_listed_whoever_calls_it() {
+    let base = "async function f(): Promise<void> { await null; }\n";
+    for (text, want) in [
         (
-            "type Command = { run: () => void };\nclass Add {\n  async run() { await null; }\n}\nfunction go(c: Command) { c.run(); console.log(\"after\"); }\ngo(new Add());\n",
+            "class Jobs { *[Symbol.iterator]() { f(); yield 1; } }\nfor (const n of new Jobs()) console.log(n);\n",
+            2,
+        ),
+        (
+            "class Job { run() { f(); console.log(1); } }\nfunction go(job: any) { job.run(); }\ngo(new Job());\n",
+            2,
+        ),
+        (
+            "class Job { run() { later(); } }\nfunction later() { f(); console.log(1); }\nfunction go(job: { run(): void }) { job.run(); }\ngo(new Job());\n",
             3,
-        ),
-        (
-            "class Shape { draw(): void {} paint() { this.draw(); } }\nclass Dot extends Shape { async draw() { await null; } }\nnew Dot().paint();\n",
-            2,
-        ),
-        (
-            "class Job { async run() { await null; } }\nfunction go(job: any) { job.run(); }\ngo(new Job());\n",
-            1,
-        ),
-        (
-            "async function save() { await null; }\nclass Box { get saved(): Promise<void> { return save(); } }\nnew Box().saved;\n",
-            1,
-        ),
-        (
-            "class Jobs {\n  *[Symbol.iterator](): Generator<() => void> { yield async () => { await null; }; }\n}\nfor (const job of new Jobs()) job();\n",
-            2,
         ),
         // Not a method: the walk of issue #263 finds it.
         (
-            "class Jobs { static run = async () => { await null; }; }\nfunction go(jobs: any) { jobs.run(); }\ngo(Jobs);\n",
-            1,
+            "class Jobs { static run = () => { f(); }; }\nfunction go(jobs: any) { jobs.run(); }\ngo(Jobs);\n",
+            2,
         ),
     ] {
-        let program = read_main(text);
-        assert_eq!(listed(&program), [(line, form)], "{text}");
-        assert!(program.notes.is_empty(), "{:?}", program.notes);
+        let program = read_main(&format!("{base}{text}"));
+        let form = "asynchronous code outside the v1 range (a call that nothing waits for)";
+        assert_eq!(listed(&program), [(want, form)], "{text}");
     }
-    let text = "class Job { run() { return 1; } }\nfunction go(job: Job) { return job.run(); }\nconsole.log(go(new Job()));\n";
-    let program = read_main(text);
-    assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
 }
 
-/// Issue #269: only the entry file does its last call last. What a file
-/// waits for nothing before is over goes on while its importer runs.
+/// Issue #269: what waits for a value has that value, so everything known of
+/// the program without its `async` and `await` is known of it too: what
+/// throws, what changes, and what a function gives as a copy (issue #156).
+#[test]
+fn waiting_for_a_value_keeps_what_is_known_of_it() {
+    fn facts(program: &rustport::ir::Program) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for text in ["is_async", "waits", "span", "source", "excerpt", "column"] {
+                        map.remove(text);
+                    }
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(program).unwrap();
+        strip(&mut value);
+        value
+    }
+    let mut copies = Vec::new();
+    for text in [
+        "type Task = { id: number; done: boolean };\nconst tasks: Task[] = [{ id: 1, done: false }];\nasync function find(id: number) { return tasks.find((t) => t.id === id)!; }\nasync function hands(id: number) { return find(id); }\nasync function main() {\n  const task = await find(1);\n  task.done = true;\n  (await hands(1)).done = true;\n  for (const t of await open()) t.done = true;\n  const other = (await find(2)) ?? tasks[0]!;\n  other.done = true;\n}\nasync function open() { return tasks.filter((t) => !t.done); }\nawait main();\n",
+        "type Task = { id: number; done: boolean };\nconst tasks: Task[] = [{ id: 1, done: false }];\nasync function mark(all: Task[]) { for (const t of all) t.done = true; }\nasync function all() { return tasks; }\nasync function main() {\n  await mark(tasks);\n  (await all()).push({ id: 2, done: true });\n  mark2(await all());\n}\nfunction mark2(all: Task[]) { all.pop(); }\nawait main();\n",
+        "class Sum {\n  n = 0;\n  async add(x: number) { this.n += x; return this; }\n}\nconst sum = new Sum();\nasync function main() {\n  await (await sum.add(1)).add(2);\n  const same = await sum.add(3);\n  console.log(same.n);\n}\nawait main();\n",
+        "const rows = [{ n: 1 }];\nasync function pick() { return rows[0]!; }\nconst best = await pick();\nrows[0]!.n = 2;\nconsole.log(best.n, rows);\n",
+        "class Config {\n  static one: Config | null = null;\n  mode = \"a\";\n  static async get() { if (Config.one === null) Config.one = new Config(); return Config.one; }\n  set(mode: string) { this.mode = mode; }\n}\nasync function main() { (await Config.get()).set(\"b\"); }\nawait main();\n",
+        "async function check(n: number) { if (n < 0) throw new Error(\"below\"); return n; }\nasync function hands(n: number) { return await check(n); }\nasync function quiet() { try { return await check(-1); } catch { return 0; } }\nasync function main() { console.log(await hands(1), await quiet()); }\nawait main();\n",
+        "let n = 0;\nasync function next() { n += 1; return n; }\nconst first = await next();\nconst last = await next();\nconsole.log(first, last);\n",
+    ] {
+        let waiting = read_main(text);
+        let plain = read_main(&text.replace("async ", "").replace("await ", ""));
+        assert!(!waiting.waits.is_empty() && plain.waits.is_empty());
+        assert_eq!(facts(&waiting), facts(&plain), "{text}");
+        copies.push(waiting.copy_changes.len());
+    }
+    assert_eq!(copies, [4, 2, 0, 0, 1, 0, 0]);
+    // `catch` gives what the call gives.
+    let text = "const rows = [{ n: 1 }];
+async function pick() { return rows[0]!; }
+async function main() {
+  const row = await pick().catch(() => ({ n: 0 }));
+  row.n = 2;
+}
+await main();
+export {};
+";
+    let program = read_main(text);
+    let lines: Vec<u32> = program.copy_changes.iter().map(|c| c.line).collect();
+    assert_eq!(lines, [5], "{:?}", program.copy_changes);
+}
+
+/// Issue #269: only the entry file does its last call last. What another
+/// file waits for at its top level may go on while a third one runs.
 #[test]
 fn only_the_entry_file_may_end_with_an_unawaited_call() {
     let dir = tempfile::tempdir().unwrap();
@@ -1078,6 +2594,11 @@ fn only_the_entry_file_may_end_with_an_unawaited_call() {
     .unwrap();
     for (import, lines) in [
         ("import { load } from \"./lib.ts\";", vec![("lib.ts", 3)]),
+        (
+            "import { type Row } from \"./lib.ts\";",
+            vec![("lib.ts", 3)],
+        ),
+        ("export * from \"./lib.ts\";", vec![("lib.ts", 3)]),
         ("import type { Row } from \"./lib.ts\";", vec![]),
     ] {
         let main = format!("{import}\nconsole.log(1);\n");
@@ -1091,6 +2612,21 @@ fn only_the_entry_file_may_end_with_an_unawaited_call() {
             .collect();
         assert_eq!(listed, lines, "{import}");
     }
+    fs::write(
+        dir.path().join("lib.ts"),
+        "async function load(): Promise<number> { return 1; }\nexport const n = await load();\n",
+    )
+    .unwrap();
+    let main = "import { n } from \"./lib.ts\";\nconsole.log(n);\n";
+    fs::write(dir.path().join("main.ts"), main).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        listed(&program),
+        [(
+            2,
+            "asynchronous code outside the v1 range (await at the top level of an imported file)"
+        )]
+    );
 }
 
 /// Issue #156: a getter and a setter are methods, reading or assigning the
@@ -4538,6 +6074,15 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "const all: Sink[] = [new Memory(\"m\")];\nconst more: Sink[] = [...all, ...new Set<Sink>([new Strict()])];\nmore.forEach(lend);\nconst same = <T>(x: T): T => x;\nconsole.log(more.map(same).map((s: Sink) => s.size()).reduce((a, b) => Math.max(a, b), 0));",
             None,
         ),
+        // `T | undefined` takes any object, and gives the same one on.
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst some = [all[0], undefined].filter(Boolean) as Sink[];\nsome.forEach(lend);",
+            None,
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nfunction present<T>(x: T | null | undefined): x is T { return x != null; }\nall.map((s) => (s.size() > 0 ? s : undefined)).filter(present).forEach(lend);",
+            None,
+        ),
         // Classes and interfaces no trait is written for.
         (
             "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",
@@ -4915,6 +6460,90 @@ use(strict, []);
         let refused = format!("an object used again after it is handed over, main.ts:{line}");
         assert_eq!(objects.refused, kept.then_some(refused), "{body}");
     }
+}
+
+/// Second security review of PR #273: a type that is not followed to its end
+/// may hold an object. JavaScript computes every constant once, so to do the
+/// same is safe where it holds none.
+#[test]
+fn constants_of_a_type_too_long_to_follow_are_computed_once() {
+    // `z` is looked at last, after nine others of the same `Field`.
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let all = |each: &dyn Fn(&str) -> String| names.map(each).concat();
+    for (ty, value, in_order) in [("Sink", "new Memory(\"z\")", true), ("number", "0", false)] {
+        let program = read_main(&format!(
+            "{SINKS}interface Model {{ {}z: {ty} }}
+interface Field<K extends keyof Model> {{ value: Model[K] }}
+const form: {{ z: Field<\"z\">; {}}} = {{ z: {{ value: {value} }}, {}}};
+function last() {{ return form.z.value; }}
+console.log(last() === last());
+",
+            all(&|n| format!("{n}: number; ")),
+            all(&|n| format!("{n}: Field<\"{n}\">; ")),
+            all(&|n| format!("{n}: {{ value: 1 }}, ")),
+        ));
+        let found = constants(&program).into_iter().find(|c| c.0 == "form");
+        assert_eq!(found.expect(ty).3, in_order, "{ty}");
+    }
+}
+
+/// Second security review of PR #273: the same two types inside a generic
+/// type with many arguments are compared once. Compared for every argument
+/// at every depth, these took all the memory there is.
+#[test]
+fn types_with_many_arguments_in_each_other_are_compared_once() {
+    let params: Vec<String> = (0..10).map(|i| format!("T{i}")).collect();
+    let mut code = format!("{SINKS}interface P<{}> {{ v: T0 }}\n", params.join(", "));
+    for name in ["Memory", "Sink"] {
+        let mut held = name.to_string();
+        for i in 0..8 {
+            code += &format!("type {name}{i} = P<{}>;\n", vec![held; 10].join(", "));
+            held = format!("{name}{i}");
+        }
+    }
+    code += "function use(p: Sink7): void {}\nuse({} as Memory7);\n";
+    let program = read_main(&code);
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    let line = code.lines().count();
+    let other = format!("a value of another type, main.ts:{line}");
+    assert_eq!(objects.refused, Some(other));
+}
+
+/// Issue #302: `call([1, 2])` calls a function of the program, and has no
+/// other function before it as `isArray.call(..)` does. `call` ended the
+/// frontend with a TypeError.
+#[test]
+fn functions_named_like_those_of_every_function_are_plain_functions() {
+    for name in ["call", "apply", "bind"] {
+        for (of, callee) in [
+            (
+                format!("function {name}(rows: number[]) {{ console.log(rows); }}"),
+                name.to_string(),
+            ),
+            (
+                format!("const own = {{ {name}: (rows: number[]) => console.log(rows) }};"),
+                format!("own.{name}"),
+            ),
+        ] {
+            let program = read_main(&format!(
+                "{SINKS}{of}\nconst sink: Sink = new Memory(\"a\");\nsink.write(\"b\");\n{callee}([1, 2]);\n"
+            ));
+            let objects = interface(&program, "Sink").objects.clone();
+            assert_eq!(objects.expect(&callee).refused, None, "{callee}");
+        }
+    }
+    // What is given to the function before `call` is still looked at.
+    let program = read_main(&format!(
+        "{SINKS}const sink: Sink = new Memory(\"a\");\nconsole.log.call(console, [sink]);\n"
+    ));
+    let refused = interface(&program, "Sink").objects.clone().unwrap().refused;
+    let line = SINKS.lines().count() + 2;
+    assert_eq!(
+        refused,
+        Some(format!(
+            "used other than through its members, main.ts:{line}"
+        ))
+    );
 }
 
 /// Issue #157: an interface with functions stays an object with functions

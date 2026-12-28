@@ -90,6 +90,95 @@ fn a_rate_limit_stops_everything_without_a_retry() {
     }));
 }
 
+/// Issue #185: a replay without a recording was reported as a rate limit
+/// when the hash of the request or the path held `429`. Only what `claude`
+/// said can be a rate limit.
+#[test]
+fn a_missing_recording_whose_key_holds_429_is_no_rate_limit() {
+    let key = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let missing = || LlmError::ReplayMissing {
+        key: key.into(),
+        path: format!("replay/429/{key}.json").into(),
+        detail: format!("  요청을 남겼습니다: replay/429/{key}.missed.json"),
+    };
+    // The key holds `4298` and the folder is named `429`.
+    assert!(missing().to_string().contains("429"));
+    assert!(!is_rate_limit(&missing()));
+    let backend = Scripted::new(vec![Err(missing()), Ok("never".into())]);
+    let mut llm = Llm::new(&backend, "sonnet", None, 40);
+    let stop = llm.ask("fill", None, "p".into()).unwrap_err();
+    assert!(matches!(stop, Stop::Backend(_)), "{stop:?}");
+    assert!(
+        stop.to_string()
+            .starts_with("모델 호출이 실패해 멈췄습니다: 녹화된 응답이 없습니다"),
+        "{stop}"
+    );
+    // It stops as a rate limit does: nothing more is asked.
+    assert!(matches!(
+        llm.ask("fill", None, "p".into()),
+        Err(Stop::Backend(_))
+    ));
+    assert_eq!(backend.seen.borrow().len(), 1);
+
+    // The other sentences of this program are none either, whatever they
+    // hold: a path, a time limit, a column of the JSON parser.
+    for own in [
+        LlmError::ReplayInvalid {
+            path: "replay/429.json".into(),
+            reason: "429".into(),
+        },
+        LlmError::Spawn("실행하지 못했습니다: /opt/429/claude: No such file".into()),
+        LlmError::Spawn("rate limit".into()),
+        LlmError::Timeout(std::time::Duration::from_secs(429)),
+        LlmError::BadOutput("expected value at line 1 column 429".into()),
+        LlmError::NotSubscription("429".into()),
+    ] {
+        assert!(!is_rate_limit(&own), "{own}");
+    }
+    // What `claude` said is one by its words, or by the number on its own.
+    let reported = |message: &str| LlmError::Reported {
+        subtype: "error".into(),
+        message: message.into(),
+    };
+    let exited = |stderr: &str| LlmError::Exit {
+        status: "1".into(),
+        stderr: stderr.into(),
+    };
+    for limit in [
+        reported("API Error: 429 rate_limit_error"),
+        reported("HTTP 429"),
+        reported("(429)"),
+        reported("429"),
+        reported("failed with 429."),
+        reported("429, try again later"),
+        reported("Rate limit reached"),
+        exited("status=429"),
+        exited("Too Many Requests"),
+        exited("Claude AI usage limit reached"),
+    ] {
+        assert!(is_rate_limit(&limit), "{limit}");
+    }
+    // The digits inside a longer number or a name are no status, and
+    // neither is the exit status of `claude`.
+    for other in [
+        reported("request req_01h4299x failed"),
+        reported("took 14290 ms"),
+        reported("error429"),
+        reported("429x"),
+        reported("used 1,429 tokens"),
+        reported("took 0.429 s"),
+        reported("version 429.1"),
+        reported("limit of requests"),
+        exited(""),
+        LlmError::Exit {
+            status: "429".into(),
+            stderr: "killed".into(),
+        },
+    ] {
+        assert!(!is_rate_limit(&other), "{other}");
+    }
+}
+
 #[test]
 fn answers_are_recorded_for_replay() {
     let dir = tempfile::tempdir().unwrap();

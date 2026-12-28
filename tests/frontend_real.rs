@@ -1332,7 +1332,7 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         ("import crypto = require(\"crypto\");\nconsole.log(crypto.randomBytes(4));".to_string(), &["crypto.randomBytes"]),
         ("const { hostname, EOL } = require(\"node:os\");\nconsole.log(hostname(), EOL);".to_string(), &["os.hostname"]),
         ("import { execSync } from \"child_process\";\nconsole.log(execSync(\"ls\").toString());".to_string(), &["child_process.execSync"]),
-        ("import { writeFile } from \"node:fs/promises\";\nimport fs from \"fs\";\nawait writeFile(\"a\", \"b\");\nawait fs.promises.rm(\"a\");".to_string(), &["fs/promises.writeFile", "fs/promises"]),
+        ("import { writeFile } from \"node:fs/promises\";\nimport fs from \"fs\";\nawait writeFile(\"a\", \"b\");\nawait fs.promises.rm(\"a\");".to_string(), &[]),
         ("setTimeout(() => {}, 1);\nglobalThis.setInterval(() => {}, 1);\nconsole.log(performance.now());".to_string(), &["setTimeout", "setInterval", "performance"]),
         ("console.log(process.pid, process.platform, process.argv.length);\nconst { env } = process;\nconsole.log(env.HOME);".to_string(), &["process.pid"]),
         ("const input = process.stdin;\ninput.on(\"data\", () => {});".to_string(), &["process.stdin"]),
@@ -1361,6 +1361,8 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         ("queueMicrotask(() => {});\nprocess.nextTick(() => {});\nprocess.kill(1);\nprocess.abort();".to_string(), &["queueMicrotask", "process.nextTick", "process.kill", "process.abort"]),
         ("import fs, { readdir } from \"fs\";\nfs.readFile(\"a\", \"utf8\", (_: unknown, text: string) => { console.log(text); });\nreaddir(\".\", () => {});\nfs.createReadStream(\"a\").on(\"data\", () => {});\nconsole.log(fs.readFileSync(\"a\", \"utf8\"));".to_string(), &["fs.readFile", "fs.readdir", "fs.createReadStream"]),
         ("import fs from \"fs\";\nimport { createInterface } from \"readline\";\nconst file = fs.createReadStream(\"a\");\ncreateInterface({ input: file, crlfDelay: Infinity }).close();\ncreateInterface({ input: fs.createReadStream(\"b\") }).close();\nconst both = fs.createReadStream(\"c\");\ncreateInterface({ input: both }).close();\nboth.on(\"end\", () => {});".to_string(), &["fs.createReadStream"]),
+        ("const F = Function;\nconst make: Function = new F(\"return 1\");\nconsole.log(typeof make);".to_string(), &["Function"]),
+        ("const f: Function = () => 1;\nconsole.log(f instanceof Function);".to_string(), &[]),
         ("const d = JSON.parse(\"{}\");\nconsole.log(d, d.stack, [d.error]);".to_string(), &[]),
     ];
     let dir = tempfile::tempdir().unwrap();

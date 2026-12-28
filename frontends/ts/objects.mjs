@@ -79,6 +79,8 @@ export function classObjects({
 
   /** The interfaces a value of `type` holds objects of, at any depth. */
   const mentioned = new Map();
+  /** The types `mentions` did not follow to their end. */
+  const cutShort = new Set();
   function mentions(type) {
     if (type === undefined || interfaces.size === 0) return new Set();
     if (mentioned.has(type)) return mentioned.get(type);
@@ -98,7 +100,8 @@ export function classObjects({
       }
       if (t.isUnionOrIntersection()) open.push(...t.types);
       if (!(t.flags & ts.TypeFlags.Object)) continue;
-      // What it is written out with, so that `MOST_TIMES` leaves out nothing.
+      // What it is written out with, so that `MOST_TIMES` leaves out little:
+      // `Model[K]` with `"z"` for `K` still names what it holds elsewhere.
       const reference = t.objectFlags & ts.ObjectFlags.Reference;
       const args = [...(t.aliasTypeArguments ?? []), ...(reference ? checker.getTypeArguments(t) : [])];
       open.push(...args);
@@ -110,7 +113,10 @@ export function classObjects({
       times.set(decl, (times.get(decl) ?? 0) + 1);
       // One without a name (`{ value: T }` of a function) does not say what
       // it is written out with.
-      if (times.get(decl) > (args.length > 0 ? MOST_TIMES : 25 * MOST_TIMES)) continue;
+      if (times.get(decl) > (args.length > 0 ? MOST_TIMES : 25 * MOST_TIMES)) {
+        cutShort.add(type);
+        continue;
+      }
       for (const property of checker.getPropertiesOfType(t)) {
         if (!(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Prototype))) open.push(checker.getTypeOfSymbolAtLocation(property, decl));
       }
@@ -125,9 +131,15 @@ export function classObjects({
   }
 
   /** The interfaces that a value of type `from` holds as another type where
-   * `to` is expected, with those types: `Circle[]` as `Shape[]`. */
-  function lost(from, to, depth = 0) {
+   * `to` is expected, with those types: `Circle[]` as `Shape[]`. `seen`:
+   * how deep the types were compared already, so that `P<A, A, A>` in
+   * `P<.., .., ..>` is not compared again for each argument. */
+  function lost(from, to, depth = 0, seen = new Map()) {
     if (from === to || depth > 8 || parts(from).every((t) => t.flags & NO_OBJECT)) return [];
+    if (!seen.has(from)) seen.set(from, new Map());
+    // Less deep than before: `depth` ends the comparison further down.
+    if (seen.get(from).get(to) <= depth) return [];
+    seen.get(from).set(to, depth);
     const reference = (t) => t.flags & ts.TypeFlags.Object && t.objectFlags & ts.ObjectFlags.Reference;
     const [a, b] = [parts(from), parts(to)];
     if (a.length === 1 && b.length === 1 && reference(a[0]) && reference(b[0]) && a[0].target === b[0].target) {
@@ -135,7 +147,7 @@ export function classObjects({
       return checker.getTypeArguments(b[0]).flatMap((wanted, i) => {
         const own = parts(wanted).map(interfaceOf).find(Boolean);
         const same = own === undefined || parts(given[i]).every((t) => interfaceOf(t) === own);
-        return same ? lost(given[i], wanted, depth + 1) : [{ to: own, given: parts(given[i]) }];
+        return same ? lost(given[i], wanted, depth + 1, seen) : [{ to: own, given: parts(given[i]) }];
       });
     }
     const held = mentions(from);
@@ -250,7 +262,9 @@ export function classObjects({
     if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
       const callee = bare(parent.expression);
       const nameOf = (f) => (ts.isPropertyAccessExpression(f) ? f.name.text : ts.isIdentifier(f) ? f.text : undefined);
-      const name = nameOf(callee) === "call" ? nameOf(callee.expression) : nameOf(callee);
+      // `hasOwnProperty.call(..)`, and not a function that is named `call`.
+      const through = ts.isPropertyAccessExpression(callee) && callee.name.text === "call";
+      const name = nameOf(through ? callee.expression : callee);
       if (READS_NO_FIELD.has(name)) return false;
       // The class says itself what is shown.
       if (name === "stringify" && checker.getPropertyOfType(checker.getTypeAtLocation(e), "toJSON")) return false;
@@ -294,7 +308,8 @@ export function classObjects({
         uses.get(symbol).push(e);
       }
     }
-    if (givesOn(e)) return;
+    // Of `await open()` the value that is waited for goes on (issue #269).
+    if (givesOn(e) || ts.isAwaitExpression(placeOf(e).parent)) return;
     let wanted = checker.getContextualType(e);
     // The names of `const { lines } = sink` ask for no type.
     const at = placeOf(e).parent;
@@ -308,7 +323,11 @@ export function classObjects({
       if ((ts.isArrowFunction(e) || ts.isFunctionExpression(e)) && wanted) lookCalled(e, checker.getTypeAtLocation(e), wanted);
       return;
     }
-    const type = checker.getTypeAtLocation(e);
+    let type = checker.getTypeAtLocation(e);
+    // `return open()` in an `async` function gives what `open` promises.
+    if (target && type.symbol?.name === "Promise" && !isProjectFile(type.symbol.declarations?.[0]?.getSourceFile())) {
+      type = checker.getTypeArguments(type)[0] ?? type;
+    }
     const narrowed = narrowedFrom(e, type);
     if (narrowed) refuse(narrowed, e, OTHER_USE);
     if (target) {
@@ -344,7 +363,8 @@ export function classObjects({
   /** A value of type `given` goes where `wanted` is expected and has no
    * expression of its own there: `e` stands for more than it. */
   function flow(e, given, wanted) {
-    if (given === undefined || wanted === undefined || wanted.flags & ts.TypeFlags.TypeParameter) return;
+    // `T`, or `T | undefined` as in `filter(Boolean)`: whatever is given.
+    if (given === undefined || wanted === undefined || parts(wanted).some((t) => t.flags & ts.TypeFlags.TypeParameter)) return;
     if (isAny(wanted)) {
       for (const own of mentions(given)) refuse(own, e, OTHER_USE);
       return;
@@ -812,7 +832,7 @@ export function classObjects({
     isObject: (type) => parts(type).length > 0 && parts(type).every(isTrait),
     /** Whether a value of `type` holds an object of a class by an
      * interface: a second reading of it must give the same object. */
-    holds: (type) => anyObjects && [...mentions(type)].some((own) => own.classes.size > 0 && !own.refused),
+    holds: (type) => anyObjects && ([...mentions(type)].some((own) => own.classes.size > 0 && !own.refused) || cutShort.has(type)),
     /** The methods of classes a signature of an interface stands for. */
     *implementations() {
       for (const own of interfaces.values()) {
