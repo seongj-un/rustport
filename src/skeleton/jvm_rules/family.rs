@@ -9,10 +9,10 @@
 
 use std::fmt::Write as _;
 
-use crate::ir::{ClassField, Function, Type};
+use crate::ir::{ClassField, Function, JvmKind, Type};
 use crate::skeleton::names;
 
-use super::decls::{Form, Id, Leaf, substitute};
+use super::decls::{Form, Id, Leaf, has, substitute};
 use super::items::{indented, matching};
 use super::types::{Sig, angle};
 use super::{Gen, Put};
@@ -482,9 +482,9 @@ impl<'p> Gen<'p> {
 
     /// The code that an object of exactly the class `id` has for `group`,
     /// called on `self` in the function `seen`.
-    fn own_code(&self, id: Id, group: usize, seen: &Seen) -> Result<String, String> {
+    pub(super) fn own_code(&self, id: Id, group: usize, seen: &Seen) -> Result<String, String> {
         let Some(code) = self.decls.implementation(id, group) else {
-            return Ok("unreachable!(\"no object is of this class alone\")".into());
+            return self.jdk_code(id, group, seen);
         };
         let to = self.seen(id, code)?;
         let of = match code.0 == id {
@@ -495,6 +495,49 @@ impl<'p> Gen<'p> {
             }
         };
         self.hand_on(id, &of, &self.code_name(code), seen, &to)
+    }
+
+    /// What `id` has for a method that an interface declares and no class of
+    /// the program has code for: `java.lang.Object` and `java.lang.Enum` may
+    /// have it (`interface Named { String name(); }` of an enum).
+    fn jdk_code(&self, id: Id, group: usize, seen: &Seen) -> Result<String, String> {
+        let decl = &self.decls[id];
+        let signature = self.decls.signature(group).unwrap_or_default();
+        let is_enum = decl.form == Form::Enum;
+        let is_exception = decl.form == Form::Exception;
+        let int = Type::JvmInt { bits: 32 };
+        let (call, gives) = match signature {
+            "getMessage()" if is_exception => (
+                "self.throwable.get_message()",
+                Type::JvmNullable {
+                    target: Box::new(Type::String),
+                },
+            ),
+            "toString()" if is_exception => {
+                ("jvm::Object::to_jstring(&self.throwable)", Type::String)
+            }
+            "hashCode()" if is_exception => ("jvm::Object::hash_code(&self.throwable)", int),
+            "name()" if is_enum => ("jvm::JString::from(jvm::Enum::name(self))", Type::String),
+            "ordinal()" if is_enum => ("jvm::Enum::ordinal(self)", int),
+            "toString()" => ("jvm::Object::to_jstring(self)", Type::String),
+            "hashCode()" => ("jvm::Object::hash_code(self)", int),
+            // Every constant of the enum has a body with the method, or no
+            // object is of exactly this class.
+            _ if is_enum || decl.jvm.kind == JvmKind::Interface => {
+                return Ok("unreachable!(\"no object is of this class alone\")".into());
+            }
+            _ if has(&decl.jvm.modifiers, "abstract") => {
+                return Ok("unreachable!(\"no object is of this class alone\")".into());
+            }
+            _ => {
+                return Err(format!(
+                    "the method {signature} of an interface, which {} has from the JDK",
+                    decl.name
+                ));
+            }
+        };
+        let to = (&seen.returns, seen.sig.raises);
+        self.at(id).answer(call, (&gives, false), to)
     }
 
     /// The function that callers of a method of an enum use, when the body
@@ -643,6 +686,12 @@ impl<'p> Gen<'p> {
                     format!("self.0.{}({})", seen.name, seen.sig.arguments())
                 }
                 Form::Enum if self.decls.overridden(id, group) => self.enum_dispatch(id, at)?,
+                Form::Exception if self.decls[at.0].form != Form::Exception => {
+                    match self.decls.overridden(id, group) {
+                        true => self.exception_dispatch(id, at)?,
+                        false => self.own_code(id, group, &seen)?,
+                    }
+                }
                 // A class below may have code of its own: the one above asks.
                 Form::Exception => {
                     let up = self.names.path(&self.decls, &self.module(id), at.0, "");

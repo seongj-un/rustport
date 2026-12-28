@@ -77,7 +77,7 @@ impl<'p> Gen<'p> {
                 Form::Closed => self.dispatch(id, (id, at))?,
                 Form::Open => format!("self.0.{name}({})", seen.sig.arguments()),
                 Form::Enum => self.enum_dispatch(id, (id, at))?,
-                Form::Exception => self.exception_dispatch(id, at)?,
+                Form::Exception => self.exception_dispatch(id, (id, at))?,
                 Form::Names | Form::Value | Form::Handle | Form::Body(_) => {
                     return Err(format!("the method {}.{} without code", decl.name, m.java));
                 }
@@ -437,9 +437,9 @@ impl<'p> Gen<'p> {
     }
 }
 
-/// What the prompt says about the code of a method or constructor, a
-/// sentence each: only what the code itself does not show.
-/// What the prompt says of a function of a type with the parameters `around`.
+/// What the prompt says about the code of a method or constructor of a type
+/// with the parameters `around`, a sentence each: only what the code itself
+/// does not show.
 pub(super) fn facts(f: &Function, around: &[String]) -> Vec<String> {
     let mut facts = Vec::new();
     let list = |names: &[String]| {

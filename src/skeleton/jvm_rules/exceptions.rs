@@ -179,13 +179,14 @@ impl<'p> Gen<'p> {
     }
 
     /// The function that callers of a method use which an exception below
-    /// has too: the class of the exception decides.
-    pub(super) fn exception_dispatch(&self, id: Id, at: usize) -> Result<String, String> {
-        let group = self.decls[id].methods[at].group;
+    /// has too: the class of the exception decides. `at` is where the method
+    /// is declared, in the class or in an interface of it.
+    pub(super) fn exception_dispatch(&self, id: Id, at: (Id, usize)) -> Result<String, String> {
+        let group = self.decls[at.0].methods[at.1].group;
         let mut below: Vec<Id> = self.decls.below(id);
         // Those furthest down first.
         below.sort_by_key(|b| std::cmp::Reverse(self.decls.above(*b).len()));
-        let seen = self.seen(id, (id, at))?;
+        let seen = self.seen(id, at)?;
         let mut body = String::new();
         for class in below {
             let own = self.decls[class]
@@ -203,13 +204,7 @@ impl<'p> Gen<'p> {
                 "if let Some({x}) = {path}::catch(self) {{\n    return {call};\n}}"
             );
         }
-        match self.decls[id].methods[at].is_abstract {
-            true => body.push_str("unreachable!(\"an abstract class has no objects of its own\")"),
-            false => {
-                let name = self.code_name((id, at));
-                let _ = write!(body, "self.{name}({})", seen.sig.arguments());
-            }
-        }
+        body.push_str(&self.own_code(id, group, &seen)?);
         Ok(body)
     }
 }
