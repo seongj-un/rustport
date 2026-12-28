@@ -1,0 +1,2 @@
+args = ["tabs.txt", "-"]
+stdin = "stdin.txt"

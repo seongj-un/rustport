@@ -1,0 +1,14 @@
+order mina latte 0 4.50
+order mina latte 99999999999 1
+order mina latte 1 free
+order mina latte 1 -2
+order mina latte 1 NaN
+refund mina 3
+pay mina 1
+order mina latte 1
+order mina latte 1 4.50
+join mina mina
+pay mina -1
+late
+join theo mina
+pay mina 4.5
