@@ -1,7 +1,5 @@
 //! `java.io.FileInputStream`.
 
-use std::fs::OpenOptions;
-
 use super::{FileName, InputStream, Throwable, disk};
 
 /// The constructors of `java.io.FileInputStream`, which give an
@@ -13,7 +11,7 @@ impl FileInputStream {
     /// `FileNotFoundException` when it cannot be opened.
     pub fn open(name: impl FileName) -> Result<InputStream, Throwable> {
         let name = name.file().get_path();
-        let file = disk::open_stream(&name, OpenOptions::new().read(true))?;
+        let file = disk::open_to_read(&name)?;
         Ok(InputStream::of_file(file))
     }
 }

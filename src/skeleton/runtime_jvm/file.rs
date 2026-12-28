@@ -151,7 +151,7 @@ impl File {
             return failed("Invalid file path");
         };
         let mut new = fs::OpenOptions::new();
-        match new.write(true).create_new(true).open(place) {
+        match disk::open(&place, new.write(true).create_new(true), true)? {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => failed(&system_text(&e)),
@@ -160,7 +160,7 @@ impl File {
 
     /// `f.mkdir()`: whether it made the folder.
     pub fn mkdir(&self) -> bool {
-        disk::place(&self.0).is_some_and(|place| fs::create_dir(place).is_ok())
+        disk::place(&self.0).is_some_and(|place| disk::make_folder(&place).or_throw().is_ok())
     }
 
     /// `f.mkdirs()`: whether it made the folder, and those above it that
@@ -171,8 +171,8 @@ impl File {
 
     fn make_with_parents(&self) -> Option<()> {
         let whole = disk::canonical(&disk::place(&self.0)?).ok()?;
-        fs::create_dir_all(whole.parent()?).ok()?;
-        fs::create_dir(whole).ok()
+        disk::make_folders(whole.parent()?).or_throw().ok()?;
+        disk::make_folder(&whole).or_throw().ok()
     }
 }
 

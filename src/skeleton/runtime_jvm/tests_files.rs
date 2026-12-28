@@ -30,6 +30,7 @@ impl std::ops::Deref for Folder {
 
 impl Folder {
     fn new(name: &str) -> Folder {
+        jvm::seal_mode_caps(None, None);
         Folder(NewFolder::new(name))
     }
 
@@ -1170,6 +1171,183 @@ fn new_files_have_the_usual_permissions() {
     );
 }
 
+/// Every way to make a file (the first 12) or a folder.
+type Way = (&'static str, fn(&str) -> Result<(), Throwable>);
+const WAYS: [Way; 16] = [
+    ("FileOutputStream", |x| FileOutputStream::open(x)?.close()),
+    ("FileOutputStream to append", |x| {
+        FileOutputStream::open_with(x, true)?.close()
+    }),
+    ("FileWriter", |x| FileWriter::open(x)?.close()),
+    ("PrintWriter", |x| PrintWriter::open(x).map(|w| w.close())),
+    ("createNewFile", |x| {
+        File::new(x).create_new_file().map(|new| assert!(new))
+    }),
+    ("createFile", |x| files::create_file(&at(x)).map(|_| ())),
+    ("write", |x| {
+        files::write(&at(x), &Array::new(1)?, &[]).map(|_| ())
+    }),
+    ("write with CREATE", |x| {
+        files::write(&at(x), &Array::new(1)?, &[Write, Create]).map(|_| ())
+    }),
+    ("write with CREATE_NEW", |x| {
+        files::write_string(&at(x), "x", &[CreateNew]).map(|_| ())
+    }),
+    ("writeString", |x| {
+        files::write_string(&at(x), "x", &[]).map(|_| ())
+    }),
+    ("write of lines", |x| {
+        files::write_lines(&at(x), ["x"].map(js), &[]).map(|_| ())
+    }),
+    ("newBufferedWriter", |x| {
+        files::new_buffered_writer(&at(x), &[])?.close()
+    }),
+    ("mkdir", |x| {
+        assert!(File::new(x).mkdir());
+        Ok(())
+    }),
+    ("mkdirs", |x| {
+        assert!(File::new(x).mkdirs());
+        Ok(())
+    }),
+    ("createDirectory", |x| {
+        files::create_directory(&at(x)).map(|_| ())
+    }),
+    ("createDirectories", |x| {
+        files::create_directories(&at(x)).map(|_| ())
+    }),
+];
+
+fn at(name: &str) -> Path {
+    Path::of(name, &[]).unwrap()
+}
+
+/// Nothing is made with more permission bits than `src/main.rs` has said
+/// the original program gives, and nothing at all when it has said nothing.
+#[test]
+fn nothing_is_made_past_the_permission_bits_of_the_original() {
+    let variable = "RUSTPORT_TEST_JVM_CAPS";
+    if let Some(caps) = std::env::var_os(variable) {
+        for caps in caps.to_str().unwrap().split_terminator(',') {
+            if caps == "try" {
+                let made = File::new("early").create_new_file();
+                assert!(made.unwrap_err().is_instance("java.lang.SecurityException"));
+                continue;
+            }
+            let caps = caps.split(' ').map(|cap| u32::from_str_radix(cap, 8).ok());
+            let caps: Vec<Option<u32>> = caps.collect();
+            jvm::seal_mode_caps(caps[0], caps[1]);
+        }
+        println!("<<<");
+        for (name, make) in WAYS {
+            println!("{name}: {}", tried(|| make(name)));
+        }
+        // One that is there is only made anew by the options that make one.
+        let writer = tried(|| FileWriter::open("there")?.close());
+        println!("{writer}{}", shown(files::read_string(&at("there"))));
+        let there = files::write_string(&at("there"), "new", &[Write]);
+        println!(
+            "{}{}>>>",
+            shown(there),
+            shown(files::read_string(&at("there")))
+        );
+        return;
+    }
+    const UNKNOWN: &str = "the permission bits the original program gives are not known";
+    let more = |bits: &str, cap: &str| {
+        format!("permission bits {bits} are more than the original program gives ({cap})")
+    };
+    // What is said before, and what files and folders are refused for.
+    let cases = [
+        ("", Some(UNKNOWN.to_string()), Some(UNKNOWN.to_string())),
+        ("- -", None, None),
+        ("666 777", None, None),
+        ("7777 7777", None, None),
+        (
+            "644 755",
+            Some(more("0666", "0644")),
+            Some(more("0777", "0755")),
+        ),
+        ("666 0", None, Some(more("0777", "0000"))),
+        ("0 777", Some(more("0666", "0000")), None),
+        ("- 776", None, Some(more("0777", "0776"))),
+        ("665 -", Some(more("0666", "0665")), None),
+        // Only what is said first counts, and it has to be said first.
+        (
+            "644 0,- -",
+            Some(more("0666", "0644")),
+            Some(more("0777", "0000")),
+        ),
+        ("- -,0 0", None, None),
+        (
+            "try,- -",
+            Some(UNKNOWN.to_string()),
+            Some(UNKNOWN.to_string()),
+        ),
+    ];
+    for (caps, file, folder) in cases {
+        let here = Folder::new("caps");
+        std::fs::write(here.join("there"), "old").unwrap();
+        let got = run_again(&[(variable, caps)], b"", &here);
+        let result = |name: &str, refused: &Option<String>| match refused {
+            Some(why) => format!("!java.lang.SecurityException: {name}: {why}"),
+            None => ".".to_string(),
+        };
+        let mut want = String::from("\n");
+        let mut made = vec!["there"];
+        for (i, (name, _)) in WAYS.iter().enumerate() {
+            let refused = if i < 12 { &file } else { &folder };
+            want += &format!("{name}: {}\n", result(name, refused));
+            if refused.is_none() {
+                made.push(name);
+            }
+        }
+        // A file that is there is not emptied either.
+        let text = if file.is_some() { "=old" } else { "=" };
+        want += &format!("{}{text}\n=there=new||0", result("there", &file));
+        assert_eq!(got, want, "{caps}");
+        let there = std::fs::read_dir(&*here).unwrap();
+        let mut there: Vec<_> = there
+            .map(|x| x.unwrap().file_name().into_string().unwrap())
+            .collect();
+        there.sort();
+        made.sort();
+        assert_eq!(there, made, "{caps}");
+    }
+}
+
+/// `disk.rs` looks at those bits, so nothing else may make a file or a
+/// folder.
+#[test]
+fn only_one_module_makes_files() {
+    const MAKING: [&str; 9] = [
+        ".open(",
+        "fs::create_dir",
+        "DirBuilder",
+        "File::create",
+        "fs::write",
+        "fs::copy",
+        "fs::rename",
+        "hard_link",
+        "symlink",
+    ];
+    let folder = std::path::Path::new(file!()).parent().unwrap();
+    let mut seen = Vec::new();
+    for file in std::fs::read_dir(folder).unwrap() {
+        let name = file.unwrap().file_name().into_string().unwrap();
+        if !name.ends_with(".rs") || name.starts_with("tests") {
+            continue;
+        }
+        let code = std::fs::read_to_string(folder.join(&name)).unwrap();
+        // The writers have an `open` of their own, which takes a closure.
+        let code = code.replace(".open(|", "");
+        if MAKING.iter().any(|making| code.contains(making)) {
+            seen.push(name);
+        }
+    }
+    assert_eq!(seen, ["disk.rs"]);
+}
+
 // -------------------------------------------------- programs of their own
 
 /// The programs of `Program` in `JvmFiles.java`.
@@ -1333,6 +1511,7 @@ fn program(name: &str) -> Result<(), Throwable> {
 fn programs_with_files_match_the_jdk() {
     let variable = "RUSTPORT_TEST_JVM_FILES";
     if let Some(name) = std::env::var_os(variable) {
+        jvm::seal_mode_caps(Some(0o666), Some(0o777));
         print!("<<<");
         std::io::stdout().flush().unwrap();
         jvm::run_main(|| program(name.to_str().unwrap()));

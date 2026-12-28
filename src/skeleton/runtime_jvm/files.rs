@@ -140,7 +140,8 @@ fn open_to_write(path: &Path, options: &[StandardOpenOption]) -> Result<fs::File
         .truncate(has(TruncateExisting))
         .create(has(Create))
         .create_new(has(CreateNew));
-    open.open(place(path)).map_err(|e| failed(path, &e))
+    let file = disk::open(place(path).as_ref(), &open, has(Create) || has(CreateNew))?;
+    file.map_err(|e| failed(path, &e))
 }
 
 /// `Files.write(path, bytes, options...)`: `files::write(&path, &bytes,
@@ -211,7 +212,7 @@ pub fn create_file(path: &Path) -> Result<Path, Throwable> {
 /// `Files.createDirectory(path)`: `FileAlreadyExistsException` when there is
 /// one.
 pub fn create_directory(path: &Path) -> Result<Path, Throwable> {
-    match fs::create_dir(place(path)) {
+    match disk::make_folder(place(path).as_ref())? {
         Ok(()) => Ok(path.clone()),
         Err(e) => Err(failed(path, &e)),
     }
@@ -220,11 +221,13 @@ pub fn create_directory(path: &Path) -> Result<Path, Throwable> {
 /// `Files.createDirectories(path)`: the folder and those above it that are
 /// not there; one that is there is fine.
 pub fn create_directories(path: &Path) -> Result<Path, Throwable> {
-    let make = |folder: &Path| match fs::create_dir(place(folder)) {
-        Err(e) if e.kind() != ErrorKind::AlreadyExists || !is_directory(folder) => Err(e),
-        _ => Ok(()),
+    let make = |folder: &Path| {
+        Ok::<_, Throwable>(match disk::make_folder(place(folder).as_ref())? {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists || !is_directory(folder) => Err(e),
+            _ => Ok(()),
+        })
     };
-    match make(path) {
+    match make(path)? {
         Ok(()) => return Ok(path.clone()),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(failed(path, &e)),
         Err(_) => {}
@@ -239,7 +242,7 @@ pub fn create_directories(path: &Path) -> Result<Path, Throwable> {
     let rest = folder.relativize(&whole)?;
     for i in 0..rest.get_name_count() {
         folder = folder.resolve_path(&rest.get_name(i)?);
-        make(&folder).map_err(|e| failed(&folder, &e))?;
+        make(&folder)?.map_err(|e| failed(&folder, &e))?;
     }
     Ok(path.clone())
 }

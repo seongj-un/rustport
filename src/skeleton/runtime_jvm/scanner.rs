@@ -1,7 +1,5 @@
 //! `java.util.Scanner`.
 
-use std::fs::OpenOptions;
-
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -316,7 +314,7 @@ pub trait Scanned {
 
 impl Scanned for File {
     fn open_to_scan(&self) -> Result<Reader, Throwable> {
-        let file = disk::open_stream(&self.get_path(), OpenOptions::new().read(true))?;
+        let file = disk::open_to_read(&self.get_path())?;
         Ok(InputStreamReader::of_channel(InputStream::of_file(file)))
     }
 }

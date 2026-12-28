@@ -150,6 +150,8 @@ pub use collection::{Collection, ToCollection};
 pub use comparator::Comparator;
 #[allow(unused_imports)]
 pub use deque::Deque;
+
+pub(crate) use disk::seal_mode_caps;
 #[allow(unused_imports)]
 pub use entry::{Entry, SimpleEntry};
 #[allow(unused_imports)]

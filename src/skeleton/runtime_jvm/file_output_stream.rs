@@ -23,7 +23,7 @@ impl FileOutputStream {
     /// `new FileOutputStream(name, append)`: with `true` it writes behind
     /// what the file has.
     pub fn open_with(name: impl FileName, append: bool) -> Result<OutputStream, Throwable> {
-        let file = disk::open_stream(&name.file().get_path(), &disk::to_write(append))?;
+        let file = disk::open_to_write(&name.file().get_path(), append)?;
         Ok(FileOutputStream::over(file))
     }
 
