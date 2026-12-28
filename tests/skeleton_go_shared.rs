@@ -1266,6 +1266,19 @@ const KEPT_OUTSIDE: &str =
     "pointer that a function returns after giving it to an error or a standard library value";
 const KEPT_PART: &str = "address of a field or an element kept elsewhere by a function that returns a pointer to the whole value";
 
+/// What the frontend says of a function that gives back a new value, and of
+/// where that is kept: `kept`, and with it where Rust cannot, or `fresh`.
+fn given_back(f: &rustport::ir::Function, stops: &[&str]) -> &'static str {
+    match (f.returns_kept, f.returns_fresh) {
+        (true, false) if stops == [KEPT_OUTSIDE] => "stop",
+        (true, false) if stops == [KEPT_PART] => "part",
+        (true, false) if stops.is_empty() => "kept",
+        (false, true) if stops.is_empty() => "fresh",
+        (false, false) if stops.is_empty() => "neither",
+        _ => "something else",
+    }
+}
+
 /// Issue #245: a function that gives back a new value after it put the
 /// pointer somewhere else gives that pointer, not a copy. What only the
 /// function's own variables hold is gone after the call. An error or a
@@ -1860,14 +1873,7 @@ func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); f
                 .filter(|u| u.file == package(n))
                 .map(|u| u.construct.as_str())
                 .collect();
-            let got = match (new_app.returns_kept, new_app.returns_fresh) {
-                (true, false) if stops == [KEPT_OUTSIDE] => "stop",
-                (true, false) if stops == [KEPT_PART] => "part",
-                (true, false) if stops.is_empty() => "kept",
-                (false, true) if stops.is_empty() => "fresh",
-                (false, false) if stops.is_empty() => "neither",
-                _ => "something else",
-            };
+            let got = given_back(new_app, &stops);
             assert_eq!(got, *want, "{body}\n{stops:?}");
         }
     }
@@ -2007,6 +2013,136 @@ func (h *holder) fail(a *app) { h.app = a; h.err = a }
         );
     }
     assert_eq!(program.unsupported.len(), cases.len());
+}
+
+/// What another function gives back is not the caller's own when that one put
+/// it somewhere too: a new value that is put in it stays there. Neither the
+/// order of the two in the file matters nor that they call each other.
+#[test]
+fn a_new_value_put_in_what_others_have_is_kept() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type user struct {
+	name string
+	n    int
+}
+
+func (u *user) Error() string { return u.name }
+
+type session struct {
+	id    int
+	user  *user
+	users []*user
+	num   *int
+	err   error
+}
+
+type page struct {
+	n       int
+	user    *user
+	session *session
+}
+
+type store struct {
+	all   []*session
+	last  *session
+	pages []*page
+}
+
+var sessions []*session
+
+var pages []*page
+
+func set(x *session, u *user) { x.user = u }
+";
+    const OPEN: &str = "func (s *store) open#() *session { x := &session{id: len(s.all)}; s.all = append(s.all, x); return x }";
+    const OPEN_IN: &str =
+        "func openIn#(s *store) *session { x := &session{}; s.last = x; return x }";
+    const OPEN_ANY: &str =
+        "func openAny#() *session { x := &session{}; sessions = append(sessions, x); return x }";
+    let cases = [
+        ("kept", OPEN, "x := s.open#(); x.user = u"),
+        ("kept", OPEN, "x := s.open#(); x.users = append(x.users, u)"),
+        ("kept", OPEN_IN, "x := openIn#(s); x.user = u"),
+        ("kept", OPEN_IN, "x := openIn#(s); set(x, u)"),
+        ("kept", OPEN_ANY, "x := openAny#(); x.user = u"),
+        (
+            "kept",
+            "func (s *store) try#() (*session, error) { x := &session{}; s.last = x; if len(s.all) > 9 { return nil, fmt.Errorf(\"full\") }; return x, nil }",
+            "x, err := s.try#(); if err == nil { x.user = u }",
+        ),
+        // Two levels: the page is in a session that the store has.
+        (
+            "kept",
+            "func (s *store) page#() *page { p := &page{}; x := s.root#(); x.id = p.n; s.pages = append(s.pages, p); return p }
+
+func (s *store) root#() *session { x := &session{}; s.last = x; return x }",
+            "p := s.page#(); p.user = u",
+        ),
+        // Two that call each other: `ping` puts its session in what `pong`
+        // gives, and only that is in a package variable.
+        (
+            "kept",
+            "func ping#(k int) *session { x := &session{}; if k > 0 { p := pong#(k - 1); p.session = x }; return x }
+
+func pong#(k int) *page { p := &page{}; if k > 0 { p.n = ping#(k - 1).id }; pages = append(pages, p); return p }",
+            "x := ping#(1); x.user = u",
+        ),
+        ("part", OPEN_ANY, "x := openAny#(); x.num = &u.n"),
+        ("stop", OPEN_ANY, "x := openAny#(); x.err = u"),
+        // What nothing else has, and what gets nothing of it.
+        (
+            "fresh",
+            "func alone#() *session { x := &session{}; x.id = 1; return x }",
+            "x := alone#(); x.user = u; x.num = &u.n",
+        ),
+        ("fresh", OPEN, "x := s.open#(); u.n = x.id"),
+    ];
+    let mut text = HEAD.to_string();
+    let mut wanted = Vec::new();
+    for caller_first in [false, true] {
+        for (want, opens, body) in cases {
+            let n = wanted.len().to_string();
+            let login =
+                format!("func login#(s *store) *user {{ u := &user{{}}; {body}; return u }}");
+            let (first, second) = if caller_first {
+                (login.as_str(), opens)
+            } else {
+                (opens, login.as_str())
+            };
+            text += &format!("\n{first}\n\n{second}\n").replace('#', &n);
+            wanted.push((want, body, caller_first));
+        }
+    }
+    let calls: String = (0..wanted.len())
+        .map(|n| format!("login{n}(s), "))
+        .collect();
+    text += &format!("\nfunc main() {{ s := &store{{}}; fmt.Println({calls}len(s.all)) }}\n");
+    let program = extract(&[("main.go", &text)]);
+    for (n, (want, body, caller_first)) in wanted.iter().enumerate() {
+        let name = format!("login{n}");
+        let login = program.modules[0]
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Function(f) if f.name == name => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let stops: Vec<&str> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.line == login.snippet.span.line)
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert_eq!(
+            given_back(login, &stops),
+            *want,
+            "{body}, caller first: {caller_first}\n{stops:?}"
+        );
+    }
 }
 
 /// The signatures that go with it: the pointer itself, also next to an

@@ -21,39 +21,15 @@ func (x *extractor) findKeptResults() {
 	x.keptResults = map[*types.Func]bool{}
 	x.keptTypes = map[*types.TypeName]bool{}
 	x.follower = newFollower(x)
-	var hits []keptUse
 	x.follower.settle(func() {
-		hits = nil
 		for _, fd := range x.allFuncs() {
-			fn, ok := fd.p.info.Defs[fd.d.Name].(*types.Func)
-			if !ok {
-				continue
-			}
-			sig := fn.Type().(*types.Signature)
-			locals, made := x.returnsNew(fd.p, fd.d, sig)
-			if !made || len(locals) == 0 {
-				continue
-			}
-			s := x.follower.scan(fd, newKeeping(), x.follower.one(sig.Results().At(0).Type()))
-			s.made = locals
-			for _, v := range sortedVars(locals) {
-				s.local(v, whole)
-			}
-			if !s.out.stays {
-				continue
-			}
-			x.keptResults[fn] = true
-			target := types.Unalias(sig.Results().At(0).Type().(*types.Pointer).Elem())
-			if nt, ok := target.(*types.Named); ok && nt.TypeParams().Len() == 0 && !types.IsInterface(nt) {
-				if _, own := x.declFile[nt.Obj()]; own {
-					x.keptTypes[nt.Obj()] = true
-				}
-			}
-			if s.hit != nil {
-				hits = append(hits, *s.hit)
+			if fn, ok := fd.p.info.Defs[fd.d.Name].(*types.Func); ok {
+				x.follower.keepsResult(fn)
 			}
 		}
 	})
+	x.follower.settled = true
+	hits := x.follower.hits
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
 	for i, h := range hits {
 		if i > 0 && h == hits[i-1] {
@@ -61,6 +37,49 @@ func (x *extractor) findKeptResults() {
 		}
 		x.m.unsupported(x.fileAt(h.pos), h.pos, h.construct)
 	}
+}
+
+// keepsResult: fn gives back a new `*T`, and kept when it put the pointer
+// somewhere it stays before that. What another function puts in such a
+// result is not its own, so fn is read when it is asked for, whichever is
+// first in the program. Of functions that call each other one asks while fn
+// is being read: if the answer was wrong then, all are read again.
+func (f *follower) keepsResult(fn *types.Func) (made, kept bool) {
+	x := f.x
+	fd, ok := x.declOf[fn]
+	if !ok {
+		return false, false
+	}
+	sig := fn.Type().(*types.Signature)
+	locals, made := x.returnsNew(fd.p, fd.d, sig)
+	if !made || len(locals) == 0 || f.settled {
+		return made, x.keptResults[fn]
+	}
+	if _, had := f.results[fn]; had {
+		f.results[fn] = true
+		return true, x.keptResults[fn]
+	}
+	f.results[fn] = false
+	s := f.scan(fd, newKeeping(), f.one(sig.Results().At(0).Type()))
+	s.made = locals
+	for _, v := range sortedVars(locals) {
+		s.local(v, whole)
+	}
+	if s.hit != nil {
+		f.hits = append(f.hits, *s.hit)
+	}
+	if !s.out.stays || x.keptResults[fn] {
+		return true, x.keptResults[fn]
+	}
+	x.keptResults[fn] = true
+	f.grew = f.grew || f.results[fn]
+	target := types.Unalias(sig.Results().At(0).Type().(*types.Pointer).Elem())
+	if nt, ok := target.(*types.Named); ok && nt.TypeParams().Len() == 0 && !types.IsInterface(nt) {
+		if _, own := x.declFile[nt.Obj()]; own {
+			x.keptTypes[nt.Obj()] = true
+		}
+	}
+	return true, true
 }
 
 // keptUse is a use that keeps a pointer where Rust cannot share it.

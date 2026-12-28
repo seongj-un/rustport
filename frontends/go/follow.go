@@ -147,6 +147,12 @@ type follower struct {
 	final   map[entry]bool
 	visited map[entry]bool
 	grew    bool
+	// results are the functions keepsResult has read in this pass, true once
+	// another one asked again; hits are what it found in them. settled: all
+	// of x.keptResults is known.
+	results map[*types.Func]bool
+	hits    []keptUse
+	settled bool
 	pointed map[*types.TypeName]types.Type
 	others  []types.Type
 	may     mayHold
@@ -186,7 +192,7 @@ func (f *follower) one(t types.Type) types.Type {
 
 func (f *follower) settle(read func()) {
 	for {
-		f.visited, f.grew = map[entry]bool{}, false
+		f.visited, f.results, f.hits, f.grew = map[entry]bool{}, map[*types.Func]bool{}, nil, false
 		read()
 		if !f.grew {
 			break
@@ -863,6 +869,8 @@ func (s *scan) put(at origin, as shape, pos token.Pos) {
 	for _, from := range values {
 		if !from.fresh {
 			s.put(from, as, pos)
+		} else if from.kept {
+			s.outside(as, pos)
 		}
 		all = all && (!from.fresh || from.made && !from.far)
 	}
@@ -947,9 +955,10 @@ type origin struct {
 	// root is the variable it is a part of, through pointers and elements
 	// too. fresh: it is a new value, or the result of a function other than
 	// a method, or of a method that makes it; made when it is known to be
-	// new. An address put in one that is not is followed from there.
-	root        *types.Var
-	fresh, made bool
+	// new. An address put in one that is not is followed from there. kept: it
+	// is new, but the function that made it put it somewhere else too.
+	root              *types.Var
+	fresh, made, kept bool
 	// far: a pointer, a slice or a map is on the way to it, and something
 	// else may have the same. deep: what is on the way may be the followed
 	// pointer itself or a value of the type that points at. Of root the
@@ -1021,13 +1030,14 @@ func (s *scan) rootOf(e ast.Expr) (at origin) {
 			}
 			fn := calleeOf(t, s.info)
 			if fn != nil {
-				if fd, ok := s.x.declOf[fn.Origin()]; ok {
-					_, at.made = s.x.returnsNew(fd.p, fd.d, fn.Origin().Type().(*types.Signature))
+				if made, kept := s.keepsResult(fn.Origin()); made {
+					at.fresh, at.made, at.kept = true, !kept, kept
+					return at
 				}
 			}
 			se, ok := unparen(t.Fun).(*ast.SelectorExpr)
-			if at.made = at.made || name != ""; at.made || !ok || fn == nil || s.x.stdPkg(fn.Pkg()) || s.info.Selections[se] == nil {
-				at.fresh = true
+			if name != "" || !ok || fn == nil || s.x.stdPkg(fn.Pkg()) || s.info.Selections[se] == nil {
+				at.fresh, at.made = true, name != ""
 				return at
 			}
 			through(t)
