@@ -437,23 +437,57 @@ fn scanf_format(fmt: &[u8]) -> Result<bool, String> {
     Ok(no_width)
 }
 
-/// The functions `main` reaches: those its body names (a call, or a
-/// function handed on), those their bodies name, and those the first values
-/// of the global variables name. By name alone: two static functions of one
-/// name are reached together. `None` without a `main`: any may be called.
-fn reached_from_main(decls: &[Decl]) -> Option<BTreeSet<String>> {
+/// Whether C runs a function by itself, before `main` or after it
+/// (`__attribute__((constructor))`, `destructor`).
+fn runs_by_itself(function: &Value) -> bool {
+    clang::children(function)
+        .iter()
+        .any(|c| matches!(clang::kind(c), "ConstructorAttr" | "DestructorAttr"))
+}
+
+/// The function C calls at the end of a variable's scope, for a `cleanup`
+/// attribute of it in the file `text`. A clang whose tree does not name it
+/// leaves the words of the attribute.
+fn cleanup_names<'a>(attribute: &'a Value, text: &'a str) -> Vec<&'a str> {
+    if let Some(function) = attribute.get("cleanup_function").and_then(clang::name) {
+        return vec![function];
+    }
+    let written = clang::byte_range(attribute).and_then(|(start, end)| text.get(start..end));
+    written
+        .unwrap_or("")
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .collect()
+}
+
+/// The functions `main` reaches: those its body names (a call, a function
+/// handed on, or one a variable's `cleanup` attribute calls), those their
+/// bodies name, and those the first values of the global variables name.
+/// So are the functions C runs by itself and what they name. By name alone:
+/// two static functions of one name are reached together. `None` without a
+/// `main`: any may be called.
+fn reached_from_main(
+    decls: &[Decl],
+    sources: &BTreeMap<String, String>,
+) -> Option<BTreeSet<String>> {
     let mut names: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut next = vec!["main"];
     for decl in decls {
+        let text = sources.get(&decl.file).map_or("", String::as_str);
         let mut named = BTreeSet::new();
         let mut stack = vec![decl.node];
         while let Some(node) = stack.pop() {
             named.extend(callee_name(node));
+            if clang::kind(node) == "CleanupAttr" {
+                named.extend(cleanup_names(node, text));
+            }
             stack.extend(clang::children(node));
         }
         match clang::name(decl.node) {
             Some(name) if clang::kind(decl.node) == "FunctionDecl" => {
                 names.entry(name).or_default().extend(named);
+                if runs_by_itself(decl.node) {
+                    next.push(name);
+                }
             }
             _ => next.extend(named),
         }
@@ -1194,7 +1228,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         uses_srand: !project_functions.contains("srand")
             && decls.iter().any(|d| calls(d.node, "srand")),
         scanf_no_width: false,
-        reached: reached_from_main(&decls),
+        reached: reached_from_main(&decls, sources),
         unreached_calls: BTreeSet::new(),
         library_calls: BTreeSet::new(),
         project_functions,

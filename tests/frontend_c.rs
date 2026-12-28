@@ -519,6 +519,58 @@ fn processes_and_signals_main_reaches_are_outside_v1() {
     assert!(notes[0].contains("(unused: setjmp)"), "{notes:?}");
 }
 
+/// Issue #316: no function names a `constructor`, a `destructor` or what a
+/// `cleanup` attribute calls, but C runs them. A signal there was a note.
+#[test]
+fn a_function_c_runs_by_itself_is_reached() {
+    const HEAD: &str =
+        "#include <signal.h>\n#include <sys/wait.h>\nstatic void on(int s) { (void)s; }\n";
+    const DROP: &str = "static void drop(int *p) { signal(*p, SIG_DFL); }\nstatic int run(int n) { __attribute__((cleanup(drop))) int s = n; return s; }\n";
+    let main = |body: &str| format!("int main(void) {{ return {body}; }}\n");
+    for (functions, body, line, name, noted) in [
+        (
+            "__attribute__((constructor)) static void start(void) { signal(SIGINT, on); }\n",
+            "0",
+            4,
+            "signal",
+            None,
+        ),
+        (
+            "static void end(void) { wait(0); }\nstatic void stop(void) __attribute__((destructor));\nstatic void stop(void) { end(); }\n",
+            "0",
+            4,
+            "wait",
+            None,
+        ),
+        (DROP, "run(2)", 4, "signal", None),
+        // Neither the variable's function nor one of another attribute runs.
+        (DROP, "0", 0, "", Some("(drop: signal)")),
+        (
+            "__attribute__((unused)) static void idle(void) { signal(SIGHUP, on); }\n",
+            "0",
+            0,
+            "",
+            Some("(idle: signal)"),
+        ),
+    ] {
+        let (program, listed) = outside_calls(&format!("{HEAD}{functions}{}", main(body)));
+        let wanted: Vec<(u32, String)> = match noted {
+            None => vec![(line, name.to_string())],
+            Some(_) => Vec::new(),
+        };
+        assert_eq!(listed, wanted, "{functions}");
+        let notes: Vec<&String> = program
+            .notes
+            .iter()
+            .filter(|n| n.contains("닿지 않는 함수"))
+            .collect();
+        assert_eq!(notes.len(), noted.iter().count(), "{functions}: {notes:?}");
+        for (note, want) in notes.iter().zip(noted) {
+            assert!(note.contains(want), "{note}");
+        }
+    }
+}
+
 /// Issue #317: starting a thread is listed where `main` reaches it and a
 /// note elsewhere. A mutex without a second thread is neither.
 #[test]
