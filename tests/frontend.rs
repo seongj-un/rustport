@@ -434,6 +434,47 @@ const cfg = JSON.parse(text) as Config;
             false,
             "function f(c: Object): string { return JSON.stringify(c); } console.log(f(cfg));",
         ),
+        // Issue #373: a name set to `config.server ?? {}` has a type of its own.
+        (
+            "or_empty",
+            false,
+            "const t = cfg.tasks[key] ?? {}; console.log(JSON.stringify(t));",
+        ),
+        (
+            "or_empty_if",
+            false,
+            "const t = key ? cfg.server : {}; const all = [t]; console.log(JSON.stringify(all));",
+        ),
+        (
+            "or_empty_field",
+            false,
+            "class S { server = cfg.server || {}; show() { return JSON.stringify(this.server); } } console.log(new S().show());",
+        ),
+        (
+            "or_empty_parameter",
+            false,
+            "function f(server = cfg.server ?? {}): string { return JSON.stringify(server); } console.log(f());",
+        ),
+        (
+            "or_another",
+            true,
+            "const t = cfg.tasks[key] ?? { cmd: 'x' }; const held = { cmd: t.cmd }; console.log(t.cmd, JSON.stringify(held));",
+        ),
+        (
+            "assigned_by_name",
+            false,
+            "const { assign } = Object; const c: Named = { name: '' }; assign(c, cfg); console.log(JSON.stringify(c));",
+        ),
+        (
+            "keys_by_name",
+            false,
+            "const { keys } = Object; console.log(keys(cfg).length);",
+        ),
+        (
+            "frozen_by_name",
+            true,
+            "const { freeze } = Object; console.log(freeze(cfg).name);",
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let reads = |name: &str, modules: &[(&str, bool, &str)]| {
@@ -471,7 +512,8 @@ const cfg = JSON.parse(text) as Config;
 
     // The walk over the types is bounded (review of PR #217): 2,000 object
     // types in one value, and 100 of them inside each other where a value is
-    // used as another type. Past either every key counts as seen.
+    // used as another type, and 500,000 steps, which a union of 300 types used
+    // as another one takes. Past any of them every key counts as seen.
     let chain = |name: &str, n: usize| -> String {
         let field = |i: usize| match i + 1 < n {
             true => format!("next?: {name}{}", i + 1),
@@ -491,6 +533,17 @@ const cfg = JSON.parse(text) as Config;
             "{types}const a = JSON.parse(text) as A0; const b: B0 = a; console.log(b.next === undefined);"
         )
     };
+    let wide = |n: usize| {
+        let of = |name: &str| -> String {
+            let each = |i: usize| format!("interface {name}{i} {{ kind: {i}; v: number }}\n");
+            let all: Vec<String> = (0..n).map(|i| format!("{name}{i}")).collect();
+            (0..n).map(each).collect::<String>() + &format!("type {name} = {};\n", all.join(" | "))
+        };
+        let types = of("A") + &of("B");
+        format!(
+            "{types}const a = JSON.parse(text) as A; const b: B = a; console.log(b === undefined);"
+        )
+    };
     // A new type at every depth, without end.
     let grows = "interface G<T> { v: T; a?: G<T[]>; b?: G<{ of: T }> } interface H<T> { v: T; a?: H<T[]>; b?: H<{ of: T }> }
 const g = JSON.parse(text) as G<number>; const h: H<number> = g; console.log(h.v);";
@@ -499,6 +552,8 @@ const g = JSON.parse(text) as G<number>; const h: H<number> = g; console.log(h.v
         ("held_2001", false, held(2001)),
         ("deep_100", true, used_as(100)),
         ("deep_101", false, used_as(101)),
+        ("wide_250", true, wide(250)),
+        ("wide_300", false, wide(300)),
         ("grows", false, grows.to_string()),
     ] {
         let module = [(name, unseen, body.as_str())];
@@ -550,6 +605,7 @@ declare const lines: string[];
         ("default_value", "Todo[]", "function f(rows: unknown[] = JSON.parse(text)): number { return (rows as Todo[]).length; } console.log(f());".into()),
         ("in_map", "Todo[]", "const m = new Map<string, unknown[]>(); m.set('a', JSON.parse(text)); console.log((m.get('a') as Todo[]).length);".into()),
         ("assigned_into", "Config", "const c: Config = { todos: [], name: 'a' }; Object.assign(c, JSON.parse(text)); console.log(c.name);".into()),
+        ("assigned_by_name", "Config", "const extend = Object.assign; const c: Config = { todos: [], name: 'a' }; extend(c, JSON.parse(text)); console.log(c.name);".into()),
         ("json_type", "Json Todo[]", "type Json = string | number | boolean | null | Json[] | { [key: string]: Json }; const raw = JSON.parse(text) as Json; console.log((raw as Todo[]).length);".into()),
         ("instance", "Config", "const p: unknown = JSON.parse(text); if (p instanceof Object) console.log((p as Config).name);".into()),
         ("items_of_set", "Todo[]", "const s = new Set<Todo>(JSON.parse(text)); console.log(s.size);".into()),
@@ -4274,6 +4330,32 @@ fn static_fields_change_by_whatever_way_they_are_reached() {
         (
             "(Shop as any).items.push(1);\ndelete (Shop as any).count;\n",
             &["Shop.items", "Shop.count"],
+            &[],
+        ),
+        // Issue #373: by another name, and by a key in a field.
+        (
+            "const { assign } = Object;\nassign(Shop, { count: 5 });\nconst put = Reflect.set;\nput(Shop, \"label\", \"b\");\n",
+            &["Shop.count", "Shop.label"],
+            &[],
+        ),
+        (
+            "globalThis.Object.assign(Shop, { count: 5 });\nObject.assign.call(null, Shop, { label: \"b\" });\nObject.assign.apply(null, [Shop, { items: [] }]);\n",
+            &["Shop.items", "Shop.count", "Shop.label"],
+            &[],
+        ),
+        (
+            "class Setter { key = \"count\"; run(): void { (Shop as any)[this.key] = 5; } }\nnew Setter().run();\n",
+            &every,
+            &[],
+        ),
+        (
+            "class Keys { static readonly NAME = \"count\"; }\n(Shop as any)[Keys.NAME] = 5;\n",
+            &["Shop.count"],
+            &[],
+        ),
+        (
+            "function assign(a: object, b: object): boolean { return a === b; }\nassign(Shop, { count: 5 });\n",
+            &[],
             &[],
         ),
         (

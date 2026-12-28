@@ -18,8 +18,9 @@ import { classObjects } from "./objects.mjs";
 import { readsDates } from "./date_reads.mjs";
 import { isPackage, nodeOnly, requiredBy } from "./node_only.mjs";
 import { reachedUnits } from "./reach.mjs";
-import { isAssign, jsonParser, shownShapes, untypedValues } from "./json_shapes.mjs";
+import { jsonParser, shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
+import { libraryCalls } from "./library_calls.mjs";
 import { isAccess, keyOf, wrapped } from "./syntax.mjs";
 
 const SCHEMA_VERSION = 2;
@@ -722,6 +723,8 @@ function constructionUnit(cls, depth = 0) {
 }
 
 const isJsonParse = jsonParser(ts, checker, isProjectFile);
+/** The function of `Object` or `Reflect` a call calls, by whatever name. */
+const libraryCall = libraryCalls(checker, isProjectFile);
 
 /** `JSON.parse(...)`, or a `...Sync` function of a runtime module that
  * throws on failure (`readFileSync` imported from `node:fs`, or called as
@@ -2143,7 +2146,9 @@ function staticField(e) {
  * `Shop[key]` where the type of `key` does not tell (issue #252). */
 function staticFields(e) {
   if (!isAccess(e)) return [];
-  const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e.argumentExpression);
+  // In `Shop[this.key]` the symbol there is the one of `key`.
+  const key = ts.isPropertyAccessExpression(e) ? e.name : keyOf(e) === undefined ? undefined : e.argumentExpression;
+  const symbol = key && checker.getSymbolAtLocation(key);
   const decl = symbol?.valueDeclaration;
   if (decl && ts.isPropertyDeclaration(decl)) return constItems.has(decl) ? [decl] : [];
   return ts.isPropertyAccessExpression(e) && symbol !== undefined ? [] : fieldsOf(e.expression, e).filter((d) => constItems.has(d));
@@ -2171,14 +2176,10 @@ const staticFieldsAmong = (members) => members.map((member) => member?.valueDecl
 /** The static fields that `call` writes, of the class it is given:
  * `Object.assign(Shop, { count: 5 })`, `Reflect.set(Shop, key, 1)`. */
 function fieldsWritten(call) {
-  const callee = bare(call.expression);
-  if (!ts.isPropertyAccessExpression(callee) || call.arguments.length < 2) return [];
-  const { text: name } = callee.name;
-  const [owner, ...others] = call.arguments;
-  const byKey = (isGlobalName(callee.expression, "Object") && name === "defineProperty")
-    || (isGlobalName(callee.expression, "Reflect") && ["defineProperty", "deleteProperty", "set"].includes(name));
-  if (byKey) return fieldsOf(owner, others[0]);
-  if (!isGlobalName(callee.expression, "Object") || !["assign", "defineProperties"].includes(name)) return [];
+  const { name, args: [owner, ...others] } = libraryCall(call);
+  if (others.length === 0) return [];
+  if (["Object.defineProperty", "Reflect.defineProperty", "Reflect.deleteProperty", "Reflect.set"].includes(name)) return fieldsOf(owner, others[0]);
+  if (name !== "Object.assign" && name !== "Object.defineProperties") return [];
   // An object that is not written here may have any key.
   const objects = others.map(bare);
   const isWritten = objects.every((o) => ts.isObjectLiteralExpression(o) && o.properties.every((p) => p.name !== undefined));
@@ -2754,13 +2755,10 @@ function scanUnit(body, params, unit) {
           if (root !== undefined && isNodeFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
         }
         // `Object.assign(target, ...)` changes its first argument.
-        if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
-          && node.expression.expression.text === "Object" && node.expression.name.text === "assign"
-          && node.arguments.length > 0) {
-          changedIn(node.arguments[0]);
-        }
+        const { name, args: [changed] } = libraryCall(node);
+        if (name === "Object.assign" && changed !== undefined) changedIn(changed);
         const written = fieldsWritten(node).filter((d) => constItems.has(d));
-        if (written.length > 0) setFields(node, node.arguments[0], written);
+        if (written.length > 0) setFields(node, changed, written);
       }
     }
     ts.forEachChild(node, (child) => visit(child, caught));
@@ -4261,7 +4259,7 @@ const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${s
 /** The function values of the program (issue #158). */
 const callbacks = functionValues({
   ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
-  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
+  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, libraryCall, markUnsupported, note: noteCopy, excerptOf,
   isObject: (type) => byInterface.isObject(type),
   files: program.getSourceFiles().filter(isProjectFile),
 });
@@ -4511,11 +4509,12 @@ function partsOf(e) {
   // `const same = table.addRow(1)`, whose method returns `this`.
   if (own !== undefined && ts.isMethodDeclaration(own) && returnsThis(own)) return partsOf(e.expression.expression);
   if (own !== undefined) return handedOut(own, e.expression.expression);
+  const { name: called, args: [first] } = libraryCall(e);
+  if (first !== undefined && (called === "Object.values" || called === "Object.entries")) return copied(partsOf(first));
+  if (first !== undefined && called === "Object.assign") return partsOf(first);
   if (!ts.isPropertyAccessExpression(e.expression)) return [];
   const { expression: receiver, name: { text: method } } = e.expression;
-  if (e.arguments.length > 0 && ((isGlobalName(receiver, "Object") && ["values", "entries"].includes(method))
-    || (isGlobalName(receiver, "Array") && method === "from"))) return copied(partsOf(e.arguments[0]));
-  if (isGlobalName(receiver, "Object") && method === "assign" && e.arguments.length > 0) return partsOf(e.arguments[0]);
+  if (e.arguments.length > 0 && isGlobalName(receiver, "Array") && method === "from") return copied(partsOf(e.arguments[0]));
   if (SAME_METHODS.has(method)) return partsOf(receiver);
   if (["find", "findLast", "at", "get", "next"].includes(method)) return inside(partsOf(receiver), null);
   const taken = (parts) => parts.map((p) => ({ ...p, taken: true }));
@@ -4987,9 +4986,9 @@ function jsonReads() {
       }
       // `Object.assign(config, JSON.parse(text))`: `config` gets the keys. A
       // literal there is a new object, of the type of the call.
-      if (isAssign(ts, node) && !ts.isObjectLiteralExpression(bare(node.arguments[0]))) {
-        const type = typeAt(node.arguments[0]);
-        for (const arg of node.arguments.slice(1)) if (isUntypedValue(arg)) add(arg, convert(type), type);
+      const { name, args: [target, ...others] } = libraryCall(node);
+      if (name === "Object.assign" && target !== undefined && !ts.isObjectLiteralExpression(bare(target))) {
+        for (const arg of others) if (isUntypedValue(arg)) add(arg, convert(typeAt(target)), typeAt(target));
       }
     }
     const isAny = ts.isExpression(node) && (typeAt(node).flags & ts.TypeFlags.Any) !== 0;

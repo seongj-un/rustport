@@ -97,7 +97,7 @@ function touches({ path, anew }, held, used) {
  * (`entry.run(store)`) counts like a call of a function by name. */
 export function functionValues({
   ts, checker, units, assignments, assignedBy, mutating, scan, bare, convertSignature, resolvedDeclaration, targetSymbol, unchangeable, parentClass,
-  isObject, isProjectFile, isLibFile, markUnsupported, note, excerptOf, files,
+  isObject, isProjectFile, isLibFile, libraryCall, markUnsupported, note, excerptOf, files,
 }) {
   const inProject = (node) => node !== undefined && isProjectFile(node.getSourceFile());
 
@@ -343,7 +343,7 @@ export function functionValues({
    * that give back something with it in it, and those that give a part of
    * their object, or something with its parts. */
   const PUTS = new Set(["push", "unshift", "splice", "fill", "set", "add"]);
-  const WRAPS = new Set(["concat", "with", "of", "from", "assign", "freeze", "seal", "values", "entries", "fromEntries"]);
+  const WRAPS = new Set(["concat", "with", "of", "from", "freeze", "seal", "values", "entries", "fromEntries"]);
   const GIVES = new Set([
     "get", "at", "pop", "shift", "find", "findLast", "values", "entries", "slice", "concat", "with", "filter", "sort",
     "toSorted", "reverse", "toReversed", "bind",
@@ -415,8 +415,11 @@ export function functionValues({
     if (!inLibrary(call)) return;
     if (ts.isNewExpression(call)) {
       if (ts.isIdentifier(call.expression) && TABLES.has(call.expression.text)) goesOn(flow, call); // `new Map([..])`
+    } else if (libraryCall(call).name === "Object.assign") {
+      const [target] = libraryCall(call).args;
+      if (target !== undefined && call.arguments[index] !== target) putInto(flow, target, false);
+      goesOn(flow, call);
     } else if (ts.isPropertyAccessExpression(call.expression)) {
-      if (call.expression.name.text === "assign" && index > 0) putInto(flow, call.arguments[0], false);
       if (PUTS.has(call.expression.name.text)) putInto(flow, call.expression.expression, false);
       else if (WRAPS.has(call.expression.name.text) && !ts.isFunctionLike(call.arguments[index])) goesOn(flow, call);
     }
@@ -732,8 +735,8 @@ export function functionValues({
         for (const unit of callees) push(changed.calls, unit, { node, owner });
         if (callees.length === 0 && node.arguments?.some(changesWhatItGets)) {
           changed.read.push({ e: node, node, part: ["*"], anew: false, making: constructing }); // `cfg.rows.forEach(mark)`
-        } else if (callees.length === 0 && inLibrary(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "assign" && node.arguments.length > 0) {
-          changed.read.push({ e: node.arguments[0], node, part: ["*"], anew: false, making: constructing }); // `Object.assign(cfg.page, more)`
+        } else if (callees.length === 0 && libraryCall(node).name === "Object.assign" && libraryCall(node).args.length > 0) {
+          changed.read.push({ e: libraryCall(node).args[0], node, part: ["*"], anew: false, making: constructing }); // `Object.assign(cfg.page, more)`
         }
         for (const unit of callees) {
           node.arguments?.forEach((argument, i) => {

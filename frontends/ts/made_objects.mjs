@@ -7,6 +7,7 @@
 
 import ts from "typescript";
 
+import { libraryCalls } from "./library_calls.mjs";
 import { bare, isAccess, keyOf } from "./syntax.mjs";
 
 const { TypeFlags, SyntaxKind } = ts;
@@ -39,6 +40,8 @@ const isMapped = (type) => (type.objectFlags & ts.ObjectFlags.Mapped) !== 0;
  * module of Node that `e` is. */
 export function madeObjects({ checker, sources, inProgram, symbolOf, memberOf }) {
   const typeAt = (node) => checker.getTypeAtLocation(node);
+  const own = new Set(sources);
+  const libraryCall = libraryCalls(checker, (file) => own.has(file));
   /** `this` in a class is a type parameter. */
   const real = (type) => (type.isTypeParameter() && type.isThisType ? checker.getBaseConstraintOfType(type) ?? type : type);
   const partsOf = (type) => (type.isUnion() ? type.types : [type]).map(real);
@@ -352,18 +355,19 @@ export function madeObjects({ checker, sources, inProgram, symbolOf, memberOf })
       if (callee.text === "Array" && given.length === 1 && !ts.isSpreadElement(node.parent)
         && !(isAccess(node.parent) && FILLS.has(keyOf(node.parent)))) holes.add(idOf(typeAt(node))).add(idOf(checker.getContextualType(node) ?? typeAt(node)));
     }
+    const { name: called, args: [target, ...others] } = libraryCall(node);
+    if (called === "Object.assign") {
+      for (const from of others) {
+        const type = typeAt(from);
+        copies.push([typeAt(target), type]);
+        const isKnown = isObject(type) && checker.getIndexInfosOfType(type).length === 0;
+        for (const key of isKnown ? checker.getPropertiesOfType(type).map((p) => p.name) : [undefined]) write(target, key, target);
+      }
+    }
     if (!isAccess(callee)) return;
     const [name, owner] = [keyOf(callee), bare(callee.expression)];
     const isOdd = owner.text === "Reflect" || (owner.text === "Object" && MAKES_ODD.has(name) && !(name === "setPrototypeOf" && keepsPrototype(given)));
     if (ts.isIdentifier(owner) && isOdd) made.odd ??= `${owner.text}.${name}`;
-    if (ts.isIdentifier(owner) && owner.text === "Object" && name === "assign" && given.length > 0) {
-      for (const from of given.slice(1)) {
-        const type = typeAt(from);
-        copies.push([typeAt(given[0]), type]);
-        const isKnown = isObject(type) && checker.getIndexInfosOfType(type).length === 0;
-        for (const key of isKnown ? checker.getPropertiesOfType(type).map((p) => p.name) : [undefined]) write(given[0], key, given[0]);
-      }
-    }
     const object = checker.getNonNullableType(typeAt(owner));
     if (name === "map" || name === "slice" || name === "concat") mapped.push([object, typeAt(node)]);
     if (!GROWS.has(name) || memberOf(callee) !== undefined) return;
