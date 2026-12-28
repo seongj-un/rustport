@@ -281,15 +281,24 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - Rust 구조체에는 키를 만든 순서, 클래스 이름, 없는 키와 `undefined`인 키의 차이가 없습니다. 그래서 프런트엔드(`print_values.mjs`)가 찍는 값마다 모양을 정해 IR `prints`에 적고, 프롬프트는 그 줄이 있는 함수에만 모양을 알려 줍니다. 예: `` `task` as `Task { id: number, note?: string }` ``
     - 키 순서는 프로그램의 객체 리터럴에서 읽습니다. 클래스는 부모의 필드, 생성자 매개변수로 만든 필드, 선언한 필드 순서입니다. `?`는 값이 없으면 키도 찍지 않는다는 뜻입니다.
     - `JSON.parse`로 읽은 값은 `any`로 적고, 크레이트가 담은 `serde_json::Value`를 그대로 찍습니다.
+    - 모양이 같은 값은 묶어서 한 번만 적습니다(`` `other`, `todo` as `Todo { .. }` ``). 함수 하나가 찍는 값과 모양의 글이 모두 2만 자를 넘으면 멈춥니다.
     - 이런 출력이 없는 프로그램의 프롬프트에는 `js::Shown`과 `js::format_log`도 나오지 않습니다.
-  - 모양이 확실하지 않으면 위의 `node_outside_v1`로 멈추고 이유를 이름에 적습니다. 예: `console.log of an object whose keys main.ts:7 writes in another order`
-    - 종류: `Map`, `Set`과 그 밖의 라이브러리 객체, 함수, `bigint`, 심볼, 정규식 결과, `import * as x`의 `x`, 자기와 같은 것을 담을 수 있는 객체, 객체 타입 둘 이상의 유니언
-    - 어디서 왔는지 모르는 `any`, `unknown`과 타입 매개변수. `function log(x: unknown) { console.log(x); }`도 멈춥니다.
-    - 키: 리터럴마다 순서가 다르거나, 선언보다 키가 많은 객체일 수 있거나, 선택 키를 나중에 넣거나, 없는 것과 `undefined`가 섞이는 객체. `Object.create`, `Object.defineProperty`, 새 키를 넣는 `Object.assign`이 있는 프로그램의 객체
-    - 클래스: 하위 클래스가 있거나, `JSON.parse`가 만들었거나, 같은 모양의 다른 클래스나 리터럴일 수 있는 것
-    - 빈자리가 있을 수 있는 배열(`new Array(3)`, `delete xs[0]`, `xs.length = n`)
+  - 모양은 확실할 때만 알려 줍니다. 확실한 것은 다음뿐입니다.
+    - 문자열, 숫자, 불리언, `null`, `undefined`, 프로그램이 만든 `Date`와 이들의 배열
+    - 객체와 그 배열: 그 타입으로 들어오는 값이 모두 프로그램 안의 객체 리터럴이고, 리터럴들의 키 순서가 같고, `...x`는 모든 필드가 필수인 타입만 펼친 것. 선택 키가 있으면 어디서도 그 키에 `undefined`일 수 있는 값을 넣지 않고, 나중에 대입하지도 않을 때만입니다.
+    - 클래스: 모두 `new C()`로 만들고 하위 클래스가 없는 것. `Record<string, T>`는 `T`가 확실할 때
+    - `JSON.parse(text)`가 준 `any`나 그 일부: 프로그램이 `any`인 값에 아무것도 넣지 않을 때
+    - 경로, 파일 내용, `process.argv`, 오류의 `message`처럼 Node가 글이나 숫자로 주는 값
+  - 나머지는 위의 `node_outside_v1`로 멈추고 이유를 이름에 적습니다. 예: `console.log of an object whose keys main.ts:7 writes in another order`
+    - 출력에 `Map`이나 `Set`이 들어가면 멈춥니다. 그 밖의 라이브러리 객체, 함수, `bigint`, 심볼, 정규식 결과, `import * as x`의 `x`, 자기와 같은 것을 담을 수 있는 객체, 객체 타입 둘 이상의 유니언도 같습니다.
+    - 만든 곳을 다 볼 수 없는 타입: 어떤 값이 어느 타입으로 들어가는지는 `made_objects.mjs`가 대입, 인자, 반환, 배열과 `Map`에 넣기를 따라가며 봅니다. `any`, 타입 단언(`JSON.parse(text) as Task`), 부르는 쪽이 정하는 타입(`load<Task>(path)`), 타입 검사 함수(`x is Task`), 키가 더 많은 객체에서 온 값이 들어가면 멈춥니다.
+    - 키: 리터럴마다 순서가 다르거나, 나중에 새 키를 넣거나(`t.note = note`), 지우거나(`delete t.note`), `Record`나 선택 키가 있는 타입을 펼친 것(`{ a: 1, ...r }`, `{ ...(due && { due }) }`)
+    - `JSON.parse`의 결과: 프로그램이 `any`인 값에 키나 항목을 넣거나, `JSON.parse(text, reviver)`로 읽은 것. JSON에서 읽은 타입의 `Date`
+    - 빈자리가 있을 수 있는 배열: `new Array(3)`, `delete xs[0]`, `xs.length = n`, 끝을 넘겨 쓸 수 있는 `xs[3] = 1`. `xs[xs.length] = v`, `i < xs.length`까지 도는 반복문의 `xs[i] = v`, `fill`로 만든 배열에 쓰는 것은 됩니다.
+    - 어디서 왔는지 모르는 `any`, `unknown`과 타입 매개변수. `function log(x: unknown) { console.log(x); }`도 멈춥니다. `catch (e)`의 `e`와 오류만 받는 매개변수는 오류로 보지만, 다른 객체를 던지거나 넘기는 곳이 있으면 멈춥니다.
+    - `Object.create`, `Object.defineProperty`, `Object.groupBy`, `Reflect`, `Proxy`가 있는 프로그램의 객체
   - 다른 출력 방법도 멈춥니다. `console.table`, `dir`, `group`, `count`, `assert`와 `util.inspect`, `util.format`, 첫 문자열의 `%s`·`%d` 같은 지시자, 함수로 넘긴 `console.log`(`xs.forEach(console.log)`. 문자열 하나만 받는 자리는 됩니다)
-  - 남는 한계: 객체를 키가 더 많은 다른 타입의 이름으로 받아 키를 넣는 것(`const u: { a: number; z?: number } = t; u.z = 1`)은 찾지 못합니다. 이때 `t`를 찍으면 `z`가 빠집니다.
+  - 남는 한계: TypeScript의 타입이 실제 값과 다른 것은 찾지 못합니다. 없는 자리를 읽은 `xs[9]`를 `string` 매개변수로 넘기면 실제로는 `undefined`인데 `string`으로 봅니다.
 - 값 없이 선언만 한 이름(issue #265): `declare const`, `declare let`, `declare var`, `declare function`, `declare class`와 `declare global`, `.d.ts` 파일의 전역은 실행 환경이 값을 주는 이름이라 뼈대에 자리를 두지 않습니다.
   - 진입점에서 닿는 코드가 그 이름을 읽으면 `name declared without a value (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `declared_without_value`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 선언만 하고 읽지 않으면 아무것도 적지 않습니다.
   - `process`와 `console`은 런타임에 있으므로 직접 선언했어도 멈추지 않고 Node의 것으로 봅니다. 타입은 적은 선언을 따릅니다(`declare const process: any`면 `process.argv`도 `any`).
