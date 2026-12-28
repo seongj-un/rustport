@@ -23,7 +23,12 @@ are inside i64. A call either judgment fails counts once in `core_failed`
 to the original, but the core is wrong. Calls going back for an `int`
 beyond i64 are shown apart (`core_int_range`), as are values of another
 type (`fallbacks`, `type`: they never reach the core). A recorded call
-that changed its arguments counts in `args_changed`.
+that changed its arguments counts in `args_changed`. `compared` counts the
+calls that say something of the core: the linked function differed, the
+core alone returned a value (judged against the original's), or the core
+failed. A call that only went back to the original (its type, an `int`
+beyond i64 already, an exception or panic where the original raised) is
+not one, and rustport fails a chosen function with none.
 Last it times the original
 function (`_rustport_orig_<name>`, the same code as before) and the linked
 function on the recorded calls, each for about <seconds>. The answer is one
@@ -412,7 +417,7 @@ def main(argv):
             out["functions"][key] = {"error": short(f"{dotted} import: {type(e).__name__}: {e}")}
             continue
         keywords = tuple(given.get("keyword_only", {}).get(key, []))
-        report = {"calls": 0, "same": 0, "different": 0, "shown": [], "fallbacks": {},
+        report = {"calls": 0, "compared": 0, "same": 0, "different": 0, "shown": [], "fallbacks": {},
                   "unusable": 0, "original_differs": 0, "core_failed": 0, "core_failed_kinds": {},
                   "core_failed_shown": [], "args_changed": 0, "args_changed_shown": [],
                   "core_int_range": 0, "core_int_range_shown": []}
@@ -451,6 +456,7 @@ def main(argv):
                 report["same"] += 1
             else:
                 report["different"] += 1
+                report["compared"] += 1
                 if len(report["shown"]) < SHOWN:
                     report["shown"].append({"args": short(entry["args"]), "expected": short(expected),
                                             "linked": short(got)})
@@ -467,6 +473,12 @@ def main(argv):
                     report["core_int_range_shown"].append({"args": short(entry["args"]),
                                                            "expected": short(expected)})
             kinds = sorted(set(judged.get(key, {})) | {k for k in [core_failure(core, expected, entry)] if k})
+            # The call says something of the core: it returned a value
+            # (the one just judged) or it failed. One that only went back
+            # to the original says nothing: a core that is still `todo!()`
+            # gives the same.
+            if "result" in core or kinds:
+                report["compared"] += 1
             if kinds:
                 report["core_failed"] += 1
                 for kind in kinds:

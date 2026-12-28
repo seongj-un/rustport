@@ -139,6 +139,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드와 정적 setter는 상속한 클래스로 부를 때(`NotFound.bump()`, `NotFound.total = 5`, `NotFound`의 정적 메서드 안의 `this.bump()`) 멈춥니다. 클래스를 변수나 매개변수에 담아 부르는 것(`const K = NotFound; K.bump()`)은 찾지 못합니다. `AppError.count += 1`은 표시하지 않습니다.
   - 오류 클래스의 `get name()`과 `get message()`는 메서드로 옮기지만, 잡은 오류의 `name()`과 `message()`는 필드를 읽으므로 `class use outside the v1 range (a getter for the name or message of an error)`로 표시하고 멈춥니다. 그 클래스나 상속한 클래스의 이름이 진입점에서 닿는 코드에 나올 때입니다.
   - 위의 두 경우를 진입점에서 닿는 코드에서 찾지 못하면 노트만 남기고 멈추지 않습니다.
+  - 클래스의 멤버가 아닌 함수가 `this`를 쓰면 `class use outside the v1 range (this in a function that is no class member)`로 표시하고 같은 방법으로 멈춥니다(issue #297). 객체 리터럴의 메서드와 접근자(`const own = { n: 0, inc() { return ++this.n; } }`), `function` 식(`own.inc = function () { .. }`), `function` 선언(`function inc(this: Counter) { .. }`)입니다. Rust에서 그 함수는 struct의 필드에 담긴 클로저라 같은 객체의 다른 필드에 닿을 수 없습니다. 클래스로 바꿔 쓰거나 화살표 함수가 바깥 변수를 쓰게 하면 옮길 수 있습니다. 화살표 함수의 `this`는 바깥의 것이고, `this`를 쓰지 않는 메서드는 전과 같습니다. 그런 함수가 진입점에서 닿지 않거나 닿지 않는 함수 안에만 있으면 노트만 남깁니다. 클래스의 메서드 안에 있으면 그 클래스의 이름이 닿는 코드에 나올 때 닿는 것으로 봅니다.
   - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
 - TypeScript의 생성자 매개변수 속성(`constructor(public readonly id: number)`)은 필드입니다(issue #157). Node가 `JSON.stringify`와 `Object.keys`에서 먼저 보여 주므로 선언한 필드보다 앞에 둡니다. `private`과 `protected`도 필드이고, `note?: string`은 다른 선택 필드처럼 `Option`입니다. 필드에 넣는 코드는 생성자를 쓰는 모델이 씁니다.
 - TypeScript의 interface에 클래스의 객체를 넣으면 trait입니다(issue #157). 모듈 최상위에 선언하고 메서드(`write(line: string): void`나 `flush: () => number`)가 있는 interface만 봅니다. 클래스에 `implements`가 없어도, interface를 기대하는 자리에 그 클래스의 객체를 주면 됩니다.
@@ -255,15 +256,17 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - Node에서만 되는 것(issue #267): 변환한 프로그램이 Node와 똑같이 할 수 없는 것은 진입점에서 닿는 코드에 있으면 `Node feature outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `node_outside_v1`). 닿지 않는 함수나 프로그램이 불러오지 않는 시험 파일에만 있으면 노트만 남깁니다.
   - 멈추는 것
     - 실행할 때마다 달라지는 값: `Math.random`, `crypto`의 `randomUUID`·`randomBytes`·`randomInt`·키 만들기, `performance`, `process`의 `hrtime`·`uptime`·`memoryUsage`·`pid`, `os`의 `hostname`·`cpus`·`freemem`·`userInfo` 등
-    - 타이머와 `console.time`, 다른 프로세스와 스레드(`child_process`, `worker_threads`), 네트워크(`fetch`, `http`, `net`), `vm`, `sqlite` 등
+    - 타이머와 `console.time`, 나중에 부르는 함수(`process.nextTick`, `queueMicrotask`), 다른 프로세스와 스레드(`child_process`, `worker_threads`, `process.kill`), 네트워크(`fetch`, `http`, `net`), `vm`, `sqlite` 등
+    - 실행 중에 만든 코드: `eval`, `new Function(..)`. `x instanceof Function`은 해당하지 않습니다.
+    - 읽은 것을 콜백으로 주는 `fs` 함수: `readFile`, `readdir`, `stat`, `watch`, `createReadStream` 등. 파일을 바꾸는 `writeFile` 등은 위의 파일 작업 규칙으로 멈춥니다. `readline.createInterface({ input: fs.createReadStream(p) })`에만 쓰는 스트림은 변수에 담았어도 해당하지 않습니다.
     - `process.stdin.on(..)`처럼 조각으로 오는 표준 입력. `readFileSync(process.stdin.fd)`와 `readline.createInterface({ input: process.stdin })`은 해당하지 않습니다.
     - npm 패키지. 파일마다 이름 하나에 한 번만 적습니다. `import type`은 해당하지 않습니다. `node:`를 붙이지 않은 Node 모듈(`import fs from "fs"`)은 패키지가 아니라 붙인 것과 같게 봅니다.
     - `fs/promises`(`fs.promises`). `await`를 옮기는 규칙이 없으므로 이유를 남기고 멈춥니다. 위의 비동기 코드로도 표시합니다.
     - 원본 파일의 위치: `__dirname`, `__filename`, `import.meta`
     - `path.win32`, `path.matchesGlob`, 작업 폴더를 바꾸는 `process.chdir`
-    - 오류를 통째로 찍는 출력: `console.error(err)`, `util.inspect(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다.
+    - 오류를 통째로 찍는 출력: `console.error(err)`, `console.error(err.cause)`, `util.inspect(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다. `err.message ?? err`도 해당하지 않습니다. `err.message || err`는 메시지가 빈 오류에서만 오류를 찍으므로 멈추지 않고 노트를 남깁니다.
   - 이름은 부르는 자리만이 아니라 나오는 자리에서 봅니다. import(별칭, `import x = require(..)`, 다른 파일을 거친 것), `require`, `globalThis`, 별칭(`const m = Math`), 구조 분해(`const { random } = Math`)를 따라갑니다. `Math`나 `process.stdin`을 함수에 넘기거나 필드에 담으면 따라갈 수 없어서 그 자리에서 멈춥니다.
-  - 오류인지는 타입으로 봅니다. `Error`가 든 객체와 배열도 오류로 봅니다. 잡은 오류는 타입이 `unknown`이나 `any`이므로, 그 값을 받은 매개변수(인터페이스와 콜백을 거친 것 포함), 변수, 필드를 따라갑니다. `if (e instanceof Error)`의 `else`에서는 오류로 보지 않습니다.
+  - 오류인지는 타입으로 봅니다. `Error`가 든 객체와 배열도 오류로 봅니다. 잡은 오류는 타입이 `unknown`이나 `any`이므로, 그 값을 받은 매개변수(인터페이스와 콜백을 거친 것 포함), 변수, 필드를 따라갑니다. `if (e instanceof Error)`의 `else`, `if (!(e instanceof Error))`의 안, `if (e instanceof Error) { ..; process.exit(1); }`처럼 끝에서 나가는 블록의 뒤에서는 오류로 보지 않습니다.
   - "이 파일을 직접 실행했는가"를 묻는 식은 답이 정해져 있으면 옮깁니다. `require.main === module`, `import.meta.main`, `import.meta.url === pathToFileURL(process.argv[1]).href`, `fileURLToPath(import.meta.url) === process.argv[1]`, `__filename === process.argv[1]` 같은 식이고, 다른 파일이 불러오지 않는 파일이 하나뿐이면 프로그램은 그 파일에서 시작하므로 모델이 보는 소스에 식 대신 `true`(`!==`이면 `false`)를 씁니다. 노트를 남깁니다. 시작하는 파일이 확실하지 않으면 `import.meta`, `__filename`, `require.main`으로 멈춥니다.
   - 파일을 바꾸는 함수는 `import fs = require("fs")`와 `require("fs")`를 거쳐도 위의 파일 작업 규칙으로 봅니다.
   - `for await (.. of process.stdin)`은 여기가 아니라 위의 비동기 코드로 표시합니다.

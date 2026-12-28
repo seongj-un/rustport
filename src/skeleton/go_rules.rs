@@ -327,6 +327,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         go: Some(GoEntry {
             module: entry,
             inits,
+            scans: !program.library_calls.is_empty(),
         }),
         references: BTreeMap::new(),
         includes,
