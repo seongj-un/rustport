@@ -1577,6 +1577,11 @@ fn asynchronous_code_in_a_method_is_listed_whoever_calls_it() {
             "class Job { run() { later(); } }\nfunction later() { f(); console.log(1); }\nfunction go(job: { run(): void }) { job.run(); }\ngo(new Job());\n",
             3,
         ),
+        // Not a method: the walk of issue #263 finds it.
+        (
+            "class Jobs { static run = () => { f(); }; }\nfunction go(jobs: any) { jobs.run(); }\ngo(Jobs);\n",
+            2,
+        ),
     ] {
         let program = read_main(&format!("{base}{text}"));
         let form = "asynchronous code outside the v1 range (a call that nothing waits for)";
