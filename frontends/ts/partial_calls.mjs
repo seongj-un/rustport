@@ -186,10 +186,12 @@ function asOriginal(run) {
   }
 }
 for (const [id, { found, core }] of Object.entries(reached)) {
-  // `compared`: the calls that say something of the function; compare
-  // fails one with none. Not a call that only went back for a lone
-  // surrogate, which Python cannot even record. One that went back for
-  // its type stays counted, as in Python (docs/partial.md).
+  // `compared`: the calls that say something of the core; compare fails
+  // a function with none. The linked function differed, the core alone
+  // returned a value (judged against the original's), or the core failed.
+  // Not a call that only went back to the original (a lone surrogate,
+  // its type, an exception or panic where the original threw): a core
+  // that is still `todo!()` gives the same (docs/partial.md).
   // `original_differs`: those of `unusable` the original answers otherwise.
   const stats = {
     calls: 0, compared: 0, same: 0, different: 0, unusable: 0, original_differs: 0, fallbacks: {},
@@ -241,8 +243,8 @@ for (const [id, { found, core }] of Object.entries(reached)) {
       }
       kind = coreFailure(answer, recorded);
     }
-    const surrogate = kind === undefined && answer[0] === 2 && answer[1] === "surrogate";
-    if (!same || !surrogate) stats.compared += 1;
+    const returned = answer !== undefined && answer[0] === 0;
+    if (!same || returned || kind !== undefined) stats.compared += 1;
     if (kind !== undefined) {
       stats.core_failed += 1;
       stats.core_failed_kinds[kind] = (stats.core_failed_kinds[kind] ?? 0) + 1;

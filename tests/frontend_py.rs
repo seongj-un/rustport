@@ -2452,6 +2452,23 @@ fn input_raises_and_its_lines_are_listed() {
             &[],
             Some("ValueError"),
         ),
+        // A comprehension beside the call, `:=` in one, and a class body
+        // that binds the name later (issue #280).
+        (
+            "def f(xs) -> list:\n    return [input for input in xs] + [input() for _ in xs]\n",
+            &[2],
+            Some("EOFError"),
+        ),
+        (
+            "def f(xs) -> str:\n    ys = [input := x for x in xs]\n    return input()\n",
+            &[],
+            Some(""),
+        ),
+        (
+            "class A:\n    text = input()\n    input = 1\n    texts = [input() for _ in range(2)]\n",
+            &[2, 4],
+            None,
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let own = "def input() -> str:\n    return \"\"\n";
@@ -2464,6 +2481,82 @@ fn input_raises_and_its_lines_are_listed() {
             let f = function(&program, "main.py", "f");
             assert_eq!(&f.raises.join(" "), raises, "{text}");
         }
+    }
+
+    // As deep as the frontend reads anywhere else.
+    let sum = vec!["1"; 900].join(" + ");
+    let text = format!("{own}\n\nx = {sum}\nprint(input())\n");
+    fs::write(dir.path().join("main.py"), text).unwrap();
+    assert!(listed(&extract_py(dir.path(), None).unwrap()).is_empty());
+}
+
+/// Issue #253: taking or finding an item that is not there raises, by the
+/// type of the receiver, and by either type where it is not known. `pop`
+/// counts as `d[k]` and `xs[i]` do, only where some handler names its error.
+#[test]
+fn a_missing_item_raises_by_the_type_of_the_receiver() {
+    let head = "import os\n\nBOOKS: list[str] = []\n\n\n";
+    let handler = |name: &str| {
+        format!(
+            "\n\ndef safe() -> None:\n    try:\n        print(1)\n    except {name}:\n        pass\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let either = ["KeyError", "ValueError"];
+    for (params, body, caught, want) in [
+        (
+            "xs: list[int]",
+            "xs.remove(1)",
+            "OSError",
+            &["ValueError"][..],
+        ),
+        ("xs: set[int]", "xs.remove(1)", "OSError", &["KeyError"]),
+        ("xs", "xs.remove(1)", "OSError", &either),
+        ("", "BOOKS.remove('a')", "OSError", &["ValueError"]),
+        // A type that is not one of these counts as an unknown one.
+        ("xs: list[int] | None", "xs.remove(1)", "OSError", &either),
+        (
+            "xs: list[int] | None",
+            "if xs is not None:\n        xs.remove(1)",
+            "OSError",
+            &either,
+        ),
+        ("s: str | None", "s.index('a')", "OSError", &["ValueError"]),
+        ("b: bytes", "b.index(b'a')", "OSError", &["ValueError"]),
+        // A parameter named like the module that the file imports.
+        ("os: list[int]", "os.index(1)", "OSError", &["ValueError"]),
+        ("p: str", "import os\n    os.remove(p)", "KeyError", &[]),
+        ("xs: list[int]", "xs.index(1)", "OSError", &["ValueError"]),
+        ("s: str", "s.index('a', 1)", "OSError", &["ValueError"]),
+        ("s: str", "s.rindex('a')", "OSError", &["ValueError"]),
+        ("xs: list[int]", "xs.pop()", "IndexError", &["IndexError"]),
+        ("xs: list[int]", "xs.pop(0)", "LookupError", &["IndexError"]),
+        ("xs: set[int]", "xs.pop()", "KeyError", &["KeyError"]),
+        ("d: dict[str, int]", "d.pop('a')", "KeyError", &["KeyError"]),
+        ("it", "next(it)", "OSError", &["StopIteration"]),
+        // Nothing here can raise, or nothing names what it raises.
+        ("xs: list[int]", "xs.pop()", "KeyError", &[]),
+        ("d: dict[str, int]", "d.pop('a')", "IndexError", &[]),
+        ("d: dict[str, int]", "d.pop('a', 0)", "KeyError", &[]),
+        ("xs: set[int]", "xs.discard(1)", "KeyError", &[]),
+        ("s: str", "s.find('a')", "ValueError", &[]),
+        ("p: str", "os.remove(p)", "KeyError", &[]),
+        (
+            "xs: list[int]",
+            "try:\n        xs.remove(1)\n    except ValueError:\n        pass",
+            "OSError",
+            &[],
+        ),
+    ] {
+        let text = format!(
+            "{head}def f({params}) -> None:\n    {body}\n{}",
+            handler(caught)
+        );
+        fs::write(dir.path().join("main.py"), &text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap();
+        let f = function(&program, "main.py", "f");
+        assert_eq!(f.raises, want, "{text}");
+        assert_eq!(f.throws, !want.is_empty(), "{text}");
     }
 }
 
@@ -2490,6 +2583,84 @@ fn sums_of_values_put_in_later_are_listed() {
     assert_eq!(want.len(), 19);
     assert_eq!(got, want);
     assert_eq!(lines(&["  # ints"]).len(), 7);
+}
+
+/// Issue #280: a list, set or dict that one statement gives two names may be
+/// given floats through either, `:=` in a comprehension binds a name of the
+/// function around it, and a field may be reached by the text of its name.
+/// A sum is listed there, and not where only ints go in.
+#[test]
+fn sums_of_what_is_reached_another_way_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = |text: &str| fs::write(dir.path().join("main.py"), text).unwrap();
+    let listed = |rel: &str| {
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        program.float_sums.iter().any(|l| l.file == rel)
+    };
+    for (body, want) in [
+        ("a = b = [0, 0]; b[0] += ps[0]; return sum(a)", true),
+        ("a = b = [0, 0]; a[0] = ps[0]; return sum(b)", true),
+        ("a = b = {1, 2}; a.add(ps[0]); return sum(b)", true),
+        ("a = b = {1: 1}; a[1] = ps[0]; return sum(b.values())", true),
+        (
+            "a, b = c = ([0], [0]); c[0][0] = ps[0]; return sum(a)",
+            true,
+        ),
+        ("a = (b := [0, 0]); a[0] = ps[0]; return sum(b)", true),
+        ("g(a := [0, 0], ps); return sum(a)", true),
+        ("(a := [0, 0]).append(ps[0]); return sum(a)", true),
+        (
+            "a = 0; b = [a := a + p for p in ps]; return sum([a, 1])",
+            true,
+        ),
+        (
+            "a = 0; b = [[a := p for p in ps] for _ in ps]; return sum([a, 1])",
+            true,
+        ),
+        (
+            "a = 0; return (lambda p: [a := p, sum([a, 1])])(ps[0])",
+            true,
+        ),
+        ("a = [0, 0]; a[0] += 1; return sum(a)", false),
+        ("a = b = 0; a += 1; return sum([a, b])", false),
+        ("return sum(a) if (a := [1, 2]) else 0", false),
+        (
+            "a = 0; b = [a := n for n in range(3)]; return sum([a, 1])",
+            false,
+        ),
+    ] {
+        main(&format!("def f(ps: list[float]) -> float:\n    {body}\n"));
+        assert_eq!(listed("main.py"), want, "{body}");
+    }
+    for (store, sum, want) in [
+        ("self.xs = xs = [0]; xs[0] = p", "sum(c.xs)", true),
+        ("self.xs = self.ys = [0]; self.ys[0] = p", "sum(c.xs)", true),
+        ("getattr(self, 'xs')[0] = p", "sum(c.xs)", true),
+        ("getattr(self, name)[0] = p", "sum(c.xs)", true),
+        ("getattr(self, 'xs')[0] = 3", "sum(c.xs)", false),
+        ("getattr(self, 'ys')[0] = p", "sum(c.xs)", false),
+        ("self.__dict__['n'] = p", "sum([c.n, 1])", true),
+        ("self.__dict__['n'] += p", "sum([c.n, 1])", true),
+        ("self.__dict__[name] = p", "sum([c.n, 1])", true),
+        ("self.__dict__['xs'][0] = p", "sum(c.xs)", true),
+        ("self.__dict__.update(n=p)", "sum([c.n, 1])", true),
+        ("self.__dict__['m'] = p", "sum([c.n, 1])", false),
+        ("print(self.__dict__['n'])", "sum([c.n, 1])", false),
+    ] {
+        main(&format!(
+            "class C:\n    def __init__(self) -> None:\n        self.xs = [0]\n        self.n = 0\n\n    def put(self, p: float, name: str) -> None:\n        {store}\n\n\ndef f(c: C) -> float:\n    return {sum}\n"
+        ));
+        assert_eq!(listed("main.py"), want, "{store}");
+    }
+    fs::write(
+        dir.path().join("rates.py"),
+        "HELD = [0]\nprint(sum(HELD))\n",
+    )
+    .unwrap();
+    for (import, want) in [("rates", true), ("math", false)] {
+        main(&format!("from {import} import *\n\nHELD[0] += 0.5\n"));
+        assert_eq!(listed("rates.py"), want, "{import}");
+    }
 }
 
 /// Issue #212: the type of a name is worked out once, not once for each
@@ -2589,28 +2760,104 @@ fn a_field_that_starts_as_an_int_and_took_floats_is_a_number() {
     );
 }
 
-/// Issue #201: Python takes no name that starts with two underscores as a
-/// member of an enum (checked with CPython 3.12.13 and 3.14.6): `A` is 1
-/// here, not 101. In a class whose own name starts with an underscore it
-/// does take `__base`.
+/// Issue #280: `rate = 0` in a class body stays the constant `0` that the
+/// rules write, also when an object got a float of that name. The report
+/// says so, where it said that the attribute took the number type.
 #[test]
-fn enum_names_with_two_underscores_are_no_members() {
+fn a_class_attribute_that_took_floats_is_noted_as_a_constant() {
     let dir = tempfile::tempdir().unwrap();
-    let body = "    __base = 100\n    __doc__ = \"levels\"\n    A = auto()\n    _B = auto()\n";
     fs::write(
         dir.path().join("main.py"),
-        format!("from enum import Enum, auto\n\n\nclass Level(Enum):\n{body}\n\nclass _Level(Enum):\n{body}"),
+        "class Rate:
+    rate = 0
+    seen = 0
+
+    def put(self, rate: float) -> None:
+        self.rate = rate
+",
     )
     .unwrap();
-    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
-    let members = |name: &str| -> Vec<String> {
-        match program.item("main.py", name) {
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {},
+            "classes": {"main.py:Rate": {"rate": ["float", "int"], "seen": ["int"]}}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    match program.item("main.py", "Rate") {
+        Some(Item::Class(c)) => assert!(c.fields.iter().all(|f| f.ty == Type::Int)),
+        other => panic!("{other:?}"),
+    }
+    let about = |name: &str| -> Vec<&String> {
+        program.notes.iter().filter(|n| n.contains(name)).collect()
+    };
+    assert_eq!(
+        about("Rate.rate"),
+        ["main.py: Rate.rate: 실행 중 int와 float이 모두 왔지만 클래스 속성은 상수로 남습니다"]
+    );
+    assert!(about("Rate.seen").is_empty());
+}
+
+/// Issues #201 and #280: which names of an enum are members, and under which
+/// name (checked with CPython 3.12.13, 3.13.15 and 3.14.7). `A` is 1 in
+/// `Level`, not 101. A class whose own name starts with an underscore does
+/// take `__base`, under its private name.
+#[test]
+fn enum_names_with_two_underscores_are_members_as_in_python() {
+    let dir = tempfile::tempdir().unwrap();
+    let members = |name: &str, body: &[&str]| -> (Vec<String>, Vec<u32>) {
+        let body: String = body.iter().map(|l| format!("    {l}\n")).collect();
+        let text = format!("from enum import Enum, auto\n\nclass {name}(Enum):\n{body}");
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let names = match program.item("main.py", name) {
             Some(Item::Enum(e)) => e.members.iter().map(|m| m.name.clone()).collect(),
             other => panic!("{other:?}"),
+        };
+        for u in &program.unsupported {
+            assert_eq!(u.construct, "enum member other than NAME = value");
         }
+        (names, program.unsupported.iter().map(|u| u.line).collect())
     };
-    assert_eq!(members("Level"), ["A", "_B"]);
-    assert_eq!(members("_Level"), ["__base", "A", "_B"]);
+    let base = [
+        "__base = 100",
+        "__doc__ = 'levels'",
+        "A = auto()",
+        "_B = auto()",
+        "__ = 50",
+        "___ = 60",
+    ];
+    for (class, want) in [
+        ("Level", &["A", "_B", "__", "___"][..]),
+        ("_Level", &["_Level__base", "A", "_B", "__", "___"]),
+        ("__Level", &["_Level__base", "A", "_B", "__", "___"]),
+        ("_", &["__base", "A", "_B", "__", "___"]),
+    ] {
+        assert_eq!(
+            members(class, &base),
+            (want.iter().map(|w| w.to_string()).collect(), vec![]),
+            "{class}"
+        );
+    }
+    // What changes how the enum behaves stops, as `def __str__` does.
+    let stops = [
+        "A = 1",
+        "__str__ = lambda self: 'a'",
+        "__hash__ = None",
+        "_ignore_ = ['T']",
+        "_order_ = 'A'",
+        "__order__ = 'A'",
+        "shown = lambda self: 'a'",
+        "__slots__ = ()",
+    ];
+    assert_eq!(
+        members("Level", &stops),
+        (vec!["A".to_string()], (5..=10).collect())
+    );
 }
 
 /// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
@@ -4973,6 +5220,239 @@ if __name__ == "__main__":
     );
 }
 
+/// Issue #256: the functions of `os.path`, `os.getcwd` and `time.sleep` the
+/// runtime has are its own, by any name the imports give them: no mark, the
+/// function to call in what the prompt says, and a `Result` where Python
+/// may raise. `sleep` with a number known not to be negative raises
+/// nothing.
+#[test]
+fn os_path_and_sleep_are_the_runtimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |text: &str| fs::write(dir.path().join("main.py"), text).unwrap();
+    let read = || extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let hints = |program: &Program, name: &str| {
+        let skeleton = rustport::skeleton::generate(program, "looks");
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        assert!(!slot.writes_files, "{name}");
+        slot.hints.join("\n")
+    };
+    for (imports, exists, sleep) in [
+        ("import os\nimport time", "os.path.exists", "time.sleep"),
+        (
+            "import os.path\nimport time as t",
+            "os.path.exists",
+            "t.sleep",
+        ),
+        (
+            "import os.path as osp\nfrom time import sleep as nap",
+            "osp.exists",
+            "nap",
+        ),
+        (
+            "from os import path\nfrom time import sleep",
+            "path.exists",
+            "sleep",
+        ),
+        (
+            "import time\nfrom os.path import exists as there",
+            "there",
+            "time.sleep",
+        ),
+    ] {
+        write(&format!(
+            "{imports}\n\nSTEP = 0.5\n\n\ndef look(p: str) -> bool:\n    {sleep}(STEP)\n    {sleep}(2)\n    return {exists}(p)\n\n\ndef wait(n: float) -> None:\n    {sleep}(n)\n\n\ndef plain(path: str) -> str:\n    return path\n\n\nprint(look(plain('a')))\nwait(1)\n"
+        ));
+        let program = read();
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+        let throws = |name: &str| function(&program, "main.py", name).throws;
+        assert_eq!(
+            (throws("look"), throws("wait"), throws("plain")),
+            (false, true, false),
+            "{imports}"
+        );
+        let look = hints(&program, "look");
+        for expect in [
+            "`os.path.exists(p)` is `py::ospath::exists(&p)`.",
+            "`time.sleep(s)` is `py::time::sleep(s)`;",
+        ] {
+            assert_eq!(look.matches(expect).count(), 1, "{imports}\n{look}");
+        }
+        assert!(!hints(&program, "wait").contains("ospath"), "{imports}");
+        assert_eq!(hints(&program, "plain"), "", "{imports}");
+    }
+
+    // Every function, and `getsize` raises.
+    write(
+        "import os\n\n\ndef all(p: str) -> None:\n    a, b = os.path.split(p)\n    c, d = os.path.splitext(p)\n    print(a, b, c, d, os.path.isfile(p), os.path.isdir(p), os.path.join(a, b), os.path.dirname(p))\n    print(os.path.basename(p), os.path.normpath(p), os.path.abspath(p), os.getcwd())\n\n\ndef size(p: str) -> int:\n    return os.path.getsize(p)\n\n\ndef largest(names: list[str]) -> str:\n    names.sort(key=os.path.getsize)\n    return max(names, key=os.path.getsize)\n\n\nall('a')\nprint(size('a'), largest(['a']))\n",
+    );
+    let program = read();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let throws = |name: &str| function(&program, "main.py", name).throws;
+    assert_eq!(
+        (throws("all"), throws("size"), throws("largest")),
+        (false, true, true)
+    );
+    let all = hints(&program, "all");
+    for call in [
+        "split(&p)",
+        "splitext(&p)",
+        "is_file(&p)",
+        "is_dir(&p)",
+        "join(&a, &[&b, &c])",
+        "dirname(&p)",
+        "basename(&p)",
+        "normpath(&p)",
+        "env::abspath(&p)",
+        "env::getcwd()",
+    ] {
+        assert!(
+            all.contains(&format!("`py::ospath::{call}`")),
+            "{call}\n{all}"
+        );
+    }
+    assert!(hints(&program, "largest").contains("`py::ospath::env::getsize(&p)`"));
+}
+
+/// The other uses of `os` and `time` are marked at the import with what is
+/// outside, as is a use whose meaning is not certain: an argument that is
+/// no text, a module as a value, a name bound twice, the place of the
+/// script. A local with a module's name and a project's own `time.py` are
+/// neither.
+#[test]
+fn other_uses_of_os_and_time_are_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    let marks = || -> Vec<String> {
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let lines = program.unsupported.iter().map(|u| {
+            let name = u
+                .construct
+                .strip_prefix("import of a standard module outside the v1 range ");
+            format!("{} {}", u.line, name.unwrap_or(&u.construct))
+        });
+        lines.collect()
+    };
+    for (text, expected) in [
+        (
+            "import os\nimport time\nprint(os.environ, os.sep, os.path.exists('a'))\nprint(time.time())\n",
+            &["1 (os.environ, os.sep)", "2 (time.time)"][..],
+        ),
+        (
+            "from os import path, getpid\nfrom time import *\nprint(path.realpath('a'), getpid())\n",
+            &[
+                "1 (os.path.realpath)",
+                "1 (os.getpid)",
+                "2 star import",
+                "2 (time)",
+            ],
+        ),
+        (
+            "def f():\n    import os\n    print(os.name)\nf()\n",
+            &["2 (os.name)"],
+        ),
+        (
+            "import os\nprint(os.path.exists(0), os.path.isfile(b'a'), os.path.join(None, 'a'))\n",
+            &["1 (os.path.exists, os.path.isfile, os.path.join)"],
+        ),
+        (
+            "import os\ndef f(*parts):\n    return os.path.join(*parts)\nprint(f('a'), os.path.basename(path='a'), os.getcwd(1))\n",
+            &["1 (os.getcwd, os.path.basename, os.path.join)"],
+        ),
+        (
+            "import os\nlook = os.path\nprint(look.exists('a'))\n",
+            &["1 (os.path)"],
+        ),
+        (
+            "import os\nsize = os.path.getsize\nprint(size('a'))\n",
+            &["1 (os.path.getsize)"],
+        ),
+        (
+            "import time\ntime.sleep = print\ntime.sleep(1)\n",
+            &["1 (time.sleep)"],
+        ),
+        (
+            "try:\n    import os\nexcept ImportError:\n    os = None\nprint(os.path.exists('a'))\n",
+            &["2 (os)"],
+        ),
+        (
+            "import os\nimport sys\nHERE = os.path.dirname(os.path.abspath(__file__))\nprint(os.path.join(HERE, 'a'), os.path.dirname(sys.argv[0]), os.path.basename(sys.argv[0]))\n",
+            &[
+                "1 (os.path.abspath of __file__, os.path.dirname of __file__, os.path.dirname of sys.argv[0])",
+            ],
+        ),
+        (
+            "import os\nprint(os.path.exists('\\udcff'))\n",
+            &["2 unpaired surrogate in a string (a Rust String cannot hold it)"],
+        ),
+        // Controls: a parameter and a local with the module's name.
+        (
+            "from os import path\nimport time\ndef f(path):\n    time = path.nothing\n    return time\nprint(path.exists('a'))\n",
+            &[],
+        ),
+    ] {
+        write("main.py", text);
+        assert_eq!(marks(), expected, "{text}");
+    }
+    write(
+        "main.py",
+        "from util import exists, os\nprint(os.environ, exists('a'))\n",
+    );
+    write("util.py", "import os\nfrom os.path import exists\n");
+    assert_eq!(marks(), ["1 (os)", "2 (os.path.exists)"]);
+    write("util.py", "");
+    write("main.py", "import time\nprint(time.time())\n");
+    write("time.py", "def time() -> int:\n    return 1\n");
+    assert_eq!(marks(), Vec::<String>::new());
+}
+
+/// An import in the main guard, an `if` or a `try` of the module binds the
+/// name once, as one at the top does: it was taken for a second binding, so
+/// every use was marked. A real second binding there still is.
+#[test]
+fn an_import_in_the_main_guard_is_one_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |text: &str| {
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let marks: Vec<String> = program
+            .unsupported
+            .iter()
+            .map(|u| format!("{} {}", u.line, u.construct))
+            .collect();
+        let calls: Vec<String> = program
+            .system_calls
+            .iter()
+            .map(|c| format!("{} {}", c.line, c.call))
+            .collect();
+        (marks, calls)
+    };
+    for (text, calls) in [
+        (
+            "if __name__ == \"__main__\":\n    import os\n    print(os.getcwd())\n",
+            &["3 os.getcwd"][..],
+        ),
+        (
+            "import os\nif __name__ == \"__main__\":\n    import os\n    print(os.path.exists('a'))\n",
+            &["4 os.path.exists"],
+        ),
+        (
+            "try:\n    from time import sleep\nexcept ImportError:\n    raise SystemExit(1)\nsleep(0)\n",
+            &["5 time.sleep"],
+        ),
+    ] {
+        let (marks, found) = read(text);
+        assert_eq!(marks, Vec::<String>::new(), "{text}");
+        assert_eq!(found, calls, "{text}");
+    }
+    let (marks, _) = read(
+        "if __name__ == \"__main__\":\n    import os\n    print(os.getcwd())\n    os = None\n",
+    );
+    assert_eq!(
+        marks,
+        ["2 import of a standard module outside the v1 range (os)"]
+    );
+}
+
 /// Issue #182: `os.makedirs` and `os.mkdir`, by any name the imports give
 /// them, are the runtime's: each call is recorded with the most bits it
 /// can give (`makedirs` makes parents with 0o777), and the skeleton tells
@@ -6061,5 +6541,285 @@ fn a_number_of_a_constant_raises_only_when_python_does() {
             Some(Item::Const(c)) => assert_eq!(c.ty, ty, "{name}"),
             other => panic!("{name}: {other:?}"),
         }
+    }
+}
+
+/// Issue #271: what the code that the entry point reaches uses and the
+/// converted program would not have, one entry for each name and line. The
+/// controls next to them: what only unreached code uses, an import nothing
+/// reads, names of the project's own, what the runtime has.
+#[test]
+fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>, &'a [&'a str]);
+    let cases: &[Case] = &[
+        // By the module's own name, whatever the program calls it; not the
+        // name in a hint, not `date` in a function nothing calls.
+        (
+            &[(
+                "main.py",
+                "import random as r\nfrom datetime import date, datetime as dt\nimport click\n\n\ndef day(d: date) -> int:\n    return dt.now().year + r.randint(1, 2)\n\n\ndef never() -> date:\n    return date.today()\n\n\nif __name__ == \"__main__\":\n    print(day(None))\n",
+            )],
+            None,
+            &[
+                "Standard datetime.datetime.now main.py:7",
+                "Standard random.randint main.py:7",
+            ],
+        ),
+        // A method nothing names is not reached, one of the same name is.
+        (
+            &[(
+                "main.py",
+                "import random\n\n\nclass Dice:\n    def roll(self):\n        return random.randint(1, 6)\n\n    def cheat(self):\n        return random.choice([6])\n\n\nclass Coin:\n    def roll(self):\n        return random.random()\n\n\nprint(Dice().roll())\n",
+            )],
+            None,
+            &["Standard random.randint main.py:6"],
+        ),
+        // A name computed while the program runs reaches every function.
+        (
+            &[(
+                "main.py",
+                "import random\nimport sys\n\n\nclass Dice:\n    def do_roll(self):\n        return random.randint(1, 6)\n\n\ndef never():\n    return random.random()\n\n\nprint(getattr(Dice(), \"do_\" + sys.argv[1])())\n",
+            )],
+            None,
+            &[
+                "Standard random.randint main.py:7",
+                "Standard random.random main.py:11",
+            ],
+        ),
+        // The entry file says which modules run: not `tool.py`, and not the
+        // main guard of `used.py`. Without it every module counts.
+        (
+            &[
+                ("main.py", "import used\n\nprint(used.A)\n"),
+                (
+                    "used.py",
+                    "import random\n\nA = random.random()\nif __name__ == \"__main__\":\n    print(random.choice([1]))\n",
+                ),
+                (
+                    "tool.py",
+                    "import random\n\nif __name__ == \"__main__\":\n    print(random.random())\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random used.py:3"],
+        ),
+        (
+            &[
+                ("main.py", "import used\n\nprint(used.A)\n"),
+                (
+                    "used.py",
+                    "import random\n\nA = random.random()\nif __name__ == \"__main__\":\n    print(random.choice([1]))\n",
+                ),
+                (
+                    "tool.py",
+                    "import random\n\nif __name__ == \"__main__\":\n    print(random.random())\n",
+                ),
+            ],
+            None,
+            &[
+                "Standard random.random tool.py:4",
+                "Standard random.random used.py:3",
+                "Standard random.choice used.py:5",
+            ],
+        ),
+        // A module that lies in the folder of the file and not in the
+        // source folder, and relative imports of nothing.
+        (
+            &[
+                (
+                    "app/main.py",
+                    "import store\nfrom . import gone\nfrom .lost import x\nfrom .store import y\n\nprint(store.y)\n",
+                ),
+                ("app/store.py", "y = 1\n"),
+            ],
+            Some("app/main.py"),
+            &[
+                "ProjectModule store app/main.py:1",
+                "ProjectModule .gone app/main.py:2",
+                "ProjectModule .lost app/main.py:3",
+            ],
+        ),
+        // An import the type checker alone runs, and one the program does
+        // without; the second is used.
+        (
+            &[(
+                "main.py",
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from gone import Thing\ntry:\n    import yaml\nexcept ImportError:\n    yaml = None\n\nprint(yaml)\n",
+            )],
+            None,
+            &["Package yaml main.py:10"],
+        ),
+        // `eval` of the builtins, not the project's `exec` nor `re.compile`.
+        (
+            &[(
+                "main.py",
+                "from re import compile\n\n\ndef exec(x):\n    return x\n\n\nprint(eval(\"1\"), exec(\"2\"), compile(\"a\"))\n",
+            )],
+            None,
+            &["RunTimeCode eval main.py:8"],
+        ),
+        // Constructs the rules leave out where the crate still compiles;
+        // not an abstract class, an enum with a `str` base, a property.
+        (
+            &[(
+                "main.py",
+                "from abc import ABC, abstractmethod\nfrom enum import Enum\n\n\nclass Shape(ABC):\n    @abstractmethod\n    def area(self): ...\n\n\nclass Color(str, Enum):\n    RED = \"r\"\n\n\nclass Base:\n    @property\n    def x(self):\n        return 1\n\n\nclass Both(Base, Shape):\n    def __getattr__(self, name):\n        return name\n\n    def area(self):\n        return 1\n\n\nclass Unused(Base, Shape):\n    pass\n\n\nprint(Color.RED, Both().q)\n",
+            )],
+            None,
+            &[
+                "Construct Both.__getattr__ main.py:21",
+                "Construct class Both(Base, Shape) main.py:20",
+            ],
+        ),
+        // What `os` and `time` give the runtime, and what they do not.
+        (
+            &[(
+                "main.py",
+                "import os\nimport time\n\nprint(os.getcwd(), os.path.exists(\"a\"), os.environ[\"A\"])\ntime.sleep(0)\nprint(time.time())\n",
+            )],
+            None,
+            &[
+                "Standard os.environ main.py:4",
+                "Standard time.time main.py:6",
+            ],
+        ),
+        // The same for an import inside the main guard.
+        (
+            &[(
+                "main.py",
+                "if __name__ == \"__main__\":\n    import os\n\n    print(os.getcwd(), os.name)\n",
+            )],
+            None,
+            &["Standard os.name main.py:4"],
+        ),
+        // Functions and classes of a module by its dotted name, and of one
+        // that the package's own file imports; not a parameter of that name.
+        (
+            &[
+                (
+                    "main.py",
+                    "import shop.cart\n\nprint(shop.cart.total(\"1\"), shop.cart.Cart().roll())\n",
+                ),
+                (
+                    "shop/cart.py",
+                    "import os\nimport random\n\n\ndef total(x):\n    return x, os.environ[\"HOME\"]\n\n\nclass Cart:\n    def roll(self):\n        return random.random()\n\n    def never(self):\n        return random.choice([1])\n\n\ndef never():\n    return random.choice([1])\n",
+                ),
+            ],
+            Some("main.py"),
+            &[
+                "Standard os.environ shop/cart.py:6",
+                "Standard random.random shop/cart.py:11",
+            ],
+        ),
+        (
+            &[
+                (
+                    "main.py",
+                    "import shop\n\n\ndef name(shop):\n    return shop.cart.go()\n\n\nprint(shop.cart.total(), name)\n",
+                ),
+                ("shop/__init__.py", "from . import cart\n"),
+                (
+                    "shop/cart.py",
+                    "import random\n\n\ndef total():\n    return random.random()\n\n\ndef go():\n    return random.choice([1])\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random shop/cart.py:5"],
+        ),
+        // A class inside a class, and a method that a base of a base may
+        // call; not where every base is the project's own.
+        (
+            &[(
+                "main.py",
+                "import json\nimport random\n\n\nclass Outer:\n    class Dice:\n        def roll(self):\n            return random.random()\n\n    class Unused:\n        def roll(self):\n            return random.choice([1])\n\n\nclass Base(json.JSONEncoder):\n    pass\n\n\nclass Mine(Base):\n    def default(self, o):\n        return random.randint(1, 6)\n\n\nclass Plain(Outer):\n    def default(self, o):\n        return random.choice([1])\n\n\nprint(Outer.Dice().roll(), json.dumps(1, cls=Mine), Plain())\n",
+            )],
+            Some("main.py"),
+            &[
+                "Standard random.random main.py:8",
+                "Standard random.randint main.py:21",
+            ],
+        ),
+        // Names that come through a module of the project; not one that the
+        // file defines itself, and none that `__all__` keeps back.
+        (
+            &[
+                (
+                    "main.py",
+                    "from common import *\nfrom common import uuid as ids\nimport common\n\n\ndef choice(x):\n    return x\n\n\nprint(random.randint(1, 6), ids.uuid4(), common.random.random(), os.name, choice(1), A)\n",
+                ),
+                (
+                    "common.py",
+                    "import os\nimport random\nimport uuid\nfrom random import choice\n\nA = os.getcwd()\n",
+                ),
+            ],
+            Some("main.py"),
+            &[
+                "Standard os.name main.py:10",
+                "Standard random.randint main.py:10",
+                "Standard random.random main.py:10",
+                "Standard uuid.uuid4 main.py:10",
+            ],
+        ),
+        (
+            &[
+                (
+                    "main.py",
+                    "from common import *\n\ntry:\n    print(random, _hidden)\nexcept NameError:\n    print(A)\n",
+                ),
+                (
+                    "common.py",
+                    "import random\nimport random as _hidden\n\n__all__ = [\"A\"]\nA = 1\n",
+                ),
+            ],
+            Some("main.py"),
+            &[],
+        ),
+        // A star of a module the rules know stays a note.
+        (
+            &[(
+                "main.py",
+                "from math import *\nfrom tkinter import *\n\nprint(sqrt(4), pi)\n",
+            )],
+            Some("main.py"),
+            &["Standard tkinter.* main.py:2"],
+        ),
+        // No computed name finds a function of a file nothing imports.
+        (
+            &[
+                (
+                    "main.py",
+                    "import argparse\nimport used\n\nprint(vars(argparse.ArgumentParser().parse_args([])), used.A)\n",
+                ),
+                (
+                    "used.py",
+                    "import random\n\nA = 1\n\n\ndef draw():\n    return random.random()\n",
+                ),
+                (
+                    "tool.py",
+                    "import os\n\n\ndef home():\n    return os.environ[\"HOME\"], eval(\"1\")\n",
+                ),
+            ],
+            Some("main.py"),
+            &["Standard random.random used.py:7"],
+        ),
+    ];
+    for (files, entry, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in *files {
+            let path = dir.path().join("src").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let program = frontend::extract_py_from(&dir.path().join("src"), None, *entry)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut found: Vec<String> = program
+            .outside_uses
+            .iter()
+            .map(|u| format!("{:?} {} {}:{}", u.kind, u.name, u.file, u.line))
+            .collect();
+        found.sort();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{files:?}");
     }
 }

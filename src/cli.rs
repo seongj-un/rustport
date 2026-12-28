@@ -25,8 +25,9 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
   rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]
                    [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
                    [--skeleton-only]
-  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> --skeleton-only
-                   [--lang ts|python|c] [--target-dir <폴더>]
+  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> [--skeleton-only]
+                   [--lang ts|python|c] [--model <이름>]
+                   [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
   rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]
 
 명령:
@@ -49,7 +50,10 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
            --skeleton-only  규칙으로 만든 뼈대만 쓰고 cargo check로 확인합니다.
            --partial        고른 함수만 옮깁니다(docs/partial.md). suggest가 준 ID를
                             쉼표로 잇거나 rustport-partial.toml을 줍니다. TypeScript,
-                            Python, C를 받고, 아직 --skeleton-only와 함께만 씁니다.
+                            Python, C를 받습니다. --skeleton-only를 주면 뼈대만 쓰고,
+                            주지 않으면 모델이 고른 함수의 본문을 채운 뒤
+                            compare --partial과 같은 비교로 확인합니다(케이스가 있는
+                            샘플이어야 하고, 아직 Python 프로젝트만 됩니다).
            격리를 쓸 수 없으면 변환하지 않습니다(--no-sandbox 없음).
   suggest  Rust로 옮길 만한 함수를 점수 순으로 추천하고, 나머지 함수는 빼는
            이유를 붙입니다(docs/partial.md). 샘플이면 케이스를 격리 안에서
