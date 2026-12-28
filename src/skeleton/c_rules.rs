@@ -792,20 +792,38 @@ impl Gen<'_> {
     /// can write, until nothing more can be added.
     fn declare_types(&mut self) {
         let program = self.program;
-        let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // The modules that have each type: its own, and those that take it
+        // from there. A module has one place for a name, so its types have
+        // different ones: `typedef struct point Point;` of a header and the
+        // `struct point` of another file (issue #316).
+        let mut seen_by: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
+        for (at, module) in program.modules.iter().enumerate() {
+            let own = module
+                .items
+                .iter()
+                .map(|item| (module.file.as_str(), item.name()));
+            let imported = module.imports.iter().flat_map(|import| {
+                let names = import.names.iter().filter(|n| n.type_only);
+                names.filter_map(|n| Some((import.file.as_deref()?, n.name.as_str())))
+            });
+            for of in own.chain(imported).chain(used_types(module)) {
+                seen_by.entry(of).or_default().insert(at);
+            }
+        }
+        let mut taken = vec![BTreeSet::from(["Arg".to_string()]); program.modules.len()];
         let mut rust_name = |file: &str, name: &str| {
             // Every module imports `crate::c::Arg`: a C type `arg` must not
             // take that name (issue #28). Nor may `option`, `vec` or
             // `string` hide Rust's: a table with `NULL` is of `Option`,
             // `main` takes a `Vec`, and bodies use the rest of the prelude
             // (PR #174 review).
-            let used = taken
-                .entry(file.to_string())
-                .or_insert_with(|| BTreeSet::from(["Arg".to_string()]));
+            let seen_by = &seen_by[&(file, name)];
             let n = names::unique(names::pascal(name), |n| {
-                RESERVED_TYPE_NAMES.contains(&n) || used.contains(n)
+                RESERVED_TYPE_NAMES.contains(&n) || seen_by.iter().any(|at| taken[*at].contains(n))
             });
-            used.insert(n.clone());
+            for at in seen_by {
+                taken[*at].insert(n.clone());
+            }
             n
         };
         for module in &program.modules {

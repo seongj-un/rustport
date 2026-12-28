@@ -2165,6 +2165,105 @@ int main(void) { return list_sum() + (int)tree_sum(); }
     }
 }
 
+/// Issue #316: C has a `struct point` and a `Point` side by side, Rust calls
+/// both `Point`. A header names the type and another file has its fields:
+/// the module that declares one took the other in too (`E0255`), and a file
+/// that reads both headers took both (`E0252`).
+#[test]
+fn two_types_a_module_sees_have_two_rust_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "shape.h",
+            "typedef struct point Point;\nint width(const Point *p);\n",
+        ),
+        (
+            "polar.c",
+            "#include \"shape.h\"
+struct point { int x; int y; };
+int width(const Point *p) { return p->x; }
+",
+        ),
+        ("names.h", "typedef struct token Token;\n"),
+        ("token.h", "struct token { int kind; };\n"),
+        (
+            "main.c",
+            "#include \"names.h\"
+#include \"shape.h\"
+#include \"token.h\"
+static int kind(Token t) { return t.kind; }
+static int also(struct token t) { return t.kind; }
+int main(void) { struct token t = {1}; return kind(t) + also(t) + width(0); }
+",
+        ),
+        // A `Point` no other file sees keeps its name.
+        (
+            "zero.c",
+            "struct point { double at; };
+double at(struct point p) { return p.at; }
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let files = skeleton::generate(&program, "named").render_alone().files;
+    for (file, wants) in [
+        (
+            "src/shape.rs",
+            ["use crate::polar::{Point};\n", "pub type Point2 = Point;\n"],
+        ),
+        (
+            "src/polar.rs",
+            [
+                "pub struct Point {\n    pub x: i32,\n    pub y: i32,\n}",
+                "pub fn width(mut p: &Point2) -> i32 {",
+            ],
+        ),
+        (
+            "src/main_c.rs",
+            [
+                "fn kind(mut t: Token) -> i32 {",
+                "fn also(mut t: Token2) -> i32 {",
+            ],
+        ),
+        (
+            "src/zero.rs",
+            [
+                "pub struct Point {\n    pub at: f64,\n}",
+                "pub fn at(mut p: Point) -> f64 {",
+            ],
+        ),
+    ] {
+        let code = &files[file];
+        for want in wants {
+            assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+        }
+    }
+    // One name, one type in every module.
+    for (file, code) in &files {
+        let mut names: Vec<&str> = Vec::new();
+        for line in code.lines() {
+            if let Some((_, list)) = line
+                .strip_prefix("use crate::")
+                .and_then(|l| l.split_once("::{"))
+            {
+                names.extend(list.trim_end_matches("};").split(", "));
+            }
+            for kind in ["pub type ", "pub struct "] {
+                let rest = line.strip_prefix(kind);
+                names.extend(rest.and_then(|r| r.split(' ').next()));
+            }
+        }
+        let distinct: std::collections::BTreeSet<&&str> = names.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            names.len(),
+            "{file}: {names:?}\n---\n{code}"
+        );
+    }
+}
+
 /// Issue #181: an enum whose values the program combines as bits, or that
 /// has two names for one value, is the integer it is in C, with its
 /// constants; any other stays a Rust enum.
