@@ -35,6 +35,7 @@
 - `imports[].file`: 프로젝트 안 파일이면 그 경로, `node:fs` 같은 런타임 모듈이면 `null`. `names[].name`은 내보낸 이름이고 기본 import는 `default`, 네임스페이스 import는 `*`입니다.
 - `regex_patterns`(Python만, issue #182): 규칙이 `py::pattern::Pattern`으로 쓸 패턴. `file`, `line`, `source`(`re` 호출), `rust`(번역한 패턴), `groups`(이름과 번호), `repeats`(`sub`·`split`·`findall`·`finditer`도 Python과 같은지), `uses`(쓰는 줄), 그리고 `name`과 `constant`(모듈 상수), `class`(클래스 속성. 그 클래스의 `fields`에는 없습니다). 없으면 빠집니다.
 - `enum_values`(TypeScript만, issue #271): 다른 파일에 선언한 `enum`의 멤버를 쓰는 곳. `file`, `line`, `declared`(선언한 파일), `enum`, `member`(쓴 그대로, `Result.HomeWin`), `value`(`"H"`나 `5`). `enum` 자체를 쓰는 곳(`Object.keys(Level)`)에는 멤버를 모두 적습니다. 실행 중에 계산하는 값은 적지 않습니다. 없으면 빠집니다.
+- `waits`(TypeScript만, issue #269): `async` 함수가 시작하는 줄과 약속을 기다리는 줄(`await f()`, 진입 파일의 마지막 `main()`). `file`과 `line`. 모두 적힌 순서대로 실행되므로 뼈대에서는 보통 함수와 호출이고, 프롬프트에 그렇게 적습니다. 없으면 빠집니다.
 - `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부), `by_interface`(trait이 된 interface로 부른 메서드가 줌, issue #157. `false`면 빠짐). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 준 함수가 그 값을 꺼내고 비웠으면(`const all = this.rows; this.rows = []; return all;`) 더는 객체의 일부가 아니므로 넣지 않습니다. 다른 열쇠를 지우거나, 지운 뒤 다른 `return`이나 `throw`로 끝나는 가지는 세지 않습니다. 꺼냈는지 알 수 없는 것(`this.rows = this.rows.filter(..)`)이 있으므로 프롬프트는 "값이 아직 그 안에 있으면"이라고 적습니다. 한 문장에는 값 5개, 한 슬롯에는 문장 8개까지만 적고 나머지는 개수와 줄 번호로 적습니다. 없으면 빠집니다.
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
 - `library_calls`: C와 Go만 채우고, 비어 있으면 JSON에서 빠집니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(C는 `sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184. Go는 `fmt.Scan`과 `Fscan`, `Sscan` 계열, `skeleton::RUNTIME_GO_SCAN`, issue #312).
@@ -43,7 +44,7 @@
 ## 선언(`items[]`, `item` 필드로 구분)
 
 - `type_alias`: `name`, `exported`, `type_params`, `ty`(한 단계 펼친 타입). 속성 없이 인덱스, 호출, 생성 시그니처만 있는 interface도 이 항목입니다(`interface Lines { [word: string]: number }`의 `ty`는 `record`).
-- `interface`: `fields`(상속한 속성 포함, 선언 순서). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`, 메서드는 `interface member other than a property`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`. Go는 `methods`와 `shared`(패키지 변수가 그 값을 담을 수 있음)를 채웁니다.
+- `interface`: `fields`(상속한 속성 포함, 선언 순서. TypeScript에서 키가 드러나는 타입은 프로그램이 객체를 만드는 순서, issue #224). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`, 메서드는 `interface member other than a property`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`. Go는 `methods`와 `shared`(패키지 변수가 그 값을 담을 수 있음)를 채웁니다.
   - 프로그램이 클래스의 객체를 넣는, 메서드가 있는 TypeScript interface에는 `objects`가 있습니다(issue #157). `classes`(`name`, `file`), `changed`(interface로 바꿀 수 있는 속성), `lent`(여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리면서 빌리기만 하는 함수에 주는 자리. 없으면 빠짐), `refused`(옮길 수 없는 이유와 자리. 없으면 빠짐)입니다. 거절하지 않은 interface의 메서드는 `fields`가 아니라 `methods`이고, 클래스들의 메서드 가운데 하나라도 던지거나 `this`를 바꾸면 `throws`나 `mutates_this`가 참입니다. 거절한 interface는 `unsupported`에도 `object of a class as the interface Sink: ..`로 적습니다.
 - `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`. 생성자 매개변수 속성도 필드이고, 선언한 필드보다 앞이며 `initializer`가 `null`입니다(issue #157).
   - 필드의 `mutated`(Python만, issue #182): 프로그램이 바꾸는 클래스 속성이고, 바꾸는 자리를 프런트엔드가 모두 압니다. `initializer`는 숫자, `True`/`False`, JSON 문자열, 빈 컬렉션 중 하나입니다. `false`면 빠집니다.
@@ -52,7 +53,7 @@
   - `sets_name`(TypeScript): 다른 클래스가 상속한 오류 클래스의 생성자가 `name`에 주는 값의 원문(`"AppError"`)입니다. 만들어지는 클래스의 이름이면(`this.constructor.name`, `new.target.name`) `constructor.name`입니다.
   - TypeScript의 접근자는 메서드이고 `accessor`가 `get`이나 `set`입니다(issue #156). 속성을 읽으면 getter를, 대입하면 setter를, `b.size += 1`이면 둘 다 부른 것으로 보아 `throws`와 `mutates_this`가 호출처럼 퍼집니다.
   - TypeScript의 정적 필드는 `fields`가 아니라 클래스 바로 뒤의 `const` 항목 `Shop.count`입니다(비공개면 `Shop.#count`). 함수를 담고 다시 대입하지 않는 정적 필드는 `function` 항목입니다.
-- `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
+- `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`. TypeScript의 `Promise<T>`는 어디에서나 `T`로 적습니다(issue #269).
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
     TypeScript에서는 던지는 프로젝트 함수를 부르지 않고 값으로 쓴 자리도 부른 것으로 칩니다(`xs.map(pick)`, `const table = { pick }`, `return pick`; issue #288). 같은 자리에 적은 화살표 함수와 같은 규칙입니다. `catch`가 있는 `try` 안이거나 비교만 하면(`g === pick`) 세지 않습니다. 자기 이름에 다시 묶는 `this.read = this.read.bind(this)`도 세지 않습니다. 그 메서드를 부르는 자리에서 셉니다. 함수를 받아 부르기만 하는 쪽(`function each(xs, f)`)과, 모듈 상수나 class 필드에 담긴 함수를 꺼내 부르는 쪽(`table[name](x)`)은 여전히 거짓입니다.
   - TypeScript에서 오버로드가 있는 함수, 메서드, 생성자는 본문이 있는 선언 하나만 항목이 되고, 오버로드 시그니처는 `unsupported`에 `overload signature`로 남습니다. 부르는 코드는 그 본문을 부르는 것으로 봅니다(issue #281).

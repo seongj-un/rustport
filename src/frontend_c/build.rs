@@ -301,14 +301,8 @@ const STD_OUTSIDE_V1: &[&str] = &[
     "ctime",
     "asctime",
     "timespec_get",
-    "fseek",
-    "ftell",
-    "fseeko",
-    "ftello",
-    "rewind",
     "fgetpos",
     "fsetpos",
-    "ungetc",
     "getdelim",
     "gets",
     "setvbuf",
@@ -327,6 +321,11 @@ const STD_OUTSIDE_V1: &[&str] = &[
 /// Rust without `std::process` does what they do. A call `main` reaches
 /// stops the conversion like one of [`STD_OUTSIDE_V1`]. `write`, `strtok`
 /// or `opendir` are not here: the model can write those with `std`.
+///
+/// The two that start a thread are here for the runtime's sake. Its streams
+/// are `thread_local!` and `exit` writes out those of its own thread only,
+/// so with `std::thread` what another thread printed and did not flush
+/// would be lost without a word.
 const PROCESS_OUTSIDE_V1: &[&str] = &[
     "fork",
     "vfork",
@@ -345,6 +344,8 @@ const PROCESS_OUTSIDE_V1: &[&str] = &[
     "wait4",
     "waitid",
     "waitpid",
+    "pthread_create",
+    "thrd_create",
     "signal",
     "sigaction",
     "setjmp",
@@ -1393,6 +1394,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         library_calls: b.library_calls.into_iter().collect(),
         regex_patterns: Vec::new(),
         float_sums: Vec::new(),
+        waits: Vec::new(),
         inputs: Vec::new(),
         copy_changes: Vec::new(),
         python: None,

@@ -154,7 +154,9 @@ impl<'p> Types<'p> {
                 f.type_params.join(", ")
             ));
         }
-        if f.is_async {
+        // An `async` function of TypeScript is a plain one (issue #269): the
+        // frontend stops where something would go on beside it.
+        if f.is_async && self.python {
             return Err("async 함수".into());
         }
         let hint = names::pascal(&f.name);
