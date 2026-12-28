@@ -580,6 +580,9 @@ declare const lines: string[];
     let object = "const p: unknown = JSON.parse(text); if (typeof p !== 'object' || p === null) throw new Error('no object');";
     // More items than a JavaScript call takes arguments.
     let items = "1,".repeat(150_000);
+    let chain: String = (0..3000)
+        .map(|i| format!("type C{i} = string | {{ [k: string]: C{} }};", i + 1))
+        .collect();
     let cases: &[(&str, &str, String)] = &[
         ("array_cast", "Todo[]", format!("function f(): Todo[] {{ {array} return p as Todo[]; }}")),
         ("array_returned", "Todo[]", format!("function f(): Todo[] {{ {array} return p; }}")),
@@ -607,6 +610,11 @@ declare const lines: string[];
         ("default_value", "Todo[]", "function f(rows: unknown[] = JSON.parse(text)): number { return (rows as Todo[]).length; } console.log(f());".into()),
         ("in_map", "Todo[]", "const m = new Map<string, unknown[]>(); m.set('a', JSON.parse(text)); console.log((m.get('a') as Todo[]).length);".into()),
         ("assigned_into", "Config", "const c: Config = { todos: [], name: 'a' }; Object.assign(c, JSON.parse(text)); console.log(c.name);".into()),
+        // Issue #373: a type that is another one at every depth, 3,000 types in
+        // one another, and `JSON` with a signature of the program's.
+        ("json_type_that_grows", "G Todo[]", "type G<T> = string | T | { [k: string]: G<T[]> }; const raw = JSON.parse(text) as G<number>; console.log((raw as Todo[]).length);".into()),
+        ("json_type_of_3000", "C0 Todo[]", format!("{chain} type C3000 = string; const raw = JSON.parse(text) as C0; console.log((raw as unknown as Todo[]).length);")),
+        ("parse_declared_again", "Todo[]", "declare global { interface JSON { parse(text: string): unknown } } const { parse } = JSON; console.log((parse(text) as Todo[]).length);".into()),
         ("assigned_by_name", "Config", "const extend = Object.assign; const c: Config = { todos: [], name: 'a' }; extend(c, JSON.parse(text)); console.log(c.name);".into()),
         ("json_type", "Json Todo[]", "type Json = string | number | boolean | null | Json[] | { [key: string]: Json }; const raw = JSON.parse(text) as Json; console.log((raw as Todo[]).length);".into()),
         ("instance", "Config", "const p: unknown = JSON.parse(text); if (p instanceof Object) console.log((p as Config).name);".into()),
@@ -4354,6 +4362,11 @@ fn static_fields_change_by_whatever_way_they_are_reached() {
             "class Keys { static readonly NAME = \"count\"; }\n(Shop as any)[Keys.NAME] = 5;\n",
             &["Shop.count"],
             &[],
+        ),
+        (
+            "declare global { interface ObjectConstructor { assign(a: object, b: object): object } }\nfunction f(): void { const { assign } = Object; assign(Shop, { count: 5 }); }\nf();\nexport {};\n",
+            &["Shop.count"],
+            &[8, 11],
         ),
         (
             "function assign(a: object, b: object): boolean { return a === b; }\nassign(Shop, { count: 5 });\n",

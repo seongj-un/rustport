@@ -24,6 +24,9 @@ const MAX_TYPES = 2_000;
 const MAX_DEPTH = 100;
 /** How deep in a type `any` or `object` is looked for. */
 const MAX_LOOSE_DEPTH = 8;
+/** How many types inside one another `isAnyJson` looks at: `type G<T> = string
+ * | { [k: string]: G<T[]> }` has another one at every depth. */
+const MAX_JSON_TYPES = 200;
 /** How many names of fields are told apart; past it any field may be meant. */
 const MAX_FIELDS = 64;
 
@@ -564,10 +567,10 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
 export function jsonParser(ts, checker, isProjectFile) {
   return (e) => {
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e) && !ts.isElementAccessExpression(e)) return false;
-    const [signature, other] = checker.getTypeAtLocation(e).getCallSignatures();
-    const method = other === undefined ? signature?.declaration : undefined;
-    return method?.name?.text === "parse" && ts.isInterfaceDeclaration(method.parent) && method.parent.name.text === "JSON"
-      && !isProjectFile(method.getSourceFile());
+    // `declare global { interface JSON { parse(text: string): unknown } }`
+    // gives it a second signature.
+    return checker.getTypeAtLocation(e).getCallSignatures().some(({ declaration: method }) => method?.name?.text === "parse"
+      && ts.isInterfaceDeclaration(method.parent) && method.parent.name.text === "JSON" && !isProjectFile(method.getSourceFile()));
   };
 }
 
@@ -588,11 +591,13 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
 
   /** Whether `type` is one for any JSON: text, numbers, and arrays and
    * dictionaries of the type itself (`type Json = string | Json[] | { [key:
-   * string]: Json }`). It names no key. */
+   * string]: Json }`). It names no key. One of more types than the bound is
+   * taken for such a type, which only makes the value a read. */
   function isAnyJson(type) {
     const seen = new Set();
     let again = false;
     const isJson = (t) => {
+      if (seen.size > MAX_JSON_TYPES) return (again = true);
       if (t.isUnion()) {
         if (seen.has(t)) again = true;
         return seen.has(t) || (seen.add(t), t.types.every(isJson));

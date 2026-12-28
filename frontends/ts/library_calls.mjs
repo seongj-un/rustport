@@ -21,8 +21,9 @@ export function libraryCalls(checker, isOwn) {
     const isGlobal = owner !== undefined && ts.isIdentifier(owner) && [...OWNERS.values()].includes(owner.text)
       && !checker.getSymbolAtLocation(owner)?.declarations?.some((d) => isOwn(d.getSourceFile()));
     if (isGlobal) return keyOf(e) === undefined ? undefined : `${owner.text}.${keyOf(e)}`;
-    const decl = checker.getTypeAtLocation(e).symbol?.declarations?.[0];
-    if (decl?.name === undefined || isOwn(decl.getSourceFile())) return undefined;
+    // The program may add a signature of its own (`declare global`).
+    const decl = checker.getTypeAtLocation(e).symbol?.declarations?.find((d) => !isOwn(d.getSourceFile()));
+    if (decl?.name === undefined) return undefined;
     const holder = OWNERS.get((ts.isModuleBlock(decl.parent) ? decl.parent.parent : decl.parent).name?.text);
     return holder && `${holder}.${decl.name.text}`;
   };
