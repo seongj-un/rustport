@@ -923,9 +923,17 @@ CHANGING_FUNCTIONS = {
 # Methods that give a new container of the receiver's elements: changing it
 # leaves the receiver as it was, changing one of its elements does not.
 COPYING_METHODS = {"copy", "items", "keys", "values", "most_common", "elements"}
-COPYING_FUNCTIONS = {"list", "tuple", "set", "frozenset", "dict", "sorted", "reversed", "enumerate", "zip", "iter", "filter", "map"}
+COPYING_FUNCTIONS = {
+    ("builtin", None, name)
+    for name in ("list", "tuple", "set", "frozenset", "dict", "sorted", "reversed", "enumerate", "zip", "iter", "filter")
+} | {
+    ("std", "collections", "deque"), ("std", "collections", "OrderedDict"), ("std", "copy", "copy"), ("std", "random", "sample"),
+    ("std", "itertools", "chain"), ("std", "itertools", "islice"), ("std", "heapq", "nlargest"), ("std", "heapq", "nsmallest"),
+}
 # Functions that give one item of what they are given.
-ITEM_FUNCTIONS = {"min", "max", "next"}
+ITEM_FUNCTIONS = {("builtin", None, "min"), ("builtin", None, "max"), ("builtin", None, "next")} | {
+    ("std", "random", "choice"), ("std", "heapq", "heappop"),
+}
 # Types whose methods may be called by the name of the type:
 # `list.append(rows, 1)`, `dict.setdefault(self, key, [])`.
 CONTAINER_TYPES = {("builtin", None, name) for name in ("list", "dict", "set", "bytearray")} | {
@@ -1576,6 +1584,11 @@ class Program:
         # module runs, and the units ModuleCode makes of it.
         self.module_code = {}
         self.module_units = []
+        # The calls of project functions whose result may be a part of what
+        # they are given: (key, {parameter or "self": what it is a part of}).
+        # `Analyzer.value` has ("<result>", index, inner) for one, `inner`
+        # for what is in the result.
+        self.results = []
         # file -> names another module rebinds through it (`consts.MODE =
         # 0o775` in main.py), from Extractor.outside_rebinds.
         self.rebound_outside = {}
@@ -3197,6 +3210,8 @@ class Unit:
         self.later = Timing()
         # Of a module value: the project function whose result it is.
         self.gives = None
+        # What the function gives back may be part of (`Analyzer.value`).
+        self.returned = {}
 
     def changes(self, who):
         """`who` (`Analyzer.value`) gets another content here."""
@@ -3206,6 +3221,15 @@ class Unit:
             self.mutated_params.add(who)
         else:
             self.consts_mutated.add(who)
+
+    def runs(self, who, callee):
+        """The method `callee` runs on `who`."""
+        if who == "self":
+            self.self_calls.add(callee)
+        elif isinstance(who, str):
+            self.param_calls.setdefault(who, set()).add(callee)
+        else:
+            self.const_calls.setdefault(who, set()).add(callee)
 
 
 class Extractor:
@@ -5167,6 +5191,64 @@ class Extractor:
                 self.default_factories(scopes[unit.rel], unit)
         for rel, code in self.program.module_code.items():
             ModuleCode(self.program, scopes[rel], rel).run(code)
+        self.settle_results()
+
+    def settle_results(self):
+        """`find(self.rows, name).finish()` changes `self` when `find` gives
+        back an item of its list. Known once every function is read, so a
+        fact about such a result is one about what it is a part of now."""
+        program = self.program
+        results, units = program.results, [*self.every_unit().values(), *program.module_units]
+        given_back, parts = {}, [set() for _ in results]
+        waiting = {}  # a function or a result -> what is a part of it
+        for index, (callee, given) in enumerate(results):
+            for of in {callee, *(who[1] for owners in given.values() for who, _ in owners if is_result(who))}:
+                waiting.setdefault(of, []).append(index)
+        for unit in units:
+            for who, _ in unit.returned:
+                if is_result(who):
+                    waiting.setdefault(who[1], []).append(unit)
+
+        def ends(owners):
+            for who, copy in owners:
+                if is_result(who):
+                    yield from ((end, copy or fresh and not who[2]) for end, fresh in parts[who[1]])
+                else:
+                    yield who, copy
+
+        todo = [*(unit for unit in units if unit.returned), *range(len(results))]
+        while todo:
+            again = {}
+            for each in todo:
+                if isinstance(each, Unit):
+                    of, before = (each.rel, each.qualname), given_back.setdefault((each.rel, each.qualname), set())
+                    now = set(ends(each.returned))
+                else:
+                    of, before = each, parts[each]
+                    callee, given = results[each]
+                    now = {
+                        (end, copy) for who, copy in given_back.get(callee, ())
+                        for end, _ in (ends(given.get(who, ())) if isinstance(who, str) else ((who, copy),))
+                    }
+                if not now <= before:
+                    before |= now
+                    again.update(dict.fromkeys(waiting.get(of, ())))
+            todo = list(again)
+
+        def changed(who):
+            return dict.fromkeys(end for end, copy in ends(((who, False),)) if not copy)
+
+        for unit in units:
+            for who in [who for who in unit.consts_mutated if is_result(who)]:
+                unit.consts_mutated.discard(who)
+                for end in changed(who):
+                    unit.changes(end)
+            for who in [who for who in unit.const_calls if is_result(who)]:
+                for callee in unit.const_calls.pop(who):
+                    for end in changed(who):
+                        unit.runs(end, callee)
+            unit.arg_uses = [(end, *use) for who, *use in unit.arg_uses for end in changed(who)]
+            unit.in_place = [(end, *use) for who, *use in unit.in_place for end in changed(who)]
 
     def default_factories(self, scope, unit):
         """The generated `__init__` of a dataclass calls the default
@@ -5735,10 +5817,29 @@ def step_type(program, ty, what, name):
     return ty if name == "copy" else None
 
 
+def is_result(who):
+    """Whether an owner is what a call gave (`Program.results`)."""
+    return isinstance(who, tuple) and who[0] == "<result>"
+
+
 def parts_of(owners, copy):
     """`Analyzer.value` for a part of a value, or for a new container of its
     elements (`copy`)."""
-    return tuple(dict.fromkeys((who, copy) for who, _ in owners))
+    return tuple(dict.fromkeys((("<result>", who[1], True) if is_result(who) else who, copy) for who, _ in owners))
+
+
+def paired(target, value):
+    """The (target, value) of each name of `a, b = self.rows, more`; the two
+    themselves for any other assignment."""
+    shown = (ast.Tuple, ast.List)
+    if not isinstance(target, shown) or not isinstance(value, shown) or len(target.elts) != len(value.elts) or (
+            any(isinstance(e, ast.Starred) for e in target.elts + value.elts)):
+        return [(target, value)]
+    return [pair for t, v in zip(target.elts, value.elts) for pair in paired(t, v)]
+
+
+# What no one can change through the name it is given to.
+PLAIN_KINDS = {"string", "int", "float", "bool", "null", "void"}
 
 
 class Analyzer:
@@ -5751,6 +5852,10 @@ class Analyzer:
         self.aliases = {}
         # What the names bound in the branch being read were before it.
         self.bound_before = {}
+        # What the calls of project functions give (`given_back`).
+        self.calls_read = {}
+        # How many functions inside this one the walk is in.
+        self.nested = 0
         # Where the value of each name bound here comes from (`source`).
         self.sources = {}
         # Those whose value is a new list of the items of another.
@@ -5849,7 +5954,7 @@ class Analyzer:
         `who` is "self", a parameter name, or a module constant as (file,
         name); `copy` marks a new container of its elements. Empty for a
         value of its own."""
-        while isinstance(e, (ast.Starred, ast.NamedExpr)):
+        while isinstance(e, (ast.Starred, ast.NamedExpr, ast.Await)):
             e = e.value
         if isinstance(e, ast.Name):
             return self.aliases.get(e.id) or self.unbound_value(e.id)
@@ -5863,17 +5968,18 @@ class Analyzer:
         if isinstance(e, ast.Call):
             if self.is_super(e):
                 return (("self", False),) if self.self_name else ()
+            if e not in self.calls_read:
+                callee = self.callee(e) or self.program.function_values.callee(self, e)
+                if callee is not None:
+                    self.calls_read[e] = self.given_back(callee, e)
+            if e in self.calls_read:
+                return self.calls_read[e]
             e = self.program.bound_call(self.scope, e) or e
-            if isinstance(e.func, ast.Attribute):
-                # `find` of a string, not one that the program writes.
-                if e.func.attr in FRESH_METHODS and self.callee(e) is None:
-                    return ()
+            found = self.named(e.func)
+            if found in COPYING_FUNCTIONS | ITEM_FUNCTIONS:
+                return parts_of(self.values(e.args), found in COPYING_FUNCTIONS)
+            if isinstance(e.func, ast.Attribute) and e.func.attr not in FRESH_METHODS:
                 return parts_of(self.value(e.func.value), e.func.attr in COPYING_METHODS)
-            if isinstance(e.func, ast.Name) and e.func.id in COPYING_FUNCTIONS:
-                # `map(f, rows)` gives what `f` returns.
-                return parts_of(self.values(e.args if e.func.id != "map" else ()), True)
-            if isinstance(e.func, ast.Name) and e.func.id in ITEM_FUNCTIONS:
-                return parts_of(self.values(e.args), False)
             return ()
         if isinstance(e, COMPREHENSIONS):
             # `[row for row in self.rows if row.done]`
@@ -5902,6 +6008,34 @@ class Analyzer:
         if isinstance(e, ast.BoolOp):
             return self.values(e.values)
         return ()
+
+    def given_back(self, callee, node):
+        """`value` of a call of a project function."""
+        unit = self.program.units.get(callee)
+        if unit is None or callee[1].endswith(".__init__") or unit.fn["returns"].get("kind") in PLAIN_KINDS:
+            return ()
+        params, given = unit.fn["params"], {}
+        for place, arg in self.arguments(callee, node):
+            if isinstance(place, int):
+                rest = place >= len(params) or params[place]["rest"]
+                if rest and not (params and params[-1]["rest"]):
+                    continue
+                place = params[-1 if rest else place]["name"]
+            given[place] = given.get(place, ()) + self.value(arg)
+        self.program.results.append((callee, given))
+        return ((("<result>", len(self.program.results) - 1, False), False),)
+
+    def arguments(self, callee, node):
+        """What a call of `callee` runs on ("self") and is given, each with
+        the index or the name of its parameter."""
+        args = node.args
+        if self.by_class_name(callee, node.func) and args and not isinstance(args[0], ast.Starred):
+            yield "self", args[0]
+            args = args[1:]
+        elif isinstance(node.func, ast.Attribute):
+            yield "self", node.func.value
+        yield from enumerate(args)
+        yield from ((k.arg, k.value) for k in node.keywords if k.arg)
 
     def values(self, each):
         """`value` for a value that is one of several, or has them all."""
@@ -6083,15 +6217,12 @@ class Analyzer:
         elif isinstance(target, ast.Starred):
             self.bind(target.value, owners)
 
-    def bind_value(self, target, value):
-        """`target = value`; `a, b = self.rows, more` gives each its own."""
-        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and (
-                len(target.elts) == len(value.elts) and not any(isinstance(e, ast.Starred) for e in target.elts + value.elts)):
-            owners = [self.value(e) for e in value.elts]
-            for t, of in zip(target.elts, owners):
-                self.bind(t, of)
-        else:
-            self.bind(target, self.value(value))
+    def bind_value(self, target, value, source=None):
+        """`target = value`, `source` when a hint says what it is."""
+        read = [(t, self.value(v), source or self.source(v)) for t, v in paired(target, value)]
+        for t, owners, source in read:
+            self.bind(t, owners)
+            self.bind_source(t, source)
 
     # ---- branches
 
@@ -6213,7 +6344,7 @@ class Analyzer:
         if self.is_own_class(func):
             return self.program.inherited(self.unit.cls, "__init__")
         if isinstance(func, ast.Name):
-            if func.id in self.locals and not self.aliases.get(func.id):
+            if func.id in self.locals and all(is_result(who) for who, _ in self.aliases.get(func.id) or ()):
                 return None
             found = self.scope.lookup(func.id)
             if found and found[0] == "local":
@@ -6327,8 +6458,10 @@ class Analyzer:
             self.scoped_out.update(names)
             later = id(node) not in self.called | self.passed
             self.inside += later
+            self.nested += 1
             for child in node.body if isinstance(node.body, list) else [node.body]:
                 self.visit(child, handlers)
+            self.nested -= 1
             self.inside -= later
         self.path_locals, self.scoped_out = saved
 
@@ -6607,11 +6740,10 @@ class Analyzer:
                 if isinstance(node, ast.AugAssign) and isinstance(t, ast.Name):
                     self.changed_in_place(node)
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                    source = self.source(node.value)
+                    source = None
                     if isinstance(node, ast.AnnAssign) and says_in_place(node.annotation) is not None:
                         source = ({"kind": "array" if says_in_place(node.annotation) else "tuple"}, [])
-                    self.bind_value(t, node.value)
-                    self.bind_source(t, source)
+                    self.bind_value(t, node.value, source)
                     if isinstance(t, ast.Name) and self.is_slice(node.value):
                         self.slices.add(t.id)
                 if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -6649,9 +6781,12 @@ class Analyzer:
                 kind = self.reader_vars[node.iter.id]
                 self.unit.sites.append((RAISING_ITERATION[kind], f"reading {kind} raises {', '.join(RAISING_ITERATION[kind])} (line {getattr(node, 'lineno', line)})", handlers))
         if isinstance(node, ast.withitem) and node.optional_vars is not None:
-            self.bind(node.optional_vars, self.value(node.context_expr))
+            self.bind(node.optional_vars, parts_of(self.value(node.context_expr), False))
             self.bind_source(node.optional_vars, (UNKNOWN, []))
             self.forget_paths(node.optional_vars)
+        if isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom)) and node.value is not None and not self.nested:
+            owners = self.value(node.value)
+            self.unit.returned.update(dict.fromkeys(owners if isinstance(node, ast.Return) else parts_of(owners, True)))
         if isinstance(node, ast.NamedExpr):
             self.bind(node.target, self.value(node.value))
             self.bind_source(node.target, self.source(node.value))
@@ -6818,14 +6953,11 @@ class Analyzer:
     def given_to(self, callee, node):
         """Notes the objects that a call of `callee` runs on or is given,
         which it may change."""
-        args = node.args
-        if self.by_class_name(callee, node.func) and args and not isinstance(args[0], ast.Starred):
-            self.run_on(args[0], callee)
-            args = args[1:]
-        elif isinstance(node.func, ast.Attribute):
-            self.run_on(node.func.value, callee)
-        for index, arg in [*enumerate(args), *((k.arg, k.value) for k in node.keywords if k.arg)]:
-            self.unit.arg_uses += [(who, callee, index) for who, copy in self.value(arg) if not copy]
+        for place, arg in self.arguments(callee, node):
+            if place == "self":
+                self.run_on(arg, callee)
+            else:
+                self.unit.arg_uses += [(who, callee, place) for who, copy in self.value(arg) if not copy]
 
     def by_class_name(self, callee, func):
         """Whether a method is called by the name of its class, with the
@@ -6839,16 +6971,9 @@ class Analyzer:
 
     def run_on(self, e, callee):
         """Notes that `callee` runs on the object `e`."""
-        unit = self.unit
         for who, copy in self.value(e):
-            if copy:
-                continue
-            if who == "self":
-                unit.self_calls.add(callee)
-            elif isinstance(who, str):
-                unit.param_calls.setdefault(who, set()).add(callee)
-            else:
-                unit.const_calls.setdefault(who, set()).add(callee)
+            if not copy:
+                self.unit.runs(who, callee)
 
     def outside_call(self, node, handlers, line):
         """Notes what a standard call can raise, or one that this analysis
@@ -7175,7 +7300,7 @@ class FunctionValues:
     def is_bound(self, an, node):
         """Whether an expression is a method taken off its object
         (`self.add`, `log.append`): a function that holds the object."""
-        if not isinstance(node, ast.Attribute) or not self.is_value(node) or not an.value(node.value):
+        if not isinstance(node, ast.Attribute) or not self.is_value(node) or all(is_result(who) for who, _ in an.value(node.value)):
             return False
         if self.function_of(an, node) is not None:
             return True
@@ -7322,9 +7447,10 @@ class FunctionValues:
             an.globals = {name for node in ast.walk(an.unit.node) if isinstance(node, ast.Global) for name in node.names}
 
             def bind(target, value, element):
-                for n in ast.walk(target):
-                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-                        an.bindings.setdefault(n.id, []).append((target, value, element))
+                for t, v in [(target, value)] if element else paired(target, value):
+                    for n in ast.walk(t):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                            an.bindings.setdefault(n.id, []).append((t, v, element))
 
             for node in ast.walk(an.unit.node):
                 if isinstance(node, ast.Assign):
@@ -8411,7 +8537,7 @@ class FunctionValues:
             if not isinstance(at, ast.Name) or not isinstance(at.ctx, ast.Load):
                 continue
             uses = self.used_of(an, node, at)
-            owners = [who for who, _ in an.value(at)]
+            owners = [who for who, _ in an.value(at) if not is_result(who)]
             who = "self" if "self" in owners else owners[0] if owners else None
             if who != "self" and at.id in params:
                 who = at.id  # also where it is given a variable of the module

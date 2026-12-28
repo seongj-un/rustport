@@ -12217,3 +12217,131 @@ fn a_long_chain_of_branches_is_read() {
         assert_eq!(signature, expected, "{}", &code[..60]);
     }
 }
+
+/// Issue #369: what a function gives back may be a part of what it is given.
+/// A change of that is a change of the argument; one of a value the function
+/// made is not.
+const PARTS_GIVEN_BACK: &str = r#"class Row:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def finish(self) -> None:  # &mut self
+        self.n += 1
+
+    def to_dict(self):  #
+        return {"n": self.n}
+
+
+TASKS = [{"id": 1, "done": False}]
+OTHER = [{"id": 1, "done": False}]
+
+
+def find(tasks, i):  #
+    for task in tasks:
+        if task["id"] == i:
+            return task
+    return None
+
+
+def pick(rows: list[Row], i: int) -> Row:  #
+    return rows[i]
+
+
+def copied(rows):  #
+    return list(rows)
+
+
+def handed(rows: list[Row]) -> Row:  #
+    return pick(rows, 0)
+
+
+def fill(rows: list[int], n: int = 0) -> None:  # mut rows
+    rows.append(n)
+
+
+def done(tasks, i) -> None:  # mut tasks
+    find(tasks, i)["done"] = True
+
+
+def done_later(tasks, i) -> None:  # mut tasks
+    task = find(tasks, i)
+    if task:
+        task["done"] = True
+
+
+def done_first() -> None:  #
+    find(TASKS, 1)["done"] = True
+
+
+def seen_first() -> bool:  #
+    return find(OTHER, 1)["done"]
+
+
+def finish_first(rows: list[Row]) -> None:  # mut rows
+    pick(rows, 0).finish()
+
+
+def finish_handed(rows: list[Row]) -> None:  # mut rows
+    handed(rows).finish()
+
+
+def add_to_a_copy(rows) -> None:  #
+    copied(rows).append(1)
+
+
+def finish_in_a_copy(rows: list[Row]) -> None:  # mut rows
+    copied(rows)[0].finish()
+
+
+def total(row: Row):  #
+    found = row.to_dict()
+    found["total"] = 2
+    return found
+
+
+def by_keyword(xs: list[int], ys: list[int]) -> None:  # mut ys
+    fill(n=len(xs), rows=ys)
+
+
+def named_there(rows: list[Row]) -> None:  # mut rows
+    if row := rows[0]:
+        row.finish()
+
+
+def in_pairs(a: list[int], b: list[int]) -> None:  # mut b
+    x, y = a[0], b
+    y.append(x)
+
+
+def a_slice(rows: list[Row]) -> None:  #
+    part = rows[:]
+    part.append(Row(1))
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.rows: list[Row] = []
+
+    def finish(self) -> None:  # &mut self
+        pick(self.rows, 0).finish()
+
+    def totals(self):  #
+        found = [row.to_dict() for row in self.rows]
+        found.append({})
+        return found
+
+
+print(TASKS, OTHER, Shop())
+"#;
+
+#[test]
+fn a_change_of_what_a_function_gives_back_changes_the_argument() {
+    let (found, expected) = effects(PARTS_GIVEN_BACK);
+    assert_eq!(expected.len(), 22);
+    assert_eq!(found, expected);
+    let program = program_of(&[("main.py", PARTS_GIVEN_BACK)]);
+    let changed: Vec<(&str, bool)> = (constants(&program).iter())
+        .map(|c| (c.name.as_str(), c.mutated))
+        .collect();
+    assert_eq!(changed, [("TASKS", true), ("OTHER", false)]);
+}
