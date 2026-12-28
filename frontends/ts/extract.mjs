@@ -4339,19 +4339,24 @@ function givingTheirOwn() {
  * list, an argument or what the function gives. `if (this.rows)` and
  * `this.rows.length` only read it. */
 function goesOn(e) {
-  const isCallback = (argument) => checker.getTypeAtLocation(argument).getCallSignatures().length > 0;
   for (;;) {
     const { parent } = e;
     if (ts.isCallExpression(parent) && parent.expression === e) {
-      // `this.rows.forEach((r) => { best = r; })`
-      if (resolvedDeclaration(parent) === undefined && parent.arguments.some(isCallback)) return true;
+      // What is called may put it in an argument: `this.collect(out)`,
+      // `this.each((r) => { best = r; })`. A list or a map only gives its
+      // elements to a callback (`this.rows.forEach(..)`, not `.indexOf(r)`).
+      const ofCollection = ts.isPropertyAccessExpression(e) && isCollectionMethod(e.name);
+      const takes = (type) => (ofCollection ? type.getCallSignatures().length > 0 : !unchangeable(type));
+      if (parent.arguments.some((argument) => takes(checker.getTypeAtLocation(argument)))) return true;
     } else if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) {
       if (parent.expression !== e) return false;
     } else if (ts.isConditionalExpression(parent)) {
       if (parent.condition === e) return false;
     } else if (ts.isBinaryExpression(parent)) {
       const { operatorToken: { kind } } = parent;
-      if (!EITHER_SIDE.has(kind) || (parent.left === e && kind !== ts.SyntaxKind.QuestionQuestionToken && kind !== ts.SyntaxKind.BarBarToken)) return false;
+      if (kind === ts.SyntaxKind.CommaToken) {
+        if (parent.left === e) return false;
+      } else if (!EITHER_SIDE.has(kind) || (parent.left === e && kind !== ts.SyntaxKind.QuestionQuestionToken && kind !== ts.SyntaxKind.BarBarToken)) return false;
       if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) break;
     } else if (bare(parent) === parent && !ts.isAwaitExpression(parent)) break;
     e = parent;

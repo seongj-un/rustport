@@ -6014,6 +6014,106 @@ go(rel);
     }
 }
 
+/// Review of PR #324: `this.collect(out)` may put something of the object in
+/// `out`, so a method that calls it may give that. Its object is told of as
+/// changed, whoever gave it: a function or a method.
+#[test]
+fn a_method_that_lets_a_call_fill_what_it_gives_may_give_its_own() {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    let before = "type Row = { n: number; next?: Row };
+function bump(r: Row): void { r.n = 9; if (r.next) r.next.n = 9; }
+class Store { rows: Row[] = [{ n: 1 }]; copy(out: Row[]): void { out.push(this.rows[0]!); } }
+class Rel {
+  rows: Row[] = [{ n: 1 }];
+  store = new Store();
+  take = (out: Row[]): void => { out.push(this.rows[0]!); };
+  collect(out: Row[]): void { out.push(this.rows[0]!); }
+  walk(i: number, out: Row[]): void { if (i < 1) { out.push(this.rows[i]!); this.walk(i + 1, out); } }
+  each(f: (r: Row) => void): void { for (const r of this.rows) f(r); }
+  has(n: number, out: Row[]): boolean { out.push(...this.rows); return out.length >= n; }
+  index(m: Map<number, Row>): void { for (const r of this.rows) m.set(r.n, r); }
+  link(e: Row): void { e.next = this.rows[0]!; }
+  log(n: number): void { console.log(n); }
+  touch(e: Row): void { bump(this.get(e)); }
+";
+    let after = "}
+class Holder { all = [new Rel()]; first(): Rel { return this.all[0]!; } }
+const holder = new Holder();
+const REG = new Rel();
+function reg(): Rel { return REG; }
+holder.first().touch({ n: 1 });
+reg().touch({ n: 1 });
+";
+    for (get, own) in [
+        (
+            "const out: Row[] = []; this.collect(out); return out[0] ?? e;",
+            true,
+        ),
+        (
+            "const found: Row[] = []; this.walk(0, found); return found[0] ?? e;",
+            true,
+        ),
+        (
+            "let best = e; this.each((r) => { best = r; }); return best;",
+            true,
+        ),
+        (
+            "const out: Row[] = []; if (this.has(e.n, out)) return out[0]!; return e;",
+            true,
+        ),
+        (
+            "const out: Row[] = []; this.store.copy(out); return out[0] ?? e;",
+            true,
+        ),
+        (
+            "const m = new Map<number, Row>(); this.index(m); return m.get(1) ?? e;",
+            true,
+        ),
+        ("this.link(e); return e;", true),
+        // A function that a field has.
+        (
+            "const out: Row[] = []; this.take(out); return out[0] ?? e;",
+            true,
+        ),
+        // The last of a comma is what it gives.
+        (
+            "let i = 0; let r = e; r = (i++, this.rows[0]!); return r;",
+            true,
+        ),
+        // Only a part of the argument.
+        ("this.log(1); return e;", false),
+        (
+            "if (this.rows.indexOf(e) > 5) return e; return (this.rows.length, e);",
+            false,
+        ),
+    ] {
+        let text = format!("{before}  get(e: Row): Row {{ {get} }}\n{after}");
+        let program = read_main(&text);
+        let line = |start: &str| {
+            let before = text.lines().take_while(|line| !line.starts_with(start));
+            before.count() as u32 + 1
+        };
+        let lost = [(line("class Holder"), LOST), (line("function reg"), LOST)];
+        assert_eq!(listed(&program), &lost[..if own { 2 } else { 0 }], "{get}");
+        let copies = program.copy_changes.iter();
+        let found: Vec<_> = copies.map(|c| (c.line, c.from.as_str())).collect();
+        // In `touch`, of the argument.
+        let told = [
+            (line("  touch("), "get"),
+            (line("holder.first()"), "first"),
+            (line("reg().touch"), "reg"),
+        ];
+        assert_eq!(found, &told[..if own { 3 } else { 1 }], "{get}");
+        let state = constants(&program);
+        let reg = state.iter().find(|(name, ..)| name == "REG");
+        assert_eq!(reg.unwrap().2, own, "{get}");
+        // `&mut self` for both: that it is missing would not be seen.
+        let rel = class_of(&program, "Rel");
+        let touch = rel.methods.iter().find(|m| m.function.name == "touch");
+        assert!(touch.unwrap().mutates_this, "{get}");
+    }
+}
+
 /// Review of PR #324: `function mark({ todos }: Store)` that changes `todos`
 /// changes its argument.
 #[test]
