@@ -2991,6 +2991,36 @@ let _ = Dot::new();"#,
     );
 }
 
+/// A constructor is told of those it can call: of a thousand, not all.
+#[test]
+fn the_constructors_of_a_class_are_told_in_proportion() {
+    let told = |count: usize| {
+        let all: String = (0..count)
+            .map(|i| format!("        Low(A{i} a) {{ super(); }}\n"))
+            .collect();
+        let types: String = (0..count)
+            .map(|i| format!("    record A{i}(int x) {{}}\n"))
+            .collect();
+        let made = Made::from(&format!(
+            "public class Main {{\n{types}    static class Up {{\n        static Up last;\n        Up() {{ last = this; }}\n    }}\n    static class Low extends Up {{\n        int n;\n{all}        Low() {{ this(new A0(1)); }}\n    }}\n    public static void main(String[] args) {{ new Low(); }}\n}}\n"
+        ));
+        assert_eq!(made.stops(), [] as [&str; 0]);
+        let slots = made.skeleton.slots.iter();
+        let hints: usize = slots.flat_map(|s| &s.hints).map(String::len).sum();
+        let first = made.slot("Low::construct").hints.join("\n");
+        assert!(
+            first.contains(&format!(
+                "and {} more, each named after its types",
+                count + 1 - 50
+            )),
+            "{first}"
+        );
+        hints
+    };
+    let (few, many) = (told(100), told(400));
+    assert!(many < 8 * few, "{few} {many}");
+}
+
 /// The same with type parameters, a constructor that throws, and a Java
 /// method that has the name of the one that the rules add.
 #[test]

@@ -807,15 +807,22 @@ impl<'p> Gen<'p> {
     }
 
     /// What each constructor of a class is for an object that is there
-    /// already. A Java method can have the name `construct` too.
+    /// already. A Java method can have the name `construct` too. Each
+    /// constructor is told, so of very many it is the first ones.
     fn constructs(&self, id: Id) -> String {
         let one = |(name, f): (&String, &Function)| {
             let java = f.jvm.as_ref().map_or("", |j| j.signature.as_str());
             format!("`{name}` for `{}`", crate::text::escape_controls(java))
         };
+        const TOLD: usize = 50;
         let all = &self.decls[id].jvm.constructors;
-        let all: Vec<String> = self.names.late[id].iter().zip(all).map(one).collect();
-        all.join(", ")
+        let names = self.names.late[id].iter().zip(all);
+        let mut told: Vec<String> = names.take(TOLD).map(one).collect();
+        if all.len() > TOLD {
+            let more = all.len() - TOLD;
+            told.push(format!("and {more} more, each named after its types"));
+        }
+        told.join(", ")
     }
 
     /// The body of `construct` for a constructor that Java adds, when all it
