@@ -69,7 +69,7 @@ impl V {
             V::Int(i) => *i,
             V::Long(i) => hash::of_long(*i),
             V::Float(x) => float::float_to_int_bits(*x),
-            V::Double(x) => hash::of_long(double::double_to_long_bits(*x)),
+            V::Double(x) => hash::of_double(*x),
             V::Str(s) => s.hash_code(),
             V::Object {
                 hash: Some(hash), ..

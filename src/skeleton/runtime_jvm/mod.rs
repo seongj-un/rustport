@@ -37,6 +37,8 @@ pub mod integer;
 pub mod long;
 pub mod math;
 mod radix;
+mod raw_hash_map;
+mod raw_linked_hash_map;
 pub mod short;
 mod string;
 mod string_builder;
@@ -45,7 +47,13 @@ mod throwable;
 mod value;
 
 #[allow(unused_imports)]
+pub use hash::Key;
+#[allow(unused_imports)]
 pub use math::{Int, Num};
+#[allow(unused_imports)]
+pub use raw_hash_map::{Cursor, Entry, RawHashMap, Walk};
+#[allow(unused_imports)]
+pub use raw_linked_hash_map::RawLinkedHashMap;
 #[allow(unused_imports)]
 pub use string::{JString, Needle, Text};
 #[allow(unused_imports)]

@@ -45,6 +45,7 @@ public class JvmExpected {
             doubles();
             formats();
             strings();
+            hashes();
         }
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
         stdout.print(out);
@@ -988,6 +989,223 @@ public class JvmExpected {
             }
         });
         return got + " " + b;
+    }
+
+    // ----------------------------------------------- hash codes, maps
+
+    record One(Object a) {}
+    record Two(Object a, Object b) {}
+    record Three(int a, double b, String c) {}
+
+    /** A key whose hash code is chosen, with an order of its own. */
+    record Slot(int id, int hash) implements Comparable<Slot> {
+        @Override public int hashCode() { return hash; }
+        @Override public int compareTo(Slot other) { return Integer.compare(id, other.id); }
+    }
+
+    /** The key number `i` of a family, the same in tests.rs. */
+    static Object key(int family, int i) {
+        switch (family) {
+            case 0: return i;
+            case 1: return i * 16;
+            case 2: return i * 1024 - 5000;
+            case 3: return i * 0x10001;
+            case 4: return "key" + i;
+            case 5: {
+                // "Aa" and "BB" have one hash code, and so have all of these.
+                StringBuilder b = new StringBuilder();
+                for (int bit = 0; bit < 9; bit++) b.append((i >> bit & 1) == 0 ? "Aa" : "BB");
+                return b.toString();
+            }
+            case 6: return ((long) i << 32) ^ i;
+            case 7: return i == 0 ? null : (Object) (((long) i << 32) ^ i);
+            case 8: return i * 0.5;
+            case 9: return (char) (i * 7);
+            case 10: return new Slot(i * 37 % 1009, i % 5 * 64);
+            default: return new Slot(i, (i % 3) << 16 | i % 2);
+        }
+    }
+
+    static final int FAMILIES = 12;
+
+    /** One random map and what is done to it; the order of its keys goes
+     *  into the digest after every step. */
+    @SuppressWarnings("unchecked")
+    static void mapRun(Rng r, int family, Digest d) {
+        int range = r.pick(10, 24, 90, 400);
+        HashMap<Object, Integer> m;
+        switch (r.below(4)) {
+            case 0: m = new HashMap<>(r.pick(0, 1, 2, 3, 12, 16, 17, 64, 100)); break;
+            case 1: m = new HashMap<>(r.pick(0, 1, 5, 33), r.pick(0.5f, 0.7f, 0.75f, 1.0f, 3.0f)); break;
+            default: m = new HashMap<>();
+        }
+        int steps = 20 + r.below(120);
+        // Some runs mostly add, some mostly remove.
+        int adding = 3 + r.below(9);
+        for (int step = 0; step < steps; step++) {
+            int op = r.below(20), i = r.below(range);
+            Object k = key(family, i);
+            if (op < adding) {
+                // Several at once, so that bins fill up.
+                for (int n = r.below(12); n >= 0; n--) {
+                    int at = r.below(range);
+                    m.put(key(family, at), at);
+                }
+            } else {
+                switch (op) {
+                    case 3: case 4: case 5: m.remove(k); break;
+                    case 6: case 7: case 8: {
+                        for (int n = r.below(12); n >= 0; n--) m.remove(key(family, r.below(range)));
+                        break;
+                    }
+                    case 9: m.computeIfAbsent(k, x -> i); break;
+                    case 10: m.merge(k, i, (a, b) -> a); break;
+                    case 11: m.compute(k, (x, old) -> old == null ? i : null); break;
+                    case 12: {
+                        for (int n = r.below(12); n >= 0; n--) {
+                            int at = r.below(range);
+                            m.computeIfAbsent(key(family, at), x -> at);
+                        }
+                        break;
+                    }
+                    case 13: m.putIfAbsent(k, i); break;
+                    case 14: {
+                        int by = 2 + r.below(5);
+                        m.keySet().removeIf(x -> m.get(x) % by == 0);
+                        break;
+                    }
+                    case 15: {
+                        HashMap<Object, Integer> other = new HashMap<>();
+                        for (int n = r.below(30); n > 0; n--) {
+                            int at = r.below(range);
+                            other.put(key(family, at), at);
+                        }
+                        m.putAll(other);
+                        break;
+                    }
+                    case 16: {
+                        HashMap<Object, Integer> copy = new HashMap<>(m);
+                        order(copy.values(), d);
+                        if (i % 2 == 0) { m.clear(); m.putAll(copy); }
+                        break;
+                    }
+                    case 17: order(((HashMap<Object, Integer>) m.clone()).values(), d); break;
+                    case 18: {
+                        // A set of the keys, and what `removeAll` leaves.
+                        HashSet<Object> set = new HashSet<>(m.keySet());
+                        for (Object x : set) d.add(m.get(x));
+                        List<Object> some = new ArrayList<>();
+                        for (int n = r.below(20); n > 0; n--) some.add(key(family, r.below(range)));
+                        set.removeAll(some);
+                        for (Object x : set) d.add(m.get(x));
+                        break;
+                    }
+                    default: if (i % 4 == 0) m.clear();
+                }
+            }
+            order(m.values(), d);
+        }
+        d.add(m.size());
+        d.add(m.keySet().hashCode());
+        d.add(m.hashCode());
+    }
+
+    static void order(Collection<Integer> values, Digest d) {
+        for (int v : values) d.add(v);
+        d.add(-1);
+    }
+
+    static void hashes() {
+        table("HASHES");
+        for (Object v : new Object[] {null, true, false, (byte) -3, (short) 300, 'a', '\uac00', 0, -1, 7L, -7L, 1L << 40, Long.MIN_VALUE,
+            0.0f, -0.0f, 1.5f, Float.NaN, 0.0, -0.0, 1.0, -1.5, 1e300, Double.NaN, Double.NEGATIVE_INFINITY, "", "a", "hello",
+            "\uac00\ub098", "\ud83d\ude00", "a longer text that overflows an int"}) {
+            row("Objects.hashCode", () -> Objects.hashCode(v), v);
+            row("Objects.hash", () -> Objects.hash(v, v), v, v);
+            row("List.hashCode", () -> Arrays.asList(v, 1, v).hashCode(), v, 1, v);
+            row("record", () -> new One(v).hashCode(), v);
+            row("record", () -> new Two(v, "x").hashCode(), v, "x");
+        }
+        row("record", () -> new Three(5, 2.5, "c").hashCode(), 5, 2.5, "c");
+        row("Objects.hash", () -> Objects.hash(), new Object[0]);
+        row("List.hashCode", () -> List.of().hashCode());
+        String[] words = "the quick brown fox jumps over the lazy dog while seven wizards box and pack my big jugs".split(" ");
+        Object[] all = words;
+        row("HashSet", () -> new HashSet<>(Arrays.asList(words)).toArray(String[]::new), all);
+        row("HashMap", () -> {
+            HashMap<String, Integer> m = new HashMap<>();
+            for (String w : words) m.merge(w, 1, Integer::sum);
+            return m;
+        }, all);
+        row("LinkedHashMap", () -> {
+            LinkedHashMap<String, Integer> m = new LinkedHashMap<>();
+            for (String w : words) m.merge(w, 1, Integer::sum);
+            m.remove("fox");
+            m.put("fox", 9);
+            m.put("quick", 8);
+            return m;
+        }, all);
+        row("LinkedHashMap access order", () -> {
+            LinkedHashMap<String, Integer> m = new LinkedHashMap<>(16, 0.75f, true);
+            for (String w : words) m.put(w, w.length());
+            m.get("quick");
+            m.containsKey("brown");
+            m.getOrDefault("lazy", 0);
+            m.put("fox", 9);
+            m.get("none");
+            return m;
+        }, all);
+        row("LinkedHashMap access order, get while walking", () -> {
+            LinkedHashMap<String, Integer> m = new LinkedHashMap<>(16, 0.75f, true);
+            for (String w : words) m.put(w, w.length());
+            // The last one stays where it is, so nothing has changed.
+            for (String w : m.keySet()) if (w.equals("jugs")) m.get(w);
+            for (String w : m.keySet()) m.get(w);
+            return m;
+        }, all);
+        row("HashMap(-1)", () -> new HashMap<>(-1));
+        row("HashMap(1, 0)", () -> new HashMap<>(1, 0f));
+        row("HashMap(1, NaN)", () -> new HashMap<>(1, Float.NaN));
+        row("iterator", () -> iterators());
+        end();
+
+        line("");
+        line("/// For each family of keys, the order after every step of random runs.");
+        line("pub const MAP_SWEEP: (u64, usize, &[u64]) = (");
+        line("    " + seed + ",");
+        line("    " + 30 * times + ",");
+        StringJoiner j = new StringJoiner(", ", "    &[", "],");
+        Rng r = new Rng(seed);
+        for (int family = 0; family < FAMILIES; family++) {
+            Digest d = new Digest();
+            for (int i = 0; i < 30 * times; i++) mapRun(r, family, d);
+            j.add(d.toString());
+        }
+        line(j.toString());
+        line(");");
+    }
+
+    /** What an iterator does when the map changes under it. */
+    static String iterators() {
+        StringBuilder b = new StringBuilder();
+        HashMap<Integer, Integer> m = new HashMap<>();
+        for (int i = 0; i < 4; i++) m.put(i, i);
+        Iterator<Integer> it = m.keySet().iterator();
+        b.append(it.next()).append(it.next());
+        m.put(9, 9);
+        b.append(it.hasNext()).append(result(() -> it.next())).append(result(() -> { it.remove(); return "removed"; }));
+        Iterator<Integer> second = m.keySet().iterator();
+        b.append(result(() -> { second.remove(); return "removed"; }));
+        b.append(second.next());
+        second.remove();
+        b.append(result(() -> { second.remove(); return "removed"; }));
+        while (second.hasNext()) b.append(second.next());
+        b.append(result(() -> second.next()));
+        // Removing the last one ends the loop without an exception.
+        for (int k : m.keySet()) if (k == 9) m.remove(k);
+        b.append(m);
+        b.append(result(() -> { for (int k : m.keySet()) m.remove(k); return "done"; }));
+        return b.append(m).toString();
     }
 
     // --------------------------------------------------------- tables

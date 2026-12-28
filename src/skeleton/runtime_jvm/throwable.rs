@@ -25,6 +25,14 @@ impl Throwable {
         }))
     }
 
+    /// `new X()` for the exception class `class`: its message is `null`.
+    pub fn without_message(class: &str) -> Throwable {
+        Throwable(Rc::new(Inner {
+            class: class.to_string(),
+            message: None,
+        }))
+    }
+
     /// `e.getClass().getName()`.
     pub fn class_name(&self) -> &str {
         &self.0.class
