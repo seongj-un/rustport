@@ -7,7 +7,7 @@ use super::exceptions::concurrent_modification;
 use super::hash_table::{Cursor, HashTable, Order, spread};
 use super::map::{Change, Each, MapOps, View, When, not_null};
 use super::red_black::NONE;
-use super::{Entry, Iterator, Map, Object, Throwable};
+use super::{Entry, Iterator, Map, Object, Throwable, unsupported};
 
 /// Makes a `Map<K, V>` in the JDK's order of hash codes: `HashMap::new()`.
 pub struct HashMap;
@@ -96,6 +96,15 @@ impl<K: Object, V: Object> HashTable<K, V> {
         }
     }
 
+    /// The entry of a key that is there. A map that never had an entry does
+    /// not ask the key for its hash code.
+    fn look_up(&self, key: &K) -> Option<u32> {
+        match self.bins() {
+            0 => None,
+            _ => self.seek(key).ok(),
+        }
+    }
+
     /// A use of the entry at `at` that gives it a value, if there is one.
     fn use_entry(&self, at: u32, value: Option<V>) {
         if let Some(value) = value {
@@ -129,7 +138,7 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
     }
 
     fn find(&self, key: &K) -> Option<Rc<Pair<K, V>>> {
-        self.seek(key).ok().map(|at| self.pair(at))
+        self.look_up(key).map(|at| self.pair(at))
     }
 
     fn walk(self: Rc<Self>) -> Iterator<Rc<Pair<K, V>>> {
@@ -137,7 +146,7 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
     }
 
     fn get(&self, key: &K) -> Option<V> {
-        let at = self.seek(key).ok()?;
+        let at = self.look_up(key)?;
         self.touch(at);
         Some(self.value(at))
     }
@@ -183,7 +192,7 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
     }
 
     fn replace(&self, key: K, value: V) -> Option<V> {
-        let at = self.seek(&key).ok()?;
+        let at = self.look_up(&key)?;
         let old = self.value(at);
         self.use_entry(at, Some(value));
         Some(old)
@@ -195,9 +204,18 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
     }
 
     fn remove_entry(&self, entry: &Entry<K, V>) -> bool {
-        let is = |at: &u32| entry.get_value().equals(&self.value(*at));
-        let at = self.seek(&entry.get_key()).ok().filter(is);
-        at.map(|at| self.take(at, true)).is_some()
+        let Ok(at) = self.seek(&entry.get_key()) else {
+            return false;
+        };
+        let changes = self.changes();
+        let is = entry.get_value().equals(&self.value(at));
+        if is {
+            if self.changes() != changes {
+                unsupported("an equals that changes the map which asks it");
+            }
+            self.take(at, true);
+        }
+        is
     }
 
     fn alter(
@@ -206,6 +224,9 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
         when: When,
         change: &mut Change<'_, V>,
     ) -> Result<Option<V>, Throwable> {
+        if when == When::Present && self.bins() == 0 {
+            return Ok(None);
+        }
         let hash = spread(&key);
         if when != When::Present {
             self.make_room();

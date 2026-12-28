@@ -3,14 +3,16 @@
 use std::rc::Rc;
 
 use super::array::bad_index;
-use super::collection::{Action, CollectionOps, Sort, Test};
+use super::collection::{Action, CollectionOps, ListKind, Sort, Test};
 use super::exceptions::{
     illegal_state, index_out_of_bounds, no_such_element, null_pointer, unsupported_operation,
 };
 use super::iterator::Iterate;
 use super::list::{Change, ListOps, check_range, no_element, outside};
 use super::list_iterator::{Manner, Walk};
-use super::{Array, Collection, Comparator, Iterator, List, Object, Throwable, sorting};
+use super::{
+    Array, Collection, Comparator, Iterator, List, Object, Throwable, ToCollection, sorting,
+};
 
 /// Which method made a list that cannot be changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,16 @@ impl<T: Object> FixedList<T> {
         matches!(self.made_by, Fixed::Of | Fixed::PartOf)
     }
 
+    /// Whether `x` equals `y`, an element. All but the smallest lists of
+    /// `List.of` do not ask an object that is `y` itself.
+    fn is_it(&self, x: &T, y: &T) -> bool {
+        let asks = match self.made_by {
+            Fixed::Of => self.elements.len() < 3,
+            made_by => made_by != Fixed::PartOf,
+        };
+        !asks && x.same(y) || x.equals(y)
+    }
+
     fn null_free(&self, x: &T) {
         if self.strict() && x.is_null() {
             null_pointer();
@@ -81,6 +93,10 @@ impl<T: Object> CollectionOps<T> for FixedList<T> {
 
     fn sort_of(&self) -> Sort {
         Sort::List
+    }
+
+    fn as_list(self: Rc<Self>) -> Option<List<T>> {
+        Some(self.list())
     }
 
     fn is_shared(&self) -> bool {
@@ -195,13 +211,13 @@ impl<T: Object> ListOps<T> for FixedList<T> {
 
     fn index_of(self: Rc<Self>, x: &T) -> i32 {
         self.null_free(x);
-        let at = self.elements.iter().position(|y| x.equals(y));
+        let at = self.elements.iter().position(|y| self.is_it(x, y));
         at.map_or(-1, |i| i as i32)
     }
 
     fn last_index_of(self: Rc<Self>, x: &T) -> i32 {
         self.null_free(x);
-        let at = self.elements.iter().rposition(|y| x.equals(y));
+        let at = self.elements.iter().rposition(|y| self.is_it(x, y));
         at.map_or(-1, |i| i as i32)
     }
 
@@ -245,6 +261,13 @@ impl<T: Object> ListOps<T> for FixedList<T> {
         match self.elements.is_empty() && !self.strict() {
             true => Err(no_such_element()),
             false => self.take(i32::from(last)),
+        }
+    }
+
+    fn kind(&self) -> ListKind {
+        match self.strict() {
+            true => ListKind::Fixed,
+            false => ListKind::Plain,
         }
     }
 
@@ -317,6 +340,10 @@ impl<T: Object> CollectionOps<T> for OfArray<T> {
         Sort::List
     }
 
+    fn as_list(self: Rc<Self>) -> Option<List<T>> {
+        Some(self.list())
+    }
+
     fn size(&self) -> i32 {
         self.0.length()
     }
@@ -382,8 +409,16 @@ impl<T: Object> CollectionOps<T> for ReadOnly<T> {
         Sort::List
     }
 
+    fn as_list(self: Rc<Self>) -> Option<List<T>> {
+        Some(self.list())
+    }
+
     fn size(&self) -> i32 {
         self.0.size()
+    }
+
+    fn viewed(&self) -> Option<Collection<T>> {
+        Some(self.0.to_collection())
     }
 
     fn iterator(self: Rc<Self>) -> Iterator<T> {

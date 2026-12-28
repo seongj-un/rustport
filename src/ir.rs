@@ -78,6 +78,11 @@ pub struct Program {
     /// (`java.util.List.get(int)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
+    /// Java: the first places, at most three, that use each member of
+    /// `library_calls`, sorted by member and place. A member that takes a
+    /// regular expression has them for each expression it is given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_uses: Vec<LibraryUse>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -129,6 +134,22 @@ pub struct Program {
     /// starts from. `None` with no `modules`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_class: Option<ClassRef>,
+}
+
+/// Java: a place that uses a member of the JDK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryUse {
+    /// As in [`Program::library_calls`].
+    pub member: String,
+    pub file: String,
+    /// The line with the name of the member.
+    pub line: u32,
+    /// The regular expression the call is given (`\s+` of
+    /// `text.split("\\s+")`): a constant, or the program is outside the
+    /// range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
 }
 
 /// Python: one use of a standard function the runtime has in a module of
@@ -815,6 +836,10 @@ pub struct JvmType {
     /// or `hashCode` of `Object`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub identity: bool,
+    /// An interface: a lambda or a method reference is an object of it. Of
+    /// those above it, only the ones that have a lambda of their own say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lambda: bool,
     /// An enum: its constants, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constants: Vec<EnumConstant>,
@@ -933,6 +958,12 @@ pub struct JvmFunction {
     /// The constructor Java adds. `snippet` is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub implicit: bool,
+    /// A constructor: other code can have the object before it is done. It
+    /// hands `this` on (a lambda or an object of an inner class has it too)
+    /// or calls a method of it, or an initialiser or the constructor it
+    /// calls first does. To read and set its own fields is none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaks_this: bool,
 }
 
 /// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call

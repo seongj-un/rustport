@@ -13,7 +13,7 @@ use super::{Deque, JString, List, Object, Queue, Throwable, ToCollection};
 #[derive(Clone)]
 pub struct LinkedList<T: Object>(List<T>, Deque<T>);
 
-wider_handle!(LinkedList => List);
+wider_handle!(LinkedList => List, |held| held.is_class(&["java.util.LinkedList"]));
 
 impl<T: Object> From<LinkedList<T>> for Deque<T> {
     fn from(list: LinkedList<T>) -> Deque<T> {

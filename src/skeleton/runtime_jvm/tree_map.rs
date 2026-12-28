@@ -3,6 +3,7 @@
 use std::fmt;
 use std::rc::Rc;
 
+use super::erased::{Erased, Family};
 use super::exceptions::no_such_element;
 use super::red_black::{LEFT, RIGHT};
 use super::sorted_set::SortedKeys;
@@ -256,6 +257,19 @@ impl<K: Object, V: Object> Object for TreeMap<K, V> {
 
     fn same(&self, other: &TreeMap<K, V>) -> bool {
         self.0.same(&other.0)
+    }
+
+    fn to_v(&self) -> super::V {
+        self.0.to_v()
+    }
+
+    fn erased(&self) -> Option<Erased> {
+        self.0.erased()
+    }
+
+    fn narrowed(held: &Erased) -> Option<TreeMap<K, V>> {
+        let is_it = held.family() == Family::Map && held.is_sorted();
+        is_it.then(|| held.cannot_give("TreeMap"))
     }
 }
 

@@ -4,6 +4,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use super::entry::{Pair, SetValue};
+use super::erased::{Erased, Family};
 use super::exceptions::{null_pointer, unsupported_operation};
 use super::views;
 use super::{
@@ -565,6 +566,14 @@ impl<K: Object, V: Object> Object for Map<K, V> {
 
     fn same(&self, other: &Map<K, V>) -> bool {
         self.same(other)
+    }
+
+    fn erased(&self) -> Option<Erased> {
+        Erased::map(self.clone())
+    }
+
+    fn narrowed(held: &Erased) -> Option<Map<K, V>> {
+        (held.family() == Family::Map).then(|| held.give("Map"))
     }
 }
 

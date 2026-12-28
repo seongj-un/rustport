@@ -4,6 +4,7 @@ use std::any::TypeId;
 use std::rc::Rc;
 
 use super::collection::wider_handle;
+use super::erased::Family;
 use super::exceptions::no_such_element;
 use super::red_black::{LEFT, RIGHT};
 use super::set::SetOf;
@@ -18,7 +19,7 @@ use super::{Comparator, Iterator, JString, Object, OrThrow, Set, Throwable, ToCo
 #[derive(Clone)]
 pub struct TreeSet<T: Object>(pub(super) Set<T>, Rc<dyn SortedSetOps<T>>);
 
-wider_handle!(TreeSet => Set);
+wider_handle!(TreeSet => Set, |held| held.family() == Family::Set && held.is_sorted());
 
 impl<T: Object> TreeSet<T> {
     /// `new TreeSet<>()`: in natural order.

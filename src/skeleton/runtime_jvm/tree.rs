@@ -343,8 +343,12 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
         let Place::At(at) = self.seek(&entry.get_key()) else {
             return false;
         };
+        let changes = self.changes.get();
         let is = entry.get_value().equals(&self.entry(at).value());
         if is {
+            if self.changes.get() != changes {
+                unsupported("an equals that changes the map which asks it");
+            }
             self.delete(at);
         }
         is

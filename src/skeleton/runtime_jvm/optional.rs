@@ -1,5 +1,7 @@
 //! `java.util.Optional`.
 
+use super::exceptions::null_pointer;
+use super::map::not_null;
 use super::{JString, Object, Throwable};
 
 /// An `Optional<T>`: a value that never changes.
@@ -9,12 +11,15 @@ pub struct Optional<T>(Option<T>);
 impl<T: Object> Optional<T> {
     /// `Optional.of(x)`.
     pub fn of(x: T) -> Optional<T> {
+        if x.is_null() {
+            null_pointer();
+        }
         Optional(Some(x))
     }
 
     /// `Optional.ofNullable(x)`: empty for `null`.
     pub fn of_nullable(x: Option<T>) -> Optional<T> {
-        Optional(x)
+        Optional(not_null(x))
     }
 
     /// `Optional.empty()`.
@@ -101,7 +106,7 @@ impl<T: Object> Optional<T> {
         change: impl FnOnce(T) -> Result<R, Throwable>,
     ) -> Result<Optional<U>, Throwable> {
         match &self.0 {
-            Some(x) => Ok(Optional(change(x.clone())?.into())),
+            Some(x) => Ok(Optional::of_nullable(change(x.clone())?.into())),
             None => Ok(Optional(None)),
         }
     }

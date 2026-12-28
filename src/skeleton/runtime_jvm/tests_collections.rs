@@ -14,6 +14,8 @@ use jvm::{
 
 #[path = "tests_cases.rs"]
 mod cases;
+#[path = "tests_held.rs"]
+mod held;
 #[path = "tests_maps.rs"]
 mod maps;
 
