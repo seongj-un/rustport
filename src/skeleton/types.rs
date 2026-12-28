@@ -412,8 +412,8 @@ pub struct Types<'p> {
     pub decls: BTreeMap<String, Vec<Decl>>,
     /// Rust type names in use, per module.
     taken: BTreeSet<(String, String)>,
-    /// The number after the last one given to a name ([`numbers_of`]).
-    numbers: BTreeMap<(String, String), usize>,
+    /// The numbers given to the type names of each Rust module.
+    numbers: names::Numbers<String>,
     /// Anonymous object and union types already declared: module and key
     /// to path, with the type parameters each uses.
     anon: BTreeMap<(String, String), (RTy, Met)>,
@@ -449,17 +449,6 @@ pub struct Types<'p> {
     /// How many types the deepest value has inside each other
     /// ([`circles::Held::depth`]).
     pub depth: usize,
-}
-
-/// Where the numbers of a type name of `module` go on
-/// ([`names::unique_from`]).
-fn numbers_of<'a>(
-    numbers: &'a mut BTreeMap<(String, String), usize>,
-    module: &str,
-    name: &str,
-) -> &'a mut usize {
-    let key = (module.to_string(), names::bare(name).to_string());
-    numbers.entry(key).or_insert(2)
 }
 
 /// A type parameter of a generic type: (file, item, parameter).
@@ -707,7 +696,7 @@ impl<'p> Types<'p> {
             declared: BTreeMap::new(),
             decls: BTreeMap::new(),
             taken: BTreeSet::new(),
-            numbers: BTreeMap::new(),
+            numbers: names::Numbers::default(),
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
             left_behind: false,
@@ -798,8 +787,7 @@ impl<'p> Types<'p> {
                     || name.starts_with(char::is_lowercase)
                 {
                     let wanted = names::pascal(name);
-                    let next = numbers_of(&mut self.numbers, module, &wanted);
-                    rust = names::unique_from(wanted, next, |n| {
+                    rust = self.numbers.unique(wanted, module.to_string(), |n| {
                         RESERVED_TYPE_NAMES.contains(&n)
                             || names.contains(n)
                             || self.taken.contains(&(module.to_string(), n.to_string()))
@@ -827,8 +815,7 @@ impl<'p> Types<'p> {
     /// prelude, the module header's imports): a TypeScript `type Result`
     /// becomes `Result2`, and `Result<T, Exception>` keeps meaning Rust's.
     pub fn claim(&mut self, module: &str, name: String) -> String {
-        let next = numbers_of(&mut self.numbers, module, &name);
-        let name = names::unique_from(name, next, |n| {
+        let name = self.numbers.unique(name, module.to_string(), |n| {
             RESERVED_TYPE_NAMES.contains(&n)
                 || self.taken.contains(&(module.to_string(), n.to_string()))
         });

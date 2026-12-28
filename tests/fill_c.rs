@@ -141,9 +141,14 @@ fn runtime_functions_on_use_are_described_only_to_programs_that_call_them() {
         prompt::runtime_outline_c(&skeleton::generate(&program, "wordstat"))
     };
     let shown = |text: &str, name: &str| {
-        ["pub fn NAME(", "pub enum NAME<", "pub const NAME:"]
-            .iter()
-            .any(|item| text.contains(&item.replace("NAME", name)))
+        [
+            "pub fn NAME(",
+            "pub fn NAME<",
+            "pub enum NAME<",
+            "pub const NAME:",
+        ]
+        .iter()
+        .any(|item| text.contains(&item.replace("NAME", name)))
     };
     let before = outline(&[]);
     assert!(shown(&before, "getc") && shown(&before, "strtol"));
@@ -159,6 +164,16 @@ fn runtime_functions_on_use_are_described_only_to_programs_that_call_them() {
     assert!(text.contains("getline(") && !shown(&text, "In") && !shown(&text, "scanf"));
     let text = outline(&["scanf", "sscanf"]);
     assert!(shown(&text, "In") && !shown(&text, "fscanf") && !shown(&text, "getline"));
+    // Issue #219: which of the equal elements `bsearch` finds.
+    let text = outline(&["bsearch"]);
+    let wanted =
+        "pub fn bsearch_by<T>(base: &[T], compare: impl FnMut(&T) -> i32) -> Option<usize>;";
+    assert!(text.contains(wanted), "{text}");
+    assert!(
+        text.contains("so do not use `binary_search_by` for it."),
+        "{text}"
+    );
+    assert!(!before.contains("bsearch") && !before.contains("binary_search"));
     // Nothing but the new items differs: without them the text is the same.
     let kept: Vec<&str> = before.lines().collect();
     let all = outline(&["sscanf"]);
