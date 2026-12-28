@@ -209,6 +209,20 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
     Ok(Flags { args, files })
 }
 
+/// The note for a build command that turns OpenMP on (`-fopenmp`,
+/// `-fopenmp=libomp`, `-fopenmp-simd`; the last such flag counts): the tools
+/// read the program without it, so `#pragma omp` says nothing and `_OPENMP`
+/// is not defined (issue #316).
+fn openmp_note(build: &[String]) -> Option<String> {
+    let flag = build
+        .iter()
+        .rfind(|word| word.starts_with("-fopenmp") || word.starts_with("-fno-openmp"))
+        .filter(|word| word.starts_with("-fopenmp"))?;
+    Some(format!(
+        "build 명령의 {flag}를 빼고 읽습니다: 변환한 코드는 #pragma omp를 따르지 않고 스레드 하나로 계산하며, _OPENMP가 있을 때만 쓰는 코드는 옮기지 않습니다. 결과가 스레드 수나 계산하는 순서에 따라 달라지는 프로그램은 원본과 다를 수 있습니다(docs/convert-c.md)"
+    ))
+}
+
 /// A source file as a tool argument: `./` in front, so a file named
 /// `@args.c` or `-fplugin.c` is a file, not a response file or an option
 /// (issue #28).
@@ -485,6 +499,7 @@ fn extract(
     let clang_version = runner.version(&clang, &src).unwrap_or_else(|| "?".into());
     let mut program = build::program(&units, &sources, &flags.files);
     program.unsupported.extend(unread.into_values());
+    program.notes.extend(build.and_then(openmp_note));
     if !translate {
         let facts = crate::partial::c::facts::facts(&units, &sources, &flags.files);
         drop(units);
@@ -714,6 +729,28 @@ mod tests {
         for fine in ["--signed-char", "{src}/@args.c"] {
             let build = ["cc", fine, "{src}/a.c"].map(String::from);
             assert!(flags_of(&build).is_ok(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn openmp_is_noted_when_the_last_of_its_flags_turns_it_on() {
+        for (words, noted) in [
+            ("-O2", None),
+            ("-fopenmp", Some("-fopenmp를")),
+            ("-fopenmp=libomp -O2", Some("-fopenmp=libomp를")),
+            ("-fopenmp-simd", Some("-fopenmp-simd를")),
+            ("-fopenmp -fno-openmp", None),
+            ("-fno-openmp -fopenmp", Some("-fopenmp를")),
+        ] {
+            let build: Vec<String> = format!("cc {words} {{src}}/a.c")
+                .split(' ')
+                .map(String::from)
+                .collect();
+            let note = openmp_note(&build);
+            assert_eq!(note.is_some(), noted.is_some(), "{words}: {note:?}");
+            assert!(note.unwrap_or_default().contains(noted.unwrap_or("")));
+            // It stays out of what the tools get.
+            assert!(!flags_of(&build).unwrap().args.concat().contains("openmp"));
         }
     }
 
