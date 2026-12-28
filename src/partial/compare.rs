@@ -46,6 +46,24 @@ pub(crate) const BENCH_SECONDS: f64 = 0.3;
 /// recorded calls run three ways (the original, the linked function, the
 /// core alone), then two timings of about [`BENCH_SECONDS`].
 const CALLS_TIMEOUT: Duration = Duration::from_secs(600);
+/// How the error of a function comparison starts whose process ended
+/// with another exit code than 0 or with a signal; the exit and `)`
+/// follow.
+const CALLS_ENDED: &str = "함수 대조가 실패했습니다(종료 코드 ";
+
+/// The signal that ended the function comparison's process (`signal 11`),
+/// when `error` is [`run_calls`]'s error for a process a signal ended. An
+/// exit code is none: that is the comparison's own failure. A partial
+/// fill asks by this (`partial::fill`): a core whose recursion does not
+/// end overflows the stack and takes the process with it, and the model
+/// is shown that instead of the fill ending there.
+pub(crate) fn calls_signal(error: &Error) -> Option<&str> {
+    error
+        .message()
+        .strip_prefix(CALLS_ENDED)?
+        .strip_suffix(')')
+        .filter(|exit| exit.starts_with("signal "))
+}
 
 /// `compare --partial` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,15 +248,29 @@ pub fn build(
     check: bool,
 ) -> Result<Built, Error> {
     let plan = read_plan(partial)?;
-    let template = BindTemplate {
+    build_with(partial, &template(&plan), target_dir, isolation, check)
+}
+
+/// What the rules give the bind crate of a Python plan.
+fn template(plan: &Plan) -> BindTemplate<'_> {
+    BindTemplate {
         files: bind_py::files(&plan.functions, &plan.records),
         env: &[("PYO3_NO_PYTHON", "1")],
         build_rs_sha256: None,
         records: &plan.records,
         runtime: CoreRuntime::Py,
         library: "librustport_bind.so",
-    };
-    build_with(partial, &template, target_dir, isolation, check)
+    }
+}
+
+/// [`check_messages`] on a Python partial folder.
+pub fn check_core(
+    partial: &Path,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+) -> Result<Option<CheckFailure>, Error> {
+    let plan = read_plan(partial)?;
+    check_messages(partial, &template(&plan), target_dir, isolation)
 }
 
 /// What the rules give a bind crate, for [`build_with`].
@@ -256,6 +288,76 @@ pub(crate) struct BindTemplate<'a> {
     pub runtime: CoreRuntime,
     /// The library `cargo build` makes in `release/`.
     pub library: &'a str,
+}
+
+/// Why a core crate is not built ([`check_core_source`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CoreRefusal {
+    /// What the crate check does not allow, one line each.
+    Check(Vec<String>),
+    /// `unsafe` in the core, or a `src/lib.rs` that does not forbid it.
+    Unsafe,
+    /// A record struct that differs from the plan's, with how.
+    Records(String),
+}
+
+impl CoreRefusal {
+    /// The error a build that stops here gives.
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            CoreRefusal::Check(problems) => Error::failed(format!(
+                "core 크레이트를 빌드하지 않았습니다: 빌드 전 검사에서 허용하지 않는 내용이 {}개 나왔습니다",
+                problems.len()
+            ))
+            .with_log(problems.join("\n")),
+            CoreRefusal::Unsafe => Error::failed(
+                "core 크레이트를 빌드하지 않았습니다: unsafe는 bind에만 둡니다(core의 src/lib.rs에 #![forbid(unsafe_code)], unsafe 0개)",
+            ),
+            CoreRefusal::Records(why) => Error::failed(format!(
+                "core 크레이트를 빌드하지 않았습니다: 레코드 구조체가 계획과 다릅니다(구조체는 규칙이 쓴 그대로 둡니다): {why}"
+            )),
+        }
+    }
+
+    /// The same reasons one line each, for the model that wrote the code
+    /// (the fill loop, stage 5B).
+    pub(crate) fn reasons(&self) -> Vec<String> {
+        match self {
+            CoreRefusal::Check(problems) => problems.clone(),
+            CoreRefusal::Unsafe => vec![
+                "unsafe는 core에 둘 수 없습니다(src/lib.rs의 #![forbid(unsafe_code)], unsafe 0개)"
+                    .to_string(),
+            ],
+            CoreRefusal::Records(why) => vec![format!(
+                "레코드 구조체가 계획과 다릅니다(구조체는 규칙이 쓴 그대로 둡니다): {why}"
+            )],
+        }
+    }
+}
+
+/// What every build of a core crate checks first, on its source at
+/// `core`: the fill loop (stage 5B) runs the same function on an answer
+/// before it is written into the folder, so an answer is refused for
+/// exactly what a build would refuse.
+///
+/// - The core runs inside the original's process: no process,
+///   environment, standard streams or files (issue #99).
+/// - `unsafe` stays in the bind crate.
+/// - The record structs are the plan's: a field of another type would
+///   send every call back to the original as `type` (issue #92).
+pub(crate) fn check_core_source(
+    core: &Path,
+    runtime: CoreRuntime,
+    records: &[bind_py::BoundRecord],
+) -> Result<(), CoreRefusal> {
+    let checked =
+        crate_check::check(core, Origin::PartialCore(runtime)).map_err(CoreRefusal::Check)?;
+    let lib = fs::read_to_string(core.join("src/lib.rs")).unwrap_or_default();
+    if checked.unsafe_count > 0 || !lib.contains("#![forbid(unsafe_code)]") {
+        return Err(CoreRefusal::Unsafe);
+    }
+    crate::partial::records::check_core_structs(&core.join("src"), records)
+        .map_err(CoreRefusal::Records)
 }
 
 /// The bind crate's `build.rs` (code that runs at build time) against the
@@ -292,6 +394,134 @@ pub(crate) fn build_with(
     isolation: Isolation,
     check: bool,
 ) -> Result<Built, Error> {
+    let last = if check { Last::Check } else { Last::Build };
+    build_steps(partial, template, target_dir, isolation, last).map(|(built, _)| built)
+}
+
+/// A `cargo check` of a partial folder's crates that ran and failed, for
+/// a caller that reads the compiler's messages (the fill loop, stage 5B).
+pub struct CheckFailure {
+    /// The error [`build_with`] gives for the same failure.
+    pub error: Error,
+    /// cargo's JSON messages (`--message-format=json`) with every file
+    /// named from its crate: the core's as `src/<module>.rs`, the bind
+    /// crate's as `bind/src/..` ([`crate_relative`]).
+    pub messages: Vec<u8>,
+}
+
+/// The `cargo check` of [`build_with`] with the compiler's messages kept:
+/// `Some` when cargo ran and the check failed. Every step before cargo
+/// (the core check, the bind crate against its template, the downloads)
+/// and a cargo that did not end fail as in [`build_with`].
+pub(crate) fn check_messages(
+    partial: &Path,
+    template: &BindTemplate,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+) -> Result<Option<CheckFailure>, Error> {
+    build_steps(partial, template, target_dir, isolation, Last::Messages)
+        .map(|(_, failure)| failure)
+}
+
+/// The cargo command [`build_steps`] ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// `cargo check`.
+    Check,
+    /// `cargo build`.
+    Build,
+    /// `cargo check --message-format=json`: a failed check is not an
+    /// error but a [`CheckFailure`].
+    Messages,
+}
+
+/// cargo's JSON messages with the files of the build's temporary copy
+/// named from their crates. cargo compiles the bind crate from its own
+/// folder (`src/lib.rs`) and the core, a path dependency outside it, by
+/// absolute path (`<work>/core/src/textcore.rs`); the core is what the
+/// model writes and is shown, so its files become `src/<module>.rs`, the
+/// bind crate's `bind/src/..`, and the temporary folder's path is taken
+/// out of every other text (a message that quotes a path). A line that is
+/// not JSON stays as it is.
+fn crate_relative(messages: &[u8], work: &Path) -> Vec<u8> {
+    let mut roots = vec![work.to_string_lossy().into_owned()];
+    if let Ok(real) = work.canonicalize() {
+        let real = real.to_string_lossy().into_owned();
+        if !roots.contains(&real) {
+            roots.push(real);
+        }
+    }
+    fn walk(value: &mut Value, roots: &[String], key: Option<&str>) {
+        match value {
+            Value::String(text) => {
+                let in_core = roots.iter().find_map(|root| {
+                    text.strip_prefix(&format!("{root}/core/"))
+                        .map(str::to_string)
+                });
+                if key == Some("file_name") {
+                    if let Some(rest) = in_core {
+                        *text = rest;
+                        return;
+                    }
+                    let in_bind = roots.iter().find_map(|root| {
+                        text.strip_prefix(&format!("{root}/bind/"))
+                            .map(str::to_string)
+                    });
+                    if let Some(rest) = in_bind {
+                        *text = format!("bind/{rest}");
+                    } else if !text.starts_with('/') && !text.starts_with('<') {
+                        *text = format!("bind/{text}");
+                    }
+                    return;
+                }
+                for root in roots {
+                    if text.contains(root.as_str()) {
+                        *text = text
+                            .replace(&format!("{root}/core/"), "")
+                            .replace(&format!("{root}/"), "")
+                            .replace(root.as_str(), ".");
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, roots, None);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    walk(item, roots, Some(key.as_str()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(messages.len());
+    for line in messages.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_slice::<Value>(line) {
+            Ok(mut value) => {
+                walk(&mut value, &roots, None);
+                out.extend_from_slice(value.to_string().as_bytes());
+            }
+            Err(_) => out.extend_from_slice(line),
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+/// [`build_with`]'s steps, ending with the cargo command `last` names.
+fn build_steps(
+    partial: &Path,
+    template: &BindTemplate,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+    last: Last,
+) -> Result<(Built, Option<CheckFailure>), Error> {
+    let check = last != Last::Build;
     let (expected, env, build_rs_sha256, records) = (
         &template.files,
         template.env,
@@ -337,30 +567,7 @@ pub(crate) fn build_with(
         .map_err(|e| Error::failed(format!("{part} 크레이트를 복사하지 못했습니다: {e}")))?;
     }
     let core = work.path().join("core");
-    // The core runs inside the original's process: no process, environment,
-    // standard streams or files (issue #99).
-    let checked = crate_check::check(&core, Origin::PartialCore(template.runtime)).map_err(|problems| {
-        Error::failed(format!(
-            "core 크레이트를 빌드하지 않았습니다: 빌드 전 검사에서 허용하지 않는 내용이 {}개 나왔습니다",
-            problems.len()
-        ))
-        .with_log(problems.join("\n"))
-    })?;
-    let lib = fs::read_to_string(core.join("src/lib.rs")).unwrap_or_default();
-    if checked.unsafe_count > 0 || !lib.contains("#![forbid(unsafe_code)]") {
-        return Err(Error::failed(
-            "core 크레이트를 빌드하지 않았습니다: unsafe는 bind에만 둡니다(core의 src/lib.rs에 #![forbid(unsafe_code)], unsafe 0개)",
-        ));
-    }
-    // The record structs are the plan's: a field of another type would
-    // send every call back to the original as `type` (issue #92).
-    crate::partial::records::check_core_structs(&core.join("src"), records).map_err(
-        |why| {
-            Error::failed(format!(
-                "core 크레이트를 빌드하지 않았습니다: 레코드 구조체가 계획과 다릅니다(구조체는 규칙이 쓴 그대로 둡니다): {why}"
-            ))
-        },
-    )?;
+    check_core_source(&core, template.runtime, records).map_err(CoreRefusal::into_error)?;
     // The bind crate's path dependency is a workspace root of its own too
     // (after the check, as `compare --rust` does), or cargo looks for a
     // workspace in the folders above the copy.
@@ -422,6 +629,9 @@ pub(crate) fn build_with(
         "--target-dir".into(),
         target.clone().into(),
     ];
+    if last == Last::Messages {
+        args.push("--message-format=json".into());
+    }
     args.extend(manifest_args());
     let mut spec = commands::cargo_spec(args, &bind, &tmp, confine);
     if let Env::Clean(vars) = &mut spec.env {
@@ -433,19 +643,31 @@ pub(crate) fn build_with(
     if !check {
         commands::remove_built(&target, template.library)?;
     }
-    commands::cargo_step(&spec, if check { "cargo check" } else { "cargo build" })?;
+    let what = if check { "cargo check" } else { "cargo build" };
+    let failure = if last == Last::Messages {
+        commands::cargo_step_stdout(&spec, what)?
+            .err()
+            .map(|(error, stdout)| CheckFailure {
+                error,
+                messages: crate_relative(&stdout, work.path()),
+            })
+    } else {
+        commands::cargo_step(&spec, what)?;
+        None
+    };
     if !check && !library.is_file() {
         return Err(Error::failed(format!(
             "빌드 결과에 확장 모듈이 없습니다: {}",
             show_path(&library)
         )));
     }
-    Ok(Built {
+    let built = Built {
         library,
         _work: work,
         _target: target_tmp,
         _lock: lock,
-    })
+    };
+    Ok((built, failure))
 }
 
 /// How a case of the linked program ended.
@@ -734,22 +956,25 @@ pub(crate) fn report(
 }
 
 /// Why no call of a chosen function was compared, from its entry in the
-/// comparison's report, or None when one was. Such a function fails the
-/// comparison: a core that is still `todo!()` would pass it (PR #140's
-/// review: every call was given a string with an unpaired surrogate and
-/// could not be recorded). None too for a function whose module could not
-/// be imported (`error`), which fails already.
+/// comparison's report, or None when one was. A call compares the
+/// function when it says something of the core (`compared`, counted by
+/// each language's comparison): the core returned a value that was held
+/// against the original's, or it failed. A call that only went back to
+/// the original says nothing, since a core that is still `todo!()` gives
+/// the same. So a function fails the comparison when every call of it
+/// could not be recorded (PR #140's review: a string with an unpaired
+/// surrogate), went back before the core ran (PR #179's review: a `float`
+/// parameter given only `int`s; an `int` beyond i64) or raised in the
+/// original (issue #186). An entry without the count has no such call.
+/// None too for a function whose module could not be imported (`error`),
+/// which fails already.
 fn nothing_compared(f: Option<&Value>) -> Option<String> {
     let none = "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)";
     let Some(f) = f else {
         return Some(none.to_string());
     };
     let n = |key: &str| f[key].as_u64().unwrap_or(0);
-    // Python compares every call it counts as the same or different.
-    let compared = f["compared"]
-        .as_u64()
-        .unwrap_or_else(|| n("same") + n("different"));
-    if compared > 0 || f["error"].is_string() {
+    if n("compared") > 0 || f["error"].is_string() {
         return None;
     }
     // TypeScript counts a call the original answers otherwise outside its
@@ -776,12 +1001,15 @@ fn nothing_compared(f: Option<&Value>) -> Option<String> {
         .collect();
     if !back.is_empty() {
         parts.push(format!(
-            "core가 답하지 않고 원본으로 되돌아간 호출({})",
+            "core가 값을 돌려주지 않고 원본으로 되돌아간 호출({})",
             shown_reasons(&back)
         ));
     }
     if parts.is_empty() {
-        return Some(none.to_string());
+        return Some(match n("calls") {
+            0 => none.to_string(),
+            calls => format!("호출 {calls}개 가운데 core가 값을 돌려준 것이 없습니다"),
+        });
     }
     Some(format!(
         "모든 호출이 비교할 수 없는 것입니다: {}",
@@ -1073,11 +1301,10 @@ pub(crate) fn run_calls(
     let (observed, _) = exec::run_case(&argv, &case, &jail)
         .map_err(|e| Error::failed(format!("함수 대조를 실행하지 못했습니다: {e}")))?;
     if observed.exit != "0" {
-        return Err(Error::failed(format!(
-            "함수 대조가 실패했습니다(종료 코드 {})",
-            escape_controls(&observed.exit)
-        ))
-        .with_log(tail_lines(&observed.stderr, 20)));
+        return Err(
+            Error::failed(format!("{CALLS_ENDED}{})", escape_controls(&observed.exit)))
+                .with_log(tail_lines(&observed.stderr, 20)),
+        );
     }
     let Some(report) = observed.files.get(CALLS_REPORT) else {
         return Err(Error::failed(format!(
@@ -1354,34 +1581,61 @@ mod tests {
     }
 
     /// A chosen function compared on no call says why, as each language's
-    /// report counts it; one compared call is enough, also one that went
-    /// back for its type (docs/partial.md).
+    /// report counts it (`compared`); one compared call is enough. A call
+    /// that went back to the original without a value of the core is not
+    /// one (docs/partial.md): until the review of PR #179 two calls that
+    /// went back for their type passed as compared.
     #[test]
     fn a_function_compared_on_no_call_says_why() {
         let none = "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)";
         let all = "모든 호출이 비교할 수 없는 것입니다: ";
+        let back = "core가 값을 돌려주지 않고 원본으로 되돌아간 호출";
         let cases = [
             (None, Some(none.to_string())),
             // Python: `calls` leaves the unusable ones out.
             (
-                Some(json!({"calls": 0, "same": 0, "different": 0, "unusable": 0})),
+                Some(json!({"calls": 0, "compared": 0, "same": 0, "different": 0, "unusable": 0})),
                 Some(none.to_string()),
             ),
             (
-                Some(json!({"calls": 0, "same": 0, "different": 0, "unusable": 3})),
+                Some(json!({"calls": 0, "compared": 0, "same": 0, "different": 0, "unusable": 3})),
                 Some(format!("{all}인자나 결과를 기록할 수 없는 호출 3개")),
             ),
             (
-                Some(json!({"calls": 1, "same": 1, "different": 0, "unusable": 9})),
+                Some(json!({"calls": 1, "compared": 1, "same": 1, "different": 0, "unusable": 9})),
                 None,
             ),
             (
-                Some(json!({"calls": 1, "same": 0, "different": 1, "unusable": 9})),
+                Some(json!({"calls": 1, "compared": 1, "same": 0, "different": 1, "unusable": 9})),
                 None,
             ),
+            // Every call went back before the core ran, or the core gave
+            // no value: the linked function's answers are the original's.
             (
-                Some(json!({"calls": 2, "same": 2, "different": 0, "fallbacks": {"type": 2}})),
+                Some(json!({"calls": 2, "compared": 0, "same": 2, "different": 0,
+                    "fallbacks": {"type": 2}})),
+                Some(format!(
+                    "{all}{back}(type 2(경계 타입 불일치: core에 닿지 않음))"
+                )),
+            ),
+            (
+                Some(
+                    json!({"calls": 3, "compared": 0, "same": 3, "different": 0, "unusable": 1,
+                    "fallbacks": {"exception": 1, "int-range": 1, "panic": 1}}),
+                ),
+                Some(format!(
+                    "{all}인자나 결과를 기록할 수 없는 호출 1개, {back}(exception 1, int-range 1, panic 1)"
+                )),
+            ),
+            (
+                Some(json!({"calls": 3, "compared": 1, "same": 3, "different": 0,
+                    "fallbacks": {"type": 2}})),
                 None,
+            ),
+            // A count that is not there is no call compared.
+            (
+                Some(json!({"calls": 2, "same": 2, "different": 0})),
+                Some("호출 2개 가운데 core가 값을 돌려준 것이 없습니다".to_string()),
             ),
             (Some(json!({"error": "calc import: SystemExit: 0"})), None),
             // TypeScript: `calls` holds them.
@@ -1389,7 +1643,7 @@ mod tests {
                 Some(json!({"calls": 5, "compared": 0, "same": 2, "unusable": 3,
                     "original_differs": 2, "fallbacks": {"surrogate": 2}})),
                 Some(format!(
-                    "{all}인자나 결과를 기록할 수 없는 호출 1개, 케이스 밖에서 원본이 다르게 답하는 호출 2개, core가 답하지 않고 원본으로 되돌아간 호출(surrogate 2)"
+                    "{all}인자나 결과를 기록할 수 없는 호출 1개, 케이스 밖에서 원본이 다르게 답하는 호출 2개, {back}(surrogate 2)"
                 )),
             ),
             (
@@ -1400,14 +1654,45 @@ mod tests {
             // C: every call refused by the bind's checks.
             (
                 Some(json!({"calls": 5, "compared": 0, "unusable": 0, "fallbacks": {"null": 5}})),
-                Some(format!(
-                    "{all}core가 답하지 않고 원본으로 되돌아간 호출(null 5)"
-                )),
+                Some(format!("{all}{back}(null 5)")),
             ),
         ];
         for (entry, why) in cases {
             assert_eq!(nothing_compared(entry.as_ref()), why, "{entry:?}");
         }
+    }
+
+    /// Only a function comparison a signal ended is one the fill shows
+    /// the model: an exit code is the comparison's own failure, and any
+    /// other error has another text.
+    #[test]
+    fn the_signal_that_ended_a_function_comparison_is_read_from_its_error() {
+        let ended = |exit: &str| Error::failed(format!("{CALLS_ENDED}{exit})"));
+        assert_eq!(
+            ended("signal 11").message(),
+            "함수 대조가 실패했습니다(종료 코드 signal 11)"
+        );
+        assert_eq!(calls_signal(&ended("signal 11")), Some("signal 11"));
+        assert_eq!(calls_signal(&ended("signal 6")), Some("signal 6"));
+        assert_eq!(calls_signal(&ended("1")), None);
+        assert_eq!(calls_signal(&ended("101")), None);
+        // The same words in another error, or the text cut short.
+        assert_eq!(
+            calls_signal(&Error::failed("함수 대조를 실행하지 못했습니다: signal 11")),
+            None
+        );
+        assert_eq!(
+            calls_signal(&Error::failed(
+                "함수 대조가 실패했습니다(종료 코드 signal 11"
+            )),
+            None
+        );
+        assert_eq!(
+            calls_signal(&Error::failed(
+                "x 함수 대조가 실패했습니다(종료 코드 signal 11)"
+            )),
+            None
+        );
     }
 
     /// The function comparison's report is its file, never its stdout
