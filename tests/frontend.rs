@@ -7046,6 +7046,12 @@ const sizes = new Sizes();
 byName.items.push("a");
 console.log(sizes.size());
 
+const byKey: Store = { items: [] };
+class Odd { "\uD800": Store; constructor(store: Store) { this["\uD800"] = store; } size(): number { return this["\uD800"].items.length; } }
+const odd = new Odd(byKey); // shared
+byKey.items.push("a");
+console.log(odd.size());
+
 const given: Store = { items: [] };
 class Given { constructor(private store: Store) {} add(s: string): void { this.store.items.push(s); } }
 new Given(given).add("a"); // shared
@@ -7213,7 +7219,7 @@ fn an_object_that_two_places_hold_is_refused_where_one_changes_it() {
         assert_eq!(lines, expected, "{found:?}");
         stops.push(found);
     }
-    assert_eq!((stops[0].len(), stops[1].len()), (19, 0));
+    assert_eq!((stops[0].len(), stops[1].len()), (20, 0));
     assert_eq!(
         stops[0][0].1,
         "shared object outside the v1 range (Logger.getInstance() is also Logged.logger)"

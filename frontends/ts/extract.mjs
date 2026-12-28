@@ -22,10 +22,9 @@ import { sharedObjects } from "./shared_objects.mjs";
 import { jsonParser, shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
 import { libraryCalls } from "./library_calls.mjs";
-import { isAccess, keyOf, wrapped } from "./syntax.mjs";
+import { isAccess, keyOf, memberText, shortened, wrapped } from "./syntax.mjs";
 
 const SCHEMA_VERSION = 2;
-const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
 /** Types read again, over the whole project, inside types written out
  * before: two places that each hold the next type double the output at
@@ -194,12 +193,12 @@ function markUnsupported(node, construct) {
     line: span.line,
     column: span.column,
     construct,
-    excerpt: [...firstLine].slice(0, EXCERPT_CHARS).join(""),
+    excerpt: shortened(firstLine),
   });
 }
 
 /** The source of an expression on one line, as much as a reason shows. */
-const excerptOf = (node) => [...node.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join("");
+const excerptOf = (node) => shortened(node.getText().replace(/\s+/g, " "));
 
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
@@ -5148,7 +5147,7 @@ const shared = sharedObjects({
 function placeName(symbol) {
   const at = symbol.valueDeclaration;
   const holder = ts.isParameter(at) ? at.parent.parent : at.parent;
-  return ts.isVariableDeclaration(at) || holder.name === undefined ? symbol.name : `${holder.name.text}.${symbol.name}`;
+  return shortened(ts.isVariableDeclaration(at) || holder.name?.text === undefined ? symbol.name : `${holder.name.text}${memberText(symbol.name)}`);
 }
 for (const { node, name, field, isRun } of shared) {
   if (field === undefined) callbacks.stopsAt(node, name);

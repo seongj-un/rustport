@@ -17,6 +17,14 @@ export function wrapped(e) {
 
 export const isAccess = (node) => ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
 
+/** How much of the source a message shows. */
+const EXCERPT_CHARS = 120;
+/** The beginning of `text`, as much as that. */
+export const shortened = (text) => [...text].slice(0, EXCERPT_CHARS).join("");
+/** A member called `key` as the source reads it: `.max`, `["a b"]`. JSON
+ * escapes half a character, which the IR may not have. */
+export const memberText = (key) => (/^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`);
+
 /** `name` of `x.name` and `x["name"]`; `undefined` for a key only the
  * running program knows. */
 export const keyOf = (access) => (ts.isPropertyAccessExpression(access) ? access.name.text

@@ -6,7 +6,7 @@
 import ts from "typescript";
 
 import { libraryCalls } from "./library_calls.mjs";
-import { bare, isAccess, keyOf, wrapped } from "./syntax.mjs";
+import { bare, isAccess, keyOf, shortened, wrapped } from "./syntax.mjs";
 
 /** Functions that write members of their first argument. */
 const WRITERS = new Set([
@@ -101,7 +101,8 @@ export function replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, 
   };
   const isFunction = (member) => (member.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Function)) !== 0;
   const nameOf = (e) => {
-    if (isAccess(e)) return `${nameOf(bare(e.expression))}${ts.isPropertyAccessExpression(e) ? `.${e.name.text}` : `[${keyOf(e) ?? ".."}]`}`;
+    const key = isAccess(e) ? keyOf(e) : undefined; // JSON escapes half a character, which the IR may not have
+    if (isAccess(e)) return `${nameOf(bare(e.expression))}${ts.isPropertyAccessExpression(e) ? `.${key}` : `[${key === undefined ? ".." : JSON.stringify(key)}]`}`;
     return ts.isIdentifier(e) ? e.text : ts.isCallExpression(e) ? `${nameOf(bare(e.expression))}(..)` : "(..)";
   };
 
@@ -115,7 +116,7 @@ export function replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, 
       if (member !== undefined && isFunction(member) && keepsFunction(node)) return undefined;
       const isReplaced = isPrototype(node) || isPrototype(owner)
         || (member !== undefined ? isFunction(member) : isBuiltIn(owner) && !SETTINGS.has(`${objectOf(owner) ?? nameOf(owner)}.${keyOf(node)}`));
-      return isReplaced ? `${nameOf(node)} set by the program` : undefined;
+      return isReplaced ? `${shortened(nameOf(node))} set by the program` : undefined;
     }
     const callee = ts.isCallExpression(node) ? bare(node.expression) : undefined;
     if (callee === undefined) return undefined;
@@ -123,6 +124,6 @@ export function replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, 
     const target = WRITERS.has(name) ? args[0] : isAccess(callee) && DEFINERS.has(keyOf(callee)) ? bare(callee.expression) : undefined;
     if (target === undefined) return undefined;
     const owner = valueOf(target);
-    return isPrototype(owner) || isBuiltIn(owner) ? `${nameOf(bare(target))} changed by ${nameOf(callee)}` : undefined;
+    return isPrototype(owner) || isBuiltIn(owner) ? `${shortened(nameOf(bare(target)))} changed by ${shortened(nameOf(callee))}` : undefined;
   };
 }
