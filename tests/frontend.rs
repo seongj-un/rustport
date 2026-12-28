@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rustport::frontend::extract_ts;
-use rustport::ir::{Accessor, Item, Type};
+use rustport::ir::{Accessor, Item, NODE_OUTSIDE_V1, Type};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1840,7 +1840,8 @@ console.log(VERSION, day, own);
 
 /// Issue #265: the same for the globals of a `.d.ts` file and of `declare
 /// global`, and for an exported name read in another file. A name the
-/// program has itself is its own.
+/// program has itself is its own. What only Node has (`setTimeout`, issue
+/// #267) is listed too and is not looked at here.
 #[test]
 fn globals_of_declaration_files_are_listed_where_they_are_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -1879,7 +1880,7 @@ setTimeout(() => console.log(lib.TAG, lib.ok, ok, kind, seen), 1);
     let found: Vec<(&str, u32, &str)> = program
         .unsupported
         .iter()
-        .filter(|u| u.file == "main.ts")
+        .filter(|u| u.file == "main.ts" && !u.construct.starts_with(NODE_OUTSIDE_V1))
         .map(|u| (u.construct.as_str(), u.line, u.excerpt.as_str()))
         .collect();
     assert_eq!(
@@ -1910,7 +1911,7 @@ export function unused(): void { trace(\"a\"); }
     let found: Vec<(&str, u32)> = program
         .unsupported
         .iter()
-        .filter(|u| u.file == "main.ts")
+        .filter(|u| u.file == "main.ts" && !u.construct.starts_with(NODE_OUTSIDE_V1))
         .map(|u| (u.construct.as_str(), u.line))
         .collect();
     assert_eq!(
