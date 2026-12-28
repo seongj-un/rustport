@@ -42,6 +42,9 @@ include!("expected.rs");
 #[path = "tests_collections.rs"]
 mod collections;
 
+#[path = "tests_io.rs"]
+mod io;
+
 /// A string of the tables: U+10D800 to U+10DFFF stand for the unpaired
 /// surrogates, which a Rust string cannot hold.
 fn js(text: &str) -> JString {
@@ -1649,22 +1652,6 @@ fn jvm_exceptions() -> Vec<&'static str> {
 fn supers_of(e: &Throwable) -> usize {
     let known = jvm_exceptions();
     known.into_iter().filter(|name| e.is_instance(name)).count()
-}
-
-#[test]
-fn printf_writes_what_comes_before_a_failure() {
-    use jvm::system::write_format;
-    let mut out = Vec::new();
-    let text = js("\u{d55c}\u{10D83D}");
-    write_format(&mut out, "%s %d%n", &[jvm::v(&text), jvm::v(&7)]).unwrap();
-    assert_eq!(out, "\u{d55c}? 7\n".as_bytes());
-    out.clear();
-    let error = write_format(&mut out, "a%db%d", &[jvm::v(&1)]).unwrap_err();
-    assert_eq!(out, b"a1b");
-    assert_eq!(
-        error.to_string(),
-        "java.util.MissingFormatArgumentException: Format specifier '%d'"
-    );
 }
 
 // ------------------------------------------------ what is not known here

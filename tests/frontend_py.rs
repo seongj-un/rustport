@@ -6186,10 +6186,26 @@ fn a_base_class_that_is_not_known_is_kept() {
             "import app.models\n\n\ndef made(n: int):\n    return object\n\n\nclass A(app.models.Base):\n    pass\n\n\nclass B(made(1)):\n    pass\n\n\nclass C(object):\n    pass\n",
         ),
     ]);
-    for (name, base) in [("A", "app.models.Base"), ("B", "made(1)")] {
+    for (name, base) in [
+        // Issue #315: a name of three parts is followed now.
+        (
+            "A",
+            Type::Named {
+                name: "Base".into(),
+                file: "app/models.py".into(),
+                args: vec![],
+            },
+        ),
+        (
+            "B",
+            Type::Other {
+                text: "made(1)".into(),
+            },
+        ),
+    ] {
         assert_eq!(
             class(&program, "main.py", name).extends,
-            Some(Type::Other { text: base.into() }),
+            Some(base),
             "{name}"
         );
     }
@@ -10368,7 +10384,8 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
                 "Standard operator.setitem main.py:21",
             ],
         ),
-        // Through a module of the project the rules do not see the change.
+        // Through a module of the project the rules see the change too (issue
+        // #315).
         (
             &[
                 (
@@ -10381,10 +10398,7 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
                 ),
             ],
             Some("main.py"),
-            &[
-                "Standard heapq.heappop main.py:6",
-                "Standard heapq.heappush main.py:5",
-            ],
+            &[],
         ),
         // What the runtime has of `os` and `time`, but came with a star: the file
         // has to import it itself. What the runtime lacks has its own reason.
@@ -10872,10 +10886,11 @@ fn an_object_whose_making_uses_a_state_is_made_once() {
 
 /// Review of PR #342: an alias that takes the name of a dataclass ended the
 /// frontend, which looked for the fields in the assignment. It gives the
-/// program now, and the check of it names what stops: a file with two items
-/// of one name.
+/// program with the alias alone, and a mark at the alias that names what
+/// stops the conversion: two items of one name (issue #315). Before, the
+/// check of the program refused it, with the name and no line.
 #[test]
-fn an_alias_with_the_name_of_a_dataclass_is_refused_with_the_name() {
+fn an_alias_with_the_name_of_a_dataclass_is_marked_with_the_name() {
     for alias in [
         "A = Optional[A]",
         "A = A | None",
@@ -10885,12 +10900,19 @@ fn an_alias_with_the_name_of_a_dataclass_is_refused_with_the_name() {
         let code = format!(
             "from dataclasses import dataclass, field\nfrom typing import Optional, TypeAlias\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\n{alias}\n"
         );
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("main.py"), code).unwrap();
-        let err = extract_py(dir.path(), None).unwrap_err();
+        let program = program_of(&[("main.py", &code)]);
+        let marks: Vec<(&str, u32, &str)> = (program.unsupported.iter())
+            .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+            .collect();
+        assert_eq!(
+            marks,
+            [("main.py", 10, "module name defined twice (A)")],
+            "{alias}"
+        );
+        let items = &program.modules[0].items;
         assert!(
-            err.message().ends_with("main.py: 이름이 두 번 나옵니다: A"),
-            "{alias}: {err:?}"
+            matches!(items.as_slice(), [Item::TypeAlias(a)] if a.name == "A"),
+            "{alias}: {items:?}"
         );
     }
 }
@@ -11089,4 +11111,809 @@ fn a_name_that_is_perhaps_set_again_keeps_the_values_since_its_first_place() {
         marks,
         ["module value between a name set inside a statement and its use (price)"]
     );
+}
+
+/// `zoo/animal.py` of the tests of issue #315: a class, an error class, a
+/// list, and functions that raise, ask and change what they are given.
+const ANIMAL: &str = r#"class Animal:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.age = 0
+
+    def grow(self) -> None:
+        self.age += 1
+
+
+class ZooError(Exception):
+    pass
+
+
+LOG: list[str] = []
+
+
+def parse(text: str) -> int:
+    if not text:
+        raise ZooError("empty")
+    return int(text)
+
+
+def ask() -> str:
+    return input()
+
+
+def push(xs: list[str]) -> None:
+    xs.append("a")
+"#;
+
+/// A program that uses all of [`ANIMAL`], with `@name#` for each name.
+const ZOO_USES: &str = r#"
+
+class Dog(@Animal#):
+    def birthday(self) -> None:
+        self.grow()
+
+
+class Missing(@ZooError#):
+    pass
+
+
+b = @ask#()
+
+
+def total(text: str) -> int:
+    return @parse#(text) + 1
+
+
+def safe(text: str) -> int:
+    try:
+        return @parse#(text)
+    except @ZooError#:
+        return 0
+
+
+def note(who: @Animal#) -> None:
+    who.grow()
+    @LOG#.append(who.name)
+
+
+def fill(names: list[str]) -> None:
+    @push#(names)
+
+
+def made(name: str) -> int:
+    who = @Animal#(name)
+    who.grow()
+    return who.age
+
+
+print(b, b, total("3"), @LOG#)
+"#;
+
+/// What the frontend says about the names of `main.py`, a line each.
+fn facts_of_main(program: &Program) -> Vec<String> {
+    let named = |ty: &Type| match ty {
+        Type::Named { name, file, .. } => format!("{name} of {file}"),
+        other => format!("{other:?}"),
+    };
+    let signature = |f: &Function| {
+        let params: Vec<String> = (f.params.iter())
+            .map(|p| format!("{}{}", if p.mutated { "mut " } else { "" }, p.name))
+            .collect();
+        format!("{}({}) raises {:?}", f.name, params.join(", "), f.raises)
+    };
+    let mut lines = Vec::new();
+    for item in &program.module("main.py").unwrap().items {
+        match item {
+            Item::Class(c) => {
+                let base = c.extends.as_ref().map(named).unwrap_or_default();
+                lines.push(format!("{}: {base} {:?}", c.name, c.error_chain));
+                for m in &c.methods {
+                    let this = if m.mutates_this { "&mut self" } else { "&self" };
+                    lines.push(format!("{this} {}", signature(&m.function)));
+                }
+            }
+            Item::Function(f) => lines.push(signature(f)),
+            Item::Const(c) => lines.push(format!("{} {:?} in order: {}", c.name, c.ty, c.in_order)),
+            other => panic!("{other:?}"),
+        }
+    }
+    lines
+}
+
+/// Issue #315: a name that `pkg/__init__.py` takes from another file and
+/// hands on was looked for in `pkg/__init__.py` only. Nothing said so: the
+/// class had no base of the program, the caller of a function that raises
+/// had no `Result`, a value that asks was asked for at every read. However
+/// the name comes, it is the one where it is defined.
+#[test]
+fn a_name_handed_on_by_another_module_is_the_defined_one() {
+    let by_name = "from .animal import Animal, ZooError, LOG, parse, ask, push\n";
+    let taken = "from zoo import Animal, ZooError, LOG, parse, ask, push\n";
+    let renamed = "from .animal import Animal as Animal2, ZooError as ZooError2, LOG as LOG2\nfrom .animal import parse as parse2, ask as ask2, push as push2\n";
+    let expected = [
+        "Dog: Animal of zoo/animal.py []",
+        "&mut self birthday() raises []",
+        "Missing: ZooError of zoo/animal.py [\"Missing\", \"ZooError\", \"Exception\"]",
+        "b String in order: true",
+        "total(text) raises [\"ValueError\", \"ZooError\"]",
+        "safe(text) raises [\"ValueError\"]",
+        "note(mut who) raises []",
+        "fill(mut names) raises []",
+        "made(name) raises []",
+    ];
+    for (init, import, before, after) in [
+        (
+            "",
+            "from zoo.animal import Animal, ZooError, LOG, parse, ask, push\n",
+            "",
+            "",
+        ),
+        (by_name, taken, "", ""),
+        ("from .animal import *\n", taken, "", ""),
+        (by_name, "from zoo import *\n", "", ""),
+        ("from .animal import *\n", "from zoo import *\n", "", ""),
+        (by_name, "import zoo\n", "zoo.", ""),
+        ("", "import zoo.animal\n", "zoo.animal.", ""),
+        ("", "import zoo.animal as pets\n", "pets.", ""),
+        (
+            "from . import animal\n",
+            "from zoo import animal\n",
+            "animal.",
+            "",
+        ),
+        (
+            "from . import animal\n",
+            "import zoo as park\n",
+            "park.animal.",
+            "",
+        ),
+        (
+            renamed,
+            "from zoo import Animal2, ZooError2, LOG2, parse2, ask2, push2\n",
+            "",
+            "2",
+        ),
+    ] {
+        let uses = ZOO_USES.replace('@', before).replace('#', after);
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/animal.py", ANIMAL),
+            ("main.py", &format!("{import}{uses}")),
+        ]);
+        assert_eq!(facts_of_main(&program), expected, "{init}{import}");
+        // `note` changes the list, so it is no constant.
+        match program.item("zoo/animal.py", "LOG") {
+            Some(Item::Const(log)) => assert!(log.mutated, "{init}{import}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// What the modules of a program import from each other: the file, and
+/// each name with the one it has there.
+fn project_imports(program: &Program, file: &str) -> Vec<String> {
+    let imports = &program.module(file).unwrap().imports;
+    let line = |i: &rustport::ir::Import| {
+        let names = i.names.iter().map(|n| format!(" {}={}", n.name, n.alias));
+        Some(format!(
+            "{}:{}",
+            i.file.as_ref()?,
+            names.collect::<String>()
+        ))
+    };
+    imports.iter().filter_map(line).collect()
+}
+
+/// Issue #315: the skeleton writes a `use` per name and module, so a name
+/// that comes through others is listed under the file that defines it, and
+/// one that two imports bind only once: Rust refuses the second.
+#[test]
+fn imports_name_the_file_that_defines_and_each_name_once() {
+    let zoo = |init: &str, main: &str| {
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/one.py", "from .animal import *\n"),
+            ("zoo/animal.py", ANIMAL),
+            ("main.py", main),
+        ]);
+        assert!(
+            (program.unsupported.iter()).all(|u| u.construct == "star import"),
+            "{:?}",
+            program.unsupported
+        );
+        project_imports(&program, "main.py")
+    };
+    // Two steps, the second a star.
+    assert_eq!(
+        zoo(
+            "from .one import parse as read\n",
+            "from zoo import read\n\nprint(read(\"1\"))\n"
+        ),
+        ["zoo/__init__.py:", "zoo/animal.py: parse=read"]
+    );
+    // The same name from the package and from its file.
+    assert_eq!(
+        zoo(
+            "from .animal import ask, parse\n",
+            "from zoo import ask, parse\nfrom zoo.animal import parse, parse as read\n\nprint(parse(ask()), read(\"1\"))\n"
+        ),
+        [
+            "zoo/__init__.py:",
+            "zoo/animal.py: ask=ask",
+            "zoo/animal.py: parse=parse parse=read"
+        ]
+    );
+    // Of a star, what the file uses.
+    assert_eq!(
+        zoo(
+            "from .one import *\n",
+            "from zoo import *\n\nprint(parse(ask()))\n"
+        ),
+        ["zoo/__init__.py:", "zoo/animal.py: ask=ask parse=parse"]
+    );
+    // A name the package defines itself stays its own.
+    assert_eq!(
+        zoo(
+            "from .animal import ask\n\n\ndef parse(text: str) -> int:\n    return 1\n",
+            "from zoo import ask, parse\n\nprint(parse(ask()))\n"
+        ),
+        ["zoo/__init__.py: parse=parse", "zoo/animal.py: ask=ask"]
+    );
+}
+
+/// Issue #315: two modules that take a name from each other define it
+/// nowhere. The frontend ends, and the name that is defined is found.
+#[test]
+fn names_handed_on_in_a_circle_end() {
+    let program = program_of(&[
+        ("a.py", "from b import x\nfrom b import y\n"),
+        (
+            "b.py",
+            "from a import x\nfrom a import *\n\n\ndef y() -> str:\n    return input()\n",
+        ),
+        ("main.py", "from a import x, y\n\nv = y()\nprint(v, v, x)\n"),
+    ]);
+    assert_eq!(facts_of_main(&program), ["v String in order: true"]);
+}
+
+/// Issue #315: a class attribute that is changed through a name another
+/// module hands on is state, as with the class's own name.
+#[test]
+fn class_state_is_found_through_a_name_handed_on() {
+    let dog = "class Dog:\n    made = 0\n";
+    for (init, import, class_name) in [
+        ("", "from zoo.dog import Dog\n", "Dog"),
+        ("from .dog import Dog\n", "from zoo import Dog\n", "Dog"),
+        ("from .dog import *\n", "from zoo import *\n", "Dog"),
+        (
+            "from .dog import Dog as Hound\n",
+            "from zoo import Hound\n",
+            "Hound",
+        ),
+    ] {
+        let main = format!(
+            "{import}\n\ndef go() -> int:\n    {class_name}.made += 1\n    return {class_name}.made\n\n\nprint(go(), go())\n"
+        );
+        let program = program_of(&[
+            ("zoo/__init__.py", init),
+            ("zoo/dog.py", dog),
+            ("main.py", &main),
+        ]);
+        let made = &class(&program, "zoo/dog.py", "Dog").fields[0];
+        assert_eq!(
+            (made.name.as_str(), made.is_static, made.mutated),
+            ("made", true, true),
+            "{init}{import}"
+        );
+        assert!(
+            (program.unsupported.iter()).all(|u| u.construct == "star import"),
+            "{:?}",
+            program.unsupported
+        );
+    }
+}
+
+/// Issue #205: a type variable that comes through another module was a name
+/// without a meaning, so the class had no type parameter.
+#[test]
+fn a_type_variable_handed_on_is_a_type_parameter() {
+    let program = program_of(&[
+        ("pkg/__init__.py", "from .kinds import T\n"),
+        (
+            "pkg/kinds.py",
+            "from typing import TypeVar\n\nT = TypeVar(\"T\")\n",
+        ),
+        (
+            "main.py",
+            "from typing import Generic\n\nfrom pkg import T\n\n\nclass Stack(Generic[T]):\n    def __init__(self, first: T) -> None:\n        self.first = first\n\n    def top(self) -> T:\n        return self.first\n\n\nprint(Stack(1).top())\n",
+        ),
+    ]);
+    let stack = class(&program, "main.py", "Stack");
+    let t = Type::TypeParam { name: "T".into() };
+    assert_eq!(stack.type_params, ["T"]);
+    assert_eq!(
+        (&stack.fields[0].ty, &method(stack, "top").returns),
+        (&t, &t)
+    );
+}
+
+/// Issue #315: a base class whose name is a value of another file was
+/// written as a class of that file, which declares none. It is a base the
+/// rules do not know, as `class B(made(1))` is.
+#[test]
+fn a_base_class_that_is_a_value_is_not_a_declared_one() {
+    let base = "def made():\n    class A:\n        pass\n    return A\n\n\nBase = made()\n";
+    let program = program_of(&[
+        ("base.py", base),
+        (
+            "main.py",
+            "from base import Base\n\n\nclass Dog(Base):\n    pass\n",
+        ),
+    ]);
+    assert_eq!(
+        class(&program, "main.py", "Dog").extends,
+        Some(Type::Other {
+            text: "Base".into()
+        })
+    );
+}
+
+/// Issue #315: a module value whose first value asks is asked for once, at
+/// its place. The question was not found in a method of the base class, in
+/// what `cls()` and `type(self)()` make, and in the method a derived class
+/// has in place of the base's. A number a class gives out was.
+#[test]
+fn a_value_that_asks_through_a_class_keeps_its_place() {
+    let asks = "class Base:\n    def ask(self) -> str:\n        return input()\n\n    def still(self) -> str:\n        return \"\"\n\n\n";
+    let kit = "class Kit:\n    def __init__(self) -> None:\n        self.n = input()\n\n    @classmethod\n    def make(cls) -> \"Kit\":\n        return cls()\n\n    def again(self) -> \"Kit\":\n        return type(self)()\n\n    def twin(self) -> \"Kit\":\n        return self.__class__()\n\n    def me(self) -> \"Kit\":\n        return self\n\n\n";
+    let ids = "import itertools\n\n\nclass Dog:\n    ids = itertools.count(1)\n\n    def __init__(self) -> None:\n        self.n = next(self.ids)\n\n\nclass Pup(Dog):\n    pass\n\n\n";
+    let over = "class Base:\n    def __init__(self) -> None:\n        self.n = self.first()\n\n    def first(self) -> str:\n        return \"\"\n\n\nclass Card(Base):\n    def first(self) -> str:\n        return input()\n\n\n";
+    for (text, expected) in [
+        (
+            format!(
+                "{asks}class Card(Base):\n    def __init__(self) -> None:\n        self.n = self.ask()\n\n\nclass Plain(Base):\n    def __init__(self) -> None:\n        self.n = self.still()\n\n\nA = Card()\nB = Plain()\nprint(A.n, A.n, B.n)\n"
+            ),
+            vec![("A", true), ("B", false)],
+        ),
+        (
+            format!(
+                "{kit}A = Kit.make()\nB = A.again()\nC = A.twin()\nprint(A.n, A.n, B.n, C.n)\n"
+            ),
+            vec![("A", true), ("B", true), ("C", true)],
+        ),
+        (
+            format!("{ids}A = Dog()\nB = Pup()\nprint(B.n, A.n, A.n)\n"),
+            vec![("A", true), ("B", true)],
+        ),
+        (
+            format!("{over}A = Card()\nprint(A.n, A.n)\n"),
+            vec![("A", true)],
+        ),
+    ] {
+        let program = program_of(&[("main.py", &text)]);
+        let found: Vec<(&str, bool)> = (constants(&program).iter())
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, expected, "{text}");
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    }
+}
+
+/// Issue #315: the names of a module are followed once each. A chain of
+/// modules each of which hands on the name of the next, and a program whose
+/// names go around in a circle, cost their number; a chain of 1,000 ended
+/// the frontend before (Python's recursion limit).
+#[test]
+fn long_chains_of_handed_on_names_read_in_time() {
+    let chain = |n: usize| -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = (0..n)
+            .map(|i| (format!("m{i}.py"), format!("from m{} import ask\n", i + 1)))
+            .collect();
+        files.push((
+            format!("m{n}.py"),
+            "def ask() -> str:\n    return input()\n".into(),
+        ));
+        files.push((
+            "main.py".into(),
+            "from m0 import ask\n\nv = ask()\nprint(v, v)\n".into(),
+        ));
+        files
+    };
+    let circle = |n: usize| -> Vec<(String, String)> {
+        let side = |other: &str, at: usize| -> String {
+            (0..n)
+                .map(|i| format!("from {other} import n{} as n{i}\n", (i + at) % n))
+                .collect()
+        };
+        vec![
+            ("a.py".into(), side("b", 0)),
+            ("b.py".into(), side("a", 1)),
+            (
+                "main.py".into(),
+                "from a import n0\n\nv = input()\nprint(v, v, n0)\n".into(),
+            ),
+        ]
+    };
+    type Files<'a> = &'a dyn Fn(usize) -> Vec<(String, String)>;
+    for (what, n, files) in [
+        ("chain", 600usize, &chain as Files),
+        ("circle", 1000, &circle),
+    ] {
+        let mut took = Vec::new();
+        for n in [n, 4 * n] {
+            let files = files(n);
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(f, t)| (f.as_str(), t.as_str()))
+                .collect();
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                fs::write(dir.path().join(name), text).unwrap();
+            }
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = std::time::Instant::now();
+                let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+                fastest = fastest.min(started.elapsed().as_secs_f64());
+                assert_eq!(
+                    facts_of_main(&program),
+                    ["v String in order: true"],
+                    "{what} {n}"
+                );
+            }
+            took.push(fastest);
+        }
+        // Four times the names: twice as long as their number would take, and
+        // a second for the start of the frontend.
+        assert!(
+            took[1] < 8.0 * took[0] + 1.0,
+            "{what}: {:.2}s, then {:.2}s",
+            took[0],
+            took[1]
+        );
+    }
+}
+
+/// Issue #315: of two functions, classes or values of one name the later
+/// one was dropped or both were written, and the reader refused the whole
+/// program with a message about the frontend. The last stays, with a mark
+/// that stops the conversion.
+#[test]
+fn a_name_a_module_defines_twice_is_marked() {
+    let twice = |text: &str| {
+        let program = program_of(&[("main.py", text)]);
+        let marks: Vec<(u32, String)> = (program.unsupported.iter())
+            .map(|u| (u.line, u.construct.clone()))
+            .collect();
+        (marks, facts_of_main(&program))
+    };
+    let mark = |line: u32, name: &str| {
+        let construct = format!("{} ({name})", rustport::ir::NAME_DEFINED_TWICE);
+        (line, construct)
+    };
+    assert_eq!(
+        twice(
+            "def size(x: int) -> int:\n    return x\n\n\ndef size(x: int, y: int) -> int:\n    return x + y\n\n\nclass B:\n    pass\n\n\nclass B:\n    def go(self) -> int:\n        return size(1, 2)\n\n\nprint(B().go())\n"
+        ),
+        (
+            vec![mark(5, "size"), mark(13, "B")],
+            vec![
+                "size(x, y) raises []".to_string(),
+                "B:  []".to_string(),
+                "&self go() raises []".to_string(),
+            ]
+        )
+    );
+    // `@overload` only says types; the function is the one with the body.
+    let (marks, facts) = twice(
+        "from typing import overload\n\n\n@overload\ndef pick(x: int) -> int: ...\n@overload\ndef pick(x: str) -> str: ...\ndef pick(x):\n    return x\n\n\nprint(pick(1))\n",
+    );
+    let overloads: Vec<&str> = marks.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(overloads, ["decorator overload"; 2]);
+    assert_eq!(facts, ["pick(x) raises []"]);
+    // One name each, a method of the same name and a name of a function.
+    assert_eq!(
+        twice(
+            "class B:\n    def size(self) -> int:\n        return 1\n\n\ndef size(x: int) -> int:\n    B = x\n    return B\n\n\nprint(B().size(), size(1))\n"
+        )
+        .0,
+        []
+    );
+}
+
+/// Issue #347: `self._items = {}` says nothing of what it holds, so
+/// `self._items[name].finish()` took `&self`, and the object was changed in
+/// a copy. A method that the program defines and that changes its object
+/// changes the one it is called on, whose class is not known, too; so does
+/// one called on what a method or `min` gives. A method that changes
+/// nothing, or that only the standard library has, does not.
+#[test]
+fn a_method_that_changes_an_object_of_an_unknown_class_changes_its_owner() {
+    let program = program_of(&[(
+        "main.py",
+        r#"class Item:
+    def __init__(self) -> None:
+        self.n = 0
+        self.tags = []
+
+    def finish(self) -> None:
+        self.n += 1
+
+    def label(self) -> str:
+        return str(self.n)
+
+
+class Store:
+    def __init__(self) -> None:
+        self._items = {}
+        self.rows: list[Item] = []
+
+    def find(self, name: str) -> Item:
+        return self._items[name]
+
+    def by_key(self, name: str) -> None:
+        self._items[name].finish()
+
+    def by_get(self, name: str) -> None:
+        self._items.get(name).finish()
+
+    def each(self) -> None:
+        for item in self._items.values():
+            item.finish()
+
+    def found(self, name: str) -> None:
+        self.find(name).finish()
+
+    def found_first(self, name: str) -> None:
+        item = self.find(name)
+        item.finish()
+
+    def tagged(self, name: str) -> None:
+        self.find(name).tags.append("a")
+
+    def least(self) -> None:
+        min(self.rows, key=lambda r: r.n).finish()
+
+    def first(self) -> None:
+        next(r for r in self.rows if r.n).finish()
+
+    def shown(self, name: str) -> str:
+        return self._items[name].label() + self.find(name).label()
+
+    def text(self, name: str) -> str:
+        return self._items[name].strip().upper()
+
+    def fresh(self) -> int:
+        item = Item()
+        item.finish()
+        return item.n
+
+
+def outside(store: Store) -> None:
+    store.find("a").finish()
+
+
+def given(item) -> None:
+    item.finish()
+
+
+def named(store: Store) -> str:
+    return store.find("a").label()
+
+
+s = Store()
+print(s.fresh())
+"#,
+    )]);
+    let store = class(&program, "main.py", "Store");
+    let changing: Vec<&str> = (store.methods.iter())
+        .filter(|m| m.mutates_this)
+        .map(|m| m.function.name.as_str())
+        .collect();
+    assert_eq!(
+        changing,
+        [
+            "by_key",
+            "by_get",
+            "each",
+            "found",
+            "found_first",
+            "tagged",
+            "least",
+            "first"
+        ]
+    );
+    for (name, mutated) in [("outside", true), ("given", true), ("named", false)] {
+        let f = function(&program, "main.py", name);
+        assert_eq!(f.params[0].mutated, mutated, "{name}");
+    }
+}
+
+/// Issue #347: the rule goes by the name of the method, so it holds only
+/// where the class is not known. An object of a known class whose method of
+/// that name changes nothing is not changed.
+#[test]
+fn a_known_class_is_asked_for_its_own_method() {
+    let program = program_of(&[(
+        "main.py",
+        "class Pen:\n    def __init__(self) -> None:\n        self.ink = 9\n\n    def draw(self) -> int:\n        self.ink -= 1\n        return self.ink\n\n\nclass Stamp:\n    def draw(self) -> int:\n        return 1\n\n\nclass Case:\n    def __init__(self) -> None:\n        self.pens: list[Pen] = []\n        self.stamps: list[Stamp] = []\n        self.loose = []\n\n    def pen(self) -> int:\n        return self.pens[0].draw()\n\n    def stamp(self) -> int:\n        return self.stamps[0].draw()\n\n    def any(self) -> int:\n        return self.loose[0].draw()\n\n\nprint(Case())\n",
+    )]);
+    let case = class(&program, "main.py", "Case");
+    let changes: Vec<(&str, bool)> = (case.methods.iter())
+        .map(|m| (m.function.name.as_str(), m.mutates_this))
+        .collect();
+    assert_eq!(changes, [("pen", true), ("stamp", false), ("any", true)]);
+}
+
+/// The `outside_uses` of a program, a line each.
+fn uses_of(files: &[(&str, &str)], entry: Option<&str>) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let program =
+        frontend::extract_py_from(dir.path(), None, entry).unwrap_or_else(|e| panic!("{e:?}"));
+    let line =
+        |u: &rustport::ir::OutsideUse| format!("{:?} {} {}:{}", u.kind, u.name, u.file, u.line);
+    program.outside_uses.iter().map(line).collect()
+}
+
+/// Issue #229: a program that gives a name of a standard module or a
+/// built-in function another value reads its own value from there on, and
+/// the runtime has the standard one. It stops where the value is given.
+/// Where Python looks for modules has no meaning in Rust, and a name of the
+/// program's own is no standard module.
+#[test]
+fn a_standard_name_given_another_value_stops() {
+    let own = "def own(*args: object) -> str:\n    return \"\"\n\n\n";
+    for (import, statement, expected) in [
+        ("import json", "json.dumps = own", Some("json.dumps = ..")),
+        ("import json as j", "j.dumps = own", Some("json.dumps = ..")),
+        (
+            "import json",
+            "setattr(json, \"dumps\", own)",
+            Some("json.dumps = .."),
+        ),
+        ("import json", "del json.dumps", Some("del json.dumps")),
+        (
+            "import json",
+            "delattr(json, \"dumps\")",
+            Some("del json.dumps"),
+        ),
+        (
+            "import string",
+            "string.digits += \"a\"",
+            Some("string.digits = .."),
+        ),
+        ("import sys", "sys.argv = [\"a\"]", Some("sys.argv = ..")),
+        ("import sys", "sys.path = [\"a\"]", None),
+        ("import sys", "sys.dont_write_bytecode = True", None),
+        ("import shapes", "shapes.SIDE = 5", None),
+        (
+            "import builtins",
+            "builtins.print = own",
+            Some("builtins.print = .."),
+        ),
+        (
+            "import json",
+            "def put(json: object) -> None:\n    json.dumps = own",
+            None,
+        ),
+    ] {
+        let main = format!("{import}\n\n\n{own}{statement}\nprint(1)\n");
+        let files = [("main.py", main.as_str()), ("shapes.py", "SIDE = 1\n")];
+        let found = uses_of(&files, Some("main.py"));
+        let expected: Vec<String> = (expected.iter())
+            .map(|name| format!("Construct {name} main.py:8"))
+            .collect();
+        assert_eq!(found, expected, "{import}\n{statement}");
+    }
+}
+
+/// Issue #237: a function handed over as `partial(rank)` is called where
+/// `rank` would be, so its caller raises what it raises. One that raises
+/// and makes the values of a `defaultdict` raises at a read of the table,
+/// which the runtime's cannot: the conversion stops there.
+#[test]
+fn a_function_handed_over_in_a_wrapper_raises() {
+    let start = "from collections import defaultdict\nfrom functools import partial\n\n\ndef rank(text: str) -> int:\n    if not text:\n        raise KeyError(text)\n    return 1\n\n\ndef size(text: str) -> int:\n    return len(text)\n\n\ndef make() -> int:\n    raise KeyError(\"none\")\n\n\ndef zero() -> int:\n    return 0\n\n\n";
+    let program = program_of(&[(
+        "main.py",
+        &format!(
+            "{start}def ranks(xs: list[str]) -> list[int]:\n    return list(map(partial(rank), xs))\n\n\ndef ordered(xs: list[str]) -> list[str]:\n    return sorted(xs, key=partial(rank))\n\n\ndef sizes(xs: list[str]) -> list[int]:\n    return list(map(partial(size), xs))\n\n\nprint(ranks([]), ordered([]), sizes([]))\n"
+        ),
+    )]);
+    for (name, raises) in [
+        ("ranks", &["KeyError"][..]),
+        ("ordered", &["KeyError"]),
+        ("sizes", &[]),
+    ] {
+        assert_eq!(function(&program, "main.py", name).raises, raises, "{name}");
+    }
+    let stops = |maker: &str| {
+        let text = format!(
+            "{start}def table() -> dict[str, int]:\n    return defaultdict({maker})\n\n\nprint(table()[\"a\"])\n"
+        );
+        uses_of(&[("main.py", &text)], None)
+    };
+    assert_eq!(stops("make"), ["Construct defaultdict(make) main.py:24"]);
+    for maker in ["zero", "int", "lambda: 0"] {
+        assert_eq!(stops(maker), [] as [&str; 0], "{maker}");
+    }
+}
+
+/// Issue #205: `NamedTuple(made(), ..)` calls `made`, and `namedtuple` may
+/// be a function of the program: both were read as the standard one. The
+/// first parameter of a method is its `self` also before a `/`. A default
+/// `None` that no run took left the field without it.
+#[test]
+fn a_named_tuple_call_that_is_another_one_keeps_its_base() {
+    let program = program_of(&[(
+        "main.py",
+        r#"from collections import namedtuple
+from typing import NamedTuple
+
+
+def made() -> str:
+    print("made")
+    return "A"
+
+
+class A(NamedTuple(made(), [("x", int)])):
+    pass
+
+
+class B(NamedTuple("B", [("x", int)])):
+    def put(self, /, n: int) -> int:
+        return self.x + n
+
+
+class C(NamedTuple("C", [("x", int)])):
+    def put(self, /, n: int) -> None:
+        self.kept = n
+
+
+print(A(1), B(1).put(2), C(1))
+"#,
+    )]);
+    let fields = |name: &str| -> Vec<&str> {
+        let fields = &class(&program, "main.py", name).fields;
+        fields.iter().map(|f| f.name.as_str()).collect()
+    };
+    assert_eq!(fields("A"), [] as [&str; 0]);
+    assert_eq!(fields("B"), ["x"]);
+    assert!(!class(&program, "main.py", "C").named_tuple);
+    let own = "from collections import namedtuple\n\n\ndef namedtuple(name: str, fields: str) -> type:\n    return object\n\n\nclass P(namedtuple(\"P\", \"x y\")):\n    pass\n\n\nprint(P())\n";
+    let program = program_of(&[("main.py", own)]);
+    let p = class(&program, "main.py", "P");
+    assert!(!p.named_tuple && p.fields.is_empty(), "{p:?}");
+}
+
+/// Issue #205: see above.
+#[test]
+fn a_default_none_that_no_run_took_stays_in_the_field() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "from collections import namedtuple\n\n\nclass P(namedtuple(\"P\", [\"x\", \"y\", \"z\"], defaults=(None, 0))):\n    pass\n\n\nprint(P(1, 2))\n",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {},
+            "classes": {"main.py:P": {"x": ["int"], "y": ["int"], "z": ["int"]}}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let fields: Vec<&Type> = (class(&program, "main.py", "P").fields.iter())
+        .map(|f| &f.ty)
+        .collect();
+    let or_null = Type::Union {
+        types: vec![Type::Int, Type::Null],
+    };
+    assert_eq!(fields, [&Type::Int, &or_null, &Type::Int]);
 }

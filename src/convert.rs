@@ -368,7 +368,7 @@ const IMPORT_FROM_OUTSIDE: &str = "import from outside the source folder";
 
 /// One line for a construct outside the range, whatever the file name and
 /// the source line in it hold (issue #136).
-fn listed_line(u: &ir::Unsupported) -> String {
+pub(crate) fn listed_line(u: &ir::Unsupported) -> String {
     escape_controls(&format!(
         "{}:{}: {}: {}",
         u.file, u.line, u.construct, u.excerpt
@@ -602,6 +602,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             .into_iter()
             .flat_map(not_go)
             .collect(),
+        names_twice: not_go(ir::NAME_DEFINED_TWICE),
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
         callbacks: not_go(ir::CALLBACK_OUTSIDE_V1),
         half_names: listed(ir::HALF_A_CHARACTER_NAME),
@@ -697,6 +698,8 @@ struct Outside<'a> {
     /// [`ir::NAME_INSIDE_STATEMENT`], [`ir::VALUE_BETWEEN_STATEMENTS`]
     /// (Python, issues #294 and #315).
     names_inside: Vec<String>,
+    /// [`ir::NAME_DEFINED_TWICE`] (Python, issue #315).
+    names_twice: Vec<String>,
     /// [`ir::UNPAIRED_SURROGATE`] (Python, issue #135).
     surrogates: Vec<String>,
     /// [`ir::CALLBACK_OUTSIDE_V1`] (TypeScript and Python, issue #158).
@@ -728,6 +731,7 @@ impl Outside<'_> {
             && self.declared.is_empty()
             && self.changed_constants.is_empty()
             && self.names_inside.is_empty()
+            && self.names_twice.is_empty()
             && self.surrogates.is_empty()
             && self.callbacks.is_empty()
             && self.half_names.is_empty()
@@ -762,6 +766,7 @@ fn stop_outside_v1(
     let declared = "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다(값을 실행 환경이 주므로 소스만으로는 옮길 수 없습니다, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
     let names_inside = "모듈의 문장이 안에서 정한 이름이 그 문장을 옮긴 Rust 함수 밖에서도 필요한 코드가 있어 모델을 부르지 않고 멈췄습니다(그 이름은 함수의 지역 변수가 됩니다, docs/convert-python.md)";
+    let names_twice = "한 파일이 같은 이름의 함수, 클래스, 값을 두 번 정해 모델을 부르지 않고 멈췄습니다(Rust 모듈에는 하나만 둘 수 있습니다. 하나의 이름을 바꾸거나 지우세요, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
     let callbacks = "담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다(Rust에서는 콜백이 그 객체의 사본만 담을 수 있어 바뀐 것이 서로 보이지 않습니다, docs/convert.md)";
     let half_names = "짝 없는 서러게이트가 든 멤버 이름이 있어 모델을 부르지 않고 멈췄습니다(Rust String에 담을 수 없어 JSON의 키로 쓸 수 없습니다, docs/convert.md)";
@@ -781,6 +786,7 @@ fn stop_outside_v1(
         (declared, &outside.declared),
         (changed_constants, &outside.changed_constants),
         (names_inside, &outside.names_inside),
+        (names_twice, &outside.names_twice),
         (surrogates, &outside.surrogates),
         (callbacks, &outside.callbacks),
         (half_names, &outside.half_names),
@@ -851,6 +857,10 @@ fn stop_outside_v1(
     if !outside.names_inside.is_empty() {
         report["names_inside_statements"] = serde_json::json!(outside.names_inside);
     }
+    // Only when there are some, as above (issue #315).
+    if !outside.names_twice.is_empty() {
+        report["names_defined_twice"] = serde_json::json!(outside.names_twice);
+    }
     if !outside.surrogates.is_empty() {
         report["unpaired_surrogates"] = serde_json::json!(outside.surrogates);
     }
@@ -898,6 +908,7 @@ fn stop_outside_v1(
         .chain(&outside.declared)
         .chain(&outside.changed_constants)
         .chain(&outside.names_inside)
+        .chain(&outside.names_twice)
         .chain(&outside.surrogates)
         .chain(&outside.callbacks)
         .chain(&outside.half_names)
@@ -932,7 +943,7 @@ fn why_outside(kind: ir::OutsideKind) -> &'static str {
             "실행 중에 만드는 코드가 있어 모델을 부르지 않고 멈췄습니다(eval, exec, compile, __import__, docs/convert-python.md)"
         }
         ir::OutsideKind::Construct => {
-            "빠져도 컴파일 오류로 드러나지 않는 구문이 있어 모델을 부르지 않고 멈췄습니다(프로젝트의 데코레이터, 둘 이상의 기반 클래스, 메타클래스, __getattr__ 등, docs/convert-python.md)"
+            "빠져도 컴파일 오류로 드러나지 않는 구문이 있어 모델을 부르지 않고 멈췄습니다(프로젝트의 데코레이터, 둘 이상의 기반 클래스, 메타클래스, __getattr__, 표준 모듈의 이름을 바꾸는 대입 등, docs/convert-python.md)"
         }
     }
 }

@@ -634,6 +634,7 @@ mod tests {
             "java.lang.IllegalStateException.new(String)",
             "java.lang.System.out",
             "java.io.PrintStream.println(Object)",
+            "java.io.PrintStream.println(char[])",
         ] {
             assert!(has(member), "{member}");
         }
@@ -648,7 +649,7 @@ mod tests {
             "java.lang.String.chars()",
             "java.lang.String.replaceAll(String,String)",
             "java.io.PrintStream.write(int)",
-            "java.io.PrintStream.println(char[])",
+            "java.lang.System.arraycopy(Object,int,Object,int,int)",
             "java.util.Scanner.nextInt()",
             "java.util.stream.Stream.map(Function)",
             "java.lang.IndexOutOfBoundsException.new(int)",
@@ -718,8 +719,6 @@ mod tests {
         assert_eq!(
             absent.into_iter().collect::<Vec<_>>(),
             [
-                "java.io.PrintStream.print(char[]) out_print_chars",
-                "java.io.PrintStream.println(char[]) out_println_chars",
                 "java.lang.String.new(char[],int,int) from_char_array_range",
                 "java.lang.StringBuilder.append(CharSequence,int,int) append_range",
                 "java.lang.StringBuilder.indexOf(String,int) index_of_from",

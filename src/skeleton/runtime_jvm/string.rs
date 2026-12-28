@@ -135,6 +135,14 @@ impl JString {
         }
     }
 
+    /// The text, when every unit is ASCII.
+    pub(super) fn ascii(&self) -> Option<&str> {
+        match &self.0 {
+            Repr::Ascii(s) => Some(s),
+            Repr::Wide(_) => None,
+        }
+    }
+
     pub(super) fn units(&self) -> Cow<'_, [u16]> {
         #[cfg(test)]
         if let Repr::Ascii(_) = self.0 {
