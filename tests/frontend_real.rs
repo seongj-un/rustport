@@ -1364,6 +1364,7 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         ("import fs, { readdir } from \"fs\";\nfs.readFile(\"a\", \"utf8\", (_: unknown, text: string) => { console.log(text); });\nreaddir(\".\", () => {});\nfs.createReadStream(\"a\").on(\"data\", () => {});\nconsole.log(fs.readFileSync(\"a\", \"utf8\"));".to_string(), &["fs.readFile", "fs.readdir", "fs.createReadStream"]),
         ("import fs from \"fs\";\nimport { createInterface } from \"readline\";\nconst file = fs.createReadStream(\"a\");\ncreateInterface({ input: file, crlfDelay: Infinity }).close();\ncreateInterface({ input: fs.createReadStream(\"b\") }).close();\nconst both = fs.createReadStream(\"c\");\ncreateInterface({ input: both }).close();\nboth.on(\"end\", () => {});".to_string(), &["fs.createReadStream"]),
         ("const F = Function;\nconst make: Function = new F(\"return 1\");\nconsole.log(typeof make);".to_string(), &["Function"]),
+        ("console.log(new globalThis.Function(\"return 1\")());".to_string(), &["Function"]),
         ("const f: Function = () => 1;\nconsole.log(f instanceof Function);".to_string(), &[]),
         ("const d = JSON.parse(\"{}\");\nconsole.log(d, d.stack, [d.error]);".to_string(), &[]),
     ];

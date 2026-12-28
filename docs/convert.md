@@ -263,7 +263,9 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
 - 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 약속을 만든 자리에서 기다리는 코드는 원본도 적힌 순서대로 실행하므로 그대로 옮깁니다.
   - `async` 함수는 보통 함수입니다. `Promise<T>`를 돌려주는 함수의 시그니처는 `T`(던질 수 있으면 `Result<T, Exception>`)를 돌려주고, `await f()`는 그 함수를 부르는 것입니다. 이런 자리가 있는 함수와 최상위 문장의 프롬프트에 그렇게 적습니다(중간 표현의 `waits`).
-  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈추고, `const later = fs.promises`처럼 모듈을 값으로 쓰는 것도 멈춥니다.
+  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈춥니다.
+    - 모듈은 네 가지 모양에서 알아봅니다: import(`import fsp from "fs/promises"`), 이름을 바꾼 import(`import { promises as fsp } from "fs"`), `fs.promises.readFile(..)`, `const fsp = require("fs/promises")`. 다른 자리에 쓰면 부르는 곳을 따라갈 수 없으므로 그 자리에서 `file operation outside the v1 range (fs.promises as a value)`로 멈춥니다. `const later = fs.promises`, `const { promises } = fs`, `fs["promises"]`, `let fsp = require("fs/promises")`, `{ fsp }`, 다른 파일로 내보내는 `export { promises } from "fs"`와 `export * from "fs"`가 그렇습니다.
+    - 모듈에서 함수를 꺼내는 것(`const { readFile } = fs.promises`)은 프런트엔드가 타입을 아는 위의 네 함수만 옮깁니다. `stat`처럼 타입을 모르는 함수나 `require`로 받은 모듈의 함수를 꺼내면 같은 이유로 멈춥니다. 따라갈 수 없는 이름(다른 파일의 `export const { writeFile: save } = fs.promises`)으로 부르면서 권한을 주면 `file mode source unknown (writeFileSync)`으로 멈춥니다.
   - 진입 파일이 마지막으로 하는 `main()`, `main().catch(..)`, `(async () => { .. })()`와 진입 파일의 최상위 `await`는 뒤에 이어지는 코드가 없거나 기다리므로 옮깁니다. 아무도 잡지 않은 오류로 끝나면 종료 코드는 1입니다.
   - 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드는 이름을 적지 않고도 부를 수 있으므로(인터페이스, 부모 클래스, `any`) 그 메서드가 부르는 함수까지 언제나 닿는 것으로 봅니다.
     - 형태: async 제너레이터, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`, `await using`, `import(..)`, `node:timers/promises`처럼 `fs/promises`가 아닌 `promises` 모듈의 import, `then` 메서드가 있는 객체의 `await`, 약속을 준 태그 템플릿.
@@ -286,7 +288,7 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
   - 멈추는 것
     - 실행할 때마다 달라지는 값: `Math.random`, `crypto`의 `randomUUID`·`randomBytes`·`randomInt`·키 만들기, `performance`, `process`의 `hrtime`·`uptime`·`memoryUsage`·`pid`, `os`의 `hostname`·`cpus`·`freemem`·`userInfo` 등
     - 타이머와 `console.time`, 나중에 부르는 함수(`process.nextTick`, `queueMicrotask`), 다른 프로세스와 스레드(`child_process`, `worker_threads`, `process.kill`), 네트워크(`fetch`, `http`, `net`), `vm`, `sqlite` 등
-    - 실행 중에 만든 코드: `eval`, `new Function(..)`. `x instanceof Function`은 해당하지 않습니다.
+    - 실행 중에 만든 코드: `eval`, `new Function(..)`, `new globalThis.Function(..)`. `x instanceof Function`은 해당하지 않습니다.
     - 읽은 것을 콜백으로 주는 `fs` 함수: `readFile`, `readdir`, `stat`, `watch`, `createReadStream` 등. 파일을 바꾸는 `writeFile` 등은 위의 파일 작업 규칙으로 멈춥니다. `readline.createInterface({ input: fs.createReadStream(p) })`에만 쓰는 스트림은 변수에 담았어도 해당하지 않습니다.
     - `process.stdin.on(..)`처럼 조각으로 오는 표준 입력. `readFileSync(process.stdin.fd)`와 `readline.createInterface({ input: process.stdin })`은 해당하지 않습니다.
     - npm 패키지. 파일마다 이름 하나에 한 번만 적습니다. `import type`은 해당하지 않습니다. `node:`를 붙이지 않은 Node 모듈(`import fs from "fs"`)은 패키지가 아니라 붙인 것과 같게 봅니다.

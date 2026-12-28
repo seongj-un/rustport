@@ -1305,6 +1305,43 @@ declare const title: string; declare const next: number;
 
 /// The notes on the order of keys: other rules note what these programs
 /// declare and never make.
+/// Issue #267: following the errors of a program asks the checker for the type
+/// of every call. Done before the modules are read, it made `"info"` first, and
+/// the fields of a mapped type follow the order in which the literals are made.
+/// A struct with these fields writes other JSON than the original.
+#[test]
+fn following_the_errors_keeps_the_order_of_mapped_fields() {
+    const HEAD: &str = r#"
+type Level = "warn" | "error" | "info";
+function worst(n: number) { return n > 1 ? "info" : "warn"; }
+"#;
+    const MADE: &str = "{ warn: 1, error: 2, info: 3 }";
+    let cases = [
+        ("alias", "type Totals = { [P in Level]: number };", ""),
+        ("optional", "type Totals = { [P in Level]?: number };", ""),
+        (
+            "caught",
+            "type Totals = { [P in Level]: number };",
+            "try { worst(3); } catch (e) { console.error(String(e)); }",
+        ),
+    ];
+    for (name, totals, more) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{HEAD}{totals}\nconst t: Totals = {MADE};\nconsole.log(worst(2), JSON.stringify(t));\n{more}\n"
+        );
+        fs::write(dir.path().join("main.ts"), text).unwrap();
+        let program = extract_ts(dir.path()).unwrap();
+        assert!(
+            program.unsupported.is_empty(),
+            "{name}: {:?}",
+            program.unsupported
+        );
+        let fields = fields_of(&program.modules[0], "Totals");
+        assert_eq!(fields, ["warn", "error", "info"], "{name}");
+    }
+}
+
 fn order_notes(program: &Program) -> impl Iterator<Item = &String> {
     (program.notes.iter()).filter(|n| n.contains("나오는 키 순서가 원본과"))
 }
@@ -2359,6 +2396,163 @@ function plain(n: number): number { return n + 1; }
     let mut slots = skeleton.slots.iter();
     let init = slots.find(|s| s.id == "main_ts::module_init").unwrap();
     assert_eq!(init.hints.len(), 1, "{:?}", init.hints);
+}
+
+/// PR #307 and #311: a call of `fs/promises` is known as one where the module
+/// is imported, is `fs.promises`, or is a `const` set to `require(..)`, and
+/// where the type of a function tells of the promise. Where a program takes it
+/// anywhere else it stops, once for each place: nothing else would tell of
+/// `promises.rm(path)`, or of permissions that no record has.
+#[test]
+fn fs_promises_taken_to_where_its_calls_are_not_known_stops() {
+    let read = |main: &str, io: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.ts"), main).unwrap();
+        if !io.is_empty() {
+            fs::write(dir.path().join("io.ts"), io).unwrap();
+        }
+        extract_ts(dir.path()).unwrap_or_else(|e| panic!("{main}: {e:?}"))
+    };
+    for (main, io, want) in [
+        // Out of `fs`.
+        (
+            "import fs from \"fs\";\nconst { promises } = fs;\nasync function gone(p: string) { return promises.rm(p); }\nawait gone(\"a\");\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+        (
+            "const { promises: fsp } = require(\"fs\");\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 1)],
+        ),
+        (
+            "import fs from \"fs\";\nawait fs[\"promises\"].writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+        // A `require` that is not set to a `const` of this file.
+        (
+            "let fsp = require(\"fs/promises\");\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 1)],
+        ),
+        (
+            "var fsp = require(\"node:fs/promises\");\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 1)],
+        ),
+        (
+            "import { fsp } from \"./io.ts\";\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "export const fsp = require(\"fs/promises\");\n",
+            vec![("io.ts", 1)],
+        ),
+        // An import that goes on.
+        (
+            "import { promises } from \"fs\";\nconst io = { promises };\nio.promises.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 2), ("main.ts", 3)],
+        ),
+        (
+            "import fsp from \"fs/promises\";\nconst of = (io: any) => io.rm(\"a\");\nof(fsp);\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 3)],
+        ),
+        (
+            "const fsp = require(\"fs/promises\");\nconst io = fsp;\nio.rm(\"a\");\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+        // Through another file.
+        (
+            "import { promises } from \"./io.ts\";\nawait promises.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+            "export { promises } from \"fs\";\n",
+            vec![("io.ts", 1)],
+        ),
+        (
+            "import { promises } from \"./io.ts\";\npromises.rm(\"a\");\nconsole.log(1);\n",
+            "import { promises } from \"node:fs\";\nexport { promises };\n",
+            vec![("io.ts", 2)],
+        ),
+        (
+            "import { promises } from \"./io.ts\";\npromises.rm(\"a\");\nconsole.log(1);\n",
+            "export * from \"fs\";\n",
+            vec![("io.ts", 1)],
+        ),
+        (
+            "import { fsp } from \"./io.ts\";\nfsp.rm(\"a\");\nconsole.log(1);\n",
+            "export * as fsp from \"fs/promises\";\n",
+            vec![("io.ts", 1)],
+        ),
+        (
+            "import { fs } from \"./io.ts\";\nfs.promises.rm(\"a\");\nconsole.log(1);\n",
+            "import * as fs from \"fs\";\nexport { fs };\n",
+            vec![("main.ts", 2)],
+        ),
+        // A function whose type does not tell of the promise.
+        (
+            "const { writeFile } = require(\"fs/promises\");\nwriteFile(\"a\", \"k\").then(() => console.log(2));\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 1)],
+        ),
+        (
+            "import fs from \"fs\";\nconst { readFile, ...rest } = fs.promises;\nrest.rm(\"a\");\nconsole.log(await readFile(\"b\", \"utf8\"));\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+        (
+            "import { stat } from \"fs/promises\";\nconst look = stat;\nlook(\"a\").then(() => console.log(2));\nconsole.log(1);\n",
+            "",
+            vec![("main.ts", 2)],
+        ),
+    ] {
+        let program = read(main, io);
+        let found: Vec<(&str, u32)> = (program.unsupported.iter())
+            .filter(|u| {
+                u.construct == "file operation outside the v1 range (fs.promises as a value)"
+            })
+            .map(|u| (u.file.as_str(), u.line))
+            .collect();
+        assert_eq!(found, want, "{main}{io}");
+    }
+    let modes = |program: &Program| {
+        let calls = program.module("main.ts").unwrap().file_modes.iter();
+        calls
+            .map(|m| (m.call.clone(), m.mode.as_ref().map(|m| m.literals.clone())))
+            .collect::<Vec<_>>()
+    };
+    // What stays as it was.
+    for main in [
+        "import fsp from \"node:fs/promises\";\nawait fsp.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+        "import { promises as fsp } from \"fs\";\nawait fsp.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+        "import fs from \"fs\";\nawait fs.promises.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+        "const fsp = require(\"fs/promises\");\nawait fsp.writeFile(\"a\", \"k\", { mode: 0o600 });\n",
+        "import fs from \"fs\";\nconst { writeFile: save } = fs.promises;\nawait save(\"a\", \"k\", { mode: 0o600 });\n",
+    ] {
+        let program = read(main, "");
+        assert_eq!(listed(&program), [], "{main}");
+        let want = [("writeFileSync".to_string(), Some(vec![0o600]))];
+        assert_eq!(modes(&program), want, "{main}");
+    }
+    for main in [
+        "const jobs = { promises: [1] };\nconst { promises } = jobs;\nconsole.log({ promises }, jobs[\"promises\"]);\n",
+        "import fsp, { constants } from \"fs/promises\";\nconst { R_OK } = fsp.constants;\nconsole.log(R_OK, constants.F_OK);\n",
+    ] {
+        assert_eq!(listed(&read(main, "")), [], "{main}");
+    }
+    // A function that has its type, under a name that is not followed.
+    let io = "import fs from \"fs\";\nexport const { writeFile: save } = fs.promises;\n";
+    let import = "import { save } from \"./io.ts\";\n";
+    let program = read(
+        &format!("{import}await save(\"a\", \"k\", {{ mode: 0o600 }});\n"),
+        io,
+    );
+    assert_eq!(
+        listed(&program),
+        [(2, "file mode source unknown (writeFileSync)")]
+    );
+    let program = read(&format!("{import}await save(\"a\", \"k\");\n"), io);
+    assert_eq!(listed(&program), []);
+    assert_eq!(modes(&program), [("writeFileSync".to_string(), None)]);
 }
 
 /// Issue #269: a promise, or what gives one, goes only where the type of the
