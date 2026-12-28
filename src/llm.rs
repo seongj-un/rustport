@@ -249,11 +249,15 @@ impl ReplayBackend {
     /// `<key>.missed.json` next to the recordings, and finds the recording
     /// whose prompt stays the same the longest (the same purpose and
     /// module, normally) and the first line where they part.
+    ///
+    /// The folder may come from someone else, and the name is known from
+    /// the request: the file is put there as a new one, never written
+    /// through a link under that name (issue #191).
     fn explain_miss(&self, request: &LlmRequest) -> String {
         let mut out = Vec::new();
         let missed = self.dir.join(format!("{}.missed.json", Self::key(request)));
         let body = serde_json::to_vec_pretty(&ReplayRequest::of(request)).unwrap_or_default();
-        match fs::write(&missed, body) {
+        match fsutil::replace_file(&missed, &body) {
             Ok(()) => out.push(format!("  요청을 남겼습니다: {}", show_path(&missed))),
             Err(e) => out.push(format!("  요청을 남기지 못했습니다: {e}")),
         }
@@ -737,6 +741,53 @@ mod tests {
         assert_eq!(missed.len(), 1);
         let kept = fs::read_to_string(missed[0].path()).unwrap();
         assert!(kept.contains("fn sub"), "{kept}");
+    }
+
+    /// Issue #191: a `<key>.missed.json` that was a link was written
+    /// through, so a replay folder from someone else could overwrite a file
+    /// of the user's with the request. The request is kept as a new file of
+    /// the folder.
+    #[test]
+    fn a_missed_request_is_written_through_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("replay");
+        fs::create_dir(&folder).unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "KEEP").unwrap();
+        let req = request("convert", "fn sub");
+        let missed = folder.join(format!("{}.missed.json", ReplayBackend::key(&req)));
+        std::os::unix::fs::symlink(&victim, &missed).unwrap();
+
+        let err = ReplayBackend::new(&folder).complete(&req).unwrap_err();
+        assert!(matches!(err, LlmError::ReplayMissing { .. }), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
+        // The request is kept all the same, as a file of the folder.
+        assert!(err.to_string().contains("요청을 남겼습니다"), "{err}");
+        assert!(fs::symlink_metadata(&missed).unwrap().is_file());
+        let kept = fs::read_to_string(&missed).unwrap();
+        assert!(kept.contains("fn sub"), "{kept}");
+
+        // A link to a file that does not exist makes none there either.
+        let other = request("convert", "fn mul");
+        let nowhere = dir.path().join("nowhere");
+        let missed = folder.join(format!("{}.missed.json", ReplayBackend::key(&other)));
+        std::os::unix::fs::symlink(&nowhere, &missed).unwrap();
+        let err = ReplayBackend::new(&folder).complete(&other).unwrap_err();
+        assert!(matches!(err, LlmError::ReplayMissing { .. }), "{err}");
+        assert!(fs::symlink_metadata(&nowhere).is_err());
+        assert!(fs::symlink_metadata(&missed).unwrap().is_file());
+        // Only the two requests are in the folder: no file is left from
+        // the writing.
+        let names: Vec<String> = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names.iter().all(|n| n.ends_with(".missed.json")),
+            "{names:?}"
+        );
     }
 
     #[test]

@@ -288,7 +288,7 @@ Cassandra의 보지 않은 샘플은 이 범위 안에서 만듭니다.
 | `itertools`, `functools` | 일부 | 모델이 Rust 반복자로 씀 |
 | `__future__` | `annotations` | |
 
-위에 없는 표준 모듈(`datetime`, `random`, `subprocess`, 네트워크 등)과 서드파티 패키지를 불러오면 `unsupported`에 남습니다. 실행되는 코드가 그 이름을 쓰면 `convert`는 모델을 부르지 않고 멈춥니다(바로 아래).
+위에 없는 표준 모듈(`datetime`, `random`, `subprocess`, 네트워크 등)과 서드파티 패키지를 불러오면 `unsupported`에 남습니다. 실행되는 코드가 그 이름을 쓰면 `convert`는 모델을 부르지 않고 멈춥니다(바로 아래). 계산만 하는 이름 몇 가지는 알림만 남기고 변환합니다([목록](#계산만-하는-이름은-알림만-남깁니다)).
 
 #### 변환한 프로그램에 없는 것을 쓰면 멈춥니다
 
@@ -296,10 +296,11 @@ issue #271의 규칙입니다. 전에는 알림만 남기고 모델을 불렀습
 
 | 실행되는 코드가 쓰는 것 | 예 | 할 수 있는 일 |
 |---|---|---|
-| 현재 시각, 난수 | `datetime`, `time.time`, `random`, `uuid`, `secrets` | 값을 명령줄 인자나 입력 파일로 받게 바꿉니다. 실행마다 결과가 다른 프로그램은 케이스로 비교할 수도 없습니다. |
+| 현재 시각, 난수 | `datetime.now`, `date.today`, `time.time`, `random`, `uuid`, `secrets` | 값을 명령줄 인자나 입력 파일로 받게 바꿉니다. 실행마다 결과가 다른 프로그램은 케이스로 비교할 수도 없습니다. |
 | 환경과 시스템 정보 | `os.environ`, `os.listdir`, `os.sep`, `platform`, `getpass` | 명령줄 인자나 표준 입력으로 받게 바꿉니다(파일 이름의 목록도). |
 | 다른 프로그램, 네트워크, 데이터베이스, 화면, 스레드 | `subprocess`, `socket`, `urllib`, `sqlite3`, `tkinter`, `threading`, `asyncio` | 바꿔 쓸 것이 없습니다. 그 부분을 Python에 두고 계산하는 함수만 옮깁니다([partial.md](partial.md)). |
-| 계산을 돕는 표준 모듈 | `copy`, `textwrap`, `statistics`, `decimal`, `hashlib`, `logging` | 쓰는 함수를 프로젝트 안에 직접 쓰거나, 그 부분만 Python에 둡니다. |
+| `from .. import *`로 받은 `os`, `time`의 함수 | `from common import *` 뒤의 `os.path.exists(..)`, `from time import *` | 런타임에 있는 함수입니다. 쓰는 파일에서 직접 `import os`, `import time`으로 받습니다. |
+| 계산을 돕는 표준 모듈 | `copy`, `textwrap`, `statistics`, `decimal`, `hashlib`, `logging`, `datetime.datetime` | 쓰는 함수를 프로젝트 안에 직접 쓰거나, 그 부분만 Python에 둡니다. |
 | 외부 패키지 | `click`, `requests`, `yaml` | 위와 같습니다. 없어도 도는 선택 패키지(`try: import yaml`, `except ImportError:`)면 그것을 쓰는 갈래를 지우고 변환합니다. 프로젝트의 모듈인데 패키지로 나오면 그 파일이 `src` 폴더 안에 있는지 확인합니다. |
 | 찾지 못한 프로젝트 모듈 | `from .store import total`인데 `store.py`가 없음, `src` 옆에 있는 `shop/` | `src`가 프로그램을 실행하는 폴더인지 확인하고, 빠진 파일을 넣습니다. |
 | 실행 중에 만드는 코드 | `eval`, `exec`, `compile`, `__import__` | 읽을 값의 형식을 정해 직접 읽거나 `json.loads`를 씁니다. |
@@ -314,6 +315,24 @@ issue #271의 규칙입니다. 전에는 알림만 남기고 모델을 불렀습
   - 계산한 이름으로 읽는 코드(`getattr(self, "do_" + word)`, `globals()`, `eval`)가 있으면 불러온 모듈의 모든 함수를 셉니다.
 - 아무도 부르지 않는 코드에만 있으면 전처럼 알림으로만 남습니다.
 - `--skeleton-only`는 멈추지 않고 뼈대를 쓰며, 같은 줄을 `notes`에 남깁니다. 일부만 옮기는 변환(`--partial`)에는 이 규칙이 없습니다.
+
+##### 계산만 하는 이름은 알림만 남깁니다
+
+아래 이름은 바깥을 건드리지 않고 모델이 Rust로 직접 쓸 수 있어서 멈추지 않습니다. `import`한 줄이 `unsupported`에 알림으로 남습니다. 런타임에 대신하는 함수는 없으므로 결과는 케이스로 확인해야 합니다. 이 모듈들의 다른 이름은 전처럼 멈춥니다.
+
+| 모듈 | 이름 |
+|---|---|
+| `heapq` | `heapify`, `heappush`, `heappop`, `heappushpop`, `heapreplace`, `merge`, `nlargest`, `nsmallest` |
+| `bisect` | `bisect`, `bisect_left`, `bisect_right`, `insort`, `insort_left`, `insort_right` |
+| `operator` | 연산자 함수(`add`, `truediv`, `eq`, `not_`, `getitem` 등), `itemgetter`, `attrgetter` |
+| `io` | `StringIO` |
+| `datetime` | `timedelta`, `date`(`today`와 `fromtimestamp` 제외) |
+
+- 첫 인자를 바꾸는 함수(`heappush`, `heappop`, `insort` 등)는 `h.append(x)`처럼 그 인자를 바꾸는 것으로 봅니다. 그래서 `def push(h, x): heapq.heappush(h, x)`의 `h`는 `&mut`로 받습니다. 규칙이 그 호출을 알아보지 못하면 멈춥니다: 함수를 값으로 쓰는 것(`push = heapq.heappush`), `heappush(*pair)`, 프로젝트의 다른 모듈을 거쳐 받은 이름.
+- `operator.setitem`, `iadd`처럼 인자를 바꾸는 함수와 `methodcaller`(부르는 메서드가 받은 값을 바꿀 수 있음)는 멈춥니다. `attrgetter`는 제 이름으로 바로 부를 때만 됩니다.
+- `date`는 부르거나(`date(2024, 1, 2)`, `date.fromisoformat(s)`) 타입으로 쓸 때(`isinstance(x, date)`, `list[date]`)만 됩니다. `D = date`처럼 값으로 쓰면 뒤에서 `D.today()`를 부를 수 있어 멈춥니다.
+- 이 이름을 기반 클래스로 쓰면(`class Log(io.StringIO)`) 멈춥니다.
+- `date(..)`, `date.fromisoformat(..)` 등은 `ValueError`를 낼 수 있는 호출로 봅니다(`date(2024, 1, 2)`처럼 올바른 날짜를 리터럴로 쓴 것 제외). `heappop`의 `IndexError`와 `operator.truediv`의 `ZeroDivisionError`는 `xs.pop()`, `a / b`와 같이 프로그램이 그 예외를 잡을 때만 셉니다. `heapq.nlargest(n, xs, key=f)`와 `bisect.insort(xs, x, key=f)`에 넘긴 `f`의 예외는 `sorted(xs, key=f)`처럼 그 자리에서 나는 것으로 봅니다.
 
 #### `os.path`, `os.getcwd`, `time.sleep`
 
