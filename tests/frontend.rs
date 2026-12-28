@@ -192,6 +192,12 @@ const cfg = JSON.parse(text) as Config;
             true,
             "const c = { ...cfg, at: 1, server: { ...cfg.server, up: true } }; console.log(c.name, c.at, c.server.up);",
         ),
+        // Each part of the type declares some of the keys.
+        (
+            "intersection",
+            true,
+            "type Sized = Config & { size: number }; const s = JSON.parse(text) as Sized; console.log(s.name, s.server.port, s.size);",
+        ),
         ("stringify", false, "console.log(JSON.stringify(cfg));"),
         (
             "stringify_part",
@@ -347,6 +353,87 @@ const cfg = JSON.parse(text) as Config;
             "class S { c = cfg; dump() { return JSON.stringify(this); } } console.log(new S().dump());",
         ),
         ("thrown", false, "throw cfg;"),
+        // Issue #222: what the types do not say, and a use nobody listed.
+        (
+            "keys_call",
+            false,
+            "console.log(Object.keys.call(null, cfg).length);",
+        ),
+        (
+            "keys_apply",
+            false,
+            "console.log(Object.keys.apply(null, [cfg]).length);",
+        ),
+        (
+            "own_call",
+            true,
+            "function f(c: Config, n: number): string { return c.name + n; } console.log(f.call(null, cfg, 1), f.apply(null, [cfg, 2]), f.bind(null, cfg)(3));",
+        ),
+        (
+            "own_apply_unknown",
+            false,
+            "function f(c: unknown): string { return JSON.stringify(c); } console.log(f.apply(null, [cfg]));",
+        ),
+        (
+            "call_with_this",
+            false,
+            "function f(this: unknown): string { return JSON.stringify(this); } console.log(f.call(cfg));",
+        ),
+        (
+            "tag",
+            true,
+            "console.log(Object.prototype.toString.call(cfg));",
+        ),
+        (
+            "descriptors",
+            false,
+            "console.log(Object.keys(Object.getOwnPropertyDescriptors(cfg)).length);",
+        ),
+        (
+            "arguments",
+            false,
+            "function f(c: Config): string { return c.name + JSON.stringify(arguments[0]); } console.log(f(cfg));",
+        ),
+        (
+            "arguments_count",
+            true,
+            "function f(c: Config): number { return arguments.length + c.name.length; } console.log(f(cfg));",
+        ),
+        (
+            "overload",
+            false,
+            "function f(c: Config): string; function f(c: unknown): string { return JSON.stringify(c); } console.log(f(cfg));",
+        ),
+        (
+            "overridden",
+            false,
+            "class P { put(c: Config): string { return c.name; } run(c: Config): string { return this.put(c); } } class Q extends P { put(c: unknown): string { return JSON.stringify(c); } } console.log(new Q().run(cfg));",
+        ),
+        (
+            "default",
+            false,
+            "const { server = {} } = cfg as { server?: Server }; console.log(JSON.stringify(server));",
+        ),
+        (
+            "default_read",
+            true,
+            "const { note = 'x', server: { host } = { host: 'h', port: 1 } } = cfg; console.log(note, host);",
+        ),
+        (
+            "undeclared_key_of_record",
+            false,
+            "type Flat = { name: string }; const all: Record<string, string> = cfg as Flat; console.log(all.note);",
+        ),
+        (
+            "to_json",
+            false,
+            "class S { toJSON(): Config { return cfg; } } console.log(JSON.stringify(new S()));",
+        ),
+        (
+            "object_type",
+            false,
+            "function f(c: Object): string { return JSON.stringify(c); } console.log(f(cfg));",
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let reads = |name: &str, modules: &[(&str, bool, &str)]| {
@@ -453,8 +540,25 @@ declare const lines: string[];
         ("result", "Todo[]", "function f(): unknown[] { return JSON.parse(text); } console.log((f() as Todo[]).length);".into()),
         ("field", "Todo[]", "class S { rows: unknown[] = []; load() { this.rows = JSON.parse(text); } get() { return this.rows as Todo[]; } } console.log(new S().get().length);".into()),
         ("long_array", "Todo[]", format!("const all: unknown[] = [{items} JSON.parse(text)]; console.log((all as Todo[]).length);")),
+        // Issue #222: `JSON.parse` by another name, and what holds the value.
+        ("parse_in_pattern", "Todo[]", "const { parse } = JSON; console.log((parse(text) as Todo[]).length);".into()),
+        ("parse_by_name", "Todo[]", "const J = JSON; const read = J.parse; console.log((read(text) as Todo[]).length);".into()),
+        ("parse_by_key", "Todo[]", "console.log((JSON['parse'](text) as Todo[]).length);".into()),
+        ("parse_of_global", "Todo[]", "console.log((globalThis.JSON.parse(text) as Todo[]).length);".into()),
+        ("in_object", "Todo[]", "function f(): { rows: unknown[] } { return { rows: JSON.parse(text) }; } const { rows } = f(); console.log((rows as Todo[]).length);".into()),
+        ("in_object_by_name", "Todo[]", "const rows: unknown[] = JSON.parse(text); const o = { rows }; console.log((o.rows as Todo[]).length);".into()),
+        ("default_value", "Todo[]", "function f(rows: unknown[] = JSON.parse(text)): number { return (rows as Todo[]).length; } console.log(f());".into()),
+        ("in_map", "Todo[]", "const m = new Map<string, unknown[]>(); m.set('a', JSON.parse(text)); console.log((m.get('a') as Todo[]).length);".into()),
+        ("assigned_into", "Config", "const c: Config = { todos: [], name: 'a' }; Object.assign(c, JSON.parse(text)); console.log(c.name);".into()),
+        ("json_type", "Json Todo[]", "type Json = string | number | boolean | null | Json[] | { [key: string]: Json }; const raw = JSON.parse(text) as Json; console.log((raw as Todo[]).length);".into()),
+        ("instance", "Config", "const p: unknown = JSON.parse(text); if (p instanceof Object) console.log((p as Config).name);".into()),
+        ("items_of_set", "Todo[]", "const s = new Set<Todo>(JSON.parse(text)); console.log(s.size);".into()),
         // The program made these values.
         ("own_array", "", "const all: any[] = [{ id: 1, title: text }]; console.log((all as Todo[]).length, JSON.parse(text));".into()),
+        ("own_in_object", "", "const o: { rows: unknown[] } = { rows: [{ id: 1, title: text }] }; console.log((o.rows as Todo[]).length, JSON.parse(text));".into()),
+        ("own_by_json", "", "const o: { rows: unknown[]; raw: unknown } = { rows: [{ id: 1, title: text }], raw: JSON.parse(text) }; console.log((o.rows as Todo[]).length, o.raw);".into()),
+        ("own_by_json_in_pattern", "", "function f(o: { rows: unknown[]; raw: unknown }): number { const { rows, raw } = o; return raw ? (rows as Todo[]).length : 0; } console.log(f({ rows: [{ id: 1, title: text }], raw: JSON.parse(text) }));".into()),
+        ("own_in_map", "", "const m = new Map<string, unknown[]>(); m.set(JSON.parse(text), [{ id: 1, title: text }]); for (const rows of m.values()) console.log((rows as Todo[]).length);".into()),
         ("own_pushed", "", "const all: unknown[] = []; all.push({ id: 1, title: text }); console.log((all as Todo[]).length, JSON.parse(text));".into()),
         ("own_object", "", "const o: unknown = { todos: [], name: text }; if (typeof o === 'object' && o !== null) console.log((o as Config).name, JSON.parse(text));".into()),
         ("own_parameter", "", "function f(p: object): string { return (p as Config).name; } console.log(f({ todos: [], name: text }), JSON.parse(text));".into()),
@@ -3939,6 +4043,29 @@ fn half_characters_and_types_before_an_import_do_not_hide_the_rest() {
     );
 }
 
+/// Issue #223: a literal type with half a character is a type the rules
+/// cannot write, not JSON that nobody reads. A whole character of two
+/// halves is a literal like any other.
+#[test]
+fn a_literal_type_with_half_a_character_is_not_mapped() {
+    let program = read_main(
+        "export type L = \"\\uD800\" | \"b\";\nexport type W = \"\\uD83D\\uDE00\" | \"b\";\n",
+    );
+    let ty = |name: &str| match program.item("main.ts", name) {
+        Some(Item::TypeAlias(alias)) => serde_json::to_value(&alias.ty).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let union = |first: serde_json::Value| serde_json::json!({"kind": "union", "types": [first, {"kind": "literal", "value": "b"}]});
+    assert_eq!(
+        ty("L"),
+        union(serde_json::json!({"kind": "other", "text": "\"\\ud800\""}))
+    );
+    assert_eq!(
+        ty("W"),
+        union(serde_json::json!({"kind": "literal", "value": "\u{1f600}"}))
+    );
+}
+
 /// The IR of a project of one file, `main.ts`.
 fn read_main(text: &str) -> rustport::ir::Program {
     let dir = tempfile::tempdir().unwrap();
@@ -4085,6 +4212,155 @@ fn top_level_destructuring_binds_a_constant_for_each_name() {
     assert_eq!(
         program.unsupported[0].construct,
         "name declared without a value (box)"
+    );
+}
+
+/// Issue #252: a static field changes also through a name a pattern gives
+/// it, `Object.assign` and the like, and a key or a cast that hides which
+/// field it is: then every one the key may name is state. Each program with
+/// what changes and the lines that are refused.
+#[test]
+fn static_fields_change_by_whatever_way_they_are_reached() {
+    let shop = "class Shop {\n  static items: number[] = [];\n  static other: number[] = [];\n  static count = 0;\n  static label = \"a\";\n  static make = (): number => 1;\n}\n";
+    let every = [
+        "Shop.items",
+        "Shop.other",
+        "Shop.count",
+        "Shop.label",
+        "Shop.make",
+    ];
+    let cases: &[(&str, &[&str], &[u32])] = &[
+        (
+            "const { items } = Shop;\nitems.push(1);\nconsole.log(items.length, Shop.items.length);\n",
+            &["Shop.items"],
+            &[8],
+        ),
+        (
+            "const { items } = Shop;\nitems.push(1);\nconsole.log(items.length);\n",
+            &["items"],
+            &[],
+        ),
+        (
+            "const { items, count } = Shop;\nconsole.log(items.length, count, Shop.items.length);\n",
+            &[],
+            &[],
+        ),
+        (
+            "function add(): void { const { items } = Shop; items.push(1); }\nadd();\n",
+            &["Shop.items"],
+            &[],
+        ),
+        ("Object.assign(Shop, { count: 5 });\n", &["Shop.count"], &[]),
+        (
+            "const more = { count: 5 };\nObject.assign(Shop, more);\n",
+            &every,
+            &[],
+        ),
+        (
+            "const key = process.argv[2] ?? \"count\";\n(Shop as any)[key] = 7;\n",
+            &every,
+            &[],
+        ),
+        (
+            "const kind: \"items\" | \"other\" = process.argv.length > 2 ? \"items\" : \"other\";\nShop[kind].push(1);\n",
+            &["Shop.items", "Shop.other"],
+            &[],
+        ),
+        (
+            "(Shop as any).label = \"b\";\nReflect.set(Shop, \"count\", 1);\nObject.defineProperty(Shop, \"make\", { value: () => 2 });\n",
+            &["Shop.count", "Shop.label", "Shop.make"],
+            &[],
+        ),
+        (
+            "(Shop as any).items.push(1);\ndelete (Shop as any).count;\n",
+            &["Shop.items", "Shop.count"],
+            &[],
+        ),
+        (
+            "class Sub extends Shop {}\nObject.assign(Sub, { count: 5 });\n",
+            &["Shop.count"],
+            &[9],
+        ),
+    ];
+    for (more, changed, refused) in cases {
+        let program = read_main(&format!("{shop}{more}"));
+        let found = constants(&program);
+        let mutated: Vec<&str> = (found.iter())
+            .filter(|(_, _, mutated, _)| *mutated)
+            .map(|(name, ..)| name.as_str())
+            .collect();
+        assert_eq!(mutated, *changed, "{more}");
+        let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+        assert_eq!(lines, *refused, "{more}{:?}", program.unsupported);
+    }
+}
+
+/// Issue #240: a pattern that makes a name again, and one of so many names
+/// that writing all of them for each would fill the output.
+#[test]
+fn patterns_that_repeat_a_name_or_bind_too_many_are_refused() {
+    let cases: &[(&str, &[&str], &[u32])] = &[
+        ("var [a, b] = [1, 2];\nvar [a, c] = [3, 4];\n", &[], &[1, 2]),
+        ("var a;\nvar [a, c] = [3, 4];\n", &[], &[1, 2]),
+        ("var { d } = { d: 1 };\nvar d = 2;\n", &[], &[1, 2]),
+        (
+            "var [b, b] = [1, 2];\nconst [e, f] = [1, 2];\n",
+            &["e", "f"],
+            &[1],
+        ),
+    ];
+    for (text, kept, refused) in cases {
+        let program = read_main(text);
+        let names: Vec<String> = constants(&program).into_iter().map(|c| c.0).collect();
+        assert_eq!(names, *kept, "{text}");
+        let why = "top-level var declared more than once";
+        let expect: Vec<(u32, &str)> = refused.iter().map(|line| (*line, why)).collect();
+        assert_eq!(listed(&program), expect, "{text}");
+    }
+    let many = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+        read_main(&format!("const [{}] = process.argv;\n", names.join(", ")))
+    };
+    assert_eq!(constants(&many(100)).len(), 100);
+    let program = many(101);
+    assert!(constants(&program).is_empty());
+    let why = "top-level destructuring that binds more than 100 names";
+    assert_eq!(listed(&program), [(1, why)]);
+}
+
+/// Issue #240: a function of the library under another name gives what it
+/// gives under its own: `random` and `now` another value every time, `parse`
+/// maybe an error. `const { count } = Shop` reads a field that changes.
+#[test]
+fn first_values_of_functions_with_another_name_are_computed_in_order() {
+    let program = read_main(
+        "const { random, floor } = Math;\nconst { now } = Date;\nconst { parse } = JSON;\nconst quiet = floor(1.5);\nconst timed1 = floor(random() * 6);\nconst timed2 = now();\nconst timed3 = parse(process.argv[2] ?? \"1\");\nconst clock = Date.now;\nconst timed4 = clock();\nconst { count } = Shop;\nclass Shop { static count = 0; }\nfunction up(): void { Shop.count += 1; }\nup();\n",
+    );
+    let order: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, _, in_order)| (name, in_order))
+        .collect();
+    let expect = [
+        ("quiet", false),
+        ("timed1", true),
+        ("timed2", true),
+        ("timed3", true),
+        ("clock", true),
+        ("timed4", true),
+        ("count", true),
+        ("Shop.count", false),
+    ]
+    .map(|(name, in_order)| (name.to_string(), in_order));
+    assert_eq!(order, expect);
+    let now = "local time outside the v1 range (Date.now)";
+    assert_eq!(
+        listed(&program),
+        [
+            (1, "Node feature outside the v1 range (Math.random)"),
+            (6, now),
+            (8, now),
+            (9, now),
+        ]
     );
 }
 
@@ -5673,6 +5949,7 @@ class Fixed extends Error { constructor(m: string) { super(m); this.name = \"Fir
 class Own extends Error { constructor(m: string) { super(m); this.name = Own.name; } }
 class Some extends Error { constructor(m: string) { super(m); if (m) this.name = \"Some\"; } }
 class Given extends Error { constructor(name: string) { super(\"\"); this.name = name; } }
+class Defined extends Error { constructor(m: string) { super(m); Object.defineProperty(this, \"name\", { value: \"DefinedError\" }); } }
 class Plain extends Error { constructor(m: string) { super(m); } }
 class A extends Base {}
 class B extends Made {}
@@ -5681,6 +5958,7 @@ class D extends Own {}
 class E extends Some {}
 class F extends Given {}
 class G extends Plain {}
+class H extends Defined {}
 class Alone extends Error { constructor(m: string) { super(m); this.name = \"Alone\"; } }
 console.log([new A(\"\"), new B(\"\"), new C(\"\"), new D(\"\"), new E(\"\"), new F(\"\"), new G(\"\")].map((e) => e.name));
 ",
@@ -5692,6 +5970,7 @@ console.log([new A(\"\"), new B(\"\"), new C(\"\"), new D(\"\"), new E(\"\"), ne
     assert_eq!(name("Own"), Some("\"Own\""));
     assert_eq!(name("Some"), Some("if (m) this.name = \"Some\";"));
     assert_eq!(name("Given"), Some("name"));
+    assert_eq!(name("Defined"), Some("\"DefinedError\""));
     assert_eq!(name("Plain"), None);
     // Nothing extends it.
     assert_eq!(name("Alone"), None);

@@ -63,6 +63,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25.0.5.1+2"
+          verify-signature: true
       # The compiler for the Kotlin sample (issue #345), from its official
       # release; pinned because the sample's recorded results come from this
       # version's standard library. The job stops when the download fails or

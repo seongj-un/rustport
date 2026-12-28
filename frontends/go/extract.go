@@ -63,8 +63,12 @@ type extractor struct {
 	flagTargets    map[*types.Var][]flagTarget
 	otherAddressed map[*types.Var]bool
 	constOf        map[*types.Var]*Const
-	// pkgUses indexes every use of a package variable (pkgVarFlags).
-	pkgUses map[*types.Var][]pkgVarUse
+	// pkgUses indexes every use of a package variable (pkgVarFlags),
+	// initials their initial values, and funcUses where each function of
+	// the project is named (oneRun).
+	pkgUses  map[*types.Var][]pkgVarUse
+	initials map[*types.Var]initial
+	funcUses map[*types.Func]*funcUse
 	// bounds holds what the permission bounds of the file modes read
 	// (issue #71, modebound.go), built at first use.
 	bounds bounds
@@ -115,6 +119,17 @@ type extractor struct {
 	funcValues    []*types.Signature
 	unknownValues []types.Type
 	litOwner      map[*types.Var]funcDecl
+	// partsIn holds what holdsParts found of a type, reachedAll reached.
+	partsIn    map[types.Type]bool
+	reachedAll map[reachedBy]*touched
+	// litFlags is what the literals do with their parameters, for the
+	// analysis of keepers only (analyzeParams).
+	litFlags map[*types.Var]useFlags
+	// bodies are the functions in which aliases are followed, and
+	// aliasFlags what was read of each alias since a variable was last
+	// asked about (usesOf).
+	bodies     map[ast.Node]*bodyUses
+	aliasFlags map[aliasAt]useFlags
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -468,7 +483,7 @@ func (x *extractor) typeItem(p *pkg, f *file, d *ast.GenDecl, s *ast.TypeSpec) I
 	switch u := obj.Type().Underlying().(type) {
 	case *types.Struct:
 		c := &Class{Item: "class", Name: s.Name.Name, Exported: exported, TypeParams: params,
-			ErrorChain: []string{}, Fields: []ClassField{}, Methods: []*Method{}, Snippet: snip}
+			ErrorChain: []string{}, Fields: []ClassField{}, Methods: []*Method{}, Snippet: snip, ByEffect: x.followsEffect(obj)}
 		for i := 0; i < u.NumFields(); i++ {
 			fv := u.Field(i)
 			if fv.Embedded() {
@@ -503,7 +518,7 @@ func (x *extractor) typeItem(p *pkg, f *file, d *ast.GenDecl, s *ast.TypeSpec) I
 		return i
 	default:
 		return &TypeAlias{Item: "type_alias", Name: s.Name.Name, Exported: exported, TypeParams: params,
-			Ty: x.typ(u), Snippet: snip, Defined: true, Methods: methods}
+			Ty: x.typ(u), Snippet: snip, Defined: true, Methods: methods, ByEffect: x.followsEffect(obj)}
 	}
 }
 
@@ -675,7 +690,7 @@ func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
 	case *ast.ParenExpr:
 		return plainExpr(info, e.X, depth+1)
 	case *ast.CompositeLit:
-		_, isStruct := info.TypeOf(e).Underlying().(*types.Struct)
+		_, isStruct := typeOf(info, e).Underlying().(*types.Struct)
 		for _, elt := range e.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				if !isStruct && !plainExpr(info, kv.Key, depth+1) {
@@ -712,7 +727,7 @@ func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
 		switch e.Op {
 		case token.QUO, token.REM:
 			// An integer divided by a zero that is not constant panics.
-			if b, ok := info.TypeOf(e).Underlying().(*types.Basic); !ok || b.Info()&types.IsInteger != 0 {
+			if b, ok := typeOf(info, e).Underlying().(*types.Basic); !ok || b.Info()&types.IsInteger != 0 {
 				if y := info.Types[e.Y]; y.Value == nil {
 					return false
 				}
@@ -720,7 +735,7 @@ func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
 		case token.SHL, token.SHR:
 			// A negative shift count that is not constant panics.
 			if y := info.Types[e.Y]; y.Value == nil {
-				if b, ok := info.TypeOf(e.Y).Underlying().(*types.Basic); !ok || b.Info()&types.IsUnsigned == 0 {
+				if b, ok := typeOf(info, e.Y).Underlying().(*types.Basic); !ok || b.Info()&types.IsUnsigned == 0 {
 					return false
 				}
 			}

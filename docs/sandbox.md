@@ -105,6 +105,7 @@ Java 샘플(`samples/java/*`)의 `javac`와 `java`, Kotlin 샘플(`samples/kotli
 - **소켓**: 파일을 처음 열 때 함께 올라오는 네트워크 라이브러리가 IPv4와 IPv6를 쓸 수 있는지 소켓을 만들어 봅니다. 거절되면 없는 것으로 보고 넘어갑니다.
 - **신호**: JVM이 자기 스레드에 보내는 신호는 rustport가 띄운 프로세스 안의 것이라 ABI 5 이하의 신호 규칙에서도 됩니다. `java`를 셸 스크립트로 감싸면 자손이 되어 거절됩니다.
 - **임시 폴더**: `java.io.tmpdir`은 `TMPDIR`을 따르지 않고 늘 `/tmp`입니다. 폴더를 정하지 않은 `Files.createTempFile`은 케이스 실행에서 `AccessDeniedException`으로 끝납니다.
+- **홈 폴더와 계정**: `user.home`과 `user.name`은 `HOME`을 따르지 않고 계정 정보에서 옵니다. 격리 안에서는 실제 홈을 읽거나 쓰는 것이 거절되고, `--no-sandbox`에서는 실제 홈에 씁니다. 이 값을 출력하면 녹화에 계정 이름이 남습니다.
 - **시험**: `tests/java.rs`가 커널의 ABI와 ABI 4의 규칙에서 `tabbook`과 같은 옵션으로 작은 Java 프로그램을 짓고 실행합니다. 메모리 100MiB와 스레드 64개를 쓰는 것, stderr가 비어 있는 것, `HOME`과 `TMPDIR`에 아무것도 남기지 않는 것, 밖의 파일과 소켓이 거절되는 것을 봅니다.
 
 **Kotlin 빌드**: `kotlinc`는 `PATH`의 `java`를 띄우는 bash 스크립트입니다. 명령의 첫 단어로 열리는 것은 `kotlinc`의 설치 폴더이고, JDK는 `PATH`에 있는 `bin/`만 열려서 `java`가 `lib/`의 자기 라이브러리를 읽지 못하고 끝납니다. 그래서 `lang = "kotlin"`인 원본의 `build`에만 `PATH`에서 처음 찾은 `java`의 설치 폴더를 읽기와 실행으로 더 엽니다(`src/commands.rs`의 `build_policy`). Java 샘플의 `java`가 받는 것과 같은 범위이고, 홈 폴더나 비밀 폴더를 빼는 위의 판단도 똑같이 거칩니다. 쓰기, 소켓, 신호, 자원 상한은 그대로이고, Kotlin 원본의 케이스 실행과 다른 언어의 빌드에는 더하지 않습니다.

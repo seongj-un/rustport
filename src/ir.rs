@@ -10,12 +10,13 @@
 //!
 //! The TypeScript frontend (`frontends/ts/extract.mjs`), the Python
 //! frontend (`frontends/python/extract.py`) and the Go frontend
-//! (`frontends/go`) write this as JSON; unknown fields are refused so the
-//! sides cannot drift apart silently. The C frontend ([`crate::frontend_c`])
-//! builds it in rustport from clang's syntax tree. Fields only one language
-//! fills are left out of the JSON when empty, so the other languages'
-//! documents do not change (the C and Go additions keep `schema_version` 2
-//! for that reason).
+//! (`frontends/go`) write this as JSON, as does the Java frontend
+//! (`frontends/java`); unknown fields are refused so the sides cannot drift
+//! apart silently. The C frontend ([`crate::frontend_c`]) builds it in
+//! rustport from clang's syntax tree. Fields only one language fills are
+//! left out of the JSON when empty, so the other languages' documents do not
+//! change (the C, Go and Java additions keep `schema_version` 2 for that
+//! reason).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,10 +34,11 @@ pub const SCHEMA_VERSION: u32 = 2;
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub schema_version: u32,
-    /// `typescript`, `python`, `c` or `go`.
+    /// `typescript`, `python`, `c`, `go` or `java`.
     pub lang: String,
     /// The frontend and the compiler it used, e.g. `typescript 6.0.3`,
-    /// `python 3.12.3`, `clang 18.1.3, c2rust 0.22.1`, `go 1.27.5`.
+    /// `python 3.12.3`, `clang 18.1.3, c2rust 0.22.1`, `go 1.27.5`,
+    /// `javac 25.0.5.1`.
     pub frontend: String,
     /// Sorted by file.
     pub modules: Vec<Module>,
@@ -51,9 +53,9 @@ pub struct Program {
     /// Python: the file the program starts from (its `main_guard` runs),
     /// set by `convert` from the sample's `[original] run` (or the only
     /// module with a `main_guard`); the frontend leaves it out. TypeScript:
-    /// the file `run` gives `node`, set the same way. C and Go:
-    /// the file that defines `main` (Go: of the root `package main`), set
-    /// by the frontend.
+    /// the file `run` gives `node`, set the same way. C, Go and Java:
+    /// the file that defines `main` (Go: of the root `package main`; Java:
+    /// of [`Program::main_class`]), set by the frontend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
     /// Python: the `re.search`/`re.match` calls (also of a compiled
@@ -71,9 +73,23 @@ pub struct Program {
     /// the prompts describe only to programs that call them (`sscanf`,
     /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
     /// #184). Go: the same for `fmt.Scan` and its forms
-    /// (`skeleton::RUNTIME_GO_SCAN`, issue #312).
+    /// (`skeleton::RUNTIME_GO_SCAN`, issue #312). Java: every member of the
+    /// JDK the program uses, as the frontend's table names it
+    /// (`java.util.List.get(int)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
+    /// Java: the first places, at most three, that use each member of
+    /// `library_calls`, sorted by member and place. A member that takes a
+    /// regular expression has them for each expression it is given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_uses: Vec<LibraryUse>,
+    /// C: the functions that run before `main` without a call
+    /// (`__attribute__((constructor))`), in the order they run (issue #316).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_main: Vec<FunctionName>,
+    /// The same for those that run when the program ends (`destructor`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at_exit: Vec<FunctionName>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -121,6 +137,26 @@ pub struct Program {
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+    /// Java: the class whose `public static void main(String[])` the program
+    /// starts from. `None` with no `modules`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_class: Option<ClassRef>,
+}
+
+/// Java: a place that uses a member of the JDK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryUse {
+    /// As in [`Program::library_calls`].
+    pub member: String,
+    pub file: String,
+    /// The line with the name of the member.
+    pub line: u32,
+    /// The regular expression the call is given (`\s+` of
+    /// `text.split("\\s+")`): a constant, or the program is outside the
+    /// range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
 }
 
 /// Python: one use of a standard function the runtime has in a module of
@@ -306,6 +342,14 @@ pub struct ConstRef {
     pub name: String,
 }
 
+/// A function of the program: the file of its module, and its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionName {
+    pub file: String,
+    pub name: String,
+}
+
 /// A line of a source file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -448,6 +492,15 @@ impl Item {
             Item::Enum(e) => &e.name,
         }
     }
+
+    /// What a Java class, record, enum or interface has of its own.
+    pub fn jvm(&self) -> Option<&JvmType> {
+        match self {
+            Item::Interface(i) => i.jvm.as_deref(),
+            Item::Class(c) => c.jvm.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -489,6 +542,9 @@ pub struct TypeAlias {
     /// Go: the methods of a defined type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
+    /// Go: as [`Class::by_effect`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_effect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -514,6 +570,10 @@ pub struct Interface {
     /// interface (issue #157).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objects: Option<ClassObjects>,
+    /// Java: always there. `fields` is empty; the constants of the interface
+    /// are in [`JvmType::fields`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jvm: Option<Box<JvmType>>,
 }
 
 /// The objects behind an [`Interface`].
@@ -565,7 +625,8 @@ pub struct Class {
     pub extends: Option<Type>,
     /// Names of the classes above it up to the runtime `Error`, most derived
     /// first, when it is an error class (`extends Error`, directly or not):
-    /// `["UsageError", "Error"]`. Empty otherwise.
+    /// `["UsageError", "Error"]`. Empty otherwise. Java: the binary names
+    /// up to `java.lang.Throwable`, when it is an exception.
     pub error_chain: Vec<String>,
     /// TypeScript: what the constructor of an error class gives its `name`
     /// (issue #156): the source of the value (`"AppError"`), or
@@ -588,6 +649,17 @@ pub struct Class {
     /// as for a dataclass.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named_tuple: bool,
+    /// Java: always there, for a record and an enum too. `constructor` is
+    /// `None`; a class may have several, in [`JvmType::constructors`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jvm: Option<Box<JvmType>>,
+    /// Go: the receivers of its methods follow what the methods do with the
+    /// value ([`Method::writes_receiver`]), not what the source says (issue
+    /// #231): package variables may hold its values, or its values hold ones
+    /// of a shared interface. The frontend decides it, for `mutated` of the
+    /// parameters its methods are called on goes with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_effect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -606,9 +678,16 @@ pub struct ClassField {
     /// Python: a class attribute the program changes, all of whose stores
     /// the frontend knows (issue #182): state of the class's module, not a
     /// constant. Its `initializer` is a number, `True`, `False`, a JSON
-    /// string or an empty container.
+    /// string or an empty container. Java: code can see the field change: it
+    /// is set after the object (a static field: the class) was made, or read
+    /// before it was set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mutated: bool,
+    /// Java: the value of a compile-time constant (`static final int MAX =
+    /// 4 * 1024`); a `char` is its number. Left out for NaN and the
+    /// infinities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub literal: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -622,6 +701,8 @@ pub struct Method {
     /// a changing method (`push`, `set`, ...) on something reached from
     /// `this`, or calls a method of this class that does. Go: the method
     /// has a pointer receiver (`func (l *Ledger)`, stage 4 decision 4).
+    /// Java: it sets a field of its own object, calls such a method on it, or
+    /// is overridden by one; what a collection in a field does is not counted.
     pub mutates_this: bool,
     /// Python: the method decorators by name (`property`, `staticmethod`,
     /// `classmethod`).
@@ -676,7 +757,10 @@ pub struct Function {
     /// The whole declaration as written.
     pub snippet: Snippet,
     /// Python: the exception classes a call can end in (not caught inside),
-    /// most derived names as written (`CsvSumError`, `ValueError`).
+    /// most derived names as written (`CsvSumError`, `ValueError`). Java:
+    /// their binary names (`shop.BookException`, `Main$Bad`), but for those
+    /// in [`JvmFunction::traps`]; of a method that others override, also
+    /// what those can end in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raises: Vec<String>,
     /// Python: why `throws` is set, one entry per cause with its line
@@ -690,7 +774,10 @@ pub struct Function {
     pub observed_returns: Vec<String>,
     /// Python: the function's own decorators by name. C: `static` for a
     /// static function defined in a header, which every file including the
-    /// header calls (the skeleton makes it `pub(crate)` and imports it).
+    /// header calls (the skeleton makes it `pub(crate)` and imports it), and
+    /// `constructor` or `destructor` for one C runs by itself
+    /// ([`Program::before_main`], [`Program::at_exit`]), which `src/main.rs`
+    /// calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
     /// C: c2rust's machine translation of the function (unsafe Rust), a
@@ -723,13 +810,197 @@ pub struct Function {
     /// command that lists the registry it is in; issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reentrant: bool,
+    /// Java: always there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jvm: Option<Box<JvmFunction>>,
+}
+
+/// Java: what a class, record, enum or interface has besides the fields of
+/// [`Class`] and [`Interface`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JvmType {
+    pub kind: JvmKind,
+    /// The name of its class file: `shop.Main$Row`, `shop.Main$1`.
+    pub binary_name: String,
+    /// `public`, `static`, `sealed`, .., those the language adds included.
+    pub modifiers: Vec<String>,
+    /// The type parameters with bounds (`T extends Comparable<T>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_bounds: Vec<TypeBound>,
+    /// The interfaces it names after `implements` (an interface: `extends`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implements: Vec<Type>,
+    /// The classes that may extend a sealed one, whether it lists them or
+    /// not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permits: Vec<Type>,
+    /// The class it is written in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer: Option<ClassRef>,
+    /// Its code uses the object of the outer class that made it. An inner
+    /// class that does not is as good as a static one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds_outer: bool,
+    /// The [`JvmFunction::signature`] of the method it is declared in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anonymous: bool,
+    /// The variables of the method around it that its code uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<Capture>,
+    /// Some code sets a field of an object of it (or of a class below or
+    /// above it) after the object was made or while others can see it, so
+    /// every holder must see one object. What the program does to a
+    /// collection or array in a field does not count: that is an object of
+    /// its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+    /// Why, at most five places (`sets total in Main.add (line 12)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_because: Vec<String>,
+    /// Some code asks whether two are the same object: `==`, or the `equals`
+    /// or `hashCode` of `Object`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity: bool,
+    /// An interface: a lambda or a method reference is an object of it. Of
+    /// those above it, only the ones that have a lambda of their own say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lambda: bool,
+    /// An enum: its constants, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constants: Vec<EnumConstant>,
+    /// An interface: its constants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ClassField>,
+    /// In source order; the one Java adds is here with
+    /// [`JvmFunction::implicit`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constructors: Vec<Function>,
+    /// What runs once, when the class is first used, in order: the constants
+    /// of an enum, then the initialisers of static fields that are no
+    /// compile-time constants and `static { .. }` as they are written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_init: Vec<InitStep>,
+    /// Nobody can tell when that code runs: it only makes values.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub static_plain: bool,
+    /// The exceptions that code can end in, by binary name. The first use of
+    /// the class then ends in `ExceptionInInitializerError`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_raises: Vec<String>,
+    /// What runs for each object after `super(..)`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instance_init: Vec<InitStep>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JvmKind {
+    Class,
+    Record,
+    Enum,
+    Interface,
+}
+
+/// Java: the bounds of a type parameter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeBound {
+    pub name: String,
+    pub bounds: Vec<Type>,
+}
+
+/// Java: a variable that a local or anonymous class takes from the method
+/// around it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    pub name: String,
+    pub ty: Type,
+}
+
+/// Java: a constant of an enum.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumConstant {
+    pub name: String,
+    /// As written: `EUR("€", 2)`.
+    pub source: String,
+    pub line: u32,
+    /// The class of a constant with a body of its own (`PLUS { .. }`), an
+    /// item of the same file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// Java: a field with its initialiser, or a block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitStep {
+    /// The field; `None` for a block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub snippet: Snippet,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_modes: Vec<FileMode>,
+}
+
+/// Java: what a method or constructor has besides the fields of
+/// [`Function`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JvmFunction {
+    /// Its name and erased parameter types: `add(java.lang.String,int)`, a
+    /// class of the program by its item (`order(Line)`). One name may stand
+    /// for several methods; no two of a class have one signature.
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_bounds: Vec<TypeBound>,
+    pub modifiers: Vec<String>,
+    /// The `throws` clause, by binary name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_throws: Vec<String>,
+    /// The unchecked exceptions that an operation or a call of the JDK in
+    /// its own code, lambdas included, can end in (`a[i]`, `list.get(i)`)
+    /// and that no code of the program could notice: nothing between it and
+    /// the end of the program catches them, and no `finally` or `close()`
+    /// runs on the way.
+    /// The program ends there with a stack trace and status 1. All others
+    /// are in [`Function::raises`], and so is what a `throw` names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traps: Vec<String>,
+    /// The methods it overrides, with their class (`Main.Shape.area()`,
+    /// `java.lang.Object.toString()`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<String>,
+    /// A method of the program overrides it, or one that is not in the text
+    /// stands for it: the accessor of a record, the `name()` of an enum, a
+    /// method inherited from a class of the JDK.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overridden: bool,
+    /// The constructor of a record without its parameters (`Range { .. }`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
+    /// The constructor Java adds. `snippet` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
+    /// A constructor: other code can have the object before it is done. It
+    /// hands `this` on (a lambda or an object of an inner class has it too)
+    /// or calls a method of it, or an initialiser or the constructor it
+    /// calls first does. To read and set its own fields is none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaks_this: bool,
 }
 
 /// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call
 /// and where its permission bits come from, as the frontend's type checker
 /// reads its options argument (issue #41). Go: one `os.WriteFile`,
 /// `os.OpenFile`, `os.MkdirAll`, `os.Mkdir` or `os.Create` call and its
-/// permission argument, as `go/types` resolves it. Python: one
+/// permission argument, as `go/types` resolves it. Java: one call that
+/// makes a file or folder; `mode` is always `None`, since the JDK takes no
+/// permission bits in the calls the frontend knows. Python: one
 /// `x.mkdir(..)` call, in its module's list, with `bound` only (`mode` is
 /// always `None`; the answer check reads Python's writes from the
 /// source). The answer check counts them; the rules cap the runtime's
@@ -738,11 +1009,16 @@ pub struct Function {
 #[serde(deny_unknown_fields)]
 pub struct FileMode {
     /// `writeFileSync`, `appendFileSync` or `mkdirSync`; Go: `os.WriteFile`
-    /// and the other names above.
+    /// and the other names above; Java: as in [`Program::library_calls`].
     pub call: String,
     pub line: u32,
     /// The options argument as written (one line, cut at 120 characters);
-    /// `None` without one. Go: the permission argument.
+    /// `None` without one. Go: the permission argument. Java: what says how
+    /// the file is opened: open options (`StandardOpenOption.APPEND`, a
+    /// variable with an array of them) or whether to append (the `true` of
+    /// `new FileWriter(name, true)`); of a method reference whose caller
+    /// says it, the reference. `None` says that the file is written anew;
+    /// a text whose value is not known (`more`) says that this is not known.
     pub options: Option<String>,
     /// `None` when the call gives no mode: no options argument, a string
     /// as an encoding, an object whose type or value has no `mode`. Go:
@@ -761,9 +1037,16 @@ pub struct FileMode {
     /// parents `parents=True` makes). Left out when a value cannot be
     /// followed to constants (a parameter of a TypeScript function, a
     /// member, a call, `argv`): the rules then put no cap on that kind of
-    /// call (`Skeleton::mode_caps`).
+    /// call (`Skeleton::mode_caps`). Java: 0o666 or 0o777.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<u64>,
+    /// Java: the path as written (one line, cut at 120 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Java: the call makes a folder, not a file: `Files.createDirectory` has
+    /// no `mkdir` in its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
 }
 
 /// Where a call's permission bits come from. The answer meets it by
@@ -802,7 +1085,8 @@ pub struct Param {
     /// The pattern as written when the parameter destructures.
     pub pattern: Option<String>,
     /// The function changes what the parameter refers to (assigns to its
-    /// properties or calls a changing method on it).
+    /// properties or calls a changing method on it). Java: always false; see
+    /// [`JvmType::changed`].
     pub mutated: bool,
     /// The function takes the value itself, not a borrow of it. TypeScript,
     /// Python, for a function type: the function given is there after the
@@ -1096,6 +1380,42 @@ pub enum Type {
     GoPointer {
         target: Box<Type>,
     },
+    /// Java: `byte`, `short`, `int` or `long` by its width. Signed.
+    JvmInt {
+        bits: u8,
+    },
+    /// Java: `float` or `double`.
+    JvmFloat {
+        bits: u8,
+    },
+    /// Java: `char`, a UTF-16 unit.
+    JvmChar,
+    /// Java: the object around a primitive value (`Integer`, `Character`).
+    JvmBoxed {
+        of: Box<Type>,
+    },
+    /// Java: an array `T[]`, an object of its own with a fixed length.
+    JvmArray {
+        element: Box<Type>,
+    },
+    /// Java: null may be there. A reference type without it never holds
+    /// null, as far as the frontend proved.
+    JvmNullable {
+        target: Box<Type>,
+    },
+    /// Java: `?`, `? extends T` or `? super T`; `target` is `None` for `?`.
+    JvmWildcard {
+        bound: WildcardBound,
+        target: Option<Box<Type>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WildcardBound {
+    None,
+    Extends,
+    Super,
 }
 
 /// The `construct` of an [`Unsupported`] entry for a call that changes
@@ -1183,6 +1503,13 @@ pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set insi
 /// another module uses (issue #315).
 pub const NAME_INSIDE_STATEMENT: &str = "module name set inside a statement";
 
+/// The start of the `construct` of an [`Unsupported`] entry for the second
+/// of two functions, classes, types or values of one name in a Python module
+/// (`module name defined twice (size)`, issue #315): which one a use reads
+/// depends on when it runs, and a Rust module has one. The frontend keeps
+/// the last, and `convert` stops before any model call.
+pub const NAME_DEFINED_TWICE: &str = "module name defined twice";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
@@ -1231,6 +1558,13 @@ pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
 /// the model to invent it. A function the project defines under the same
 /// name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
+
+/// The start of the `construct` of an [`Unsupported`] entry for a C function
+/// that runs before `main` or when the program ends without a call, where
+/// `src/main.rs` cannot call it as C does (`function outside the v1 range
+/// that C runs by itself (constructor init: ..)`, issue #316): C leaves its
+/// order open, or gives it arguments. `convert` stops before any model call.
+pub const RUN_BY_ITSELF_OUTSIDE_V1: &str = "function outside the v1 range that C runs by itself";
 
 /// The `construct` of an [`Unsupported`] entry for the first declaration of
 /// a file a C program includes and the frontend does not read (`edit.inc`,
@@ -1390,7 +1724,21 @@ impl Program {
                         }
                     }
                 }
+                if let Some(jvm) = item.jvm() {
+                    let outer = jvm.outer.iter().map(|o| (o.file.as_str(), &o.name));
+                    let bodies = jvm.constants.iter().filter_map(|c| c.body.as_ref());
+                    for (file, name) in outer.chain(bodies.map(|b| (module.file.as_str(), b))) {
+                        if !declared.contains_key(&(file, name.as_str())) {
+                            missing.push(format!("{file}의 {name}"));
+                        }
+                    }
+                }
             }
+        }
+        if let Some(main) = &self.main_class
+            && !declared.contains_key(&(main.file.as_str(), main.name.as_str()))
+        {
+            missing.push(format!("{}의 {}", main.file, main.name));
         }
         if let Some(first) = missing.first() {
             return Err(IrError::Invalid(format!(
@@ -1432,11 +1780,32 @@ pub fn each_type(item: &Item, f: &mut dyn FnMut(&Type)) {
         Item::Const(c) => walk_type(&c.ty, f),
         Item::Enum(_) => {}
     }
+    if let Some(jvm) = item.jvm() {
+        jvm_types(jvm, f);
+    }
 }
 
 fn function_types(func: &Function, f: &mut dyn FnMut(&Type)) {
     func.params.iter().for_each(|p| walk_type(&p.ty, f));
     walk_type(&func.returns, f);
+    if let Some(jvm) = &func.jvm {
+        bound_types(&jvm.type_bounds, f);
+    }
+}
+
+fn jvm_types(jvm: &JvmType, f: &mut dyn FnMut(&Type)) {
+    bound_types(&jvm.type_bounds, f);
+    let named = jvm.implements.iter().chain(&jvm.permits);
+    named
+        .chain(jvm.captures.iter().map(|c| &c.ty))
+        .chain(jvm.fields.iter().map(|x| &x.ty))
+        .for_each(|t| walk_type(t, f));
+    jvm.constructors.iter().for_each(|c| function_types(c, f));
+}
+
+fn bound_types(bounds: &[TypeBound], f: &mut dyn FnMut(&Type)) {
+    let types = bounds.iter().flat_map(|b| &b.bounds);
+    types.for_each(|t| walk_type(t, f));
 }
 
 /// Calls `f` on `ty` and every type inside it.
@@ -1448,7 +1817,11 @@ pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
         | Type::Generator { element }
         | Type::GoSlice { element }
         | Type::GoArray { element, .. }
-        | Type::GoPointer { target: element } => walk_type(element, f),
+        | Type::GoPointer { target: element }
+        | Type::JvmBoxed { of: element }
+        | Type::JvmArray { element }
+        | Type::JvmNullable { target: element } => walk_type(element, f),
+        Type::JvmWildcard { target, .. } => target.iter().for_each(|t| walk_type(t, f)),
         Type::Map { key, value }
         | Type::Record { key, value }
         | Type::Counter { key, value }
@@ -1535,6 +1908,77 @@ mod tests {
             let one_space = twice.replace("\"typescript\"", &format!("\"{lang}\""));
             let err = Program::from_json(&one_space).unwrap_err().to_string();
             assert!(err.contains("a.ts: 이름이 두 번 나옵니다: Kind"), "{err}");
+        }
+    }
+
+    const JAVA: &str = r#"{
+      "schema_version": 2, "lang": "java", "frontend": "javac 25.0.5.1",
+      "modules": [{
+        "file": "Main.java", "imports": [], "statements": [],
+        "items": [
+          {"item": "class", "name": "Main", "exported": false, "type_params": [], "extends": null,
+           "error_chain": [], "fields": [], "constructor": null, "methods": [],
+           "jvm": {"kind": "class", "binary_name": "Main", "modifiers": []},
+           "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": "class Main { }"}},
+          {"item": "class", "name": "Main.Op", "exported": false, "type_params": [], "extends": null,
+           "error_chain": [], "fields": [], "constructor": null, "methods": [],
+           "jvm": {"kind": "enum", "binary_name": "Main$Op", "modifiers": ["static"],
+                   "outer": {"name": "Main", "file": "Main.java"},
+                   "captures": [{"name": "n", "ty": {"kind": "jvm_int", "bits": 32}}],
+                   "constants": [{"name": "PLUS", "source": "PLUS { }", "line": 3, "body": "Main.Op.1"}]},
+           "snippet": {"span": {"line": 2, "column": 1, "end_line": 4}, "source": "enum Op { PLUS { } }"}},
+          {"item": "class", "name": "Main.Op.1", "exported": false, "type_params": [],
+           "extends": {"kind": "named", "name": "Main.Op", "file": "Main.java", "args": []},
+           "error_chain": [], "fields": [], "constructor": null, "methods": [],
+           "jvm": {"kind": "class", "binary_name": "Main$Op$1", "modifiers": ["final"]},
+           "snippet": {"span": {"line": 3, "column": 1, "end_line": 3}, "source": "{ }"}}
+        ]
+      }],
+      "unsupported": [],
+      "main_class": {"name": "Main", "file": "Main.java"}
+    }"#;
+
+    #[test]
+    fn a_java_program_names_only_declared_classes() {
+        let program = Program::from_json(JAVA).unwrap();
+        let op = program.item("Main.java", "Main.Op").unwrap();
+        assert_eq!(op.jvm().unwrap().kind, JvmKind::Enum);
+        let mut types = Vec::new();
+        each_type(op, &mut |t| types.push(t.clone()));
+        assert_eq!(types, [Type::JvmInt { bits: 32 }]);
+        let again = serde_json::to_string(&program).unwrap();
+        assert_eq!(Program::from_json(&again).unwrap(), program);
+
+        let main = r#"{"name": "Main", "file": "Main.java"}"#;
+        let start = format!("\"main_class\": {main}");
+        let outer = format!("\"outer\": {main}");
+        let gone = r#"{"name": "Gone", "file": "Main.java"}"#;
+        for (from, to) in [
+            (start.as_str(), format!("\"main_class\": {gone}")),
+            (&outer, format!("\"outer\": {gone}")),
+            (r#""body": "Main.Op.1""#, r#""body": "Gone""#.to_string()),
+            (
+                r#"{"kind": "jvm_int", "bits": 32}"#,
+                r#"{"kind": "jvm_nullable", "target": {"kind": "jvm_array", "element":
+                   {"kind": "named", "name": "Gone", "file": "Main.java", "args": []}}}"#
+                    .to_string(),
+            ),
+        ] {
+            assert!(JAVA.contains(from), "{from}");
+            let error = Program::from_json(&JAVA.replace(from, &to)).unwrap_err();
+            assert!(
+                error.to_string().contains("Main.java의 Gone"),
+                "{to}: {error}"
+            );
+        }
+    }
+
+    /// The additions for Java are left out where they are empty (issue #344).
+    #[test]
+    fn the_java_fields_are_not_in_another_languages_document() {
+        let text = serde_json::to_string(&Program::from_json(SMALL).unwrap()).unwrap();
+        for name in ["jvm", "main_class", "literal\":", "target"] {
+            assert!(!text.contains(name), "{name}: {text}");
         }
     }
 

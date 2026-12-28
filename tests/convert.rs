@@ -1086,6 +1086,32 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // Issue #315: names that a package hands on are used from the files that
+    // define them, each once, with what their definitions say.
+    let out = dir.path().join("reexported-names/src");
+    for (file, expected) in [
+        (
+            "main_py.rs",
+            &[
+                "use crate::zoo_animal::{Herd, oldest};\nuse crate::zoo_errors::{MissingError, ZooError};\nuse crate::zoo_animal::{Animal};\n",
+                "pub fn feed_all(herd: &mut crate::zoo_animal::Herd, names: &[String]) -> i64 {",
+                "pub fn birthday(animal: &mut crate::zoo_animal::Animal) {",
+                "pub fn checked(herd: &crate::zoo_animal::Herd, name: &str) -> Result<String, Exception> {",
+            ][..],
+        ),
+        (
+            "zoo_animal.rs",
+            &[
+                "pub fn feed(&mut self, name: &str) -> Result<(), Exception> {",
+                "pub fn show(&self, name: &str) -> Result<String, Exception> {",
+            ],
+        ),
+    ] {
+        let code = fs::read_to_string(out.join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // Issue #256: a program that looks for its file and waits. Only the
     // functions that may raise give a `Result`: `getsize`, and `sleep` with
     // a number that may be negative.
@@ -3376,6 +3402,77 @@ fn what_only_computes_goes_on_and_a_star_import_has_its_own_reason() {
     }
 }
 
+/// Issues #229 and #315: a name of a standard module that the program gives
+/// another value, two functions of one name in a file, and an alias with the
+/// name of the class in it, stop before any model call, each with its place.
+/// The skeleton is made before the stop, so an alias left with only itself
+/// inside has to end there too. A package that hands on the names of
+/// its files goes on: it stopped as an answer of the frontend that the
+/// reader does not take.
+#[test]
+fn a_replaced_standard_name_and_a_name_defined_twice_stop() {
+    let _serial = serial();
+    let replaced = "import json\n\n\ndef own(x: object) -> str:\n    return \"\"\n\n\njson.dumps = own\nprint(json.dumps(1))\n";
+    let twice = "def size(x: int) -> int:\n    return x\n\n\ndef size(x: int) -> int:\n    return x + 1\n\n\nprint(size(1))\n";
+    let alias = "from dataclasses import dataclass, field\nfrom typing import Optional\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\nA = Optional[A]\n\n\ndef first(rows: list[A], a: A) -> A:\n    return rows[0] if rows else a\n\n\nprint(first([], None))\n";
+    let main = "from zoo import Dog\n\n\nclass Pup(Dog):\n    pass\n\n\ndef name(d: Dog) -> str:\n    return d.name\n\n\nprint(name(Pup(\"a\")))\n";
+    let dog = "class Dog:\n    def __init__(self, name: str) -> None:\n        self.name = name\n";
+    let uses = serde_json::json!([{
+        "kind": "construct", "name": "json.dumps = ..", "places": ["main.py:8"],
+    }]);
+    let names = serde_json::json!([
+        "main.py:5: module name defined twice (size): def size(x: int) -> int:"
+    ]);
+    let aliases = serde_json::json!(["main.py:10: module name defined twice (A): A = Optional[A]"]);
+    for (files, why, key, listed) in [
+        (
+            vec![("main.py", replaced)],
+            "표준 모듈의 이름을 바꾸는 대입",
+            "outside_uses",
+            Some(uses),
+        ),
+        (
+            vec![("main.py", twice)],
+            "같은 이름의 함수, 클래스, 값을 두 번 정해",
+            "names_defined_twice",
+            Some(names),
+        ),
+        (
+            vec![("main.py", alias)],
+            "같은 이름의 함수, 클래스, 값을 두 번 정해",
+            "names_defined_twice",
+            Some(aliases),
+        ),
+        (
+            vec![
+                ("main.py", main),
+                ("zoo/__init__.py", "from .dog import Dog\n"),
+                ("zoo/dog.py", dog),
+            ],
+            "녹화된 응답이 없습니다",
+            "names_defined_twice",
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &files,
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains(why), "{why}: {stdout}");
+        assert_eq!(
+            stdout.contains("녹화된 응답이 없습니다"),
+            listed.is_none(),
+            "{stdout}"
+        );
+        assert_eq!(report.get(key), listed.as_ref(), "{report}");
+    }
+}
+
 /// Issue #271: a TypeScript member name with half a character is another
 /// name in the skeleton, and compiles; it stops before any model call. The
 /// prompt of code shows its own file, so what the members of an enum of
@@ -4124,6 +4221,203 @@ fn a_c_program_that_scans_its_input_converts_and_passes_its_cases() {
     assert!(!prompts[0].contains("pub fn fscanf("), "{}", prompts[0]);
     assert_eq!(report["compare"]["passed"], 2, "{report:#}");
     assert!(complete, "{report:#}");
+}
+
+/// Issue #316: a program with functions C runs by itself, around `main` and
+/// around an `exit` in it, prints what the C program prints. The cases hold
+/// what this machine's `cc` builds. Needs clang.
+#[test]
+fn a_c_program_with_constructors_converts_and_passes_its_cases() {
+    const SOURCE: &str = "#include <stdio.h>
+#include <stdlib.h>
+static int step;
+static void closing(void) __attribute__((destructor));
+static void closing(void) { printf(\"closing %d\\n\", ++step); }
+static void __attribute__((destructor(200))) closed(void) { printf(\"closed %d\\n\", ++step); }
+static void later(void) { printf(\"later %d\\n\", ++step); }
+static void bye(void) { atexit(later); printf(\"bye %d\\n\", ++step); }
+__attribute__((constructor)) static void opened(void) { printf(\"opened %d\\n\", ++step); }
+__attribute__((constructor(200))) static void opening(void)
+{
+    atexit(bye);
+    printf(\"opening %d\\n\", ++step);
+}
+int main(int argc, char **argv)
+{
+    (void)argv;
+    printf(\"main %d\\n\", ++step);
+    if (argc > 1)
+        exit(3);
+    return 0;
+}
+";
+    let step = |what: &str| {
+        format!(
+            "    let n = STEP_STATE.with_borrow_mut(|n| {{ *n += 1; *n }});\n    c::printf(b\"{what} %d\\n\", &[Arg::Int(i64::from(n))]);\n"
+        )
+    };
+    let answer = format!(
+        "```rust
+pub(crate) fn closing() {{
+{}}}
+
+pub(crate) fn closed() {{
+{}}}
+
+fn later() {{
+{}}}
+
+fn bye() {{
+    c::atexit(later);
+{}}}
+
+pub(crate) fn opened() {{
+{}}}
+
+pub(crate) fn opening() {{
+    c::atexit(bye);
+{}}}
+
+pub fn main(argc: i32, argv: &[Vec<u8>]) -> i32 {{
+{}    if argc > 1 {{
+        c::exit(3);
+    }}
+    0
+}}
+```",
+        step("closing"),
+        step("closed"),
+        step("later"),
+        step("bye"),
+        step("opened"),
+        step("opening"),
+        step("main"),
+    );
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("startup");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("src/main.c"), SOURCE).unwrap();
+    fs::write(
+        project.join("sample.toml"),
+        "name = \"startup\"\nlang = \"c\"\ndescription = \"startup\"\n\n[original]\nbuild = [\"cc\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"startup\"\n",
+    )
+    .unwrap();
+    let program = dir.path().join("program");
+    let built = common::Run::new("cc")
+        .args(["-O2", "-o"])
+        .arg(&program)
+        .arg(project.join("src/main.c"))
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", stderr_text(&built));
+    for (case, args, code) in [("returns", &[][..], 0), ("exits", &["now"][..], 3)] {
+        let run = common::Run::new(&program).args(args).output().unwrap();
+        assert_eq!(run.status.code(), Some(code), "{case}");
+        assert_eq!(
+            stdout_text(&run),
+            "opening 1\nopened 2\nmain 3\nbye 4\nlater 5\nclosing 6\nclosed 7\n"
+        );
+        let expected = project.join("cases").join(case).join("expected");
+        fs::create_dir_all(&expected).unwrap();
+        fs::write(expected.join("stdout"), &run.stdout).unwrap();
+        fs::write(expected.join("stderr"), &run.stderr).unwrap();
+        fs::write(expected.join("exit_code"), format!("{code}\n")).unwrap();
+        fs::write(
+            project.join("cases").join(case).join("case.toml"),
+            format!("args = {args:?}\n"),
+        )
+        .unwrap();
+    }
+    let options = ConvertOptions {
+        project,
+        out: dir.path().join("startup-rs"),
+        lang: None,
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(shared_target("convert-headers")),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let backend = Scripted::new(&[&answer]);
+    let complete = rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(options.out.join("rustport-report.json")).unwrap(),
+    )
+    .unwrap();
+    let prompts = backend.prompts.borrow();
+    assert_eq!(prompts.len(), 1, "{report:#}");
+    assert!(
+        prompts[0].contains("pub fn atexit(f: fn()) -> i32;"),
+        "{}",
+        prompts[0]
+    );
+    assert_eq!(report["compare"]["passed"], 2, "{report:#}");
+    assert!(complete, "{report:#}");
+}
+
+/// Issue #316: two constructors without a priority have no order in C: the
+/// conversion stops before any model call and says what to do.
+#[test]
+fn c_constructors_without_an_order_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("startup");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/main.c"),
+        "__attribute__((constructor)) static void a(void) { }\n__attribute__((constructor)) static void b(void) { }\nint main(void) { return 0; }\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&project)
+        .args(["--out"])
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains("원본과 같은 순서나 인자로 부를 수 없어 모델을 부르지 않고 멈췄습니다"),
+        "{stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let listed = report["run_by_itself_outside_v1"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let first = listed[0].as_str().unwrap();
+    assert!(
+        first.starts_with("main.c:1:")
+            && first.contains("(constructor a: C leaves the order of a, b open)"),
+        "{first}"
+    );
 }
 
 const SCAN_ANSWER: &str = r#"```rust
