@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::text::escape_controls;
+
 /// Version of the JSON form. A frontend that writes another version is
 /// refused. 2 added the Python fields (`main_guard`, `enum` items,
 /// decorators, `raises`, observed types and the `int`, `float`, `num`,
@@ -68,7 +70,8 @@ pub struct Program {
     /// C: the standard functions the program calls whose runtime functions
     /// the prompts describe only to programs that call them (`sscanf`,
     /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
-    /// #184).
+    /// #184). Go: the same for `fmt.Scan` and its forms
+    /// (`skeleton::RUNTIME_GO_SCAN`, issue #312).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
@@ -76,11 +79,31 @@ pub struct Program {
     /// file and place. Their calls are in no `regex_helper_calls`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_patterns: Vec<RegexPattern>,
+    /// Python: the uses of `os.path`, `os.getcwd` and `time.sleep` that
+    /// `py::ospath` and `py::time` serve (issue #256), sorted by file and
+    /// line. The prompt of the code that holds such a line names the
+    /// function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_calls: Vec<SystemCall>,
+    /// Python: what the code that the entry point reaches uses and the
+    /// converted program would not have (issue #271), sorted by file and
+    /// line. `convert` stops for it before any model call. What only code
+    /// that nothing reaches uses is not here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside_uses: Vec<OutsideUse>,
+    /// TypeScript: the members of enums of another file that the code names
+    /// (all of them where it takes the enum itself), sorted by file and
+    /// place (issue #271). The prompt of code shows its own file only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<EnumValue>,
     /// Python: the calls of the built-in `sum` whose items are not known
     /// to be all ints. CPython adds floats there with a correction, which
     /// only `py::sum` does (issue #188).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float_sums: Vec<SourceLine>,
+    /// Python: the lines that name the built-in `input` (issue #250).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<SourceLine>,
     /// TypeScript: where the program changes what a function gave it, which
     /// Rust gives as a copy (issue #156), sorted by file and line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -89,6 +112,91 @@ pub struct Program {
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+}
+
+/// Python: one use of a standard function the runtime has in a module of
+/// its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemCall {
+    pub file: String,
+    pub line: u32,
+    /// Its name with the module, `os.path.join`, by whatever name the
+    /// program imports it.
+    pub call: String,
+}
+
+/// TypeScript: what one member of an enum of another file is, where the
+/// code names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumValue {
+    pub file: String,
+    pub line: u32,
+    /// The file that declares the enum, and its name there.
+    pub declared: String,
+    #[serde(rename = "enum")]
+    pub enum_name: String,
+    /// As the code names it: `MatchResult.HomeWin`, `Level["odd one"]`.
+    pub member: String,
+    /// `"H"` (with the quotes) or `5`.
+    pub value: String,
+}
+
+/// Python: one place that uses something the converted program would not
+/// have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutsideUse {
+    pub file: String,
+    pub line: u32,
+    pub kind: OutsideKind,
+    /// What it is, by its own name whatever the program calls it:
+    /// `datetime.datetime.now`, `click.command`, `tkinter.*` (a star
+    /// import), `.store` (an import), `eval`, `@timed`, `class A(B, C)`.
+    pub name: String,
+}
+
+/// The kind of an [`OutsideUse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideKind {
+    /// A name of a standard module the runtime does not have.
+    Standard,
+    /// A name of a package.
+    Package,
+    /// An import of the project's own that no source file answers.
+    ProjectModule,
+    /// `eval`, `exec`, `compile`, `__import__`.
+    RunTimeCode,
+    /// A construct the rules leave out where no compile error shows it: a
+    /// decorator of the project, a second base class, a metaclass, a
+    /// method that answers for names the class does not define.
+    Construct,
+}
+
+/// One thing of [`Program::outside_uses`] and every place that uses it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct OutsideName<'a> {
+    pub kind: OutsideKind,
+    pub name: &'a str,
+    /// `main.py:12`, each line once.
+    pub places: Vec<String>,
+}
+
+/// Places [`OutsideName`] shows on one line.
+const SHOWN_PLACES: usize = 3;
+
+impl std::fmt::Display for OutsideName<'_> {
+    /// `datetime.datetime.now: main.py:12, store.py:3, store.py:9 외 2곳`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = &self.places[..self.places.len().min(SHOWN_PLACES)];
+        write!(f, "{}: {}", escape_controls(self.name), shown.join(", "))?;
+        match self.places.len() - shown.len() {
+            0 => Ok(()),
+            rest => write!(f, " 외 {rest}곳"),
+        }
+    }
 }
 
 /// A value of unknown type that gets a declared type ([`Program::json_reads`]).
@@ -149,6 +257,10 @@ pub struct CopyChange {
     pub values: Vec<ConstRef>,
     /// It is a part of the object that `from` was called on.
     pub of_object: bool,
+    /// `from` was called through an interface that is a trait in Rust
+    /// ([`Interface::objects`]), which shows no field of the object.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_interface: bool,
 }
 
 /// A constant of a module, by the name of its item (`Config.instance`).
@@ -353,8 +465,9 @@ pub struct Interface {
     /// Every property, inherited ones included, in declaration order.
     pub fields: Vec<Field>,
     pub snippet: Snippet,
-    /// Go: the methods an interface asks for (a Go interface has no
-    /// fields).
+    /// The methods an interface asks for. Go: all it has. TypeScript: those
+    /// of an interface with `objects`; in any other one a method is a field
+    /// that holds a function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
     /// Go: a package variable may hold values of the interface (`var
@@ -362,6 +475,38 @@ pub struct Interface {
     /// Rust (issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    /// TypeScript: the program uses objects of its classes as this
+    /// interface (issue #157).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<ClassObjects>,
+}
+
+/// The objects behind an [`Interface`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassObjects {
+    /// The classes, `implements` or not: an object of each goes where the
+    /// interface is expected.
+    pub classes: Vec<ClassRef>,
+    /// The properties the program may change through the interface.
+    pub changed: Vec<String>,
+    /// Where an object that may have other names goes to a function that
+    /// runs other code of the program and only borrows it, since another
+    /// call has no more than a borrow to give (`main.ts:12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lent: Option<String>,
+    /// Why no trait can stand for the interface, and where (`an object used
+    /// again after it is handed over, main.ts:12`). `methods` is empty then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// A class of the program.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassRef {
+    pub name: String,
+    pub file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -480,8 +625,7 @@ pub struct Function {
     pub returns: Type,
     /// `function*`.
     pub generator: bool,
-    /// `async` functions are not supported in v1; they are listed in
-    /// `unsupported` as well.
+    /// TypeScript: such a function is outside v1 ([`ASYNC_OUTSIDE_V1`]).
     pub is_async: bool,
     /// Defined as `const name = (...) => ...` or `const name = function`.
     pub arrow: bool,
@@ -615,6 +759,12 @@ pub struct Param {
     /// The function changes what the parameter refers to (assigns to its
     /// properties or calls a changing method on it).
     pub mutated: bool,
+    /// TypeScript, for the type of an interface with `objects`: the function
+    /// takes an `Rc` of the object and does not borrow it, because it keeps
+    /// the object (in a field or a container, as its result, in a closure)
+    /// or runs other code of the program, which may use the same one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// Python: the types seen for this parameter while running the cases
     /// (type names only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -915,6 +1065,15 @@ pub const FILE_MODE_UNKNOWN: &str = "file mode source unknown";
 /// nothing reaches, the frontend writes a note instead.
 pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
 
+/// The start of the `construct` of an [`Unsupported`] entry for asynchronous
+/// TypeScript that the entry point reaches (`asynchronous code outside the
+/// v1 range (async function)`, issue #269): `async`, `await` at the top
+/// level, `for await`, `Promise` and its methods, and a promise that nothing
+/// waits for where it is made. The program may do things in another order
+/// than its text, so `convert` stops before any model call. In code nothing
+/// reaches, the frontend writes a note instead.
+pub const ASYNC_OUTSIDE_V1: &str = "asynchronous code outside the v1 range";
+
 /// The `construct` of an [`Unsupported`] entry for a Python `re` call the
 /// regex crate cannot match like Python (`regular expression outside the
 /// v1 range: $ without MULTILINE (re.search)`, issue #50): a pattern or
@@ -922,6 +1081,11 @@ pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
 /// MULTILINE, a pattern Python refuses. `convert` stops before any model
 /// call.
 pub const REGEX_OUTSIDE_V1: &str = "regular expression outside the v1 range";
+
+/// The `construct` of an [`Unsupported`] entry for a TypeScript member name
+/// with an unpaired surrogate (`"\uD800"`): the frontend gives the name as
+/// the source writes it, which is another name.
+pub const HALF_A_CHARACTER_NAME: &str = "member name with half a character";
 
 /// The start of the `construct` of an [`Unsupported`] entry for a Python
 /// string constant that holds a surrogate code point (`unpaired surrogate
@@ -965,18 +1129,36 @@ pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
 /// use of a class that would go another way in Rust (issue #156): `class use
 /// outside the v1 range (a static field assigned through a subclass)`, which
-/// gives the subclass a field of its own there, and `(a getter for the name
+/// gives the subclass a field of its own there, `(a getter for the name
 /// or message of an error)`, which the code that reports errors does not
-/// call. `convert` stops before any model call where the entry point reaches
-/// it; elsewhere it is a note.
+/// call, and `(this in a function that is no class member)`, which cannot
+/// reach the fields of the object it is called on (issue #297). `convert`
+/// stops before any model call where the entry point reaches it; elsewhere
+/// it is a note.
 pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
+
+/// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
+/// name that the program only declares and the entry point reads (`name
+/// declared without a value (VERSION)`, issue #265): `declare const`, `let`,
+/// `function` or `class`, or a global of a `.d.ts` file. What runs the
+/// program gives its value, so `convert` stops before any model call. In
+/// code nothing reaches, the frontend writes a note instead.
+pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
-/// outside the v1 runtime (time)`, issue #28): `convert` stops before any
-/// model call, as for files, instead of leaving the model to invent it. A
-/// project function of the same name is not marked.
+/// outside the v1 runtime (time)`, issue #28), or where `main` reaches it of
+/// a POSIX one it cannot imitate (`fork`, `sigaction`, issue #317):
+/// `convert` stops before any model call, as for files, instead of leaving
+/// the model to invent it. A function the project defines under the same
+/// name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
+
+/// The `construct` of an [`Unsupported`] entry for the first declaration of
+/// a file a C program includes and the frontend does not read (`edit.inc`,
+/// issue #195): the program would lose it without a word, so `convert`
+/// stops before anything is written.
+pub const DECLARATION_NOT_READ: &str = "declaration in an included file that is not read";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1024,6 +1206,29 @@ impl Program {
         }
         program.validate()?;
         Ok(program)
+    }
+
+    /// [`Program::outside_uses`] by name: kind after kind, and within one
+    /// the names in the order the program first uses them.
+    pub fn outside_names(&self) -> Vec<OutsideName<'_>> {
+        let mut at: BTreeMap<(OutsideKind, &str), usize> = BTreeMap::new();
+        let mut names: Vec<OutsideName<'_>> = Vec::new();
+        for u in &self.outside_uses {
+            let i = *at.entry((u.kind, u.name.as_str())).or_insert_with(|| {
+                names.push(OutsideName {
+                    kind: u.kind,
+                    name: &u.name,
+                    places: Vec::new(),
+                });
+                names.len() - 1
+            });
+            let place = escape_controls(&format!("{}:{}", u.file, u.line));
+            if names[i].places.last() != Some(&place) {
+                names[i].places.push(place);
+            }
+        }
+        names.sort_by_key(|n| n.kind);
+        names
     }
 
     pub fn module(&self, file: &str) -> Option<&Module> {
@@ -1097,6 +1302,16 @@ impl Program {
                         missing.push(format!("{file}의 {name}"));
                     }
                 });
+                if let Item::Interface(i) = item {
+                    for class in i.objects.iter().flat_map(|o| &o.classes) {
+                        if !matches!(
+                            declared.get(&(class.file.as_str(), class.name.as_str())),
+                            Some((_, Item::Class(_)))
+                        ) {
+                            missing.push(format!("{}의 클래스 {}", class.file, class.name));
+                        }
+                    }
+                }
             }
         }
         if let Some(first) = missing.first() {

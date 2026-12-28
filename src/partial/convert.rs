@@ -28,6 +28,11 @@ pub const PLAN_SCHEMA_VERSION: u32 = 3;
 /// Makes `out` ready: a new or empty folder, or an earlier partial output
 /// (it has [`PLAN_FILE`]), whose parts are removed. Any other folder is
 /// refused.
+///
+/// The parts are every file and folder a partial conversion writes there,
+/// of all three languages: what is written afterwards is written as new,
+/// and a link left under one of those names is removed with it instead of
+/// being written through. An earlier C output kept its `c/` (issue #191).
 pub(crate) fn prepare_out(out: &Path) -> Result<(), Error> {
     let fail = |e: std::io::Error| {
         Error::failed(format!(
@@ -64,7 +69,8 @@ pub(crate) fn prepare_out(out: &Path) -> Result<(), Error> {
             Err(e) => return Err(fail(e)),
         }
     }
-    for dir in ["core", "bind", "python", "ts"] {
+    // `python`, `ts` and `c` are the linked copies of the three languages.
+    for dir in ["core", "bind", "python", "ts", "c"] {
         match fs::remove_dir_all(out.join(dir)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

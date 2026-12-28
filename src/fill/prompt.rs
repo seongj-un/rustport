@@ -12,8 +12,8 @@ use quote::ToTokens;
 
 use crate::skeleton::names;
 use crate::skeleton::{
-    Filled, JsonReads, RUNTIME_C, RUNTIME_GO, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind,
-    squash,
+    Filled, JsonReads, RUNTIME_C, RUNTIME_GO, RUNTIME_GO_SCAN, RUNTIME_JS, RUNTIME_PY, Skeleton,
+    Slot, SlotKind, squash,
 };
 
 use super::accept::Problem;
@@ -363,11 +363,14 @@ fn words(skeleton: &Skeleton) -> &'static Words {
 /// Signatures (with their documentation) of the public items of the Go
 /// runtime `crate::go` and its submodules, module by module, as for
 /// Python. The Unicode tables (`go::tables`) are data the other modules
-/// read, left out.
-pub fn runtime_outline_go() -> String {
+/// read, left out; `go::scan` is shown only to a program that scans
+/// ([`Skeleton::shows_runtime_go_scan`]).
+pub fn runtime_outline_go(skeleton: &Skeleton) -> String {
     let mut out = String::new();
     for (path, text) in RUNTIME_GO {
-        if *path == "src/go/tables.rs" {
+        if *path == "src/go/tables.rs"
+            || *path == RUNTIME_GO_SCAN && !skeleton.shows_runtime_go_scan()
+        {
             continue;
         }
         let Ok(file) = syn::parse_file(text) else {
@@ -383,6 +386,23 @@ pub fn runtime_outline_go() -> String {
     }
     out
 }
+
+/// The rules for a program that calls `fmt.Scan` or one of its forms (issue
+/// #312): what its prompts have more than others, with `go::scan`.
+pub const GO_SCAN: &str = "This program reads with fmt.Scan or one of its forms. Read exactly as it does, \
+never with a bufio::Scanner, read_line or parsing of your own in its place:
+- fmt.Scan(&a, &b), fmt.Scanln(&a) and fmt.Scanf(\"%d\", &a) read os.Stdin: \
+go::fmt::fscan(&mut go::os::stdin(), &mut [&mut a, &mut b]), \
+go::fmt::fscanln(&mut go::os::stdin(), &mut [&mut a]) and \
+go::fmt::fscanf(&mut go::os::stdin(), \"%d\", &mut [&mut a]). fmt.Fscan(r, &a) takes the bufio::Reader \
+instead, fmt.Sscan(s, &a) is go::fmt::sscan(&s, &mut [&mut a]).
+- One Go call is one call here with all its targets, in Go's order. Targets that Rust cannot borrow \
+together (two elements of one slice, a target whose index is another target, a value in a cell) are \
+read into locals that start with the old values, and assigned after the call.
+- A target has the type of the Go variable (int is i64, rune i32, byte u8); a project type over one is \
+given as its field: &mut level.0.
+- The result is (usize, Option<go::Error>), Go's (n, err): `_, err := fmt.Scan(&n)` is \
+`let (_, err) = ...`, `err != nil` is err.is_some(), `err == io.EOF` is err == Some(go::io::eof()).\n\n";
 
 /// Signatures (with their documentation) of the public items of the C
 /// runtime `crate::c` this crate's prompts describe
@@ -411,10 +431,10 @@ pub fn runtime_outline_c(skeleton: &Skeleton) -> String {
 }
 
 /// Public functions of the Python runtime its outline leaves out: `main`
-/// calls `set_python_minor`, and [`PY_FLOAT_SUM`] names `sum` where a
-/// program needs it. Every other program's prompt stays as it was
+/// calls `set_python_minor`, and [`PY_FLOAT_SUM`] and [`PY_INPUT`] name
+/// `sum` and `input` where a program needs them. Every other program's prompt stays as it was
 /// (recordings are keyed by the prompt).
-const RUNTIME_PY_UNLISTED: &[&str] = &["set_python_minor", "sum"];
+const RUNTIME_PY_UNLISTED: &[&str] = &["set_python_minor", "sum", "input"];
 
 /// The rule for a program that may add floats with the built-in `sum`
 /// (issue #188): the one line its prompts have more than others.
@@ -424,19 +444,29 @@ py::sum(items, 0) and sum(items, start) as py::sum(items, start): `pub fn sum<T:
 IntoIterator<Item = T>, start: impl Into<Num>) -> Num` (.as_f64() gives an f64; the sum of no items is the \
 int 0). Where the original itself adds in a loop (`total += x`), keep the loop.\n\n";
 
+/// The rule for a program that calls the built-in `input` (issue #250).
+pub const PY_INPUT: &str = "This program calls the built-in input(). Write input(prompt) as \
+py::input(prompt) and input() as py::input(\"\"): `pub fn input(prompt: &str) -> Result<String, PyErr>` \
+(it writes the prompt to stdout, reads one line of standard input and gives it without its newline; with \
+nothing left to read it gives EOFError). It and py::sys::stdin() read the same stream, each from where \
+the other stopped. lines() takes all that is left at once: a loop over sys.stdin that may stop before the \
+end, or that asks input() inside, is a loop over readline() (it gives \"\" at the end).\n\n";
+
 /// Signatures (with their documentation) of the public items of the
 /// Python runtime `crate::py` and its submodules, module by module.
 /// Trait impls are listed by name only, so the model knows which types
 /// `py::str`, `py::format` and the sorting functions take. `py::pattern`
-/// and `py::folders` are shown only when `hints`, what the prompt says
-/// about the crate's functions, names them (issue #182), so every other
-/// crate's prompt stays as it was.
+/// and `py::folders` (issue #182), `py::ospath` and `py::time` (issue #256)
+/// are shown only when `hints`, what the prompt says about the crate's
+/// functions, names them, so every other crate's prompt stays as it was.
 pub fn runtime_outline_py(hints: &[&str]) -> String {
     let named = |module: &str| hints.iter().any(|hint| hint.contains(module));
     let mut out = String::new();
     for (path, text) in RUNTIME_PY {
         if *path == "src/py/pattern.rs" && !named("py::pattern")
             || *path == "src/py/folders.rs" && !named("py::folders")
+            || *path == "src/py/ospath.rs" && !named("py::ospath")
+            || *path == "src/py/time.rs" && !named("py::time")
         {
             continue;
         }
@@ -932,8 +962,12 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
     if skeleton.is_go() {
         // The runtime first, as for Python.
         out.push_str("The runtime module `crate::go` (src/go.rs and src/go/), imported in every module as `go`; its fmt macros are go::printf!, go::sprintf!, go::println!, go::fprintf!, go::fprintln! and go::errorf!:\n\n```rust\n");
-        out.push_str(&runtime_outline_go());
-        out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
+        out.push_str(&runtime_outline_go(skeleton));
+        out.push_str("```\n\n");
+        if skeleton.shows_runtime_go_scan() {
+            out.push_str(GO_SCAN);
+        }
+        out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));
         out.push_str("```\n\n");
         return;
@@ -951,6 +985,9 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
         out.push_str("```\n\n");
         if skeleton.sums_floats() {
             out.push_str(PY_FLOAT_SUM);
+        }
+        if skeleton.asks_input() {
+            out.push_str(PY_INPUT);
         }
         out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));

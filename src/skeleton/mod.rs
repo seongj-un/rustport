@@ -60,8 +60,10 @@ pub const RUNTIME_PY: &[(&str, &str)] = &[
     ("src/py/csv.rs", include_str!("runtime_py/csv.rs")),
     ("src/py/folders.rs", include_str!("runtime_py/folders.rs")),
     ("src/py/json.rs", include_str!("runtime_py/json.rs")),
+    ("src/py/ospath.rs", include_str!("runtime_py/ospath.rs")),
     ("src/py/pattern.rs", include_str!("runtime_py/pattern.rs")),
     ("src/py/re.rs", include_str!("runtime_py/re.rs")),
+    ("src/py/time.rs", include_str!("runtime_py/time.rs")),
 ];
 
 /// The C runtime every converted C crate gets as `src/c.rs`. Only this
@@ -110,6 +112,7 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/maps.rs", include_str!("runtime_go/maps.rs")),
     ("src/go/math.rs", include_str!("runtime_go/math.rs")),
     ("src/go/os.rs", include_str!("runtime_go/os.rs")),
+    (RUNTIME_GO_SCAN, include_str!("runtime_go/scan.rs")),
     ("src/go/slices.rs", include_str!("runtime_go/slices.rs")),
     ("src/go/sort.rs", include_str!("runtime_go/sort.rs")),
     ("src/go/strconv.rs", include_str!("runtime_go/strconv.rs")),
@@ -118,6 +121,12 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/unicode.rs", include_str!("runtime_go/unicode.rs")),
     ("src/go/utf8.rs", include_str!("runtime_go/utf8.rs")),
 ];
+
+/// The module of [`RUNTIME_GO`] the prompts describe only when the program
+/// calls `fmt.Scan` or one of its forms ([`Program::library_calls`], issue
+/// #312): every other program's prompt stays as it was, and recordings are
+/// keyed by the prompt.
+pub const RUNTIME_GO_SCAN: &str = "src/go/scan.rs";
 
 /// The functions of [`RUNTIME_GO`] that change files (see
 /// [`RUNTIME_JS_WRITES`]).
@@ -366,6 +375,9 @@ struct GoEntry {
     /// or `module::STATE.with(|_| ())` for one the code changes), then its
     /// `init` functions (`module::init()`).
     inits: Vec<String>,
+    /// The program calls `fmt.Scan` or one of its forms
+    /// ([`Program::library_calls`]).
+    scans: bool,
 }
 
 /// How a Python crate starts (see [`Skeleton::main_rs`]).
@@ -380,6 +392,8 @@ struct PythonEntry {
     inits: Vec<String>,
     /// The program may add floats with the built-in `sum` (issue #188).
     float_sums: bool,
+    /// The program names the built-in `input` (issue #250).
+    inputs: bool,
     /// The minor version of the Python 3 the original runs with.
     minor: Option<u32>,
 }
@@ -683,6 +697,34 @@ fn ts_method_name(name: &str) -> String {
     names::value(names::snake(name))
 }
 
+fn setter_name(property: &str) -> String {
+    names::snake(&format!("set {property}"))
+}
+
+/// The Rust names of a class's methods, in the order of the source: a
+/// setter's after the others are given, which keep theirs.
+fn method_names(class: &ir::Class, python: bool) -> Vec<String> {
+    let mut taken: BTreeSet<String> = BTreeSet::from(["new".to_string()]);
+    let mut names = vec![String::new(); class.methods.len()];
+    for setters in [false, true] {
+        for (method, name) in class.methods.iter().zip(&mut names) {
+            if (method.accessor == Some(ir::Accessor::Set)) != setters {
+                continue;
+            }
+            let own = if python {
+                python_method_name(&method.function.name)
+            } else if setters {
+                setter_name(&method.function.name)
+            } else {
+                ts_method_name(&method.function.name)
+            };
+            *name = names::unique(own, |n| taken.contains(n));
+            taken.insert(name.clone());
+        }
+    }
+    names
+}
+
 fn python_method_name(name: &str) -> String {
     match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
         Some(inner) if !inner.is_empty() => {
@@ -790,6 +832,11 @@ fn module_order(program: &Program) -> Vec<String> {
     }
     done
 }
+
+/// How many values one sentence of [`Gen::copy_hints`] names, and how many
+/// sentences a slot has.
+const COPY_VALUES: usize = 5;
+const COPY_SENTENCES: usize = 8;
 
 struct Gen<'p> {
     program: &'p Program,
@@ -1099,19 +1146,24 @@ impl Gen<'_> {
         )
     }
 
-    /// What the prompt says where the code at `span` of `file` changes
-    /// what a function gave it, a copy in Rust (issue #156).
-    fn copy_hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+    /// What the prompt says where the code at the lines `here` of `file` changes
+    /// what a function gave it, a copy in Rust (issue #156). The code can
+    /// reach what it names from any module: the thread-locals and all
+    /// fields are `pub`, `#name` ones too, and the frontend counts such a
+    /// change as one of the object, so the code has it as `&mut`. A long
+    /// program may name many: past the first few only their number is told.
+    fn copy_hints(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
         // One sentence for all the changes of what one function gives.
-        let mut found: Vec<(&ir::CopyChange, Vec<String>)> = Vec::new();
+        let mut found: Vec<(&ir::CopyChange, Vec<u32>)> = Vec::new();
         for change in &self.program.copy_changes {
-            if change.file != file || !(span.line..=span.end_line).contains(&change.line) {
+            if change.file != file || !here(&change.line) {
                 continue;
             }
-            let line = change.line.to_string();
+            let line = change.line;
             let same = found.iter_mut().find(|(first, _)| {
-                (&first.from, &first.values, first.of_object)
-                    == (&change.from, &change.values, change.of_object)
+                let key = |c: &ir::CopyChange| (c.of_object, c.by_interface);
+                (&first.from, &first.values, key(first))
+                    == (&change.from, &change.values, key(change))
             });
             match same {
                 Some((_, lines)) if lines.contains(&line) => {}
@@ -1119,11 +1171,16 @@ impl Gen<'_> {
                 None => found.push((change, vec![line])),
             }
         }
-        let sentence = |(change, lines): (&ir::CopyChange, Vec<String>)| {
+        let at = |lines: &[u32]| {
+            let list: Vec<String> = lines.iter().map(u32::to_string).collect();
+            let lines = if list.len() == 1 { "line" } else { "lines" };
+            format!("{lines} {}", list.join(", "))
+        };
+        let sentence = |(change, lines): (&ir::CopyChange, Vec<u32>)| {
             let from = escape_controls(&change.from);
             let mut places = Vec::new();
             let mut ways = Vec::new();
-            for value in &change.values {
+            for value in change.values.iter().take(COPY_VALUES) {
                 places.push(format!("`{}`", escape_controls(&value.name)));
                 let module = self.modules_by_file.get(&value.file);
                 ways.push(format!(
@@ -1132,25 +1189,53 @@ impl Gen<'_> {
                     shared_state_name(&value.name)
                 ));
             }
+            if let Some(more @ 1..) = change.values.len().checked_sub(COPY_VALUES) {
+                places.push(format!("{more} more"));
+                ways.push(format!("the {more} more the same way"));
+            }
             if change.of_object {
                 places.push(format!("the object `{from}` is asked of"));
-                ways.push("`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into());
+                ways.push(if change.by_interface {
+                    "a method of that object's trait that takes the changed value".into()
+                } else {
+                    "`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into()
+                });
             }
             format!(
-                "`{from}` gives a copy here ({} {}); in the original the change stays in {}. Change it in its place ({}), not in what `{from}` gives.",
-                if lines.len() == 1 { "line" } else { "lines" },
-                lines.join(", "),
+                "`{from}` gives a copy here ({}); in the original the change stays in {}, as long as the value is still in there. Change it in its place ({}), not in what `{from}` gives.",
+                at(&lines),
                 places.join(" or "),
                 ways.join("; ")
             )
         };
-        found.into_iter().map(sentence).collect()
+        let rest = found.split_off(found.len().min(COPY_SENTENCES));
+        let mut sentences: Vec<String> = found.into_iter().map(sentence).collect();
+        if !rest.is_empty() {
+            let mut lines: Vec<u32> = rest.iter().flat_map(|(_, lines)| lines).copied().collect();
+            lines.sort_unstable();
+            lines.dedup();
+            let functions = match rest.len() {
+                1 => "1 other function gives".to_string(),
+                n => format!("{n} other functions give"),
+            };
+            sentences.push(format!(
+                "The same holds here for what {functions} ({}).",
+                at(&lines)
+            ));
+        }
+        sentences
     }
 
-    /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses, and the copies it changes.
-    fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
-        let here = |line: &u32| (span.line..=span.end_line).contains(line);
+    /// What the prompt says about the patterns the code at `spans` of
+    /// `file`, one slot's, makes or uses, the copies it changes, the runtime
+    /// functions of `os`, `os.path` and `time` it calls, and the enums of
+    /// other files it names.
+    fn hints<'s>(&self, file: &str, spans: impl IntoIterator<Item = &'s ir::Span>) -> Vec<String> {
+        let spans: Vec<&ir::Span> = spans.into_iter().collect();
+        let here = |line: &u32| {
+            let mut spans = spans.iter();
+            spans.any(|s| (s.line..=s.end_line).contains(line))
+        };
         let calls: BTreeSet<&str> = self
             .program
             .modules
@@ -1178,7 +1263,78 @@ impl Gen<'_> {
                 )
             })
             .chain(folders)
-            .chain(self.copy_hints(file, span))
+            .chain(self.copy_hints(file, here))
+            .chain(self.system_calls(file, here))
+            .chain(self.enum_values(file, here))
+            .collect()
+    }
+
+    /// Issue #271: what the members of enums of other files that the code
+    /// `here` names are, one sentence for each enum.
+    fn enum_values(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
+        let mut enums: Vec<((&str, &str), Vec<String>)> = Vec::new();
+        for v in &self.program.enum_values {
+            if v.file != file || !here(&v.line) {
+                continue;
+            }
+            let key = (v.declared.as_str(), v.enum_name.as_str());
+            let shown = format!("`{}` is {}", v.member, v.value);
+            match enums.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, values)) if values.contains(&shown) => {}
+                Some((_, values)) => values.push(shown),
+                None => enums.push((key, vec![shown])),
+            }
+        }
+        enums
+            .into_iter()
+            .map(|((declared, name), values)| {
+                escape_controls(&format!(
+                    "Of the enum `{name}` of `{declared}`, {}.",
+                    values.join(", ")
+                ))
+            })
+            .collect()
+    }
+
+    /// Issue #256: the runtime function of each `os.path`, `os.getcwd` and
+    /// `time.sleep` call `here`, one line each.
+    fn system_calls(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
+        let calls: BTreeSet<&str> = self
+            .program
+            .system_calls
+            .iter()
+            .filter(|c| c.file == file && here(&c.line))
+            .map(|c| c.call.as_str())
+            .collect();
+        const PATH: &str = "It reads the path as written, `py::Path` does not; \
+             a `Path` is given as `&py::str(&p)`.";
+        const SLEEP: &str = "`time.sleep(s)` is `py::time::sleep(s)`; its error is Python's \
+             for a negative `s`, so with a number that is not negative it may use expect. \
+             It flushes nothing: `sys.stdout.flush()` and `print(.., flush=True)` are \
+             `py::time::stdout::flush()` after the text is written.";
+        calls
+            .into_iter()
+            .filter_map(|call| {
+                let (python, rust) = match call {
+                    "os.path.exists" => ("(p)", "exists(&p)"),
+                    "os.path.isfile" => ("(p)", "is_file(&p)"),
+                    "os.path.isdir" => ("(p)", "is_dir(&p)"),
+                    "os.path.join" => ("(a, b, c)", "join(&a, &[&b, &c])"),
+                    "os.path.split" => ("(p)", "split(&p)"),
+                    "os.path.dirname" => ("(p)", "dirname(&p)"),
+                    "os.path.basename" => ("(p)", "basename(&p)"),
+                    "os.path.splitext" => ("(p)", "splitext(&p)"),
+                    "os.path.normpath" => ("(p)", "normpath(&p)"),
+                    "os.path.abspath" => ("(p)", "env::abspath(&p)"),
+                    "os.path.getsize" => ("(p)", "env::getsize(&p)"),
+                    "os.getcwd" => {
+                        return Some("`os.getcwd()` is `py::ospath::env::getcwd()`.".to_string());
+                    }
+                    "time.sleep" => return Some(SLEEP.to_string()),
+                    _ => return None,
+                };
+                Some(format!("`{call}{python}` is `py::ospath::{rust}`. {PATH}"))
+            })
             .collect()
     }
 
@@ -1416,7 +1572,7 @@ impl Gen<'_> {
                 writes_files: writes_files(&guard.source),
                 file_modes: Vec::new(),
                 regex_helper: self.regex_helper(&module.file, &guard.span),
-                hints: self.hints(&module.file, &guard.span),
+                hints: self.hints(&module.file, [&guard.span]),
                 ts_source: guard.source.clone(),
                 rule_body: None,
             });
@@ -1497,10 +1653,7 @@ impl Gen<'_> {
                 writes_files: self.writes_files(&source, &file_modes),
                 file_modes,
                 regex_helper: run.iter().any(|s| self.regex_helper(&module.file, &s.span)),
-                hints: run
-                    .iter()
-                    .flat_map(|s| self.hints(&module.file, &s.span))
-                    .collect(),
+                hints: self.hints(&module.file, run.iter().map(|s| &s.span)),
                 ts_source: source,
                 rule_body: None,
             });
@@ -1716,7 +1869,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
-            hints: self.hints(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, [&c.snippet.span]),
         });
     }
 
@@ -1746,7 +1899,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
-            hints: self.hints(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, [&c.snippet.span]),
         }
     }
 
@@ -1895,29 +2048,17 @@ impl Gen<'_> {
         }
         // A getter is a method of its name, a setter `set_` and its name
         // (issue #156), which a method written in the source keeps.
-        let is_setter = |m: &ir::Method| m.accessor == Some(ir::Accessor::Set);
-        let mut taken: BTreeSet<String> = BTreeSet::from(["new".to_string()]);
-        let mut names = vec![String::new(); class.methods.len()];
-        for setters in [false, true] {
-            for (method, name) in class.methods.iter().zip(&mut names) {
-                if is_setter(method) != setters {
-                    continue;
-                }
-                let own = if self.python {
-                    python_method_name(&method.function.name)
-                } else if setters {
-                    names::snake(&format!("set {}", method.function.name))
-                } else {
-                    ts_method_name(&method.function.name)
-                };
-                *name = names::unique(own.clone(), |n| taken.contains(n));
-                if setters && *name != own {
-                    self.notes.push(format!(
-                        "{}: {}.{}의 setter: 메서드 {own}이(가) 이미 있어 {name}으로 씁니다",
-                        module.file, class.name, method.function.name
-                    ));
-                }
-                taken.insert(name.clone());
+        let names = method_names(class, self.python);
+        for (method, name) in class.methods.iter().zip(&names) {
+            if method.accessor != Some(ir::Accessor::Set) {
+                continue;
+            }
+            let own = setter_name(&method.function.name);
+            if *name != own {
+                self.notes.push(format!(
+                    "{}: {}.{}의 setter: 메서드 {own}이(가) 이미 있어 {name}으로 씁니다",
+                    module.file, class.name, method.function.name
+                ));
             }
         }
         for (method, name) in class.methods.iter().zip(names) {
@@ -2094,7 +2235,9 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body,
             regex_helper: self.class_body_regex_helper(&module.file, class),
-            hints: Vec::new(),
+            hints: self.enum_values(&module.file, |line| {
+                (class.snippet.span.line..=class.snippet.span.end_line).contains(line)
+            }),
         });
     }
 
@@ -2183,7 +2326,7 @@ impl Gen<'_> {
             writes_files: self.writes_files(&f.snippet.source, &f.file_modes),
             file_modes: f.file_modes.clone(),
             regex_helper: self.regex_helper(&module.file, &f.snippet.span),
-            hints: self.hints(&module.file, &f.snippet.span),
+            hints: self.hints(&module.file, [&f.snippet.span]),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }
@@ -2231,75 +2374,14 @@ impl Gen<'_> {
         f: &ir::Function,
         constructs: Option<&RTy>,
     ) -> Result<String, String> {
-        if !f.type_params.is_empty() {
-            return Err(format!(
-                "제네릭 함수(타입 매개변수 {}의 제약은 중간 표현에 없음)",
-                f.type_params.join(", ")
-            ));
-        }
-        if f.is_async {
-            return Err("async 함수".into());
-        }
-        let hint = names::pascal(&f.name);
-        let mut params = Vec::new();
-        let mut seen = BTreeSet::new();
-        for p in &f.params {
-            let ty = if p.rest {
-                match &p.ty {
-                    Type::Array { element } => {
-                        let elem = self.types.value(element, &module.file, rust_mod, &hint)?;
-                        format!("&[{}]", elem.owned())
-                    }
-                    other => {
-                        return Err(format!(
-                            "배열이 아닌 나머지 매개변수({})",
-                            types::describe(other)
-                        ));
-                    }
-                }
-            } else {
-                let mapped = self
-                    .types
-                    .value(
-                        &p.ty,
-                        &module.file,
-                        rust_mod,
-                        &format!("{hint}{}", names::pascal(&p.name)),
-                    )
-                    .map_err(|e| format!("매개변수 {}: {e}", p.name))?;
-                let param = match &mapped {
-                    RTy::Json => "&impl serde::Serialize".to_string(),
-                    other => other.param(p.mutated),
-                };
-                if (p.optional || p.default.is_some()) && !matches!(mapped, RTy::Option(..)) {
-                    format!("Option<{param}>")
-                } else {
-                    param
-                }
-            };
-            let pname = names::unique(names::value(names::snake(&p.name)), |n| seen.contains(n));
-            seen.insert(pname.clone());
-            params.push(format!("{pname}: {ty}"));
-        }
-        let ret = match constructs {
-            Some(_) => "Self".to_string(),
-            None => {
-                let mapped = self
-                    .types
-                    .value(&f.returns, &module.file, rust_mod, &hint)
-                    .map_err(|e| format!("반환 타입: {e}"))?;
-                if matches!(mapped, RTy::Json) {
-                    return Err("반환 타입이 unknown/any".into());
-                }
-                mapped.owned()
-            }
-        };
-        let ret = if f.throws {
-            format!(" -> Result<{ret}, Exception>")
-        } else if ret == "()" {
-            String::new()
-        } else {
-            format!(" -> {ret}")
+        let form = (self.types).function_form(f, &module.file, rust_mod, constructs.is_none())?;
+        let params: Vec<String> = (form.params.iter())
+            .map(|p| format!("{}: {}", p.name, p.code()))
+            .collect();
+        let ret = match (constructs, form.throws) {
+            (None, _) => form.arrow(),
+            (Some(_), true) => " -> Result<Self, Exception>".to_string(),
+            (Some(_), false) => " -> Self".to_string(),
         };
         Ok(format!("pub fn {name}({}){ret}", params.join(", ")))
     }
@@ -2404,6 +2486,7 @@ impl Gen<'_> {
             script,
             inits,
             float_sums: !self.program.float_sums.is_empty(),
+            inputs: !self.program.inputs.is_empty(),
             minor: python_minor(self.program),
         }
     }
@@ -2628,6 +2711,11 @@ impl Skeleton {
         self.python.as_ref().is_some_and(|p| p.float_sums)
     }
 
+    /// Python: whether the program names the built-in `input` (issue #250).
+    pub fn asks_input(&self) -> bool {
+        self.python.as_ref().is_some_and(|p| p.inputs)
+    }
+
     /// Whether the crate is converted from Python (its prompts, runtime
     /// and answer checks differ from TypeScript's).
     pub fn is_python(&self) -> bool {
@@ -2673,6 +2761,11 @@ impl Skeleton {
     /// Whether the crate is converted from Go.
     pub fn is_go(&self) -> bool {
         self.go.is_some()
+    }
+
+    /// Whether the prompts describe [`RUNTIME_GO_SCAN`].
+    pub fn shows_runtime_go_scan(&self) -> bool {
+        self.go.as_ref().is_some_and(|go| go.scans)
     }
 
     /// The runtime of the crate's language: the runtime files

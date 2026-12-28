@@ -16,14 +16,16 @@ pub mod argparse;
 pub mod csv;
 pub mod folders;
 pub mod json;
+pub mod ospath;
 pub mod pattern;
 pub mod re;
+pub mod time;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::Hash;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
@@ -2317,6 +2319,23 @@ pub fn print_to(stream: Stream, args: &[String], sep: &str, end: &str) {
     write_stream(stream, &text);
 }
 
+/// `input(prompt)` where standard input is no terminal: the prompt on
+/// stdout, then a line of `sys.stdin` without its `\n` (a `\r` before it
+/// stays, as in CPython).
+pub fn input(prompt: &str) -> Result<String, PyErr> {
+    write_stream(Stream::Stdout, prompt);
+    // Without a newline it would wait in the buffer while the user does.
+    let _ = std::io::stdout().flush();
+    let mut line = sys::stdin().readline()?;
+    if line.is_empty() {
+        return Err(PyErr::new("EOFError", "EOF when reading a line"));
+    }
+    if line.ends_with('\n') {
+        line.pop();
+    }
+    Ok(line)
+}
+
 /// `print(text)`.
 pub fn print(text: &str) {
     write_stream(Stream::Stdout, &format!("{text}\n"));
@@ -2342,6 +2361,14 @@ pub(crate) fn captured(f: impl FnOnce()) -> String {
     CAPTURED.with_borrow_mut(|c| c.take()).unwrap_or_default()
 }
 
+/// Whether Rust would keep the end of `text` that Python shows at once on a
+/// terminal: Python does so for a whole text with a `\n` or `\r` in it, Rust
+/// only up to the last `\n`. A count in place (`\r10%`) before each
+/// `time.sleep` would not be seen.
+pub(crate) fn line_waits(text: &str) -> bool {
+    !text.ends_with('\n') && text.contains(['\n', '\r'])
+}
+
 fn write_stream(stream: Stream, text: &str) {
     #[cfg(test)]
     if CAPTURED.with_borrow_mut(|c| c.as_mut().map(|c| c.push_str(text)).is_some()) {
@@ -2350,7 +2377,16 @@ fn write_stream(stream: Stream, text: &str) {
     // A closed pipe ends the program quietly, as Python's would with
     // BrokenPipeError at exit.
     let result = match stream {
-        Stream::Stdout => std::io::stdout().write_all(text.as_bytes()),
+        Stream::Stdout => {
+            let mut out = std::io::stdout();
+            out.write_all(text.as_bytes()).and_then(|()| {
+                if line_waits(text) && std::io::IsTerminal::is_terminal(&out) {
+                    out.flush()
+                } else {
+                    Ok(())
+                }
+            })
+        }
         Stream::Stderr => std::io::stderr().write_all(text.as_bytes()),
     };
     if result.is_err() {
@@ -2458,6 +2494,15 @@ struct Stream0 {
     /// ends a line at each and changes none, any other ends it only there.
     newline: Option<String>,
     strip_bom: bool,
+}
+
+impl Stream0 {
+    /// Frees the text that was read to its end: standard input, which lives
+    /// as long as the program, would keep four bytes for each character.
+    fn clear(&mut self) {
+        self.text = Some(Vec::new());
+        self.at = 0;
+    }
 }
 
 impl fmt::Debug for TextIO {
@@ -2643,13 +2688,21 @@ impl TextIO {
         let at = s.at;
         let text = s.text.as_ref().expect("loaded");
         let rest: String = text[at..].iter().collect();
-        s.at = text.len();
+        s.clear();
         Ok(rest)
     }
 
     /// `f.readline()`: the next line with its line break, `""` at the end.
     /// With `newline=""`, `\r`, `\n` and `\r\n` all end a line.
     pub fn readline(&self) -> Result<String, PyErr> {
+        if matches!(self.inner.borrow().source, Source::Stdin) {
+            // No further than the line: at a terminal the rest is not typed
+            // yet, and the user waits for the answer to this one.
+            let mut line = Vec::new();
+            (std::io::stdin().lock().read_until(b'\n', &mut line))
+                .map_err(|e| PyErr::os_error(&e, "<stdin>"))?;
+            return decode_utf8(&line);
+        }
         self.read_source()?;
         let mut s = self.inner.borrow_mut();
         let text = s.text.as_ref().expect("loaded");
@@ -2672,7 +2725,11 @@ impl TextIO {
                 break;
             }
         }
+        let last = end == text.len();
         s.at = end;
+        if last {
+            s.clear();
+        }
         Ok(line)
     }
 

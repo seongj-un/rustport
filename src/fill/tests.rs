@@ -90,6 +90,95 @@ fn a_rate_limit_stops_everything_without_a_retry() {
     }));
 }
 
+/// Issue #185: a replay without a recording was reported as a rate limit
+/// when the hash of the request or the path held `429`. Only what `claude`
+/// said can be a rate limit.
+#[test]
+fn a_missing_recording_whose_key_holds_429_is_no_rate_limit() {
+    let key = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let missing = || LlmError::ReplayMissing {
+        key: key.into(),
+        path: format!("replay/429/{key}.json").into(),
+        detail: format!("  요청을 남겼습니다: replay/429/{key}.missed.json"),
+    };
+    // The key holds `4298` and the folder is named `429`.
+    assert!(missing().to_string().contains("429"));
+    assert!(!is_rate_limit(&missing()));
+    let backend = Scripted::new(vec![Err(missing()), Ok("never".into())]);
+    let mut llm = Llm::new(&backend, "sonnet", None, 40);
+    let stop = llm.ask("fill", None, "p".into()).unwrap_err();
+    assert!(matches!(stop, Stop::Backend(_)), "{stop:?}");
+    assert!(
+        stop.to_string()
+            .starts_with("모델 호출이 실패해 멈췄습니다: 녹화된 응답이 없습니다"),
+        "{stop}"
+    );
+    // It stops as a rate limit does: nothing more is asked.
+    assert!(matches!(
+        llm.ask("fill", None, "p".into()),
+        Err(Stop::Backend(_))
+    ));
+    assert_eq!(backend.seen.borrow().len(), 1);
+
+    // The other sentences of this program are none either, whatever they
+    // hold: a path, a time limit, a column of the JSON parser.
+    for own in [
+        LlmError::ReplayInvalid {
+            path: "replay/429.json".into(),
+            reason: "429".into(),
+        },
+        LlmError::Spawn("실행하지 못했습니다: /opt/429/claude: No such file".into()),
+        LlmError::Spawn("rate limit".into()),
+        LlmError::Timeout(std::time::Duration::from_secs(429)),
+        LlmError::BadOutput("expected value at line 1 column 429".into()),
+        LlmError::NotSubscription("429".into()),
+    ] {
+        assert!(!is_rate_limit(&own), "{own}");
+    }
+    // What `claude` said is one by its words, or by the number on its own.
+    let reported = |message: &str| LlmError::Reported {
+        subtype: "error".into(),
+        message: message.into(),
+    };
+    let exited = |stderr: &str| LlmError::Exit {
+        status: "1".into(),
+        stderr: stderr.into(),
+    };
+    for limit in [
+        reported("API Error: 429 rate_limit_error"),
+        reported("HTTP 429"),
+        reported("(429)"),
+        reported("429"),
+        reported("failed with 429."),
+        reported("429, try again later"),
+        reported("Rate limit reached"),
+        exited("status=429"),
+        exited("Too Many Requests"),
+        exited("Claude AI usage limit reached"),
+    ] {
+        assert!(is_rate_limit(&limit), "{limit}");
+    }
+    // The digits inside a longer number or a name are no status, and
+    // neither is the exit status of `claude`.
+    for other in [
+        reported("request req_01h4299x failed"),
+        reported("took 14290 ms"),
+        reported("error429"),
+        reported("429x"),
+        reported("used 1,429 tokens"),
+        reported("took 0.429 s"),
+        reported("version 429.1"),
+        reported("limit of requests"),
+        exited(""),
+        LlmError::Exit {
+            status: "429".into(),
+            stderr: "killed".into(),
+        },
+    ] {
+        assert!(!is_rate_limit(&other), "{other}");
+    }
+}
+
 #[test]
 fn answers_are_recorded_for_replay() {
     let dir = tempfile::tempdir().unwrap();
@@ -309,22 +398,75 @@ fn the_number_map_lookup_of_2000_functions_runs_in_time() {
     );
 }
 
+/// A Python fixture's intermediate representation, with the lines that name
+/// the built-in `input` replaced by `inputs`.
+fn python_fixture(fixture: &str, inputs: Vec<crate::ir::SourceLine>) -> crate::ir::Program {
+    let path = format!("tests/fixtures/py/{fixture}/ir.json");
+    let ir = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path));
+    let mut program = crate::ir::Program::from_json(&ir.unwrap()).unwrap();
+    program.inputs = inputs;
+    program
+}
+
+fn first_prompt_of(s: &crate::skeleton::Skeleton) -> String {
+    let slot = &s.slots[0];
+    let sources = std::collections::BTreeMap::new();
+    let filled = crate::skeleton::Filled::default();
+    prompt::fill(s, &filled, &slot.module, &sources, &[slot], &[])
+}
+
+/// The first prompt of a [`python_fixture`].
+fn first_python_prompt(fixture: &str, inputs: Vec<crate::ir::SourceLine>) -> String {
+    let program = python_fixture(fixture, inputs);
+    first_prompt_of(&crate::skeleton::generate(&program, fixture))
+}
+
+/// Issue #250: only a program that names the built-in `input` gets the
+/// paragraph on `py::input`, right after the runtime's outline, which does
+/// not name it. Every other prompt stays as it was.
+#[test]
+fn python_prompts_name_the_input_helper_only_where_input_is_called() {
+    let without = first_python_prompt("commands", Vec::new());
+    for text in ["py::input", "fn input("] {
+        assert!(!without.contains(text), "{text}");
+        assert!(!prompt::runtime_outline_py(&[]).contains(text), "{text}");
+    }
+    let line = crate::ir::SourceLine {
+        file: "main.py".into(),
+        line: 3,
+    };
+    let with = first_python_prompt("commands", vec![line]);
+    assert_eq!(with.matches(prompt::PY_INPUT).count(), 1, "{with}");
+    assert_eq!(with.replace(prompt::PY_INPUT, ""), without);
+    let after = with.split(prompt::PY_INPUT).nth(1).unwrap();
+    assert!(after.starts_with("The crate: every module"), "{after}");
+}
+
+/// A partial core is refused `py::input`, so its prompt does not offer it,
+/// also not when a function of a file it takes from calls `input()`.
+#[test]
+fn the_prompt_of_a_partial_core_does_not_name_the_input_helper() {
+    use crate::partial::{bind_py, core_crate};
+    let file = "notes_cli.py".to_string();
+    let line = crate::ir::SourceLine {
+        file: file.clone(),
+        line: 3,
+    };
+    let program = python_fixture("commands", vec![line]);
+    let keep = [(file, ["add_common".to_string()].into())].into();
+    let core = core_crate::prune(&program, &keep, &std::collections::BTreeSet::new());
+    let core = crate::skeleton::generate_partial(&core, bind_py::CORE_LIB);
+    assert_eq!(core.slots[0].ts_name, "add_common");
+    let shown = first_prompt_of(&core);
+    assert!(!shown.contains("py::input"), "{shown}");
+}
+
 /// Issue #188: only a program that may add floats with the built-in `sum`
 /// gets the line on `py::sum`; the runtime's outline names neither it nor
 /// what `main` calls, so every other prompt stays as it was.
 #[test]
 fn python_prompts_name_the_sum_helper_only_for_float_sums() {
-    use crate::skeleton::{self, Filled};
-    let sources = std::collections::BTreeMap::new();
-    let first_prompt = |fixture: &str| {
-        let path = format!("tests/fixtures/py/{fixture}/ir.json");
-        let ir =
-            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
-                .unwrap();
-        let s = skeleton::generate(&crate::ir::Program::from_json(&ir).unwrap(), fixture);
-        let slot = &s.slots[0];
-        prompt::fill(&s, &Filled::default(), &slot.module, &sources, &[slot], &[])
-    };
+    let first_prompt = |fixture: &str| first_python_prompt(fixture, Vec::new());
     let with = first_prompt("sums");
     let lines: Vec<usize> = (0..)
         .zip(with.lines())
@@ -390,13 +532,51 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     ] {
         assert!(outline.contains(name), "{name}\n{outline}");
     }
-    // The pattern type and the functions of `os.makedirs` only for a crate
-    // whose functions use them (issue #182): every other prompt is as it
-    // was.
-    assert!(
-        !outline.contains("py::pattern") && !outline.contains("py::folders"),
-        "{outline}"
-    );
+    // The pattern type and the functions of `os.makedirs` (issue #182), of
+    // `os.path` and `time.sleep` (issue #256) only for a crate whose
+    // functions use them: every other prompt is as it was.
+    for module in ["py::pattern", "py::folders", "py::ospath", "py::time"] {
+        assert!(!outline.contains(module), "{module}\n{outline}");
+    }
+    for (hint, module, next, shown, hidden) in [
+        (
+            "`os.path.exists(p)` is `py::ospath::exists(&p)`",
+            "ospath",
+            "re",
+            &[
+                "pub fn exists(path: &str) -> bool;",
+                "pub fn join(path: &str, parts: &[&str]) -> String;",
+                "pub fn splitext(path: &str) -> (String, String);",
+                "// crate::py::ospath::env",
+                "pub fn getsize(path: &str) -> Result<i64, PyErr>;",
+            ][..],
+            "text_of",
+        ),
+        (
+            "`time.sleep(s)` is `py::time::sleep(s)`",
+            "time",
+            "",
+            &[
+                "pub fn sleep(seconds: impl Into<Num>) -> Result<(), PyErr>;",
+                "// crate::py::time::stdout",
+                "pub fn flush();",
+            ][..],
+            "ospath",
+        ),
+    ] {
+        let with = prompt::runtime_outline_py(&[hint]);
+        for name in shown {
+            assert!(with.contains(name), "{name}\n{with}");
+        }
+        assert!(!with.contains(hidden), "{with}");
+        // Without its part the outline is the one every other crate gets.
+        let at = with.find(&format!("// crate::py::{module} (")).unwrap();
+        let end = match next {
+            "" => with.len(),
+            next => with.find(&format!("// crate::py::{next} (")).unwrap(),
+        };
+        assert_eq!(format!("{}{}", &with[..at], &with[end..]), outline);
+    }
     let folders = prompt::runtime_outline_py(&[
         "`os.makedirs(p)` is `py::folders::rt_makedirs(&p, false, None)`",
     ]);
@@ -468,6 +648,59 @@ fn a_slot_with_a_refused_name_is_told_the_name_to_write() {
         "{told}"
     );
     assert!(prompt::refused_names("extern := 1", "Go").is_some());
+}
+
+/// Issue #157: the crate has the trait of an interface and the `impl` for
+/// each class, which call the class's own methods; those are the model's to
+/// write, and the `impl` is not.
+#[test]
+fn a_class_behind_a_trait_is_filled_by_its_own_methods() {
+    let method = serde_json::json!({
+        "function": {"name": "go", "exported": false, "type_params": [], "params": [],
+            "returns": {"kind": "void"}, "generator": false, "is_async": false, "arrow": false,
+            "throws": false,
+            "snippet": {"span": {"line": 2, "column": 1, "end_line": 2}, "source": "go(): void { this.n += 1; }"}},
+        "is_static": false, "private": false, "mutates_this": true,
+    });
+    let snippet = |line: u32| serde_json::json!({"span": {"line": line, "column": 1, "end_line": line}, "source": "-"});
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "typescript", "frontend": "test", "unsupported": [],
+        "modules": [{"file": "a.ts", "imports": [], "statements": [], "items": [
+            {"item": "interface", "name": "Step", "exported": true, "type_params": [], "fields": [],
+             "methods": [method], "objects": {"classes": [{"name": "Job", "file": "a.ts"}], "changed": []},
+             "snippet": snippet(1)},
+            {"item": "class", "name": "Job", "exported": true, "type_params": [], "extends": null,
+             "error_chain": [], "constructor": null, "methods": [method],
+             "fields": [{"name": "n", "ty": {"kind": "number"}, "optional": false, "readonly": false,
+                "is_static": false, "private": false, "initializer": "0"}],
+             "snippet": snippet(2)},
+        ]}],
+    });
+    let program = crate::ir::Program::from_json(&program.to_string()).unwrap();
+    let s = crate::skeleton::generate(&program, "demo");
+    let wanted = std::collections::BTreeSet::from(["a::Job::go".to_string()]);
+    let ask = accept::Ask {
+        skeleton: &s,
+        default_module: Some("a"),
+        wanted: &wanted,
+        require_all: true,
+    };
+    let own = "impl Job {\n    pub fn go(&mut self) {\n        self.n += 1.0;\n    }\n}\n";
+    let answer = accept::read(&ask, &format!("```rust\n{own}```\n"));
+    let problems: Vec<&str> = answer.problems.iter().map(|p| p.message.as_str()).collect();
+    assert_eq!(problems, Vec::<&str>::new());
+    let outline = s.outline(&crate::skeleton::Filled::default());
+    for expect in [
+        "pub trait Step {\n    fn go(&mut self);\n}",
+        "`Rc::new(std::cell::RefCell::new(object))`",
+        "impl Step for Job {\n    fn go(&mut self) {\n        Job::go(self)\n    }\n}",
+        "impl Job { pub fn go(&mut self) { ... } }",
+    ] {
+        assert!(outline.contains(expect), "{expect}\n{outline}");
+    }
+    let whole = "impl Step for Job {\n    fn go(&mut self) {\n        Job::go(self)\n    }\n}\n";
+    let answer = accept::read(&ask, &format!("```rust\n{own}{whole}```\n"));
+    assert_eq!(answer.problems.len(), 1, "the crate has this impl already");
 }
 
 /// Issue #146: the line of a function shows its name in the source and, for

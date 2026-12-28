@@ -465,4 +465,59 @@ mod tests {
         }
         assert_eq!(public("unsafe fn f()"), None);
     }
+
+    /// Issue #191: an earlier C output kept its `c/` when the folder was
+    /// written again, so the linked copy was written through the links
+    /// left in it. Every folder a partial conversion writes is removed
+    /// first, and a link is removed, not followed.
+    #[test]
+    fn an_earlier_output_loses_its_linked_copy_before_it_is_written_again() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("victim.c"), "KEEP").unwrap();
+        let names = |folder: &Path| {
+            let mut names: Vec<String> = fs::read_dir(folder)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // Links inside `c/`, then `c` itself as a link.
+        for whole in [false, true] {
+            let out = dir.path().join(if whole { "whole" } else { "inside" });
+            for folder in ["core", "bind", "python", "ts"] {
+                fs::create_dir_all(out.join(folder).join("src")).unwrap();
+                fs::write(out.join(folder).join("src/old.rs"), "old").unwrap();
+            }
+            if whole {
+                symlink(&outside, out.join("c")).unwrap();
+            } else {
+                fs::create_dir(out.join("c")).unwrap();
+                symlink(outside.join("victim.c"), out.join("c/table.c")).unwrap();
+                symlink(&outside, out.join("c/include")).unwrap();
+            }
+            for name in [PLAN_FILE, SELECTION_FILE, crate::partial::REPORT_FILE] {
+                fs::write(out.join(name), "{}\n").unwrap();
+            }
+            fs::write(out.join("notes.txt"), "mine").unwrap();
+
+            prepare_out(&out).unwrap();
+
+            // Only what no conversion writes is left.
+            assert_eq!(names(&out), ["notes.txt"], "whole: {whole}");
+            // What the links named is as it was.
+            assert_eq!(names(&outside), ["victim.c"], "whole: {whole}");
+            assert_eq!(
+                fs::read_to_string(outside.join("victim.c")).unwrap(),
+                "KEEP"
+            );
+        }
+    }
 }
