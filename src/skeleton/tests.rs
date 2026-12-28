@@ -5837,6 +5837,56 @@ fn main_runs_statements_and_the_constants_between_them_in_source_order() {
     );
 }
 
+/// Issue #373: many constants may ask for one name (`one_two_six`,
+/// `oneTwo_six`, `oneTwoSix`). Each gets the next number that is free, in
+/// the order they are written; none counts up from 2 again.
+#[test]
+fn constants_that_ask_for_one_name_are_numbered_in_order() {
+    let number = || serde_json::json!({"kind": "number"});
+    let mut constants = Vec::new();
+    for way in 0..64 {
+        let mut name = "aa".to_string();
+        for (i, word) in ["bb", "cc", "dd", "ee", "ff", "gg"].iter().enumerate() {
+            if way >> i & 1 == 1 {
+                name += &names::pascal(word);
+            } else {
+                name += &format!("_{word}");
+            }
+        }
+        constants.push(name);
+    }
+    let mut items: Vec<_> = (1..)
+        .zip(&constants)
+        .map(|(line, name)| ir_const(name, line, number(), r#"{"mutated": true}"#))
+        .collect();
+    // A literal has the third of the names.
+    items.push(ir_const(
+        "AA_BB_CC_DD_EE_FF_GG_STATE3",
+        65,
+        number(),
+        r#"{"literal": 7}"#,
+    ));
+    let s = generate(&ir_main(items, &[], &[]), "app");
+    let given: Vec<(String, String)> = (s.slots.iter())
+        .filter(|slot| slot.kind == SlotKind::SharedConstant)
+        .map(|slot| (slot.name.clone(), slot.state_name()))
+        .collect();
+    let numbered = |name: &str, n: usize| match n {
+        1 => name.to_string(),
+        n => format!("{name}{n}"),
+    };
+    let want: Vec<(String, String)> = (1..=64)
+        .map(|i| {
+            let state = if i < 3 { i } else { i + 1 };
+            (
+                numbered("aa_bb_cc_dd_ee_ff_gg", i),
+                numbered("AA_BB_CC_DD_EE_FF_GG_STATE", state),
+            )
+        })
+        .collect();
+    assert_eq!(given, want);
+}
+
 /// Issues #240 and #252: the names the rules make (`_STATE`, `_CELL`,
 /// `_VALUES`, `init_value_of_`) are not names the module has already, nor
 /// one another's. The first to ask for a name has it.

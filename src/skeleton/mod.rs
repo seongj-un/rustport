@@ -1103,6 +1103,7 @@ impl Gen<'_> {
         let wrappers = self.types.wrappers();
         for module in &self.program.modules {
             let mut taken: BTreeSet<String> = BTreeSet::new();
+            let mut numbers = names::Numbers::default();
             for item in &module.items {
                 let mut name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
@@ -1126,7 +1127,7 @@ impl Gen<'_> {
                     name = format!("n_{}", name.trim_end_matches('_'));
                 }
                 let runtime = core_runtime(python);
-                let name = names::unique(name, |n| {
+                let name = numbers.unique(name, "value", |n| {
                     taken.contains(n)
                         || wrappers.contains(n)
                         || is_module_init(n)
@@ -1137,8 +1138,8 @@ impl Gen<'_> {
                 self.fn_names
                     .insert((module.file.clone(), item.name().to_string()), name);
             }
-            self.name_states(module, &mut taken);
-            self.name_statics(module, taken);
+            self.name_states(module, &mut taken, &mut numbers);
+            self.name_statics(module, taken, &mut numbers);
         }
     }
 
@@ -1147,7 +1148,12 @@ impl Gen<'_> {
     /// and `Count`, `Id.next` and `idNext`), and a literal may have it
     /// (`const COUNT_STATE = 1`): the later one gets a number (issues #240
     /// and #252).
-    fn name_states(&mut self, module: &ir::Module, taken: &mut BTreeSet<String>) {
+    fn name_states(
+        &mut self,
+        module: &ir::Module,
+        taken: &mut BTreeSet<String>,
+        numbers: &mut names::Numbers<&'static str>,
+    ) {
         let constants = |mutated: bool| {
             module.items.iter().filter_map(move |item| match item {
                 Item::Const(c) if c.mutated == mutated => Some(c),
@@ -1158,7 +1164,8 @@ impl Gen<'_> {
         // do not know its type.
         let computed = constants(false).filter(|c| c.in_order);
         for c in constants(true).chain(computed) {
-            let state = names::unique(shared_state_name(&c.name), |n| taken.contains(n));
+            let name = shared_state_name(&c.name);
+            let state = numbers.unique(name, "state", |n| taken.contains(n));
             taken.insert(state.clone());
             self.states
                 .insert((module.file.clone(), c.name.clone()), state);
@@ -1186,7 +1193,12 @@ impl Gen<'_> {
     /// re.compile(..)` on line 14 is `RX_LINE_14`, one of a class
     /// `PARSER_ITEM`), and the state of the class attributes the program
     /// changes (`Account._counter` is `ACCOUNT_COUNTER_STATE`).
-    fn name_statics(&mut self, module: &ir::Module, mut taken: BTreeSet<String>) {
+    fn name_statics(
+        &mut self,
+        module: &ir::Module,
+        mut taken: BTreeSet<String>,
+        numbers: &mut names::Numbers<&'static str>,
+    ) {
         for item in &module.items {
             if let Item::Const(c) = item {
                 taken.insert(self.state(&module.file, &c.name));
@@ -1196,7 +1208,7 @@ impl Gen<'_> {
             let Item::Class(class) = item else { continue };
             for field in class.fields.iter().filter(|f| f.mutated) {
                 let name = shared_state_name(&format!("{}_{}", class.name, field.name));
-                let name = names::unique(name, |n| taken.contains(n));
+                let name = numbers.unique(name, "state", |n| taken.contains(n));
                 taken.insert(name.clone());
                 self.class_states.insert(
                     (module.file.clone(), class.name.clone(), field.name.clone()),
