@@ -84,6 +84,15 @@ fn records(program: &Program) -> Vec<&ir::FileMode> {
                 }
                 Item::Enum(_) => {}
             }
+            // Java: what runs for the class and for each of its objects.
+            if let Some(jvm) = item.jvm() {
+                for f in &jvm.constructors {
+                    out.extend(&f.file_modes);
+                }
+                for step in jvm.static_init.iter().chain(&jvm.instance_init) {
+                    out.extend(&step.file_modes);
+                }
+            }
         }
     }
     out
@@ -304,5 +313,63 @@ mod tests {
         let ts = program(vec![record("mkdirSync", Some(0o1755))]);
         assert_eq!(mode_caps(&ts).folder, Some(0o1755));
         assert_eq!(go_system_bits(1 << 31 | 0o755), 0o755);
+    }
+
+    /// Issue #344: a Java class also makes files in its constructors, in the
+    /// initialisers of its static fields and in those of its objects, and an
+    /// interface in those of its constants. Each place alone gives its kind
+    /// the cap; without them the runtime would refuse every write.
+    #[test]
+    fn java_caps_count_constructors_and_initialisers() {
+        const FILE: &str = r#"[{"call":"java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])","line":3,"options":null,"mode":null,"bound":438}]"#;
+        const FOLDER: &str =
+            r#"[{"call":"java.io.File.mkdirs()","line":4,"options":null,"mode":null,"bound":511}]"#;
+        let snippet = r#"{"span":{"line":1,"column":1,"end_line":1},"source":""}"#;
+        let step = |modes: &str| format!(r#"[{{"snippet":{snippet},"file_modes":{modes}}}]"#);
+        let constructor = |modes: &str| {
+            format!(
+                r#"[{{"name":"Main","exported":true,"type_params":[],"params":[],"returns":{{"kind":"void"}},"generator":false,"is_async":false,"arrow":false,"throws":false,"snippet":{snippet},"file_modes":{modes},"jvm":{{"signature":"Main()","modifiers":[]}}}}]"#
+            )
+        };
+        let class = |parts: &str| {
+            format!(
+                r#"{{"item":"class","name":"Main","exported":true,"type_params":[],"extends":null,"error_chain":[],"fields":[],"constructor":null,"methods":[],"snippet":{snippet},"jvm":{{"kind":"class","binary_name":"Main","modifiers":[]{parts}}}}}"#
+            )
+        };
+        let interface = |parts: &str| {
+            format!(
+                r#"{{"item":"interface","name":"Main","exported":true,"type_params":[],"fields":[],"methods":[],"snippet":{snippet},"jvm":{{"kind":"interface","binary_name":"Main","modifiers":[]{parts}}}}}"#
+            )
+        };
+        let caps = |item: String| {
+            let json = format!(
+                r#"{{"schema_version":2,"lang":"java","frontend":"test","modules":[{{"file":"Main.java","imports":[],"items":[{item}],"statements":[]}}],"unsupported":[]}}"#
+            );
+            let caps = mode_caps(&Program::from_json(&json).unwrap());
+            (caps.file, caps.folder)
+        };
+        // A program that makes nothing may make nothing.
+        assert_eq!(caps(class("")), (Some(0), Some(0)));
+        let (file, folder) = (Some(0o666), Some(0o777));
+        for (part, make) in [
+            ("constructors", &constructor as &dyn Fn(&str) -> String),
+            ("static_init", &step),
+            ("instance_init", &step),
+        ] {
+            let one = |modes: &str| caps(class(&format!(r#","{part}":{}"#, make(modes))));
+            assert_eq!(one(FILE), (file, Some(0)), "{part}");
+            assert_eq!(one(FOLDER), (Some(0), folder), "{part}");
+        }
+        assert_eq!(
+            caps(interface(&format!(r#","static_init":{}"#, step(FOLDER)))),
+            (Some(0), folder)
+        );
+        // The parts of one class together.
+        let both = format!(
+            r#","constructors":{},"static_init":{}"#,
+            constructor(FILE),
+            step(FOLDER)
+        );
+        assert_eq!(caps(class(&both)), (file, folder));
     }
 }
