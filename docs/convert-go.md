@@ -95,6 +95,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 
 - 패키지마다 Rust 모듈 하나입니다. 이름은 패키지 폴더의 마지막 부분이고(`internal/stock`은 `stock`), 루트의 `package main`은 `main_go`입니다. 예약된 이름(`go`, `main` 등)과 겹치면 `_go`를 붙입니다.
 - 타입: `int`는 `i64`, `byte`는 `u8`, `rune`은 `i32`, `float64`는 `f64`, `string`은 `String`, `[]T`는 `Vec<T>`, `[N]T`는 `[T; N]`, `map[K]V`는 `HashMap<K, V>`, `error`는 `go::Error`입니다.
+  - 프로그램의 타입 이름이 Rust의 것과 같으면(`type Result struct`, `type Vec struct`, `type HashMap struct`, `type option int`) `Result2`처럼 숫자를 붙입니다(issue #326). 그대로 두면 뼈대가 쓰는 `Result<T, go::Error>`나 `Vec<T>`를 가립니다. Go의 이름은 선언의 주석에 남고, `%T`와 `%v`의 출력은 Go와 같습니다.
 - 규칙이 옮기지 못해 모델이 쓰는 타입(함수 필드가 있는 구조체, 제네릭 타입 등)의 메서드는 `<타입>_<메서드>`라는 자유 함수입니다. `store.Open`은 `store_open`, `store.Type`은 `store_type`입니다. 이름을 이은 뒤에 예약어와 검사가 거절하는 이름을 피하고(`rt.Open`은 `rt_open_`), 패키지에 같은 이름의 함수나 변수가 있으면 메서드 쪽에 숫자를 붙입니다(`store_type2`, issue #241).
 - 매개변수
   - 함수가 보관하지 않는 문자열은 `&str`입니다.
