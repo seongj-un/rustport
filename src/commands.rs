@@ -100,21 +100,42 @@ fn is_own_reference(sample_dir: &Path, krate: &Path) -> bool {
     }
 }
 
+/// The options of `node` whose next word is a file that is not the script.
+const NODE_FILE_OPTIONS: [&str; 7] = [
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "--env-file",
+    "--env-file-if-exists",
+];
+
+/// The script `[original] run` hands its interpreter, with `{src}` at
+/// `src`: the first word below `{src}/` that is not the file of an option
+/// (`node --import {src}/hook.mjs {src}/main.ts`). `None` when `run` starts
+/// what the build made: a source file it is given then is an argument.
+pub(crate) fn run_script(run: &[String], src: &Path) -> Option<PathBuf> {
+    let program = run.first()?;
+    if program == "{bin}" {
+        return None;
+    }
+    let node = Path::new(program).file_name() == Some(OsStr::new("node"));
+    let mut words = run.iter();
+    while let Some(word) = words.next() {
+        if node && NODE_FILE_OPTIONS.contains(&word.as_str()) {
+            words.next();
+        } else if let Some(script) = word.strip_prefix("{src}/") {
+            return Some(src.join(script));
+        }
+    }
+    None
+}
+
 /// How the original's cases run: the system folders, its program and
 /// installation, the sample `src/`, and the built binary's folder. The
 /// Python type observer runs the same way and also reads its own folder
 /// (`extra_read`).
-/// The script `[original] run` hands its interpreter, with `{src}` at
-/// `src`: the first word below `{src}/`. `None` when `run` starts what the
-/// build made: a source file it is given then is an argument.
-pub(crate) fn run_script(run: &[String], src: &Path) -> Option<PathBuf> {
-    if run.first().is_some_and(|word| word == "{bin}") {
-        return None;
-    }
-    let script = run.iter().find_map(|word| word.strip_prefix("{src}/"))?;
-    Some(src.join(script))
-}
-
 pub(crate) fn original_jail(
     isolation: Isolation,
     argv: &[OsString],
@@ -1453,6 +1474,43 @@ fn print_json(sample: &Sample, reports: &[CaseReport], passed: usize) -> Result<
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
+
+    /// Issue #225: a module that `node` loads first took the place of the
+    /// script, whose path then stayed in what the cases show.
+    #[test]
+    fn the_script_is_the_file_no_option_takes() {
+        for (run, script) in [
+            ("python3 -B {src}/main.py", Some("main.py")),
+            ("python3 {src}/a/main.py {src}/data.txt", Some("a/main.py")),
+            ("node {src}/main.ts", Some("main.ts")),
+            (
+                "node --import {src}/hook.mjs {src}/main.ts",
+                Some("main.ts"),
+            ),
+            (
+                "/usr/bin/node --env-file {src}/dev.env -r {src}/a.cjs --disable-warning=X {src}/main.ts --import {src}/b.mjs",
+                Some("main.ts"),
+            ),
+            (
+                "node --import={src}/hook.mjs {src}/main.ts",
+                Some("main.ts"),
+            ),
+            // `-r` of another program is not node's.
+            ("bash -r {src}/main.sh", Some("main.sh")),
+            ("node --import {src}/hook.mjs", None),
+            ("node --import", None),
+            ("{bin} {src}/main.c", None),
+            ("java -cp {bin} Main", None),
+        ] {
+            let words: Vec<String> = run.split(' ').map(str::to_string).collect();
+            assert_eq!(
+                run_script(&words, Path::new("/p/src")),
+                script.map(|s| Path::new("/p/src").join(s)),
+                "{run}"
+            );
+        }
+        assert_eq!(run_script(&[], Path::new("/p/src")), None);
+    }
 
     #[test]
     fn a_c_compiler_gets_signed_char_before_the_builds_own_flags() {
