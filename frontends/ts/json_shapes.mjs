@@ -8,7 +8,13 @@
 // for..in, console.log of the object, anything that takes `any` or
 // `unknown`), and so is every type whose values may become a shown type
 // (`{ ...config }`, an assignment to another type). Where the types do not
-// say what a value is (a type parameter), every type counts as shown.
+// say what a value is (a type parameter), every type counts as shown. A use
+// that is not known counts as one that shows the value (issue #222): then a
+// key that would be lost ends the program with a message.
+
+/** Whether `call` is `Object.assign(..)`. */
+export const isAssign = (ts, call) => ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
+  && call.expression.name.text === "assign" && call.expression.expression.getText() === "Object" && call.arguments.length > 0;
 
 /** Bounds after which the answer is "every type is shown": the steps of the
  * whole walk, the object types in one value, and how deep a value is
@@ -29,6 +35,12 @@ const QUIET = new Set([
 const LISTS = new Set([
   "Object.entries", "Object.getOwnPropertyNames", "Object.hasOwn", "Object.keys", "Object.values",
 ]);
+/** Functions of `Object` that show no key either, by what their types say:
+ * they take or give back the value, or what is in a list. Any other one, and
+ * one not listed here, shows the value. */
+const TYPED = new Set(["Object.defineProperties", "Object.defineProperty", "Object.fromEntries", "Object.groupBy"]);
+/** Methods of a function that call it, or give one that does. */
+const CALLS = new Set(["apply", "bind", "call"]);
 /** Methods every object has that tell whether it has a key. */
 const OWN_KEY = new Set(["hasOwnProperty", "propertyIsEnumerable"]);
 
@@ -91,8 +103,10 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
     && type.getCallSignatures().length === 0 && type.getConstructSignatures().length === 0;
   const isUntyped = (piece) => (piece.flags & UNTYPED) !== 0;
   const isOpen = (piece) => (piece.flags & OPEN) !== 0 || (isMapped(piece) && isEmpty(piece));
-  /** `any`, `unknown`, `object`, `{}`: takes a value of every object type. */
+  /** `any`, `unknown`, `object`, `{}`, `Object`: takes a value of every
+   * object type. */
   const isWide = (piece) => (piece.flags & (UNTYPED | TypeFlags.NonPrimitive)) !== 0
+    || (piece.symbol?.name === "Object" && isLibrary(piece))
     || (!isOpen(piece) && !isLibrary(piece) && isEmpty(piece));
   // The instances of a generic type of the program are one type here.
   const keyOf = (piece) => (isHere(piece.symbol) ? piece.symbol : piece);
@@ -158,6 +172,9 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
       if (found > MAX_TYPES) everyType = true;
       list(piece);
       for (const inner of inside(piece)) pending.push(...pieces(inner));
+      // `JSON.stringify` shows what `toJSON()` gives.
+      const own = isLibrary(piece) ? undefined : checker.getPropertyOfType(piece, "toJSON");
+      for (const signature of own ? typeOf(own).getCallSignatures() : []) pending.push(...pieces(signature.getReturnType()));
     }
   }
 
@@ -311,10 +328,45 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
   const asksForKey = ({ expression: callee }) => ts.isPropertyAccessExpression(callee) && callee.name.text === "call"
     && ts.isPropertyAccessExpression(callee.expression) && OWN_KEY.has(callee.expression.name.text);
 
+  /** The function that `f.call(..)`, `f.apply(..)` and `f.bind(..)` run. */
+  function calledThrough({ expression: callee }) {
+    if (!ts.isPropertyAccessExpression(callee) || !CALLS.has(callee.name.text)) return undefined;
+    return at(callee.expression).getCallSignatures().length > 0 ? callee.expression : undefined;
+  }
+
+  /** `node`, given to `called` through its method `call`, `apply` or `bind`.
+   * These take anything, so only `called` says what becomes of `node`: nothing
+   * is known of a function of the library, nor of one that uses a `this` it
+   * does not declare. */
+  function handedOn(node, call, called) {
+    const name = ts.isPropertyAccessExpression(called) ? called.name.text : undefined;
+    if (name === "toString") return;
+    const [own] = at(called).getCallSignatures().filter(({ declaration }) => isProjectFile(declaration?.getSourceFile()));
+    const index = call.arguments.indexOf(node);
+    if (own === undefined || ts.isSpreadElement(node)) {
+      show(at(ts.isSpreadElement(node) ? node.expression : node));
+    } else if (index === 0) {
+      const [first] = own.declaration.parameters;
+      const declared = first && ts.isIdentifier(first.name) && first.name.text === "this" ? at(first) : undefined;
+      if (declared !== undefined) flow(at(node), declared);
+      else if (ts.isFunctionDeclaration(own.declaration) || ts.isFunctionExpression(own.declaration)) show(at(node));
+    } else if (call.expression.name.text === "apply") {
+      const taken = own.parameters.map((_, i) => parameterAt(own, i)).filter((type) => type !== undefined);
+      for (const type of pieces(at(node)).flatMap(argumentsOf)) for (const wants of taken) flow(type, wants);
+    } else {
+      const wants = parameterAt(own, index - 1);
+      if (wants === undefined) show(at(node));
+      else flow(at(node), wants);
+    }
+  }
+
   function argument(node, call) {
     const name = libraryName(call);
+    const called = calledThrough(call);
     if (asksForKey(call)) {
       if (node === call.arguments[0]) list(at(node));
+    } else if (called !== undefined) {
+      handedOn(node, call, called);
     } else if (QUIET.has(name)) {
       flow(at(node), at(call));
     } else if (LISTS.has(name)) {
@@ -325,8 +377,8 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
     } else if (name === "Object.assign") {
       // `Object.assign({}, a, b)` makes a value of the call's own type.
       if (!ts.isObjectLiteralExpression(call.arguments[0])) flow(at(node), at(call.arguments[0]));
-      flow(at(node), at(call));
-    } else if (name?.startsWith("Reflect.") || isAny(call.expression)) {
+      if (!ts.isExpressionStatement(call.parent)) flow(at(node), at(call));
+    } else if (name === "Proxy" || (/^(Object|Reflect)\./.test(name) && !TYPED.has(name)) || isAny(call.expression)) {
       show(at(ts.isSpreadElement(node) ? node.expression : node));
     } else if (ts.isSpreadElement(node)) {
       spreadInto(node.expression, checker.getContextualType(node));
@@ -362,20 +414,74 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
 
   const enclosingFunction = (node) => ts.findAncestor(node.parent, ts.isFunctionLike);
 
+  /** Whether an object type in `type` does not declare `name`, which reading
+   * it then shows (`r.extra` of a `Record<string, string>`). */
+  const lacks = (type, name) => pieces(type).some((piece) => isRecord(piece) && !checker.getPropertyOfType(piece, name));
+
+  /** What the name or pattern of `element` takes of the value around it, by
+   * the type of that value. */
+  function takenBy(element) {
+    const whole = checker.getNonNullableType(at(element.parent));
+    if (ts.isArrayBindingPattern(element.parent)) return pieces(whole).flatMap(argumentsOf);
+    const name = element.propertyName ?? element.name;
+    const property = ts.isComputedPropertyName(name) ? undefined : checker.getPropertyOfType(whole, name.text);
+    return property ? [typeOf(property)] : checker.getIndexInfosOfType(whole).map((info) => info.type);
+  }
+
+  /** A function written for several signatures gets what each of them takes. */
+  function overloaded(node) {
+    const own = checker.getSignatureFromDeclaration(node);
+    for (const other of node.symbol?.declarations ?? []) {
+      if (other === node || other.kind !== node.kind || other.body !== undefined) continue;
+      const signature = checker.getSignatureFromDeclaration(other);
+      signature.parameters.forEach((_, i) => {
+        const [gets, wants] = [parameterAt(signature, i), parameterAt(own, i)];
+        if (gets && wants) flow(gets, wants);
+      });
+      if (!ts.isConstructorDeclaration(node)) flow(own.getReturnType(), signature.getReturnType());
+    }
+  }
+
+  /** The members of a class may be used as those of the class or interface it
+   * is one of, whose methods take less (`put(x: unknown)` as `put(x: Todo)`). */
+  function overrides(node) {
+    for (const base of (node.heritageClauses ?? []).flatMap((clause) => [...clause.types])) {
+      const type = at(base);
+      if (!isHere(type.symbol)) continue;
+      for (const member of node.members) {
+        const own = member.name && checker.getSymbolAtLocation(member.name);
+        const other = own && checker.getPropertyOfType(type, own.name);
+        if (other && other !== own) flow(typeOf(own), typeOf(other));
+      }
+    }
+  }
+
   function look(node) {
     const { parent } = node;
     if (ts.isExpression(node) && !ts.isSpreadElement(node) && pieces(at(node)).length > 0) {
       if (!ts.isCallOrNewExpression(parent) || parent.expression === node) wanted(node);
     }
+    if (ts.isFunctionLike(node) && node.body) overloaded(node);
     if (ts.isCallOrNewExpression(node)) {
       for (const arg of node.arguments ?? []) argument(arg, node);
     } else if (ts.isPropertyAccessExpression(node)) {
       const own = OWN_KEY.has(node.name.text);
-      // A name the type does not have: the checker gives `any`.
-      if (own || (isAny(node) && !checker.getSymbolAtLocation(node.name))) list(at(node.expression));
+      // A name the type does not have: the checker gives `any`. A method that
+      // the library has and its types here do not may show what is in there.
+      const unknown = isAny(node) && !checker.getSymbolAtLocation(node.name);
+      if (own || unknown || lacks(at(node.expression), node.name.text)) list(at(node.expression));
+      if (unknown) pieces(at(node.expression)).filter(isLibrary).forEach(show);
     } else if (ts.isElementAccessExpression(node)) {
+      const key = node.argumentExpression;
       if (isAny(node)) show(at(node.expression));
-      else if (!ts.isStringLiteralLike(node.argumentExpression)) list(at(node.expression));
+      else if (!ts.isStringLiteralLike(key) || lacks(at(node.expression), key.text)) list(at(node.expression));
+    } else if (ts.isIdentifier(node) && node.text === "arguments") {
+      // Not a name of the program's. `arguments.length` shows nothing.
+      if (checker.getSymbolAtLocation(node)?.declarations !== undefined || (parent.expression === node && parent.name?.text === "length")) return;
+      const around = ts.findAncestor(parent, (n) => ts.isFunctionLike(n) && !ts.isArrowFunction(n));
+      around?.parameters.forEach((parameter) => show(at(parameter)));
+    } else if (ts.isClassLike(node)) {
+      overrides(node);
     } else if (ts.isForInStatement(node)) {
       list(at(node.expression));
     } else if (ts.isThrowStatement(node)) {
@@ -385,7 +491,16 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
       const written = later.map((p) => p.name).filter((name) => name && !ts.isComputedPropertyName(name));
       flow(at(node.expression), at(parent), new Set(written.map((name) => name.text)));
     } else if (ts.isBindingElement(node)) {
-      if (node.dotDotDotToken && ts.isObjectBindingPattern(parent)) flow(at(parent), at(node.name));
+      const name = node.propertyName ?? node.name;
+      if (node.dotDotDotToken) {
+        if (ts.isObjectBindingPattern(parent)) flow(at(parent), at(node.name));
+      } else {
+        // `const { server = {} } = config`: the name has the type `{}`.
+        if (node.initializer) for (const type of takenBy(node)) flow(type, at(node.name));
+        // `const { [key]: value } = config`, and a key the type does not declare.
+        const isKnown = ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name);
+        if (ts.isObjectBindingPattern(parent) && (!isKnown || lacks(at(parent), name.text))) list(at(parent));
+      }
     } else if (ts.isConditionalExpression(node)) {
       flow(at(node.whenTrue), at(node));
       flow(at(node.whenFalse), at(node));
@@ -433,10 +548,23 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
   };
 }
 
+/** `(e) => boolean`: whether an expression is the function `JSON.parse`, also
+ * by another name (`const { parse } = JSON`, `const read = JSON.parse`) and
+ * as `JSON["parse"]` or `globalThis.JSON.parse`. */
+export function jsonParser(ts, checker, isProjectFile) {
+  return (e) => {
+    if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e) && !ts.isElementAccessExpression(e)) return false;
+    const [signature, other] = checker.getTypeAtLocation(e).getCallSignatures();
+    const method = other === undefined ? signature?.declaration : undefined;
+    return method?.name?.text === "parse" && ts.isInterfaceDeclaration(method.parent) && method.parent.name.text === "JSON"
+      && !isProjectFile(method.getSourceFile());
+  };
+}
+
 /** `isUntypedValue(node)`: whether the value of an expression may be one that
  * `JSON.parse` read, or a part of one, while its type says nothing of what
- * is in it (`isLoose`). An `any` or `unknown` value counts wherever it comes from. A
- * check leaves a type that says a little more (`any[]` after
+ * is in it (`isLoose`). An `any` or `unknown` value counts wherever it comes
+ * from. A check leaves a type that says a little more (`any[]` after
  * `Array.isArray`, `object` after `typeof`); such a value is followed back
  * through variables, fields, parameters and results of the program. */
 export function untypedValues(ts, checker, sources, isProjectFile) {
@@ -444,6 +572,30 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
   const UNTYPED = TypeFlags.Any | TypeFlags.Unknown;
   const at = (node) => checker.getTypeAtLocation(node);
   const isUntyped = (type) => (type.flags & UNTYPED) !== 0;
+
+  const isParse = jsonParser(ts, checker, isProjectFile);
+
+  /** Whether `type` is one for any JSON: text, numbers, and arrays and
+   * dictionaries of the type itself (`type Json = string | Json[] | { [key:
+   * string]: Json }`). It names no key. */
+  function isAnyJson(type) {
+    const seen = new Set();
+    let again = false;
+    const isJson = (t) => {
+      if (t.isUnion()) {
+        if (seen.has(t)) again = true;
+        return seen.has(t) || (seen.add(t), t.types.every(isJson));
+      }
+      if (!(t.flags & TypeFlags.Object)) return (t.flags & (TypeFlags.TypeParameter | TypeFlags.Intersection)) === 0;
+      if (seen.has(t)) return true;
+      seen.add(t);
+      if (checker.isArrayType(t)) return checker.getTypeArguments(t).every(isJson);
+      const infos = checker.getIndexInfosOfType(t);
+      return infos.length > 0 && t.getCallSignatures().length === 0 && infos.every((info) => isJson(info.type))
+        && checker.getPropertiesOfType(t).every((p) => !isProjectFile(p.declarations?.[0]?.getSourceFile()));
+    };
+    return type.isUnion() && isJson(type) && again;
+  }
 
   const loose = new Map();
   /** `any`, `any[]`, `[string, unknown][]`, `object`, `{}`, `{ rows: unknown }`. */
@@ -456,7 +608,10 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
   }
   function saysNothing(type, inner) {
     if (type.flags & (UNTYPED | TypeFlags.NonPrimitive)) return true;
+    // `raw instanceof Object` leaves the type `Object`.
+    if (type.symbol?.name === "Object" && !isProjectFile(type.symbol.declarations?.[0]?.getSourceFile())) return true;
     if (type.isUnion()) {
+      if (isAnyJson(type)) return true;
       const objects = type.types.filter((t) => t.flags & (TypeFlags.Object | TypeFlags.NonPrimitive | TypeFlags.Intersection));
       return objects.length > 0 && objects.every(inner);
     }
@@ -472,12 +627,15 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
 
   const isAssignment = (kind) => kind >= SyntaxKind.FirstAssignment && kind <= SyntaxKind.LastAssignment;
   let given; // a variable, parameter or field -> the expressions put into it
-  const put = (symbol, node) => {
+  /** `part`: what is put in is a field of what `node` gives. */
+  const put = (symbol, node, part = false) => {
     if (symbol === undefined || node === undefined) return;
     if (!given.has(symbol)) given.set(symbol, []);
-    given.get(symbol).push(node);
+    given.get(symbol).push({ node, part });
   };
   const symbolOf = (node) => {
+    // `{ rows }`: the variable, not the property.
+    if (node.parent && ts.isShorthandPropertyAssignment(node.parent)) return checker.getShorthandAssignmentValueSymbol(node.parent);
     const symbol = checker.getSymbolAtLocation(ts.isElementAccessExpression(node) ? node.expression : node);
     return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
   };
@@ -496,15 +654,22 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
       ? checker.getSymbolsOfParameterPropertyDeclaration(parameter, parameter.name.text) : [symbolOf(parameter.name)];
     for (const symbol of symbols) put(symbol, node);
   }
-  function putApart(pattern, node) {
+  function putApart(pattern, node, inner = false) {
+    const part = inner || ts.isObjectBindingPattern(pattern);
     for (const element of pattern.elements) {
       if (!ts.isBindingElement(element)) continue;
-      if (ts.isIdentifier(element.name)) put(symbolOf(element.name), node);
-      else putApart(element.name, node);
+      if (ts.isIdentifier(element.name)) put(symbolOf(element.name), node, part);
+      else putApart(element.name, node, part);
     }
   }
 
   function gather(node) {
+    // `(rows: unknown[] = JSON.parse(text))`, `const { rows = [] } = read()`
+    if (ts.isParameter(node) && node.initializer) putInto(node, node.initializer);
+    if (ts.isBindingElement(node) && node.initializer) {
+      if (ts.isIdentifier(node.name)) put(symbolOf(node.name), node.initializer);
+      else putApart(node.name, node.initializer);
+    }
     if ((ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) && node.initializer) {
       if (ts.isIdentifier(node.name) || ts.isPropertyDeclaration(node)) put(symbolOf(node.name), node.initializer);
       else putApart(node.name, node.initializer);
@@ -520,12 +685,14 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
       if (wanted && !ts.isComputedPropertyName(node.name)) put(checker.getPropertyOfType(wanted, node.name.text), value);
     } else if (ts.isCallOrNewExpression(node)) {
       const args = node.arguments ?? [];
+      // `Object.assign(config, JSON.parse(text))`
+      if (isAssign(ts, node)) args.slice(1).forEach((arg) => put(symbolOf(args[0]), arg));
       const parameters = checker.getResolvedSignature(node)?.declaration?.parameters ?? [];
       args.forEach((arg, i) => putInto(parameters[Math.min(i, parameters.length - 1)], arg));
       if (!ts.isPropertyAccessExpression(node.expression)) return;
       // `rows.push(row)` puts a value in, `rows.map(f)` hands one on.
       const owner = node.expression.expression;
-      if (["push", "unshift", "splice"].includes(node.expression.name.text)) args.forEach((arg) => put(symbolOf(owner), arg));
+      if (["push", "unshift", "splice", "fill", "set", "add"].includes(node.expression.name.text)) args.forEach((arg) => put(symbolOf(owner), arg));
       for (const arg of args) functionOf(arg)?.parameters.forEach((parameter) => putInto(parameter, owner));
     }
   }
@@ -541,12 +708,10 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     return found;
   }
 
-  const isParse = (node) => ts.isPropertyAccessExpression(node) && node.name.text === "parse"
-    && ts.isIdentifier(node.expression) && node.expression.text === "JSON";
-
   /** Whether the value of `node` is one JSON.parse gave (true), else the
-   * expressions it may come from. */
-  function origins(node) {
+   * expressions it may come from, `{ node, part }` where only a field of what
+   * one gives may be it. `inside`: a field of it is asked for. */
+  function origins(node, inside) {
     if (isParse(node)) return true;
     if (ts.isCallExpression(node)) {
       const declaration = checker.getResolvedSignature(node)?.declaration;
@@ -565,37 +730,55 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     if (ts.isBinaryExpression(node)) return [node.left, node.right];
     if (ts.isArrayLiteralExpression(node)) return [...node.elements];
     // The program writes the keys of an object literal, but not those of
-    // what it spreads into it.
-    if (ts.isObjectLiteralExpression(node)) return node.properties.filter(ts.isSpreadAssignment);
+    // what it spreads into it or puts in a field.
+    if (ts.isObjectLiteralExpression(node)) {
+      return node.properties.flatMap((p) => (ts.isSpreadAssignment(p) ? [p] : !inside ? []
+        : ts.isPropertyAssignment(p) ? [p.initializer] : ts.isShorthandPropertyAssignment(p) ? [p.name] : []));
+    }
     const isPart = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
     if (!isPart && !ts.isIdentifier(node)) return [];
     const symbol = symbolOf(node);
     const from = given.get(symbol) ?? [];
-    if (isPart) return [...from, node.expression];
-    if (from.length > 0 || symbol === undefined) return from;
-    // A parameter nothing here gives a value: the caller is not known.
-    // `import * as all`: the declaration is a file, which has no parent.
-    const around = symbol.valueDeclaration?.parent;
+    if (isPart) {
+      const whole = at(node.expression);
+      return [...from, { node: node.expression, part: !checker.isArrayType(whole) && !checker.isTupleType(whole) }];
+    }
+    const own = symbol?.valueDeclaration;
+    if (symbol === undefined || from.some((put) => put.node !== own?.initializer || !ts.isParameter(own))) return from;
+    // A parameter nothing here gives a value but its default: the caller is
+    // not known. `import * as all`: the declaration is a file, which has no
+    // parent.
+    const around = own?.parent;
     const caught = around !== undefined && ts.isCatchClause(around);
-    return !caught && isUntyped(checker.getTypeOfSymbol(symbol)) ? true : [];
+    return !caught && isUntyped(checker.getTypeOfSymbol(symbol)) ? true : from;
   }
 
-  const notRead = new Set();
+  // The answers so far, [for the value itself, for a field of it]. One that
+  // comes from another name is asked for once, however long the chain is.
+  const read = [new Set(), new Set()];
+  const notRead = [new Set(), new Set()];
   function isRead(start) {
-    const seen = new Set();
-    const pending = [start];
+    const seen = [new Map(), new Map()]; // an expression -> the step whose value it may be
+    const pending = [{ node: start, inside: 0 }];
     while (pending.length > 0) {
-      let node = pending.pop();
+      const step = pending.pop();
+      const { inside } = step;
+      let { node } = step;
       while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)
         || ts.isNonNullExpression(node) || ts.isTypeAssertionExpression(node) || ts.isAwaitExpression(node)
         || ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) node = node.expression;
-      if (seen.has(node) || notRead.has(node)) continue;
-      seen.add(node);
-      const from = origins(node);
-      if (from === true) return true;
-      for (const next of from) pending.push(next); // an array literal may hold more than a call takes
+      if (seen[inside].has(node) || notRead[inside].has(node)) continue;
+      seen[inside].set(node, step.to);
+      const from = read[inside].has(node) || origins(node, inside === 1);
+      const here = { node, inside };
+      if (from === true) {
+        for (let at = here; at !== undefined; at = seen[at.inside].get(at.node)) read[at.inside].add(at.node);
+        return true;
+      }
+      // An array literal may hold more than a call takes.
+      for (const next of from) pending.push({ node: next.node ?? next, inside: inside || next.part ? 1 : 0, to: here });
     }
-    for (const node of seen) notRead.add(node);
+    for (const which of [0, 1]) for (const node of seen[which].keys()) notRead[which].add(node);
     return false;
   }
 

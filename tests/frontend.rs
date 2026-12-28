@@ -347,6 +347,87 @@ const cfg = JSON.parse(text) as Config;
             "class S { c = cfg; dump() { return JSON.stringify(this); } } console.log(new S().dump());",
         ),
         ("thrown", false, "throw cfg;"),
+        // Issue #222: what the types do not say, and a use nobody listed.
+        (
+            "keys_call",
+            false,
+            "console.log(Object.keys.call(null, cfg).length);",
+        ),
+        (
+            "keys_apply",
+            false,
+            "console.log(Object.keys.apply(null, [cfg]).length);",
+        ),
+        (
+            "own_call",
+            true,
+            "function f(c: Config, n: number): string { return c.name + n; } console.log(f.call(null, cfg, 1), f.apply(null, [cfg, 2]), f.bind(null, cfg)(3));",
+        ),
+        (
+            "own_apply_unknown",
+            false,
+            "function f(c: unknown): string { return JSON.stringify(c); } console.log(f.apply(null, [cfg]));",
+        ),
+        (
+            "call_with_this",
+            false,
+            "function f(this: unknown): string { return JSON.stringify(this); } console.log(f.call(cfg));",
+        ),
+        (
+            "tag",
+            true,
+            "console.log(Object.prototype.toString.call(cfg));",
+        ),
+        (
+            "descriptors",
+            false,
+            "console.log(Object.keys(Object.getOwnPropertyDescriptors(cfg)).length);",
+        ),
+        (
+            "arguments",
+            false,
+            "function f(c: Config): string { return c.name + JSON.stringify(arguments[0]); } console.log(f(cfg));",
+        ),
+        (
+            "arguments_count",
+            true,
+            "function f(c: Config): number { return arguments.length + c.name.length; } console.log(f(cfg));",
+        ),
+        (
+            "overload",
+            false,
+            "function f(c: Config): string; function f(c: unknown): string { return JSON.stringify(c); } console.log(f(cfg));",
+        ),
+        (
+            "overridden",
+            false,
+            "class P { put(c: Config): string { return c.name; } run(c: Config): string { return this.put(c); } } class Q extends P { put(c: unknown): string { return JSON.stringify(c); } } console.log(new Q().run(cfg));",
+        ),
+        (
+            "default",
+            false,
+            "const { server = {} } = cfg as { server?: Server }; console.log(JSON.stringify(server));",
+        ),
+        (
+            "default_read",
+            true,
+            "const { note = 'x', server: { host } = { host: 'h', port: 1 } } = cfg; console.log(note, host);",
+        ),
+        (
+            "undeclared_key",
+            false,
+            "type Flat = { name: string }; const all: Record<string, string> = cfg as Flat; console.log(all.note);",
+        ),
+        (
+            "to_json",
+            false,
+            "class S { toJSON(): Config { return cfg; } } console.log(JSON.stringify(new S()));",
+        ),
+        (
+            "object_type",
+            false,
+            "function f(c: Object): string { return JSON.stringify(c); } console.log(f(cfg));",
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let reads = |name: &str, modules: &[(&str, bool, &str)]| {
@@ -453,8 +534,22 @@ declare const lines: string[];
         ("result", "Todo[]", "function f(): unknown[] { return JSON.parse(text); } console.log((f() as Todo[]).length);".into()),
         ("field", "Todo[]", "class S { rows: unknown[] = []; load() { this.rows = JSON.parse(text); } get() { return this.rows as Todo[]; } } console.log(new S().get().length);".into()),
         ("long_array", "Todo[]", format!("const all: unknown[] = [{items} JSON.parse(text)]; console.log((all as Todo[]).length);")),
+        // Issue #222: `JSON.parse` by another name, and what holds the value.
+        ("parse_in_pattern", "Todo[]", "const { parse } = JSON; console.log((parse(text) as Todo[]).length);".into()),
+        ("parse_by_name", "Todo[]", "const J = JSON; const read = J.parse; console.log((read(text) as Todo[]).length);".into()),
+        ("parse_by_key", "Todo[]", "console.log((JSON['parse'](text) as Todo[]).length);".into()),
+        ("parse_of_global", "Todo[]", "console.log((globalThis.JSON.parse(text) as Todo[]).length);".into()),
+        ("in_object", "Todo[]", "function f(): { rows: unknown[] } { return { rows: JSON.parse(text) }; } const { rows } = f(); console.log((rows as Todo[]).length);".into()),
+        ("in_object_by_name", "Todo[]", "const rows: unknown[] = JSON.parse(text); const o = { rows }; console.log((o.rows as Todo[]).length);".into()),
+        ("default_value", "Todo[]", "function f(rows: unknown[] = JSON.parse(text)): number { return (rows as Todo[]).length; } console.log(f());".into()),
+        ("in_map", "Todo[]", "const m = new Map<string, unknown[]>(); m.set('a', JSON.parse(text)); console.log((m.get('a') as Todo[]).length);".into()),
+        ("assigned_into", "Config", "const c: Config = { todos: [], name: 'a' }; Object.assign(c, JSON.parse(text)); console.log(c.name);".into()),
+        ("json_type", "Json Todo[]", "type Json = string | number | boolean | null | Json[] | { [key: string]: Json }; const raw = JSON.parse(text) as Json; console.log((raw as Todo[]).length);".into()),
+        ("instance", "Config", "const p: unknown = JSON.parse(text); if (p instanceof Object) console.log((p as Config).name);".into()),
+        ("items_of_set", "Todo[]", "const s = new Set<Todo>(JSON.parse(text)); console.log(s.size);".into()),
         // The program made these values.
         ("own_array", "", "const all: any[] = [{ id: 1, title: text }]; console.log((all as Todo[]).length, JSON.parse(text));".into()),
+        ("own_in_object", "", "const o: { rows: unknown[] } = { rows: [{ id: 1, title: text }] }; console.log((o.rows as Todo[]).length, JSON.parse(text));".into()),
         ("own_pushed", "", "const all: unknown[] = []; all.push({ id: 1, title: text }); console.log((all as Todo[]).length, JSON.parse(text));".into()),
         ("own_object", "", "const o: unknown = { todos: [], name: text }; if (typeof o === 'object' && o !== null) console.log((o as Config).name, JSON.parse(text));".into()),
         ("own_parameter", "", "function f(p: object): string { return (p as Config).name; } console.log(f({ todos: [], name: text }), JSON.parse(text));".into()),

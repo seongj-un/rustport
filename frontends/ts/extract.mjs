@@ -18,7 +18,7 @@ import { classObjects } from "./objects.mjs";
 import { readsDates } from "./date_reads.mjs";
 import { isPackage, nodeOnly, requiredBy } from "./node_only.mjs";
 import { reachedUnits } from "./reach.mjs";
-import { shownShapes, untypedValues } from "./json_shapes.mjs";
+import { isAssign, jsonParser, shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
 import { isAccess, keyOf, wrapped } from "./syntax.mjs";
 
@@ -718,13 +718,13 @@ function constructionUnit(cls, depth = 0) {
   return parent && depth < 32 ? constructionUnit(parent, depth + 1) : undefined;
 }
 
+const isJsonParse = jsonParser(ts, checker, isProjectFile);
+
 /** `JSON.parse(...)`, or a `...Sync` function of a runtime module that
  * throws on failure (`readFileSync` imported from `node:fs`, or called as
  * `fs.readFileSync` on its default or namespace import). */
 function isThrowingRuntimeCall(call) {
-  const callee = call.expression;
-  if (ts.isPropertyAccessExpression(callee) && callee.name.text === "parse" && ts.isIdentifier(callee.expression)
-    && callee.expression.text === "JSON") return true;
+  if (isJsonParse(bare(call.expression))) return true;
   const name = fsFunctionName(call);
   return name !== undefined && name.endsWith("Sync");
 }
@@ -4835,6 +4835,13 @@ function jsonReads() {
   const asksNothing = (type) => (type.isUnion() ? type.types.every((t) => (t.flags & ts.TypeFlags.Object) === 0 || asksNothing(t))
     : type.symbol?.declarations?.length > 0 && !isProjectFile(type.symbol.declarations[0].getSourceFile())
       && checker.getTypeArguments(type).every((t) => (t.flags & unknown) !== 0));
+  /** What `new Map<string, Todo>(JSON.parse(text))` asks for: an array of
+   * what the `Iterable` gives. */
+  const itemsAsked = (type) => {
+    const asked = checker.getNonNullableType(type);
+    const isIterable = asked.symbol?.name === "Iterable" && isLibFile(asked.symbol.declarations?.[0]?.getSourceFile());
+    return isIterable ? { kind: "array", element: convert(checker.getTypeArguments(asked)[0]) } : undefined;
+  };
   const add = (node, ty, type) => {
     if (holdsNoObject(ty)) return;
     const read = { file: relOf(node.getSourceFile()), line: spanOf(node).line, ty };
@@ -4844,8 +4851,7 @@ function jsonReads() {
   };
   const declared = (typeNode) => [convertNode(typeNode), checker.getTypeFromTypeNode(typeNode)];
   const visit = (node) => {
-    if (ts.isPropertyAccessExpression(node) && node.name.text === "parse" && ts.isIdentifier(node.expression)
-      && node.expression.text === "JSON") parses = true;
+    if (!parses && ts.isExpression(node) && isJsonParse(node)) parses = true;
     if (ts.isAsExpression(node) && !ts.isConstTypeReference(node.type)) {
       if (isUntypedValue(node.expression)) add(node, ...declared(node.type));
     } else if (ts.isTypePredicateNode(node) && node.type && ts.isIdentifier(node.parameterName)) {
@@ -4859,12 +4865,18 @@ function jsonReads() {
         if (!own?.parameters || !isProjectFile(own.getSourceFile()) || !isUntypedValue(owner)) continue;
         for (const param of own.parameters) if (param.type) add(arg, ...declared(param.type));
       }
+      // `Object.assign(config, JSON.parse(text))`: `config` gets the keys. A
+      // literal there is a new object, of the type of the call.
+      if (isAssign(ts, node) && !ts.isObjectLiteralExpression(bare(node.arguments[0]))) {
+        const type = typeAt(node.arguments[0]);
+        for (const arg of node.arguments.slice(1)) if (isUntypedValue(arg)) add(arg, convert(type), type);
+      }
     }
     const isAny = ts.isExpression(node) && (typeAt(node).flags & ts.TypeFlags.Any) !== 0;
     if (isAny || (ts.isExpression(node) && !ts.isSpreadElement(node) && isLoose(typeAt(node)))) {
       const type = checker.getContextualType(node);
       if (type && (type.flags & unknown) === 0 && (isAny || (!isLoose(type) && !asksNothing(type) && isUntypedValue(node)))) {
-        if (!converted.has(type)) converted.set(type, convert(type));
+        if (!converted.has(type)) converted.set(type, itemsAsked(type) ?? convert(type));
         const ty = converted.get(type);
         // A generic function called with the value takes anything.
         const passed = ts.isCallOrNewExpression(node.parent) && node.parent.expression !== node;
