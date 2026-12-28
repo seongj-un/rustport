@@ -3529,6 +3529,7 @@ class Extractor:
                             program.mark_unsupported(rel, node, "top-level destructuring")
                 module["statements"].append(snippet(rel, lines, node))
                 code.append((node, None))
+        self.mark_defined_twice(rel, module, body)
         program.module_code[rel] = code
         self.top_level_file_operations(rel, body, scope)
         program.check_regex_outside_units(rel, scope)
@@ -3538,6 +3539,29 @@ class Extractor:
         if modes:
             module["file_modes"] = modes
         return module
+
+    def mark_defined_twice(self, rel, module, body):
+        """Two items of one name (`def f` twice, `class A` and `A =
+        Optional[A]`): which one a use reads depends on when it runs, and a
+        Rust module has one. Marks the second and keeps the last (issue
+        #315). An `@overload` only says types: the function is the one with
+        the body."""
+        last = {item["name"]: item for item in module["items"]}
+        if len(last) == len(module["items"]):
+            return
+        twice = {item["name"] for item in module["items"] if last[item["name"]] is not item}
+        seen = set()
+        for node in body:
+            if any(decorator_name(d) == "overload" for d in getattr(node, "decorator_list", ())):
+                continue
+            name = node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else (
+                node.name.id if isinstance(node, ast.TypeAlias)
+                else self.const_target(node) if isinstance(node, (ast.Assign, ast.AnnAssign)) else None)
+            if name in twice and name in seen:
+                self.program.mark_unsupported(rel, node, f"module name defined twice ({name})")
+                twice.remove(name)
+            seen.add(name)
+        module["items"] = [item for item in module["items"] if last[item["name"]] is item]
 
     def outside_rebinds(self):
         """Review of PR #74: `consts.DIR_MODE = 0o775` (also `+=`, a loop

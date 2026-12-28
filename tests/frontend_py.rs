@@ -11536,3 +11536,50 @@ fn long_chains_of_handed_on_names_read_in_time() {
         );
     }
 }
+
+/// Issue #315: of two functions, classes or values of one name the later
+/// one was dropped or both were written, and the reader refused the whole
+/// program with a message about the frontend. The last stays, with a mark
+/// that stops the conversion.
+#[test]
+fn a_name_a_module_defines_twice_is_marked() {
+    let twice = |text: &str| {
+        let program = program_of(&[("main.py", text)]);
+        let marks: Vec<(u32, String)> = (program.unsupported.iter())
+            .map(|u| (u.line, u.construct.clone()))
+            .collect();
+        (marks, facts_of_main(&program))
+    };
+    let mark = |line: u32, name: &str| {
+        let construct = format!("{} ({name})", rustport::ir::NAME_DEFINED_TWICE);
+        (line, construct)
+    };
+    assert_eq!(
+        twice(
+            "def size(x: int) -> int:\n    return x\n\n\ndef size(x: int, y: int) -> int:\n    return x + y\n\n\nclass B:\n    pass\n\n\nclass B:\n    def go(self) -> int:\n        return size(1, 2)\n\n\nprint(B().go())\n"
+        ),
+        (
+            vec![mark(5, "size"), mark(13, "B")],
+            vec![
+                "size(x, y) raises []".to_string(),
+                "B:  []".to_string(),
+                "&self go() raises []".to_string(),
+            ]
+        )
+    );
+    // `@overload` only says types; the function is the one with the body.
+    let (marks, facts) = twice(
+        "from typing import overload\n\n\n@overload\ndef pick(x: int) -> int: ...\n@overload\ndef pick(x: str) -> str: ...\ndef pick(x):\n    return x\n\n\nprint(pick(1))\n",
+    );
+    let overloads: Vec<&str> = marks.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(overloads, ["decorator overload"; 2]);
+    assert_eq!(facts, ["pick(x) raises []"]);
+    // One name each, a method of the same name and a name of a function.
+    assert_eq!(
+        twice(
+            "class B:\n    def size(self) -> int:\n        return 1\n\n\ndef size(x: int) -> int:\n    B = x\n    return B\n\n\nprint(B().size(), size(1))\n"
+        )
+        .0,
+        []
+    );
+}
