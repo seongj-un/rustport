@@ -8,8 +8,11 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use rustport::frontend_jvm::{extract_java, extract_kotlin, extract_kotlin_from};
+use rustport::frontend_jvm::{
+    check_kotlin_table, extract_java, extract_kotlin, extract_kotlin_from, extract_kotlin_within,
+};
 use rustport::ir::{
     Accessor, ClassField, Function, InitStep, Item, JvmKind, JvmType, Method, Program, Type,
     WildcardBound,
@@ -1109,4 +1112,381 @@ fn a_text_and_an_order_are_followed_by_every_way() {
             assert!(is_there, "{}: {raises:?}", module.file);
         }
     }
+}
+
+const MAIN: &str = "fun main() {}\n";
+
+/// Every member in the tables is one the library has, by its name and the
+/// types of its parameters.
+#[test]
+fn the_tables_name_only_what_the_library_has() {
+    let dir = folder(&[("Main.kt", MAIN)]);
+    let checked = check_kotlin_table(&dir.path().join("src"));
+    checked.unwrap_or_else(|e| panic!("{e}\n{}", e.log().unwrap_or_default()));
+}
+
+/// The sample is a program like those people write: nothing in it stops, and
+/// its main function is found in a package.
+#[test]
+fn the_sample_is_read_whole() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/kotlin/stride/src");
+    let program = extract_kotlin(&src).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(
+        (program.lang.as_str(), program.frontend.as_str()),
+        ("kotlin", "kotlinc 2.5.0")
+    );
+    let mut files: Vec<String> = Vec::new();
+    for entry in walk(&src) {
+        let name = entry.strip_prefix(&src).unwrap().to_str().unwrap();
+        files.extend(name.ends_with(".kt").then(|| name.to_string()));
+    }
+    let mut read: Vec<String> = program.modules.iter().map(|m| m.file.clone()).collect();
+    files.sort();
+    read.sort();
+    assert_eq!(read, files);
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(walk(&path));
+        } else {
+            all.push(path);
+        }
+    }
+    all
+}
+
+#[test]
+fn the_main_function_is_found_or_the_folder_refused() {
+    let none = refusal(&[("A.kt", "class A\n")]);
+    assert!(
+        none.contains("no fun main() in the source folder"),
+        "{none}"
+    );
+    let other = refusal(&[(
+        "A.kt",
+        "class A {\n    fun main() {}\n}\n\nfun main(n: Int) {}\n",
+    )]);
+    assert!(
+        other.contains("a main function in another form is not started: A.kt:5, A.kt:2"),
+        "{other}"
+    );
+
+    let second =
+        "package b\n\nobject In {\n    @JvmStatic\n    fun main(args: Array<String>) {}\n}\n";
+    let two = [("a.kt", MAIN), ("b/B.kt", second)];
+    let several = refusal(&two);
+    assert!(
+        several.contains("more than one class has a main function, name one of them: AKt, b.In"),
+        "{several}"
+    );
+    let dir = folder(&two);
+    let src = dir.path().join("src");
+    let program = extract_kotlin_from(&src, Some("b.In")).unwrap_or_else(|e| panic!("{e}"));
+    let main = program.main_class.unwrap();
+    assert_eq!((main.name.as_str(), main.file.as_str()), ("In", "b/B.kt"));
+    assert_eq!(program.entry.as_deref(), Some("b/B.kt"));
+    let error = extract_kotlin_from(&src, Some("b.B")).unwrap_err();
+    let log = error.log().unwrap();
+    assert!(
+        log.contains("no fun main() in the class b.B; there is one in AKt, b.In"),
+        "{log}"
+    );
+    // Of two in one file the one with the arguments is started.
+    let both = read("fun main() {}\n\nfun main(args: Array<String>) {}\n");
+    assert_eq!(both.main_class.unwrap().name, "MainKt");
+}
+
+#[test]
+fn a_program_that_does_not_compile_is_refused_with_its_errors() {
+    let log = refusal(&[(
+        "a/A.kt",
+        "package a\n\nfun f(): Int = \"x\"\n\nfun main() {\n    b()\n}\n",
+    )]);
+    assert!(log.contains("a/A.kt:3: "), "{log}");
+    assert!(log.contains("'String'") && log.contains("'Int'"), "{log}");
+    assert!(log.contains("a/A.kt:6: Unresolved reference 'b'."), "{log}");
+    let log = refusal(&[("A.kt", "import org.example.Tool\n\nfun main() {}\n")]);
+    assert!(log.contains("A.kt:1: Unresolved reference"), "{log}");
+    let log = refusal(&[("A.kt", "fun main( {\n")]);
+    assert!(log.contains("the program does not compile"), "{log}");
+}
+
+#[test]
+fn a_build_file_that_names_a_dependency_is_refused() {
+    let refused = |name: &str, text: &str| refusal(&[("A.kt", MAIN), (name, text)]);
+    let gradle = "plugins { kotlin(\"jvm\") }\ndependencies {\n    // none\n    implementation(\"a:b:1\")\n}\n";
+    let log = refused("app/build.gradle.kts", gradle);
+    assert!(log.contains("a build file names dependencies"), "{log}");
+    assert!(log.contains("app/build.gradle.kts:4"), "{log}");
+    let pom = "<project>\n<!-- <dependency/> -->\n<dependencies>\n<dependency>\n<artifactId>tool</artifactId>\n</dependency>\n</dependencies>\n</project>\n";
+    assert!(refused("pom.xml", pom).contains("pom.xml:4"));
+    assert!(refused("lib/tool.jar", "x").contains("lib/tool.jar"));
+
+    // The library of the language itself is none.
+    let program = read_files(&[
+        ("A.kt", MAIN),
+        (
+            "build.gradle.kts",
+            "plugins { kotlin(\"jvm\") }\ndependencies {\n    implementation(kotlin(\"stdlib\"))\n    testImplementation(kotlin(\"test\"))\n}\n",
+        ),
+        ("settings.gradle.kts", "rootProject.name = \"a\"\n"),
+    ]);
+    assert_eq!(unsupported(&program), []);
+}
+
+#[test]
+fn a_link_and_what_is_no_file_are_refused() {
+    let dir = folder(&[("A.kt", MAIN)]);
+    let src = dir.path().join("src");
+    let elsewhere = dir.path().join("B.kt");
+    fs::write(&elsewhere, "class B\n").unwrap();
+    let link = src.join("B.kt");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    let log = refused(&src);
+    assert!(
+        log.contains("link in the source folder (links are not followed): B.kt"),
+        "{log}"
+    );
+    fs::remove_file(&link).unwrap();
+
+    let socket = std::os::unix::net::UnixListener::bind(src.join("C.kt")).unwrap();
+    let log = refused(&src);
+    assert!(log.contains("not a regular file: C.kt"), "{log}");
+    drop(socket);
+    fs::remove_file(src.join("C.kt")).unwrap();
+
+    fs::write(src.join("D.kt"), b"class D // \xff\n").unwrap();
+    let log = refused(&src);
+    assert!(log.contains("not a UTF-8 text: D.kt"), "{log}");
+}
+
+/// Two files that make one class of the JVM, and a name that a log or an
+/// address could be made of.
+#[test]
+fn a_file_is_read_under_its_own_name() {
+    let two = refusal(&[("Main.kt", MAIN), ("sub/main.kt", "val x = 1\n")]);
+    assert!(two.contains("make one class of the JVM: MainKt"), "{two}");
+    for name in ["B\u{1b}.kt", "B\n.kt", "a\u{7f}/B.kt"] {
+        let log = refusal(&[("Main.kt", MAIN), (name, "class B\n")]);
+        assert!(log.contains("file name with a control character"), "{log}");
+    }
+    let program = read_files(&[
+        ("my-tool.main.kt", MAIN),
+        ("a/B.kt", "package a\n\nclass B\n"),
+    ]);
+    let read: Vec<(&str, &str)> = program
+        .modules
+        .iter()
+        .map(|m| (m.file.as_str(), m.items[0].name()))
+        .collect();
+    assert_eq!(
+        read,
+        [("a/B.kt", "B"), ("my-tool.main.kt", "My_tool_mainKt")]
+    );
+}
+
+#[test]
+fn only_the_kotlin_sources_of_the_program_are_read() {
+    let program = read_files(&[
+        ("main/kotlin/A.kt", MAIN),
+        ("test/kotlin/ATest.kt", "import org.junit.Test\n"),
+        (".idea/B.kt", "not kotlin"),
+        ("main/java/K.java", "class K { }\n"),
+        ("tool.kts", "println(1)\n"),
+    ]);
+    let read: Vec<&str> = program.modules.iter().map(|m| m.file.as_str()).collect();
+    assert_eq!(read, ["main/kotlin/A.kt"]);
+    let outside: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        outside,
+        [
+            (
+                "main/java/K.java",
+                0,
+                "source file of another language (Java)"
+            ),
+            ("tool.kts", 0, "script (.kts)"),
+        ]
+    );
+    let note = "test/kotlin: tests of the project, not read";
+    assert!(
+        program.notes.iter().any(|n| n == note),
+        "{:?}",
+        program.notes
+    );
+}
+
+/// A byte order mark is no part of the text, and a line that ends in `\r\n`
+/// is one line.
+#[test]
+fn a_text_from_windows_is_read_as_its_lines() {
+    let text = "\u{feff}import kotlin.random.Random\r\n\r\nfun dice(): Int = Random.nextInt(6)\r\n\r\nfun text() = \"\"\"a\r\nb\"\"\"\r\n\r\nfun main() {\r\n    println(dice())\r\n}\r\n";
+    let program = read(text);
+    assert_eq!(
+        unsupported(&program),
+        [(
+            3,
+            "random numbers without a seed (kotlin.random.Random.Default)"
+        )]
+    );
+    let Item::Class(main) = item(&program, "MainKt") else {
+        panic!("a file is a class");
+    };
+    let spans: Vec<(u32, u32)> = main
+        .methods
+        .iter()
+        .map(|m| {
+            (
+                m.function.snippet.span.line,
+                m.function.snippet.span.end_line,
+            )
+        })
+        .collect();
+    assert_eq!(spans, [(3, 3), (5, 6), (8, 10)]);
+}
+
+/// What the rules take from the IR of a member by its fields: the names the
+/// JVM has, and the property or the extension it is in the source.
+#[test]
+fn a_member_has_the_name_and_the_signature_of_the_jvm() {
+    let program = extract_kotlin(&fixture("functions")).unwrap();
+    let Item::Class(main) = item(&program, "MainKt") else {
+        panic!("a file is a class");
+    };
+    let facts = |name: &str| {
+        let method = main.methods.iter().find(|m| m.function.name == name);
+        method
+            .unwrap_or_else(|| panic!("no {name}"))
+            .function
+            .jvm
+            .clone()
+            .unwrap()
+    };
+    let shout = facts("shout");
+    assert_eq!(
+        shout.signature,
+        "shout(java.lang.String,int,java.lang.String[])"
+    );
+    assert_eq!(shout.modifiers, ["public", "static", "final"]);
+    let initial = facts("getInitial");
+    assert_eq!(initial.signature, "getInitial(java.lang.String)");
+    assert_eq!(initial.property.unwrap().name, "initial");
+    assert!(initial.extension);
+    assert_eq!(facts("biggest").signature, "biggest(java.util.List)");
+    assert_eq!(facts("biggest").type_bounds[0].name, "T");
+    assert_eq!(facts("kind").signature, "kind(java.lang.Object)");
+    let defaults: Vec<Option<&str>> = main
+        .methods
+        .iter()
+        .find(|m| m.function.name == "shout")
+        .unwrap()
+        .function
+        .params
+        .iter()
+        .map(|p| p.default.as_deref())
+        .collect();
+    assert_eq!(defaults, [None, Some("1"), None]);
+
+    let uses: Vec<(&str, u32)> = program
+        .library_uses
+        .iter()
+        .filter(|u| u.member.starts_with("kotlin.text.toInt"))
+        .map(|u| (u.member.as_str(), u.line))
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            ("kotlin.text.toInt(String)", 40),
+            ("kotlin.text.toInt(String)", 61)
+        ]
+    );
+}
+
+/// Small inputs whose work could double with each step, or grow with the
+/// square of their size.
+#[test]
+fn a_small_program_is_read_in_little_time() {
+    let mut chain = String::from("class C0 { companion object { val ONE = C0() } }\n");
+    for i in 1..60 {
+        let last = i - 1;
+        chain += &format!(
+            "class C{i} {{ companion object {{ val ONE = C{i}() }}\n    val a = C{last}()\n    val b = C{last}()\n}}\n"
+        );
+    }
+    let calls = "    Thread {}.start()\n".repeat(4000);
+    let steps = format!("listOf(1){}", ".map { it + 1 }".repeat(300));
+    let main =
+        format!("{chain}fun main() {{\n    println(C59.ONE.a)\n    println({steps})\n{calls}}}\n");
+    let gradle = format!("plugins {{ }}\n{}", "/*".repeat(200_000));
+    let start = Instant::now();
+    let program = read_files(&[("Main.kt", &main), ("build.gradle.kts", &gradle)]);
+    assert!(start.elapsed() < Duration::from_secs(30), "{start:?}");
+    assert!(jvm(&program, "C59").static_plain);
+    assert!(!unsupported(&program).is_empty());
+}
+
+/// A thousand classes in half of the frontend's memory, and far from its
+/// time limit: they share an interface, a map and the exceptions of their
+/// methods, so that everything is connected.
+#[test]
+fn a_large_program_is_read_in_little_memory() {
+    let mut text = String::from(
+        "interface Shape {\n    fun area(): Double\n}\n\nval SEEN = HashMap<String, Int>()\n\n",
+    );
+    let count = 1000;
+    for i in 0..count {
+        let _ = write!(
+            text,
+            r#"class C{i}(private val side: Double) : Shape {{
+    private var name: String? = null
+    var hits = 0
+    override fun area(): Double {{
+        hits++
+        return side * {i} + (name?.length ?: 0)
+    }}
+    fun label(parts: List<String?>): String? {{
+        val out = StringBuilder()
+        for (part in parts) {{
+            if (part.isNullOrEmpty()) continue
+            out.append(part).append(':').append(SEEN.getOrDefault(part, {i}))
+        }}
+        name = out.toString()
+        return if (name in SEEN) name else null
+    }}
+    companion object {{
+        fun parse{i}(text: String): Int = try {{
+            text.toInt() / {i}
+        }} catch (e: NumberFormatException) {{
+            throw IllegalArgumentException("bad $text")
+        }}
+    }}
+}}
+
+"#
+        );
+    }
+    text.push_str("fun main(args: Array<String>) {\n    val all = mutableListOf<Shape>()\n");
+    text.push_str("    for (arg in args) all.add(C1(C0.parse0(arg).toDouble()))\n");
+    text.push_str("    for (shape in all) println(shape.area())\n}\n");
+    let dir = folder(&[("Main.kt", &text)]);
+    let started = Instant::now();
+    let program = extract_kotlin_within(&dir.path().join("src"), None, 512 << 20)
+        .unwrap_or_else(|e| panic!("{e}\n{}", e.log().unwrap_or_default()));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(120), "{took:?}");
+    assert_eq!(program.modules[0].items.len(), count + 2);
+    let seventh = part(&program, "C7");
+    assert!(
+        seventh.contains("  parse7(text: String) i32 raises IllegalArgumentException\n"),
+        "{seventh}"
+    );
 }

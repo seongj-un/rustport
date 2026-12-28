@@ -515,6 +515,15 @@ pub fn extract_kotlin_within(
     extract(&KOTLIN_FRONTEND, src, main_option(main_class), data)
 }
 
+/// Refuses when the tables of the Kotlin frontend name a member that the
+/// library of the compiler does not have. For the tests: a name with a slip
+/// in it is one that no program is ever found to use.
+#[doc(hidden)]
+pub fn check_kotlin_table(src: &Path) -> Result<Program, Error> {
+    let options = vec!["--check-table".into()];
+    extract(&KOTLIN_FRONTEND, src, options, Limits::FRONTEND.data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
