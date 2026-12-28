@@ -1,0 +1,24 @@
+day  what     km     time   pace  note
+  1  run    5.20    31:20   6:02  riverside
+  1  swim   1.00    22:10  22:10
+  2  rest                         sore knee
+  3  run   10.50  1:02:03   5:55  park
+  9  run    4.80    27:59   5:50  riverside
+  9  swim   1.50                  50 m pool
+ 17  run   12.00  1:15:00   6:15
+ 17  rest
+ 17  run    5.00    26:00   5:12  beach
+ 32  run    7.50    40:30   5:24  riverside
+week  1 |======== 16.7
+week  2 |=== 6.3
+week  3 |======== 17.0
+week  4 | 0.0
+week  5 |=== 7.5
+         0    10
+kinds: {run=6, swim=2, rest=2}
+places: {beach=5.0, riverside=17.5, park=10.5}
+best pace over 0-5 km: 5:50/km
+best pace over 5-10 km: 5:12/km
+best pace over 10-15 km: 5:55/km
+longest: 12.0 km on day 17
+km in all: 47.5

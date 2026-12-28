@@ -188,6 +188,12 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
                 out.errno_formats.insert(file.clone());
             }
         }
+        // A type of the program's own named `bool`: clang writes it as it
+        // does C's in places of the bodies.
+        let own_bool = unit
+            .decls
+            .iter()
+            .any(|(_, node)| clang::kind(node) == "TypedefDecl" && uses::makes_bool(node));
         let mut here = UnitFunctions {
             file: unit.file.clone(),
             defined: Vec::new(),
@@ -221,6 +227,7 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
                 starts,
                 &globals,
                 &defined,
+                own_bool,
                 c_files,
             );
             out.functions.push(f);
@@ -870,6 +877,7 @@ fn function(
     starts: &[usize],
     globals: &BTreeMap<&str, (&str, bool)>,
     defined: &BTreeMap<String, Vec<(String, bool)>>,
+    own_bool: bool,
     c_files: &[String],
 ) -> CFunction {
     let span = clang::byte_range(node).filter(|&(s, e)| e <= text.len() && s < e);
@@ -950,7 +958,7 @@ fn function(
     };
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
-    let mut param_uses = Uses::new(defined);
+    let mut param_uses = Uses::new(defined, own_bool || uses::makes_bool(node));
     // (node, loop depth, what a literal here is handed to: the call it is
     // an argument of; for a function of `OTHER_FORMATS` or `PLAIN_TEXT`
     // through parentheses, casts and `?:` only)

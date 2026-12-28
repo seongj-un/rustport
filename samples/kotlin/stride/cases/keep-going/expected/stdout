@@ -1,0 +1,9 @@
+day  what    km   time  pace  note
+  4  run   5.00  25:00  5:00  park
+week  1 |== 5.0
+         0
+kinds: {run=1}
+places: {park=5.0}
+best pace over 5-10 km: 5:00/km
+longest: 5.0 km on day 4, park
+km in all: 5.0

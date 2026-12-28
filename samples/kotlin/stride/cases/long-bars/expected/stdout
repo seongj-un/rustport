@@ -1,0 +1,20 @@
+day  what      km      time  pace  note
+  1  run    59.99   6:00:00  6:00
+ 10  run    60.00   5:59:59  6:00
+ 15  run   121.00  14:00:00  6:57  mountain
+ 40  run     1.99     10:00  5:02
+week  1 |============================= 60.0
+week  2 |============================== 60.0
+week  3 |============================== 121.0
+week  4 | 0.0
+week  5 | 0.0
+week  6 | 2.0
+         0    10   20   30   40   50   60
+kinds: {run=4}
+places: {mountain=121.0}
+best pace over 0-5 km: 5:02/km
+best pace over 55-60 km: 6:00/km
+best pace over 60-65 km: 6:00/km
+best pace over 120-125 km: 6:57/km
+longest: 121.0 km on day 15, mountain
+km in all: 242.98000000000002

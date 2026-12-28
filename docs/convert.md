@@ -14,7 +14,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 옵션
 
-- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python에서 다른 점은 [convert-python.md](convert-python.md)에 있습니다. C(`c`)와 Go(`go`)도 변환하며, 다른 점은 [convert-c.md](convert-c.md)와 [convert-go.md](convert-go.md)에 있습니다. Java(`java`)는 아직 변환하지 않습니다. Java 프로젝트를 주면 아무것도 쓰지 않고 사용법 오류(종료 코드 2)로 멈춥니다. Java 샘플은 `record`와 `compare`만 됩니다(issue #344).
+- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python에서 다른 점은 [convert-python.md](convert-python.md)에 있습니다. C(`c`)와 Go(`go`)도 변환하며, 다른 점은 [convert-c.md](convert-c.md)와 [convert-go.md](convert-go.md)에 있습니다. Java(`java`)와 Kotlin(`kotlin`)은 아직 변환하지 않습니다. 두 언어의 프로젝트를 주면 아무것도 쓰지 않고 사용법 오류(종료 코드 2)로 멈춥니다. 샘플의 `record`와 `compare`만 됩니다(issue #344, #345). `.java`와 `.kt`가 함께 있으면 언어를 정하지 않고 `--lang`을 묻습니다. Kotlin 스크립트(`.kts`)는 소스로 세지 않습니다.
 - `--model <이름>`: 함수를 채울 모델. 기본 `sonnet`.
 - `--record-llm <폴더>`: 모델에 보낸 요청과 응답을 요청마다 파일 하나로 남깁니다(`src/llm.rs`의 `ReplayBackend` 형식). 새 폴더나 빈 폴더만 받습니다. 한 실행에서 같은 요청이 다시 나오면(검사가 거절한 수정은 크레이트를 그대로 두므로 다음 프롬프트도 같습니다) 두 번째부터는 `<키>-2.json`, `<키>-3.json`으로 남기고, 재생은 같은 순서로 답합니다. 첫 번째는 번호 없는 `<키>.json`이라 이전 녹화도 그대로 맞습니다. 파일마다 몇 번째 응답인지 `"seq": n`으로 적습니다. 재생에서 녹화된 횟수보다 더 물으면 재생이 녹화 때와 다른 길로 간 것이므로, 대신 답하지 않고 "녹화된 응답이 없습니다"(몇 번 녹화됐고 몇 번째로 물었는지)로 멈춥니다. `seq`가 없는 파일은 순번 녹화 이전 형식이라(그때는 같은 요청을 한 번만 남겼습니다) 몇 번을 물어도 마지막 파일로 답합니다. 파일의 `seq`와 파일 이름의 순번이 다르면 쓸 수 없는 녹화로 봅니다.
 - `--replay <폴더>`: 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 거기서 멈춥니다. 시험과 CI는 이 방식만 씁니다. 멈출 때 그 요청을 폴더에 `<키>.missed.json`으로 남깁니다(아래 "다시 녹화하기"). 이 파일은 폴더 안에 새 파일로 만든 뒤 그 이름으로 바꿔 넣습니다. 그래서 같은 이름의 링크가 폴더에 있어도 링크가 가리키는 파일에는 쓰지 않고, 링크를 이 파일로 바꿉니다(issue #191).
