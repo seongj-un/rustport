@@ -140,6 +140,7 @@ RAISING_CALLS = {
     ("datetime.date", "fromisocalendar"): ["ValueError"],
     ("datetime.date", "fromisoformat"): ["ValueError"],
     ("datetime.date", "fromordinal"): ["ValueError"],
+    ("operator", "indexOf"): ["ValueError"],
 }
 # Those that raise as `xs.pop()` and `a / b` do: it counts where a handler of
 # the program names it.
@@ -4804,8 +4805,23 @@ class Extractor:
         for key, unit in self.program.units.items():
             if unit.node is not None:
                 Analyzer(self.program, scopes[unit.rel], unit).run()
+            else:
+                self.default_factories(scopes[unit.rel], unit)
         for rel, code in self.program.module_code.items():
             ModuleCode(self.program, scopes[rel], rel).run(code)
+
+    def default_factories(self, scope, unit):
+        """The generated `__init__` of a dataclass calls the default
+        factories of its fields: when, and what they change."""
+        made = Unit(unit.rel, unit.qualname, None, {"params": []})
+        code = ModuleCode(self.program, scope, unit.rel)
+        code.unit = made
+        for stmt in self.program.declared[unit.cls].body:
+            value = stmt.value if isinstance(stmt, ast.AnnAssign) else None
+            for k in value.keywords if isinstance(value, ast.Call) else ():
+                if k.arg == "default_factory":
+                    code.visit(ast.copy_location(ast.Call(func=k.value, args=[], keywords=[]), k.value), [])
+        unit.timing, unit.later, unit.consts_mutated = made.timing, made.later, made.consts_mutated
 
     def mark_in_order(self):
         """Issue #294: a value of a module that depends on when it is
@@ -4836,6 +4852,11 @@ class Extractor:
 
         for key, unit in units.items():
             wait(("function", key), unit.timing)
+        for (rel, name), item in program.classes.items():
+            # A class without an `__init__` runs that of its base.
+            base = item["extends"]
+            if base and base.get("kind") == "named" and (rel, f"{name}.__init__") not in units:
+                waiting.setdefault(("function", (base["file"], f"{base['name']}.__init__")), []).append(("function", (rel, f"{name}.__init__")))
         for key, unit in firsts.items():
             wait(("value", key), unit.timing)
             if self.can_raise(unit):
@@ -4999,7 +5020,7 @@ class Extractor:
                 elif name in inside and name not in own:
                     if item is not None:
                         left.setdefault(at, name)
-                    while item is None and between and between[-1] > inside[name]:
+                    while between and between[-1] > inside[name]:
                         place = between.pop()
                         left[place] = name
                         inside[code[place][1]["name"]] = place
@@ -5714,6 +5735,9 @@ class Analyzer:
         timing = self.timing
         func = node.func
         found = self.scope.dotted(func)
+        if found and found[0] == "project" and found[1:] in self.program.classes:
+            # `module.Class()`, or a class without an `__init__` of its own.
+            timing.calls.add((found[1], f"{found[2]}.__init__"))
         if found and found[0] == "std":
             module, name = found[1:]
             if module in UNTIMED_VALUES:
@@ -6154,7 +6178,8 @@ class Analyzer:
         if isinstance(func, ast.Attribute):
             if func.attr in MUTATING_METHODS:
                 self.changed(self.value(func.value))
-        if self.program.changes_argument(self.scope, node):
+        if self.program.changes_argument(self.scope, node) or (
+                isinstance(func, ast.Name) and func.id == "next" and node.args and self.program.builtin_at(self.scope.rel, func, "next")):
             self.changed(self.value(node.args[0]))
         if isinstance(func, ast.Attribute):
             found = self.scope.dotted(func)
@@ -7777,6 +7802,9 @@ class OutsideUses:
                     self.use(rel, n, what)
             elif isinstance(n, (*FUNCTIONS, ast.ClassDef)):
                 self.own_decorators(rel, n)
+            stream = self.stream_set(rel, n)
+            if stream is not None:
+                self.add(rel, n, "construct", f"sys.{stream} = ..")
         for rel, n, what in self.system.missing:
             if id(n) in self.reach.ids:
                 self.add_std(rel, n, what)
@@ -7784,6 +7812,20 @@ class OutsideUses:
             if rel in self.reach.loaded:
                 self.class_constructs(rel, node)
         return [{"file": f, "line": line, "kind": kind, "name": name} for f, line, kind, name in sorted(self.found)]
+
+    def stream_set(self, rel, n):
+        """`stdout` for a node that puts another value in `sys.stdout`
+        (review of PR #332): what `print` writes goes there, and the
+        runtime's goes to the real one."""
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
+            of, name = n.value, n.attr
+        elif attribute_set_of(n) is not None and len(n.args) == 3:
+            of, name = n.args[0], literal_of(n.args[1])
+        else:
+            return None
+        if name not in ("stdin", "stdout", "stderr") or isinstance(of, ast.Name) and self.program.bound_here_at(rel, of, of.id):
+            return None
+        return name if self.scopes[rel].dotted(of) == ("std", "sys", None) else None
 
     def add(self, rel, node, kind, name):
         # The text of a decorator is as long as the source makes it.

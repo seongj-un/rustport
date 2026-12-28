@@ -7688,7 +7688,7 @@ fn only_known_names_are_called_to_see_whether_a_date_is_one() {
 /// The controls: those that only read, and a parameter of the same name.
 #[test]
 fn standard_functions_that_change_their_argument_or_raise_are_known() {
-    let text = "import bisect\nimport heapq\nimport operator\nfrom bisect import insort as put\nfrom datetime import date\n\nQUEUE: list[int] = []\nSORTED: list[int] = [1]\n\n\nclass Box:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n\n    def push(self, x: int) -> None:\n        heapq.heappush(self.items, x)\n\n    def first(self, n: int) -> list[int]:\n        return heapq.nsmallest(n, self.items)\n\n\ndef push(h: list[int], x: int) -> None:\n    heapq.heappush(h, x)\n\n\ndef insert(xs: list[int], x: int) -> None:\n    put(xs, x)\n\n\ndef both(h: list[int]) -> None:\n    push(h, 1)\n\n\ndef find(xs: list[int], x: int) -> int:\n    return bisect.bisect_left(xs, x)\n\n\ndef own(put, xs: list[int]) -> None:\n    put(xs, 1)\n\n\ndef queue(x: int) -> int:\n    heapq.heappush(QUEUE, x)\n    return bisect.bisect(SORTED, x)\n\n\ndef take(h: list[int]) -> int:\n    return heapq.heappop(h)\n\n\ndef day(text: str) -> date:\n    return date.fromisoformat(text)\n\n\ndef leap() -> date:\n    return date(2024, 2, 29)\n\n\ndef no_leap() -> date:\n    return date(2023, 2, 29)\n\n\ndef divide(a: int, b: int) -> float:\n    return operator.truediv(a, b)\n\n\ndef add(a: int, b: int) -> int:\n    return operator.add(a, b)\n\n\ndef size(x: int) -> int:\n    if x < 0:\n        raise ValueError(x)\n    return x\n\n\ndef top(xs: list[int]) -> list[int]:\n    return heapq.nlargest(2, xs, size)\n\n\ndef low(xs: list[int]) -> list[int]:\n    return heapq.nsmallest(2, xs)\n\n\ndef place(xs: list[int], x: int) -> None:\n    put(xs, x, key=size)\n\n\nif __name__ == \"__main__\":\n    try:\n        print(take([]), divide(1, 0))\n    except (IndexError, ZeroDivisionError):\n        print(\"none\")\n";
+    let text = "import bisect\nimport heapq\nimport operator\nfrom bisect import insort as put\nfrom datetime import date\n\nQUEUE: list[int] = []\nSORTED: list[int] = [1]\n\n\nclass Box:\n    def __init__(self) -> None:\n        self.items: list[int] = []\n\n    def push(self, x: int) -> None:\n        heapq.heappush(self.items, x)\n\n    def first(self, n: int) -> list[int]:\n        return heapq.nsmallest(n, self.items)\n\n\ndef push(h: list[int], x: int) -> None:\n    heapq.heappush(h, x)\n\n\ndef insert(xs: list[int], x: int) -> None:\n    put(xs, x)\n\n\ndef both(h: list[int]) -> None:\n    push(h, 1)\n\n\ndef find(xs: list[int], x: int) -> int:\n    return bisect.bisect_left(xs, x)\n\n\ndef own(put, xs: list[int]) -> None:\n    put(xs, 1)\n\n\ndef queue(x: int) -> int:\n    heapq.heappush(QUEUE, x)\n    return bisect.bisect(SORTED, x)\n\n\ndef take(h: list[int]) -> int:\n    return heapq.heappop(h)\n\n\ndef day(text: str) -> date:\n    return date.fromisoformat(text)\n\n\ndef leap() -> date:\n    return date(2024, 2, 29)\n\n\ndef no_leap() -> date:\n    return date(2023, 2, 29)\n\n\ndef divide(a: int, b: int) -> float:\n    return operator.truediv(a, b)\n\n\ndef index(xs: list[int], x: int) -> int:\n    return operator.indexOf(xs, x)\n\n\ndef add(a: int, b: int) -> int:\n    return operator.add(a, b)\n\n\ndef size(x: int) -> int:\n    if x < 0:\n        raise ValueError(x)\n    return x\n\n\ndef top(xs: list[int]) -> list[int]:\n    return heapq.nlargest(2, xs, size)\n\n\ndef low(xs: list[int]) -> list[int]:\n    return heapq.nsmallest(2, xs)\n\n\ndef place(xs: list[int], x: int) -> None:\n    put(xs, x, key=size)\n\n\nif __name__ == \"__main__\":\n    try:\n        print(take([]), divide(1, 0))\n    except (IndexError, ZeroDivisionError):\n        print(\"none\")\n";
     let program = program_of(&[("main.py", text)]);
     let f = |name: &str| function(&program, "main.py", name);
     for (name, changes) in [
@@ -7710,6 +7710,7 @@ fn standard_functions_that_change_their_argument_or_raise_are_known() {
         ("leap", vec![]),
         ("no_leap", vec!["ValueError"]),
         ("divide", vec!["ZeroDivisionError"]),
+        ("index", vec!["ValueError"]),
         ("top", vec!["ValueError"]),
         ("place", vec!["ValueError"]),
         ("low", vec![]),
@@ -7731,4 +7732,263 @@ fn standard_functions_that_change_their_argument_or_raise_are_known() {
         };
         assert_eq!(c.mutated, changes, "{name}");
     }
+}
+
+/// Review of PR #332: a buffer or a counter made at the top of a module is
+/// one object for all who read it, also inside an object, and also when the
+/// class only inherits the `__init__` that makes it, is another module's, or
+/// is a dataclass with a default factory. Read through a function that makes
+/// a new one, the text was empty and the number 1 at every read. The
+/// controls: what is the same at every read stays such a function.
+#[test]
+fn top_level_buffers_and_counters_are_one_object() {
+    let base = r#"import io
+from dataclasses import dataclass, field
+
+
+class Report:
+    def __init__(self) -> None:
+        self.out = io.StringIO()
+
+
+class Longer(Report):
+    def text(self) -> str:
+        return self.out.getvalue()
+
+
+class Longest(Longer):
+    pass
+
+
+@dataclass
+class Log:
+    out: io.StringIO = field(default_factory=io.StringIO)
+
+
+class Plain:
+    def __init__(self) -> None:
+        self.size = 1
+
+
+class Plainer(Plain):
+    pass
+
+
+@dataclass
+class Names:
+    names: list[str] = field(default_factory=list)
+"#;
+    let head = r#"import base
+import csv
+import io
+import itertools
+from base import Log, Longer, Longest, Names, Plainer, Report
+
+
+class Ids:
+    def __init__(self) -> None:
+        self.ids = itertools.count(1)
+
+    def new(self) -> int:
+        return next(self.ids)
+
+
+def table(text: str) -> list[dict[str, str]]:
+    return list(csv.DictReader(io.StringIO(text)))
+
+
+def joined(rows: list[str]) -> str:
+    buf = io.StringIO()
+    csv.writer(buf).writerow(rows)
+    return buf.getvalue()
+
+
+"#;
+    let tail = r#"
+
+def new_id() -> int:
+    return next(IDS) + MADE.new()
+
+
+def take(numbers) -> int:
+    return next(numbers)
+
+
+print(new_id(), take(GIVEN), next(iter(LETTERS)))
+"#;
+    // The value, and whether it is computed once at its place or changed.
+    let rows: &[(&str, &str, bool, bool)] = &[
+        ("BUF", "io.StringIO()", true, false),
+        ("W", "csv.writer(BUF)", true, false),
+        ("REPORT", "Report()", true, false),
+        ("LONGER", "Longer()", true, false),
+        ("LONGEST", "Longest()", true, false),
+        ("OF_MODULE", "base.Longer()", true, false),
+        ("LOG", "Log()", true, false),
+        ("LOGS", "[base.Log()]", true, false),
+        ("IDS", "itertools.count(1)", false, true),
+        ("GIVEN", "itertools.count(1)", false, true),
+        ("MADE", "Ids()", false, true),
+        // A function with a buffer of its own.
+        ("TABLE", r#"table("a,b\n1,2\n")"#, true, false),
+        ("TEXT", r#"joined(["a", "b"])"#, true, false),
+        // The same at every read.
+        ("PLAIN", "Plainer()", false, false),
+        ("NAMES", "Names()", false, false),
+        ("LETTERS", r#"["a", "b"]"#, false, false),
+    ];
+    let mut main = head.to_string();
+    for (name, value, ..) in rows {
+        main.push_str(&format!("{name} = {value}\n"));
+    }
+    main.push_str(tail);
+    let program = program_of(&[("base.py", base), ("main.py", &main)]);
+    assert!(
+        program.outside_uses.is_empty(),
+        "{:?}",
+        program.outside_uses
+    );
+    let found: Vec<(&str, bool, bool)> = constants(&program)
+        .iter()
+        .map(|c| (c.name.as_str(), c.in_order, c.mutated))
+        .collect();
+    let expected: Vec<(&str, bool, bool)> = rows
+        .iter()
+        .map(|(name, _, in_order, mutated)| (*name, *in_order, *mutated))
+        .collect();
+    assert_eq!(found, expected);
+}
+
+/// Review of PR #308: `n` is set inside the loop, so it is a local of the
+/// function with the loop. A value computed at its place after it would end
+/// that function; when a later value reads `n`, both stay statements, or the
+/// conversion stops where a function reads one of them. They were moved
+/// away from `n` without a mark.
+#[test]
+fn a_value_that_reads_a_name_set_inside_a_loop_keeps_those_before_it() {
+    let ask = "while True:\n    n = int(input())\n    if n >= 0:\n        break\n";
+    // The constants, the lines of the statements, and whether it stops.
+    let rows: &[(&str, &[&str], &[u32], bool)] = &[
+        (
+            "a = int(input())\nb = n * a\nprint(b)\n",
+            &[],
+            &[1, 5, 6, 7],
+            false,
+        ),
+        (
+            "a = int(input())\nb = n * a\nc = int(input())\nd = b + c\nprint(d)\n",
+            &[],
+            &[1, 5, 6, 7, 8, 9],
+            false,
+        ),
+        (
+            "a = int(input())\nb = int(input()) + n\nprint(a, b)\n",
+            &[],
+            &[1, 5, 6, 7],
+            false,
+        ),
+        (
+            "a = int(input())\nb = n * a\n\n\ndef show():\n    print(a)\n\n\nshow()\nprint(b)\n",
+            &["a"],
+            &[1, 6, 13, 14],
+            true,
+        ),
+        // `n` is not needed any more after `a`.
+        (
+            "print(n)\na = int(input())\nb = a * 2\nprint(b)\n",
+            &["a", "b"],
+            &[1, 5, 8],
+            false,
+        ),
+    ];
+    for (code, names, lines, stops) in rows {
+        let program = program_of(&[("main.py", &format!("{ask}{code}"))]);
+        let found: Vec<&str> = constants(&program)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let statements = &program.module("main.py").unwrap().statements;
+        let at: Vec<u32> = statements.iter().map(|s| s.span.line).collect();
+        assert_eq!(
+            (found.as_slice(), at.as_slice()),
+            (*names, *lines),
+            "{code}"
+        );
+        let marks: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        let expected: &[&str] = if *stops {
+            &["module value between a name set inside a statement and its use (n)"]
+        } else {
+            &[]
+        };
+        assert_eq!(marks, expected, "{code}");
+    }
+}
+
+/// Review of PR #332: what functions print goes to the stream that the
+/// program put in `sys.stdout`, and the runtime's `print` goes to the real
+/// one, so the conversion stops. The controls: another object of that name,
+/// a stream that is only read or handed on, and code that does not run.
+#[test]
+fn putting_another_stream_in_sys_stops() {
+    let text = r#"import csv
+import sys
+import sys as system
+
+
+class Box:
+    stdout = 0
+
+
+def quiet(path):
+    with open(path) as sys.stdin:
+        pass
+    sys.stdout = open(path)
+    system.stderr = system.stdout
+    setattr(sys, "stdout", sys.__stdout__)
+
+
+def local():
+    import sys as s
+    s.stdout, kept = s.stderr, s.stdout
+    return kept
+
+
+def own(sys):
+    sys.stdout = 1
+    Box.stdout = 2
+
+
+def never():
+    sys.stdout = None
+
+
+csv.writer(sys.stdout).writerow(["a"])
+print("b", file=sys.stderr)
+quiet("a")
+local()
+own(Box())
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), text).unwrap();
+    let program = frontend::extract_py_from(dir.path(), None, Some("main.py"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<String> = program
+        .outside_uses
+        .iter()
+        .map(|u| format!("{:?} {} {}:{}", u.kind, u.name, u.file, u.line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "Construct sys.stdin = .. main.py:11",
+            "Construct sys.stdout = .. main.py:13",
+            "Construct sys.stderr = .. main.py:14",
+            "Construct sys.stdout = .. main.py:15",
+            "Construct sys.stdout = .. main.py:20",
+        ]
+    );
 }
