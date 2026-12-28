@@ -2569,7 +2569,8 @@ fn ordinary_locale_calls_and_date_text_reach_the_model() {
 /// like Python and a TypeScript `localeCompare`/`normalize`/`Intl` call the
 /// entry point reaches stop before any model call (an empty replay folder:
 /// a call would fail), each listed under its own report key; the TS one in
-/// a function nothing calls is a note only.
+/// a function nothing calls is a note only. So does what only Node can do
+/// (issue #267).
 #[test]
 fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     let _serial = serial();
@@ -2600,6 +2601,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\n",
     )
     .unwrap();
+    let node = dir.path().join("node");
+    fs::create_dir_all(node.join("src")).unwrap();
+    fs::write(
+        node.join("src/main.ts"),
+        "import { randomUUID } from \"crypto\";\nimport chalk from \"chalk\";\n\nexport function add(name: string): string {\n  return `${randomUUID()} ${name}`;\n}\n\ntry {\n  console.log(chalk.red(add(\"a\")));\n} catch (error) {\n  console.error(\"failed\", error);\n}\n",
+    )
+    .unwrap();
     // Issue #265: a name without a value in the source.
     let declared = dir.path().join("declared");
     fs::create_dir_all(declared.join("src")).unwrap();
@@ -2611,6 +2619,17 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
+        (
+            &node,
+            "ts",
+            "변환한 프로그램이 Node와 똑같이 할 수 없는 것이 있어 모델을 부르지 않고 멈췄습니다",
+            "node_outside_v1",
+            vec![
+                "main.ts:5: Node feature outside the v1 range (crypto.randomUUID)",
+                "main.ts:9: Node feature outside the v1 range (chalk)",
+                "main.ts:11: Node feature outside the v1 range (console.error(error))",
+            ],
+        ),
         (
             &classes,
             "ts",
@@ -2683,7 +2702,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         for (line, want) in listed.iter().zip(&calls) {
             assert!(line.starts_with(want), "{lang}: {line} vs {want}");
         }
-        if lang == "ts" {
+        if key == "locale_outside_v1" {
             assert!(
                 stdout.contains("main.ts:6: normalize: 로캘·유니코드 데이터 함수(v1 범위 밖)이지만 진입점에서 닿지 않는"),
                 "{stdout}"
@@ -3217,6 +3236,52 @@ fn what_nothing_reaches_goes_on_to_the_model() {
         "{stdout}"
     );
     assert!(dir.path().join("out/src/main.rs").exists(), "{stdout}");
+}
+
+/// Issue #271: what only computes goes on to the model, with the note of
+/// its import. A function the runtime has, but that came with a star, stops
+/// with a sentence of its own: not that the runtime does not have it.
+#[test]
+fn what_only_computes_goes_on_and_a_star_import_has_its_own_reason() {
+    let _serial = serial();
+    let heap = "import heapq\nimport operator\n\n\ndef first(h: list[int]) -> int:\n    heapq.heapify(h)\n    return operator.add(h[0], 1)\n\n\nif __name__ == \"__main__\":\n    print(first([2, 1]))\n";
+    let star =
+        "from common import *\n\nif __name__ == \"__main__\":\n    print(os.path.exists(\"a\"))\n";
+    let missing = "런타임에 없는 표준 모듈의 이름";
+    let own = "쓰는 파일에서 직접 import os, import time으로";
+    for (files, stops) in [
+        (vec![("main.py", heap)], false),
+        (vec![("main.py", star), ("common.py", "import os\n")], true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &files,
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{stdout}");
+        assert_eq!(
+            stdout.contains("녹화된 응답이 없습니다"),
+            !stops,
+            "{stdout}"
+        );
+        assert!(!stdout.contains(missing), "{stdout}");
+        assert_eq!(stdout.contains(own), stops, "{stdout}");
+        let uses = report.get("outside_uses");
+        assert_eq!(uses.is_some(), stops, "{report}");
+        if let Some(uses) = uses {
+            assert_eq!(
+                *uses,
+                serde_json::json!([{
+                    "kind": "star_import",
+                    "name": "os.path.exists",
+                    "places": ["main.py:4"],
+                }])
+            );
+        }
+    }
 }
 
 /// Issue #271: a TypeScript member name with half a character is another

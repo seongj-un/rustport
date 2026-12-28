@@ -305,7 +305,7 @@
     {
       "file": "odd.py",
       "line": 3,
-      "kind": "standard",
+      "kind": "star_import",
       "name": "os.path.*"
     },
     {
