@@ -210,6 +210,23 @@ pub fn unique(name: String, taken: impl Fn(&str) -> bool) -> String {
         .expect("an unused name")
 }
 
+/// What [`unique`] gives, counted on from `next`, which starts at 2 and is
+/// kept for the name: for names that stay taken once they are given, so
+/// that many of one name are not each counted up from 2 (issue #205).
+pub fn unique_from(name: String, next: &mut usize, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(&name) {
+        return name;
+    }
+    let plain = bare(&name);
+    loop {
+        let candidate = format!("{plain}{next}");
+        *next += 1;
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 /// The names of one scope, given out one after another. Each is what
 /// [`unique`] gives, but a name that many ask for is not counted up from 2
 /// for each of them: 8,192 of one name took 5 s (issue #274).
@@ -347,6 +364,35 @@ mod tests {
             out.push(want);
         }
         assert_eq!(out[..5], ["a", "a3", "a2", "a4", "a5"]);
+    }
+
+    /// Issue #205: the type names are the ones `unique` counts up to, and
+    /// each of 8,192 of one name is looked for twice, not from 2 on.
+    #[test]
+    fn a_name_counted_on_is_the_unique_one() {
+        let mut next: BTreeMap<String, usize> = BTreeMap::new();
+        let mut out: Vec<String> = Vec::new();
+        for name in ["A", "A3", "A", "A", "A", "r#type", "type", "r#type", "A2"] {
+            let want = unique(name.into(), |n| out.iter().any(|o| o == n));
+            let from = next.entry(bare(name).to_string()).or_insert(2);
+            let got = unique_from(name.into(), from, |n| out.iter().any(|o| o == n));
+            assert_eq!(got, want);
+            out.push(want);
+        }
+        assert_eq!(out[..5], ["A", "A3", "A2", "A4", "A5"]);
+
+        let asked = std::cell::Cell::new(0);
+        let mut given = BTreeSet::new();
+        let mut from = 2;
+        for _ in 0..8192 {
+            let name = unique_from("A".into(), &mut from, |n| {
+                asked.set(asked.get() + 1);
+                given.contains(n)
+            });
+            given.insert(name);
+        }
+        assert_eq!(asked.get(), 1 + 2 * 8191);
+        assert!(given.contains("A8192") && !given.contains("A8193"));
     }
 
     /// What goes beside a name is given with it, and a name whose own is

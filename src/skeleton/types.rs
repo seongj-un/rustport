@@ -412,6 +412,8 @@ pub struct Types<'p> {
     pub decls: BTreeMap<String, Vec<Decl>>,
     /// Rust type names in use, per module.
     taken: BTreeSet<(String, String)>,
+    /// The number after the last one given to a name ([`numbers_of`]).
+    numbers: BTreeMap<(String, String), usize>,
     /// Anonymous object and union types already declared: module and key
     /// to path, with the type parameters each uses.
     anon: BTreeMap<(String, String), (RTy, Met)>,
@@ -447,6 +449,17 @@ pub struct Types<'p> {
     /// How many types the deepest value has inside each other
     /// ([`circles::Held::depth`]).
     pub depth: usize,
+}
+
+/// Where the numbers of a type name of `module` go on
+/// ([`names::unique_from`]).
+fn numbers_of<'a>(
+    numbers: &'a mut BTreeMap<(String, String), usize>,
+    module: &str,
+    name: &str,
+) -> &'a mut usize {
+    let key = (module.to_string(), names::bare(name).to_string());
+    numbers.entry(key).or_insert(2)
 }
 
 /// A type parameter of a generic type: (file, item, parameter).
@@ -523,7 +536,8 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
         }
         BTreeSet::new()
     }
-    let mut params: BTreeMap<(&str, &str), &[String]> = BTreeMap::new();
+    // The place of each parameter, by its item.
+    let mut params: BTreeMap<(&str, &str), BTreeMap<&str, usize>> = BTreeMap::new();
     let mut passed: BTreeMap<(&str, &str, usize), Vec<TypeParamOf>> = BTreeMap::new();
     let mut work: Vec<TypeParamOf> = Vec::new();
     for module in &program.modules {
@@ -545,7 +559,10 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
                 continue;
             }
             let owner = (module.file.as_str(), item.name());
-            params.insert(owner, names);
+            let places = params.entry(owner).or_default();
+            for (i, name) in names.iter().enumerate() {
+                places.entry(name).or_insert(i);
+            }
             let mut uses = Uses::default();
             for ty in types {
                 walk(ty, &mut uses);
@@ -562,7 +579,7 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
         let (file, item, name) = param;
         let position = params
             .get(&(file, item))
-            .and_then(|names| names.iter().position(|n| n == name));
+            .and_then(|places| places.get(name).copied());
         // A method's own type parameter is not its class's.
         let Some(position) = position else { continue };
         if keyed.insert(param) {
@@ -690,6 +707,7 @@ impl<'p> Types<'p> {
             declared: BTreeMap::new(),
             decls: BTreeMap::new(),
             taken: BTreeSet::new(),
+            numbers: BTreeMap::new(),
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
             left_behind: false,
@@ -743,6 +761,8 @@ impl<'p> Types<'p> {
     /// `serde`). A type of the same name in the source is hidden there too.
     fn name_params(&mut self) {
         let mut params: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        // `class T[T]`: `impl<T> T<T>` would be one of the parameter.
+        let mut of_itself: BTreeSet<(&str, &str)> = BTreeSet::new();
         for module in &self.program.modules {
             for item in &module.items {
                 let names = match item {
@@ -751,8 +771,12 @@ impl<'p> Types<'p> {
                     Item::Class(c) => &c.type_params,
                     Item::Enum(_) | Item::Function(_) | Item::Const(_) => continue,
                 };
-                let of_module = params.entry(&self.modules[&module.file]).or_default();
+                let rust_mod = self.modules[&module.file].as_str();
+                let of_module = params.entry(rust_mod).or_default();
                 of_module.extend(names.iter().map(String::as_str));
+                if names.iter().any(|name| name == item.name()) {
+                    of_itself.insert((rust_mod, item.name()));
+                }
             }
         }
         let renamed: BTreeSet<(&str, &str)> = (self.declared.iter())
@@ -770,9 +794,12 @@ impl<'p> Types<'p> {
                 let mut rust = name.to_string();
                 if RESERVED_TYPE_NAMES.contains(&name)
                     || renamed.contains(&(module, name))
+                    || of_itself.contains(&(module, name))
                     || name.starts_with(char::is_lowercase)
                 {
-                    rust = names::unique(names::pascal(name), |n| {
+                    let wanted = names::pascal(name);
+                    let next = numbers_of(&mut self.numbers, module, &wanted);
+                    rust = names::unique_from(wanted, next, |n| {
                         RESERVED_TYPE_NAMES.contains(&n)
                             || names.contains(n)
                             || self.taken.contains(&(module.to_string(), n.to_string()))
@@ -800,7 +827,8 @@ impl<'p> Types<'p> {
     /// prelude, the module header's imports): a TypeScript `type Result`
     /// becomes `Result2`, and `Result<T, Exception>` keeps meaning Rust's.
     pub fn claim(&mut self, module: &str, name: String) -> String {
-        let name = names::unique(name, |n| {
+        let next = numbers_of(&mut self.numbers, module, &name);
+        let name = names::unique_from(name, next, |n| {
             RESERVED_TYPE_NAMES.contains(&n)
                 || self.taken.contains(&(module.to_string(), n.to_string()))
         });

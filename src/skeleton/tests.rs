@@ -1392,6 +1392,38 @@ fn a_type_parameter_hides_no_other_type() {
     );
 }
 
+/// Issue #205: Python's `class T[T]` has a parameter of its own name. In
+/// `impl<T> T<T>` the type is the parameter, which takes no argument
+/// (E0109), so the parameter gets another name.
+#[test]
+fn a_type_parameter_named_like_its_own_class_is_renamed() {
+    use serde_json::json;
+    let t = || json!({"kind": "type_param", "name": "T"});
+    let mut class = ir_generic_class("T", 1, &["T"], &[("held", t())]);
+    let mut get = ir_function("get", 1, json!({"kind": "int"}));
+    get.as_object_mut().unwrap().remove("item");
+    get["returns"] = t();
+    class["methods"] =
+        json!([{"function": get, "is_static": false, "private": false, "mutates_this": false}]);
+    let own = json!({"kind": "named", "name": "T", "file": "main.py", "args": [t()]});
+    let items = vec![
+        class,
+        ir_generic_class("Pair", 2, &["T"], &[("left", t()), ("right", own)]),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = &s.render_alone().files["src/main_py.rs"];
+    for expect in [
+        "pub struct T<T2> {\n    pub held: T2,\n}",
+        "> T<T2> {",
+        "pub fn get(&self, a: i64) -> T2 {",
+        "pub struct Pair<T2> {\n    pub left: T2,\n    pub right: T<T2>,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// Review of PR #172: a generic type that holds itself gets its `Box` and,
 /// where its parameter is a key, the bound too, an alias made a struct as
 /// well; a parameter with another name in Rust is found by that one.
