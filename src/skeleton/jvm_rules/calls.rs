@@ -178,8 +178,9 @@ fn untold_array(name: &str, marks: usize) -> Option<String> {
 
 /// How many `[]` `tokens` starts with.
 fn array_marks(tokens: &[Token]) -> usize {
-    let pairs = tokens.chunks_exact(2);
-    pairs.take_while(|p| p[0].is("[") && p[1].is("]")).count()
+    let (pairs, _) = tokens.as_chunks::<2>();
+    let marks = pairs.iter().take_while(|p| p[0].is("[") && p[1].is("]"));
+    marks.count()
 }
 
 /// Whether the value that `tokens` starts with has the type of an array in
