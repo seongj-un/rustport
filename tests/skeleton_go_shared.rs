@@ -1820,53 +1820,56 @@ func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); f
             "a.in = bufio.NewScanner(strings.NewReader(\"x\")); a.in.Scan()",
         ),
     ];
-    // Every case is a package of one program.
-    let package = |n: usize| format!("p{n}/app.go");
-    let mut files: Vec<(String, String)> = cases
-        .iter()
-        .enumerate()
-        .map(|(n, (_, body))| {
-            let text = text.replace("PACKAGE", &format!("p{n}"));
-            (package(n), text.replace("BODY", body))
-        })
-        .collect();
-    let lines = |line: &dyn Fn(usize) -> String| (0..cases.len()).map(line).collect::<String>();
-    files.push((
-        "main.go".into(),
-        format!(
-            "package main\n\nimport (\n{})\n\nfunc main() {{\n{}}}\n",
-            lines(&|n| format!("\t\"probe/p{n}\"\n")),
-            lines(&|n| format!("\tp{n}.Main()\n")),
-        ),
-    ));
-    let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (&**f, &**t)).collect();
-    let program = extract(&files);
-    for (n, (want, body)) in cases.iter().enumerate() {
-        let new_app = program
-            .modules
+    // Every case is a package. A program gets a few of them: `words` runs every
+    // `Command` there is, and a type with more than 32 shared interfaces stops.
+    for cases in cases.chunks(16) {
+        let package = |n: usize| format!("p{n}/app.go");
+        let mut files: Vec<(String, String)> = cases
             .iter()
-            .filter(|m| m.file == package(n))
-            .flat_map(|m| &m.items)
-            .find_map(|i| match i {
-                Item::Function(f) if f.name == "NewApp" => Some(f),
-                _ => None,
+            .enumerate()
+            .map(|(n, (_, body))| {
+                let text = text.replace("PACKAGE", &format!("p{n}"));
+                (package(n), text.replace("BODY", body))
             })
-            .unwrap();
-        let stops: Vec<&str> = program
-            .unsupported
-            .iter()
-            .filter(|u| u.file == package(n))
-            .map(|u| u.construct.as_str())
             .collect();
-        let got = match (new_app.returns_kept, new_app.returns_fresh) {
-            (true, false) if stops == [KEPT_OUTSIDE] => "stop",
-            (true, false) if stops == [KEPT_PART] => "part",
-            (true, false) if stops.is_empty() => "kept",
-            (false, true) if stops.is_empty() => "fresh",
-            (false, false) if stops.is_empty() => "neither",
-            _ => "something else",
-        };
-        assert_eq!(got, *want, "{body}\n{stops:?}");
+        let lines = |line: &dyn Fn(usize) -> String| (0..cases.len()).map(line).collect::<String>();
+        files.push((
+            "main.go".into(),
+            format!(
+                "package main\n\nimport (\n{})\n\nfunc main() {{\n{}}}\n",
+                lines(&|n| format!("\t\"probe/p{n}\"\n")),
+                lines(&|n| format!("\tp{n}.Main()\n")),
+            ),
+        ));
+        let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (&**f, &**t)).collect();
+        let program = extract(&files);
+        for (n, (want, body)) in cases.iter().enumerate() {
+            let new_app = program
+                .modules
+                .iter()
+                .filter(|m| m.file == package(n))
+                .flat_map(|m| &m.items)
+                .find_map(|i| match i {
+                    Item::Function(f) if f.name == "NewApp" => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let stops: Vec<&str> = program
+                .unsupported
+                .iter()
+                .filter(|u| u.file == package(n))
+                .map(|u| u.construct.as_str())
+                .collect();
+            let got = match (new_app.returns_kept, new_app.returns_fresh) {
+                (true, false) if stops == [KEPT_OUTSIDE] => "stop",
+                (true, false) if stops == [KEPT_PART] => "part",
+                (true, false) if stops.is_empty() => "kept",
+                (false, true) if stops.is_empty() => "fresh",
+                (false, false) if stops.is_empty() => "neither",
+                _ => "something else",
+            };
+            assert_eq!(got, *want, "{body}\n{stops:?}");
+        }
     }
 }
 
