@@ -319,24 +319,28 @@ impl fmt::Debug for V {
 
 /// What a method of Java that takes any value takes: every [`Object`], and
 /// a Rust string.
+///
+/// The macros call its method on whatever they get, where a method of the
+/// program with the same name would be called instead: the rules for Java
+/// give no method this name.
 pub trait Value {
-    fn value(&self) -> V;
+    fn to_value_v(&self) -> V;
 }
 
 impl<T: Object> Value for T {
-    fn value(&self) -> V {
+    fn to_value_v(&self) -> V {
         self.to_v()
     }
 }
 
 impl Value for str {
-    fn value(&self) -> V {
+    fn to_value_v(&self) -> V {
         V::Str(self.into())
     }
 }
 
 impl Value for String {
-    fn value(&self) -> V {
+    fn to_value_v(&self) -> V {
         V::Str(self.into())
     }
 }

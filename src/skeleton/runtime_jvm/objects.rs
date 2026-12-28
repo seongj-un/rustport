@@ -14,7 +14,7 @@ pub fn hash_code<T: Object>(x: &T) -> i32 {
 
 /// `Objects.toString(x)`: `null` for `null`.
 pub fn to_string<T: Value + ?Sized>(x: &T) -> JString {
-    x.value().to_jstring()
+    x.to_value_v().to_jstring()
 }
 
 /// `Objects.toString(x, other)`: `other` for `null`.

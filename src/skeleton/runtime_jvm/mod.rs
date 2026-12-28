@@ -167,12 +167,12 @@ pub(crate) fn unsupported(what: &str) -> ! {
 
 /// A value for [`format::format`] and the others: `jvm::v(&x)`.
 pub fn v<T: Value + ?Sized>(x: &T) -> V {
-    x.value()
+    x.to_value_v()
 }
 
 /// `String.valueOf(x)`, `"" + x`: the text of any value, `null` for `None`.
 pub fn string_of<T: Value + ?Sized>(x: &T) -> JString {
-    x.value().to_jstring()
+    x.to_value_v().to_jstring()
 }
 
 /// `a / b` on `int` or `long`: toward zero, `MIN_VALUE / -1` is
@@ -247,7 +247,7 @@ macro_rules! value_list {
     ($($arg:expr),+ $(,)?) => {{
         #[allow(unused_imports)]
         use jvm::Value as _;
-        [$(($arg).value()),+]
+        [$(($arg).to_value_v()),+]
     }};
 }
 

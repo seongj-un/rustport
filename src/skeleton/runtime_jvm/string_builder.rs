@@ -40,7 +40,7 @@ impl StringBuilder {
     /// `b.append(x)` for any value: a `u16` is a `char`, `None` is `null`.
     pub fn append<T: Value + ?Sized>(&self, x: &T) -> &StringBuilder {
         // Its `toString()` may use this builder.
-        let text = x.value().to_jstring();
+        let text = x.to_value_v().to_jstring();
         self.units_mut().extend_from_slice(&text.units());
         self
     }
@@ -63,7 +63,7 @@ impl StringBuilder {
         offset: i32,
         x: &T,
     ) -> Result<&StringBuilder, Throwable> {
-        let text = x.value().to_jstring();
+        let text = x.to_value_v().to_jstring();
         let at = range(offset, self.length(), self.units().len())?.start;
         self.units_mut()
             .splice(at..at, text.units().iter().copied());
