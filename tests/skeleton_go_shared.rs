@@ -1633,6 +1633,58 @@ fn a_variable_with_many_aliases_is_read_in_seconds() {
     assert!(took.as_secs() < 30, "{took:?}");
 }
 
+/// Issues #231 and #343: long lines of functions and types, each of which
+/// took the time of its square or more: 1,600 functions that call their
+/// neighbours 9 s, 8,000 types one in the other 7 s, ten uses of a slice of
+/// 80,000 dimensions 7 s.
+#[test]
+fn long_lines_of_functions_and_types_are_read_in_seconds() {
+    let commands = "package main\n\nimport \"fmt\"\n\ntype Command interface{ Run() }\n\ntype add struct{ m map[string]int }\n\nfunc (c *add) Run() { c.m[\"x\"]++ }\n\nvar commands = map[string]Command{}\n\nfunc register(n string, c Command) { commands[n] = c }\n\n";
+    let mut functions =
+        "package main\n\nimport \"fmt\"\n\ntype app struct{ n int }\n\nvar held []*app\n\nfunc open() *app { a := &app{}; f0(a, 3); return a }\n\nfunc main() { fmt.Println(open().n) }\n\n"
+            .to_string();
+    let n = 6000;
+    for k in 0..n {
+        functions += &format!("func f{k}(a *app, i int) {{\n");
+        if k + 1 < n {
+            functions += &format!("if i > 0 {{ f{}(a, i-1) }}\n", k + 1);
+        }
+        functions += &match k {
+            0 => "held = append(held, a)\n}\n\n".to_string(),
+            _ => format!("if i > 1 {{ f{}(a, i-2) }}\n}}\n\n", k - 1),
+        };
+    }
+
+    let mut types = commands.to_string();
+    for k in 0..24_000 {
+        types += &format!("type t{k} struct{{ next *t{} }}\n\n", k + 1);
+    }
+    types += "type t24000 struct{ c Command }\n\nvar all t0\n\nfunc main() { fmt.Println(all.next == nil) }\n";
+
+    let slices = format!(
+        "package main\n\nimport \"fmt\"\n\nfunc main() {{\n\tvar v {}int\n{}}}\n",
+        "[]".repeat(80_000),
+        "\tfmt.Sscan(\"\", &v)\n".repeat(60)
+    );
+    for (what, text, stops) in [
+        ("functions", functions, 0),
+        ("types", types, 0),
+        ("slices", slices, 5),
+    ] {
+        let started = Instant::now();
+        let found = extract(&[("main.go", &text)]).unsupported;
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "{what}: {took:?}");
+        assert_eq!(found.len(), stops, "{what}: {found:?}");
+        for u in found {
+            assert_eq!(
+                u.construct,
+                "standard library function outside the v1 runtime (fmt.Sscan into *[][][][][][][]...)"
+            );
+        }
+    }
+}
+
 /// Issue #231: a map declared in a `for` clause is the same one in every
 /// turn, one declared in the body is not.
 #[test]

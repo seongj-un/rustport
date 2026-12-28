@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 )
 
 // What the methods of a program that keeps interface values in package
@@ -112,6 +113,8 @@ func (x *extractor) findRegistered() {
 	for t := range x.registered {
 		todo = append(todo, t.Type())
 	}
+	holders := x.handleHolders()
+	holds := func(t *types.Named) bool { return x.isShared(t) || holders[t.Obj()] }
 	seen := map[types.Type]bool{}
 	for len(todo) > 0 {
 		t := types.Unalias(todo[len(todo)-1])
@@ -121,10 +124,14 @@ func (x *extractor) findRegistered() {
 		}
 		seen[t] = true
 		if named, ok := t.(*types.Named); ok {
-			if _, own := x.declFile[named.Obj()]; !own || types.IsInterface(named) || !x.holdsHandles(named) {
+			if _, own := x.declFile[named.Obj()]; !own || types.IsInterface(named) {
 				continue
 			}
-			x.registries[named.Obj()] = true
+			if slices.ContainsFunc(x.namedIn(named), holds) {
+				x.registries[named.Obj()] = true
+			} else {
+				continue
+			}
 			if named.TypeArgs().Len() > 0 {
 				continue // the rules do not look into a generic type either
 			}
@@ -155,8 +162,9 @@ func partsOf(t types.Type) []types.Type {
 	return nil
 }
 
-// holdsHandles: a value of type t has values of a shared interface in it.
-func (x *extractor) holdsHandles(t types.Type) bool {
+// namedIn are the project's types with a name in a value of type t, and in
+// the type arguments of those. What is in one of them is not looked at.
+func (x *extractor) namedIn(t types.Type) (all []*types.Named) {
 	seen := map[types.Type]bool{}
 	todo := []types.Type{t}
 	for len(todo) > 0 {
@@ -166,17 +174,52 @@ func (x *extractor) holdsHandles(t types.Type) bool {
 			continue
 		}
 		seen[t] = true
-		if x.isShared(t) {
-			return true
-		}
 		if named, ok := t.(*types.Named); ok {
-			if _, own := x.declFile[named.Obj()]; !own {
-				continue
+			if _, own := x.declFile[named.Obj()]; own {
+				all = append(all, named)
+				todo = slices.AppendSeq(todo, named.TypeArgs().Types())
+			}
+		} else {
+			todo = append(todo, partsOf(t)...)
+		}
+	}
+	return all
+}
+
+// handleHolders are the project's types with a value of a shared interface
+// in them. All are found at once: with a search from each, 8,000 types that
+// have one another in them took 7 s (issue #231). An interface that is only
+// a type argument is taken for one that the generic type has.
+func (x *extractor) handleHolders() map[*types.TypeName]bool {
+	in := map[*types.TypeName][]*types.TypeName{} // what each type is in
+	holders := map[*types.TypeName]bool{}
+	var todo []*types.TypeName
+	for obj := range x.declFile {
+		name, ok := obj.(*types.TypeName)
+		if !ok || name.IsAlias() || types.IsInterface(name.Type()) {
+			continue
+		}
+		for _, part := range partsOf(name.Type()) {
+			for _, named := range x.namedIn(part) {
+				if x.isShared(named) && !holders[name] {
+					holders[name] = true
+					todo = append(todo, name)
+				}
+				in[named.Obj()] = append(in[named.Obj()], name)
 			}
 		}
-		todo = append(todo, partsOf(t)...)
 	}
-	return false
+	for len(todo) > 0 {
+		name := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		for _, outer := range in[name] {
+			if !holders[outer] {
+				holders[outer] = true
+				todo = append(todo, outer)
+			}
+		}
+	}
+	return holders
 }
 
 // receiverType is the named project type fn is a method of; nil for a

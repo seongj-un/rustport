@@ -97,14 +97,21 @@ func newKeeping() *keeping {
 	return &keeping{puts: map[put]token.Pos{}, gives: map[given]bool{}, flags: map[shape]token.Pos{}}
 }
 
-func (k *keeping) size() int {
-	n := len(k.puts) + len(k.gives) + len(k.flags)
+// size tells two states of k apart: more is found, or the same earlier.
+func (k *keeping) size() (n int, at token.Pos) {
+	n = len(k.puts) + len(k.gives) + len(k.flags)
 	for _, is := range []bool{k.held, k.stays} {
 		if is {
 			n++
 		}
 	}
-	return n
+	for _, pos := range k.puts {
+		at += pos
+	}
+	for _, pos := range k.flags {
+		at += pos
+	}
+	return n, at
 }
 
 // earliest notes pos for key when there is none before it.
@@ -139,20 +146,26 @@ func sortedGives(gives map[given]bool) []given {
 
 // follower follows a pointer through the variables and functions that get
 // it. What is found of a parameter is kept, for a function has many
-// callers; functions that call each other are read again until nothing
-// more is found.
+// callers. Of functions that call each other one asks for what another does
+// before that is read to the end: when more is found of it, the ones that
+// asked are read again (settle).
 type follower struct {
-	x       *extractor
-	found   map[entry]*keeping
-	final   map[entry]bool
-	visited map[entry]bool
-	grew    bool
-	// results are the functions keepsResult has read in this pass, true once
-	// another one asked again; hits are what it found in them. settled: all
-	// of x.keptResults is known.
-	results map[*types.Func]bool
-	hits    []keptUse
+	x     *extractor
+	found map[entry]*keeping
+	// visited are the parameters that have been read, final once nothing
+	// they asked for can change.
+	final, visited map[entry]bool
+	// results are the functions keepsResult has read, with the first use in
+	// one that Rust cannot share. settled: all of x.keptResults is known.
+	results map[*types.Func]*keptUse
 	settled bool
+	// reading is what is being read, the last one for the ones before it;
+	// askers who asked for a parameter (an entry) or a function's result;
+	// stale the ones to read again, waiting the same as a set.
+	reading []any
+	askers  map[any]map[any]bool
+	stale   []any
+	waiting map[any]bool
 	pointed map[*types.TypeName]types.Type
 	others  []types.Type
 	may     mayHold
@@ -168,7 +181,8 @@ type entry struct {
 
 func newFollower(x *extractor) *follower {
 	return &follower{
-		x: x, found: map[entry]*keeping{}, final: map[entry]bool{},
+		x: x, found: map[entry]*keeping{}, final: map[entry]bool{}, visited: map[entry]bool{},
+		results: map[*types.Func]*keptUse{}, askers: map[any]map[any]bool{}, waiting: map[any]bool{},
 		pointed: map[*types.TypeName]types.Type{}, may: newMayHold(x),
 	}
 }
@@ -190,16 +204,53 @@ func (f *follower) one(t types.Type) types.Type {
 	return t
 }
 
+// settle reads what read asks for, and again what asked for something of
+// which more was found later, until nothing is left. A line of functions
+// that call their neighbours is read in the time of its length: reading all
+// of them for each step of the line took 94 s for 3,200 (issue #231).
 func (f *follower) settle(read func()) {
-	for {
-		f.visited, f.results, f.hits, f.grew = map[entry]bool{}, map[*types.Func]bool{}, nil, false
-		read()
-		if !f.grew {
-			break
+	read()
+	for len(f.stale) > 0 {
+		last := f.stale[len(f.stale)-1]
+		f.stale = f.stale[:len(f.stale)-1]
+		delete(f.waiting, last)
+		switch what := last.(type) {
+		case entry:
+			f.readParam(what)
+		case *types.Func:
+			f.readResult(what)
 		}
 	}
 	for p := range f.visited {
 		f.final[p] = true
+	}
+	clear(f.visited)
+	clear(f.askers)
+}
+
+// asked notes that what is being read asks for what.
+func (f *follower) asked(what any) {
+	if len(f.reading) == 0 {
+		return
+	}
+	if f.askers[what] == nil {
+		f.askers[what] = map[any]bool{}
+	}
+	f.askers[what][f.reading[len(f.reading)-1]] = true
+}
+
+// changed: more was found of what, so the ones that asked for it are read
+// again. The one for which it has just been read for the first time has not
+// gone on yet.
+func (f *follower) changed(what any, first bool) {
+	for asker := range f.askers[what] {
+		if first && asker != what && len(f.reading) > 0 && asker == f.reading[len(f.reading)-1] {
+			continue
+		}
+		if !f.waiting[asker] {
+			f.waiting[asker] = true
+			f.stale = append(f.stale, asker)
+		}
 	}
 }
 
@@ -216,24 +267,37 @@ func (f *follower) param(v *types.Var, as shape, of types.Type) *keeping {
 		k = newKeeping()
 		f.found[p] = k
 	}
-	if f.final[p] || f.visited[p] {
+	if f.final[p] {
 		return k
 	}
-	f.visited[p] = true
-	owner, ok := f.x.paramOwner()[v]
-	if !ok {
-		owner, ok = f.x.litOwner[v]
+	f.asked(p)
+	if !f.visited[p] {
+		f.readParam(p)
 	}
-	before := k.size()
+	return k
+}
+
+func (f *follower) readParam(p entry) {
+	first := !f.visited[p]
+	f.visited[p] = true
+	k := f.found[p]
+	owner, ok := f.x.paramOwner()[p.v]
+	if !ok {
+		owner, ok = f.x.litOwner[p.v]
+	}
+	n, at := k.size()
+	f.reading = append(f.reading, p)
 	if !ok {
 		k.held, k.stays = true, true
 	} else if p.in {
-		f.scan(owner, k, of).local(v, within)
+		f.scan(owner, k, p.of).local(p.v, within)
 	} else {
-		f.scan(owner, k, of).local(v, whole)
+		f.scan(owner, k, p.of).local(p.v, whole)
 	}
-	f.grew = f.grew || k.size() != before
-	return k
+	f.reading = f.reading[:len(f.reading)-1]
+	if m, to := k.size(); m != n || to != at {
+		f.changed(p, first)
+	}
 }
 
 func (f *follower) scan(owner funcDecl, out *keeping, of types.Type) *scan {
