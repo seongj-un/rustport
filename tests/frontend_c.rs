@@ -2711,6 +2711,50 @@ int main(int n, char **N)
     }
 }
 
+/// Issue #316: a variable of a typedef read through another header starts as
+/// `PointS { .. }`, the struct behind it, which the module did not import
+/// (E0422). So do a struct in a struct, and an enum.
+#[test]
+fn the_structs_of_a_first_value_are_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "common.h",
+            "enum kind { NONE, SOME };
+struct inner { enum kind kind; int n[2]; };
+typedef struct outer_s { struct inner inner; int x; } outer;
+typedef outer again;
+",
+        ),
+        (
+            "draw.h",
+            "#include \"common.h\"\nint draw(const outer *o);\n",
+        ),
+        (
+            "draw.c",
+            "#include \"draw.h\"\nint draw(const outer *o) { return o->x; }\n",
+        ),
+        (
+            "main.c",
+            "#include \"draw.h\"
+static again o = {{SOME, {1, 2}}, 3};
+int main(void) { o.x++; return draw(&o); }
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let files = skeleton::generate(&program, "values").render_alone().files;
+    let main = &files["src/main_c.rs"];
+    for want in [
+        "use crate::common::{Again, Inner, Kind, OuterS};\n",
+        "    OuterS { inner: Inner { kind: Kind::Some, n: [1, 2] }, x: 3 }\n",
+    ] {
+        assert!(main.contains(want), "{want}\n---\n{main}");
+    }
+}
+
 /// Issue #181: an enum whose values the program combines as bits, or that
 /// has two names for one value, is the integer it is in C, with its
 /// constants; any other stays a Rust enum.

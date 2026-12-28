@@ -47,7 +47,7 @@ struct Declared {
 struct Gen<'p> {
     program: &'p Program,
     /// (module file, item name) to the item.
-    items: BTreeMap<(&'p str, &'p str), &'p Item>,
+    items: Items<'p>,
     /// Module file to Rust module name.
     modules: BTreeMap<String, String>,
     /// (module file, item name) of every type the rules declare.
@@ -67,6 +67,9 @@ struct Gen<'p> {
 /// The Rust types of the functions of one C type, each with the first
 /// function that has it; `None` for functions the model types.
 type FunctionTypes = BTreeMap<Option<String>, String>;
+
+/// Every item of a program by its module's file and its name.
+type Items<'p> = BTreeMap<(&'p str, &'p str), &'p Item>;
 
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     let mut modules = BTreeMap::new();
@@ -466,7 +469,10 @@ fn field_names(s: &ir::Interface) -> Vec<String> {
 
 /// The modules that have each item, by its file and name: its own, those
 /// that import it and those whose declarations name it.
-fn seen_by(program: &Program) -> BTreeMap<(&str, &str), BTreeSet<usize>> {
+fn seen_by<'p>(
+    program: &'p Program,
+    items: &Items<'p>,
+) -> BTreeMap<(&'p str, &'p str), BTreeSet<usize>> {
     let mut seen_by: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
     for (at, module) in program.modules.iter().enumerate() {
         let own = module
@@ -478,15 +484,49 @@ fn seen_by(program: &Program) -> BTreeMap<(&str, &str), BTreeSet<usize>> {
             let names = import.names.iter();
             names.filter_map(move |n| Some((file?, n.name.as_str())))
         });
-        for of in own.chain(imported).chain(used_types(module)) {
+        for of in own.chain(imported).chain(used_types(module, items)) {
             seen_by.entry(of).or_default().insert(at);
         }
     }
     seen_by
 }
 
-/// The types a module's declarations name, by module file and item name.
-fn used_types(module: &ir::Module) -> BTreeSet<(&str, &str)> {
+/// The types a module's declarations name, by module file and item name:
+/// those of its fields, parameters and variables, and the structs and enums
+/// the first value of a variable is written with (`PointS { x: 1, y: 2 }`
+/// for a variable of the typedef `Point`).
+fn used_types<'p>(module: &'p ir::Module, items: &Items<'p>) -> BTreeSet<(&'p str, &'p str)> {
+    /// `seen` has the types behind which nothing is left to find.
+    fn add_written<'p>(
+        ty: &'p Type,
+        items: &Items<'p>,
+        seen: &mut BTreeSet<(&'p str, &'p str)>,
+        out: &mut BTreeSet<(&'p str, &'p str)>,
+    ) {
+        match ty {
+            Type::CArray { element, .. } => add_written(element, items, seen, out),
+            Type::Named { name, file, .. } => {
+                let key = (file.as_str(), name.as_str());
+                if !seen.insert(key) {
+                    return;
+                }
+                match items.get(&key) {
+                    Some(Item::TypeAlias(t)) => add_written(&t.ty, items, seen, out),
+                    Some(Item::Interface(s)) => {
+                        out.insert(key);
+                        for field in &s.fields {
+                            add_written(&field.ty, items, seen, out);
+                        }
+                    }
+                    Some(Item::Enum(_)) => {
+                        out.insert(key);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
     fn add<'t>(ty: &'t Type, out: &mut BTreeSet<(&'t str, &'t str)>) {
         match ty {
             Type::Named { name, file, .. } => {
@@ -502,11 +542,17 @@ fn used_types(module: &ir::Module) -> BTreeSet<(&str, &str)> {
         }
     }
     let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for item in &module.items {
         match item {
             Item::Interface(s) => s.fields.iter().for_each(|f| add(&f.ty, &mut out)),
             Item::TypeAlias(t) => add(&t.ty, &mut out),
-            Item::Const(c) => add(&c.ty, &mut out),
+            Item::Const(c) => {
+                add(&c.ty, &mut out);
+                if c.literal.is_some() {
+                    add_written(&c.ty, items, &mut seen, &mut out);
+                }
+            }
             Item::Function(f) => {
                 f.params.iter().for_each(|p| add(&p.ty, &mut out));
                 add(&f.returns, &mut out);
@@ -848,7 +894,7 @@ impl Gen<'_> {
         // A module has one place for a name, so the types it has get
         // different ones: `typedef struct point Point;` of a header and the
         // `struct point` of another file (issue #316).
-        let seen_by = seen_by(program);
+        let seen_by = seen_by(program, &self.items);
         let mut taken = vec![BTreeSet::from(["Arg".to_string()]); program.modules.len()];
         let mut rust_name = |file: &str, name: &str| {
             // Every module imports `crate::c::Arg`: a C type `arg` must not
@@ -994,7 +1040,7 @@ impl Gen<'_> {
     /// own or from the headers it reads (issue #242).
     fn name_values(&mut self) {
         let program = self.program;
-        let seen_by = seen_by(program);
+        let seen_by = seen_by(program, &self.items);
         let items = || {
             let modules = program.modules.iter();
             modules.flat_map(|m| m.items.iter().map(|item| (m.file.as_str(), item)))
@@ -1106,7 +1152,7 @@ impl Gen<'_> {
         // Types of files no `#include` line leads to (`struct list;` in a
         // header, its fields in another file's `.c`).
         let mut more: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (file, name) in used_types(module) {
+        for (file, name) in used_types(module, &self.items) {
             if file != module.file
                 && !imported.contains(&(file, name))
                 && let Some(target_mod) = self.modules.get(file)
