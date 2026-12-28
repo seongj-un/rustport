@@ -55,6 +55,7 @@
   - TypeScript의 정적 필드는 `fields`가 아니라 클래스 바로 뒤의 `const` 항목 `Shop.count`입니다(비공개면 `Shop.#count`). 함수를 담고 다시 대입하지 않는 정적 필드는 `function` 항목입니다.
 - `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`. TypeScript의 `Promise<T>`는 어디에서나 `T`로 적습니다(issue #269).
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
+    TypeScript에서는 던지는 프로젝트 함수를 부르지 않고 값으로 쓴 자리도 부른 것으로 칩니다(`xs.map(pick)`, `const table = { pick }`, `return pick`; issue #288). 같은 자리에 적은 화살표 함수와 같은 규칙입니다. `catch`가 있는 `try` 안이거나 비교만 하면(`g === pick`) 세지 않습니다. 자기 이름에 다시 묶는 `this.read = this.read.bind(this)`도 세지 않습니다. 그 메서드를 부르는 자리에서 셉니다. 함수를 받아 부르기만 하는 쪽(`function each(xs, f)`)과, 모듈 상수나 class 필드에 담긴 함수를 꺼내 부르는 쪽(`table[name](x)`)은 여전히 거짓입니다.
   - TypeScript에서 오버로드가 있는 함수, 메서드, 생성자는 본문이 있는 선언 하나만 항목이 되고, 오버로드 시그니처는 `unsupported`에 `overload signature`로 남습니다. 부르는 코드는 그 본문을 부르는 것으로 봅니다(issue #281).
   - Go는 `returns_fresh`(그 자리에서 만든 포인터를 돌려줌), `may_be_nil`(`shared` 인터페이스 값을 오류 없이 nil로 돌려줄 수 있음), `reentrant`(부르면 패키지 변수가 담은 값의 메서드에 닿을 수 있음)를 참일 때만 적습니다.
   - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈), `kept`(TypeScript의 `objects`가 있는 interface가 타입일 때, 함수가 빌리지 않고 객체를 가리키는 `Rc`를 받음. `false`면 빠짐).

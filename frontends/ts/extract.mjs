@@ -2016,6 +2016,31 @@ function callbackUnit(e) {
   return fn !== undefined && units.has(fn) && ts.isFunctionLike(fn) ? fn : undefined;
 }
 
+/** Whether the name `id` of a function is a value there that something else
+ * runs: passed on (`xs.map(pick)`), kept or given back. What it throws
+ * counts there, as for an arrow function written in its place (issue #288).
+ * Not where it is called, which counts as a call, compared or only read. */
+function isHandedOn(id) {
+  let e = ts.isPropertyAccessExpression(id.parent) && id.parent.name === id ? id.parent : id;
+  while (e.parent !== bare(e.parent)) e = e.parent;
+  const { parent } = e;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  if (parent.name === e || ts.isTypeOfExpression(parent) || ts.isTypeQueryNode(parent)) return false;
+  // `pick.call(this, x)` runs it and `pick.bind(this)` gives it. What
+  // `this.read = this.read.bind(this)` keeps is called as `read` still.
+  if (ts.isPropertyAccessExpression(parent)) {
+    const to = parent.parent.parent;
+    const isKept = parent.name.text === "bind" && ts.isBinaryExpression(to) && ts.isPropertyAccessExpression(to.left)
+      && checker.getSymbolAtLocation(to.left.name) === checker.getSymbolAtLocation(id);
+    return !isKept && ["call", "apply", "bind"].includes(parent.name.text);
+  }
+  if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return parent.expression !== e;
+  if (!ts.isBinaryExpression(parent)) return true;
+  // Not the name that is set.
+  const isSet = parent.left === e && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment;
+  return !isSet && EITHER_SIDE.has(parent.operatorToken.kind);
+}
+
 /** The accessors that reading or setting `e` (`box.items`, `box[key]`) may
  * run. */
 function accessorsAt(e) {
@@ -2368,7 +2393,10 @@ function scanUnit(body, params, unit) {
       if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isClassDeclaration(d)) facts.classes.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
-      if (d && units.has(d)) facts.calls.add(d);
+      if (d && units.has(d)) {
+        facts.calls.add(d);
+        if (!caught && ts.isFunctionLike(d) && isHandedOn(node)) facts.callees.add(d);
+      }
     }
     if (ts.isAwaitExpression(node)) facts.effects = true;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
