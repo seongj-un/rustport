@@ -19,6 +19,7 @@ import { isPackage, nodeOnly, requiredBy } from "./node_only.mjs";
 import { reachedUnits } from "./reach.mjs";
 import { shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
+import { isAccess, keyOf, wrapped } from "./syntax.mjs";
 
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
@@ -816,10 +817,6 @@ function markFsWriteValue(node) {
     return;
   }
   if (!ts.isPropertyAccessExpression(node) && !ts.isIdentifier(node)) return;
-  if (ts.isPropertyAccessExpression(node) && fsModule(node)) {
-    if (moduleAsValue(node)) markFileOperationOnce(node, "fs.promises as a value");
-    return;
-  }
   if (ts.isIdentifier(node)) {
     const p = node.parent;
     // `{ mkdirSync }`, `{ fs }`: the imported function or module as a
@@ -856,6 +853,67 @@ function markFsWriteValue(node) {
   if (ts.isVariableDeclaration(p) && p.initializer === outer && ts.isIdentifier(p.name)
     && ts.isVariableDeclarationList(p.parent) && (p.parent.flags & ts.NodeFlags.Const) !== 0) return;
   markFileOperationOnce(node, `${name} as a value`);
+}
+
+/** Whether `node` takes `fs/promises`, or a function of it, to where its calls
+ * are not known as such ([`callsPromisedFs`]): nothing there would tell of a
+ * file that changes, or of a call that nothing waits for (PR #307). The module
+ * may only be called through (`fsp.readFile(..)`), and `require(..)` of it may
+ * be set to a `const` of this file. A function may get another name where its
+ * type tells of the promise. */
+function losesPromises(node) {
+  // Nothing is called through `fsp.constants`.
+  const isUntyped = (e) => (isAccess(e) ? keyOf(e) : e.text) !== "constants" && (checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any) !== 0;
+  if (ts.isExportDeclaration(node)) {
+    // `export * from "fs"`, `export * as fsp from "fs/promises"`
+    return !node.isTypeOnly && THROWING_MODULES.has(node.moduleSpecifier?.text) && !(node.exportClause && ts.isNamedExports(node.exportClause));
+  }
+  if (ts.isBindingElement(node)) {
+    const from = ts.walkUpBindingElementsAndPatterns(node).initializer;
+    if (from === undefined) return false;
+    // `const { stat } = fs.promises`, `const { promises } = fs`
+    if (isPromisesModule(from)) return node.dotDotDotToken !== undefined || !ts.isIdentifier(node.name) || isUntyped(node.name);
+    return (node.propertyName ?? node.name).text === "promises" && fsModule(from);
+  }
+  if (ts.isExportSpecifier(node) || ts.isShorthandPropertyAssignment(node)) {
+    if (node.isTypeOnly || node.parent.parent.isTypeOnly) return false;
+    const from = node.parent.parent.moduleSpecifier?.text;
+    const name = (node.propertyName ?? node.name).text;
+    if (from !== undefined) return PROMISING_MODULES.has(from) ? name === "default" || isUntyped(node.name) : THROWING_MODULES.has(from) && name === "promises";
+    const id = declarationOf(ts.isExportSpecifier(node) ? checker.getExportSpecifierLocalTargetSymbol(node) : checker.getShorthandAssignmentValueSymbol(node))?.name;
+    return id !== undefined && (isPromisesModule(id) || (isPromisesFunction(id) && isUntyped(id)));
+  }
+  if (!ts.isIdentifier(node) && !isAccess(node) && !ts.isCallExpression(node)) return false;
+  const p = node.parent;
+  if (p.name === node || p.propertyName === node || ts.isTypeQueryNode(p) || ts.isQualifiedName(p) || ts.isPartOfTypeNode(node)) return false;
+  const outer = wrapped(node);
+  const { parent } = outer;
+  if (isPromisesModule(node)) {
+    if (isAccess(parent) && parent.expression === outer) return false;
+    if (!ts.isVariableDeclaration(parent) || parent.initializer !== outer) return true;
+    return !ts.isObjectBindingPattern(parent.name) && !(ts.isCallExpression(node) && (parent.parent.flags & ts.NodeFlags.Const) !== 0
+      && (ts.getCombinedModifierFlags(parent) & ts.ModifierFlags.Export) === 0);
+  }
+  if (isPromisesFunction(node)) return isUntyped(node) && (ts.isElementAccessExpression(node) || !ts.isCallExpression(parent) || parent.expression !== outer);
+  // `fs["promises"]`, or `fs.promises` of an `fs` from another file
+  return isAccess(node) && keyOf(node) === "promises"
+    && (fsModule(node.expression) || PROMISING_MODULES.has(checker.getTypeAtLocation(node).symbol?.name.slice(1, -1)));
+}
+
+/** Whether `e` is the module `fs/promises` in a form that is followed. */
+function isPromisesModule(e) {
+  e = bare(e);
+  if (!fsModule(e) || !givesPromises(e)) return false;
+  const decl = ts.isIdentifier(e) ? declarationOf(checker.getSymbolAtLocation(e)) : undefined;
+  return decl === undefined || !ts.isImportSpecifier(decl) || ["promises", "default"].includes((decl.propertyName ?? decl.name).text);
+}
+
+/** Whether `e` is a function of `fs/promises`: `fsp.stat`, or one imported by
+ * name. */
+function isPromisesFunction(e) {
+  e = bare(e);
+  if (isAccess(e)) return isPromisesModule(e.expression);
+  return ts.isIdentifier(e) && fsModule(e) && givesPromises(e) && !isPromisesModule(e);
 }
 
 /** Whether the `fs` module name `id` is used as a value: anything but
@@ -1080,6 +1138,7 @@ const waits = new Map();
 let unhandled = false;
 /** Without one of these words nothing is asked of the checker. */
 const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|promises|then)\b|\bimport\s*\(/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
+const namesPromises = files.some((rel) => /\bpromises\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
 
 /** Whether `type` is a `Promise`, or may be one. */
 function isPromise(type) {
@@ -2816,9 +2875,14 @@ function projectDeclared(id) {
  * no one can follow (issue #45). A project method or a member of a
  * parameter's type (`disk.writeFileSync`, `deps: { writeFileSync(..):
  * void }`) is not fs and is left out; comments, strings and type
- * annotations are no calls. */
+ * annotations are no calls. A function of `fs/promises` is known by its type,
+ * whatever its name (`export const { writeFile: save } = fs.promises`). */
 function unresolvedModeCall(call) {
   const callee = bare(call.expression);
+  if (namesPromises) {
+    const [declared] = checker.getSignaturesOfType(checker.getTypeAtLocation(callee), ts.SignatureKind.Call).map((s) => s.declaration);
+    if (isNodeFile(declared?.getSourceFile()) && PROMISED.has(declared.name?.text)) return promisedName(declared.name.text, true);
+  }
   const id = ts.isIdentifier(callee) ? callee : ts.isPropertyAccessExpression(callee) ? callee.name : undefined;
   if (id === undefined || !MODE_CALLS.has(id.text) || projectDeclared(id)) return undefined;
   return id.text;
@@ -4055,7 +4119,8 @@ function moduleOf(rel) {
   }
   topLevelBodies.push(topLevel);
   const markValues = (node) => {
-    markFsWriteValue(node);
+    if (losesPromises(node)) markFileOperationOnce(node, "fs.promises as a value");
+    else markFsWriteValue(node);
     ts.forEachChild(node, markValues);
   };
   markValues(sf);

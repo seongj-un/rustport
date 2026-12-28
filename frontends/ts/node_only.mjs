@@ -16,7 +16,6 @@ import { bare, isAccess, keyOf, wrapped } from "./syntax.mjs";
 /** Modules of Node of which nothing can be converted; `x/promises` is also
  * the member `promises` of `x`. */
 const MODULES = new Set([
-  // `await` is not converted (issue #269).
   "child_process", "cluster", "worker_threads", "http", "http2", "https", "net", "dgram", "dns", "dns/promises", "tls",
   "inspector", "repl", "vm", "v8", "perf_hooks", "timers", "timers/promises", "sqlite", "wasi",
   "path/win32",
@@ -223,7 +222,7 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
   /** The use a member of a module or of a global object is, if any. */
   const memberUse = (object, name) => {
     if (object === "process.stdin") return STDIN.has(name) ? undefined : object;
-    if (object === "globalThis" && GLOBALS.has(name)) return name;
+    if (object === "globalThis" && (GLOBALS.has(name) || name === "Function")) return name;
     if (name === undefined) return Object.hasOwn(MEMBERS, object ?? "") || object === "globalThis" ? `${object}[..]` : undefined;
     if (name === "promises" && MODULES.has(`${object}/promises`)) return `${object}/promises`;
     return Object.hasOwn(MEMBERS, object ?? "") && MEMBERS[object].has(name) ? `${object}.${name}` : undefined;
