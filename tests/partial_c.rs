@@ -5802,6 +5802,259 @@ fn a_c_bool_is_a_truth_value_only_when_it_is_cs_own() {
     }
 }
 
+const HELD_FLAGS_H: &str = r#"#ifndef FLAGS_H
+#define FLAGS_H
+typedef enum __attribute__((packed)) { below = -1, no, yes } bool, *boolp, pair[2];
+#endif
+"#;
+
+const HELD_H: &str = r#"#ifndef HELD_H
+#define HELD_H
+#include <stddef.h>
+size_t held_sum(const char *s, int from);
+size_t held_step(const char *s, int from);
+size_t held_item(const char *s, int from);
+size_t held_for(const char *s, int from);
+size_t held_pair(const char *s, int from);
+size_t held_typeof(const char *s, int from);
+size_t held_field(const char *s, int from);
+size_t held_through(const char *s, int from);
+long held_cut(const int *p, int n);
+size_t held_none(const char *s);
+long held_all(const int *p, int n);
+#endif
+"#;
+
+/// Strings started at a `bool` of the program's own that is read through a
+/// pointer, an array, `typeof` and a field: clang writes its type as it
+/// does C's there.
+const HELD_C: &str = r#"#include "flags.h"
+#include "held.h"
+
+struct holder {
+    boolp at;
+};
+
+size_t held_sum(const char *s, int from)
+{
+    bool held = (bool)from;
+    boolp by = &held;
+    const char *p = s + *by;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t held_step(const char *s, int from)
+{
+    bool held = (bool)from;
+    boolp by = &held;
+    const char *p = s;
+    size_t k = 0;
+    p += *by;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t held_item(const char *s, int from)
+{
+    bool held = (bool)from;
+    boolp by = &held;
+    const char *p = s + by[0];
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t held_for(const char *s, int from)
+{
+    bool held = (bool)from;
+    boolp by = &held;
+    size_t k = 0;
+    for (size_t i = *by; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t held_pair(const char *s, int from)
+{
+    pair by = {no, no};
+    const char *p = s;
+    size_t k = 0;
+    by[1] = (bool)from;
+    p += by[1];
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t held_typeof(const char *s, int from)
+{
+    bool held = (bool)from;
+    boolp by = &held;
+    __typeof__(*by) copy = *by;
+    const char *p = s + copy;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t held_field(const char *s, int from)
+{
+    bool held = (bool)from;
+    struct holder by = {&held};
+    const char *p = s + *by.at;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+static size_t held_given(const char *s, boolp by)
+{
+    const char *p = s + *by;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t held_through(const char *s, int from)
+{
+    bool held = (bool)from;
+    return held_given(s, &held);
+}
+
+long held_cut(const int *p, int n)
+{
+    long sum = 0;
+    for (int i = 0; i < (bool)n; i++)
+        sum += p[i];
+    return sum;
+}
+
+size_t held_none(const char *s)
+{
+    size_t k = 0;
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k;
+}
+
+long held_all(const int *p, int n)
+{
+    long sum = 0;
+    for (int i = 0; i < n; i++)
+        sum += p[i];
+    return sum;
+}
+"#;
+
+/// `local_sum` names its own `bool` in its body.
+const HELD_MAIN: &str = r#"#include <stdio.h>
+#include "held.h"
+
+size_t local_sum(const char *s, int from)
+{
+    typedef enum { below = -1, no, yes } bool, *boolp;
+    bool held = (bool)from;
+    boolp by = &held;
+    const char *p = s + *by;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+int main(void)
+{
+    const char text[] = "'quoted";
+    const int numbers[3] = {1, 2, 3};
+    printf("%zu %zu %zu %zu\n", held_sum(text, 1), held_step(text, 1), held_item(text, 1), held_for(text, 1));
+    printf("%zu %zu %zu %zu\n", held_pair(text, 1), held_typeof(text, 1), held_field(text, 1), local_sum(text, 1));
+    printf("%zu %ld %zu %ld\n", held_through(text, 1), held_cut(numbers, 3), held_none(text), held_all(numbers, 3));
+    return 0;
+}
+"#;
+
+/// A `bool` the program names itself is no truth value where it is read
+/// through a pointer either (issue #193): clang shows the id of its
+/// declaration only where the name was written, so `s + *by` for a `boolp
+/// by` was taken to start at `s` or after it, and the string began one
+/// before what the caller handed over when `*by` was -1. The file is asked
+/// for a `typedef` of that name now, in a header it reads and in the
+/// function itself too. A number cast to such a type, which may be as
+/// small as a `char` (`held_cut`), is no count of the caller's. Functions
+/// of the file that read no `bool` stay as they were.
+#[test]
+fn a_c_bool_of_the_program_read_through_a_pointer_is_no_truth_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "held",
+        &[
+            ("flags.h", HELD_FLAGS_H),
+            ("held.h", HELD_H),
+            ("held.c", HELD_C),
+            ("main.c", HELD_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let mut wrong = not_as_expected(
+        &report,
+        "held.c",
+        &[
+            ("held_sum", "char 포인터"),
+            ("held_step", "char 포인터"),
+            ("held_item", "char 포인터"),
+            ("held_for", "char 포인터"),
+            ("held_pair", "char 포인터"),
+            ("held_typeof", "char 포인터"),
+            ("held_field", "char 포인터"),
+            ("held_given", "char 포인터"),
+            ("held_cut", "매개변수 n을"),
+        ],
+        &["held_none", "held_all"],
+    );
+    wrong.extend(not_as_expected(
+        &report,
+        "main.c",
+        &[("local_sum", "char 포인터")],
+        &[],
+    ));
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(&sample, dir.path(), "held.c:held_sum", "char 포인터");
+}
+
 /// A `%m` beside a year or a minute is a month (issue #121, the code
 /// review of PR #119): `%Y`, `%y` and `%M` are no conversions of `printf`
 /// (C23 has none, glibc prints them back as written), so a literal
