@@ -249,7 +249,7 @@ final class LibraryTable {
         subSet(Object,boolean,Object,boolean) order IllegalArgumentException
         = java.util.TreeSet
         new() refuses; new(Comparator) refuses; new(Collection) order refuses ClassCastException
-        add(Object) nonnull order ClassCastException
+        add(Object) order ClassCastException
         = java.util.EnumSet
         noneOf(Class) refuses; allOf(Class) refuses; of(*) nonnull refuses; range(Enum,Enum) nonnull refuses IllegalArgumentException
         copyOf(Collection) refuses IllegalArgumentException
