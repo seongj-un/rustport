@@ -59,7 +59,7 @@
     TypeScript에서는 던지는 프로젝트 함수를 부르지 않고 값으로 쓴 자리도 부른 것으로 칩니다(`xs.map(pick)`, `const table = { pick }`, `return pick`; issue #288). 같은 자리에 적은 화살표 함수와 같은 규칙입니다. `catch`가 있는 `try` 안이거나 비교만 하면(`g === pick`) 세지 않습니다. 자기 이름에 다시 묶는 `this.read = this.read.bind(this)`도 세지 않습니다. 그 메서드를 부르는 자리에서 셉니다. 함수를 받아 부르기만 하는 쪽(`function each(xs, f)`)과, 모듈 상수나 class 필드에 담긴 함수를 꺼내 부르는 쪽(`table[name](x)`)은 여전히 거짓입니다.
   - TypeScript에서 오버로드가 있는 함수, 메서드, 생성자는 본문이 있는 선언 하나만 항목이 되고, 오버로드 시그니처는 `unsupported`에 `overload signature`로 남습니다. 부르는 코드는 그 본문을 부르는 것으로 봅니다(issue #281).
   - Go는 `returns_fresh`(그 자리에서 만든 포인터를 돌려주고, 그때 그 포인터를 가진 다른 곳이 없음), `returns_kept`(그 자리에서 만든 포인터를 다른 곳에도 담은 뒤 돌려줌), `may_be_nil`(`shared` 인터페이스 값을 오류 없이 nil로 돌려줄 수 있음), `reentrant`(부르면 패키지 변수가 담은 값의 메서드에 닿을 수 있음)를 참일 때만 적습니다.
-  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈. Python은 리스트의 `+=`처럼 제자리에서 바꾸는 대입 연산자도 셈, issue #292), `kept`(TypeScript의 `objects`가 있는 interface가 타입일 때, 함수가 빌리지 않고 객체를 가리키는 `Rc`를 받음. `false`면 빠짐).
+  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈. Python은 리스트의 `+=`처럼 제자리에서 바꾸는 대입 연산자도 셈, issue #292), `kept`(함수가 빌리지 않고 `Rc`를 받음. 참일 때만 적음. TypeScript와 Python의 함수 타입 매개변수는 호출이 끝난 뒤에도 남을 수 있을 때이고(issue #158), TypeScript의 `objects`가 있는 interface가 타입인 매개변수는 객체를 담아 두거나 프로그램의 다른 코드를 실행할 때입니다(issue #157)).
 - `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`), `mutated`(어떤 코드가 값을 그 자리에서 바꾸거나 다시 대입함). TypeScript의 최상위 `let`·`var`와 최상위 구조 분해가 묶는 이름도 `const` 항목입니다(issue #155). `literal`: C의 문자열 표(`char *T[]`, `char T[n][m]`)는 원소마다 문자열이나 `null`(`NULL`)인 배열입니다. C의 다른 배열과 구조체는 원소나 필드 순서대로의 배열이고, 적지 않은 칸(0)은 `null`입니다. 초기값이 없는 C 변수는 `0`입니다.
   - `pattern`(TypeScript만): 구조 분해 하나가 묶는 이름 전부, 소스 순서. 그 이름들의 항목이 모두 같은 목록을 갖습니다. 이름이 하나뿐이면 빠집니다.
   - `in_order`(TypeScript, Python): 처음 값이 언제 계산하느냐에 따라 달라지거나 값을 주는 것 말고 다른 일도 하므로, 최상위 문장 사이의 그 자리에서 한 번 계산해야 함. `false`면 빠집니다.
@@ -75,7 +75,7 @@
 - `array` (`element`), `tuple` (`elements`), `map` (`key`, `value`), `set` (`element`), `record` (`key`, `value`. `Record<K, V>`와, 인덱스 시그니처 하나만 있는 타입)
 - `union` (`types`), `intersection` (`types`)
 - `object` (`fields`): 타입 리터럴, `Pick` 같은 유틸리티 타입의 결과, 객체 리터럴의 추론 타입, 모듈 최상위가 아닌 곳에 선언한 interface
-- `function` (`params`, `returns`): 호출 시그니처 하나만 있는 타입. 자기 타입 매개변수가 있는 함수(`<T>(x: T) => T`)는 `other`
+- `function` (`params`, `returns`, 그 타입의 함수가 던지면 `throws: true`): 호출 시그니처 하나만 있는 타입. 매개변수의 `mutated`는 그 타입의 함수가 그 값을 바꾼다는 뜻입니다(issue #158). 자기 타입 매개변수가 있는 함수(`<T>(x: T) => T`)는 `other`
 - `named` (`name`, `file`, `args`): 프로젝트의 모듈 최상위에 선언된 interface, class, type alias. 함수, 블록, `namespace` 안에 선언한 것은 항목이 아니라서 쓰이는 자리에 내용을 적고, class면 `other`입니다
 - `type_param` (`name`): 둘러싼 선언의 타입 매개변수
 - `generator` (`element`): 제너레이터가 내는 값

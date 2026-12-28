@@ -12,6 +12,7 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { functionValues } from "./callbacks.mjs";
 import { classObjects } from "./objects.mjs";
 
 import { readsDates } from "./date_reads.mjs";
@@ -189,6 +190,9 @@ function markUnsupported(node, construct) {
     excerpt: [...firstLine].slice(0, EXCERPT_CHARS).join(""),
   });
 }
+
+/** The source of an expression on one line, as much as a reason shows. */
+const excerptOf = (node) => [...node.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join("");
 
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
@@ -535,7 +539,9 @@ function convertSignature(signature, depth) {
       mutated: false,
     };
   });
-  return { kind: "function", params, returns: convert(checker.getReturnTypeOfSignature(signature), depth + 1) };
+  const type = { kind: "function", params, returns: convert(checker.getReturnTypeOfSignature(signature), depth + 1) };
+  callbacks.register(type, signature);
+  return type;
 }
 
 /** The IR type of a written type annotation. Unions are split by the
@@ -2578,11 +2584,11 @@ function scanUnit(body, params, unit) {
         for (const argument of node.arguments) {
           // A project function passed by name gets the elements as its
           // parameters, the same ones an inline callback's would be.
-          const callback = callbackUnit(argument);
+          const callback = callbackUnit(argument) ?? callbacks.named(argument);
           if (callback !== undefined) {
-            callback.parameters.forEach((p, index) => {
+            (callback.parameters ?? callback.fn.params).forEach((p, index) => {
               if (index === 0 && accumulating) return;
-              const v = byType(elements, checker.getTypeAtLocation(p));
+              const v = byType(elements, callback.parameters ? checker.getTypeAtLocation(p) : callbacks.takes(argument, index));
               usesGiven(v, { callee: callback, index });
               for (const who of owners(v)) facts.argUses.push({ who, decl: callback, index });
             });
@@ -2627,7 +2633,8 @@ function scanUnit(body, params, unit) {
       takesOut(node.expression);
     }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-      const decl = resolvedDeclaration(node);
+      const own = resolvedDeclaration(node);
+      const decl = own ?? callbacks.called(node);
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -2643,7 +2650,10 @@ function scanUnit(body, params, unit) {
           usesGiven(v, { callee: decl, index });
           for (const who of owners(v)) facts.argUses.push({ who, decl, index });
         });
-      } else if (ts.isCallExpression(node)) {
+      }
+      // Of a function in a field (`cache.set(..)`) the name says what it
+      // does, too: that it changes a variable of its own is in no type.
+      if (own === undefined && ts.isCallExpression(node)) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
@@ -2834,7 +2844,7 @@ function fileModesOf(body) {
         records.push({
           call: name,
           line: spanOf(node).line,
-          options: arg === undefined ? null : [...arg.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join(""),
+          options: arg === undefined ? null : excerptOf(arg),
           mode: recorded,
           ...(inFunction > 0 ? { in_function_literal: true } : {}),
           ...(bound !== undefined ? { bound } : {}),
@@ -4129,6 +4139,20 @@ function moduleOf(rel) {
   return module;
 }
 
+/** What kept functions hold a copy of, for the report. */
+const copied = [];
+const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${spanOf(node).line} ${name}`);
+
+/** The function values of the program (issue #158). */
+const callbacks = functionValues({
+  ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
+  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
+  isObject: (type) => byInterface.isObject(type),
+  files: program.getSourceFiles().filter(isProjectFile),
+});
+/** The unit a call goes to: a function's, or a function type's own. */
+const unitOf = (callee) => units.get(callee) ?? callee;
+
 const notes = [];
 const modules = files.map(moduleOf);
 // The name a class that extends an error class has without one of its own.
@@ -4144,12 +4168,15 @@ const byInterface = readObjects();
 // a module read later, counts too.
 for (const [decl, unit] of units) unit.facts = scanUnit(unit.body, unit.params, ts.isFunctionLike(decl) ? decl : undefined);
 const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
+for (const [decl, unit] of units) callbacks.read(unit.body, decl);
+for (const body of topLevelBodies) callbacks.read(body, undefined);
 // A call through an interface may run the method of any of its classes, and
 // gives what that one gives.
 const behind = new Map();
 for (const { signature, methods } of byInterface.implementations()) {
   const { fn, facts } = units.get(signature);
   behind.set(signature, methods);
+  callbacks.takeAlike(signature, methods);
   for (const decl of methods) {
     facts.gives.push({ who: "this", from: decl, copy: false });
     for (const known of [facts.calls, facts.callees, facts.thisCallees]) known.add(decl);
@@ -4171,7 +4198,7 @@ for (const [decl, unit] of units) {
 /** Whether the callee changes what its `index`-th argument refers to (a
  * rest parameter takes every later argument). */
 function changesArgument(decl, index) {
-  const params = units.get(decl).fn.params;
+  const params = unitOf(decl).fn.params;
   const param = index < params.length ? params[index] : params[params.length - 1];
   return param !== undefined && (index < params.length || param.rest) && param.mutated;
 }
@@ -4184,21 +4211,21 @@ function passesToChange(facts, who) {
 // Uncaught throws, and changes to `this` or parameters, flow up through
 // calls until nothing changes.
 for (let changed = true; changed;) {
-  changed = false;
-  for (const { fn, facts, method } of units.values()) {
-    if (!fn.throws && (facts.throws || [...facts.callees].some((d) => units.get(d).fn.throws))) {
+  changed = callbacks.spread();
+  for (const { fn, facts, method } of [...units.values(), ...callbacks.literals()]) {
+    if (!fn.throws && (facts.throws || [...facts.callees].some((d) => unitOf(d).fn.throws))) {
       fn.throws = true;
       changed = true;
     }
     if (method && !method.is_static && !method.mutates_this
-      && (facts.thisMutated || [...facts.thisCallees].some((d) => units.get(d).method?.mutates_this)
+      && (facts.thisMutated || [...facts.thisCallees].some((d) => unitOf(d).method?.mutates_this)
         || passesToChange(facts, "this"))) {
       method.mutates_this = true;
       changed = true;
     }
     for (const param of fn.params) {
       const callees = facts.paramCallees.get(param.name) ?? new Set();
-      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => units.get(d).method?.mutates_this)
+      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => unitOf(d).method?.mutates_this)
         || passesToChange(facts, param.name))) {
         param.mutated = true;
         changed = true;
@@ -4207,13 +4234,15 @@ for (let changed = true; changed;) {
   }
 }
 
+callbacks.finish();
+
 /** The module constants some code changes in place: directly (`own`), by
  * calling a method on one that changes `this`, or by passing one where a
  * callee changes its parameter. */
 function changesOf(facts, own = facts.constsMutated) {
   const changes = new Set(own);
   for (const [decl, callees] of facts.constCallees) {
-    if ([...callees].some((d) => units.get(d).method?.mutates_this)) changes.add(decl);
+    if ([...callees].some((d) => unitOf(d).method?.mutates_this)) changes.add(decl);
   }
   for (const use of facts.argUses) {
     if (typeof use.who !== "string" && changesArgument(use.decl, use.index)) changes.add(use.who);
@@ -4303,7 +4332,7 @@ function copyChanges() {
   const surely = handOuts(true);
   const found = new Map();
   for (const { v, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
-    if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
+    if (callee !== undefined && !(index === undefined ? unitOf(callee).method?.mutates_this : changesArgument(callee, index))) continue;
     // `theBank().get(id).pay(5)`: what `theBank` gave is a copy too.
     for (let given = v, whole = true; given !== undefined && whole; given = given.before) {
       const lost = (decl) => lostOf(decl, surely, given !== v || v.deep);
@@ -4573,6 +4602,10 @@ const asyncUses = [
 for (const { node, name, runs } of asyncUses) {
   if (runs) markUnsupported(node, `${ASYNC_OUTSIDE_V1} (${name})`);
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 비동기 코드(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
+}
+if (copied.length > 0) {
+  const shown = copied.slice(0, 6).join(", ") + (copied.length > 6 ? ` 외 ${copied.length - 6}개` : "");
+  notes.push(`담아 두는 콜백은 함수가 받은 객체의 사본을 담습니다. 뒤에 바뀐 것은 콜백에 보이지 않습니다: ${shown}`);
 }
 let datesRead;
 const isOwnFile = (sf) => inside(sf.fileName, root);

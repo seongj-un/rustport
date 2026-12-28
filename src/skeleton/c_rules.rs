@@ -217,7 +217,10 @@ fn c_text(ty: &Type) -> String {
             target,
             const_target,
         } => {
-            if let Type::Function { params, returns } = target.as_ref() {
+            if let Type::Function {
+                params, returns, ..
+            } = target.as_ref()
+            {
                 let params: Vec<String> = params.iter().map(|p| c_text(&p.ty)).collect();
                 let params = if params.is_empty() {
                     "void".to_string()
@@ -441,7 +444,9 @@ fn used_types(module: &ir::Module) -> BTreeSet<(&str, &str)> {
             }
             Type::CPointer { target, .. } => add(target, out),
             Type::CArray { element, .. } => add(element, out),
-            Type::Function { params, returns } => {
+            Type::Function {
+                params, returns, ..
+            } => {
                 params.iter().for_each(|p| add(&p.ty, out));
                 add(returns, out);
             }
@@ -494,7 +499,9 @@ impl Gen<'_> {
                 len: Some(n),
             } => self.value_ty(element).map(|e| format!("[{e}; {n}]")),
             Type::CPointer { target, .. } => match target.as_ref() {
-                Type::Function { params, returns } => self
+                Type::Function {
+                    params, returns, ..
+                } => self
                     .fn_pointer(params, returns)
                     .ok()
                     .map(|t| format!("Option<{t}>")),
@@ -1409,7 +1416,9 @@ impl Gen<'_> {
     /// type (issue #28).
     fn param_ty(&self, ty: &Type, next_is_len: bool, indexed: bool) -> Result<String, String> {
         if let Type::CPointer { target, .. } = ty
-            && let Type::Function { params, returns } = target.as_ref()
+            && let Type::Function {
+                params, returns, ..
+            } = target.as_ref()
         {
             return self.fn_pointer(params, returns);
         }
