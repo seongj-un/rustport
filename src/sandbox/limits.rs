@@ -49,6 +49,21 @@ impl Limits {
     /// memory of a small shared server (issue #55). The Go frontend's
     /// `GOMEMLIMIT` is three quarters of `data`, and the heap `node` is
     /// told is half of it (`frontend::node_memory_flags`, issue #364).
+    ///
+    /// A `node` frontend runs with more `data` than this
+    /// (`frontend::node_limits`: 512 MiB more on x86-64, 256 MiB on arm64,
+    /// nothing elsewhere). The addition is the region V8 maps for compiled
+    /// code when `node` starts (`CodeRange::InitReservation` in V8's
+    /// `src/heap/code-range.cc`, its size `kMaximalCodeRangeSize` in
+    /// `src/common/globals.h`): addresses V8 reserves and does not touch
+    /// until it compiles into them, and `RLIMIT_DATA` counts them all the
+    /// same. On CI (x86-64, Node 24.24.0) `node` had 602 MiB of data
+    /// before it read a source, 511 MiB of it that region, and reading
+    /// the largest input of the tests it took 1018 MiB at most while 471
+    /// MiB were resident. What `node` can fill is still this 1 GiB. That
+    /// holds from Node 24 (V8 13.6) on: Node 22 (V8 12.4) maps the region
+    /// as it compiles, so there the addition is room outside the heap
+    /// (the versions between the two were not looked at).
     pub const FRONTEND: Limits = Limits {
         file_size: 64 * MIB,
         data: GIB,
