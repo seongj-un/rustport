@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use super::{JString, Text, tables};
+use super::{Array, JString, Object, Text, hash, tables};
 
 /// A thrown Java exception. Copies are the same exception, as Java's
 /// references are, and `==` tells whether two are.
@@ -71,6 +71,11 @@ impl Throwable {
         }))
     }
 
+    /// `e == other`: the same exception.
+    pub fn same(&self, other: &Throwable) -> bool {
+        self == other
+    }
+
     /// `e.getClass().getName()`.
     pub fn class_name(&self) -> &str {
         &self.0.classes[0]
@@ -131,8 +136,8 @@ impl Throwable {
     }
 
     /// `e.getSuppressed()`.
-    pub fn get_suppressed(&self) -> Vec<Throwable> {
-        self.0.suppressed.borrow().clone()
+    pub fn get_suppressed(&self) -> Array<Throwable> {
+        self.0.suppressed.borrow().clone().into()
     }
 
     /// `e.toString()`: `class: message`, or the class alone.
@@ -171,6 +176,28 @@ impl Throwable {
         if let Some(cause) = &self.0.cause {
             cause.describe(indent, "Caused by: ", seen, text);
         }
+    }
+}
+
+impl Object for Throwable {
+    fn class_name(&self) -> &str {
+        self.class_name()
+    }
+
+    fn equals(&self, other: &Throwable) -> bool {
+        self.same(other)
+    }
+
+    fn same(&self, other: &Throwable) -> bool {
+        self.same(other)
+    }
+
+    fn hash_code(&self) -> i32 {
+        hash::identity(&self.0)
+    }
+
+    fn to_jstring(&self) -> JString {
+        self.to_jstring()
     }
 }
 

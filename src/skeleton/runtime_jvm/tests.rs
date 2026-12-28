@@ -6,7 +6,7 @@
 #![allow(clippy::approx_constant, clippy::type_complexity)]
 
 use super::runtime_jvm_tests as jvm;
-use jvm::{JString, StringBuilder, Throwable, V};
+use jvm::{Array, JString, Object, StringBuilder, Throwable, V};
 
 /// A Java value of the tables.
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +95,28 @@ impl<T: Show> Show for Option<T> {
 
 /// A value of the tables as the runtime takes it.
 fn value(a: &A) -> V {
+    /// `Obj` of `JvmExpected.java`.
+    #[derive(Clone)]
+    struct Obj(JString, i32);
+
+    impl Object for Obj {
+        fn class_name(&self) -> &str {
+            "JvmExpected$Obj"
+        }
+
+        fn equals(&self, other: &Obj) -> bool {
+            self.0 == other.0
+        }
+
+        fn hash_code(&self) -> i32 {
+            self.1
+        }
+
+        fn to_jstring(&self) -> JString {
+            self.0.clone()
+        }
+    }
+
     match *a {
         N => V::Null,
         B(b) => jvm::v(&b),
@@ -106,7 +128,7 @@ fn value(a: &A) -> V {
         F(x) => jvm::v(&f32::from_bits(x)),
         D(x) => jvm::v(&f64::from_bits(x)),
         S(s) => jvm::v(&js(s)),
-        O(text, hash) => V::object("JvmExpected$Obj", js(text), Some(hash)),
+        O(text, hash) => jvm::v(&Obj(js(text), hash)),
     }
 }
 
@@ -711,15 +733,18 @@ fn formats_match_the_jdk() {
 
 // ------------------------------------------------------------- strings
 
-impl Show for Vec<JString> {
+impl Show for Array<JString> {
     fn show(self) -> String {
-        let parts: String = self.iter().map(|s| format!("[{}]", rs(s))).collect();
-        format!("{}{parts}", self.len())
+        let parts: String = (&self)
+            .into_iter()
+            .map(|s| format!("[{}]", rs(&s)))
+            .collect();
+        format!("{}{parts}", self.length())
     }
 }
 
 fn about(s: &JString) -> String {
-    let mut reversed = StringBuilder::from_text(s);
+    let reversed = StringBuilder::from_text(s);
     reversed.reverse();
     let parts = [
         s.length().to_string(),
@@ -804,7 +829,7 @@ fn strings_match_the_jdk() {
                     .collect();
                 ok(JString::join(js(by), &parts))
             }
-            ("lines", [S(s)]) => ok(js(s).lines()),
+            ("lines", [S(s)]) => ok(Array::from(js(s).lines())),
             other => panic!("{other:?}"),
         };
         fails.check((op, args), &got, want);
@@ -836,7 +861,7 @@ fn strings_match_the_jdk() {
 }
 
 /// One random change of a builder, the same as in `JvmExpected.java`.
-fn change(r: &mut Rng, b: &mut StringBuilder) -> String {
+fn change(r: &mut Rng, b: &StringBuilder) -> String {
     let op = r.below(10);
     let x = r.below(b.length() as u64 + 2) as i32;
     let y = x + r.below(4) as i32 - if r.below(9) == 0 { 2 } else { 0 };
@@ -862,15 +887,15 @@ fn change(r: &mut Rng, b: &mut StringBuilder) -> String {
 fn builders_match_the_jdk() {
     let mut fails = Fails::default();
     for (op, args, want) in BUILDER_ROWS {
-        let mut b = StringBuilder::new();
+        let b = StringBuilder::new();
         if let [S(s), ..] = args {
-            b.append(js(s));
+            b.append(&js(s));
         }
-        let text = |b: Result<&mut StringBuilder, Throwable>| res(b.map(|b| b.to_jstring()));
+        let text = |b: Result<&StringBuilder, Throwable>| res(b.map(|b| b.to_jstring()));
         let got = match (*op, *args) {
             ("append", [x]) => {
-                let mut b = StringBuilder::from_text("<");
-                b.append(value(x)).append(">");
+                let b = StringBuilder::from_text("<");
+                b.append(&value(x)).append(">");
                 ok(b.to_jstring())
             }
             ("charAt", [_, I(i)]) => res(b.char_at(*i).map(i32::from)),
@@ -882,10 +907,10 @@ fn builders_match_the_jdk() {
             ("substring", [_, I(i), I(k)]) => res(b.substring(*i, *k)),
             ("delete", [_, I(i), I(k)]) => text(b.delete(*i, *k)),
             ("replace", [_, I(i), I(k)]) => text(b.replace(*i, *k, "XYZ")),
-            ("appendCodePoint", [I(x), I(y)]) => {
-                let done = b.append_code_point(*x).map(|_| ());
-                text(done.and_then(|()| b.append_code_point(*y)))
-            }
+            ("appendCodePoint", [I(x), I(y)]) => text(
+                b.append_code_point(*x)
+                    .and_then(|b| b.append_code_point(*y)),
+            ),
             other => panic!("{other:?}"),
         };
         fails.check((op, args), &got, want);
@@ -900,9 +925,9 @@ fn builders_match_the_jdk() {
         }
     }
     for _ in 0..count {
-        let mut b = StringBuilder::from_text(some_text(&mut r, 6));
+        let b = StringBuilder::from_text(some_text(&mut r, 6));
         for _ in 0..10 {
-            d.add(&change(&mut r, &mut b));
+            d.add(&change(&mut r, &b));
         }
     }
     assert_eq!(d.0, want);
@@ -910,7 +935,7 @@ fn builders_match_the_jdk() {
 
 // ---------------------------------------------------- hash codes, maps
 
-use jvm::{Cursor, Key, RawHashMap, RawLinkedHashMap, Walk};
+use jvm::{Cursor, RawHashMap, RawLinkedHashMap, Walk};
 
 /// A key whose hash code is chosen, as `Slot` in `JvmExpected.java`.
 #[derive(Clone)]
@@ -919,7 +944,15 @@ struct Slot {
     hash: i32,
 }
 
-impl Key for Slot {
+impl Object for Slot {
+    fn class_name(&self) -> &str {
+        "JvmExpected$Slot"
+    }
+
+    fn to_jstring(&self) -> JString {
+        format!("Slot[id={}, hash={}]", self.id, self.hash).into()
+    }
+
     fn hash_code(&self) -> i32 {
         self.hash
     }
@@ -928,29 +961,51 @@ impl Key for Slot {
         self.id == other.id && self.hash == other.hash
     }
 
-    fn order(&self, other: &Slot) -> Option<std::cmp::Ordering> {
-        Some(self.id.cmp(&other.id))
+    fn compare_to(&self, other: &Slot) -> Option<i32> {
+        self.id.compare_to(&other.id)
+    }
+}
+
+/// `List.of(a, b)` as a key.
+#[derive(Clone)]
+struct Two(i32, i32);
+
+impl Object for Two {
+    fn class_name(&self) -> &str {
+        "Two"
+    }
+
+    fn equals(&self, other: &Two) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+
+    fn hash_code(&self) -> i32 {
+        jvm::hash!(self.0, self.1)
+    }
+
+    fn to_jstring(&self) -> JString {
+        format!("[{}, {}]", self.0, self.1).into()
     }
 }
 
 type Map<K> = RawHashMap<K, i32>;
 
 /// The values in the order of the map, and -1.
-fn order<K: Key>(m: &Map<K>, d: &mut Digest) {
+fn order<K: Object>(m: &Map<K>, d: &mut Digest) {
     for (_, v) in m.iter() {
         d.add_int(*v);
     }
     d.add_int(-1);
 }
 
-fn put_all<K: Key + Clone>(m: &mut Map<K>, from: &Map<K>) {
+fn put_all<K: Object>(m: &mut Map<K>, from: &Map<K>) {
     m.reserve(from.size());
     for (k, v) in from.iter() {
         m.put(k.clone(), *v);
     }
 }
 
-fn copy<K: Key + Clone>(from: &Map<K>) -> Map<K> {
+fn copy<K: Object>(from: &Map<K>) -> Map<K> {
     let mut m = RawHashMap::new();
     put_all(&mut m, from);
     m
@@ -958,7 +1013,7 @@ fn copy<K: Key + Clone>(from: &Map<K>) -> Map<K> {
 
 /// `compute` and the others with a function that gives the value a new key
 /// gets.
-fn compute<K: Key>(m: &mut Map<K>, key: K, value: i32) -> bool {
+fn compute<K: Object>(m: &mut Map<K>, key: K, value: i32) -> bool {
     if m.find_to_compute(&key).is_some() {
         return false;
     }
@@ -966,7 +1021,7 @@ fn compute<K: Key>(m: &mut Map<K>, key: K, value: i32) -> bool {
     true
 }
 
-fn remove_if<M: Walk>(m: &mut M, mut remove: impl FnMut(&M, jvm::Entry) -> bool) {
+fn remove_if<M: Walk>(m: &mut M, mut remove: impl FnMut(&M, jvm::RawEntry) -> bool) {
     let mut cursor = Cursor::new(m);
     while cursor.has_next() {
         let at = cursor.next(m).unwrap();
@@ -977,7 +1032,7 @@ fn remove_if<M: Walk>(m: &mut M, mut remove: impl FnMut(&M, jvm::Entry) -> bool)
 }
 
 /// One random map, the same as in `JvmExpected.java`.
-fn map_run<K: Key + Clone>(r: &mut Rng, key: impl Fn(i32) -> K, d: &mut Digest) {
+fn map_run<K: Object>(r: &mut Rng, key: impl Fn(i32) -> K, d: &mut Digest) {
     fn pick<T: Copy>(r: &mut Rng, of: &[T]) -> T {
         of[r.below(of.len() as u64) as usize]
     }
@@ -1084,7 +1139,7 @@ fn map_run<K: Key + Clone>(r: &mut Rng, key: impl Fn(i32) -> K, d: &mut Digest) 
     d.add_int(sum(&mut m.iter().map(entry)));
 }
 
-fn order_of_set<K: Key>(set: &Map<K>, d: &mut Digest) {
+fn order_of_set<K: Object>(set: &Map<K>, d: &mut Digest) {
     for (_, v) in set.iter() {
         d.add_int(*v);
     }
@@ -1130,7 +1185,7 @@ fn random_maps_match_the_jdk() {
                     };
                     map_run(&mut r, slot, &mut d)
                 }
-                _ => map_run(&mut r, |i| vec![i / 10, i % 10], &mut d),
+                _ => map_run(&mut r, |i| Two(i / 10, i % 10), &mut d),
             }
         }
         got.push(d.0);
@@ -1264,7 +1319,7 @@ fn hashes_match_the_jdk() {
     let mut fails = Fails::default();
     for (op, args, want) in HASHES {
         let values: Vec<V> = args.iter().map(value).collect();
-        let hashes = values.iter().map(V::hash_code);
+        let hashes = values.iter().map(Object::hash_code);
         let words = || {
             args.iter().map(|a| match a {
                 S(s) => js(s),
@@ -1290,7 +1345,7 @@ fn hashes_match_the_jdk() {
                     set.put(w, ());
                 }
                 let set: Vec<JString> = set.iter().map(|(k, ())| k.clone()).collect();
-                ok(set)
+                ok(Array::from(set))
             }
             "HashMap" => {
                 let mut m = RawHashMap::new();
@@ -1358,7 +1413,15 @@ fn hashes_match_the_jdk() {
 #[derive(Clone)]
 struct Unordered(i32, i32);
 
-impl Key for Unordered {
+impl Object for Unordered {
+    fn class_name(&self) -> &str {
+        "Unordered"
+    }
+
+    fn to_jstring(&self) -> JString {
+        jvm::identity_text(self.class_name())
+    }
+
     fn hash_code(&self) -> i32 {
         self.1
     }
@@ -1404,7 +1467,7 @@ fn an_order_that_changes_from_run_to_run_stops() {
 
 use jvm::Random;
 
-fn random(r: &mut Random, op: &str, a: i64, b: i64) -> Result<String, Throwable> {
+fn random(r: &Random, op: &str, a: i64, b: i64) -> Result<String, Throwable> {
     let (x, y) = (a as f64 / 8.0, b as f64 / 8.0);
     Ok(match op {
         "nextInt()" => jvm::string_of(&r.next_int()),
@@ -1424,10 +1487,10 @@ fn random(r: &mut Random, op: &str, a: i64, b: i64) -> Result<String, Throwable>
     .to_string())
 }
 
-fn shuffled(r: &mut Random, n: i32) -> String {
-    let mut list: Vec<i32> = (0..n).collect();
-    jvm::collections::shuffle(&mut list, r);
-    format!("{list:?}")
+fn shuffled(r: &Random, n: i32) -> String {
+    let list = jvm::ArrayList::from(&jvm::arrays::as_list(&(0..n).collect()));
+    jvm::collections::shuffle(&list, r);
+    list.to_jstring().to_string()
 }
 
 const RANDOM_OPS: [&str; 12] = [
@@ -1451,23 +1514,23 @@ fn random_matches_the_jdk() {
     for (op, args, want) in RANDOM_ROWS {
         let got = match *args {
             [L(seed), L(a), L(b)] => {
-                let mut r = Random::new(*seed);
+                let r = Random::new(*seed);
                 let five: Result<Vec<String>, Throwable> =
-                    (0..5).map(|_| random(&mut r, op, *a, *b)).collect();
+                    (0..5).map(|_| random(&r, op, *a, *b)).collect();
                 res(five.map(|five| five.join(" ")))
             }
             [D(x)] => ok(jvm::double::to_string(jvm::strict_math::log(
                 f64::from_bits(*x),
             ))),
-            [L(seed), I(n)] => ok(shuffled(&mut Random::new(*seed), *n)),
+            [L(seed), I(n)] => ok(shuffled(&Random::new(*seed), *n)),
             _ => {
-                let mut r = Random::new(1);
+                let r = Random::new(1);
                 let mut texts = Vec::new();
                 for op in [11, 0, 11, 0, 11] {
-                    texts.push(random(&mut r, RANDOM_OPS[op], 0, 0).unwrap());
+                    texts.push(random(&r, RANDOM_OPS[op], 0, 0).unwrap());
                 }
                 r.set_seed(1);
-                texts.push(random(&mut r, RANDOM_OPS[11], 0, 0).unwrap());
+                texts.push(random(&r, RANDOM_OPS[11], 0, 0).unwrap());
                 ok(texts.join(" "))
             }
         };
@@ -1477,7 +1540,7 @@ fn random_matches_the_jdk() {
     let (seed, runs, want, logs) = RANDOM_SWEEP;
     let (mut g, mut d) = (Rng(seed), Digest::new());
     for _ in 0..runs {
-        let mut r = Random::new(g.next() as i64);
+        let r = Random::new(g.next() as i64);
         for _ in 0..40 {
             let op = RANDOM_OPS[g.below(12) as usize];
             let mut number = || {
@@ -1488,9 +1551,9 @@ fn random_matches_the_jdk() {
             if !op.contains("Long") {
                 (x, y) = (i64::from(x as i32), i64::from(y as i32));
             }
-            d.add(&res(random(&mut r, op, x.min(y), x.max(y))));
+            d.add(&res(random(&r, op, x.min(y), x.max(y))));
         }
-        d.add(&shuffled(&mut r, g.below(20) as i32));
+        d.add(&shuffled(&r, g.below(20) as i32));
     }
     assert_eq!(d.0, want);
     let mut d = Digest::new();
@@ -1694,8 +1757,10 @@ fn what_is_not_known_stops_with_a_message() {
     assert!(unknown.is_instance("java.sql.SQLException"));
     let what = "the superclass of java.sql.SQLException";
     stops(|| unknown.is_instance("java.lang.Exception"), what);
-    let what = "the hash code of a java.lang.StringBuilder";
-    stops(|| jvm::v(&StringBuilder::from_text("x")).hash_code(), what);
+    let what = "the hash code of a java.lang.StringBuilder, which changes from run to run,";
+    stops(|| jvm::format!("%h", StringBuilder::new()), what);
+    let what = "the text of a java.util.Random, which has no toString(),";
+    stops(|| jvm::string_of(&Random::new(1)), what);
 }
 
 /// What rows of a table do not reach.
@@ -1704,8 +1769,8 @@ fn small_functions() {
     let b = StringBuilder::from_text("ab");
     assert_eq!(format!("{b} {b:?}"), "ab \"ab\"");
     assert!(!b.is_empty() && StringBuilder::new().is_empty());
-    let mut b = b;
-    assert_eq!(b.append_chars(&[0x63, 0xD83D]).length(), 4);
+    let chars = Array::of([0x63, 0xD83D]);
+    assert_eq!(b.append_chars(&chars).length(), 4);
     assert_eq!(jvm::string_of(&b), js("abc\u{10D83D}"));
     // No code point, so nothing to replace; and a `None` in a message.
     assert_eq!(js("ab").replace(-1, 0x63), "ab");

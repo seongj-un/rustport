@@ -8,8 +8,7 @@
 //! many entries on the shape of the red-black tree the JDK keeps over it,
 //! whose root it moves to the front of the list.
 
-use super::hash::Key;
-use super::{JString, Throwable, float};
+use super::{JString, Object, Throwable, float, hash};
 
 /// No entry. The entries are counted from 1.
 const NONE: u32 = 0;
@@ -105,7 +104,7 @@ impl<K, V> Default for RawHashMap<K, V> {
     }
 }
 
-impl<K: Key, V> RawHashMap<K, V> {
+impl<K: Object, V> RawHashMap<K, V> {
     /// `new HashMap<>()`, `new HashSet<>()`.
     pub fn new() -> RawHashMap<K, V> {
         RawHashMap::default()
@@ -336,7 +335,7 @@ impl<K: Key, V> RawHashMap<K, V> {
 
     fn new_node(&mut self, hash: i32, key: K, value: V) -> u32 {
         self.changes = self.changes.wrapping_add(1);
-        self.order_varies |= key.varies();
+        self.order_varies |= hash::of_key(&key).1;
         let node = Some(Node {
             hash,
             next: NONE,
@@ -519,7 +518,7 @@ impl<K: Key, V> RawHashMap<K, V> {
             }
             let order = hash.cmp(&node.hash);
             let order = if order.is_eq() {
-                key.order(&node.key).unwrap_or(order)
+                compare(key, &node.key).unwrap_or(order)
             } else {
                 order
             };
@@ -569,7 +568,7 @@ impl<K: Key, V> RawHashMap<K, V> {
             let (a, b) = (self.node(new), self.node(parent));
             let mut order = a.hash.cmp(&b.hash);
             if order.is_eq() {
-                order = a.key.order(&b.key).unwrap_or(order);
+                order = compare(&a.key, &b.key).unwrap_or(order);
             }
             if order.is_eq() {
                 // The JDK goes by where the two objects are in memory.
@@ -796,14 +795,22 @@ impl<K: Key, V> RawHashMap<K, V> {
     }
 }
 
+/// The order of two keys with one hash code; `null` comes first.
+fn compare<K: Object>(a: &K, b: &K) -> Option<std::cmp::Ordering> {
+    if a.is_null() || b.is_null() {
+        return Some(b.is_null().cmp(&a.is_null()));
+    }
+    a.compare_to(b).map(|order| order.cmp(&0))
+}
+
 /// The hash code as the table uses it. `null` has 0, as `None` gives it.
-fn spread(key: &impl Key) -> i32 {
+fn spread(key: &impl Object) -> i32 {
     let hash = key.hash_code();
     hash ^ super::ushr(hash, 16)
 }
 
 /// `map.clone()`: the entries put into a new table, not the table copied.
-impl<K: Key + Clone, V: Clone> Clone for RawHashMap<K, V> {
+impl<K: Object + Clone, V: Clone> Clone for RawHashMap<K, V> {
     fn clone(&self) -> RawHashMap<K, V> {
         let mut copy = RawHashMap {
             load_factor: self.load_factor,
@@ -834,7 +841,7 @@ pub trait Walk {
     fn remove_walked(&mut self, at: Entry);
 }
 
-impl<K: Key, V> Walk for RawHashMap<K, V> {
+impl<K: Object, V> Walk for RawHashMap<K, V> {
     fn first(&self) -> Option<Entry> {
         if self.order_varies && self.size > 1 {
             super::unsupported(
