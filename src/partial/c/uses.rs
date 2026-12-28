@@ -70,7 +70,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::places::{self, Aim, Bind, Place, Points, Stores, Target, Way, callee, target};
+use super::places::{self, Aim, Bind, Place, Points, Project, Stores, Target, Way, callee, target};
 use crate::frontend_c::clang;
 
 /// Library functions that read the argument at each index as a
@@ -228,16 +228,36 @@ pub struct Param<'a> {
 pub struct ParamUse {
     pub string: bool,
     pub reads_through: bool,
-    /// The next parameter is this pointer's length by the body alone (its
-    /// evidence also fixes the unit: items, or bytes of a byte pointer).
-    pub length: bool,
-    /// Or it is when the project function named here has a length at that
-    /// pointer argument: (callee name, argument index).
-    pub length_if: Vec<(String, usize)>,
+    /// The next parameter is this pointer's length, every pointer the
+    /// function came with leading to a place of its own: so it is when the
+    /// bind calls it, which refuses buffers that overlap.
+    pub length: Length,
+    /// It is also when two of them lead to one place, as a call inside the
+    /// project may have it (`count_two(s, n, &done, &done)`).
+    pub together: Length,
 }
 
-/// The functions the project defines, by name.
-pub type Defined = BTreeMap<String, Vec<(String, bool)>>;
+/// What shows that a parameter is the length of the pointer before it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Length {
+    /// The body alone (its evidence also fixes the unit: items, or bytes of
+    /// a byte pointer).
+    pub shown: bool,
+    /// Or a project function it hands both to, when that has a length at
+    /// the pointer's argument.
+    pub from: Vec<Via>,
+}
+
+/// A project function a pointer and its count are handed to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Via {
+    pub callee: String,
+    /// The pointer's argument index.
+    pub at: usize,
+    /// The call may hand it one place twice ([`Points::overlap`]): its
+    /// evidence has to be [`ParamUse::together`].
+    pub together: bool,
+}
 
 /// How a place changes a variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,7 +474,7 @@ struct Reach<'a> {
     hidden: bool,
     /// Where its pointers lead.
     points: Points<'a>,
-    project: Option<&'a Defined>,
+    project: Option<&'a Project>,
     /// The file has a `bool` of its own ([`own_bool`]).
     own_bool: bool,
 }
@@ -682,6 +702,12 @@ impl<'a> Bound<'a> {
                 None => all = true,
             }
         }
+        // A variable the turns change by its name may be read by another
+        // way to it: a pointer, or an address kept as a number.
+        let renamed = self.changed.iter().filter(|v| reach.open.contains(*v));
+        for v in renamed.filter(|_| !self.skips) {
+            stored.add(&reach.points, Place::Var(v), None);
+        }
         let changed = self.changed.iter().copied();
         let mut carried = Carried {
             changed: changed.filter(|v| *v != self.index).collect(),
@@ -739,7 +765,9 @@ impl<'a> Bound<'a> {
                 "VarDecl" => {
                     let id = n.get("id").and_then(Value::as_str);
                     let reads = |depth| children.iter().any(|c| carried.read_by(c, depth));
-                    if reads(Depth::Value) {
+                    // What the size of an array reads is not in the tree
+                    // (`char room[done + 1]`, then `sizeof room`).
+                    if reads(Depth::Value) || types(n).any(code_in_type) {
                         carried.changed.extend(id);
                     } else if !number(type_of(n)) && reads(Depth::Beyond(None)) {
                         carried.beyond.extend(id);
@@ -834,7 +862,7 @@ struct Step<'a> {
 pub struct Uses<'a> {
     /// The project's functions: a call to any other is a library call.
     /// None: every call is.
-    pub project: Option<&'a Defined>,
+    pub project: Option<&'a Project>,
     /// The file, or the body itself, has a `bool` of its own
     /// ([`own_bool`]).
     own_bool: bool,
@@ -912,14 +940,20 @@ pub struct Uses<'a> {
     /// Pointers read through: every variable of the pointer expression;
     /// None when it was too large to read.
     reads: Vec<Option<Vec<&'a str>>>,
-    /// A pointer and the count after it handed to a function: (callee,
-    /// argument index, pointer variables, count variables).
-    pairs: Vec<(&'a str, usize, Vec<&'a str>, Vec<&'a str>)>,
+    pairs: Vec<Pair<'a>>,
 }
 
-/// A pointer handed to a project function with a count after it: the
-/// callee, the pointer's argument index and the count's variables.
-type Pair<'s> = (&'s str, usize, &'s [&'s str]);
+/// A pointer handed to a function with a count after it.
+struct Pair<'a> {
+    callee: &'a str,
+    /// The pointer's argument index.
+    at: usize,
+    /// The variables of the two.
+    pointer: Vec<&'a str>,
+    count: Vec<&'a str>,
+    /// The function and all the arguments.
+    call: &'a [Value],
+}
 
 pub(super) fn opcode(n: &Value) -> &str {
     n.get("opcode").and_then(Value::as_str).unwrap_or("")
@@ -1416,7 +1450,7 @@ pub(super) fn follows(e: &Value) -> bool {
 /// What the place `e` is a part of: the variable (`st` for `st.part.done`,
 /// `seen` for `seen[k]`) or what the last pointer on the way leads to
 /// (`p[i]` for `p[i].x`).
-fn base_of(mut e: &Value) -> &Value {
+pub(super) fn base_of(mut e: &Value) -> &Value {
     for _ in 0..MAX_EXPR_NODES {
         if follows(e) || clang::kind(e) == "DeclRefExpr" {
             break;
@@ -2286,7 +2320,7 @@ fn changes_in(n: &Value, walks: &dyn Fn(&str) -> bool) -> usize {
 /// enter it from outside.
 fn scan_body<'a>(
     parts: &[&'a Value],
-    project: Option<&'a Defined>,
+    project: Option<&'a Project>,
     own_bool: bool,
 ) -> Option<Body<'a>> {
     let mut body = Body {
@@ -2367,7 +2401,7 @@ impl<'a> Uses<'a> {
     /// The uses of one body of a project defining `project`, `own` what
     /// its file or the body names `bool` ([`own_bool`]). One that is no
     /// number is written as C's is: nothing in the body is evidence.
-    pub fn new(project: &'a Defined, own: OwnBool) -> Self {
+    pub fn new(project: &'a Project, own: OwnBool) -> Self {
         Self {
             project: Some(project),
             own_bool: own != OwnBool::None,
@@ -2794,7 +2828,7 @@ impl<'a> Uses<'a> {
         let args = &children[1..];
         // A function of the project reads what its own body shows; one
         // outside reads every pointer it is not known only to write.
-        if !self.project.is_some_and(|p| p.contains_key(name)) {
+        if !self.project.is_some_and(|p| p.defined.contains_key(name)) {
             let write_only = WRITE_ONLY_ARGS
                 .iter()
                 .find(|(f, _)| *f == name)
@@ -2846,7 +2880,13 @@ impl<'a> Uses<'a> {
                     roots(&pair[1], As::Count, self.own_bool),
                 )
             {
-                self.pairs.push((name, k, p, c));
+                self.pairs.push(Pair {
+                    callee: name,
+                    at: k,
+                    pointer: p,
+                    count: c,
+                    call: children,
+                });
             }
         }
     }
@@ -2951,11 +2991,14 @@ impl<'a> Uses<'a> {
             .copied()
             .chain(params.iter().map(|p| p.id))
             .collect();
-        let given = params.iter().filter(|p| p.pointer).map(|p| p.id);
-        let reach = Reach {
-            points: Points::new(given, &own, &open, &self.binds, &self.kept),
-            open,
-            own,
+        let points = |together: bool| {
+            let given = params.iter().filter(|p| p.pointer).map(|p| p.id);
+            Points::new(given, &own, &open, &self.binds, &self.kept, together)
+        };
+        let mut reach = Reach {
+            points: points(false),
+            open: open.clone(),
+            own: own.clone(),
             hidden: self.hidden,
             project: self.project,
             own_bool: self.own_bool,
@@ -3040,27 +3083,10 @@ impl<'a> Uses<'a> {
                 reached.insert(i);
             }
         }
-        for b in &self.bounds {
-            for p in b.items(&reach, &stepped) {
-                for i in resolve(&p) {
-                    let n = i + 1;
-                    let ends_there = match b.limit {
-                        Limit::By(v) => reaches(v, n),
-                        Limit::Itself => counts(b.index, n),
-                    };
-                    if params.get(n).is_some_and(|n| !n.pointer) && ends_there {
-                        reached.insert(i);
-                    }
-                }
-            }
-        }
-        let mut pairs_of: BTreeMap<usize, Vec<Pair>> = BTreeMap::new();
-        for (callee, k, p, c) in &self.pairs {
-            for i in resolve(p) {
-                pairs_of
-                    .entry(i)
-                    .or_default()
-                    .push((callee, *k, c.as_slice()));
+        let mut pairs_of: BTreeMap<usize, Vec<&Pair>> = BTreeMap::new();
+        for pair in &self.pairs {
+            for i in resolve(&pair.pointer) {
+                pairs_of.entry(i).or_default().push(pair);
             }
         }
         let mut partners: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
@@ -3071,39 +3097,75 @@ impl<'a> Uses<'a> {
                 }
             }
         }
-        for i in 0..params.len().saturating_sub(1) {
-            let n = i + 1;
-            if !params[i].pointer || params[n].pointer {
-                continue;
+        // What shows the lengths, given where the pointers lead.
+        let lengths = |reach: &Reach<'a>| -> Vec<Length> {
+            let mut reached = reached.clone();
+            for b in &self.bounds {
+                for p in b.items(reach, &stepped) {
+                    for i in resolve(&p) {
+                        let n = i + 1;
+                        let ends_there = match b.limit {
+                            Limit::By(v) => reaches(v, n),
+                            Limit::Itself => counts(b.index, n),
+                        };
+                        if params.get(n).is_some_and(|n| !n.pointer) && ends_there {
+                            reached.insert(i);
+                        }
+                    }
+                }
             }
-            let empty = BTreeSet::new();
-            let with_n = partners.get(&n).unwrap_or(&empty);
-            let capped =
-                |c: &[&str]| resolve(c).contains(&n) || c.iter().any(|v| with_n.contains(v));
-            let byte = matches!(
-                params[i].pointee.as_str(),
-                "char" | "signed char" | "unsigned char"
-            );
-            let shows = |c: &[&str], unit: &Unit| match unit {
-                Unit::Bytes => byte && capped(c),
-                Unit::TimesSizeOf(ty) => !byte && *ty == params[i].pointee && capped(c),
-            };
-            out[i].length = reached.contains(&i)
-                || counts_of
-                    .get(&i)
-                    .is_some_and(|cs| cs.iter().any(|(c, unit)| shows(c, unit)));
-            if !out[i].length {
-                let mut deps: Vec<(String, usize)> = pairs_of
-                    .get(&i)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(_, _, c)| capped(c))
-                    .map(|(callee, k, _)| (callee.to_string(), *k))
-                    .collect();
-                deps.sort();
-                deps.dedup();
-                out[i].length_if = deps;
+            // By the call, as every pair of its arguments asks.
+            let mut together: BTreeMap<*const Value, bool> = BTreeMap::new();
+            let mut out = vec![Length::default(); params.len()];
+            for i in 0..params.len().saturating_sub(1) {
+                let n = i + 1;
+                if !params[i].pointer || params[n].pointer {
+                    continue;
+                }
+                let empty = BTreeSet::new();
+                let with_n = partners.get(&n).unwrap_or(&empty);
+                let capped =
+                    |c: &[&str]| resolve(c).contains(&n) || c.iter().any(|v| with_n.contains(v));
+                let byte = matches!(
+                    params[i].pointee.as_str(),
+                    "char" | "signed char" | "unsigned char"
+                );
+                let shows = |c: &[&str], unit: &Unit| match unit {
+                    Unit::Bytes => byte && capped(c),
+                    Unit::TimesSizeOf(ty) => !byte && *ty == params[i].pointee && capped(c),
+                };
+                out[i].shown = reached.contains(&i)
+                    || counts_of
+                        .get(&i)
+                        .is_some_and(|cs| cs.iter().any(|(c, unit)| shows(c, unit)));
+                if out[i].shown {
+                    continue;
+                }
+                let pairs = pairs_of.get(&i).into_iter().flatten();
+                for pair in pairs.filter(|p| capped(&p.count)) {
+                    let one_place = || reach.points.overlap(pair.call, self.project);
+                    out[i].from.push(Via {
+                        callee: pair.callee.to_string(),
+                        at: pair.at,
+                        together: *together.entry(pair.call.as_ptr()).or_insert_with(one_place),
+                    });
+                }
+                out[i].from.sort();
+                out[i].from.dedup();
             }
+            out
+        };
+        let apart = lengths(&reach);
+        // With one pointer there is nothing to share its place with.
+        let together = if params.iter().filter(|p| p.pointer).count() > 1 {
+            reach.points = points(true);
+            lengths(&reach)
+        } else {
+            apart.clone()
+        };
+        for ((u, length), together) in out.iter_mut().zip(apart).zip(together) {
+            u.length = length;
+            u.together = together;
         }
         out
     }

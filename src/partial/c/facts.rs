@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::frontend_c::build::{Unit, module_of};
 use crate::frontend_c::clang;
+use crate::partial::c::places::{Defined, Hands, Project};
 use crate::partial::c::uses::{self, OwnBool, Uses};
 use crate::partial::suggest::SafetyCounts;
 
@@ -82,10 +83,29 @@ pub struct CFunction {
     pub safety: SafetyCounts,
     pub loop_depth: u32,
     /// A pointer parameter's next is its length when a project function
-    /// has one there: (the pointer's index, the callee's id, the argument
-    /// index); [`facts`] follows them.
+    /// has one there; [`facts`] follows them.
     #[serde(skip)]
-    pub length_if: Vec<(usize, String, usize)>,
+    pub length_if: Vec<LengthIf>,
+}
+
+/// A pointer parameter handed on with the parameter after it.
+#[derive(Debug, Clone)]
+pub struct LengthIf {
+    /// The pointer's evidence that waits for the callee's.
+    pub waits: Evidence,
+    /// The callee's id, and the evidence that settles it.
+    pub callee: String,
+    pub on: Evidence,
+}
+
+/// Evidence that a pointer parameter's next is its length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Evidence {
+    /// The pointer's index.
+    pub param: usize,
+    /// It holds when two pointers the function came with lead to one place
+    /// too ([`uses::ParamUse::together`]).
+    pub together: bool,
 }
 
 /// One parameter, and how the body uses it ([`crate::partial::c::uses`]).
@@ -107,6 +127,10 @@ pub struct CParamFacts {
     /// project function the pair is handed to.
     #[serde(skip)]
     pub length_in_items: bool,
+    /// `length` holds when two pointers the function came with lead to one
+    /// place too.
+    #[serde(skip)]
+    pub length_together: bool,
     /// The body reads what it points to (a value read, a compound
     /// assignment, `++`/`--`).
     pub reads_through: bool,
@@ -149,7 +173,7 @@ pub const MEMORY: &[&str] = &[
 pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[String]) -> CFacts {
     // Project function names with a definition: a call of one is a call
     // edge; any other name is a library function.
-    let mut defined: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+    let mut defined: Defined = BTreeMap::new();
     for unit in units {
         for (file, node) in &unit.decls {
             if is_definition(node)
@@ -163,6 +187,8 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
             }
         }
     }
+    let mut hands: BTreeMap<String, Hands> = BTreeMap::new();
+    let mut read: BTreeSet<(&str, &str)> = BTreeSet::new();
     // The files of a unit in which `bool` is the program's own name: clang
     // writes it as it does C's in places of the bodies. A header may stand
     // in several units, so all of them are looked at first.
@@ -171,11 +197,21 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
         let made = unit.decls.iter().map(|(_, node)| node);
         let made = made.filter(|node| clang::kind(node) == "TypedefDecl");
         let made = made.map(uses::own_bool).max().unwrap_or_default();
-        for (file, _) in &unit.decls {
+        for (file, node) in &unit.decls {
             let of = own_bool.entry(file).or_default();
             *of = made.max(*of);
+            if is_definition(node)
+                && let Some(name) = clang::name(node)
+                && read.insert((file, name))
+            {
+                hands
+                    .entry(name.to_string())
+                    .or_default()
+                    .read(node, &defined);
+            }
         }
     }
+    let project = Project::new(defined, &hands);
     let mut lines: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut out = CFacts::default();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -233,7 +269,7 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
                 text,
                 starts,
                 &globals,
-                &defined,
+                &project,
                 own_bool.get(file.as_str()).copied().unwrap_or_default(),
                 c_files,
             );
@@ -248,34 +284,44 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
 /// A pointer's next parameter is its length when the function hands both
 /// to a project function's pointer and length (`rle_encode(src, src_len,
 /// ..)`): from the lengths each body shows, one walk along the waiting
-/// callers, so a chain of n functions is n steps.
+/// callers, so a chain of n functions is n steps. A call that may hand one
+/// place to two parameters takes the callee's evidence that holds then.
 fn follow_lengths(functions: &mut [CFunction]) {
     let index: BTreeMap<String, usize> = functions
         .iter()
         .enumerate()
         .map(|(i, f)| (f.id.clone(), i))
         .collect();
-    let mut waiting: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
-    let mut queue: Vec<(usize, usize)> = Vec::new();
+    let mut waiting: BTreeMap<(usize, Evidence), Vec<(usize, Evidence)>> = BTreeMap::new();
+    let mut queue: Vec<(usize, Evidence)> = Vec::new();
     for (fi, f) in functions.iter().enumerate() {
-        for (i, p) in f.params.iter().enumerate() {
-            if p.length {
-                queue.push((fi, i));
+        for (param, p) in f.params.iter().enumerate() {
+            for (together, shown) in [(false, p.length), (true, p.length_together)] {
+                queue.extend(shown.then_some((fi, Evidence { param, together })));
             }
         }
-        for (i, callee, k) in &f.length_if {
-            if let Some(&ci) = index.get(callee) {
-                waiting.entry((ci, *k)).or_default().push((fi, *i));
+        for via in &f.length_if {
+            if let Some(&ci) = index.get(&via.callee) {
+                waiting
+                    .entry((ci, via.on))
+                    .or_default()
+                    .push((fi, via.waits));
             }
         }
     }
     while let Some(done) = queue.pop() {
-        for (fi, i) in waiting.remove(&done).unwrap_or_default() {
-            if let Some(p) = functions[fi].params.get_mut(i)
-                && !p.length
-            {
-                p.length = true;
-                queue.push((fi, i));
+        for (fi, waits) in waiting.remove(&done).unwrap_or_default() {
+            let Some(p) = functions[fi].params.get_mut(waits.param) else {
+                continue;
+            };
+            let shown = if waits.together {
+                &mut p.length_together
+            } else {
+                &mut p.length
+            };
+            if !*shown {
+                *shown = true;
+                queue.push((fi, waits));
             }
         }
     }
@@ -699,7 +745,7 @@ fn fixed_arguments(ty: &str) -> bool {
 /// What a call hands its arguments to ([`Taker`]): by the callee's name,
 /// then by its type. A name a file of the project defines says nothing of
 /// what the function does: the project's own `puts` may print a format.
-fn taker(call: &[Value], defined: &uses::Defined) -> Taker {
+fn taker(call: &[Value], defined: &Defined) -> Taker {
     let name = callee(call);
     if name.is_some_and(|n| {
         (OTHER_FORMATS.contains(&n) || PLAIN_TEXT.contains(&n)) && !defined.contains_key(n)
@@ -883,7 +929,7 @@ fn function(
     text: &str,
     starts: &[usize],
     globals: &BTreeMap<&str, (&str, bool)>,
-    defined: &BTreeMap<String, Vec<(String, bool)>>,
+    project: &Project,
     own_bool: OwnBool,
     c_files: &[String],
 ) -> CFunction {
@@ -965,7 +1011,7 @@ fn function(
     };
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
-    let mut param_uses = Uses::new(defined, own_bool.max(uses::own_bool(node)));
+    let mut param_uses = Uses::new(project, own_bool.max(uses::own_bool(node)));
     // (node, loop depth, what a literal here is handed to: the call it is
     // an argument of; for a function of `OTHER_FORMATS` or `PLAIN_TEXT`
     // through parentheses, casts and `?:` only)
@@ -1003,7 +1049,8 @@ fn function(
                     let target_id = target.get("id").and_then(Value::as_str).unwrap_or("");
                     let target_name = target.get("name").and_then(Value::as_str).unwrap_or("");
                     match target_kind {
-                        "FunctionDecl" => match resolve(target_name, &place.file, defined) {
+                        "FunctionDecl" => match resolve(target_name, &place.file, &project.defined)
+                        {
                             Some(file) => {
                                 calls
                                     .insert(format!("{}:{target_name}", module_of(&file, c_files)));
@@ -1091,7 +1138,7 @@ fn function(
         };
         f.loop_depth = f.loop_depth.max(inner);
         let handed = match kind {
-            "CallExpr" => taker(children, defined),
+            "CallExpr" => taker(children, &project.defined),
             "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "ConditionalOperator" => handed,
             // Anywhere else in an argument (`"%Y-%m-%d" + 0`, `f ?: ".."`,
             // a statement expression) it may still be what is printed.
@@ -1110,12 +1157,22 @@ fn function(
         };
         p.string = u.string;
         p.reads_through = u.reads_through;
-        p.length = u.length;
-        p.length_in_items = u.length;
-        for (callee, k) in u.length_if {
-            if let Some(file) = resolve(&callee, &f.file, defined) {
-                f.length_if
-                    .push((i, format!("{}:{callee}", module_of(&file, c_files)), k));
+        p.length = u.length.shown;
+        p.length_in_items = u.length.shown;
+        p.length_together = u.together.shown;
+        for (together, length) in [(false, u.length), (true, u.together)] {
+            for via in length.from {
+                let Some(file) = resolve(&via.callee, &f.file, &project.defined) else {
+                    continue;
+                };
+                f.length_if.push(LengthIf {
+                    waits: Evidence { param: i, together },
+                    callee: format!("{}:{}", module_of(&file, c_files), via.callee),
+                    on: Evidence {
+                        param: via.at,
+                        together: via.together,
+                    },
+                });
             }
         }
     }
@@ -1124,11 +1181,7 @@ fn function(
 
 /// Where a called project function is defined: a `static` one in the
 /// caller's file first, then the one with outside linkage, then any.
-fn resolve(
-    name: &str,
-    caller_file: &str,
-    defined: &BTreeMap<String, Vec<(String, bool)>>,
-) -> Option<String> {
+fn resolve(name: &str, caller_file: &str, defined: &Defined) -> Option<String> {
     let found = defined.get(name)?;
     found
         .iter()
