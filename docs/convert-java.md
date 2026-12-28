@@ -69,6 +69,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 열린 것은 `Rc<dyn ..>`를 담은 손잡이입니다. 람다나 메서드 참조가 될 수 있는 인터페이스와, 구현하는 클래스가 타입 인자를 정해 버린 인터페이스(`implements Visitor<Double>`)입니다. 람다는 `Rule::from_fn(|x| ..)`로 만듭니다.
 - 재정의되는 메서드는 함수가 둘입니다. 부르는 쪽이 쓰는 이름(`describe`)은 객체의 클래스를 보고 고르고, 그 클래스 자신의 코드는 `shape_describe`입니다. `super.describe()`는 규칙이 쓴 `super_describe()`입니다.
 - 인터페이스가 선언한 `name()`, `toString()`, `getMessage()`처럼 JDK의 상위 클래스가 이미 가진 메서드는, 프로그램에 코드가 없으면 규칙이 JDK의 것으로 잇습니다.
+- JDK의 인터페이스를 구현하는 클래스는 규칙이 런타임의 타입으로 잇습니다: `Iterator`와 `Iterable`은 `jvm::Iterate`와 `jvm::Iterable`의 구현, `Runnable`과 `java.util.function`의 것은 `.into()`로 `jvm::Func0` 등. 코드가 하위 클래스나 상수의 몸에만 있으면(`enum Op implements IntBinaryOperator { ADD { .. } }`) 위의 타입에 객체를 보고 고르는 메서드를 둡니다.
 - 상위 클래스의 필드는 `base: ShapeFields`에 있고 `Deref`로 이어집니다. 하위 클래스가 있는 클래스의 생성자는 필드 묶음(`ShapeFields::new`)을 만듭니다.
 - 안쪽 클래스가 바깥 객체를 쓰면 `outer`에, 메서드 안의 클래스가 쓰는 지역 변수는 그 이름의 필드에 담습니다. 생성자가 그것을 먼저 받습니다.
 - 안쪽 클래스가 바깥의 타입 매개변수를 쓰면(`class Chain<T> { class Node { T value; } }`) 그 매개변수를 자기 것으로 더합니다: `Node<T>`.
@@ -103,6 +104,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 규칙이 쓰지 못하는 것
   - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
   - 다른 타입과 비교하는 `Comparable`
+  - JDK의 인터페이스를 구현하는 클래스인데, 그 인터페이스의 디폴트 메서드를 하위 클래스만 재정의한 것(`Iterator`의 `remove`)
   - `getMessage`, `getCause`, `toString` 등을 재정의한 예외
   - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
   - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
