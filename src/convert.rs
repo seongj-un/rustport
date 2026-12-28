@@ -534,7 +534,10 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         .into_iter()
         .flat_map(not_go)
         .collect(),
-        names_inside: not_go(ir::VALUE_BETWEEN_STATEMENTS),
+        names_inside: [ir::NAME_INSIDE_STATEMENT, ir::VALUE_BETWEEN_STATEMENTS]
+            .into_iter()
+            .flat_map(not_go)
+            .collect(),
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
         go: go_constructs,
     };
@@ -610,7 +613,8 @@ struct Outside {
     /// [`ir::MODULE_GLOBAL_SET`], [`ir::MODULE_VARIABLE_COPIED`] (Python,
     /// issues #120 and #182).
     changed_constants: Vec<String>,
-    /// [`ir::VALUE_BETWEEN_STATEMENTS`] (Python, issue #294).
+    /// [`ir::NAME_INSIDE_STATEMENT`], [`ir::VALUE_BETWEEN_STATEMENTS`]
+    /// (Python, issues #294 and #315).
     names_inside: Vec<String>,
     /// [`ir::UNPAIRED_SURROGATE`] (Python, issue #135).
     surrogates: Vec<String>,

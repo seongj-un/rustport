@@ -6745,6 +6745,84 @@ fn an_int_that_gets_an_unknown_number_has_no_type_of_its_own() {
     assert!(slot.signature.is_none() && slot.rule_body.is_none());
 }
 
+/// Issue #315: `for ..: last = i` makes `last` a local of the Rust function
+/// of the statements. A function that reads it was written without it and
+/// without a word.
+#[test]
+fn a_name_set_inside_a_statement_and_used_by_other_code_stops() {
+    let last = "for i in range(3):\n    last = i\n";
+    let show = "\n\ndef show():\n    print(last)\n\n\nshow()\n";
+    // The marked name and the line that sets it.
+    let rows: &[(String, &[(&str, u32)])] = &[
+        (format!("{last}{show}"), &[("last", 2)]),
+        (format!("last: int\n{last}{show}"), &[("last", 3)]),
+        ("with open(\"a\") as f:\n    last = f.read()\n\n\nclass A:\n    def show(self):\n        print(last, f)\n".into(), &[("f", 1), ("last", 2)]),
+        ("if len(\"a\"):\n    def last():\n        return 1\n\n\ndef show():\n    print(last())\n".into(), &[("last", 2)]),
+        (format!("last = first = 0{show}"), &[("last", 1)]),
+        (format!("print(last := 3){show}"), &[("last", 1)]),
+        (format!("{last}\n\ndef put():\n    global last\n    last = 5\n"), &[("last", 2)]),
+        (format!("{last}\n\ndef show(n=last):\n    print(n)\n"), &[("last", 2)]),
+        (format!("{last}show = lambda: last\n"), &[("last", 2)]),
+        // Between the main guard and the other code.
+        (
+            format!("{last}if __name__ == \"__main__\":\n    print(last)\n"),
+            &[("last", 2)],
+        ),
+        (
+            "def show():\n    print(last)\n\n\nif __name__ == \"__main__\":\n    last = 1\n    show()\n".into(),
+            &[("last", 6)],
+        ),
+        // Only the statements use it, or it is another name.
+        (format!("{last}print(last)\n"), &[]),
+        (
+            format!("{last}if __name__ == \"__main__\":\n    for i in range(2):\n        print(i)\n"),
+            &[],
+        ),
+        (
+            format!("{last}\n\ndef show(last):\n    print(last, [i for i in range(2)])\n"),
+            &[],
+        ),
+        (
+            format!("{last}\n\ndef show():\n    last = 1\n\n    def inner():\n        return last\n    return inner()\n"),
+            &[],
+        ),
+        // It has a place of its own: a constant, an import, a built-in.
+        (format!("last = 0\n{last}{show}"), &[]),
+        (
+            format!("try:\n    import json as last\nexcept ImportError:\n    last = None\n{show}"),
+            &[],
+        ),
+        (
+            "try:\n    input = raw_input\nexcept NameError:\n    pass\n\n\ndef show():\n    print(input())\n".into(),
+            &[],
+        ),
+    ];
+    let marks = |files: &[(&str, &str)]| -> Vec<(String, u32)> {
+        let program = program_of(files);
+        let found = program.unsupported.iter();
+        found.map(|u| (u.construct.clone(), u.line)).collect()
+    };
+    let expected = |names: &[(&str, u32)]| -> Vec<(String, u32)> {
+        let mark =
+            |name| format!("module name set inside a statement and used by other code ({name})");
+        names
+            .iter()
+            .map(|(name, line)| (mark(name), *line))
+            .collect()
+    };
+    for (code, names) in rows {
+        assert_eq!(marks(&[("main.py", code)]), expected(names), "{code}");
+    }
+    // Another module reads it, by an import or as an attribute.
+    let state = "for i in range(3):\n    last = i\n    other = i\n";
+    let main =
+        "import state\nfrom state import other\n\n\ndef show():\n    print(state.last, other)\n";
+    assert_eq!(
+        marks(&[("state.py", state), ("main.py", main)]),
+        expected(&[("last", 2), ("other", 3)])
+    );
+}
+
 /// Issue #294: the statements before and after a value computed at its
 /// place are functions of their own, so a name that a statement sets inside
 /// is lost between them. The value stays one of the statements then, or the

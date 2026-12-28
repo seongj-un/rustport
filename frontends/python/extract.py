@@ -4816,6 +4816,77 @@ class Extractor:
             module["items"] = [item for item in module["items"] if id(item) not in stay]
             module["statements"].sort(key=lambda s: (s["span"]["line"], s["span"]["column"]))
 
+    def mark_names_inside(self, modules, scopes):
+        """A name that a top-level statement sets inside (`for ..: last =
+        i`) is a local of the Rust function of the statements. The code of
+        a function, a class, the main guard or another module that uses it
+        finds nothing there, which stops the conversion (issue #315)."""
+        program = self.program
+
+        def parts(rel):
+            """The code that loading `rel` runs, each with the Rust function
+            it is in: the statements, the main guard, or a value's own."""
+            for at, (node, item) in enumerate(program.module_code[rel]):
+                if item is not None:
+                    yield at, node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is None:
+                    continue  # `last: int` sets nothing.
+                elif not isinstance(node, ast.Assign) or not any(isinstance(t, ast.Tuple) for t in node.targets):
+                    # Top-level destructuring is marked where it stands.
+                    yield "main" if self.is_main_guard(node) else "statements", node
+
+        # (file, name) to the parts that set it, each with its first node.
+        inside = {}
+        for module in modules:
+            rel = module["file"]
+            imports = [node for node in program.trees[rel].body if isinstance(node, (ast.Import, ast.ImportFrom))]
+            other = {item["name"] for item in module["items"]} | {name for node in imports for name, _ in names_in_order(node)}
+            for part, node in parts(rel):
+                for name, stored in names_in_order(node):
+                    if stored is None:
+                        other.add(name)
+                    elif stored and program.module_binds(rel, name):
+                        inside.setdefault((rel, name), {}).setdefault(part, node)
+            for name in other:
+                inside.pop((rel, name), None)
+        if not inside:
+            return
+        used = set()
+        attributes = {name for _, name in inside}
+        for module in modules:
+            rel = module["file"]
+            used |= {(each["file"], name["name"]) for each in module["imports"] for name in each["names"]}
+            own = set()
+            for part, node in parts(rel):
+                # A value that reads what a statement sets: `keep_together`.
+                here = {part} if isinstance(part, str) else {part, "statements"}
+                for name, stored in names_in_order(node):
+                    if stored:
+                        own.add((part, name))
+                    elif (part, name) not in own and inside.get((rel, name), {}).keys() - here:
+                        used.add((rel, name))
+            ran = {id(node) for node, _ in program.module_code[rel]}
+            for top in program.trees[rel].body:
+                for node in ast.walk(top) if id(top) not in ran else ():
+                    if isinstance(node, ast.Name) and (rel, node.id) in inside and program.global_at(rel, node, node.id):
+                        used.add((rel, node.id))
+            for node in ast.walk(program.trees[rel]):
+                if isinstance(node, ast.Attribute) and node.attr in attributes:
+                    found = scopes[rel].dotted(node)
+                    if found and found[0] == "project" and found[1:] in inside:
+                        used.add(found[1:])
+        # Each statement is read once for all the names it sets first.
+        places = {}
+        for key in used & inside.keys():
+            node = next(iter(inside[key].values()))
+            places.setdefault((key[0], id(node)), (node, set()))[1].add(key[1])
+        for (rel, _), (node, names) in places.items():
+            for each in ast.walk(node):
+                name = bound_name(each)
+                if name in names and program.global_at(rel, each, name):
+                    names.remove(name)
+                    program.mark_unsupported(rel, each, f"module name set inside a statement and used by other code ({name})")
+
     def cut_off(self, rel, code):
         """The places in a module's `code` of the values that must stay
         statements (`keep_together`), with a name that is the reason."""
@@ -7203,6 +7274,7 @@ def main(argv):
             extractor.fixpoints()
     extractor.mark_in_order()
     extractor.keep_together(modules)
+    extractor.mark_names_inside(modules, scopes)
     inputs = program.builtin_lines("input")
     # After the observations: they fill the types the hints leave open.
     if extractor.settle_in_place(type_aliases(modules), last=True):
