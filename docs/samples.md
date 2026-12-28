@@ -46,7 +46,10 @@ bin = "csvsum"                  # cargo build --release가 만드는 실행 파�
   - `argv[0]`에 `/`가 있을 때만 도는 분기(`strrchr(argv[0], '/')`로 폴더를 떼는 코드)는 케이스로 확인되지 않습니다.
 - `run`이 인터프리터에 스크립트를 주면(`python3 {src}/main.py`, `node {src}/main.ts`) 원본은 `sys.argv[0]`이나 `process.argv[1]`로 그 절대 경로를 받습니다. 경로는 컴퓨터마다 다르므로, 케이스의 stdout, stderr, 만든 파일의 내용에 이 경로가 나오면 파일 이름(`main.py`, `main.ts`)으로 바꿔 기록하고 비교합니다(issue #190). 변환한 프로그램의 `sys.argv[0]`과 `process.argv[1]`도 이 파일 이름입니다. 그래서 `usage: %s <file>`에 스크립트 이름을 찍는 케이스를 쓸 수 있습니다.
   - 원본이 실행 중에 보는 값은 절대 경로 그대로여서, 스크립트 옆의 파일을 찾는 코드는 전과 같이 돕니다. 변환한 프로그램에는 폴더가 없으므로 그런 코드의 결과는 다를 수 있습니다.
-  - 바꾸는 것은 `run`에서 `{src}/`로 시작하는 첫 낱말의 경로뿐입니다. 스크립트의 폴더만 따로 찍거나 경로의 길이로 줄을 맞추는 출력, Node의 `process.argv[0]`(원본은 `node`의 절대 경로, 변환 결과는 `node`)은 여전히 다르다고 나옵니다.
+  - 스크립트는 `run`에서 `{src}/`로 시작하는 첫 낱말입니다. `node`가 먼저 불러들이는 파일(`--import`, `-r`, `--require`, `--loader`, `--experimental-loader`, `--env-file`, `--env-file-if-exists` 바로 다음 낱말)은 세지 않습니다. `node --import {src}/hook.mjs {src}/main.ts`의 스크립트는 `main.ts`입니다(issue #225).
+  - 같은 경로를 다르게 적은 것도 바꿉니다(issue #225). `json.dumps`가 ASCII로 적은 것(`/home/\ub098/main.py`), 파일 URL로 적은 것(`import.meta.url`의 `%EB%82%98`), 작업 폴더에서 거슬러 올라가는 상대 경로(`os.path.relpath`의 `../../home/me/src/main.py`)입니다. 상대 경로는 앞의 `../`까지 함께 지웁니다. 작업 폴더와 샘플이 앞부분을 같이 쓰면(둘 다 `/tmp` 아래) 상대 경로에 스크립트의 전체 경로가 없으므로 바꾸지 못합니다.
+  - 바꾸는 것은 이 경로뿐입니다. 스크립트의 폴더만 따로 찍거나 경로의 길이로 줄을 맞추는 출력, Node의 `process.argv[0]`(원본은 `node`의 절대 경로, 변환 결과는 `node`)은 여전히 다르다고 나옵니다.
+  - 바꾼 뒤에도 기록할 stdout, stderr, 만든 파일의 내용에 샘플 `src/`의 절대 경로가 남아 있으면 `record`가 케이스 이름과 함께 경고합니다(issue #225). 그 기대 결과는 다른 컴퓨터에서 맞지 않습니다.
   - 이 규칙이 생기기 전에 절대 경로가 기록된 케이스는 다시 기록해야 합니다.
 - 권장: `run`은 셸 스크립트나 `npx`, `npm run` 같은 래퍼 없이 인터프리터(`python3`, `node`)나 빌드 결과(`{bin}`)를 바로 부릅니다. Landlock ABI 5 이하의 커널(이 서버는 ABI 4)에서는 rustport가 띄운 프로세스만 자기 자신에게 신호를 보낼 수 있고, 그 자손은 `raise`, `abort`, 자기 스레드로 보내는 신호가 거절됩니다([docs/sandbox.md](sandbox.md)의 seccomp 신호 규칙). 래퍼를 거치면 실제 프로그램이 자손이 되어 원본만 다르게 동작할 수 있습니다. 래퍼가 하는 일(작업 폴더, 환경 변수)은 `case.toml`과 `args`로 옮깁니다.
 - `build`와 `run`은 임의 명령입니다. 샘플 폴더를 받아 `record`나 `compare`를 실행하는 것은 그 코드를 실행하는 것과 같습니다. 격리 안에서 돌지만([docs/sandbox.md](sandbox.md)), 남이 준 샘플 폴더는 남이 준 프로그램처럼 다뤄야 합니다.

@@ -311,7 +311,7 @@ impl File {
     /// Takes up to `n` read-ahead bytes.
     fn take(&self, n: usize) -> Vec<u8> {
         let mut s = self.0.borrow_mut();
-        let end = (s.at + n).min(s.ahead.len());
+        let end = s.at.saturating_add(n).min(s.ahead.len());
         let taken = s.ahead[s.at..end].to_vec();
         s.at = end;
         s.given += taken.len();
@@ -329,12 +329,17 @@ impl File {
     fn unget(&self, byte: u8) {
         let mut s = self.0.borrow_mut();
         if s.at == 0 {
-            s.ahead.insert(0, byte);
-        } else {
-            s.at -= 1;
-            let at = s.at;
-            s.ahead[at] = byte;
+            // Room before what waits, as much again each time: a place made
+            // for one byte would move all the others for every byte.
+            let room = s.ahead.len().max(64);
+            let mut ahead = vec![0; room];
+            ahead.append(&mut s.ahead);
+            s.ahead = ahead;
+            s.at = room;
         }
+        s.at -= 1;
+        let at = s.at;
+        s.ahead[at] = byte;
         s.given = s.given.saturating_sub(1);
         s.eof = false;
     }
@@ -397,11 +402,14 @@ impl File {
                 file.stream_position()
             }
         });
-        let at = here.map(|at| at as i64 - (s.ahead.len() - s.at) as i64 + s.out.len() as i64);
+        let unread = (s.ahead.len() - s.at) as i64;
+        let waiting = s.out.len() as i64;
+        let at = here.map(|at| (at as i64).wrapping_sub(unread).wrapping_add(waiting));
         match at {
             Ok(at) if at >= 0 => at,
             Ok(_) => {
-                set_errno(EINVAL); // more put back than was read
+                // More put back than was read, or past the last position.
+                set_errno(EINVAL);
                 -1
             }
             Err(e) => {
@@ -1037,8 +1045,30 @@ pub fn fwrite(s: &[u8], f: &File) -> usize {
 /// writing, as glibc does, then ends the process with `code & 0xff` as its
 /// status. `main` returning is `exit` with its value.
 pub fn exit(code: i32) -> ! {
+    run_at_exit();
     fflush_all();
     std::process::exit(code)
+}
+
+thread_local! {
+    /// What `atexit` was given and has not run.
+    static AT_EXIT: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `atexit(f)`: `exit`, and `main` returning, call `f` before they write out
+/// the open files, the function given last first. Always 0. `f` is a plain
+/// function: `atexit(cleanup)` is `c::atexit(cleanup)`.
+pub fn atexit(f: fn()) -> i32 {
+    AT_EXIT.with(|all| all.borrow_mut().push(f));
+    0
+}
+
+/// Calls what `atexit` was given, each function once. One of them may give
+/// `atexit` another, which runs next, or call `exit`, which runs the rest.
+fn run_at_exit() {
+    while let Some(f) = AT_EXIT.with(|all| all.borrow_mut().pop()) {
+        f();
+    }
 }
 
 // ---------------------------------------------------------------- numbers
@@ -2058,6 +2088,30 @@ pub fn tolower(c: i32) -> i32 {
         Ok(b) => i32::from(b.to_ascii_lowercase()),
         Err(_) => c,
     }
+}
+
+// ---------------------------------------------------------------- bsearch
+
+/// `bsearch(key, base, n, size, compare)`: the index in `base` of the
+/// element C finds, or `None` for `NULL`. When several elements equal the
+/// key, or `base` is not sorted, C finds one element and `binary_search_by`
+/// another or none, so do not use `binary_search_by` for it. `compare` takes
+/// an element and gives what the C function gives for the key and that
+/// element, in this order (an `Ordering` goes `as i32`): `bsearch(&k, t, n,
+/// sizeof *t, by_id)` is `c::bsearch_by(&t[..n], |e| by_id(&k, e))`.
+pub fn bsearch_by<T>(base: &[T], compare: impl FnMut(&T) -> i32) -> Option<usize> {
+    let mut compare = compare;
+    // The loop of glibc's `bits/stdlib-bsearch.h`.
+    let (mut low, mut high) = (0, base.len());
+    while low < high {
+        let at = low + (high - low) / 2;
+        match compare(&base[at]) {
+            0 => return Some(at),
+            c if c < 0 => high = at,
+            _ => low = at + 1,
+        }
+    }
+    None
 }
 
 // ------------------------------- scanf, getline and the position of a FILE
