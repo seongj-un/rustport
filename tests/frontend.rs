@@ -2684,6 +2684,22 @@ const add = async () => { await null; };
             "function go(g?: () => void) { if ((g || f) && 1 > 0) console.log(1); }\ngo();\n",
             &[],
         ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : (n > 1 ? f : undefined)!; h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : ((n > 1 ? f : undefined) as typeof f); h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : ((n > 1 ? f : f) satisfies () => Promise<number>); h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void, k?: typeof f) { const h = g ?? (k ?? f)!; h(); }\ngo();\n",
+            &[3],
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     for (i, (text, _)) in cases.iter().enumerate() {
