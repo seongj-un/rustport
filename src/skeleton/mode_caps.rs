@@ -183,6 +183,7 @@ mod tests {
             mode: None,
             in_function_literal: false,
             bound,
+            target: None,
         }
     }
 
