@@ -12004,30 +12004,36 @@ int main(void)
 }
 "#;
 
-/// Issue #121: a function in a header is read once, in the first file that
-/// includes it, but what `bool` is there comes from every file that does.
-/// `p += more` moves back where `bool` is an enum with a -1, so the length
-/// goes for both. Before the fix the first file (`main.c`, with C's `bool`)
-/// alone said so, and `through_from` was a candidate.
+/// Issue #121: a function in a header is read once, in a file whose `bool`
+/// is the program's own if one of those that include it has one. `p += more`
+/// moves back where `bool` is an enum with a -1, so the length goes for
+/// both. Before the fix the first file (`main.c`, with C's `bool`) alone
+/// said what it is, and `through_from` was a candidate. clang writes the
+/// `bool` of `main.c` as `_Bool`, or as `bool` when it has a remark to make
+/// on the file: here on a function with no declaration before it, which is
+/// turned off.
 #[test]
 fn a_c_header_function_is_read_for_every_file_that_has_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let sample = probe_sample(
-        dir.path(),
-        "headed",
-        &[
-            ("sums.h", HEADED_H),
-            ("headed.c", HEADED_C),
-            ("main.c", HEADED_MAIN),
-        ],
-    );
-    let wrong = not_as_expected(
-        &suggest(&sample, dir.path()),
-        "headed.c",
-        &[("through_from", "매개변수 n을")],
-        &["through_all"],
-    );
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let remarked = format!("{HEADED_MAIN}\nint undeclared(void)\n{{\n    return 0;\n}}\n");
+    for main in [HEADED_MAIN, remarked.as_str()] {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = probe_sample(
+            dir.path(),
+            "headed",
+            &[
+                ("sums.h", HEADED_H),
+                ("headed.c", HEADED_C),
+                ("main.c", main),
+            ],
+        );
+        let wrong = not_as_expected(
+            &suggest(&sample, dir.path()),
+            "headed.c",
+            &[("through_from", "매개변수 n을")],
+            &["through_all"],
+        );
+        assert!(wrong.is_empty(), "{main}\n{}", wrong.join("\n"));
+    }
 }
 
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the

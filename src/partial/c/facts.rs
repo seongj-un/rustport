@@ -8,6 +8,7 @@
 //! the safety score counts (pointer arithmetic, reads and writes through
 //! pointers, buffer copies, memory management).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -188,26 +189,36 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
         }
     }
     let mut hands: BTreeMap<String, Hands> = BTreeMap::new();
-    let mut read: BTreeSet<(&str, &str)> = BTreeSet::new();
-    // The files of a unit in which `bool` is the program's own name: clang
-    // writes it as it does C's in places of the bodies. A header may stand
-    // in several units, so all of them are looked at first.
-    let mut own_bool: BTreeMap<&str, OwnBool> = BTreeMap::new();
-    for unit in units {
+    // Whether `bool` is the program's own name where a function stands
+    // (clang writes it as it does C's in places of the bodies), and the unit
+    // to read the function from. One in a header may stand in several units:
+    // the first with a `bool` of the program's own, if any has one. The tree
+    // of another may say `_Bool` where the header says `bool`, as clang
+    // writes C's in a file it has no remark to make on.
+    let mut own_bool: BTreeMap<(&str, &str), (OwnBool, usize)> = BTreeMap::new();
+    for (at, unit) in units.iter().enumerate() {
         let made = unit.decls.iter().map(|(_, node)| node);
         let made = made.filter(|node| clang::kind(node) == "TypedefDecl");
         let made = made.map(uses::own_bool).max().unwrap_or_default();
         for (file, node) in &unit.decls {
-            let of = own_bool.entry(file).or_default();
-            *of = made.max(*of);
-            if is_definition(node)
-                && let Some(name) = clang::name(node)
-                && read.insert((file, name))
-            {
-                hands
-                    .entry(name.to_string())
-                    .or_default()
-                    .read(node, &defined);
+            if !is_definition(node) {
+                continue;
+            }
+            let Some(name) = clang::name(node) else {
+                continue;
+            };
+            match own_bool.entry((file.as_str(), name)) {
+                Entry::Vacant(first) => {
+                    first.insert((made, at));
+                    hands
+                        .entry(name.to_string())
+                        .or_default()
+                        .read(node, &defined);
+                }
+                Entry::Occupied(mut of) if made > of.get().0 => {
+                    of.insert((made, at));
+                }
+                Entry::Occupied(_) => {}
             }
         }
     }
@@ -215,7 +226,7 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
     let mut lines: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut out = CFacts::default();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    for unit in units {
+    for (at, unit) in units.iter().enumerate() {
         // File-scope variables of the project: clang node id to (name,
         // mutable). Ids are per unit.
         let mut globals: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
@@ -251,7 +262,10 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
             let module = module_of(file, c_files);
             let id = format!("{module}:{name}");
             here.defined.push((id.clone(), name.to_string()));
-            if !seen.insert((file.clone(), name.to_string())) {
+            let Some(&(own, from)) = own_bool.get(&(file.as_str(), name)) else {
+                continue;
+            };
+            if from != at || !seen.insert((file.clone(), name.to_string())) {
                 continue;
             }
             let text = sources.get(file).map_or("", String::as_str);
@@ -270,7 +284,7 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
                 starts,
                 &globals,
                 &project,
-                own_bool.get(file.as_str()).copied().unwrap_or_default(),
+                own,
                 c_files,
             );
             out.functions.push(f);
