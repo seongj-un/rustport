@@ -8980,6 +8980,253 @@ def run() -> None:
     );
 }
 
+/// What a call changes of what it is given, or of its object, part by part:
+/// what the function it calls changes there, however far down.
+const CHANGED_BY_CALLS: &str = r#"from __future__ import annotations
+import heapq
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+runs: list[Callable[[], object]] = []
+
+
+@dataclass
+class Row:
+    name: str = ""
+    n: int = 0
+    after: Optional[Row] = None
+
+
+class Store:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.items: list[str] = []
+        self.rows: list[Row] = []
+        self.heap: list[int] = []
+        self.count = 0
+
+    def add(self, x: str) -> None:
+        self.items.append(x)
+
+    def add_twice(self, x: str) -> None:
+        self.add(x)
+        self.add(x)
+
+    def count_down(self, n: int) -> None:
+        if n > 0:
+            self.count += 1
+            self.count_down(n - 1)
+
+    def mark_rows(self) -> None:
+        for row in self.rows:
+            row.n = 1
+
+    def reset(self) -> None:
+        self.items = []
+
+
+class Child(Store):
+    def add(self, x: str) -> None:
+        self.count += 1
+        self.items.append(x)
+
+
+def add(store: Store, x: str) -> None:
+    store.items.append(x)
+
+
+def add_on(store: Store, x: str) -> None:
+    add(store, x)
+
+
+def grow(store: Store) -> None:
+    store.count += 1
+    rows = store.items
+    rows += ["a"]
+
+
+def mark(row: Row) -> int:
+    row.n = 1
+    return row.n
+
+
+def mark_all(store: Store) -> None:
+    store.count += 1
+    print(list(map(mark, store.rows)))
+
+
+def push(store: Store) -> None:
+    store.count += 1
+    heapq.heappush(store.heap, 1)
+
+
+def walk(row: Row) -> None:
+    row.n += 1
+    if row.after:
+        walk(row.after)
+
+
+def first(*stores: Store) -> None:
+    stores[0].count = 1
+
+
+ADDERS: dict[str, Callable[[Store, str], None]] = {"add": add, "on": add_on}
+
+
+# Another part: by a method, a function, one that calls it, one that calls
+# itself, and one from a table.
+def by_method(store: Store) -> None:
+    runs.append(lambda: store.path)
+    store.add("milk")
+
+
+def by_function(store: Store) -> None:
+    runs.append(lambda: store.path)
+    add(store, "milk")
+
+
+def by_two(store: Store) -> None:
+    runs.append(lambda: store.path)
+    add_on(store, "milk")
+
+
+def by_itself(store: Store) -> None:
+    runs.append(lambda: store.path)
+    store.count_down(2)
+
+
+def by_walk(row: Row) -> None:
+    runs.append(lambda: row.name)
+    walk(row)
+
+
+def by_table(store: Store) -> None:
+    runs.append(lambda: store.path)
+    ADDERS["add"](store, "milk")
+
+
+# The list that was taken out stays what it is.
+def by_reset(store: Store) -> None:
+    items = store.items
+    runs.append(lambda: len(items))
+    store.reset()
+
+
+# The part it uses, by the same ways.
+def method_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    store.add("milk")
+
+
+def function_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    add(store, "milk")
+
+
+def two_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    add_on(store, "milk")
+
+
+def twice_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    store.add_twice("milk")
+
+
+def itself_same(store: Store) -> None:
+    runs.append(lambda: store.count)  # refused
+    store.count_down(2)
+
+
+def table_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    ADDERS["add"](store, "milk")
+
+
+def loop_same(store: Store) -> None:
+    runs.append(lambda: store.rows[0].n)  # refused
+    store.mark_rows()
+
+
+def map_same(store: Store) -> None:
+    runs.append(lambda: store.rows[0].n)  # refused
+    mark_all(store)
+
+
+def grow_same(store: Store) -> None:
+    runs.append(lambda: len(store.items))  # refused
+    grow(store)
+
+
+def heap_same(store: Store) -> None:
+    runs.append(lambda: len(store.heap))  # refused
+    push(store)
+
+
+def rest_same(store: Store) -> None:
+    runs.append(lambda: store.count)  # refused
+    first(store)
+
+
+# A class below writes the method anew.
+def below(store: Store) -> None:
+    runs.append(lambda: store.count)  # refused
+    store.add("milk")
+
+
+class App:
+    def __init__(self) -> None:
+        self.store = Store("a")
+
+    def start(self) -> None:
+        runs.append(lambda: self.store.path)
+        runs.append(lambda: len(self.store.items))  # refused
+
+    def add(self) -> None:
+        self.store.items.append("milk")
+
+    def more(self) -> None:
+        self.store.add("milk")
+
+
+app = App()
+app.start()
+app.add()
+app.more()
+for f in (by_method, by_function, by_two, by_itself, by_table, by_reset):
+    f(Child("a"))
+for f in (method_same, function_same, two_same, twice_same, itself_same, table_same):
+    f(Child("a"))
+for f in (loop_same, map_same, grow_same, heap_same, rest_same, below):
+    f(Child("a"))
+by_walk(Row("r"))
+print(len(runs))
+"#;
+
+#[test]
+fn a_call_changes_the_parts_that_the_function_it_calls_changes() {
+    let (found, expected) = refused_lines(CHANGED_BY_CALLS);
+    assert_eq!(expected.len(), 13);
+    assert_eq!(found, expected);
+}
+
+/// Every name of a chain added a step to the path of a change, for every
+/// change: 600 names took 0.5 GB, 1,000 names 2.1 GB.
+#[test]
+fn a_chain_of_names_reads_within_256_mib() {
+    let names: String = (1..=600)
+        .map(|i| format!("a{i} = a{}.next\n", i - 1))
+        .collect();
+    let source = format!(
+        "from __future__ import annotations\nfrom typing import Callable\n\nkept: list[Callable[[], int]] = []\n\n\nclass Link:\n    def __init__(self) -> None:\n        self.v = 0\n        self.w = 0\n        self.next: Link = self\n\n\ndef keep(a: Link) -> None:\n    kept.append(lambda: a.w)\n\n\na0 = Link()\nkeep(a0)\na0.v = 1\n{names}{}print(len(kept))\n",
+        "a600.v = 1\n".repeat(600)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), source).unwrap();
+    let program = extract_py_within(dir.path(), 256 << 20);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+}
+
 /// `rows += [..]` changes the list a kept function holds (issue #292), also
 /// where the type of the list is known only from its value, computed at its
 /// place among the statements (issue #294); a number is only bound anew.

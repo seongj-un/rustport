@@ -4078,7 +4078,7 @@ const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${s
 /** The function values of the program (issue #158). */
 const callbacks = functionValues({
   ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
-  resolvedDeclaration, targetSymbol, unchangeable, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
+  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
   isObject: (type) => byInterface.isObject(type),
   files: program.getSourceFiles().filter(isProjectFile),
 });

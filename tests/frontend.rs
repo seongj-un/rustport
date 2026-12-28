@@ -6441,6 +6441,102 @@ fn a_kept_function_is_refused_only_where_the_part_it_uses_changes() {
     assert_eq!(found, expected);
 }
 
+/// What a call changes of what it is given, or of its object, part by part:
+/// what the function it calls changes there, however far down.
+const CHANGED_BY_CALLS: &str = r#"interface Row { n: number; after?: Row; name: string }
+class Store {
+  items: string[] = [];
+  rows: Row[] = [];
+  count = 0;
+  constructor(readonly path: string) {}
+  add(x: string): void { this.items.push(x); }
+  addTwice(x: string): void { this.add(x); this.add(x); }
+  countDown(n: number): void { if (n > 0) { this.count += 1; this.countDown(n - 1); } }
+  put(key: string, value: number): void { Object.assign(this, { [key]: value }); }
+  markRows(): void { for (const row of this.rows) row.n = 1; }
+  reset(): void { this.items = []; }
+  get ticket(): number { this.count += 1; return this.count; }
+  addNext(x: string): void { this.items.push(x); this.ticket; }
+}
+class Child extends Store {
+  override add(x: string): void { this.count += 1; this.items.push(x); }
+}
+const runs: (() => unknown)[] = [];
+function add(store: Store, x: string): void { store.items.push(x); }
+function addOn(store: Store, x: string): void { add(store, x); }
+function markAll(store: Store): void { store.items.push("a"); store.rows.forEach(mark); }
+function mark(row: Row): void { row.n = 1; }
+function walk(row: Row): void { row.n += 1; if (row.after) walk(row.after); }
+function first(...stores: Store[]): void { stores[0].count = 1; }
+const adders: Record<string, (store: Store, x: string) => void> = { add, addOn };
+
+// Another part: by a method, a function, one that calls it, one that calls
+// itself, and one from a table.
+function byMethod(store: Store): void { runs.push(() => store.path); store.add("milk"); }
+function byFunction(store: Store): void { runs.push(() => store.path); add(store, "milk"); }
+function byTwo(store: Store): void { runs.push(() => store.path); addOn(store, "milk"); }
+function byItself(store: Store): void { runs.push(() => store.path); store.countDown(2); }
+function byWalk(row: Row): void { runs.push(() => row.name); walk(row); }
+function byTable(store: Store): void { runs.push(() => store.path); adders.add(store, "milk"); }
+// The list that was taken out stays what it is.
+function byReset(store: Store): void { const { items } = store; runs.push(() => items.length); store.reset(); }
+// The part it uses, by the same ways.
+function methodSame(store: Store): void { runs.push(() => store.items.length); store.add("milk"); } // refused
+function functionSame(store: Store): void { runs.push(() => store.items.length); add(store, "milk"); } // refused
+function twoSame(store: Store): void { runs.push(() => store.items.length); addOn(store, "milk"); } // refused
+function twiceSame(store: Store): void { runs.push(() => store.items.length); store.addTwice("milk"); } // refused
+function itselfSame(store: Store): void { runs.push(() => store.count); store.countDown(2); } // refused
+function walkSame(row: Row): void { runs.push(() => row.after?.n); walk(row); } // refused
+function tableSame(store: Store): void { runs.push(() => store.items.length); adders.add(store, "milk"); } // refused
+function loopSame(store: Store): void { runs.push(() => store.rows[0].n); store.markRows(); } // refused
+function eachSame(store: Store): void { runs.push(() => store.rows[0].n); markAll(store); } // refused
+function restSame(store: Store): void { runs.push(() => store.count); first(store); } // refused
+// A class below writes the method anew, an accessor counts, and no part is
+// known.
+function below(store: Store): void { runs.push(() => store.count); store.add("milk"); } // refused
+function byAccessor(store: Store): void { runs.push(() => store.count); store.addNext("milk"); } // refused
+function byAnyName(store: Store): void { runs.push(() => store.path); store.put("path", 1); } // refused
+
+class App {
+  store = new Store("a");
+  start(): void {
+    runs.push(() => this.store.path);
+    runs.push(() => { const { path } = this.store; return path; });
+    runs.push(() => this.store.items.length); // refused
+  }
+  add(): void { this.store.items.push("milk"); }
+  more(): void { this.store.add("milk"); }
+}
+const app = new App(); app.start(); app.add(); app.more();
+for (const f of [byMethod, byFunction, byTwo, byItself, byTable, byReset]) f(new Child("a"));
+for (const f of [methodSame, functionSame, twoSame, twiceSame, itselfSame, tableSame, loopSame, eachSame, restSame]) f(new Child("a"));
+for (const f of [below, byAccessor, byAnyName]) f(new Child("a"));
+for (const f of [byWalk, walkSame]) f({ n: 0, name: "r" });
+console.log(runs.length);
+"#;
+
+#[test]
+fn a_call_changes_the_parts_that_the_function_it_calls_changes() {
+    let (found, expected) = refused_lines(CHANGED_BY_CALLS);
+    assert_eq!(expected.len(), 14);
+    assert_eq!(found, expected);
+}
+
+/// Every name of a chain added a step to the path of a change, for every
+/// change: 600 names took 3.5 GB, over the 1 GiB the frontend may use.
+#[test]
+fn a_chain_of_names_reads_within_the_memory_of_the_frontend() {
+    let names: String = (1..=600)
+        .map(|i| format!("const a{i} = a{}.next;\n", i - 1))
+        .collect();
+    let source = format!(
+        "interface Link {{ v: number; w: number; next: Link }}\nconst kept: (() => number)[] = [];\nfunction keep(a: Link): void {{ kept.push(() => a.w); }}\nfunction make(): Link {{ const a = {{ v: 0, w: 0 }} as Link; a.next = a; return a; }}\nconst a0 = make();\nkeep(a0);\na0.v = 1;\n{names}{}console.log(kept.length);\n",
+        "a600.v = 1;\n".repeat(600)
+    );
+    let (found, _) = refused_lines(&source);
+    assert_eq!(found, Vec::<usize>::new());
+}
+
 /// Functions a method gives back: they stay, whatever the callers do with
 /// them, where what they use changes.
 const GIVEN_BACK: &str = r#"class Shop {
