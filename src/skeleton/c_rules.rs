@@ -1063,7 +1063,7 @@ impl Gen<'_> {
                 }
                 // A changed variable has a thread-local too.
                 let changed = matches!(item, Item::Const(c) if c.mutated);
-                let state = |n: &str| changed.then(|| super::state_name_of(name, n));
+                let state = |n: &str| changed.then(|| super::c_state_name(n));
                 // One C name twice is no clash: a file's own function hides
                 // the one of another file, and is not imported over.
                 let seen_by = &seen_by[&(file, name)];
@@ -1088,7 +1088,7 @@ impl Gen<'_> {
 impl Gen<'_> {
     /// The thread-local of a changed variable.
     fn state(&self, file: &str, name: &str) -> String {
-        super::state_name_of(name, &self.values[&(file.to_string(), name.to_string())])
+        super::c_state_name(&self.values[&(file.to_string(), name.to_string())])
     }
 
     /// The Rust module of a C module and its slots.
@@ -1273,7 +1273,8 @@ impl Gen<'_> {
                         if c.mutated
                             && let Some(ty) = self.variable_ty(c)
                         {
-                            let state = super::shared_state_decl(&c.name, &slot.name, &ty);
+                            let state = slot.state_name();
+                            let state = super::shared_state_decl(&c.name, &state, &slot.name, &ty);
                             let _ = write!(header, "\n{state}\n");
                         }
                         if let Some(why) = &slot.unmapped {

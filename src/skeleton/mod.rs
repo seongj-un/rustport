@@ -902,28 +902,22 @@ fn in_a_block_comment(name: &str) -> String {
 }
 
 /// The thread-local that holds a module constant functions change:
-/// `seen` is `SEEN_STATE`.
+/// `seen` is `SEEN_STATE`. A C variable's is [`c_state_name`].
 pub fn shared_state_name(ts_name: &str) -> String {
     format!("{}_STATE", names::screaming(ts_name))
 }
 
-/// The thread-local of the shared constant `ts_name`, whose first value the
-/// function `fn_name` gives. C's `count` and `Count` give one name: their
-/// functions are `COUNT` and `COUNT2`, and the number goes with it
-/// (`COUNT2_STATE`, issue #242).
-fn state_name_of(ts_name: &str, fn_name: &str) -> String {
-    // Only the C rules name such a function in capitals.
-    if fn_name.contains(char::is_uppercase) {
-        format!("{fn_name}_STATE")
-    } else {
-        shared_state_name(ts_name)
-    }
+/// The thread-local of a changed C variable, whose first value the function
+/// `fn_name` gives. `count` and `Count` give one name: their functions are
+/// `COUNT` and `COUNT2`, and the number goes with it (`COUNT2_STATE`, issue
+/// #242).
+fn c_state_name(fn_name: &str) -> String {
+    format!("{fn_name}_STATE")
 }
 
-/// The thread-local of a shared constant (`ts_name`, read by the function
-/// `fn_name`) holding a `ty`.
-fn shared_state_decl(ts_name: &str, fn_name: &str, ty: &str) -> String {
-    let state = state_name_of(ts_name, fn_name);
+/// The thread-local `state` of a shared constant (`ts_name`, whose first
+/// value the function `fn_name` gives) holding a `ty`.
+fn shared_state_decl(ts_name: &str, state: &str, fn_name: &str, ty: &str) -> String {
     let shown = escape_controls(ts_name);
     format!(
         "thread_local! {{\n    /// `{shown}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({fn_name}());\n}}"
@@ -970,7 +964,13 @@ fn return_type_of(code: &str) -> Option<String> {
 impl Slot {
     /// The thread-local that holds the value of a shared constant.
     pub fn state_name(&self) -> String {
-        state_name_of(&self.ts_name, &self.name)
+        // By the file and not by the capitals of `name`: `값` has none, and
+        // `값2` is a number all the same.
+        if self.ts_file.ends_with(".c") || self.ts_file.ends_with(".h") {
+            c_state_name(&self.name)
+        } else {
+            shared_state_name(&self.ts_name)
+        }
     }
 
     /// For a shared constant whose type the model writes: the
@@ -981,7 +981,8 @@ impl Slot {
             return None;
         }
         let ty = return_type_of(code)?;
-        Some(shared_state_decl(&self.ts_name, &self.name, &ty))
+        let state = self.state_name();
+        Some(shared_state_decl(&self.ts_name, &state, &self.name, &ty))
     }
 }
 
@@ -1888,7 +1889,8 @@ impl Gen<'_> {
             Ok(ty) => {
                 if c.mutated {
                     header.push('\n');
-                    header.push_str(&shared_state_decl(&c.name, &name, &ty.owned()));
+                    let state = shared_state_name(&c.name);
+                    header.push_str(&shared_state_decl(&c.name, &state, &name, &ty.owned()));
                     header.push('\n');
                 }
                 (Some(format!("pub fn {name}() -> {}", ty.owned())), None)
@@ -2041,11 +2043,11 @@ impl Gen<'_> {
                 escape_controls(&shown),
             );
             if c.mutated {
-                self.shared.insert(
-                    (module.file.clone(), c.name.clone()),
-                    shared_state_name(&c.name),
-                );
-                let _ = write!(header, "\n{}\n", shared_state_decl(&c.name, name, ty));
+                let state = shared_state_name(&c.name);
+                let decl = shared_state_decl(&c.name, &state, name, ty);
+                let _ = write!(header, "\n{decl}\n");
+                self.shared
+                    .insert((module.file.clone(), c.name.clone()), state);
             }
         }
         if first.in_order {

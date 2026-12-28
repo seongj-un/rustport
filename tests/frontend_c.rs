@@ -2773,6 +2773,46 @@ int main(int n, char **N)
     }
 }
 
+/// Issue #316: letters without capitals. The number was put into the name of
+/// a thread-local only for a function in capitals, and naming the variables
+/// never ended.
+#[test]
+fn c_variables_without_capitals_get_numbers() {
+    for (names, functions) in [
+        (["값", "값_"], ["값", "값2"]),
+        (["값", "_값"], ["값", "값2"]),
+        (["값", "값_STATE"], ["값", "값_STATE2"]),
+        (["값_STATE", "값"], ["값_STATE", "값2"]),
+        (["n", "값"], ["N", "값"]),
+    ] {
+        let [a, b] = names;
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "static int {a} = 1;\nstatic int {b} = 2;\nint main(void) {{ {a}++; {b} += 2; return {a} + {b}; }}\n"
+        );
+        fs::write(dir.path().join("main.c"), source).unwrap();
+        let program = extract_c(dir.path(), None).unwrap();
+        let skeleton = skeleton::generate(&program, "letters");
+        let code = &skeleton.render_alone().files["src/main_c.rs"];
+        for (name, function) in names.iter().zip(functions) {
+            let state = format!("{function}_STATE");
+            for want in [
+                format!(
+                    "    /// `{name}`, which functions change. Read it with `{state}.with_borrow("
+                ),
+                format!(
+                    "    pub static {state}: std::cell::RefCell<i32> = std::cell::RefCell::new({function}());\n"
+                ),
+                format!("pub fn {function}() -> i32 {{\n"),
+            ] {
+                assert_eq!(code.matches(&want).count(), 1, "{want}\n---\n{code}");
+            }
+            let slot = skeleton.slot(&format!("main_c::{function}")).unwrap();
+            assert_eq!(slot.state_name(), state);
+        }
+    }
+}
+
 /// Issue #316: a variable of a typedef read through another header starts as
 /// `PointS { .. }`, the struct behind it, which the module did not import
 /// (E0422). So do a struct in a struct, and an enum.
