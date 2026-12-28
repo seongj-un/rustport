@@ -684,6 +684,118 @@ pub fn module_init() {
     assert!(run.complete, "{:#}", run.report);
 }
 
+/// Runs `answer` as the bodies of the fixture `name`, whose cases Node
+/// recorded: all three must match.
+fn fills_like_node(name: &'static str, answer: &str) {
+    let limits = Limits {
+        fix_rounds: 0,
+        ..rustport::fill::DEFAULT_LIMITS
+    };
+    let setup = Setup {
+        fixture: Some(name),
+        ..Setup::default()
+    };
+    let run = convert_shout_with(&[answer], limits, setup);
+    assert_eq!(run.report["build_ok"], true, "{:#}", run.report);
+    assert_eq!(run.report["compare"]["passed"], 3, "{:#}", run.report);
+    assert!(run.complete, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains("Everything here runs in order, without promises"),
+        "{}",
+        run.prompts[0]
+    );
+}
+
+/// Issue #269: `async` functions, `await` and `fs/promises` are plain
+/// functions and calls. The file is read, changed and written, and the
+/// `.catch` of the last call gets what a function below it threw.
+#[test]
+fn async_functions_run_as_plain_ones() {
+    let answer = r#"```rust
+pub fn load(path: &str) -> Result<Vec<Task>, Exception> {
+    let text = js::read_file_utf8(path).unwrap_or_else(|_| "[]".to_string());
+    Ok(js::json_as::<Vec<Task>>(js::json_parse(&text)?))
+}
+
+pub fn save(path: &str, tasks: &[Task]) -> Result<(), Exception> {
+    let text = format!("{}\n", js::json_stringify(tasks, 0));
+    js::rt_write_file(path, &text, None)?;
+    Ok(())
+}
+
+pub fn finish(tasks: &mut Vec<Task>, title: &str) -> Result<(), Exception> {
+    match tasks.iter_mut().find(|t| t.title == title) {
+        Some(task) => {
+            task.done = true;
+            Ok(())
+        }
+        None => Err(js::JsError::new("Error", &format!("no task {title}")).into()),
+    }
+}
+
+pub fn main(command: &str, title: &str) -> Result<(), Exception> {
+    let mut tasks = load("tasks.json")?;
+    if command == "add" {
+        tasks.push(Task { title: title.to_string(), done: false });
+    } else if command == "done" {
+        finish(&mut tasks, title)?;
+    } else {
+        return Err(js::JsError::new("Error", &format!("unknown command {command}")).into());
+    }
+    save("tasks.json", &tasks)?;
+    for task in &tasks {
+        js::console_log(&format!("{} {}", if task.done { "x" } else { "-" }, task.title));
+    }
+    Ok(())
+}
+
+pub fn module_init() {
+    let args = js::argv();
+    let at = |i: usize| args.get(i).map_or("", String::as_str);
+    if let Err(error) = main(at(2), at(3)) {
+        js::console_error(&format!("error: {}", error.message()));
+        js::set_exit_code(1);
+    }
+}
+```"#;
+    fills_like_node("async-tasks", answer);
+}
+
+/// Issue #269: a last call that nothing catches ends the program with exit
+/// code 1, after what it printed before it failed.
+#[test]
+fn an_uncaught_rejection_ends_with_exit_code_1() {
+    let answer = r#"```rust
+pub fn total(path: &str) -> Result<f64, Exception> {
+    let text = js::read_file_utf8(path)?;
+    let mut sum = 0.0;
+    for line in js::trim(&text).split('\n') {
+        let n = js::parse_number(line);
+        if n.is_nan() {
+            return Err(js::JsError::new("Error", &format!("not a number: {line}")).into());
+        }
+        sum += n;
+    }
+    Ok(sum)
+}
+
+pub fn main() -> Result<(), Exception> {
+    for path in &js::argv()[2..] {
+        js::console_log(&format!("{path}: {}", js::number_to_string(total(path)?)));
+    }
+    Ok(())
+}
+
+pub fn module_init() {
+    if let Err(error) = main() {
+        js::console_error(&format!("{}: {}", error.name(), error.message()));
+        js::set_exit_code(1);
+    }
+}
+```"#;
+    fills_like_node("async-fails", answer);
+}
+
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,
@@ -891,6 +1003,34 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // Issue #256: a program that looks for its file and waits. Only the
+    // functions that may raise give a `Result`: `getsize`, and `sleep` with
+    // a number that may be negative.
+    let out = dir.path().join("py-todo/src");
+    for (file, expected) in [
+        (
+            "store.rs",
+            &[
+                "pub fn load(path: &str) -> Result<Vec<IndexMap<String, String>>, Exception> {",
+                "pub fn backup_name(path: &str) -> String {",
+                "pub fn size(path: &str) -> Result<i64, Exception> {",
+            ][..],
+        ),
+        (
+            "main_py.rs",
+            &[
+                "pub fn wait(ticks: i64) {",
+                "pub fn pause(seconds: f64) -> Result<(), Exception> {",
+            ],
+        ),
+        ("py/ospath.rs", &["pub fn exists(path: &str) -> bool {"]),
+        ("py/time.rs", &["pub fn sleep("]),
+    ] {
+        let code = fs::read_to_string(out.join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // Dictionaries by an index signature or a named `Record`, and types
     // declared in functions (issues #148, #149).
     let out = dir.path().join("index-types/src");
@@ -1093,6 +1233,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
     }
+    // Values from `process` and `node:fs` have types (issue #159).
+    let code = fs::read_to_string(dir.path().join("node-values/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub fn args() -> Vec<String> {",
+        "pub fn command() -> Option<String> {",
+        "pub fn init_values_of_path_others() -> (String, Vec<String>) {",
+        "pub fn init_value_of_lines() -> Vec<String> {",
+        "pub fn init_value_of_there() -> bool {",
+        "pub fn log(line: &str) -> Result<(), Exception> {",
+        "pub fn say(line: &str) -> bool {",
+        "pub fn option(at: f64) -> Option<String> {",
+        "pub fn fail(message: &str) {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Getters, setters, static fields, methods that return `this` and the
     // names of error classes (issue #156).
     let out = dir.path().join("class-members/src");
@@ -1138,6 +1293,58 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "        Plain {\n            name: \"Error\".to_string(),\n",
     ] {
         assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
+    // An interface that stands for objects of classes is a trait, and a
+    // parameter property a field (issue #157).
+    let out = dir.path().join("class-interfaces/src");
+    let sink = fs::read_to_string(out.join("sink.rs")).unwrap();
+    for expect in [
+        "pub trait Sink {\n    fn name(&self) -> String;\n    fn lines(&self) -> &Vec<String>;\n    fn lines_mut(&mut self) -> &mut Vec<String>;\n    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception>;\n    fn flush(&mut self) -> f64;\n}",
+        "impl Sink for Memory {\n    fn name(&self) -> String {\n        self.name.clone()\n    }",
+        "    fn lines_mut(&mut self) -> &mut Vec<String> {\n        &mut self.lines\n    }",
+        "    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception> {\n        Memory::write(self, line);\n        Ok(())\n    }",
+        "impl Sink for Strict {\n    fn name(&self) -> String {\n        Strict::name(self)\n    }",
+        "        Strict::write(self, line, level)\n",
+        "    pub fn write(&mut self, line: &str) {",
+        "pub struct Memory {\n    pub name: String,\n    pub lines: Vec<String>,\n}",
+    ] {
+        assert!(sink.contains(expect), "{expect}\n{sink}");
+    }
+    let logger = fs::read_to_string(out.join("logger.rs")).unwrap();
+    for expect in [
+        "    pub sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>,\n    pub prefix: String,\n    pub count: f64,",
+        "pub fn new(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, prefix: &str) -> Self {",
+        "pub fn log(&mut self, text: &str) -> Result<(), Exception> {",
+        "pub fn both(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, logger: &mut Logger) -> Result<f64, Exception> {",
+        "pub fn report(sink: &dyn crate::sink::Sink) -> String {",
+        "pub fn fill(sink: &mut dyn crate::sink::Sink, n: f64) -> Result<(), Exception> {",
+    ] {
+        assert!(logger.contains(expect), "{expect}\n{logger}");
+    }
+    // A function its methods take has one form in all of them (issue #158).
+    let events = fs::read_to_string(out.join("events.rs")).unwrap();
+    for expect in [
+        "    fn on(&mut self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) -> Result<(), Exception>;\n",
+        "    pub fn on(&mut self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) {",
+        "    pub fn on(&self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) -> Result<(), Exception> {",
+    ] {
+        assert!(events.contains(expect), "{expect}\n{events}");
+    }
+    let shapes = fs::read_to_string(out.join("shapes.rs")).unwrap();
+    for expect in [
+        "    fn kind(&self) -> String;\n    fn corners(&self) -> &Vec<f64>;\n    fn area(&self) -> f64;\n    fn name(&self) -> String;\n}",
+        "pub fn shapes() -> Vec<Rc<dyn Shape>> {\n    SHAPES_CELL.with(",
+        "pub fn largest(all: &[Rc<dyn Shape>]) -> Option<Rc<dyn Shape>> {",
+    ] {
+        assert!(shapes.contains(expect), "{expect}\n{shapes}");
+    }
+    let props = fs::read_to_string(out.join("props.rs")).unwrap();
+    for expect in [
+        "    pub id: f64,\n    pub label: String,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub note: Option<String>,\n    pub tags: Vec<String>,\n    pub count: f64,\n    pub twice: f64,\n}",
+        "pub struct Failure {\n    pub name: String,\n    pub message: String,\n    pub code: f64,\n}",
+        "pub struct Refused {\n    pub name: String,\n    pub message: String,\n    pub retry: bool,\n}",
+    ] {
+        assert!(props.contains(expect), "{expect}\n{props}");
     }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
@@ -2364,6 +2571,14 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
     )
     .unwrap();
+    // Issue #265: a name without a value in the source.
+    let declared = dir.path().join("declared");
+    fs::create_dir_all(declared.join("src")).unwrap();
+    fs::write(
+        declared.join("src/main.ts"),
+        "declare const VERSION: string;\nexport function banner(): string {\n  return `v${VERSION}`;\n}\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconsole.log(banner());\n",
+    )
+    .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
@@ -2375,6 +2590,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
             ],
+        ),
+        (
+            &declared,
+            "ts",
+            "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다",
+            "declared_without_value",
+            vec!["main.ts:3: name declared without a value (VERSION)"],
         ),
         (
             &ts,
@@ -2437,6 +2659,62 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
                 "{stdout}"
             );
         }
+    }
+}
+
+/// Issue #269: asynchronous TypeScript that the entry point reaches stops
+/// before any model call (an empty replay folder: a call would fail). In a
+/// function nothing calls it is a note.
+#[test]
+fn asynchronous_typescript_stops_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/main.ts"),
+        "async function twice(n: number): Promise<number> {\n  return n * 2;\n}\nexport function unused(): void {\n  twice(1);\n}\ntwice(2).then((n) => console.log(n));\nconsole.log(await twice(3));\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&project)
+        .args(["--lang", "ts", "--out"])
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains(
+            "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("main.ts:5: a call that nothing waits for: 비동기 코드(v1 범위 밖)이지만"),
+        "{stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let listed = report["async_outside_v1"].as_array().unwrap();
+    let starts = ["main.ts:7: asynchronous code outside the v1 range (Promise.prototype.then)"];
+    assert_eq!(listed.len(), starts.len(), "{listed:?}");
+    for (line, start) in listed.iter().zip(starts) {
+        assert!(line.as_str().unwrap().starts_with(start), "{line}");
     }
 }
 
