@@ -1253,6 +1253,28 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
+    // Issue #226: an error class with type parameters and the class that
+    // extends it are not written (`src/thrown.rs` named the first without
+    // its argument, E0107), nor is a function type with type parameters of
+    // its own; the plain error class is the only variant.
+    let thrown = fs::read_to_string(dir.path().join("generic-errors/src/thrown.rs")).unwrap();
+    assert!(
+        thrown.contains(
+            "pub enum Exception {\n    Plain(crate::main_ts::Plain),\n    /// A runtime error"
+        ),
+        "{thrown}"
+    );
+    let code = fs::read_to_string(dir.path().join("generic-errors/src/main_ts.rs")).unwrap();
+    assert!(code.contains("pub struct Plain {"), "{code}");
+    for gone in [
+        "Failure",
+        "struct Sub",
+        "Pick1",
+        "struct Ops",
+        "struct Report",
+    ] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
     // Issue #150: a type that names a refused one is refused with it, and a
     // refused one leaves no unnamed struct behind.
     let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
