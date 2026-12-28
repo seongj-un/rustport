@@ -1,6 +1,7 @@
 //! The writers, `File`, `Path` and `Files` against JDK 25: the programs of
 //! `JvmFiles.java`, which wrote `expected_files.rs`.
 
+use std::cell::Cell;
 use std::io::Write as _;
 
 use super::io::{
@@ -19,20 +20,27 @@ use jvm::{
 include!("expected_files.rs");
 
 /// A folder for one test, which is `~` in the table.
-struct Folder(NewFolder);
+struct Folder {
+    all: NewFolder,
+    /// Whether there is a link to itself.
+    with_loop: Cell<bool>,
+}
 
 impl std::ops::Deref for Folder {
     type Target = std::path::Path;
 
     fn deref(&self) -> &std::path::Path {
-        &self.0.0
+        &self.all.0
     }
 }
 
 impl Folder {
     fn new(name: &str) -> Folder {
         jvm::seal_mode_caps(None, None);
-        Folder(NewFolder::new(name))
+        Folder {
+            all: NewFolder::new(name),
+            with_loop: Cell::new(false),
+        }
     }
 
     fn name(&self) -> &str {
@@ -61,6 +69,9 @@ impl Folder {
         std::fs::create_dir(self.join("dir")).unwrap();
         for (name, to) in [("link", "ok"), ("broken", "nothing"), ("dirlink", "dir")] {
             symlink(self.join(to), self.join(name)).unwrap();
+        }
+        if self.with_loop.get() {
+            symlink(self.join("loop"), self.join("loop")).unwrap();
         }
     }
 }
@@ -538,6 +549,37 @@ fn writers_do_as_in_the_jdk() {
     c.report();
 }
 
+/// What JDK 25 said of a folder that nobody may look into.
+#[test]
+fn a_locked_folder_is_not_taken_for_a_missing_one() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new("locked");
+    let locked = folder.join("locked");
+    std::fs::create_dir_all(locked.join("in")).unwrap();
+    std::fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+    // The superuser may look into every folder.
+    let is_locked = std::fs::read_dir(&locked).is_err();
+    let made = ["locked", "locked/in", "locked/new", "locked/new/x/y"].map(|name| {
+        let path = folder.path(name);
+        let is = [files::exists(&path), files::not_exists(&path)];
+        format!("{is:?} {}", folder.shown(files::create_directories(&path)))
+    });
+    std::fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
+    if is_locked {
+        let refused = "[false, false] !java.nio.file.AccessDeniedException: ~/locked/";
+        assert_eq!(
+            made,
+            [
+                "[true, false] =~/locked".to_string(),
+                format!("{refused}in"),
+                format!("{refused}new"),
+                format!("{refused}new/x"),
+            ]
+        );
+    }
+}
+
 // ------------------------------------------------------------- reading
 
 /// An array of the JDK has no more than `Integer.MAX_VALUE` elements, and
@@ -997,6 +1039,15 @@ fn files_are_made_and_read_as_by_the_jdk() {
             got.concat()
         });
     }
+    folder.with_loop.set(true);
+    folder.again();
+    for name in ["loop", "loop/x", "loop/x/y"] {
+        c.case(name, || {
+            reads(&folder, name) + "\n" + &writes(&folder, name)
+        });
+    }
+    folder.with_loop.set(false);
+    folder.again();
     c.case("wrong UTF-8", || {
         let (real, path) = (folder.join("wrong"), folder.path("wrong"));
         let mut b = String::new();
@@ -1479,11 +1530,15 @@ fn program(name: &str) -> Result<(), Throwable> {
             let large = PrintWriter::new(FileWriter::open("large")?);
             let direct = OutputStreamWriter::new(FileOutputStream::open("direct")?);
             let direct = PrintWriter::new(direct);
+            let wide = PrintWriter::new(FileWriter::open("wide")?);
             let lines = files::new_buffered_writer(&path("lines"), &[])?;
             for i in 0..3000 {
                 let line = format!("line {i}");
                 if i < 100 {
                     small.println(line.as_str());
+                }
+                if i < 9 {
+                    wide.printf("%200d%-600s%0300d", &jvm::values!(i, "x", i))?;
                 }
                 large.println(line.as_str());
                 direct.printf("%d,", &jvm::values!(i))?;

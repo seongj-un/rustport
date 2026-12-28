@@ -20,12 +20,16 @@ use super::{
 };
 
 const ACCESS_DENIED: i32 = 13;
+/// A link that leads to itself.
+const LOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
 
 fn failed(path: &Path, e: &io::Error) -> Throwable {
+    let more = " or unable to access attributes of symbolic link";
     let (kind, reason) = match e.kind() {
         ErrorKind::NotFound => ("NoSuchFile", None),
         ErrorKind::AlreadyExists => ("FileAlreadyExists", None),
         _ if e.raw_os_error() == Some(ACCESS_DENIED) => ("AccessDenied", None),
+        _ if e.raw_os_error() == Some(LOOP) => ("FileSystem", Some(system_text(e) + more)),
         _ => ("FileSystem", Some(system_text(e))),
     };
     let class = ["java.nio.file.", kind, "Exception"].concat();
@@ -245,9 +249,13 @@ pub fn create_directories(path: &Path) -> Result<Path, Throwable> {
     // From the first folder that is there on.
     let current = std::env::current_dir().map_err(|e| io_error(&e))?;
     let whole = Path::of(current.to_string_lossy().into_owned(), &[])?.resolve_path(path);
-    let mut folder = whole.clone();
-    while !exists(&folder) {
-        folder = folder.get_parent().unwrap_or(Path::of("/", &[])?);
+    let above = |folder: Path| folder.get_parent().map_or_else(|| Path::of("/", &[]), Ok);
+    let mut folder = above(whole.clone())?;
+    while let Err(e) = stat(&folder) {
+        if !is_missing(&e) {
+            return Err(failed(&folder, &e));
+        }
+        folder = above(folder)?;
     }
     let rest = folder.relativize(&whole)?;
     for i in 0..rest.get_name_count() {
