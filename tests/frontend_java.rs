@@ -4063,6 +4063,132 @@ fn assert_in_proportion(n: usize, text: impl Fn(usize) -> String) -> Program {
     panic!("n={n} {:.2}s, n={} {:.2}s", took[0], 4 * n, took[1]);
 }
 
+/// However its parameters are written, a method overrides the one it stands
+/// for, and no other overload.
+#[test]
+fn an_override_is_found_by_what_its_parameters_are() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.List;
+
+public class Main {
+    static class Item { }
+    static class Outer<V> { class In { } }
+    static abstract class Up<T> {
+        void f(T t) { }
+        void f(T[] t) { }
+        void f(T t, int n) { }
+        void f(T t, Integer n) { }
+        void f(List<T> t) { }
+        void f(int[][] t) { }
+        void f(int[] t) { }
+        void f(Outer<T>.In t) { }
+        <U extends Item> void f(U u, U v) { }
+        <U> void g(U u) { }
+        void h(String... all) { }
+    }
+    static class Low extends Up<Item> {
+        @Override void f(Item t) { }
+        @Override void f(Item[] t) { }
+        @Override void f(Item t, int n) { }
+        @Override void f(Item t, Integer n) { }
+        @Override void f(List<Item> t) { }
+        @Override void f(int[][] t) { }
+        @Override void f(int[] t) { }
+        @Override void f(Outer<Item>.In t) { }
+        @Override <W extends Item> void f(W u, W v) { }
+        @Override void g(Object u) { }
+        @Override void h(String[] all) { }
+        void f(String t) { }
+        void f(Item[][] t) { }
+        void f(long[] t) { }
+        void h(String all) { }
+    }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    let over: Vec<(String, Vec<String>)> = methods(&program, "Main.Low")
+        .iter()
+        .map(|m| (facts(m).signature.clone(), facts(m).overrides.clone()))
+        .collect();
+    let expected = [
+        ("f(Main.Item)", "f(java.lang.Object)"),
+        ("f(Main.Item[])", "f(java.lang.Object[])"),
+        ("f(Main.Item,int)", "f(java.lang.Object,int)"),
+        (
+            "f(Main.Item,java.lang.Integer)",
+            "f(java.lang.Object,java.lang.Integer)",
+        ),
+        ("f(java.util.List)", "f(java.util.List)"),
+        ("f(int[][])", "f(int[][])"),
+        ("f(int[])", "f(int[])"),
+        ("f(Main.Outer.In)", "f(Main.Outer.In)"),
+        ("f(Main.Item,Main.Item)", "f(Main.Item,Main.Item)"),
+        ("g(java.lang.Object)", "g(java.lang.Object)"),
+        ("h(java.lang.String[])", "h(java.lang.String[])"),
+        ("f(java.lang.String)", ""),
+        ("f(Main.Item[][])", ""),
+        ("f(long[])", ""),
+        ("h(java.lang.String)", ""),
+    ]
+    .map(|(low, up)| {
+        let up = if up.is_empty() {
+            vec![]
+        } else {
+            vec![format!("Main.Up.{up}")]
+        };
+        (low.to_string(), up)
+    });
+    assert_eq!(over, expected);
+}
+
+/// The compiler goes through every overload to say whether one method
+/// overrides another: it is asked only where the parameters may be the same.
+#[test]
+fn overloads_with_their_overrides_are_read_in_proportion() {
+    let program = assert_in_proportion(256, |n| {
+        let all = |line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+        format!(
+            "public class Main {{\n{}    static class Up {{\n{}    }}\n    static class Low extends Up {{\n{}    }}\n    public static void main(String[] args) {{ }}\n}}\n",
+            all(&|i| format!("    static class T{i} {{ }}\n")),
+            all(&|i| format!("        int f(T{i} t) {{ return 0; }}\n")),
+            all(&|i| format!("        @Override int f(T{i} t) {{ return 1; }}\n")),
+        )
+    });
+    for method in methods(&program, "Main.Low") {
+        let signature = &facts(&method).signature;
+        assert_eq!(facts(&method).overrides, [format!("Main.Up.{signature}")]);
+    }
+}
+
+/// Two ways lead up to each interface of the layer above, and to all of them
+/// twice as many as to the last: a cast asks each once.
+#[test]
+fn a_cast_asks_each_type_above_once() {
+    assert_in_proportion(3, |layers| {
+        let mut text = String::from(
+            "public class Main {\n    interface Base<T> { }\n    interface A0<T> extends Base<T> { }\n    interface B0<T> extends Base<T> { }\n",
+        );
+        for i in 1..=layers {
+            for name in ["A", "B"] {
+                let up = i - 1;
+                text.push_str(&format!(
+                    "    interface {name}{i}<T> extends A{up}<T>, B{up}<T> {{ }}\n"
+                ));
+            }
+        }
+        for i in 0..1600 {
+            text.push_str(&format!(
+                "    static Object m{i}(Base<String> b) {{ return (A{layers}<String>) b; }}\n"
+            ));
+        }
+        text.push_str("    public static void main(String[] args) { }\n}\n");
+        text
+    });
+}
+
 /// The collection that a chain goes over is looked up once, not again from
 /// the start for each function that the chain gets.
 #[test]

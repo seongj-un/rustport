@@ -23,6 +23,7 @@ import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -620,12 +621,16 @@ final class Check extends TreePathScanner<Void, Void> {
             return false;
         }
         List<TypeMirror> queue = new ArrayList<>(List.of(target));
+        Set<TypeElement> seen = new HashSet<>();
         for (int i = 0; i < queue.size(); i++) {
             if (Project.element(queue.get(i)) == from) {
                 boolean all = to.getTypeParameters().size() <= from.getTypeParameters().size();
                 return all && project.types.isSameType(queue.get(i), value);
             }
-            queue.addAll(project.types.directSupertypes(queue.get(i)));
+            // Two ways up to one type have the same arguments for it.
+            if (seen.add(Project.element(queue.get(i)))) {
+                queue.addAll(project.types.directSupertypes(queue.get(i)));
+            }
         }
         return false;
     }
