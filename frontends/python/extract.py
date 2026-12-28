@@ -5103,7 +5103,7 @@ class Analyzer:
         if found and found[0] == "std":
             if found[1:] == ("time", "sleep") and self.program.not_negative(self.scope.rel, call):
                 return None
-            if found[1] in ("datetime", "datetime.date") and makes_date(call, found[2]):
+            if found[1] in ("datetime", "datetime.date") and found[1:] in RAISING_CALLS and makes_date(call, found[2]):
                 return None
             caught = RAISING_IF_CAUGHT.get((found[1], found[2]), set()) & self.program.caught_names()
             return RAISING_CALLS.get((found[1], found[2])) or sorted(caught)
@@ -7122,13 +7122,14 @@ class OutsideUses:
 
 def makes_date(call, name):
     """Whether `date(2024, 1, 2)`, or the class method `name` of `date`, is
-    given only literals and they are a date: it cannot raise."""
+    given only literals and they are a date: it cannot raise. It is called to
+    see, so only for a name in `RAISING_CALLS`, not any that the source has."""
     if call.keywords or not all(isinstance(a, ast.Constant) for a in call.args):
         return False
-    make = datetime.date if name == "date" else getattr(datetime.date, name, None)
+    make = datetime.date if name == "date" else getattr(datetime.date, name)
     try:
         return isinstance(make(*(a.value for a in call.args)), datetime.date)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:
         return False
 
 

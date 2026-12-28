@@ -6900,6 +6900,23 @@ fn what_reached_code_uses_and_the_program_would_not_have_is_listed() {
     }
 }
 
+/// Issue #271: a `date` made of literals is made here to see whether it can
+/// raise. Only by the names that are known to: the module itself, called as
+/// the rules read a name that two imports bind, and the other class methods
+/// ended the frontend.
+#[test]
+fn only_known_names_are_called_to_see_whether_a_date_is_one() {
+    for text in [
+        "def make():\n    from datetime import datetime\n    return datetime(1970, 1, 1)\n\n\ndef day():\n    import datetime\n    return datetime.date(2024, 1, 2)\n\n\nprint(make().year, day())\n",
+        "from datetime import date\n\n\ndef make():\n    return date.fromtimestamp(100000000000000000)\n\n\nprint(date(2024, 1, 2))\n",
+        "from datetime import date\n\n\ndef make():\n    return date.__getattribute__(\"x\", \"y\")\n\n\nprint(date(2024, 1, 2))\n",
+    ] {
+        let program = program_of(&[("main.py", text)]);
+        let raises = &function(&program, "main.py", "make").raises;
+        assert_eq!(*raises, Vec::<String>::new(), "{text}");
+    }
+}
+
 /// Issue #271: `heapq` and `bisect` stay a note, so the rules know which of
 /// their functions change the argument, and what a direct call can raise.
 /// The controls: those that only read, and a parameter of the same name.
