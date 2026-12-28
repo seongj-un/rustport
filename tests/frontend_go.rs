@@ -593,6 +593,51 @@ fn a_long_expression_beside_an_alias_reads_in_little_memory() {
     assert!(sum.params[0].mutated, "the alias writes into xs");
 }
 
+/// Issue #231: so does a map element that is taken out in a loop, and so do
+/// the names of many functions: neither keeps the nodes around every one.
+#[test]
+fn a_long_expression_beside_a_map_element_reads_in_little_memory() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c add) Run() { c.m[\"x\"]++ }
+
+var commands = map[string]Command{}
+
+";
+    let element = "\tg := map[string]map[string]int{\"a\": {}}
+\tfor k := range g {
+\t\tm := g[k]
+\t\tcommands[k] = add{m}
+\t}
+";
+    let functions: String = (0..10_000)
+        .map(|n| format!("func f{n}() int {{ return {n} }}\n"))
+        .collect();
+    let calls: String = (0..10_000).map(|n| format!(" + f{n}()")).collect();
+    for text in [
+        format!(
+            "{HEAD}func main() {{\n\tx := 1\n{element}\tfmt.Println(x{})\n}}\n",
+            " + x".repeat(10_000)
+        ),
+        format!("{HEAD}{functions}\nfunc main() {{\n{element}\tfmt.Println(1{calls})\n}}\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text).unwrap();
+        let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    }
+}
+
 /// Issue #231: type errors do not stop the reading of a module that uses
 /// cgo, which is listed with its reason. An assignment with more values
 /// than names there ended the frontend with a panic instead.

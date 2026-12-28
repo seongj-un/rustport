@@ -361,21 +361,8 @@ climb:
 // that is named in one place only, a call that runs at most once itself.
 func (x *extractor) oneRun(stack []ast.Node, info *types.Info) bool {
 	seen := map[*types.Func]bool{}
-	for {
-		var in *ast.FuncDecl
-		for k, n := range stack {
-			switch n := n.(type) {
-			case *ast.FuncDecl:
-				in = n
-			case *ast.FuncLit, *ast.ForStmt:
-				return false
-			case *ast.RangeStmt: // what it goes over is read before the loop
-				if stack[k+1] != ast.Node(n.X) {
-					return false
-				}
-			}
-		}
-		if in == nil || in.Recv != nil {
+	for in, once := inNoLoop(stack); ; {
+		if !once || in == nil || in.Recv != nil {
 			return false
 		}
 		if in.Name.Name == "init" {
@@ -393,17 +380,41 @@ func (x *extractor) oneRun(stack []ast.Node, info *types.Info) bool {
 		if use == nil || use.times != 1 {
 			return false
 		}
-		stack, info = use.stack, use.info
-		k := len(stack) - 2
-		cur := stack[k+1]
-		if sel, ok := stack[k].(*ast.SelectorExpr); ok && sel.Sel == cur { // `setup.All()`
-			cur = sel
-			k--
-		}
-		if call, ok := stack[k].(*ast.CallExpr); !ok || ast.Node(call.Fun) != cur {
-			return false
+		in, once, info = use.in, use.called, use.info
+	}
+}
+
+// inNoLoop: what is at the top of stack, from the file down, runs at most
+// once each time the function in it does: it is in no loop or literal.
+func inNoLoop(stack []ast.Node) (in *ast.FuncDecl, once bool) {
+	for k, n := range stack {
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			in = n
+		case *ast.FuncLit, *ast.ForStmt:
+			return nil, false
+		case *ast.RangeStmt: // what it goes over is read before the loop
+			if stack[k+1] != ast.Node(n.X) {
+				return nil, false
+			}
 		}
 	}
+	return in, true
+}
+
+// calledOnce is inNoLoop for the name of a function, which has to be what a
+// call calls: `setup()`, `cmds.Setup()`.
+func calledOnce(stack []ast.Node) (in *ast.FuncDecl, once bool) {
+	k := len(stack) - 2
+	cur := stack[k+1]
+	if sel, ok := stack[k].(*ast.SelectorExpr); ok && sel.Sel == cur {
+		cur = sel
+		k--
+	}
+	if call, ok := stack[k].(*ast.CallExpr); !ok || ast.Node(call.Fun) != cur {
+		return nil, false
+	}
+	return inNoLoop(stack)
 }
 
 // ownValues: the initial value of v has nothing in it that another variable

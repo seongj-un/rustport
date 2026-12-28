@@ -45,8 +45,7 @@ func (u *localUses) loopOf(k *types.Var) *ast.RangeStmt {
 	if len(u.defs[k]) != 1 || !u.onlyRead(k) {
 		return nil
 	}
-	def := u.defs[k][0]
-	loop, ok := def[len(def)-2].(*ast.RangeStmt)
+	loop, ok := u.parent[u.defs[k][0]].(*ast.RangeStmt)
 	if !ok || loop.Tok != token.DEFINE {
 		return nil
 	}
@@ -82,31 +81,36 @@ func deletes(body ast.Node, info *types.Info) (found bool) {
 	return found
 }
 
-// localUses are the uses of the variables of one function's body, and the
-// names that declare them, with what they are in from the body down. loops
-// and made hold what loopOf and madeInPlace found.
+// localUses are the uses of the variables of one function's body, the names
+// that declare them, and what every node is in: one map for all the uses,
+// which may be deep in one long expression. loops and made hold what loopOf
+// and madeInPlace found.
 type localUses struct {
 	x        *extractor
 	info     *types.Info
-	of, defs map[*types.Var][][]ast.Node
+	parent   map[ast.Node]ast.Node
+	of, defs map[*types.Var][]*ast.Ident
 	loops    map[*types.Var]*ast.RangeStmt
 	made     map[*types.Var]bool
 }
 
 func (x *extractor) usesInBody(body ast.Node, info *types.Info) *localUses {
-	u := &localUses{x, info, map[*types.Var][][]ast.Node{}, map[*types.Var][][]ast.Node{}, map[*types.Var]*ast.RangeStmt{}, map[*types.Var]bool{}}
+	u := &localUses{x, info, map[ast.Node]ast.Node{}, map[*types.Var][]*ast.Ident{}, map[*types.Var][]*ast.Ident{}, map[*types.Var]*ast.RangeStmt{}, map[*types.Var]bool{}}
 	var stack []ast.Node
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
 			stack = stack[:len(stack)-1]
 			return true
 		}
+		if len(stack) > 0 {
+			u.parent[n] = stack[len(stack)-1]
+		}
 		stack = append(stack, n)
 		if id, ok := n.(*ast.Ident); ok {
 			if v, ok := info.Uses[id].(*types.Var); ok && !v.IsField() {
-				u.of[v] = append(u.of[v], slices.Clone(stack))
+				u.of[v] = append(u.of[v], id)
 			} else if v, ok := info.Defs[id].(*types.Var); ok {
-				u.defs[v] = append(u.defs[v], slices.Clone(stack))
+				u.defs[v] = append(u.defs[v], id)
 			}
 		}
 		return true
@@ -120,22 +124,21 @@ func (u *localUses) onlyRead(v *types.Var) bool {
 	if _, basic := v.Type().Underlying().(*types.Basic); !basic {
 		return false
 	}
-	for _, stack := range u.of[v] {
-		if !read(stack) {
+	for _, id := range u.of[v] {
+		if !u.read(id) {
 			return false
 		}
 	}
 	return true
 }
 
-// read: the expression at the top of stack is not given another value.
-func read(stack []ast.Node) bool {
-	e := stack[len(stack)-1]
-	switch p := stack[len(stack)-2].(type) {
+// read: e is not given another value.
+func (u *localUses) read(e ast.Expr) bool {
+	switch p := u.parent[e].(type) {
 	case *ast.AssignStmt:
-		return !slices.ContainsFunc(p.Lhs, func(l ast.Expr) bool { return ast.Node(l) == e })
+		return !slices.Contains(p.Lhs, e)
 	case *ast.RangeStmt:
-		return ast.Node(p.X) == e
+		return p.X == e
 	case *ast.UnaryExpr:
 		return p.Op != token.AND
 	case *ast.IncDecStmt, *ast.ParenExpr, *ast.SelectorExpr:
@@ -191,26 +194,25 @@ func (u *localUses) onceEach(e ast.Expr) bool {
 		return false
 	}
 	def := u.defs[v][0]
-	first, empty := initialOf(def)
+	first, empty := initialOf(def, u.parent[def])
 	full := first != nil && gathered(first)
 	if !full && !empty && !startsEmpty(first, info) {
 		return false
 	}
 	filled := false
-	for _, stack := range u.of[v] {
-		id := stack[len(stack)-1].(ast.Expr)
-		switch p := stack[len(stack)-2].(type) {
+	for _, at := range u.of[v] {
+		id := ast.Expr(at)
+		switch p := u.parent[at].(type) {
 		case *ast.AssignStmt: // `keys = append(keys, k)`
-			if len(p.Lhs) != 1 || p.Lhs[0] != id || p.Tok != token.ASSIGN || full || filled ||
-				!u.appendsKey(p.Rhs[0], v, def, stack[:len(stack)-1]) {
+			if len(p.Lhs) != 1 || p.Lhs[0] != id || p.Tok != token.ASSIGN || full || filled || !u.appendsKey(p, v, def) {
 				return false
 			}
 			filled = true
 		case *ast.CallExpr:
 			switch name := builtinName(p, info); {
 			case name == "len" || name == "cap":
-			case name == "append" && len(stack) > 2 && p.Args[0] == id:
-				if to, ok := stack[len(stack)-3].(*ast.AssignStmt); !ok || localOf(to.Lhs[0], info) != v {
+			case name == "append" && p.Args[0] == id:
+				if to, ok := u.parent[p].(*ast.AssignStmt); !ok || localOf(to.Lhs[0], info) != v {
 					return false
 				}
 			case name != "":
@@ -226,7 +228,7 @@ func (u *localUses) onceEach(e ast.Expr) bool {
 				return false
 			}
 		case *ast.IndexExpr: // `keys[i] < keys[j]`
-			if p.X != id || !read(stack[:len(stack)-1]) {
+			if p.X != id || !u.read(p) {
 				return false
 			}
 		default:
@@ -236,14 +238,13 @@ func (u *localUses) onceEach(e ast.Expr) bool {
 	return true
 }
 
-// initialOf is the value a variable is declared with; empty when it has
-// none (`var keys []string`).
-func initialOf(def []ast.Node) (first ast.Expr, empty bool) {
-	id := def[len(def)-1]
-	switch p := def[len(def)-2].(type) {
+// initialOf is the value the variable is declared with by id in the
+// statement in; empty when it has none (`var keys []string`).
+func initialOf(id *ast.Ident, in ast.Node) (first ast.Expr, empty bool) {
+	switch p := in.(type) {
 	case *ast.AssignStmt:
 		for i, l := range p.Lhs {
-			if l == id && len(p.Rhs) == len(p.Lhs) {
+			if l == ast.Expr(id) && len(p.Rhs) == len(p.Lhs) {
 				return p.Rhs[i], false
 			}
 		}
@@ -273,12 +274,12 @@ func startsEmpty(e ast.Expr, info *types.Info) bool {
 	return e != nil && isNil(e, info)
 }
 
-// appendsKey: e, in the assignment at the top of stack, is `append(v, k)`
+// appendsKey: the assignment to gives v, which def declares, `append(v, k)`
 // with the key k of a `range` over a map that runs at most once for each v,
-// whose declaration is in def, and appends at most once a turn.
-func (u *localUses) appendsKey(e ast.Expr, v *types.Var, def, stack []ast.Node) bool {
+// and appends at most once a turn.
+func (u *localUses) appendsKey(to *ast.AssignStmt, v *types.Var, def *ast.Ident) bool {
 	info := u.info
-	call, ok := e.(*ast.CallExpr)
+	call, ok := to.Rhs[0].(*ast.CallExpr)
 	if !ok || builtinName(call, info) != "append" || len(call.Args) != 2 || call.Ellipsis.IsValid() || localOf(call.Args[0], info) != v {
 		return false
 	}
@@ -286,12 +287,16 @@ func (u *localUses) appendsKey(e ast.Expr, v *types.Var, def, stack []ast.Node) 
 	if k == nil || !u.onlyRead(k) {
 		return false
 	}
+	around := map[ast.Node]bool{}
+	for n := u.parent[def]; n != nil; n = u.parent[n] {
+		around[n] = true
+	}
 	seen := false
-	for i := len(stack) - 1; i >= 0; i-- {
-		if i < len(def) && stack[i] == def[i] {
+	for n := ast.Node(to); n != nil; n = u.parent[n] {
+		if around[n] {
 			return seen // both are in this
 		}
-		switch p := stack[i].(type) {
+		switch p := n.(type) {
 		case *ast.FuncLit, *ast.ForStmt:
 			return false
 		case *ast.RangeStmt:
@@ -322,17 +327,18 @@ func (u *localUses) madeInPlace(g *types.Var) bool {
 	default:
 		return false
 	}
-	if first, empty := initialOf(u.defs[g][0]); !empty && (first == nil || !madeHere(first, info)) {
+	def := u.defs[g][0]
+	if first, empty := initialOf(def, u.parent[def]); !empty && (first == nil || !madeHere(first, info)) {
 		return false
 	}
-	for _, stack := range u.of[g] {
-		id := stack[len(stack)-1].(ast.Expr)
-		switch p := stack[len(stack)-2].(type) {
+	for _, at := range u.of[g] {
+		id := ast.Expr(at)
+		switch p := u.parent[at].(type) {
 		case *ast.CallExpr:
 			switch builtinName(p, info) {
 			case "len", "cap", "delete":
 			case "append": // `g = append(g, []string{w})`
-				to, ok := stack[len(stack)-3].(*ast.AssignStmt)
+				to, ok := u.parent[p].(*ast.AssignStmt)
 				if !ok || p.Args[0] != id || len(to.Lhs) != 1 || localOf(to.Lhs[0], info) != g {
 					return false
 				}
@@ -368,7 +374,7 @@ func (u *localUses) madeInPlace(g *types.Var) bool {
 			if p.X != id {
 				return false
 			}
-			switch to := stack[len(stack)-3].(type) {
+			switch to := u.parent[p].(type) {
 			case *ast.AssignStmt:
 				for i, l := range to.Lhs {
 					if l == ast.Expr(p) && (len(to.Lhs) != len(to.Rhs) || !madeFor(p, to.Rhs[i], info)) {

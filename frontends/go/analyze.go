@@ -806,12 +806,14 @@ func (x *extractor) pkgVarFlags(v *types.Var) []useFlags {
 	return out
 }
 
-// funcUse is where a function is named first, from the file down, and how
-// many times it is.
+// funcUse is where a function is named first and how many times it is: in
+// is the function around that, nil outside of one, and called tells that it
+// is a call that runs at most once each time in does.
 type funcUse struct {
-	stack []ast.Node
-	info  *types.Info
-	times int
+	in     *ast.FuncDecl
+	info   *types.Info
+	called bool
+	times  int
 }
 
 // indexPkgVarUses notes every use of a package variable in the program,
@@ -844,7 +846,8 @@ func (x *extractor) indexPkgVarUses() {
 					if u := x.funcUses[fn.Origin()]; u != nil {
 						u.times++
 					} else if _, own := x.declOf[fn.Origin()]; own {
-						x.funcUses[fn.Origin()] = &funcUse{append([]ast.Node(nil), stack...), p.info, 1}
+						in, called := calledOnce(stack)
+						x.funcUses[fn.Origin()] = &funcUse{in, p.info, called, 1}
 					}
 					return true
 				}
