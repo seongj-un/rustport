@@ -838,6 +838,9 @@ fn why_outside(kind: ir::OutsideKind) -> &'static str {
         ir::OutsideKind::Standard => {
             "실행되는 코드가 런타임에 없는 표준 모듈의 이름을 써서 모델을 부르지 않고 멈췄습니다(쓸 수 있는 모듈과 바꾸는 방법은 docs/convert-python.md)"
         }
+        ir::OutsideKind::StarImport => {
+            "실행되는 코드가 os나 time의 함수를 from .. import *로 받아 써서 모델을 부르지 않고 멈췄습니다(쓰는 파일에서 직접 import os, import time으로 받게 바꿔 주세요)"
+        }
         ir::OutsideKind::Package => {
             "실행되는 코드가 외부 패키지를 써서 모델을 부르지 않고 멈췄습니다(변환한 프로그램에는 그 패키지가 없습니다. 프로젝트의 모듈이면 그 파일이 src 폴더에 있어야 합니다, docs/convert-python.md)"
         }
