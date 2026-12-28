@@ -31,6 +31,7 @@ mod go_rules;
 mod json_reads;
 mod mode_caps;
 pub use json_reads::JsonReads;
+use json_reads::on_a_line;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -259,7 +260,8 @@ pub struct Slot {
     /// What the prompt adds about this slot, a sentence each. Python: the
     /// patterns it uses that the rules wrote as statics of the module, and
     /// the runtime's `os.makedirs` (issue #182). TypeScript: the changes it
-    /// makes to what a function gave it (issue #156).
+    /// makes to what a function gave it (issue #156), and how Node shows
+    /// the values it prints (issue #268).
     pub hints: Vec<String>,
 }
 
@@ -1241,10 +1243,42 @@ impl Gen<'_> {
         sentences
     }
 
+    /// What the prompt says about the values the code `here` prints with
+    /// `console.log` and its like (issue #268).
+    fn print_hint(&self, file: &str, here: impl Fn(&u32) -> bool) -> Option<String> {
+        let prints = self.program.prints.iter();
+        let prints: Vec<&ir::Print> = prints.filter(|p| p.file == file && here(&p.line)).collect();
+        if prints.is_empty() {
+            return None;
+        }
+        let lines: BTreeSet<u32> = prints.iter().map(|p| p.line).collect();
+        let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+        // Each shape once, with all the values that have it.
+        let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for s in prints.iter().flat_map(|p| &p.shapes) {
+            let values = texts.entry(on_a_line(&s.shape)).or_default();
+            values.insert(format!("`{}`", on_a_line(&s.text)));
+        }
+        let shapes: BTreeSet<String> = texts
+            .into_iter()
+            .map(|(shape, values)| format!("{} as `{shape}`", Vec::from_iter(values).join(", ")))
+            .collect();
+        let mut hint = format!(
+            "The console calls in {} {} print something other than one text: write them as js::console_log(&js::format_log(&[..])) (js::console_error for error and warn), one js::Shown for each argument and for each item of `...x`.",
+            if lines.len() == 1 { "line" } else { "lines" },
+            lines.join(", "),
+        );
+        if !shapes.is_empty() {
+            let shapes = Vec::from_iter(shapes).join("; ");
+            hint.push_str(&format!(" Node shows {shapes}."));
+        }
+        Some(hint)
+    }
+
     /// What the prompt says about the patterns the code at `spans` of
     /// `file`, one slot's, makes or uses, the copies it changes, the runtime
-    /// functions of `os`, `os.path` and `time` it calls, and the enums of
-    /// other files it names.
+    /// functions of `os`, `os.path` and `time` it calls, the enums of other
+    /// files it names, and the values it prints.
     fn hints<'s>(&self, file: &str, spans: impl IntoIterator<Item = &'s ir::Span>) -> Vec<String> {
         let spans: Vec<&ir::Span> = spans.into_iter().collect();
         let here = |line: &u32| {
@@ -1282,6 +1316,7 @@ impl Gen<'_> {
             .chain(self.copy_hints(file, here))
             .chain(self.system_calls(file, here))
             .chain(self.enum_values(file, here))
+            .chain(self.print_hint(file, here))
             .collect()
     }
 

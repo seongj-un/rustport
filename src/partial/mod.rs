@@ -270,7 +270,7 @@ pub fn read_facts(src: &Path) -> Result<Facts, Error> {
 pub fn check_lang(lang: Lang) -> Result<(), Error> {
     match lang {
         Lang::Ts | Lang::Python | Lang::C => Ok(()),
-        Lang::Go => Err(Error::usage(format!(
+        Lang::Go | Lang::Java => Err(Error::usage(format!(
             "부분 변환(suggest, convert --partial, compare --partial)은 TypeScript, Python, C만 받습니다: {lang}"
         ))),
     }
@@ -368,7 +368,8 @@ pub struct Plan {
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkModule {
     pub file: String,
-    pub extension: String,
+    /// The extension module it imports; none when it only defines records.
+    pub extension: Option<String>,
     pub functions: Vec<LinkFunction>,
     /// The records this file defines: the linking code registers each
     /// class right after its class statement (`sys._rustport_classes`).
@@ -413,7 +414,7 @@ impl Plan {
             *index.entry(file.to_string()).or_insert_with(|| {
                 modules.push(LinkModule {
                     file: file.to_string(),
-                    extension: bind_py::extension_of(file),
+                    extension: None,
                     functions: Vec::new(),
                     records: Vec::new(),
                 });
@@ -422,6 +423,7 @@ impl Plan {
         };
         for f in &self.functions {
             let i = module(&f.file, &mut modules);
+            modules[i].extension = Some(f.extension.clone());
             modules[i].functions.push(LinkFunction {
                 id: f.id.clone(),
                 name: f.name.clone(),

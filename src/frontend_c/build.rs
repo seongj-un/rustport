@@ -1397,6 +1397,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         waits: Vec::new(),
         inputs: Vec::new(),
         copy_changes: Vec::new(),
+        prints: Vec::new(),
         python: None,
     }
 }

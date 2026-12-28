@@ -2298,6 +2298,389 @@ pub fn path_format(parts: &PathParts) -> String {
     }
 }
 
+// ------------------------------------------------------------ console.log
+
+/// A value that `console.log` prints next to others or that is not a text,
+/// for `format_log`. `js::Shown::from(x)` takes a text, a number, a
+/// boolean, a `js::Date`, a `js::Object` and a `serde_json::Value`. The
+/// note on a function gives the shape of what it prints; write the keys in
+/// that order. `Task { .. }` is `js::Shown::class("Task", ..)`. A key
+/// `note?: T` is left out when its value is `None`; in `T | undefined` and
+/// `T | null` a `None` is `js::Shown::undefined()` or `js::Shown::null()`.
+/// `any` is a value as the crate holds it there.
+#[derive(Debug, Clone)]
+pub struct Shown(ShownKind);
+
+#[derive(Debug, Clone)]
+enum ShownKind {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Text(String),
+    Date(Date),
+    Array(Vec<Shown>),
+    /// The name of the class, `None` for a plain object.
+    Object(Option<String>, Vec<(String, Shown)>),
+}
+
+impl Shown {
+    pub fn undefined() -> Shown {
+        Shown(ShownKind::Undefined)
+    }
+
+    pub fn null() -> Shown {
+        Shown(ShownKind::Null)
+    }
+
+    pub fn array(items: Vec<Shown>) -> Shown {
+        Shown(ShownKind::Array(items))
+    }
+
+    pub fn object(fields: Vec<(&str, Shown)>) -> Shown {
+        Shown(ShownKind::Object(None, shown_fields(fields)))
+    }
+
+    pub fn class(name: &str, fields: Vec<(&str, Shown)>) -> Shown {
+        Shown(ShownKind::Object(Some(name.into()), shown_fields(fields)))
+    }
+}
+
+/// The fields in JavaScript order: array indexes ascending, then the others.
+fn shown_fields<K: Into<String>>(fields: Vec<(K, Shown)>) -> Vec<(String, Shown)> {
+    let mut fields: Vec<(String, Shown)> = fields.into_iter().map(|(k, v)| (k.into(), v)).collect();
+    let place = |key: &str| key.parse::<u64>().ok().filter(|_| is_array_index(key));
+    fields.sort_by_key(|(key, _)| place(key).unwrap_or(u64::MAX));
+    fields
+}
+
+impl From<&str> for Shown {
+    fn from(s: &str) -> Shown {
+        Shown(ShownKind::Text(s.to_string()))
+    }
+}
+
+impl From<String> for Shown {
+    fn from(s: String) -> Shown {
+        Shown(ShownKind::Text(s))
+    }
+}
+
+impl From<&String> for Shown {
+    fn from(s: &String) -> Shown {
+        Shown(ShownKind::Text(s.clone()))
+    }
+}
+
+impl From<bool> for Shown {
+    fn from(b: bool) -> Shown {
+        Shown(ShownKind::Boolean(b))
+    }
+}
+
+impl From<f64> for Shown {
+    fn from(n: f64) -> Shown {
+        Shown(ShownKind::Number(n))
+    }
+}
+
+impl From<i32> for Shown {
+    fn from(n: i32) -> Shown {
+        Shown(ShownKind::Number(n.into()))
+    }
+}
+
+impl From<u32> for Shown {
+    fn from(n: u32) -> Shown {
+        Shown(ShownKind::Number(n.into()))
+    }
+}
+
+impl From<usize> for Shown {
+    fn from(n: usize) -> Shown {
+        Shown(ShownKind::Number(n as f64))
+    }
+}
+
+impl From<Date> for Shown {
+    fn from(date: Date) -> Shown {
+        Shown(ShownKind::Date(date))
+    }
+}
+
+impl From<Object> for Shown {
+    fn from(object: Object) -> Shown {
+        Shown::from(serde_json::Value::Object(object.0))
+    }
+}
+
+impl From<serde_json::Value> for Shown {
+    fn from(value: serde_json::Value) -> Shown {
+        Shown(match value {
+            serde_json::Value::Null => ShownKind::Null,
+            serde_json::Value::Bool(b) => ShownKind::Boolean(b),
+            serde_json::Value::Number(n) => ShownKind::Number(n.as_f64().unwrap_or(f64::NAN)),
+            serde_json::Value::String(s) => ShownKind::Text(s),
+            serde_json::Value::Array(items) => {
+                ShownKind::Array(items.into_iter().map(Shown::from).collect())
+            }
+            serde_json::Value::Object(map) => {
+                let fields = map.into_iter().map(|(k, v)| (k, Shown::from(v)));
+                ShownKind::Object(None, shown_fields(fields.collect()))
+            }
+        })
+    }
+}
+
+/// The text `console.log(a, b, ..)` prints for `values`, without the
+/// newline: `js::console_log(&js::format_log(&[js::Shown::from("total"),
+/// js::Shown::from(n)]))`.
+pub fn format_log(values: &[Shown]) -> String {
+    if let [Shown(ShownKind::Text(first)), _, ..] = values {
+        let directive = |pair: &[u8]| pair[0] == b'%' && b"sdifjoOc%".contains(&pair[1]);
+        if first.as_bytes().windows(2).any(directive) {
+            outside_v1(&format!("console.log with the format {first:?}"));
+        }
+    }
+    let shown = values.iter().map(|value| match &value.0 {
+        ShownKind::Text(s) => s.clone(),
+        _ => Inspector::default().value(value, 0),
+    });
+    shown.collect::<Vec<_>>().join(" ")
+}
+
+/// How deep `console.log` shows what is in a value.
+const SHOWN_DEPTH: usize = 2;
+/// How many items of an array it shows.
+const SHOWN_ITEMS: usize = 100;
+/// The columns it keeps a value within.
+const SHOWN_COLUMNS: usize = 80;
+
+/// `util.inspect` of Node with the options of `console.log`.
+#[derive(Default)]
+struct Inspector {
+    indent: usize,
+    /// The level of the last array or object entered.
+    current: usize,
+}
+
+impl Inspector {
+    fn value(&mut self, value: &Shown, level: usize) -> String {
+        let (open, close, name, count) = match &value.0 {
+            ShownKind::Undefined => return "undefined".to_string(),
+            ShownKind::Null => return "null".to_string(),
+            ShownKind::Boolean(b) => return b.to_string(),
+            ShownKind::Number(n) if *n == 0.0 && n.is_sign_negative() => return "-0".to_string(),
+            ShownKind::Number(n) => return number_to_string(*n),
+            ShownKind::Text(s) => return self.text(s),
+            ShownKind::Date(date) => {
+                let text = date.to_iso_string();
+                return text.unwrap_or_else(|_| "Invalid Date".to_string());
+            }
+            ShownKind::Array(items) => ("[".to_string(), "]", "Array", items.len()),
+            ShownKind::Object(None, fields) => ("{".to_string(), "}", "Object", fields.len()),
+            ShownKind::Object(Some(name), fields) => {
+                (format!("{name} {{"), "}", name.as_str(), fields.len())
+            }
+        };
+        if count == 0 {
+            return format!("{open}{close}");
+        }
+        if level > SHOWN_DEPTH {
+            return format!("[{name}]");
+        }
+        let level = level + 1;
+        self.current = level;
+        self.indent += 2;
+        let mut out: Vec<String> = Vec::new();
+        match &value.0 {
+            ShownKind::Array(items) => {
+                out.extend(
+                    items
+                        .iter()
+                        .take(SHOWN_ITEMS)
+                        .map(|item| self.value(item, level)),
+                );
+                if count > SHOWN_ITEMS {
+                    let more = count - SHOWN_ITEMS;
+                    out.push(format!(
+                        "... {more} more item{}",
+                        if more > 1 { "s" } else { "" }
+                    ));
+                }
+            }
+            ShownKind::Object(_, fields) => out.extend(
+                fields
+                    .iter()
+                    .map(|(key, item)| format!("{}: {}", shown_key(key), self.value(item, level))),
+            ),
+            _ => {}
+        }
+        self.indent -= 2;
+        let entries = out.len();
+        if let (ShownKind::Array(items), 7..) = (&value.0, entries) {
+            out = self.grouped(out, items);
+        }
+        // Up to three levels go on one line when they fit.
+        if self.current - level < 3 && entries == out.len() {
+            let texts: usize = out.iter().map(|s| len(s)).sum();
+            let columns = texts + out.len() * 2 + self.indent + len(&open) + 10;
+            if columns <= SHOWN_COLUMNS && !out.iter().any(|s| s.contains('\n')) {
+                return format!("{open} {} {close}", out.join(", "));
+            }
+        }
+        let line = format!("\n{}", " ".repeat(self.indent));
+        format!(
+            "{open}{line}  {}{line}{close}",
+            out.join(&format!(",{line}  "))
+        )
+    }
+
+    /// A text inside a value: quoted, and a long one of many lines in parts.
+    fn text(&self, s: &str) -> String {
+        let units = len(s);
+        if units > 10_000 {
+            outside_v1("a text of more than 10000 characters in a printed value");
+        }
+        if units <= 16 || units + self.indent + 4 <= SHOWN_COLUMNS {
+            return shown_text(s);
+        }
+        let parts: Vec<String> = s.split_inclusive('\n').map(shown_text).collect();
+        parts.join(&format!(" +\n{}", " ".repeat(self.indent + 2)))
+    }
+
+    /// The more than 6 entries `out` of an array in columns
+    /// (`groupArrayElements` of Node), when they are short enough.
+    fn grouped(&self, out: Vec<String>, items: &[Shown]) -> Vec<String> {
+        // Not the line that says how many more there are.
+        let shown = items.len().min(SHOWN_ITEMS);
+        let widths: Vec<usize> = out[..shown].iter().map(|s| columns_of(s)).collect();
+        let total: usize = widths.iter().map(|w| w + 2).sum();
+        let widest = widths.iter().max().map_or(2, |w| w + 2);
+        let is_short = total as f64 / widest as f64 > 5.0 || widest <= 8;
+        if widest * 3 + self.indent >= SHOWN_COLUMNS || !is_short {
+            return out;
+        }
+        let bias = (widest as f64 - total as f64 / out.len() as f64).sqrt();
+        let biased = (widest as f64 - 3.0 - bias).max(1.0);
+        let columns = ((2.5 * biased * shown as f64).sqrt() / biased).round() as usize;
+        let columns = columns.min((SHOWN_COLUMNS - self.indent) / widest).min(12);
+        if columns <= 1 {
+            return out;
+        }
+        let column = |i: usize| widths.iter().skip(i).step_by(columns).max().copied();
+        let column: Vec<usize> = (0..columns).filter_map(column).collect();
+        let is_number = |item: &Shown| matches!(item.0, ShownKind::Number(_));
+        let numbers = items.iter().take(out.len()).all(is_number);
+        let mut lines: Vec<String> = Vec::new();
+        for (row, entries) in out[..shown].chunks(columns).enumerate() {
+            let mut line = String::new();
+            for (i, entry) in entries.iter().enumerate() {
+                let pad = " ".repeat(column[i] - widths[row * columns + i]);
+                let is_last = i + 1 == entries.len();
+                let comma = if is_last { "" } else { ", " };
+                line.push_str(&match (numbers, is_last) {
+                    (true, _) => format!("{pad}{entry}{comma}"),
+                    (false, true) => entry.clone(),
+                    (false, false) => format!("{entry}{comma}{pad}"),
+                });
+            }
+            lines.push(line);
+        }
+        lines.extend_from_slice(&out[shown..]);
+        lines
+    }
+}
+
+fn shown_key(key: &str) -> String {
+    let plain = |(i, c): (usize, char)| {
+        c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit())
+    };
+    if key == "__proto__" {
+        "['__proto__']".to_string()
+    } else if !key.is_empty() && key.chars().enumerate().all(plain) {
+        key.to_string()
+    } else {
+        shown_text(key)
+    }
+}
+
+/// A text in the quotes that need the fewest escapes.
+fn shown_text(s: &str) -> String {
+    let quote = if !s.contains('\'') {
+        '\''
+    } else if !s.contains('"') {
+        '"'
+    } else if !s.contains('`') && !s.contains("${") {
+        '`'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' if quote == '\'' => out.push_str("\\'"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' => {
+                out.push_str(&format!("\\x{:02X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// The columns of a text on the terminal, as Node counts them.
+fn columns_of(s: &str) -> usize {
+    let of = |c: char| match c as u32 {
+        // Between the lines of an object in the array.
+        0x0a => 0,
+        0x20..=0x2ff => 1,
+        0x300..=0x36f | 0x483..=0x489 | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 => 0,
+        0x2066..=0x206f | 0x20d0..=0x20f0 | 0xfe00..=0xfe0f => 0,
+        n if WIDE.iter().any(|&(from, to)| (from..=to).contains(&n)) => 2,
+        0x300..=0x52f | 0x1e00..=0x2bff | 0x2e80..=0x3098 | 0x309b..=0xa4cf => 1,
+        0xfe30..=0xfe6f | 0xff00..=0xffef | 0x1f000..=0x1faff => 1,
+        n => outside_v1(&format!("a printed array with the character U+{n:04X}")),
+    };
+    s.chars().map(of).sum()
+}
+
+/// The characters of two columns, of the ones `columns_of` knows.
+#[rustfmt::skip]
+const WIDE: &[(u32, u32)] = &[
+    (0x231a, 0x231b), (0x2329, 0x232a), (0x23e9, 0x23ec), (0x23f0, 0x23f0), (0x23f3, 0x23f3),
+    (0x25fd, 0x25fe), (0x2614, 0x2615), (0x2630, 0x2637), (0x2648, 0x2653), (0x267f, 0x267f),
+    (0x268a, 0x268f), (0x2693, 0x2693), (0x26a1, 0x26a1), (0x26aa, 0x26ab), (0x26bd, 0x26be),
+    (0x26c4, 0x26c5), (0x26ce, 0x26ce), (0x26d4, 0x26d4), (0x26ea, 0x26ea), (0x26f2, 0x26f3),
+    (0x26f5, 0x26f5), (0x26fa, 0x26fa), (0x26fd, 0x26fd), (0x2705, 0x2705), (0x270a, 0x270b),
+    (0x2728, 0x2728), (0x274c, 0x274c), (0x274e, 0x274e), (0x2753, 0x2755), (0x2757, 0x2757),
+    (0x2795, 0x2797), (0x27b0, 0x27b0), (0x27bf, 0x27bf), (0x2b1b, 0x2b1c), (0x2b50, 0x2b50),
+    (0x2b55, 0x2b55), (0x2e80, 0x2e99), (0x2e9b, 0x2ef3), (0x2f00, 0x2fd5), (0x2ff0, 0x303e),
+    (0x3041, 0x3096), (0x309b, 0x30ff), (0x3105, 0x312f), (0x3131, 0x318e), (0x3190, 0x31e5),
+    (0x31ef, 0x321e), (0x3220, 0x3247), (0x3250, 0xa48c), (0xa490, 0xa4c6), (0xac00, 0xd7a3),
+    (0xf900, 0xfaff), (0xfe30, 0xfe52), (0xfe54, 0xfe66), (0xfe68, 0xfe6b), (0xff01, 0xff60),
+    (0xffe0, 0xffe6), (0x1f004, 0x1f004), (0x1f0cf, 0x1f0cf), (0x1f18e, 0x1f18e),
+    (0x1f191, 0x1f19a), (0x1f1e6, 0x1f202), (0x1f210, 0x1f23b), (0x1f240, 0x1f248),
+    (0x1f250, 0x1f251), (0x1f260, 0x1f265), (0x1f300, 0x1f320), (0x1f32d, 0x1f335),
+    (0x1f337, 0x1f37c), (0x1f37e, 0x1f393), (0x1f3a0, 0x1f3ca), (0x1f3cf, 0x1f3d3),
+    (0x1f3e0, 0x1f3f0), (0x1f3f4, 0x1f3f4), (0x1f3f8, 0x1f43e), (0x1f440, 0x1f440),
+    (0x1f442, 0x1f4fc), (0x1f4ff, 0x1f53d), (0x1f54b, 0x1f54e), (0x1f550, 0x1f567),
+    (0x1f57a, 0x1f57a), (0x1f595, 0x1f596), (0x1f5a4, 0x1f5a4), (0x1f5fb, 0x1f64f),
+    (0x1f680, 0x1f6c5), (0x1f6cc, 0x1f6cc), (0x1f6d0, 0x1f6d2), (0x1f6d5, 0x1f6d8),
+    (0x1f6dc, 0x1f6df), (0x1f6eb, 0x1f6ec), (0x1f6f4, 0x1f6fc), (0x1f7e0, 0x1f7eb),
+    (0x1f7f0, 0x1f7f0), (0x1f90c, 0x1f93a), (0x1f93c, 0x1f945), (0x1f947, 0x1f9ff),
+    (0x1fa70, 0x1fa7c), (0x1fa80, 0x1fa8a), (0x1fa8e, 0x1fac6), (0x1fac8, 0x1fac8),
+    (0x1facd, 0x1fadc), (0x1fadf, 0x1faea), (0x1faef, 0x1faf8), (0x20000, 0x2fffd),
+    (0x30000, 0x3fffd),
+];
+
 // ---------------------------------------------------------------- process
 
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
