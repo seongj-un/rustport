@@ -1647,6 +1647,472 @@ fn ts_facts_read_an_import_next_to_a_type_of_its_name() {
     }
 }
 
+/// The reason codes `suggest` gives each of `names`, functions of
+/// `core.ts`.
+fn core_codes(report: &Value, names: &[&str]) -> Vec<(String, Vec<String>)> {
+    names
+        .iter()
+        .map(|name| {
+            let e = entry(report, &format!("core.ts:{name}"));
+            (name.to_string(), codes(e))
+        })
+        .collect()
+}
+
+/// Issue #353: a name of an outside module that another file of the
+/// project passes on is a use of that module, as the import of it is:
+/// `export { readFileSync } from "node:fs"`, an import exported again,
+/// `export *`, each through a second file or through the file's namespace
+/// too. Such a name was a global of its own name (`readFileSync`), which
+/// no rule of `suggest` leaves a function out for, and no core can write
+/// a function that reads a file or the home folder. What a core can write
+/// of `node:path` (`join`, not `resolve`) stays as it was when it is
+/// passed on, and a function that imports an outside module itself is
+/// left out as before. A file that passes two outside modules on whole
+/// (`both.ts`) does not say which of them a name is from: the name is of
+/// both, unless one of them makes it a name a core can write.
+#[test]
+fn ts_facts_follow_an_outside_name_another_file_passes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("passed");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("handed.ts"),
+        r#"import { appendFileSync } from "node:fs";
+export { readFileSync } from "node:fs";
+export { homedir as home } from "node:os";
+export { join, resolve as joinAll } from "node:path";
+export * as nodePath from "node:path";
+export * from "node:url";
+export { appendFileSync };
+"#,
+    );
+    write(
+        &src.join("again.ts"),
+        r#"export { readFileSync as read } from "./handed.ts";
+export * from "./handed.ts";
+"#,
+    );
+    write(
+        &src.join("both.ts"),
+        r#"export * from "node:url";
+export * from "node:path";
+"#,
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import { readFileSync as directRead } from "node:fs";
+import { fileURLToPath as againUrl, home as againHome, read } from "./again.ts";
+import { fileURLToPath as eitherUrl, join as eitherJoin, resolve as eitherResolve } from "./both.ts";
+import { appendFileSync, fileURLToPath, home, join, joinAll, nodePath, readFileSync } from "./handed.ts";
+import * as handed from "./handed.ts";
+
+export function load(name: string): string { return readFileSync(name, "utf8"); }
+export function renamed(n: number): string { return home() + String(n); }
+export function exportedLater(name: string): number { appendFileSync(name, ""); return 1; }
+export function throughNamespace(name: string): string { return handed.readFileSync(name, "utf8"); }
+export function twoSteps(name: string): string { return read(name, "utf8"); }
+export function throughStar(n: number): string { return againHome() + String(n); }
+export function outsideStar(u: string): string { return fileURLToPath(u); }
+export function twoStars(u: string): string { return againUrl(u); }
+export function eitherStar(u: string): string { return eitherUrl(u); }
+export function eitherStarResolved(a: string): string { return eitherResolve(a); }
+export function eitherStarJoined(a: string): string { return eitherJoin(a, "x"); }
+export function resolved(a: string): string { return joinAll(a, "x"); }
+export function namespaceResolved(a: string): string { return nodePath.resolve(a); }
+export function direct(name: string): string { return directRead(name, "utf8"); }
+export function joined(a: string): string { return join(a, "x"); }
+export function namespaceJoined(a: string): string { return nodePath.join(a, "x"); }
+export function plain(n: number): number { return n + 1; }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let external = |name: &str| {
+        let id = format!("core.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}")).external.join(",")
+    };
+    for (name, modules) in [
+        ("load", "fs"),
+        ("renamed", "os"),
+        ("exportedLater", "fs"),
+        ("throughNamespace", "fs"),
+        ("twoSteps", "fs"),
+        ("throughStar", "os"),
+        ("outsideStar", "url"),
+        ("twoStars", "url"),
+        ("eitherStar", "path,url"),
+        ("eitherStarResolved", "path,url"),
+        ("eitherStarJoined", ""),
+        ("resolved", "path"),
+        ("namespaceResolved", "path"),
+        ("direct", "fs"),
+        ("joined", ""),
+        ("namespaceJoined", ""),
+        ("plain", ""),
+    ] {
+        assert_eq!(external(name), modules, "{name}");
+    }
+
+    // So `suggest` leaves them out, each for its module.
+    let report = suggest(&project, dir.path());
+    let has = |code: &str, names: &[&str]| {
+        for (name, found) in core_codes(&report, names) {
+            assert!(found.iter().any(|c| c == code), "{name}: {found:?}");
+        }
+    };
+    has(
+        "io",
+        &[
+            "load",
+            "renamed",
+            "exportedLater",
+            "throughNamespace",
+            "twoSteps",
+            "throughStar",
+            "direct",
+        ],
+    );
+    has(
+        "framework",
+        &[
+            "outsideStar",
+            "twoStars",
+            "eitherStar",
+            "eitherStarResolved",
+            "resolved",
+            "namespaceResolved",
+        ],
+    );
+    let kept = ["eitherStarJoined", "joined", "namespaceJoined", "plain"];
+    for (name, found) in core_codes(&report, &kept) {
+        assert!(
+            !found.iter().any(|c| c == "io" || c == "framework"),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+/// A name is followed through eight imports and re-exports (`MAX_PASSED_ON`
+/// of `partial_facts.mjs`, issue #353), which is where the chain of a name
+/// that files pass on in a circle ends too. `c8.ts` passes `readFileSync`
+/// on from `node:fs` and each file before it from the next: the import
+/// from `c2.ts` is the first of eight steps and reaches the module, the
+/// one from `c1.ts` would need a ninth and stays what such a name was
+/// before, a global of its own name.
+#[test]
+fn ts_facts_follow_a_passed_on_name_through_eight_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    for n in 1..=8 {
+        let from = match n {
+            8 => "node:fs".to_string(),
+            _ => format!("./c{}.ts", n + 1),
+        };
+        write(
+            &src.join(format!("c{n}.ts")),
+            &format!("export {{ readFileSync }} from \"{from}\";\n"),
+        );
+    }
+    write(
+        &src.join("circle.ts"),
+        "export { readFileSync } from \"./around.ts\";\n",
+    );
+    write(
+        &src.join("around.ts"),
+        "export { readFileSync } from \"./circle.ts\";\n",
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import { readFileSync as eightSteps } from "./c2.ts";
+import { readFileSync as nineSteps } from "./c1.ts";
+import { readFileSync as inCircle } from "./circle.ts";
+
+export function atTheEnd(name: string): string { return eightSteps(name, "utf8"); }
+export function pastTheEnd(name: string): string { return nineSteps(name, "utf8"); }
+export function around(name: string): string { return inCircle(name, "utf8"); }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(&str, String, String)> = facts
+        .facts
+        .functions
+        .iter()
+        .map(|f| (f.id.as_str(), f.external.join(","), f.builtins.join(",")))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("core.ts:atTheEnd", "fs".to_string(), String::new()),
+            ("core.ts:pastTheEnd", String::new(), "nineSteps".to_string()),
+            ("core.ts:around", String::new(), "inCircle".to_string()),
+        ]
+    );
+}
+
+/// Issue #353: what the initializer of a module binding needs of an
+/// outside module counts for the functions that read the binding, as the
+/// globals in it do (`process.cwd()`). The reader `p === home` beside
+/// `export const home = homedir()` named no outside module, and a core
+/// that holds `home` has to compute it, which none can: the runtime of a
+/// core reads no home folder and no file.
+///
+/// Only two kinds of reader came through that way. Any other use of a
+/// binding set by a call lets the value out and is a `state` write
+/// already (`home + "/x"`, `home.length`): what is left is a reader that
+/// only compares the binding, and a binding whose initializer makes a
+/// primitive around the call (a template, `+`, `String(..)`,
+/// `Number(..)`). A binding set with what a core can write of `node:path`
+/// (`join`, `basename`, `path.posix`, `path.sep`) stays in reach, and so
+/// does one that only another binding of that kind leads to.
+#[test]
+fn ts_facts_count_the_outside_modules_of_an_initializer_for_its_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("initial");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("handed.ts"),
+        r#"export { homedir as home } from "node:os";
+export { join } from "node:path";
+"#,
+    );
+    write(
+        &src.join("consts.ts"),
+        r#"import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path, { basename, join, relative, resolve } from "node:path";
+import { home as handedHome, join as handedJoin } from "./handed.ts";
+import * as handed from "./handed.ts";
+
+export const home = homedir();
+export const abs = resolve("data");
+export const dataFile = join("data", "names.txt");
+export const homeText = `${homedir()}/.config`;
+export const limit = Number(readFileSync("limit.txt", "utf8"));
+export const relText = String(relative("a", "b"));
+export const winText = `${path.win32.join("a", "b")}`;
+export const joinedText = `${join("data", "names")}.txt`;
+export const baseText = basename("a/b.txt") + "!";
+export const posixText = `${path.posix.join("a", "b")}${path.sep}`;
+export const viaHome = `${homeText}/more`;
+export const viaJoin = `${joinedText}.bak`;
+export const handedText = `${handedHome()}/x`;
+export const namespaceText = `${handed.home()}/y`;
+export const handedJoinText = `${handedJoin("a", "b")}${handed.join("c", "d")}`;
+"#,
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import {
+  abs, baseText, dataFile, handedJoinText, handedText, home, homeText, joinedText, limit, namespaceText, posixText,
+  relText, viaHome, viaJoin, winText,
+} from "./consts.ts";
+import * as consts from "./consts.ts";
+
+export function sameHome(p: string): boolean { return p === home; }
+export function sameAbs(p: string): boolean { return p === abs; }
+export function sameDataFile(p: string): boolean { return p === dataFile; }
+export function useHomeText(n: number): string { return homeText + String(n); }
+export function useLimit(n: number): number { return limit + n; }
+export function useRelText(n: number): string { return relText + String(n); }
+export function useWinText(n: number): string { return winText + String(n); }
+export function useJoinedText(n: number): string { return joinedText + String(n); }
+export function useBaseText(n: number): string { return baseText + String(n); }
+export function usePosixText(n: number): string { return posixText + String(n); }
+export function useViaHome(n: number): string { return viaHome + String(n); }
+export function useViaJoin(n: number): string { return viaJoin + String(n); }
+export function useHandedText(n: number): string { return handedText + String(n); }
+export function useNamespaceText(n: number): string { return namespaceText + String(n); }
+export function useHandedJoinText(n: number): string { return handedJoinText + String(n); }
+export function throughNamespace(n: number): string { return consts.homeText + String(n); }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, modules) in [
+        ("sameHome", "os"),
+        ("sameAbs", "path"),
+        ("sameDataFile", ""),
+        ("useHomeText", "os"),
+        ("useLimit", "fs"),
+        ("useRelText", "path"),
+        ("useWinText", "path"),
+        ("useJoinedText", ""),
+        ("useBaseText", ""),
+        ("usePosixText", ""),
+        ("useViaHome", "os"),
+        ("useViaJoin", ""),
+        ("useHandedText", "os"),
+        ("useNamespaceText", "os"),
+        ("useHandedJoinText", ""),
+        ("throughNamespace", "os"),
+    ] {
+        let f = function(name);
+        assert_eq!(f.external.join(","), modules, "{name}");
+        // Nothing else of the facts leaves the function out: it reads the
+        // binding and changes nothing.
+        assert_eq!(f.reads_state.len(), 1, "{name}: {:?}", f.reads_state);
+        assert!(f.writes_state.is_empty(), "{name}: {:?}", f.writes_state);
+        assert!(
+            f.reads_changing_state.is_empty(),
+            "{name}: {:?}",
+            f.reads_changing_state
+        );
+    }
+
+    // So `suggest` leaves the readers out, each for its module.
+    let report = suggest(&project, dir.path());
+    let has = |code: &str, names: &[&str]| {
+        for (name, found) in core_codes(&report, names) {
+            assert!(found.iter().any(|c| c == code), "{name}: {found:?}");
+        }
+    };
+    has(
+        "io",
+        &[
+            "sameHome",
+            "useHomeText",
+            "useLimit",
+            "useViaHome",
+            "useHandedText",
+            "useNamespaceText",
+            "throughNamespace",
+        ],
+    );
+    has("framework", &["sameAbs", "useRelText", "useWinText"]);
+    let kept = [
+        "sameDataFile",
+        "useJoinedText",
+        "useBaseText",
+        "usePosixText",
+        "useViaJoin",
+        "useHandedJoinText",
+    ];
+    for (name, found) in core_codes(&report, &kept) {
+        assert!(
+            !found.iter().any(|c| c == "io" || c == "framework"),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+/// Issue #353: `partial_facts.mjs` takes a core to be able to write these
+/// members of `node:path` and nothing else of an outside module. That
+/// list is the script's own, in JavaScript, so it is held here against
+/// what a request of a TypeScript core lists (the runtime's outline
+/// without the names the crate check refuses): each `path_` function says
+/// in the first line of its documentation which member it is. A member
+/// the runtime gains, or one the check starts to refuse, fails here until
+/// the script follows.
+#[test]
+fn the_path_members_a_ts_core_can_write_are_the_ones_its_requests_list() {
+    use std::collections::BTreeSet;
+
+    use rustport::crate_check::CoreRuntime;
+    use rustport::fill::prompt::{NodeUse, runtime_outline};
+    use rustport::partial::fill::prompt::runtime_for_core;
+
+    let script = fs::read_to_string(repo().join("frontends/ts/partial_facts.mjs")).unwrap();
+    // `const NAME = new Set(["a", "b"]);`
+    let set = |name: &str| -> BTreeSet<String> {
+        let start = format!("const {name} = new Set([");
+        let rest = script.split_once(start.as_str());
+        let list = rest.and_then(|(_, rest)| rest.split_once("]);"));
+        let (list, _) = list.unwrap_or_else(|| panic!("{name}"));
+        list.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    };
+    let of = |names: &[&str]| -> BTreeSet<String> {
+        let names = names.iter().copied();
+        names.map(String::from).collect()
+    };
+    let outline_of = |source: &str| runtime_outline("", "", NodeUse::of(std::iter::once(source)));
+    // The members of `node:path` the `path_` functions of an outline are.
+    let members_of = |outline: &str| -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut first_doc: Option<&str> = None;
+        for line in outline.lines() {
+            if let Some(doc) = line.strip_prefix("///") {
+                if first_doc.is_none() {
+                    first_doc = Some(doc);
+                }
+                continue;
+            }
+            if line.starts_with("pub fn path_") {
+                let member = first_doc
+                    .and_then(|doc| doc.trim_start().strip_prefix("`path."))
+                    .and_then(|rest| rest.split_once('('))
+                    .unwrap_or_else(|| panic!("{line}: {first_doc:?}"))
+                    .0;
+                found.insert(member.to_string());
+            }
+            first_doc = None;
+        }
+        found
+    };
+
+    let whole = outline_of("import path from \"node:path\";\n");
+    let shown = runtime_for_core(&whole, CoreRuntime::Js);
+    let listed = members_of(&shown);
+    let refused: BTreeSet<String> = members_of(&whole).difference(&listed).cloned().collect();
+    assert_eq!(refused, of(&["relative", "resolve"]));
+    // The values the runtime states and has no function for.
+    let values = of(&["delimiter", "sep"]);
+    for value in &values {
+        let stated = format!("`path.{value}` is ");
+        assert!(shown.contains(&stated), "{stated}:\n{shown}");
+    }
+    let members = set("CORE_PATH_MEMBERS");
+    assert_eq!(
+        members,
+        listed.union(&values).cloned().collect::<BTreeSet<String>>()
+    );
+    assert_eq!(
+        members,
+        of(&[
+            "basename",
+            "delimiter",
+            "dirname",
+            "extname",
+            "format",
+            "isAbsolute",
+            "join",
+            "normalize",
+            "parse",
+            "sep",
+        ])
+    );
+
+    // The modules: the ones whose import lists those functions, and
+    // `path.posix`, which the script reads as `path`.
+    assert!(shown.contains("`path.posix` is `path`"), "{shown}");
+    let modules = set("CORE_PATH_MODULES");
+    assert_eq!(modules, of(&["path", "path/posix"]));
+    for (module, lists) in [
+        ("node:path", true),
+        ("path", true),
+        ("node:path/posix", true),
+        ("path/posix", true),
+        ("node:path/win32", false),
+        ("node:url", false),
+    ] {
+        let outline = outline_of(&format!("import {{ join }} from \"{module}\";\n"));
+        assert_eq!(outline.contains("pub fn path_join("), lists, "{module}");
+        let bare = module.strip_prefix("node:").unwrap_or(module);
+        assert_eq!(modules.contains(bare), lists, "{module}");
+    }
+}
+
 /// What a table holds changes with it: a function reading `API.cache`
 /// reads what `cache.push(1)` changed (PR #132's security review).
 #[test]
