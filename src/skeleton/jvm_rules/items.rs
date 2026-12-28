@@ -468,8 +468,15 @@ impl<'p> Gen<'p> {
             }
             None => "jvm::identity_text(self.class_name())".into(),
         };
+        let generic = match plain.is_empty() {
+            true => String::new(),
+            false => format!(
+                "    const GENERIC: &'static str = {:?};\n\n",
+                decl.jvm.binary_name
+            ),
+        };
         let mut text = format!(
-            "\nimpl{bounds} jvm::Object for {}{suffix}{plain} {{\n    fn class_name(&self) -> &str {{\n        {:?}\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        {equals}\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        {hash_code}\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        {to_jstring}\n    }}\n",
+            "\nimpl{bounds} jvm::Object for {}{suffix}{plain} {{\n{generic}    fn class_name(&self) -> &str {{\n        {:?}\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        {equals}\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        {hash_code}\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        {to_jstring}\n    }}\n",
             self.names.types[id], decl.jvm.binary_name
         );
         if handle {

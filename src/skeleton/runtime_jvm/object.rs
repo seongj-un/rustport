@@ -18,6 +18,12 @@ pub trait Object: Clone + 'static {
     #[doc(hidden)]
     const PLAIN: bool = false;
 
+    /// The name of a class of the program with type parameters. Rust has a
+    /// type for every `Box<T>`, and Java one class: where the types differ
+    /// and the classes do not, the runtime does not know the answer.
+    #[doc(hidden)]
+    const GENERIC: &'static str = "";
+
     /// `x.getClass().getName()`: `shop.Main$Row`.
     fn class_name(&self) -> &str;
 
@@ -174,6 +180,7 @@ impl Object for () {
 /// same `null`.
 impl<T: Object> Object for Option<T> {
     const PLAIN: bool = T::PLAIN;
+    const GENERIC: &'static str = T::GENERIC;
 
     fn class_name(&self) -> &str {
         self.as_ref().map_or("", Object::class_name)
@@ -271,10 +278,8 @@ impl<T: Object> AnyObject for T {
     }
 
     fn equals_any(&self, other: &V) -> bool {
-        other
-            .as_any()
-            .and_then(|o| o.downcast_ref())
-            .is_some_and(|other| self.equals(other))
+        let other: Option<&T> = other.seen_as();
+        other.is_some_and(|other| self.equals(other))
     }
 
     fn same_any(&self, other: &V) -> bool {
@@ -293,7 +298,7 @@ impl<T: Object> AnyObject for T {
     }
 
     fn compare_any(&self, other: &V) -> Option<i32> {
-        self.compare_to(other.as_any()?.downcast_ref()?)
+        self.compare_to(other.seen_as()?)
     }
 
     fn compared_to_none(&self) -> &'static str {
@@ -309,7 +314,17 @@ impl V {
     /// `x instanceof T t` and `(T) x`: `None` when it is something else, or
     /// `null`.
     pub fn downcast<T: Object>(&self) -> Option<T> {
-        self.as_any()?.downcast_ref().cloned()
+        self.seen_as().cloned()
+    }
+
+    /// This as a `T`. The program stops for a `Box<String>` that is asked
+    /// whether it is a `Box<Integer>`: in Java it is a `Box`.
+    fn seen_as<T: Object>(&self) -> Option<&T> {
+        let found = self.as_any()?.downcast_ref();
+        if found.is_none() && !T::GENERIC.is_empty() && self.class_name() == T::GENERIC {
+            super::unsupported(&format!("{} with other type arguments", T::GENERIC));
+        }
+        found
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

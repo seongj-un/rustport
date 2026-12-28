@@ -2929,6 +2929,115 @@ self.super_pass(x)"#,
     assert_eq!(printed, "a[a, a]log:2212-12\n10\ntimes -1\n");
 }
 
+/// Java asks an object for its class alone, and Rust for its type arguments
+/// too: what the runtime cannot answer stops the program, and does not
+/// become a `false`.
+#[test]
+fn a_generic_class_is_asked_for_by_its_class() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Shown { String shown(); }
+    static class Box<T> implements Shown {
+        final T held;
+        Box(T held) { this.held = held; }
+        public String shown() { return "<" + held + ">"; }
+        @Override public boolean equals(Object o) { return o instanceof Box<?> b && Objects.equals(held, b.held); }
+        @Override public int hashCode() { return 7; }
+    }
+    static class Crate<T> {
+        final T held;
+        Crate(T held) { this.held = held; }
+        @Override public boolean equals(Object o) { return o instanceof Crate<?> b && Objects.equals(held, b.held); }
+        @Override public int hashCode() { return 7; }
+    }
+    static class Plain implements Shown {
+        public String shown() { return "plain"; }
+    }
+    record Pair<A, B>(A a, B b) { }
+    static String of(Object o) { return o instanceof Shown s ? s.shown() : "none"; }
+    static String step(String word) {
+        Object text = new Box<>("a");
+        return switch (word) {
+            case "same" -> new Box<>("a").equals(text) + " " + new Box<>("b").equals(text) + " " + new Pair<>("a", 1).equals(new Pair<>("a", 1));
+            case "crate" -> text.equals(new Crate<>("a")) + " " + new Crate<>("a").equals(text) + " " + text.equals("a") + " " + text.equals(null);
+            case "plain" -> of(new Plain()) + of("x");
+            case "number" -> "" + text.equals(new Box<>(1));
+            case "pair" -> "" + ((Object) new Pair<>("a", 1)).equals(new Pair<>(1, 1));
+            default -> of(text);
+        };
+    }
+    public static void main(String[] args) {
+        for (String word : args) System.out.println(step(word));
+    }
+}
+"#,
+    );
+    made.has(&[
+        "impl<T: jvm::Object> jvm::Object for Box2<T> {\n    const GENERIC: &'static str = \"Main$Box\";\n\n    fn class_name(&self) -> &str {\n        \"Main$Box\"\n    }\n",
+        "impl jvm::Object for Plain {\n    fn class_name(&self) -> &str {\n",
+        "        if [\"Main$Box\"].contains(&jvm::Object::class_name(v)) {\n            jvm::unsupported(\"an object of a class with type parameters as Main$Shown\");\n        }\n",
+    ]);
+    let step = r##"let a = || jvm::JString::from("a");
+let boxed = Box2::new(a());
+let text = jvm::v(&boxed);
+match word.to_string().as_str() {
+    "same" => jvm::concat!(boxed.equals(&Some(text.clone())), " ", Box2::new(jvm::JString::from("b")).equals(&Some(text)), " ",
+        Pair::new(a(), 1).equals(&Pair::new(a(), 1))),
+    "crate" => jvm::concat!(jvm::Object::equals(&text, &jvm::v(&Crate::new(a()))), " ", Crate::new(a()).equals(&Some(text)), " ",
+        boxed.equals(&Some(jvm::v(&a()))), " ", boxed.equals(&None)),
+    "plain" => jvm::concat!(Main::of(&jvm::v(&Plain::new())), Main::of(&jvm::v(&a()))),
+    "number" => jvm::concat!("", jvm::Object::equals(&text, &jvm::v(&Box2::new(1)))),
+    "pair" => jvm::concat!("", jvm::Object::equals(&jvm::v(&Pair::new(a(), 1)), &jvm::v(&Pair::new(1, 1)))),
+    _ => Main::of(&text),
+}"##;
+    let run = |words: &[&str]| {
+        let main = format!(
+            "for word in {words:?} {{\n    jvm::system::out_println(&Main::step(&word.into()));\n}}"
+        );
+        made.runs(&[
+            (
+                "Main::of",
+                r#"Shown::from_v(o).map_or("none".into(), |s| s.shown())"#,
+            ),
+            ("Main::step", step),
+            ("Main::main", &main),
+            ("Box2::new", "Box2(Rc::new(Box2Fields { held }))"),
+            ("Box2::shown", r#"jvm::concat!("<", self.held, ">")"#),
+            (
+                "Box2::equals",
+                "o.as_ref().and_then(|o| o.downcast::<Box2<T>>()).is_some_and(|b| self.held.equals(&b.held))",
+            ),
+            ("Box2::hash_code", "7"),
+            ("Crate::new", "Crate(Rc::new(CrateFields { held }))"),
+            (
+                "Crate::equals",
+                "o.as_ref().and_then(|o| o.downcast::<Crate<T>>()).is_some_and(|b| self.held.equals(&b.held))",
+            ),
+            ("Crate::hash_code", "7"),
+            ("Plain::shown", r#""plain".into()"#),
+        ])
+    };
+    assert_eq!(
+        run(&["same", "crate", "plain"]),
+        "true false true\nfalse false false false\nplainnone\n"
+    );
+    for (word, what) in [
+        ("number", "Main$Box with other type arguments"),
+        ("pair", "Main$Pair with other type arguments"),
+        (
+            "shown",
+            "an object of a class with type parameters as Main$Shown",
+        ),
+    ] {
+        let printed = run(&[word]);
+        let reason = format!("{what} is outside rustport's JVM runtime");
+        assert!(printed.contains(&reason), "{word}: {printed}");
+        assert!(!printed.contains("false"), "{word}: {printed}");
+    }
+}
+
 /// Outside of a family of classes that Java hands an object or a variable to
 /// without a word: those come before the constructor.
 #[test]
