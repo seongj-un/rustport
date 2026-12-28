@@ -1,0 +1,1333 @@
+//! The writers, `File`, `Path` and `Files` against JDK 25: the programs of
+//! `JvmFiles.java`, which wrote `expected_files.rs`.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use super::io::{
+    HIGH, LOW, Sink, below, brief, brief_bytes, caught, half, pick, run_again, runs, units,
+};
+use super::{Cases, Digest, Fails, Rng, js, jvm, res, rs};
+use jvm::StandardOpenOption::{self, *};
+use jvm::{
+    Array, BufferedReader, BufferedWriter, File, FileInputStream, FileOutputStream, FileReader,
+    FileWriter, InputStreamReader, JString, Object, OutputStreamWriter, Path, PrintStream,
+    PrintWriter, Reader, Scanner, StringWriter, Throwable, Value, Writer, files,
+};
+
+include!("expected_files.rs");
+
+/// A folder for one test, which is `~` in the table.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let name = format!("rustport-jvm-files-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().canonicalize().unwrap().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        Folder(folder)
+    }
+
+    fn name(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+
+    fn path(&self, name: &str) -> Path {
+        Path::of(self.name(), &[name.into()]).unwrap()
+    }
+
+    fn file(&self, name: &str) -> File {
+        File::new(js(&format!("{}/{name}", self.name())))
+    }
+
+    /// Without the name of the folder.
+    fn shown<T: Value>(&self, result: Result<T, Throwable>) -> String {
+        shown(result).replace(self.name(), "~")
+    }
+
+    /// Makes the files that the cases begin with.
+    fn again(&self) {
+        use std::os::unix::fs::symlink;
+        std::fs::remove_dir_all(&self.0).unwrap();
+        std::fs::create_dir(&self.0).unwrap();
+        std::fs::write(self.0.join("ok"), "a\nb\r\nc\rd").unwrap();
+        std::fs::create_dir(self.0.join("dir")).unwrap();
+        for (name, to) in [("link", "ok"), ("broken", "nothing"), ("dirlink", "dir")] {
+            symlink(self.0.join(to), self.0.join(name)).unwrap();
+        }
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What a call gave: `=value`, or `!class: message`.
+fn shown<T: Value>(result: Result<T, Throwable>) -> String {
+    match result {
+        Ok(value) => format!("={}", rs(&jvm::string_of(&value))),
+        Err(e) => format!("!{}", rs(&e.to_jstring())),
+    }
+}
+
+/// The exception, or a dot.
+fn tried(body: impl FnOnce() -> Result<(), Throwable>) -> String {
+    match jvm::attempt(body) {
+        Ok(()) => ".".into(),
+        Err(e) => format!("!{}", rs(&e.to_jstring())),
+    }
+}
+
+/// What is in the folder: the names, with `/` for a folder, and texts.
+fn tree(folder: &std::path::Path) -> String {
+    fn walk(folder: &std::path::Path, before: &str, all: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let (entry, name) = entry.map(|e| (e.path(), e.file_name())).unwrap();
+            let name = format!("{before}{}", name.to_str().unwrap());
+            let what = std::fs::symlink_metadata(&entry).unwrap();
+            let shown = if what.is_symlink() {
+                "@".into()
+            } else if what.is_dir() {
+                walk(&entry, &format!("{name}/"), all);
+                "/".into()
+            } else {
+                format!("={}", brief_bytes(&std::fs::read(&entry).unwrap()))
+            };
+            all.push((name, shown));
+        }
+    }
+    let mut all = Vec::new();
+    walk(folder, "", &mut all);
+    // As paths, by the byte: `/` comes before the letters.
+    all.sort();
+    all.iter()
+        .map(|(name, what)| format!(" {name}{what}"))
+        .collect()
+}
+
+fn text(chars: &[u16]) -> JString {
+    JString::from_units(chars)
+}
+
+// ------------------------------------------------------------- writing
+
+/// Long enough now and then to fill the buffers.
+fn written(r: &mut Rng) -> JString {
+    // Java works out every argument of `pick` first.
+    let parts = [
+        js("a"),
+        js("\n"),
+        js("b c"),
+        js("\u{E9}"),
+        js("\u{AC00}"),
+        js("\u{1F600}"),
+        text(&[HIGH]),
+        text(&[LOW]),
+        units(r),
+    ];
+    let part = &parts[below(r, 9)];
+    if r.below(3) > 0 {
+        return part.clone();
+    }
+    let times = [2, 60, 170, 171, 512, 1500, 2730, 2731, 8191, 8192, 9000];
+    part.repeat(pick(r, &times)).unwrap()
+}
+
+fn write_run(r: &mut Rng, d: &mut Digest) {
+    let sink = Sink::default();
+    let out = PrintStream::over(sink.clone());
+    let kept = StringWriter::new();
+    let (kind, size) = (r.below(10), pick(r, &[1, 2, 7, 600, 8192, 9000]));
+    let encoder = || OutputStreamWriter::new(out.clone());
+    let sized = |to: Writer| BufferedWriter::with_size(to, size).unwrap();
+    let (mut b, mut p) = (None, None);
+    let w: Writer = match kind {
+        0 => encoder(),
+        1 => b.insert(BufferedWriter::new(encoder())).clone().into(),
+        2 => b.insert(sized(encoder())).clone().into(),
+        3 => p.insert(PrintWriter::new(out.clone())).clone().into(),
+        4 => p
+            .insert(PrintWriter::with_flush(out.clone(), true))
+            .clone()
+            .into(),
+        5 => p.insert(PrintWriter::new(encoder())).clone().into(),
+        6 => p
+            .insert(PrintWriter::with_flush(sized(encoder()), true))
+            .clone()
+            .into(),
+        7 => {
+            let strict = OutputStreamWriter::made(out.clone().into(), "", true);
+            b.insert(sized(strict)).clone().into()
+        }
+        8 => p.insert(PrintWriter::new(kept.clone())).clone().into(),
+        _ => b
+            .insert(sized(PrintWriter::new(kept.clone()).into()))
+            .clone()
+            .into(),
+    };
+    for _ in 0..20 {
+        let (before, op) = (sink.len(), r.below(18));
+        let got = jvm::attempt(|| {
+            match op {
+                0..=2 => w.write_text(written(r))?,
+                3 => w.write(pick(r, &[65, 10, 0x1AC00, 0xD83D, 0xDE00]))?,
+                4 => w.write_chars(&written(r).to_char_array())?,
+                5 => {
+                    let s = written(r);
+                    let mut near = || r.below(s.length() as u64 + 3) as i32 - 1;
+                    let (from, length) = (near(), near());
+                    w.write_part(s, from, length)?;
+                }
+                6 => _ = w.append(&written(r))?.append(&None::<JString>)?,
+                7 => _ = w.append(&pick(r, &[0x61, HIGH, LOW]))?,
+                8 => w.flush()?,
+                9 => {
+                    if let Some(b) = &b {
+                        b.new_line()?;
+                    }
+                    if let Some(p) = &p {
+                        p.println("");
+                    }
+                }
+                10 => out.print(&units(r)),
+                11 => {
+                    if let Some(p) = &p {
+                        p.print(&written(r));
+                    }
+                }
+                12 => {
+                    if let Some(p) = &p {
+                        match r.below(6) {
+                            0 => p.println(&1.5),
+                            1 => p.println(&0x63_u16),
+                            2 => p.println("text"),
+                            3 => p.println(&None::<JString>),
+                            4 => p.println(&12_i64),
+                            _ => p.println(&HIGH),
+                        }
+                    }
+                }
+                13 => {
+                    if let Some(p) = &p {
+                        p.println_chars(&units(r).to_char_array());
+                    }
+                }
+                14 => {
+                    let (s, i) = (written(r), r.below(1000) as i32);
+                    if let Some(p) = &p {
+                        let formats = ["%s|%d%n", "%2$5d%1$s%%", "a%1$s%2$-9d%2$x", "%s%x%s"];
+                        p.printf(pick(r, &formats), &jvm::values!(s, i))?;
+                    }
+                }
+                15 => {
+                    if let Some(p) = &p {
+                        return Ok(jvm::string_of(&p.check_error()));
+                    }
+                }
+                16 => {
+                    let bytes = written(r).to_string().into_bytes();
+                    let bytes = Array::of(bytes.into_iter().map(|b| b as i8));
+                    let from = r.below(4) as i32 - 1;
+                    let length = r.below(bytes.length() as u64 + 3) as i32 - 1;
+                    out.write_part(&bytes, from, length)?;
+                }
+                _ => {
+                    if r.below(8) == 0 {
+                        w.close()?;
+                    }
+                }
+            }
+            Ok("".into())
+        });
+        let new = brief(&sink.from(before).as_str().into());
+        let (got, all, kept) = (shown(got), sink.len(), kept.to_jstring().length());
+        d.add(&format!("{kind} {size} {op}{got}@{all}{new}{kept}"));
+    }
+    d.add(&brief(&kept.to_jstring()));
+}
+
+#[test]
+fn writers_match_the_jdk() {
+    runs(WRITE_SWEEP, write_run);
+}
+
+fn screen() -> PrintStream {
+    PrintStream::over(Sink::default())
+}
+
+fn strict(to: PrintStream) -> BufferedWriter {
+    BufferedWriter::new(OutputStreamWriter::made(to.into(), "", true))
+}
+
+fn bytes(bytes: impl IntoIterator<Item = u8>) -> Array<i8> {
+    Array::of(bytes.into_iter().map(|b| b as i8))
+}
+
+#[test]
+fn writers_do_as_in_the_jdk() {
+    let folder = Folder::new("writers");
+    let mut c = Cases::of(WRITER_CASES);
+    let none: Option<Array<u16>> = None;
+    c.case("a StringWriter", || {
+        let w = StringWriter::new();
+        w.write_text("a");
+        w.write_part("bcd", 1, 1).unwrap();
+        w.write(0x10041);
+        w.append(&None::<JString>).append(&0x63_u16);
+        w.append(&jvm::StringBuilder::from_text("de"));
+        w.flush();
+        let before = w.to_jstring();
+        w.close().unwrap();
+        w.write_text("f");
+        w.write_chars(&Array::of([0x78, HIGH])).unwrap();
+        format!("{before}{}", shown(Ok(w)))
+    });
+    c.case("a closed writer", || {
+        let kept = StringWriter::new;
+        let all: [Writer; 4] = [
+            OutputStreamWriter::new(screen()),
+            BufferedWriter::new(kept()).into(),
+            BufferedWriter::new(OutputStreamWriter::new(screen())).into(),
+            PrintWriter::new(kept()).into(),
+        ];
+        let mut b = String::new();
+        for w in all {
+            b += &shown(w.close().and_then(|()| w.close()).map(|()| "|".to_string()));
+            b += &tried(|| w.write_text("a"));
+            b += &tried(|| w.write_part("abc", 4, 1));
+            b += &tried(|| w.write_part("abc", 1, -1));
+            b += &tried(|| w.write(0x63));
+            b += &tried(|| w.write_chars(&Array::of([])));
+            b += &tried(|| w.flush());
+            b += &tried(|| w.append("x").map(|_| ()));
+        }
+        b
+    });
+    c.case("closed below", || {
+        let mut b = String::new();
+        for i in 0..4 {
+            let below = OutputStreamWriter::new(screen());
+            let p = PrintWriter::new(below.clone());
+            let w: Writer = match i {
+                3 => p.clone().into(),
+                _ => BufferedWriter::with_size(below.clone(), 4).unwrap().into(),
+            };
+            b += &tried(|| {
+                w.write_text("abc")?;
+                below.close()?;
+                match i {
+                    0 => w.flush()?,
+                    1 => w.write_text("defg")?,
+                    _ => {}
+                }
+                w.close()
+            });
+            b += &tried(|| w.close());
+            if i == 3 {
+                b += &p.check_error().to_string();
+            }
+        }
+        b
+    });
+    c.case("ranges", || {
+        let mut b = String::new();
+        let ranges = [
+            (0, 3),
+            (1, 3),
+            (-1, 1),
+            (0, -1),
+            (4, 0),
+            (3, 0),
+            (i32::MAX, 1),
+            (2, 9000),
+        ];
+        for (from, length) in ranges {
+            b += &format!("\n{from} {length}");
+            let kept = StringWriter::new;
+            let all: [Writer; 6] = [
+                OutputStreamWriter::new(screen()),
+                BufferedWriter::new(kept()).into(),
+                BufferedWriter::with_size(kept(), 2).unwrap().into(),
+                kept().into(),
+                PrintWriter::new(kept()).into(),
+                PrintWriter::new(screen()).into(),
+            ];
+            for w in all {
+                b += &tried(|| w.write_part("abc", from, length));
+            }
+        }
+        b
+    });
+    c.case("the size of a buffer", || {
+        let made = |size| shown(BufferedWriter::with_size(StringWriter::new(), size));
+        made(0) + &made(-1)
+    });
+    c.case("two exceptions of a close", || {
+        let w = strict(screen());
+        w.write_text(half("a")).unwrap();
+        w.flush().unwrap();
+        w.write_text("b").unwrap();
+        let e = w.close().unwrap_err();
+        let suppressed = jvm::arrays::to_string(&e.get_suppressed());
+        format!("{}{suppressed}", e.to_jstring())
+    });
+    c.case("a PrintWriter prints", || {
+        let kept = StringWriter::new();
+        let w = PrintWriter::new(kept.clone());
+        w.print(&true);
+        w.print(&0x63_u16);
+        w.print(&1);
+        w.print(&2_i64);
+        w.print(&1.5_f32);
+        w.print(&2.0);
+        w.print_chars(&Array::of([0x78, 0x79]));
+        w.print("s");
+        w.print(&None::<JString>);
+        w.print(&jvm::List::of([1]));
+        w.println("");
+        w.println(&false);
+        w.println(&0x64_u16);
+        w.println(&-1);
+        w.println_chars(&Array::of([0x7A]));
+        w.println(&None::<JString>);
+        w.printf("%5.2f|%s%n", &jvm::values!(1.005, None::<JString>))
+            .unwrap();
+        w.printf("%d", &jvm::values!(7)).unwrap();
+        w.append(&0x65_u16).append("f").append(&None::<JString>);
+        w.write_part("abc", 1, 1).unwrap();
+        w.write_chars(&Array::of([0x67]));
+        w.write_text("h");
+        w.write(0x10069);
+        let before = kept.to_jstring();
+        let failed = w.printf("k%d%s%d", &jvm::values!(1, "b", "c"));
+        let failed = res(failed.map(|()| ""));
+        format!("{before}{failed}{}", kept.to_jstring().length())
+    });
+    c.case("no array of char for a PrintWriter", || {
+        let made = || PrintWriter::new(StringWriter::new());
+        let (open, closed) = (made(), made());
+        closed.close();
+        [
+            res(caught(|| open.print_chars(&none))),
+            res(caught(|| open.println_chars(&none))),
+            res(caught(|| closed.println_chars(&none))),
+        ]
+        .concat()
+    });
+    c.case("what a PrintWriter says about errors", || {
+        let made = || PrintWriter::new(StringWriter::new());
+        let mut b = String::new();
+        let mut said = |errors: &[bool], end: &str| {
+            errors.iter().for_each(|e| b += &e.to_string());
+            b += end;
+        };
+        let w = made();
+        let first = w.check_error();
+        w.close();
+        let second = w.check_error();
+        w.flush();
+        said(&[first, second, w.check_error()], "|");
+        let below = made();
+        let above = PrintWriter::new(below.clone());
+        above.close();
+        above.print("x");
+        said(&[above.check_error(), below.check_error()], "|");
+        let below = made();
+        let above = PrintWriter::new(below.clone());
+        below.close();
+        said(&[above.check_error(), below.check_error()], "|");
+        for i in 0..3 {
+            let p = screen();
+            let over = match i {
+                1 => PrintWriter::new(OutputStreamWriter::new(p.clone())),
+                _ => PrintWriter::new(p.clone()),
+            };
+            match i {
+                2 => over.close(),
+                _ => p.close(),
+            }
+            over.print("x");
+            said(&[over.check_error(), p.check_error()], "");
+        }
+        w.printf("%d", &jvm::values!("x")).unwrap();
+        said(&[], "|");
+        said(&[w.check_error()], "");
+        b
+    });
+    c.case("the bytes of a PrintStream", || {
+        let mut b = String::new();
+        for n in [2, 200] {
+            let ranges = [
+                (1, 5),
+                (-1, 1),
+                (0, -1),
+                (n + 1, 0),
+                (0, n + 1),
+                (n, 0),
+                (-1, 128),
+                (0, 300),
+                (i32::MAX, 1),
+                (-1, 0),
+                (-1, -1),
+                (1, 1),
+            ];
+            for (from, length) in ranges {
+                let sink = Sink::default();
+                let out = PrintStream::over(sink.clone());
+                out.write(0x61);
+                let some = Array::new(n).unwrap();
+                b += "\n";
+                b += &tried(|| out.write_part(&some, from, length));
+                b += &sink.len().to_string();
+            }
+        }
+        let closed = screen();
+        closed.close();
+        let some = Array::new(2).unwrap();
+        b += &tried(|| closed.write_bytes(&some));
+        b += &tried(|| closed.write_part(&some, 0, 9));
+        b + &closed.check_error().to_string()
+    });
+    c.case("the bytes of a file", || {
+        let name = folder.file("bytes");
+        let o = FileOutputStream::open(&name).unwrap();
+        o.write(256 + 65).unwrap();
+        o.write_bytes(&bytes([66, 67])).unwrap();
+        o.write_part(&bytes([1, 68, 69, 2]), 1, 2).unwrap();
+        o.flush().unwrap();
+        let mut b = format!("={}", files::read_string(&name.to_path()).unwrap());
+        let some = |n| Array::new(n).unwrap();
+        for (from, length) in [(1, 3), (-1, 1), (0, -1), (4, 0), (3, 0)] {
+            b += &tried(|| o.write_part(&some(3), from, length));
+        }
+        o.close().unwrap();
+        b += &tried(|| o.write(1));
+        b += &tried(|| o.write_bytes(&some(0)));
+        b += &tried(|| o.write_bytes(&some(1)));
+        b += &tried(|| o.write_part(&some(1), 0, 2));
+        b += &tried(|| o.flush());
+        b += &tried(|| o.close());
+        b += &tried(|| {
+            let w = OutputStreamWriter::new(o.clone());
+            w.write_text("a")?;
+            w.close()
+        });
+        let from = FileInputStream::open(&name).unwrap();
+        let some = some(3);
+        b += &format!("={} ", from.read().unwrap());
+        b += &from.read_into(&some).unwrap().to_string();
+        b += &jvm::arrays::to_string(&some).to_string();
+        b += &from.read_into(&Array::of([])).unwrap().to_string();
+        b += &jvm::arrays::to_string(&from.read_all_bytes().unwrap()).to_string();
+        b += &from.read().unwrap().to_string();
+        b += &from.read_into(&some).unwrap().to_string();
+        from.close().unwrap();
+        from.close().unwrap();
+        b += &shown(from.read());
+        b += &shown(from.read_into(&some));
+        b += &shown(from.read_into(&Array::of([])));
+        b += &res(from.read_all_bytes().map(|_| ""));
+        b += &shown(InputStreamReader::new(from).read());
+        let unread = FileInputStream::open(&name).unwrap();
+        unread.close().unwrap();
+        b + &res(unread.read_all_bytes().map(|_| ""))
+    });
+    c.report();
+}
+
+// ------------------------------------------------------------- reading
+
+fn read_run(folder: &Folder, r: &mut Rng, d: &mut Digest) {
+    let mut all = Vec::new();
+    // Most files have nothing wrong in them.
+    let wrong = if r.below(3) == 0 { 12 } else { 1000 };
+    for _ in 0..r.below(12) {
+        let parts = [
+            "a",
+            "line",
+            "\n",
+            "\r\n",
+            "\r",
+            "\u{AC00}\u{B098}",
+            "\u{1F600}",
+            " 12 ",
+            "x y\n",
+        ];
+        let part = pick(r, &parts);
+        let times = match r.below(8) {
+            0 => pick(r, &[300, 1024, 2731, 4096]),
+            _ => 1,
+        };
+        all.extend(part.repeat(times).bytes());
+        if r.below(wrong) == 0 {
+            let bad: &[&[u8]] = &[&[0xFF], &[0xE0, 65], &[0xF0, 0x9F], &[0xED, 0xA0, 0x80]];
+            all.extend(pick(r, bad));
+        }
+    }
+    let (name, path) = (folder.file("read"), folder.path("read"));
+    std::fs::write(folder.0.join("read"), &all).unwrap();
+    let whole = files::read_string(&path).map(|s| js(&brief(&s)));
+    let lines = files::read_all_lines(&path).map(|lines| lines.size());
+    let bytes = files::read_all_bytes(&path).map(|bytes| bytes.length());
+    let (whole, lines, bytes) = (shown(whole), shown(lines), shown(bytes));
+    d.add(&format!("{}{whole}{lines}{bytes}", all.len()));
+    let kind = r.below(6);
+    if kind < 3 {
+        let mut buffered = None;
+        let from: Reader = match kind {
+            0 => buffered
+                .insert(files::new_buffered_reader(&path).unwrap())
+                .clone()
+                .into(),
+            1 => {
+                let below = FileReader::open(&name).unwrap();
+                buffered.insert(BufferedReader::new(below)).clone().into()
+            }
+            _ => FileReader::open(name.get_path()).unwrap(),
+        };
+        for _ in 0..12 {
+            let op = r.below(5);
+            let got = match op {
+                0 => shown(from.read()),
+                1 => {
+                    let chars = Array::new(pick(r, &[0, 1, 5, 3000, 9000])).unwrap();
+                    let n = from.read_into(&chars);
+                    let chars = brief(&JString::from_char_array(&chars));
+                    shown(n.map(|n| js(&format!("{n}{chars}"))))
+                }
+                2 if kind == 2 => "=".into(),
+                2 => shown(from.ready()),
+                _ => match &buffered {
+                    None => "=".into(),
+                    Some(from) => shown(from.read_line().map(|line| match line {
+                        None => js("null"),
+                        Some(line) => js("=").concat(js(&brief(&line))),
+                    })),
+                },
+            };
+            d.add(&format!("{kind} {op}{got}"));
+        }
+        from.close().unwrap();
+        d.add(match kind {
+            2 => "=FileReader",
+            _ => "=BufferedReader",
+        });
+        return;
+    }
+    let from = match kind {
+        3 => Scanner::from_file(&name),
+        _ => Scanner::from_file(&path),
+    };
+    let from = from.unwrap();
+    for _ in 0..12 {
+        let op = r.below(4);
+        let got = match op {
+            0 => shown(Ok(from.has_next_line())),
+            1 => shown(from.next_line().map(|line| js(&brief(&line)))),
+            2 => shown(Ok(from.has_next_int())),
+            _ => shown(from.next().map(|token| js(&brief(&token)))),
+        };
+        d.add(&format!("{kind} {op}{got}"));
+    }
+    from.close();
+    d.add("=Scanner");
+}
+
+#[test]
+fn files_are_read_as_by_the_jdk() {
+    let folder = Folder::new("read");
+    let (start, times, want) = READ_SWEEP;
+    let (mut r, mut d) = (Rng(start), Digest::new());
+    for _ in 0..times {
+        read_run(&folder, &mut r, &mut d);
+    }
+    assert_eq!(d.0, want, "JVM_TRACE=1 prints the lines");
+}
+
+// --------------------------------------------------------------- paths
+
+fn path_text(r: &mut Rng) -> JString {
+    let mut b = JString::default();
+    for _ in 0..r.below(7) {
+        let parts = [
+            "/",
+            "/",
+            "a",
+            "b",
+            "a",
+            "..",
+            ".",
+            "/",
+            "ab",
+            "\u{AC00}",
+            "\u{1F600}",
+            "/..",
+            "/",
+        ];
+        b = b.concat(pick(r, &parts));
+    }
+    if r.below(60) == 0 {
+        let parts = [&[0][..], &[HIGH], &[LOW, 0x61], &[0, HIGH]];
+        b = b.concat(text(pick(r, &parts)));
+    }
+    b
+}
+
+fn path_run(r: &mut Rng, d: &mut Digest) {
+    let (a, b, c) = (path_text(r), path_text(r), path_text(r));
+    let i = r.below(5) as i32 - 1;
+    let (f, g) = (File::new(&a), File::new(&b));
+    let same = format!("{}{}", f.equals(&g), f.compare_to(&g).unwrap());
+    let shown_path = |f: &File| rs(&f.to_jstring());
+    let parts = [
+        rs(&a),
+        rs(&b),
+        rs(&c),
+        shown_path(&f),
+        rs(&f.get_name()),
+        rs(&jvm::string_of(&f.get_parent())),
+        f.hash_code().to_string(),
+        same,
+        shown_path(&File::within(&a, &b)),
+        shown_path(&File::within(&f, &c)),
+    ];
+    let to_path = shown(jvm::attempt(|| Ok(f.to_path())));
+    let of = shown(Path::of(&a, &[b.clone(), c.clone()]));
+    d.add(&format!("{}{to_path}{of}", parts.join("|")));
+    let paths = (
+        Path::of(&a, std::slice::from_ref(&b)),
+        Path::of(&a, &[]),
+        Path::of(&b, &[]),
+    );
+    let (Ok(_), Ok(p), Ok(q)) = paths else {
+        let c = Path::of(&c, &[]);
+        let with = |f: &dyn Fn(Path) -> String| match &c {
+            Ok(c) => f(c.clone()),
+            Err(_) => shown(c.clone()),
+        };
+        d.add(
+            &[
+                with(&|c| shown(c.resolve(&a))),
+                with(&|c| shown(c.starts_with(&a))),
+                with(&|c| shown(c.ends_with(&b))),
+            ]
+            .concat(),
+        );
+        return;
+    };
+    let some = |p: Option<Path>| rs(&jvm::string_of(&p));
+    let one = |p: Path| rs(&p.to_jstring());
+    d.add(&format!(
+        "{}|{}|{}|{}{}{}|{}{}|{}|{}{}|{}|{}{}{}{}{}{}",
+        one(p.clone()),
+        some(p.get_file_name()),
+        some(p.get_parent()),
+        p.get_name_count(),
+        shown(p.get_name(i)),
+        one(p.normalize()),
+        p.is_absolute(),
+        shown_path(&p.to_file()),
+        p.hash_code(),
+        p.equals(&q),
+        p.compare_to(&q).unwrap(),
+        one(p.resolve(&b).unwrap()),
+        one(p.resolve_path(&q)),
+        shown(p.relativize(&q)),
+        p.starts_with(&b).unwrap(),
+        p.starts_with_path(&q),
+        p.ends_with(&b).unwrap(),
+        p.ends_with_path(&q),
+    ));
+}
+
+#[test]
+fn paths_match_the_jdk() {
+    runs(PATH_SWEEP, path_run);
+}
+
+// ------------------------------------------------------- opening files
+
+#[test]
+fn files_are_opened_as_the_options_say() {
+    let folder = Folder::new("options");
+    let mut c = Cases::of(OPTION_CASES);
+    let all = [Read, Write, Append, TruncateExisting, Create, CreateNew];
+    let (real, path) = (folder.0.join("options"), folder.path("options"));
+    for there in [true, false] {
+        let name = if there {
+            "a file that is there"
+        } else {
+            "a new file"
+        };
+        c.case(name, || {
+            let mut b = String::new();
+            for m in 0..64 {
+                let chosen = (0..6).filter(|i| m >> i & 1 == 1).map(|i| all[i]);
+                let o: Vec<StandardOpenOption> = chosen.collect();
+                for way in 0..4 {
+                    _ = std::fs::remove_file(&real);
+                    if there {
+                        std::fs::write(&real, "abc").unwrap();
+                    }
+                    let got = match way {
+                        0 => files::write_string(&path, "X", &o),
+                        1 => files::write(&path, &bytes([88]), &o),
+                        2 => files::write_lines(&path, [js("X")], &o),
+                        _ => files::new_buffered_writer(&path, &o).map(|w| {
+                            w.write_text("X").unwrap();
+                            w.close().unwrap();
+                            Path::of("", &[]).unwrap()
+                        }),
+                    };
+                    b += &folder.shown(got);
+                    b += &std::fs::read_to_string(&real).unwrap_or("-".into());
+                    b += if way < 3 { "|" } else { "\n" };
+                }
+            }
+            b
+        });
+    }
+    c.report();
+}
+
+fn reads(folder: &Folder, name: &str) -> String {
+    let f = folder.file(name);
+    let (s, p) = (f.get_path(), f.to_path());
+    let scanned = |s: Result<Scanner, Throwable>| {
+        folder.shown(s.and_then(|s| match s.has_next_line() {
+            true => s.next_line(),
+            false => Ok("none".into()),
+        }))
+    };
+    let is = [
+        files::exists(&p),
+        files::not_exists(&p),
+        files::is_directory(&p),
+        files::is_regular_file(&p),
+        f.exists(),
+        f.is_directory(),
+        f.is_file(),
+    ];
+    let is = is.map(|b| b.to_string()).concat();
+    let length = if f.is_directory() { 0 } else { f.file_length() };
+    let all = files::read_all_bytes(&p).map(|bytes| jvm::arrays::to_string(&bytes));
+    [
+        folder.shown(files::read_string(&p)),
+        folder.shown(files::read_all_lines(&p)),
+        folder.shown(all),
+        match files::is_directory(&p) {
+            true => "=".into(),
+            false => folder.shown(files::size(&p)),
+        },
+        folder.shown(files::new_buffered_reader(&p).and_then(|r| r.read_line())),
+        folder.shown(FileReader::open(&s).and_then(|r| r.read())),
+        folder.shown(FileReader::open(&f).and_then(|r| r.read())),
+        folder.shown(FileInputStream::open(&s).and_then(|r| r.read())),
+        scanned(Scanner::from_file(&f)),
+        scanned(Scanner::from_file(&p)),
+        format!("{is}{length}"),
+    ]
+    .join("\n")
+}
+
+/// Each of them makes or changes the file, which is then as before.
+fn writes(folder: &Folder, name: &str) -> String {
+    let f = folder.file(name);
+    let (s, p) = (f.get_path(), f.to_path());
+    let w = |w: Result<Writer, Throwable>| {
+        w.and_then(|w| {
+            w.write_text("w")?;
+            w.close()
+        })
+    };
+    let o = |o: Result<jvm::OutputStream, Throwable>| {
+        o.and_then(|o| {
+            o.write(65)?;
+            o.close()
+        })
+    };
+    let pw = |w: Result<PrintWriter, Throwable>| {
+        w.map(|w| {
+            w.print("p");
+            w.close();
+        })
+    };
+    let made = |r: Result<Path, Throwable>| folder.shown(r);
+    let done = |r: Result<(), Throwable>| folder.shown(r.map(|()| JString::default()));
+    let mut b = String::new();
+    for i in 0..16 {
+        b += &match i {
+            0 => made(files::create_file(&p)),
+            1 => made(files::create_directory(&p)),
+            2 => made(files::create_directories(&p)),
+            3 => folder.shown(f.create_new_file()),
+            4 => shown(Ok(f.mkdir())),
+            5 => shown(Ok(f.mkdirs())),
+            6 => made(files::write_string(&p, "x", &[])),
+            7 => made(files::write(&p, &bytes([65]), &[])),
+            8 => made(files::write_lines(&p, ["a", "b"].map(js), &[])),
+            9 => done(files::new_buffered_writer(&p, &[]).and_then(|w| w.close())),
+            10 => done(w(FileWriter::open(&s))),
+            11 => done(w(FileWriter::open_with(&f, true))),
+            12 => done(o(FileOutputStream::open_with(&s, true))),
+            13 => done(o(FileOutputStream::open(&f))),
+            14 => done(pw(PrintWriter::open(&s))),
+            _ => done(pw(PrintWriter::open(&f))),
+        };
+        b += &tree(&folder.0);
+        b += "\n";
+        folder.again();
+    }
+    b
+}
+
+/// Bytes that are not UTF-8.
+const WRONG: &str = "80 C0 C2 C241 E0 E041 E080 E08041 E0A0 E0A041 E2 E282 E28241 ED EDA0 \
+                     EDA080 EDA041 F0 F041 F080 F08080 F0808080 F09F F09F98 F09F9841 F490 \
+                     F4908080 F5 F5808080 F8 FF";
+
+fn hex(s: &str) -> Vec<u8> {
+    let pairs = s.as_bytes().chunks(2);
+    let byte = |b: &[u8]| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16);
+    pairs.map(|b| byte(b).unwrap()).collect()
+}
+
+/// How many bytes are wrong, by the message.
+fn length<T>(result: Result<T, Throwable>) -> String {
+    match result {
+        Ok(_) => "=".into(),
+        Err(e) => e.to_jstring().to_string().pop().unwrap().into(),
+    }
+}
+
+#[test]
+fn files_are_made_and_read_as_by_the_jdk() {
+    let folder = Folder::new("files");
+    folder.again();
+    let mut c = Cases::of(FILE_CASES);
+    let names = [
+        "ok",
+        "none",
+        "dir",
+        "link",
+        "broken",
+        "dirlink",
+        "ok/x",
+        "none/x",
+        "ok/x/y/z",
+        "dirlink/x/y",
+        "none/../new/x",
+        "./none/./x",
+        "none/x/..",
+        "none/..",
+        "dir//none/",
+    ];
+    for name in names {
+        c.case(name, || {
+            reads(&folder, name) + "\n" + &writes(&folder, name)
+        });
+    }
+    // There is no `Path` of these.
+    for name in ["a\0b", "a\u{10D83D}b/c"] {
+        c.case(name, || {
+            let f = folder.file(name);
+            let got = [
+                folder.shown(jvm::attempt(|| Ok(f.to_path()))),
+                format!("{}{}{}", f.exists(), f.is_file(), f.is_directory()),
+                format!("{}{}", f.file_length(), f.mkdir()),
+                folder.shown(f.create_new_file()),
+                folder.shown(FileReader::open(&f)),
+                folder.shown(FileWriter::open(&f)),
+                f.mkdirs().to_string(),
+                tree(&folder.0),
+            ];
+            folder.again();
+            got.concat()
+        });
+    }
+    c.case("wrong UTF-8", || {
+        let (real, path) = (folder.0.join("wrong"), folder.path("wrong"));
+        let mut b = String::new();
+        for before in ["", "41", "41420A"] {
+            for wrong in WRONG.split(' ') {
+                for after in ["", "42", "42420A42", "EAB080"] {
+                    let all = [before, wrong, after].concat();
+                    std::fs::write(&real, hex(&all)).unwrap();
+                    b += &length(files::read_string(&path));
+                    b += &length(files::read_all_lines(&path));
+                }
+            }
+            b += " ";
+        }
+        b
+    });
+    c.case("wrong UTF-8 where the room ends", || {
+        let mut b = String::new();
+        for wrong in WRONG.split(' ') {
+            for after in ["", "42", "42424242"] {
+                for room in 2..6 {
+                    let from = std::io::Cursor::new(hex(&["414243", wrong, after].concat()));
+                    let from = jvm::InputStream::over(from);
+                    let strict = InputStreamReader::made(from, "", true);
+                    for _ in 0..3 {
+                        let to = Array::new(room).unwrap();
+                        b += &match strict.read_into(&to) {
+                            Ok(-1) => "e".into(),
+                            n => length(n),
+                        };
+                        let to = JString::from_char_array(&to).to_string();
+                        b += &to.replace('\0', "");
+                    }
+                    b += " ";
+                }
+            }
+        }
+        b
+    });
+    c.case("text that is not UTF-16", || {
+        let (real, path) = (folder.0.join("half"), folder.path("half"));
+        let read = || folder.shown(files::read_string(&path));
+        let mut b = String::new();
+        for s in [
+            half("a"),
+            text(&[LOW]),
+            half("a").concat("b\u{AC00}"),
+            js("\u{1F600}"),
+        ] {
+            b += &folder.shown(files::write_string(&path, &s, &[]));
+            b += &if real.exists() { read() } else { "=-".into() };
+            let lines = [js("ok"), s.clone(), js("end")];
+            b += &folder.shown(files::write_lines(&path, lines, &[]));
+            b += &read();
+            let through = |w: Writer| {
+                let written = w.write_text("ok").and_then(|()| w.write_text(&s));
+                folder.shown(
+                    written
+                        .and_then(|()| w.close())
+                        .map(|()| JString::default()),
+                )
+            };
+            b += &through(files::new_buffered_writer(&path, &[]).unwrap().into());
+            b += &read();
+            b += &through(FileWriter::open(path.to_file()).unwrap());
+            b += &read();
+            b += "\n";
+            std::fs::remove_file(&real).unwrap();
+        }
+        b
+    });
+    c.case("lines of any kind", || {
+        let path = folder.path("lines");
+        let read =
+            |p: Result<Path, Throwable>| folder.shown(p.and_then(|p| files::read_string(&p)));
+        let some = [Some(js("a")), None, Some(js("b"))];
+        let sorted = jvm::TreeSet::from(&jvm::List::of(["b", "a"].map(js)));
+        let lines = (0..).map(|n| match n {
+            2 => jvm::throw(Throwable::new("java.lang.IllegalStateException", "i")),
+            _ => js("line"),
+        });
+        [
+            read(files::write_lines(&path, some, &[])),
+            read(files::write_lines(&path, ["x", "y"].map(js), &[])),
+            read(files::write_lines(&path, &sorted, &[])),
+            folder.shown(files::write_lines(&path, lines, &[])),
+            read(Ok(path.clone())),
+        ]
+        .concat()
+    });
+    c.case("the exceptions of files", || {
+        let mut b = JString::default();
+        let mut add = |x: &dyn Fn(&JString) -> JString| b = x(&b);
+        let all = [
+            (Some("a"), Some("b"), Some("c")),
+            (Some("a"), None, Some("c")),
+            (Some("a"), Some("b"), None),
+            (Some("a"), None, None),
+            (None, Some("b"), Some("c")),
+            (None, None, Some("c")),
+            (None, None, None),
+        ];
+        let class = "java.nio.file.NoSuchFileException";
+        for (file, other, reason) in all {
+            let e = Throwable::for_files(class, file, other, reason);
+            add(&|b| {
+                b.concat(e.to_jstring())
+                    .concat(jvm::string_of(&e.get_message()))
+                    .concat(jvm::string_of(&e.get_file()))
+                    .concat(jvm::string_of(&e.get_reason()))
+                    .concat("\n")
+            });
+        }
+        let e = Throwable::new("java.nio.file.FileSystemException", "a");
+        let f = files::read_string(&folder.path("ok/x")).unwrap_err();
+        let u = Throwable::from_cause("java.io.UncheckedIOException", f.clone());
+        let same = u.get_cause().unwrap().same(&f);
+        add(&|b| {
+            b.concat(e.to_jstring())
+                .concat(jvm::string_of(&e.get_file()))
+                .concat(jvm::string_of(&e.get_reason()))
+                .concat(jvm::string_of(&f.get_file()))
+                .concat(jvm::string_of(&f.get_reason()))
+                .concat(jvm::string_of(&same))
+                .concat(u.to_jstring())
+        });
+        b.to_string().replace(folder.name(), "~")
+    });
+    c.report();
+}
+
+#[test]
+fn files_that_may_not_be_touched_are_as_in_the_jdk() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new("denied");
+    folder.again();
+    let locked = folder.0.join("locked");
+    std::fs::write(folder.0.join("secret"), "s").unwrap();
+    std::fs::create_dir(&locked).unwrap();
+    let allow = |name: &str, bits| {
+        let bits = std::fs::Permissions::from_mode(bits);
+        std::fs::set_permissions(folder.0.join(name), bits).unwrap();
+    };
+    allow("secret", 0);
+    allow("locked", 0o555);
+    if std::fs::read(folder.0.join("secret")).is_ok() {
+        // The superuser may do everything.
+        return;
+    }
+    let mut c = Cases::of(DENIED_CASES);
+    for (name, _) in DENIED_CASES {
+        c.case(name, || {
+            let f = folder.file(name);
+            let (s, p) = (f.get_path(), f.to_path());
+            [
+                reads(&folder, name),
+                folder.shown(files::create_file(&p)),
+                folder.shown(files::create_directory(&p)),
+                folder.shown(files::create_directories(&p)),
+                folder.shown(f.create_new_file()),
+                shown(Ok(f.mkdir())),
+                shown(Ok(f.mkdirs())),
+                folder.shown(files::write_string(&p, "x", &[])),
+                folder.shown(files::new_buffered_writer(&p, &[])),
+                folder.shown(FileWriter::open(&s)),
+                folder.shown(PrintWriter::open(&f)),
+                folder.shown(FileOutputStream::open_with(&s, true)),
+            ]
+            .join("\n")
+        });
+    }
+    allow("locked", 0o755);
+    c.report();
+}
+
+/// The JDK asks the system for the bits 0666 and 0777, as Rust does: the
+/// umask takes from both the same.
+#[test]
+fn new_files_have_the_usual_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new("bits");
+    let bits = |name: &str| {
+        let what = std::fs::metadata(folder.0.join(name)).unwrap();
+        what.permissions().mode() & 0o777
+    };
+    std::fs::write(folder.0.join("file"), "").unwrap();
+    std::fs::create_dir(folder.0.join("folder")).unwrap();
+    FileWriter::open(folder.file("a")).unwrap();
+    folder.file("b").create_new_file().unwrap();
+    files::create_file(&folder.path("c")).unwrap();
+    files::write_string(&folder.path("d"), "", &[]).unwrap();
+    assert!(folder.file("e/f").mkdirs() && folder.file("g").mkdir());
+    files::create_directory(&folder.path("h")).unwrap();
+    files::create_directories(&folder.path("i/j")).unwrap();
+    assert_eq!(["a", "b", "c", "d"].map(bits), [bits("file"); 4]);
+    assert_eq!(
+        ["e", "e/f", "g", "h", "i", "i/j"].map(bits),
+        [bits("folder"); 6]
+    );
+}
+
+// -------------------------------------------------- programs of their own
+
+/// The programs of `Program` in `JvmFiles.java`.
+fn program(name: &str) -> Result<(), Throwable> {
+    use jvm::system::{out, out_print, out_println};
+    fn show(x: &str) {
+        let here = std::env::current_dir().unwrap();
+        out_println(&js(&x.replace(here.to_str().unwrap(), "~")));
+    }
+    fn tried<T: Value>(result: Result<T, Throwable>) {
+        show(&shown(result));
+    }
+    let path = |name: &str| Path::of(name, &[]).unwrap();
+    match name {
+        "folders from here" => {
+            FileWriter::open("file")?.close()?;
+            for s in [
+                "n/x/y",
+                "file",
+                "file/x/y",
+                "file/x/y/z",
+                "",
+                ".",
+                "..",
+                "/",
+                "a/../b",
+                "b",
+                "./c/./d",
+                "e/f/..",
+                "g/..",
+            ] {
+                let made = files::create_directories(&path(s));
+                tried(made.map(|p| JString::from("[").concat(p.to_jstring()).concat("]")));
+                tried(files::create_directory(&path(s)));
+            }
+            for s in [
+                "m/x/y", "file", "file/x/y", "", ".", "..", "/", "p/../q", "./r/./s", "t/u/..",
+                "v/..",
+            ] {
+                let f = File::new(s);
+                let made = format!("={} {} {}", f.mkdir(), f.mkdirs(), f.mkdirs());
+                show(&format!(
+                    "{made}{}{}{}",
+                    f.exists(),
+                    f.is_directory(),
+                    f.is_file()
+                ));
+            }
+        }
+        "this folder as a file" => {
+            let here = path("");
+            tried(files::read_string(&here));
+            tried(files::write_string(&here, "x", &[]));
+            tried(files::create_file(&here));
+            show(&format!(
+                "={} {}{}",
+                files::exists(&here),
+                files::is_directory(&here),
+                files::is_regular_file(&here)
+            ));
+            tried(FileReader::open(""));
+            tried(FileWriter::open(""));
+            tried(Scanner::from_file(&File::new("")));
+            tried(Scanner::from_file(&here).map(|s| s.has_next_line()));
+            tried(File::new("").create_new_file());
+            tried(File::new("a//b/").create_new_file());
+            tried(FileReader::open("a//b/"));
+        }
+        "the environment" => {
+            for s in [
+                "NAME", "EMPTY", "NONE", "KOREAN", "", "A=B", "NAME=x", "A\0B",
+            ] {
+                let value = jvm::string_of(&jvm::system::getenv(s));
+                show(&format!("[{value}]"));
+            }
+        }
+        "nothing is flushed" => {
+            let small = PrintWriter::open("small")?;
+            let large = PrintWriter::new(FileWriter::open("large")?);
+            let direct = OutputStreamWriter::new(FileOutputStream::open("direct")?);
+            let direct = PrintWriter::new(direct);
+            let lines = files::new_buffered_writer(&path("lines"), &[])?;
+            for i in 0..3000 {
+                let line = format!("line {i}");
+                if i < 100 {
+                    small.println(line.as_str());
+                }
+                large.println(line.as_str());
+                direct.printf("%d,", &jvm::values!(i))?;
+                lines.write_text(line)?;
+                lines.new_line()?;
+            }
+            PrintWriter::new(out()).println("lost");
+            out_println("said");
+        }
+        "two ways to the screen" => {
+            let w = PrintWriter::new(out());
+            let at_once = PrintWriter::with_flush(out(), true);
+            let b = BufferedWriter::new(OutputStreamWriter::new(out()));
+            w.print("1");
+            out_print("2");
+            at_once.print("3");
+            at_once.println("4");
+            b.write_text("5")?;
+            out_print("6");
+            w.flush();
+            out().write_part(&bytes([65, 66, 67]), 1, 2)?;
+            b.flush()?;
+            out().write_bytes(&bytes([10]))?;
+            b.write_text("7")?;
+            b.close()?;
+            out_println("8");
+            w.println("9");
+            w.close();
+        }
+        "a report" => {
+            let w = PrintWriter::new(FileWriter::open("notes.txt")?);
+            w.println("tea 2");
+            w.println("\u{CEE4}\u{D53C} 3");
+            w.close();
+            let w = FileWriter::open_with("notes.txt", true)?;
+            w.write_text("tea 4\n")?;
+            w.close()?;
+            let sums = jvm::TreeMap::<JString, i32>::new();
+            let r = BufferedReader::new(FileReader::open("notes.txt")?);
+            while let Some(line) = r.read_line()? {
+                let parts = line.split(" ");
+                let n = jvm::integer::parse_int(parts.get(1)?)?;
+                sums.merge(parts.get(0)?, n, |a, b| Ok(Some(a + b)))?;
+            }
+            r.close()?;
+            let report = Path::of("out", &["report.txt".into()])?;
+            files::create_directories(&report.get_parent().unwrap())?;
+            let lines = jvm::ArrayList::new();
+            for e in sums.entry_set() {
+                lines.add(jvm::concat!(e.get_key(), "=", e.get_value()));
+            }
+            files::write_lines(&report, &lines, &[])?;
+            files::write_string(&report, "end\n", &[Append])?;
+            out_print(&files::read_string(&report)?);
+            let (all, size) = (files::read_all_lines(&report)?, files::size(&report)?);
+            out_println(&jvm::concat!(all, " ", size));
+            let s = Scanner::from_file(&File::new("notes.txt"))?;
+            while s.has_next() {
+                out_print(&jvm::concat!(s.next()?, s.next_int()?, ";"));
+            }
+            s.close();
+            let f = File::new("notes.txt");
+            out_println(&jvm::concat!(f.get_name(), f.exists(), f.file_length()));
+        }
+        "no such file" => _ = Scanner::from_file(&File::new("missing.txt"))?,
+        "no such path" => _ = files::read_all_lines(&path("missing.txt"))?,
+        _ => unreachable!("{name}"),
+    }
+    Ok(())
+}
+
+/// The current folder and the environment: the test runs itself again for
+/// each program, in a folder of its own.
+#[test]
+fn programs_with_files_match_the_jdk() {
+    let variable = "RUSTPORT_TEST_JVM_FILES";
+    if let Some(name) = std::env::var_os(variable) {
+        print!("<<<");
+        std::io::stdout().flush().unwrap();
+        jvm::run_main(|| program(name.to_str().unwrap()));
+        println!(">>>");
+        return;
+    }
+    let mut fails = Fails::default();
+    for (name, want) in PROGRAM_CASES {
+        let folder = Folder::new(&name.replace(' ', "-"));
+        let variables = [
+            (variable, *name),
+            ("NAME", "a name"),
+            ("EMPTY", ""),
+            ("KOREAN", "\u{AC00}"),
+        ];
+        let got = run_again(&variables, b"", &folder.0) + &tree(&folder.0);
+        fails.check(name, &got, want);
+    }
+    fails.report();
+}

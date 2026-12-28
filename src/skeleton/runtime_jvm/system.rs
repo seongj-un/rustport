@@ -1,5 +1,5 @@
 //! `java.lang.System`: `System.in`, `System.out`, `System.err`,
-//! `System.arraycopy` and the end of the program.
+//! `System.arraycopy`, the environment and the end of the program.
 //!
 //! All three streams are UTF-8. In the JDK `System.in` is read as UTF-8 in
 //! every locale; `System.out` and `System.err` take the charset of the
@@ -9,7 +9,7 @@
 use std::any::TypeId;
 
 use super::array::bad_copy;
-use super::{Array, Chars, InputStream, JString, PrintStream, Throwable, V, Value};
+use super::{Array, Chars, InputStream, JString, PrintStream, Throwable, V, Value, utf8};
 
 thread_local! {
     static IN: InputStream = InputStream::over(std::io::stdin());
@@ -97,6 +97,18 @@ pub fn err_flush() {
 /// `System.lineSeparator()`: `"\n"`.
 pub fn line_separator() -> JString {
     "\n".into()
+}
+
+/// `System.getenv(name)`: `None` when the environment has no such variable.
+pub fn getenv(name: impl Into<JString>) -> Option<JString> {
+    let name = name.into().to_string();
+    if name.contains('=') {
+        // There is none, but some systems look for what is before it.
+        return None;
+    }
+    let value = std::env::var_os(name)?;
+    let units = utf8::decode_all(value.as_encoded_bytes());
+    Some(JString::from_units(&units))
 }
 
 /// What the JVM calls an array of `T`.

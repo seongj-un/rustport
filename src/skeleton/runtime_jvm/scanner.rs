@@ -1,5 +1,7 @@
 //! `java.util.Scanner`.
 
+use std::fs::OpenOptions;
+
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -7,8 +9,8 @@ use std::rc::Rc;
 use super::exceptions::no_such_element;
 use super::object::identity_object;
 use super::{
-    InputStream, InputStreamReader, JString, OrThrow, Reader, StringReader, Throwable, character,
-    scanned,
+    File, InputStream, InputStreamReader, JString, OrThrow, Path, Reader, StringReader, Throwable,
+    character, disk, files, scanned,
 };
 
 /// A Java `Scanner`: tokens between white space, numbers, and lines. Copies
@@ -72,7 +74,10 @@ impl State {
         let had = self.units.len();
         // An `IOException` is the end, also of a closed `System.in`.
         if let Some(from) = &self.from {
-            _ = from.0.fetch(&mut self.units, self.size - had);
+            let read = from.0.fetch(&mut self.units, self.size - had);
+            if read.is_err() {
+                self.units.truncate(had);
+            }
         }
         self.ended = self.units.len() == had;
     }
@@ -164,6 +169,12 @@ impl Scanner {
     /// `new Scanner(text)` for a `String`.
     pub fn from_text(text: impl Into<JString>) -> Scanner {
         Scanner::over(StringReader::new(text))
+    }
+
+    /// `new Scanner(file)` for a `File` or a `Path`. What is not UTF-8 is
+    /// the end of a `File`, and U+FFFD in a `Path`, as in the JDK.
+    pub fn from_file(file: &impl Scanned) -> Result<Scanner, Throwable> {
+        Ok(Scanner::over(file.open_to_scan()?))
     }
 
     fn over(from: Reader) -> Scanner {
@@ -296,3 +307,27 @@ impl Scanner {
 }
 
 identity_object!(Scanner, |_| "java.util.Scanner");
+
+/// What [`Scanner::from_file`] opens: a `File` or a `Path`.
+pub trait Scanned {
+    #[doc(hidden)]
+    fn open_to_scan(&self) -> Result<Reader, Throwable>;
+}
+
+impl Scanned for File {
+    fn open_to_scan(&self) -> Result<Reader, Throwable> {
+        let file = disk::open_stream(&self.get_path(), OpenOptions::new().read(true))?;
+        let from = InputStream::of_file(file);
+        Ok(InputStreamReader::made(
+            from,
+            "sun.nio.cs.StreamDecoder",
+            true,
+        ))
+    }
+}
+
+impl Scanned for Path {
+    fn open_to_scan(&self) -> Result<Reader, Throwable> {
+        Ok(InputStreamReader::new(files::open_to_read(self)?))
+    }
+}

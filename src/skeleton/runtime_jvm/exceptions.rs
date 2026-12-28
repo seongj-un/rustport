@@ -33,12 +33,19 @@ pub(super) fn stream_closed() -> Throwable {
 
 /// `IOException` for an error of the system, with the system's text.
 pub(super) fn io_error(e: &std::io::Error) -> Throwable {
-    let text = e.to_string();
-    let code = e.raw_os_error().map(|n| format!(" (os error {n})"));
-    let text = code
-        .and_then(|code| text.strip_suffix(&code))
-        .unwrap_or(&text);
-    Throwable::new("java.io.IOException", text)
+    Throwable::new("java.io.IOException", system_text(e))
+}
+
+/// The system's text for an error: `No such file or directory`.
+pub(super) fn system_text(e: &std::io::Error) -> String {
+    let mut text = e.to_string();
+    if let Some(n) = e.raw_os_error() {
+        let code = format!(" (os error {n})");
+        if text.ends_with(&code) {
+            text.truncate(text.len() - code.len());
+        }
+    }
+    text
 }
 
 /// `NullPointerException` with the text the JVM makes for it.

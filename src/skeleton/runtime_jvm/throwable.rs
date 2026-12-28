@@ -18,7 +18,12 @@ struct Inner {
     message: Option<JString>,
     cause: Option<Throwable>,
     suppressed: RefCell<Vec<Throwable>>,
+    /// What [`for_files`](Throwable::for_files) was given.
+    files: Option<Files>,
 }
+
+/// The file and the reason of a `FileSystemException`.
+type Files = (Option<JString>, Option<JString>);
 
 /// Lets go of the causes one after another: a program that wraps an
 /// exception at every try makes a chain too long for a call for each.
@@ -59,6 +64,49 @@ impl Throwable {
     /// .with_cause(cause)`.
     pub fn with_cause(self, cause: impl Into<Option<Throwable>>) -> Throwable {
         Throwable::build(self.0.classes.clone(), self.0.message.clone(), cause.into())
+            .about(self.0.files.clone())
+    }
+
+    /// `new X(file, other, reason)` for `java.nio.file.FileSystemException`
+    /// and its subclasses, such as `NoSuchFileException`; `new X(file)` is
+    /// [`new`](Throwable::new).
+    pub fn for_files(
+        class: &str,
+        file: impl Text,
+        other: impl Text,
+        reason: impl Text,
+    ) -> Throwable {
+        let (file, other, reason) = (file.text(), other.text(), reason.text());
+        let mut message = file.clone();
+        if let Some(other) = &other {
+            message = Some(message.unwrap_or_default().concat(" -> ").concat(other));
+        }
+        if let Some(reason) = &reason {
+            let before = message.map(|m| m.concat(": ")).unwrap_or_default();
+            message = Some(before.concat(reason));
+        }
+        Throwable::build(vec![class.to_string()], message, None).about(Some((file, reason)))
+    }
+
+    /// `e.getFile()` of a `FileSystemException`.
+    pub fn get_file(&self) -> Option<JString> {
+        match &self.0.files {
+            Some((file, _)) => file.clone(),
+            None => self.get_message(),
+        }
+    }
+
+    /// `e.getReason()` of a `FileSystemException`.
+    pub fn get_reason(&self) -> Option<JString> {
+        self.0.files.as_ref().and_then(|(_, reason)| reason.clone())
+    }
+
+    fn about(mut self, files: Option<Files>) -> Throwable {
+        // It is new: there is no other handle yet.
+        if let Some(inner) = Rc::get_mut(&mut self.0) {
+            inner.files = files;
+        }
+        self
     }
 
     /// The exception as one of the program's own: `classes` are the names of
@@ -71,6 +119,7 @@ impl Throwable {
         let mut all: Vec<String> = classes.iter().map(|c| c.to_string()).collect();
         all.extend_from_slice(&self.0.classes);
         Throwable::build(all, self.0.message.clone(), self.0.cause.clone())
+            .about(self.0.files.clone())
     }
 
     fn build(
@@ -83,6 +132,7 @@ impl Throwable {
             message,
             cause,
             suppressed: RefCell::default(),
+            files: None,
         }))
     }
 

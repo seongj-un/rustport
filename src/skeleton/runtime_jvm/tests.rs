@@ -42,6 +42,9 @@ include!("expected.rs");
 #[path = "tests_collections.rs"]
 mod collections;
 
+#[path = "tests_files.rs"]
+mod files;
+
 #[path = "tests_io.rs"]
 mod io;
 

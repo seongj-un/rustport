@@ -79,6 +79,8 @@ public class JvmIo extends JvmCases {
             all.write(b);
         }
         @Override public void write(byte[] b, int off, int len) {
+            // As a FileOutputStream has it.
+            if (off < 0 || len < 0 || len > b.length - off) throw new IndexOutOfBoundsException();
             all.write(b, off, len);
         }
         /** As System.out is made. */
@@ -682,7 +684,7 @@ public class JvmIo extends JvmCases {
         String many = "line of input\n".repeat(1000);
         for (String[] c : new String[][] {{"halves", ""}, {"half", ""}, {"bytes", ""}, {"every way to write", ""}, {"a question", "Ann\n"}, {"encoding", "\uAC00\uB098\n\uD83D\uDE00\nb\u00FFd\n"},
             {"sum", "1 2\n3 x y"}, {"sum", ""}, {"two scanners", "one\ntwo\n"}, {"two scanners", many}, {"closed", "one\ntwo\n"}})
-            kase(c[0], () -> run(c[0], c[1]));
+            kase(c[0], () -> run("JvmIo$Program", c[0], c[1]));
     }
 
     /** The bytes the program reads: U+00FF stands for a byte that is not UTF-8. */
@@ -692,23 +694,26 @@ public class JvmIo extends JvmCases {
         return b;
     }
 
-    static String run(String name, String input) {
+    /** Runs a program with these variables, and gives what it writes and the files it leaves. */
+    static String run(String code, String name, String input, String... variables) {
         try {
-            Path folder = Files.createTempDirectory("jvm-io"), file = folder.resolve("input"), program = folder.resolve("JvmIo$Program.class");
-            try (InputStream code = JvmIo.class.getResourceAsStream("JvmIo$Program.class")) {
-                Files.write(program, code.readAllBytes());
+            Path folder = Files.createTempDirectory("jvm-io"), file = folder.resolve("input"), program = folder.resolve(code + ".class"), home = Files.createDirectory(folder.resolve("home"));
+            try (InputStream in = JvmIo.class.getResourceAsStream(code + ".class")) {
+                Files.write(program, in.readAllBytes());
             }
             Files.write(file, bytes(input));
-            ProcessBuilder b = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx256m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-UsePerfData", "-cp", folder.toString(), "JvmIo$Program", name);
+            ProcessBuilder b = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx256m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-UsePerfData", "-cp", folder.toString(), code, name);
             b.environment().clear();
             b.environment().put("LC_ALL", "C.UTF-8");
+            for (int i = 0; i < variables.length; i += 2) b.environment().put(variables[i], variables[i + 1]);
             File err = folder.resolve("err").toFile();
-            Process p = b.redirectInput(file.toFile()).redirectError(err).start();
+            Process p = b.directory(home.toFile()).redirectInput(file.toFile()).redirectError(err).start();
             String stdout = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             if (!p.waitFor(60, TimeUnit.SECONDS)) throw new AssertionError(name);
             String stderr = Files.readString(err.toPath()).replaceAll("\tat .*\n", "");
-            for (Path x : List.of(program, file, err.toPath(), folder)) Files.delete(x);
-            return stdout + "|" + stderr + "|" + p.exitValue();
+            String left = JvmFiles.tree(home);
+            JvmFiles.remove(folder);
+            return stdout + "|" + stderr + "|" + p.exitValue() + left;
         } catch (IOException | InterruptedException e) {
             throw new AssertionError(e);
         }

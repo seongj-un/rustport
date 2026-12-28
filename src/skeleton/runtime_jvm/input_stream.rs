@@ -1,4 +1,4 @@
-//! `java.io.InputStream`: `System.in`.
+//! `java.io.InputStream`: `System.in` and the files that are read.
 
 use std::cell::RefCell;
 use std::io::{ErrorKind, Read};
@@ -8,15 +8,18 @@ use super::exceptions::{io_error, stream_closed};
 use super::object::identity_object;
 use super::{Array, Throwable};
 
-/// A Java `InputStream`. Copies are the same one, and take turns.
+/// A Java `InputStream`: `System.in` or a `FileInputStream`. Copies are the
+/// same one, and take turns.
 ///
-/// It reads 8192 bytes ahead, as the JDK's `System.in` does, and gives those
-/// to whoever asks first: a second `Scanner` of `System.in` does not see
-/// what the first has read.
+/// `System.in` reads 8192 bytes ahead, as in the JDK, and gives those to
+/// whoever asks first: a second `Scanner` of it does not see what the first
+/// has read.
 #[derive(Clone)]
 pub struct InputStream(Rc<RefCell<State>>);
 
 struct State {
+    /// A `FileInputStream`, which does not read ahead.
+    file: bool,
     /// `None` once the stream is closed.
     from: Option<Box<dyn Read>>,
     /// What was read ahead, and how much of it is given already.
@@ -25,6 +28,8 @@ struct State {
     /// The last read gave less than it was asked for: a file is at its end,
     /// and a terminal has nothing more for now.
     short: bool,
+    /// All of it was asked for once.
+    all: bool,
 }
 
 const AHEAD: usize = 8192;
@@ -36,7 +41,11 @@ impl State {
 
     /// Reads into `to` what one call gives, 0 at the end.
     fn read(&mut self, to: &mut [u8]) -> Result<usize, Throwable> {
-        let from = self.from.as_mut().ok_or_else(stream_closed)?;
+        let closed = || match self.file {
+            true => Throwable::new("java.io.IOException", "Stream Closed"),
+            false => stream_closed(),
+        };
+        let from = self.from.as_mut().ok_or_else(closed)?;
         let n = loop {
             match from.read(to) {
                 Ok(n) => break n,
@@ -65,11 +74,21 @@ impl State {
 
 impl InputStream {
     pub(crate) fn over(from: impl Read + 'static) -> InputStream {
+        InputStream::made(from, false)
+    }
+
+    pub(super) fn of_file(file: std::fs::File) -> InputStream {
+        InputStream::made(file, true)
+    }
+
+    fn made(from: impl Read + 'static, file: bool) -> InputStream {
         InputStream(Rc::new(RefCell::new(State {
+            file,
             from: Some(Box::new(from)),
             ahead: Vec::new(),
             given: 0,
             short: false,
+            all: false,
         })))
     }
 
@@ -106,6 +125,14 @@ impl InputStream {
 
     /// `s.readAllBytes()`: the rest.
     pub fn read_all_bytes(&self) -> Result<Array<i8>, Throwable> {
+        {
+            let state = &mut *self.0.borrow_mut();
+            if state.file && state.from.is_none() && !state.all {
+                // The JDK first asks the system how long the file is.
+                return Err(Throwable::new("java.io.IOException", "Bad file descriptor"));
+            }
+            state.all = true;
+        }
         let (mut all, mut part) = (Vec::new(), vec![0; AHEAD]);
         loop {
             match self.fetch(&mut part)? {
@@ -128,6 +155,12 @@ impl InputStream {
     /// how many bytes it has, 0 at the end.
     pub(super) fn fetch(&self, to: &mut [u8]) -> Result<usize, Throwable> {
         let state = &mut *self.0.borrow_mut();
+        if state.file && state.is_empty() {
+            return match to.is_empty() {
+                true => Ok(0),
+                false => state.read(to),
+            };
+        }
         if state.from.is_none() {
             return Err(stream_closed());
         }
@@ -169,5 +202,7 @@ impl InputStream {
     }
 }
 
-// The class of `System.in`.
-identity_object!(InputStream, |_| "java.io.BufferedInputStream");
+identity_object!(InputStream, |s: &InputStream| match s.0.borrow().file {
+    true => "java.io.FileInputStream",
+    false => "java.io.BufferedInputStream",
+});

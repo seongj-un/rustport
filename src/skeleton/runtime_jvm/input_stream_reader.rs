@@ -15,8 +15,16 @@ impl InputStreamReader {
     /// `new InputStreamReader(from)`, also with the charset UTF-8.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(from: InputStream) -> Reader {
+        InputStreamReader::made(from, "java.io.InputStreamReader", false)
+    }
+
+    /// One with this name of its class. A `strict` one has a
+    /// `MalformedInputException` for what is not UTF-8.
+    pub(crate) fn made(from: InputStream, class: &'static str, strict: bool) -> Reader {
         Reader(Rc::new(Decoder {
             from,
+            class,
+            strict,
             state: RefCell::default(),
         }))
     }
@@ -24,6 +32,8 @@ impl InputStreamReader {
 
 struct Decoder {
     from: InputStream,
+    class: &'static str,
+    strict: bool,
     state: RefCell<State>,
 }
 
@@ -34,6 +44,8 @@ struct State {
     at: usize,
     /// One `char` is read as two, for a pair: this is the second.
     second: Option<u16>,
+    /// The end was in the middle of a character, and that was an exception.
+    broken: bool,
     closed: bool,
 }
 
@@ -46,8 +58,17 @@ impl Decoder {
     fn decode(&self, state: &mut State, to: &mut Vec<u16>, most: usize) -> Result<(), Throwable> {
         let had = to.len();
         let mut last = false;
+        if state.broken {
+            let message = "Current state = CODING_END, new state = CODING";
+            return Err(Throwable::new("java.lang.IllegalStateException", message));
+        }
         loop {
-            state.at += utf8::decode(&state.bytes[state.at..], last, to, most);
+            let got = utf8::decode(&state.bytes[state.at..], last, self.strict, to, most);
+            state.at += got.bytes;
+            if let Some(length) = got.bad {
+                state.broken = last;
+                return Err(utf8::malformed(length));
+            }
             let left = state.bytes.len() - state.at;
             // A character that does not fit any more is whole.
             let full = to.len() == most || left >= 4;
@@ -71,7 +92,7 @@ impl Decoder {
 
 impl Source for Decoder {
     fn class_name(&self) -> &'static str {
-        "java.io.InputStreamReader"
+        self.class
     }
 
     fn fetch(&self, to: &mut Vec<u16>, most: usize) -> Result<(), Throwable> {

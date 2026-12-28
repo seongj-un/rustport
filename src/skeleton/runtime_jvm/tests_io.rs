@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
+use std::path::Path;
 use std::rc::Rc;
 
 use super::{Cases, Digest, Fails, Rng, js, jvm, ok, res, rs};
@@ -53,7 +54,7 @@ fn input(all: &str) -> InputStream {
 
 /// What is out.
 #[derive(Clone, Default)]
-struct Sink(Rc<RefCell<Vec<u8>>>);
+pub(super) struct Sink(Rc<RefCell<Vec<u8>>>);
 
 impl Write for Sink {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -67,22 +68,22 @@ impl Write for Sink {
 }
 
 impl Sink {
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.0.borrow().len()
     }
 
     /// The bytes from `from` on, each a char.
-    fn from(&self, from: usize) -> String {
+    pub fn from(&self, from: usize) -> String {
         latin(&self.0.borrow()[from..])
     }
 }
 
-fn latin(bytes: &[u8]) -> String {
+pub(super) fn latin(bytes: &[u8]) -> String {
     bytes.iter().copied().map(char::from).collect()
 }
 
 /// A long text by its ends.
-fn brief(s: &JString) -> String {
+pub(super) fn brief(s: &JString) -> String {
     let n = s.length();
     if n <= 50 {
         return rs(s);
@@ -91,19 +92,19 @@ fn brief(s: &JString) -> String {
     format!("{}..{}{n}", part(0, 20), part(n - 20, n))
 }
 
-fn brief_bytes(bytes: &[u8]) -> String {
+pub(super) fn brief_bytes(bytes: &[u8]) -> String {
     brief(&latin(bytes).as_str().into())
 }
 
-fn pick<T: Copy>(r: &mut Rng, xs: &[T]) -> T {
+pub(super) fn pick<T: Copy>(r: &mut Rng, xs: &[T]) -> T {
     xs[r.below(xs.len() as u64) as usize]
 }
 
-fn below(r: &mut Rng, n: u64) -> usize {
+pub(super) fn below(r: &mut Rng, n: u64) -> usize {
     r.below(n) as usize
 }
 
-fn runs((start, runs, want): (u64, u32, u64), run: fn(&mut Rng, &mut Digest)) {
+pub(super) fn runs((start, runs, want): (u64, u32, u64), run: fn(&mut Rng, &mut Digest)) {
     let (mut r, mut d) = (Rng(start), Digest::new());
     for _ in 0..runs {
         run(&mut r, &mut d);
@@ -113,7 +114,7 @@ fn runs((start, runs, want): (u64, u32, u64), run: fn(&mut Rng, &mut Digest)) {
 
 // ------------------------------------------------------------- printing
 
-fn units(r: &mut Rng) -> JString {
+pub(super) fn units(r: &mut Rng) -> JString {
     let mut b = Vec::new();
     for _ in 0..r.below(5) {
         b.push(pick(
@@ -171,11 +172,11 @@ fn printed(body: impl FnOnce(&PrintStream)) -> String {
     sink.from(0)
 }
 
-const HIGH: u16 = 0xD83D;
-const LOW: u16 = 0xDE00;
+pub(super) const HIGH: u16 = 0xD83D;
+pub(super) const LOW: u16 = 0xDE00;
 
 /// `half("a")` is `"a\uD83D"`.
-fn half(before: &str) -> JString {
+pub(super) fn half(before: &str) -> JString {
     JString::from(before).concat(JString::from_units(&[HIGH]))
 }
 
@@ -322,7 +323,7 @@ fn printed_text_is_out_as_in_the_jdk() {
 }
 
 /// The exception that is thrown, or nothing.
-fn caught(body: impl FnOnce()) -> Result<&'static str, Throwable> {
+pub(super) fn caught(body: impl FnOnce()) -> Result<&'static str, Throwable> {
     jvm::attempt(|| {
         body();
         Ok("")
@@ -1111,7 +1112,7 @@ fn programs_of_their_own_match_the_jdk() {
     ];
     assert_eq!(inputs.len(), REAL_CASES.len());
     let mut fails = Fails::default();
-    for (i, ((name, want), input)) in REAL_CASES.iter().zip(inputs).enumerate() {
+    for ((name, want), input) in REAL_CASES.iter().zip(inputs) {
         // U+00FF stands for a byte that is not UTF-8.
         let mut parts = input.split('\u{FF}').map(str::as_bytes);
         let mut bytes = parts.next().unwrap_or_default().to_vec();
@@ -1119,33 +1120,46 @@ fn programs_of_their_own_match_the_jdk() {
             bytes.push(0xFF);
             bytes.extend_from_slice(part);
         }
-        let file = format!("rustport-jvm-io-{}-{i}", std::process::id());
-        let file = std::env::temp_dir().join(file);
-        std::fs::write(&file, bytes).unwrap();
-        let run = crate::exec::run(&crate::exec::Spec {
-            argv: vec![
-                std::env::current_exe().unwrap().into(),
-                "--exact".into(),
-                "--nocapture".into(),
-                std::thread::current().name().unwrap().into(),
-            ],
-            cwd: std::env::temp_dir(),
-            env: crate::exec::Env::Clean(vec![(variable.into(), name.into())]),
-            stdin: crate::exec::Stdin::File(file.clone()),
-            timeout: std::time::Duration::from_secs(60),
-            output_cap: 64 * 1024,
-            limits: None,
-            confine: None,
-        });
-        std::fs::remove_file(&file).unwrap();
-        let run = run.unwrap();
-        // The test harness writes around it.
-        let out = String::from_utf8(run.stdout).unwrap();
-        let (_, out) = out.split_once("<<<").unwrap();
-        let out = out.split_once(">>>").map_or(out, |(out, _)| out);
-        let err = String::from_utf8(run.stderr).unwrap();
-        let got = format!("{out}|{err}|{}", run.status.code().unwrap());
+        let got = run_again(&[(variable, name)], &bytes, &std::env::temp_dir());
         fails.check(name, &got, want);
     }
     fails.report();
+}
+
+/// Runs this test again with these variables in this folder: what it writes
+/// between the marks, and how it ends.
+pub(super) fn run_again(variables: &[(&str, &str)], input: &[u8], folder: &Path) -> String {
+    let test = std::thread::current();
+    let test = test.name().unwrap();
+    let file = format!(
+        "rustport-{}-{}",
+        std::process::id(),
+        test.replace("::", "-")
+    );
+    let file = std::env::temp_dir().join(file);
+    std::fs::write(&file, input).unwrap();
+    let variable = |(name, value): &(&str, &str)| (name.into(), value.into());
+    let run = crate::exec::run(&crate::exec::Spec {
+        argv: vec![
+            std::env::current_exe().unwrap().into(),
+            "--exact".into(),
+            "--nocapture".into(),
+            test.into(),
+        ],
+        cwd: folder.into(),
+        env: crate::exec::Env::Clean(variables.iter().map(variable).collect()),
+        stdin: crate::exec::Stdin::File(file.clone()),
+        timeout: std::time::Duration::from_secs(60),
+        output_cap: 64 * 1024,
+        limits: None,
+        confine: None,
+    });
+    std::fs::remove_file(&file).unwrap();
+    let run = run.unwrap();
+    // The test harness writes around it.
+    let out = String::from_utf8(run.stdout).unwrap();
+    let (_, out) = out.split_once("<<<").unwrap();
+    let out = out.split_once(">>>").map_or(out, |(out, _)| out);
+    let err = String::from_utf8(run.stderr).unwrap();
+    format!("{out}|{err}|{}", run.status.code().unwrap())
 }
