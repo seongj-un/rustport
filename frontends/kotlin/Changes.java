@@ -37,6 +37,12 @@ final class Changes extends Walk {
     private final Construction construction;
     /** Static fields that code can read before they are set: it sees them change. */
     private final Set<Project.FieldInfo> readEarly;
+    /** Sets and maps of one: the JVM compares nothing to make them, and what they hold is in a set as in any other. */
+    private static final Set<String> SINGLE = Set.of("kotlin.collections.setOf(Object)", "kotlin.collections.setOfNotNull(Object)",
+            "kotlin.collections.mapOf(Pair)");
+    /** What the functions of Kotlin's library go over. */
+    private static final Set<String> GONE_OVER = Set.of("java.lang.Iterable", "kotlin.sequences.Sequence");
+
     private final Map<Project.TypeInfo, Set<String>> changed = new LinkedHashMap<>();
     private final Map<Project.TypeInfo, List<Setting>> made = new LinkedHashMap<>();
     private final Set<Project.FieldInfo> mutated = new HashSet<>();
@@ -349,7 +355,7 @@ final class Changes extends Walk {
             return;
         }
         Library.Member member = project.library.member(tree);
-        if (member != null && (member.is("equals") || member.is("hash"))) {
+        if (member != null && (member.is("equals") || member.is("hash") || SINGLE.contains(member.path()))) {
             comparedBy(tree).forEach(t -> equalled(t, 0));
         }
     }
@@ -384,11 +390,19 @@ final class Changes extends Walk {
             List<IrType> held = Types.arguments(each);
             if (Types.isFunction(each) && !held.isEmpty()) {
                 all.add(held.get(held.size() - 1));
+            } else if ((each == given.get(0) || each == tree.getType()) && isOver(member, each) && !held.isEmpty()) {
+                // What comes out of it is compared, not itself: it can be of a class of the program.
+                all.addAll(held);
             } else {
                 all.add(each);
             }
         }
         return all;
+    }
+
+    private boolean isOver(Library.Member member, IrType type) {
+        String name = project.types.name(type);
+        return name != null && GONE_OVER.contains(name) && member.path().startsWith("kotlin.");
     }
 
     private boolean isKeyed(IrType type) {

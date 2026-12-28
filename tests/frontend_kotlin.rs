@@ -1618,3 +1618,82 @@ fn what_is_shown_is_found_through_a_property_and_a_class_above() {
     }
     assert!(jvm(&program, "Low").changed);
 }
+
+/// A class without an `equals` is told apart by the object wherever two of
+/// them are compared or one is in a set or a key of a map, and nowhere else.
+/// Each line of `compared.txt` has a class of its own.
+#[test]
+fn every_comparison_of_a_class_without_equals_is_one_of_its_objects() {
+    let mut files = Vec::new();
+    let mut main = String::from("fun main() {\n");
+    let mut ways = Vec::new();
+    for line in include_str!("fixtures/kotlin/compared.txt").lines() {
+        let (kind, rest) = line.split_once(' ').unwrap();
+        let (name, body) = rest.split_once(": ").unwrap();
+        files.push((
+            format!("{kind}/{name}.kt"),
+            format!("package {kind}.i_{name}\n\nclass P(val n: Int)\n\ndata class W(val p: P)\n\nfun go() {{ {body} }}\n"),
+        ));
+        let package = if kind == "not" { "`not`" } else { kind };
+        main.push_str(&format!("    {package}.i_{name}.go()\n"));
+        ways.push((format!("{kind}/{name}.kt"), kind == "compared", body));
+    }
+    files.push(("Main.kt".to_string(), main + "}\n"));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let program = read_files(&files);
+    assert_eq!(unsupported(&program), []);
+    for (file, expected, body) in ways {
+        let module = program.modules.iter().find(|m| m.file == file).unwrap();
+        let class = module.items.iter().find(|i| i.name() == "P").unwrap();
+        assert_eq!(class.jvm().unwrap().identity, expected, "{file}: {body}");
+    }
+}
+
+/// An object is changed after it was made in every way that code outside of
+/// its class can set a property of it, and not by a change of what it holds
+/// or by its own `init`. Each line of `changed.txt` has a class of its own,
+/// and some a function before ` -- `.
+#[test]
+fn every_way_to_set_a_property_from_outside_is_a_change() {
+    let class = r#"open class P(var n: Int = 0) {
+    var held: String? = "a"
+    val all = ArrayList<String>()
+    override fun toString() = "P$n"
+}
+
+class Made(start: Int) { var n = 0; init { n = start; for (i in 0..2) n += i } }
+"#;
+    let mut files = Vec::new();
+    let mut main = String::from("fun main() {\n");
+    let mut ways = Vec::new();
+    for line in include_str!("fixtures/kotlin/changed.txt").lines() {
+        let (kind, rest) = line.split_once(' ').unwrap();
+        let (name, code) = rest.split_once(": ").unwrap();
+        let (declared, body) = code.split_once(" -- ").unwrap_or(("", code));
+        files.push((
+            format!("{name}.kt"),
+            format!("package i_{name}\n\n{class}\n{declared}\n\nfun go() {{ {body} }}\n"),
+        ));
+        main.push_str(&format!("    i_{name}.go()\n"));
+        ways.push((format!("{name}.kt"), kind == "changed", code));
+    }
+    files.push(("Main.kt".to_string(), main + "}\n"));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let program = read_files(&files);
+    assert_eq!(unsupported(&program), []);
+    for (file, expected, code) in ways {
+        let module = program.modules.iter().find(|m| m.file == file).unwrap();
+        let is_changed = |name: &str| {
+            let class = module.items.iter().find(|i| i.name() == name).unwrap();
+            class.jvm().unwrap().changed
+        };
+        assert_eq!(is_changed("P"), expected, "{file}: {code}");
+        assert!(!is_changed("Made"), "{file}");
+    }
+}
