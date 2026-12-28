@@ -118,7 +118,9 @@ plain_object! {
 }
 
 /// `None` is `null`: it equals only itself, its hash code is 0, and its text
-/// is `null`. Natural order has no place for it.
+/// is `null`. Natural order has no place for it. Where `T` can be `null` too
+/// (the `T?` of a generic class used with `String?`), `Some(None)` is the
+/// same `null`.
 impl<T: Object> Object for Option<T> {
     const PLAIN: bool = T::PLAIN;
 
@@ -129,8 +131,7 @@ impl<T: Object> Object for Option<T> {
     fn equals(&self, other: &Self) -> bool {
         match (self, other) {
             (Some(a), Some(b)) => a.equals(b),
-            (None, None) => true,
-            _ => false,
+            _ => self.is_null() && other.is_null(),
         }
     }
 
@@ -150,12 +151,12 @@ impl<T: Object> Object for Option<T> {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Some(a), Some(b)) => a.same(b),
-            _ => self.is_none() && other.is_none(),
+            _ => self.is_null() && other.is_null(),
         }
     }
 
     fn is_null(&self) -> bool {
-        self.is_none()
+        self.as_ref().is_none_or(Object::is_null)
     }
 
     fn to_v(&self) -> V {

@@ -24,6 +24,21 @@ fn every_handle_sees_a_field_change() {
     assert_eq!(made.get(), 5);
 }
 
+/// `T?` of a generic class whose `T` is a `String?`.
+#[test]
+fn null_is_one_value_however_deep_it_is() {
+    use jvm::Object;
+    let (outer, inner): (Option<Option<i32>>, Option<Option<i32>>) = (None, Some(None));
+    let one = Some(Some(1));
+    assert_eq!(
+        [&outer, &inner, &one].map(|x| (x.is_null(), x.hash_code())),
+        [(true, 0), (true, 0), (false, 1)]
+    );
+    assert!(outer.equals(&inner) && inner.equals(&outer) && outer.same(&inner));
+    assert!(!one.equals(&inner) && !inner.equals(&one) && !one.same(&outer));
+    assert_eq!(inner.to_jstring().to_string(), "null");
+}
+
 #[test]
 fn a_static_field_without_a_value_stops_the_program() {
     let field: Static<i32> = Static::unset();
