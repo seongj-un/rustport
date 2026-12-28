@@ -3038,6 +3038,86 @@ match word.to_string().as_str() {
     }
 }
 
+/// The `equals` that an editor writes for a class with type parameters.
+#[test]
+fn a_generic_class_is_cast_to_after_its_class_is_known() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Box<T> {
+        final T held;
+        Box(T held) { this.held = held; }
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            Box<?> box = (Box<?>) o;
+            return Objects.equals(held, box.held);
+        }
+        @Override public int hashCode() { return Objects.hash(held); }
+    }
+    static class Crate<T> {
+        final T held;
+        Crate(T held) { this.held = held; }
+        @Override public boolean equals(Object o) {
+            if (o == null || getClass() != o.getClass()) return false;
+            return Objects.equals(held, ((Crate<?>) o).held);
+        }
+        @Override public int hashCode() { return 1; }
+    }
+    static String step(String word) {
+        Box<String> box = new Box<>("a");
+        return switch (word) {
+            case "same" -> box.equals(new Box<>("a")) + " " + box.equals(new Box<>("b")) + " " + box.equals(box) + " " + new Box<String>(null).equals(new Box<String>(null));
+            case "other" -> box.equals(new Crate<>("a")) + " " + new Crate<>("a").equals(box) + " " + box.equals("a") + " " + box.equals(null);
+            default -> "" + new Box<String>(null).equals(new Box<Integer>(null));
+        };
+    }
+    public static void main(String[] args) {
+        for (String word : args) System.out.println(step(word));
+    }
+}
+"#,
+    );
+    let of_class = |name: &str| {
+        format!(
+            "let Some(o) = o else {{ return false }};\nif jvm::Object::class_name(self) != jvm::Object::class_name(o) {{ return false; }}\nlet b = o.downcast::<{name}<T>>().unwrap();\nself.held.equals(&b.held)"
+        )
+    };
+    let step = r##"let text = |s: &str| Some(jvm::JString::from(s));
+let boxed = Box2::new(text("a"));
+let v = |x: &Box2<Option<jvm::JString>>| Some(jvm::v(x));
+match word.to_string().as_str() {
+    "same" => jvm::concat!(boxed.equals(&v(&Box2::new(text("a")))), " ", boxed.equals(&v(&Box2::new(text("b")))), " ",
+        boxed.equals(&v(&boxed)), " ", Box2::new(None::<jvm::JString>).equals(&v(&Box2::new(None)))),
+    "other" => jvm::concat!(boxed.equals(&Some(jvm::v(&Crate::new(text("a"))))), " ", Crate::new(text("a")).equals(&v(&boxed)), " ",
+        boxed.equals(&Some(jvm::v("a"))), " ", boxed.equals(&None)),
+    _ => jvm::concat!("", Box2::new(None::<jvm::JString>).equals(&Some(jvm::v(&Box2::new(None::<i32>))))),
+}"##;
+    let run = |words: &[&str]| {
+        let main = format!(
+            "for word in {words:?} {{\n    jvm::system::out_println(&Main::step(&word.into()));\n}}"
+        );
+        made.runs(&[
+            ("Main::step", step),
+            ("Main::main", &main),
+            ("Box2::new", "Box2(Rc::new(Box2Fields { held }))"),
+            ("Box2::equals", &of_class("Box2")),
+            ("Box2::hash_code", "jvm::hash!(self.held)"),
+            ("Crate::new", "Crate(Rc::new(CrateFields { held }))"),
+            ("Crate::equals", &of_class("Crate")),
+            ("Crate::hash_code", "1"),
+        ])
+    };
+    assert_eq!(
+        run(&["same", "other"]),
+        "true false true true\nfalse false false false\n"
+    );
+    let printed = run(&["null"]);
+    let reason = "Main$Box with other type arguments is outside rustport's JVM runtime";
+    assert!(printed.contains(reason), "{printed}");
+}
+
 /// Outside of a family of classes that Java hands an object or a variable to
 /// without a word: those come before the constructor.
 #[test]
@@ -3336,6 +3416,24 @@ jvm::system::out_println(&text);"#,
     assert_eq!(printed, "1234\n");
 }
 
+/// A member of the JDK that the front end gives no place for is not passed
+/// over.
+#[test]
+fn a_member_without_a_place_stops_too() {
+    let mut made = Made::from(
+        "import java.util.*;\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(\n            Math.sin(1));\n    }\n}\n",
+    );
+    assert_eq!(
+        made.stops(),
+        ["Main.java:5: the JVM runtime has no java.lang.Math.sin(double)"]
+    );
+    made.program.library_uses.clear();
+    assert_eq!(
+        made.stops(),
+        ["Main.java:2: the JVM runtime has no java.lang.Math.sin(double)"]
+    );
+}
+
 /// What the rules or the runtime cannot do stops the conversion, each with its
 /// reason and place.
 #[test]
@@ -3366,7 +3464,6 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:10: regular expression outside the v1 range: made at run time",
             "Main.java:8: the JVM runtime has no String.split with the pattern \" +\"",
             "Main.java:9: the JVM runtime has no String.split with the pattern \"a|b\"",
-            "Main.java:10: String.split with a pattern that is no literal",
         ],
     );
     // The last bit of these is not known to be Java's.

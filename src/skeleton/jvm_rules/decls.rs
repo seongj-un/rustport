@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{self, Function, Item, JvmKind, JvmType, Program, Type};
 
-use super::source::{self, Kind, Token};
+use super::source::{self, Token};
 
 pub(super) type Id = usize;
 
@@ -612,7 +612,7 @@ impl<'p> Decls<'p> {
             };
             self.all[id].form = form;
         }
-        self.open(has_lambdas(program));
+        self.open();
         self.values();
         self.late();
     }
@@ -623,8 +623,7 @@ impl<'p> Decls<'p> {
     fn late(&mut self) {
         for id in self.ids() {
             let decl = &self.all[id];
-            let mut constructors = decl.jvm.constructors.iter();
-            if decl.form != Form::Closed || !constructors.any(|f| self.leaks_this(id, f)) {
+            if decl.form != Form::Closed || !decl.jvm.constructors.iter().any(leaks_this) {
                 continue;
             }
             let mut family = vec![id];
@@ -642,69 +641,6 @@ impl<'p> Decls<'p> {
                 family.into_iter().for_each(|id| self.all[id].late = true);
             }
         }
-    }
-
-    /// Whether the constructor, or the initialisers with it, use `this` as
-    /// a whole: hand it on or call a method of it. A word that could mean
-    /// one counts.
-    pub fn leaks_this(&self, id: Id, f: &Function) -> bool {
-        const OF_OBJECT: &[&str] = &["equals", "getClass", "hashCode", "toString"];
-        const OF_ENUM: &[&str] = &[
-            "compareTo",
-            "describeConstable",
-            "getDeclaringClass",
-            "name",
-            "ordinal",
-        ];
-        let decl = &self.all[id];
-        let methods: Vec<&str> = std::iter::once(id)
-            .chain(self.above(id))
-            .flat_map(|d| self.all[d].methods.iter())
-            .filter(|m| !m.is_static)
-            .map(|m| m.java)
-            .collect();
-        // The classes whose objects have this one around them.
-        let ids = [vec![id], self.above(id)].concat();
-        let around = |d: &&Decl| {
-            let outer = d.jvm.outer.as_ref();
-            let outer = outer.and_then(|o| self.find(&o.file, &o.name));
-            d.jvm.holds_outer && outer.is_some_and(|o| ids.contains(&o))
-        };
-        let inner: Vec<&Decl> = self.all.iter().filter(around).collect();
-        let steps = decl.jvm.instance_init.iter().map(|s| &s.snippet);
-        steps.chain([&f.snippet]).any(|snippet| {
-            let lines = snippet.span.line..=snippet.span.end_line;
-            let anonymous = |d: &&Decl| d.simple().is_none() && lines.contains(&d.line());
-            if inner.iter().any(anonymous) {
-                return true;
-            }
-            let tokens = source::tokens(&snippet.source, 1);
-            tokens.iter().enumerate().any(|(i, t)| {
-                let next = |n: usize| tokens.get(i + n);
-                // A lambda reaches the fields by their names alone.
-                if t.is("->") && decl.form != Form::Enum {
-                    return true;
-                }
-                if t.is("new")
-                    && next(1).is_some_and(|n| inner.iter().any(|d| d.simple() == Some(n.text)))
-                {
-                    return true;
-                }
-                if t.is("this") {
-                    let call = next(3).is_some_and(|n| n.is("("));
-                    return match next(1) {
-                        Some(n) if n.is(".") => call,
-                        Some(n) if n.is("(") => false,
-                        _ => true,
-                    };
-                }
-                let call = t.kind == Kind::Word && next(1).is_some_and(|n| n.is("("));
-                let of_other = i > 0 && (tokens[i - 1].is(".") || tokens[i - 1].is("new"));
-                let of_java = OF_OBJECT.contains(&t.text)
-                    || decl.form == Form::Enum && OF_ENUM.contains(&t.text);
-                call && !of_other && (of_java || methods.contains(&t.text))
-            })
-        })
     }
 
     /// Every name after `new` and before `::new`.
@@ -740,7 +676,7 @@ impl<'p> Decls<'p> {
 
     /// Finds the interfaces whose objects are not all known, or not of one
     /// type here.
-    fn open(&mut self, lambdas: bool) {
+    fn open(&mut self) {
         let mut open = BTreeSet::new();
         for id in self.ids() {
             let decl = &self.all[id];
@@ -761,7 +697,7 @@ impl<'p> Decls<'p> {
                 }
                 continue;
             }
-            if fixed.is_some() || lambdas && self.functional(id).is_some() {
+            if fixed.is_some() || decl.jvm.lambda {
                 open.insert(id);
                 open.extend(self.above(id));
             }
@@ -864,33 +800,9 @@ fn used_types(program: &Program) -> BTreeSet<(String, String)> {
 
 /// Whether the program has a lambda or a method reference anywhere. The `->`
 /// of a `case` is none.
-fn has_lambdas(program: &Program) -> bool {
-    let snippets = program.modules.iter().flat_map(|m| &m.items);
-    snippets
-        .filter_map(|item| match item {
-            Item::Class(c) => Some(&c.snippet),
-            Item::Interface(i) => Some(&i.snippet),
-            _ => None,
-        })
-        .any(|s| {
-            let tokens = source::tokens(&s.source, 1);
-            tokens
-                .iter()
-                .enumerate()
-                .any(|(at, t)| t.is("::") || t.is("->") && !is_of_a_case(&tokens[..at]))
-        })
-}
-
-/// Whether the `->` after `before` ends a `case ..` or a `default`.
-fn is_of_a_case(before: &[Token]) -> bool {
-    for t in before.iter().rev() {
-        match t.text {
-            "case" | "default" if t.kind == Kind::Word => return true,
-            ";" | "{" | "}" | "->" => return false,
-            _ => {}
-        }
-    }
-    false
+/// Whether other code can have the object before its constructor is done.
+pub(super) fn leaks_this(f: &Function) -> bool {
+    f.jvm.as_ref().is_some_and(|jvm| jvm.leaks_this)
 }
 
 /// `ty` with `args` for the type parameters `params`; a raw type's are any

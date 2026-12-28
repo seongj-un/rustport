@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use crate::ir::{self, ClassField, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
-use super::decls::{Decl, Form, Id};
+use super::decls::{Decl, Form, Id, leaks_this};
 use super::source;
 use super::types::{Sig, angle, default_value, literal};
 use super::{Gen, Put, naming};
@@ -619,7 +619,7 @@ impl<'p> Gen<'p> {
             return self.late_constructor(id, at, f);
         }
         let parts = matches!(decl.form, Form::Closed | Form::Enum);
-        if parts && self.decls.leaks_this(id, f) {
+        if parts && leaks_this(f) {
             let why = if decl.form == Form::Enum {
                 "an enum"
             } else {
