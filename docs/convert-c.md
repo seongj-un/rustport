@@ -155,6 +155,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **이름**: 모든 모듈이 `crate::c::Arg`를 가져오므로, C 타입 `arg`는 `Arg2`처럼 다른 이름이 됩니다. Rust가 기본으로 가져오는 이름(`Option`, `Vec`, `String`, `Result`, `Box` 등, TypeScript와 같은 목록)도 가리지 않게 `option`은 `Option2`, `vec`은 `Vec2`가 됩니다. 한 모듈이 선언하거나 가져오는 두 타입의 Rust 이름이 같아질 때도(헤더의 `typedef struct point Point;`와 다른 파일의 `struct point`) 하나에 번호를 붙입니다(`Point2`, issue #316).
   - 필드, 매개변수, 함수, 상수의 이름도 같습니다(issue #242). C는 `n`과 `N`, `isEmpty`와 `is_empty`를 구별하지만 Rust에서는 한 이름이 되기 때문입니다. 필드는 한 구조체 안에서, 매개변수는 한 함수 안에서, 함수와 상수는 한 모듈이 선언하거나 헤더를 따라 가져오는 것끼리 겹치지 않게 합니다.
   - C에 적힌 이름이 이미 Rust 이름과 같은 쪽이 그 이름을 갖고, 다른 쪽에 번호가 붙습니다. `int W, int w`는 `w2`, `w`입니다. C 코드의 `is_empty(x)`를 모델이 그대로 옮겨도 다른 함수를 부르지 않게 하려는 것입니다.
+  - 바뀌는 전역 변수는 thread-local의 이름에도 같은 번호가 붙습니다(`count`는 `COUNT_STATE`, `Count`는 `COUNT2_STATE`). 전에는 둘이 한 이름이라, 헤더의 `count`와 파일의 `static int Count`를 한 변수로 읽고 썼습니다.
   - 번호가 붙은 필드에는 C 이름을 주석으로 적고(``/// C `N`.``), 번호가 붙은 함수는 프롬프트의 크레이트 개요에 C 이름을 함께 적습니다. 겹치는 이름이 없는 프로그램의 뼈대와 프롬프트는 그대로입니다.
   - 파일의 `static` 함수와 다른 파일의 함수가 C 이름까지 같으면(`twice`와 `twice`) 번호를 붙이지 않습니다. C처럼 자기 파일의 함수가 우선이고, 다른 파일의 것은 가져오지 않습니다.
 - **`main`**: `int main(int argc, char **argv)`는 `pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32`가 됩니다. `src/main.rs`가 `c::args()`(프로그램 이름부터, 인자는 바이트)로 부르고, 돌려받은 값으로 `c::exit`합니다. `main(void)`는 `pub fn main() -> i32`입니다.
