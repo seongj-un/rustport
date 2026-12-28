@@ -1130,6 +1130,45 @@ func main() {{
     );
 }
 
+/// Go reads into a type over a float with any verb and refuses one that is
+/// no float's for `float64` itself; the runtime knows both as an `f64` and
+/// refuses it (issue #326). The verb is the one of that target.
+#[test]
+fn a_verb_that_go_reads_a_defined_float_with_stops() {
+    let stops = |call: &str| {
+        scan_stops(&program_of(&format!(
+            "import \"fmt\"\n\ntype temp float64\n\ntype level int\n\ntype alias = float64\n\nfunc three() (string, string, *temp) {{ return \"1\", \"%d\", new(temp) }}\n\nfunc main() {{\n\tvar t, u temp\n\tvar l level\n\tvar a alias\n\tvar f float64\n\tvar n int\n\tform := \"%d\"\n\t{call}\n\tfmt.Println(t, u, l, a, f, n, form)\n}}\n"
+        )))
+    };
+    for (call, want) in [
+        (
+            "fmt.Scanf(\"%d\", &t)",
+            r#"20:18 fmt.Scanf "%d" into *main.temp"#,
+        ),
+        (
+            "fmt.Sscanf(\"1 2 3\", \"%d %%d %5g %3s\", &n, &t, &u)",
+            r#"20:48 fmt.Sscanf "%s" into *main.temp"#,
+        ),
+    ] {
+        assert_eq!(stops(call), [want], "{call}");
+    }
+    for call in [
+        "fmt.Scanf(\"%f %5g\", &t, &u)",
+        "fmt.Scanf(\"%v\", &t)",
+        "fmt.Scanf(\"%d %d\", &l, &n)",
+        // The same error as Go's.
+        "fmt.Scanf(\"%d %d\", &a, &f)",
+        "fmt.Scanf(\"%5%%v\", &t)",
+        "fmt.Scanf(\"%v\", &t, &u)",
+        "fmt.Scan(&t)",
+        // Not known: a limit the documentation names.
+        "fmt.Scanf(form, &t)",
+        "fmt.Sscanf(three())",
+    ] {
+        assert!(stops(call).is_empty(), "{call}: {:?}", stops(call));
+    }
+}
+
 /// `%x` and `%q` can make a string that is not UTF-8, which the runtime's
 /// cannot hold; the other verbs read characters, U+FFFD for a bad byte, as
 /// in Go. A format that is not known counts as one that may.
@@ -1152,6 +1191,7 @@ fn scanning_text_from_hex_or_quotes_is_noted() {
     for call in [
         "fmt.Sscanf(\"4a\", \"%x\", &n)",
         "fmt.Sscanf(\"4a\", \"%5s%%x\", &s)",
+        "fmt.Sscanf(\"4a\", \"%5s%3%x\", &s)",
         "fmt.Sscanf(\"4a\", f, &n)",
         "fmt.Sscan(\"4a\", &s, &b)",
     ] {
