@@ -570,8 +570,9 @@ func (s *scan) store(place ast.Expr, as shape, pos token.Pos) {
 }
 
 // put notes that some of it is in a part of what v has, nil for a place
-// that is not known. In the value itself or in what already has some of it
-// an address is no news, for that is followed.
+// that is not known. An address in the value itself is no news, for that is
+// followed. What else v has by now does not matter: what is found must not
+// depend on the order it is found in.
 func (s *scan) put(v *types.Var, as shape, pos token.Pos) {
 	s.out.held = s.out.held || as.shared()
 	switch {
@@ -579,8 +580,8 @@ func (s *scan) put(v *types.Var, as shape, pos token.Pos) {
 		s.outside(as, pos)
 	case s.params[v] || !s.inside(v):
 		earliest(s.out.puts, put{v, as}, pos)
-	case s.has[v] != nil:
-		if as == copied && s.has[v][whole] {
+	case s.has[v][whole] || s.has[v][part]:
+		if as == copied {
 			s.outside(as, pos)
 		}
 	case !s.placed[put{v, as}]:

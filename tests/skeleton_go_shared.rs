@@ -1262,6 +1262,10 @@ fn types_with_hundreds_of_interfaces_stop_in_seconds() {
     assert!(took.as_secs() < 60, "{took:?}");
 }
 
+const KEPT_OUTSIDE: &str =
+    "pointer that a function returns after giving it to an error or a standard library value";
+const KEPT_PART: &str = "address of a field or an element kept elsewhere by a function that returns a pointer to the whole value";
+
 /// Issue #245: a function that gives back a new value after it put the
 /// pointer somewhere else gives that pointer, not a copy. What only the
 /// function's own variables hold is gone after the call. An error or a
@@ -1269,9 +1273,6 @@ fn types_with_hundreds_of_interfaces_stop_in_seconds() {
 /// part of it, or a flag that is parsed after the function returned.
 #[test]
 fn a_new_value_that_is_kept_elsewhere_is_given_back_as_a_pointer() {
-    const STOP: &str =
-        "pointer that a function returns after giving it to an error or a standard library value";
-    const PART: &str = "address of a field or an element kept elsewhere by a function that returns a pointer to the whole value";
     let text = r#"package PACKAGE
 
 import (
@@ -1714,8 +1715,8 @@ func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); f
             .map(|u| u.construct.as_str())
             .collect();
         let got = match (new_app.returns_kept, new_app.returns_fresh) {
-            (true, false) if stops == [STOP] => "stop",
-            (true, false) if stops == [PART] => "part",
+            (true, false) if stops == [KEPT_OUTSIDE] => "stop",
+            (true, false) if stops == [KEPT_PART] => "part",
             (true, false) if stops.is_empty() => "kept",
             (false, true) if stops.is_empty() => "fresh",
             (false, false) if stops.is_empty() => "neither",
@@ -1723,6 +1724,75 @@ func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); f
         };
         assert_eq!(got, *want, "{body}\n{stops:?}");
     }
+}
+
+/// A struct that has the pointer and then gets an address of a part of the
+/// value, or the pointer as an error, stops the conversion as one that gets
+/// them the other way round, also when a function or a method puts them
+/// there: whatever is found first.
+#[test]
+fn what_a_kept_struct_has_is_found_in_any_order() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type app struct{ n int }
+
+func (a *app) Error() string { return \"app\" }
+
+type holder struct {
+	app *app
+	num *int
+	err error
+}
+
+var kept []*holder
+
+func link(h *holder, a *app) { h.app = a; h.num = &a.n }
+
+func linkBack(h *holder, a *app) { h.num = &a.n; h.app = a }
+
+func (h *holder) link(a *app) { h.app = a; h.num = &a.n }
+
+func (h *holder) fail(a *app) { h.app = a; h.err = a }
+";
+    let cases = [
+        ("h.app = a; h.num = &a.n", true),
+        ("h.num = &a.n; h.app = a", true),
+        ("link(h, a)", true),
+        ("linkBack(h, a)", true),
+        ("h.link(a)", true),
+        ("h.app = a; h.err = a", false),
+        ("h.err = a; h.app = a", false),
+        ("h.fail(a)", false),
+    ];
+    let mut text = HEAD.to_string();
+    for (n, (body, _)) in cases.iter().enumerate() {
+        text += &format!(
+            "\nfunc new{n}() *app {{ a := &app{{}}; h := &holder{{}}; {body}; kept = append(kept, h); return a }}\n"
+        );
+    }
+    let calls: String = (0..cases.len()).map(|n| format!("new{n}(), ")).collect();
+    text += &format!("\nfunc main() {{ fmt.Println({calls}len(kept)) }}\n");
+    let program = extract(&[("main.go", &text)]);
+    for (n, (body, part)) in cases.iter().enumerate() {
+        let name = format!("new{n}");
+        let line = 1 + text[..text.find(&format!("func {name}(")).unwrap()]
+            .matches('\n')
+            .count() as u32;
+        let stops: Vec<&str> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.line == line)
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert_eq!(
+            stops,
+            [if *part { KEPT_PART } else { KEPT_OUTSIDE }],
+            "{body}"
+        );
+    }
+    assert_eq!(program.unsupported.len(), cases.len());
 }
 
 /// The signatures that go with it: the pointer itself, also next to an
