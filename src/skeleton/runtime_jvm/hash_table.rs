@@ -16,6 +16,7 @@ use std::rc::Rc;
 use super::entry::Pair;
 use super::exceptions::{concurrent_modification, illegal_state, no_such_element};
 use super::hash_trees::{LIST_MAX, Trees};
+use super::object::same_or_equal;
 use super::red_black::NONE;
 use super::{Iterate, JString, Object, Throwable, float, hash, unsupported};
 
@@ -234,7 +235,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
             return key.equals(&other);
         }
         let changes = self.changes();
-        let is = key.same(&other) || key.equals(&other);
+        let is = same_or_equal(key, &other);
         if self.changes() != changes {
             unsupported("a map that is changed while its keys are compared");
         }
