@@ -21,7 +21,8 @@ const EITHER = new Set([ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestio
  * one itself. `isHanded(call, fn)`: `call` gives an error to its argument
  * `fn` (`.catch(fn)`, `.then(.., fn)`, `.on("error", fn)`).
  * `isMessageFirst(e)`: `e` is `error.message || error`, which is the error
- * only where the message is empty. */
+ * only where the message is empty. `follow()`: finds the names an error is
+ * given to, and comes before all of these but `isHanded`. */
 export function errorValues({ checker, sources, inProgram, symbolOf }) {
   const isErrorType = (type) => {
     const stack = (type.flags & ts.TypeFlags.Object) !== 0 ? checker.getPropertyOfType(type, "stack") : undefined;
@@ -207,15 +208,17 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     }
     ts.forEachChild(node, collect);
   };
-  sources.forEach(collect);
-  held.delete(undefined);
-  for (let left = given, before = -1; left.length !== before;) {
-    before = left.length;
-    left = left.filter(({ to, value }) => {
-      if (!isError(value)) return true;
-      for (const decl of to()) if (decl !== undefined && inProgram(decl)) held.add(decl);
-      return false;
-    });
-  }
-  return { isError, isOneError, isHanded, isHeld, isMessageFirst };
+  const follow = () => {
+    sources.forEach(collect);
+    held.delete(undefined);
+    for (let left = given, before = -1; left.length !== before;) {
+      before = left.length;
+      left = left.filter(({ to, value }) => {
+        if (!isError(value)) return true;
+        for (const decl of to()) if (decl !== undefined && inProgram(decl)) held.add(decl);
+        return false;
+      });
+    }
+  };
+  return { follow, isError, isOneError, isHanded, isHeld, isMessageFirst };
 }

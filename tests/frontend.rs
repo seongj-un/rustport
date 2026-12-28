@@ -1305,6 +1305,43 @@ declare const title: string; declare const next: number;
 
 /// The notes on the order of keys: other rules note what these programs
 /// declare and never make.
+/// Issue #267: following the errors of a program asks the checker for the type
+/// of every call. Done before the modules are read, it made `"info"` first, and
+/// the fields of a mapped type follow the order in which the literals are made.
+/// A struct with these fields writes other JSON than the original.
+#[test]
+fn following_the_errors_keeps_the_order_of_mapped_fields() {
+    const HEAD: &str = r#"
+type Level = "warn" | "error" | "info";
+function worst(n: number) { return n > 1 ? "info" : "warn"; }
+"#;
+    const MADE: &str = "{ warn: 1, error: 2, info: 3 }";
+    let cases = [
+        ("alias", "type Totals = { [P in Level]: number };", ""),
+        ("optional", "type Totals = { [P in Level]?: number };", ""),
+        (
+            "caught",
+            "type Totals = { [P in Level]: number };",
+            "try { worst(3); } catch (e) { console.error(String(e)); }",
+        ),
+    ];
+    for (name, totals, more) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{HEAD}{totals}\nconst t: Totals = {MADE};\nconsole.log(worst(2), JSON.stringify(t));\n{more}\n"
+        );
+        fs::write(dir.path().join("main.ts"), text).unwrap();
+        let program = extract_ts(dir.path()).unwrap();
+        assert!(
+            program.unsupported.is_empty(),
+            "{name}: {:?}",
+            program.unsupported
+        );
+        let fields = fields_of(&program.modules[0], "Totals");
+        assert_eq!(fields, ["warn", "error", "info"], "{name}");
+    }
+}
+
 fn order_notes(program: &Program) -> impl Iterator<Item = &String> {
     (program.notes.iter()).filter(|n| n.contains("나오는 키 순서가 원본과"))
 }

@@ -4544,10 +4544,11 @@ function runs(node) {
 // What only Node can do stops the conversion where the program runs it,
 // like local time. Of a package the first use in each file is enough.
 const packagesNamed = new Set();
-for (const { node, name, isTest } of onlyInNode.uses) {
+const nodeUses = onlyInNode.findUses();
+for (const { node, name, isTest } of nodeUses.uses) {
   const file = relOf(node.getSourceFile());
   const isRun = !isTest && runs(node);
-  if (onlyInNode.packages.has(name)) {
+  if (nodeUses.packages.has(name)) {
     const use = `${file} ${name} ${isRun}`;
     if (packagesNamed.has(use)) continue;
     packagesNamed.add(use);
@@ -4555,7 +4556,7 @@ for (const { node, name, isTest } of onlyInNode.uses) {
   if (isRun) markUnsupported(node, `${NODE_OUTSIDE_V1} (${name})`);
   else notes.push(`${file}:${spanOf(node).line}: ${name}: Node에서만 되는 것(v1 범위 밖)이지만 ${isTest ? "시험 파일에만" : "진입점에서 닿지 않는 함수에만"} 있어 멈추지 않습니다`);
 }
-for (const node of onlyInNode.messages) {
+for (const node of nodeUses.messages) {
   notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: error.message || error: 메시지가 빈 오류면 원본은 오류 자체를 씁니다. 그것을 찍으면 스택까지 나오는데 스택은 옮길 수 없어서 그때는 출력이 다릅니다`);
 }
 for (const { node, answer } of onlyInNode.answers) {

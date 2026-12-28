@@ -193,7 +193,7 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     return !isOther(p.getSourceFile());
   };
 
-  const { isError, isOneError, isHanded, isHeld, isMessageFirst } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
+  const { follow, isError, isOneError, isHanded, isHeld, isMessageFirst } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
   /** The function of `console` that `e` is: `console.error`, a name set to
    * it, `console.error.bind(console)`. */
   const printOf = (e, names = 0) => {
@@ -327,13 +327,23 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     return node.getSourceFile() === startFile ? yes : undefined;
   };
 
-  const uses = [];
+  /** Whether `node` makes no value: a type. `extends Base` makes one. */
+  const isType = (node) => (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) || ts.isInterfaceDeclaration(node)
+    || ts.isTypeAliasDeclaration(node) || (ts.isHeritageClause(node) && node.token === ts.SyntaxKind.ImplementsKeyword);
   const answers = [];
+  const findAnswers = (node) => {
+    if (isType(node) || requiredBy(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+    const answer = startedDirectly(node);
+    if (answer !== undefined) answers.push({ node, answer });
+    else ts.forEachChild(node, findAnswers);
+  };
+  sources.forEach(findAnswers);
+
+  const answered = new Set(answers.map(({ node }) => node));
+  const uses = [];
   const messages = [];
   const visit = (node) => {
-    // Types make no value; `extends Base` does.
-    if ((ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)
-      || (ts.isHeritageClause(node) && node.token === ts.SyntaxKind.ImplementsKeyword) || requiredBy(node)) return;
+    if (isType(node) || requiredBy(node) || answered.has(node)) return;
     const isTest = !program.has(node.getSourceFile());
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       // `import "dotenv/config"`, `export { x } from "pkg"`: run by loading.
@@ -343,16 +353,20 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
       if (from !== undefined && isLoaded && isOutside(from)) uses.push({ node, name: from, isTest });
       return;
     }
-    const answer = startedDirectly(node);
-    if (answer !== undefined) {
-      answers.push({ node, answer });
-      return;
-    }
     const name = useAt(node);
     if (name !== undefined) uses.push({ node, name, isTest });
     if (isMessageFirst(node) && node.operatorToken.kind === ts.SyntaxKind.BarBarToken && isError(node.right)) messages.push(node);
     ts.forEachChild(node, visit);
   };
-  sources.forEach(visit);
-  return { uses, answers, packages, messages };
+  /** What only Node can do, and each `error.message || error`. Ask when the
+   * modules are read: the checker puts the members of a union in the order
+   * their types are made, and the fields of `{ [P in Level]: number }` follow
+   * it. Following the errors asks for the type of every call, so doing that
+   * first changed the keys of the JSON the program writes. */
+  const findUses = () => {
+    follow();
+    sources.forEach(visit);
+    return { uses, packages, messages };
+  };
+  return { answers, findUses };
 }
