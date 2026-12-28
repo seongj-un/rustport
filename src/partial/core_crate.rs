@@ -287,12 +287,14 @@ fn constants_read<'a>(
     read
 }
 
-/// [`prune`] for a Python core, with the constants of other modules that
-/// its code reads ([`constants_read`]): `from consts import RATES as R`
-/// beside a function that says `R`. [`prune`] alone leaves a module only
-/// for a function of `keep` or a record class, so `consts.py` went and
-/// its import with it: the model was shown `R.get(k, 0)` and nothing of
-/// `R`, and was not asked for it either (review of PR #179).
+/// [`prune`] for a Python or TypeScript core, with the constants of other
+/// modules that its code reads ([`constants_read`]): `from consts import
+/// RATES as R` beside a function that says `R`, `import { daysInYear }
+/// from "./consts.ts"` beside one that says `daysInYear`. [`prune`] alone
+/// leaves a module only for a function of `keep` or a record class, so
+/// `consts.py` went and its import with it: the model was shown `R.get(k,
+/// 0)` and nothing of `R`, and was not asked for it either (review of PR
+/// #179; a TypeScript core was cut that way until the review of PR #180).
 ///
 /// The module of such a constant stays as well, with its constants and
 /// types and none of its functions, so the constant is a value of the

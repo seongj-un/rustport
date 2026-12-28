@@ -2347,6 +2347,116 @@ Reply with";
     assert_eq!(again["llm"]["calls"], 2);
 }
 
+/// A recorded TypeScript sample `ages` under `dir`: `age` of `ages.ts`
+/// reads two constants of `consts.ts`, a number and a table under another
+/// name, and `holidayCount`, which no test here chooses, reads a third.
+/// `consts.ts` holds no function.
+fn ages_project(dir: &Path) -> PathBuf {
+    let project = dir.join("ages");
+    write(
+        &project.join("sample.toml"),
+        "name = \"ages\"\nlang = \"ts\"\ndescription = \"constants of another file\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"ages\"\n",
+    );
+    write(&project.join("cases/basic/case.toml"), "args = [\"400\"]\n");
+    write(
+        &project.join("src/package.json"),
+        "{\"type\": \"module\"}\n",
+    );
+    write(
+        &project.join("src/consts.ts"),
+        "export const daysInYear = 365.2425;\nexport const monthDays = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];\nexport const holidays = [1, 15, 100];\n",
+    );
+    write(
+        &project.join("src/ages.ts"),
+        "import { daysInYear, holidays, monthDays as md } from \"./consts.ts\";\n\nexport function age(days: number, months: number): number {\n  let rest = days;\n  for (let i = 0; i < months; i++) rest -= md[i];\n  return rest / daysInYear;\n}\n\nexport function holidayCount(): number {\n  return holidays.length;\n}\n",
+    );
+    write(
+        &project.join("src/main.ts"),
+        "import { age, holidayCount } from \"./ages.ts\";\n\nprocess.stdout.write(`${age(Number(process.argv[2]), 2)} ${holidayCount()}\\n`);\n",
+    );
+    let out = rustport().arg("record").arg(&project).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    project
+}
+
+/// Review of PR #180: a TypeScript function that reads a constant of
+/// another file (`import { daysInYear } from "./consts.ts"`) was asked for
+/// with the value nowhere in the request. `consts.ts` holds no function of
+/// the core, so it was cut with its import, as a Python core was before
+/// PR #179. The file now stays for its constants: the number is in the
+/// core's outline, the table is shown and asked for before the function
+/// that reads it, under the name the import gives it there, and a
+/// constant of that file that nothing of the core reads is not asked for.
+/// The skeleton of such a core builds with its bind crate.
+#[test]
+fn a_typescript_constant_of_another_file_is_shown_and_asked_for_before_its_reader() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = ages_project(dir.path());
+    // A script without an answer: the run stops at its first request.
+    let run = fill_of(
+        "ages.ts:age",
+        &project,
+        &dir.path().join("out"),
+        Vec::new(),
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(!run.accepted());
+    assert_eq!(run.requests.len(), 1);
+    let prompt = &run.requests[0].prompt;
+    for shown in [
+        // The number, which the rules write, and the import of its reader.
+        "pub const DAYS_IN_YEAR: f64 = 365.2425;",
+        "use crate::consts::{DAYS_IN_YEAR, month_days as md};",
+        // The table, which the model writes: its file is asked first.
+        "Write these functions of src/consts.rs, converted from `consts.ts`:",
+        "export const monthDays = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];",
+        "TypeScript `monthDays`",
+        "Not part of this conversion, because no function of the core reads them: `consts::holidays` (TypeScript `holidays`). Do not write them and do not use them.\n\n",
+    ] {
+        assert!(prompt.contains(shown), "{shown}:\n{prompt}");
+    }
+    for hidden in [
+        "export const holidays",
+        "function holidayCount",
+        "function age(",
+    ] {
+        assert!(!prompt.contains(hidden), "{hidden}:\n{prompt}");
+    }
+    let report = run.report();
+    assert_eq!(report["not_asked"], serde_json::json!(["consts::holidays"]));
+    assert_eq!(
+        report["missing"],
+        serde_json::json!(["consts::month_days", "ages::age"])
+    );
+
+    // The skeleton of that core passes `cargo check` with the bind crate.
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", "ages.ts:age", "--skeleton-only"])
+        .arg("--target-dir")
+        .arg(target())
+        .arg("--out")
+        .arg(dir.path().join("skeleton"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+}
+
 /// A TypeScript difference: a `distance` that is wrong compiles, the
 /// comparison finds the calls that differ, and the next request shows
 /// them with what the original returned and what the core returned. The

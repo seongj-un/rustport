@@ -117,6 +117,21 @@ pub fn bundle_of(
     Ok(seen.into_iter().collect())
 }
 
+/// The module state the functions of `bundle` read, as the facts name it
+/// (`reads_state`): each as the file that defines the name, and the name.
+/// [`core_crate::prune_with_constants`] follows the imports of the program
+/// and is told of the rest by this: an import inside a function.
+pub fn reads_of(bundle: &[String], facts: &[FunctionFacts]) -> BTreeSet<(String, String)> {
+    let by_id: BTreeMap<&str, &FunctionFacts> = facts.iter().map(|f| (f.id.as_str(), f)).collect();
+    bundle
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()))
+        .flat_map(|f| f.reads_state.iter())
+        .filter_map(|state| state.split_once(':'))
+        .map(|(file, name)| (file.to_string(), name.to_string()))
+        .collect()
+}
+
 /// `rustport convert --partial`: the skeleton core, the bind crate and
 /// the linked copy; then, unless `--skeleton-only`, the model writes the
 /// core's bodies (stage 5B, [`fill`]). Returns whether the result is
@@ -283,13 +298,7 @@ pub fn plan_for(
     // model is shown the constant and asked for it like one of the
     // function's own module. The facts name what a function reads by the
     // file that defines it, an import inside the function included.
-    let reads: BTreeSet<(String, String)> = bundle
-        .iter()
-        .filter_map(|id| by_id.get(id.as_str()))
-        .flat_map(|f| f.reads_state.iter())
-        .filter_map(|state| state.split_once(':'))
-        .map(|(file, name)| (file.to_string(), name.to_string()))
-        .collect();
+    let reads = reads_of(&bundle, &facts.functions);
     let pruned = core_crate::prune_with_constants(&input.program, &keep, &record_classes, &reads);
     let core = skeleton::generate_partial(&pruned, bind_py::CORE_LIB);
     let records = records::records(&facts, &core);

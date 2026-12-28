@@ -11,7 +11,7 @@ use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::lang::Lang;
 use crate::partial::bind_py::CORE_LIB;
-use crate::partial::convert::{bundle_of, prepare_out};
+use crate::partial::convert::{bundle_of, prepare_out, reads_of};
 use crate::partial::ts::bind;
 use crate::partial::ts::suggest::{analyze, boundaries, entry_file, read_ts};
 use crate::partial::ts::{self as tsp, TS_PLAN_SCHEMA_VERSION, TsBoundFn, TsParam, TsPlan};
@@ -50,8 +50,13 @@ pub fn plan_for(
         }
     }
     // No record classes: 5A-ts moves no class (interfaces and type aliases
-    // stay with their modules, as for Python).
-    let pruned = core_crate::prune(&input.program, &keep, &BTreeSet::new());
+    // stay with their modules, as for Python). A function reads constants
+    // of other files too (`import { daysInYear } from "./consts.ts"`): the
+    // module of each stays with its constants, as for Python, so the
+    // constant is in the core's outline, and one the rules could not write
+    // is asked for before the function that reads it (review of PR #180).
+    let reads = reads_of(&bundle, &facts.facts.functions);
+    let pruned = core_crate::prune_with_constants(&input.program, &keep, &BTreeSet::new(), &reads);
     let core = skeleton::generate_partial(&pruned, CORE_LIB);
     // The boundary read again on the core the bind crate calls: its
     // structs and signatures are the ones that will be built.
