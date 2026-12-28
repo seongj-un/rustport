@@ -33,11 +33,10 @@ These are the samples in this repository, with the number of cases where the Rus
 
 - **Whole program:** CI replays answers that Claude gave in December 2026 (`tests/replay/`). Nobody edited the converted code. The rules and prompts have changed since then, and how well a model converts other programs with this version has not been tested.
 - **Partial:** the function bodies are Rust written by hand (`reference-partial/`). The numbers show that the code joining the two languages works. They do not show that a model can write the bodies.
-- **Partial with a model:** tested only in Python, and only with a fake model that returns prepared answers (`tests/partial_fill.rs`).
+- **Partial with a model:** tested in Python, TypeScript and C, but only with a fake model that returns prepared answers (`tests/partial_fill.rs`). No live model has filled a partial conversion yet.
 
 Not supported yet:
 
-- Model-written bodies in partial conversions of TypeScript and C ([#110](https://github.com/seongj-un/rustport/issues/110)). `convert --partial` needs `--skeleton-only` there.
 - `flag.NewFlagSet`, `flag.Value` and `cmp.Or` in Go ([#104](https://github.com/seongj-un/rustport/issues/104)).
 
 The goal for v1 is to convert a small command-line program that uses only the standard library, as a whole, into one that behaves the same. The [documents](#documents) list the syntax and library functions each language supports.
@@ -140,7 +139,7 @@ Without a `sample.toml`, rustport checks only that the Rust code builds. The new
 | `convert <project> --out <folder>` | Converts the whole program | yes |
 | `convert <project> --out <folder> --skeleton-only` | Writes only the types and signatures | no |
 | `suggest <project>` | Ranks the functions worth moving (not Go) | no |
-| `convert <sample> --partial <functions> --out <folder>` | Moves only those functions (Python) | yes |
+| `convert <sample> --partial <functions> --out <folder>` | Moves only those functions (not Go) | yes |
 
 Exit codes: 0 when everything passed, 1 for a difference, a failed run or an unfinished conversion, 2 for wrong usage or a missing sandbox. `rustport --help` lists every option.
 

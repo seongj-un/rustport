@@ -33,11 +33,10 @@ rustport は Python、TypeScript、C、Go のプログラムを Rust に変換�
 
 - **全体変換:** Claude が 2026 年 12 月に返した回答の記録（`tests/replay/`）を CI が再生した結果です。変換後のコードは人が修正していません。その後ルールとプロンプトが変わっており、現在のバージョンでモデルがほかのプログラムをどの程度変換できるかは試していません。
 - **部分変換:** 関数の本体は人が書いた Rust です（`reference-partial/`）。2 つの言語をつなぐコードが正しく動くことを示す数字で、モデルが本体を書けることを示すものではありません。
-- **モデルが本体を書く部分変換:** Python でのみ、用意した回答を返す偽のモデルで試しただけです（`tests/partial_fill.rs`）。
+- **モデルが本体を書く部分変換:** Python、TypeScript、C で、用意した回答を返す偽のモデルを使って試しただけです（`tests/partial_fill.rs`）。実際のモデルに部分変換の本体を書かせたことはまだありません。
 
 まだ対応していないもの:
 
-- TypeScript と C の部分変換で、モデルが本体を書くこと（[#110](https://github.com/seongj-un/rustport/issues/110)）。この 2 つの言語では `convert --partial` に `--skeleton-only` が必要です。
 - Go の `flag.NewFlagSet`、`flag.Value`、`cmp.Or`（[#104](https://github.com/seongj-un/rustport/issues/104)）
 
 v1 の目標は、標準ライブラリだけを使う小さなコマンドラインプログラムを丸ごと変換し、元と同じ動作にすることです。言語ごとに対応している構文とライブラリ関数は[ドキュメント](#ドキュメント)にあります。
@@ -140,7 +139,7 @@ target/debug/rustport convert wordcount --out wordcount-rs
 | `convert <プロジェクト> --out <フォルダー>` | プログラム全体を変換 | あり |
 | `convert <プロジェクト> --out <フォルダー> --skeleton-only` | 型とシグネチャだけを作成 | なし |
 | `suggest <プロジェクト>` | 変換に向く関数を提案（Go は未対応） | なし |
-| `convert <サンプル> --partial <関数> --out <フォルダー>` | 選んだ関数だけを変換（Python） | あり |
+| `convert <サンプル> --partial <関数> --out <フォルダー>` | 選んだ関数だけを変換（Go は未対応） | あり |
 
 終了コードは、すべて合格なら 0、結果の違い、実行の失敗、変換の未完了があれば 1、使い方の誤りやサンドボックスが使えない場合は 2 です。すべてのオプションは `rustport --help` で確認できます。
 
