@@ -765,6 +765,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         }
     }
     notes.append(&mut types.boxed);
+    notes.append(&mut types.json_notes);
 
     let mut builder = Gen {
         program,
@@ -814,7 +815,9 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     Skeleton {
         package: package.to_string(),
         modules,
-        json_reads: builder.types.json.map(|j| j.reads).unwrap_or_default(),
+        json_reads: (builder.types.json.as_ref())
+            .map(|j| j.reads.clone())
+            .unwrap_or_default(),
         slots: builder.slots,
         notes: one_line_each(builder.notes),
         thrown,
@@ -839,14 +842,16 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
 
 /// rustc gives up at 128 types inside each other when it looks for what a
 /// value drops (E0320) and how large it is: 64 interfaces whose field is
-/// `Next | null`. For a program that comes near it, the attribute of the
-/// crate's root that raises the limit, with room for what one level of
-/// `depth` may cost rustc in the steps after the check.
+/// `Next | null`. A release build looks into the library's types as well
+/// and gives up sooner (E0275, issue #200): at 18 interfaces whose field is
+/// a `Map` of the next, a `depth` of 36, and 240 of those levels took a
+/// limit of 896. The attribute of the crate's root that raises the limit,
+/// for a program more than half as deep as that.
 fn recursion_limit(depth: usize) -> String {
-    if depth <= 96 {
+    if depth <= 16 {
         return String::new();
     }
-    format!("#![recursion_limit = \"{}\"]\n", depth * 4)
+    format!("#![recursion_limit = \"{}\"]\n", 128 + depth * 4)
 }
 
 /// A Python method name in Rust: a dunder method is `py_` and its name
@@ -1070,6 +1075,14 @@ fn cell_decl(cell: &str, value: &str, ty: &str) -> String {
     )
 }
 
+/// The thread-local that holds the function `value()` made, a `ty`: it runs
+/// at the first use.
+fn made_decl(cell: &str, value: &str, ty: &str) -> String {
+    format!(
+        "thread_local! {{\n    /// The function `{value}()` made, once.\n    pub static {cell}: {ty} = {value}();\n}}\n"
+    )
+}
+
 /// The name of the function that computes the values of a destructuring's
 /// names, `a_b_c` or `a_b_c_and_2_more`.
 fn joined(rust: &[String]) -> String {
@@ -1197,9 +1210,11 @@ impl Gen<'_> {
     /// Rust names of every function and constant, so imports and other
     /// modules can refer to them.
     fn name_values(&mut self) {
+        // `struct N(..)` is a function `N` as well: `const n` is `N2`, in
+        // every module, for one can import them both.
+        let wrappers = self.types.wrappers();
         for module in &self.program.modules {
-            // `struct N(..)` is a function `N` as well: `const n` is `N2`.
-            let mut taken = self.types.wrappers(&self.modules_by_file[&module.file]);
+            let mut taken: BTreeSet<String> = BTreeSet::new();
             for item in &module.items {
                 let mut name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
@@ -1220,6 +1235,7 @@ impl Gen<'_> {
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
                     taken.contains(n)
+                        || wrappers.contains(n)
                         || is_module_init(n)
                         || (python && n == "main_guard")
                         || runtime.reserves(n)
@@ -1932,14 +1948,17 @@ impl Gen<'_> {
             _ => {}
         }
         // A constant holding a function is that function. A `let` that
-        // holds one function after another is a state like any other.
+        // holds one function after another is a state like any other, and
+        // one made at its place is made once (below).
         let function_type = match &c.ty {
-            Type::Function { params, returns } if !c.mutated => {
-                Some((params.clone(), (**returns).clone()))
-            }
+            Type::Function {
+                params,
+                returns,
+                throws,
+            } if !c.mutated && !c.in_order => Some((params.clone(), (**returns).clone(), *throws)),
             _ => None,
         };
-        if let Some((params, returns)) = function_type {
+        if let Some((params, returns, throws)) = function_type {
             let f = ir::Function {
                 name: c.name.clone(),
                 exported: c.exported,
@@ -1949,7 +1968,7 @@ impl Gen<'_> {
                 generator: false,
                 is_async: false,
                 arrow: true,
-                throws: false,
+                throws,
                 snippet: c.snippet.clone(),
                 raises: vec![],
                 throws_because: vec![],
@@ -1976,10 +1995,43 @@ impl Gen<'_> {
             && !c.mutated
             && let Ok(ty) = &ty
         {
-            let ty = ty.owned();
             // `r#match` in a longer name is `match`.
             let value = format!("init_value_of_{}", names::bare(&name));
             let cell = format!("{}_CELL", names::bare(&name).to_uppercase());
+            // What a call made (`memoize(..)`) is a function like any other
+            // for the code that calls it (issue #239).
+            if let (RTy::Fn(args, ret), Type::Function { params, .. }) = (ty, &c.ty) {
+                let mut taken = Vec::new();
+                for p in params {
+                    let p = names::unique(names::value(names::snake(&p.name)), |n| {
+                        taken.iter().any(|t| t == n)
+                    });
+                    taken.push(p);
+                }
+                let typed = taken.iter().zip(args).map(|(p, ty)| format!("{p}: {ty}"));
+                let _ = write!(
+                    header,
+                    "\n{}\n/// {} `{}`, made once, at its place among the top-level statements (`src/main.rs`).\npub fn {name}({}){} {{\n    {cell}.with(|made| made.clone())({})\n}}\n",
+                    made_decl(&cell, &value, &ty.owned()),
+                    if self.python { "Python" } else { "TypeScript" },
+                    escape_controls(&c.name),
+                    typed.collect::<Vec<_>>().join(", "),
+                    types::arrow(ret),
+                    taken.join(", "),
+                );
+                self.in_order.push((
+                    place,
+                    Init {
+                        code: format!("{cell}.with(|_| ())"),
+                        after: None,
+                    },
+                ));
+                let ty = ty.owned();
+                self.slots
+                    .push(self.value_slot(module, rust_mod, c, value, c.name.clone(), &ty));
+                return;
+            }
+            let ty = ty.owned();
             let _ = write!(
                 header,
                 "\n{}\n/// {} `{}`, computed at its place among the top-level statements (`src/main.rs`).\npub fn {name}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",

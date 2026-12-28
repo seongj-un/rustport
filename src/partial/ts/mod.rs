@@ -22,7 +22,7 @@ use crate::frontend;
 use crate::fsutil;
 use crate::partial::bind_py::CORE_LIB;
 use crate::partial::{Facts, PLAN_FILE, rust_ident};
-use crate::text::{escape_controls, show_path};
+use crate::text::{escape_controls, percent_encoded, show_path};
 
 use shape::{Pass, Shape};
 
@@ -326,15 +326,8 @@ pub fn node_argv(argv: &[OsString], flags: &[OsString]) -> Option<Vec<OsString>>
 /// `--import=<file URL of partial_hooks.mjs>?mode=<mode>&record=<record>`.
 pub fn hooks_flag(mode: &str, record: &str) -> OsString {
     let hooks = frontend::ts_frontend_dir().join("partial_hooks.mjs");
-    let mut url = String::from("file://");
-    for byte in hooks.to_string_lossy().bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    format!("--import={url}?mode={mode}&record={record}").into()
+    let path = percent_encoded(hooks.to_string_lossy().as_bytes());
+    format!("--import=file://{path}?mode={mode}&record={record}").into()
 }
 
 /// A file URL's path (`file:///a/b%20c.ts`), percent-decoded.
