@@ -210,14 +210,18 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
 }
 
 /// The note for a build command that turns OpenMP on (`-fopenmp`,
-/// `-fopenmp=libomp`, `-fopenmp-simd`; the last such flag counts): the tools
-/// read the program without it, so `#pragma omp` says nothing and `_OPENMP`
-/// is not defined (issue #316).
+/// `-fopenmp=libomp`, `-fopenmp-simd`): the tools read the program without
+/// it, so `#pragma omp` says nothing and `_OPENMP` is not defined (issue
+/// #316). `-fno-openmp` and `-fno-openmp-simd` each turn off their own flag
+/// before them only.
 fn openmp_note(build: &[String]) -> Option<String> {
-    let flag = build
-        .iter()
-        .rfind(|word| word.starts_with("-fopenmp") || word.starts_with("-fno-openmp"))
-        .filter(|word| word.starts_with("-fopenmp"))?;
+    let last = |on: &dyn Fn(&str) -> bool, off: &str| {
+        let flag = build.iter().rfind(|word| on(word) || *word == off);
+        flag.filter(|word| on(word))
+    };
+    let whole = |word: &str| word == "-fopenmp" || word.starts_with("-fopenmp=");
+    let flag = last(&whole, "-fno-openmp")
+        .or_else(|| last(&|word| word == "-fopenmp-simd", "-fno-openmp-simd"))?;
     Some(format!(
         "build 명령의 {flag}를 빼고 읽습니다: 변환한 코드는 #pragma omp를 따르지 않고 스레드 하나로 계산하며, _OPENMP가 있을 때만 쓰는 코드는 옮기지 않습니다. 결과가 스레드 수나 계산하는 순서에 따라 달라지는 프로그램은 원본과 다를 수 있습니다(docs/convert-c.md)"
     ))
@@ -733,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn openmp_is_noted_when_the_last_of_its_flags_turns_it_on() {
+    fn openmp_is_noted_unless_its_own_flag_turns_it_off() {
         for (words, noted) in [
             ("-O2", None),
             ("-fopenmp", Some("-fopenmp를")),
@@ -741,6 +745,9 @@ mod tests {
             ("-fopenmp-simd", Some("-fopenmp-simd를")),
             ("-fopenmp -fno-openmp", None),
             ("-fno-openmp -fopenmp", Some("-fopenmp를")),
+            ("-fopenmp -fno-openmp-simd", Some("-fopenmp를")),
+            ("-fopenmp-simd -fno-openmp-simd", None),
+            ("-fopenmp-simd -fno-openmp", Some("-fopenmp-simd를")),
         ] {
             let build: Vec<String> = format!("cc {words} {{src}}/a.c")
                 .split(' ')

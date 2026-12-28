@@ -83,6 +83,13 @@ pub struct Program {
     /// regular expression has them for each expression it is given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_uses: Vec<LibraryUse>,
+    /// C: the functions that run before `main` without a call
+    /// (`__attribute__((constructor))`), in the order they run (issue #316).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_main: Vec<FunctionName>,
+    /// The same for those that run when the program ends (`destructor`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at_exit: Vec<FunctionName>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
     /// rules write as a static of their module (issue #182), sorted by
     /// file and place. Their calls are in no `regex_helper_calls`.
@@ -331,6 +338,14 @@ pub struct PrintedShape {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConstRef {
+    pub file: String,
+    pub name: String,
+}
+
+/// A function of the program: the file of its module, and its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionName {
     pub file: String,
     pub name: String,
 }
@@ -749,7 +764,10 @@ pub struct Function {
     pub observed_returns: Vec<String>,
     /// Python: the function's own decorators by name. C: `static` for a
     /// static function defined in a header, which every file including the
-    /// header calls (the skeleton makes it `pub(crate)` and imports it).
+    /// header calls (the skeleton makes it `pub(crate)` and imports it), and
+    /// `constructor` or `destructor` for one C runs by itself
+    /// ([`Program::before_main`], [`Program::at_exit`]), which `src/main.rs`
+    /// calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
     /// C: c2rust's machine translation of the function (unsafe Rust), a
@@ -1523,6 +1541,13 @@ pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
 /// the model to invent it. A function the project defines under the same
 /// name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
+
+/// The start of the `construct` of an [`Unsupported`] entry for a C function
+/// that runs before `main` or when the program ends without a call, where
+/// `src/main.rs` cannot call it as C does (`function outside the v1 range
+/// that C runs by itself (constructor init: ..)`, issue #316): C leaves its
+/// order open, or gives it arguments. `convert` stops before any model call.
+pub const RUN_BY_ITSELF_OUTSIDE_V1: &str = "function outside the v1 range that C runs by itself";
 
 /// The `construct` of an [`Unsupported`] entry for the first declaration of
 /// a file a C program includes and the frontend does not read (`edit.inc`,

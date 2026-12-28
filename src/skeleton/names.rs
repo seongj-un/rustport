@@ -210,14 +210,46 @@ pub fn unique(name: String, taken: impl Fn(&str) -> bool) -> String {
         .expect("an unused name")
 }
 
+/// Gives the names [`unique`] gives, but a name that many ask for is not
+/// counted up from 2 for each of them: 8,192 of one name took 5 s (issue
+/// #274). `S` tells apart the scopes names are asked for in: one that is
+/// taken in a scope has to stay taken there.
+pub struct Numbers<S> {
+    /// The number after the last one given to a name in a scope.
+    next: BTreeMap<(S, String), usize>,
+}
+
+impl<S> Default for Numbers<S> {
+    fn default() -> Self {
+        Numbers {
+            next: BTreeMap::new(),
+        }
+    }
+}
+
+impl<S: Ord> Numbers<S> {
+    /// [`unique`] in `scope`.
+    pub fn unique(&mut self, name: String, scope: S, taken: impl Fn(&str) -> bool) -> String {
+        if !taken(&name) {
+            return name;
+        }
+        let plain = bare(&name);
+        let next = self.next.entry((scope, plain.to_string())).or_insert(2);
+        let (number, given) = (*next..)
+            .map(|n| (n, format!("{plain}{n}")))
+            .find(|(_, candidate)| !taken(candidate))
+            .expect("an unused name");
+        *next = number + 1;
+        given
+    }
+}
+
 /// The names of one scope, given out one after another. Each is what
-/// [`unique`] gives, but a name that many ask for is not counted up from 2
-/// for each of them: 8,192 of one name took 5 s (issue #274).
+/// [`unique`] gives.
 #[derive(Default)]
 pub struct Given {
     names: BTreeSet<String>,
-    /// The number after the last one given to a name.
-    next: BTreeMap<String, usize>,
+    numbers: Numbers<()>,
 }
 
 impl Given {
@@ -225,20 +257,9 @@ impl Given {
     /// given out and for which what `with` names beside it is not either;
     /// those are given out too.
     pub fn give(&mut self, name: String, with: impl Fn(&str) -> Vec<String>) -> String {
-        let free =
-            |n: &str| !self.names.contains(n) && with(n).iter().all(|w| !self.names.contains(w));
-        let name = if free(&name) {
-            name
-        } else {
-            let plain = bare(&name);
-            let from = self.next.get(plain).copied().unwrap_or(2);
-            let (number, given) = (from..)
-                .map(|n| (n, format!("{plain}{n}")))
-                .find(|(_, candidate)| free(candidate))
-                .expect("an unused name");
-            self.next.insert(plain.to_string(), number + 1);
-            given
-        };
+        let taken =
+            |n: &str| self.names.contains(n) || with(n).iter().any(|w| self.names.contains(w));
+        let name = self.numbers.unique(name, (), taken);
         self.names.extend(with(&name));
         self.names.insert(name.clone());
         name
@@ -347,6 +368,26 @@ mod tests {
             out.push(want);
         }
         assert_eq!(out[..5], ["a", "a3", "a2", "a4", "a5"]);
+    }
+
+    /// Each scope counts by itself, from the number after its last one.
+    #[test]
+    fn numbers_go_on_in_each_scope() {
+        let mut numbers = Numbers::default();
+        let mut taken = BTreeSet::from([(1, "a3".to_string())]);
+        for (scope, want) in [
+            (1, "a"),
+            (1, "a2"),
+            (1, "a4"),
+            (2, "a"),
+            (2, "a2"),
+            (1, "a5"),
+        ] {
+            let is_taken = |n: &str| taken.contains(&(scope, n.to_string()));
+            let given = numbers.unique("a".into(), scope, is_taken);
+            assert_eq!(given, want);
+            taken.insert((scope, given));
+        }
     }
 
     /// What goes beside a name is given with it, and a name whose own is

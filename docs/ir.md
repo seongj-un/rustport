@@ -40,6 +40,7 @@
 - `prints`(TypeScript만, 비어 있으면 빠짐, issue #268): `console.log`, `info`, `debug`, `error`, `warn`이 문자열 하나가 아닌 것을 찍는 자리. `file`, `line`, `shapes`(문자열, 숫자, 불리언이 아닌 인자마다 `text`는 인자의 소스, `shape`는 Node가 보여 주는 모양)
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
 - `library_calls`: C와 Go, Java만 채우고, 비어 있으면 JSON에서 빠집니다. Java는 아래 "Java 필드"에 적은 대로 쓰고, 다음은 C와 Go의 설명입니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(C는 `sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184. Go는 `fmt.Scan`과 `Fscan`, `Sscan` 계열, `skeleton::RUNTIME_GO_SCAN`, issue #312).
+- `before_main`, `at_exit`: C만 채우고, 비어 있으면 빠집니다(issue #316). C가 `main` 앞과 프로그램이 끝날 때 저절로 부르는 함수(`constructor`, `destructor` 속성)의 모듈 `file`과 `name`을 실행되는 순서로 적습니다. `src/main.rs`가 이 순서로 부릅니다. 원본처럼 부를 수 없는 함수는 여기에 넣지 않고 `unsupported`에 적습니다.
 - 모든 선언과 함수에는 `snippet`(`span`과 원문 `source`)이 있습니다. 모델에게 보내는 원문이 이것입니다.
 
 ## 선언(`items[]`, `item` 필드로 구분)

@@ -106,6 +106,8 @@ pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
     ("ftell", &["ftell", "ftello"]),
     ("rewind", &["rewind"]),
     ("ungetc", &["ungetc"]),
+    ("bsearch_by", &["bsearch"]),
+    ("atexit", &["atexit"]),
 ];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
@@ -547,6 +549,11 @@ struct CEntry {
     /// The program's calls of the functions in [`RUNTIME_C_ON_USE`]
     /// ([`Program::library_calls`]).
     library_calls: Vec<String>,
+    /// The Rust module and name of each function of
+    /// [`Program::before_main`], in that order.
+    before_main: Vec<(String, String)>,
+    /// The same for [`Program::at_exit`].
+    at_exit: Vec<(String, String)>,
 }
 
 /// How a Go crate starts (see [`Skeleton::main_rs`]).
@@ -1086,15 +1093,22 @@ fn in_a_block_comment(name: &str) -> String {
 }
 
 /// The thread-local that holds a module constant functions change:
-/// `seen` is `SEEN_STATE`.
+/// `seen` is `SEEN_STATE`. A C variable's is [`c_state_name`].
 pub fn shared_state_name(ts_name: &str) -> String {
     format!("{}_STATE", names::screaming(ts_name))
 }
 
-/// The thread-local of a shared constant (`ts_name`, read by the function
-/// `fn_name`) holding a `ty`.
-fn shared_state_decl(ts_name: &str, fn_name: &str, ty: &str) -> String {
-    let state = shared_state_name(ts_name);
+/// The thread-local of a changed C variable, whose first value the function
+/// `fn_name` gives. `count` and `Count` give one name: their functions are
+/// `COUNT` and `COUNT2`, and the number goes with it (`COUNT2_STATE`, issue
+/// #242).
+fn c_state_name(fn_name: &str) -> String {
+    format!("{fn_name}_STATE")
+}
+
+/// The thread-local `state` of a shared constant (`ts_name`, whose first
+/// value the function `fn_name` gives) holding a `ty`.
+fn shared_state_decl(ts_name: &str, state: &str, fn_name: &str, ty: &str) -> String {
     let shown = escape_controls(ts_name);
     format!(
         "thread_local! {{\n    /// `{shown}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({fn_name}());\n}}"
@@ -1147,6 +1161,17 @@ fn return_type_of(code: &str) -> Option<String> {
 }
 
 impl Slot {
+    /// The thread-local that holds the value of a shared constant.
+    pub fn state_name(&self) -> String {
+        // By the file and not by the capitals of `name`: `값` has none, and
+        // `값2` is a number all the same.
+        if self.ts_file.ends_with(".c") || self.ts_file.ends_with(".h") {
+            c_state_name(&self.name)
+        } else {
+            shared_state_name(&self.ts_name)
+        }
+    }
+
     /// For a shared constant whose type the model writes: the
     /// thread-local that goes after the model's function (`code`), typed
     /// by its return type.
@@ -1155,7 +1180,8 @@ impl Slot {
             return None;
         }
         let ty = return_type_of(code)?;
-        Some(shared_state_decl(&self.ts_name, &self.name, &ty))
+        let state = self.state_name();
+        Some(shared_state_decl(&self.ts_name, &state, &self.name, &ty))
     }
 }
 
@@ -1264,6 +1290,11 @@ impl Gen<'_> {
                 // is such a name again, a billion times over.
                 if name != "module_init" && is_module_init(&name) {
                     name.push('_');
+                }
+                // So is `rt_open_`: the runtime reserves every name that
+                // starts so.
+                if name.starts_with("rt_") {
+                    name = format!("n_{}", name.trim_end_matches('_'));
                 }
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
@@ -2102,7 +2133,8 @@ impl Gen<'_> {
             Ok(ty) => {
                 if c.mutated {
                     header.push('\n');
-                    header.push_str(&shared_state_decl(&c.name, &name, &ty.owned()));
+                    let state = shared_state_name(&c.name);
+                    header.push_str(&shared_state_decl(&c.name, &state, &name, &ty.owned()));
                     header.push('\n');
                 }
                 (Some(format!("pub fn {name}() -> {}", ty.owned())), None)
@@ -2255,11 +2287,11 @@ impl Gen<'_> {
                 escape_controls(&shown),
             );
             if c.mutated {
-                self.shared.insert(
-                    (module.file.clone(), c.name.clone()),
-                    shared_state_name(&c.name),
-                );
-                let _ = write!(header, "\n{}\n", shared_state_decl(&c.name, name, ty));
+                let state = shared_state_name(&c.name);
+                let decl = shared_state_decl(&c.name, &state, name, ty);
+                let _ = write!(header, "\n{decl}\n");
+                self.shared
+                    .insert((module.file.clone(), c.name.clone()), state);
             }
         }
         if first.in_order {
@@ -3233,6 +3265,11 @@ impl Skeleton {
     /// `src/main.rs` of a C crate: the modules, and `main`, which calls the
     /// C `main` with the arguments as bytes and exits with its status
     /// (stdout and open files written out first, as `exit` does).
+    ///
+    /// Around it run the functions C runs by itself. glibc registers those
+    /// for the end with `atexit` before anything of the program runs
+    /// (`csu/libc-start.c`), so they come after all that the program gives
+    /// `atexit`, and an `exit` anywhere runs them too.
     fn main_rs_c(&self, entry: &CEntry) -> String {
         let mut code = String::from(
             "//! Converted from C by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unused_assignments,\n    unreachable_code,\n    non_snake_case,\n    non_camel_case_types,\n    non_upper_case_globals,\n    clippy::all\n)]\n\nmod c;\n",
@@ -3243,6 +3280,12 @@ impl Skeleton {
             let _ = writeln!(code, "mod {name};");
         }
         code.push_str("\nfn main() {\n");
+        if !entry.at_exit.is_empty() {
+            code.push_str("    c::atexit(at_exit);\n");
+        }
+        for (module, name) in &entry.before_main {
+            let _ = writeln!(code, "    {module}::{name}();");
+        }
         match (&entry.module, entry.argv) {
             (Some(module), true) => {
                 code.push_str("    let args = c::args();\n");
@@ -3259,6 +3302,13 @@ impl Skeleton {
             (None, _) => code.push_str("    c::exit(0);\n"),
         }
         code.push_str("}\n");
+        if !entry.at_exit.is_empty() {
+            code.push_str("\n/// What C runs by itself when the program ends.\nfn at_exit() {\n");
+            for (module, name) in &entry.at_exit {
+                let _ = writeln!(code, "    {module}::{name}();");
+            }
+            code.push_str("}\n");
+        }
         code
     }
 
@@ -3518,7 +3568,9 @@ impl Skeleton {
                 let close = if slot.owner.is_some() { " }" } else { "" };
                 match sig {
                     Some(sig) => {
-                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}");
+                        let c_name = self.numbered_c_name(slot);
+                        let called = self.called_by_main_rs(slot);
+                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}{c_name}{called}");
                     }
                     None => {
                         let lang = if self.c.is_some() {
@@ -3549,7 +3601,7 @@ impl Skeleton {
                             let _ = writeln!(
                                 out,
                                 "/* thread_local {}: std::cell::RefCell<the return type of {}()>, declared once {}() is written */",
-                                shared_state_name(&slot.ts_name),
+                                slot.state_name(),
                                 slot.name,
                                 slot.name
                             );
@@ -3590,6 +3642,36 @@ impl Skeleton {
             out.push('\n');
         }
         out
+    }
+
+    /// C: what the outline says after `pub fn is_empty2(..)`, whose number
+    /// keeps it apart from another C name (issue #242): which of the two C
+    /// calls so. Nothing for a name without one.
+    fn numbered_c_name(&self, slot: &Slot) -> String {
+        if self.c.is_none() {
+            return String::new();
+        }
+        let plain = match slot.kind {
+            SlotKind::Function => c_rules::value_name(&slot.ts_name),
+            _ => names::screaming(&slot.ts_name),
+        };
+        if slot.name == plain {
+            return String::new();
+        }
+        format!(" // C `{}`", escape_controls(&slot.ts_name))
+    }
+
+    /// C: what the outline says after a function that C runs by itself, so
+    /// that no answer adds the call `src/main.rs` makes (issue #316).
+    /// Nothing for any other function.
+    fn called_by_main_rs(&self, slot: &Slot) -> &'static str {
+        let is = |(module, name): &(String, String)| *module == slot.module && *name == slot.name;
+        match &self.c {
+            Some(c) if c.before_main.iter().chain(&c.at_exit).any(is) => {
+                " // src/main.rs calls it where C runs it by itself: call it only where the C code does"
+            }
+            _ => "",
+        }
     }
 }
 
