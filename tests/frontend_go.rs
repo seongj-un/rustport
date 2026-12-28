@@ -745,7 +745,8 @@ var total = 1
 
 /// Issue #231: type errors do not stop the reading of a module that uses
 /// cgo, which is listed with its reason. An assignment with more values
-/// than names there ended the frontend with a panic instead.
+/// than names there, and a call with more arguments than the function takes,
+/// ended the frontend with a panic instead.
 #[test]
 fn too_many_values_in_a_module_with_cgo_leave_its_reason() {
     let text = "package main
@@ -769,6 +770,10 @@ func main() {}
         "func f(m, n map[string]int) {\n\tvar a = n, m\n\tcommands[\"a\"] = &add{a}\n}",
         "func (c *add) Set() {\n\tvar d *add\n\td = nil, c\n\td.m[\"y\"]++\n}",
         "func (c *add) Set() {\n\tvar d = nil, c\n\td.Run()\n}",
+        "func keep(c *add) { commands[\"a\"] = c }\n\nfunc open() *add {\n\tc := &add{}\n\tkeep(c, c)\n\treturn c\n}",
+        "func open() *add {\n\tc := &add{}\n\tfunc() {}(c)\n\treturn c\n}",
+        "func open() *add {\n\tc := &add{}\n\tc.Run(c)\n\tcommands[\"a\"].Run(c)\n\treturn c\n}",
+        "type registry struct{ all map[string]Command }\n\nfunc (r *registry) Go() { delete(); r.all[\"a\"].Run() }\n\nvar app = struct{ r registry }{}\n\nfunc f() { app.r.Go() }",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");

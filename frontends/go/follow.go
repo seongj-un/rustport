@@ -1446,6 +1446,9 @@ func (s *scan) call(stack []ast.Node, k int, as shape) {
 					got = got.at(s.x, elemType(sig.Params().At(n).Type())).in()
 				}
 			}
+			if n >= sig.Params().Len() {
+				continue // Go does not compile it (a module with cgo)
+			}
 			v = sig.Params().At(n)
 			got = got.at(s.x, v.Type())
 		} else if v == nil || as.copiedBy(v.Type(), s.info.TypeOf(unparen(call.Fun).(*ast.SelectorExpr).X)) {

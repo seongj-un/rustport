@@ -215,7 +215,9 @@ func (x *extractor) bodyRuns(key any, body ast.Node, info *types.Info, does map[
 		case *ast.CallExpr:
 			switch builtinName(n, info) {
 			case "delete", "clear", "copy":
-				change(n.Args[0])
+				if len(n.Args) > 0 {
+					change(n.Args[0])
+				}
 			case "":
 				if tv := info.Types[n.Fun]; tv.IsType() {
 					break
