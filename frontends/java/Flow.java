@@ -1,5 +1,7 @@
+import com.sun.source.tree.AnnotatedTypeTree;
 import com.sun.source.tree.AnnotationTree;
 import com.sun.source.tree.ArrayAccessTree;
+import com.sun.source.tree.ArrayTypeTree;
 import com.sun.source.tree.AssertTree;
 import com.sun.source.tree.AssignmentTree;
 import com.sun.source.tree.BinaryTree;
@@ -29,6 +31,7 @@ import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewArrayTree;
 import com.sun.source.tree.NewClassTree;
+import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.ReturnTree;
 import com.sun.source.tree.StatementTree;
@@ -1551,10 +1554,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     @Override
     public Shapes.Shape visitMemberReference(MemberReferenceTree tree, Void unused) {
-        boolean onType = isTypeName(tree.getQualifierExpression()) || element(tree.getQualifierExpression()) == null
-                && !(bare(tree.getQualifierExpression()) instanceof MethodInvocationTree)
-                && !(bare(tree.getQualifierExpression()) instanceof NewClassTree);
-        Shapes.Shape receiver = onType ? null : scan(tree.getQualifierExpression(), null);
+        ExpressionTree on = tree.getQualifierExpression();
+        boolean onType = isTypeName(on) || on instanceof ParameterizedTypeTree || on instanceof ArrayTypeTree || on instanceof AnnotatedTypeTree;
+        Shapes.Shape receiver = onType ? null : scan(on, null);
         Value function = function(tree);
         if (function == null) {
             return shapes.unsure(shapes.fresh(type(tree)));

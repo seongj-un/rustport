@@ -1926,6 +1926,257 @@ fn a_null_a_text_and_an_order_go_through_every_type_that_holds_them() {
     }
 }
 
+/// Programs with a file for each way, once with a value whose text or order
+/// differs from run to run and once with a sure one: `$X` is the type of the
+/// value and `$V` the value. Only the first may be listed.
+fn assert_only_what_differs_is_listed(ways: &[(&str, &str, &str)]) {
+    let mut files = vec![(
+        "Main.java".to_string(),
+        r#"interface Val { }
+class Odd implements Val { }
+class Sure implements Val { @Override public String toString() { return "sure"; } }
+enum Color { RED, GREEN }
+class Box<T> { T v; Box(T v) { this.v = v; } @Override public String toString() { return "box"; } }
+class Base<T> { T self; }
+public class Main { public static void main(String[] args) { } }
+"#
+        .to_string(),
+    )];
+    let mut expected = Vec::new();
+    for (name, classes, shows) in ways {
+        for (mark, ty, odd, sure, what) in [
+            (
+                "Order",
+                "Collection<Color>",
+                "new HashSet<>(List.of(Color.RED, Color.GREEN))",
+                "new ArrayList<>(List.of(Color.RED, Color.GREEN))",
+                "order that differs from run to run (HashSet by the enum Color)",
+            ),
+            (
+                "Text",
+                "Val",
+                "new Odd()",
+                "new Sure()",
+                "text that differs from run to run (toString of Odd)",
+            ),
+        ] {
+            for (kind, value) in [("", odd), ("Sure", sure)] {
+                let file = format!("{name}{mark}{kind}");
+                let text = format!(
+                    "import java.util.*;\nimport java.util.function.*;\nclass {file} {{\n    {classes}\n    static void run() {{ {shows} }}\n}}\n"
+                );
+                let text = text.replace("$X", ty).replace("$V", value);
+                files.push((format!("{file}.java"), text));
+            }
+            expected.push((format!("{name}{mark}.java"), 5, what.to_string()));
+        }
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let program = read_files(&files);
+    let mut found: Vec<_> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.clone(), u.line, u.construct.clone()))
+        .collect();
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+/// `Comparable<Row>` asks what a Row holds while its supertypes are read: what
+/// is written after it counts all the same.
+#[test]
+fn a_class_that_names_itself_first_holds_what_is_written_after() {
+    let row = |head: &str| {
+        format!(
+            "{head} {{ @Override public $X get() {{ return $V; }} public int compareTo(Row o) {{ return 0; }} }}"
+        )
+    };
+    let first = row("static class Row implements Comparable<Row>, Supplier<$X>");
+    let found = |made: &str| {
+        format!(
+            "Object o = {made}; if (o instanceof Supplier<?> h) {{ System.out.println(h.get()); }}"
+        )
+    };
+    let ways = [
+        ("First", first.clone(), found("new Row()")),
+        (
+            "Last",
+            row("static class Row implements Supplier<$X>, Comparable<Row>"),
+            found("new Row()"),
+        ),
+        (
+            "Above",
+            row("static class Row extends Base<Row> implements Supplier<$X>"),
+            found("new Row()"),
+        ),
+        (
+            "Below",
+            format!(
+                "{first} static class Mid extends Row {{ }} static class Low extends Mid {{ }}"
+            ),
+            found("new Low()"),
+        ),
+        (
+            "Between",
+            format!(
+                "interface Both extends Comparable<Row>, Supplier<$X> {{ }} {}",
+                row("static class Row implements Both")
+            ),
+            found("new Row()"),
+        ),
+        (
+            "Other",
+            format!(
+                "{} static class Low implements Comparable<Row>, Supplier<$X> {{ @Override public $X get() {{ return $V; }} @Override public int compareTo(Row o) {{ return 0; }} }}",
+                "static class Row implements Comparable<Low>, Supplier<$X> { @Override public $X get() { return $V; } @Override public int compareTo(Low o) { return 0; } }"
+            ),
+            found("new Low()"),
+        ),
+        (
+            "Constant",
+            "enum Row implements Supplier<$X> { ONE; @Override public $X get() { return $V; } }"
+                .into(),
+            found("Row.ONE"),
+        ),
+        (
+            "Cast",
+            first,
+            "Object o = new Row(); System.out.println(((Supplier<?>) o).get());".into(),
+        ),
+    ];
+    let ways: Vec<_> = ways
+        .iter()
+        .map(|(n, c, s)| (*n, c.as_str(), s.as_str()))
+        .collect();
+    assert_only_what_differs_is_listed(&ways);
+}
+
+/// A `List<Low>` does not name what a Low holds: it goes along when the list
+/// goes on as an `Object`, however deep the Low is in it.
+#[test]
+fn what_a_class_holds_by_its_declaration_goes_along_in_what_holds_it() {
+    let low = "static class Low extends Box<$X> { Low() { super($V); } }";
+    let found = |object: &str, comes: &str| {
+        format!(
+            "Object o = {object}; if (o instanceof {comes} instanceof Box<?> b) {{ System.out.println(b.v); }}"
+        )
+    };
+    let ways = [
+        ("Listed", low.to_string(), found("List.of(new Low())", "List<?> l && l.get(0)")),
+        ("Mapped", low.into(), found("Map.of(\"k\", new Low())", "Map<?, ?> m && m.get(\"k\")")),
+        ("Kept", low.into(), found("Optional.of(new Low())", "Optional<?> l && l.get()")),
+        ("Array", low.into(), found("new Low[] {new Low()}", "Object[] l && l[0]")),
+        (
+            "Fielded",
+            format!("{low} record Full<T>(T f) {{ }}"),
+            found("new Full<>(new Low())", "Full<?> l && l.f()"),
+        ),
+        (
+            "Deeper",
+            low.into(),
+            found("List.of(List.of(new Low()))", "List<?> l && l.get(0) instanceof List<?> k && k.get(0)"),
+        ),
+        (
+            "Lower",
+            format!("{low} static class Lower extends Low {{ }}"),
+            found("List.of(new Lower())", "List<?> l && l.get(0)"),
+        ),
+        (
+            "Declared",
+            format!("{low} static class Deep extends Box<List<Low>> {{ Deep() {{ super(List.of(new Low())); }} }}"),
+            found("new Deep()", "Box<?> l && l.v instanceof List<?> k && k.get(0)"),
+        ),
+        (
+            "Given",
+            format!("{low} static void put(List<? super Low> l) {{ l.add(new Low()); }}"),
+            "List<Object> l = new ArrayList<>(); put(l); if (l.get(0) instanceof Box<?> b) { System.out.println(b.v); }".into(),
+        ),
+        (
+            "Taken",
+            format!("{low} static void put(List<? super Low> l) {{ l.add(new Low()); }}"),
+            "List<Box<? extends Object>> l = new ArrayList<>(); put(l); System.out.println(l.get(0).v);".into(),
+        ),
+        (
+            "Offered",
+            format!("{low} static void put(List<? super Low> l) {{ l.add(new Low()); }}"),
+            "List<Box<$X>> l = new ArrayList<>(); put(l); System.out.println(l.get(0).v);".into(),
+        ),
+        // The type is still there.
+        ("Typed", low.into(), "List<Low> l = List.of(new Low()); System.out.println(l.get(0).v);".into()),
+    ];
+    let ways: Vec<_> = ways
+        .iter()
+        .map(|(n, c, s)| (*n, c.as_str(), s.as_str()))
+        .collect();
+    assert_only_what_differs_is_listed(&ways);
+}
+
+/// Its own text is not made of what it holds, and nothing comes out of a
+/// `Comparable<Person>`: a printer of any value is no stop for them.
+#[test]
+fn a_class_with_its_own_text_or_order_is_no_stop() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+public class Main {
+    static class Item { }
+    static class Box<T> { T v; Box(T v) { this.v = v; } }
+    static class Low extends Box<Item> {
+        Low() { super(new Item()); }
+        @Override public String toString() { return "low"; }
+    }
+    static class Person implements Comparable<Person> {
+        final String name;
+        Person(String name) { this.name = name; }
+        @Override public int compareTo(Person o) { return name.compareTo(o.name); }
+    }
+    enum By implements Comparator<Person> {
+        NAME;
+        @Override public int compare(Person a, Person b) { return b.compareTo(a); }
+    }
+
+    static void show(Object o) {
+        if (o instanceof List<?> l) {
+            for (Object e : l) { System.out.println(e); }
+        } else if (o instanceof Map<?, ?> m) {
+            System.out.println(m.get("k"));
+        } else if (o instanceof Person p) {
+            System.out.println(p.name);
+        }
+    }
+
+    public static void main(String[] args) {
+        List<Low> all = List.of(new Low());
+        System.out.println(all);
+        System.out.println(all.get(0));
+        Object list = all;
+        System.out.println(list);
+        Object low = new Low();
+        System.out.println(low);
+        List<Person> people = new ArrayList<>(List.of(new Person("b"), new Person("a")));
+        Collections.sort(people);
+        show(people.get(0));
+        people.sort(By.NAME);
+        show(people.get(0));
+        show(By.NAME);
+        show(List.of("x", 1));
+        show(Map.of("k", 2));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+}
+
 /// A pattern of a record says what the record holds, also where the value was
 /// given as a type above it.
 #[test]
@@ -3037,6 +3288,157 @@ fn a_regular_expression_is_there_by_its_value() {
     );
 }
 
+/// A program that stops for one it does not know still lists the empty one
+/// as its own.
+#[test]
+fn an_empty_regular_expression_is_not_an_unknown_one() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    public static void main(String[] args) {
+        System.out.println("a".split(args[0]).length);
+        System.out.println("a".split("").length);
+    }
+}
+"#,
+    )]);
+    let split = "java.lang.String.split(String)";
+    let given: Vec<(u32, Option<&str>)> = program
+        .library_uses
+        .iter()
+        .filter(|u| u.member == split)
+        .map(|u| (u.line, u.regex.as_deref()))
+        .collect();
+    assert_eq!(given, [(3, None), (4, Some(""))]);
+}
+
+/// It is written at every place that uses it, so there is an end to its
+/// length: a longer one stops the program and is written nowhere.
+#[test]
+fn a_regular_expression_has_an_end_to_its_length() {
+    let read = |length: usize| {
+        let text = "a".repeat(length);
+        read_files(&[(
+            "Main.java",
+            &format!(
+                "public class Main {{\n    static final String LONG = \"{text}\";\n    public static void main(String[] args) {{\n        System.out.println(args[0].split(LONG).length);\n        System.out.println(args[0].matches(LONG));\n    }}\n}}\n"
+            ),
+        )])
+    };
+    let given = |program: &Program| -> Vec<usize> {
+        let all = program.library_uses.iter();
+        all.filter_map(|u| Some(u.regex.as_ref()?.len())).collect()
+    };
+    let longest = read(1000);
+    assert_eq!(unsupported(&longest), []);
+    assert_eq!(given(&longest), [1000, 1000]);
+    let longer = read(1001);
+    let why = "regular expression outside the v1 range: longer than 1000 characters";
+    assert_eq!(unsupported(&longer), [(4, why), (5, why)]);
+    assert_eq!(given(&longer), [0; 0]);
+}
+
+/// What stands before the `::` is a value unless it names a type: it is what
+/// the method is called on, and not the first argument.
+#[test]
+fn a_method_reference_is_called_on_any_value_before_it() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.List;
+import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
+
+public class Main {
+    interface Size { int get(); }
+    static class Item { }
+    static class Box<T> {
+        T v;
+        Box(T v) { this.v = v; }
+        T get() { return v; }
+        T swap(T next) { T old = v; v = next; return old; }
+    }
+
+    static int sizes(Object o, String[] all, boolean first) {
+        Size literal = "abc"::length;
+        Size sum = ("abc" + o)::length;
+        Size cast = ((String) o)::length;
+        Size chosen = (first ? "a" : "bc")::length;
+        String text;
+        Size set = (text = "abcd")::length;
+        Size switched = (switch (all.length) { case 1 -> "one"; default -> "other"; })::length;
+        IntSupplier element = all[0]::length;
+        return literal.get() + sum.get() + cast.get() + chosen.get() + set.get() + switched.get()
+                + element.getAsInt() + text.length();
+    }
+
+    static int types() {
+        Function<List<String>, Integer> size = List<String>::size;
+        IntFunction<int[]> numbers = int[]::new;
+        IntFunction<List<?>[]> lists = List<?>[]::new;
+        Function<String, Integer> length = String::length;
+        return size.apply(List.of("a")) + numbers.apply(2).length + lists.apply(3).length + length.apply("abcd");
+    }
+
+    static void texts(Box<Item> item, boolean first) {
+        Supplier<Item> get = (first ? item : item)::get;
+        System.out.println(get.get());
+        UnaryOperator<Item> swap = (first ? item : item)::swap;
+        System.out.println(swap.apply(new Item()));
+    }
+
+    public static void main(String[] args) {
+        System.out.println(sizes("xy", new String[] {"abc"}, args.length > 0) + types());
+        texts(new Box<>(new Item()), args.length > 0);
+    }
+}
+"#,
+    )]);
+    let text = "text that differs from run to run (toString of Main.Item)";
+    assert_eq!(unsupported(&program), [(41, text), (43, text)]);
+}
+
+/// `outer.super(..)` is the call of a constructor, as `super(..)` is.
+#[test]
+fn a_constructor_of_an_inner_class_is_called_on_the_object_around_it() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static class Outer {
+        class In {
+            int k;
+            In() { throw new IllegalStateException(); }
+            In(int k) { this.k = k; }
+        }
+    }
+    static class Far extends Outer.In {
+        final int n = 1;
+        Far(Outer o) { o.super(); }
+        Far(Outer o, int k) { o.super(k); }
+    }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let raises = |signature: &str| function(&program, "Main.Far", signature).raises;
+    let state = "java.lang.IllegalStateException";
+    assert_eq!(raises("Far(Main.Outer)"), [state]);
+    assert_eq!(raises("Far(Main.Outer,int)"), [""; 0]);
+
+    if jdk(&program) >= 25 {
+        let late = read_files(&[(
+            "Main.java",
+            "public class Main {\n    class In { }\n    static class Far extends Main.In {\n        Far(Main o) { int n = 1; o.super(); }\n    }\n    public static void main(String[] args) { }\n}\n",
+        )]);
+        let why = "statements before super(..) or this(..)";
+        assert_eq!(unsupported(&late), [(4, why)]);
+    }
+}
+
 #[test]
 fn an_interface_says_whether_a_lambda_is_one() {
     let program = read_files(&[(
@@ -3159,6 +3561,33 @@ public class Main {
         Color() { text = name(); }
         Color(String text) { this.text = text; }
     }
+    static class Outer {
+        class In { In() { next(this); } In(int n) { } }
+    }
+    static class Far extends Outer.In {
+        Far(Outer o) { o.super(); }
+        Far(Outer o, int n) { o.super(n); }
+        Far(Outer o, String s) { o.super(1); next(this); }
+    }
+    static class Block {
+        { show(); }
+        void show() { }
+    }
+    static class Unnamed {
+        final Object it = new Object() { @Override public String toString() { return "it"; } };
+    }
+    static class Referred {
+        final Runnable show = this::show;
+        void show() { }
+    }
+    static class Renamed {
+        Renamed() { Object me = this; next(me); }
+    }
+    static class Around {
+        static class Inside { }
+        final Inside in = new Inside();
+        Around() { next(in); }
+    }
 
     public static void main(String[] args) { }
 }
@@ -3194,6 +3623,20 @@ public class Main {
             ("Range(int)", false),
             ("Color()", true),
             ("Color(java.lang.String)", false),
+            ("Outer()", false),
+            ("In()", true),
+            ("In(int)", false),
+            ("Far(Main.Outer)", true),
+            ("Far(Main.Outer,int)", false),
+            ("Far(Main.Outer,java.lang.String)", true),
+            ("Block()", true),
+            ("Unnamed()", true),
+            // The class without a name.
+            ("()", false),
+            ("Referred()", true),
+            ("Renamed()", true),
+            ("Around()", false),
+            ("Inside()", false),
         ]
     );
     let methods = methods(&program, "Main.Two");
@@ -4053,6 +4496,93 @@ fn only_the_java_sources_of_the_program_are_read() {
             .contains(&"test/java: tests of the project, not read".to_string()),
         "{:?}",
         program.notes
+    );
+}
+
+/// Java puts the character of a Unicode escape in its place before it splits
+/// the source into words, and whoever reads the source as it is written sees
+/// other words: `"\u0022 + secret() + \u0022"` is a call. Such an escape is
+/// outside of the range, one that only stands for a letter of a text is not.
+#[test]
+fn an_escape_that_changes_the_words_of_the_source_is_outside() {
+    let texts = r#"import java.util.*;
+class Texts {
+    static String first = "@0022 + Main.secret() + @0022";
+    static class Holder { String text = "\uuuu0022 + Main.secret() + @0022"; }
+    static class Boom extends RuntimeException { Boom() { super("a@0022 + Main.secret() + @0022b"); } }
+    enum Named { A("@0022 + Main.secret() + @0022"); Named(String text) {} }
+    static char quote = '@005c'';
+    static String octal = "\1@0032" + "\12@0033";
+}
+"#;
+    let words = r#"class Words {
+    static int parts(String s) { return s.spl@0069t("\\s+").length; }
+    static int more(String s) { return s.spl~it("\\s+").length; }
+    static String star = "a" /* @002a/ + Main.secret() /* */;
+    static String slash = "b" /* *@002f + Main.secret() /* */;
+    static String line = "c" @002f/ no
+        + Main.secret();
+    // @000a static int hidden = 1;
+    /* @000d and @0027 */
+}
+"#;
+    // None of these is a word of its own or the end of one.
+    let fine = r#"class Fine {
+    static final String[] TEXTS = {
+        "@AC00", "\\u0022 + x", "\\\\u0022", "\\@0041", "\uuu00e9@0041", "@001b[0m", "@002a/ @002f/",
+        "\7@0038", "\47@0031", "\377@0031", "\101@0031", "\\1@0031", "// @0041 /* ",
+        """
+        @0041 \\u0022 \7
+        """,
+    };
+    static final char LETTER = '@0041', BACK = '\\';
+    static final int HALF = 4 / 2;
+    // @002a/ and @002f, \\u000a, "@0041
+    /** @2022 one @002a * / @002f ~ \\u0022 */
+    static int after = 1;
+}
+"#;
+    let main = "public class Main {\n    static String secret() { return \"s\"; }\n    public static void main(String[] args) { new Texts.Holder(); }\n}\n";
+    let java = |text: &str| text.replace('@', "\\u").replace('~', "\u{200d}");
+    let program = read_files(&[
+        ("Texts.java", &java(texts)),
+        ("Words.java", &java(words)),
+        ("Fine.java", &java(fine)),
+        ("Main.java", main),
+    ]);
+    let found: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    let mark = "Unicode escape of a quote, a backslash or a line break";
+    let outside = "Unicode escape outside of a literal and a comment";
+    let end = "Unicode escape in the end of a comment";
+    assert_eq!(
+        found,
+        [
+            ("Texts.java", 3, mark),
+            ("Texts.java", 4, mark),
+            ("Texts.java", 5, mark),
+            ("Texts.java", 6, mark),
+            ("Texts.java", 7, mark),
+            (
+                "Texts.java",
+                8,
+                "Unicode escape that goes on with an octal escape"
+            ),
+            ("Words.java", 2, outside),
+            (
+                "Words.java",
+                3,
+                "character that Java leaves out of a name (U+200D)"
+            ),
+            ("Words.java", 4, end),
+            ("Words.java", 5, end),
+            ("Words.java", 6, outside),
+            ("Words.java", 8, mark),
+            ("Words.java", 9, mark),
+        ]
     );
 }
 
