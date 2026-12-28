@@ -613,6 +613,29 @@ public class JvmFiles extends JvmIo {
             }
             return b.toString();
         });
+        kase("wrong UTF-8 in a Scanner", () -> {
+            StringBuilder b = new StringBuilder();
+            Path file = base.resolve("scanned");
+            // The last two are longer than its room, and than what is read at once.
+            for (String before : List.of("", "41420A", "4120".repeat(700), "EAB080".repeat(2731))) {
+                for (String wrong : WRONG) {
+                    for (String after : List.of("", "0A42")) {
+                        write(file, HexFormat.of().parseHex(before + wrong + after));
+                        for (boolean isFile : new boolean[] {true, false}) {
+                            b.append(result(() -> {
+                                StringBuilder lines = new StringBuilder();
+                                try (Scanner s = isFile ? new Scanner(file.toFile()) : new Scanner(file)) {
+                                    while (s.hasNextLine()) lines.append(s.nextLine()).append('/');
+                                }
+                                return brief(lines.toString());
+                            }));
+                        }
+                    }
+                }
+                b.append(' ');
+            }
+            return b.toString();
+        });
         kase("text that is not UTF-16", () -> {
             StringBuilder b = new StringBuilder();
             Path file = base.resolve("half");

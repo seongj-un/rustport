@@ -25,6 +25,19 @@ impl InputStreamReader {
             from,
             class,
             strict,
+            is_channel: false,
+            state: RefCell::default(),
+        }))
+    }
+
+    /// A strict one over the channel of a file, which never waits: it reads
+    /// on to the end of the file before it gives less than it is asked for.
+    pub(super) fn of_channel(from: InputStream) -> Reader {
+        Reader(Rc::new(Decoder {
+            from,
+            class: "sun.nio.cs.StreamDecoder",
+            strict: true,
+            is_channel: true,
             state: RefCell::default(),
         }))
     }
@@ -34,6 +47,7 @@ struct Decoder {
     from: InputStream,
     class: &'static str,
     strict: bool,
+    is_channel: bool,
     state: RefCell<State>,
 }
 
@@ -72,7 +86,7 @@ impl Decoder {
             let left = state.bytes.len() - state.at;
             // A character that does not fit any more is whole.
             let full = to.len() == most || left >= 4;
-            if full || last || (to.len() > had && !self.from.more()) {
+            if full || last || (to.len() > had && !self.has_more()) {
                 return Ok(());
             }
             state.bytes.drain(..state.at);
@@ -81,7 +95,7 @@ impl Decoder {
             let read = self.from.fetch(&mut state.bytes[left..]);
             state.bytes.truncate(left + *read.as_ref().unwrap_or(&0));
             if read? == 0 {
-                if to.len() > had {
+                if to.len() > had && !self.is_channel {
                     return Ok(());
                 }
                 last = true;
@@ -149,7 +163,12 @@ impl Source for Decoder {
 }
 
 impl Decoder {
+    /// Whether the next bytes come without waiting for them.
+    fn has_more(&self) -> bool {
+        self.is_channel || self.from.more()
+    }
+
     fn ready_now(&self, state: &State) -> bool {
-        state.at < state.bytes.len() || self.from.more()
+        state.at < state.bytes.len() || self.has_more()
     }
 }

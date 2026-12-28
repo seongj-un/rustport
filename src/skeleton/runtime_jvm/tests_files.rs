@@ -986,6 +986,29 @@ fn files_are_made_and_read_as_by_the_jdk() {
         }
         b
     });
+    c.case("wrong UTF-8 in a Scanner", || {
+        let (real, path) = (folder.0.join("scanned"), folder.path("scanned"));
+        let mut b = String::new();
+        for before in ["", "41420A", &"4120".repeat(700), &"EAB080".repeat(2731)] {
+            for wrong in WRONG.split(' ') {
+                for after in ["", "0A42"] {
+                    std::fs::write(&real, hex(&[before, wrong, after].concat())).unwrap();
+                    for s in [
+                        Scanner::from_file(&path.to_file()),
+                        Scanner::from_file(&path),
+                    ] {
+                        let (s, mut lines) = (s.unwrap(), JString::default());
+                        while s.has_next_line() {
+                            lines = lines.concat(s.next_line().unwrap()).concat("/");
+                        }
+                        b += &["=", &brief(&lines)].concat();
+                    }
+                }
+            }
+            b += " ";
+        }
+        b
+    });
     c.case("text that is not UTF-16", || {
         let (real, path) = (folder.0.join("half"), folder.path("half"));
         let read = || folder.shown(files::read_string(&path));

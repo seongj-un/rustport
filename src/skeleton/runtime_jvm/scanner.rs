@@ -317,12 +317,7 @@ pub trait Scanned {
 impl Scanned for File {
     fn open_to_scan(&self) -> Result<Reader, Throwable> {
         let file = disk::open_stream(&self.get_path(), OpenOptions::new().read(true))?;
-        let from = InputStream::of_file(file);
-        Ok(InputStreamReader::made(
-            from,
-            "sun.nio.cs.StreamDecoder",
-            true,
-        ))
+        Ok(InputStreamReader::of_channel(InputStream::of_file(file)))
     }
 }
 
