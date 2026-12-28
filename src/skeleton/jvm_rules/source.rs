@@ -258,7 +258,7 @@ mod tests {
         // An octal escape has three digits at most.
         assert_eq!(
             text_of(r#""\0331\0001\477\400""#).unwrap(),
-            "\u{1b}1\01'7 0"
+            "\u{1b}1\u{0}1'7 0"
         );
         assert_eq!(text_of(r#""\ud800""#), None);
         assert_eq!(text_of("\"\"\"\nx\"\"\""), None);
