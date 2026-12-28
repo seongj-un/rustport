@@ -1292,7 +1292,7 @@ fn help_and_version_exit_0() {
         "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
         "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
         "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
-        "           Java는 아직 받지 않습니다. Java 샘플은 record와 compare만 됩니다.",
+        "           Java와 Kotlin은 아직 받지 않습니다. 샘플의 record와 compare만 됩니다.",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}\n{text}");
     }
@@ -1302,9 +1302,9 @@ fn help_and_version_exit_0() {
 }
 
 /// The source file does not parse, so a run that reads the project first
-/// ends with another error (as does one without the Go or Java toolchain).
+/// ends with another error (as does one without the language's toolchain).
 #[test]
-fn a_partial_conversion_refuses_a_go_or_java_project_before_reading_it() {
+fn a_partial_conversion_refuses_a_go_java_or_kotlin_project_before_reading_it() {
     refuses_a_partial_conversion(
         "go",
         &[
@@ -1317,6 +1317,11 @@ fn a_partial_conversion_refuses_a_go_or_java_project_before_reading_it() {
         "java",
         &[("src/app/Main.java", "not a Java file\n")],
         "app/Main.java:Main.main",
+    );
+    refuses_a_partial_conversion(
+        "kotlin",
+        &[("src/app/Main.kt", "not a Kotlin file\n")],
+        "app/Main.kt:main",
     );
 }
 
@@ -1360,25 +1365,33 @@ fn refuses_a_partial_conversion(lang: &str, files: &[(&str, &str)], function: &s
     }
 }
 
-/// Issue #344: Java has `record` and `compare` first. `convert` says so
-/// before it writes anything or asks a model, however it learned the
-/// language.
+/// Issues #344 and #345: Java and Kotlin have `record` and `compare` first.
+/// `convert` says so before it writes anything or asks a model, however it
+/// learned the language.
 #[test]
-fn convert_refuses_a_java_project_until_its_frontend_is_here() {
+fn convert_refuses_a_java_or_kotlin_project_until_its_frontend_is_here() {
+    refuses_to_convert(
+        "java",
+        "Java",
+        "app/Main.java",
+        "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n",
+        "java/tabbook",
+    );
+}
+
+fn refuses_to_convert(lang: &str, name: &str, file: &str, main: &str, sample: &str) {
     let tmp = tempfile::tempdir().unwrap();
-    let main =
-        "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n";
     let guessed = tmp.path().join("guessed");
-    write(&guessed.join("src/app/Main.java"), main);
-    // `--lang java` is taken at its word, whatever the files are.
+    write(&guessed.join("src").join(file), main);
+    // `--lang` is taken at its word, whatever the files are.
     let told = tmp.path().join("told");
     write(&told.join("src/main.py"), "LIMIT = 3\n");
-    let sample = repo().join("samples/java/tabbook");
+    let sample = repo().join("samples").join(sample);
     let to = tmp.path().join("out");
     let runs: [(&Path, &[&str]); 4] = [
         (&guessed, &[]),
         (&guessed, &["--skeleton-only"]),
-        (&told, &["--lang", "java"]),
+        (&told, &["--lang", lang]),
         (&sample, &["--skeleton-only"]),
     ];
     for (project, options) in runs {
@@ -1393,14 +1406,14 @@ fn convert_refuses_a_java_project_until_its_frontend_is_here() {
         assert_eq!(
             stderr_text(&out),
             format!(
-                "rustport: Java 변환은 아직 지원하지 않습니다. Java 샘플은 record와 compare만 됩니다: {}\n",
+                "rustport: {name} 변환은 아직 지원하지 않습니다. {name} 샘플은 record와 compare만 됩니다: {}\n",
                 project.display()
             ),
-            "{options:?}"
+            "{lang} {options:?}"
         );
-        assert_eq!(out.status.code(), Some(2), "{options:?}");
-        assert_eq!(stdout_text(&out), "", "{options:?}");
-        assert!(!to.exists(), "{options:?}");
+        assert_eq!(out.status.code(), Some(2), "{lang} {options:?}");
+        assert_eq!(stdout_text(&out), "", "{lang} {options:?}");
+        assert!(!to.exists(), "{lang} {options:?}");
     }
 }
 
