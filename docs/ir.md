@@ -138,7 +138,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
     - 쓰는 쪽이 넣으면 쓰는 쪽의 타입 인자에 붙습니다: `Box<String?>`, `extends Base<String?>`, `implements Visitor<String?>`, `<B extends Base<String?>>`. `T`로 적힌 멤버에 null이 오는지는 `T` 자리의 인자까지 봐야 압니다. 하위 클래스는 `extends`와 `implements`의 인자를 봅니다.
     - 재정의한 메서드와 재정의된 메서드의 타입은 언제나 서로 맞습니다. 재정의한 쪽 하나가 null을 만들면 위의 메서드에도 붙습니다.
     - 안쪽 클래스의 타입에는 바깥 클래스의 인자가 적히지 않습니다. 그래서 다른 객체의 안쪽 객체에 null을 넣으면(`b.new In(..).kept = null`) 안쪽 클래스의 `T`에 붙습니다.
-    - 값이 `Object`처럼 안에 든 것을 말하지 않는 타입을 거쳐 `Box<?>`나 `List<?>`로 되돌아오면(`instanceof`, 형 변환, 레코드 패턴) 안에 든 것에는 언제나 null이 올 수 있다고 봅니다. 실행마다 달라지는 순서와 글은 그 값을 따라가므로 되돌아온 뒤에도 `unsupported`에 적힙니다.
+    - 값이 `Object`처럼 안에 든 것을 말하지 않는 타입을 거쳐 `Box<?>`나 `List<?>`로 되돌아오면(`instanceof`, 형 변환, 레코드 패턴, `Object[]`로도 쓰인 `Box<?>[]`) 안에 든 것에는 언제나 null이 올 수 있다고 봅니다. 실행마다 달라지는 순서와 글은 그 값을 따라가므로 되돌아온 뒤에도 `unsupported`에 적힙니다.
   - JDK의 클래스는 `runtime`(`java.util.List`), `String`은 `string`입니다.
 - 알려진 빈틈(적지 않습니다): `StackOverflowError`와 `OutOfMemoryError`, 더 좁은 타입의 배열을 넓은 타입으로 받아 넣을 때의 `ArrayStoreException`, 도는 중인 컬렉션을 다른 메서드가 바꾸거나 다른 이름으로 바꿀 때의 `ConcurrentModificationException`, 기본 로캘에 따라 달라지는 서식(C 로캘로 봅니다).
 

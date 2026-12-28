@@ -2115,6 +2115,82 @@ fn what_a_class_holds_by_its_declaration_goes_along_in_what_holds_it() {
     assert_only_what_differs_is_listed(&ways);
 }
 
+/// A `Box<?>[]` is an `Object[]` too: what goes in there comes out of it.
+#[test]
+fn an_array_gives_what_was_put_in_it_by_a_wider_type() {
+    let low = "static class Low extends Box<$X> { Low() { super($V); } }";
+    let two =
+        "static class Two<A, B> extends Box<B> { A a; Two(A a, B b) { super(b); this.a = a; } }";
+    let ways = [
+        (
+            "Wider",
+            low.to_string(),
+            "Box<?>[] own = new Box<?>[1]; Object[] all = own; all[0] = new Low(); System.out.println(own[0].v);",
+        ),
+        (
+            "Above",
+            two.into(),
+            "Two<?, ?>[] own = new Two<?, ?>[1]; Box<?>[] all = own; all[0] = new Two<>($V, \"x\"); System.out.println(own[0].a);",
+        ),
+        (
+            "Nested",
+            low.into(),
+            "Box<?>[][] own = new Box<?>[1][1]; Object[] all = own; all[0] = new Low[] {new Low()}; System.out.println(own[0][0].v);",
+        ),
+        (
+            "Passed",
+            format!("{low} static void put(Object[] all) {{ all[0] = new Low(); }}"),
+            "Box<?>[] own = new Box<?>[1]; put(own); System.out.println(own[0].v);",
+        ),
+        (
+            "Narrowed",
+            low.into(),
+            "Object[] all = new Box<?>[1]; Box<?>[] own = (Box<?>[]) all; all[0] = new Low(); System.out.println(own[0].v);",
+        ),
+    ];
+    let ways: Vec<_> = ways.iter().map(|(n, c, s)| (*n, c.as_str(), *s)).collect();
+    assert_only_what_differs_is_listed(&ways);
+}
+
+/// Nothing hides in an array of the same type, and a narrower one holds what
+/// it says.
+#[test]
+fn an_array_of_one_type_holds_no_null_for_its_wider_uses() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static class Box<T> { T v; Box(T v) { this.v = v; } }
+    static class Two<A, B> extends Box<B> { A a; Two(A a, B b) { super(b); this.a = a; } }
+
+    static String same(Box<String>[] own) { Box<String>[] all = own; return all[0].v; }
+    static String above(Two<Integer, String>[] own) { Box<String>[] all = own; return all[0].v; }
+    static String put(Two<Integer, String>[] own) {
+        Object[] all = own;
+        all[0] = new Two<>(1, "a");
+        return own[0].v;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void main(String[] args) {
+        System.out.println(same(new Box[] {new Box<>("a")}));
+        System.out.println(above(new Two[] {new Two<>(1, "a")}));
+        System.out.println(put(new Two[] {new Two<>(1, "a")}));
+    }
+}
+"#,
+    )]);
+    let of = |signature: &str| header(&function(&program, "Main", signature));
+    assert_eq!(of("same(Main.Box[])"), "(Main.Box<String>[]) -> String");
+    assert_eq!(
+        of("above(Main.Two[])"),
+        "(Main.Two<i32, String>[]) -> String"
+    );
+    assert_eq!(
+        of("put(Main.Two[])"),
+        "(Main.Two<i32?, String?>[]) -> String?"
+    );
+}
+
 /// Its own text is not made of what it holds, and nothing comes out of a
 /// `Comparable<Person>`: a printer of any value is no stop for them.
 #[test]
