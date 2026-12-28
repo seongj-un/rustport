@@ -1117,7 +1117,7 @@ function asyncForm(node) {
     if (PROMISE_METHODS.has(callee.name.text) && makesPromise(callee.expression)) return handledPromise(node, callee) ?? settled(node);
     // It says how the program ends, not the runtime.
     const [event] = node.arguments ?? [];
-    if (isGlobalName(callee.expression, "process") && event && ts.isStringLiteralLike(event) && REJECTION_EVENTS.has(event.text)) {
+    if (isProcessObject(callee.expression) && event && ts.isStringLiteralLike(event) && REJECTION_EVENTS.has(event.text)) {
       return `process.${callee.name.text} of ${event.text}`;
     }
   }
