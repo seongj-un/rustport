@@ -117,7 +117,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
   - `kind`(`class`, `record`, `enum`, `interface`), `binary_name`(`shop.Main$Row`), `modifiers`(언어가 붙이는 것 포함), `type_bounds`(타입 매개변수의 상한), `implements`, `permits`(봉인된 타입을 잇는 클래스, 적지 않았어도 채움).
   - `outer`(둘러싼 클래스), `holds_outer`(바깥 객체를 정말 쓸 때만 참), `local`(선언한 메서드의 `signature`), `anonymous`, `captures`(가져다 쓰는 지역 변수).
   - `changed`: 만들어진 뒤에, 또는 다른 코드가 볼 수 있게 된 뒤에 필드가 바뀌는 객체가 있음. 이때 뼈대는 공유 손잡이를 씁니다. 상속으로 이어진 클래스는 함께 참입니다. 필드가 담은 컬렉션이나 배열을 바꾸는 것은 세지 않습니다(그 컬렉션이 따로 객체입니다). `changed_because`에 이유를 5개까지 적습니다.
-  - `identity`: 두 객체가 같은 객체인지 묻는 코드가 있음(`==`, `Object`의 `equals`나 `hashCode`). 자기 `equals`가 없는 클래스가 집합의 원소나 맵의 키가 되는 것(`Collectors.toSet()`, `Set.copyOf`)과 `super.equals(o)`도 셉니다.
+  - `identity`: 두 객체가 같은 객체인지 묻는 코드가 있음(`==`, `Object`의 `equals`나 `hashCode`). 자기 `equals`가 없는 클래스를 집합이나 맵이 견주는 것(원소와 키를 넣거나 찾는 호출, `Collectors.toSet()`, `Set.copyOf`)과 `super.equals(o)`도 셉니다. `Collections.singleton`과 `singletonMap`은 만들 때 견주지 않으므로, 그 뒤에 `contains`나 `get`처럼 견주는 호출이 있을 때만 셉니다.
   - `constants`(열거형: `name`, `source`, `line`, 몸이 있는 상수면 그 클래스 `body`), `constructors`.
   - `static_init`: 클래스를 처음 쓸 때 한 번 도는 것을 도는 순서로. 열거형의 상수, 그 뒤에 컴파일 시점 상수가 아닌 정적 필드와 `static { .. }`. `field`가 없으면 블록입니다. `static_plain`이 참이면 값만 만들어서 언제 돌아도 차이가 없습니다. `static_raises`는 그 코드가 끝날 수 있는 예외이고, 그때 클래스를 처음 쓴 자리는 `ExceptionInInitializerError`로 끝납니다. `instance_init`은 `super(..)` 뒤에 객체마다 도는 것입니다.
 - 필드의 `literal`: 컴파일 시점 상수의 값(`char`는 숫자). NaN과 무한대는 JSON에 쓸 수 없어 빠집니다. `mutated`: 바뀌는 것이 다른 코드에 보임. 객체(정적 필드는 클래스)가 만들어진 뒤에 바뀌거나, 값을 넣기 전에 읽습니다(생성자가 부른 메서드, 정적 초기화 도중에 부른 코드). 넣기 전에 읽을 수 있는 필드에는 `jvm_nullable`도 붙습니다.
@@ -135,6 +135,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
     - 쓰는 쪽이 넣으면 쓰는 쪽의 타입 인자에 붙습니다: `Box<String?>`, `extends Base<String?>`, `implements Visitor<String?>`, `<B extends Base<String?>>`. `T`로 적힌 멤버에 null이 오는지는 `T` 자리의 인자까지 봐야 압니다. 하위 클래스는 `extends`와 `implements`의 인자를 봅니다.
     - 재정의한 메서드와 재정의된 메서드의 타입은 언제나 서로 맞습니다. 재정의한 쪽 하나가 null을 만들면 위의 메서드에도 붙습니다.
     - 안쪽 클래스의 타입에는 바깥 클래스의 인자가 적히지 않습니다. 그래서 다른 객체의 안쪽 객체에 null을 넣으면(`b.new In(..).kept = null`) 안쪽 클래스의 `T`에 붙습니다.
+    - 값이 `Object`처럼 안에 든 것을 말하지 않는 타입을 거쳐 `Box<?>`나 `List<?>`로 되돌아오면(`instanceof`, 형 변환, 레코드 패턴) 안에 든 것에는 언제나 null이 올 수 있다고 봅니다. 실행마다 달라지는 순서와 글은 그 값을 따라가므로 되돌아온 뒤에도 `unsupported`에 적힙니다.
   - JDK의 클래스는 `runtime`(`java.util.List`), `String`은 `string`입니다.
 - 알려진 빈틈(적지 않습니다): `StackOverflowError`와 `OutOfMemoryError`, 더 좁은 타입의 배열을 넓은 타입으로 받아 넣을 때의 `ArrayStoreException`, 도는 중인 컬렉션을 다른 메서드가 바꾸거나 다른 이름으로 바꿀 때의 `ConcurrentModificationException`, 기본 로캘에 따라 달라지는 서식(C 로캘로 봅니다).
 
