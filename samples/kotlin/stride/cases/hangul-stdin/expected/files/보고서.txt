@@ -1,0 +1,4 @@
+day  what    km   time  pace  note
+  1  run   6.50  41:07  6:20  한강
+  1  run   5.00  25:00  5:00  남산
+  1  rest                     비가 옴

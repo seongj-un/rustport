@@ -1,0 +1,2 @@
+stride: --goal needs a value
+usage: stride [--by day|km|pace] [--goal KM] [--csv] [-o FILE] [-k] [FILE ...]

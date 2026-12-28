@@ -18,6 +18,7 @@ pub enum Lang {
     C,
     Go,
     Java,
+    Kotlin,
 }
 
 /// Folders a language guess never looks into (dependencies, build output,
@@ -27,13 +28,20 @@ const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "venv",
 const MAX_GUESS_ENTRIES: usize = 10_000;
 
 /// The names `sample.toml` and `--lang` accept, for messages.
-pub const LANG_NAMES: &str = "python, ts, c, go, java";
+pub const LANG_NAMES: &str = "python, ts, c, go, java, kotlin";
 
 impl Lang {
-    pub const ALL: [Lang; 5] = [Lang::Python, Lang::Ts, Lang::C, Lang::Go, Lang::Java];
+    pub const ALL: [Lang; 6] = [
+        Lang::Python,
+        Lang::Ts,
+        Lang::C,
+        Lang::Go,
+        Lang::Java,
+        Lang::Kotlin,
+    ];
 
     /// The name used in `sample.toml` and `--lang`: `python`, `ts`, `c`,
-    /// `go`, `java`.
+    /// `go`, `java`, `kotlin`.
     pub fn parse(name: &str) -> Option<Lang> {
         match name {
             "python" => Some(Lang::Python),
@@ -41,6 +49,7 @@ impl Lang {
             "c" => Some(Lang::C),
             "go" => Some(Lang::Go),
             "java" => Some(Lang::Java),
+            "kotlin" => Some(Lang::Kotlin),
             _ => None,
         }
     }
@@ -52,6 +61,7 @@ impl Lang {
             Lang::C => "c",
             Lang::Go => "go",
             Lang::Java => "java",
+            Lang::Kotlin => "kotlin",
         }
     }
 
@@ -62,11 +72,13 @@ impl Lang {
             Lang::C => 2,
             Lang::Go => 3,
             Lang::Java => 4,
+            Lang::Kotlin => 5,
         }
     }
 
     /// The language a source file name belongs to. Declaration files
-    /// (`.d.ts`) hold no code to convert and count for nothing.
+    /// (`.d.ts`) hold no code to convert and count for nothing; neither do
+    /// Kotlin scripts (`.kts`), which are mostly another project's Gradle build.
     fn of_file(name: &str) -> Option<Lang> {
         if name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts") {
             return None;
@@ -77,6 +89,7 @@ impl Lang {
             "c" | "h" => Some(Lang::C),
             "go" => Some(Lang::Go),
             "java" => Some(Lang::Java),
+            "kt" => Some(Lang::Kotlin),
             _ => None,
         }
     }
@@ -90,8 +103,8 @@ impl fmt::Display for Lang {
 
 /// Guesses the language of the project in `dir`: the `lang` of its
 /// `sample.toml` when there is one, otherwise the only language whose source
-/// files (`.py`; `.ts`/`.mts`/`.cts`; `.c`/`.h`; `.go`; `.java`) appear
-/// under it.
+/// files (`.py`; `.ts`/`.mts`/`.cts`; `.c`/`.h`; `.go`; `.java`; `.kt`)
+/// appear under it.
 /// Hidden folders and dependency or build folders are not searched.
 pub fn detect(dir: &Path) -> Result<Lang, Error> {
     let manifest = dir.join("sample.toml");
@@ -160,7 +173,7 @@ pub fn detect(dir: &Path) -> Result<Lang, Error> {
     match found.as_slice() {
         [(lang, _)] => Ok(*lang),
         [] => Err(Error::usage(format!(
-            "언어를 추정할 .py, .ts, .c, .go, .java 파일이 없습니다. --lang으로 언어를 지정하세요: {}",
+            "언어를 추정할 .py, .ts, .c, .go, .java, .kt 파일이 없습니다. --lang으로 언어를 지정하세요: {}",
             show_path(dir)
         ))),
         several => {
@@ -189,18 +202,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_accepts_only_the_five_names() {
+    fn parse_accepts_only_the_six_names() {
         assert_eq!(Lang::parse("python"), Some(Lang::Python));
         assert_eq!(Lang::parse("ts"), Some(Lang::Ts));
         assert_eq!(Lang::parse("c"), Some(Lang::C));
         assert_eq!(Lang::parse("go"), Some(Lang::Go));
         assert_eq!(Lang::parse("java"), Some(Lang::Java));
+        assert_eq!(Lang::parse("kotlin"), Some(Lang::Kotlin));
         assert_eq!(Lang::parse("typescript"), None);
         assert_eq!(Lang::parse("C"), None);
         assert_eq!(Lang::parse("golang"), None);
         assert_eq!(Lang::parse("Java"), None);
         assert_eq!(Lang::parse("javascript"), None);
         assert_eq!(Lang::parse("jav"), None);
+        assert_eq!(Lang::parse("Kotlin"), None);
+        assert_eq!(Lang::parse("kt"), None);
         for lang in Lang::ALL {
             assert_eq!(Lang::parse(lang.as_str()), Some(lang));
             assert!(LANG_NAMES.contains(lang.as_str()), "{lang}");
@@ -222,11 +238,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         touch(dir.path(), "src/main/java/app/Main.java");
         touch(dir.path(), "src/main/java/app/Tab.java");
-        // Build output (Maven's `target/`), class files and Kotlin sources
-        // are no Java sources.
+        // Build output (Maven's `target/`), class files and Gradle's Kotlin
+        // scripts are no sources.
         touch(dir.path(), "target/generated-sources/x.c");
         touch(dir.path(), "out/app/Main.class");
-        touch(dir.path(), "src/main/kotlin/app/Extra.kt");
+        touch(dir.path(), "build.gradle.kts");
         assert_eq!(detect(dir.path()).unwrap(), Lang::Java);
 
         touch(dir.path(), "tools/gen.py");
@@ -243,6 +259,31 @@ mod tests {
         let err = detect(classes.path()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Usage);
         assert!(err.message().contains(".java"), "{}", err.message());
+    }
+
+    #[test]
+    fn detect_finds_kotlin_and_asks_when_java_is_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(dir.path(), "src/main/kotlin/app/Main.kt");
+        touch(dir.path(), "src/main/kotlin/app/Text.kt");
+        touch(dir.path(), "build.gradle.kts");
+        touch(dir.path(), "settings.gradle.kts");
+        assert_eq!(detect(dir.path()).unwrap(), Lang::Kotlin);
+
+        touch(dir.path(), "src/main/java/app/Old.java");
+        let err = detect(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        assert!(
+            err.message().contains("java 1개, kotlin 2개") && err.message().contains("--lang"),
+            "{}",
+            err.message()
+        );
+
+        let scripts = tempfile::tempdir().unwrap();
+        touch(scripts.path(), "build.gradle.kts");
+        let err = detect(scripts.path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        assert!(err.message().contains(".kt "), "{}", err.message());
     }
 
     #[test]

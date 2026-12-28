@@ -1,7 +1,7 @@
 //! The `record`, `compare` and `convert` commands.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -122,12 +122,7 @@ pub(crate) fn original_jail(
     bin_dir: Option<&Path>,
     extra_read: Option<&Path>,
 ) -> Jail {
-    let path = sandbox::host_path();
-    let mut policy = Policy::base(Some(&path));
-    policy.read(src);
-    if let Some(program) = argv.first() {
-        policy.program(Some(&path), program);
-    }
+    let mut policy = original_policy(&sandbox::host_path(), argv, src);
     if let Some(dir) = bin_dir {
         policy.read_exec(dir);
     }
@@ -135,6 +130,30 @@ pub(crate) fn original_jail(
         policy.read(dir);
     }
     Jail::new(isolation, policy)
+}
+
+/// What every command of an original may read: the system folders, the
+/// folders of `path` (its `PATH`), the sample's `src`, and the installation
+/// of the program the command starts with.
+fn original_policy(path: &OsStr, argv: &[OsString], src: &Path) -> Policy {
+    let mut policy = Policy::base(Some(path));
+    policy.read(src);
+    if let Some(program) = argv.first() {
+        policy.program(Some(path), program);
+    }
+    policy
+}
+
+/// What an original's build command may read. A Kotlin build may also read
+/// and run the installation of the `java` on `path`: `kotlinc` is a script
+/// that starts it, and only the first word's installation is open otherwise
+/// (docs/sandbox.md "JVM"). No other build and no case gets it.
+fn build_policy(lang: Lang, path: &OsStr, argv: &[OsString], src: &Path) -> Policy {
+    let mut policy = original_policy(path, argv, src);
+    if lang == Lang::Kotlin {
+        policy.program(Some(path), OsStr::new("java"));
+    }
+    policy
 }
 
 /// The words of a build command as rustport runs it: a C compiler gets
@@ -194,7 +213,8 @@ pub fn build_original(
     }
     let mut argv = sample::expand(words.as_deref().unwrap_or(build), &src, Some(&bin));
     argv.extend(extra.iter().cloned());
-    let confine = original_jail(isolation, &argv, &src, None, None)
+    let policy = build_policy(sample.lang, &sandbox::host_path(), &argv, &src);
+    let confine = Jail::new(isolation, policy)
         .confine(&[dir.path()])
         .map_err(|e| Error::failed(e.to_string()))?;
     // A Go build gets the Go settings of every Go toolchain run, its caches
@@ -1459,6 +1479,53 @@ mod tests {
         assert_eq!(run(Lang::C, &["sh", "build.sh"]), None);
         assert_eq!(run(Lang::Python, &["cc", "a.c"]).as_deref(), Some("cc a.c"));
         assert_eq!(run(Lang::Go, &["go", "build"]).as_deref(), Some("go build"));
+    }
+
+    /// Issue #345: `kotlinc` starts the `java` on `PATH`, so a Kotlin build,
+    /// and no other, may read and run that JDK. Nothing else is opened.
+    #[test]
+    fn only_a_kotlin_build_opens_the_java_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tempfile::tempdir().unwrap();
+        let root = tools.path().canonicalize().unwrap();
+        let mut folders = Vec::new();
+        for (home, program) in [
+            ("kotlinc", "kotlinc"),
+            ("jdk-25", "java"),
+            ("jdk-8", "java"),
+        ] {
+            let bin = root.join(home).join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join(program), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(bin.join(program), fs::Permissions::from_mode(0o755)).unwrap();
+            folders.push(bin);
+        }
+        let path = std::env::join_paths(&folders).unwrap();
+        let (src, argv) = (root.join("src"), [OsString::from("kotlinc")]);
+
+        let plain = original_policy(&path, &argv, &src);
+        for lang in Lang::ALL {
+            let opened = build_policy(lang, &path, &argv, &src);
+            if lang != Lang::Kotlin {
+                assert_eq!(opened, plain, "{lang}");
+                continue;
+            }
+            // The first `java` of `PATH` and its JDK, read and run only: as
+            // found, then with links resolved (the same here).
+            let mut want = plain.clone();
+            for _ in 0..2 {
+                want.read_exec(&root.join("jdk-25/bin/java"));
+                want.read_exec(&root.join("jdk-25"));
+            }
+            assert_eq!(opened, want);
+        }
+
+        // Without a `java` on `PATH` there is nothing to open.
+        let path = std::env::join_paths(&folders[..1]).unwrap();
+        assert_eq!(
+            build_policy(Lang::Kotlin, &path, &argv, &src),
+            original_policy(&path, &argv, &src)
+        );
     }
 
     /// `--target-dir` may sit in a tree someone else made: a `CACHEDIR.TAG`
