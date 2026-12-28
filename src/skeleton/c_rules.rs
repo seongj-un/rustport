@@ -56,6 +56,9 @@ struct Gen<'p> {
     model_types: BTreeMap<(String, String), (String, String)>,
     /// (module file, C name) to the Rust name of functions and constants.
     values: BTreeMap<(String, String), String>,
+    /// (module file, item name) to the Rust names of a struct's fields, in
+    /// order: every value of the struct is written with them.
+    fields: BTreeMap<(&'p str, &'p str), Vec<String>>,
     /// The Rust types of the program's functions by their C type
     /// ([`Gen::functions_by_type`]).
     functions: BTreeMap<String, FunctionTypes>,
@@ -97,9 +100,15 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             .iter()
             .map(|item| ((module.file.as_str(), item.name()), item))
     });
+    let items: Items = items.collect();
+    let fields = items.iter().filter_map(|(key, item)| match item {
+        Item::Interface(s) => Some((*key, field_names(s))),
+        _ => None,
+    });
     let mut g = Gen {
         program,
-        items: items.collect(),
+        fields: fields.collect(),
+        items,
         modules,
         declared: BTreeMap::new(),
         model_types: BTreeMap::new(),
@@ -779,7 +788,8 @@ impl<'p> Gen<'p> {
                         let names: usize = s.fields.iter().map(|f| f.name.len()).sum();
                         *left = left.checked_sub((rust.len() + names) / 64)?;
                         let mut fields = Vec::new();
-                        for (i, (f, name)) in s.fields.iter().zip(field_names(s)).enumerate() {
+                        let names = &self.fields[&(file.as_str(), name.as_str())];
+                        for (i, (f, name)) in s.fields.iter().zip(names).enumerate() {
                             let value = given.get(i).unwrap_or(&Value::Null);
                             let text = self.value_text(&f.ty, value, left)?;
                             fields.push(format!("{name}: {text}"));
@@ -1199,11 +1209,12 @@ impl Gen<'_> {
                         escape_controls(&s.name),
                         d.rust
                     );
-                    for (f, name) in s.fields.iter().zip(field_names(s)) {
+                    let names = &self.fields[&(module.file.as_str(), s.name.as_str())];
+                    for (f, name) in s.fields.iter().zip(names) {
                         let ty = self
                             .value_ty(&f.ty)
                             .expect("declared structs have value fields");
-                        if name != value_name(&f.name) {
+                        if *name != value_name(&f.name) {
                             let _ = writeln!(header, "    /// C `{}`.", escape_controls(&f.name));
                         }
                         let _ = writeln!(header, "    pub {name}: {ty},");
