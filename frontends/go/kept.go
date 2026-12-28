@@ -154,16 +154,42 @@ func (x *extractor) keptInPlace(lhs, e ast.Expr, info *types.Info, f *useFlags) 
 	}
 }
 
-// holdsParts: a value of type t has a slice or map in it, or points at one
-// that has.
-func holdsParts(t types.Type) bool {
+// holdsParts: a value of type t has a slice or map in it, or leads to one
+// through its pointers (`g.b.items`, where b is a pointer).
+func (x *extractor) holdsParts(t types.Type) bool {
 	if t == nil {
 		return false
 	}
-	if ptr, ok := t.Underlying().(*types.Pointer); ok {
-		t = ptr.Elem()
+	if got, ok := x.partsIn[t]; ok {
+		return got
 	}
-	return holdsShared(t, 0)
+	found := false
+	seen := map[types.Type]bool{}
+	for todo := []types.Type{t}; len(todo) > 0 && !found; {
+		t := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		switch u := t.Underlying().(type) {
+		case *types.Slice, *types.Map, *types.Chan:
+			found = true
+		case *types.Pointer:
+			todo = append(todo, u.Elem())
+		case *types.Array:
+			todo = append(todo, u.Elem())
+		case *types.Struct:
+			for f := range u.Fields() {
+				todo = append(todo, f.Type())
+			}
+		}
+	}
+	if x.partsIn == nil {
+		x.partsIn = map[types.Type]bool{}
+	}
+	x.partsIn[t] = found
+	return found
 }
 
 // partInto follows an element or a field of a variable that is put in lhs,
@@ -171,7 +197,7 @@ func holdsParts(t types.Type) bool {
 // variable is done with the one in the element too.
 func (x *extractor) partInto(lhs ast.Expr, info *types.Info, root ast.Node, depth int, f *useFlags) {
 	v := localOf(lhs, info)
-	if len(x.keepers) == 0 || v == nil || depth >= maxAliasDepth || !holdsParts(v.Type()) {
+	if len(x.keepers) == 0 || v == nil || depth >= maxAliasDepth || !x.holdsParts(v.Type()) {
 		return
 	}
 	f.mergeKept(x.usesOf(v, root, info, depth+1))
@@ -182,7 +208,7 @@ func (x *extractor) partInto(lhs ast.Expr, info *types.Info, root ast.Node, dept
 // itself.
 func (x *extractor) keptByValue(call *ast.CallExpr, k int, info *types.Info, f *useFlags) {
 	t := info.TypeOf(call.Args[k])
-	if len(x.keepers) == 0 || !holdsParts(t) {
+	if len(x.keepers) == 0 || !x.holdsParts(t) {
 		return
 	}
 	var runs []*types.Signature
@@ -222,7 +248,7 @@ func (x *extractor) readLiterals() (changed bool) {
 	for _, sig := range x.funcValues {
 		for v := range sig.Params().Variables() {
 			lit, ok := x.litOwner[v]
-			if !ok || !holdsParts(v.Type()) {
+			if !ok || !x.holdsParts(v.Type()) {
 				continue
 			}
 			if flags := x.usesOf(v, lit.d.Body, lit.p.info, 0); flags != x.litFlags[v] {
@@ -389,11 +415,11 @@ type taken struct {
 // takenFrom are the variables of a function that have a slice or map which
 // another one had: `m := groups[k]`, `seen := m`, `for _, m := range
 // groups`.
-func takenFrom(body ast.Node, info *types.Info) map[*types.Var][]taken {
+func (x *extractor) takenFrom(body ast.Node, info *types.Info) map[*types.Var][]taken {
 	found := map[*types.Var][]taken{}
 	link := func(lhs, rhs ast.Expr, in *ast.RangeStmt) {
 		v := localOf(lhs, info)
-		if v == nil || !holdsParts(v.Type()) {
+		if v == nil || !x.holdsParts(v.Type()) {
 			return
 		}
 		for {
@@ -488,7 +514,7 @@ func apart(stack []ast.Node, info *types.Info) bool {
 // used again after that, when either of the two changes it. The variables
 // that may have the same one (takenFrom) count as one.
 func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
-	from := takenFrom(fd.Body, info)
+	from := x.takenFrom(fd.Body, info)
 	// outside: v, or a variable it was taken from, is declared before start
 	// or after end, those of a loop or a function literal (loop is nil).
 	var outside func(v *types.Var, start, end token.Pos, loop ast.Node, seen map[*types.Var]bool) bool

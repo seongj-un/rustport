@@ -1384,6 +1384,70 @@ fn a_map_that_has_another_name_too_stops() {
     }
 }
 
+/// Issue #231: a copy of a struct or an array has the same pointers, so what
+/// is behind them is changed for all the copies.
+#[test]
+fn a_copy_that_has_the_same_pointer_stops() {
+    const PART: &str =
+        "type base struct{ items map[string]int }\ntype group struct { b *base; n int }";
+    const GROUP: &str = "g := group{b: &base{map[string]int{}}}; ";
+    // (the line that stops, declarations, body of `main`)
+    for (stops, decls, body) in [
+        (
+            Some("register(\"c\", &count{g.b.items})"),
+            PART,
+            "GROUP register(\"c\", &count{g.b.items}); h := g; h.b.items[\"q\"] = 1",
+        ),
+        (
+            Some("register(\"a\", add{g.b.items})"),
+            PART,
+            "GROUP h := g; register(\"a\", add{g.b.items}); fmt.Println(h.b.items)",
+        ),
+        (
+            Some("register(\"c\", &count{g.b.items})"),
+            PART,
+            "GROUP register(\"c\", &count{g.b.items}); var h group = g; h.b.items[\"q\"] = 1",
+        ),
+        (
+            Some("register(\"c\", &count{g[0].items})"),
+            PART,
+            "g := [2]*base{{map[string]int{}}, nil}; register(\"c\", &count{g[0].items}); h := g; h[0].items[\"q\"] = 1",
+        ),
+        (
+            Some("register(\"c\", &count{gs[0].b.items})"),
+            PART,
+            "GROUP gs := []group{g}; register(\"c\", &count{gs[0].b.items}); for _, h := range gs { h.b.items[\"q\"] = 1 }",
+        ),
+        (
+            Some("register(\"c\", &count{g.b.items})"),
+            PART,
+            "GROUP register(\"c\", &count{g.b.items}); h := g; f := func() { h.b.items[\"q\"] = 1 }; f()",
+        ),
+        (
+            Some("register(\"c\", &count{g.b.items})"),
+            "type base struct{ items map[string]int }\ntype group struct { b *base; n int }\nfunc fill(g group) { g.b.items[\"q\"] = 1 }",
+            "GROUP register(\"c\", &count{g.b.items}); h := g; fill(h)",
+        ),
+        (
+            Some("register(\"c\", &count{gs[0].items})"),
+            PART,
+            "gs := []base{{map[string]int{}}}; p := &gs[0]; register(\"c\", &count{gs[0].items}); p.items[\"q\"] = 1",
+        ),
+        (
+            None,
+            PART,
+            "GROUP h := g; register(\"a\", add{g.b.items}); h.n = 1; fmt.Println(h.n)",
+        ),
+        (
+            None,
+            PART,
+            "GROUP h := group{b: &base{map[string]int{}}}; register(\"a\", add{g.b.items}); h.b.items[\"q\"] = 1; fmt.Println(h.b.items)",
+        ),
+    ] {
+        kept_stops_at(stops, decls, &body.replace("GROUP ", GROUP));
+    }
+}
+
 /// A variable that is given a part of itself many times is read once for
 /// each depth an alias is followed to, not once for each way through them.
 #[test]

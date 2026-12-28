@@ -115,6 +115,8 @@ type extractor struct {
 	funcValues    []*types.Signature
 	unknownValues []types.Type
 	litOwner      map[*types.Var]funcDecl
+	// partsIn holds what holdsParts found of a type.
+	partsIn map[types.Type]bool
 	// litFlags is what the literals do with their parameters, for the
 	// analysis of keepers only (analyzeParams).
 	litFlags map[*types.Var]useFlags
