@@ -106,7 +106,7 @@ fn parse(format: &JString) -> Result<Vec<Piece>, Throwable> {
     while at < units.len() {
         let end = units[at..]
             .iter()
-            .position(|u| *u == b'%'.into())
+            .position(|u| *u == u16::from(b'%'))
             .map_or(units.len(), |n| at + n);
         if end > at {
             pieces.push(Piece::Text(JString::from_units(&units[at..end])));
