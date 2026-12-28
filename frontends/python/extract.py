@@ -6376,6 +6376,8 @@ class Analyzer:
         given = [k.value for k in call.keywords if k.arg == keyword and keyword]
         if position is not None and position < len(call.args):
             given.append(call.args[position])
+        while given and isinstance(given[0], ast.Call) and given[0].args and self.scope.dotted(given[0].func) == ("std", "functools", "partial"):
+            given[0] = given[0].args[0]  # `map(partial(rank), words)`
         if not given or not isinstance(given[0], (ast.Name, ast.Attribute)):
             return None
         unknown = ast.Starred(value=given[0], ctx=ast.Load())
@@ -10062,6 +10064,9 @@ class OutsideUses:
             replaced = self.replaced(rel, n)
             if replaced is not None:
                 self.add(rel, n, "construct", replaced)
+            maker = self.failing_maker(rel, n)
+            if maker is not None:
+                self.add(rel, n, "construct", f"defaultdict({maker})")
         for rel, n, what in self.system.missing:
             if id(n) in self.reach.ids and self.replaced(rel, n) is None:
                 self.add_std(rel, n, what)
@@ -10094,6 +10099,20 @@ class OutsideUses:
         what = ".".join(filter(None, (module, inner, name if isinstance(name, str) else None)))
         taken_away = isinstance(getattr(n, "ctx", None), ast.Del) or isinstance(n, ast.Call) and len(n.args) < 3
         return f"del {what}" if taken_away else f"{what} = .."
+
+    def failing_maker(self, rel, n):
+        """`make` for `defaultdict(make)` with a function of the project that
+        can raise (issue #237): its error comes out of `d[key]`, where the
+        runtime has none to give."""
+        if not isinstance(n, ast.Call) or not n.args or not isinstance(n.args[0], (ast.Name, ast.Attribute)):
+            return None
+        scope = self.scopes[rel]
+        if scope.dotted(n.func) != ("std", "collections", "defaultdict") or self.program.bound_here_at(rel, n.func, getattr(n.func, "id", "")):
+            return None
+        found = scope.dotted(n.args[0])
+        name = found[2] if found and found[0] == "project" else getattr(n.args[0], "id", None)
+        unit = self.program.units.get((found[1] if found and found[0] == "project" else rel, name))
+        return name if unit is not None and unit.raises else None
 
     def add(self, rel, node, kind, name):
         # The text of a decorator is as long as the source makes it.

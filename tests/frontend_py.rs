@@ -11772,3 +11772,35 @@ fn a_standard_name_given_another_value_stops() {
         assert_eq!(found, expected, "{import}\n{statement}");
     }
 }
+
+/// Issue #237: a function handed over as `partial(rank)` is called where
+/// `rank` would be, so its caller raises what it raises. One that raises
+/// and makes the values of a `defaultdict` raises at a read of the table,
+/// which the runtime's cannot: the conversion stops there.
+#[test]
+fn a_function_handed_over_in_a_wrapper_raises() {
+    let start = "from collections import defaultdict\nfrom functools import partial\n\n\ndef rank(text: str) -> int:\n    if not text:\n        raise KeyError(text)\n    return 1\n\n\ndef size(text: str) -> int:\n    return len(text)\n\n\ndef make() -> int:\n    raise KeyError(\"none\")\n\n\ndef zero() -> int:\n    return 0\n\n\n";
+    let program = program_of(&[(
+        "main.py",
+        &format!(
+            "{start}def ranks(xs: list[str]) -> list[int]:\n    return list(map(partial(rank), xs))\n\n\ndef ordered(xs: list[str]) -> list[str]:\n    return sorted(xs, key=partial(rank))\n\n\ndef sizes(xs: list[str]) -> list[int]:\n    return list(map(partial(size), xs))\n\n\nprint(ranks([]), ordered([]), sizes([]))\n"
+        ),
+    )]);
+    for (name, raises) in [
+        ("ranks", &["KeyError"][..]),
+        ("ordered", &["KeyError"]),
+        ("sizes", &[]),
+    ] {
+        assert_eq!(function(&program, "main.py", name).raises, raises, "{name}");
+    }
+    let stops = |maker: &str| {
+        let text = format!(
+            "{start}def table() -> dict[str, int]:\n    return defaultdict({maker})\n\n\nprint(table()[\"a\"])\n"
+        );
+        uses_of(&[("main.py", &text)], None)
+    };
+    assert_eq!(stops("make"), ["Construct defaultdict(make) main.py:24"]);
+    for maker in ["zero", "int", "lambda: 0"] {
+        assert_eq!(stops(maker), [] as [&str; 0], "{maker}");
+    }
+}
