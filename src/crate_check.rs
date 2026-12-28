@@ -70,6 +70,10 @@ pub const PARTIAL_REFUSED_JS: &[&str] = &[
     "exit",
     "read_file_utf8",
     "read_stdin_utf8",
+    "cwd",
+    "homedir",
+    "path_resolve",
+    "path_relative",
 ];
 
 /// The Python runtime's (`src/py.rs`: output, `sys`, files;

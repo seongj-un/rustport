@@ -6,6 +6,7 @@ use super::runtime_js_tests as js;
 
 include!("expected.rs");
 include!("expected_locale.rs");
+include!("expected_path.rs");
 
 /// Every `JSON.parse` input: the value printed back by `JSON.stringify`,
 /// or V8's `SyntaxError` message, word for word (issue #25).
@@ -406,4 +407,61 @@ fn date_texts_match_node() {
         message,
         "a date without a time zone, which needs the local one (\"2024-01-05T10:20\"), is outside rustport v1"
     );
+}
+
+/// Issue #266: `node:path` word for word, where `std::path` differs (`..`,
+/// an absolute second part, `//`, a name that starts with a dot).
+#[test]
+fn paths_match_node() {
+    for (path, normal, dir, base, ext, [root, in_dir, in_base, in_ext, name], absolute) in PATHS {
+        assert_eq!(js::path_normalize(path), *normal, "normalize {path:?}");
+        assert_eq!(js::path_dirname(path), *dir, "dirname {path:?}");
+        assert_eq!(js::path_basename(path), *base, "basename {path:?}");
+        assert_eq!(js::path_extname(path), *ext, "extname {path:?}");
+        assert_eq!(js::path_is_absolute(path), *absolute, "{path:?}");
+        let parts = js::PathParts {
+            root: root.to_string(),
+            dir: in_dir.to_string(),
+            base: in_base.to_string(),
+            ext: in_ext.to_string(),
+            name: name.to_string(),
+        };
+        assert_eq!(js::path_parse(path), parts, "parse {path:?}");
+    }
+    for (path, suffix, want) in BASENAME_WITHOUT {
+        let got = js::path_basename_without(path, suffix);
+        assert_eq!(got, *want, "basename {path:?} {suffix:?}");
+    }
+    let cwd = || "/work/app".to_string();
+    for (parts, join, resolve) in JOINS {
+        assert_eq!(js::path_join(parts), *join, "join {parts:?}");
+        let got = js::path_resolve_from(cwd, parts);
+        assert_eq!(got, *resolve, "resolve {parts:?}");
+    }
+    for (from, to, want) in RELATIVE {
+        let got = js::path_relative_from(cwd, from, to);
+        assert_eq!(got, *want, "relative {from:?} {to:?}");
+    }
+    for ([root, dir, base, ext, name], want) in FORMATS {
+        let parts = js::PathParts {
+            root: root.to_string(),
+            dir: dir.to_string(),
+            base: base.to_string(),
+            ext: ext.to_string(),
+            name: name.to_string(),
+        };
+        assert_eq!(js::path_format(&parts), *want, "format {parts:?}");
+    }
+}
+
+/// `process.cwd()` and `os.homedir()` of this test's own process.
+#[test]
+fn the_folder_and_the_home_are_those_of_the_process() {
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(js::cwd(), here.to_str().unwrap());
+    assert_eq!(js::path_resolve(&["a", "../b"]), format!("{}/b", js::cwd()));
+    assert_eq!(js::path_relative("", "x/y"), "x/y");
+    if let Some(home) = std::env::var_os("HOME") {
+        assert_eq!(js::homedir(), home.to_str().unwrap());
+    }
 }
