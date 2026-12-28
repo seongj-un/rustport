@@ -3922,7 +3922,7 @@ class Extractor:
                         return {"int": "int", "float": "float", "str": "string", "bool": "boolean"}.get(a.annotation.id)
         return None
 
-    def loosen_globals(self):
+    def loosen_globals(self, typed=()):
         """Issue #182: a module variable's first value gives its type
         (`total = 0` is an int), and the rules write its state with it. One
         that code plainly gives another type (`global total; total +=
@@ -3931,8 +3931,14 @@ class Extractor:
         first value, and the state takes the type of that. An int without a
         hint has none either when what it gets is not plain (`total += x`
         in `for x in prices`): that may be a float, which the state of an
-        int cannot hold (issue #294)."""
+        int cannot hold (issue #294). `typed`: the units of the values
+        whose type comes from what they read (`fee = balance * 2`,
+        `type_in_order`), which have it only as long as that does."""
         program = self.program
+        readers = {}
+        for unit in typed:
+            for name in {n.id for n in ast.walk(unit.node.value) if isinstance(n, ast.Name)}:
+                readers.setdefault((unit.rel, name), []).append(unit)
         for rel in program.files:
             changed = {}
             # An int to those that are ints only as long as it is one.
@@ -3982,6 +3988,10 @@ class Extractor:
                 name = loose.pop()
                 program.consts[(rel, name)]["ty"] = dict(UNKNOWN)
                 loose.extend(follows.pop(name, []))
+                for unit in readers.pop((rel, name), []):
+                    ty = program.consts[(rel, unit.qualname)]["ty"]
+                    if not is_unknown(ty) and self.type_in_order(unit) != ty:
+                        loose.append(unit.qualname)
 
     def mark_copied_globals(self):
         """Issue #182: `from state import total` at the top of a module
@@ -4795,11 +4805,13 @@ class Extractor:
             found.extend(waiting.pop(cause, []))
             if cause[0] == "value" and cause[1] in firsts:
                 program.consts[cause[1]]["in_order"] = True
+        typed = []
         for key, unit in firsts.items():
             item = program.consts[key]
             if item.get("in_order") and is_unknown(item["ty"]):
                 item["ty"] = self.type_in_order(unit) or item["ty"]
-        self.loosen_globals()
+                typed.append(unit)
+        self.loosen_globals(typed)
 
     def keep_together(self, modules):
         """The statements between two values that are computed at their
