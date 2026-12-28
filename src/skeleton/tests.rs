@@ -5253,6 +5253,52 @@ fn main_runs_statements_and_the_constants_between_them_in_source_order() {
     );
 }
 
+/// Issue #239 for a Python constant with the hint of a function type that is
+/// computed at its place (issue #294): the call that makes the function runs
+/// there, once.
+#[test]
+fn a_python_constant_that_a_call_makes_is_made_once_at_its_place() {
+    let param = |name: &str| {
+        serde_json::json!({"name": name, "ty": ir_kind("int"), "optional": false, "rest": false,
+            "default": null, "pattern": null, "mutated": false})
+    };
+    let made = serde_json::json!({"kind": "function", "params": [param("arg0")],
+        "returns": ir_kind("int")});
+    let value = serde_json::json!({
+        "schema_version": 2, "lang": "python", "frontend": "python 3.13.5", "unsupported": [],
+        "modules": [{"file": "main.py", "imports": [],
+            "statements": [ir_snippet(1), ir_snippet(5)],
+            "items": [
+                ir_const("late", 3, made.clone(), r#"{"in_order": true}"#),
+                ir_const("plain", 4, made, "{}")]}],
+    });
+    let program = Program::from_json(&value.to_string()).unwrap();
+    let s = generate(&program, "app");
+    let header = &s
+        .modules
+        .iter()
+        .find(|m| m.name == "main_py")
+        .unwrap()
+        .header;
+    for part in [
+        "    pub static LATE_CELL: Rc<dyn Fn(i64) -> i64> = init_value_of_late();\n",
+        "/// Python `late`, made once, at its place among the top-level statements (`src/main.rs`).\npub fn late(arg0: i64) -> i64 {\n    LATE_CELL.with(|made| made.clone())(arg0)\n}\n",
+    ] {
+        assert!(header.contains(part), "{part}\n{header}");
+    }
+    assert!(!header.contains("PLAIN_CELL"), "{header}");
+    let main = &s.render_alone().files["src/main.rs"];
+    let places: Vec<usize> = [
+        "main_py::module_init();",
+        "main_py::LATE_CELL.with(|_| ());",
+        "main_py::module_init_2();",
+    ]
+    .iter()
+    .map(|step| main.find(step).unwrap_or_else(|| panic!("{step}\n{main}")))
+    .collect();
+    assert!(places.is_sorted(), "{main}");
+}
+
 /// Issue #294: Python's `main` runs the constants computed at their place
 /// between the statements as well, in each module that the entry file
 /// loads, and the name of a slot for statements is no function's.

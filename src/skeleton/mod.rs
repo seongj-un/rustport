@@ -1814,8 +1814,9 @@ impl Gen<'_> {
                 let typed = taken.iter().zip(args).map(|(p, ty)| format!("{p}: {ty}"));
                 let _ = write!(
                     header,
-                    "\n{}\n/// TypeScript `{}`, made once, at its place among the top-level statements (`src/main.rs`).\npub fn {name}({}){} {{\n    {cell}.with(|made| made.clone())({})\n}}\n",
+                    "\n{}\n/// {} `{}`, made once, at its place among the top-level statements (`src/main.rs`).\npub fn {name}({}){} {{\n    {cell}.with(|made| made.clone())({})\n}}\n",
                     made_decl(&cell, &value, &ty.owned()),
+                    if self.python { "Python" } else { "TypeScript" },
                     escape_controls(&c.name),
                     typed.collect::<Vec<_>>().join(", "),
                     types::arrow(ret),
