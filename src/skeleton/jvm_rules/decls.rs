@@ -9,6 +9,11 @@ use super::source::{self, Token};
 
 pub(super) type Id = usize;
 
+/// The longest line of types above one. Each type is written with all below
+/// it and made into all above it, so that the text grows with the cube of the
+/// line: 0.5 MB for these, 139 MB for 200.
+pub(super) const MOST_ABOVE: usize = 25;
+
 /// What a type of the program becomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Form {
@@ -73,6 +78,14 @@ pub(super) struct Decl<'p> {
     /// The object is there before its constructor runs: a constructor of the
     /// class, or of one above or below it, uses the object it makes.
     pub late: bool,
+    /// [`Decl::statics`] by name, and the steps of the static initialiser
+    /// that give one its value.
+    static_fields: BTreeMap<&'p str, &'p ir::ClassField>,
+    static_steps: BTreeMap<&'p str, &'p ir::InitStep>,
+    /// `describe` of `super.describe()`, which the source has somewhere.
+    pub of_super: BTreeSet<&'p str>,
+    /// How many methods have a name.
+    pub named: BTreeMap<&'p str, usize>,
 }
 
 impl<'p> Decl<'p> {
@@ -104,6 +117,15 @@ impl<'p> Decl<'p> {
         own.chain(&self.jvm.fields).collect()
     }
 
+    pub fn static_field(&self, name: &str) -> Option<&'p ir::ClassField> {
+        self.static_fields.get(name).copied()
+    }
+
+    /// The step of the static initialiser that gives `field` its value.
+    pub fn static_step(&self, field: &str) -> Option<&'p ir::InitStep> {
+        self.static_steps.get(field).copied()
+    }
+
     pub fn is_abstract(&self) -> bool {
         self.jvm.kind == JvmKind::Interface || has(&self.jvm.modifiers, "abstract")
     }
@@ -114,6 +136,16 @@ impl<'p> Decl<'p> {
 
     pub fn snippet(&self) -> &'p ir::Snippet {
         snippet(self.item)
+    }
+
+    /// The start of a line of its source, as long as the frontend shows one
+    /// (`EXCERPT` in `frontends/java/Source.java`).
+    pub fn excerpt(&self, line: u32) -> String {
+        const CHARS: usize = 120;
+        let at = line.saturating_sub(self.line()) as usize;
+        let text = self.snippet().source.lines().nth(at).unwrap_or_default();
+        let start: String = text.trim().chars().take(CHARS).collect();
+        start.trim_end().to_string()
     }
 
     /// `Row` of `Main.Row`, `Longest` of `Main.1Longest`; `None` for an
@@ -162,6 +194,8 @@ pub(super) struct Decls<'p> {
     by_name: BTreeMap<(&'p str, &'p str), Id>,
     /// Why a type cannot be converted, for the ones that cannot.
     pub refused: Vec<(Id, String)>,
+    /// The first type with more than [`MOST_ABOVE`] in a line above it.
+    pub too_long: Option<Id>,
 }
 
 impl<'p> std::ops::Index<Id> for Decls<'p> {
@@ -178,6 +212,7 @@ impl<'p> Decls<'p> {
             all: Vec::new(),
             by_name: BTreeMap::new(),
             refused: Vec::new(),
+            too_long: None,
         };
         for module in &program.modules {
             for item in &module.items {
@@ -185,7 +220,11 @@ impl<'p> Decls<'p> {
                 let (file, name) = (module.file.as_str(), item.name());
                 decls.by_name.insert((file, name), decls.all.len());
                 let source = snippet(item);
-                decls.all.push(Decl {
+                let tokens = source::tokens(&source.source, source.span.line);
+                let of_super = tokens.windows(3);
+                let of_super = of_super.filter(|w| w[0].is("super") && w[1].is("."));
+                let steps = jvm.static_init.iter();
+                let mut decl = Decl {
                     item,
                     file,
                     name,
@@ -194,12 +233,29 @@ impl<'p> Decls<'p> {
                     supers: Vec::new(),
                     subs: Vec::new(),
                     methods: Vec::new(),
-                    tokens: source::tokens(&source.source, source.span.line),
+                    of_super: of_super.map(|w| w[2].text).collect(),
+                    named: BTreeMap::new(),
+                    tokens,
                     late: false,
-                });
+                    static_fields: BTreeMap::new(),
+                    static_steps: steps
+                        .filter_map(|s| Some((s.field.as_deref()?, s)))
+                        .collect(),
+                };
+                let statics = decl.statics().into_iter();
+                decl.static_fields = statics.map(|f| (f.name.as_str(), f)).collect();
+                decls.all.push(decl);
             }
         }
         decls.link();
+        decls.too_long = decls.below_more_than(MOST_ABOVE);
+        if decls.too_long.is_some() {
+            // The conversion stops: nobody is to follow the line.
+            for decl in &mut decls.all {
+                decl.supers.clear();
+                decl.subs.clear();
+            }
+        }
         decls.methods();
         decls.forms(program);
         decls
@@ -246,6 +302,16 @@ impl<'p> Decls<'p> {
     /// Every type below `id`, each once.
     pub fn below(&self, id: Id) -> Vec<Id> {
         self.reach(id, |decl| decl.subs.clone())
+    }
+
+    /// The first type with a line of more than `most` others above it.
+    fn below_more_than(&self, most: usize) -> Option<Id> {
+        let mut layer: BTreeSet<Id> = self.ids().collect();
+        for _ in 0..=most {
+            let below = layer.iter().flat_map(|id| &self.all[*id].subs);
+            layer = below.copied().collect();
+        }
+        layer.first().copied()
     }
 
     fn reach(&self, id: Id, next: impl Fn(&Decl) -> Vec<Id>) -> Vec<Id> {
@@ -354,6 +420,7 @@ impl<'p> Decls<'p> {
         for decl in &mut self.all {
             for m in &mut decl.methods {
                 m.group = root(&of, m.group);
+                *decl.named.entry(m.java).or_default() += 1;
             }
         }
     }

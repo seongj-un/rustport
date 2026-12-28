@@ -22,6 +22,7 @@ mod source;
 mod statics;
 mod types;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -31,7 +32,7 @@ use crate::text::escape_controls;
 use super::{
     JsonReads, RustModule, Skeleton, Slot, SlotKind, mode_caps, module_order, names, one_line_each,
 };
-use decls::{Decls, Form, Id};
+use decls::{Decls, Form, Id, MOST_ABOVE};
 use naming::Names;
 use types::Types;
 
@@ -85,6 +86,8 @@ struct Gen<'p> {
     cells: BTreeMap<String, names::Given>,
     /// Those of each type, by what they hold.
     cell_names: BTreeMap<(Id, String), String>,
+    /// By type: [`Gen::needs_init`], once it has been asked.
+    inits: Vec<OnceCell<bool>>,
     stops: Vec<ir::Unsupported>,
 }
 
@@ -153,6 +156,7 @@ impl<'p> Gen<'p> {
         Gen {
             program,
             out: out.collect(),
+            inits: vec![OnceCell::new(); decls.ids().len()],
             decls,
             names,
             heads: BTreeMap::new(),
@@ -193,17 +197,12 @@ impl<'p> Gen<'p> {
     }
 
     fn stop(&mut self, id: Id, line: u32, reason: String) {
-        let excerpt = self.decls[id]
-            .snippet()
-            .source
-            .lines()
-            .nth((line.max(self.decls[id].line()) - self.decls[id].line()) as usize);
         self.stops.push(ir::Unsupported {
             file: self.decls[id].file.to_string(),
             line,
             column: 1,
             construct: reason,
-            excerpt: excerpt.unwrap_or_default().trim().to_string(),
+            excerpt: self.decls[id].excerpt(line),
         });
     }
 
@@ -240,6 +239,13 @@ impl<'p> Gen<'p> {
     fn types(&mut self) {
         for (id, reason) in std::mem::take(&mut self.decls.refused) {
             self.stop(id, self.decls[id].line(), reason);
+        }
+        if let Some(id) = self.decls.too_long {
+            let reason = format!(
+                "the type {}, which has more than {MOST_ABOVE} types of the program above it",
+                self.decls[id].name
+            );
+            return self.stop(id, self.decls[id].line(), reason);
         }
         for id in self.decls.ids() {
             if matches!(self.decls[id].form, Form::Body(_)) {
@@ -324,7 +330,7 @@ impl<'p> Gen<'p> {
         let Some(id) = main.and_then(|m| self.decls.find(&m.file, &m.name)) else {
             return Vec::new();
         };
-        let class = self.names.path(&self.decls, "", id, "");
+        let class = naming::static_path(&self.decls, &self.names, "", id);
         let mut start = Vec::new();
         if self.needs_init(id) {
             start.push(format!("{class}::class_init();"));

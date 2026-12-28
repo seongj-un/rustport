@@ -3,10 +3,10 @@
 
 use std::fmt::Write as _;
 
-use crate::ir::{self, ClassField, Function, InitStep, JvmKind, Param, Type};
+use crate::ir::{ClassField, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
-use super::decls::{Decl, Form, Id, leaks_this};
+use super::decls::{Form, Id, leaks_this};
 use super::source;
 use super::types::{Sig, angle, default_value, literal};
 use super::{Gen, Put, naming};
@@ -659,8 +659,9 @@ impl<'p> Gen<'p> {
         };
         self.put(id, put);
         let args = sig.arguments();
+        let init = self.init_first(id);
         if guarded {
-            let body = format!("{ty}::class_init();\n{ty}::{inner}({args})");
+            let body = format!("{init}{ty}::{inner}({args})");
             self.put(
                 id,
                 Put::rule(&ty, &name, &java, sig.text(true, &name, false), &body),
@@ -670,11 +671,6 @@ impl<'p> Gen<'p> {
             let whole = Sig {
                 returns: format!("{ty}{plain}"),
                 ..sig.clone()
-            };
-            let init = if self.guards(id) {
-                format!("{ty}::class_init();\n")
-            } else {
-                String::new()
             };
             let variants = self.variants(id)?;
             let own = variants
@@ -761,10 +757,7 @@ impl<'p> Gen<'p> {
         let returns = format!("{ty}{plain}");
         let whole = self.at(id).signature(f, true, Some(&returns), before)?;
         let made = whole.free("made");
-        let init = match self.guards(id) {
-            true => format!("{ty}::class_init();\n"),
-            false => String::new(),
-        };
+        let init = self.init_first(id);
         let (end, result) = match sig.raises {
             true => ("?", format!("Ok({made})")),
             false => ("", made.clone()),
@@ -779,6 +772,15 @@ impl<'p> Gen<'p> {
             Put::rule(&ty, &new, &java, whole.text(true, &new, false), &body),
         );
         Ok(())
+    }
+
+    /// What a constructor starts with, when it initialises the class.
+    fn init_first(&self, id: Id) -> String {
+        if !self.guards(id) {
+            return String::new();
+        }
+        let side = naming::static_side(&self.decls, &self.names, id);
+        format!("{side}::class_init();\n")
     }
 
     /// What each constructor of a class is for an object that is there
@@ -962,14 +964,4 @@ pub(super) fn matching(of: &str, arms: &[(String, String)]) -> String {
 /// `text` with every line after the first moved in.
 pub(super) fn indented(text: &str, by: usize) -> String {
     text.replace('\n', &format!("\n{}", " ".repeat(by)))
-}
-
-impl Decl<'_> {
-    /// The step of the static initialiser that gives `field` its value.
-    pub fn static_step(&self, field: &str) -> Option<&ir::InitStep> {
-        self.jvm
-            .static_init
-            .iter()
-            .find(|s| s.field.as_deref() == Some(field))
-    }
 }

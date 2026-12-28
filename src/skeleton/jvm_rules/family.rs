@@ -711,11 +711,7 @@ impl<'p> Gen<'p> {
     pub(super) fn super_calls(&mut self, id: Id, at: usize) -> Result<(), String> {
         let m = &self.decls[id].methods[at];
         let (group, java) = (m.group, m.java);
-        let tokens = &self.decls[id].tokens;
-        let used = tokens
-            .windows(3)
-            .any(|w| w[0].is("super") && w[1].is(".") && w[2].is(java));
-        if m.is_static || !used {
+        if m.is_static || !self.decls[id].of_super.contains(java) {
             return Ok(());
         }
         let Some(code) = self.decls.above(id).into_iter().find_map(|a| {

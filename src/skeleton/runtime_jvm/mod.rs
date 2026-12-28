@@ -44,6 +44,7 @@ mod array;
 mod array_deque;
 mod array_list;
 pub mod arrays;
+mod buffered_reader;
 pub mod byte;
 pub mod character;
 mod class_init;
@@ -71,6 +72,8 @@ mod hash_map;
 mod hash_set;
 mod hash_table;
 mod hash_trees;
+mod input_stream;
+mod input_stream_reader;
 pub mod integer;
 mod iterator;
 mod linked_list;
@@ -83,12 +86,16 @@ mod object;
 pub mod objects;
 mod optional;
 mod past_arrays;
+mod print_stream;
 mod priority_queue;
 mod queue;
 mod radix;
 mod random;
+mod reader;
 mod red_black;
 mod reversed_list;
+mod scanned;
+mod scanner;
 mod set;
 pub mod short;
 mod sorted_set;
@@ -97,6 +104,7 @@ mod stack;
 pub mod strict_math;
 mod string;
 mod string_builder;
+mod string_reader;
 mod sub_list;
 mod sub_map;
 pub mod system;
@@ -106,6 +114,7 @@ mod throwable;
 mod tree;
 mod tree_map;
 mod tree_set;
+mod utf8;
 mod views;
 
 #[allow(unused_imports)]
@@ -114,6 +123,8 @@ pub use array::{Array, Initial};
 pub use array_deque::ArrayDeque;
 #[allow(unused_imports)]
 pub use array_list::ArrayList;
+#[allow(unused_imports)]
+pub use buffered_reader::BufferedReader;
 #[allow(unused_imports)]
 pub use class_init::ClassInit;
 #[allow(unused_imports)]
@@ -139,6 +150,10 @@ pub use hash_map::{HashMap, LinkedHashMap};
 #[allow(unused_imports)]
 pub use hash_set::{HashSet, LinkedHashSet};
 #[allow(unused_imports)]
+pub use input_stream::InputStream;
+#[allow(unused_imports)]
+pub use input_stream_reader::InputStreamReader;
+#[allow(unused_imports)]
 pub use iterator::{Iterable, Iterate, Iterator};
 #[allow(unused_imports)]
 pub use linked_list::LinkedList;
@@ -153,11 +168,17 @@ pub use object::{Object, V, Value, identity_text};
 #[allow(unused_imports)]
 pub use optional::Optional;
 #[allow(unused_imports)]
+pub use print_stream::{Chars, PrintStream};
+#[allow(unused_imports)]
 pub use priority_queue::PriorityQueue;
 #[allow(unused_imports)]
 pub use queue::Queue;
 #[allow(unused_imports)]
 pub use random::Random;
+#[allow(unused_imports)]
+pub use reader::Reader;
+#[allow(unused_imports)]
+pub use scanner::Scanner;
 #[allow(unused_imports)]
 pub use set::Set;
 #[allow(unused_imports)]
@@ -169,6 +190,8 @@ pub use string::COPIES;
 pub use string::{JString, Needle, Text};
 #[allow(unused_imports)]
 pub use string_builder::StringBuilder;
+#[allow(unused_imports)]
+pub use string_reader::StringReader;
 #[allow(unused_imports)]
 pub use throw::{OrThrow, attempt, run_main, throw};
 pub use throwable::Throwable;

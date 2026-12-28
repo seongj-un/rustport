@@ -113,7 +113,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
   - `main_class`: 시작하는 클래스(`name`, `file`). `entry`는 그 파일입니다. `public static void main(String[])`만 봅니다. 하나도 없거나 여럿인데 고를 수 없으면 거절합니다(이름을 받았거나 `MANIFEST.MF`의 `Main-Class`가 있으면 그것).
   - `library_calls`: 프로그램이 쓰는 JDK 멤버 전부. 허용 목록(`frontends/java/LibraryTable.java`)의 표기입니다(`java.util.List.get(int)`). 목록에 있다는 것은 프런트엔드가 동작을 안다는 뜻이고, 런타임에 있다는 뜻은 아닙니다.
   - `library_uses`: 그 멤버를 쓰는 자리의 `member`, `file`, `line`. 멤버마다 앞의 세 곳까지 적고, `line`은 멤버의 이름이 있는 줄입니다(여러 줄에 걸친 이어 부르기에서도). 정규식을 받는 멤버(`split`, `replaceAll`, `replaceFirst`, `matches`)에는 `regex`에 그 값이 있고(`"\\s+"`가 아니라 `\s+`), 이때는 정규식마다 세 곳까지 적으므로 쓰인 정규식이 모두 나옵니다. 값을 모르면 `unsupported`입니다.
-  - `unsupported`: 범위 밖 구문, 목록에 없는 라이브러리, 실행마다 달라지는 순서와 글(`Set.of`, `Map.of`, 키에 자기 `hashCode`가 없는 `HashMap`, `Object`의 `toString`). 한 파일에서 같은 구문은 5개까지 적고 나머지는 `notes`에 셉니다. 이런 구문 때문에 분석이 끝까지 가지 못하면 `modules`가 비고 `main_class`가 없습니다.
+  - `unsupported`: 범위 밖 구문, 목록에 없는 라이브러리, 실행마다 달라지는 순서와 글(`Set.of`, `Map.of`, 키에 자기 `hashCode`가 없는 `HashMap`, `Object`의 `toString`), 원문의 낱말을 바꾸는 유니코드 이스케이프([convert-java.md](convert-java.md)의 범위 밖). 한 파일에서 같은 구문은 5개까지 적고 나머지는 `notes`에 셉니다. 이런 구문 때문에 분석이 끝까지 가지 못하면 `modules`가 비고 `main_class`가 없습니다.
 - 항목: 클래스, 레코드, 열거형은 `class`, 인터페이스는 `interface`이고 둘 다 `jvm`이 있습니다. 이름은 바깥 클래스를 붙여 적습니다(`Main.Row`). 메서드 안의 클래스는 `Main.1Local`, 이름 없는 클래스는 `Main.1`입니다. `constructor`는 언제나 `null`이고, 인터페이스의 상수는 `fields`가 아니라 `jvm.fields`에 있습니다. `error_chain`은 `java.lang.Throwable`에서 끝나는 바이너리 이름입니다.
 - `jvm`(클래스와 인터페이스)
   - `kind`(`class`, `record`, `enum`, `interface`), `binary_name`(`shop.Main$Row`), `modifiers`(언어가 붙이는 것 포함), `type_bounds`(타입 매개변수의 상한), `implements`, `permits`(봉인된 타입을 잇는 클래스, 적지 않았어도 채움).

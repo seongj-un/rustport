@@ -406,20 +406,30 @@ pub(super) fn literal(ty: &Type, tokens: &[source::Token]) -> Option<String> {
             source::text_of(one.text).map(|text| format!("{text:?}.into()"))
         }
         (Type::JvmInt { bits }, source::Kind::Number) => {
-            let digits = number.trim_end_matches(['l', 'L']);
-            // `010` is octal and `0x` may be negative: the model reads those.
-            let plain = digits == "0" || !digits.starts_with('0');
-            let value: i128 = format!("{negative}{digits}").parse().ok()?;
-            let limit = 1i128 << (bits - 1);
-            (plain && (-limit..limit).contains(&value)).then(|| value.to_string())
+            integer(negative, number.trim_end_matches(['l', 'L']), *bits).map(|x| x.to_string())
         }
         (Type::JvmFloat { bits: 64 }, source::Kind::Number) => {
-            let digits = number.trim_end_matches(['d', 'D']);
-            let value: f64 = format!("{negative}{digits}").parse().ok()?;
-            (value.is_finite() && !digits.starts_with("0x")).then(|| format!("{value:?}"))
+            // An `int` first where it is written as one: `010` is 8, and
+            // `-0` is no negative zero.
+            let value = if number.bytes().all(|b| b.is_ascii_digit()) {
+                integer(negative, &number, 32)? as f64
+            } else {
+                let digits = number.trim_end_matches(['d', 'D']);
+                format!("{negative}{digits}").parse().ok()?
+            };
+            value.is_finite().then(|| format!("{value:?}"))
         }
         _ => None,
     }
+}
+
+/// The value of a decimal integer that fits. `010` is octal and `0x` may be
+/// negative: the model reads those.
+fn integer(negative: &str, digits: &str, bits: u8) -> Option<i128> {
+    let plain = digits == "0" || !digits.starts_with('0');
+    let value: i128 = format!("{negative}{digits}").parse().ok()?;
+    let limit = 1i128 << (bits - 1);
+    (plain && (-limit..limit).contains(&value)).then_some(value)
 }
 
 #[cfg(test)]
@@ -445,9 +455,31 @@ mod tests {
         }
         assert_eq!(show(&Type::JvmInt { bits: 64 }, "5L").unwrap(), "5");
         let double = Type::JvmFloat { bits: 64 };
-        assert_eq!(show(&double, "1").unwrap(), "1.0");
-        assert_eq!(show(&double, "-1.50e3d").unwrap(), "-1500.0");
-        assert_eq!(show(&double, "1e999"), None);
+        for (java, rust) in [
+            ("1", Some("1.0")),
+            ("-1.50e3d", Some("-1500.0")),
+            ("1e999", None),
+            // An `int` that becomes a `double`: octal with a 0 before it, and
+            // there is no `-0` of those.
+            ("010", None),
+            ("0100", None),
+            ("0_10", None),
+            ("-010", None),
+            ("00", None),
+            ("0x10", None),
+            ("0", Some("0.0")),
+            ("-0", Some("0.0")),
+            ("1_000", Some("1000.0")),
+            // These are decimal whatever they start with.
+            ("010d", Some("10.0")),
+            ("010.5", Some("10.5")),
+            ("010e1", Some("100.0")),
+            ("0.5", Some("0.5")),
+            ("-0.0", Some("-0.0")),
+            ("-0d", Some("-0.0")),
+        ] {
+            assert_eq!(show(&double, java).as_deref(), rust, "{java}");
+        }
         // A `float` rounds the decimal once, not by way of a `double`.
         assert_eq!(show(&Type::JvmFloat { bits: 32 }, "0.1f"), None);
         assert_eq!(

@@ -55,17 +55,17 @@ fn at(decls: &Decls, id: Id, line: u32, construct: String) -> Unsupported {
 }
 
 fn in_file(decls: &Decls, file: &str, line: u32, construct: String) -> Unsupported {
-    let excerpt = decls.ids().find_map(|id| {
-        let at = line.checked_sub(decls[id].line())?;
-        let lines = decls[id].snippet().source.lines().nth(at as usize);
-        lines.filter(|_| decls[id].file == file)
-    });
+    let there = |id: &Id| {
+        let span = &decls[*id].snippet().span;
+        decls[*id].file == file && (span.line..=span.end_line).contains(&line)
+    };
+    let excerpt = decls.ids().find(there).map(|id| decls[id].excerpt(line));
     Unsupported {
         file: file.to_string(),
         line,
         column: 1,
         construct,
-        excerpt: excerpt.unwrap_or_default().trim().to_string(),
+        excerpt: excerpt.unwrap_or_default(),
     }
 }
 

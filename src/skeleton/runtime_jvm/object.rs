@@ -502,3 +502,40 @@ macro_rules! identity_methods {
     };
 }
 pub(super) use identity_methods;
+
+/// [`Object`] and `Debug` for a handle that equals only itself, whose class
+/// `$class` finds.
+macro_rules! identity_object {
+    ($t:ident, $class:expr) => {
+        impl super::Object for $t {
+            fn class_name(&self) -> &str {
+                let class: fn(&$t) -> &'static str = $class;
+                class(self)
+            }
+
+            fn equals(&self, other: &$t) -> bool {
+                self.same(other)
+            }
+
+            fn hash_code(&self) -> i32 {
+                super::hash::identity(&self.0)
+            }
+
+            fn same(&self, other: &$t) -> bool {
+                // The method of the handle itself.
+                self.same(other)
+            }
+
+            fn to_jstring(&self) -> super::JString {
+                super::identity_text(self.class_name())
+            }
+        }
+
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($t)).finish_non_exhaustive()
+            }
+        }
+    };
+}
+pub(super) use identity_object;

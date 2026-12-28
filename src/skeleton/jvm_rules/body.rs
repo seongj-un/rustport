@@ -137,7 +137,7 @@ impl<'p> Gen<'p> {
     /// `Main.add`, with the parameter types of one of several.
     fn shown(&self, id: Id, f: &Function) -> String {
         let decl = &self.decls[id];
-        let many = decl.methods.iter().filter(|m| m.java == f.name).count() > 1;
+        let many = decl.named.get(f.name.as_str()).is_some_and(|n| *n > 1);
         match f.jvm.as_ref().filter(|_| many) {
             Some(jvm) => format!("{}.{}", decl.name, jvm.signature),
             None => format!("{}.{}", decl.name, f.name),

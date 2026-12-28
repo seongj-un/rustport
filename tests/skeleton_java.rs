@@ -10,6 +10,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use rustport::frontend_jvm::extract_java;
 use rustport::ir::Program;
@@ -543,6 +544,76 @@ public class Main {
         printed,
         "main\nstart\nbase\nloud\nhello\nthere\n3\njava.lang.NumberFormatException: For input string: \"x\"\n"
     );
+}
+
+/// What a generic class has without an object is of a type beside it, and so
+/// is its initialiser, whoever calls it: its constructors, the class below
+/// it and the start of the program.
+#[test]
+fn a_generic_class_is_initialised_by_the_type_beside_it() {
+    let made = Made::good(
+        r#"
+public class Main<M> {
+    static class Base<T> {
+        static int made;
+        static { System.out.println("base"); }
+        final T value;
+        Base(T value) { this.value = value; made++; }
+    }
+    static class Loud<T> extends Base<T> {
+        static { System.out.println("loud"); }
+        Loud(T value) { super(value); }
+    }
+    static class Alone<T> {
+        static int made;
+        static { System.out.println("alone"); }
+        final T value;
+        Alone(T value) { this.value = value; made++; }
+        static String kind() { return "kind"; }
+    }
+    static { System.out.println("main"); }
+    public static void main(String[] args) {
+        System.out.println("start");
+        System.out.println(new Loud<>("a").value + new Base<>(1).value + Base.made);
+        System.out.println(new Alone<>("b").value + Alone.made + Alone.kind());
+    }
+}
+"#,
+    );
+    let main = &made.rendered.files["src/main.rs"];
+    let start = "        crate::main_java::MainClass::class_init();\n        crate::main_java::MainClass::main(&args)";
+    assert!(main.contains(start), "{main}");
+    let say = |text: &str| format!("jvm::system::out_println({text:?});");
+    let printed = made.runs(&[
+        ("BaseClass::init_static", &say("base")),
+        (
+            "BaseFields::new",
+            "BaseClass::set_made(BaseClass::made() + 1); BaseFields { value }",
+        ),
+        ("LoudClass::init_static", &say("loud")),
+        (
+            "Loud::new_body",
+            "Loud(Rc::new(LoudFields { base: BaseFields::new(value) }))",
+        ),
+        ("AloneClass::init_static", &say("alone")),
+        (
+            "Alone::new_body",
+            "AloneClass::set_made(AloneClass::made() + 1); Alone(Rc::new(AloneFields { value }))",
+        ),
+        ("AloneClass::kind_body", "\"kind\".into()"),
+        ("MainClass::init_static", &say("main")),
+        (
+            "MainClass::main",
+            r#"jvm::system::out_println("start");
+let loud = Loud::new(jvm::JString::from("a"));
+let base = Base::new(1);
+jvm::system::out_println(&jvm::concat!(loud.value, base.value, BaseClass::made()));
+let alone = Alone::new(jvm::JString::from("b"));
+jvm::system::out_println(&jvm::concat!(alone.value, AloneClass::made(), AloneClass::kind()));"#,
+        ),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "main\nstart\nbase\nloud\na12\nalone\nb1kind\n");
 }
 
 #[test]
@@ -3645,6 +3716,86 @@ fn what_cannot_be_written_stops_with_its_place() {
         ],
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every type with others below it is an enum of all of them, and each is
+/// made into those above it: in a line of `n` classes that is `n * n * n`
+/// lines (200 of them, 5 KB of Java, took 139 MB).
+#[test]
+fn a_long_line_of_classes_stops() {
+    let line = |above: usize| {
+        let below: String = (1..=above)
+            .map(|i| format!("    static class C{i} extends C{} {{}}\n", i - 1))
+            .collect();
+        Made::from(&format!(
+            "public class Main {{\n    static class C0 {{}}\n{below}    public static void main(String[] args) {{ new C{above}(); }}\n}}\n"
+        ))
+    };
+    assert_eq!(line(25).stops(), [] as [&str; 0]);
+    let made = line(200);
+    assert_eq!(
+        made.stops(),
+        ["Main.java:28: the type Main.C26, which has more than 25 types of the program above it"]
+    );
+    let written = made.file("main_java").len();
+    assert!(written < 10_000, "{written} bytes");
+}
+
+/// Whether a class has to be initialised is asked by each of its static
+/// methods, and answered by looking at each of its static fields. Four times
+/// the fields and methods take less than eight times as long (they took 47
+/// times as long).
+#[test]
+fn static_fields_and_methods_take_time_in_proportion() {
+    let program = |count: usize| {
+        let body: String = (0..count)
+            .map(|i| {
+                format!("    static int f{i} = {i};\n    static int g{i}() {{ return f{i}; }}\n")
+            })
+            .collect();
+        let source = format!(
+            "public class Main {{\n    static class Many {{\n{body}    static {{ System.out.println(f1); }}\n    }}\n    public static void main(String[] args) {{ Many.g0(); }}\n}}\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Main.java"), source).unwrap();
+        extract_java(dir.path()).unwrap()
+    };
+    let programs = [program(250), program(1000)];
+    let mut took = [f64::MAX; 2];
+    for _ in 0..5 {
+        for (program, fastest) in programs.iter().zip(&mut took) {
+            let started = Instant::now();
+            let made = skeleton::generate(program, "probe");
+            *fastest = fastest.min(started.elapsed().as_secs_f64());
+            let guarded = made.slots.iter().filter(|s| s.name.ends_with("_body"));
+            assert_eq!(guarded.count() * 4 + 3, made.slots.len());
+        }
+        if took[1] < 8.0 * took[0] {
+            return;
+        }
+    }
+    panic!("{took:?}");
+}
+
+/// The line beside a reason is cut where the frontend cuts it.
+#[test]
+fn a_long_line_is_shown_by_its_start() {
+    let long = "\u{d55c}".repeat(200);
+    let made = Made::from(&format!(
+        "public class Main {{\n    static class A {{}}\n    static class B implements Comparable<A> {{ public int compareTo(A a) {{ return \"{long}\".length(); }} }}\n    static double f(double x) {{ return Math.sin(x) + \"{long}\".length(); }}\n    static int g() {{ return new B().compareTo(new A()); }}\n    public static void main(String[] args) {{}}\n}}\n"
+    ));
+    let own = skeleton::java_outside(&made.program);
+    let shown: Vec<(u32, usize, bool)> = own
+        .iter()
+        .map(|u| {
+            (
+                u.line,
+                u.excerpt.chars().count(),
+                u.excerpt.starts_with("static "),
+            )
+        })
+        .collect();
+    assert_eq!(shown, [(3, 120, true), (4, 120, true)]);
 }
 
 /// The sample goes through the rules as a whole, and compiles. The runtime

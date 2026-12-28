@@ -333,6 +333,9 @@ final class Source {
         refuse(problems);
         task.analyze();
         refuse(problems);
+        for (Unit unit : units) {
+            Escapes.check(unit, report);
+        }
     }
 
     private static void refuse(DiagnosticCollector<JavaFileObject> problems) throws Refused {
