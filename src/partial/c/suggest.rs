@@ -21,7 +21,6 @@ use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::ir::{self, Item, Program};
 use crate::lang::Lang;
-use crate::partial::SUGGEST_FILE;
 use crate::partial::c::c_file;
 use crate::partial::c::facts::{
     CFacts, CFunction, DYNAMIC_FUNCTIONS, ERRNO_READERS, ERRNO_SETTING, IO_FUNCTIONS,
@@ -583,12 +582,7 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
     let json = report_json(&analysis);
     let text = serde_json::to_string_pretty(&json)
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
-    let out = options
-        .out
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from(SUGGEST_FILE));
-    std::fs::write(&out, format!("{text}\n"))
-        .map_err(|e| Error::failed(format!("파일을 쓰지 못했습니다: {}: {e}", show_path(&out))))?;
+    let out = suggest::write_answer(options.out.as_deref(), &text)?;
     if options.json {
         say!("{text}");
     } else {
