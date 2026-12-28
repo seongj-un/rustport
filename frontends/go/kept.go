@@ -1087,12 +1087,13 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 			if !u.flags.kept {
 				continue
 			}
-			c := counted[u.of]
+			of := u.of
+			if counted[of] == nil && len(counted) >= manyTouched {
+				of = nil // of one type more it is any part, as of an unknown one
+			}
+			c := counted[of]
 			if c == nil {
-				given := &touched{any: true}
-				if len(counted) < manyTouched {
-					given = x.reached(u.of, true)
-				}
+				given := x.reached(of, true)
 				c = countUses(all, given, recv)
 				if received { // the value it is called on still has it then
 					c.elsewhere.used++
@@ -1111,7 +1112,7 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 						}
 					}
 				}
-				counted[u.of] = c
+				counted[of] = c
 			}
 			later := c.between(i+1, len(all))
 			switch {

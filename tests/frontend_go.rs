@@ -698,8 +698,9 @@ var commands = map[string]Command{}
 }
 
 /// Issue #231: so do a package variable that one long expression names many
-/// times, and function literals in one another. The nodes around each use,
-/// and the code of each literal, took over 700 MB.
+/// times, function literals in one another and values with maps of many types.
+/// The nodes around each use, the code of each literal, and the uses counted
+/// for each type took over 500 MB.
 #[test]
 fn many_uses_of_a_variable_and_nested_literals_read_in_little_memory() {
     const HEAD: &str = "package main
@@ -731,7 +732,20 @@ var total = 1
         nested += &format!("}}\nf{n}(map[string]int{{}})\n");
     }
     nested += "}\n";
-    for text in [uses, nested] {
+    let mut types = format!("{HEAD}type all struct {{\n");
+    let mut given = String::new();
+    for n in 0..4000 {
+        types += &format!("m{n} map[string][{n}]int\n");
+        given += &format!("commands[\"c\"] = &c{n}{{v.m{n}}}\n");
+    }
+    types += "}\n\n";
+    for n in 0..4000 {
+        types += &format!(
+            "type c{n} struct{{ m map[string][{n}]int }}\n\nfunc (c *c{n}) Run() {{ fmt.Println(len(c.m)) }}\n\n"
+        );
+    }
+    types += &format!("func main() {{\nvar v all\n{given}}}\n");
+    for text in [uses, nested, types] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         fs::create_dir_all(&src).unwrap();
