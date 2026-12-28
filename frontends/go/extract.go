@@ -63,10 +63,10 @@ type extractor struct {
 	flagTargets    map[*types.Var][]flagTarget
 	otherAddressed map[*types.Var]bool
 	constOf        map[*types.Var]*Const
-	// bodies are the bodies of the functions and function literals, in the
-	// index of their files, usedIn the files that use each package
-	// variable, initials the initial values of those, and funcUses where
-	// each function of the project is named (indexCode, oneRun).
+	// bodies are the bodies of the functions and function literals, and the
+	// files, in the index of their files, usedIn the files that use each
+	// package variable, initials the initial values of those, and funcUses
+	// where each function of the project is named (indexCode, oneRun).
 	bodies   map[ast.Node]bodyAt
 	usedIn   map[*types.Var][]*codeIndex
 	initials map[*types.Var]initial

@@ -757,6 +757,65 @@ var total = 1
     }
 }
 
+/// Issue #231: a literal in the initial value of a package variable is in no
+/// function. What the locals in it do with another package variable is known
+/// all the same: a table of commands ended the frontend with a panic.
+#[test]
+fn a_local_of_a_literal_in_an_initial_value_is_followed() {
+    let text = "package main
+
+import (
+\t\"fmt\"
+\t\"os\"
+)
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c *add) Run() { c.m[\"x\"]++ }
+
+type task struct{ tags []string }
+
+var commands = map[string]Command{}
+
+var tags = []string{\"b\", \"a\"}
+
+var table = map[string]func(){
+\t\"run\": func() {
+\t\tBODY
+\t},
+}
+
+func main() {
+\tcommands[\"add\"] = &add{map[string]int{}}
+\tcommands[\"add\"].Run()
+\ttable[os.Args[1]]()
+\tfmt.Println(tags)
+}
+";
+    for (body, changed) in [
+        (
+            "all := tags\n\t\tall[0] = \"z\"\n\t\tfmt.Println(all)",
+            true,
+        ),
+        ("all := tags\n\t\tfmt.Println(all)", false),
+        ("t := &task{tags: tags}\n\t\tfmt.Println(t.tags)", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
+        let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+        match item(&program, "main.go", "tags") {
+            Item::Const(c) => assert_eq!(c.mutated, changed, "{body}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// Issue #231: type errors do not stop the reading of a module that uses
 /// cgo, which is listed with its reason. An assignment with more values
 /// than names there, and a call with more arguments than the function takes,

@@ -245,7 +245,8 @@ type codeIndex struct {
 }
 
 // bodyAt is where the body of a function or a literal is in a file: the
-// nodes from at up to end.
+// nodes from at up to end. The whole file is one too, for the variables of
+// the literals in initial values, which are in no function.
 type bodyAt struct {
 	in      *codeIndex
 	at, end int
@@ -275,6 +276,8 @@ func (x *extractor) indexCode() {
 				c.nodes, c.around = append(c.nodes, n), append(c.around, at)
 				at, stack = len(c.nodes)-1, append(stack, n)
 				switch n := n.(type) {
+				case *ast.File:
+					x.bodies[n] = bodyAt{in: c, at: at}
 				case *ast.FuncDecl:
 					if n.Body != nil {
 						x.bodies[n.Body] = bodyAt{in: c}
@@ -350,7 +353,8 @@ func (c *codeIndex) each(v *types.Var, from, end int, read func(id *ast.Ident, s
 	}
 }
 
-// usesOf reads the uses of v in root, the body of a function or a literal.
+// usesOf reads the uses of v in root, the body of a function or a literal,
+// or a file.
 // An alias is read once for each depth, for a function may have many
 // (`p = p.next`).
 func (x *extractor) usesOf(v *types.Var, root ast.Node, info *types.Info, depth int) useFlags {
