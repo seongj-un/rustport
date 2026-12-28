@@ -3198,6 +3198,62 @@ fn a_local_class_made_often_is_read_in_proportion() {
     assert_eq!(names("Main.1M"), all);
 }
 
+/// A sorted set asks its comparator, which may take a null: only the one that
+/// was made without a comparator is sure to fail on it.
+#[test]
+fn a_sorted_set_may_hold_a_null() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+
+public class Main {
+    static String low(String v) {
+        TreeSet<String> all = new TreeSet<>(Comparator.nullsFirst(Comparator.naturalOrder()));
+        all.add("b");
+        all.add(v);
+        return all.first();
+    }
+
+    static String sure(String v) {
+        TreeSet<String> all = new TreeSet<>();
+        all.add(v);
+        return all.first();
+    }
+
+    static int one(int v) {
+        return Collections.singleton(v).size();
+    }
+
+    static class Asked { }
+    static class Kept { }
+
+    public static void main(String[] args) {
+        System.out.println(low(null));
+        System.out.println(sure("a") + one(1));
+        System.out.println(Collections.singleton(new Asked()).contains(new Asked()));
+        for (Kept kept : Collections.singleton(new Kept())) {
+            System.out.println(kept != null);
+        }
+    }
+}
+"#,
+    )]);
+    let of = |signature: &str| header(&function(&program, "Main", signature));
+    assert_eq!(of("low(java.lang.String)"), "(String?) -> String?");
+    assert_eq!(of("sure(java.lang.String)"), "(String) -> String");
+    let ends = function(&program, "Main", "low(java.lang.String)")
+        .jvm
+        .unwrap()
+        .traps;
+    assert!(
+        ends.iter().any(|e| e == "java.lang.NullPointerException"),
+        "{ends:?}"
+    );
+    // One element is never asked for its equals until something looks for it.
+    assert!(jvm(&program, "Main.Asked").identity);
+    assert!(!jvm(&program, "Main.Kept").identity);
+}
+
 #[test]
 fn what_is_outside_the_range_is_listed_with_its_place() {
     let program = read("outside");
