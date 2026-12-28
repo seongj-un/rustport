@@ -74,6 +74,7 @@ final class Project {
         final int depth;
         /** Its members are static: a file, or an object that is only a name. */
         final boolean isName;
+        private final boolean local;
         /** The object of a companion object's class or an object used as a value. */
         FieldInfo instance;
         final List<FieldInfo> fields = new ArrayList<>();
@@ -97,6 +98,7 @@ final class Project {
             this.method = method;
             this.depth = outer == null ? 0 : outer.depth + 1;
             this.isName = isName;
+            this.local = tree != null && !isConstant() && !isMember(tree);
         }
 
         boolean isFile() {
@@ -123,7 +125,7 @@ final class Project {
 
         /** Declared in a body. */
         boolean isLocal() {
-            return tree != null && !isConstant() && !(tree.getParent() instanceof IrClass) && !(tree.getParent() instanceof IrFile);
+            return local;
         }
 
         /** The class of the project above it; for the class of an enum constant that is the enum. */
@@ -621,7 +623,9 @@ final class Project {
             if (tree.isCompanion() && names.contains(tree)) {
                 // What it has are members of the class around it.
                 byTree.put(tree, outer);
+                path.addLast(tree.getName().asString());
                 members(outer, tree.getDeclarations());
+                path.removeLast();
                 return;
             }
             TypeInfo info = info(tree, outer);
@@ -644,14 +648,13 @@ final class Project {
 
         private TypeInfo info(IrClass tree, TypeInfo outer) {
             String simple = tree.getName().asString();
-            boolean isMember = tree.getParent() instanceof IrClass || tree.getParent() instanceof IrFile;
             boolean isTop = tree.getParent() instanceof IrFile;
             String in = unit.tree.getPackageFqName().asString();
             boolean isName = names.contains(tree);
             if (isTop) {
                 return new TypeInfo(tree, unit, simple, in.isEmpty() ? simple : in + "." + simple, null, null, isName);
             }
-            if (isMember) {
+            if (isMember(tree)) {
                 // A class in a companion object that is only a name keeps that in its own.
                 String companion = tree.getParent() instanceof IrClass around && around.isCompanion() && names.contains(around)
                         ? around.getName().asString() + "." : "";
@@ -676,6 +679,11 @@ final class Project {
     }
 
     // Names.
+
+    /** Whether the class is declared in a class or a file itself. The parent of one in an init block is the class too. */
+    private static boolean isMember(IrClass type) {
+        return type.getParent() instanceof IrFile || type.getParent() instanceof IrClass in && in.getDeclarations().contains(type);
+    }
 
     private static String jvmName(List<? extends org.jetbrains.kotlin.ir.expressions.IrAnnotation> annotations) {
         for (org.jetbrains.kotlin.ir.expressions.IrAnnotation each : annotations) {

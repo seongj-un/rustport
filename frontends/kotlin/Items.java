@@ -219,7 +219,7 @@ final class Items {
         if (tree.getModality() == Modality.ABSTRACT || isSealed || type.isInterface()) {
             all.add("abstract");
         }
-        if (tree.getParent() instanceof IrClass && !tree.isInner() && !type.isConstant()) {
+        if (!type.isLocal() && tree.getParent() instanceof IrClass && !tree.isInner() && !type.isConstant()) {
             all.add("static");
         }
         if (isSealed) {
