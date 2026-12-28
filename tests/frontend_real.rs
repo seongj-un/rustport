@@ -1963,7 +1963,19 @@ rows: { a: number }[], twice: { a: number }[], by: { [key: string]: number }, ro
 interface Row { a: number } const rows: Row[] = [{ a: 1 }, { a: 2 }]; const by: Record<string, number> = {}; rows.forEach((r) => { by["x"] = r.a; }); const twice = rows.map((r) => { return { a: r.a * 2 }; }); rows.sort((x, y) => { return y.a - x.a; }); console.log(rows, twice, by, rows.filter((r) => { return r.a > 1; }), rows.find((r) => r.a === 2));
 ---
 m.make(): { a: number }, one: { a: number }
-interface Row { a: number } interface Maker { make(): Row; "say it"(): string } const one: Row = { a: 0 }; const m: Maker = { make() { return { a: 1 }; }, "say it"() { return "x"; } }; const k = "b"; const n = { [k]() { return 1; } }; console.log(m.make(), one, n[k]());"##;
+interface Row { a: number } interface Maker { make(): Row; "say it"(): string } const one: Row = { a: 0 }; const m: Maker = { make() { return { a: 1 }; }, "say it"() { return "x"; } }; const k = "b"; const n = { [k]() { return 1; } }; console.log(m.make(), one, n[k]());
+---
+stop console.log of an object with a getter or a setter
+interface Row { a: number; b: number } function mk(n: number): Row { return { a: n, get b() { return n * 2; } }; } console.log(mk(1));
+---
+stop console.log of an object with a getter or a setter
+interface Row { a: number; b: number } function mk(n: number): Row { return { a: n, set b(v: number) { n = v; } }; } console.log(mk(1));
+---
+stop console.log of an object with a getter or a setter
+interface Row { a: number; b: number } const rows: Row[] = [{ a: 1, b: 2 }]; rows.push({ a: 1, get b() { return 2; } }); console.log(rows);
+---
+new A(): A { n: number }
+class A { n = 1; get b() { return this.n * 2; } } console.log(new A());"##;
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for (i, program) in programs.split("\n---\n").enumerate() {

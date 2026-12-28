@@ -173,6 +173,8 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isOnlyErr
     const unknown = () => refuse(`an object whose keys ${placeOf(literal)} does not settle`);
     for (const p of literal.properties) {
       if (!ts.isSpreadAssignment(p)) {
+        // Node shows `[Getter]` and not the value.
+        if (ts.isAccessor(p)) refuse("an object with a getter or a setter");
         const name = nameOf(p);
         if (name === undefined || name === "__proto__") unknown();
         const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
