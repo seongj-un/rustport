@@ -4816,7 +4816,9 @@ class Extractor:
         made = Unit(unit.rel, unit.qualname, None, {"params": []})
         code = ModuleCode(self.program, scope, unit.rel)
         code.unit = made
-        for stmt in self.program.declared[unit.cls].body:
+        # An alias of the same name (`A = Optional[A]`) takes its place.
+        node = self.program.declared[unit.cls]
+        for stmt in node.body if isinstance(node, ast.ClassDef) else ():
             value = stmt.value if isinstance(stmt, ast.AnnAssign) else None
             for k in value.keywords if isinstance(value, ast.Call) else ():
                 if k.arg == "default_factory":
@@ -4853,10 +4855,12 @@ class Extractor:
         for key, unit in units.items():
             wait(("function", key), unit.timing)
         for (rel, name), item in program.classes.items():
-            # A class without an `__init__` runs that of its base.
-            base = item["extends"]
-            if base and base.get("kind") == "named" and (rel, f"{name}.__init__") not in units:
-                waiting.setdefault(("function", (base["file"], f"{base['name']}.__init__")), []).append(("function", (rel, f"{name}.__init__")))
+            # An object is made by the `__init__` of its class, that of the
+            # base (by `super()`, or for want of its own) and `__post_init__`.
+            made, base = ("function", (rel, f"{name}.__init__")), item["extends"]
+            waiting.setdefault(("function", (rel, f"{name}.__post_init__")), []).append(made)
+            if base and base.get("kind") == "named":
+                waiting.setdefault(("function", (base["file"], f"{base['name']}.__init__")), []).append(made)
         for key, unit in firsts.items():
             wait(("value", key), unit.timing)
             if self.can_raise(unit):
@@ -4871,6 +4875,7 @@ class Extractor:
         for key in firsts:
             if program.consts[key]["mutated"]:
                 found.extend(waiting.pop(("value", key), []))
+        found.extend(("value", key) for key in self.reach_states(firsts))
         done = set()
         while found:
             cause = found.pop()
@@ -4887,6 +4892,50 @@ class Extractor:
                 item["ty"] = self.type_in_order(unit) or item["ty"]
                 typed.append(unit)
         self.loosen_globals(typed)
+
+    def reach_states(self, firsts):
+        """The first values that may use a value that changes, or make an
+        `io.StringIO`, also where `callee` does not tell what runs: an
+        inherited method, `cls()`, a property (review of PR #342). Made at
+        every read, `DOG = Dog.make()` took one more number of `IDS` each
+        time. Every name in the code is followed, whatever it stands for, so
+        this errs toward more; a name computed while the program runs
+        (`getattr(self, "do_" + word)`) is not seen."""
+        program = self.program
+        waiting = {}
+        found = ["StringIO"]
+
+        def wait(who, node):
+            for n in ast.walk(node):
+                if isinstance(n, (ast.Name, ast.Attribute)):
+                    waiting.setdefault(n.id if isinstance(n, ast.Name) else n.attr, []).append(who)
+
+        for unit in program.units.values():
+            *owner, name = unit.qualname.split(".")
+            # Python calls `__init__` and the like of a class that is named.
+            who = owner[-1] if owner and name.startswith("__") else name
+            if unit.node is not None:
+                wait(who, unit.node)
+            if any(program.consts.get(key, {}).get("mutated") for key in unit.timing.reads | unit.later.reads | unit.consts_mutated):
+                found.append(who)
+        for tree in program.trees.values():
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    for part in [*node.bases, *(stmt.value for stmt in node.body if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value)]:
+                        wait(node.name, part)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.alias) and node.asname:
+                    waiting.setdefault(node.name.split(".")[-1], []).append(node.asname)
+        for key, unit in firsts.items():
+            wait(key, unit.node.value)
+            wait(key[1], unit.node.value)
+        done = set()
+        while found:
+            cause = found.pop()
+            if cause not in done:
+                done.add(cause)
+                found.extend(waiting.pop(cause, []))
+        return [key for key in firsts if key in done]
 
     def keep_together(self, modules):
         """The statements between two values that are computed at their

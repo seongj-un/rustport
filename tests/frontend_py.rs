@@ -7992,3 +7992,123 @@ own(Box())
         ]
     );
 }
+
+/// Review of PR #342: making `DOG` takes a number of `IDS`, which is one
+/// object for the whole program, so `DOG` must be made once. Made at every
+/// read, it had the number 1, then 2. Where no call names the function that
+/// takes the number, names are followed. The controls: a number is only
+/// taken in a method that nothing calls.
+#[test]
+fn an_object_whose_making_uses_a_state_is_made_once() {
+    let head = "import io\nimport itertools\nfrom dataclasses import dataclass, field\n\nIDS = itertools.count(1)\n\n\ndef new_id():\n    return next(IDS)\n\n\n";
+    let animal = "class Animal:\n    def __init__(self):\n        self.id = next(IDS)\n\n\n";
+    let rows: &[(&str, String, &str, bool)] = &[
+        (
+            "super().__init__()",
+            format!("{animal}class Dog(Animal):\n    def __init__(self, name):\n        super().__init__()\n        self.name = name\n"),
+            "Dog('a')",
+            true,
+        ),
+        (
+            "a factory of the base",
+            "@dataclass\nclass Animal:\n    id: int = field(default_factory=new_id)\n\n\n@dataclass\nclass Dog(Animal):\n    name: str = 'a'\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "__post_init__ of the base",
+            "@dataclass\nclass Animal:\n    size: int = 1\n\n    def __post_init__(self):\n        self.id = next(IDS)\n\n\n@dataclass\nclass Dog(Animal):\n    name: str = 'a'\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "cls()",
+            "class Dog:\n    def __init__(self):\n        self.id = next(IDS)\n\n    @classmethod\n    def make(cls):\n        return cls()\n".into(),
+            "Dog.make()",
+            true,
+        ),
+        (
+            "cls() of the base",
+            "class Animal:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nclass Dog(Animal):\n    def __init__(self):\n        self.id = next(IDS)\n".into(),
+            "Dog.make()",
+            true,
+        ),
+        (
+            "an inherited method",
+            "class Animal:\n    def setup(self):\n        self.id = next(IDS)\n\n\nclass Dog(Animal):\n    def __init__(self):\n        self.setup()\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "a method of the subclass",
+            "class Animal:\n    def __init__(self):\n        self.setup()\n\n    def setup(self):\n        self.id = 0\n\n\nclass Dog(Animal):\n    def setup(self):\n        self.id = next(IDS)\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "a property",
+            "class Dog:\n    @property\n    def id(self):\n        return next(IDS)\n".into(),
+            "Dog().id",
+            true,
+        ),
+        (
+            "a buffer of the base",
+            "class Animal:\n    def __init__(self):\n        self.out = io.StringIO()\n\n\nclass Dog(Animal):\n    def __init__(self):\n        super().__init__()\n".into(),
+            "Dog()",
+            true,
+        ),
+        (
+            "control: super().__init__()",
+            "class Animal:\n    def __init__(self):\n        self.size = 1\n\n    def number(self):\n        return next(IDS)\n\n\nclass Dog(Animal):\n    def __init__(self):\n        super().__init__()\n".into(),
+            "Dog()",
+            false,
+        ),
+        (
+            "control: cls()",
+            "class Dog:\n    @classmethod\n    def make(cls):\n        return cls()\n\n    def number(self):\n        return next(IDS)\n".into(),
+            "Dog.make()",
+            false,
+        ),
+        (
+            "control: a dataclass",
+            "@dataclass\nclass Animal:\n    size: int = 1\n\n\n@dataclass\nclass Dog(Animal):\n    names: list = field(default_factory=list)\n\n    def __post_init__(self):\n        self.size += 1\n\n    def number(self):\n        return next(IDS)\n".into(),
+            "Dog()",
+            false,
+        ),
+    ];
+    for (what, classes, value, once) in rows {
+        let code = format!(
+            "{head}{classes}\n\nDOG = {value}\n\n\ndef show():\n    print(DOG)\n\n\nshow()\nshow()\n"
+        );
+        let program = program_of(&[("main.py", &code)]);
+        let found: Vec<(&str, bool, bool)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), c.in_order, c.mutated))
+            .collect();
+        assert_eq!(
+            found,
+            [("IDS", false, true), ("DOG", *once, false)],
+            "{what}"
+        );
+    }
+}
+
+/// Review of PR #342: an alias that takes the name of a dataclass ended the
+/// frontend, which looked for the fields in the assignment.
+#[test]
+fn an_alias_with_the_name_of_a_dataclass_is_read() {
+    for alias in [
+        "A = Optional[A]",
+        "A = A | None",
+        "A = dict[str, int]",
+        "A: TypeAlias = Optional[A]",
+    ] {
+        let code = format!(
+            "from dataclasses import dataclass, field\nfrom typing import Optional, TypeAlias\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\n{alias}\n"
+        );
+        let program = program_of(&[("main.py", &code)]);
+        let fields = &class(&program, "main.py", "A").fields;
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["names"], "{alias}");
+    }
+}
