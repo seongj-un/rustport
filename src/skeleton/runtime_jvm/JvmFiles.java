@@ -621,6 +621,15 @@ public class JvmFiles extends JvmIo {
             }
             return b.toString();
         });
+        kase("wrong UTF-8 after a carriage return and a newline", () -> {
+            StringBuilder b = new StringBuilder();
+            for (String wrong : WRONG) {
+                InputStream in = new ByteArrayInputStream(HexFormat.of().parseHex("410D0A" + wrong));
+                BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()), 2);
+                b.append(result(r::readLine)).append(result(r::ready)).append(result(r::readLine)).append(' ');
+            }
+            return b.toString();
+        });
         kase("wrong UTF-8 in a Scanner", () -> {
             StringBuilder b = new StringBuilder();
             Path file = base.resolve("scanned");

@@ -1087,6 +1087,16 @@ fn files_are_made_and_read_as_by_the_jdk() {
         }
         b
     });
+    c.case("wrong UTF-8 after a carriage return and a newline", || {
+        let mut b = String::new();
+        for wrong in WRONG.split(' ') {
+            let from = std::io::Cursor::new(hex(&["410D0A", wrong].concat()));
+            let strict = for_tests::strict_reader(for_tests::input(from));
+            let r = BufferedReader::with_size(strict, 2).unwrap();
+            b += &(res(r.read_line()) + &res(r.ready()) + &res(r.read_line()) + " ");
+        }
+        b
+    });
     c.case("wrong UTF-8 in a Scanner", || {
         let (real, path) = (folder.join("scanned"), folder.path("scanned"));
         let mut b = String::new();
