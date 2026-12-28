@@ -575,7 +575,7 @@ pub fn writes_files(source: &str) -> bool {
     })
 }
 
-impl Gen<'_> {
+impl<'p> Gen<'p> {
     /// The Rust type of a value of `ty` (a field, a return, a parameter
     /// passed by value), when the rules can write it.
     fn value_ty(&self, ty: &Type) -> Option<String> {
@@ -896,14 +896,15 @@ impl Gen<'_> {
         // `struct point` of another file (issue #316).
         let seen_by = seen_by(program, &self.items);
         let mut taken = vec![BTreeSet::from(["Arg".to_string()]); program.modules.len()];
-        let mut rust_name = |file: &str, name: &str| {
+        let mut numbers = names::Numbers::default();
+        let mut rust_name = |file: &'p str, name: &'p str| {
             // Every module imports `crate::c::Arg`: a C type `arg` must not
             // take that name (issue #28). Nor may `option`, `vec` or
             // `string` hide Rust's: a table with `NULL` is of `Option`,
             // `main` takes a `Vec`, and bodies use the rest of the prelude
             // (PR #174 review).
             let seen_by = &seen_by[&(file, name)];
-            let n = names::unique(names::pascal(name), |n| {
+            let n = numbers.unique(names::pascal(name), seen_by, |n| {
                 RESERVED_TYPE_NAMES.contains(&n) || seen_by.iter().any(|at| taken[*at].contains(n))
             });
             for at in seen_by {
