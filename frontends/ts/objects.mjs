@@ -262,7 +262,9 @@ export function classObjects({
     if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
       const callee = bare(parent.expression);
       const nameOf = (f) => (ts.isPropertyAccessExpression(f) ? f.name.text : ts.isIdentifier(f) ? f.text : undefined);
-      const name = nameOf(callee) === "call" ? nameOf(callee.expression) : nameOf(callee);
+      // `hasOwnProperty.call(..)`, and not a function that is named `call`.
+      const through = ts.isPropertyAccessExpression(callee) && callee.name.text === "call";
+      const name = nameOf(through ? callee.expression : callee);
       if (READS_NO_FIELD.has(name)) return false;
       // The class says itself what is shown.
       if (name === "stringify" && checker.getPropertyOfType(checker.getTypeAtLocation(e), "toJSON")) return false;

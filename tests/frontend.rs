@@ -4267,6 +4267,43 @@ fn types_with_many_arguments_in_each_other_are_compared_once() {
     assert_eq!(objects.refused, Some(other));
 }
 
+/// Issue #302: `call([1, 2])` calls a function of the program, and has no
+/// other function before it as `isArray.call(..)` does. `call` ended the
+/// frontend with a TypeError.
+#[test]
+fn functions_named_like_those_of_every_function_are_plain_functions() {
+    for name in ["call", "apply", "bind"] {
+        for (of, callee) in [
+            (
+                format!("function {name}(rows: number[]) {{ console.log(rows); }}"),
+                name.to_string(),
+            ),
+            (
+                format!("const own = {{ {name}: (rows: number[]) => console.log(rows) }};"),
+                format!("own.{name}"),
+            ),
+        ] {
+            let program = read_main(&format!(
+                "{SINKS}{of}\nconst sink: Sink = new Memory(\"a\");\nsink.write(\"b\");\n{callee}([1, 2]);\n"
+            ));
+            let objects = interface(&program, "Sink").objects.clone();
+            assert_eq!(objects.expect(&callee).refused, None, "{callee}");
+        }
+    }
+    // What is given to the function before `call` is still looked at.
+    let program = read_main(&format!(
+        "{SINKS}const sink: Sink = new Memory(\"a\");\nconsole.log.call(console, [sink]);\n"
+    ));
+    let refused = interface(&program, "Sink").objects.clone().unwrap().refused;
+    let line = SINKS.lines().count() + 2;
+    assert_eq!(
+        refused,
+        Some(format!(
+            "used other than through its members, main.ts:{line}"
+        ))
+    );
+}
+
 /// Issue #157: an interface with functions stays an object with functions
 /// in it where no object of a class goes to it.
 #[test]
