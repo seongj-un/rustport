@@ -312,7 +312,7 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isOnlyErr
     // `Argv`: `process.argv`, where the checker knows its type.
     if (!isMapped(type) && !declarations.some(inProgram)) {
       if (name === "Date" && isUnsure(type)) refuse("a Date that may be a text of JSON");
-      return { Date: "Date", Argv: "string[]" }[name] ?? refuse(`a ${name}`);
+      return { Date: "Date", Argv: "string[]" }[name] ?? refuse(name?.startsWith("__") ? "an object a library function makes" : `a ${name}`);
     }
     if (declarations.some(ts.isSourceFile)) refuse("a module");
     const cls = type.symbol?.valueDeclaration;

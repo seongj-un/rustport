@@ -1925,6 +1925,9 @@ const c: number[] = [1]; c[3] ??= 1; console.log(c);
 c: number[]
 const c = [0, 0, 0]; for (const i of [2, 2]) c[i] += 1; c[1]++; console.log(c);
 ---
+stop console.log of an object a library function makes
+const o = Object.fromEntries([["a", 1]]); console.log(o);
+---
 xs: number[]
 const xs = [3, 1]; for (let i = 0; i < xs.length; i++) xs[i] = xs[i]! > 2 ? 0 : 1; console.log(xs);
 ---
