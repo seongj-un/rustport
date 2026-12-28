@@ -1253,6 +1253,28 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
+    // Issue #226: an error class with type parameters and the class that
+    // extends it are not written (`src/thrown.rs` named the first without
+    // its argument, E0107), nor is a function type with type parameters of
+    // its own; the plain error class is the only variant.
+    let thrown = fs::read_to_string(dir.path().join("generic-errors/src/thrown.rs")).unwrap();
+    assert!(
+        thrown.contains(
+            "pub enum Exception {\n    Plain(crate::main_ts::Plain),\n    /// A runtime error"
+        ),
+        "{thrown}"
+    );
+    let code = fs::read_to_string(dir.path().join("generic-errors/src/main_ts.rs")).unwrap();
+    assert!(code.contains("pub struct Plain {"), "{code}");
+    for gone in [
+        "Failure",
+        "struct Sub",
+        "Pick1",
+        "struct Ops",
+        "struct Report",
+    ] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
     // Issue #150: a type that names a refused one is refused with it, and a
     // refused one leaves no unnamed struct behind.
     let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
@@ -2691,12 +2713,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     )
     .unwrap();
     // Issue #156: a subclass gets a static field of its own. Issue #297: a
-    // method of an object literal has no way to the object.
+    // method of an object literal has no way to the object. Issue #226: what
+    // is thrown has no place for the type argument of an error class.
     let classes = dir.path().join("classes");
     fs::create_dir_all(classes.join("src")).unwrap();
     fs::write(
         classes.join("src/main.ts"),
-        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\n",
+        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\nclass Failure<T> extends Error { constructor(public value: T) { super(\"failure\"); } }\ntry { throw new Failure<number>(1); } catch (e) { console.log((e as Error).message); }\n",
     )
     .unwrap();
     let node = dir.path().join("node");
@@ -2736,6 +2759,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
                 "main.ts:8: class use outside the v1 range (this in a function that is no class member)",
+                "main.ts:10: class use outside the v1 range (an error class with type parameters)",
             ],
         ),
         (
