@@ -21,7 +21,8 @@ const EITHER = new Set([ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestio
  * one itself. `isHanded(call, fn)`: `call` gives an error to its argument
  * `fn` (`.catch(fn)`, `.then(.., fn)`, `.on("error", fn)`).
  * `isMessageFirst(e)`: `e` is `error.message || error`, which is the error
- * only where the message is empty. */
+ * only where the message is empty. `isOnlyError(decl)`: what the variable or
+ * parameter holds is an error or no object at all. */
 export function errorValues({ checker, sources, inProgram, symbolOf }) {
   const isErrorType = (type) => {
     const stack = (type.flags & ts.TypeFlags.Object) !== 0 ? checker.getPropertyOfType(type, "stack") : undefined;
@@ -170,6 +171,9 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
   };
   /** Every place where a value is given to a name: `{ to, value }`. */
   const given = [];
+  const caught = []; // the names of what is thrown
+  const thrown = []; // the values
+  const passed = []; // parameters of functions that are given to something
   const methods = new Map();
   const parametersOf = (fn) => (fn?.parameters ?? []).filter((p) => p.name.text !== "this");
   const collect = (node) => {
@@ -178,7 +182,16 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
       if (!methods.has(node.name.text)) methods.set(node.name.text, []);
       methods.get(node.name.text).push(node);
     }
-    if (ts.isCatchClause(node) && node.variableDeclaration !== undefined) held.add(node.variableDeclaration);
+    if (ts.isCatchClause(node) && node.variableDeclaration !== undefined) caught.push(node.variableDeclaration);
+    if (ts.isThrowStatement(node)) thrown.push(node.expression);
+    if (ts.isIdentifier(node) && node.parent.name !== node && node.parent.expression !== node && !isHanded(node.parent, node)
+      && !ts.isExportSpecifier(node.parent) && !ts.isImportSpecifier(node.parent)) {
+      let symbol = symbolOf(node);
+      if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
+      const decl = symbol?.valueDeclaration;
+      const value = decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined ? bare(decl.initializer) : decl;
+      if (value !== undefined && ts.isFunctionLike(value)) passed.push(...parametersOf(value));
+    }
     if ((ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) && node.initializer !== undefined) given.push({ to: () => [node], value: node.initializer });
     if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) given.push({ to: () => [node.initializer.declarations[0]], value: node.expression });
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) given.push({ to: () => [declarationOf(bare(node.left))], value: node.right });
@@ -191,8 +204,9 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const callee = bare(node.expression);
       const key = isAccess(callee) ? keyOf(callee) : undefined;
+      if ((key ?? callee.text) === "reject") thrown.push(...(node.arguments ?? []));
       (node.arguments ?? []).forEach((value, i) => {
-        if (isHanded(node, value)) held.add(parametersOf(functionOf(value))[0]);
+        if (isHanded(node, value)) caught.push(parametersOf(functionOf(value))[0]);
         given.push({ to: () => {
           // A method may be another one of the same name: the call names
           // the one of an interface.
@@ -205,7 +219,7 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     ts.forEachChild(node, collect);
   };
   sources.forEach(collect);
-  held.delete(undefined);
+  for (const decl of caught) if (decl !== undefined) held.add(decl);
   for (let left = given, before = -1; left.length !== before;) {
     before = left.length;
     left = left.filter(({ to, value }) => {
@@ -214,5 +228,25 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
       return false;
     });
   }
-  return { isError, isOneError, isHanded, isHeld, isMessageFirst };
+
+  /** Those of `held` that get another object too. */
+  const mixed = new Set(passed);
+  const isOther = (e) => {
+    e = bare(e);
+    if (ts.isSpreadElement(e)) return isOther(e.expression);
+    if (ts.isArrayLiteralExpression(e)) return e.elements.some(isOther);
+    if (ts.isConditionalExpression(e)) return isOther(e.whenTrue) || isOther(e.whenFalse);
+    if (ts.isBinaryExpression(e) && EITHER.has(e.operatorToken.kind)) return isOther(e.left) || isOther(e.right);
+    const decl = declarationOf(e);
+    if (isHeld(decl)) return mixed.has(decl) || mixed.has(askedFor(decl));
+    const type = checker.getTypeAtLocation(e);
+    return !(type.isUnion() ? type.types : [type]).every((t) => (t.flags & PLAIN) !== 0 || isErrorType(t));
+  };
+  for (let before = -1; mixed.size !== before;) {
+    before = mixed.size;
+    if (thrown.some(isOther)) caught.forEach((decl) => mixed.add(decl));
+    for (const { to, value } of given) for (const decl of to()) if (held.has(decl) && isOther(value)) mixed.add(decl);
+  }
+  const isOnlyError = (decl) => isHeld(decl) && !mixed.has(decl) && !mixed.has(askedFor(decl));
+  return { isError, isOneError, isHanded, isHeld, isOnlyError, isMessageFirst };
 }

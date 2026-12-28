@@ -219,8 +219,8 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     return !isOther(p.getSourceFile());
   };
 
-  const { isError, isOneError, isHanded, isHeld, isMessageFirst } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
-  const { shapesOf, isText } = printedShapes({ checker, sources: [...program], inProgram, symbolOf, isHeld, isMessageFirst, memberOf });
+  const { isError, isOneError, isHanded, isHeld, isOnlyError, isMessageFirst } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
+  const { shapesOf, isText } = printedShapes({ checker, sources: [...program], inProgram, symbolOf, isOnlyError, isMessageFirst, memberOf });
   /** The function of `console` that `e` is: `console.error`, a name set to
    * it, `console.error.bind(console)`. */
   const printOf = (e, names = 0) => {

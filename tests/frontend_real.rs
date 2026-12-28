@@ -1305,13 +1305,16 @@ fn node_only(src: &Path, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
         write(src, file, text);
     }
     let program = extract_ts(src).unwrap_or_else(|e| panic!("{files:?}: {e:?}"));
+    (node_stops(&program), program.notes)
+}
+
+fn node_stops(program: &rustport::ir::Program) -> Vec<String> {
     let name = |u: &rustport::ir::Unsupported| {
         let rest = u.construct.strip_prefix(rustport::ir::NODE_OUTSIDE_V1)?;
         let name = rest.trim_start().strip_prefix('(')?.strip_suffix(')')?;
         Some(name.to_string())
     };
-    let stops = program.unsupported.iter().filter_map(name).collect();
-    (stops, program.notes)
+    program.unsupported.iter().filter_map(name).collect()
 }
 
 /// Issue #267: what only Node can do (random values, timers, other
@@ -1527,7 +1530,7 @@ d: Dog { name: string, age: number }
 class Animal { name = "a" } class Dog extends Animal { age = 1 }
 const d = new Dog(); console.log(d);
 ---
-stop console.log of an object of the class Task, which may be one JSON.parse made
+stop console.log of an object of the class Task that may be made where its keys are not known
 class Task { id = 1 }
 const list = JSON.parse("[]") as Task[]; console.log(list);
 ---
@@ -1536,11 +1539,11 @@ interface T { id: number; note?: string }
 const make = (note?: string): T => ({ id: 1, note });
 console.log(make());
 ---
-t: { id: number, at: string, note?: string }
+stop console.log of an object, whose `note` is set later
 interface T { id: number; note?: string; at: string }
 const t: T = { id: 1, at: "x" }; t.note = "a"; console.log(t);
 ---
-t: { id: number, at: string, note?: string }
+stop console.log of an object, whose `note` is set later
 interface T { id: number; at: string; note?: string }
 const t: T = { id: 1, at: "x" }; t.note = "a"; console.log(t);
 ---
@@ -1619,7 +1622,7 @@ answer: any
 import * as readline from "readline"; const rl = readline.createInterface({ input: process.stdin });
 rl.question("?", (answer) => { console.log(answer); rl.close(); });
 ---
-stop console.log of an object, where the program has `Object.assign`
+stop console.log of an object, whose `note` is set later
 interface T { id: number; note?: string; at: string }
 const t: T = { id: 1, at: "x" }; Object.assign(t, { note: "a" }); console.log(t);
 ---
@@ -1635,7 +1638,7 @@ interface Task { id: number; title: string; note?: string }
 const make = (title: string): Task => ({ title, id: 1 });
 const t = make("a"); console.log(t);
 ---
-stop console.log of an object whose keys main.ts:2 writes in another order
+stop console.log of an object that may be made where its keys are not known
 interface Task { id: number; title: string }
 const all = [{ title: "a", id: 1 }, ...(JSON.parse("[]") as Task[])]; console.log(all[0] as Task);
 ---
@@ -1644,7 +1647,7 @@ interface Task { id: number; title: string }
 const a: Task = { title: "a", id: 1 };
 const b: Task = { id: 1, title: "a" }; console.log(a, b);
 ---
-stop console.log of an object whose `note` is set later
+stop console.log of an object, whose `note` is set later
 interface T { id: number; note?: string; at: string }
 const all: T[] = [{ id: 1, note: "b", at: "x" }, { id: 2, at: "y" }];
 for (const t of all) { t.note = "a"; console.log(t); }
@@ -1657,7 +1660,7 @@ name: any; v: any
 const data = JSON.parse("{}"); const { name, more: { at = "x" } } = data; console.log(name);
 for (const [k, v] of Object.entries(data)) console.log(k, v);
 ---
-stop console.log of a value of the type any, where the program puts objects of its own into one
+stop console.log of a value of the type any, where the program puts something into one
 class Task { id = 1 }
 const db = JSON.parse("{}"); db.tasks.push(new Task()); console.log(db);
 ---
@@ -1685,14 +1688,14 @@ const g: Record<string, string> = "a1".match(/a(?<n>\d)/)!.groups!; console.log(
 g: { [key: string]: string }
 const g: Record<string, string> = { ...("a1".match(/a(?<n>\d)/)!.groups) }; console.log(g);
 ---
-stop console.log of an object whose `b` is set later
+stop console.log of an object, whose `b` is set later
 interface T { a: number; b?: string; c?: string } const t: T = { a: 1 };
 const set = (k: "b" | "c", v: string) => { t[k] = v; }; set("c", "x"); set("b", "y"); console.log(t);
 ---
 stop console.log of an object, where the program has `(t as any).z`
 interface T { a: number } const t: T = { a: 1 }; (t as any).z = 2; console.log(t);
 ---
-stop console.log of an object of the class A, which may be one of the class B
+stop console.log of an object of the class A that may be made where its keys are not known
 class A { x = 1 } class B { x = 2 } const a: A = new B(); console.log(a);
 ---
 stop console.log of an array that may have empty places
@@ -1711,15 +1714,228 @@ plain; g?.message ?? g: string | undefined
 const err = new Error("x"); console.error(err.message || err); console.error("failed", err.message ?? err);
 const find = (): Error | undefined => undefined; const g = find(); console.log(g?.message ?? g);
 ---
-all: any
-const all = JSON.parse("[]"); const words: string[] = ["a"]; all.push(words); console.log(all);"##;
+stop console.log of a value of the type any, where the program puts something into one
+const all = JSON.parse("[]"); const words: string[] = ["a"]; all.push(words); console.log(all);
+---
+stop console.log of an object, whose `note` is set later
+interface T { id: number; note?: string }
+const t: T = { id: 1 }; function edit(id: number, note?: string) { t.id = id; t.note = note; } edit(1); console.log(t);
+---
+stop console.log of an object, whose `tag` is set later
+interface T { id: number; tag?: string }
+const map = new Map<string, string>(); const t: T = { id: 1 }; t.tag = map.get("a"); console.log(t);
+---
+stop console.log of an object whose keys main.ts:2 does not settle
+interface T { id: number; done?: string }
+const t: T = { id: 1 }; const patch: Partial<T> = { done: undefined }; const n: T = { ...t, ...patch }; console.log(n);
+---
+stop console.log of an object whose keys main.ts:1 writes in another order
+const task = { id: 1, title: "a" }; const bare = { title: "b", id: 2 };
+console.log([task, bare].map((t) => ({ ...t, note: "x" })));
+---
+stop console.log of an object whose keys main.ts:1 does not settle
+const x: string | undefined = process.argv[9]; const o = { a: 1, ...(x && { b: x }), c: 2 }; console.log(o);
+---
+stop console.log of an object whose keys main.ts:1 does not settle
+const r: Record<string, number> = { z: 1 }; const o = { a: 1, ...r }; console.log(o);
+---
+stop console.log of an object of the class Task that may be made where its keys are not known
+import * as fs from "fs"; class Task { id = 1; title = "a" }
+function load<T>(p: string): T { return JSON.parse(p) as T; }
+const t = load<Task>('{"id":1,"title":"b"}'); console.log(t);
+---
+stop console.log of an object that may be made where its keys are not known
+interface Task { id: number; title: string } const mine: Task = { id: 1, title: "a" };
+function load<T>(p: string): T { return JSON.parse(p); }
+const all = load<Task[]>('[{"title":"b","id":1}]'); console.log(mine, all[0]);
+---
+stop console.log of an object that may be made where its keys are not known
+interface Task { id: number; title: string } const mine: Task = { id: 1, title: "a" };
+function load<T>(p: string, into: T[]): void { into.push(JSON.parse(p)); }
+const all: Task[] = [mine]; load('{"title":"b","id":1}', all); console.log(all);
+---
+stop console.log of a Date that may be a text of JSON
+interface Expense { createdAt: Date } const made: Expense = { createdAt: new Date(0) };
+const all = JSON.parse('[{"createdAt":"2024-01-01T00:00:00.000Z"}]') as Expense[]; console.log(all[0]!.createdAt, made.createdAt);
+---
+stop console.log of a value of the type unknown
+class Task { id = 1 }
+function show(x: unknown) { if (x instanceof Error) console.log(x.message); else console.log(x); }
+try { JSON.parse("{"); } catch (e) { show(e); } show(new Task());
+---
+e: any
+try { JSON.parse("{"); } catch (e) { if (e instanceof Error) console.error(e.message); else console.error(e); }
+---
+e: any
+function report(e: unknown): void { if (e instanceof Error) console.error(e.message); else console.error(e); }
+try { JSON.parse("{"); } catch (e) { report(e); }
+---
+stop console.error of a value of the type unknown
+class Fail { code = 1 }
+try { throw new Fail(); } catch (e) { if (e instanceof Error) console.error(e.message); else console.error(e); }
+---
+stop console.log of an array that may have empty places
+const xs = [1]; xs[3] = 1; console.log(xs);
+---
+xs: number[]
+const xs = [3, 1, 2]; for (let i = 0; i < xs.length; i++) for (let j = 0; j < xs.length - 1; j++) if (xs[j]! > xs[j + 1]!) [xs[j], xs[j + 1]] = [xs[j + 1]!, xs[j]!];
+xs[xs.length] = 9; xs[0] += 1; const at = xs.indexOf(9); xs[at] = 8; for (let i = 0; i < xs.length; i++) xs[i] = i; console.log(xs);
+---
+stop console.log of an object of the class A, whose `x` may be deleted
+class A { x = 1; y = 2 } const a = new A(); delete (a as Partial<A>).x; console.log(a);
+---
+stop console.log of an object of the class A, whose `note` may be deleted
+class A { note?: string = "a"; y = 2; clear() { delete this.note; } } const a = new A(); a.clear(); console.log(a);
+---
+stop console.log of an object that may have more keys than its type
+interface T { id: number } const wide = { id: 1, title: "a" }; const t: T = wide; console.log(t);
+---
+stop console.log of an object that may have more keys than its type
+interface T { id: number } const all: T[] = [{ id: 1 }]; const wide = { id: 2, title: "a" }; all.push(wide); console.log(all);
+---
+stop console.log of an object that may have more keys than its type
+const small = { a: 1 }; const wide = { a: 1, b: 2 }; function show(x: typeof small) { console.log(x); } show(wide);
+---
+t: { id: number }
+interface T { id: number } const t: T = { id: 1 }; const wide = { id: 1, title: "a" }; console.log(t, wide.title);
+---
+stop console.log of an object that may have more keys than its type
+interface S { id: number } interface T { id: number } const wide = { id: 1, title: "a" }; const s: S = wide; const t: T = s; console.log(t);
+---
+stop console.log of an object that may have more keys than its type
+const rows = []; const a = { id: 1 }; const b = { id: 2, title: "a" }; rows.push(a); rows.push(b); console.log(rows);
+---
+stop console.log of a value of the type any
+const v = JSON.parse('{"at":"2024-01-01T00:00:00.000Z"}', (k, x) => (k === "at" ? new Date(x) : x)); console.log(v);
+---
+stop console.log of a value of the type any
+const v = JSON.parse('["a"]'); console.log(v.entries());
+---
+stop console.log of an object that may be made where its keys are not known
+interface T { id: number; title: string } const mine: T = { id: 1, title: "a" };
+const isT = (x: any): x is T => typeof x.id === "number"; const v: unknown = JSON.parse('{"title":"b","id":1}'); if (isT(v)) console.log(v, mine);
+---
+stop console.log of an object that may be made where its keys are not known; stop console.log of an object that may be made where its keys are not known
+interface T { id: number; title: string } const mine: T = { id: 1, title: "a" }; console.log(mine);
+JSON.parse('[{"title":"b","id":1}]').forEach((t: T) => console.log(t));
+---
+stop console.log of an object of the class A that may be made where its keys are not known
+class A { id = 1 } const a: A = { id: 2 }; console.log(a);
+---
+stop console.log of an object that may be made where its keys are not known
+interface T { id: number; title: string } const t = {} as T; t.title = "a"; t.id = 1; console.log(t);
+---
+u: { id: number, done: boolean }, o: { id: number, done: boolean, note: string }
+interface T { id: number; done: boolean } const t: T = { id: 1, done: false }; const u: T = { ...t, done: true }; const o = { ...t, note: "x" }; console.log(u, o);
+---
+c: { [key: string]: number }, s: { total: number, kinds: number }
+const c: Record<string, number> = {}; for (const w of ["b", "a", "b"]) c[w] = (c[w] ?? 0) + 1; const s = { total: 3, kinds: 2 }; console.log(c, s);
+---
+stop console.log of an object, whose `extra` is set later
+type S = { total: number }; const s: S = { total: 1 }; const r: Record<string, number> = s; r.extra = 2; console.log(s);
+---
+stop console.log of a value of the type any, where the program puts something into one
+const v = JSON.parse('{"b":1}'); v.z = 2; console.log(v);
+---
+stop console.log of an object whose `note` may be missing or undefined
+interface T { id: number; note?: string } const parts = "a".split(","); const t: T = { id: 1, note: parts[1] }; console.log(t);
+---
+stop console.log of a value of the type any, where the program puts something into one
+function mark(x: any) { x.seen = 1; } const d = JSON.parse('{"a":1}'); mark(d); console.log(d);
+---
+stop console.log of a value of the type any, where the program puts something into one
+interface T { id: number } const d = JSON.parse('{"tasks":[]}'); const tasks: T[] = d.tasks; tasks.push({ id: 1 }); console.log(d);
+---
+path.join("a", "b"): any; e.message: any
+import * as path from "path"; const d = JSON.parse('{"tasks":[]}'); d.tasks.push(1); console.log("x", path.join("a", "b")); try { JSON.parse("{"); } catch (e: any) { console.error("bad", e.message); }
+---
+stop console.log of a value of the type any
+class Bad extends Error { issues = [{ at: 1 }] } try { throw new Bad("x"); } catch (e: any) { console.log(e.issues); }
+---
+stop console.log of a value of the type any
+import * as fs from "fs"; console.log(fs.statSync(".").mtime);
+---
+stop console.log of an object, whose `note` is set later
+interface T { id: number; note?: string } const t: T = { id: 1 }; [t.note] = ["a"]; ({ n: t.note } = { n: "b" }); console.log(t);
+---
+stop console.log of an object, where the program has `x.seen`
+interface T { id: number } const t: T = { id: 1 }; function mark(x: any) { x.seen = true; } mark(t); console.log(t);
+---
+stop console.log of an object, where the program has `o[k]`
+interface T { id: number; n?: number } const t: T = { id: 1 }; function set<O, K extends keyof O>(o: O, k: K, v: O[K]) { o[k] = v; } set(t, "n", 1); console.log(t);
+---
+stop console.log of an object that may be made where its keys are not known
+interface T { id: number; title: string } class Store<X> { items: X[]; constructor(raw: string) { this.items = JSON.parse(raw); } }
+const own: T = { id: 1, title: "a" }; const st = new Store<T>('[{"title":"b","id":1}]'); console.log(st.items, own);
+---
+stop console.log of an object that may have more keys than its type
+interface T { id: number } const wide = [{ id: 1, title: "a" }]; const s: T = { id: 1 }; wide.forEach((t: T) => console.log(t, s));
+---
+stop console.log of a value of the type unknown
+class Task { id = 1 } function show(x: unknown) { if (x instanceof Error) console.log(x.message); else console.log(x); }
+try { JSON.parse("{"); } catch (e) { show(e); } [new Task()].forEach(show);
+---
+stop console.log of an object, whose `z` is set later
+const t: { a: number } = { a: 1 }; const u: { a: number; z?: number } = t; u.z = 1; console.log(t);
+---
+stop console.log of an object that may be made where its keys are not known
+interface R { n: number; title: string } const all = { id: 1, title: "a", n: 2 }; const { id, ...rest } = all; const mine: R = { n: 1, title: "x" }; const r: R = rest; console.log(r, mine, id);
+---
+o: { a: number }
+class NotFound extends Error { constructor(m: string) { super(m); Object.setPrototypeOf(this, NotFound.prototype); } } const o = { a: 1 }; console.log(o); try { throw new NotFound("x"); } catch (e) { console.log((e as Error).message); }
+---
+{ a: { b: 1 } }: { a: { b: number } }; o: { x: number, z: number }
+class A { x = 1; #y = 2; get y() { return this.#y; } go() { return 1; } } console.log({ a: { b: 1 } }); const o = { ...new A(), z: 1 }; console.log(o);
+---
+stop console.log of an object whose keys are set later
+interface T { id: number } const t: T = { id: 1 }; Object.entries({ z: 1 }).forEach(([k, v]) => { (t as unknown as Record<string, number>)[k] = v; }); console.log(t);
+---
+stop console.log of an object of the class A whose keys are set later
+class A { x = 1; constructor(o: { x: number }) { Object.assign(this, o); } } const w = { x: 1, z: 2 }; console.log(new A(w));
+---
+tasks.map((t) => ({ ...t, note: "x" })): { id: number, title: string, note: string }[]
+const tasks = [{ id: 1, title: "a" }, { id: 2, title: "b" }]; console.log(tasks.map((t) => ({ ...t, note: "x" })));
+---
+add("c"): { id: number, title: string, done: boolean }; finish(1): { id: number, title: string, done: boolean } | undefined; tasks.filter((t) => !t.done): { id: number, title: string, done: boolean }[]; tasks.slice(0, 1): { id: number, title: string, done: boolean }[], [...tasks].sort((a, b) => b.id - a.id)[0]: { id: number, title: string, done: boolean }
+interface Task { id: number; title: string; done: boolean }
+const tasks: Task[] = []; let next = 1;
+function add(title: string): Task { const task: Task = { id: next++, title, done: false }; tasks.push(task); return task; }
+function finish(id: number): Task | undefined { const t = tasks.find((x) => x.id === id); if (t) t.done = true; return t; }
+add("a"); add("b"); console.log(add("c")); console.log(finish(1)); console.log(tasks.filter((t) => !t.done)); console.log(tasks.slice(0, 1), [...tasks].sort((a, b) => b.id - a.id)[0]);
+---
+groupBy(items, (x) => x.name): { [key: string]: { name: string, price: number }[] }
+function groupBy<T>(xs: T[], key: (x: T) => string): Record<string, T[]> { const out: Record<string, T[]> = {}; for (const x of xs) (out[key(x)] ??= []).push(x); return out; }
+interface Item { name: string; price: number } const items: Item[] = [{ name: "a", price: 1 }]; console.log(groupBy(items, (x) => x.name));
+---
+dp: number[]
+const n = 5; const dp: number[] = new Array(n + 1).fill(0); dp[1] = 1; for (let i = 2; i <= n; i++) dp[i] = dp[i - 1]! + dp[i - 2]!; console.log(dp);
+---
+ts: { id: number, done: boolean }[]
+interface T { id: number; done: boolean } let ts: T[] = [{ id: 1, done: false }]; const i = ts.findIndex((t) => t.id === 1); if (i !== -1) ts[i] = { ...ts[i]!, done: true };
+ts = ts.map((t) => (t.id === 1 ? { ...t, done: false } : t)); console.log(ts);
+---
+stop console.log of an array that may have empty places
+const c: number[] = []; for (const i of [2, 2]) c[i] = (c[i] ?? 0) + 1; console.log(c);
+---
+stop console.log of an array that may have empty places
+const c: number[] = [1]; c[3] ??= 1; console.log(c);
+---
+c: number[]
+const c = [0, 0, 0]; for (const i of [2, 2]) c[i] += 1; c[1]++; console.log(c);
+---
+xs: number[]
+const xs = [3, 1]; for (let i = 0; i < xs.length; i++) xs[i] = xs[i]! > 2 ? 0 : 1; console.log(xs);
+---
+mk(1): { id: number, note?: string }, mk(2, "x"): { id: number, note?: string }
+interface T { id: number; note?: string } const mk = (id: number, note?: string): T => (note === undefined ? { id } : { id, note }); console.log(mk(1), mk(2, "x"));"##;
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for (i, program) in programs.split("\n---\n").enumerate() {
         let (want, code) = program.split_once('\n').unwrap();
         let src = dir.path().join(i.to_string());
-        let (stops, _) = node_only(&src, &[("main.ts", code)]);
-        let prints = extract_ts(&src).unwrap().prints.into_iter().map(|p| {
+        write(&src, "main.ts", code);
+        let printed = extract_ts(&src).unwrap_or_else(|e| panic!("{code}: {e:?}"));
+        let prints = printed.prints.iter().map(|p| {
             let shapes = p.shapes.iter();
             let shapes: Vec<String> = shapes.map(|s| format!("{}: {}", s.text, s.shape)).collect();
             if shapes.is_empty() {
@@ -1727,7 +1943,8 @@ const all = JSON.parse("[]"); const words: string[] = ["a"]; all.push(words); co
             }
             shapes.join(", ")
         });
-        let stops = stops.into_iter().map(|stop| format!("stop {stop}"));
+        let stops = node_stops(&printed).into_iter();
+        let stops = stops.map(|stop| format!("stop {stop}"));
         let got = stops.chain(prints).collect::<Vec<_>>().join("; ");
         let got = if got.is_empty() { "none" } else { &got };
         if got != want {

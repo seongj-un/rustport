@@ -1,26 +1,24 @@
 // What `console.log` shows of a value (issue #268): the keys in the order
 // they were made, the name of the class, a key that holds `undefined` but
 // not one that is missing. A Rust struct knows none of these, so the prompt
-// says the shape of each printed value (`Task { id: number, note?: string }`).
-// A value whose shape the types and the objects the program makes do not
-// settle stops the conversion.
+// says the shape of each printed value (`Task { id: number, note: string }`).
+//
+// A shape is said only where it is certain: a text, a number, a boolean, a
+// date, what `JSON.parse` gave as it is, an object of which the program
+// shows every place that makes one, and lists of these. Anything else stops
+// the conversion with a reason.
 
 import ts from "typescript";
 
+import { ANY, madeObjects } from "./made_objects.mjs";
 import { bare, isAccess, keyOf } from "./syntax.mjs";
 
 const { TypeFlags } = ts;
-const ANY = TypeFlags.Any | TypeFlags.Unknown;
 const NO_VALUE = TypeFlags.Undefined | TypeFlags.Void;
 const NOT_OBJECT = TypeFlags.StringLike | TypeFlags.NumberLike | TypeFlags.BooleanLike | TypeFlags.Null | NO_VALUE;
 /** `console.log("%s of %s", a, b)`; `format_log` stops for a text only the
  * running program knows. */
 const DIRECTIVE = /%[sdifjoOc%]/;
-/** Functions that make objects Node shows in another way, or keys it does
- * not show. */
-const MAKES_ODD = new Set(["create", "groupBy", "setPrototypeOf", "defineProperty", "defineProperties"]);
-/** Lists of texts that Node shows with more: `[ 'a1', '1', index: 0, .. ]`. */
-const MATCHES = new Set(["RegExpMatchArray", "RegExpExecArray", "TemplateStringsArray"]);
 /** What Node gives as text, a number, a boolean or a list of texts. Its
  * types are not known here: all of it is `any`. */
 const TEXTS = new Set([
@@ -34,12 +32,28 @@ const PARTS = new Set(["process.env", "process.stdout", "process.stderr", "fs.st
 export const STOPS = "stops";
 /** Functions of `Object` and `Array` that give the parts of an object. */
 const LISTS = new Set(["Object.entries", "Object.values", "Object.keys", "Array.from"]);
+/** Methods of a text, a number or a list that give one of these, or an item. */
+const PLAIN_METHODS = new Set([
+  "trim", "trimStart", "trimEnd", "toUpperCase", "toLowerCase", "split", "slice", "substring", "padStart", "padEnd", "repeat", "replace", "replaceAll",
+  "charAt", "charCodeAt", "codePointAt", "at", "concat", "join", "toString", "toFixed", "includes", "startsWith", "endsWith", "indexOf", "lastIndexOf",
+  "localeCompare", "toLocaleString", "toLocaleUpperCase", "toLocaleLowerCase", "normalize",
+  "map", "filter", "flatMap", "flat", "find", "findLast", "findIndex", "findLastIndex", "some", "every", "reduce", "sort", "reverse", "toSorted", "toReversed", "pop", "shift",
+]);
+/** What of an error is a text or a number; another key may be a field of a
+ * class of the program. */
+const ERROR_TEXTS = new Set(["message", "name", "code", "errno", "syscall", "path"]);
+/** The dates of `fs.statSync(path)`. */
+const FILE_DATES = new Set(["atime", "mtime", "ctime", "birthtime"]);
+/** Functions that make a text, a number or a boolean of anything. */
+const PLAIN_FUNCTIONS = new Set(["String", "Number", "Boolean", "parseInt", "parseFloat"]);
 /** Shapes the prompt need not say: the code shows them. */
 const PLAIN = new Set(["string", "number", "boolean"]);
 /** How many objects and arrays one shape may have. */
 const MAX_PARTS = 60;
 /** How long the text of a shape may be: types that share a part repeat it. */
 const MAX_SHAPE = 2000;
+/** How many names a value is followed through. */
+const MAX_NAMES = 8;
 /** How much of an argument the prompt repeats. */
 const MAX_TEXT = 60;
 
@@ -58,7 +72,7 @@ const refuse = (what) => {
 /** `shapesOf(args)`: `{ shapes }`, the `{ text, shape }` of the arguments of
  * `console.log` whose shape is not plain (none at all for one text), or
  * `{ why }`. `isText(type)`: `console.log` shows it as it is. */
-export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, isMessageFirst, memberOf }) {
+export function printedShapes({ checker, sources, inProgram, symbolOf, isOnlyError, isMessageFirst, memberOf }) {
   const typeAt = (node) => checker.getTypeAtLocation(node);
   const partsOf = (type) => (type.isUnion() ? type.types : [type]);
   const isObject = (type) => (type.flags & TypeFlags.Object) !== 0;
@@ -71,196 +85,181 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, i
   const isSum = (e) => ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken;
   const nameOf = (node) => (node.name === undefined ? undefined
     : ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name) || ts.isNumericLiteral(node.name) ? node.name.text : undefined);
-
-  // ---------------------------------------------- what the program makes
-
-  /** The class `cls` extends: `undefined` for none, `null` for one that is
-   * not a class of the program. */
-  const parentOf = (cls) => {
-    const parent = cls.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
-    if (parent === undefined) return undefined;
-    let symbol = ts.isIdentifier(parent) ? symbolOf(parent) : undefined;
-    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
-    const decl = symbol?.valueDeclaration;
-    return decl !== undefined && ts.isClassDeclaration(decl) && inProgram(decl) ? decl : null;
-  };
-  let made;
-  /** Every object literal and class, the properties set or deleted after
-   * their object was made, the types given to `any` values (`read`), and
-   * what makes no shape certain. */
-  const madeByProgram = () => {
-    if (made !== undefined) return made;
-    made = { literals: [], classes: [], later: new Set(), odd: undefined, holes: false, read: new Set(), isMixed: false, matches: false, groups: false };
-    const parses = sources.some((source) => /JSON|structuredClone/.test(source.text));
-    const matches = sources.some((source) => /\bmatch|\bexec|TemplateStringsArray/.test(source.text));
-    const laterAt = (access) => {
-      if (!isAccess(access)) return;
-      const key = keyOf(access);
-      const object = checker.getNonNullableType(typeAt(access.expression));
-      if (checker.isArrayType(object)) return;
-      // `(task as any).note = "x"`: a key its type does not have.
-      if ((object.flags & ANY) !== 0 && isObject(typeAt(bare(access.expression)))) made.odd ??= shortly(access.getText());
-      for (const p of key === undefined ? checker.getPropertiesOfType(object) : [checker.getPropertyOfType(object, key)]) {
-        if (p?.valueDeclaration !== undefined && (key !== undefined || isOptional(p))) made.later.add(p.valueDeclaration);
-      }
-    };
-    const isMatch = (type) => partsOf(type).some((t) => MATCHES.has(t.symbol?.name));
-    /** `text.match(/a/g) ?? []`: with `g` a list of texts and no more. */
-    const isGlobalMatch = (e) => {
-      e = bare(e);
-      if (ts.isBinaryExpression(e)) return isGlobalMatch(e.left);
-      const [pattern] = ts.isCallExpression(e) && keyOf(bare(e.expression)) === "match" ? e.arguments : [];
-      return pattern !== undefined && ts.isRegularExpressionLiteral(pattern) && /g[a-z]*$/.test(pattern.text);
-    };
-    /** Whether `node` is only read a part of, or copied. */
-    const isTaken = (node) => {
-      let { parent } = node;
-      for (; bare(parent) === bare(node); parent = parent.parent) node = parent;
-      return (isAccess(parent) && parent.expression === node) || ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent);
-    };
-    /** A list of texts, numbers and booleans, the same in an `any`. */
-    const isPlainList = (type) => type.symbol?.name === "Argv" || (checker.isArrayType(type)
-      && partsOf(checker.getTypeArguments(type)[0]).every((t) => (t.flags & NOT_OBJECT & ~NO_VALUE) !== 0));
-    /** `data.tasks.push(task)`, `data.last = task`, where `data` is `any`. */
-    const mix = (access, values) => {
-      if (isAccess(access) && (typeAt(access.expression).flags & ANY) !== 0 && memberOf(access) === undefined
-        && values.some((value) => partsOf(typeAt(value)).some((type) => isObject(type) && !isFunction(type) && !isPlainList(type)))) made.isMixed = true;
-    };
-    const visit = (node) => {
-      if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
-      if (ts.isObjectLiteralExpression(node)) made.literals.push(node);
-      if (ts.isClassLike(node)) made.classes.push({ node, parent: parentOf(node), keys: new Set(checker.getPropertiesOfType(typeAt(node)).map((p) => p.name)) });
-      if (ts.isDeleteExpression(node)) {
-        const from = bare(node.expression);
-        laterAt(from);
-        if (isAccess(from) && checker.isArrayType(typeAt(from.expression))) made.holes = true;
-      }
-      if (ts.isOmittedExpression(node) && ts.isArrayLiteralExpression(node.parent)) made.holes = true;
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-        && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-        laterAt(bare(node.left));
-        mix(bare(node.left), [node.right]);
-        // `rows.length = n` may leave empty places.
-        if (isAccess(bare(node.left)) && keyOf(bare(node.left)) === "length" && node.right.getText() !== "0") made.holes = true;
-      }
-      if (ts.isCallOrNewExpression(node)) {
-        const callee = bare(node.expression);
-        mix(callee, node.arguments ?? []);
-        if (isAccess(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && MAKES_ODD.has(keyOf(callee))) {
-          made.odd ??= `Object.${keyOf(callee)}`;
-        }
-        // `Object.assign(task, { note: "x" })`: a new key goes last.
-        if (isAccess(callee) && callee.getText() === "Object.assign" && node.arguments.length > 0) {
-          const target = typeAt(node.arguments[0]);
-          if (!node.arguments.slice(1).every((from) => isObject(typeAt(from)) && checker.getPropertiesOfType(typeAt(from)).every((p) => {
-            const own = checker.getPropertyOfType(target, p.name);
-            return own !== undefined && !isOptional(own);
-          }))) made.odd ??= "Object.assign";
-        }
-        // `new Array(3)` has empty places until `.fill(..)` or `[...x]`.
-        if (ts.isIdentifier(callee) && callee.text === "Array" && node.arguments?.length === 1
-          && !isAccess(node.parent) && !ts.isSpreadElement(node.parent)) made.holes = true;
-      }
-      // `{} as Task`, `draft as Task`: the keys come later, in any order.
-      if ((ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && !ts.isConstTypeReference(node.type)) {
-        const [from, to] = [typeAt(node.expression), typeAt(node)];
-        if (isObject(from) && isObject(to) && !checker.isArrayType(to) && checker.getPropertiesOfType(to).some((p) => {
-          const own = checker.getPropertyOfType(from, p.name);
-          return !isOptional(p) && (own === undefined || isOptional(own));
-        })) made.odd ??= shortly(`as ${node.type.getText()}`);
-      }
-      if (parses && ts.isExpression(node) && !isWritten(node) && !isSum(node) && (typeAt(node).flags & ANY) !== 0) {
-        for (const type of [checker.getContextualType(node), ts.isAsExpression(node.parent) ? typeAt(node.parent) : undefined]) {
-          if (type !== undefined) symbolsIn(type, made.read);
-        }
-      }
-      if (matches && ts.isExpression(node) && !isWritten(node) && !isSum(node) && isMatch(typeAt(node)) && !isGlobalMatch(node)) {
-        const type = checker.getContextualType(node);
-        if (type !== undefined && partsOf(type).some((t) => checker.isArrayType(t))) made.matches = true;
-      }
-      if (matches && (isAccess(node) ? keyOf(node) === "groups" && isMatch(typeAt(node.expression)) && !isTaken(node)
-        : ts.isBindingElement(node) && (node.propertyName ?? node.name).getText() === "groups")) made.groups = true;
-      ts.forEachChild(node, visit);
-    };
-    sources.forEach(visit);
-    return made;
-  };
-  /** Adds what `type` and the types in it are declared by. */
-  const symbolsIn = (type, found, seen = new Set()) => {
-    if (seen.has(type) || seen.size > MAX_PARTS) return;
-    seen.add(type);
-    if (type.isUnionOrIntersection()) type.types.forEach((t) => symbolsIn(t, found, seen));
-    if (!isObject(type)) return;
-    if (type.symbol !== undefined) found.add(type.symbol);
-    if (checker.isArrayType(type) || checker.isTupleType(type)) checker.getTypeArguments(type).forEach((t) => symbolsIn(t, found, seen));
-    else if (type.symbol?.declarations?.some(inProgram)) checker.getPropertiesOfType(type).forEach((p) => symbolsIn(checker.getTypeOfSymbol(p), found, seen));
-    checker.getIndexInfosOfType(type).forEach((info) => symbolsIn(info.type, found, seen));
+  const placeOf = (node) => {
+    const source = node.getSourceFile();
+    return `${source.fileName.split("/").at(-1)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
   };
 
-  const keys = new Map();
-  /** The keys a literal makes, in order: `optional` for one that `...x` may
-   * not have, `missing` for one that may hold `undefined`. `isSure`: these
-   * are all, in this order. */
-  const keysOf = (literal) => {
-    if (keys.has(literal)) return keys.get(literal);
-    const found = { all: new Map(), isSure: true };
-    keys.set(literal, found);
-    const put = (name, optional, missing) => {
-      const before = found.all.get(name);
-      // `{ ...task, note: "x" }`: in its place or, when it had none, last.
-      if (before?.optional && [...found.all.keys()].at(-1) !== name) found.isSure = false;
-      found.all.set(name, { optional: optional && (before === undefined || before.optional), missing });
-    };
-    for (const p of literal.properties) {
-      if (ts.isSpreadAssignment(p)) {
-        const parts = partsOf(typeAt(p.expression));
-        const [object, ...others] = parts.filter((t) => (t.flags & (TypeFlags.Undefined | TypeFlags.Null | TypeFlags.BooleanLike)) === 0);
-        if (object === undefined || others.length > 0 || !isObject(object) || checker.getIndexInfosOfType(object).length > 0) found.isSure = false;
-        else for (const q of checker.getPropertiesOfType(object)) put(q.name, isOptional(q) || parts.length > 1, isMissing(checker.getTypeOfSymbol(q)) && !isOptional(q));
-      } else if (nameOf(p) === undefined || nameOf(p) === "__proto__") found.isSure = false;
-      else {
-        const value = ts.isPropertyAssignment(p) ? p.initializer : p.name;
-        put(nameOf(p), false, !isWritten(value) && isMissing(typeAt(value)));
-      }
+  let found;
+  /** What the program makes, asked for once. `isMixed`: something may be
+   * put into what `JSON.parse` gave. */
+  const made = () => {
+    if (found !== undefined) return found;
+    found = { ...madeObjects({ checker, sources, inProgram, symbolOf, memberOf }) };
+    found.isMixed = found.isKnownChanged || found.openWrites.length > 0;
+    for (const target of found.openWrites) {
+      // `(task as any).note = "x"`: a key no type tells.
+      if (!isFromOutside(target.expression, true) && (found.isPassedOn || isObject(typeAt(bare(target.expression))))) found.odd ??= shortly(target.getText());
     }
     return found;
   };
-  /** The keys of an object of `type` in the order the program makes them;
-   * refused when it may have others or make them in another order. `own`:
-   * the literal the type was read from, whose variable takes only the same
-   * keys. */
-  const orderOf = (type, properties, own) => {
-    const names = [...properties.keys()];
-    const needed = names.filter((name) => !isOptional(properties.get(name)));
-    const { literals, classes, later, read } = madeByProgram();
-    const orders = [];
-    for (const literal of literals) {
-      const { all, isSure } = keysOf(literal);
-      const given = [...all.keys()];
-      const source = literal.getSourceFile();
-      const at = `${source.fileName.split("/").at(-1)}:${source.getLineAndCharacterOfPosition(literal.getStart()).line + 1}`;
-      if (!isSure) {
-        if (own === undefined && (given.length === 0 || given.some((name) => properties.has(name)))) refuse(`an object whose keys ${at} does not settle`);
+
+  // --------------------------------------------- the keys of an object
+
+  const orders = new Map(); // id of a type -> its keys, or why they are not certain
+  const following = new Set();
+  /** The keys that every object of `type` has, or may have, in the order
+   * they are made; refused when that is not certain. */
+  const keysInOrder = (type) => {
+    const id = made().idOf(type);
+    if (following.has(id)) refuse("objects made of one another with `...x`");
+    if (!orders.has(id)) {
+      following.add(id);
+      try {
+        const cls = type.symbol?.valueDeclaration;
+        orders.set(id, cls !== undefined && ts.isClassLike(cls) ? fieldsOf(type, cls) : orderOf(type));
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        orders.set(id, error);
+      } finally {
+        following.delete(id);
+      }
+    }
+    const keys = orders.get(id);
+    if (keys instanceof Refused) throw keys;
+    return keys;
+  };
+  /** Refuses a type that gets objects the program does not show. */
+  const checkMade = (type, what) => {
+    const { odd, isUnsure, hasMore } = made();
+    if (odd !== undefined) refuse(`an object, where the program has \`${odd}\``);
+    if (isUnsure(type)) refuse(`${what} that may be made where its keys are not known`);
+    if (hasMore(type)) refuse(`${what} that may have more keys than its type`);
+  };
+  /** Refuses a type whose objects lose a key, or get one that is not always
+   * there. `isFixed(name)`: the key is always there. */
+  const checkWrites = (type, what, isFixed) => {
+    for (const { type: written, key, isGone } of made().writesTo(type)) {
+      if (isGone) refuse(`${what}${key === undefined ? " whose keys" : `, whose \`${key}\``} may be deleted`);
+      if (key === undefined || !isFixed(key)) refuse(`${what}${key === undefined ? " whose keys are" : `, whose \`${key}\` is`} set later`);
+      // `holder.task = { id: 1 }`, where another type says what `task` is.
+      const [own, other] = [type, written].map((t) => checker.getPropertyOfType(t, key));
+      if (other !== undefined && own !== other && made().idOf(written) !== made().idOf(type)
+        && partsOf(checker.getTypeOfSymbol(other)).some((t) => (t.flags & NOT_OBJECT) === 0)) refuse(`${what}, whose \`${key}\` is set later`);
+    }
+  };
+  /** Whether a value may be `undefined`: also what is read from a list or a
+   * record, whose type does not say so, and one nobody knows. */
+  const mayBeUndefined = (e, names = 0) => {
+    e = bare(e);
+    if (isWritten(e) || isSum(e)) return false;
+    if (ts.isConditionalExpression(e)) return mayBeUndefined(e.whenTrue, names) || mayBeUndefined(e.whenFalse, names);
+    if (ts.isBinaryExpression(e) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(e.operatorToken.kind)) return mayBeUndefined(e.right, names);
+    if (isMissing(typeAt(e)) || (typeAt(e).flags & ANY) !== 0 || ts.isElementAccessExpression(e)) return true;
+    const decl = ts.isIdentifier(e) ? symbolOf(e)?.valueDeclaration : undefined;
+    if (decl !== undefined && ts.isBindingElement(decl)) return decl.initializer === undefined && ts.isArrayBindingPattern(decl.parent);
+    return decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined && (names > MAX_NAMES || mayBeUndefined(decl.initializer, names + 1));
+  };
+  /** The keys that the object literal makes, in order: `missing`, those that
+   * may hold `undefined`; `isSelf`, it starts with `...x` of the `type`
+   * asked for. Refused when they are not certain. */
+  const keysOf = (literal, type) => {
+    const keys = { all: [], missing: new Set(), isSelf: false };
+    const put = (name, mayLack) => {
+      if (!keys.all.includes(name)) keys.all.push(name);
+      if (mayLack) keys.missing.add(name);
+      else keys.missing.delete(name);
+    };
+    const unknown = () => refuse(`an object whose keys ${placeOf(literal)} does not settle`);
+    for (const p of literal.properties) {
+      if (!ts.isSpreadAssignment(p)) {
+        const name = nameOf(p);
+        if (name === undefined || name === "__proto__") unknown();
+        const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
+        put(name, value !== undefined && mayBeUndefined(value));
         continue;
       }
-      if (!needed.every((name) => all.has(name)) || (own !== undefined && given.length !== names.length)) continue;
-      if (given.some((name) => !properties.has(name))) refuse(`an object that may be the one of ${at} with more keys`);
-      const unset = given.find((name) => isOptional(properties.get(name)) && all.get(name).missing);
+      // `...x`: only where `x` always has all of its keys.
+      const from = typeAt(p.expression);
+      if (!isObject(from) || isFunction(from) || made().isMapped(from) || !from.symbol?.declarations?.some(inProgram)) unknown();
+      const isClass = ts.isClassLike(from.symbol.valueDeclaration ?? p);
+      const properties = checker.getPropertiesOfType(from);
+      if (checker.getIndexInfosOfType(from).length > 0 || (!isClass && properties.some(isOptional))) unknown();
+      if (made().idOf(from) === made().idOf(type)) {
+        if (keys.all.length > 0) unknown();
+        keys.isSelf = true;
+        properties.forEach((q) => put(q.name, isMissing(checker.getTypeOfSymbol(q))));
+      } else for (const name of keysInOrder(from)) put(name, isMissing(checker.getTypeOfSymbol(checker.getPropertyOfType(from, name))));
+    }
+    return keys;
+  };
+  const names = new Map();
+  /** The names a literal has, certain or not. */
+  const namesIn = (literal) => {
+    if (!names.has(literal)) {
+      names.set(literal, new Set(literal.properties.some(ts.isSpreadAssignment)
+        ? checker.getPropertiesOfType(typeAt(literal)).map((p) => p.name) : literal.properties.map(nameOf)));
+    }
+    return names.get(literal);
+  };
+  const orderOf = (type) => {
+    const what = "an object";
+    const properties = new Map(checker.getPropertiesOfType(type).map((p) => [p.name, p]));
+    const isFixed = (name) => properties.has(name) && !isOptional(properties.get(name));
+    checkMade(type, what);
+    checkWrites(type, what, isFixed);
+    const needed = [...properties.keys()].filter(isFixed);
+    const all = [];
+    for (const literal of made().literals) {
+      const has = namesIn(literal);
+      // One with more keys: `hasMore` tells whether it gets here.
+      if (!needed.every((name) => has.has(name)) || [...has].some((name) => name !== undefined && !properties.has(name))) continue;
+      const { all: keys, missing, isSelf } = keysOf(literal, type);
+      const unset = keys.find((name) => missing.has(name) && !isFixed(name));
       if (unset !== undefined) refuse(`an object whose \`${unset}\` may be missing or undefined`);
-      orders.push({ given, at });
+      if (!isSelf) all.push({ keys, literal });
     }
-    const cls = classes.find((c) => needed.every((name) => c.keys.has(name)));
-    if (cls !== undefined) refuse(`an object that may be one of the class ${cls.node.name?.text ?? ""}`);
-    // What JSON.parse read has the order of the type (`js::json_as`).
-    const longest = read.has(type.symbol) ? [] : orders.reduce((most, { given }) => (given.length > most.length ? given : most), []);
-    const order = [...new Set([...longest, ...names])];
-    for (const { given, at } of orders) {
-      if (order.filter((name) => given.includes(name)).some((name, i) => name !== given[i])) refuse(`an object whose keys ${at} writes in another order`);
+    if (all.length === 0) refuse("an object that no `{ .. }` of the program shows");
+    const longest = all.reduce((most, { keys }) => (keys.length > most.length ? keys : most), []);
+    const order = [...new Set([...longest, ...properties.keys()])];
+    for (const { keys, literal } of all) {
+      if (order.filter((name) => keys.includes(name)).some((name, i) => name !== keys[i])) refuse(`an object whose keys ${placeOf(literal)} writes in another order`);
     }
-    // The last key is the last one also when it comes later.
-    const moved = order.slice(0, -1).find((name) => isOptional(properties.get(name)) && later.has(properties.get(name).valueDeclaration));
-    if (moved !== undefined) refuse(`an object whose \`${moved}\` is set later`);
     return order;
+  };
+  /** The fields in the order Node makes them: those of the parent, the
+   * parameters of the constructor that are fields, then the declared ones. */
+  const fieldsOf = (type, cls) => {
+    const { classes } = made();
+    const chain = [];
+    for (let at = cls; at !== undefined && !chain.includes(at); at = classes.find((c) => c.node === at)?.parent) {
+      if (at === null) refuse(`an object of the class ${cls.name?.text}, whose parent is not a class of the program`);
+      chain.unshift(at);
+    }
+    if (!ts.isClassDeclaration(cls) || cls.name === undefined) refuse("an object of a class without a name");
+    const what = `an object of the class ${cls.name.text}`;
+    if (classes.some((c) => c.parent === cls)) refuse(`${what} or of one below it`);
+    if (checker.getIndexInfosOfType(type).length > 0) refuse(`${what}, whose keys its type does not tell`);
+    checkMade(type, what);
+    const fields = new Set();
+    for (const at of chain) {
+      for (const maker of at.members.filter(ts.isConstructorDeclaration).filter((m) => m.body !== undefined)) {
+        if (returnsOf(maker.body).length > 0) refuse(`${what}, whose constructor gives another object`);
+        for (const p of maker.parameters) if (ts.isParameterPropertyDeclaration(p, p.parent)) fields.add(p.name.text);
+      }
+      for (const member of at.members) {
+        const isStatic = hasModifier(member, ts.SyntaxKind.StaticKeyword);
+        if (isStatic ? nameOf(member) === "name" : member.name !== undefined && ts.isComputedPropertyName(member.name) && nameOf(member) === undefined) {
+          refuse(`${what}, which can say how it is shown`);
+        }
+        if (isStatic || !ts.isPropertyDeclaration(member) || ts.isPrivateIdentifier(member.name)) continue;
+        if ([ts.SyntaxKind.DeclareKeyword, ts.SyntaxKind.AccessorKeyword].some((kind) => hasModifier(member, kind))) refuse(`${what} with a field that is not its own`);
+        fields.add(nameOf(member));
+      }
+    }
+    const isAccessor = (name) => ((checker.getPropertyOfType(type, name)?.flags ?? 0) & ts.SymbolFlags.Accessor) !== 0;
+    checkWrites(type, what, (name) => fields.has(name) || name.startsWith("#") || isAccessor(name));
+    return [...fields];
   };
 
   // --------------------------------------------------------- the shapes
@@ -297,104 +296,96 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, i
   const listOf = (shape) => (shape.includes(" | ") ? `(${shape})[]` : `${shape}[]`);
   const written = (name, shape, optional = false) => `${/^[a-zA-Z_$][\w$]*$/.test(name) ? name : JSON.stringify(name)}${optional ? "?" : ""}: ${shape}`;
   const objectShape = (type, inside) => {
-    const { odd, holes, matches, groups } = madeByProgram();
+    const { isUnsure, hasHoles, isMapped, groups } = made();
     if (checker.isArrayType(type)) {
-      if (holes) refuse("an array that may have empty places");
+      if (hasHoles(type)) refuse("an array that may have empty places");
       const item = shapeOf(checker.getTypeArguments(type)[0], inside);
-      return matches && /^string\b/.test(item) ? refuse("an array that may be the match of a pattern") : listOf(item);
+      return isUnsure(type) ? refuse("an array that may be the match of a pattern") : listOf(item);
     }
     if (checker.isTupleType(type)) {
       if (type.target.elementFlags.some((flag) => flag !== ts.ElementFlags.Required)) refuse("an array of no fixed length");
+      if (hasHoles(type)) refuse("an array that may have empty places");
       return `[${checker.getTypeArguments(type).map((t) => shapeOf(t, inside)).join(", ")}]`;
     }
     const declarations = type.symbol?.declarations ?? [];
     const name = type.symbol?.name;
-    const isMapped = (type.objectFlags & ts.ObjectFlags.Mapped) !== 0;
     // `Argv`: `process.argv`, where the checker knows its type.
-    if (!isMapped && !declarations.some(inProgram)) return { Date: "Date", Argv: "string[]" }[name] ?? refuse(`a ${name}`);
-    if (declarations.some(ts.isSourceFile)) refuse("a module");
-    if (odd !== undefined) refuse(`an object, where the program has \`${odd}\``);
-    const cls = type.symbol?.valueDeclaration;
-    if (cls !== undefined && ts.isClassLike(cls)) return classShape(type, cls, inside);
-    const all = checker.getPropertiesOfType(type);
-    const infos = checker.getIndexInfosOfType(type);
-    if (infos.length === 1 && all.length === 0) {
-      if (groups) refuse("an object that may be the groups of a match");
-      return `{ [key: string]: ${shapeOf(infos[0].type, inside)} }`;
+    if (!isMapped(type) && !declarations.some(inProgram)) {
+      if (name === "Date" && isUnsure(type)) refuse("a Date that may be a text of JSON");
+      return { Date: "Date", Argv: "string[]" }[name] ?? refuse(`a ${name}`);
     }
-    const own = declarations.find(ts.isObjectLiteralExpression);
-    if (isMapped || infos.length > 0 || (all.length === 0 && own === undefined)) refuse(`a value of the type ${checker.typeToString(type)}`);
-    if (all.some((p) => p.name.startsWith("__@"))) refuse("an object with a symbol");
-    if (all.some((p) => (p.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) !== 0)) refuse("an object with a function");
-    const properties = new Map(all.map((p) => [p.name, p]));
-    const each = orderOf(type, properties, own).map((key) => {
-      const p = properties.get(key);
+    if (declarations.some(ts.isSourceFile)) refuse("a module");
+    const cls = type.symbol?.valueDeclaration;
+    const all = checker.getPropertiesOfType(type);
+    if (cls === undefined || !ts.isClassLike(cls)) {
+      const infos = checker.getIndexInfosOfType(type);
+      if (infos.length === 1 && all.length === 0) {
+        if (groups) refuse("an object that may be the groups of a match");
+        checkMade(type, "an object");
+        return `{ [key: string]: ${shapeOf(infos[0].type, inside)} }`;
+      }
+      if (isMapped(type) || infos.length > 0 || all.length === 0) refuse(`a value of the type ${checker.typeToString(type)}`);
+      if (all.some((p) => p.name.startsWith("__@"))) refuse("an object with a symbol");
+      if (all.some((p) => (p.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) !== 0)) refuse("an object with a function");
+    }
+    const isInstance = cls !== undefined && ts.isClassLike(cls);
+    const each = keysInOrder(type).map((key) => {
+      const p = checker.getPropertyOfType(type, key);
       const held = checker.getTypeOfSymbol(p);
-      return written(p.name, shapeOf(isOptional(p) ? withoutUndefined(held) : held, inside), isOptional(p));
+      const mayLack = isOptional(p) && !isInstance;
+      return written(key, shapeOf(mayLack ? withoutUndefined(held) : held, inside), mayLack);
     });
-    return each.length === 0 ? "{}" : `{ ${each.join(", ")} }`;
+    const shape = each.length === 0 ? "{}" : `{ ${each.join(", ")} }`;
+    return isInstance ? `${name} ${shape}` : shape;
   };
   const withoutUndefined = (type) => {
     const isNullable = partsOf(type).some((t) => (t.flags & TypeFlags.Null) !== 0);
     return isNullable ? refuse("an object with a key that may be missing or null") : checker.getNonNullableType(type);
   };
-  /** Every field in the order Node makes them: those of the parent, the
-   * parameters of the constructor that are fields, then the declared ones. */
-  const classShape = (type, cls, inside) => {
-    const { classes, literals, read } = madeByProgram();
-    const chain = [];
-    for (let at = cls; at !== undefined && !chain.includes(at); at = parentOf(at)) {
-      if (at === null) refuse(`an object of the class ${cls.name?.text}, whose parent is not a class of the program`);
-      chain.unshift(at);
-    }
-    if (!ts.isClassDeclaration(cls) || cls.name === undefined) refuse("an object of a class without a name");
-    const name = cls.name.text;
-    if (classes.some((c) => c.parent === cls)) refuse(`an object of the class ${name} or of one below it`);
-    if (read.has(type.symbol)) refuse(`an object of the class ${name}, which may be one JSON.parse made`);
-    const like = classes.find((c) => c.node !== cls && !chain.includes(c.node) && checker.isTypeAssignableTo(typeAt(c.node), type));
-    if (like !== undefined) refuse(`an object of the class ${name}, which may be one of the class ${like.node.name?.text ?? "without a name"}`);
-    const fields = new Set();
-    for (const at of chain) {
-      for (const p of at.members.filter(ts.isConstructorDeclaration).filter((m) => m.body !== undefined).flatMap((m) => m.parameters)) {
-        if (ts.isParameterPropertyDeclaration(p, p.parent)) fields.add(p.name.text);
-      }
-      for (const member of at.members) {
-        const isStatic = hasModifier(member, ts.SyntaxKind.StaticKeyword);
-        if (isStatic ? nameOf(member) === "name" : member.name !== undefined && ts.isComputedPropertyName(member.name) && nameOf(member) === undefined) {
-          refuse(`an object of the class ${name}, which can say how it is shown`);
-        }
-        if (isStatic || !ts.isPropertyDeclaration(member) || ts.isPrivateIdentifier(member.name)) continue;
-        if ([ts.SyntaxKind.DeclareKeyword, ts.SyntaxKind.AccessorKeyword].some((kind) => hasModifier(member, kind))) refuse(`an object of the class ${name} with a field that is not its own`);
-        fields.add(nameOf(member));
-      }
-    }
-    const members = checker.getPropertiesOfType(type).filter((p) => !isOptional(p)).map((p) => p.name);
-    if (literals.some((literal) => members.every((key) => keysOf(literal).all.has(key)))) refuse(`an object of the class ${name}, which may be one written without it`);
-    const each = [...fields].map((key) => written(key, shapeOf(checker.getTypeOfSymbol(checker.getPropertyOfType(type, key)), inside)));
-    return each.length === 0 ? `${name} {}` : `${name} { ${each.join(", ")} }`;
-  };
-
   /** Whether an `any` or `unknown` value is what `JSON.parse` or a function
    * of Node in `TEXTS` gave, or a part of it: no class, date or function of
    * the program is in it. `within`: only a part of `e` is asked for. What
    * stops the conversion anyway is not named twice. */
-  const isFromOutside = (e, within = false) => {
+  const isFromOutside = (e, within = false) => comesFrom(e, within, true);
+  /** The same without `JSON.parse`: no object is in it. */
+  const isOfTexts = (e) => comesFrom(e, false, false);
+  let isJsonTaken = true;
+  const comesFrom = (e, within, takesJson) => {
+    const before = isJsonTaken;
+    isJsonTaken = takesJson;
+    try {
+      return isKnown(e, within);
+    } finally {
+      isJsonTaken = before;
+    }
+  };
+  const isKnown = (e, within = false) => {
     e = bare(e);
-    const known = within ? outsideWithin : outside;
+    // `const a1 = a0; const a2 = a1; ..`, however many
+    const passed = new Set();
+    for (let next = nameGiven(e); next !== undefined && !passed.has(next); next = nameGiven(e)) passed.add(e = next);
+    const known = outside[(within ? 2 : 0) + (isJsonTaken ? 1 : 0)];
     if (!known.has(e)) {
       known.set(e, false); // one that needs itself
       known.set(e, comesFromOutside(e, within));
     }
     return known.get(e);
   };
-  const [outside, outsideWithin] = [new Map(), new Map()];
+  /** `a` for the name `b` of `const b = a`. */
+  const nameGiven = (e) => {
+    const decl = ts.isIdentifier(e) ? symbolOf(e)?.valueDeclaration : undefined;
+    if (decl === undefined || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || decl.initializer === undefined) return undefined;
+    const from = bare(decl.initializer);
+    return ts.isIdentifier(from) && (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0 ? from : undefined;
+  };
+  const outside = [new Map(), new Map(), new Map(), new Map()];
   const comesFromOutside = (e, within) => {
-    const isPlain = (x) => isFromOutside(x) || partsOf(typeAt(x)).every((t) => (t.flags & NOT_OBJECT) !== 0);
+    const isPlain = (x) => isKnown(x) || partsOf(typeAt(x)).every((t) => (t.flags & NOT_OBJECT) !== 0);
     /** Every value `fn` gives. */
     const givesPlain = (fn) => fn.body !== undefined && (ts.isBlock(fn.body) ? returnsOf(fn.body) : [fn.body]).every(isPlain);
-    if (ts.isCallExpression(e) && LISTS.has(e.expression.getText())) return within && e.arguments.length === 1 && isFromOutside(e.arguments[0], true);
+    if (ts.isCallExpression(e) && LISTS.has(e.expression.getText())) return within && e.arguments.length === 1 && isKnown(e.arguments[0], true);
     if ((typeAt(e).flags & ANY) === 0) return false;
-    if (ts.isAwaitExpression(e)) return isFromOutside(e.expression, within);
+    if (ts.isAwaitExpression(e)) return isKnown(e.expression, within);
     if (ts.isConditionalExpression(e)) return isPlain(e.whenTrue) && isPlain(e.whenFalse);
     if (ts.isBinaryExpression(e)) {
       // `a + b + c + ..` is a tree as deep as it is long.
@@ -410,24 +401,29 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, i
       const isText = name === "fs.readdirSync" ? e.arguments.length < 2 : name !== "fs.readFileSync" || e.arguments.length > 1;
       if (name !== undefined) return name === STOPS || (within && PARTS.has(name)) || (TEXTS.has(name) && isText);
       const decl = checker.getResolvedSignature(e)?.declaration;
-      if (decl !== undefined && inProgram(decl)) {
-        if (decl.type === undefined) return givesPlain(decl);
-        // `function first<T>(xs: T[]): T` gives a part of what it is given.
-        return (checker.getTypeFromTypeNode(decl.type).flags & ANY) === 0 && e.arguments.every((arg) => isPlain(arg) || isFromOutside(arg, true));
-      }
+      if (decl !== undefined && inProgram(decl)) return givesPlain(decl);
       if (!isAccess(callee)) return false;
-      if (callee.expression.getText() === "JSON") return keyOf(callee) === "parse";
+      const method = keyOf(callee);
+      // A second argument of `JSON.parse` may make dates.
+      if (callee.expression.getText() === "JSON") return isJsonTaken && method === "parse" && e.arguments.length === 1;
+      if (method === "update") return within && isKnown(callee.expression, true);
       // `text.trim()`, `rows.map((row) => row.name)`; `hash.digest()` gives bytes.
-      return (keyOf(callee) !== "digest" || e.arguments.length > 0) && isFromOutside(callee.expression, true)
-        && e.arguments.every((arg) => (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg) ? givesPlain(arg) : !isFunction(typeAt(arg))));
+      return (PLAIN_METHODS.has(method) || (method === "digest" && e.arguments.length > 0)) && isKnown(callee.expression, true)
+        && e.arguments.every((arg) => (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg) ? givesPlain(arg)
+          : isPlain(arg) || (ts.isIdentifier(arg) && PLAIN_FUNCTIONS.has(arg.text))));
     }
     const name = memberOf(e);
     if (name !== undefined) return name === STOPS || TEXTS.has(name) || (within && PARTS.has(name));
+    if (isAccess(e)) {
+      const of = bare(e.expression);
+      if (ts.isIdentifier(of) && isOnlyError(symbolOf(of)?.valueDeclaration)) return ERROR_TEXTS.has(keyOf(e));
+      if (FILE_DATES.has(keyOf(e))) return false;
+    }
     // `rows[last]`: the name is not the one of a property.
     const named = ts.isPropertyAccessExpression(e) ? e.name : ts.isElementAccessExpression(e) && !ts.isStringLiteralLike(e.argumentExpression) ? undefined : e.argumentExpression ?? e;
     const decl = named && symbolOf(named)?.valueDeclaration;
-    if (decl === undefined) return isAccess(e) && isFromOutside(e.expression, true);
-    if (isHeld(decl)) return true;
+    if (decl === undefined) return isAccess(e) && isKnown(e.expression, true);
+    if (isOnlyError(decl)) return !within;
     // `const [, , name] = process.argv`, `const { name } = JSON.parse(..)`
     let outer = decl;
     while (ts.isBindingElement(outer)) {
@@ -440,14 +436,16 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, i
     if (ts.isParameter(decl)) {
       // `lines.forEach((line) => ..)`, `rl.question(text, (answer) => ..)`
       const call = decl.parent.parent;
-      return ts.isCallExpression(call) && isAccess(call.expression) && call.arguments.includes(decl.parent) && isFromOutside(call.expression.expression, true);
+      return ts.isCallExpression(call) && isAccess(call.expression) && keyOf(call.expression) !== "reduce" && call.arguments.includes(decl.parent)
+        && isKnown(call.expression.expression, true);
     }
     if (ts.isPropertyDeclaration(decl)) {
-      return decl.type === undefined && decl.initializer !== undefined && !madeByProgram().later.has(decl) && isFromOutside(decl.initializer, within);
+      return decl.type === undefined && decl.initializer !== undefined && isKnown(decl.initializer, within)
+        && !made().writesTo(typeAt(decl.parent)).some(({ key }) => key === undefined || key === nameOf(decl));
     }
     if (!ts.isVariableDeclaration(decl) || !ts.isVariableDeclarationList(decl.parent) || (decl.parent.flags & ts.NodeFlags.Const) === 0) return false;
     const { parent } = decl.parent;
-    return ts.isForOfStatement(parent) ? isFromOutside(parent.expression, true) : decl.initializer !== undefined && isFromOutside(decl.initializer, within);
+    return ts.isForOfStatement(parent) ? isKnown(parent.expression, true) : decl.initializer !== undefined && isKnown(decl.initializer, within);
   };
   /** The values of the `return` statements in `body`. */
   const returnsOf = (body) => {
@@ -483,8 +481,9 @@ export function printedShapes({ checker, sources, inProgram, symbolOf, isHeld, i
       return [...new Set(["string", ...partsOf(typeAt(e.right)).filter((t) => !isObject(t)).map((t) => shapeOf(t))])].join(" | ");
     }
     if ((typeAt(e).flags & ANY) === 0) return shapeOf(typeAt(e));
+    if (isOfTexts(e)) return "any";
     if (!isFromOutside(e)) refuse(`a value of the type ${checker.typeToString(typeAt(e))}`);
-    return madeByProgram().isMixed ? refuse("a value of the type any, where the program puts objects of its own into one") : "any";
+    return made().isMixed ? refuse("a value of the type any, where the program puts something into one") : "any";
   };
   const hasDirective = (e) => (ts.isStringLiteralLike(e) ? DIRECTIVE.test(e.text)
     : ts.isTemplateExpression(e) && [e.head, ...e.templateSpans.map((span) => span.literal)].some((part) => DIRECTIVE.test(part.text)));
