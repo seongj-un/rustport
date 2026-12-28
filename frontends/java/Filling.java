@@ -293,9 +293,13 @@ final class Filling extends TreeScanner<Void, Void> {
     @Override
     public Void visitMethodInvocation(MethodInvocationTree tree, Void unused) {
         ExpressionTree select = tree.getMethodSelect();
-        if (select instanceof IdentifierTree name && Construction.isSelf(name)) {
+        String constructor = Construction.constructor(tree);
+        if (constructor != null) {
+            if (select instanceof MemberSelectTree outer) {
+                scan(outer.getExpression(), null);
+            }
             scan(tree.getArguments(), null);
-            if (name.getName().contentEquals("super")) {
+            if (constructor.equals("super")) {
                 start();
             } else {
                 // The other constructor set what it sets.

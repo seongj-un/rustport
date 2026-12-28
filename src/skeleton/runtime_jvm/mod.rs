@@ -52,6 +52,7 @@ mod buffered_reader;
 mod buffered_writer;
 pub mod byte;
 pub mod character;
+mod class_init;
 mod collection;
 pub mod collections;
 mod comparator;
@@ -67,6 +68,7 @@ mod enum_set;
 pub mod enums;
 mod erased;
 mod exceptions;
+mod field;
 mod file;
 mod file_input_stream;
 mod file_output_stream;
@@ -159,6 +161,8 @@ pub use buffered_reader::BufferedReader;
 #[allow(unused_imports)]
 pub use buffered_writer::BufferedWriter;
 #[allow(unused_imports)]
+pub use class_init::ClassInit;
+#[allow(unused_imports)]
 pub use collection::{Collection, ToCollection};
 #[allow(unused_imports)]
 pub use comparator::Comparator;
@@ -178,6 +182,8 @@ pub use enum_map::EnumMap;
 pub use enum_set::EnumSet;
 #[allow(unused_imports)]
 pub use enums::Enum;
+#[allow(unused_imports)]
+pub use field::{Constants, Field, Static};
 #[allow(unused_imports)]
 pub use file::{File, FileName};
 #[allow(unused_imports)]

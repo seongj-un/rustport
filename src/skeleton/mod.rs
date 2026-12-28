@@ -29,6 +29,7 @@ use crate::text::escape_controls;
 mod c_rules;
 mod go_rules;
 mod json_reads;
+mod jvm_rules;
 mod mode_caps;
 pub use json_reads::JsonReads;
 use json_reads::on_a_line;
@@ -160,6 +161,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/character.rs"),
     ),
     (
+        "src/jvm/class_init.rs",
+        include_str!("runtime_jvm/class_init.rs"),
+    ),
+    (
         "src/jvm/collection.rs",
         include_str!("runtime_jvm/collection.rs"),
     ),
@@ -198,6 +203,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/exceptions.rs",
         include_str!("runtime_jvm/exceptions.rs"),
     ),
+    ("src/jvm/field.rs", include_str!("runtime_jvm/field.rs")),
     ("src/jvm/file.rs", include_str!("runtime_jvm/file.rs")),
     (
         "src/jvm/file_input_stream.rs",
@@ -618,6 +624,9 @@ pub struct Skeleton {
     /// Go: the module of `package main` and the `init` functions.
     /// `None` for the other languages.
     go: Option<GoEntry>,
+    /// Java: what `main` runs, and how each `impl` block starts. `None` for
+    /// the other languages.
+    java: Option<jvm_rules::JavaEntry>,
     /// C: c2rust's machine translation of a function, by slot id: shown
     /// to the model as a reference only, never put in the crate (stage 3
     /// decision 2). Empty for TypeScript and Python, and without c2rust.
@@ -850,6 +859,12 @@ pub fn go_uncomputed_package_variables(program: &Program) -> Vec<crate::ir::Unsu
     go_rules::uncomputed_package_variables(program)
 }
 
+/// What the rules for Java cannot write and what the runtime does not have,
+/// as `unsupported` entries (issue #344).
+pub fn java_outside(program: &Program) -> Vec<crate::ir::Unsupported> {
+    jvm_rules::outside(program)
+}
+
 pub use go_rules::UNCOMPUTED_PACKAGE_VARIABLE;
 pub use mode_caps::{ModeCaps, REQUESTABLE_BITS, mode_caps};
 
@@ -877,6 +892,9 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     }
     if program.lang == "go" {
         return go_rules::generate(program, package);
+    }
+    if program.lang == "java" {
+        return jvm_rules::generate(program, package);
     }
     let python = program.lang == "python";
     let (extension, suffix) = if python {
@@ -976,6 +994,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         python,
         c: None,
         go: None,
+        java: None,
         references: BTreeMap::new(),
         includes: BTreeMap::new(),
         mode_caps: mode_caps(program),
@@ -3245,6 +3264,20 @@ impl Skeleton {
         self.go.is_some()
     }
 
+    /// Whether the crate is converted from Java.
+    pub fn is_java(&self) -> bool {
+        self.java.is_some()
+    }
+
+    /// The runtime files of the crate, by path.
+    fn runtime_files(&self) -> Vec<(&'static str, &'static str)> {
+        if self.is_java() {
+            RUNTIME_JVM.to_vec()
+        } else {
+            self.runtime().files()
+        }
+    }
+
     /// Whether the prompts describe [`RUNTIME_GO_SCAN`].
     pub fn shows_runtime_go_scan(&self) -> bool {
         self.go.as_ref().is_some_and(|go| go.scans)
@@ -3254,6 +3287,9 @@ impl Skeleton {
     /// [`Skeleton::render`] writes, and the only ones the crate check of
     /// every build takes as such (issue #101,
     /// [`crate::crate_check::Origin::Converted`]).
+    ///
+    /// The check does not know the runtime for Java yet: it holds those files
+    /// to the rules for the project's own code, which are stricter.
     pub fn runtime(&self) -> crate::crate_check::CoreRuntime {
         if self.is_c() {
             crate::crate_check::CoreRuntime::C
@@ -3276,6 +3312,10 @@ impl Skeleton {
     /// methods can clone and compare values of `T`, and `Eq` and `Hash`
     /// for one that is a key in the class.
     fn impl_head(&self, module: &str, owner: &str) -> String {
+        let key = (module.to_string(), owner.to_string());
+        if let Some(head) = self.java.as_ref().and_then(|java| java.heads.get(&key)) {
+            return head.clone();
+        }
         match self
             .impl_generics
             .get(&(module.to_string(), owner.to_string()))
@@ -3332,6 +3372,9 @@ impl Skeleton {
         }
         if let Some(entry) = &self.go {
             return self.main_rs_go(entry);
+        }
+        if let Some(entry) = &self.java {
+            return self.main_rs_java(entry);
         }
         let (language, runtime) = match &self.python {
             Some(_) => ("Python", "py"),
@@ -3480,6 +3523,25 @@ impl Skeleton {
         code
     }
 
+    /// `src/main.rs` of a Java crate: the modules, and `main`, which
+    /// initialises the class with Java's `main` and runs that.
+    fn main_rs_java(&self, entry: &jvm_rules::JavaEntry) -> String {
+        let mut code = String::from(
+            "//! Converted from Java by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unused_assignments,\n    unreachable_code,\n    unreachable_patterns,\n    non_snake_case,\n    non_camel_case_types,\n    non_upper_case_globals,\n    clippy::all\n)]\n\nmod jvm;\n",
+        );
+        let mut names: Vec<&str> = self.modules.iter().map(|m| m.name.as_str()).collect();
+        names.sort();
+        for name in names {
+            let _ = writeln!(code, "mod {name};");
+        }
+        code.push_str("\nfn main() {\n    let args: jvm::Array<jvm::JString> = std::env::args().skip(1).map(jvm::JString::from).collect();\n    jvm::run_main(|| {\n");
+        for line in &entry.start {
+            let _ = writeln!(code, "        {line}");
+        }
+        code.push_str("        Ok(())\n    })\n}\n");
+        code
+    }
+
     /// The skeleton alone, for `--skeleton-only` and the check after a
     /// build error in code the model did not write: every slot `todo!()`,
     /// and a placeholder `pub fn name() { todo!() }` for each free function
@@ -3521,11 +3583,12 @@ impl Skeleton {
         let written = |id: &str| filled.functions.contains_key(id);
         files.insert("src/main.rs".to_string(), self.main_rs_for(written));
         // The crate check takes these, and only these, as the runtime.
-        for (path, text) in self.runtime().files() {
+        for (path, text) in self.runtime_files() {
             files.insert(path.to_string(), text.to_string());
         }
-        // C has no exceptions and Go's errors are values: no `thrown.rs`.
-        if !self.is_c() && !self.is_go() {
+        // C has no exceptions, Go's errors are values and Java's are the
+        // runtime's: no `thrown.rs`.
+        if !self.is_c() && !self.is_go() && !self.is_java() {
             files.insert("src/thrown.rs".to_string(), self.thrown.clone());
         }
         for module in &self.modules {
@@ -3945,3 +4008,7 @@ mod runtime_jvm_tests;
 #[cfg(test)]
 #[path = "runtime_jvm/tests.rs"]
 mod runtime_jvm_jdk;
+
+#[cfg(test)]
+#[path = "runtime_jvm/class_tests.rs"]
+mod runtime_jvm_classes;
