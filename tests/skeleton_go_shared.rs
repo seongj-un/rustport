@@ -1314,8 +1314,8 @@ fn a_map_that_has_another_name_too_stops() {
         ),
         (
             Some("setup(items)"),
-            "var items = map[string]int{}\nvar other map[string]int\nfunc setup(m map[string]int) { other = m; register(\"a\", add{m}) }",
-            "setup(items); fmt.Println(other)",
+            "var items = map[string]int{}\nfunc setup(m map[string]int) { register(\"a\", add{m}) }",
+            "setup(items); fmt.Println(items)",
         ),
         (
             Some("setup := func() { for n, m := range groups { register(n, add{m}) } }"),
@@ -1618,6 +1618,190 @@ fn only_a_use_that_reaches_the_map_stops() {
     }
 }
 
+/// Issue #231: more ways for a local variable to have the map of another
+/// one, or to be used after the map was given away.
+#[test]
+fn a_map_that_a_defer_a_result_an_any_or_a_copy_has_stops() {
+    const CONFIG: &str = "type config struct { name string; items map[string]int }\nfunc (c *config) show() { fmt.Println(c.items) }";
+    const LINES: &str = "type lines struct { words []string }\nfunc (l *lines) Run(args []string) { fmt.Println(l.words) }";
+    const GIVE: &str = "m := map[string]int{}; ";
+    for (stops, decls, body) in [
+        // A `defer` runs its call at the end, with what it was given before.
+        (true, "", "GIVE defer show(m); register(\"a\", add{m})"),
+        (
+            true,
+            "",
+            "GIVE defer show(m); defer register(\"a\", add{m})",
+        ),
+        (
+            true,
+            CONFIG,
+            "c := &config{items: map[string]int{}}; defer c.show(); register(\"a\", add{c.items})",
+        ),
+        (
+            false,
+            "",
+            "GIVE defer fmt.Println(len(m), m[\"a\"]); register(\"a\", add{m})",
+        ),
+        (false, "", "GIVE defer register(\"a\", add{m})"),
+        (false, "", "GIVE defer show(m); register(\"c\", &count{m})"),
+        // A `return` with no values gives back the named results.
+        (
+            true,
+            "func build() (m map[string]int) { m = map[string]int{}; register(\"a\", add{m}); return }",
+            "show(build())",
+        ),
+        (
+            true,
+            "",
+            "f := func() (m map[string]int) { m = map[string]int{}; register(\"a\", add{m}); return }; show(f())",
+        ),
+        (
+            true,
+            "func build() (c config) { c.items = map[string]int{}; register(\"a\", add{c.items}); return }\nCONFIG",
+            "fmt.Println(build().name)",
+        ),
+        (
+            false,
+            "func build() (n int) { m := map[string]int{}; register(\"a\", add{m}); return }",
+            "fmt.Println(build())",
+        ),
+        (
+            false,
+            "func build() (m map[string]int) { m = map[string]int{}; f := func() { register(\"a\", add{nil}); return }; f(); return }",
+            "show(build())",
+        ),
+        // An `any` has the map that was put in it.
+        (
+            true,
+            "",
+            "GIVE var i any = m; register(\"a\", add{i.(map[string]int)}); show(m)",
+        ),
+        (
+            true,
+            "",
+            "GIVE i := any(m); n, ok := i.(map[string]int); register(\"a\", add{n}); fmt.Println(ok); show(m)",
+        ),
+        (
+            true,
+            "",
+            "GIVE i := any(m); switch n := i.(type) { case map[string]int: register(\"a\", add{n}); case string: fmt.Println(n) }; show(m)",
+        ),
+        (
+            true,
+            "",
+            "GIVE i := any(m); register(\"a\", add{m}); fmt.Println(i)",
+        ),
+        (
+            true,
+            "func put(v any) { register(\"a\", add{v.(map[string]int)}) }",
+            "GIVE put(m); show(m)",
+        ),
+        (
+            false,
+            "func put(v any) { register(\"a\", add{v.(map[string]int)}) }",
+            "put(map[string]int{})",
+        ),
+        (
+            false,
+            "",
+            "GIVE i := any(m); register(\"a\", add{i.(map[string]int)})",
+        ),
+        // The elements of a slice are copied, not the maps they are.
+        (
+            true,
+            "",
+            "gs := []map[string]int{{}}; ms := make([]map[string]int, 1); copy(ms, gs); register(\"a\", add{ms[0]}); show(gs[0])",
+        ),
+        (
+            true,
+            "",
+            "gs := []map[string]int{{}}; ms := append([]map[string]int(nil), gs...); register(\"a\", add{ms[0]}); show(gs[0])",
+        ),
+        (
+            true,
+            "",
+            "GIVE ms := []map[string]int{}; ms = append(ms, m); register(\"a\", add{m}); show(ms[0])",
+        ),
+        (
+            false,
+            LINES,
+            "words := []string{\"a\"}; more := make([]string, 1); copy(more, words); register(\"a\", &lines{more}); words[0] = \"b\"",
+        ),
+        // Put in a field or an element first.
+        (
+            true,
+            CONFIG,
+            "GIVE c := config{}; c.items = m; register(\"a\", add{m}); show(c.items)",
+        ),
+        (
+            true,
+            CONFIG,
+            "GIVE c := config{items: m}; register(\"a\", add{m}); show(c.items)",
+        ),
+        (
+            false,
+            CONFIG,
+            "GIVE c := config{}; c.items = m; register(\"a\", add{m}); fmt.Println(c.name)",
+        ),
+        (
+            true,
+            "",
+            "GIVE groups := map[string]map[string]int{}; groups[\"x\"] = m; register(\"a\", add{m}); fmt.Println(groups)",
+        ),
+        (
+            true,
+            "var last map[string]int",
+            "GIVE last = m; register(\"a\", add{m}); show(last)",
+        ),
+        (
+            false,
+            "",
+            "GIVE a := &add{}; a.items = m; register(\"a\", a)",
+        ),
+        (
+            true,
+            "",
+            "GIVE all := append([]Command{}, tags(m)); register(\"a\", all[0]); show(m)",
+        ),
+        // The caller has what a parameter points at, not a copy of it.
+        (
+            true,
+            "CONFIG\nfunc setup(c *config) { m := map[string]int{}; c.items = m; register(\"a\", add{m}) }",
+            "c := &config{}; setup(c); show(c.items)",
+        ),
+        (
+            true,
+            "func setup(groups map[string]map[string]int) { m := map[string]int{}; register(\"a\", add{m}); groups[\"x\"] = m }",
+            "groups := map[string]map[string]int{}; setup(groups); fmt.Println(groups)",
+        ),
+        (
+            false,
+            "CONFIG\nfunc setup(c config) { m := map[string]int{}; c.items = m; register(\"a\", add{m}) }",
+            "c := config{}; setup(c); show(c.items)",
+        ),
+        (
+            false,
+            "CONFIG\nfunc setup(c *config) { m := map[string]int{}; c = &config{items: m}; register(\"a\", add{m}) }",
+            "c := &config{}; setup(c); show(c.items)",
+        ),
+        // Another map in the same place changes none.
+        (
+            false,
+            "",
+            "groups := map[string]map[string]int{}; for _, n := range []string{\"a\", \"b\"} { m := map[string]int{}; groups[n] = m; register(n, &count{m}) }; fmt.Println(groups)",
+        ),
+    ] {
+        let body = body.replace("GIVE ", GIVE);
+        let decls = format!(
+            "func show(m map[string]int) {{ fmt.Println(m) }}\n{}",
+            decls.replace("CONFIG", CONFIG)
+        );
+        let found = kept_stops(&decls, &body);
+        assert_eq!(!found.is_empty(), stops, "{decls}\n{body}\n{found:?}");
+    }
+}
+
 /// A variable that is given a part of itself many times is read once for
 /// each depth an alias is followed to, not once for each way through them.
 #[test]
@@ -1633,13 +1817,24 @@ fn a_variable_with_many_aliases_is_read_in_seconds() {
     assert!(took.as_secs() < 30, "{took:?}");
 }
 
-/// Issues #231 and #343: long lines of functions and types, each of which
-/// took the time of its square or more: 1,600 functions that call their
-/// neighbours 9 s, 8,000 types one in the other 7 s, ten uses of a slice of
-/// 80,000 dimensions 7 s.
+/// Issues #231 and #343: long lines of names, functions and types, each of
+/// which took the time of its square or more: 2,000 names of a map in 60
+/// loops 11 s, 1,600 functions that call their neighbours 9 s, 8,000 types
+/// one in the other 7 s, ten uses of a slice of 80,000 dimensions 7 s.
 #[test]
-fn long_lines_of_functions_and_types_are_read_in_seconds() {
+fn long_lines_of_names_functions_and_types_are_read_in_seconds() {
     let commands = "package main\n\nimport \"fmt\"\n\ntype Command interface{ Run() }\n\ntype add struct{ m map[string]int }\n\nfunc (c *add) Run() { c.m[\"x\"]++ }\n\nvar commands = map[string]Command{}\n\nfunc register(n string, c Command) { commands[n] = c }\n\n";
+    let mut names = format!("{commands}func main() {{\n");
+    for k in 0..60 {
+        names += &format!("for i{k} := 0; i{k} < 1; i{k}++ {{\n");
+    }
+    names += "m0 := map[string]int{}\n";
+    for k in 1..6000 {
+        names += &format!("m{k} := m{}\n", k - 1);
+    }
+    names += "fmt.Println(len(m5999))\n";
+    names += &"}\n".repeat(61);
+
     let mut functions =
         "package main\n\nimport \"fmt\"\n\ntype app struct{ n int }\n\nvar held []*app\n\nfunc open() *app { a := &app{}; f0(a, 3); return a }\n\nfunc main() { fmt.Println(open().n) }\n\n"
             .to_string();
@@ -1667,6 +1862,7 @@ fn long_lines_of_functions_and_types_are_read_in_seconds() {
         "\tfmt.Sscan(\"\", &v)\n".repeat(60)
     );
     for (what, text, stops) in [
+        ("names", names, 0),
         ("functions", functions, 0),
         ("types", types, 0),
         ("slices", slices, 5),

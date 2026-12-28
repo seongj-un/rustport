@@ -397,11 +397,23 @@ func unparen(e ast.Expr) ast.Expr {
 
 // classify reads one use of a variable from its surroundings.
 func (x *extractor) classify(id *ast.Ident, stack []ast.Node, info *types.Info, root ast.Node, depth int, f *useFlags) {
-	var cur ast.Expr = id
+	if len(stack) > 1 { // from a file down
+		if fd, ok := stack[1].(*ast.FuncDecl); ok {
+			root = fd.Body // where a local variable is used
+		}
+	}
+	x.classifyAt(id, len(stack)-1, stack, info, root, depth, f)
+	x.followKept(stack, info, root, depth, f)
+}
+
+// classifyAt reads what is done with cur, the variable id or what a type
+// assertion takes out of it, at stack[at].
+func (x *extractor) classifyAt(cur ast.Expr, at int, stack []ast.Node, info *types.Info, root ast.Node, depth int, f *useFlags) {
+	id, _ := stack[len(stack)-1].(*ast.Ident)
 	inside := false
 	// behind: cur is in what a copy of the variable shares.
 	behind := false
-	i := len(stack) - 2
+	i := at - 1
 climb:
 	for ; i >= 0; i-- {
 		switch p := stack[i].(type) {
@@ -495,12 +507,13 @@ climb:
 	if i < 0 {
 		return
 	}
-	if len(stack) > 1 { // from a file down
-		if fd, ok := stack[1].(*ast.FuncDecl); ok {
-			root = fd.Body // where a local variable is used
-		}
-	}
 	switch p := stack[i].(type) {
+	case *ast.TypeAssertExpr: // `v.(map[string]int)`, as a kept value only
+		if len(x.keepers) > 0 && p.Type != nil {
+			var taken useFlags
+			x.classifyAt(p, i, stack, info, root, depth, &taken)
+			f.mergeKept(taken)
+		}
 	case *ast.AssignStmt:
 		for j, lhs := range p.Lhs {
 			if lhs != cur {
@@ -526,19 +539,13 @@ climb:
 				continue
 			}
 			x.keptInPlace(p.Lhs[j], cur, info, f)
-			if inside {
-				x.partInto(p.Lhs[j], info, root, depth, f)
-			} else {
+			if !inside {
 				x.aliasedInto(p.Lhs[j], info, root, depth, f)
 			}
 		}
 	case *ast.ValueSpec:
 		for j, v := range p.Values {
-			switch {
-			case v != cur || j >= len(p.Names):
-			case inside:
-				x.partInto(p.Names[j], info, root, depth, f)
-			default:
+			if v == cur && j < len(p.Names) && !inside {
 				x.aliasedInto(p.Names[j], info, root, depth, f)
 			}
 		}
@@ -558,9 +565,6 @@ climb:
 			} else {
 				f.rebound = true
 			}
-		}
-		if p.X == cur && p.Value != nil {
-			x.partInto(p.Value, info, root, depth, f)
 		}
 	case *ast.UnaryExpr:
 		if p.Op == token.AND {
@@ -651,6 +655,8 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 					f.appended = true
 				} else if k > 0 && !call.Ellipsis.IsValid() {
 					f.stored = true
+					// `append(all, tags)`, as in a composite literal.
+					x.keptBy(elemType(info.TypeOf(call.Args[0])), info.TypeOf(call.Args[k]), f)
 				}
 			case "delete", "clear", "copy":
 				if k == 0 {

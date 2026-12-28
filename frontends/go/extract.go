@@ -127,6 +127,8 @@ type extractor struct {
 	// litFlags is what the literals do with their parameters, for the
 	// analysis of keepers only (analyzeParams).
 	litFlags map[*types.Var]useFlags
+	// behindVars is what varBehind has told.
+	behindVars map[*types.Var]bool
 	// aliasFlags is what was read of each alias since a variable was last
 	// asked about (usesOf).
 	aliasFlags map[aliasAt]useFlags
