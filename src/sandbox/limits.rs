@@ -44,10 +44,11 @@ impl Limits {
         tasks_headroom: TASKS_HEADROOM,
         umask: Some(CASE_UMASK),
     };
-    /// The Go frontend: it reads the source and prints JSON, so it needs
+    /// The frontends: one reads the source and prints JSON, so it needs
     /// far less than a build; 1 GiB keeps one conversion from taking the
-    /// memory of a small shared server (issue #55). Its `GOMEMLIMIT` is
-    /// three quarters of `data`.
+    /// memory of a small shared server (issue #55). The Go frontend's
+    /// `GOMEMLIMIT` is three quarters of `data`, and the heap `node` is
+    /// told is half of it (`frontend::node_memory_flags`, issue #364).
     pub const FRONTEND: Limits = Limits {
         file_size: 64 * MIB,
         data: GIB,
