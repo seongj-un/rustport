@@ -1090,6 +1090,11 @@ impl Gen<'_> {
                 if name != "module_init" && is_module_init(&name) {
                     name.push('_');
                 }
+                // So is `rt_open_`: the runtime reserves every name that
+                // starts so.
+                if name.starts_with("rt_") {
+                    name = format!("n_{}", name.trim_end_matches('_'));
+                }
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
                     taken.contains(n)

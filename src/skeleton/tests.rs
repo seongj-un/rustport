@@ -1563,6 +1563,27 @@ fn typescript_method_names_are_renamed_like_values() {
     assert_eq!(ts_method_name("addEntry"), "add_entry");
 }
 
+/// The core check refuses a module item by how its name starts, so a number
+/// did not free `rt_open`: naming a function `rtOpen` never ended. Two such
+/// names are still two.
+#[test]
+fn items_named_like_a_runtime_write_function_get_another_start() {
+    let number = serde_json::json!({"kind": "number"});
+    for (lang, file) in [("typescript", "a.ts"), ("python", "a.py")] {
+        let items = vec![
+            ir_function("rtOpen", 1, number.clone()),
+            ir_function("rt_open", 2, number.clone()),
+            ir_function("rt", 3, number.clone()),
+            ir_const("rt_level", 4, number.clone(), "{}"),
+        ];
+        let s = generate(&ir_program(lang, file, items), "demo");
+        let mut ids: Vec<&str> = s.slots.iter().map(|slot| slot.id.as_str()).collect();
+        ids.sort();
+        let want = ["a::n_rt_level", "a::n_rt_open", "a::n_rt_open2", "a::rt"];
+        assert_eq!(ids, want, "{lang}");
+    }
+}
+
 /// Issue #169: a field whose name the checks refuse, two that differ only
 /// in case and one outside ASCII. A partial conversion's core has ASCII
 /// names only, which its plan takes; a whole conversion keeps the letters.
