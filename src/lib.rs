@@ -46,6 +46,7 @@ pub mod sample;
 pub mod sandbox;
 pub mod skeleton;
 pub mod text;
+mod tool_cache;
 pub mod verify;
 
 #[cfg(not(target_os = "linux"))]
