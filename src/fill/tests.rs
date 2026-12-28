@@ -457,6 +457,60 @@ fn node_paths_show_in_the_prompts_of_a_program_that_uses_them() {
     assert!(outline.contains("`Path::join` keeps `..`"), "{outline}");
 }
 
+/// Issue #268: `js::Shown` and `js::format_log` show in every prompt of a
+/// program that prints more than one text, and the function that prints is
+/// told how Node shows the values; all other prompts, and the recordings
+/// keyed by them, stay as they were.
+#[test]
+fn printed_values_show_in_the_prompts_of_a_program_that_prints_them() {
+    use crate::skeleton::{self, Filled};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let program = |fixture: &str| {
+        let file = path.join(format!("tests/fixtures/ts/{fixture}/ir.json"));
+        crate::ir::Program::from_json(&std::fs::read_to_string(file).unwrap()).unwrap()
+    };
+    let prompts = |program: &crate::ir::Program| -> Vec<String> {
+        let s = skeleton::generate(program, "printed");
+        let sources = std::collections::BTreeMap::new();
+        let prompt = |slot: &skeleton::Slot| {
+            prompt::fill(&s, &Filled::default(), &slot.module, &sources, &[slot], &[])
+        };
+        s.slots.iter().map(prompt).collect()
+    };
+    let mut printed = program("jsonreads");
+    let shape = |text: &str, shape: &str| crate::ir::PrintedShape {
+        text: text.to_string(),
+        shape: shape.to_string(),
+    };
+    assert_eq!(printed.prints[0].line, 105);
+    printed.prints[0].shapes = vec![
+        shape("todo", "Todo { id: number, note?: string }"),
+        shape("say(`a`)\n\u{202e}", "string | undefined"),
+    ];
+    printed.prints[1].shapes = vec![
+        shape("undo", "Todo { id: number, note?: string }"),
+        shape("todo", "Todo { id: number, note?: string }"),
+    ];
+    let hint = "The console calls in lines 105, 106, 107, 108, 109 print something other than one text: write them as js::console_log(&js::format_log(&[..])) (js::console_error for error and warn), one js::Shown for each argument and for each item of `...x`. Node shows `say(\\u{60}a\\u{60})\\n\\u{202e}` as `string | undefined`; `todo`, `undo` as `Todo { id: number, note?: string }`.";
+    let all = prompts(&printed);
+    for prompt in &all {
+        assert!(prompt.contains("pub struct Shown"), "{prompt}");
+        assert!(prompt.contains("impl Shown { pub fn array(items: Vec<Shown>) -> Shown; }"));
+        assert!(prompt.contains("pub fn format_log(values: &[Shown]) -> String;"));
+    }
+    let told: Vec<&String> = all.iter().filter(|p| p.contains(hint)).collect();
+    assert_eq!(told.len(), 1, "{}", all.join("\n=====\n"));
+
+    let mut silent = printed.clone();
+    silent.prints.clear();
+    for prompt in prompts(&silent).iter().chain(&prompts(&program("flow"))) {
+        assert!(
+            !prompt.contains("Shown") && !prompt.contains("format_log"),
+            "{prompt}"
+        );
+    }
+}
+
 /// The number-keyed Map lookup over the TypeScript a prompt shows (issue
 /// #99), n = 2000 and 4000 functions of near misses (`Map  <  numbers`,
 /// `Map<string`) and one hit at the end: 4000 within four times 2000 plus a

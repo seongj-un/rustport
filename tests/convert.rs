@@ -3362,7 +3362,7 @@ fn half_character_names_stop_and_enum_values_of_other_files_reach_the_prompt() {
         "export enum MatchResult { HomeWin = \"H\", AwayWin = \"A\", Draw = \"D\" }\nexport enum Level { Low, High = 5, \"odd one\", Now = Date.now() }\nexport function low(): Level {\n  return Level.Low;\n}\n",
     )
     .unwrap();
-    let main = "import { MatchResult as Result, Level, low } from \"./result.ts\";\n\nexport function won(r: Result): boolean {\n  return r === Result.HomeWin || r === Result[\"AwayWin\"] || r === Result.HomeWin;\n}\n\nexport function levels(): number {\n  return Object.keys(Level).length;\n}\n\nexport function draw(r: Result): Result {\n  return r;\n}\n\nconsole.log(won(draw(Result.Draw)), levels(), low());\n";
+    let main = "import { MatchResult as Result, Level, low } from \"./result.ts\";\n\nexport function won(r: Result): boolean {\n  return r === Result.HomeWin || r === Result[\"AwayWin\"] || r === Result.HomeWin;\n}\n\nexport function levels(): number {\n  return Object.keys(Level).length;\n}\n\nexport function draw(r: Result): Result {\n  return r;\n}\n\nconsole.log(`${won(draw(Result.Draw))} ${levels()} ${low()}`);\n";
     fs::write(project.join("src/main.ts"), main).unwrap();
     let input = convert::read_input(&project, None).unwrap();
     let skeleton = rustport::skeleton::generate(&input.program, &input.package);
