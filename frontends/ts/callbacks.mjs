@@ -39,7 +39,7 @@ function touches({ path, anew }, held, used) {
  * (`entry.run(store)`) counts like a call of a function by name. */
 export function functionValues({
   ts, checker, units, assignments, assignedBy, mutating, scan, bare, convertSignature, resolvedDeclaration, targetSymbol, unchangeable,
-  isProjectFile, isLibFile, markUnsupported, note, excerptOf, files,
+  isObject, isProjectFile, isLibFile, markUnsupported, note, excerptOf, files,
 }) {
   const inProject = (node) => node !== undefined && isProjectFile(node.getSourceFile());
 
@@ -101,6 +101,9 @@ export function functionValues({
 
   /** The type of a function value passed by name (`rows.forEach(visit)`). */
   const named = (e) => (ts.isIdentifier(e) ? kindOf(signatureOf(checker.getTypeAtLocation(e))) : undefined);
+
+  /** The type of the parameter `index` of the function value `e`. */
+  const takes = (e, index) => checker.getTypeOfSymbolAtLocation(signatureOf(checker.getTypeAtLocation(e)).parameters[index], e);
 
   // --------------------------------------------- functions without a unit
 
@@ -544,6 +547,20 @@ export function functionValues({
     return !(ts.isCallExpression(e.parent) && e.parent.expression === e);
   }
 
+  /** The method an interface asks for and those of the classes behind it
+   * (issue #157) take a function alike: kept by all where one keeps it. */
+  function takeAlike(signature, methods) {
+    const all = [signature, ...methods].map((decl) => units.get(decl));
+    units.get(signature).fn.params.forEach((_, index) => {
+      const having = all.filter(({ fn }) => fn.params[index] !== undefined);
+      const passed = having.map((unit) => ({ unit, index }));
+      for (const { fn } of having) {
+        const param = fn.params[index];
+        if (isFunction(param.ty) && !param.rest) held.push({ param, where: { kept: false, passed } });
+      }
+    });
+  }
+
   // ------------------------------------------------------- the fixpoints
 
   /** What the functions of a type do, the type does; whether that is news. */
@@ -590,16 +607,16 @@ export function functionValues({
 
   /** What the program changes after it is made, read once: `members`, the
    * members assigned outside the constructor of their class and those with
-   * an object that is changed in place, by symbol, `inside`, the changes
-   * (`touches`) in the latter, `whole`, the classes with a method that
-   * changes its object where no member is seen, `types`, the types of the
-   * objects, arrays and maps changed in place, `places`, the changes by the
-   * variable they start at, and `read`, every expression changed. `calls` is
-   * every call of a unit, by the unit. */
+   * an object that is changed in place, by symbol, `assigned`, the former
+   * alone, `inside`, the changes (`touches`) in the latter, `whole`, the
+   * classes with a method that changes its object where no member is seen,
+   * `types`, the types of the objects, arrays and maps changed in place,
+   * `places`, the changes by the variable they start at, and `read`, every
+   * expression changed. `calls` is every call of a unit, by the unit. */
   let changed;
   function changes() {
     if (changed !== undefined) return changed;
-    changed = { members: new Set(), inside: new Map(), whole: new Set(), types: new Set(), places: new Map(), read: [], calls: new Map() };
+    changed = { members: new Set(), assigned: new Set(), inside: new Map(), whole: new Set(), types: new Set(), places: new Map(), read: [], calls: new Map() };
     let seen = false;
     const changedAt = (e, node, making, part = [], anew = false) => {
       const { origin, path } = rootOf(e);
@@ -638,7 +655,10 @@ export function functionValues({
         if (own) seen = true;
         // One of an `any` has no symbol: that says nothing about a class.
         const named = memberAt(member) && checker.getSymbolAtLocation(memberAt(member));
-        if (named !== undefined && !(own && constructing)) changed.members.add(named);
+        if (named !== undefined && !(own && constructing)) {
+          changed.members.add(named);
+          changed.assigned.add(named);
+        }
       }
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
         && (mutating.has(node.expression.name.text) || units.get(resolvedDeclaration(node))?.method?.mutates_this)) {
@@ -856,9 +876,10 @@ export function functionValues({
   /** A function that stays after `owner` has returned holds what it uses. In
    * Rust that is a copy: of a parameter `owner` borrowed, of the object a
    * method runs on. Where `owner` changes the parameter later, or the class
-   * changes what is used, the copy would not show it, so the conversion stops. A copy
-   * of a parameter whose type the program changes elsewhere is noted;
-   * `checkGiven` looks at what calls give the parameter. */
+   * changes what is used, the copy would not show it, so the conversion stops.
+   * An object by its interface (`isObject`, issue #157) is the same one there,
+   * no copy. A copy of a parameter whose type the program changes elsewhere is
+   * noted; `checkGiven` looks at what calls give the parameter. */
   function checkKept(node, owner) {
     if (owner === undefined) return;
     const cls = ts.findAncestor(owner, ts.isClassDeclaration);
@@ -871,15 +892,16 @@ export function functionValues({
         const type = field && checker.getTypeAtLocation(p);
         // A member is read for itself, a method is called on the object.
         const alone = type && functionNamed(p.name) === undefined && !(field.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor));
-        const { members, whole } = changes();
-        const changing = alone ? members.has(field) || (!unchangeable(type) && whole.has(cls)) : objectsChange(cls);
+        const { members, assigned, whole } = changes();
+        const known = alone && isObject(type) ? assigned : members;
+        const changing = alone ? known.has(field) || (!unchangeable(type) && whole.has(cls)) : objectsChange(cls);
         if (changing) refused ??= "it uses `this`, which changes";
       } else if (ts.isIdentifier(at) && isRead(at)) {
         const type = checker.getTypeAtLocation(at);
         const { fn } = units.get(owner);
         const index = parameterOf(at, owner);
         const param = fn.params[index];
-        if (param !== undefined && !unchangeable(type) && signatureOf(type) === undefined) {
+        if (param !== undefined && !unchangeable(type) && signatureOf(type) === undefined && !isObject(type)) {
           const { origin, path } = rootOf(at);
           const uses = usesOf(at).map((use) => usesIn(type, use));
           // An object of an interface may be of a class with an accessor.
@@ -1030,5 +1052,5 @@ export function functionValues({
     }
   }
 
-  return { register, called, named, literals: () => literals.values(), read, spread, finish };
+  return { register, called, named, takes, literals: () => literals.values(), read, takeAlike, spread, finish };
 }

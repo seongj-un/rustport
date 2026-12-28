@@ -1,0 +1,4 @@
+# `main` fails after its first line, and nothing catches it: exit code 1.
+# Node writes the stack of the error, with its own paths, to stderr.
+args = ["a.txt", "b.txt"]
+stderr = "ignore"

@@ -66,6 +66,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | 문자열 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드). 판별 값들이 이름 붙은 문자열 리터럴 유니언의 값들과 같으면(순서는 달라도 됩니다) 판별 필드 메서드는 그 `enum`의 값을 돌려줍니다. 공통 필드는 원본 이름, Rust 이름, 타입이 모든 변형에서 같은 필드입니다 |
 | 불리언이나 숫자 판별 필드를 가진 객체 유니언 | `enum` (같은 접근 메서드, JSON은 규칙이 쓴 `Serialize`). [아래](#불리언과-숫자-판별-필드) |
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
+| 클래스의 객체를 담는, 메서드가 있는 interface `interface Sink { write(line: string): void }` | `trait`과 클래스마다 `impl`. 값은 `Rc<dyn Sink>`, 쓰면서 객체가 바뀌면 `Rc<RefCell<dyn Sink>>` |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
 | `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
 | 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>`. 부르기만 하는 매개변수는 `&dyn Fn(&A) -> R`(아래 "함수를 값으로 쓰는 곳") |
@@ -75,6 +76,11 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `RegExp` | `regex::Regex` |
 | `unknown`, `any` | 매개변수에서는 `&impl serde::Serialize`, 다른 자리에서는 옮기지 못함 |
 
+- `process`와 `node:fs`가 주는 값에는 타입이 있습니다(issue #159). 런타임에 있는 API만 `frontends/ts/node.d.ts`에 선언해 두었고, 프로젝트에 `@types/node`가 없어도 됩니다.
+  - `process.argv`와 `process.argv.slice(..)`는 문자열 배열, `readFileSync(path, "utf8")`(`"utf-8"`, `{ encoding: "utf8" }`도 같음)은 문자열, `existsSync(..)`는 불리언, `process.stdout.write(..)`는 불리언, `writeFileSync`·`appendFileSync`는 값이 없습니다. `const lines = readFileSync(0, "utf8").split("\n")`은 `Vec<String>`입니다.
+  - 인자 하나(`process.argv[2]`, `const args = process.argv.slice(2)`의 `args[0]`)는 없을 수 있으므로 `Option<String>`입니다. `process.argv[2]!`와 `process.argv[2] ?? "x"`는 `String`입니다. 소스가 타입을 적었으면(`const out: string = process.argv[3]`) 적은 타입을 따릅니다.
+  - 그 밖의 Node API(`process.env`, `statSync`, `readdirSync`, 인코딩 없는 `readFileSync`, 인코딩이 변수인 것)가 주는 값은 `any`이고, `process`나 `fs` 자체를 담은 이름도 `any`입니다.
+  - 프로젝트가 `process`를 직접 선언했으면(`declare const process`, `.d.ts` 파일) 그 선언을 따릅니다. 소스 폴더의 `@types/node`는 `/// <reference types="node" />`로 불러올 때만 읽습니다. `.ts` 파일 안의 `declare global { var process: .. }`보다는 `node.d.ts`가 앞섭니다.
 - 속성 없이 인덱스 시그니처 하나만 있는 타입은 `Record`와 같이 옮깁니다(`interface Lines { [word: string]: number[] }`는 `pub type Lines = IndexMap<String, Vec<f64>>;`). 호출 시그니처만 있는 interface는 함수 타입입니다. 자기 자신을 담는 사전(`interface Tree { [name: string]: Tree }`)과 함수 타입은 아래의 자기 자신을 가리키는 별칭처럼 그 타입을 감싼 struct가 됩니다(`pub struct Tree(pub IndexMap<String, Tree>);`). 속성과 함께 있는 인덱스 시그니처(`type Stats = { total: number; [key: string]: number }`)와 두 개인 인덱스 시그니처는 담을 Rust 타입이 없어, 그 타입을 이유와 함께 거절하고 쓰는 함수의 시그니처는 모델이 정합니다. 모듈 최상위의 interface에 적은 것은 속성만 옮기고 "지원하지 않는 구문"으로 알립니다(issue #149). 자기 타입 매개변수가 있는 호출 시그니처(`interface Mapper { <T>(x: T): T }`)도 이유와 함께 거절합니다.
   - `Record`의 키가 숫자면(`Record<number, V>`, `Record<1 | 2, V>`) 속성 이름이므로 `String`입니다.
   - 한계: JavaScript 객체는 `10`처럼 정수로 읽히는 키를 작은 수부터 앞에 두는데, `IndexMap`은 넣은 순서입니다. 그런 키를 담은 객체를 도는 순서나 `JSON.stringify`의 순서가 원본과 다를 수 있습니다.
@@ -122,22 +128,37 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - 매개변수는 `Copy`가 아닌 값을 빌립니다(`&str`, `&[T]`, `&T`). 함수 안에서 바꾸는 매개변수는 `&mut`입니다. 선택 매개변수와 기본값이 있는 매개변수는 `Option`입니다.
 - 던질 수 있는 함수(본문에 `throw`가 있거나, 던질 수 있는 함수를 부르는 함수)는 `Result<T, Exception>`을 돌려줍니다.
 - 함수를 값으로 쓰는 곳(issue #158). TypeScript와 Python이 같습니다.
-  - 함수 타입의 매개변수는 부르기만 하면 `&dyn Fn(..)`이고, 호출이 끝난 뒤에도 남을 수 있으면 `Rc<dyn Fn(..)>`입니다. 필드, 모듈 상태, 배열이나 맵에 넣거나, 돌려주거나, 남는 다른 함수 안에서 쓰거나, 남기는 매개변수에 넘기는 것이 그런 경우입니다(중간 표현의 `kept`). 지역 변수와 안쪽 함수는 따라갑니다. 받은 함수를 부르기만 한다고 아는 표준 함수(`map`, `filter`, `sort`, `sorted`의 `key`, `itertools.groupby`, `heapq.nlargest`, 컴파일한 정규식의 `sub` 등. TypeScript에서 받는 값이 `any`이면 메서드 이름으로 봅니다)에 넘기는 것과 있는지 확인하는 것은 남기는 것이 아니고, 그 밖의 표준 함수에 넘기면 남기는 것으로 봅니다. 전에는 모두 `&dyn Fn(..)`이어서 콜백을 필드에 담는 생성자나 등록 함수를 채울 수 없었습니다. 함수 타입의 별칭(`run: Command`)으로 적은 매개변수는 `&Rc<dyn Fn(..)>`이라 그대로 복제해 담습니다.
+  - 함수 타입의 매개변수는 부르기만 하면 `&dyn Fn(..)`이고, 호출이 끝난 뒤에도 남을 수 있으면 `Rc<dyn Fn(..)>`입니다. 필드, 모듈 상태, 배열이나 맵에 넣거나, 돌려주거나, 남는 다른 함수 안에서 쓰거나, 남기는 매개변수에 넘기는 것이 그런 경우입니다(중간 표현의 `kept`). 지역 변수와 안쪽 함수는 따라갑니다. 받은 함수를 부르기만 한다고 아는 표준 함수(`map`, `filter`, `sort`, `sorted`의 `key`, `itertools.groupby`, `heapq.nlargest`, 컴파일한 정규식의 `sub` 등. TypeScript에서 받는 값이 `any`이면 메서드 이름으로 봅니다)에 넘기는 것과 있는지 확인하는 것은 남기는 것이 아니고, 그 밖의 표준 함수에 넘기면 남기는 것으로 봅니다. 전에는 모두 `&dyn Fn(..)`이어서 콜백을 필드에 담는 생성자나 등록 함수를 채울 수 없었습니다. 함수 타입의 별칭(`run: Command`)으로 적은 매개변수는 `&Rc<dyn Fn(..)>`이라 그대로 복제해 담습니다. trait이 된 interface(아래, issue #157)의 메서드와 그 클래스들의 메서드는 함수를 같은 형태로 받습니다. 한 클래스라도 남기면 모두 `Rc`입니다.
   - 함수 타입은 그 타입의 함수들이 하는 일을 적습니다. 하나라도 매개변수를 바꾸면 그 자리가 `&mut`이고, 하나라도 던지면 `Result<R, Exception>`을 돌려줍니다. 그 타입의 값을 부르는 함수는 바꾸고 던지는 함수를 부른 것과 같습니다(`COMMANDS[name].run(store, args)`를 부르는 `dispatch`의 `store`는 `&mut Store`). 어떤 함수가 그 타입인지는 매개변수와 반환의 타입으로 정합니다. TypeScript는 checker가 그 자리에 기대하는 타입을 쓰고, Python은 힌트의 개수와 타입이 맞는 함수를 모두 그 타입의 값으로 봅니다. 그래서 타입이 같은 함수끼리는 한 함수가 던지면 모두 `Result`입니다.
-  - 남는 함수는 그 안에서 쓰는 매개변수와 `this`의 사본을 담습니다. 사본이 원본과 달라지는 경우에는 모델을 부르지 않고 멈춥니다(아래 "규칙이 옮기지 못하는 것").
+  - 남는 함수는 그 안에서 쓰는 매개변수와 `this`의 사본을 담습니다. 사본이 원본과 달라지는 경우에는 모델을 부르지 않고 멈춥니다(아래 "규칙이 옮기지 못하는 것"). trait이 된 interface의 객체(`sink`, `this.sink`)는 사본이 아니라 같은 객체라서, 그 객체가 바뀌어도 멈추지 않습니다.
 - 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로). TypeScript에서 `this`를 돌려주는 메서드는 이어 부를 수 있도록 언제나 `&mut self`를 받고 `&mut T`를 돌려줍니다(`add(n: number): this`는 `pub fn add(&mut self, n: f64) -> &mut Acc`, 던질 수 있으면 `Result<&mut Acc, Exception>`). `return` 문을 보고 정하므로, 반환 타입이 `this`여도 새 객체를 돌려주면(`return new Money(..) as this`) 값을 돌려줍니다. `return this.add(x)`처럼 `this`를 돌려주는 메서드에 넘기는 것은 `this`와 같습니다. 반환 타입이 다른 이름이거나(`move(n): Point { ..; return this; }`), `this`가 아닌 객체도 돌려줄 수 있거나(`return ok ? this : other`), 이름에 담아 돌려주면(`const self = this; return self`) 값을 돌려줍니다.
 - Rust에서 함수, 메서드, getter가 돌려준 값은 사본입니다. 원본에서 그 값이 최상위 값이나 정적 필드, 자기 객체의 일부이고 받은 쪽이 바꾸면(`Config.getInstance().set(..)`, `getStore().open = true`, `box.items.push(1)`, `const r = find(id); r.booked = true`) 바꾼 것이 사라집니다. 이런 함수는 옮기되 "지원하지 않는 구문"에 `returned top-level value or field that the caller changes`로 알립니다(issue #156). 읽기만 하면 알리지 않습니다. `&mut T`를 돌려주는 메서드(위의 두 경우)와, 새로 만든 값이나 꺼낸 값(`rooms.map((r) => ({ .. }))`, `queue.shift()`)을 돌려주는 함수도 알리지 않습니다. 원소를 나눠 갖는 새 배열(`rooms.filter(..)`)은 원소를 바꿀 때만 알립니다.
   - 바꾸는 코드가 있는 함수(또는 상수, 최상위 문장)의 프롬프트에는 "돌려받은 값은 사본이니 원래 자리에서 바꾸라"는 문장을 덧붙입니다. 최상위 값과 정적 필드는 그 값을 담은 `crate::<모듈>::<이름>_STATE`를, 객체의 일부는 그 객체의 필드를 가리킵니다. 이런 코드가 없는 프로그램의 프롬프트는 그대로입니다.
+  - trait이 된 interface의 객체(아래, issue #157)는 사본이 아니라 같은 객체라서, 돌려받은 쪽이 바꿔도 알리지 않습니다(`getSink().write(..)`, `getSink().lines.push(1)`). 그 객체의 메서드가 돌려준 객체의 일부(`getSink().rows().push(1)`)와, 그런 객체를 담은 배열 자체(`hub.all().push(..)`)는 사본이라 알립니다. 다른 타입과의 union(`Sink | Row`)을 돌려주는 함수도 알립니다. trait에는 필드가 보이지 않으므로, interface로 부른 메서드가 준 값이면 프롬프트에 바뀐 값을 받는 trait 메서드로 바꾸라고 적습니다. 클래스 가운데 일부만 자기 객체의 일부를 돌려주면 목록에만 적고 프롬프트에는 적지 않습니다.
   - 돌려받은 값이 원본에서 정말 같은 객체인지 프런트엔드가 알 때만 덧붙입니다. 타입만 있는 메서드(`this.driver.open()`)가 준 값과, 새 배열을 통째로 받아 바꾸는 함수(`drain(open())`)는 알리기만 합니다.
   - 보지 못하는 것: 매개변수의 일부를 돌려주는 함수(`function pick(rs) { return rs[0]; }`)와, 객체에 담아 돌려주는 함수(`return { rooms }`)가 준 값을 바꾸는 것.
 - TypeScript의 접근자와 정적 필드(issue #156):
   - `get size()`는 `pub fn size(&self) -> f64`, `set size(v)`는 `pub fn set_size(&mut self, v: f64)`처럼 메서드입니다. 접근자가 `this`를 바꾸지 않으면 `&self`입니다. 읽기만 해도 값을 바꾸는 getter는 `&mut self`이고, 그 속성을 읽는 함수의 매개변수도 `&mut`가 됩니다. `setSize` 메서드가 이미 있으면 setter가 `set_size2`가 되고 `notes`에 적습니다.
   - 접근자는 struct의 필드가 아니라서 `JSON.stringify`에 나오지 않습니다(JavaScript와 같음).
   - 정적 필드는 모듈의 상수나 상태입니다: `Id.PREFIX`는 `pub const ID_PREFIX`, `Id.next`는 함수 `id_next()`와 스레드 로컬 `ID_NEXT_STATE`. 나머지는 아래의 모듈 상수와 같습니다(프로그램이 바꾸면 상태, 그 자리에서 계산할 값이면 셀). 함수를 담은 정적 필드는 함수 `id_label(..)`입니다. 클래스를 가져오는 모듈은 `private`이 아닌 정적 필드도 함께 가져옵니다.
-  - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드는 상속한 클래스로 부를 때(`NotFound.bump()`) 멈춥니다. `AppError.count += 1`은 표시하지 않습니다.
+  - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드와 정적 setter는 상속한 클래스로 부를 때(`NotFound.bump()`, `NotFound.total = 5`, `NotFound`의 정적 메서드 안의 `this.bump()`) 멈춥니다. 클래스를 변수나 매개변수에 담아 부르는 것(`const K = NotFound; K.bump()`)은 찾지 못합니다. `AppError.count += 1`은 표시하지 않습니다.
   - 오류 클래스의 `get name()`과 `get message()`는 메서드로 옮기지만, 잡은 오류의 `name()`과 `message()`는 필드를 읽으므로 `class use outside the v1 range (a getter for the name or message of an error)`로 표시하고 멈춥니다. 그 클래스나 상속한 클래스의 이름이 진입점에서 닿는 코드에 나올 때입니다.
   - 위의 두 경우를 진입점에서 닿는 코드에서 찾지 못하면 노트만 남기고 멈추지 않습니다.
   - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
+- TypeScript의 생성자 매개변수 속성(`constructor(public readonly id: number)`)은 필드입니다(issue #157). Node가 `JSON.stringify`와 `Object.keys`에서 먼저 보여 주므로 선언한 필드보다 앞에 둡니다. `private`과 `protected`도 필드이고, `note?: string`은 다른 선택 필드처럼 `Option`입니다. 필드에 넣는 코드는 생성자를 쓰는 모델이 씁니다.
+- TypeScript의 interface에 클래스의 객체를 넣으면 trait입니다(issue #157). 모듈 최상위에 선언하고 메서드(`write(line: string): void`나 `flush: () => number`)가 있는 interface만 봅니다. 클래스에 `implements`가 없어도, interface를 기대하는 자리에 그 클래스의 객체를 주면 됩니다.
+  - 값은 `Rc<dyn Sink>`이고, interface로 부른 메서드나 속성으로 객체가 바뀔 수 있으면 `Rc<std::cell::RefCell<dyn Sink>>`입니다. `Box`가 아니라 `Rc`인 이유는, JavaScript에서는 객체 하나를 여러 이름이 가리키고 `Rc`는 복사해도 같은 객체이기 때문입니다.
+  - 클래스의 메서드는 그대로이고, `impl Sink for Memory`는 규칙이 써서 그 메서드를 부릅니다. 클래스가 덜 받는 매개변수는 버리고, 클래스에서만 생략할 수 있는 매개변수에는 `Some(..)`이나 `None`을 주고, 다른 클래스의 메서드만 던지면 `Ok(..)`로 감쌉니다. 속성 `lines`는 메서드 `lines()`이고, interface로 바꿀 수 있으면 `lines_mut()`도 있습니다.
+  - 매개변수는 `&dyn Sink`나 `&mut dyn Sink`로 빌립니다. 객체를 간직하는 함수(필드에 넣기, 돌려주기, 나중에 돌 수 있는 콜백에서 쓰기 등)는 `Rc`를 받습니다. `rows.forEach((r) => sink.write(r))`처럼 배열, `Map`, `Set`의 메서드가 그 자리에서 부르는 콜백에서만 쓰면 빌립니다. 객체의 메서드 말고 프로그램의 다른 코드도 돌리는 함수도 `Rc`를 받습니다. 빌린 동안 그 코드가 같은 객체를 다른 이름으로 바꾸면 `RefCell`이 프로그램을 멈추기 때문입니다.
+  - 이런 객체를 담은 상수는 최상위 문장 사이의 그 자리에서 한 번만 계산합니다. 다시 계산하면 다른 객체입니다. 배열이나 `Map`뿐 아니라 `Record<string, Sink>`나 `Readonly<..>`처럼 라이브러리가 정의한 타입에 담아도 같습니다.
+  - 다음은 이유와 자리를 남기고 거절합니다. 그 interface를 쓰는 시그니처는 모델이 정합니다.
+    - 넘겨준 뒤에도 클래스의 이름으로 쓰는 객체, 다른 것이 이미 담고 있는 객체(`this`, 필드, 배열의 원소). 복사하면 다른 객체가 되기 때문입니다. 빌리기만 하는 함수에는 몇 번이든 줄 수 있습니다.
+    - 같은 interface를 객체 리터럴로도 만듦, `Circle[]`을 `Shape[]`로 쓰거나 다른 interface의 값으로 쓰는 것처럼 타입이 바뀌는 자리. `[...circles]`로 펼치거나 `circles.map(describe)`처럼 콜백에 주는 자리도 같습니다.
+    - 속성과 메서드 호출, 대입, 비교, 전달이 아닌 쓰임: `console.log(sink)`, `sink instanceof Memory`, `{ ...sink }`, `const f = sink.write`. 객체를 담은 값을 통째로 `any`를 받는 곳에 주는 것도 같습니다(`JSON.stringify(sinks)`, `console.log({ sinks })`). JavaScript는 클래스의 `private` 필드까지 보여 주는데 trait으로는 볼 수 없기 때문입니다. `toJSON`이 있는 클래스를 `JSON.stringify`에 주거나 `Array.isArray(sinks)`로 묻는 것은 괜찮습니다.
+    - 타입 매개변수가 있는 interface나 클래스, 생략할 수 있거나 제네릭이거나 시그니처가 여러 개인 메서드, 인덱스 시그니처나 호출 시그니처.
+    - 클래스의 메서드가 아니라 필드에 담은 함수, 매개변수나 반환 타입이 interface와 다른 메서드, 객체 자신이나 그 일부를 돌려주는 메서드(`move(): this`), 다른 클래스를 상속한 클래스.
+    - 여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리는 함수에 빌려줄 수밖에 없는 자리(같은 함수에 다른 곳에서는 계속 쓸 클래스의 객체를 줌).
+  - 남은 한계: 두 객체가 서로를 담고 메서드 안에서 상대를 거쳐 자신을 다시 부르면, 변환한 프로그램이 `RefCell`의 오류(`already borrowed`)로 멈출 수 있습니다. 규칙이 미리 찾지 못합니다. 객체를 넣는 type alias, 메서드가 없는 interface, `extends`와 `abstract`는 trait으로 옮기지 않습니다.
 - 생성자가 없는 오류 클래스의 `name`은 필드로 적은 값입니다(`name = "NotFound"`). 상속한 프로젝트 클래스가 필드로 적거나 생성자에서 정했으면(`this.name = "AppError"`) 그 값이고, 생성자가 `this.constructor.name`이나 `new.target.name`으로 정했으면 만들어지는 클래스의 이름입니다. 생성자가 다른 값으로 정하면(매개변수, 조건) 모델이 씁니다. 아무도 정하지 않았으면 `"Error"`입니다.
 
 ### 불리언과 숫자 판별 필드
@@ -162,7 +183,6 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 다음은 시그니처를 규칙으로 정하지 못합니다. 그 함수는 모델이 시그니처까지 통째로 쓰고, 이유는 보고서의 `notes`와 함수별 `unmapped`에 남습니다.
 
 - 제네릭 함수(타입 매개변수의 제약이 중간 표현에 없음)
-- `async` 함수
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
 - 키가 해시할 수 없는 타입인 `Map`/`Set`. 키로 쓰는 타입 매개변수 자리에 그런 타입을 준 것(`Registry<number>`)도 같습니다. [아래](#키로-쓰는-타입-매개변수)
 - 반환 타입이 `unknown`/`any`인 함수
@@ -200,7 +220,7 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
     - 배열 끝을 넘을 수 있는 자리(튜플이 아닌 배열)와 사전에 없을 수 있는 키는 타입 검사기가 `string`이라고 해도 `Option<String>`입니다. 기본값이 있으면 `String`입니다.
     - `const { floor } = Math`, `const { readFileSync } = fs`처럼 런타임 함수를 꺼낸 이름은 import와 같으므로 자리를 두지 않고 `frontend_notes`에 적습니다.
     - 이름 하나라도 Rust 타입을 정하지 못하면 튜플을 둘 수 없으므로 그 구조 분해의 이름을 모두 옮기지 않고 `notes`에 이유를 적습니다.
-  - 옮기지 않고 이유를 `notes`에 적는 것: 두 번 이상 선언한 `var`(`top-level var declared more than once`), 이름을 묶지 않는 패턴(`const {} = f()`, `top-level destructuring that binds no name`), `declare let`, `using`, 아래의 한 객체를 가리키는 둘째 이름.
+  - 옮기지 않고 이유를 `notes`에 적는 것: 두 번 이상 선언한 `var`(`top-level var declared more than once`), 이름을 묶지 않는 패턴(`const {} = f()`, `top-level destructuring that binds no name`), `using`, 아래의 한 객체를 가리키는 둘째 이름.
   - 최상위 이름 둘이 한 객체를 가리키면(`let tail = head`, `const { todos } = store`, `const best = rooms[0]`) Rust에서는 값이 둘이라, 한쪽을 바꿔도 다른 쪽에 보이지 않습니다. 둘째 이름이 생긴 뒤에 그 객체(둘째 이름이 꺼낸 부분)를 바꾸는 코드가 있고 이름을 둘 다 쓰면 둘째 이름(구조 분해면 그 이름 전부)을 옮기지 않고 `second top-level name for an object that changes`라고 적습니다. 첫 이름은 상태가 됩니다. `const a = b`도 같습니다.
     - 꺼낸 부분은 그대로이고 담은 쪽만 바뀌면 거절하지 않습니다: `const best = rows[0]`과 `rows.push(..)`·`rows.length = 1`·`rows[0] = other`, `const tags = person.tags`와 `person.age += 1`. `rows[0].done = true`, `for (const r of rows) r.done = true`, `rows.forEach((r) => ..)`처럼 원소를 바꾸면 거절합니다. `rows`를 바꾸는 함수에 넘기거나 `this`를 바꾸는 메서드를 부르면(`add(rows, x)`, `bank.open(..)`) 얼마나 깊이 바꾸는지 보지 않으므로 원소를 바꾸는 것으로 봅니다.
     - 둘째 이름보다 위에 있는 최상위 문장이 직접 바꾼 것은 세지 않습니다(`for (..) nodes.get(k)!.to.push(x)` 다음의 `const start = nodes.get("AA")!`). 그 문장에 나중에 부를 수 있는 함수가 있거나(`hooks.push(() => ..)`, `commands.set(k, () => ..)`, `async` 콜백) 함수를 불러 바꾸면 셉니다. `forEach`, `map`, `filter`, `reduce`, `sort`처럼 콜백을 그 자리에서 부르는 배열·`Map`·`Set` 메서드의 콜백은 나중에 부르는 함수가 아닙니다.
@@ -244,6 +264,19 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
     - 필드 초기값만 있는 클래스를 값으로 넘겨도(`KINDS.push(Circle)`) 콜백으로 보지 않습니다. 전에는 함수로 여겨 프런트엔드가 `TypeError`로 멈췄습니다(issue #35).
     - 아무도 부르지 않는 함수에만 있으면 멈추지 않고 `notes`에 남깁니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
+- 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 약속을 만든 자리에서 기다리는 코드는 원본도 적힌 순서대로 실행하므로 그대로 옮깁니다.
+  - `async` 함수는 보통 함수입니다. `Promise<T>`를 돌려주는 함수의 시그니처는 `T`(던질 수 있으면 `Result<T, Exception>`)를 돌려주고, `await f()`는 그 함수를 부르는 것입니다. 이런 자리가 있는 함수와 최상위 문장의 프롬프트에 그렇게 적습니다(중간 표현의 `waits`).
+  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈추고, `const later = fs.promises`처럼 모듈을 값으로 쓰는 것도 멈춥니다.
+  - 진입 파일이 마지막으로 하는 `main()`, `main().catch(..)`, `(async () => { .. })()`와 진입 파일의 최상위 `await`는 뒤에 이어지는 코드가 없거나 기다리므로 옮깁니다. 아무도 잡지 않은 오류로 끝나면 종료 코드는 1입니다.
+  - 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드는 이름을 적지 않고도 부를 수 있으므로(인터페이스, 부모 클래스, `any`) 그 메서드가 부르는 함수까지 언제나 닿는 것으로 봅니다.
+    - 형태: async 제너레이터, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`, `await using`, `import(..)`, `node:timers/promises`처럼 `fs/promises`가 아닌 `promises` 모듈의 import, `then` 메서드가 있는 객체의 `await`, 약속을 준 태그 템플릿.
+    - 만든 자리에서 기다리지 않는 약속: 뒤에 다른 코드가 이어지는 호출(`save();`)과 게터(`store.rows;`), 변수나 배열에 담아 둔 약속, 배열 메서드에 넘긴 콜백(`rows.forEach(async (r) => ..)`), `f() || g()`의 왼쪽(약속은 언제나 참이므로 `g`를 부르지 않습니다).
+    - 약속을 모르는 자리에 넣은 약속이나 `async` 함수: 약속, 또는 약속을 돌려주는 함수나 메서드가 있는 값은 그 자리의 타입도 약속이라고 적은 곳에만 넣을 수 있습니다. 변수, 매개변수, 필드, 반환값, `as`, 배열과 객체의 자리를 모두 보고, 제네릭은 채운 타입과 선언한 타입을 모두 봅니다. `work: () => Promise<T>`에 넘긴 콜백은 옮기고, `const run: () => void = f`, `Record<string, () => void>`에 담은 `async` 함수, `work: () => T`에 넘긴 `f`, `any`나 `unknown`에 넣은 `f`, `draw(): void`를 `async draw()`로 구현한 메서드는 멈춥니다. 타입이 너무 크거나 끝없이 커져서 끝까지 볼 수 없으면 약속이 있는 것으로 봅니다.
+    - `try { return f(); }`와 `finally`가 있는 `catch { return f(); }`: `f`가 거부한 오류를 그 `try`가 잡지 못하고, `finally`가 `f`보다 먼저 끝납니다. `async`가 아닌 함수에 붙인 `.catch(..)`: 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못합니다.
+    - 타입을 알 수 없는 값을 기다리는 `await`(패키지가 준 값)와, 다른 파일이 가져오는 파일의 최상위 `await`.
+    - 마지막 `main()`의 오류를 아무도 잡지 않는 프로그램에서 `Error`가 아닌 값을 던지는 `throw "text"`: Node가 stderr에 쓰는 글이 `throw`와 다릅니다.
+    - `process.on("unhandledRejection", ..)`과 `"uncaughtException"`: 프로그램이 끝나는 방식을 바꿉니다.
+  - 남는 한계: 프로그램 밖에서 온, 타입이 `any`인 값(패키지가 준 값)이 준 약속을 기다리지 않는 것은 찾지 못합니다.
 - 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 아래 "런타임이 계산하는 호출" 말고는 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
   - 런타임이 계산하는 호출(issue #183)은 표시하지 않습니다. 로캘은 없거나 `undefined`, `"en"`, `"en-US"`여야 하고, 옵션은 그 자리에 쓴 객체여야 합니다(변수에 담은 옵션과 전개는 멈춤).
     - `a.localeCompare(b)`: 옵션은 `numeric`(`true`/`false`)과 `sensitivity`(`"base"`, `"accent"`, `"variant"`)만 됩니다.
@@ -252,6 +285,11 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
   - 타입 검사기로 라이브러리 함수인지 확인합니다. 같은 이름의 프로젝트 메서드는 해당하지 않습니다. 받는 값이 `any`/`unknown`이라 선언을 알 수 없으면(`JSON.parse`로 읽은 값) 라이브러리 함수로 봅니다.
   - 진입점에서 닿는 코드에 있으면 `locale or Unicode data function outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `locale_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
   - 남는 한계: 메서드를 값으로 꺼내 부르는 형태(`const f = s.localeCompare; f.call(..)`, `s["normalize"]()`)는 찾지 못합니다.
+- 값 없이 선언만 한 이름(issue #265): `declare const`, `declare let`, `declare var`, `declare function`, `declare class`와 `declare global`, `.d.ts` 파일의 전역은 실행 환경이 값을 주는 이름이라 뼈대에 자리를 두지 않습니다.
+  - 진입점에서 닿는 코드가 그 이름을 읽으면 `name declared without a value (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `declared_without_value`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 선언만 하고 읽지 않으면 아무것도 적지 않습니다.
+  - `process`와 `console`은 런타임에 있으므로 직접 선언했어도 멈추지 않고 Node의 것으로 봅니다. 타입은 적은 선언을 따릅니다(`declare const process: any`면 `process.argv`도 `any`).
+  - `declare enum`과 `declare namespace`는 전처럼 `enum`, `namespace`로도 표시합니다. `declare type`과 `declare interface`는 다른 타입과 같습니다.
+  - 남는 한계: 선언하지 않은 이름(`setTimeout`, `require`)은 여기서 멈추지 않습니다.
 - 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
 - 모듈의 최상위 문장은 `pub fn module_init()`(사이에 그 자리에서 계산할 상수가 있으면 `module_init_2()`부터 이어짐)이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
 - 생성 크레이트 루트에는 `#![forbid(unsafe_code)]`가 있습니다.
@@ -451,6 +489,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `top-level-names`: 최상위 `let`과 구조 분해, 문장 사이에서 한 번 계산해야 하는 상수(issue #155).
   - `made-functions`: 호출이 만든 함수를 담은 최상위 상수. 만들 때 출력하는 것, 캐시와 숫자를 담은 것, 아무것도 담지 않은 것(issue #239).
+  - `class-interfaces`: 클래스의 객체를 담는 interface(바뀌는 것과 안 바뀌는 것, 메서드가 함수를 받는 것), 생성자 매개변수 속성(issue #157).
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
   - `refused-names`, `refused-names-py`, `refused-names-c`, `refused-names-go`: 모듈, 필드, 함수, 메서드, 매개변수의 이름이 `include`, `unsafe`, `extern`, `macro`인 프로그램. `_`가 붙은 이름으로 크레이트 검사를 통과합니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
@@ -462,6 +501,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
 - 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
+- 비동기 코드: `tests/fixtures/convert/async-tasks`(파일을 읽고 고쳐 쓰며 마지막 `main()`의 오류를 잡음)와 `async-fails`(잡지 않은 오류로 종료 코드 1)를 손으로 채운 답과 가짜 백엔드로 변환해, Node로 기록한 케이스와 비교합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청
   - 받지 않은 컴파일 수정·케이스 수정 응답의 이유가 다음 요청에 들어가고, 그 단락 말고는 앞 프롬프트와 바이트까지 같은 것. 같은 이유로 다시 거절되면 같은 프롬프트를 다시 묻지 않는 것(issue #82)

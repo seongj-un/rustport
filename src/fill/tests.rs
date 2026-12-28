@@ -443,13 +443,51 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     ] {
         assert!(outline.contains(name), "{name}\n{outline}");
     }
-    // The pattern type and the functions of `os.makedirs` only for a crate
-    // whose functions use them (issue #182): every other prompt is as it
-    // was.
-    assert!(
-        !outline.contains("py::pattern") && !outline.contains("py::folders"),
-        "{outline}"
-    );
+    // The pattern type and the functions of `os.makedirs` (issue #182), of
+    // `os.path` and `time.sleep` (issue #256) only for a crate whose
+    // functions use them: every other prompt is as it was.
+    for module in ["py::pattern", "py::folders", "py::ospath", "py::time"] {
+        assert!(!outline.contains(module), "{module}\n{outline}");
+    }
+    for (hint, module, next, shown, hidden) in [
+        (
+            "`os.path.exists(p)` is `py::ospath::exists(&p)`",
+            "ospath",
+            "re",
+            &[
+                "pub fn exists(path: &str) -> bool;",
+                "pub fn join(path: &str, parts: &[&str]) -> String;",
+                "pub fn splitext(path: &str) -> (String, String);",
+                "// crate::py::ospath::env",
+                "pub fn getsize(path: &str) -> Result<i64, PyErr>;",
+            ][..],
+            "text_of",
+        ),
+        (
+            "`time.sleep(s)` is `py::time::sleep(s)`",
+            "time",
+            "",
+            &[
+                "pub fn sleep(seconds: impl Into<Num>) -> Result<(), PyErr>;",
+                "// crate::py::time::stdout",
+                "pub fn flush();",
+            ][..],
+            "ospath",
+        ),
+    ] {
+        let with = prompt::runtime_outline_py(&[hint]);
+        for name in shown {
+            assert!(with.contains(name), "{name}\n{with}");
+        }
+        assert!(!with.contains(hidden), "{with}");
+        // Without its part the outline is the one every other crate gets.
+        let at = with.find(&format!("// crate::py::{module} (")).unwrap();
+        let end = match next {
+            "" => with.len(),
+            next => with.find(&format!("// crate::py::{next} (")).unwrap(),
+        };
+        assert_eq!(format!("{}{}", &with[..at], &with[end..]), outline);
+    }
     let folders = prompt::runtime_outline_py(&[
         "`os.makedirs(p)` is `py::folders::rt_makedirs(&p, false, None)`",
     ]);
@@ -521,6 +559,59 @@ fn a_slot_with_a_refused_name_is_told_the_name_to_write() {
         "{told}"
     );
     assert!(prompt::refused_names("extern := 1", "Go").is_some());
+}
+
+/// Issue #157: the crate has the trait of an interface and the `impl` for
+/// each class, which call the class's own methods; those are the model's to
+/// write, and the `impl` is not.
+#[test]
+fn a_class_behind_a_trait_is_filled_by_its_own_methods() {
+    let method = serde_json::json!({
+        "function": {"name": "go", "exported": false, "type_params": [], "params": [],
+            "returns": {"kind": "void"}, "generator": false, "is_async": false, "arrow": false,
+            "throws": false,
+            "snippet": {"span": {"line": 2, "column": 1, "end_line": 2}, "source": "go(): void { this.n += 1; }"}},
+        "is_static": false, "private": false, "mutates_this": true,
+    });
+    let snippet = |line: u32| serde_json::json!({"span": {"line": line, "column": 1, "end_line": line}, "source": "-"});
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "typescript", "frontend": "test", "unsupported": [],
+        "modules": [{"file": "a.ts", "imports": [], "statements": [], "items": [
+            {"item": "interface", "name": "Step", "exported": true, "type_params": [], "fields": [],
+             "methods": [method], "objects": {"classes": [{"name": "Job", "file": "a.ts"}], "changed": []},
+             "snippet": snippet(1)},
+            {"item": "class", "name": "Job", "exported": true, "type_params": [], "extends": null,
+             "error_chain": [], "constructor": null, "methods": [method],
+             "fields": [{"name": "n", "ty": {"kind": "number"}, "optional": false, "readonly": false,
+                "is_static": false, "private": false, "initializer": "0"}],
+             "snippet": snippet(2)},
+        ]}],
+    });
+    let program = crate::ir::Program::from_json(&program.to_string()).unwrap();
+    let s = crate::skeleton::generate(&program, "demo");
+    let wanted = std::collections::BTreeSet::from(["a::Job::go".to_string()]);
+    let ask = accept::Ask {
+        skeleton: &s,
+        default_module: Some("a"),
+        wanted: &wanted,
+        require_all: true,
+    };
+    let own = "impl Job {\n    pub fn go(&mut self) {\n        self.n += 1.0;\n    }\n}\n";
+    let answer = accept::read(&ask, &format!("```rust\n{own}```\n"));
+    let problems: Vec<&str> = answer.problems.iter().map(|p| p.message.as_str()).collect();
+    assert_eq!(problems, Vec::<&str>::new());
+    let outline = s.outline(&crate::skeleton::Filled::default());
+    for expect in [
+        "pub trait Step {\n    fn go(&mut self);\n}",
+        "`Rc::new(std::cell::RefCell::new(object))`",
+        "impl Step for Job {\n    fn go(&mut self) {\n        Job::go(self)\n    }\n}",
+        "impl Job { pub fn go(&mut self) { ... } }",
+    ] {
+        assert!(outline.contains(expect), "{expect}\n{outline}");
+    }
+    let whole = "impl Step for Job {\n    fn go(&mut self) {\n        Job::go(self)\n    }\n}\n";
+    let answer = accept::read(&ask, &format!("```rust\n{own}{whole}```\n"));
+    assert_eq!(answer.problems.len(), 1, "the crate has this impl already");
 }
 
 /// Issue #146: the line of a function shows its name in the source and, for
