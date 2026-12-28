@@ -2032,7 +2032,13 @@ stop console.log of a value of the type any; stop console.log of a value of the 
 import fs from "fs"; const bytes = fs.readFileSync("a"); console.log(bytes.slice(0, 2)); console.log(bytes);
 ---
 stop console.log of a value of the type any
-import path from "path"; console.log(path.parse("a/b.txt"));"##;
+import path from "path"; console.log(path.parse("a/b.txt"));
+---
+R_OK: any, constants.F_OK: any, fs.constants.W_OK: any
+import fs from "fs"; import fsp, { constants } from "fs/promises"; const { R_OK } = fsp.constants; console.log(R_OK, constants.F_OK, fs.constants.W_OK);
+---
+stop console.log of a value of the type any
+import { constants } from "fs"; console.log(constants);"##;
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for (i, program) in programs.split("\n---\n").enumerate() {

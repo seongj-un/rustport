@@ -27,7 +27,10 @@ const TEXTS = new Set([
   "process.argv", "os.homedir", "os.tmpdir", "os.platform", "os.EOL", "url.fileURLToPath",
 ]);
 /** Objects of Node of which only a part is one of these. */
-const PARTS = new Set(["path.parse", "process.env", "process.stdout", "process.stderr", "fs.statSync", "fs.lstatSync", "readline.createInterface", "crypto.createHash"]);
+const PARTS = new Set([
+  "path.parse", "process.env", "process.stdout", "process.stderr", "fs.statSync", "fs.lstatSync", "fs.constants", "fs/promises.constants",
+  "readline.createInterface", "crypto.createHash",
+]);
 /** The name of what already stops the conversion where it is used. */
 export const STOPS = "stops";
 /** Functions of `Object` and `Array` that give the parts of an object. */
