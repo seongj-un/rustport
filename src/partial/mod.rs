@@ -270,7 +270,7 @@ pub fn read_facts(src: &Path) -> Result<Facts, Error> {
 pub fn check_lang(lang: Lang) -> Result<(), Error> {
     match lang {
         Lang::Ts | Lang::Python | Lang::C => Ok(()),
-        Lang::Go => Err(Error::usage(format!(
+        Lang::Go | Lang::Java => Err(Error::usage(format!(
             "부분 변환(suggest, convert --partial, compare --partial)은 TypeScript, Python, C만 받습니다: {lang}"
         ))),
     }
