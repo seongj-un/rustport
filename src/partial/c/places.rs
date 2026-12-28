@@ -201,7 +201,7 @@ pub(super) struct Way<'a> {
 
 impl<'a> Way<'a> {
     /// The place `e` that follows a pointer ([`follows`]). `own_bool`: the
-    /// file has a `bool` of its own ([`super::uses::makes_bool`]).
+    /// file has a `bool` of its own ([`super::uses::own_bool`]).
     pub fn to(e: &'a Value, own_bool: bool) -> Self {
         let item =
             subscript_parts(e).and_then(|(p, index)| stored(p).zip(exact_var(index, own_bool)));

@@ -308,7 +308,7 @@ struct Body<'a> {
     /// One of those stores was too large to read, or is not in the tree
     /// (assembly, a `cleanup` attribute, a call in a type).
     unread: bool,
-    /// The file has a `bool` of its own ([`makes_bool`]).
+    /// The file has a `bool` of its own ([`own_bool`]).
     own_bool: bool,
 }
 
@@ -389,7 +389,7 @@ struct Reach<'a> {
     /// Where its pointers lead.
     points: Points<'a>,
     project: Option<&'a Defined>,
-    /// The file has a `bool` of its own ([`makes_bool`]).
+    /// The file has a `bool` of its own ([`own_bool`]).
     own_bool: bool,
 }
 
@@ -749,7 +749,7 @@ pub struct Uses<'a> {
     /// None: every call is.
     pub project: Option<&'a Defined>,
     /// The file, or the body itself, has a `bool` of its own
-    /// ([`makes_bool`]).
+    /// ([`own_bool`]).
     own_bool: bool,
     /// A local bound to an expression: (its id, the expression's variables
     /// (None when the expression was too large to read), the expression
@@ -852,7 +852,7 @@ pub(super) fn type_of(n: &Value) -> &str {
 /// remark to make on the file, one turned off too. A type the program
 /// names `bool` itself (`typedef enum { false, true } bool;`) is written
 /// with the same word and holds any number, so where the file has one
-/// (`own_bool`: [`makes_bool`]) no `bool` is taken for `_Bool`. The node
+/// (`own_bool`: [`own_bool()`]) no `bool` is taken for `_Bool`. The node
 /// does not say which of the two it is: clang gives the program's own the
 /// id of its declaration (`typeAliasDeclId`) only where its name was
 /// written, not behind a pointer (`*q` for a `boolp q` of `typedef enum {
@@ -870,10 +870,22 @@ fn value_type(n: &Value, own_bool: bool) -> &str {
     }
 }
 
+/// What a program's own type named `bool` may hold ([`own_bool`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OwnBool {
+    /// There is none.
+    #[default]
+    None,
+    /// Any number of its kind (`typedef enum { no, yes, maybe } bool;`).
+    Number,
+    /// Something else (`typedef struct { int *at; } bool;`).
+    Other,
+}
+
 /// A declaration in `n`, or `n` itself, makes `bool` a type of the
-/// program's own (`typedef enum { no, yes, maybe } bool;`), not another
-/// name for C's (`typedef _Bool bool;`).
-pub fn makes_bool(n: &Value) -> bool {
+/// program's own, not another name for C's (`typedef _Bool bool;`).
+pub fn own_bool(n: &Value) -> OwnBool {
+    let mut own = OwnBool::None;
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         let children = clang::children(n);
@@ -881,13 +893,22 @@ pub fn makes_bool(n: &Value) -> bool {
             let of_c = children.first().is_some_and(|ty| {
                 clang::kind(ty) == "BuiltinType" && matches!(type_of(ty), "_Bool" | "bool")
             });
-            if !of_c {
-                return true;
+            // The type behind its other names.
+            let mut ty = n;
+            while let ("TypedefDecl" | "ElaboratedType" | "TypedefType" | "QualType", Some(of)) =
+                (clang::kind(ty), clang::children(ty).last())
+            {
+                ty = of;
             }
+            own = own.max(match clang::kind(ty) {
+                _ if of_c => OwnBool::None,
+                "BuiltinType" | "EnumType" => OwnBool::Number,
+                _ => OwnBool::Other,
+            });
         }
         stack.extend(children);
     }
-    false
+    own
 }
 
 pub(super) fn is_pointer(n: &Value) -> bool {
@@ -1725,8 +1746,9 @@ fn code_of(text: &str) -> Code {
     let mut rest = &text[from..];
     let mut code = Code::Reads;
     let mut before = "";
-    // What follows each `(` not closed yet.
-    let mut open: Vec<&str> = Vec::new();
+    // What follows the last `(`, while nothing but words does: what a `)`
+    // closes is a cast to a number only then, and each word is read once.
+    let mut words: Option<&str> = None;
     while let Some(c) = rest.chars().next() {
         let run = |of: &dyn Fn(char) -> bool| rest.find(|c| !of(c)).unwrap_or(rest.len());
         let len = match c {
@@ -1763,14 +1785,17 @@ fn code_of(text: &str) -> Code {
         code = code.max(does);
         let cast = match token {
             "(" => {
-                open.push(after);
+                words = Some(after);
                 false
             }
-            ")" => open.pop().is_some_and(|group| {
+            ")" => words.take().is_some_and(|group| {
                 let group = &group[..group.len() - rest.len()];
                 number(group) || (group.ends_with("_t") && group.chars().all(word))
             }),
-            _ => false,
+            _ => {
+                words = words.filter(|_| word(c) || c == ' ');
+                false
+            }
         };
         if !token.trim().is_empty() {
             let callee = word(c) || matches!(token, ")" | "]");
@@ -1999,13 +2024,14 @@ fn scan_body<'a>(
 }
 
 impl<'a> Uses<'a> {
-    /// The uses of one body of a project defining `project`, `own_bool`
-    /// when its file or the body makes a `bool` of its own
-    /// ([`makes_bool`]).
-    pub fn new(project: &'a Defined, own_bool: bool) -> Self {
+    /// The uses of one body of a project defining `project`, `own` what
+    /// its file or the body names `bool` ([`own_bool`]). One that is no
+    /// number is written as C's is: nothing in the body is evidence.
+    pub fn new(project: &'a Defined, own: OwnBool) -> Self {
         Self {
             project: Some(project),
-            own_bool,
+            own_bool: own != OwnBool::None,
+            unseen: own == OwnBool::Other,
             ..Self::default()
         }
     }
@@ -2916,19 +2942,24 @@ mod tests {
     fn only_a_type_of_the_programs_own_makes_a_bool() {
         let builtin = |name: &str| json!({"kind": "BuiltinType", "type": {"qualType": name}});
         let own = json!({"kind": "EnumType", "type": {"qualType": "bool"}});
-        assert!(makes_bool(&named_bool(&own)));
-        assert!(makes_bool(&named_bool(&builtin("int"))));
+        assert_eq!(own_bool(&named_bool(&own)), OwnBool::Number);
+        assert_eq!(own_bool(&named_bool(&builtin("int"))), OwnBool::Number);
         // `typedef _Bool bool;`, written either way.
-        assert!(!makes_bool(&named_bool(&builtin("_Bool"))));
-        assert!(!makes_bool(&named_bool(&builtin("bool"))));
+        assert_eq!(own_bool(&named_bool(&builtin("_Bool"))), OwnBool::None);
+        assert_eq!(own_bool(&named_bool(&builtin("bool"))), OwnBool::None);
         let flag = json!({"kind": "TypedefDecl", "name": "flag", "inner": [own.clone()]});
-        assert!(!makes_bool(&flag));
+        assert_eq!(own_bool(&flag), OwnBool::None);
+        // `typedef struct { .. } bool;`, `typedef int *bool;`.
+        let record = json!({"kind": "RecordType", "type": {"qualType": "bool"}});
+        let named = json!({"kind": "ElaboratedType", "inner": [record]});
+        assert_eq!(own_bool(&named_bool(&named)), OwnBool::Other);
+        let pointer = json!({"kind": "PointerType", "inner": [builtin("int")]});
+        assert_eq!(own_bool(&named_bool(&pointer)), OwnBool::Other);
         // In a function's body.
         let declared = json!({"kind": "DeclStmt", "inner": [named_bool(&own)]});
         let body = json!({"kind": "CompoundStmt", "inner": [declared]});
-        assert!(makes_bool(
-            &json!({"kind": "FunctionDecl", "inner": [body]})
-        ));
+        let function = json!({"kind": "FunctionDecl", "inner": [body]});
+        assert_eq!(own_bool(&function), OwnBool::Number);
     }
 
     #[test]
@@ -2954,5 +2985,21 @@ mod tests {
         assert!(!narrows(&cast("int", "bool"), true));
         assert!(narrows(&cast("unsigned char", "bool"), true));
         assert!(!narrows(&cast("unsigned char", "bool"), false));
+    }
+
+    /// The type of an array whose size stands in 100000 or 200000
+    /// parentheses is read in linear time. Before, what each `)` closes was
+    /// read again.
+    #[test]
+    fn a_type_in_many_parentheses_reads_in_time() {
+        let time = |n: usize| {
+            let ty = format!("int[{}n{}]", "(".repeat(n), ")".repeat(n));
+            let started = std::time::Instant::now();
+            assert_eq!(code_of(&ty), Code::Reads);
+            started.elapsed().as_secs_f64()
+        };
+        let (one, two) = (time(100_000), time(200_000));
+        assert!(two < 3.0 * one + 1.0, "{one:.2}s, {two:.2}s");
+        assert!(two < 10.0, "{two:.2}s");
     }
 }

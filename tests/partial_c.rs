@@ -10585,6 +10585,83 @@ fn a_c_flag_of_the_programs_own_bool_set_in_a_type_ends_the_reading() {
     );
 }
 
+const HEADED_H: &str = r#"#ifndef SUMS_H
+#define SUMS_H
+static inline long sum_from(const int *p, int n, bool more)
+{
+    long s = 0;
+    p += more;
+    for (int i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+static inline long sum_all(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+#endif
+"#;
+
+/// Its `bool` may be negative; the one of [`HEADED_MAIN`], read first, is
+/// C's.
+const HEADED_C: &str = r#"typedef enum { back = -1, here, on } bool;
+#include "sums.h"
+
+long through_from(const int *p, int n)
+{
+    return sum_from(p, n, back);
+}
+
+long through_all(const int *p, int n)
+{
+    return sum_all(p, n);
+}
+"#;
+
+const HEADED_MAIN: &str = r#"#include <stdbool.h>
+#include <stdio.h>
+#include "sums.h"
+
+long through_from(const int *p, int n);
+long through_all(const int *p, int n);
+
+int main(void)
+{
+    const int v[4] = {1, 2, 3, 4};
+    printf("%ld %ld %ld\n", through_from(v + 1, 3), through_all(v, 4), sum_from(v, 3, true));
+    return 0;
+}
+"#;
+
+/// Issue #121: a function in a header is read once, in the first file that
+/// includes it, but what `bool` is there comes from every file that does.
+/// `p += more` moves back where `bool` is an enum with a -1, so the length
+/// goes for both. Before the fix the first file (`main.c`, with C's `bool`)
+/// alone said so, and `through_from` was a candidate.
+#[test]
+fn a_c_header_function_is_read_for_every_file_that_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "headed",
+        &[
+            ("sums.h", HEADED_H),
+            ("headed.c", HEADED_C),
+            ("main.c", HEADED_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "headed.c",
+        &[("through_from", "매개변수 n을")],
+        &["through_all"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every
