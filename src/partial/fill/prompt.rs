@@ -785,6 +785,7 @@ pub struct Folders { pub cwd: String, pub homedir: String, }
     /// member of `owner`.
     fn slot(file: &str, owner: Option<&str>, name: &str, source: &str) -> Slot {
         Slot {
+            state: None,
             id: format!("m::{name}"),
             module: "m".to_string(),
             ts_file: file.to_string(),
@@ -929,6 +930,7 @@ pub struct Folders { pub cwd: String, pub homedir: String, }
     fn value(id: &str, original: &str) -> Slot {
         let (module, name) = id.split_once("::").unwrap();
         Slot {
+            state: None,
             id: id.to_string(),
             module: module.to_string(),
             ts_file: format!("{module}.py"),
