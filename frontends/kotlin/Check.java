@@ -116,6 +116,8 @@ final class Check extends Walk {
     final Map<Used, TreeSet<Use>> uses = new TreeMap<>(Comparator.comparing(Used::member).thenComparing(u -> u.regex().orElse("")));
     /** Class literals that a call around them has a use for. */
     private final Set<IrElement> asked = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    /** What the loops of the program go over. */
+    private final Set<IrElement> loops = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private final Set<String> told = new HashSet<>();
     private Unit unit;
     /** The place of code the compiler adds: that of the code around it. */
@@ -304,6 +306,10 @@ final class Check extends Walk {
         }
         if (tree.getOrigin() != IrDeclarationOrigin.Companion.getFOR_LOOP_ITERATOR()) {
             isKnown(tree, tree.getType());
+        } else if (Code.bare(tree.getInitializer()) instanceof IrFunctionAccessExpression start) {
+            // Of a map or a text it is an extension.
+            loops.add(start);
+            isKnown(tree, start.getArguments().get(0).getType());
         }
         visitElement(tree);
     }
@@ -525,9 +531,7 @@ final class Check extends Walk {
         boolean isBase = called.getParent() instanceof IrClass in && (types.name(in).equals(Types.OBJECT) || types.name(in).equals("java.lang.Enum"))
                 && (tree instanceof IrDelegatingConstructorCall || tree instanceof IrEnumConstructorCall);
         boolean isArray = called.getParent() instanceof IrClass in && Types.isArray(in);
-        boolean invokes = called.getName().asString().equals("invoke") && called.getParent() instanceof IrClass in
-                && Types.kotlinName(in).matches("kotlin\\.Function\\d+");
-        if (isBase || isArray || invokes || project.library.isOperator(called) || tree.getOrigin() == IrStatementOrigin.Companion.getPROPERTY_REFERENCE_FOR_DELEGATE()) {
+        if (isBase || isArray || Code.invokes(tree) || project.library.isOperator(called) || tree.getOrigin() == IrStatementOrigin.Companion.getPROPERTY_REFERENCE_FOR_DELEGATE()) {
             return;
         }
         boolean onSuper = tree instanceof IrCall plain && plain.getSuperQualifierSymbol() != null;
@@ -543,10 +547,7 @@ final class Check extends Walk {
         if (path.equals("kotlin.jvm.getJava(KClass)") && ENUM_SETS.stream().anyMatch(told::contains)) {
             return;
         }
-        if (Code.isLoop(tree)) {
-            if (tree.getOrigin() == IrStatementOrigin.Companion.getFOR_LOOP_ITERATOR()) {
-                isKnown(tree, args.get(0).getType());
-            }
+        if (Code.isLoop(tree) || loops.contains(tree)) {
             return;
         }
         Library.Member member = project.library.member(tree);

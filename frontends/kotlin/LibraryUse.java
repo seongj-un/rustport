@@ -13,6 +13,8 @@ import org.jetbrains.kotlin.ir.expressions.IrExpression;
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression;
 import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression;
 import org.jetbrains.kotlin.ir.expressions.IrReturn;
+import org.jetbrains.kotlin.ir.expressions.IrVararg;
+import org.jetbrains.kotlin.ir.expressions.IrVarargElement;
 import org.jetbrains.kotlin.ir.types.IrType;
 import org.jetbrains.kotlin.ir.util.IrUtilsKt;
 
@@ -35,6 +37,12 @@ final class LibraryUse {
     private static final Set<String> MOSTS = Set.of("maxOf", "minOf", "maxOfOrNull", "minOfOrNull");
     /** Sorts by a part of the element; by the key of a map the same. */
     private static final Set<String> SORTS_BY = Set.of("sortedBy", "sortedByDescending", "sortBy", "sortByDescending");
+    /** Calls that take null for a parameter that is not a type variable or Object. */
+    private static final Set<String> TAKES_NULL = Set.of("print", "println", "append", "equals", "equalsIgnoreCase", "exit",
+            "toString", "deepToString", "hashCode", "deepEquals", "format", "formatted", "printf", "hash");
+    /** Other looks at a collection. */
+    private static final Set<String> PARTS = Set.of("keySet", "values", "entrySet", "subList", "reversed", "headSet", "tailSet", "subSet",
+            "descendingSet", "headMap", "tailMap", "subMap", "descendingMap", "descendingKeySet", "navigableKeySet");
     /** Most functions by hand, or none. */
     private static final int FEW = 2;
 
@@ -121,10 +129,15 @@ final class LibraryUse {
                 IrValueParameter param = params(called, i);
                 // The function shows what is in a vararg, not the array.
                 boolean isWhole = param.getVarargElementType() == null && isText(member, param.getType(), i);
-                flow.text(tree.getArguments().get(i), isWhole ? arg : held(arg));
+                IrExpression last = tree.getArguments().get(tree.getArguments().size() - 1);
+                boolean isMapped = member.is("joins") && i == 0 && last != null && Types.isFunction(last.getType());
+                flow.text(tree.getArguments().get(i), isMapped ? null : isWhole ? arg : held(arg));
             }
             if (member.is("hash") && name.equals("hashCode")) {
                 flow.hash(tree, arg);
+            }
+            if (i > 0 || called.getDispatchReceiverParameter() == null) {
+                nulls(tree, called, member, args, i);
             }
         }
         if (member.is("changes")) {
@@ -133,6 +146,31 @@ final class LibraryUse {
                 flow.changedCollection.put(tree, changed.node());
             }
         }
+    }
+
+    /** A null given to the library, where that fails. */
+    private void nulls(IrFunctionAccessExpression tree, IrFunction called, Library.Member member, List<Shapes.Shape> args, int i) {
+        IrExpression given = tree.getArguments().get(i);
+        if (given instanceof IrVararg all && member.is("nonnull")) {
+            for (IrVarargElement each : all.getElements()) {
+                if (each instanceof IrExpression one) {
+                    flow.given(tree, one, null);
+                }
+            }
+        } else if (member.owner().startsWith("java.") && (member.is("nonnull") || !takesNull(called, member.name(), i))) {
+            flow.given(tree, given, args.get(i));
+        } else if (i == 1 && isOrdered(tree.getArguments().get(0).getType())) {
+            flow.refuses(tree, given, args.get(i), args.get(0));
+        }
+    }
+
+    private boolean takesNull(IrFunction called, String name, int i) {
+        IrValueParameter param = params(called, i);
+        String type = types.name(param.getType());
+        boolean any = Types.parameter(param.getType()) != null || Types.OBJECT.equals(type);
+        boolean isException = called instanceof IrConstructor && types.isSubtype(IrUtilsKt.getDefaultType(IrUtilsKt.getParentAsClass(called)), "java.lang.Throwable");
+        return any && !name.equals("compareTo") || param.getVarargElementType() != null || isException || TAKES_NULL.contains(name)
+                || types.isSubtype(param.getType(), "java.util.Comparator");
     }
 
     /** Whether the text of the argument itself is made, not only of what it holds: {@code joinToString} shows the elements. */
@@ -163,8 +201,12 @@ final class LibraryUse {
         if (member.is("fixed")) {
             flow.graph.mark(result.node(), Graph.FIXED);
         }
-        if (member.is("part") && args.get(0) != null) {
-            flow.graph.edge(args.get(0).node(), result.node(), Graph.FIXED);
+        if (member.is("refuses")) {
+            flow.graph.mark(result.node(), Graph.REFUSES);
+        }
+        boolean isPart = member.is("part") || member.owner().startsWith("java.util.") && PARTS.contains(member.name());
+        if (isPart && args.get(0) != null) {
+            flow.graph.edge(args.get(0).node(), result.node(), Graph.FIXED | Graph.REFUSES);
         }
     }
 
@@ -189,7 +231,10 @@ final class LibraryUse {
                 continue;
             }
             boolean into = i > 0 && member.is("changes") && args.get(0) != null;
-            if (into) {
+            boolean only = i == 0 && member.is("changes") && (Types.isUnit(called.getReturnType()) || "boolean".equals(Types.unboxed(called.getReturnType())));
+            if (only) {
+                continue;
+            } else if (into) {
                 goes(arg, args.get(0));
             } else if (isTotal(name, tree, arg)) {
                 continue;

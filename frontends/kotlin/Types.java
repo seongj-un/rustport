@@ -85,7 +85,7 @@ final class Types {
     /** The name the class has in the table and the IR: {@code java.util.List}, {@code java.util.Map.Entry}, {@code kotlin.Pair}. */
     String name(IrClass type) {
         return names.computeIfAbsent(type, t -> {
-            String name = kotlinName(t);
+            String name = kotlinName(t).replaceFirst("^kotlin\\.reflect\\.KFunction(?=\\d)", "kotlin.Function");
             // The interfaces of functions keep the short name they have in Kotlin.
             ClassId java = name.matches("kotlin\\.Function\\d+") ? null
                     : JavaToKotlinClassMap.INSTANCE.mapKotlinToJava(new FqName(name).toUnsafe());
@@ -167,6 +167,9 @@ final class Types {
         if (isNullable(from) && !isNullable(to)) {
             return false;
         }
+        if (isNothing(from)) {
+            return true;
+        }
         if (parameter(to) != null) {
             return parameter(from) == parameter(to);
         }
@@ -202,10 +205,6 @@ final class Types {
         return PRIMITIVES.getOrDefault(name, UNSIGNED.get(name));
     }
 
-    private static boolean isUnsigned(IrType type) {
-        String name = kotlinName(type);
-        return UNSIGNED.containsKey(name) || UNSIGNED.containsKey(ARRAYS.getOrDefault(name, ""));
-    }
 
     static boolean isWhole(IrType type) {
         String name = unboxed(type);
@@ -251,7 +250,8 @@ final class Types {
     String erased(IrType type) {
         String primitive = primitive(type);
         if (primitive != null) {
-            return primitive;
+            // Not the one of the JVM: f(Int) and f(UInt) are two functions.
+            return UNSIGNED.containsKey(kotlinName(type)) ? kotlinName(type) : primitive;
         }
         IrType at = bound(type);
         IrClass found = classOf(at);
@@ -261,7 +261,7 @@ final class Types {
         if (isArray(found)) {
             String own = ARRAYS.get(kotlinName(found));
             IrType element = element(at);
-            return (own != null ? PRIMITIVES.getOrDefault(own, UNSIGNED.get(own)) : element == null ? OBJECT : boxed(element)) + "[]";
+            return (own != null ? PRIMITIVES.getOrDefault(own, own) : element == null ? OBJECT : boxed(element)) + "[]";
         }
         Project.TypeInfo info = project.type(found);
         return info != null ? info.name : name(found);
@@ -304,7 +304,7 @@ final class Types {
         json.open('{');
         IrClass found = classOf(type);
         if (primitive != null) {
-            primitive(json, primitive, isUnsigned(type));
+            primitive(json, kotlinName(found), primitive);
         } else if (parameter(type) != null) {
             json.field("kind", "type_param").field("name", parameter(type).getName().asString());
         } else if (found == null) {
@@ -320,7 +320,7 @@ final class Types {
                 argument(json, ((IrSimpleType) type).getArguments().get(0), true);
             } else {
                 json.open('{');
-                primitive(json, PRIMITIVES.getOrDefault(own, UNSIGNED.get(own)), UNSIGNED.containsKey(own));
+                primitive(json, own, PRIMITIVES.get(own));
                 json.close('}');
             }
         } else {
@@ -340,7 +340,12 @@ final class Types {
         }
     }
 
-    private static void primitive(Json json, String name, boolean unsigned) {
+    /** Kotlin's unsigned numbers keep their own name: no type of Java is one. */
+    private static void primitive(Json json, String kotlin, String name) {
+        if (UNSIGNED.containsKey(kotlin)) {
+            json.field("kind", "runtime").field("name", kotlin).key("args").open('[').close(']');
+            return;
+        }
         switch (name) {
             case "boolean" -> json.field("kind", "boolean");
             case "char" -> json.field("kind", "jvm_char");
@@ -350,7 +355,7 @@ final class Types {
                 case "short" -> 16;
                 case "int" -> 32;
                 default -> 64;
-            }).flag("unsigned", unsigned);
+            });
         }
     }
 

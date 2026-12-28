@@ -48,8 +48,7 @@ final class Library {
             "and", "or", "xor", "inv", "shl", "shr", "ushr", "not", "compareTo", "toByte", "toShort", "toInt", "toLong", "toFloat",
             "toDouble", "toChar", "toUByte", "toUShort", "toUInt", "toULong", "equals", "rangeTo", "rangeUntil");
     private static final Set<String> NUMBERS = Set.of("java.lang.Byte", "java.lang.Short", "java.lang.Integer", "java.lang.Long",
-            "java.lang.Float", "java.lang.Double", "java.lang.Character", "java.lang.Boolean", "kotlin.UByte", "kotlin.UShort", "kotlin.UInt",
-            "kotlin.ULong");
+            "java.lang.Float", "java.lang.Double", "java.lang.Character", "java.lang.Boolean");
     private static final Map<String, String> CONVERSIONS = Map.of("toByte", "byteValue", "toShort", "shortValue", "toInt", "intValue",
             "toLong", "longValue", "toFloat", "floatValue", "toDouble", "doubleValue");
 
@@ -145,11 +144,6 @@ final class Library {
         return entry != null && entry.words().contains(word);
     }
 
-    /** Whether a collection of the type fails on a null, also when it is only looked for. */
-    boolean isRefusing(String type) {
-        Entry entry = type == null ? null : entries.get(type);
-        return entry != null && entry.members().values().stream().anyMatch(m -> m.text().startsWith("new(") && m.is("refuses"));
-    }
 
     /** A field, or null when the table does not have it. */
     Member field(String owner, String name) {

@@ -6,6 +6,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jetbrains.kotlin.descriptors.ClassKind;
 import org.jetbrains.kotlin.ir.IrElement;
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer;
 import org.jetbrains.kotlin.ir.declarations.IrClass;
@@ -321,7 +322,7 @@ final class Changes extends Walk {
         String operation = Code.intrinsic(tree);
         if (operation.equals("EQEQEQ")) {
             same(args.get(0), args.get(1));
-        } else if (operation.equals("EQEQ") && !Code.isNull(args.get(0)) && !Code.isNull(args.get(1))) {
+        } else if (operation.equals("EQEQ") && !isValue(args.get(0)) && !isValue(args.get(1))) {
             equalled(args.get(0).getType(), 0);
             equalled(args.get(1).getType(), 0);
         }
@@ -351,6 +352,13 @@ final class Changes extends Walk {
         if (member != null && (member.is("equals") || member.is("hash"))) {
             comparedBy(tree).forEach(t -> equalled(t, 0));
         }
+    }
+
+    /** One that no object of the program without an {@code equals} is equal to: a null, a number, a text. */
+    private static boolean isValue(IrExpression tree) {
+        IrClass of = Types.classOf(tree.getType());
+        return Code.isNull(tree) || Types.unboxed(tree.getType()) != null || Types.isString(tree.getType())
+                || of != null && of.getKind() == ClassKind.ENUM_CLASS;
     }
 
     /** What the library compares: what the collections hold, the keys of the maps, or the values themselves. */

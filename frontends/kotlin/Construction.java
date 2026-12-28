@@ -92,7 +92,7 @@ final class Construction {
         }
 
         private boolean isSelf(IrExpression tree) {
-            return tree instanceof IrGetValue read && Code.selfOf(read.getSymbol().getOwner()) == type.tree && type.tree != null;
+            return type.tree != null && Code.selfOf(tree) == type.tree;
         }
 
         private void reads(Project.FieldInfo field) {

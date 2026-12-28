@@ -42,10 +42,6 @@ final class KotlinTable {
         = kotlin.NotImplementedError extend
         new(String)
         = kotlin.NoWhenBranchMatchedException
-        = kotlin.UByte
-        = kotlin.UShort
-        = kotlin.UInt
-        = kotlin.ULong
         = kotlin.Pair
         new(Object,Object); getFirst(); getSecond(); component1(); component2(); copy(Object,Object)
         toString() text; hashCode() hash; equals(Object) equals
@@ -468,7 +464,21 @@ final class KotlinTable {
         use(AutoCloseable,Function1) closes
         """;
 
-    static final String[] ALL = {KOTLIN, RANGES, RANGES_BY_TYPE, COLLECTIONS, expanded(ITERABLES), expanded(ARRAY), each("int[]") + each("long[]")
+    /** What the language does with signed numbers is in no list; an unsigned one has members, since a program must say that it needs them. */
+    private static String unsigned() {
+        StringBuilder all = new StringBuilder();
+        for (String each : new String[] {"UByte", "UShort", "UInt", "ULong"}) {
+            all.append("= kotlin.").append(each).append("\ntoString(); hashCode(); equals(Object); toByte(); toShort(); toInt(); toLong()\n")
+                    .append("toUByte(); toUShort(); toUInt(); toULong(); toFloat(); toDouble(); inc(); dec(); inv()\nand(").append(each).append("); or(")
+                    .append(each).append("); xor(").append(each).append(")\n").append(each.equals("UInt") || each.equals("ULong") ? "shl(int); shr(int)\n" : "");
+            for (String other : new String[] {"UByte", "UShort", "UInt", "ULong"}) {
+                all.append("plus(+); minus(+); times(+); compareTo(+); div(+) ArithmeticException; rem(+) ArithmeticException\n".replace("+", other));
+            }
+        }
+        return all.toString();
+    }
+
+    static final String[] ALL = {KOTLIN, unsigned(), RANGES, RANGES_BY_TYPE, COLLECTIONS, expanded(ITERABLES), expanded(ARRAY), each("int[]") + each("long[]")
             + each("double[]") + each("float[]") + each("char[]") + each("boolean[]") + each("byte[]") + each("short[]"), SEQUENCES, SEQUENCES_MADE,
         COMPARISONS, TEXT, TEXT_MADE, IO};
 }

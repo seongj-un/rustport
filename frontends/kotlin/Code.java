@@ -40,6 +40,13 @@ final class Code {
         return isWhen || in.getPackageFqName().asString().equals("kotlin.internal.ir") ? name : "";
     }
 
+    /** A call of a value that is a function: {@code f(x)}. */
+    static boolean invokes(IrFunctionAccessExpression tree) {
+        IrFunction called = tree.getSymbol().getOwner();
+        return called.getName().asString().equals("invoke") && called.getParent() instanceof IrClass in
+                && Types.kotlinName(in).matches("kotlin\\.(reflect\\.K)?Function\\d*");
+    }
+
     /** The function of {@code by lazy { .. }}; null for another value. */
     static IrExpression lazy(IrExpression delegate) {
         return bare(delegate) instanceof IrCall call && call.getSymbol().getOwner().getName().asString().equals("lazy") && !call.getArguments().isEmpty()

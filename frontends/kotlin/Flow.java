@@ -80,7 +80,11 @@ final class Flow {
     final Map<IrElement, Integer> changedCollection = new IdentityHashMap<>();
     /** Casts that may fail. */
     final Set<IrElement> castMayFail = Collections.newSetFromMap(new IdentityHashMap<>());
-    private final Set<Project.FieldInfo> early = new HashSet<>();
+    /** Where a value goes to a collection that may refuse null, with the nodes of both. */
+    record Refusal(int value, int collection) {}
+
+    final Map<IrElement, Refusal> refusedAt = new IdentityHashMap<>();
+    private final Early early;
     private final Set<Project.TypeInfo> lambdas = new HashSet<>();
     private final List<Sink> sinks = new ArrayList<>();
     private final List<Hashed> hashed = new ArrayList<>();
@@ -101,10 +105,12 @@ final class Flow {
         this.shapes = new Shapes(project);
         this.graph = shapes.graph;
         this.uses = new LibraryUse(project, this);
+        this.early = new Early(project);
     }
 
     void run() {
         project.declared.forEach(this::unifyOverrides);
+        project.declared.forEach(t -> construction.readEarly(t).forEach(early::isEarly));
         for (Unit each : project.units) {
             unit = each;
             each.tree.getDeclarations().forEach(this::declaration);
@@ -135,7 +141,8 @@ final class Flow {
 
     /** Static fields that code sees before they have their value. */
     void readEarly(Set<Project.FieldInfo> all) {
-        early.addAll(all);
+        all.forEach(early::isEarly);
+        early.show(graph);
     }
 
     /** Whether a function in the text becomes an object of the interface. */
@@ -144,16 +151,15 @@ final class Flow {
     }
 
     boolean mayBeNull(Project.FieldInfo field) {
-        boolean early = Types.primitive(field.type) == null && (this.early.contains(field) || construction.readEarly(field.owner).contains(field));
-        return field.isLate() || early || mayBeNull(field.type, fields.get(field));
+        return field.isLate() || early.isNull(field) || mayBeNull(field.type, fields.get(field));
     }
 
     boolean mayBeNull(IrValueDeclaration variable) {
-        return mayBeNull(variable.getType(), declared.get(variable));
+        return early.isNull(variable) || mayBeNull(variable.getType(), declared.get(variable));
     }
 
     boolean resultMayBeNull(IrFunction function) {
-        return mayBeNull(function.getReturnType(), results.get(function));
+        return early.isNull(function) || mayBeNull(function.getReturnType(), results.get(function));
     }
 
     private boolean mayBeNull(IrType type, Shapes.Shape shape) {
@@ -199,6 +205,7 @@ final class Flow {
                         }
                     }
                     both(result(info.tree), result(over));
+                    early.overrides(info.tree, over);
                 } else if (over.getParent() instanceof IrClass in && type.tree != null) {
                     Shapes.Shape at = shapes.superOf(type.tree, types.name(in));
                     Map<IrTypeParameter, Shapes.Shape> env = at == null ? Shapes.NOTHING : shapes.env(at, in);
@@ -322,9 +329,45 @@ final class Flow {
 
     /** A null here ends in a NullPointerException. */
     void needs(IrElement at, IrExpression tree, Shapes.Shape shape) {
-        if (tree != null && shape != null && shape.node() != Graph.NONE && Types.isFlexible(tree.getType())) {
-            nullAt.put(at, shape.node());
+        if (tree == null) {
+            return;
         }
+        if (shape != null && shape.node() != Graph.NONE && Types.isFlexible(tree.getType())) {
+            graph.edge(shape.node(), nullNode(at), Graph.NULL);
+        } else {
+            int node = graph.node();
+            if (early.ends(tree, node)) {
+                graph.edge(node, nullNode(at), Graph.NULL);
+            }
+        }
+    }
+
+    private int nullNode(IrElement at) {
+        return nullAt.computeIfAbsent(at, a -> graph.node());
+    }
+
+    /** The same where Kotlin lets a null go: to Java. */
+    void given(IrElement at, IrExpression tree, Shapes.Shape shape) {
+        if (Types.isNullable(tree.getType())) {
+            graph.mark(nullNode(at), Graph.NULL);
+        } else {
+            needs(at, tree, shape);
+        }
+    }
+
+    /** Null is no use there, if the collection it goes to refuses it. */
+    void refuses(IrElement at, IrExpression tree, Shapes.Shape shape, Shapes.Shape collection) {
+        boolean isNullable = Types.isNullable(tree.getType());
+        if (collection == null || collection.node() == Graph.NONE || !isNullable && !Types.isFlexible(tree.getType())) {
+            return;
+        }
+        Refusal refusal = refusedAt.computeIfAbsent(at, a -> new Refusal(graph.node(), graph.node()));
+        if (isNullable) {
+            graph.mark(refusal.value(), Graph.NULL);
+        } else if (shape != null) {
+            graph.edge(shape.node(), refusal.value(), Graph.NULL);
+        }
+        graph.edge(collection.node(), refusal.collection(), Graph.REFUSES);
     }
 
     /** The text of the value is used, with the texts of what it holds. */
@@ -394,6 +437,7 @@ final class Flow {
         Project.FieldInfo info = project.field(property);
         if (info != null && property.getBackingField().getInitializer() != null) {
             shapes.flow(value(property.getBackingField().getInitializer().getExpression()), field(info));
+            early.goes(property.getBackingField().getInitializer().getExpression(), info);
         }
         for (IrSimpleFunction accessor : Project.accessors(property)) {
             if (project.method(accessor) != null) {
@@ -415,6 +459,7 @@ final class Flow {
         for (IrValueParameter param : function.getParameters()) {
             if (param.getDefaultValue() != null) {
                 shapes.flow(value(param.getDefaultValue().getExpression()), declared(param));
+                early.goes(param.getDefaultValue().getExpression(), param);
             }
         }
         body(function.getBody());
@@ -433,6 +478,7 @@ final class Flow {
         if (tree instanceof IrVariable variable) {
             if (variable.getInitializer() != null) {
                 shapes.flow(value(variable.getInitializer()), declared(variable));
+                early.goes(variable.getInitializer(), variable);
             }
             return null;
         }
@@ -466,6 +512,7 @@ final class Flow {
         }
         if (tree instanceof IrSetValue set) {
             shapes.flow(value(set.getValue()), declared(set.getSymbol().getOwner()));
+            early.goes(set.getValue(), set.getSymbol().getOwner());
             return null;
         }
         if (tree instanceof IrGetField read) {
@@ -479,6 +526,7 @@ final class Flow {
             Shapes.Shape given = value(set.getValue());
             if (info != null) {
                 shapes.flow(given, field(info));
+                early.goes(set.getValue(), info);
             }
             return null;
         }
@@ -522,6 +570,7 @@ final class Flow {
             Shapes.Shape given = value(end.getValue());
             if (end.getReturnTargetSymbol().getOwner() instanceof IrFunction from) {
                 shapes.flow(given, result(from));
+                early.goes(end.getValue(), from);
             }
             return null;
         }
@@ -668,6 +717,7 @@ final class Flow {
         if (access != null) {
             if (access.sets()) {
                 shapes.flow(args.get(args.size() - 1), field(access.field()));
+                early.goes(tree.getArguments().get(args.size() - 1), access.field());
                 return null;
             }
             Shapes.Shape field = field(access.field());
@@ -692,6 +742,11 @@ final class Flow {
         IrFunction target = Project.target(called);
         for (int i = self + 1; i < Math.min(args.size(), target.getParameters().size()); i++) {
             shapes.flow(args.get(i), declared(target.getParameters().get(i)));
+            if (Early.checks(target)) {
+                needs(tree, tree.getArguments().get(i), args.get(i));
+            } else {
+                early.goes(tree.getArguments().get(i), target.getParameters().get(i));
+            }
         }
         if (tree instanceof IrConstructorCall) {
             Shapes.Shape made = shapes.fresh(tree.getType());

@@ -538,6 +538,10 @@ final class Calls extends Walk {
         if (node != null) {
             current.needs(handler, named("NullPointerException"), node, Graph.NONE, line(tree));
         }
+        Flow.Refusal refusal = flow.refusedAt.get(tree);
+        if (refusal != null) {
+            current.needs(handler, named("NullPointerException"), refusal.value(), refusal.collection(), line(tree));
+        }
     }
 
     @Override
@@ -824,8 +828,7 @@ final class Calls extends Walk {
     private void library(IrFunctionAccessExpression tree, IrFunction called, List<IrExpression> args) {
         Library.Member member = project.library.member(tree);
         List<IrValueParameter> params = called.getParameters();
-        boolean invokes = called.getName().asString().equals("invoke") && called.getParent() instanceof IrClass in && Types.kotlinName(in).matches("kotlin\\.Function\\d+");
-        if (invokes) {
+        if (Code.invokes(tree)) {
             CallGraph.Unit unit = function(args.get(0));
             args.subList(1, args.size()).forEach(this::passes);
             at(tree);
@@ -871,7 +874,6 @@ final class Calls extends Walk {
             }
         }
         changes(tree, member, shown, args);
-        nulls(tree, member, args);
         callbacks(tree, member, args);
         functions.forEach((i, function) -> given(tree, member, function, args));
         String keeps = !args.isEmpty() && args.get(0) != null ? keeper(args.get(0).getType()) : null;
@@ -882,6 +884,9 @@ final class Calls extends Walk {
 
     /** Whether an exception about a number, such as that of {@code take(-1)}, cannot come from the ones given here. */
     private boolean isWithin(String exception, Library.Member member, IrFunction called, List<IrExpression> args) {
+        if (exception.endsWith(".ArithmeticException") && member.owner().startsWith("kotlin")) {
+            return Code.constant(project, args.get(args.size() - 1)) instanceof Number by && by.longValue() != 0;
+        }
         boolean isAboutNumber = exception.endsWith(".IllegalArgumentException") || exception.endsWith(".NegativeArraySizeException");
         if (!isAboutNumber || !member.owner().startsWith("kotlin.") || member.is("written") || BY_VALUE.contains(member.name())) {
             return false;
@@ -957,16 +962,6 @@ final class Calls extends Walk {
         }
     }
 
-    /** A null for a call that fails on one. */
-    private void nulls(IrFunctionAccessExpression tree, Library.Member member, List<IrExpression> args) {
-        for (int i = 1; i < args.size(); i++) {
-            boolean refuses = member.is("nonnull") || args.get(0) != null && project.library.isRefusing(types.name(args.get(0).getType())) && i == 1;
-            if (refuses && args.get(i) != null && (Types.isNullable(args.get(i).getType()) || Code.isNull(args.get(i)))) {
-                fails(tree, "NullPointerException", "a null");
-                return;
-            }
-        }
-    }
 
     /** What a method of a library runs of the objects it gets: it goes over them, or closes them. */
     private void objects(IrFunctionAccessExpression tree, IrFunction called, List<IrExpression> args) {

@@ -75,7 +75,8 @@ public final class Extract {
 
     private static void run(String[] args) throws Refused, IOException {
         boolean named = args.length == 3 && args[0].equals("--main");
-        if (!named && args.length != 1) {
+        boolean checksTable = args.length == 2 && args[0].equals("--check-table");
+        if (!named && !checksTable && args.length != 1) {
             throw new Refused("usage: Extract [--main <class>] <source folder>");
         }
         int version = Runtime.version().feature();
@@ -96,9 +97,21 @@ public final class Extract {
                 }
                 write(json, report, null, null, null);
             } else {
-                Compiler.run(folder, (module, context) -> read(json, folder, report, module, context, named ? args[1] : null));
+                Compiler.run(folder, (module, context) -> {
+                    if (checksTable) {
+                        checkTable(context, report);
+                    }
+                    read(json, folder, report, module, context, named ? args[1] : null);
+                });
             }
             out.write('\n');
+        }
+    }
+
+    private static void checkTable(IrPluginContext context, Report report) throws Refused {
+        List<String> missing = new TableCheck(new Project(List.of(), context, report), context).missing();
+        if (!missing.isEmpty()) {
+            throw new Refused(missing.size() + " members of KotlinTable are not in the library: " + String.join(", ", missing));
         }
     }
 
