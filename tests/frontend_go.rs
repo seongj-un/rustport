@@ -638,6 +638,52 @@ var commands = map[string]Command{}
     }
 }
 
+/// Issue #231: so do a package variable that one long expression names many
+/// times, and function literals in one another. The nodes around each use,
+/// and the code of each literal, took over 700 MB.
+#[test]
+fn many_uses_of_a_variable_and_nested_literals_read_in_little_memory() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c add) Run() { c.m[\"x\"]++ }
+
+var commands = map[string]Command{\"a\": add{map[string]int{}}}
+
+var total = 1
+
+";
+    let uses = format!(
+        "{HEAD}func main() {{\n\ttotal++\n\tfmt.Println(total{})\n}}\n",
+        " + total".repeat(10_000)
+    );
+    let mut nested = format!("{HEAD}func main() {{\n");
+    for n in 0..1000 {
+        nested += &format!(
+            "f{n} := func(m{n} map[string]int) {{\na{n} := m{n}\nfmt.Println(len(a{n}))\n"
+        );
+    }
+    for n in (0..1000).rev() {
+        nested += &format!("}}\nf{n}(map[string]int{{}})\n");
+    }
+    nested += "}\n";
+    for text in [uses, nested] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text).unwrap();
+        let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    }
+}
+
 /// Issue #231: type errors do not stop the reading of a module that uses
 /// cgo, which is listed with its reason. An assignment with more values
 /// than names there ended the frontend with a panic instead.

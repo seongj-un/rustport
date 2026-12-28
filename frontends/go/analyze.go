@@ -227,104 +227,152 @@ const maxAliasDepth = 4
 // aliasAt is an alias met at a depth in root.
 type aliasAt struct {
 	root  ast.Node
-	v     types.Object
+	v     *types.Var
 	depth int
 }
 
-// bodyUses is the code of a function to look aliases up in: its nodes in
-// order, the index of the node around each (-1 for the function's body),
-// and the uses of each variable. It has no list of the nodes around every
-// use: `x + x + ..` has as many levels as uses.
-type bodyUses struct {
+// codeIndex is a file to look variables up in: its nodes in order, the
+// index of the node around each (-1 for the file), and where each variable
+// is used. It has no list of the nodes around every use: `x + x + ..` has
+// as many levels as uses.
+type codeIndex struct {
+	rel    string
+	info   *types.Info
 	nodes  []ast.Node
 	around []int
-	uses   map[types.Object][]int
+	uses   map[*types.Var][]int
 }
 
-func usesIn(root ast.Node, info *types.Info) *bodyUses {
-	b := &bodyUses{uses: map[types.Object][]int{}}
-	at := -1
-	ast.Inspect(root, func(n ast.Node) bool {
-		if n == nil {
-			at = b.around[at]
-			return true
-		}
-		b.nodes, b.around = append(b.nodes, n), append(b.around, at)
-		at = len(b.nodes) - 1
-		if id, ok := n.(*ast.Ident); ok {
-			if v, ok := info.Uses[id].(*types.Var); ok && !v.IsField() && !isPkgVar(v) {
-				b.uses[v] = append(b.uses[v], at)
-			}
-		}
-		return true
-	})
-	return b
+// bodyAt is where the body of a function or a literal is in a file: the
+// nodes from at up to end.
+type bodyAt struct {
+	in      *codeIndex
+	at, end int
 }
 
-// each calls read with every use of v, in order: the nodes from the root
-// down to it. The ones two uses have in common are kept from one to the
-// next.
-func (b *bodyUses) each(v types.Object, read func(id *ast.Ident, stack []ast.Node)) {
+// indexCode reads every file once: the bodies, where the package variables
+// are used, their initial values, and where the functions are named.
+func (x *extractor) indexCode() {
+	x.bodies = map[ast.Node]bodyAt{}
+	x.usedIn = map[*types.Var][]*codeIndex{}
+	x.initials = map[*types.Var]initial{}
+	x.funcUses = map[*types.Func]*funcUse{}
+	for _, p := range x.m.order {
+		for _, f := range p.files {
+			c := &codeIndex{rel: f.rel, info: p.info, uses: map[*types.Var][]int{}}
+			var stack []ast.Node
+			at := -1
+			ast.Inspect(f.ast, func(n ast.Node) bool {
+				if n == nil {
+					if body, ok := x.bodies[c.nodes[at]]; ok {
+						body.end = len(c.nodes)
+						x.bodies[c.nodes[at]] = body
+					}
+					at, stack = c.around[at], stack[:len(stack)-1]
+					return true
+				}
+				c.nodes, c.around = append(c.nodes, n), append(c.around, at)
+				at, stack = len(c.nodes)-1, append(stack, n)
+				switch n := n.(type) {
+				case *ast.FuncDecl:
+					if n.Body != nil {
+						x.bodies[n.Body] = bodyAt{in: c}
+					}
+				case *ast.FuncLit:
+					x.bodies[n.Body] = bodyAt{in: c}
+				case *ast.BlockStmt:
+					if body, ok := x.bodies[n]; ok {
+						body.at = at
+						x.bodies[n] = body
+					}
+				case *ast.ValueSpec:
+					if len(stack) != 3 || len(n.Values) == 0 {
+						break
+					}
+					for i, name := range n.Names {
+						if v, ok := p.info.Defs[name].(*types.Var); ok {
+							x.initials[v] = initial{n.Values[min(i, len(n.Values)-1)], p.info}
+						}
+					}
+				case *ast.Ident:
+					switch obj := p.info.Uses[n].(type) {
+					case *types.Func:
+						fn := obj.Origin()
+						if u := x.funcUses[fn]; u != nil {
+							u.times++
+						} else if _, own := x.declOf[fn]; own {
+							in, called := calledOnce(stack)
+							x.funcUses[fn] = &funcUse{in, p.info, called, 1}
+						}
+					case *types.Var:
+						if obj.IsField() {
+							break
+						}
+						if isPkgVar(obj) && len(c.uses[obj]) == 0 {
+							x.usedIn[obj] = append(x.usedIn[obj], c)
+						}
+						c.uses[obj] = append(c.uses[obj], at)
+					}
+				}
+				return true
+			})
+		}
+	}
+}
+
+// each calls read with every use of v between the nodes from and end, in
+// order: the nodes from the first down to it. The ones two uses have in
+// common are kept from one to the next.
+func (c *codeIndex) each(v *types.Var, from, end int, read func(id *ast.Ident, stack []ast.Node)) {
 	var stack []ast.Node
 	var at, below []int // the indexes of the nodes in stack, and of those to add
-	for _, use := range b.uses[v] {
+	uses := c.uses[v]
+	first, _ := slices.BinarySearch(uses, from)
+	for _, use := range uses[first:] {
+		if use >= end {
+			break
+		}
 		below = below[:0]
-		for i := use; ; i = b.around[i] {
+		for i := use; ; i = c.around[i] {
 			for len(at) > 0 && at[len(at)-1] > i { // not around i
 				at, stack = at[:len(at)-1], stack[:len(stack)-1]
 			}
-			if i < 0 || len(at) > 0 && at[len(at)-1] == i {
+			if i < from || len(at) > 0 && at[len(at)-1] == i {
 				break
 			}
 			below = append(below, i)
 		}
 		for _, i := range slices.Backward(below) {
-			at, stack = append(at, i), append(stack, b.nodes[i])
+			at, stack = append(at, i), append(stack, c.nodes[i])
 		}
-		read(b.nodes[use].(*ast.Ident), stack)
+		read(c.nodes[use].(*ast.Ident), stack)
 	}
 }
 
-// usesOf walks root for the uses of obj. An alias is looked up in an index
-// of all of root's, once for each depth, for a function may have many
+// usesOf reads the uses of v in root, the body of a function or a literal.
+// An alias is read once for each depth, for a function may have many
 // (`p = p.next`).
-func (x *extractor) usesOf(obj types.Object, root ast.Node, info *types.Info, depth int) useFlags {
+func (x *extractor) usesOf(v *types.Var, root ast.Node, info *types.Info, depth int) useFlags {
+	at := aliasAt{root, v, depth}
+	if depth == 0 {
+		x.aliasFlags = nil // what the functions do may be known better now
+	} else if read, ok := x.aliasFlags[at]; ok {
+		return read
+	}
+	if x.bodies == nil {
+		x.indexCode()
+	}
 	var f useFlags
+	body := x.bodies[root]
+	body.in.each(v, body.at, body.end, func(id *ast.Ident, stack []ast.Node) {
+		x.classify(id, stack, info, root, depth, &f)
+	})
 	if depth > 0 {
-		at := aliasAt{root, obj, depth}
-		if read, ok := x.aliasFlags[at]; ok {
-			return read
-		}
-		body := x.bodies[root]
-		if body == nil {
-			body = usesIn(root, info)
-			if x.bodies == nil {
-				x.bodies = map[ast.Node]*bodyUses{}
-			}
-			x.bodies[root] = body
-		}
-		body.each(obj, func(id *ast.Ident, stack []ast.Node) {
-			x.classify(id, stack, info, root, depth, &f)
-		})
 		if x.aliasFlags == nil {
 			x.aliasFlags = map[aliasAt]useFlags{}
 		}
 		x.aliasFlags[at] = f
-		return f
 	}
-	x.aliasFlags = nil // what the functions do may be known better now
-	var stack []ast.Node
-	ast.Inspect(root, func(n ast.Node) bool {
-		if n == nil {
-			stack = stack[:len(stack)-1]
-			return true
-		}
-		stack = append(stack, n)
-		if id, ok := n.(*ast.Ident); ok && info.Uses[id] == obj {
-			x.classify(id, stack, info, root, depth, &f)
-		}
-		return true
-	})
 	return f
 }
 
@@ -771,38 +819,36 @@ func (x *extractor) varWritten(v *types.Var) bool {
 	return got
 }
 
-// pkgVarUse is one use of a package variable: the identifier, the nodes
-// from its file down to it, and the file's package.
-type pkgVarUse struct {
-	id    *ast.Ident
-	stack []ast.Node
-	file  *ast.File
-	info  *types.Info
-}
-
 // initial is the initial value of a package variable.
 type initial struct {
 	value ast.Expr
 	info  *types.Info
 }
 
-// pkgVarFlags reads the uses of package variable v file by file, as
-// usesOf over each file would, from an index of every package variable's
-// uses built in one walk (indexPkgVarUses). Walking every file once per
-// variable took 36 s for 2000 variables beside 4000 functions.
-func (x *extractor) pkgVarFlags(v *types.Var) []useFlags {
-	if x.pkgUses == nil {
-		x.indexPkgVarUses()
+// eachPkgUse calls read with every use of package variable v in the
+// program, in file order: the nodes from its file down to it.
+func (x *extractor) eachPkgUse(v *types.Var, read func(c *codeIndex, id *ast.Ident, stack []ast.Node)) {
+	if x.bodies == nil {
+		x.indexCode()
 	}
+	for _, c := range x.usedIn[v] {
+		c.each(v, 0, len(c.nodes), func(id *ast.Ident, stack []ast.Node) { read(c, id, stack) })
+	}
+}
+
+// pkgVarFlags reads the uses of package variable v file by file. Walking
+// every file once per variable took 36 s for 2000 variables beside 4000
+// functions.
+func (x *extractor) pkgVarFlags(v *types.Var) []useFlags {
 	var out []useFlags
-	var cur *ast.File
-	for _, u := range x.pkgUses[v] {
-		if u.file != cur {
-			cur = u.file
+	var cur *codeIndex
+	x.eachPkgUse(v, func(c *codeIndex, id *ast.Ident, stack []ast.Node) {
+		if c != cur {
+			cur = c
 			out = append(out, useFlags{})
 		}
-		x.classify(u.id, u.stack, u.info, u.file, 0, &out[len(out)-1])
-	}
+		x.classify(id, stack, c.info, stack[0], 0, &out[len(out)-1])
+	})
 	return out
 }
 
@@ -814,52 +860,6 @@ type funcUse struct {
 	info   *types.Info
 	called bool
 	times  int
-}
-
-// indexPkgVarUses notes every use of a package variable in the program,
-// in file order, the initial values, and where the functions are named.
-func (x *extractor) indexPkgVarUses() {
-	x.pkgUses = map[*types.Var][]pkgVarUse{}
-	x.initials = map[*types.Var]initial{}
-	x.funcUses = map[*types.Func]*funcUse{}
-	for _, p := range x.m.order {
-		for _, f := range p.files {
-			var stack []ast.Node
-			ast.Inspect(f.ast, func(n ast.Node) bool {
-				if n == nil {
-					stack = stack[:len(stack)-1]
-					return true
-				}
-				stack = append(stack, n)
-				if spec, ok := n.(*ast.ValueSpec); ok && len(stack) == 3 {
-					for i, name := range spec.Names {
-						if v, ok := p.info.Defs[name].(*types.Var); ok && len(spec.Values) > 0 {
-							x.initials[v] = initial{spec.Values[min(i, len(spec.Values)-1)], p.info}
-						}
-					}
-				}
-				id, ok := n.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				if fn, ok := p.info.Uses[id].(*types.Func); ok {
-					if u := x.funcUses[fn.Origin()]; u != nil {
-						u.times++
-					} else if _, own := x.declOf[fn.Origin()]; own {
-						in, called := calledOnce(stack)
-						x.funcUses[fn.Origin()] = &funcUse{in, p.info, called, 1}
-					}
-					return true
-				}
-				v, ok := p.info.Uses[id].(*types.Var)
-				if !ok || v.Pkg() == nil || v.Parent() != v.Pkg().Scope() {
-					return true
-				}
-				x.pkgUses[v] = append(x.pkgUses[v], pkgVarUse{id, append([]ast.Node(nil), stack...), f.ast, p.info})
-				return true
-			})
-		}
-	}
 }
 
 // returnsNew: the function gives back `*T` made on the spot: every

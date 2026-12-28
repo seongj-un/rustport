@@ -273,19 +273,17 @@ func (x *extractor) checkKept() {
 	if len(x.keepers) == 0 {
 		return
 	}
-	if x.pkgUses == nil {
-		x.indexPkgVarUses()
-	}
 	type hit struct {
 		rel string
 		pos token.Pos
 	}
 	var hits []hit
 	x.aliasFlags = nil // read again, with all that is known now
-	files := map[*ast.File]string{}
+	if x.bodies == nil {
+		x.indexCode()
+	}
 	for _, p := range x.m.order {
 		for _, f := range p.files {
-			files[f.ast] = f.rel
 			for _, d := range f.ast.Decls {
 				if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
 					for _, pos := range x.keptLocals(fd, p.info) {
@@ -295,25 +293,35 @@ func (x *extractor) checkKept() {
 			}
 		}
 	}
-	for v, uses := range x.pkgUses {
-		if len(uses) == 1 && x.takenOnce(uses[0]) && x.ownValues(v) {
-			continue // `for _, d := range table { register(&say{d.words}) }`
-		}
-		flags := make([]useFlags, len(uses))
+	for v := range x.usedIn {
+		uses, once := 0, false
 		written := x.varWritten(v)
-		for i, u := range uses {
-			x.classify(u.id, u.stack, u.info, u.file, 0, &flags[i])
-			written = written || flags[i].behind
-		}
-		for i, u := range uses {
-			f := &flags[i]
+		var writes, reads []hit // by the value it is in, or by others
+		x.eachPkgUse(v, func(c *codeIndex, id *ast.Ident, stack []ast.Node) {
+			uses++
+			once = uses == 1 && x.takenOnce(stack, c.info)
+			var f useFlags
+			x.classify(id, stack, c.info, stack[0], 0, &f)
+			written = written || f.behind
 			if f.returned && holdsShared(v.Type(), 0) {
 				// `return tags`, as a value of such an interface.
-				x.keptAs(v.Type(), f)
+				x.keptAs(v.Type(), &f)
 			}
-			if f.kept && (f.keptWritten || written) && !x.stopped(u.stack) {
-				hits = append(hits, hit{files[u.file], u.id.Pos()})
+			if !f.kept || x.stopped(stack) {
+				return
 			}
+			if at := (hit{c.rel, id.Pos()}); f.keptWritten {
+				writes = append(writes, at)
+			} else {
+				reads = append(reads, at)
+			}
+		})
+		if once && x.ownValues(v) {
+			continue // `for _, d := range table { register(&say{d.words}) }`
+		}
+		hits = append(hits, writes...)
+		if written {
+			hits = append(hits, reads...)
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
@@ -328,8 +336,7 @@ func (x *extractor) checkKept() {
 
 // takenOnce: the use gives the parts of a variable to a local one, by a
 // `range` or as `d := table[0]`, and runs at most once (oneRun).
-func (x *extractor) takenOnce(u pkgVarUse) bool {
-	stack := u.stack
+func (x *extractor) takenOnce(stack []ast.Node, info *types.Info) bool {
 	part := false
 	k := len(stack) - 2
 climb:
@@ -353,7 +360,7 @@ climb:
 	default:
 		return false
 	}
-	return x.oneRun(stack, u.info)
+	return x.oneRun(stack, info)
 }
 
 // oneRun: what is at the top of stack, from the file down, runs at most

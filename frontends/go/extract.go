@@ -63,10 +63,12 @@ type extractor struct {
 	flagTargets    map[*types.Var][]flagTarget
 	otherAddressed map[*types.Var]bool
 	constOf        map[*types.Var]*Const
-	// pkgUses indexes every use of a package variable (pkgVarFlags),
-	// initials their initial values, and funcUses where each function of
-	// the project is named (oneRun).
-	pkgUses  map[*types.Var][]pkgVarUse
+	// bodies are the bodies of the functions and function literals, in the
+	// index of their files, usedIn the files that use each package
+	// variable, initials the initial values of those, and funcUses where
+	// each function of the project is named (indexCode, oneRun).
+	bodies   map[ast.Node]bodyAt
+	usedIn   map[*types.Var][]*codeIndex
 	initials map[*types.Var]initial
 	funcUses map[*types.Func]*funcUse
 	// bounds holds what the permission bounds of the file modes read
@@ -125,10 +127,8 @@ type extractor struct {
 	// litFlags is what the literals do with their parameters, for the
 	// analysis of keepers only (analyzeParams).
 	litFlags map[*types.Var]useFlags
-	// bodies are the functions in which aliases are followed, and
-	// aliasFlags what was read of each alias since a variable was last
+	// aliasFlags is what was read of each alias since a variable was last
 	// asked about (usesOf).
-	bodies     map[ast.Node]*bodyUses
 	aliasFlags map[aliasAt]useFlags
 }
 
