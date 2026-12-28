@@ -4281,6 +4281,44 @@ fn top_level_destructuring_binds_a_constant_for_each_name() {
     );
 }
 
+/// Issue #373: a key that may be any of 500 static fields. A statement that
+/// sets one of them is listed once and not once for each field, which was
+/// 39.9 MB for this program.
+#[test]
+fn a_statement_that_sets_any_static_field_is_listed_once() {
+    let fields: String = (0..500).map(|i| format!("static f{i} = 0;\n")).collect();
+    let sets = "(Sub as any)[k] = 1;\n".repeat(500);
+    let program = read_main(&format!(
+        "class Shop {{\n{fields}}}\nclass Sub extends Shop {{}}\nconst k = process.argv[2] ?? \"f0\";\n{sets}"
+    ));
+    let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+    assert_eq!(lines, (505..1005).collect::<Vec<u32>>());
+    let changed = constants(&program).iter().filter(|c| c.2).count();
+    assert_eq!(changed, 500);
+    let json = serde_json::to_string(&program).unwrap();
+    assert!(json.len() < 1 << 20, "{} bytes", json.len());
+}
+
+/// Issue #373: each of 600 top-level names may be any of 600 static fields.
+/// A link from every name to every field took 20 s.
+#[test]
+fn names_of_any_static_field_are_read_in_time() {
+    let fields: String = (0..600)
+        .map(|i| format!("static f{i} = [{i}];\n"))
+        .collect();
+    let names: String = (0..600)
+        .map(|i| format!("const {{ [k]: b{i} }} = Shop;\n"))
+        .collect();
+    let started = Instant::now();
+    let program = read_main(&format!(
+        "class Shop {{\n{fields}}}\nconst k = (process.argv[2] ?? \"f0\") as keyof typeof Shop;\n{names}Shop.f9.push(1);\nconsole.log(typeof b0, typeof b1);\n"
+    ));
+    let took = started.elapsed();
+    let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+    assert_eq!(lines, (604..1204).collect::<Vec<u32>>());
+    assert!(took < Duration::from_secs(15), "{took:?}");
+}
+
 /// Issue #252: a static field changes also through a name a pattern gives
 /// it, `Object.assign` and the like, and a key or a cast that hides which
 /// field it is: then every one the key may name is state. Each program with
@@ -4341,6 +4379,12 @@ fn static_fields_change_by_whatever_way_they_are_reached() {
             "(Shop as any).items.push(1);\ndelete (Shop as any).count;\n",
             &["Shop.items", "Shop.count"],
             &[],
+        ),
+        // Any of the fields may have the second name.
+        (
+            "const k = (process.argv[2] ?? \"items\") as \"items\" | \"other\";\nconst { [k]: some } = Shop;\nconst { [k]: more } = Shop;\nShop.other.push(1);\nconsole.log(some.length, more.length);\n",
+            &["Shop.items", "Shop.other"],
+            &[9, 10],
         ),
         // Issue #373: by another name, and by a key in a field.
         (

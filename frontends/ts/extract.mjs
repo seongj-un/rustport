@@ -154,7 +154,12 @@ function relOf(sourceFile) {
   return path.relative(root, sourceFile.fileName).split(path.sep).join("/");
 }
 
-const isProjectFile = (sf) => sf !== undefined && !sf.isDeclarationFile && inside(sf.fileName, root);
+const isInProject = new Map(); // asked for every member of a type
+const isProjectFile = (sf) => {
+  if (sf === undefined) return false;
+  if (!isInProject.has(sf)) isInProject.set(sf, !sf.isDeclarationFile && inside(sf.fileName, root));
+  return isInProject.get(sf);
+};
 const isLibFile = (sf) => sf !== undefined && inside(sf.fileName, libDir);
 const isNodeFile = (sf) => sf !== undefined && sf.fileName === nodeTypes;
 
@@ -2545,13 +2550,12 @@ function scanUnit(body, params, unit) {
   const setFields = (node, owner, fields) => {
     const on = bare(owner);
     const named = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
-    for (const field of fields) {
-      facts.constsMutated.add(field);
-      // `NotFound.count = 1` gives the class that extends the field's one
-      // of its own; `this` in a static method may be such a class.
-      if (extendedClasses.has(field.parent) && named !== field.parent) {
-        facts.staticSets.push({ node, below: named !== undefined && ts.isClassDeclaration(named) });
-      }
+    for (const field of fields) facts.constsMutated.add(field);
+    // `NotFound.count = 1` gives the class that extends the field's one of
+    // its own; `this` in a static method may be such a class. Once for the
+    // statement: `(NotFound as any)[key] = 1` may set any of the fields.
+    if (fields.some((field) => extendedClasses.has(field.parent) && named !== field.parent)) {
+      facts.staticSets.push({ node, below: named !== undefined && ts.isClassDeclaration(named) });
     }
   };
   // An assignment target, `++`/`--` operand or `delete` operand changes
@@ -4558,6 +4562,17 @@ function runsAtOnce(fn) {
 function refuseSecondNames() {
   let links = [];
   const roots = new Map();
+  // `const { [key]: b } = Shop` names one of the fields, no one knows which:
+  // `b` goes with all of them. Such names share one set, for with a link
+  // from each name to each field 600 of both took 20 s.
+  const bundles = new Map();
+  const ids = new Map();
+  const bundleOf = (decls) => {
+    for (const decl of decls) if (!ids.has(decl)) ids.set(decl, ids.size);
+    const id = decls.map((decl) => ids.get(decl)).join();
+    if (!bundles.has(id)) bundles.set(id, new Set(decls));
+    return bundles.get(id);
+  };
   for (const value of constValues) {
     for (const { decl, sources } of value.names) {
       const type = checker.getTypeAtLocation(decl.name);
@@ -4568,12 +4583,13 @@ function refuseSecondNames() {
         // `const { items } = Shop` names the constant `Shop.items`.
         const fields = by === undefined ? [] : boundFields(by).filter((d) => constItems.has(d));
         const key = fields.length > 0 ? next : first;
-        for (const part of fields.length > 0 ? fields.map((root) => ({ root, copy: false })) : partsOf(from)) {
-          if ((part.copy && key === undefined) || part.root === decl) continue;
-          links.push({ decl, value, root: part.root, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) });
+        const parts = fields.length > 0 ? [{ of: bundleOf(fields) }] : partsOf(from).filter((part) => part.root !== decl).map((part) => ({ ...part, of: bundleOf([part.root]) }));
+        for (const part of parts) {
+          if (part.copy && key === undefined) continue;
+          links.push({ decl, value, of: part.of, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) });
           for (const code of fields.length > 0 ? [from, by] : [from]) {
             if (!roots.has(code)) roots.set(code, new Set());
-            roots.get(code).add(part.root);
+            for (const root of part.of) roots.get(code).add(root);
           }
         }
       }
@@ -4581,7 +4597,7 @@ function refuseSecondNames() {
   }
   // What the root lost has one name, unless another was there before.
   const shared = links.filter((l) => !l.taken);
-  links = links.filter((l) => !l.taken || shared.some((s) => s.root === l.root || s.decl === l.root));
+  links = links.filter((l) => !l.taken || shared.some((s) => [...l.of].some((root) => s.of.has(root) || s.decl === root)));
   if (links.length === 0) return;
   const used = new Set();
   // What code changes, `inside` in a member or an element; how deep a
@@ -4600,42 +4616,59 @@ function refuseSecondNames() {
   // Names of one object, joined. `data.rows` and `data.cols` are two when
   // nothing uses `data` itself.
   const second = new Set(links.map((l) => l.decl));
-  const whole = new Set(links.filter((l) => typeof l.key !== "string" || used.has(l.root) || second.has(l.root)).map((l) => l.root));
+  // The sets of roots, each once with every key it is linked by.
+  const linked = new Map();
+  for (const { of, key } of links) linked.set(of, (linked.get(of) ?? new Set()).add(key));
+  const whole = new Set();
+  for (const [of, keys] of linked) {
+    const isWhole = [...keys].some((key) => typeof key !== "string");
+    for (const root of of) if (isWhole || used.has(root) || second.has(root)) whole.add(root);
+  }
   const joined = new Map();
   const first = (x) => {
     while (joined.has(x)) x = joined.get(x);
     return x;
   };
-  const parts = new Map();
-  for (const { decl, root, key } of links) {
-    let to = root;
-    if (!whole.has(root)) {
-      if (!parts.has(root)) parts.set(root, new Map());
-      if (!parts.get(root).has(key)) parts.get(root).set(key, {});
-      to = parts.get(root).get(key);
-    }
-    const [a, b] = [first(decl), first(to)];
+  const join = (x, y) => {
+    const [a, b] = [first(x), first(y)];
     if (a !== b) joined.set(a, b);
-  }
+  };
+  const parts = new Map();
+  /** The one object of all that a link by `key` to one of the set names. */
+  const partOf = (of, key) => {
+    if (!parts.has(of)) parts.set(of, new Map());
+    if (!parts.get(of).has(key)) {
+      const [one, ...others] = [...of].map((root) => {
+        if (whole.has(root)) return root;
+        const single = bundleOf([root]);
+        if (single === of) return {};
+        return partOf(single, key);
+      });
+      for (const other of others) join(other, one);
+      parts.get(of).set(key, one);
+    }
+    return parts.get(of).get(key);
+  };
+  for (const { decl, of, key } of links) join(decl, partOf(of, key));
   const groups = new Map();
-  for (const decl of new Set(links.flatMap((l) => [l.decl, l.root]))) {
-    if (!groups.has(first(decl))) groups.set(first(decl), []);
-    groups.get(first(decl)).push(decl);
+  for (const decl of new Set([...second, ...[...linked.keys()].flatMap((of) => [...of])])) {
+    if (!groups.has(first(decl))) groups.set(first(decl), { names: new Set(), links: [] });
+    groups.get(first(decl)).names.add(decl);
   }
+  for (const link of links) groups.get(first(link.decl)).links.push(link);
   // The second names, and what one of them stands for as a whole.
-  const named = new Set(links.flatMap((l) => (l.key === undefined ? [l.decl, l.root] : [l.decl])));
+  const named = new Set(second);
+  for (const [of, keys] of linked) if (keys.has(undefined)) for (const root of of) named.add(root);
   const refused = new Set();
-  for (const group of groups.values()) {
-    if (group.filter((decl) => used.has(decl)).length < 2) continue;
-    const own = links.filter((l) => group.includes(l.decl));
-    const above = (code) => code !== undefined && own.every(({ value: { statement } }) =>
+  for (const { names, links: own } of groups.values()) {
+    if ([...names].filter((decl) => used.has(decl)).length < 2) continue;
+    const statements = new Set(own.map(({ value }) => value.statement));
+    const above = (code) => code !== undefined && [...statements].every((statement) =>
       statement.getSourceFile() === code.getSourceFile() && code.end <= statement.getStart());
     if (!changes.some(({ changed, inside, code }) => !above(code)
-      && group.some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))) continue;
-    for (const { value, root } of own) {
-      refused.add(value);
-      constItems.get(root).mutated = true;
-    }
+      && [...names].some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))) continue;
+    for (const { value } of own) refused.add(value);
+    for (const of of new Set(own.map((l) => l.of))) for (const root of of) constItems.get(root).mutated = true;
   }
   for (const { statement, items } of refused) {
     markUnsupported(statement, "second top-level name for an object that changes");
