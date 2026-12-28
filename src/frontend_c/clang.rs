@@ -239,9 +239,22 @@ pub fn children(node: &Value) -> &[Value] {
 /// its `range` to the end of its last token (for an end inside a macro
 /// expansion, the end of the macro's name where it is used).
 pub fn byte_range(node: &Value) -> Option<(usize, usize)> {
+    range_at(node, "expansionLoc")
+}
+
+/// The same where a macro's definition writes the node, which may be in
+/// another file. `None` for a node no macro writes.
+pub fn spelled_range(node: &Value) -> Option<(usize, usize)> {
+    let begin = node.get("range")?.get("begin")?;
+    begin.get("spellingLoc")?;
+    range_at(node, "spellingLoc")
+}
+
+/// The byte range of a node by the locations clang calls `which` in a macro.
+fn range_at(node: &Value, which: &str) -> Option<(usize, usize)> {
     let range = node.get("range")?;
     let at = |loc: &Value| -> Option<(u64, u64)> {
-        let loc = loc.get("expansionLoc").unwrap_or(loc);
+        let loc = loc.get(which).unwrap_or(loc);
         Some((loc.get("offset")?.as_u64()?, loc.get("tokLen")?.as_u64()?))
     };
     let (start, _) = at(range.get("begin")?)?;

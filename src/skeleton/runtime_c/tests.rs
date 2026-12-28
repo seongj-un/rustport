@@ -758,7 +758,7 @@ fn a_million_bytes_put_back_do_not_move_each_other() {
     let mut wanted: Vec<u8> = bytes.into_iter().rev().collect();
     wanted.extend_from_slice(b"end");
     assert!(c::fread(2_000_000, &f) == wanted);
-    assert!(took.as_secs() < 10, "{took:?}");
+    assert!(took.as_secs() < 2, "{took:?}");
 }
 
 /// `rand` gives glibc's numbers for a seed, and those of seed 1 without
