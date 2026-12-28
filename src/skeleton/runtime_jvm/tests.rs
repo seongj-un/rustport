@@ -337,6 +337,21 @@ fn integers_match_the_jdk() {
             ("Long.toOctalString", [L(i)]) => ok(long::to_octal_string(*i)),
             ("Long.toHexString", [L(i)]) => ok(long::to_hex_string(*i)),
             ("Long.toUnsignedString", [L(i)]) => ok(long::to_unsigned_string(*i)),
+            ("Integer.toUnsignedLong", [I(i)]) => ok(integer::to_unsigned_long(*i)),
+            ("Float.intBitsToFloat", [I(i)]) => {
+                ok(jvm::float::to_string(jvm::float::int_bits_to_float(*i)))
+            }
+            ("Double.longBitsToDouble", [L(i)]) => {
+                ok(jvm::double::to_string(jvm::double::long_bits_to_double(*i)))
+            }
+            ("short", [H(i)]) => {
+                let (unsigned, order) = (short::to_unsigned_int(*i), short::compare(*i, 7));
+                ok(format!("{} {unsigned} {order}", short::to_string(*i)))
+            }
+            ("byte", [Y(i)]) => {
+                let (unsigned, order) = (byte::to_unsigned_int(*i), byte::compare(*i, 7));
+                ok(format!("{} {unsigned} {order}", byte::to_string(*i)))
+            }
             ("Math.absExact", [I(i)]) => res(math::abs_exact(*i)),
             ("Math.absExact", [L(i)]) => res(math::abs_exact(*i)),
             ("int", [I(a)]) => ok(int_single(*a)),
@@ -354,6 +369,15 @@ fn integers_match_the_jdk() {
     assert_eq!(res(long::parse_long("12")), "=12");
     assert_eq!(res(short::parse_short("12")), "=12");
     assert_eq!(res(byte::parse_byte("12")), "=12");
+    assert_eq!(res(integer::parse_unsigned_int("4294967295")), "=-1");
+    assert_eq!(
+        res(long::parse_unsigned_long("18446744073709551615")),
+        "=-1"
+    );
+    assert_eq!(
+        (integer::to_string(-7), long::to_string(-8)),
+        (js("-7"), js("-8"))
+    );
     fails.report();
 }
 
@@ -1099,19 +1123,87 @@ fn random_maps_match_the_jdk() {
                     };
                     map_run(&mut r, slot, &mut d)
                 }
-                _ => {
+                11 => {
                     let slot = |i| Slot {
                         id: i,
                         hash: ((i % 3) << 16) | (i % 2),
                     };
                     map_run(&mut r, slot, &mut d)
                 }
+                _ => map_run(&mut r, |i| vec![i / 10, i % 10], &mut d),
             }
         }
         got.push(d.0);
     }
     let same: Vec<bool> = got.iter().zip(want).map(|(a, b)| a == b).collect();
     assert_eq!(got, want, "by family: {same:?}");
+    let (runs, want) = LINKED_SWEEP;
+    let mut d = Digest::new();
+    for _ in 0..runs {
+        linked_run(&mut r, &mut d);
+    }
+    assert_eq!(d.0, want);
+}
+
+/// One random `LinkedHashMap`, the same as in `JvmExpected.java`.
+fn linked_run(r: &mut Rng, d: &mut Digest) {
+    let mut m = match r.below(2) {
+        0 => RawLinkedHashMap::by_access(4, 0.75).unwrap(),
+        _ => RawLinkedHashMap::new(),
+    };
+    let range = [4, 12, 60][r.below(3) as usize];
+    for step in 0..60 {
+        let (op, i) = (r.below(16), r.below(range));
+        let k = JString::from(format!("k{i}"));
+        // A use of the entry, and its value.
+        let used = |m: &mut RawLinkedHashMap<JString, i32>| {
+            let at = m.find(&k)?;
+            m.touch(at);
+            Some(at)
+        };
+        let got = match op {
+            5 | 6 => m.get(&k).copied().show(),
+            7 => m.get(&k).map_or(-1, |v| *v).show(),
+            8 => m.contains_key(&k).show(),
+            9 => m.remove(&k).map(|(_, v)| v).show(),
+            10 | 11 => match used(&mut m) {
+                Some(at) => m.value(at).show(),
+                None => {
+                    m.add(k.clone(), step);
+                    if op == 10 { "null".into() } else { step.show() }
+                }
+            },
+            12 => {
+                let at = match used(&mut m) {
+                    Some(at) => {
+                        *m.value_mut(at) += 1;
+                        at
+                    }
+                    None => m.add(k.clone(), 1),
+                };
+                m.value(at).show()
+            }
+            13 => {
+                remove_if(&mut m, |m, at| m.value(at) % 3 == 0);
+                String::new()
+            }
+            14 => {
+                m = m.clone();
+                String::new()
+            }
+            15 if i == 0 => {
+                m.clear();
+                assert!(m.is_empty());
+                String::new()
+            }
+            15 => m
+                .last()
+                .map(|at| format!("{}={}", rs(m.key(at)), m.value(at)))
+                .show(),
+            _ => m.put(k.clone(), step).show(),
+        };
+        d.add(&format!("{got} {} {}", m.size(), map_text(m.iter())));
+    }
 }
 
 /// `{a=1, b=2}`.
@@ -1559,4 +1651,72 @@ fn printf_writes_what_comes_before_a_failure() {
         error.to_string(),
         "java.util.MissingFormatArgumentException: Format specifier '%d'"
     );
+}
+
+// ------------------------------------------------ what is not known here
+
+/// Each call stops the program with a message that names it, and does not
+/// give a result that the JDK would not.
+#[test]
+fn what_is_not_known_stops_with_a_message() {
+    fn stops<T>(call: impl FnOnce() -> T, what: &str) {
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call();
+        }));
+        let message = match stopped {
+            Ok(()) => "no stop".to_string(),
+            Err(e) => *e.downcast::<String>().unwrap(),
+        };
+        let want = format!("{what} is outside rustport's JVM runtime");
+        assert_eq!(message, want);
+    }
+    use jvm::math::pow;
+    stops(|| pow(1.05, 10.0), "Math.pow(1.05, 10.0)");
+    stops(|| pow(10.0, 23.0), "Math.pow(10.0, 23.0)");
+    stops(|| pow(10.0, -1.0), "Math.pow(10.0, -1.0)");
+    stops(|| pow(3.0, 40.0), "Math.pow(3.0, 40.0)");
+    stops(|| pow(2.0, 0.5), "Math.pow(2.0, 0.5)");
+    stops(|| pow(2.0, -1075.0), "Math.pow(2.0, -1075.0)");
+    for c in ["a", "A", "tY"] {
+        let conversion = &c[..1];
+        let what = format!("the conversion %{conversion} of String.format");
+        stops(|| jvm::format!(format!("%{c}"), 1.0), &what);
+    }
+    for regex in ["\\s+", "a|b", "[ab]", ".", "x*", "\\d", "(a)", "^a"] {
+        let what = format!("split by the regular expression {regex}");
+        stops(|| js("a b").split(regex), &what);
+    }
+    let sigma = "toLowerCase of a capital sigma next to this character";
+    stops(|| js("\u{391}\u{3a3}'s").to_lower_case(), sigma);
+    let wide = || Random::new(1).next_double_in(-f64::MAX, f64::MAX);
+    stops(wide, "nextDouble with so wide a range");
+    let unknown = Throwable::new("java.sql.SQLException", "x");
+    assert!(unknown.is_instance("java.sql.SQLException"));
+    let what = "the superclass of java.sql.SQLException";
+    stops(|| unknown.is_instance("java.lang.Exception"), what);
+    let what = "the hash code of a java.lang.StringBuilder";
+    stops(|| jvm::v(&StringBuilder::from_text("x")).hash_code(), what);
+}
+
+/// What rows of a table do not reach.
+#[test]
+fn small_functions() {
+    let b = StringBuilder::from_text("ab");
+    assert_eq!(format!("{b} {b:?}"), "ab \"ab\"");
+    assert!(!b.is_empty() && StringBuilder::new().is_empty());
+    let mut b = b;
+    assert_eq!(b.append_chars(&[0x63, 0xD83D]).length(), 4);
+    assert_eq!(jvm::string_of(&b), js("abc\u{10D83D}"));
+    // No code point, so nothing to replace; and a `None` in a message.
+    assert_eq!(js("ab").replace(-1, 0x63), "ab");
+    let e = Throwable::new("java.lang.Error", js("m").to_string());
+    assert_eq!(
+        format!("{e} {e:?}"),
+        "java.lang.Error: m java.lang.Error: m"
+    );
+    assert_eq!(jvm::string_of(&Some(e)), "java.lang.Error: m");
+    let mut words = std::collections::HashSet::new();
+    assert!(words.insert(js("a")) && !words.insert(js("a")));
+    let mut m: Map<i32> = RawHashMap::new();
+    assert!(m.is_empty() && m.put(1, 2).is_none() && !m.is_empty());
 }

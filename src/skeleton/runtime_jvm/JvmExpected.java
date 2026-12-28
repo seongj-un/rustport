@@ -316,6 +316,12 @@ public class JvmExpected {
             row("Integer.toHexString", () -> Integer.toHexString(i), i);
             row("Integer.toUnsignedString", () -> Integer.toUnsignedString(i), i);
             row("int", () -> single(i), i);
+            row("Integer.toUnsignedLong", () -> Integer.toUnsignedLong(i), i);
+            row("Float.intBitsToFloat", () -> Float.toString(Float.intBitsToFloat(i)), i);
+            short s = (short) i;
+            byte b = (byte) i;
+            row("short", () -> Short.toString(s) + " " + Short.toUnsignedInt(s) + " " + Short.compare(s, (short) 7), s);
+            row("byte", () -> Byte.toString(b) + " " + Byte.toUnsignedInt(b) + " " + Byte.compare(b, (byte) 7), b);
         }
         for (long i : LONGS) {
             for (int radix : new int[] {2, 7, 10, 16, 36, 1, 37}) {
@@ -326,6 +332,7 @@ public class JvmExpected {
             row("Long.toHexString", () -> Long.toHexString(i), i);
             row("Long.toUnsignedString", () -> Long.toUnsignedString(i), i);
             row("long", () -> single(i), i);
+            row("Double.longBitsToDouble", () -> Double.toString(Double.longBitsToDouble(i)), i);
         }
         row("Math.absExact", () -> Math.absExact(Integer.MIN_VALUE), Integer.MIN_VALUE);
         row("Math.absExact", () -> Math.absExact(Long.MIN_VALUE), Long.MIN_VALUE);
@@ -1030,11 +1037,12 @@ public class JvmExpected {
             case 8: return i * 0.5;
             case 9: return (char) (i * 7);
             case 10: return new Slot(i * 37 % 1009, i % 5 * 64);
-            default: return new Slot(i, (i % 3) << 16 | i % 2);
+            case 11: return new Slot(i, (i % 3) << 16 | i % 2);
+            default: return List.of(i / 10, i % 10);
         }
     }
 
-    static final int FAMILIES = 12;
+    static final int FAMILIES = 13;
 
     /** One random map and what is done to it; the order of its keys goes
      *  into the digest after every step. */
@@ -1191,6 +1199,36 @@ public class JvmExpected {
         }
         line(j.toString());
         line(");");
+        Digest linked = new Digest();
+        for (int i = 0; i < 200 * times; i++) linkedRun(r, linked);
+        line("");
+        line("/// The same for `LinkedHashMap`, with the generator going on.");
+        line("pub const LINKED_SWEEP: (usize, u64) = (" + 200 * times + ", " + linked + ");");
+    }
+
+    @SuppressWarnings("unchecked")
+    static void linkedRun(Rng r, Digest d) {
+        LinkedHashMap<String, Integer> m = r.below(2) == 0 ? new LinkedHashMap<>(4, 0.75f, true) : new LinkedHashMap<>();
+        int range = r.pick(4, 12, 60);
+        for (int step = 0; step < 60; step++) {
+            int op = r.below(16), i = r.below(range), now = step;
+            String k = "k" + i;
+            Object got = "";
+            switch (op) {
+                case 5: case 6: got = m.get(k); break;
+                case 7: got = m.getOrDefault(k, -1); break;
+                case 8: got = m.containsKey(k); break;
+                case 9: got = m.remove(k); break;
+                case 10: got = m.putIfAbsent(k, step); break;
+                case 11: got = m.computeIfAbsent(k, x -> now); break;
+                case 12: got = m.merge(k, 1, Integer::sum); break;
+                case 13: m.values().removeIf(v -> v % 3 == 0); break;
+                case 14: m = (LinkedHashMap<String, Integer>) m.clone(); break;
+                case 15: if (i == 0) m.clear(); else got = m.lastEntry(); break;
+                default: got = m.put(k, step);
+            }
+            d.add(got + " " + m.size() + " " + m);
+        }
     }
 
     /** What an iterator does when the map changes under it. */

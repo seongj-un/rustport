@@ -758,7 +758,8 @@ impl<K: Key, V> RawHashMap<K, V> {
         }
     }
 
-    /// The paths through `at` have one black entry too few.
+    /// The paths through `at` have one black entry too few. So there is
+    /// always one across from it.
     fn restore_black(&mut self, mut at: u32) {
         while self.parent(at) != NONE && !self.is_red(at) {
             let parent = self.parent(at);
@@ -769,10 +770,6 @@ impl<K: Key, V> RawHashMap<K, V> {
                 self.branch(parent).red = true;
                 self.rotate(parent, side);
                 across = self.child(parent, 1 - side);
-            }
-            if across == NONE {
-                at = parent;
-                continue;
             }
             let (near, far) = (self.child(across, side), self.child(across, 1 - side));
             if !self.is_red(near) && !self.is_red(far) {
