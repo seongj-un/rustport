@@ -4212,33 +4212,38 @@ for (const [decl, unit] of units) {
   }
 }
 
+/** Whether a parameter is changed, or a method changes its object. Marked,
+ * for `&mut`, is all that may be so. Callers are told of less: not where an
+ * object only was `asked` for a part of an argument. */
+const isMarked = (of) => of?.mutated ?? of?.mutates_this ?? false;
+const told = new Set([...units.values()].map((u) => u.method).filter(isMarked));
+const isTold = (of) => told.has(of);
+const counts = (use, is) => is !== isTold || !use.asked;
+
 /** Whether the callee changes what its `index`-th argument refers to (a
  * rest parameter takes every later argument). */
-function changesArgument(decl, index) {
+function changesArgument(decl, index, is = isMarked) {
   const params = units.get(decl).fn.params;
   const param = index < params.length ? params[index] : params[params.length - 1];
-  return param !== undefined && (index < params.length || param.rest) && param.mutated;
+  return param !== undefined && (index < params.length || param.rest) && is(param);
 }
 
 /** Whether a unit passes `who` where a callee changes it. */
-function passesToChange(facts, who) {
-  return facts.argUses.some((use) => use.who === who && changesArgument(use.decl, use.index));
+function passesToChange(facts, who, is) {
+  return facts.argUses.some((use) => use.who === who && counts(use, is) && changesArgument(use.decl, use.index, is));
 }
 
 // What changes a part of a parameter that a function gave changes what the
 // function was called with (`const t = byId(todos, 1); t.done = true;`).
 const handedOutSurely = handOuts(true);
 const handedOutBy = handOuts(false);
+const ownGivers = givingTheirOwn();
 /** Whether `who` is what the method `by` was called on, and `by` gives a part
  * of its arguments only: `rel` of `bump(rel.get(day))`. */
-const isOnlyAsked = ({ who, by }) => {
-  if (by === undefined || who === by) return false;
-  const { values, self, params } = handedOutBy.get(by);
-  return values.size === 0 && self === undefined && params.size > 0;
-};
+const isOnlyAsked = ({ who, by }) => by !== undefined && who !== by && !ownGivers.has(by) && handedOutBy.get(by).params.size > 0;
 const allFacts = [...[...units.values()].map((u) => u.facts), ...topLevelFacts];
 for (const facts of allFacts) {
-  facts.argUses = facts.argUses.filter((use) => !isOnlyAsked(use));
+  for (const use of facts.argUses) use.asked = isOnlyAsked(use);
   // What was walked for each way to change something: all uses share it.
   const walked = new Map();
   const passed = new Map();
@@ -4249,7 +4254,10 @@ for (const facts of allFacts) {
       if (callee === undefined) tellChange(facts, part);
       else if (index === undefined) tellCall(facts, part, callee);
       else {
-        for (const who of owners(part)) if (!isOnlyAsked({ who, by: part.from }) && unseen(passed, who, way)) facts.argUses.push({ who, decl: callee, index });
+        for (const who of owners(part)) {
+          const asked = isOnlyAsked({ who, by: part.from });
+          if (unseen(passed, who, `${way} ${asked}`)) facts.argUses.push({ who, decl: callee, index, asked });
+        }
       }
     }
   }
@@ -4264,18 +4272,21 @@ for (let changed = true; changed;) {
       fn.throws = true;
       changed = true;
     }
-    if (method && !method.is_static && !method.mutates_this
-      && (facts.thisMutated || [...facts.thisCallees].some((d) => units.get(d).method?.mutates_this)
-        || passesToChange(facts, "this"))) {
-      method.mutates_this = true;
-      changed = true;
-    }
-    for (const param of fn.params) {
-      const callees = facts.paramCallees.get(param.name) ?? new Set();
-      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => units.get(d).method?.mutates_this)
-        || passesToChange(facts, param.name))) {
-        param.mutated = true;
+    for (const is of [isTold, isMarked]) {
+      const changes = (callees) => [...callees].some((d) => is(units.get(d).method));
+      if (method && !method.is_static && !is(method)
+        && (facts.thisMutated || changes(facts.thisCallees) || passesToChange(facts, "this", is))) {
+        if (is === isTold) told.add(method);
+        else method.mutates_this = true;
         changed = true;
+      }
+      for (const param of fn.params) {
+        if (!is(param) && (facts.mutated.has(param.name) || changes(facts.paramCallees.get(param.name) ?? [])
+          || passesToChange(facts, param.name, is))) {
+          if (is === isTold) told.add(param);
+          else param.mutated = true;
+          changed = true;
+        }
       }
     }
   }
@@ -4284,13 +4295,13 @@ for (let changed = true; changed;) {
 /** The module constants some code changes in place: directly (`own`), by
  * calling a method on one that changes `this`, or by passing one where a
  * callee changes its parameter. */
-function changesOf(facts, own = facts.constsMutated) {
+function changesOf(facts, own = facts.constsMutated, is = isMarked) {
   const changes = new Set(own);
   for (const [decl, callees] of facts.constCallees) {
-    if ([...callees].some((d) => units.get(d).method?.mutates_this)) changes.add(decl);
+    if ([...callees].some((d) => is(units.get(d).method))) changes.add(decl);
   }
   for (const use of facts.argUses) {
-    if (typeof use.who !== "string" && changesArgument(use.decl, use.index)) changes.add(use.who);
+    if (typeof use.who !== "string" && counts(use, is) && changesArgument(use.decl, use.index, is)) changes.add(use.who);
   }
   return changes;
 }
@@ -4298,6 +4309,52 @@ function changesOf(facts, own = facts.constsMutated) {
 function unseen(seen, of, key) {
   if (!seen.has(of)) seen.set(of, new Set());
   return !seen.get(of).has(key) && seen.get(of).add(key) !== undefined;
+}
+
+/** The functions that give something of their object or a top-level value, or
+ * may do so by a way that `handOuts` does not follow: `r = this.rows[0]` in
+ * one of the branches before `return r`. */
+function givingTheirOwn() {
+  const found = new Set();
+  for (const decl of units.keys()) {
+    const { values, self } = handedOutBy.get(decl);
+    const visit = (node) => ((node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword) && goesOn(node))
+      || ts.forEachChild(node, visit) === true;
+    if (values.size === 0 && self === undefined && !visit(decl)) continue;
+    found.add(decl);
+    // It may run where the method of a class above is called, or of an interface.
+    for (let cls = ts.isClassDeclaration(decl.parent) ? parentClass(decl.parent) : undefined; cls !== undefined; cls = parentClass(cls)) {
+      for (const above of cls.members) if (units.has(above) && above.name?.getText() === decl.name?.getText()) found.add(above);
+    }
+  }
+  for (const [signature, methods] of behind) if (methods.some((method) => found.has(method))) found.add(signature);
+  return found;
+}
+
+/** Whether something of `e` (`this`) that can change goes on to a name, a
+ * list, an argument or what the function gives. `if (this.rows)` and
+ * `this.rows.length` only read it. */
+function goesOn(e) {
+  const isCallback = (argument) => checker.getTypeAtLocation(argument).getCallSignatures().length > 0;
+  for (;;) {
+    const { parent } = e;
+    if (ts.isCallExpression(parent) && parent.expression === e) {
+      // `this.rows.forEach((r) => { best = r; })`
+      if (resolvedDeclaration(parent) === undefined && parent.arguments.some(isCallback)) return true;
+    } else if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) {
+      if (parent.expression !== e) return false;
+    } else if (ts.isConditionalExpression(parent)) {
+      if (parent.condition === e) return false;
+    } else if (ts.isBinaryExpression(parent)) {
+      const { operatorToken: { kind } } = parent;
+      if (!EITHER_SIDE.has(kind) || (parent.left === e && kind !== ts.SyntaxKind.QuestionQuestionToken && kind !== ts.SyntaxKind.BarBarToken)) return false;
+      if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) break;
+    } else if (bare(parent) === parent && !ts.isAwaitExpression(parent)) break;
+    e = parent;
+  }
+  if (ts.isExpressionStatement(e.parent) || ts.isIfStatement(e.parent) || ts.isPrefixUnaryExpression(e.parent)) return false;
+  const type = checker.getTypeAtLocation(e);
+  return !unchangeable((ts.isSpreadElement(e.parent) ? checker.getIndexTypeOfType(type, ts.IndexKind.Number) : undefined) ?? type);
 }
 
 /** What each unit gives that is there without it: the top-level values
@@ -4364,7 +4421,7 @@ function refuseLostChanges() {
   for (const facts of allFacts) {
     for (const decl of facts.constsMutated) changed.add(decl);
     // How deep a method or a function that is given the object goes is not known.
-    for (const decl of [...facts.constsInside, ...changesOf(facts, none)]) inside.add(decl);
+    for (const decl of [...facts.constsInside, ...changesOf(facts, none, isTold)]) inside.add(decl);
   }
   for (const decl of units.keys()) {
     if (!changed.has(decl) && !inside.has(decl)) continue;
@@ -4417,7 +4474,7 @@ function lostOf(decl, handedOut, inside) {
 function copyChanges() {
   const found = new Map();
   for (const { v, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
-    if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
+    if (callee !== undefined && !(index === undefined ? isTold(units.get(callee).method) : changesArgument(callee, index, isTold))) continue;
     // What one of the arguments gave is a copy too (`inner(byId(todos, 1))`).
     const copies = [v, ...changedArguments(v)].filter((part) => part.from !== undefined && !part.unsure && !part.shared);
     // And in `theBank().get(id).pay(5)` what `theBank` gave.

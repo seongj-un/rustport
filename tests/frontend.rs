@@ -5614,58 +5614,121 @@ fn what_is_done_to_a_copy_is_not_done_to_the_original() {
     }
 }
 
-/// Review of PR #324: `rel.get(day)` gives a part of `day` only, so what
-/// changes that does not change `rel`. A method that may give something of its
-/// own, or keeps its argument, still changes with it.
+/// Review of PR #324: `rel.get(row)` gives a part of `row` only, so a change
+/// of it is no change of `rel`, and what has `rel` is not told of. A method
+/// that may give something of its own is told of, by whatever way it comes to
+/// give that. What is marked as changed, for `&mut`, is the same for both.
 #[test]
-fn a_method_that_gives_a_part_of_its_argument_is_not_changed_with_it() {
-    let base = "type Row = { n: number };
-type Day = { row: Row; rows: Row[] };
-class Rel {
-  own: Row = { n: 0 }; last?: Day;
-  get(d: Day): Row { return d.row; }
-  all(d: Day): Row[] { return d.rows; }
-  either(d: Day, own: boolean): Row { return own ? this.own : d.row; }
-  keep(d: Day): Row { this.last = d; return d.row; }
-  find(rows: Row[]): Row { return rows[0]!; }
-}
-function bump(r: Row): void { r.n += 1; }
+fn a_method_that_gives_a_part_of_its_argument_is_not_told_of() {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    let before = "type Row = { n: number };
+function bump(r: Row): void { r.n = 9; }
 function same(r: Row): Row { return r; }
+function pick(rows: Row[], e: Row): Row { let r: Row; if (e.n === 1) { r = rows[0]!; } else { r = e; } return r; }
+class Base { rows: Row[] = [{ n: 1 }]; own(): Row { return this.rows[0]!; } list(rows: Row[]): Row[] { return rows; } }
 ";
-    for (body, itself, day) in [
-        ("const r = this.rel.get(d); bump(r);", false, true),
-        ("bump(same(this.rel.get(d)));", false, true),
-        ("this.rel.all(d).forEach(bump);", false, true),
-        ("bump(this.rel.either(d, false));", true, true),
-        ("bump(this.rel.keep(d));", true, true),
-        ("bump(this.rel.find(this.rows));", true, false),
-        ("bump(this.rel.get(d)); bump(this.rel.own);", true, true),
+    let after = "class Holder { all = [new Rel()]; first(): Rel { return this.all[0]!; } }
+const holder = new Holder();
+holder.first().touch({ n: 1 });
+const rel = new Rel();
+rel.touch({ n: 1 });
+function go(r: Rel): void { r.touch({ n: 1 }); }
+go(rel);
+";
+    for (get, touch, below, told) in [
+        // Only a part of the argument.
+        ("return e;", "const r = this.get(e); bump(r);", "", false),
+        ("return e;", "bump(same(this.get(e)));", "", false),
+        ("return e;", "this.list([e]).forEach(bump);", "", false),
+        (
+            "if (this.rows.length > 5) return e; return e;",
+            "bump(this.get(e));",
+            "",
+            false,
+        ),
+        // A part of its own too, in one of the branches or by another name.
+        (
+            "return e.n === 1 ? this.rows[0]! : e;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r: Row; if (e.n === 1) { r = this.rows[0]!; } else { r = e; } return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r: Row; switch (e.n) { case 1: r = this.rows[0]!; break; default: r = e; } return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r: Row; try { r = this.rows[0]!; if (e.n > 1) throw new Error(\"x\"); } catch { r = e; } return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r: Row | undefined = e.n > 1 ? e : undefined; r ??= this.rows[0]!; return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "const own = (): Row => this.rows[0]!; return e.n === 1 ? own() : e;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r = e; this.rows.forEach((x) => { if (x.n === e.n) r = x; }); return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "return e.n === 1 ? super.own() : e;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        ("return pick(this.rows, e);", "bump(this.get(e));", "", true),
+        // The class below gives its own.
+        (
+            "return e;",
+            "bump(this.get(e));",
+            "class Low extends Rel { override get(e: Row): Row { return this.rows[0]!; } }\n",
+            true,
+        ),
     ] {
-        let program = read_main(&format!(
-            "{base}class Col {{
-  rel = new Rel(); rows: Row[] = [];
-  go(d: Day): number {{ {body} return d.row.n; }}
-}}
-"
-        ));
-        let go = &class_of(&program, "Col").methods[0];
-        assert_eq!(go.mutates_this, itself, "{body}");
-        assert_eq!(go.function.params[0].mutated, day, "{body}");
+        let text = format!(
+            "{before}class Rel extends Base {{ get(e: Row): Row {{ {get} }} touch(e: Row): void {{ {touch} }} }}\n{below}{after}"
+        );
+        let program = read_main(&text);
+        let line = |start: &str| {
+            let before = text.lines().take_while(|line| !line.starts_with(start));
+            before.count() as u32 + 1
+        };
+        let refused = listed(&program).contains(&(line("class Holder"), LOST));
+        assert_eq!(refused, told, "{text}");
+        let call = line("holder.first()");
+        let mut copies = program.copy_changes.iter();
+        let hinted = copies.any(|c| c.line == call && c.from == "first");
+        assert_eq!(hinted, told, "{text}");
+        let rel = class_of(&program, "Rel");
+        let touch = rel.methods.iter().find(|m| m.function.name == "touch");
+        assert!(touch.unwrap().mutates_this, "{text}");
+        let Some(Item::Function(go)) = program.item("main.ts", "go") else {
+            panic!("{:?}", program.modules[0].items);
+        };
+        assert!(go.params[0].mutated, "{text}");
+        let state = constants(&program);
+        let rel = state.iter().find(|(name, ..)| name == "rel");
+        assert!(rel.unwrap().2, "{text}");
     }
-    // Nobody is told to change what `first` gives, since `go` does not.
-    let program = read_main(&format!(
-        "{base}class Col {{
-  rel = new Rel();
-  go(d: Day): number {{ const r = this.rel.get(d); bump(r); return r.n; }}
-}}
-class Meta {{ cols = [new Col()]; first(): Col {{ return this.cols[0]!; }} }}
-class Top {{ meta = new Meta(); run(d: Day): number {{ return this.meta.first().go(d); }} }}
-"
-    ));
-    assert_eq!(listed(&program), []);
-    let copies = program.copy_changes.into_iter();
-    let told: Vec<_> = copies.map(|c| (c.line, c.from, c.of_params)).collect();
-    assert_eq!(told, [(15, "get".to_string(), vec!["d".to_string()])]);
 }
 
 /// Review of PR #324: `function mark({ todos }: Store)` that changes `todos`
