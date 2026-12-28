@@ -837,7 +837,7 @@ fn locale_calls_the_runtime_has_do_not_stop() {
             "Intl.NumberFormat",
         ),
         (
-            "new Intl.NumberFormat(\"en-US\").formatToParts(n)",
+            "new Intl.NumberFormat(\"en-US\").formatToParts(n).length",
             "Intl.NumberFormat",
         ),
         (
