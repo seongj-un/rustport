@@ -534,6 +534,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         .into_iter()
         .flat_map(not_go)
         .collect(),
+        names_inside: not_go(ir::VALUE_BETWEEN_STATEMENTS),
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
         go: go_constructs,
     };
@@ -609,6 +610,8 @@ struct Outside {
     /// [`ir::MODULE_GLOBAL_SET`], [`ir::MODULE_VARIABLE_COPIED`] (Python,
     /// issues #120 and #182).
     changed_constants: Vec<String>,
+    /// [`ir::VALUE_BETWEEN_STATEMENTS`] (Python, issue #294).
+    names_inside: Vec<String>,
     /// [`ir::UNPAIRED_SURROGATE`] (Python, issue #135).
     surrogates: Vec<String>,
     /// Go: every other construct the frontend lists (goroutines, packages
@@ -627,6 +630,7 @@ impl Outside {
             && self.class_uses.is_empty()
             && self.declared.is_empty()
             && self.changed_constants.is_empty()
+            && self.names_inside.is_empty()
             && self.surrogates.is_empty()
             && self.go.is_empty()
     }
@@ -653,6 +657,7 @@ fn stop_outside_v1(
     let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, docs/convert.md)";
     let declared = "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다(값을 실행 환경이 주므로 소스만으로는 옮길 수 없습니다, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
+    let names_inside = "모듈의 문장이 안에서 정한 이름이 그 문장을 옮긴 Rust 함수 밖에서도 필요한 코드가 있어 모델을 부르지 않고 멈췄습니다(그 이름은 함수의 지역 변수가 됩니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
     let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
     let stopped: Vec<&str> = [
@@ -665,6 +670,7 @@ fn stop_outside_v1(
         (class_uses, &outside.class_uses),
         (declared, &outside.declared),
         (changed_constants, &outside.changed_constants),
+        (names_inside, &outside.names_inside),
         (surrogates, &outside.surrogates),
         (go, &outside.go),
     ]
@@ -709,6 +715,10 @@ fn stop_outside_v1(
     if !outside.changed_constants.is_empty() {
         report["constants_changed"] = serde_json::json!(outside.changed_constants);
     }
+    // Only when there are some, as above (issue #294).
+    if !outside.names_inside.is_empty() {
+        report["names_inside_statements"] = serde_json::json!(outside.names_inside);
+    }
     if !outside.surrogates.is_empty() {
         report["unpaired_surrogates"] = serde_json::json!(outside.surrogates);
     }
@@ -741,6 +751,7 @@ fn stop_outside_v1(
         .chain(&outside.class_uses)
         .chain(&outside.declared)
         .chain(&outside.changed_constants)
+        .chain(&outside.names_inside)
         .chain(&outside.surrogates)
         .chain(&outside.go)
     {

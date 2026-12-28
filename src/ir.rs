@@ -1018,6 +1018,13 @@ pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
 /// (issue #182).
 pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and set later";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a Python
+/// module value that would cut the statements between a name one of them
+/// sets inside and its use, and that other code reads (issue #294): the
+/// name is a local of the Rust function of the statements. `convert` stops
+/// before any model call.
+pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set inside a statement";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the

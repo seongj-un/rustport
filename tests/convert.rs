@@ -2685,7 +2685,8 @@ fn constants_the_program_changes_stop_before_any_model_call() {
 /// attribute, a compiled pattern with a `$`, a counter in a module
 /// variable. Each with one thing more that the rules cannot see through
 /// stops as before: a subclass, a group in a repeat, a copy of the
-/// variable in another module.
+/// variable in another module. So does a value that a function reads and
+/// that stands between a name set inside a loop and its use (issue #294).
 #[test]
 fn counters_and_compiled_patterns_reach_the_model() {
     let _serial = serial();
@@ -2694,6 +2695,8 @@ fn counters_and_compiled_patterns_reach_the_model() {
     let state = "total = 0\n\n\ndef add(n: int) -> int:\n    global total\n    total += n\n    return total\n";
     let child = format!("{account}\n\nclass Child(Account):\n    pass\n");
     let repeat = line.replace("(.*)$", "(?:(\\w)-)*$");
+    let asks = "for n in range(3):\n    last = n\n\nname = input()\n\n\ndef show() -> None:\n    print(name)\n\n\nshow()\n";
+    let between = format!("{asks}print(last)\n");
     for (what, files, stopped) in [
         ("a class attribute", vec![("main.py", account)], None),
         (
@@ -2726,6 +2729,12 @@ fn counters_and_compiled_patterns_reach_the_model() {
             ],
             Some("constants_changed"),
         ),
+        ("a value that is asked", vec![("main.py", asks)], None),
+        (
+            "between a name and its use",
+            vec![("main.py", &*between)],
+            Some("names_inside_statements"),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let replay = dir.path().join("empty-replay");
@@ -2741,7 +2750,11 @@ fn counters_and_compiled_patterns_reach_the_model() {
             stopped.is_none(),
             "{what}: {stdout}"
         );
-        for key in ["constants_changed", "regex_outside_v1"] {
+        for key in [
+            "constants_changed",
+            "regex_outside_v1",
+            "names_inside_statements",
+        ] {
             assert_eq!(
                 report.get(key).map(|found| found.as_array().unwrap().len()),
                 (stopped == Some(key)).then_some(1),
