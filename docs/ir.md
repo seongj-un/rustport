@@ -130,7 +130,11 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
 - 타입
   - `jvm_int`(`bits` 8, 16, 32, 64), `jvm_float`(`bits` 32, 64), `jvm_char`(UTF-16 단위). `jvm_int`는 부호가 있습니다. Kotlin의 `UInt`가 필요해지면 `unsigned: true`를 더할 수 있고, 없으면 부호가 있는 것입니다.
   - `jvm_boxed`(`of`): `Integer` 같은 객체. `jvm_array`(`element`). `jvm_wildcard`(`bound`: `none`, `extends`, `super`. `none`이 아니면 `target`).
-  - `jvm_nullable`(`target`): null이 올 수 있음. 이것이 없는 참조 타입에는 null이 오지 않음을 프로그램 전체의 값 흐름으로 확인했습니다. 타입 매개변수 `T`에는 그 메서드나 클래스가 스스로 null을 만들 때만 붙습니다(`return all.isEmpty() ? null : all.get(0)`). 부르는 쪽이 null을 넣는 것은 부르는 쪽의 타입에만 보입니다.
+  - `jvm_nullable`(`target`): null이 올 수 있음. 이것이 없는 참조 타입에는 null이 오지 않음을 프로그램 전체의 값 흐름으로 확인했습니다. 제네릭에서는 null을 넣은 쪽에 붙습니다.
+    - 클래스나 메서드가 스스로 넣으면 `T`에 붙습니다(`return all.isEmpty() ? null : all.get(0)`, `this.held = null`). 이때 그 클래스를 쓰는 모든 곳에서 null이 올 수 있습니다.
+    - 쓰는 쪽이 넣으면 쓰는 쪽의 타입 인자에 붙습니다: `Box<String?>`, `extends Base<String?>`, `implements Visitor<String?>`, `<B extends Base<String?>>`. `T`로 적힌 멤버에 null이 오는지는 `T` 자리의 인자까지 봐야 압니다. 하위 클래스는 `extends`와 `implements`의 인자를 봅니다.
+    - 재정의한 메서드와 재정의된 메서드의 타입은 언제나 서로 맞습니다. 재정의한 쪽 하나가 null을 만들면 위의 메서드에도 붙습니다.
+    - 안쪽 클래스의 타입에는 바깥 클래스의 인자가 적히지 않습니다. 그래서 다른 객체의 안쪽 객체에 null을 넣으면(`b.new In(..).kept = null`) 안쪽 클래스의 `T`에 붙습니다.
   - JDK의 클래스는 `runtime`(`java.util.List`), `String`은 `string`입니다.
 - 알려진 빈틈(적지 않습니다): `StackOverflowError`와 `OutOfMemoryError`, 더 좁은 타입의 배열을 넓은 타입으로 받아 넣을 때의 `ArrayStoreException`, 도는 중인 컬렉션을 다른 메서드가 바꾸거나 다른 이름으로 바꿀 때의 `ConcurrentModificationException`, 기본 로캘에 따라 달라지는 서식(C 로캘로 봅니다).
 

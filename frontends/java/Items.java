@@ -88,7 +88,7 @@ final class Items {
             if (Project.isNone(above) || type.isRecord() || type.isEnum()) {
                 json.nothing();
             } else {
-                shapes.write(json, above);
+                shapes.write(json, shapes.supertype(type.element, above));
             }
             json.strings("error_chain", errorChain(type.element));
         }
@@ -136,7 +136,7 @@ final class Items {
             json.key("type_bounds").open('[');
             for (TypeParameterElement param : bound) {
                 json.open('{').field("name", param.getSimpleName().toString()).key("bounds").open('[');
-                param.getBounds().forEach(b -> shapes.write(json, b));
+                shapes.boundsOf(param).forEach(b -> shapes.write(json, b.at(Graph.NONE)));
                 json.close(']').close('}');
             }
             json.close(']');
@@ -269,8 +269,8 @@ final class Items {
         json.key("jvm").open('{').field("kind", kind).field("binary_name", type.binaryName);
         modifiers(type.element);
         bounds(type.element.getTypeParameters());
-        types("implements", type.element.getInterfaces());
-        types("permits", type.element.getPermittedSubclasses());
+        types("implements", type.element.getInterfaces().stream().map(i -> shapes.supertype(type.element, i)).toList());
+        types("permits", type.element.getPermittedSubclasses().stream().map(shapes::fresh).toList());
         if (type.outer != null) {
             json.key("outer");
             reference(type.outer);
@@ -298,7 +298,7 @@ final class Items {
         json.close('}');
     }
 
-    private void types(String name, List<? extends TypeMirror> types) {
+    private void types(String name, List<Shapes.Shape> types) {
         if (!types.isEmpty()) {
             json.key(name).open('[');
             types.forEach(t -> shapes.write(json, t));

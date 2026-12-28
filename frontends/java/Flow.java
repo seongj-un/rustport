@@ -192,7 +192,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     private Shapes.Shape self(TypeElement type) {
         Shapes.Shape shape = selves.get(type);
         if (shape == null) {
-            shape = shapes.fresh(type.asType()).at(Graph.NONE);
+            shape = shapes.itself(shapes.fresh(type.asType()).at(Graph.NONE));
             if (project.type(type) != null) {
                 shape = shape.at(graph.node());
                 made(shape, project.type(type));
@@ -204,6 +204,12 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     /** A method and what it overrides have one signature. */
     private void unifyOverrides(Project.TypeInfo type) {
+        for (Project.TypeInfo at = type; at != null; at = at.outer) {
+            scopes.add(at.element);
+            if (at.method != null) {
+                scopes.add(at.method.element);
+            }
+        }
         for (Project.MethodInfo info : type.allMethods()) {
             VariableElement component = info.isAdded() ? type.component(info) : null;
             if (component != null && !info.overrides.isEmpty()) {
@@ -212,6 +218,13 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             info.givenByLibrary.forEach(given -> shapes.flow(uses.given(given), result(info.element)));
             for (ExecutableElement over : info.overrides) {
                 TypeElement owner = Project.owner(over);
+                // The type parameters of the two methods are the same ones.
+                scopes.add(over);
+                List<? extends TypeParameterElement> own = info.element.getTypeParameters();
+                for (int i = 0; i < Math.min(own.size(), over.getTypeParameters().size()); i++) {
+                    graph.edge(shapes.instance(over.getTypeParameters().get(i)), shapes.instance(own.get(i)));
+                }
+                scopes.add(info.element);
                 Shapes.Shape above = shapes.asSuper(self(type.element), owner);
                 Shapes.Env env = above == null ? null : shapes.env(owner, above);
                 boolean ours = project.isProject(over);
@@ -226,6 +239,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
                 }
             }
         }
+        scopes.clear();
     }
 
     // Trees.
@@ -1033,7 +1047,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     /** What the type parameters of a class above stand for in the code of this one. */
     private Shapes.Env inherited(TypeElement owner) {
-        if (owner.getTypeParameters().isEmpty() || scopes.contains(owner)) {
+        if (shapes.parameters(owner).isEmpty() || scopes.contains(owner)) {
             return null;
         }
         for (Project.TypeInfo type : open) {
@@ -1073,7 +1087,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     }
 
     Shapes.Env envOf(Shapes.Shape on, TypeElement owner) {
-        Shapes.Shape above = on == null || owner.getTypeParameters().isEmpty() ? null : shapes.asSuper(on, owner);
+        Shapes.Shape above = on == null || shapes.parameters(owner).isEmpty() ? null : shapes.asSuper(on, owner);
         return above == null ? null : shapes.env(owner, above);
     }
 
@@ -1292,8 +1306,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             TypeMirror type = bound.get(params.get(i));
             args[i] = shapes.fresh(type != null ? type : project.named("java.lang.Object").asType());
         }
-        shapes.stands(params, args);
-        return new Shapes.Env(params, args, ofClass);
+        Shapes.Env env = new Shapes.Env(params, args, args.length, ofClass);
+        shapes.stands(env);
+        return env;
     }
 
     private void bind(TypeMirror formal, TypeMirror actual, Map<Element, TypeMirror> bound) {
@@ -1304,8 +1319,8 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         } else if (wanted instanceof ArrayType a && given instanceof ArrayType b) {
             bind(a.getComponentType(), b.getComponentType(), bound);
         } else if (wanted.getKind() == TypeKind.DECLARED && given.getKind() == TypeKind.DECLARED) {
-            List<? extends TypeMirror> a = ((DeclaredType) wanted).getTypeArguments();
-            List<? extends TypeMirror> b = ((DeclaredType) given).getTypeArguments();
+            List<? extends TypeMirror> a = Shapes.arguments((DeclaredType) wanted);
+            List<? extends TypeMirror> b = Shapes.arguments((DeclaredType) given);
             for (int i = 0; i < Math.min(a.size(), b.size()); i++) {
                 bind(a.get(i), b.get(i), bound);
             }
@@ -1386,8 +1401,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     @Override
     public Shapes.Shape visitNewClass(NewClassTree tree, Void unused) {
-        if (tree.getEnclosingExpression() != null) {
-            needs(tree, tree.getEnclosingExpression(), scan(tree.getEnclosingExpression(), null));
+        Shapes.Shape around = scan(tree.getEnclosingExpression(), null);
+        if (around != null) {
+            needs(tree, tree.getEnclosingExpression(), around);
         }
         List<Shapes.Shape> args = new ArrayList<>();
         List<ExpressionTree> trees = new ArrayList<>(tree.getArguments());
@@ -1397,6 +1413,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         ExecutableElement constructor = (ExecutableElement) element(tree);
         Shapes.Shape made = shapes.fresh(type(tree));
         TypeElement type = shapes.element(made);
+        isInside(made, type, around);
         if (tree.getClassBody() != null) {
             anonymous(tree, constructor, args, trees, type);
             made(made, project.type(type));
@@ -1413,10 +1430,31 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         return made;
     }
 
-    /** The arguments go to the constructor of the class above. */
+    /** An object of an inner class has the type arguments of the one around it. */
+    private void isInside(Shapes.Shape made, TypeElement type, Shapes.Shape around) {
+        int own = type.getTypeParameters().size();
+        if (made.args().length <= own || !(((DeclaredType) type.asType()).getEnclosingType() instanceof DeclaredType outer)) {
+            return;
+        }
+        TypeElement of = (TypeElement) outer.asElement();
+        Shapes.Shape above = around == null ? null : shapes.asSuper(around, of);
+        for (Project.TypeInfo at : around == null && !scopes.contains(of) ? open : List.<Project.TypeInfo>of()) {
+            above = above != null ? above : shapes.asSuper(self(at.element), of);
+        }
+        for (int i = 0; above != null && i < Math.min(above.args().length, made.args().length - own); i++) {
+            shapes.unify(made.args()[own + i], above.args()[i]);
+        }
+    }
+
+    /** The arguments go to the constructor of the class above, through the one of the class. */
     private void anonymous(NewClassTree tree, ExecutableElement constructor, List<Shapes.Shape> args, List<ExpressionTree> trees,
             TypeElement type) {
         TypeElement above = Project.element(type.getSuperclass());
+        for (Project.MethodInfo info : project.type(type).methods) {
+            if (info.isConstructor() && info.element.getParameters().size() == args.size()) {
+                pass(info.element, args, trees, null, tree, this::declared);
+            }
+        }
         if (project.type(above) != null) {
             for (Project.MethodInfo info : project.type(above).methods) {
                 if (info.isConstructor() && info.element.getParameters().size() == args.size()
