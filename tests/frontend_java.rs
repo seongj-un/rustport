@@ -3573,6 +3573,34 @@ fn a_constructor_of_an_inner_class_is_called_on_the_object_around_it() {
     assert_eq!(raises("Far(Main.Outer)"), [state]);
     assert_eq!(raises("Far(Main.Outer,int)"), [""; 0]);
 
+    // What the constructor gets goes to the fields of this object, and to
+    // those of the object around it.
+    let kept = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    interface Val { }
+    static class Odd implements Val { }
+    static class Sure implements Val { @Override public String toString() { return "sure"; } }
+    static class Out { class In<T> { T held; In(T t) { held = t; } } }
+    static class Far extends Out.In<Val> { Far(Out o) { o.super(new Odd()); } }
+    static class Plain { class In<T> { T held; In(T t) { held = t; } } }
+    static class Near extends Plain.In<Val> { Near(Plain o) { o.super(new Sure()); } }
+    static class Around<T> { T first; class In { T held; In(T t) { first = t; held = t; } } }
+    static class Low extends Around<Val>.In { Low(Around<Val> o) { o.super(new Odd()); } }
+
+    public static void main(String[] args) {
+        System.out.println(new Far(new Out()).held);
+        System.out.println(new Near(new Plain()).held);
+        Around<Val> around = new Around<>();
+        System.out.println(new Low(around).held);
+        System.out.println(around.first);
+    }
+}
+"#,
+    )]);
+    let text = "text that differs from run to run (toString of Main.Odd)";
+    assert_eq!(unsupported(&kept), [(13, text), (16, text), (17, text)]);
+
     if jdk(&program) >= 25 {
         let late = read_files(&[(
             "Main.java",
