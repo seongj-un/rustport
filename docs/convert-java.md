@@ -122,6 +122,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - 스택이 넘치거나 메모리가 모자라면 Java는 `StackOverflowError`와 `OutOfMemoryError`를 던지고, 옮긴 프로그램은 그 자리에서 끝납니다. 이름을 적어 잡는 `catch`는 변환을 멈추지만, `catch (Error e)`와 `catch (Throwable t)`는 다른 오류를 잡는 데도 흔히 쓰므로 멈추지 않습니다. 이런 프로그램은 두 경우에만 다르게 끝납니다.
 
+- Java는 `o instanceof Box<?>`에서 클래스만 보고, Rust는 `Box<String>`과 `Box<Integer>`를 다른 타입으로 봅니다. `Object`에 담긴 제네릭 클래스를 다른 타입 인자로 묻거나 비교하면, 또는 제네릭 클래스가 구현한 인터페이스인지 물으면(`o instanceof Shown`) 거짓이라고 하지 않고 이유를 말하며 멈춥니다. 뼈대가 제네릭 클래스에 적는 `GENERIC`(Java 이름)으로 알아봅니다.
+
 ## 파일 권한
 
 다른 언어와 같은 원칙입니다([convert.md](convert.md)의 파일 권한). Java가 파일을 만드는 호출은 권한 인자가 없어 언제나 0666, 폴더는 0777이고 프로그램의 상한도 그것입니다. 생성자와 초기값 안의 호출도 셉니다. 런타임에 파일 입출력이 아직 없어서 이런 프로그램은 지금은 멈춥니다.
