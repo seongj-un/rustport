@@ -321,7 +321,7 @@ issue #271의 규칙입니다. 전에는 알림만 남기고 모델을 불렀습
 | 실행 중에 만드는 코드 | `eval`, `exec`, `compile`, `__import__` | 읽을 값의 형식을 정해 직접 읽거나 `json.loads`를 씁니다. |
 | 빠져도 컴파일 오류가 나지 않는 구문 | 프로젝트의 데코레이터(`@timed`), 기반 클래스 둘 이상, `metaclass=`, `__getattr__` | 데코레이터가 하던 일을 함수 안에서 부르고, 기반 클래스를 하나로 줄입니다. |
 | 표준 모듈과 내장 함수의 이름에 다른 값을 넣거나 지우는 것(issue #229) | `builtins.print = log`, `json.dumps = dump`, `setattr(json, "dumps", dump)`, `del os.environ`, `j = json` 뒤의 `j.dumps = dump` | 변환된 프로그램은 늘 런타임의 것을 부릅니다. 새 함수를 그 이름으로 직접 부릅니다. `sys.path`와 `sys.dont_write_bytecode`는 Rust에서 할 일이 없어 멈추지 않습니다. |
-| `defaultdict`가 부르는 함수가 예외를 내는 것(issue #237) | `defaultdict(make)`이고 `make`에 `raise`가 있음 | 런타임의 `DefaultDict`는 없는 키를 읽을 때 예외를 낼 수 없습니다. `if key not in table:`에서 함수를 직접 부릅니다. |
+| `defaultdict`가 부르는 함수가 예외를 내는 것(issue #237) | `defaultdict(make)`, `defaultdict(partial(make, 1))`이고 `make`에 `raise`가 있음, `defaultdict(Row)`이고 `Row`의 `__init__`에 `raise`가 있음 | 런타임의 `DefaultDict`는 없는 키를 읽을 때 예외를 낼 수 없습니다. `if key not in table:`에서 함수를 직접 부릅니다. |
 | `sys.stdout`, `sys.stderr`, `sys.stdin`에 다른 값을 넣는 것 | `sys.stdout = io.StringIO()`, `setattr(sys, "stdout", f)`, `s = sys` 뒤의 `s.stdout = f`(issue #315) | 런타임의 `print`는 늘 실제 표준 출력에 씁니다. 스트림을 함수의 인자로 넘기고 `print(.., file=out)`으로 씁니다. 인코딩만 정하는 줄(`sys.stdout = open(sys.stdout.fileno(), "w", encoding="utf-8")`)에서도 멈춥니다. 변환된 프로그램은 늘 UTF-8로 쓰므로 그 줄은 지우면 됩니다. |
 
 - 이름마다 한 줄로 알려 줍니다. `datetime.datetime.now: main.py:12, main.py:40, store.py:3 외 2곳`처럼 처음 세 곳과 남은 수를 적고, 종류마다 이유를 한 번 적습니다. 보고서 `outside_uses`에는 `kind`, `name`, 모든 자리(`places`)가 있습니다.

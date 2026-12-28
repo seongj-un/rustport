@@ -12559,3 +12559,29 @@ fn a_long_name_in_a_mark_is_cut() {
         assert_eq!(marks, [expected]);
     }
 }
+
+/// Review of PR #370: a class whose `__init__` can raise, its own or the
+/// one it inherits, and `partial(make)` stop as `defaultdict(make)` does.
+#[test]
+fn a_defaultdict_of_a_class_or_a_partial_that_raises_stops() {
+    let start = "import functools\nfrom collections import defaultdict\n\n\nclass Row:\n    def __init__(self, n: int = 0) -> None:\n        if n < 1:\n            raise ValueError(\"n\")\n        self.n = n\n\n\nclass Sub(Row):\n    pass\n\n\nclass Plain:\n    def __init__(self) -> None:\n        self.n = 0\n\n\ndef make(n: int) -> int:\n    if n < 1:\n        raise ValueError(\"n\")\n    return n\n\n\ndef zero(n: int) -> int:\n    return 0\n\n\n";
+    for (maker, name) in [
+        ("Row", Some("Row")),
+        ("Sub", Some("Sub")),
+        ("functools.partial(make, 0)", Some("make")),
+        (
+            "functools.partial(functools.partial(make), 0)",
+            Some("make"),
+        ),
+        ("functools.partial(Row, 1)", Some("Row")),
+        ("Plain", None),
+        ("functools.partial(zero, 0)", None),
+        ("list", None),
+    ] {
+        let text = format!("{start}TABLE = defaultdict({maker})\nprint(TABLE[\"a\"])\n");
+        let expected: Vec<String> = (name.iter())
+            .map(|name| format!("Construct defaultdict({name}) main.py:31"))
+            .collect();
+        assert_eq!(uses_of(&[("main.py", &text)], None), expected, "{maker}");
+    }
+}

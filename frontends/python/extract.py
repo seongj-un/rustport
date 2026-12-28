@@ -10499,18 +10499,23 @@ class OutsideUses:
         return self.named_values[rel]
 
     def failing_maker(self, rel, n):
-        """`make` for `defaultdict(make)` with a function of the project that
-        can raise (issue #237): its error comes out of `d[key]`, where the
-        runtime has none to give."""
-        if not isinstance(n, ast.Call) or not n.args or not isinstance(n.args[0], (ast.Name, ast.Attribute)):
+        """`make` for `defaultdict(make)`, or for `defaultdict(partial(make,
+        1))`, with a function of the project that can raise or a class whose
+        `__init__` can (issue #237): its error comes out of `d[key]`, where
+        the runtime has none to give."""
+        if not isinstance(n, ast.Call) or not n.args:
             return None
-        scope = self.scopes[rel]
+        scope, maker = self.scopes[rel], n.args[0]
+        while isinstance(maker, ast.Call) and maker.args and scope.dotted(maker.func) == ("std", "functools", "partial"):
+            maker = maker.args[0]
+        if not isinstance(maker, (ast.Name, ast.Attribute)):
+            return None
         if scope.dotted(n.func) != ("std", "collections", "defaultdict") or self.program.bound_here_at(rel, n.func, getattr(n.func, "id", "")):
             return None
-        found = scope.dotted(n.args[0])
-        name = found[2] if found and found[0] == "project" else getattr(n.args[0], "id", None)
-        unit = self.program.units.get((found[1] if found and found[0] == "project" else rel, name))
-        return name if unit is not None and unit.raises else None
+        found = scope.dotted(maker)
+        made = found[1:] if found and found[0] == "project" else (rel, getattr(maker, "id", None))
+        unit = self.program.units.get(made) or self.program.units.get(self.program.inherited(made, "__init__"))
+        return made[1] if unit is not None and unit.raises else None
 
     def add(self, rel, node, kind, name):
         # The text of a decorator is as long as the source makes it.
