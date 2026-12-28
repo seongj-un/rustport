@@ -4529,6 +4529,15 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "const all: Sink[] = [new Memory(\"m\")];\nconst more: Sink[] = [...all, ...new Set<Sink>([new Strict()])];\nmore.forEach(lend);\nconst same = <T>(x: T): T => x;\nconsole.log(more.map(same).map((s: Sink) => s.size()).reduce((a, b) => Math.max(a, b), 0));",
             None,
         ),
+        // `T | undefined` takes any object, and gives the same one on.
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nconst some = [all[0], undefined].filter(Boolean) as Sink[];\nsome.forEach(lend);",
+            None,
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"m\")];\nfunction present<T>(x: T | null | undefined): x is T { return x != null; }\nall.map((s) => (s.size() > 0 ? s : undefined)).filter(present).forEach(lend);",
+            None,
+        ),
         // Classes and interfaces no trait is written for.
         (
             "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",
@@ -4906,6 +4915,90 @@ use(strict, []);
         let refused = format!("an object used again after it is handed over, main.ts:{line}");
         assert_eq!(objects.refused, kept.then_some(refused), "{body}");
     }
+}
+
+/// Second security review of PR #273: a type that is not followed to its end
+/// may hold an object. JavaScript computes every constant once, so to do the
+/// same is safe where it holds none.
+#[test]
+fn constants_of_a_type_too_long_to_follow_are_computed_once() {
+    // `z` is looked at last, after nine others of the same `Field`.
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let all = |each: &dyn Fn(&str) -> String| names.map(each).concat();
+    for (ty, value, in_order) in [("Sink", "new Memory(\"z\")", true), ("number", "0", false)] {
+        let program = read_main(&format!(
+            "{SINKS}interface Model {{ {}z: {ty} }}
+interface Field<K extends keyof Model> {{ value: Model[K] }}
+const form: {{ z: Field<\"z\">; {}}} = {{ z: {{ value: {value} }}, {}}};
+function last() {{ return form.z.value; }}
+console.log(last() === last());
+",
+            all(&|n| format!("{n}: number; ")),
+            all(&|n| format!("{n}: Field<\"{n}\">; ")),
+            all(&|n| format!("{n}: {{ value: 1 }}, ")),
+        ));
+        let found = constants(&program).into_iter().find(|c| c.0 == "form");
+        assert_eq!(found.expect(ty).3, in_order, "{ty}");
+    }
+}
+
+/// Second security review of PR #273: the same two types inside a generic
+/// type with many arguments are compared once. Compared for every argument
+/// at every depth, these took all the memory there is.
+#[test]
+fn types_with_many_arguments_in_each_other_are_compared_once() {
+    let params: Vec<String> = (0..10).map(|i| format!("T{i}")).collect();
+    let mut code = format!("{SINKS}interface P<{}> {{ v: T0 }}\n", params.join(", "));
+    for name in ["Memory", "Sink"] {
+        let mut held = name.to_string();
+        for i in 0..8 {
+            code += &format!("type {name}{i} = P<{}>;\n", vec![held; 10].join(", "));
+            held = format!("{name}{i}");
+        }
+    }
+    code += "function use(p: Sink7): void {}\nuse({} as Memory7);\n";
+    let program = read_main(&code);
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    let line = code.lines().count();
+    let other = format!("a value of another type, main.ts:{line}");
+    assert_eq!(objects.refused, Some(other));
+}
+
+/// Issue #302: `call([1, 2])` calls a function of the program, and has no
+/// other function before it as `isArray.call(..)` does. `call` ended the
+/// frontend with a TypeError.
+#[test]
+fn functions_named_like_those_of_every_function_are_plain_functions() {
+    for name in ["call", "apply", "bind"] {
+        for (of, callee) in [
+            (
+                format!("function {name}(rows: number[]) {{ console.log(rows); }}"),
+                name.to_string(),
+            ),
+            (
+                format!("const own = {{ {name}: (rows: number[]) => console.log(rows) }};"),
+                format!("own.{name}"),
+            ),
+        ] {
+            let program = read_main(&format!(
+                "{SINKS}{of}\nconst sink: Sink = new Memory(\"a\");\nsink.write(\"b\");\n{callee}([1, 2]);\n"
+            ));
+            let objects = interface(&program, "Sink").objects.clone();
+            assert_eq!(objects.expect(&callee).refused, None, "{callee}");
+        }
+    }
+    // What is given to the function before `call` is still looked at.
+    let program = read_main(&format!(
+        "{SINKS}const sink: Sink = new Memory(\"a\");\nconsole.log.call(console, [sink]);\n"
+    ));
+    let refused = interface(&program, "Sink").objects.clone().unwrap().refused;
+    let line = SINKS.lines().count() + 2;
+    assert_eq!(
+        refused,
+        Some(format!(
+            "used other than through its members, main.ts:{line}"
+        ))
+    );
 }
 
 /// Issue #157: an interface with functions stays an object with functions
