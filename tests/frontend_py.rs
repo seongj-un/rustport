@@ -10886,10 +10886,11 @@ fn an_object_whose_making_uses_a_state_is_made_once() {
 
 /// Review of PR #342: an alias that takes the name of a dataclass ended the
 /// frontend, which looked for the fields in the assignment. It gives the
-/// program now, and the check of it names what stops: a file with two items
-/// of one name.
+/// program with the alias alone, and a mark at the alias that names what
+/// stops the conversion: two items of one name (issue #315). Before, the
+/// check of the program refused it, with the name and no line.
 #[test]
-fn an_alias_with_the_name_of_a_dataclass_is_refused_with_the_name() {
+fn an_alias_with_the_name_of_a_dataclass_is_marked_with_the_name() {
     for alias in [
         "A = Optional[A]",
         "A = A | None",
@@ -10899,12 +10900,19 @@ fn an_alias_with_the_name_of_a_dataclass_is_refused_with_the_name() {
         let code = format!(
             "from dataclasses import dataclass, field\nfrom typing import Optional, TypeAlias\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\n{alias}\n"
         );
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("main.py"), code).unwrap();
-        let err = extract_py(dir.path(), None).unwrap_err();
+        let program = program_of(&[("main.py", &code)]);
+        let marks: Vec<(&str, u32, &str)> = (program.unsupported.iter())
+            .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+            .collect();
+        assert_eq!(
+            marks,
+            [("main.py", 10, "module name defined twice (A)")],
+            "{alias}"
+        );
+        let items = &program.modules[0].items;
         assert!(
-            err.message().ends_with("main.py: 이름이 두 번 나옵니다: A"),
-            "{alias}: {err:?}"
+            matches!(items.as_slice(), [Item::TypeAlias(a)] if a.name == "A"),
+            "{alias}: {items:?}"
         );
     }
 }

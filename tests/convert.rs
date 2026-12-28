@@ -3403,8 +3403,10 @@ fn what_only_computes_goes_on_and_a_star_import_has_its_own_reason() {
 }
 
 /// Issues #229 and #315: a name of a standard module that the program gives
-/// another value, and two functions of one name in a file, stop before any
-/// model call, each with its place. A package that hands on the names of
+/// another value, two functions of one name in a file, and an alias with the
+/// name of the class in it, stop before any model call, each with its place.
+/// The skeleton is made before the stop, so an alias left with only itself
+/// inside has to end there too. A package that hands on the names of
 /// its files goes on: it stopped as an answer of the frontend that the
 /// reader does not take.
 #[test]
@@ -3412,6 +3414,7 @@ fn a_replaced_standard_name_and_a_name_defined_twice_stop() {
     let _serial = serial();
     let replaced = "import json\n\n\ndef own(x: object) -> str:\n    return \"\"\n\n\njson.dumps = own\nprint(json.dumps(1))\n";
     let twice = "def size(x: int) -> int:\n    return x\n\n\ndef size(x: int) -> int:\n    return x + 1\n\n\nprint(size(1))\n";
+    let alias = "from dataclasses import dataclass, field\nfrom typing import Optional\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\nA = Optional[A]\n\n\ndef first(rows: list[A], a: A) -> A:\n    return rows[0] if rows else a\n\n\nprint(first([], None))\n";
     let main = "from zoo import Dog\n\n\nclass Pup(Dog):\n    pass\n\n\ndef name(d: Dog) -> str:\n    return d.name\n\n\nprint(name(Pup(\"a\")))\n";
     let dog = "class Dog:\n    def __init__(self, name: str) -> None:\n        self.name = name\n";
     let uses = serde_json::json!([{
@@ -3420,6 +3423,7 @@ fn a_replaced_standard_name_and_a_name_defined_twice_stop() {
     let names = serde_json::json!([
         "main.py:5: module name defined twice (size): def size(x: int) -> int:"
     ]);
+    let aliases = serde_json::json!(["main.py:10: module name defined twice (A): A = Optional[A]"]);
     for (files, why, key, listed) in [
         (
             vec![("main.py", replaced)],
@@ -3432,6 +3436,12 @@ fn a_replaced_standard_name_and_a_name_defined_twice_stop() {
             "같은 이름의 함수, 클래스, 값을 두 번 정해",
             "names_defined_twice",
             Some(names),
+        ),
+        (
+            vec![("main.py", alias)],
+            "같은 이름의 함수, 클래스, 값을 두 번 정해",
+            "names_defined_twice",
+            Some(aliases),
         ),
         (
             vec![
