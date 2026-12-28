@@ -2908,7 +2908,8 @@ fn constants_the_program_changes_stop_before_any_model_call() {
 /// attribute, a compiled pattern with a `$`, a counter in a module
 /// variable. Each with one thing more that the rules cannot see through
 /// stops as before: a subclass, a group in a repeat, a copy of the
-/// variable in another module.
+/// variable in another module. So does a value that a function reads and
+/// that stands between a name set inside a loop and its use (issue #294).
 #[test]
 fn counters_and_compiled_patterns_reach_the_model() {
     let _serial = serial();
@@ -2917,6 +2918,8 @@ fn counters_and_compiled_patterns_reach_the_model() {
     let state = "total = 0\n\n\ndef add(n: int) -> int:\n    global total\n    total += n\n    return total\n";
     let child = format!("{account}\n\nclass Child(Account):\n    pass\n");
     let repeat = line.replace("(.*)$", "(?:(\\w)-)*$");
+    let asks = "for n in range(3):\n    last = n\n\nname = input()\n\n\ndef show() -> None:\n    print(name)\n\n\nshow()\n";
+    let between = format!("{asks}print(last)\n");
     for (what, files, stopped) in [
         ("a class attribute", vec![("main.py", account)], None),
         (
@@ -2949,6 +2952,12 @@ fn counters_and_compiled_patterns_reach_the_model() {
             ],
             Some("constants_changed"),
         ),
+        ("a value that is asked", vec![("main.py", asks)], None),
+        (
+            "between a name and its use",
+            vec![("main.py", &*between)],
+            Some("names_inside_statements"),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let replay = dir.path().join("empty-replay");
@@ -2964,7 +2973,11 @@ fn counters_and_compiled_patterns_reach_the_model() {
             stopped.is_none(),
             "{what}: {stdout}"
         );
-        for key in ["constants_changed", "regex_outside_v1"] {
+        for key in [
+            "constants_changed",
+            "regex_outside_v1",
+            "names_inside_statements",
+        ] {
             assert_eq!(
                 report.get(key).map(|found| found.as_array().unwrap().len()),
                 (stopped == Some(key)).then_some(1),
@@ -4042,20 +4055,22 @@ pub fn main_guard() {
 }
 ```"#;
 
-/// Issue #250: a program that calls `input()` with and without a prompt,
-/// next to `sys.stdin.readline()`, writes the same and ends the same as
-/// under CPython: with all it asks for, with a number that is none, and
-/// where the input ends early (`EOFError`, caught and not). The bodies are
-/// written by hand, on the signatures the frontend's `EOFError` gives.
-#[test]
-fn a_program_that_asks_for_input_runs_like_the_original() {
+/// Fills the Python project `tests/fixtures/skeleton/<name>` with
+/// `answer`, written by hand, builds it, and compares it with the original
+/// under CPython for each case: standard input, exit code and the last
+/// line of standard error. The prompts are returned.
+fn filled_by_hand_runs_like_the_original(
+    name: &str,
+    answer: &str,
+    cases: &[(&str, i32, &str)],
+) -> Vec<String> {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let project = repo().join("tests/fixtures/skeleton/asks-input");
-    let target = shared_target("convert-asks-input");
+    let project = repo().join("tests/fixtures/skeleton").join(name);
+    let target = shared_target(&format!("convert-{name}"));
     let options = ConvertOptions {
         project: project.clone(),
-        out: dir.path().join("asks-input-rs"),
+        out: dir.path().join(format!("{name}-rs")),
         lang: Some(rustport::lang::Lang::Python),
         model: "scripted".into(),
         record_llm: None,
@@ -4067,7 +4082,7 @@ fn a_program_that_asks_for_input_runs_like_the_original() {
     let input = convert::read_input(&options.project, options.lang).unwrap();
     convert::prepare_out(&options.out).unwrap();
     let skeleton = rustport::skeleton::generate(&input.program, &input.package);
-    let backend = Scripted::new(&[ASKS_INPUT]);
+    let backend = Scripted::new(&[answer]);
     rustport::verify::run_with(
         &input,
         &skeleton,
@@ -4082,30 +4097,9 @@ fn a_program_that_asks_for_input_runs_like_the_original() {
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["build_ok"], true, "{report:#}");
     assert_eq!(report["counts"]["failed"], 0, "{report:#}");
-    let prompts = backend.prompts.borrow();
-    assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
 
     let program = target.join("release").join(&skeleton.package);
-    let end = "EOFError: EOF when reading a line";
-    for (stdin, code, error) in [
-        ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
-        ("사과\nx3\n\n 4 \r\n1 2\n1e3\n", 0, ""),
-        (
-            "사과\n3\n1 z\n",
-            1,
-            "ValueError: invalid literal for int() with base 10: 'z'",
-        ),
-        (
-            "사과\n3\n1 2\nabc",
-            1,
-            "ValueError: could not convert string to float: 'abc'",
-        ),
-        ("사과\nx", 1, end),
-        ("사과\n3", 1, end),
-        ("사과\n3\n1 2\n", 1, end),
-        ("", 1, end),
-    ] {
+    for (stdin, code, error) in cases {
         let run = |program: &mut common::Run| {
             let mut spec = program
                 .env("LC_ALL", "C.UTF-8")
@@ -4117,11 +4111,167 @@ fn a_program_that_asks_for_input_runs_like_the_original() {
             (out.status.code(), text(&out.stdout), last)
         };
         let original = run(common::Run::new("python3").arg(project.join("src/main.py")));
-        assert_eq!(original.0, Some(code), "{stdin:?}: {original:?}");
-        assert_eq!(original.2, error, "{stdin:?}");
+        assert_eq!(original.0, Some(*code), "{stdin:?}: {original:?}");
+        assert_eq!(original.2, *error, "{stdin:?}");
         let ours = run(&mut common::Run::new(&program));
         assert_eq!(ours, original, "{stdin:?}");
     }
+    backend.prompts.into_inner()
+}
+
+const END_OF_INPUT: &str = "EOFError: EOF when reading a line";
+
+/// Issue #250: a program that calls `input()` with and without a prompt,
+/// next to `sys.stdin.readline()`, writes the same and ends the same as
+/// under CPython: with all it asks for, with a number that is none, and
+/// where the input ends early (`EOFError`, caught and not). The bodies are
+/// written by hand, on the signatures the frontend's `EOFError` gives.
+#[test]
+fn a_program_that_asks_for_input_runs_like_the_original() {
+    let no_int = "ValueError: invalid literal for int() with base 10: 'z'";
+    let no_float = "ValueError: could not convert string to float: 'abc'";
+    let prompts = filled_by_hand_runs_like_the_original(
+        "asks-input",
+        ASKS_INPUT,
+        &[
+            ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
+            ("사과\nx3\n\n 4 \r\n1 2\n1e3\n", 0, ""),
+            ("사과\n3\n1 z\n", 1, no_int),
+            ("사과\n3\n1 2\nabc", 1, no_float),
+            ("사과\nx", 1, END_OF_INPUT),
+            ("사과\n3", 1, END_OF_INPUT),
+            ("사과\n3\n1 2\n", 1, END_OF_INPUT),
+            ("", 1, END_OF_INPUT),
+        ],
+    );
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
+}
+
+/// The bodies of `tests/fixtures/skeleton/module-input`, written by hand.
+const MODULE_INPUT: &str = r#"```rust
+fn or_end<T>(value: Result<T, py::PyErr>) -> T {
+    match value {
+        Ok(value) => value,
+        Err(e) => end(e.into()),
+    }
+}
+
+fn end(e: Exception) -> ! {
+    py::eprint(&format!("{}: {}", e.class_name(), e.message()));
+    py::sys::exit(1)
+}
+
+impl Person {
+    pub fn new(name: &str, age: i64) -> Self {
+        Self {
+            name: name.to_string(),
+            age,
+            answers: 0,
+        }
+    }
+
+    pub fn answered(&mut self) {
+        self.answers += 1;
+    }
+}
+
+pub fn miles_to_km(miles: f64) -> f64 {
+    miles / 0.621371
+}
+
+pub fn km_to_miles(km: f64) -> f64 {
+    km * 0.621371
+}
+
+pub fn greet() {
+    py::print(&format!("Hello, {} ({})", name(), age()));
+}
+
+pub fn init_value_of_name() -> String {
+    or_end(py::input("Name: "))
+}
+
+pub fn init_value_of_age() -> i64 {
+    or_end(py::int_parse(&or_end(py::input("Age: "))))
+}
+
+pub fn person() -> Person {
+    Person::new(&name(), age())
+}
+
+pub fn init_value_of_choice() -> String {
+    py::strip(&or_end(py::input("Choose conversion (1-2): ")), None)
+}
+
+pub fn module_init() {
+    py::print("Unit Converter");
+}
+
+pub fn module_init_2() {
+    greet();
+}
+
+pub fn module_init_3() {
+    py::print("1. Kilometers to Miles");
+    py::print("2. Miles to Kilometers");
+}
+
+fn convert() -> Result<(), Exception> {
+    if choice() == "1" {
+        let km = py::float_parse(&py::input("Enter Kilometers: ")?)?;
+        PERSON_STATE.with_borrow_mut(|p| p.answered());
+        let miles = py::format(&km_to_miles(km), ".2f")?;
+        py::print(&format!("{} km = {miles} miles", py::str(&km)));
+    } else if choice() == "2" {
+        let miles = py::float_parse(&py::input("Enter Miles: ")?)?;
+        PERSON_STATE.with_borrow_mut(|p| p.answered());
+        let km = py::format(&miles_to_km(miles), ".2f")?;
+        py::print(&format!("{} miles = {km} km", py::str(&miles)));
+    } else {
+        py::print("Invalid choice");
+    }
+    Ok(())
+}
+
+pub fn module_init_4() {
+    match convert() {
+        Ok(()) => {}
+        Err(e) if e.is_instance("ValueError") => py::print("Please enter a valid number"),
+        Err(e) => end(e),
+    }
+}
+
+pub fn main_guard() {
+    PERSON_STATE.with_borrow(|p| {
+        py::print(&format!("{}: {} ({})", p.name, p.answers, choice()));
+    });
+}
+```"#;
+
+/// Issue #294: a script asks at its top level and reads the answers more
+/// than once, in statements, a function, an object that it changes and the
+/// main guard. Each question comes once, at its place between the other
+/// output, and an answer that is no number ends the program there.
+#[test]
+fn a_program_that_asks_at_its_top_level_asks_once() {
+    filled_by_hand_runs_like_the_original(
+        "module-input",
+        MODULE_INPUT,
+        &[
+            ("Kim\n20\n2\n5\n", 0, ""),
+            ("Kim\n20\n 1 \n3.5\n", 0, ""),
+            ("Kim\n20\n9\n", 0, ""),
+            ("Kim\n20\n2\nfive\n", 0, ""),
+            (
+                "Kim\nx\n",
+                1,
+                "ValueError: invalid literal for int() with base 10: 'x'",
+            ),
+            ("Kim\n20\n1", 1, END_OF_INPUT),
+            ("", 1, END_OF_INPUT),
+        ],
+    );
 }
 
 /// Issue #35 (Cassandra): a recording says whether c2rust's translations

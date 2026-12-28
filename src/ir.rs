@@ -895,11 +895,11 @@ pub struct Const {
     /// constant of its own, a pattern of one name among them (issue #155).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pattern: Vec<String>,
-    /// TypeScript: the first value depends on when it is computed (it
-    /// calls code that prints, reads a file or throws, or it reads a
-    /// variable the program changes): it is computed once, at its place
-    /// among the module's top-level statements. The default, `false`: the
-    /// value is the same whenever it is computed (issue #155).
+    /// TypeScript and Python: the first value depends on when it is
+    /// computed (it calls code that prints, reads a file or throws, or it
+    /// reads a variable the program changes): it is computed once, at its
+    /// place among the module's top-level statements. The default, `false`:
+    /// the value is the same whenever it is computed (issues #155, #294).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_order: bool,
 }
@@ -1137,6 +1137,13 @@ pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
 /// state.py, `state.total = 5`): the rules' state is one value for both
 /// (issue #182).
 pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and set later";
+
+/// The start of the `construct` of an [`Unsupported`] entry for a Python
+/// module value that would cut the statements between a name one of them
+/// sets inside and its use, and that other code reads (issue #294): the
+/// name is a local of the Rust function of the statements. `convert` stops
+/// before any model call.
+pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set inside a statement";
 
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
