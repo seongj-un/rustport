@@ -13129,3 +13129,79 @@ fn what_a_part_of_a_try_binds_reaches_its_except_and_finally() {
     assert_eq!(expected.len(), 8);
     assert_eq!(found, expected);
 }
+
+/// Review of PR #381: a method kept in a field holds a copy of the object it
+/// was taken off, so what changes that object later stops. That is also so
+/// where a function gave the object back; one made for it is not in `env`.
+const KEPT_OFF_WHAT_A_CALL_GAVE: &str = r#"from typing import Callable
+
+
+class Ext:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.count = 0
+
+    def parse(self, x: int) -> int:
+        return self.count + x
+
+
+class Env:
+    def __init__(self) -> None:
+        self.exts: list[Ext] = [Ext("a")]
+
+    def every(self) -> list[Ext]:
+        return self.exts
+
+    def gathered(self) -> list[Ext]:
+        out = []
+        for e in self.exts:
+            out.append(e)
+        return out
+
+    def made(self) -> list[Ext]:
+        return [Ext("b")]
+
+    def run(self) -> int:
+        p = Parser(self)
+        for e in self.exts:
+            e.count += 1
+        return p.table["a"](1)
+
+
+class Parser:
+    def __init__(self, env: Env) -> None:
+        self.table: dict[str, Callable[[int], int]] = {}
+        KEPT
+
+
+print(Env().run())
+"#;
+
+#[test]
+fn a_method_kept_off_what_a_function_gives_back_stops() {
+    let each = |from: &str| format!("for e in {from}:\n            self.table[e.name] = e.parse");
+    let reason = format!("{CALLBACK_OUTSIDE_V1} (a function that stays uses self, which changes)");
+    for (kept, stops) in [
+        (each("env.exts"), true),
+        (each("env.every()"), true),
+        (each("env.gathered()"), true),
+        (
+            r#"self.table["a"] = env.every()[0].parse"#.to_string(),
+            true,
+        ),
+        (each("env.made()"), false),
+        (
+            r#"self.table["b"] = env.made()[0].parse"#.to_string(),
+            false,
+        ),
+    ] {
+        let source = KEPT_OFF_WHAT_A_CALL_GAVE.replace("KEPT", &kept);
+        let program = program_of(&[("main.py", &source)]);
+        let reasons: Vec<&str> = (program.unsupported.iter())
+            .map(|u| u.construct.as_str())
+            .filter(|c| c.starts_with(CALLBACK_OUTSIDE_V1))
+            .collect();
+        let expected: &[&str] = if stops { &[&reason] } else { &[] };
+        assert_eq!(reasons, expected, "{kept}");
+    }
+}

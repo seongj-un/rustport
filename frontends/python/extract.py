@@ -1617,6 +1617,9 @@ class Program:
         # what a name has been given to hold. `Analyzer.value` has
         # ("<result>", index, steps) for one, or for what is `steps` into it.
         self.results = []
+        # For each, once every function is read: the (who, depth, known) that
+        # it is a part of (`Extractor.settle_results`).
+        self.result_parts = []
         # file -> names another module rebinds through it (`consts.MODE =
         # 0o775` in main.py), from Extractor.outside_rebinds.
         self.rebound_outside = {}
@@ -2804,6 +2807,17 @@ class Program:
                 return cls[0], f"{cls[1]}.{name}"
             cls = self.parent(cls)
         return None
+
+    def owners(self, found):
+        """Who the owners of `Analyzer.value` are, with what a call gave
+        followed to what it is known to be a part of."""
+        owners = {}
+        for who, _ in found:
+            if not is_result(who):
+                owners[who] = None
+            elif who[1] < len(self.result_parts):
+                owners.update(dict.fromkeys(sorted({end for end, _, known in self.result_parts[who[1]] if known}, key=str)))
+        return list(owners)
 
     def join_overriding(self):
         """Makes a unit for the methods that classes below its own have in
@@ -5279,7 +5293,8 @@ class Extractor:
         for key, unit in by_key.items():
             if key[0] == "<below>":
                 self.gives_as_below(unit)
-        given_back, parts = {}, [set() for _ in results]
+        given_back = {}
+        parts = program.result_parts = [set() for _ in results]
         waiting = {}  # a function or a result -> what is a part of it
         for index, (callee, given) in enumerate(results):
             for of in {callee, *(who[1] for owners in given.values() for who, _ in owners if is_result(who))}:
@@ -7064,6 +7079,11 @@ class Analyzer:
             if isinstance(node, ast.Attribute) and node.attr in (*PLACING_METHODS, *SPREADING_METHODS) and id(node) not in self.called:
                 # `self.visit(rows.append)`
                 self.put(node.value, held_in(self.whatever()))
+            made = node
+            while isinstance(made, ast.Subscript) or made is node and isinstance(node, ast.Attribute):
+                made = made.value
+            if isinstance(made, ast.Call) and id(node) not in self.called:
+                self.value(made)  # for `is_bound` of `store.first().finish`
         elif isinstance(node, ast.Attribute):
             self.timing.attrs.add(node.attr)
         if isinstance(node, ast.Raise):
@@ -7659,7 +7679,7 @@ class FunctionValues:
     def is_bound(self, an, node):
         """Whether an expression is a method taken off its object
         (`self.add`, `log.append`): a function that holds the object."""
-        if not isinstance(node, ast.Attribute) or not self.is_value(node) or all(is_result(who) for who, _ in an.value(node.value)):
+        if not isinstance(node, ast.Attribute) or not self.is_value(node) or not self.program.owners(an.value(node.value)):
             return False
         if self.function_of(an, node) is not None:
             return True
@@ -8896,8 +8916,8 @@ class FunctionValues:
             if not isinstance(at, ast.Name) or not isinstance(at.ctx, ast.Load):
                 continue
             uses = self.used_of(an, node, at)
-            owners = [who for who, _ in an.value(at) if not is_result(who)]
-            who = "self" if "self" in owners else owners[0] if owners else None
+            owners = self.program.owners(an.value(at))
+            who = "self" if "self" in owners else next((who for who in owners if who in params), None)
             if who != "self" and at.id in params:
                 who = at.id  # also where it is given a variable of the module
             if at.id != an.self_name and at.id not in params and (who == "self" and unit.cls or who in params):
