@@ -2169,6 +2169,107 @@ fn an_enum_whose_values_are_combined_is_an_integer() {
     assert_eq!(skeleton.notes, Vec::<String>::new());
 }
 
+/// Issue #316: `typedef int bool;` makes `bool` an `int`, which keeps a 2,
+/// and C puts any number in an enum of that name (`return n;`). Rust's
+/// `bool` holds neither: it is for C's own `_Bool`.
+#[test]
+fn a_bool_of_the_programs_own_is_the_type_it_names() {
+    let used = "struct lamp { bool on; bool dim : 1; };
+static bool level = 2;
+static bool next(bool b) { level = b + 1; return level; }
+int main(void) { struct lamp l = {next(1), 1}; return l.on + l.dim; }
+";
+    // What names `bool`, what the skeleton declares for it, how its types
+    // are written and the first value of `level`.
+    let cases = [
+        ("typedef int bool;", "pub type Bool = i32;\n", "Bool", "2"),
+        (
+            "typedef unsigned char bool;",
+            "pub type Bool = u8;\n",
+            "Bool",
+            "2",
+        ),
+        (
+            "typedef enum { false, true } bool;",
+            "/// C `enum bool`, an integer as in C: a comparison or any other number may be put in it.\npub type Bool = u32;\n",
+            "Bool",
+            "2",
+        ),
+        // The enum has the name `Bool` already.
+        (
+            "typedef enum Bool { no, yes } bool;",
+            "pub type Bool2 = Bool;\n",
+            "Bool2",
+            "2",
+        ),
+        ("#include <stdbool.h>", "", "bool", "true"),
+        (
+            "typedef _Bool bool;",
+            "pub type Bool = bool;\n",
+            "bool",
+            "true",
+        ),
+        ("#define bool _Bool", "", "bool", "true"),
+    ];
+    for (named, declared, ty, first) in cases {
+        let program = program_of(&format!("{named}\n{used}"));
+        let skeleton = skeleton::generate(&program, "own");
+        let code = &skeleton.render_alone().files["src/main_c.rs"];
+        for want in [
+            declared.to_string(),
+            format!("    pub on: {ty},\n    pub dim: {ty},\n"),
+            format!("fn next(mut b: {ty}) -> {ty} {{"),
+            format!("pub static LEVEL_STATE: std::cell::RefCell<{ty}>"),
+        ] {
+            assert!(code.contains(&want), "{named}: {want}\n---\n{code}");
+        }
+        let level = skeleton.slots.iter().find(|s| s.ts_name == "level");
+        let body = level.and_then(|s| s.rule_body.as_deref()).unwrap_or("");
+        assert!(
+            body.starts_with(&format!("{{\n    {first}")),
+            "{named}: {body}"
+        );
+        assert!(!code.contains("pub enum Bool"), "{named}\n---\n{code}");
+    }
+}
+
+/// Issue #316: the `bool` of one `.c` file is not that of the file beside
+/// it, which reads `<stdbool.h>`; that of a header is.
+#[test]
+fn a_bool_of_the_programs_own_reaches_the_files_that_read_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        ("own.h", "typedef int bool;\nbool twice(bool b);\n"),
+        (
+            "own.c",
+            "#include \"own.h\"\nbool twice(bool b) { return b * 2; }\n",
+        ),
+        ("run.h", "int run(int n);\n"),
+        (
+            "run.c",
+            "#include \"own.h\"\n#include \"run.h\"\nstatic bool more(bool b) { return b + 1; }\nint run(int n) { return twice(more(n)); }\n",
+        ),
+        (
+            "main.c",
+            "#include <stdbool.h>\n#include \"run.h\"\nstatic bool some(bool b) { return !b; }\nint main(void) { return run(some(false)); }\n",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let files = skeleton::generate(&program, "both").render_alone().files;
+    for (file, want) in [
+        ("src/own.rs", "pub type Bool = i32;\n"),
+        ("src/own.rs", "pub fn twice(mut b: Bool) -> Bool {"),
+        ("src/run.rs", "use crate::own::{Bool, twice};\n"),
+        ("src/run.rs", "fn more(mut b: Bool) -> Bool {"),
+        ("src/main_c.rs", "fn some(mut b: bool) -> bool {"),
+    ] {
+        let code = &files[file];
+        assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+    }
+}
+
 /// Issue #181: clang lists the elements of a partly filled initializer
 /// under another name, and what is called or indexed there was not seen.
 #[test]

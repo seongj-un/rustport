@@ -1099,13 +1099,18 @@ impl Gen<'_> {
                         .expect("declared aliases have a value type");
                     // The frontend gives an enum as an integer type when a
                     // Rust enum cannot hold what the program puts in it.
-                    let (what, about) = if t.snippet.source.starts_with("enum") {
+                    let (what, about) = if !t.snippet.source.starts_with("enum") {
+                        ("typedef", "")
+                    } else if t.name == "bool" {
+                        (
+                            "enum",
+                            ", an integer as in C: a comparison or any other number may be put in it",
+                        )
+                    } else {
                         (
                             "enum",
                             ", an integer as in C: a Rust enum cannot hold combined or equal values",
                         )
-                    } else {
-                        ("typedef", "")
                     };
                     let _ = write!(
                         header,

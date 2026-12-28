@@ -908,9 +908,10 @@ fn points_to_char(node: &Value) -> bool {
 
 /// The enums, by tag, typedef or constant, whose values the program
 /// combines as bits: an operand of `|`, `&`, `^`, `~` or their assignments
-/// is one of its constants or has its type. By name over all files, so one
-/// of the same name elsewhere counts too: an integer type is right for any
-/// enum.
+/// is one of its constants or has its type; and the enum a typedef calls
+/// `bool`, which C gives the result of any comparison and any other number
+/// (`return n;`). By name over all files, so one of the same name elsewhere
+/// counts too: an integer type is right for any enum.
 fn combined_enums(units: &[Unit]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut todo: Vec<&Value> = units
@@ -930,6 +931,9 @@ fn combined_enums(units: &[Unit]) -> BTreeSet<String> {
             for operand in children {
                 enum_names(operand, &mut found);
             }
+        }
+        if clang::kind(node) == "TypedefDecl" && clang::name(node) == Some("bool") {
+            enum_names(node, &mut found);
         }
         todo.extend(children);
     }
@@ -2142,6 +2146,15 @@ impl Builder<'_> {
         }
     }
 
+    /// Whether `bool` is a type of the program in the files of the module
+    /// being read (`typedef int bool;`): not C's own, nor another name for
+    /// it (`typedef _Bool bool;`).
+    fn has_own_bool(&self) -> bool {
+        let read = self.read_with(&self.typedefs, "bool", &self.module);
+        read.iter()
+            .any(|p| p.kind != Kind::Alias || !matches!(p.means.as_str(), "_Bool" | "bool"))
+    }
+
     fn typedef_type(&self, name: &str) -> Type {
         if let Some((bits, signed)) = ctype::standard_int(name) {
             return Type::CInt {
@@ -2156,7 +2169,7 @@ impl Builder<'_> {
                 args: Vec::new(),
             };
         }
-        if name == "bool" {
+        if name == "bool" && !self.has_own_bool() {
             return Type::Boolean;
         }
         // Two headers may name one type twice (`typedef struct node node;`):
@@ -2186,47 +2199,62 @@ impl Builder<'_> {
         }
     }
 
+    /// The definitions of `name` in `module` itself, else in the files read
+    /// together with it (a header's).
+    fn read_with<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
+        if let Some(own) = places.own(name, module) {
+            return vec![own];
+        }
+        let nobody = BTreeSet::new();
+        let own = self.readers.get(module).unwrap_or(&nobody);
+        self.defined_near(places, name, &[own])
+    }
+
+    /// The definitions of `name` in files read together with one of `these`.
+    fn defined_near<'p>(
+        &self,
+        places: &'p Places,
+        name: &str,
+        these: &[&BTreeSet<&str>],
+    ) -> Vec<&'p Place> {
+        let together = |p: &&Place| {
+            let theirs = p.defined.as_deref().and_then(|file| self.readers.get(file));
+            theirs.is_some_and(|theirs| these.iter().any(|t| !t.is_disjoint(theirs)))
+        };
+        let places = places.0.get(name).into_iter().flatten();
+        places.filter(together).collect()
+    }
+
     /// What `name` is in the files of `module`: its own definition, else
     /// the one it reads (a header's), else the one of a file that reads the
     /// same header, which only names the type (`struct node;`), else any of
     /// the program. More than one when two files have such a definition each.
     fn seen_from<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
-        let Some(places) = places.0.get(name) else {
-            return Vec::new();
-        };
-        let defined: Vec<&Place> = places.iter().filter(|p| p.defined.is_some()).collect();
-        if let Some(own) = defined.iter().find(|p| p.module == module) {
-            return vec![*own];
-        }
-        let with = |file: &str| self.readers.get(file);
-        let nobody = BTreeSet::new();
-        let own = with(module).unwrap_or(&nobody);
-        // The definitions of files read together with one of `these`.
-        let near = |these: &[&BTreeSet<&str>]| -> Vec<&'p Place> {
-            let theirs = |p: &Place| p.defined.as_deref().and_then(with);
-            let together = |p: &&Place| {
-                theirs(p).is_some_and(|theirs| these.iter().any(|t| !t.is_disjoint(theirs)))
-            };
-            defined.iter().copied().filter(together).collect()
-        };
-        let read = near(&[own]);
+        let read = self.read_with(places, name, module);
         if !read.is_empty() {
             return read;
         }
+        let Some(declared) = places.0.get(name) else {
+            return Vec::new();
+        };
+        let nobody = BTreeSet::new();
+        let own = self.readers.get(module).unwrap_or(&nobody);
         // `list.c` and `main.c` read `list.h`; `tree.c`, with a type of that
         // name to itself, does not.
-        let headers = places.iter().flat_map(|p| &p.headers);
+        let headers = declared.iter().flat_map(|p| &p.headers);
         let shared: Vec<&BTreeSet<&str>> = headers
-            .filter_map(|header| with(header))
+            .filter_map(|header| self.readers.get(header.as_str()))
             .filter(|readers| !readers.is_disjoint(own))
             .collect();
-        let named = near(&shared);
+        let named = self.defined_near(places, name, &shared);
         if !named.is_empty() {
-            named
-        } else if !defined.is_empty() {
+            return named;
+        }
+        let defined: Vec<&Place> = declared.iter().filter(|p| p.defined.is_some()).collect();
+        if !defined.is_empty() {
             defined
         } else {
-            places.iter().take(1).collect()
+            declared.iter().take(1).collect()
         }
     }
 
