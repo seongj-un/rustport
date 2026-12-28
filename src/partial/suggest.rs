@@ -1638,6 +1638,17 @@ pub fn read_python(
             escape_controls(&input.program.lang)
         )));
     }
+    // The program has the last definition of a name only, the facts have
+    // both: a function chosen by its name would be the first one with the
+    // signature of the last (review of PR #370).
+    let twice: Vec<String> = (input.program.unsupported.iter())
+        .filter(|u| u.construct.starts_with(crate::ir::NAME_DEFINED_TWICE))
+        .map(convert::listed_line)
+        .collect();
+    if !twice.is_empty() {
+        let why = "한 파일이 같은 이름의 함수, 클래스, 값을 두 번 정해 멈췄습니다(부분 변환은 함수를 이름으로 골라 어느 것인지 알 수 없습니다. 하나의 이름을 바꾸거나 지우세요, docs/partial.md)";
+        return Err(Error::failed(why).with_log(twice.join("\n")));
+    }
     let facts = read_facts(&project.join("src"))?;
     for error in &facts.errors {
         progress(
