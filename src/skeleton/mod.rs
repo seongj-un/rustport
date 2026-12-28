@@ -425,6 +425,7 @@ const RESERVED_MODULES: &[&str] = &[
     "py",
     "c",
     "go",
+    "jvm",
 ];
 
 /// Python files that would name a module the same as a dependency or a
@@ -3221,11 +3222,7 @@ impl Skeleton {
 
     /// The runtime files of the crate, by path.
     fn runtime_files(&self) -> Vec<(&'static str, &'static str)> {
-        if self.is_java() {
-            RUNTIME_JVM.to_vec()
-        } else {
-            self.runtime().files()
-        }
+        self.runtime().files()
     }
 
     /// Whether the prompts describe [`RUNTIME_GO_SCAN`].
@@ -3237,14 +3234,13 @@ impl Skeleton {
     /// [`Skeleton::render`] writes, and the only ones the crate check of
     /// every build takes as such (issue #101,
     /// [`crate::crate_check::Origin::Converted`]).
-    ///
-    /// The check does not know the runtime for Java yet: it holds those files
-    /// to the rules for the project's own code, which are stricter.
     pub fn runtime(&self) -> crate::crate_check::CoreRuntime {
         if self.is_c() {
             crate::crate_check::CoreRuntime::C
         } else if self.is_go() {
             crate::crate_check::CoreRuntime::Go
+        } else if self.is_java() {
+            crate::crate_check::CoreRuntime::Jvm
         } else {
             core_runtime(self.is_python())
         }

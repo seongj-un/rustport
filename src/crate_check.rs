@@ -14,7 +14,7 @@ use toml::{Table, Value};
 
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::skeleton::{
-    RUNTIME_C, RUNTIME_C_PATH, RUNTIME_GO, RUNTIME_JS, RUNTIME_JS_PATH, RUNTIME_PY,
+    RUNTIME_C, RUNTIME_C_PATH, RUNTIME_GO, RUNTIME_JS, RUNTIME_JS_PATH, RUNTIME_JVM, RUNTIME_PY,
 };
 
 /// Crates a checked crate may depend on (from crates.io).
@@ -141,6 +141,10 @@ pub enum CoreRuntime {
     C,
     /// Go: `src/go.rs` and `src/go/`.
     Go,
+    /// Java and Kotlin: `src/jvm.rs` and `src/jvm/`. For whole conversions
+    /// alone: there is no partial conversion of them and so no list of what
+    /// a core may not name, and [`check`] refuses a core planned with it.
+    Jvm,
 }
 
 impl CoreRuntime {
@@ -152,6 +156,7 @@ impl CoreRuntime {
             CoreRuntime::C => vec![(RUNTIME_C_PATH, RUNTIME_C)],
             CoreRuntime::Py => RUNTIME_PY.to_vec(),
             CoreRuntime::Go => RUNTIME_GO.to_vec(),
+            CoreRuntime::Jvm => RUNTIME_JVM.to_vec(),
         }
     }
 
@@ -162,6 +167,7 @@ impl CoreRuntime {
             CoreRuntime::C => rel == RUNTIME_C_PATH,
             CoreRuntime::Py => RUNTIME_PY.iter().any(|(path, _)| *path == rel),
             CoreRuntime::Go => RUNTIME_GO.iter().any(|(path, _)| *path == rel),
+            CoreRuntime::Jvm => RUNTIME_JVM.iter().any(|(path, _)| *path == rel),
         }
     }
 
@@ -172,6 +178,8 @@ impl CoreRuntime {
             CoreRuntime::Py => PARTIAL_REFUSED_PY,
             CoreRuntime::C => PARTIAL_REFUSED_C,
             CoreRuntime::Go => PARTIAL_REFUSED_GO,
+            // No core is planned with it (see [`CoreRuntime::Jvm`]).
+            CoreRuntime::Jvm => &[],
         }
     }
 
@@ -198,6 +206,7 @@ impl std::fmt::Display for CoreRuntime {
             CoreRuntime::Py => "Python",
             CoreRuntime::C => "C",
             CoreRuntime::Go => "Go",
+            CoreRuntime::Jvm => "Java·Kotlin",
         })
     }
 }
@@ -263,8 +272,9 @@ pub enum Origin {
     Given,
     /// A crate `convert` wrote from a program in the given runtime's
     /// language. Outside its runtime files (`src/js.rs`, `src/py.rs` and
-    /// `src/py/`, `src/c.rs`, `src/go.rs` and `src/go/`) only the rules and
-    /// the model wrote it, and it may not name a `fs` module: files go
+    /// `src/py/`, `src/c.rs`, `src/go.rs` and `src/go/`, `src/jvm.rs` and
+    /// `src/jvm/`) only the rules and the model wrote it, and it may not
+    /// name a `fs` module: files go
     /// through the runtime, so the answer check sees every write of the
     /// program that later runs unconfined (`docs/sandbox.md`). Its runtime
     /// files are its language's only and rustport's byte for byte (issue
@@ -281,7 +291,9 @@ pub enum Origin {
     /// [`CoreRuntime::refuses`], of [`PARTIAL_REFUSED_MACROS`] or
     /// [`PARTIAL_REFUSED_ATTRIBUTES`], no glob import. Its runtime files
     /// must be its runtime's and rustport's byte for byte, since they are
-    /// not scanned; another language's runtime file is refused.
+    /// not scanned; another language's runtime file is refused. Never
+    /// [`CoreRuntime::Jvm`], whose names no list refuses: such a core is
+    /// refused whatever it holds.
     PartialCore(CoreRuntime),
 }
 
@@ -301,6 +313,12 @@ pub fn check(dir: &Path, origin: Origin) -> Result<Checked, Vec<String>> {
         Ok(files) => files,
         Err(e) => return Err(vec![format!("크레이트 폴더를 읽지 못했습니다: {e}")]),
     };
+    if origin == Origin::PartialCore(CoreRuntime::Jvm) {
+        problems.push(
+            "Java와 Kotlin은 부분 변환을 지원하지 않습니다(런타임에서 core가 쓰면 안 되는 이름의 목록이 없습니다)"
+                .to_string(),
+        );
+    }
     for (rel, _) in &files {
         if rel == "build.rs" {
             problems.push("build.rs(빌드 스크립트)는 쓸 수 없습니다".to_string());
@@ -631,6 +649,7 @@ fn runtime_text(rel: &str) -> Option<&'static str> {
     RUNTIME_PY
         .iter()
         .chain(RUNTIME_GO)
+        .chain(RUNTIME_JVM)
         .find(|(path, _)| *path == rel)
         .map(|(_, text)| *text)
 }
@@ -999,8 +1018,9 @@ mod tests {
         ];
         files.extend(RUNTIME_PY.iter().map(|(p, t)| (CoreRuntime::Py, *p, *t)));
         files.extend(RUNTIME_GO.iter().map(|(p, t)| (CoreRuntime::Go, *p, *t)));
+        files.extend(RUNTIME_JVM.iter().map(|(p, t)| (CoreRuntime::Jvm, *p, *t)));
         let module = "pub fn r() -> usize { std::fs::read(\"x\").map(|b| b.len()).unwrap_or(0) }\n";
-        for language in RUNTIMES {
+        for language in RUNTIMES.into_iter().chain([CoreRuntime::Jvm]) {
             for (owner, path, text) in &files {
                 for (what, content) in [("runtime", *text), ("module", module)] {
                     let dir = krate(PACKAGE, "fn main() {}\n");
@@ -1043,7 +1063,7 @@ mod tests {
         );
     }
 
-    /// The converted crate check of n modules beside the Go runtime (the
+    /// The converted crate check of n modules beside the JVM runtime (the
     /// one with the most runtime files): n = 2000 and 4000, 4000 within four
     /// times 2000 plus a second (each file is looked up in a fixed list once
     /// and the runtime compared once).
@@ -1064,13 +1084,13 @@ mod tests {
                 )
                 .unwrap();
             }
-            for (path, text) in RUNTIME_GO {
+            for (path, text) in RUNTIME_JVM {
                 let file = dir.path().join(path);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
                 fs::write(file, text).unwrap();
             }
             let started = std::time::Instant::now();
-            let checked = check(dir.path(), Origin::Converted(CoreRuntime::Go));
+            let checked = check(dir.path(), Origin::Converted(CoreRuntime::Jvm));
             took.push(started.elapsed().as_secs_f64());
             assert!(checked.is_ok(), "{checked:?}");
         }
@@ -1364,6 +1384,7 @@ mod tests {
         assert!(!safe_relative(""));
     }
 
+    /// The runtimes a partial core may be planned with.
     const RUNTIMES: [CoreRuntime; 4] = [
         CoreRuntime::Js,
         CoreRuntime::Py,
@@ -1538,6 +1559,7 @@ mod tests {
         ];
         files.extend(RUNTIME_PY.iter().map(|(p, t)| (CoreRuntime::Py, *p, *t)));
         files.extend(RUNTIME_GO.iter().map(|(p, t)| (CoreRuntime::Go, *p, *t)));
+        files.extend(RUNTIME_JVM.iter().map(|(p, t)| (CoreRuntime::Jvm, *p, *t)));
         for planned in RUNTIMES {
             for (owner, path, text) in &files {
                 let dir = krate(PACKAGE, "pub fn f() -> i64 { 1 }\n");
@@ -1558,6 +1580,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No partial core of Java or Kotlin passes, not even an empty one:
+    /// what it may not name of the runtime is on no list.
+    #[test]
+    fn a_partial_core_planned_with_the_jvm_runtime_is_refused() {
+        let dir = krate(PACKAGE, "pub fn f() -> i64 { 1 }\n");
+        assert_eq!(
+            check(dir.path(), Origin::PartialCore(CoreRuntime::Jvm)).unwrap_err(),
+            [
+                "Java와 Kotlin은 부분 변환을 지원하지 않습니다(런타임에서 core가 쓰면 안 되는 이름의 목록이 없습니다)"
+            ]
+        );
+        assert!(check(dir.path(), Origin::PartialCore(CoreRuntime::Go)).is_ok());
+        assert!(check(dir.path(), Origin::Converted(CoreRuntime::Jvm)).is_ok());
     }
 
     /// What a partial core keeps: fields, locals and its own functions with
