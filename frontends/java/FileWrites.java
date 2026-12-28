@@ -1,0 +1,106 @@
+import com.sun.source.tree.ClassTree;
+import com.sun.source.tree.ExpressionTree;
+import com.sun.source.tree.LambdaExpressionTree;
+import com.sun.source.tree.MemberReferenceTree;
+import com.sun.source.tree.MemberSelectTree;
+import com.sun.source.tree.MethodInvocationTree;
+import com.sun.source.tree.NewClassTree;
+import com.sun.source.tree.Tree;
+import com.sun.source.util.TreeScanner;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
+import javax.lang.model.element.ExecutableElement;
+import javax.lang.model.element.TypeElement;
+import javax.lang.model.type.TypeMirror;
+
+/** The calls in a piece of code that make files or folders, with every permission bit they can give. */
+final class FileWrites extends TreeScanner<Void, Void> {
+    private static final int SHOWN = 120;
+    private static final int FILE = 0666;
+    private static final int FOLDER = 0777;
+
+    /** {@code target}: the path as written; {@code options}: the open options as written. */
+    record Write(String call, int line, String target, String options, int bound, boolean inFunction) {}
+
+    private final Project project;
+    private final Source.Unit unit;
+    private final List<Write> found = new ArrayList<>();
+    private int functions;
+
+    private FileWrites(Project project, Source.Unit unit) {
+        this.project = project;
+        this.unit = unit;
+    }
+
+    static List<Write> in(Project project, Source.Unit unit, Tree code) {
+        FileWrites scanner = new FileWrites(project, unit);
+        scanner.scan(code, null);
+        return scanner.found;
+    }
+
+    /** A class in the code has its own list. */
+    @Override
+    public Void visitClass(ClassTree tree, Void unused) {
+        return null;
+    }
+
+    @Override
+    public Void visitLambdaExpression(LambdaExpressionTree tree, Void unused) {
+        functions++;
+        super.visitLambdaExpression(tree, null);
+        functions--;
+        return null;
+    }
+
+    @Override
+    public Void visitMethodInvocation(MethodInvocationTree tree, Void unused) {
+        ExpressionTree on = tree.getMethodSelect() instanceof MemberSelectTree select ? select.getExpression() : null;
+        add(tree, on, tree.getArguments());
+        return super.visitMethodInvocation(tree, null);
+    }
+
+    @Override
+    public Void visitNewClass(NewClassTree tree, Void unused) {
+        add(tree, null, tree.getArguments());
+        return super.visitNewClass(tree, null);
+    }
+
+    @Override
+    public Void visitMemberReference(MemberReferenceTree tree, Void unused) {
+        functions++;
+        add(tree, null, List.of());
+        functions--;
+        return super.visitMemberReference(tree, null);
+    }
+
+    private void add(Tree at, ExpressionTree on, List<? extends ExpressionTree> args) {
+        if (!(project.element(unit, at) instanceof ExecutableElement called) || project.isProject(called)) {
+            return;
+        }
+        TypeMirror type = on == null ? null : project.typeOf(unit, on);
+        TypeElement start = Project.element(type);
+        Library.Member member = project.library.method(start != null ? start : (TypeElement) called.getEnclosingElement(), called);
+        if (member == null || !member.is("file") && !member.is("folder")) {
+            return;
+        }
+        boolean isFile = member.owner().equals("java.io.File");
+        String target = isFile ? on == null ? null : shown(on) : args.isEmpty() ? null : shown(args.get(0));
+        String options = args.stream().filter(a -> isOption(project.typeOf(unit, a))).map(this::shown).collect(Collectors.joining(", "));
+        found.add(new Write(member.path(), unit.line(at), target, options.isEmpty() ? null : cut(options),
+                member.is("folder") ? FOLDER : FILE, functions > 0));
+    }
+
+    private boolean isOption(TypeMirror type) {
+        TypeElement element = Project.element(type);
+        return element != null && project.isSubtype(element, "java.nio.file.OpenOption");
+    }
+
+    private String shown(Tree tree) {
+        return cut(unit.text(tree).replaceAll("\\s+", " "));
+    }
+
+    private static String cut(String text) {
+        return text.length() <= SHOWN ? text : text.substring(0, Character.isHighSurrogate(text.charAt(SHOWN - 1)) ? SHOWN - 1 : SHOWN);
+    }
+}
