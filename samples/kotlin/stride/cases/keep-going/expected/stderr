@@ -1,0 +1,16 @@
+skipped log.txt:1: not a distance: 0
+skipped log.txt:2: not a distance: NaN
+skipped log.txt:3: expected run KM TIME [PLACE]
+skipped log.txt:4: expected run KM TIME [PLACE]
+skipped log.txt:5: not a time: 25
+skipped log.txt:6: not a time: 9:60
+skipped log.txt:7: not a time: 3:00:00:00
+skipped log.txt:8: not a time: -1:30
+skipped log.txt:9: not a number of laps: ten
+skipped log.txt:10: not a number of laps: 0
+skipped log.txt:11: not a pool: deep
+skipped log.txt:12: which day is ""?
+skipped log.txt:13: which day is "3000000000"?
+skipped log.txt:15: day 3 comes after day 4
+skipped log.txt:16: unknown entry: walk
+skipped log.txt:17: unknown entry: Run

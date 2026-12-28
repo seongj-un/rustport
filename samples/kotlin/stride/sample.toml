@@ -1,0 +1,10 @@
+name = "stride"
+lang = "kotlin"
+description = "운동 일지를 읽어 기록을 표나 CSV로 내고 주별 거리와 장소별 거리를 요약하는 CLI(data class, sealed와 when, null 처리, 확장 함수, 컬렉션 연산, HashMap 순서, String.format, 예외, 결과 파일)"
+
+[original]
+build = ["kotlinc", "-J-Xmx1g", "-J-XX:+UseSerialGC", "-J-XX:ActiveProcessorCount=2", "-J-XX:-UsePerfData", "-Dkotlin.colors.enabled=false", "-Xjdk-release=25", "-include-runtime", "-d", "{bin}.jar", "{src}"]
+run = ["java", "-Xmx256m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-UsePerfData", "-cp", "{bin}.jar", "stride.MainKt"]
+
+[rust]
+bin = "stride"

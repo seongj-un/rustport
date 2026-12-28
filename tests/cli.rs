@@ -1377,6 +1377,13 @@ fn convert_refuses_a_java_or_kotlin_project_until_its_frontend_is_here() {
         "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n",
         "java/tabbook",
     );
+    refuses_to_convert(
+        "kotlin",
+        "Kotlin",
+        "app/Main.kt",
+        "package app\n\nfun main() {}\n",
+        "kotlin/stride",
+    );
 }
 
 fn refuses_to_convert(lang: &str, name: &str, file: &str, main: &str, sample: &str) {
