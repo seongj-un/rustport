@@ -25,6 +25,9 @@ pub trait Enum: Clone + 'static {
     }
 }
 
+/// What `compareTo` says for `null`, which also tells an enum here.
+pub(super) const NO_ENUM: &str = "Cannot invoke \"Object.getClass()\" because \"other\" is null";
+
 impl<E: Enum> Object for E {
     fn class_name(&self) -> &str {
         E::CLASS
@@ -47,7 +50,7 @@ impl<E: Enum> Object for E {
     }
 
     fn compared_to_null(&self) -> &'static str {
-        "Cannot invoke \"Object.getClass()\" because \"other\" is null"
+        NO_ENUM
     }
 }
 

@@ -149,6 +149,36 @@ fn res<T: Show>(result: Result<T, Throwable>) -> String {
 #[derive(Default)]
 struct Fails(Vec<String>);
 
+/// The programs of one table of `JvmCases.java`.
+struct Cases {
+    table: &'static [(&'static str, &'static str)],
+    run: usize,
+    fails: Fails,
+}
+
+impl Cases {
+    fn of(table: &'static [(&'static str, &'static str)]) -> Cases {
+        Cases {
+            table,
+            run: 0,
+            fails: Fails::default(),
+        }
+    }
+
+    /// The next program of the table.
+    fn case(&mut self, name: &str, body: impl FnOnce() -> String) {
+        let (next, want) = self.table[self.run];
+        assert_eq!(name, next);
+        self.fails.check(name, &body(), want);
+        self.run += 1;
+    }
+
+    fn report(self) {
+        assert_eq!(self.run, self.table.len());
+        self.fails.report();
+    }
+}
+
 impl Fails {
     fn check(&mut self, what: impl std::fmt::Debug, got: &str, want: &str) {
         if got != want {

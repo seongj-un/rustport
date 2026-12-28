@@ -100,9 +100,11 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
     }
 
     fn contains_value(self: Rc<Self>, value: &V) -> bool {
-        self.walk()
-            .into_iter()
-            .any(|pair| value.equals(&pair.value()))
+        let is_it = |pair: Rc<Pair<K, V>>| value.equals(&pair.value());
+        match self.varies() {
+            true => self.in_any_order().into_iter().any(is_it),
+            false => self.walk().into_iter().any(is_it),
+        }
     }
 
     fn put_if_absent(&self, key: K, value: V) -> Option<V> {

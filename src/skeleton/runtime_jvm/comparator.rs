@@ -3,6 +3,7 @@
 use std::fmt;
 use std::rc::Rc;
 
+use super::enums::NO_ENUM;
 use super::exceptions::{class_cast, null_pointer_message};
 use super::{JString, Object, OrThrow, Throwable, hash, identity_text, throw};
 
@@ -40,7 +41,9 @@ pub(super) fn natural<T: Object>(a: &T, b: &T, receiver: &str) -> i32 {
     }
     // The object is of another class, or of one that is not `Comparable`.
     let comparable = a.compare_to(a).is_some();
-    throw(if comparable {
+    throw(if a.compared_to_null() == NO_ENUM {
+        Throwable::without_message("java.lang.ClassCastException")
+    } else if comparable {
         class_cast(b.class_name(), a.class_name())
     } else {
         class_cast(a.class_name(), "java.lang.Comparable")

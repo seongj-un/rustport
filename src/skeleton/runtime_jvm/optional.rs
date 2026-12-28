@@ -94,6 +94,8 @@ impl<T: Object> Optional<T> {
     }
 
     /// `o.map(change)`: empty when `change` gives `None` (Java's `null`).
+    /// A `change` that gives an `Option` needs the type of the result:
+    /// `let name: Optional<JString> = o.map(|p| Ok(p.name()))?;`.
     pub fn map<U: Object, R: Into<Option<U>>>(
         &self,
         change: impl FnOnce(T) -> Result<R, Throwable>,

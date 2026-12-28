@@ -3,8 +3,9 @@
 //
 //   java -XX:-OmitStackTraceInFastThrow JvmCollections.java > expected_collections.rs
 //
-// It stands beside JvmExpected.java, whose helpers it uses, and JvmMaps.java,
-// which has the programs with maps and sets. It takes the
+// It stands beside JvmExpected.java, whose helpers it uses, JvmMaps.java, which
+// has the programs with maps and sets, and JvmCases.java, whose programs are
+// not random. It takes the
 // same arguments (a seed, and how many times the runs) and JVM_TRACE, which can
 // also name one of the sweeps.
 //
@@ -31,6 +32,7 @@ public class JvmCollections extends JvmExpected {
         sweep("DEQUE", 1000, JvmCollections::dequeRun);
         sweep("QUEUE", 1000, JvmCollections::queueRun);
         JvmMaps.sweeps();
+        if (!TRACE) JvmCases.table();
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
         stdout.print(out);
         stdout.flush();
