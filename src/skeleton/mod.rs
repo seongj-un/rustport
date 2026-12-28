@@ -97,6 +97,13 @@ pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
     ("strtof", &["strtof"]),
     ("atof", &["atof"]),
     ("atol", &["atol", "atoll"]),
+    ("SEEK_SET", &["fseek", "fseeko"]),
+    ("SEEK_CUR", &["fseek", "fseeko"]),
+    ("SEEK_END", &["fseek", "fseeko"]),
+    ("fseek", &["fseek", "fseeko"]),
+    ("ftell", &["ftell", "ftello"]),
+    ("rewind", &["rewind"]),
+    ("ungetc", &["ungetc"]),
 ];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
@@ -1145,6 +1152,15 @@ impl Gen<'_> {
         )
     }
 
+    /// What the prompt says where the code at the lines `here` of `file` waits
+    /// for a promise or gives one (issue #269).
+    fn wait_hint(&self, file: &str, here: impl Fn(&u32) -> bool) -> Option<String> {
+        let mut waits = self.program.waits.iter();
+        waits.any(|at| at.file == file && here(&at.line)).then(|| {
+            "Everything here runs in order, without promises: an `async` function is a plain function that returns its value, `await f()`, `return f()` and `f()` are plain calls, and `f().catch(h)` handles the `Err` of that call. `readFile`, `writeFile`, `appendFile` and `mkdir` of `fs/promises` are the runtime functions of `readFileSync`, `writeFileSync`, `appendFileSync` and `mkdirSync`. An error of the last call that nothing catches ends the program with exit code 1.".to_string()
+        })
+    }
+
     /// What the prompt says where the code at the lines `here` of `file` changes
     /// what a function gave it, a copy in Rust (issue #156). The code can
     /// reach what it names from any module: the thread-locals and all
@@ -1262,6 +1278,7 @@ impl Gen<'_> {
                 )
             })
             .chain(folders)
+            .chain(self.wait_hint(file, here))
             .chain(self.copy_hints(file, here))
             .chain(self.system_calls(file, here))
             .chain(self.enum_values(file, here))
@@ -1753,6 +1770,7 @@ impl Gen<'_> {
                 machine_translation: None,
                 file_modes: c.file_modes.clone(),
                 returns_fresh: false,
+                returns_kept: false,
                 may_be_nil: false,
                 reentrant: false,
             };

@@ -102,7 +102,9 @@ pub fn is_rate_limit(error: &LlmError) -> bool {
 /// Whether `text` has `429` as a number of its own: no ASCII letter or
 /// digit right before or after it, and no digit joined to it by a `.` or
 /// a `,` (`1,429 tokens`, `0.429 s`). `API Error: 429` and `(429)` have
-/// it, a request id that holds the digits (`req_01h4299x`) does not.
+/// it, a request id that holds the digits (`req_01h4299x`) does not. The
+/// text is one line with its line breaks written as `\n`, whose `n` is no
+/// letter before the number.
 fn names_status_429(text: &str) -> bool {
     let joined = |near: Option<char>, beyond: Option<char>| match near {
         Some(c) if c.is_ascii_alphanumeric() => true,
@@ -112,7 +114,9 @@ fn names_status_429(text: &str) -> bool {
     text.match_indices("429").any(|(at, found)| {
         let mut before = text[..at].chars().rev();
         let mut after = text[at + found.len()..].chars();
-        !joined(before.next(), before.next()) && !joined(after.next(), after.next())
+        let begins_a_line = text[..at].ends_with(r"\n");
+        (begins_a_line || !joined(before.next(), before.next()))
+            && !joined(after.next(), after.next())
     })
 }
 

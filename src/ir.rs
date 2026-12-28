@@ -101,6 +101,11 @@ pub struct Program {
     /// only `py::sum` does (issue #188).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float_sums: Vec<SourceLine>,
+    /// TypeScript: where an `async` function starts and where a promise is
+    /// waited for (issue #269), sorted by file and line. All of it runs in
+    /// order, so the skeleton has plain functions and calls there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<SourceLine>,
     /// Python: the lines that name the built-in `input` (issue #250).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<SourceLine>,
@@ -609,6 +614,11 @@ pub struct Method {
     /// does not know counts (issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writes_receiver: bool,
+    /// Go: a call may leave the pointer it is called on somewhere
+    /// (`a.Add("help", &help{app: a})`), and values of the type are shared
+    /// by pointers (issue #245).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_receiver: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,7 +639,7 @@ pub struct Function {
     pub returns: Type,
     /// `function*`.
     pub generator: bool,
-    /// TypeScript: such a function is outside v1 ([`ASYNC_OUTSIDE_V1`]).
+    /// TypeScript: `returns` is what its promise gives ([`Program::waits`]).
     pub is_async: bool,
     /// Defined as `const name = (...) => ...` or `const name = function`.
     pub arrow: bool,
@@ -671,6 +681,11 @@ pub struct Function {
     /// next to an error), so the caller owns the value and `*T` is `T`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub returns_fresh: bool,
+    /// Go: the function gives back a pointer to a value it made, which it
+    /// put somewhere else too (`a.Add("help", &help{app: a}); return a`):
+    /// both are one value (issue #245). Not [`Function::returns_fresh`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_kept: bool,
     /// Go: the function returns a value of a [`Interface::shared`]
     /// interface with no error beside it, and some return may give nil
     /// (`h := registry[name]; return h`), which a handle cannot say
@@ -1071,11 +1086,12 @@ pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
 
 /// The start of the `construct` of an [`Unsupported`] entry for asynchronous
 /// TypeScript that the entry point reaches (`asynchronous code outside the
-/// v1 range (async function)`, issue #269): `async`, `await` at the top
-/// level, `for await`, `Promise` and its methods, and a promise that nothing
-/// waits for where it is made. The program may do things in another order
-/// than its text, so `convert` stops before any model call. In code nothing
-/// reaches, the frontend writes a note instead.
+/// v1 range (Promise.all)`, issue #269): `for await`, `Promise` and its
+/// methods, async generators, and a promise that nothing waits for where it
+/// is made. The program may do things in another order than its text, so
+/// `convert` stops before any model call. In code nothing reaches, the
+/// frontend writes a note instead. `async` functions that are waited for
+/// are none of it ([`Program::waits`]).
 pub const ASYNC_OUTSIDE_V1: &str = "asynchronous code outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a Python `re` call the

@@ -11,6 +11,10 @@ import (
 // holds and whoever else has it; the skeleton gives each its own copy.
 const keptShared = "slice or map shared with a value that package variables hold, which one of them changes"
 
+// keptSharedToo is keptShared where some of those values are held because
+// a function gives back a pointer it kept (findKeptResults).
+const keptSharedToo = "slice or map shared with a value that package variables or a returned pointer hold, which one of them changes"
+
 // keeper tells what is known of a type that is a value of a shared
 // interface or a part of one: whether some method of such a value writes
 // behind it (`c.items[a]++`).
@@ -196,8 +200,12 @@ func (x *extractor) checkKept() {
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
+	text := keptShared
+	if len(x.keptTypes) > 0 {
+		text = keptSharedToo
+	}
 	for _, h := range hits {
-		x.m.unsupported(h.rel, h.pos, keptShared)
+		x.m.unsupported(h.rel, h.pos, text)
 	}
 }
 

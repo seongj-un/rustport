@@ -21,6 +21,7 @@ use crate::convert::{self, Input};
 use crate::error::Error;
 use crate::exec;
 use crate::frontend;
+use crate::fsutil;
 use crate::ir::{Item, Program};
 use crate::lang::Lang;
 use crate::partial::records::{self, Records};
@@ -1715,12 +1716,7 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
     let json = report_json(&analysis, &facts);
     let text = serde_json::to_string_pretty(&json)
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
-    let out = options
-        .out
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(SUGGEST_FILE));
-    std::fs::write(&out, format!("{text}\n"))
-        .map_err(|e| Error::failed(format!("파일을 쓰지 못했습니다: {}: {e}", show_path(&out))))?;
+    let out = write_answer(options.out.as_deref(), &text)?;
     if options.json {
         say!("{text}");
     } else {
@@ -1728,6 +1724,25 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
         say!("결과 파일: {}", show_path(&out));
     }
     Ok(true)
+}
+
+/// Writes the answer to `out` (`--out`), as it is given: a link or
+/// `/dev/stdout` may be meant. Without it, as [`SUGGEST_FILE`] into the
+/// working folder, which may be someone else's repository: a link under
+/// that name is replaced by the file, and what it names stays as it was
+/// (issue #330).
+pub(crate) fn write_answer(out: Option<&Path>, text: &str) -> Result<PathBuf, Error> {
+    let text = format!("{text}\n");
+    let (path, written) = match out {
+        Some(path) => (path, std::fs::write(path, text)),
+        None => {
+            let path = Path::new(SUGGEST_FILE);
+            (path, fsutil::replace_file(path, text.as_bytes()))
+        }
+    };
+    written
+        .map_err(|e| Error::failed(format!("파일을 쓰지 못했습니다: {}: {e}", show_path(path))))?;
+    Ok(path.to_path_buf())
 }
 
 /// `rustport-suggest.json`.
