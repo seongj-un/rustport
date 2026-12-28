@@ -2623,6 +2623,50 @@ end of 3
     );
 }
 
+/// The places of an array are empty before they are filled, so sorting it
+/// hands null to `compareTo`: `Comparable<Pair?>` is still its own type.
+#[test]
+fn a_class_that_compares_itself_with_null_is_comparable() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Pair implements Comparable<Pair> {
+        final int i;
+        Pair(int i) { this.i = i; }
+        @Override public int compareTo(Pair other) { return Integer.compare(i, other.i); }
+    }
+    static Pair[] pairs(int n) {
+        Pair[] all = new Pair[n];
+        for (int i = 0; i < n; i++) all[i] = new Pair(n - i);
+        Arrays.sort(all);
+        return all;
+    }
+    public static void main(String[] args) {
+        String text = "";
+        for (Pair p : pairs(4)) text += p.i;
+        System.out.println(text);
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::pairs",
+            "let all = jvm::Array::<Option<Pair>>::new(n).or_throw();\nfor i in 0..n { all.put(i, Some(Pair::new(n - i))); }\njvm::arrays::sort(&all);\nall",
+        ),
+        (
+            "Main::main",
+            r#"let mut text = jvm::JString::from("");
+for p in Main::pairs(4) { text = jvm::concat!(text, p.unwrap().i); }
+jvm::system::out_println(&text);"#,
+        ),
+        ("Pair::new", "Pair(Rc::new(PairFields { i }))"),
+        ("Pair::compare_to", "self.i.cmp(&other.as_ref().unwrap().i) as i32"),
+    ]);
+    assert_eq!(printed, "1234\n");
+}
+
 /// What the rules or the runtime cannot do stops the conversion, each with its
 /// reason and place.
 #[test]

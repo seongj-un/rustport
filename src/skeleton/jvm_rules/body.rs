@@ -233,12 +233,13 @@ impl<'p> Gen<'p> {
     /// collection here.
     fn comparable(&self, id: Id, args: &[Type]) -> Result<(), String> {
         let own = match args {
-            [ty] => self
-                .decls
-                .named(ty)
-                .is_some_and(|(of, _)| of == id || self.decls.above(id).contains(&of)),
-            _ => false,
+            // `Comparable<Pair?>`: null comes in, as from an array that is
+            // sorted, and it is still its own type.
+            [Type::JvmNullable { target: ty }] => self.decls.named(ty),
+            [ty] => self.decls.named(ty),
+            _ => None,
         };
+        let own = own.is_some_and(|(of, _)| of == id || self.decls.above(id).contains(&of));
         match own {
             true => Ok(()),
             false => Err(format!(
