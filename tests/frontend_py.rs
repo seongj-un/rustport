@@ -12631,3 +12631,75 @@ fn a_standard_function_through_a_module_changes_its_argument() {
         assert_eq!(program.outside_uses.len(), 0, "{call}");
     }
 }
+
+/// Issue #368: what is called on an object of a type may be the method that
+/// a class below it has in its place. `super()` of a class outside the
+/// project says nothing about what its method gives back.
+const CLASSES_BELOW: &str = r#"from outside import Router
+
+
+class Pet:
+    def sell(self, n: int) -> int:  #
+        return n
+
+
+class Dog(Pet):
+    def __init__(self) -> None:
+        self.n = 0
+
+    def sell(self, n: int) -> int:  # &mut self, ValueError
+        if n > 1:
+            raise ValueError("no")
+        self.n = n
+        return n
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.rows: list[Pet] = [Dog()]
+
+    def pets(self) -> list[Pet]:  #
+        return self.rows
+
+    def by_index(self) -> int:  # &mut self, ValueError
+        return self.rows[0].sell(1)
+
+    def in_a_loop(self) -> None:  # &mut self, ValueError
+        for row in self.rows:
+            row.sell(1)
+
+    def given_back(self) -> None:  # &mut self, ValueError
+        for row in self.pets():
+            row.sell(1)
+
+    def caught(self) -> None:  # &mut self
+        try:
+            self.rows[0].sell(1)
+        except ValueError:
+            pass
+
+
+class App(Router):
+    def process(self, rule):  # mut rule
+        rule = super().process(rule)
+        rule.target = 1
+        return rule
+
+
+def one(p: Pet) -> int:  # mut p, ValueError
+    return p.sell(1)
+
+
+def lone(s: Shop) -> int:  #
+    return len(s.rows)
+
+
+print(one(Dog()), lone(Shop()), App())
+"#;
+
+#[test]
+fn a_method_of_a_class_below_is_one_that_a_call_may_run() {
+    let (found, expected) = effects(CLASSES_BELOW);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(found, expected);
+}

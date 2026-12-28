@@ -2779,6 +2779,29 @@ class Program:
             cls = self.parent(cls)
         return None
 
+    def join_overriding(self):
+        """Makes a unit for the methods that classes below its own have in
+        place of a method (`below`): an object of a type may be of one. A
+        call names that unit, not each of them."""
+        found = {}
+        for keys in self.methods_by_name().values():
+            for key in keys:
+                over = self.inherited(self.parent(self.units[key].cls), key[1].rsplit(".", 1)[-1])
+                if over is not None and over != key:
+                    found.setdefault(over, []).append(key)
+        for over, keys in found.items():
+            fn = self.units[over].fn
+            fn = {"params": [{**p, "mutated": False} for p in fn["params"]], "returns": fn["returns"], "throws": False}
+            unit = self.units[self.below(over)] = Unit("", over[1], None, fn, method={"is_static": False, "mutates_this": False})
+            for key in keys + [self.below(key) for key in keys if key in found]:
+                unit.sites.append((key, "calls a method of a class below (line 0)", []))
+                unit.self_calls.add(key)
+                unit.arg_uses += [(p["name"], key, i) for i, p in enumerate(fn["params"])]
+
+    @staticmethod
+    def below(key):
+        return ("<below>", f"{key[0]}:{key[1]}")
+
     def methods_by_name(self):
         """name -> the unit keys of the methods of that name on an object."""
         if self.named_methods is None:
@@ -6006,7 +6029,9 @@ class Analyzer:
             found = self.named(e.func)
             if found in COPYING_FUNCTIONS | ITEM_FUNCTIONS:
                 return parts_of(self.values(e.args), found in COPYING_FUNCTIONS)
-            if isinstance(e.func, ast.Attribute) and e.func.attr not in FRESH_METHODS:
+            # Nothing says what a method of a class outside the project
+            # gives back: `rule = super().process(rule)` may be `rule`.
+            if isinstance(e.func, ast.Attribute) and e.func.attr not in FRESH_METHODS and not self.is_super(e.func.value):
                 return parts_of(self.value(e.func.value), e.func.attr in COPYING_METHODS)
             return ()
         if isinstance(e, COMPREHENSIONS):
@@ -6938,6 +6963,8 @@ class Analyzer:
             if callee[0] == "<type>":
                 self.timing.given = True
             self.given_to(callee, node)
+            if isinstance(func, ast.Attribute) and values.type_of(self, func.value) is not None:
+                self.call_below(callee, node, handlers, line)
             return
         if isinstance(func, ast.Attribute):
             methods = values.methods_at(self, node)
@@ -6953,6 +6980,7 @@ class Analyzer:
             else:
                 for key in methods:  # one for each class of a union
                     self.given_to(key, node)
+                    self.call_below(key, node, handlers, line)
             for key in methods:
                 unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
                 self.timing.calls.add(key)
@@ -6977,6 +7005,15 @@ class Analyzer:
             return
         if isinstance(func, ast.Name) and func.id == "setattr":
             return
+
+    def call_below(self, callee, node, handlers, line):
+        """Notes that a call of `callee` on an object of a type runs what a
+        class below has in its place, if the object is of one."""
+        below = self.program.below(callee)
+        if below in self.program.units:
+            self.unit.sites.append((below, f"may call {callee[1]} of a class below (line {line})", handlers))
+            self.timing.calls.add(below)
+            self.given_to(below, node)
 
     def given_to(self, callee, node):
         """Notes the objects that a call of `callee` runs on or is given,
@@ -7261,6 +7298,7 @@ class FunctionValues:
         self.named = list(program.units.items())
         methods = [(key[1].rsplit(".", 1)[-1], unit.method) for key, unit in self.named if unit.method is not None]
         self.methods = {name for name, _ in methods}
+        program.join_overriding()
         self.properties = {name for name, method in methods if any(d.endswith(("property", "setter")) for d in method.get("decorators", []))}
         for types in self.types.values():
             params = [{**p, "name": f"arg{i}"} for i, p in enumerate(types[0]["params"])]
