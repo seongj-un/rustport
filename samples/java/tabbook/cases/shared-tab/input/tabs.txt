@@ -1,0 +1,7 @@
+order mina latte 1 4
+join mina theo
+join theo nari
+order nari cake 2 6
+pay theo 10
+order mina tea 1 2.5
+pay nari 8.5
