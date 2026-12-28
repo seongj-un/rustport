@@ -958,6 +958,12 @@ pub struct JvmFunction {
     /// The constructor Java adds. `snippet` is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub implicit: bool,
+    /// A constructor: other code can have the object before it is done. It
+    /// hands `this` on (a lambda or an object of an inner class has it too)
+    /// or calls a method of it, or an initialiser or the constructor it
+    /// calls first does. To read and set its own fields is none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaks_this: bool,
 }
 
 /// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call

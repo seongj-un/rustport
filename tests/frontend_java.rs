@@ -3108,6 +3108,98 @@ public class Main {
     );
 }
 
+#[test]
+fn a_constructor_says_whether_it_gives_the_object_out() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    static final List<Object> ALL = new ArrayList<>();
+
+    static int next(Object of) { ALL.add(of); return ALL.size(); }
+
+    static class Quiet {
+        int n; int m;
+        Quiet(int n) { this.n = n; m = this.n + n; m += Math.max(n, twice(m)); }
+        static int twice(int n) { return n * 2; }
+    }
+    static class Two {
+        String name = "x";
+        Two() { }
+        Two(int n) { show(); }
+        Two(String s) { this(1); }
+        Two(boolean b) { this(); }
+        private void show() { System.out.println(name); }
+    }
+    static class Below extends Two {
+        Below() { super(true); }
+        Below(int n) { super(n); }
+    }
+    static class Plain { int n = 1; }
+    static class Counted { final int id = next(this); }
+    static class Above extends Counted { }
+    static class Lazy {
+        Runnable show; int n;
+        Lazy() { show = () -> System.out.println(n); }
+        Lazy(int n) { show = () -> System.out.println("x"); }
+    }
+    static class Whole {
+        class Part { }
+        Whole() { new Part(); }
+    }
+    record Range(int lo, int hi) {
+        Range { if (lo > hi) throw new IllegalArgumentException(); }
+        Range(int n) { this(n, n); }
+    }
+    enum Color {
+        RED, BLUE("b");
+        final String text;
+        Color() { text = name(); }
+        Color(String text) { this.text = text; }
+    }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let made: Vec<(String, bool)> = program.modules[0]
+        .items
+        .iter()
+        .flat_map(|i| &jvm(&program, i.name()).constructors)
+        .map(|f| (facts(f).signature.clone(), facts(f).leaks_this))
+        .collect();
+    let made: Vec<(&str, bool)> = made.iter().map(|(s, l)| (s.as_str(), *l)).collect();
+    assert_eq!(
+        made,
+        [
+            ("Main()", false),
+            ("Quiet(int)", false),
+            ("Two()", false),
+            ("Two(int)", true),
+            ("Two(java.lang.String)", true),
+            ("Two(boolean)", false),
+            ("Below()", false),
+            ("Below(int)", true),
+            ("Plain()", false),
+            ("Counted()", true),
+            ("Above()", true),
+            ("Lazy()", true),
+            ("Lazy(int)", false),
+            ("Whole()", true),
+            ("Part()", false),
+            ("Range(int,int)", false),
+            ("Range(int)", false),
+            ("Color()", true),
+            ("Color(java.lang.String)", false),
+        ]
+    );
+    let methods = methods(&program, "Main.Two");
+    assert!(methods.iter().all(|m| !facts(m).leaks_this));
+}
+
 /// A folder is told apart by the record, not by the name of the call, and a
 /// file that is added to is not one that is written anew.
 #[test]

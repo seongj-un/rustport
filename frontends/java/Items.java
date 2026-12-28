@@ -27,16 +27,19 @@ final class Items {
     private final Json json;
     private final Project project;
     private final Shapes shapes;
+    private final Construction construction;
     private final Flow flow;
     private final Statics statics;
     private final Calls calls;
     private final Changes changes;
     private final Nesting nesting;
 
-    Items(Json json, Project project, Shapes shapes, Flow flow, Statics statics, Calls calls, Changes changes, Nesting nesting) {
+    Items(Json json, Project project, Shapes shapes, Construction construction, Flow flow, Statics statics, Calls calls,
+            Changes changes, Nesting nesting) {
         this.json = json;
         this.project = project;
         this.shapes = shapes;
+        this.construction = construction;
         this.flow = flow;
         this.statics = statics;
         this.calls = calls;
@@ -224,7 +227,8 @@ final class Items {
         json.optional("traps", names(calls.of(method).traps));
         json.optional("overrides", method.overrides.stream().map(this::path).sorted().toList());
         json.flag("overridden", method.isReplaced()).flag("compact", project.isCompact(method))
-                .flag("implicit", project.isImplicit(method)).close('}').close('}');
+                .flag("implicit", project.isImplicit(method))
+                .flag("leaks_this", method.isConstructor() && construction.givesOut(method)).close('}').close('}');
     }
 
     private String thrown(TypeMirror type) {

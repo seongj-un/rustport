@@ -164,7 +164,7 @@ public final class Extract {
         changes.run();
         Nesting nesting = new Nesting(project);
         nesting.run();
-        return new Items(json, project, shapes, flow, statics, calls, changes, nesting);
+        return new Items(json, project, shapes, construction, flow, statics, calls, changes, nesting);
     }
 
     /** The {@code public static void main(String[])} the program starts from. */
