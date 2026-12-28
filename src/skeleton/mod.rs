@@ -1254,10 +1254,15 @@ impl Gen<'_> {
         }
         let lines: BTreeSet<u32> = prints.iter().map(|p| p.line).collect();
         let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
-        let shapes: BTreeSet<String> = prints
-            .iter()
-            .flat_map(|p| &p.shapes)
-            .map(|s| format!("`{}` as `{}`", on_a_line(&s.text), on_a_line(&s.shape)))
+        // Each shape once, with all the values that have it.
+        let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for s in prints.iter().flat_map(|p| &p.shapes) {
+            let values = texts.entry(on_a_line(&s.shape)).or_default();
+            values.insert(format!("`{}`", on_a_line(&s.text)));
+        }
+        let shapes: BTreeSet<String> = texts
+            .into_iter()
+            .map(|(shape, values)| format!("{} as `{shape}`", Vec::from_iter(values).join(", ")))
             .collect();
         let mut hint = format!(
             "The console calls in {} {} print something other than one text: write them as js::console_log(&js::format_log(&[..])) (js::console_error for error and warn), one js::Shown for each argument and for each item of `...x`.",

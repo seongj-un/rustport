@@ -79,7 +79,10 @@ fn json_depth_is_capped_with_a_range_error() {
                 let value = js::json_parse(&text).unwrap();
                 assert_eq!(js::json_stringify(&value, 0), text);
                 assert!(js::json_stringify(&value, 2).len() > text.len());
-                drop(value);
+                // `console.log` of it, which shows the first levels.
+                let shown = js::format_log(&[js::Shown::from(value)]);
+                let cut = ["[Array]", "[Object]"];
+                assert!(cut.iter().any(|name| shown.contains(name)), "{shown}");
             }
         })
         .unwrap()

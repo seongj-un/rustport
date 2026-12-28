@@ -65,6 +65,9 @@ const EQUAL = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.Equa
 const UNEQUAL = new Set([ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
 /** How many names set to one another are followed. */
 const MAX_NAMES = 8;
+/** How long the shapes that one function prints may be together: its prompt
+ * says them all. */
+const MAX_SAID = 20_000;
 const TEST_FILE = /(^|\/)(__tests__|__mocks__|tests?)\/|\.(test|spec)\.ts$|(^|\/)(jest|vitest)\.config\.ts$/;
 
 const plain = (name) => name.replace(/^node:/, "").replace(/^path\/posix$/, "path");
@@ -250,6 +253,20 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     });
   };
   const prints = [];
+  const said = new Map(); // an outermost function or a file -> what it prints
+  /** Whether the prompt of the function around `node` can still say these
+   * shapes, each of them once. */
+  const isSayable = (node, shapes) => {
+    let holder = node.getSourceFile();
+    for (let up = node.parent; up !== undefined; up = up.parent) if (ts.isFunctionLike(up)) holder = up;
+    if (!said.has(holder)) said.set(holder, { parts: new Set(), length: 0 });
+    const all = said.get(holder);
+    for (const part of shapes.flatMap(({ text, shape }) => [`=${text}`, `:${shape}`])) {
+      if (!all.parts.has(part)) all.length += part.length;
+      all.parts.add(part);
+    }
+    return all.length <= MAX_SAID;
+  };
 
   const packages = new Set();
   /** Whether nothing of the module `name` can be converted. */
@@ -292,6 +309,7 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
         if (node.arguments.some(isError)) return `console.${print}(error)`;
         const { shapes, why } = shapesOf([...node.arguments]);
         if (why !== undefined) return `console.${print} of ${why}`;
+        if (!isSayable(node, shapes)) return `console.${print} of more values than a prompt can say`;
         const only = first !== undefined && isMessageFirst(bare(first)) ? bare(first).left : first;
         if (others.length > 0 || (only !== undefined && (ts.isSpreadElement(only) || !isText(checker.getTypeAtLocation(only))))) prints.push({ node, shapes });
       }

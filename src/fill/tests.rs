@@ -482,8 +482,11 @@ fn printed_values_show_in_the_prompts_of_a_program_that_prints_them() {
         shape("todo", "Todo { id: number, note?: string }"),
         shape("say(`a`)\n\u{202e}", "string | undefined"),
     ];
-    printed.prints[1].shapes = vec![shape("todo", "Todo { id: number, note?: string }")];
-    let hint = "The console calls in lines 105, 106, 107, 108, 109 print something other than one text: write them as js::console_log(&js::format_log(&[..])) (js::console_error for error and warn), one js::Shown for each argument and for each item of `...x`. Node shows `say(\\u{60}a\\u{60})\\n\\u{202e}` as `string | undefined`; `todo` as `Todo { id: number, note?: string }`.";
+    printed.prints[1].shapes = vec![
+        shape("undo", "Todo { id: number, note?: string }"),
+        shape("todo", "Todo { id: number, note?: string }"),
+    ];
+    let hint = "The console calls in lines 105, 106, 107, 108, 109 print something other than one text: write them as js::console_log(&js::format_log(&[..])) (js::console_error for error and warn), one js::Shown for each argument and for each item of `...x`. Node shows `say(\\u{60}a\\u{60})\\n\\u{202e}` as `string | undefined`; `todo`, `undo` as `Todo { id: number, note?: string }`.";
     let all = prompts(&printed);
     for prompt in &all {
         assert!(prompt.contains("pub struct Shown"), "{prompt}");

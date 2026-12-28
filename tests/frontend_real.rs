@@ -1953,3 +1953,26 @@ interface T { id: number; note?: string } const mk = (id: number, note?: string)
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
+
+/// The prompt of a function says each shape it prints once, and one that
+/// prints more than a prompt can say stops the conversion.
+#[test]
+fn printed_values_that_are_too_many_for_a_prompt_stop() {
+    let keys: Vec<String> = (0..75).map(|k| format!("key{k}: {k}")).collect();
+    let keys = keys.join(", ");
+    let dir = tempfile::tempdir().unwrap();
+    let stops = |name: &str, print: &dyn Fn(usize) -> String| {
+        let code: Vec<String> = (0..40).map(print).collect();
+        node_only(&dir.path().join(name), &[("main.ts", &code.join("\n"))]).0
+    };
+    let one_shape = |i| format!("const v{i} = {{ {keys} }}; console.log(v{i});");
+    assert!(stops("one_shape", &one_shape).is_empty());
+    let functions =
+        |i| format!("function f{i}() {{ console.log({{ own{i}: 1, {keys} }}); }}\nf{i}();");
+    assert!(stops("functions", &functions).is_empty());
+    let shapes = |i| format!("console.log({{ own{i}: 1, {keys} }});");
+    let stopped = stops("shapes", &shapes);
+    assert!((1..40).contains(&stopped.len()), "{stopped:?}");
+    let why = "console.log of more values than a prompt can say";
+    assert!(stopped.iter().all(|stop| stop == why), "{stopped:?}");
+}
