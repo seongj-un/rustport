@@ -1884,7 +1884,7 @@ impl Gen<'_> {
             let _ = write!(
                 out.header,
                 "\n{}\n",
-                super::shared_state_decl(&c.name, &rust, &ty)
+                super::shared_state_decl(&c.name, &shared_state_name(&c.name), &rust, &ty)
             );
             out.slots.push(self.slot(
                 &rust_mod,

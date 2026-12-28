@@ -583,6 +583,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         local_time: not_go(ir::LOCAL_TIME_OUTSIDE_V1),
         asynchronous: not_go(ir::ASYNC_OUTSIDE_V1),
         std_functions: not_go(ir::STD_FUNCTION_OUTSIDE_V1),
+        run_by_itself: listed(ir::RUN_BY_ITSELF_OUTSIDE_V1),
         regex: not_go(ir::REGEX_OUTSIDE_V1),
         locale: not_go(ir::LOCALE_OUTSIDE_V1),
         node: not_go(ir::NODE_OUTSIDE_V1),
@@ -675,6 +676,8 @@ struct Outside<'a> {
     asynchronous: Vec<String>,
     /// [`ir::STD_FUNCTION_OUTSIDE_V1`] (C).
     std_functions: Vec<String>,
+    /// [`ir::RUN_BY_ITSELF_OUTSIDE_V1`] (C, issue #316).
+    run_by_itself: Vec<String>,
     /// [`ir::REGEX_OUTSIDE_V1`] (Python, issue #50).
     regex: Vec<String>,
     /// [`ir::LOCALE_OUTSIDE_V1`] (TypeScript, issue #51).
@@ -717,6 +720,7 @@ impl Outside<'_> {
             && self.local_time.is_empty()
             && self.asynchronous.is_empty()
             && self.std_functions.is_empty()
+            && self.run_by_itself.is_empty()
             && self.regex.is_empty()
             && self.locale.is_empty()
             && self.node.is_empty()
@@ -749,6 +753,7 @@ fn stop_outside_v1(
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
     let asynchronous = "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 적힌 순서대로만 실행합니다, docs/convert.md)";
     let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, system 등은 v1 범위 밖, docs/convert-c.md)";
+    let run_by_itself = "C가 main의 앞이나 뒤에서 저절로 부르는 함수(constructor, destructor)를 원본과 같은 순서나 인자로 부를 수 없어 모델을 부르지 않고 멈췄습니다(우선순위를 서로 다른 숫자로 적으면 순서가 정해집니다, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
@@ -768,6 +773,7 @@ fn stop_outside_v1(
         (time, &outside.local_time),
         (asynchronous, &outside.asynchronous),
         (std, &outside.std_functions),
+        (run_by_itself, &outside.run_by_itself),
         (regex, &outside.regex),
         (locale, &outside.locale),
         (node, &outside.node),
@@ -809,6 +815,10 @@ fn stop_outside_v1(
     // Only C has these; the TypeScript and Python reports stay as they were.
     if !outside.std_functions.is_empty() {
         report["std_functions_outside_v1"] = serde_json::json!(outside.std_functions);
+    }
+    // Only when there are some, as above (issue #316).
+    if !outside.run_by_itself.is_empty() {
+        report["run_by_itself_outside_v1"] = serde_json::json!(outside.run_by_itself);
     }
     // Only when there are some, as above (issue #45).
     if !outside.file_modes.is_empty() {
