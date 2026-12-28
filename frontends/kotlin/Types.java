@@ -1,0 +1,381 @@
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.jetbrains.kotlin.builtins.jvm.JavaToKotlinClassMap;
+import org.jetbrains.kotlin.ir.declarations.IrClass;
+import org.jetbrains.kotlin.ir.declarations.IrTypeParameter;
+import org.jetbrains.kotlin.ir.types.IrSimpleType;
+import org.jetbrains.kotlin.ir.types.IrType;
+import org.jetbrains.kotlin.ir.types.IrTypeArgument;
+import org.jetbrains.kotlin.ir.types.IrTypeProjection;
+import org.jetbrains.kotlin.ir.types.SimpleTypeNullability;
+import org.jetbrains.kotlin.ir.util.AdditionalIrUtilsKt;
+import org.jetbrains.kotlin.name.ClassId;
+import org.jetbrains.kotlin.name.FqName;
+import org.jetbrains.kotlin.types.Variance;
+
+/** What the compiler's types are on the JVM: the names of classes there, and how the IR writes a type. */
+final class Types {
+    /** Longer chains of bounds than any written one. */
+    private static final int MAX_DEPTH = 12;
+    private static final FqName FLEXIBLE = new FqName("kotlin.internal.ir.FlexibleNullability");
+    private static final Map<String, String> PRIMITIVES = Map.of("kotlin.Byte", "byte", "kotlin.Short", "short", "kotlin.Int", "int",
+            "kotlin.Long", "long", "kotlin.Float", "float", "kotlin.Double", "double", "kotlin.Char", "char", "kotlin.Boolean", "boolean");
+    private static final Map<String, String> UNSIGNED = Map.of("kotlin.UByte", "byte", "kotlin.UShort", "short", "kotlin.UInt", "int",
+            "kotlin.ULong", "long");
+    private static final Map<String, String> ARRAYS = arrays();
+    static final String OBJECT = "java.lang.Object";
+    static final String STRING = "java.lang.String";
+
+    private final Project project;
+    private final Map<IrClass, String> names = new HashMap<>();
+    private final Map<IrClass, Set<String>> above = new HashMap<>();
+
+    Types(Project project) {
+        this.project = project;
+    }
+
+    /** The element of {@code kotlin.IntArray} and the others with one of their own. */
+    private static Map<String, String> arrays() {
+        Map<String, String> all = new HashMap<>();
+        PRIMITIVES.keySet().forEach(name -> all.put(name + "Array", name));
+        UNSIGNED.keySet().forEach(name -> all.put(name + "Array", name));
+        return all;
+    }
+
+    // Classes.
+
+    /** The class or interface of a value; null for type parameters. */
+    static IrClass classOf(IrType type) {
+        return type instanceof IrSimpleType simple && simple.getClassifier().getOwner() instanceof IrClass found ? found : null;
+    }
+
+    static IrTypeParameter parameter(IrType type) {
+        return type instanceof IrSimpleType simple && simple.getClassifier().getOwner() instanceof IrTypeParameter found ? found : null;
+    }
+
+    /** What a value of the type is at least: for a type parameter its bound. */
+    static IrType bound(IrType type) {
+        IrType at = type;
+        for (int i = 0; i < MAX_DEPTH && parameter(at) != null; i++) {
+            List<IrType> bounds = parameter(at).getSuperTypes();
+            if (bounds.isEmpty()) {
+                break;
+            }
+            at = bounds.get(0);
+        }
+        return at;
+    }
+
+    static String kotlinName(IrClass type) {
+        return AdditionalIrUtilsKt.getKotlinFqName(type).asString();
+    }
+
+    private static String kotlinName(IrType type) {
+        IrClass found = classOf(type);
+        return found == null ? "" : kotlinName(found);
+    }
+
+    /** The name the class has in the table and the IR: {@code java.util.List}, {@code java.util.Map.Entry}, {@code kotlin.Pair}. */
+    String name(IrClass type) {
+        return names.computeIfAbsent(type, t -> {
+            String name = kotlinName(t);
+            // The interfaces of functions keep the short name they have in Kotlin.
+            ClassId java = name.matches("kotlin\\.Function\\d+") ? null
+                    : JavaToKotlinClassMap.INSTANCE.mapKotlinToJava(new FqName(name).toUnsafe());
+            return java == null ? name : java.asFqNameString();
+        });
+    }
+
+    /** {@code java.util.Map$Entry}. */
+    String binaryName(IrClass type) {
+        String name = name(type);
+        int nested = 0;
+        for (Object at = type.getParent(); at instanceof IrClass outer; at = outer.getParent()) {
+            nested++;
+        }
+        StringBuilder binary = new StringBuilder(name);
+        for (int at = name.lastIndexOf('.'); nested > 0 && at >= 0; at = name.lastIndexOf('.', at - 1), nested--) {
+            binary.setCharAt(at, '$');
+        }
+        return binary.toString();
+    }
+
+    /** The name of the class of a value; that of Object for a type parameter without a bound, null for an array. */
+    String name(IrType type) {
+        IrClass found = classOf(bound(type));
+        return found == null || isArray(found) ? null : name(found);
+    }
+
+    boolean is(IrType type, String name) {
+        return name.equals(name(type));
+    }
+
+    static boolean isArray(IrClass type) {
+        String name = kotlinName(type);
+        return name.equals("kotlin.Array") || ARRAYS.containsKey(name);
+    }
+
+    static boolean isArray(IrType type) {
+        return classOf(type) != null && isArray(classOf(type));
+    }
+
+    /** The names of the class and of everything above it, nearest first. */
+    Set<String> above(IrClass type) {
+        Set<String> known = above.get(type);
+        if (known == null) {
+            known = new LinkedHashSet<>();
+            Deque<IrClass> queue = new ArrayDeque<>(List.of(type));
+            Set<IrClass> seen = new HashSet<>();
+            while (!queue.isEmpty()) {
+                IrClass at = queue.poll();
+                if (seen.add(at)) {
+                    known.add(name(at));
+                    supertypes(at).forEach(queue::add);
+                }
+            }
+            known.add(OBJECT);
+            above.put(type, known);
+        }
+        return known;
+    }
+
+    static List<IrClass> supertypes(IrClass type) {
+        List<IrClass> all = new ArrayList<>();
+        for (IrType each : type.getSuperTypes()) {
+            if (classOf(each) != null) {
+                all.add(classOf(each));
+            }
+        }
+        return all;
+    }
+
+    /** Whether a value of the type is one of the class with this name. */
+    boolean isSubtype(IrType type, String name) {
+        IrType at = bound(type);
+        return classOf(at) != null && !isArray(at) && above(classOf(at)).contains(name);
+    }
+
+    /** Whether every value of the one type is one of the other, by their classes. */
+    boolean isUpcast(IrType from, IrType to) {
+        if (isNullable(from) && !isNullable(to)) {
+            return false;
+        }
+        if (parameter(to) != null) {
+            return parameter(from) == parameter(to);
+        }
+        String name = name(to);
+        return name == null ? isArray(from) && erased(from).equals(erased(to)) : name.equals(OBJECT) || isSubtype(from, name);
+    }
+
+    // Values.
+
+    /** {@code T!}: Java gave it and says nothing of null. */
+    static boolean isFlexible(IrType type) {
+        return AdditionalIrUtilsKt.hasAnnotation(type.getAnnotations(), FLEXIBLE);
+    }
+
+    /** {@code T?}. */
+    static boolean isNullable(IrType type) {
+        return isMarked(type) && !isFlexible(type);
+    }
+
+    private static boolean isMarked(IrType type) {
+        return type instanceof IrSimpleType simple && simple.getNullability() == SimpleTypeNullability.MARKED_NULLABLE;
+    }
+
+    /** {@code int} for Int and for UInt; null for anything else, {@code Int?} too. */
+    static String primitive(IrType type) {
+        String name = isMarked(type) ? "" : kotlinName(type);
+        return PRIMITIVES.getOrDefault(name, UNSIGNED.get(name));
+    }
+
+    /** The same for {@code Int?} and {@code Int!}. */
+    static String unboxed(IrType type) {
+        String name = kotlinName(type);
+        return PRIMITIVES.getOrDefault(name, UNSIGNED.get(name));
+    }
+
+    private static boolean isUnsigned(IrType type) {
+        String name = kotlinName(type);
+        return UNSIGNED.containsKey(name) || UNSIGNED.containsKey(ARRAYS.getOrDefault(name, ""));
+    }
+
+    static boolean isWhole(IrType type) {
+        String name = unboxed(type);
+        return name != null && !name.equals("float") && !name.equals("double") && !name.equals("boolean");
+    }
+
+    static boolean isUnit(IrType type) {
+        return kotlinName(type).equals("kotlin.Unit") && !isMarked(type);
+    }
+
+    static boolean isNothing(IrType type) {
+        return kotlinName(type).equals("kotlin.Nothing");
+    }
+
+    static boolean isString(IrType type) {
+        return kotlinName(type).equals("kotlin.String");
+    }
+
+    static boolean isFunction(IrType type) {
+        return kotlinName(type).matches("kotlin\\.(reflect\\.K)?Function\\d+");
+    }
+
+    /** What is between the angle brackets; for {@code *} null. */
+    static List<IrType> arguments(IrType type) {
+        List<IrType> all = new ArrayList<>();
+        if (type instanceof IrSimpleType simple) {
+            for (IrTypeArgument each : simple.getArguments()) {
+                all.add(each instanceof IrTypeProjection given ? given.getType() : null);
+            }
+        }
+        return all;
+    }
+
+    /** What an array holds. */
+    static IrType element(IrType array) {
+        List<IrType> arguments = arguments(array);
+        return arguments.isEmpty() ? null : arguments.get(0);
+    }
+
+    // Names in signatures.
+
+    /** The name of the erased type, a type of the program by its item: {@code int}, {@code java.util.List}, {@code Row[]}. */
+    String erased(IrType type) {
+        String primitive = primitive(type);
+        if (primitive != null) {
+            return primitive;
+        }
+        IrType at = bound(type);
+        IrClass found = classOf(at);
+        if (found == null || Types.isNothing(at)) {
+            return found == null ? OBJECT : "java.lang.Void";
+        }
+        if (isArray(found)) {
+            String own = ARRAYS.get(kotlinName(found));
+            IrType element = element(at);
+            return (own != null ? PRIMITIVES.getOrDefault(own, UNSIGNED.get(own)) : element == null ? OBJECT : boxed(element)) + "[]";
+        }
+        Project.TypeInfo info = project.type(found);
+        return info != null ? info.name : name(found);
+    }
+
+    /** The same where only an object can be: {@code java.lang.Integer} for Int. */
+    private String boxed(IrType type) {
+        IrClass found = classOf(type);
+        return primitive(type) != null && found != null ? name(found) : erased(type);
+    }
+
+    /** The erased type as the tables name it: {@code int}, {@code List}, {@code Object[]}. */
+    static String simple(String erased) {
+        return erased.substring(erased.lastIndexOf('.') + 1);
+    }
+
+    // The IR.
+
+    void write(Json json, IrType type) {
+        write(json, type, isNullable(type));
+    }
+
+    /** {@code nullable}: whether null can be there, which the type alone does not say of a value of Java. */
+    void write(Json json, IrType type, boolean nullable) {
+        if (nullable) {
+            json.open('{').field("kind", "jvm_nullable").key("target");
+        }
+        boolean boxed = unboxed(type) != null && isMarked(type);
+        plain(json, type, boxed);
+        if (nullable) {
+            json.close('}');
+        }
+    }
+
+    private void plain(Json json, IrType type, boolean boxed) {
+        String primitive = unboxed(type);
+        if (boxed) {
+            json.open('{').field("kind", "jvm_boxed").key("of");
+        }
+        json.open('{');
+        IrClass found = classOf(type);
+        if (primitive != null) {
+            primitive(json, primitive, isUnsigned(type));
+        } else if (parameter(type) != null) {
+            json.field("kind", "type_param").field("name", parameter(type).getName().asString());
+        } else if (found == null) {
+            json.field("kind", "other").field("text", "unknown");
+        } else if (isNothing(type)) {
+            json.field("kind", "never");
+        } else if (isString(type)) {
+            json.field("kind", "string");
+        } else if (isArray(found)) {
+            json.field("kind", "jvm_array").key("element");
+            String own = ARRAYS.get(kotlinName(found));
+            if (own == null) {
+                argument(json, ((IrSimpleType) type).getArguments().get(0), true);
+            } else {
+                json.open('{');
+                primitive(json, PRIMITIVES.getOrDefault(own, UNSIGNED.get(own)), UNSIGNED.containsKey(own));
+                json.close('}');
+            }
+        } else {
+            Project.TypeInfo info = project.type(found);
+            if (info == null) {
+                json.field("kind", "runtime").field("name", name(found));
+            } else {
+                json.field("kind", "named").field("name", info.name).field("file", info.unit.file);
+            }
+            json.key("args").open('[');
+            ((IrSimpleType) type).getArguments().forEach(a -> argument(json, a, false));
+            json.close(']');
+        }
+        json.close('}');
+        if (boxed) {
+            json.close('}');
+        }
+    }
+
+    private static void primitive(Json json, String name, boolean unsigned) {
+        switch (name) {
+            case "boolean" -> json.field("kind", "boolean");
+            case "char" -> json.field("kind", "jvm_char");
+            case "float", "double" -> json.field("kind", "jvm_float").field("bits", name.equals("float") ? 32 : 64);
+            default -> json.field("kind", "jvm_int").field("bits", switch (name) {
+                case "byte" -> 8;
+                case "short" -> 16;
+                case "int" -> 32;
+                default -> 64;
+            }).flag("unsigned", unsigned);
+        }
+    }
+
+    /** {@code array}: {@code Array<out T>} is written as the array it is, its element cannot be told from the outside. */
+    private void argument(Json json, IrTypeArgument argument, boolean array) {
+        IrType type = argument instanceof IrTypeProjection given ? given.getType() : null;
+        Variance variance = argument instanceof IrTypeProjection given ? given.getVariance() : null;
+        boolean plain = type != null && (array || variance == Variance.INVARIANT);
+        if (!plain) {
+            json.open('{').field("kind", "jvm_wildcard");
+            json.field("bound", type == null ? "none" : variance == Variance.IN_VARIANCE ? "super" : "extends").key("target");
+        }
+        if (type == null) {
+            json.nothing();
+        } else {
+            if (isNullable(type)) {
+                json.open('{').field("kind", "jvm_nullable").key("target");
+            }
+            plain(json, type, unboxed(type) != null);
+            if (isNullable(type)) {
+                json.close('}');
+            }
+        }
+        if (!plain) {
+            json.close('}');
+        }
+    }
+}
