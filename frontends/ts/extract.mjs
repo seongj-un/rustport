@@ -1394,6 +1394,8 @@ const COPYING_METHODS = new Set([
   "filter", "map", "flatMap", "flat", "slice", "concat", "toSorted", "toReversed", "toSpliced", "with",
   "keys", "values", "entries",
 ]);
+/** Those of them whose array has what the callback gives for each element. */
+const MAPPING_METHODS = new Set(["map", "flatMap"]);
 /** Methods of arrays, `Map` and `Set` that call their first argument before
  * they return. Others (`push`, `set`, `add`) keep it for later. */
 const CALLING_METHODS = new Set([
@@ -1788,6 +1790,8 @@ function scanUnit(body, params, unit) {
   // `before`: the given value `from` was called on (`theBank().get(id)`);
   // `args`: what it was called with; `read`: where `who` is read, and of
   // "this" the `field`; `key`: what the element of it was read by.
+  // `made`: a new object that has members of `who`; what is done to it may
+  // be done to them. `fresh`: a new array of such ones.
   // `undefined` for anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const byType = (v, type) => (v && byInterface.isObject(type) ? { ...v, shared: true } : v);
@@ -1802,7 +1806,7 @@ function scanUnit(body, params, unit) {
     if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
     if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false, read: e.pos };
     if (ts.isIdentifier(e)) {
-      const symbol = checker.getSymbolAtLocation(e);
+      const symbol = namedSymbol(e);
       if (symbol === undefined) return undefined;
       const last = (renewed.get(symbol) ?? []).filter(({ node }) => node.end <= e.pos && holds(node.parent, e)).at(-1);
       if (last !== undefined) return last.v;
@@ -1838,16 +1842,18 @@ function scanUnit(body, params, unit) {
       if (ts.isIdentifier(callee.expression) && e.arguments.length > 0
         && ((callee.expression.text === "Object" && ["values", "entries"].includes(callee.name.text))
           || (callee.expression.text === "Array" && callee.name.text === "from"))) {
-        const whole = value(e.arguments[0]);
+        const whole = e.arguments.length > 1 ? mapped(value(e.arguments[0]), e) : value(e.arguments[0]);
         return whole && { ...whole, copy: true };
       }
       // Other methods (`find`, `get`, `at`, a project method) may give a
       // part of their receiver.
-      const whole = value(callee.expression);
       const own = resolvedDeclaration(e);
+      const maps = own === undefined && MAPPING_METHODS.has(callee.name.text);
+      const whole = maps ? mapped(value(callee.expression), e) : value(callee.expression);
       // `[...rows].sort()` gives the new array itself.
       const copies = COPYING_METHODS.has(callee.name.text) || (own === undefined && whole?.copy === true && SAME_METHODS.has(callee.name.text));
-      const part = whole && { ...whole, copy: copies, inner: true, key: keyIn(whole, e.arguments[0] ?? e) };
+      const taken = whole?.fresh === true && !copies;
+      const part = whole && { ...whole, copy: copies || taken, fresh: whole.fresh && copies, made: taken, inner: true, key: keyIn(whole, e.arguments[0] ?? e) };
       if (own !== undefined) return units.get(own).method?.returns_this ? part : given(part, own, e);
       return part && {
         ...part, deep: whole.deep || !(copies || SAME_METHODS.has(callee.name.text)), free: whole.free || !givesPart(e),
@@ -1860,14 +1866,37 @@ function scanUnit(body, params, unit) {
     }
     return undefined;
   };
-  const element = (v, key) => v && { ...v, copy: false, inner: true, deep: true, key: keyIn(v, key) };
+  // What is in the new object or array `e` that is a part of something, and
+  // whether that is all there is.
+  const within = (e) => {
+    const found = { parts: [], known: true };
+    for (const of of membersOf(e)) {
+      if (unchangeable(checker.getTypeAtLocation(of))) continue;
+      const v = value(of);
+      const more = v !== undefined ? { parts: [v], known: true } : isNew(of) ? within(of) : { parts: [], known: false };
+      found.parts.push(...more.parts);
+      found.known &&= more.known;
+    }
+    return found;
+  };
+  const element = (v, key) => v && { ...v, copy: v.fresh === true, fresh: false, made: v.fresh === true, inner: true, deep: true, key: keyIn(v, key) };
+  // The array `v` that a function gave (`from`), after `map`, `flatMap` or
+  // `Array.from` made another one of it: of the same elements, or of new ones
+  // that are not what the function gave.
+  const mapped = (v, call) => {
+    if (v?.from === undefined) return v;
+    const made = madeBy(call);
+    if (made === "part") return v;
+    if (made === "new") return { ...v, fresh: true };
+    return v.who === v.from ? undefined : { ...v, from: undefined, before: undefined, args: undefined };
+  };
   // What reads the element of the field or constant that `v` is in, `key`
   // when `v` is the field itself.
   const keyIn = (v, key) => (v.who === "this" && v.field === undefined ? undefined : v.key ?? key);
   // Not of who gave the object by its interface that `from` is a method of:
   // it is the same object for whoever has it.
   const given = (v, from, call) => ({
-    copy: false, ...v, who: v === undefined || (v.shared && units.has(v.who)) ? from : v.who, from, deep: false, free: false, unsure: false, shared: false, loose: v?.unsure || v?.loose,
+    copy: false, ...v, who: v === undefined || (v.shared && units.has(v.who)) ? from : v.who, from, deep: false, free: false, unsure: false, shared: false, fresh: false, made: false, loose: v?.unsure || v?.loose,
     before: v?.from !== undefined && !v.unsure && !v.shared ? v : undefined, args: call && argumentsOf(call),
   });
   // What the arguments of `call` are part of, up to one that is spread out.
@@ -1926,8 +1955,8 @@ function scanUnit(body, params, unit) {
   // `decl`, called on `v`, can change what `v` is part of.
   const calledOn = (v, decl) => {
     // Not a part of anything the unit changes.
-    if (v === undefined || v.copy) return;
-    usesGiven(v, { callee: decl });
+    if (v === undefined || (v.copy && !v.made)) return;
+    if (!v.made) usesGiven(v, { callee: decl });
     tellCall(facts, v, decl);
   };
   // Reading `box.size` or assigning to it runs the getter or the setter
@@ -2018,12 +2047,19 @@ function scanUnit(body, params, unit) {
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
       const symbol = checker.getSymbolAtLocation(node.left);
       const old = value(node.left);
-      bind(node.left, value(node.right));
-      // What follows in the block has the new value, whatever ran before.
-      // `o = { ...o }` still has the members of the old one.
-      if (isNew(node.right) && constant(symbol) === undefined && ts.isExpressionStatement(node.parent) && ts.isBlock(node.parent.parent)) {
-        const v = old && !ts.isCallExpression(bare(node.right)) && mentions(node.right, symbol) ? { ...old, copy: true, inner: true } : undefined;
-        renewed.set(symbol, [...(renewed.get(symbol) ?? []), { node: node.parent, v }]);
+      const has = isNew(node.right) ? within(node.right) : undefined;
+      const now = value(node.right);
+      const before = renewed.get(symbol) ?? [];
+      bind(node.left, now);
+      // What follows in the block has the new value, whatever ran before, and
+      // that has the members of what it is made of (`rows = [...h.rows];`).
+      if (has && (old || before.length > 0) && constant(symbol) === undefined && ts.isExpressionStatement(node.parent) && ts.isBlock(node.parent.parent)) {
+        const [first, ...rest] = has.parts;
+        const mine = old && has.parts.find((v) => v.who === old.who);
+        const one = mine ?? (has.known && rest.every((v) => v.who === first.who && v.from === first.from) ? first : undefined);
+        if (one !== undefined || (has.known && first === undefined)) {
+          renewed.set(symbol, [...before, { node: node.parent, v: one && { ...one, copy: true, inner: true, made: now === undefined } }]);
+        } else renewed.delete(symbol);
       }
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && resolvedDeclaration(node) === undefined) {
@@ -2091,8 +2127,8 @@ function scanUnit(body, params, unit) {
         (node.arguments ?? []).forEach((argument, index) => {
           if (ts.isSpreadElement(argument)) return;
           const v = value(argument);
-          if (v === undefined || v.copy) return;
-          usesGiven(v, { callee: decl, index });
+          if (v === undefined || (v.copy && !v.made)) return;
+          if (!v.made) usesGiven(v, { callee: decl, index });
           for (const who of owners(v)) facts.argUses.push({ who, decl, index });
         });
       } else if (ts.isCallExpression(node)) {
@@ -2150,6 +2186,18 @@ function goesOnTo(node, end) {
 }
 
 const holds = (whole, part) => whole.pos <= part.pos && part.end <= whole.end;
+
+/** What the array or object literal, or the arguments of the `new`, `e` is
+ * made of: of `...rows`, `rows`. */
+function membersOf(e) {
+  e = bare(e);
+  const members = ts.isArrayLiteralExpression(e) ? e.elements : ts.isObjectLiteralExpression(e) ? e.properties : ts.isNewExpression(e) ? e.arguments ?? [] : [];
+  return members.map((member) => {
+    if (ts.isPropertyAssignment(member)) return member.initializer;
+    if (ts.isSpreadElement(member) || ts.isSpreadAssignment(member)) return member.expression;
+    return ts.isShorthandPropertyAssignment(member) ? member.name : member;
+  });
+}
 
 /** Whether `e` makes a new object or array of its own. */
 function isNew(e) {
@@ -2214,6 +2262,53 @@ function givesPart(call) {
   const method = call.expression.name.text;
   if (["shift", "pop", "splice", "map", "flatMap"].includes(method)) return false;
   return !ACCUMULATING_METHODS.has(method) || accumulatesElement(call);
+}
+
+/** What the callback of `map`, `flatMap` or `Array.from` makes of each
+ * element: `"part"` where it gives the element or a part of it (`(t) =>
+ * t.items`), `"new"` where a new object that has such a part (`(t) => ({ ...t
+ * })`), `undefined` for anything else. */
+function madeBy(call) {
+  const flat = call.expression.name.text === "flatMap";
+  const fn = call.arguments.map(bare).find((a) => ts.isArrowFunction(a) || ts.isFunctionExpression(a));
+  if (fn === undefined || fn.parameters.length === 0) return undefined;
+  const names = new Set();
+  const collect = (name) => {
+    if (ts.isIdentifier(name)) names.add(checker.getSymbolAtLocation(name));
+    else for (const part of name.elements) if (!ts.isOmittedExpression(part)) collect(part.name);
+  };
+  collect(fn.parameters[0].name);
+  // The element, or a part of it that stays in there.
+  const isPart = (e) => {
+    e = bare(e);
+    if (unchangeable(checker.getTypeAtLocation(e))) return false;
+    if (ts.isIdentifier(e)) return names.has(namedSymbol(e));
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) return isPart(e.expression);
+    return ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && isCollectionMethod(e.expression.name)
+      && givesPart(e) && isPart(e.expression.expression);
+  };
+  const hasPart = (e) => membersOf(e).some((of) => isPart(of) || hasPart(of));
+  const given = returnsOf(fn).flatMap(choicesOf).flatMap((e) => (flat && ts.isArrayLiteralExpression(e) ? membersOf(e) : [e]));
+  return given.some(isPart) ? "part" : given.some(hasPart) ? "new" : undefined;
+}
+
+/** What `e` may give: each side of a choice. */
+function choicesOf(e) {
+  e = bare(e);
+  if (ts.isConditionalExpression(e)) return [e.whenTrue, e.whenFalse].flatMap(choicesOf);
+  return ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) ? [e.left, e.right].flatMap(choicesOf) : [e];
+}
+
+/** The expressions that the function `fn` returns. */
+function returnsOf(fn) {
+  if (!ts.isBlock(fn.body)) return [fn.body];
+  const found = [];
+  const visit = (node) => {
+    if (ts.isReturnStatement(node) && node.expression) found.push(node.expression);
+    else if (!ts.isFunctionLike(node)) ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(fn.body, visit);
+  return found;
 }
 
 /** `rows.reduce((a, b) => (a.n > b.n ? a : b))` gives one of the elements. */

@@ -3705,6 +3705,68 @@ fn what_is_done_to_a_copy_is_not_done_to_the_original() {
             "",
             vec![told(4, "same", &["rows"])],
         ),
+        // A new value of something else has the members of that; of two, the old one's.
+        (
+            "function go(day: Day, all: boolean): void { let rows = day.rows; if (all) { rows = [...day.rows]; for (const r of rows) r.n = 5; } }\n",
+            "go.day",
+            vec![],
+        ),
+        (
+            "function go(): void { let rows = all; rows = [...all]; rows[0]!.n = 5; }\n",
+            "all",
+            vec![],
+        ),
+        (
+            "class Box { rows: Row[] = []; go(): void { let rows = this.rows; rows = [...this.rows]; rows[0]!.n = 5; } }\n",
+            "Box.go",
+            vec![],
+        ),
+        (
+            "function go(day: Day, rows: Row[]): void { day = { rows }; day.rows.pop(); }\n",
+            "go.rows",
+            vec![],
+        ),
+        (
+            "function go(a: Row[], b: Row[]): void { let rows = a; rows = [...b, ...a]; rows[0]!.n = 5; }\n",
+            "go.a",
+            vec![],
+        ),
+        (
+            "function clear(day: Day): void { day.rows.pop(); }\nfunction go(day: Day): void { day = { ...day }; clear(day); }\n",
+            "clear.day go.day",
+            vec![],
+        ),
+        // What a callback makes is not what the function gave, but may have a part of it.
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { for (const r of open(rows).map((r) => ({ ...r }))) r.n = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction view(r: Row): Row { return { n: r.n }; }\nfunction go(rows: Row[]): void { open(rows).map((r) => view(r))[0]!.n = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { open(rows).flatMap((r) => [{ ...r }])[0]!.n = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { Array.from(open(rows), (r) => ({ ...r }))[0]!.n = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { open(rows).map((r) => r)[0]!.n = 5; }\n",
+            "go.rows",
+            vec![told(4, "open", &["rows"])],
+        ),
+        (
+            "function open(days: Day[]): Day[] { return days.filter((d) => d.rows.length > 0); }\nfunction go(days: Day[]): void { open(days).map((d) => ({ ...d }))[0]!.rows.pop(); }\n",
+            "go.days",
+            vec![told(4, "open", &["days"])],
+        ),
     ] {
         let program = read_main(&format!("{base}{text}"));
         assert_eq!(listed(&program), [], "{text}");
