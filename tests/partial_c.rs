@@ -9869,7 +9869,9 @@ long sum_twice(const int *v, size_t n, int *out, size_t out_len);
 /// Loops without a `continue` whose condition reads a flag, or an item of
 /// a buffer, by one pointer, and whose body stores to it by another name.
 /// The last eight store through one pointer and read through another that
-/// leads somewhere else.
+/// leads somewhere else. `given_flag` takes `&*flag`: a parameter put in a
+/// pointer as it is counts as an array without a length, whose signature is
+/// the model's, and no length is asked for then.
 const TWINS_C: &str = r#"#include "twins.h"
 #include <ctype.h>
 #include <stdint.h>
@@ -10203,7 +10205,7 @@ size_t table_flag(const char *s, size_t maxlen)
 
 size_t given_flag(const char *s, size_t maxlen, int *flag)
 {
-    int *seen = flag;
+    int *seen = &*flag;
     size_t len = 0;
     *flag = 0;
     for (size_t i = 0; i < maxlen; i++)
