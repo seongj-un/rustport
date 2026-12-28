@@ -720,9 +720,12 @@ pub fn lib_rs(functions: &[BoundFn], records: &[BoundRecord]) -> String {
         record_code(&mut code, record);
     }
     for (extension, members) in modules {
+        // Loading a module is the first thing that runs of the crate: the
+        // runtime learns the Python it serves before any function of the
+        // core can be called (issue #212).
         let _ = write!(
             code,
-            "\n#[pymodule]\nfn {extension}(m: &Bound<'_, PyModule>) -> PyResult<()> {{\n    conv::quiet_panics();\n"
+            "\n#[pymodule]\nfn {extension}(m: &Bound<'_, PyModule>) -> PyResult<()> {{\n    conv::quiet_panics();\n    conv::follow_python(m.py());\n"
         );
         for (i, _) in members {
             let _ = writeln!(code, "    m.add_function(wrap_pyfunction!(f{i}, m)?)?;");
@@ -1018,7 +1021,31 @@ mod tests {
             code.contains("m.add_function(wrap_pyfunction!(f0, m)?)?;"),
             "{code}"
         );
+        // Loading the module tells the runtime the Python it serves,
+        // before a function of the core is there to call (issue #212).
+        assert!(
+            code.contains(
+                "-> PyResult<()> {\n    conv::quiet_panics();\n    conv::follow_python(m.py());\n    m.add_function(wrap_pyfunction!(f0, m)?)?;\n    Ok(())\n}\n"
+            ),
+            "{code}"
+        );
         assert_eq!(extension_of("pkg/text-2.py"), "_rustport_pkg_text_2");
+    }
+
+    /// Issue #212: a partial core has no `main` to say which Python the
+    /// original runs with, and the runtime's `sum` adds an int among
+    /// floats as 3.14 does until it is told. The bind crate says it with
+    /// the runtime's own function, from the version of the Python that
+    /// loads it.
+    #[test]
+    fn the_python_version_goes_to_the_runtimes_function() {
+        let runtime = include_str!("../skeleton/runtime_py/mod.rs");
+        assert!(runtime.contains("\npub fn set_python_minor(minor: u32) {\n"));
+        assert!(CONV_RS.contains("\npub fn follow_python(py: Python<'_>) {\n"));
+        assert!(CONV_RS.contains(".and_then(|sys| sys.getattr(\"version_info\").ok())"));
+        assert!(CONV_RS.contains(&format!(
+            "        {CORE_LIB}::py::set_python_minor(minor);\n"
+        )));
     }
 
     /// A method's wrapper takes `self` (or checks `cls` is the record's
