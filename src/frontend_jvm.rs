@@ -13,15 +13,16 @@
 //! - The build and every run go through [`exec::run`] with the clean
 //!   environment and resource limits, confined when the kernel offers
 //!   Landlock: the build reads the frontend's sources and the JDK, a run the
-//!   source folder, the JDK and the built frontend. Each writes only its
-//!   temporary folder.
+//!   source folder, the JDK and the built frontend; for Kotlin both also
+//!   read the `lib` folder of `kotlinc`. Each writes only its temporary
+//!   folder.
 //! - The frontend parses and checks the program's sources. It loads no class
 //!   of the program and runs no annotation processor.
 //! - A source folder that is a link is refused here, a link or other
 //!   non-regular file inside it by the frontend.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -74,7 +75,8 @@ struct Frontend {
     variable: &'static str,
     /// The files it is built with from the folder of another frontend.
     shared: Option<(&'static Frontend, &'static [&'static str])>,
-    /// It is a plugin of the Kotlin compiler.
+    /// It is a plugin of the Kotlin compiler: its build and its runs read
+    /// the compiler's `lib` folder.
     plugin: bool,
 }
 
@@ -188,7 +190,8 @@ fn feature(version: &str) -> Option<u32> {
 }
 
 /// The installed Kotlin compiler: the `lib` folder beside the `bin/` of the
-/// `kotlinc` on `PATH`, links resolved.
+/// `kotlinc` on `PATH`, links resolved. It is opened to the frontend, so
+/// only [`kotlinc_of`] makes one.
 #[derive(Debug, Clone)]
 pub struct Kotlinc {
     pub lib: PathBuf,
@@ -221,7 +224,10 @@ fn kotlinc_of(program: &Path) -> Result<Kotlinc, Error> {
     let root = program.parent().and_then(Path::parent);
     let lib = root.map(|r| r.join("lib")).unwrap_or_default();
     // A script of another kind named `kotlinc` has no compiler beside it.
-    if !lib.join("kotlin-compiler.jar").is_file() {
+    // The folder is opened to the frontend, so one that is a link, which
+    // may lead anywhere, is not taken either.
+    let real = lib.canonicalize().is_ok_and(|real| real == lib);
+    if !real || !lib.join("kotlin-compiler.jar").is_file() {
         return Err(Error::failed(format!(
             "PATH의 kotlinc가 Kotlin 배포본 안에 있지 않습니다. 배포본의 bin 폴더를 PATH에 넣으세요: {}",
             show_path(program)
@@ -265,6 +271,22 @@ fn work_folder() -> Result<Work, Error> {
     Ok(Work { dir, env })
 }
 
+/// What a program of the JDK may open besides its work folder: the system's
+/// folders and those of `path`, the JDK, and `read`. A plugin of the Kotlin
+/// compiler also reads the compiler's `lib` folder, and no other frontend
+/// does (`docs/sandbox.md` "JVM").
+fn jvm_policy(path: &OsStr, jdk: &Jdk, read: &[&Path], kotlinc: Option<&Kotlinc>) -> Policy {
+    let mut policy = Policy::base(Some(path));
+    policy.read_exec(&jdk.root);
+    for path in read {
+        policy.read(path);
+    }
+    if let Some(kotlinc) = kotlinc {
+        policy.read(&kotlinc.lib);
+    }
+    policy
+}
+
 /// The tools a frontend is built and run with. `kotlinc` is there for a
 /// plugin of it only.
 struct Tools {
@@ -280,8 +302,8 @@ impl Tools {
     }
 }
 
-/// Runs a program of the JDK's `bin/`, confined to the JDK and `read`,
-/// writing `work` only.
+/// Runs a program of the JDK's `bin/`, confined to [`jvm_policy`], writing
+/// `work` only.
 fn run_jdk(
     tools: &Tools,
     work: &Work,
@@ -290,18 +312,14 @@ fn run_jdk(
     read: &[&Path],
     limits: Limits,
 ) -> Result<Output, RunError> {
+    let Tools { jdk, kotlinc } = tools;
     let isolation = match sandbox::support() {
         Support::Landlock { abi } => Isolation::Confined { abi: *abi },
         // rustport's own code reading sources: without Landlock it runs
         // with the limits and the clean environment only.
         Support::Missing(_) => Isolation::Off,
     };
-    let jdk = &tools.jdk;
-    let mut policy = Policy::base(Some(&sandbox::host_path()));
-    policy.read_exec(&jdk.root);
-    for path in read {
-        policy.read(path);
-    }
+    let policy = jvm_policy(&sandbox::host_path(), jdk, read, kotlinc.as_ref());
     let confine = Jail::new(isolation, policy)
         .confine(&[work.dir.path()])
         .map_err(|source| RunError::Spawn {
@@ -544,6 +562,40 @@ mod tests {
         assert_eq!(kotlinc.version, "2.5.0");
         assert_eq!(kotlinc.lib, root.join("lib"));
         assert_eq!(kotlinc.jar(), root.join("lib/kotlin-compiler.jar"));
+
+        // The same files, reached through a link: another folder than the
+        // one beside `bin/` would be opened.
+        fs::rename(root.join("lib"), root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("lib")).unwrap();
+        assert!(
+            refused().contains("배포본 안에 있지 않습니다"),
+            "{}",
+            refused()
+        );
+    }
+
+    /// Issue #345: the frontend is a plugin of the Kotlin compiler, so its
+    /// build and its runs read the compiler's `lib` folder. Nothing of it
+    /// may be run, nothing beside it is opened, and Java gets none of it.
+    #[test]
+    fn only_the_kotlin_frontend_reads_the_kotlin_compiler() {
+        assert_eq!((JAVA.plugin, KOTLIN_FRONTEND.plugin), (false, true));
+        let jdk = Jdk {
+            root: PathBuf::from("/opt/jdk"),
+            version: "25.0.5.1".to_string(),
+        };
+        let kotlinc = Kotlinc {
+            lib: PathBuf::from("/opt/kotlinc/lib"),
+            version: KOTLIN.to_string(),
+        };
+        let read = [Path::new("/tmp/extract.jar"), Path::new("/tmp/src")];
+        let path = OsStr::new("/usr/bin");
+        let java = jvm_policy(path, &jdk, &read, None);
+        let mut want = Policy::base(Some(path));
+        want.read_exec(&jdk.root).read(read[0]).read(read[1]);
+        assert_eq!(java, want);
+        want.read(&kotlinc.lib);
+        assert_eq!(jvm_policy(path, &jdk, &read, Some(&kotlinc)), want);
     }
 
     #[test]
