@@ -1,0 +1,2 @@
+stride: cannot sort by Age, only by day or km or pace
+usage: stride [--by day|km|pace] [--goal KM] [--csv] [-o FILE] [-k] [FILE ...]

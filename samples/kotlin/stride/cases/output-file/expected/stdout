@@ -1,0 +1,12 @@
+wrote report.txt: 8 entries
+week  1 |======== 16.7
+week  2 |=== 6.3
+week  3 |====== 12.0
+         0    10
+kinds: {run=4, swim=2, rest=2}
+places: {riverside=10.0, park=10.5}
+best pace over 0-5 km: 5:50/km
+best pace over 5-10 km: 6:02/km
+best pace over 10-15 km: 5:55/km
+longest: 12.0 km on day 17
+km in all: 35.0

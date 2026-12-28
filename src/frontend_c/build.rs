@@ -2264,6 +2264,7 @@ impl Builder<'_> {
                     .map(|(i, p)| param(format!("arg{i}"), self.ty(p), false))
                     .collect(),
                 returns: Box::new(self.ty(returns)),
+                throws: false,
             },
         }
     }

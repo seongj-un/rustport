@@ -1,0 +1,9 @@
+rest
+run 5 25:00 a
+run 10 50:00 b
+swim 20 -
+run 6 30:00 c
+run 10 50:00 d
+day 2
+run 3 14:59 e
+rest again

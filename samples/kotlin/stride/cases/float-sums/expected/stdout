@@ -1,0 +1,22 @@
+day  what    km  time  pace  note
+  1  run   0.10  0:30  5:00  lane
+  1  run   0.20  1:00  5:00  lane
+  1  run   0.30  1:30  5:00  yard
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+  8  run   0.10  0:30  5:00  track
+week  1 | 0.6
+week  2 | 1.0
+         0
+kinds: {run=13}
+places: {yard=0.3, track=0.9999999999999999, lane=0.30000000000000004}
+best pace over 0-5 km: 5:00/km
+longest: 0.3 km on day 1, yard
+km in all: 1.6000000000000005

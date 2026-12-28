@@ -14,7 +14,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 옵션
 
-- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python에서 다른 점은 [convert-python.md](convert-python.md)에 있습니다. C(`c`)와 Go(`go`)도 변환하며, 다른 점은 [convert-c.md](convert-c.md)와 [convert-go.md](convert-go.md)에 있습니다. Java(`java`)는 아직 변환하지 않습니다. Java 프로젝트를 주면 아무것도 쓰지 않고 사용법 오류(종료 코드 2)로 멈춥니다. Java 샘플은 `record`와 `compare`만 됩니다(issue #344).
+- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python에서 다른 점은 [convert-python.md](convert-python.md)에 있습니다. C(`c`)와 Go(`go`)도 변환하며, 다른 점은 [convert-c.md](convert-c.md)와 [convert-go.md](convert-go.md)에 있습니다. Java(`java`)와 Kotlin(`kotlin`)은 아직 변환하지 않습니다. 두 언어의 프로젝트를 주면 아무것도 쓰지 않고 사용법 오류(종료 코드 2)로 멈춥니다. 샘플의 `record`와 `compare`만 됩니다(issue #344, #345). `.java`와 `.kt`가 함께 있으면 언어를 정하지 않고 `--lang`을 묻습니다. Kotlin 스크립트(`.kts`)는 소스로 세지 않습니다.
 - `--model <이름>`: 함수를 채울 모델. 기본 `sonnet`.
 - `--record-llm <폴더>`: 모델에 보낸 요청과 응답을 요청마다 파일 하나로 남깁니다(`src/llm.rs`의 `ReplayBackend` 형식). 새 폴더나 빈 폴더만 받습니다. 한 실행에서 같은 요청이 다시 나오면(검사가 거절한 수정은 크레이트를 그대로 두므로 다음 프롬프트도 같습니다) 두 번째부터는 `<키>-2.json`, `<키>-3.json`으로 남기고, 재생은 같은 순서로 답합니다. 첫 번째는 번호 없는 `<키>.json`이라 이전 녹화도 그대로 맞습니다. 파일마다 몇 번째 응답인지 `"seq": n`으로 적습니다. 재생에서 녹화된 횟수보다 더 물으면 재생이 녹화 때와 다른 길로 간 것이므로, 대신 답하지 않고 "녹화된 응답이 없습니다"(몇 번 녹화됐고 몇 번째로 물었는지)로 멈춥니다. `seq`가 없는 파일은 순번 녹화 이전 형식이라(그때는 같은 요청을 한 번만 남겼습니다) 몇 번을 물어도 마지막 파일로 답합니다. 파일의 `seq`와 파일 이름의 순번이 다르면 쓸 수 없는 녹화로 봅니다.
 - `--replay <폴더>`: 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 거기서 멈춥니다. 시험과 CI는 이 방식만 씁니다. 멈출 때 그 요청을 폴더에 `<키>.missed.json`으로 남깁니다(아래 "다시 녹화하기"). 이 파일은 폴더 안에 새 파일로 만든 뒤 그 이름으로 바꿔 넣습니다. 그래서 같은 이름의 링크가 폴더에 있어도 링크가 가리키는 파일에는 쓰지 않고, 링크를 이 파일로 바꿉니다(issue #191).
@@ -24,7 +24,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 입력
 
-변환이 읽는 것은 `sample.toml`의 언어와 `<프로젝트>/src`뿐입니다. `src` 폴더 자체가 링크이면 사용법 오류(종료 코드 2)로 멈춥니다. 링크를 따라가면 프런트엔드가 링크가 가리키는 폴더를 읽고(격리도 그 폴더 읽기를 허용), 그 파일이 프롬프트와 녹화로 가기 때문입니다. `src` 안의 링크도 프런트엔드가 멈춥니다(TypeScript와 Python 모두). 읽을 권한이 없는 폴더가 `src`나 그 아래에 있으면 그 모듈만 빼고 옮기지 않고, 폴더 이름을 적고 종료 코드 1로 멈춥니다. 읽은 소스 파일이 0개이면 네 언어 모두 사용법 오류(종료 코드 2)이고 아무것도 쓰지 않습니다. `suggest`와 `convert --partial`도 같습니다(issue #145). 샘플의 `reference-rust/`는 읽지 않고, 프로젝트 폴더의 다른 파일도 훑지 않습니다. 검증 단계는 `cases/`의 케이스 정의와 기대 결과를 `compare`와 같은 엔진으로만 씁니다. 그래서 모델이 보는 정답 정보는 실패한 케이스의 차이뿐입니다.
+변환이 읽는 것은 `sample.toml`의 언어와 `<프로젝트>/src`뿐입니다. `src` 폴더 자체가 링크이면 사용법 오류(종료 코드 2)로 멈춥니다. 링크를 따라가면 프런트엔드가 링크가 가리키는 폴더를 읽고(격리도 그 폴더 읽기를 허용), 그 파일이 프롬프트와 녹화로 가기 때문입니다. `src` 안의 링크도 프런트엔드가 멈춥니다(TypeScript와 Python 모두). 읽을 권한이 없는 폴더가 `src`나 그 아래에 있으면 그 모듈만 빼고 옮기지 않고, 폴더 이름을 적고 종료 코드 1로 멈춥니다. 읽지 않기로 한 폴더(Python은 [docs/convert-python.md](convert-python.md)의 "단계")와, `[original] build`가 있는 C 프로젝트에서 빌드가 쓰지 않는 폴더는 권한이 없어도 멈추지 않습니다(issue #187). C는 그때 읽을 파일을 빌드 명령에서 얻기 때문입니다. 읽은 소스 파일이 0개이면 네 언어 모두 사용법 오류(종료 코드 2)이고 아무것도 쓰지 않습니다. `suggest`와 `convert --partial`도 같습니다(issue #145). 샘플의 `reference-rust/`는 읽지 않고, 프로젝트 폴더의 다른 파일도 훑지 않습니다. 검증 단계는 `cases/`의 케이스 정의와 기대 결과를 `compare`와 같은 엔진으로만 씁니다. 그래서 모델이 보는 정답 정보는 실패한 케이스의 차이뿐입니다.
 
 ## 단계
 
@@ -44,8 +44,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 지역 변수의 이름은 모델이 정합니다. 함수의 원문에 이런 이름이 있으면 그 함수의 요청에 `include_`로 쓰라는 문장이 하나 붙고, 없으면 요청은 전과 같습니다(C의 `#include`와 `extern`은 세지 않습니다).
   - 한 struct의 필드끼리, 한 함수의 매개변수끼리 이름이 겹치면 숫자를 붙입니다. `type`, `Type`, `type2`는 `r#type`, `type2`, `type22`입니다(숫자가 붙은 이름은 예약어가 아니므로 `r#`를 쓰지 않습니다). C는 원문이 이미 Rust 이름과 같은 것부터 이름을 정하므로 `r#type`, `type3`, `type2`입니다([convert-c.md](convert-c.md)의 "이름", issue #242).
 - import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. 한 이름이 값과 타입 둘 다이면(`const Color`와 `type Color`) 둘을 함께 가져오고(`{Color, color}`), `import type`이면 타입만 가져옵니다(issue #144). TypeScript의 `Color`와 `color`는 Rust에서 한 이름이라, 그 모듈에 이미 있는 이름의 값은 `color as color2`로 가져오고 `notes`에 적습니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
-- 규칙이 쓰는 주석과 알림(보고서의 `notes`와 `frontend_notes`, 화면의 `참고`, `프런트엔드`, `범위 밖` 줄)에 나오는 원문의 이름, 파일 경로, 타입은 줄을 끊거나 글의 방향을 바꾸는 문자(줄바꿈과 ESC 같은 제어 문자, U+2028, U+2029, U+202A~U+202E, U+2066~U+2069)를 `\n`, `\u{1b}` 같은 표기로 바꿔 적습니다. 그런 이름이 주석을 끊고 크레이트의 코드가 되거나 알림을 여러 줄로 나누지 않게 하기 위해서이고(issue #136), 그런 문자가 없는 이름은 그대로 나옵니다.
+- 규칙이 쓰는 주석과 알림(보고서의 `notes`와 `frontend_notes`, 화면의 `참고`, `프런트엔드`, `범위 밖` 줄)에 나오는 원문의 이름, 파일 경로, 타입은 줄을 끊거나 글의 방향을 바꾸는 문자(줄바꿈과 ESC 같은 제어 문자, U+2028, U+2029, U+202A~U+202E, U+2066~U+2069)와 보이지 않으면서 옆 문장 부호의 자리를 바꾸는 방향 표시(U+061C, U+200E, U+200F, issue #206)를 `\n`, `\u{1b}` 같은 표기로 바꿔 적습니다. 그런 이름이 주석을 끊고 크레이트의 코드가 되거나 알림을 여러 줄로 나누지 않게 하기 위해서이고(issue #136), 그런 문자가 없는 이름은 그대로 나옵니다.
   - 다음 자리도 같은 표기로 적습니다(issue #146): 모델에 보내는 요청의 함수 목록과 소스 제목에 나오는 이름과 파일 경로, 타입을 관찰하지 못한 케이스의 이유(`기록 없음`, 원본의 stderr 끝부분), `suggest`의 `프로파일 없음` 줄, `compare`가 보여 주는 다른 줄의 발췌, `record --check`가 원본이 요청한 권한을 견줄 때 보여 주는 경로, 실패한 케이스를 고쳐 달라는 요청의 파일 경로, C 부분 변환의 바인더 주석. 요청의 개요에서 `/* */` 안에 적는 이름은 `*/`와 `/*`도 띄어 적어서 주석이 이름에서 끝나지 않습니다.
+  - rustport가 멈추면서 보여 주는 오류 문장 전체와 `requested_modes.json`이 틀린 이유, 녹화에 없는 요청에서 달라진 줄, 보고서의 함수 이름과 파일(`ts_name`, `ts_file`), 케이스를 돌린 Python의 버전도 같습니다(issue #206).
+  - `\`는 `compare`가 보여 주는 다른 줄의 발췌에서만 `\\`로 적습니다. 그래서 탭이 든 줄과 `\t` 두 글자가 든 줄이 다르게 보입니다. 다른 자리의 `\`는 그대로여서, 이미 바꿔 적은 글을 다시 지나도 달라지지 않습니다.
   - Rust 이름이 될 수 없는 타입 매개변수(Python의 `Generic["a"]`와 `*Ts`, TypeScript의 `interface A<_>`)가 있으면 그 타입은 "Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다"라는 이유로 모델에 맡깁니다. 전에는 매개변수의 원문이 크레이트의 코드에 그대로 들어갔습니다. `type`이나 `union` 같은 예약어는 이름이므로 거절하지 않고 `Type`, `Union`으로 바꿉니다. 문자열 리터럴의 유니언인 별칭(`type Kind<_> = "x" | "y"`)은 매개변수가 없는 enum이 되므로 매개변수의 이름을 보지 않고, 쓰는 곳의 타입 인자는 뺍니다.
 
 ### 타입
@@ -63,12 +65,13 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `T \| null`, `T \| undefined`, 선택 필드 `x?: T` | `Option<T>` |
 | 문자열 리터럴 유니언 `"a" \| "b"` | `enum` (`as_str`, `parse`, `ALL`, `Display`, 문자열 순서 비교). 변형 이름이 같아지는 값은 선언 순서로 번호를 붙입니다(`"+" \| "-"`는 `V`, `V2`) |
 | 숫자 리터럴 유니언, 불리언 리터럴 유니언 | `f64`, `bool` |
-| 공통 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드). 판별 값들이 이름 붙은 문자열 리터럴 유니언의 값들과 같으면(순서는 달라도 됩니다) 판별 필드 메서드는 그 `enum`의 값을 돌려줍니다. 공통 필드는 원본 이름, Rust 이름, 타입이 모든 변형에서 같은 필드입니다 |
+| 문자열 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드). 판별 값들이 이름 붙은 문자열 리터럴 유니언의 값들과 같으면(순서는 달라도 됩니다) 판별 필드 메서드는 그 `enum`의 값을 돌려줍니다. 공통 필드는 원본 이름, Rust 이름, 타입이 모든 변형에서 같은 필드입니다 |
+| 불리언이나 숫자 판별 필드를 가진 객체 유니언 | `enum` (같은 접근 메서드, JSON은 규칙이 쓴 `Serialize`). [아래](#불리언과-숫자-판별-필드) |
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
 | 클래스의 객체를 담는, 메서드가 있는 interface `interface Sink { write(line: string): void }` | `trait`과 클래스마다 `impl`. 값은 `Rc<dyn Sink>`, 쓰면서 객체가 바뀌면 `Rc<RefCell<dyn Sink>>` |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
 | `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
-| 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>` |
+| 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>`. 부르기만 하는 매개변수는 `&dyn Fn(&A) -> R`(아래 "함수를 값으로 쓰는 곳") |
 | 자기 자신을 값으로 담는 타입 `interface Tree { left: Tree \| null }` | 순환을 닫는 필드에 `Box`: `left: Option<Box<Tree>>` |
 | 자기 자신을 가리키는 별칭 `type Nest = Nest[]` | 그 타입을 감싼 `struct Nest(pub Vec<Nest>)` (`#[serde(transparent)]`, `Deref`) |
 | 필드가 쓰지 않는 타입 매개변수 `interface Event<T> { name: string }` | `unused_params: std::marker::PhantomData<T>` 필드 (JSON에서 빠짐) |
@@ -100,7 +103,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
       | 버리기 | 65,000 | 65,000 | 261,000 | 261,000 |
       | `clone` | 37,000 | 12,000 | 74,000 | 15,000 |
 
-    - rustc는 서로 담는 타입을 128단까지만 따라갑니다. struct와 enum이 한 단이고 `Option`도 한 단이라, 필드가 `Next | null`인 타입이 65개 이상 돌면 크레이트가 E0320으로 거절됩니다(rustc 1.100.0에서 64개까지 통과). 값으로 이어진 사슬도 같은 한계에 걸립니다. 그래서 규칙이 가장 깊은 곳의 단수를 세고, 96단을 넘는 프로그램에서만 크레이트의 `src/main.rs`(부분 변환은 core의 `src/lib.rs`)에 `#![recursion_limit = "..."]`을 넣습니다. 값은 센 단수의 네 배입니다. 순환은 든 타입을 모두 더해 세므로 실제보다 깊게 셀 수 있습니다. 이 속성을 넣으면 rustc가 `| null` 순환 1000개도 빌드합니다. 필드가 다음 타입을 받는 함수(`Rc<dyn Fn(&B) -> R>`)인 순환과 사슬은 이 깊이에 들지 않고 8000개에서도 통과합니다.
+    - rustc는 서로 담는 타입을 128단까지만 따라갑니다. struct와 enum이 한 단이고 `Option`도 한 단이라, 필드가 `Next | null`인 타입이 65개 이상 돌면 크레이트가 E0320으로 거절됩니다(rustc 1.100.0에서 64개까지 통과). 값으로 이어진 사슬도 같은 한계에 걸립니다. 릴리스 빌드는 표준 라이브러리와 `IndexMap`의 타입까지 따라가므로 더 일찍 멈춥니다. 필드가 `Map<string, Next>`인 타입이 18개(센 단수로 36단) 돌면 `cargo check`는 통과하고 `cargo build --release`가 E0275로 거절됩니다(issue #200, 17개까지 통과). 그래서 규칙이 가장 깊은 곳의 단수를 세고, 16단을 넘는 프로그램에서만 크레이트의 `src/main.rs`(부분 변환은 core의 `src/lib.rs`)에 `#![recursion_limit = "..."]`을 넣습니다. 값은 128에 센 단수의 네 배를 더한 것입니다. 샘플과 작은 프로그램은 깊어도 8단이라 이 속성이 없습니다. 순환은 든 타입을 모두 더해 세므로 실제보다 깊게 셀 수 있습니다. 이 속성을 넣으면 rustc가 `| null` 순환 1000개도 빌드합니다. 필드가 다음 타입을 받는 함수(`Rc<dyn Fn(&B) -> R>`)인 순환과 사슬은 이 깊이에 들지 않고 8000개에서도 통과합니다.
   - 자기 자신을 가리키는 별칭은 Rust 별칭이 될 수 없습니다(E0391). 별칭의 타입이 struct나 enum을 거치지 않고 그 별칭을 다시 가리키면(`type Nest = Nest[]`, `type Folder = Map<string, Entries>`와 `type Entries = Folder[]`) 그 타입을 감싼 struct로 선언합니다. 값은 `Nest(vec![])`로 만들고, `Deref`와 `DerefMut`가 있어 감싼 타입의 메서드를 그대로 부르며(`nest.len()`, `folder.get("a")`), `.0`이 감싼 값입니다. JSON은 감싼 값의 것과 같습니다. 이 struct는 같은 이름의 함수이기도 해서, 옆에 있는 상수가 그 이름이 되면(`type N = N[]`와 `const n = 5`) 상수가 `N2`를 받습니다. 순환에 들지 않은 별칭과, 순환에 든 타입의 다른 이름일 뿐인 별칭(`type Again = Nest`)은 `pub type`입니다. 감싼 타입을 규칙이 옮기지 못하면(`type Json = string | number | Json[]`) 전과 같이 그 이유로 거절합니다.
   - 지금도 스택을 단마다 쓰는 것은 읽은 타입 하나를 따라 내려가는 일뿐입니다(이름 없는 타입을 구성으로 가려내려고 출력하는 것이 그 하나입니다). 그 깊이는 중간 표현을 읽는 serde_json이 JSON 128단에서 멈추므로 정해져 있습니다. Python의 `list[list[...]]`는 118단까지 읽고, 119단부터는 "중간 표현 JSON을 읽지 못했습니다"와 종료 코드 1로 끝납니다. TypeScript 프런트엔드는 checker가 준 타입을 24단에서 자릅니다(`MAX_TYPE_DEPTH`). 읽히는 가장 깊은 타입(배열, 맵 값, 함수 반환 119단, 튜플 59단, 이름 없는 객체 39단, 판별 유니언 23단)은 규칙에서 192 KiB 스택이면 끝납니다. issue 전에는 1 MiB, 이 issue의 첫 수정(05212af)에서는 2 MiB가 있어야 했습니다. 단계가 기다리는 타입은 복사하지 않고 빌려 읽습니다. 작업 목록으로 옮긴 수정(a0b9c47)은 단마다 그 아래 타입을 통째로 복사해 쥐고 있어서, `int` 120000개짜리 튜플을 `list` 100겹에 넣은 dataclass 필드 하나에 `suggest`가 987 MiB를 썼습니다(issue 전 214 MiB, 지금 212 MiB). 규칙이 쥐는 바이트를 100겹과 1겹에서 세어 견주는 시험이 있습니다(`tests/skeleton_memory.rs`의 `a_type_inside_a_type_is_read_where_it_is`: `int` 4000개에서 지금 1.02배, 복사하던 때 28.6배이고 2배부터 실패).
   - 풀어 쓰는 양에는 프로그램마다 상한이 있습니다(issue #137). 이름 없는 타입 하나를 구성과 이름의 바이트로 세어 합이 8 MiB(`UNNAMED_BYTES`)를 넘게 되는 타입은 선언하지 않고 "이름 없는 타입이 너무 많습니다"라고 알립니다. 타입에 이름을 지으면 한 번만 쓰므로 세지 않습니다. 공개 코드에서는 date-fns(파일 1,658개)가 2,406개에 1,070,241바이트로 상한의 13%입니다.
@@ -126,6 +129,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 선언하지 못한 타입의 이유는 거쳐 온 단계를 앞에 붙여 적습니다: "필드 f: 필드 v: bigint", 별칭을 거치면 "타입 A0: 타입 A1: bigint". 단계 이름과 그 뒤의 이유가 합쳐 2,000바이트를 넘으면 가운데를 빼고 단계 이름(100자까지), `...`, 이유의 마지막 500바이트만 적어서, 못 옮긴 타입이 끝에 남습니다(`the_reason_of_a_short_way_names_every_step`, `the_reason_of_a_long_way_leaves_out_its_middle`). 남긴 500바이트는 단계의 가운데에서 시작할 수 있습니다("필드 f: ...  f: 필드 f: 필드 v: bigint"). 이유의 끝이 되는 원인은 500바이트 안에 들어가게 씁니다: 못 옮긴 유니언의 멤버는 300바이트까지 앞에서부터 적고 나머지는 "외 226개"처럼 개수로 적으며, 모르는 타입의 원문도 300바이트까지만 적습니다(issue #151, `a_long_reason_keeps_its_cause`. 전에는 멤버가 많은 유니언의 이유에서 "유니언 타입"이 잘려 나갔습니다). 전에는 이유가 사슬 길이만큼 길어지고 선언마다 자기 이유를 가져서 합이 길이의 제곱이었습니다: 끝이 `bigint`인 `interface E<i> { f: E<i+1>[] }` 8000개에 `suggest`가 637 MiB를 썼고(지금 217 MiB, 16000개는 252 MiB), `convert --skeleton-only`는 2000개에서 알림을 20 MB 출력했습니다(지금 2.5 MB, 4000개는 5.0 MB).
 - 매개변수는 `Copy`가 아닌 값을 빌립니다(`&str`, `&[T]`, `&T`). 함수 안에서 바꾸는 매개변수는 `&mut`입니다. 선택 매개변수와 기본값이 있는 매개변수는 `Option`입니다.
 - 던질 수 있는 함수(본문에 `throw`가 있거나, 던질 수 있는 함수를 부르는 함수)는 `Result<T, Exception>`을 돌려줍니다.
+- 함수를 값으로 쓰는 곳(issue #158). TypeScript와 Python이 같습니다.
+  - 함수 타입의 매개변수는 부르기만 하면 `&dyn Fn(..)`이고, 호출이 끝난 뒤에도 남을 수 있으면 `Rc<dyn Fn(..)>`입니다. 필드, 모듈 상태, 배열이나 맵에 넣거나, 돌려주거나, 남는 다른 함수 안에서 쓰거나, 남기는 매개변수에 넘기는 것이 그런 경우입니다(중간 표현의 `kept`). 지역 변수와 안쪽 함수는 따라갑니다. 받은 함수를 부르기만 한다고 아는 표준 함수(`map`, `filter`, `sort`, `sorted`의 `key`, `itertools.groupby`, `heapq.nlargest`, 컴파일한 정규식의 `sub` 등. TypeScript에서 받는 값이 `any`이면 메서드 이름으로 봅니다)에 넘기는 것과 있는지 확인하는 것은 남기는 것이 아니고, 그 밖의 표준 함수에 넘기면 남기는 것으로 봅니다. 전에는 모두 `&dyn Fn(..)`이어서 콜백을 필드에 담는 생성자나 등록 함수를 채울 수 없었습니다. 함수 타입의 별칭(`run: Command`)으로 적은 매개변수는 `&Rc<dyn Fn(..)>`이라 그대로 복제해 담습니다. trait이 된 interface(아래, issue #157)의 메서드와 그 클래스들의 메서드는 함수를 같은 형태로 받습니다. 한 클래스라도 남기면 모두 `Rc`입니다.
+  - 함수 타입은 그 타입의 함수들이 하는 일을 적습니다. 하나라도 매개변수를 바꾸면 그 자리가 `&mut`이고, 하나라도 던지면 `Result<R, Exception>`을 돌려줍니다. 그 타입의 값을 부르는 함수는 바꾸고 던지는 함수를 부른 것과 같습니다(`COMMANDS[name].run(store, args)`를 부르는 `dispatch`의 `store`는 `&mut Store`). 어떤 함수가 그 타입인지는 매개변수와 반환의 타입으로 정합니다. TypeScript는 checker가 그 자리에 기대하는 타입을 쓰고, Python은 힌트의 개수와 타입이 맞는 함수를 모두 그 타입의 값으로 봅니다. 그래서 타입이 같은 함수끼리는 한 함수가 던지면 모두 `Result`입니다.
+  - 남는 함수는 그 안에서 쓰는 매개변수와 `this`의 사본을 담습니다. 사본이 원본과 달라지는 경우에는 모델을 부르지 않고 멈춥니다(아래 "규칙이 옮기지 못하는 것"). trait이 된 interface의 객체(`sink`, `this.sink`)는 사본이 아니라 같은 객체라서, 그 객체가 바뀌어도 멈추지 않습니다.
 - 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로). TypeScript에서 `this`를 돌려주는 메서드는 이어 부를 수 있도록 언제나 `&mut self`를 받고 `&mut T`를 돌려줍니다(`add(n: number): this`는 `pub fn add(&mut self, n: f64) -> &mut Acc`, 던질 수 있으면 `Result<&mut Acc, Exception>`). `return` 문을 보고 정하므로, 반환 타입이 `this`여도 새 객체를 돌려주면(`return new Money(..) as this`) 값을 돌려줍니다. `return this.add(x)`처럼 `this`를 돌려주는 메서드에 넘기는 것은 `this`와 같습니다. 반환 타입이 다른 이름이거나(`move(n): Point { ..; return this; }`), `this`가 아닌 객체도 돌려줄 수 있거나(`return ok ? this : other`), 이름에 담아 돌려주면(`const self = this; return self`) 값을 돌려줍니다.
 - Rust에서 함수, 메서드, getter가 돌려준 값은 사본입니다. 원본에서 그 값이 최상위 값이나 정적 필드, 자기 객체의 일부이고 받은 쪽이 바꾸면(`Config.getInstance().set(..)`, `getStore().open = true`, `box.items.push(1)`, `const r = find(id); r.booked = true`) 바꾼 것이 사라집니다. 이런 함수는 옮기되 "지원하지 않는 구문"에 `returned top-level value or field that the caller changes`로 알립니다(issue #156). 읽기만 하면 알리지 않습니다. `&mut T`를 돌려주는 메서드(위의 두 경우)와, 새로 만든 값이나 꺼낸 값(`rooms.map((r) => ({ .. }))`, `queue.shift()`)을 돌려주는 함수도 알리지 않습니다. 원소를 나눠 갖는 새 배열(`rooms.filter(..)`)은 원소를 바꿀 때만 알립니다.
   - 바꾸는 코드가 있는 함수(또는 상수, 최상위 문장)의 프롬프트에는 "돌려받은 값은 사본이니 원래 자리에서 바꾸라"는 문장을 덧붙입니다. 최상위 값과 정적 필드는 그 값을 담은 `crate::<모듈>::<이름>_STATE`를, 객체의 일부는 그 객체의 필드를 가리킵니다. 이런 코드가 없는 프로그램의 프롬프트는 그대로입니다.
@@ -157,13 +164,30 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 남은 한계: 두 객체가 서로를 담고 메서드 안에서 상대를 거쳐 자신을 다시 부르면, 변환한 프로그램이 `RefCell`의 오류(`already borrowed`)로 멈출 수 있습니다. 규칙이 미리 찾지 못합니다. 객체를 넣는 type alias, 메서드가 없는 interface, `extends`와 `abstract`는 trait으로 옮기지 않습니다.
 - 생성자가 없는 오류 클래스의 `name`은 필드로 적은 값입니다(`name = "NotFound"`). 상속한 프로젝트 클래스가 필드로 적거나 생성자에서 정했으면(`this.name = "AppError"`) 그 값이고, 생성자가 `this.constructor.name`이나 `new.target.name`으로 정했으면 만들어지는 클래스의 이름입니다. 생성자가 다른 값으로 정하면(매개변수, 조건) 모델이 씁니다. 아무도 정하지 않았으면 `"Error"`입니다.
 
+### 불리언과 숫자 판별 필드
+
+`type Result = { ok: true; value: number } | { ok: false; reason: string }`처럼 판별 필드가 불리언이나 숫자 리터럴인 유니언도 `enum`이 됩니다(issue #162).
+
+- 변형의 이름은 값에서 짓습니다: `true`는 `True`, `404`는 `V404`, `-1`은 `Minus1`, `1.5`는 `V1Point5`. 접근 메서드(`result.ok()`, `reply.status()`)는 `bool`과 `f64`를 돌려줍니다.
+- serde의 `tag`는 문자열만 쓸 수 있어서 `impl serde::Serialize`를 규칙이 직접 씁니다. JSON의 판별 필드는 `true`나 `404`이고, 필드 순서는 타입에 적힌 순서이며, 값이 없는 선택 필드는 빠집니다.
+- 이 유니언과 이것을 담은 타입에는 `serde::Deserialize`가 붙지 않아 `js::json_as`로 읽을 수 없습니다. `JSON.parse` 결과를 그런 타입으로 읽는 자리마다 참고에 `main.ts:5: JSON에서 읽는 타입 Reply: 판별 필드 ok의 값이 문자열이 아닌 유니언이 있어 js::json_as로 만들 수 없음`이 남고, 그 변환은 모델이 씁니다.
+- 문자열로 구분되면 그 필드를 먼저 고릅니다(`ok`와 `kind`가 다 있으면 `kind`). 그다음이 불리언, 숫자입니다.
+- 한 값이 두 멤버에 있거나, 판별 필드가 선택 필드이거나, `boolean`처럼 값이 정해지지 않았거나, 값의 종류가 섞인(`1`과 `true`) 유니언은 전과 같이 거절합니다.
+
+### 키로 쓰는 타입 매개변수
+
+`class Registry<K>`의 `K`를 `Map`과 `Record`의 키나 `Set`의 원소로 쓰면 `struct`와 `impl`의 `K`에 `Eq + std::hash::Hash`가 붙습니다(issue #162). interface와 별칭도 같고, `Registry<A>`를 담은 타입의 `A`도 같습니다. 선언 안의 이름 없는 타입(`class Index<K> { data: { m: Map<K, number> } }`의 `IndexData<K>`)도 그 안에서 키로 쓰는 매개변수에 같은 제약을 받습니다. 키로 쓰지 않는 매개변수의 제약은 그대로입니다.
+
+- 그 자리에 해시할 수 없는 타입을 준 시그니처는 이유와 함께 거절합니다: `Registry<number>`는 "Registry의 키 K 자리에 온 f64". `Map`은 `NaN`을 한 키로 보지만 Rust의 `f64`는 키가 될 수 없습니다.
+- 객체와 튜플을 준 것(`Registry<Point>`, `Set<[string, string]>`)도 거절합니다. `Map`은 이것들을 같은 객체일 때만 같은 키로 보는데, Rust의 키는 값이 같으면 같습니다.
+
 ### 규칙이 옮기지 못하는 것
 
 다음은 시그니처를 규칙으로 정하지 못합니다. 그 함수는 모델이 시그니처까지 통째로 쓰고, 이유는 보고서의 `notes`와 함수별 `unmapped`에 남습니다.
 
 - 제네릭 함수(타입 매개변수의 제약이 중간 표현에 없음)
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
-- 키가 해시할 수 없는 타입인 `Map`/`Set`
+- 키가 해시할 수 없는 타입인 `Map`/`Set`. 키로 쓰는 타입 매개변수 자리에 그런 타입을 준 것(`Registry<number>`)도 같습니다. [아래](#키로-쓰는-타입-매개변수)
 - 반환 타입이 `unknown`/`any`인 함수
 - `object` 타입과, 런타임에 대응 타입이 없는 라이브러리 클래스·인터페이스(`Promise`, `Uint8Array` 등). 이유는 "알 수 없는 타입 `object`"처럼 남습니다.
 
@@ -171,10 +195,28 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`와 화면의 `참고`에 남습니다.
 
+담아 두는 콜백(issue #158)은 Rust에서 자기가 쓰는 객체의 사본을 담습니다. 그 객체가 바뀌면 원본에서는 서로 보이고 Rust에서는 보이지 않으므로, TypeScript와 Python 프런트엔드가 `stored callback outside the v1 range (<이유>)`로 표시하고 `convert`는 모델을 부르지 않고 멈춥니다(보고서 `callbacks_outside_v1`). 콜백이 남는 것과 콜백이 쓰는 것이 바뀌는 것이 둘 다 보일 때만 멈춥니다.
+
+남는 것으로 보는 것은 필드, 모듈 변수, 매개변수로 받은 객체에 넣거나(`self.handlers += [f]`와 `Object.assign(this, ..)` 포함), 돌려주거나 `yield`하거나, 이렇게 남기는 매개변수에 넘기는 것입니다. 부모 생성자(`super().__init__(f)`)와, 인터페이스나 `Protocol`의 메서드를 거쳐 넘기는 것도 그 이름의 메서드를 찾아 봅니다. 프로그램에 없는 부모 클래스의 메서드에 `super()`로 넘긴 콜백은 남는 것으로 봅니다. 지역 변수, 객체와 배열 리터럴, `Map`, Python의 `partial`과 컴프리헨션, 함수 안의 함수가 돌려준 것은 따라갑니다. 그래서 함수 안에서 만들어 이름으로 찾아 부르기만 하는 명령 표(`const commands = { add: () => .. }; commands[cmd]?.()`)와, 콜백을 부르기만 하는 함수에 넘기는 것은 타입에 별칭이 있어도 멈추지 않습니다. 프로젝트 밖의 함수(`process.on`, `setTimeout`, `any`인 값의 메서드)에 넘긴 콜백은 남는지 알 수 없으므로 멈추지 않고 알리지도 않습니다.
+
+돌려준 콜백은 받은 쪽이 어떻게 쓰는지 보지 않고 남는 것으로 봅니다. 그래서 `names.sort(this.byPrice())`나 `sorted(names, key=self.by_price())`처럼 바로 쓰고 버려도, 콜백이 쓰는 필드가 바뀌는 곳이 있으면 멈춥니다. 콜백을 그 자리에 적으면(`names.sort((a, b) => this.prices.get(a)! - this.prices.get(b)!)`, `key=lambda name: self.prices[name]`) 옮길 수 있습니다.
+
+멈추는 경우는 셋입니다.
+
+- 콜백이 `this`(Python은 `self`)를 쓰고 그것이 바뀝니다. 필드를 읽는 콜백은 그 필드를 생성자 밖에서 대입하거나 그 안에서 콜백이 쓰는 부분을 바꾸는 곳이 있을 때(`() => this.store.path`는 `this.store.items.push(..)`가 있어도 멈추지 않습니다), 메서드를 부르거나 `this`를 넘기는 콜백은 클래스의 메서드가 객체를 바꿀 때입니다. `this.commands.set("up", () => this.up())`이나 Python의 `{"up": self.up}`, 필드에 담은 화살표 함수(`up = () => { this.n += 1; }`)가 그렇습니다. 콜백을 필드에 담는 대신 이름을 `switch`나 `if`로 나눠 메서드를 부르면 옮길 수 있습니다.
+- 콜백이 함수의 매개변수를 쓰고 그 함수가 콜백을 만든 뒤에, 또는 콜백 안에서 매개변수를 바꿉니다. `function build(store) { return { add: (x) => { store.items.push(x); } }; }`가 그렇습니다. 그 객체를 누가 만들었는지, 다른 곳에서도 쓰는지는 보지 않습니다. 기본값(`store = shared`)이나 생성자의 매개변수, Python의 `**options`도 같습니다. `store`를 콜백의 매개변수로 넘기면(`add: (store, x) => ..`) 옮길 수 있습니다.
+- 콜백이 쓰는 매개변수에 넘긴 객체를 부른 쪽이 나중에 바꿉니다. `const list = lister(store); store.items.push("a");`가 그렇습니다. 부르기 전에만 바꾸면 됩니다. 다른 함수 안에서 바꾸면 그 함수를 언제 부르는지 보지 않고 나중으로 봅니다. 객체 리터럴의 메서드처럼 클래스가 없는 `this`를 넘기면 그 타입의 객체를 바꾸는 곳이 있을 때 멈춥니다. 부른 쪽이 자기 매개변수나 그 일부를 넘기면 그 함수를 부르는 곳도 같은 방법으로 봅니다. Python에서 `partial(show, store)`에 넘긴 값과 콜백의 기본값(`lambda s=store: ..`)도 콜백이 쓰는 객체로 봅니다. `partial(show, *names, **options)`는 넘길 때 새 튜플과 dict를 만들므로, 그 안의 값이 바뀌는 객체일 때만 그렇게 봅니다. 값의 타입을 모르면 아래의 알림에 자리를 적습니다.
+
+매개변수와 넘긴 값은 콜백이 쓰는 필드와 바뀌는 필드를 이름으로 견줍니다. 콜백이 `() => shop.name`이면 뒤에 `shop.n += 1`이 있어도 멈추지 않고, `shop.name = ..`이면 멈춥니다. `flags(process.argv)` 뒤의 `process.exitCode = 1`도 다른 필드입니다. 바꾸는 쪽이 호출이면(`store.add("milk")`, `add(store, "milk")`) 부른 메서드나 함수가 받은 객체의 어느 필드를 바꾸는지 따라가 견줍니다. `add`가 `items`만 바꾸면 `() => store.path`는 멈추지 않고 `() => store.items.length`는 멈춥니다. 하위 클래스가 다시 정의한 메서드가 바꾸는 필드도 셉니다. 원소나 필드의 필드에서 부른 메서드(`self.rows[0].mark()`)는 타입으로 클래스를 찾고, 유니언 타입이면 갈래마다 봅니다. Python에서 힌트로도 클래스를 모르면(`min(self.rows, key=age).mark()`) 프로그램에 자기 객체를 바꾸는 `mark`가 있을 때 그 값의 어느 필드든 바뀔 수 있다고 봅니다. 한 함수가 바꾸는 자리가 여덟 곳보다 많으면 맨 바깥 필드까지만 나누고, 그 필드도 여덟 개보다 많거나 어느 필드인지 보이지 않으면 객체 전체가 바뀌는 것으로 봅니다. 필드의 필드는 여덟 단계까지 견주고, 그보다 안쪽은 여덟 번째 필드 전체로 봅니다. 넘긴 것이 리스트이면(`keep(cfg.rows)`) 그 안을 바꿀 때만 멈추고, `cfg.rows = []`처럼 필드에 새 값을 대입하는 것은 넘긴 리스트를 바꾸지 않으므로 멈추지 않습니다. 배열의 원소는 서로 나누지 않습니다. 콜백이 객체를 통째로 쓰거나, 메서드를 부르거나, 접근자(`get total()`, `@property`)나 함수를 담은 필드를 읽으면 모든 필드를 쓰는 것으로 봅니다. 매개변수나 `this`(Python은 `self`)의 필드에 든 원소를 다른 이름으로 바꾸는 것(`for (const row of cfg.rows) row.n = 5`, `let row; row = this.rows[0]; row.n = 5`)은 그 필드의 변경으로 봅니다.
+
+Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼낸 것이면, 바뀌는 것을 아직 함께 가질 때만 멈춥니다. `rows = self.rows`는 같은 리스트이므로 그 안을 바꾸는 곳이 있으면 멈춥니다. 문자열이나 숫자(`name = self.name`), 새로 만든 리스트나 dict(`list(self.rows)`, `self.rows[1:]`, `dict(self.table)`), 꺼내서 없앤 값(`words.pop(0)`)은 그 객체가 아닙니다. 다만 새 리스트의 원소나 꺼낸 값이 프로젝트 클래스의 객체이고 그 클래스의 객체가 바뀌면 멈춥니다. 호출로 얻은 값의 타입을 모르면(`self.table.get("k")`의 값이 `Any`일 때) 멈추지 않고 아래의 알림에 자리를 적습니다.
+
+보지 못하는 것은 객체가 다른 이름으로 남아 바뀌는 경우입니다. 필드나 배열에도 담은 객체를 그쪽에서 바꾸거나, 객체 리터럴에 넣어 넘기는 것(`make({ store })`), TypeScript의 `this.add.bind(this)`와 `const self = this`, `const rows = this.rows`, 지역 변수의 객체를 담은 뒤 `for .. of`의 변수나 `find`로 꺼낸 원소를 바꾸는 것이 그렇습니다. 부른 함수가 그 안에서 이렇게 바꾸는 것도 같습니다. 콜백이 쓰는 매개변수의 타입을 프로그램의 다른 곳이 바꾸면 "담아 두는 콜백은 함수가 받은 객체의 사본을 담습니다"라는 알림에 자리를 적습니다. Python에서 타입을 모르는 값의 속성에 대입하는 것(`other.text = ..`)은 `text`가 있는 클래스가 바뀐다는 증거로 보지 않습니다. 멈추지 않고 콜백의 자리를 같은 알림에 적습니다. 지역 변수를 쓰는 콜백은 모델이 본문에서 `Rc<RefCell<..>>`나 `Cell`로 나눠 갖게 쓸 수 있으므로 멈추지 않습니다.
+
 ### 함수 자리
 
 - 함수, 메서드, 생성자, 리터럴이 아닌 상수, 모듈의 최상위 문장이 각각 자리 하나입니다.
-- 문자열, 숫자, 불리언 리터럴 상수는 `pub const`입니다. 그 밖의 상수는 값을 돌려주는 함수(`COMMANDS`는 `commands()`)이고, 읽힐 때마다 다시 계산됩니다. 함수를 담은 상수(`const isCommand = oneOf(...)`)는 그 함수 자체입니다.
+- 문자열, 숫자, 불리언 리터럴 상수는 `pub const`입니다. 그 밖의 상수는 값을 돌려주는 함수(`COMMANDS`는 `commands()`)이고, 읽힐 때마다 다시 계산됩니다. 함수를 담은 상수(`const isCommand = oneOf(...)`)는 그 함수 자체입니다. 한 번만 만들어야 하는 함수는 아래에서 설명하는 셀에 둡니다.
 - 모듈 최상위의 `let`·`var`와 구조 분해도 상수와 같은 길로 옮깁니다(issue #155).
   - `let`과 `var`: 파일 안 어디서도 다시 대입하지 않으면 `const`와 같습니다(`let indent = "  "`은 `pub const INDENT`). 다시 대입하면(`=`, `+=`, `++`, `[a, b] = ..`, `for (x of ..)`) 아래의 바뀌는 상수와 같은 스레드 로컬 상태입니다. 처음 값이 리터럴이고 Rust 타입이 `String`, `f64`, `bool`이면 그 함수의 본문은 규칙이 씁니다. 처음 값이 없으면(`let path: string;`) 대입하기 전의 `undefined`를 담도록 `Option<String>`입니다.
   - 구조 분해(`const [first = "x", second] = process.argv.slice(2)`, `const { dist, prev } = dijkstra(..)`): 묶은 이름마다 함수가 하나씩 있습니다. 기본값, 나머지(`...rest`), 중첩한 패턴, 이름 바꾸기도 같습니다. 초기값은 한 번만 계산해야 하므로, 모델은 이름 전부를 튜플로 돌려주는 함수 `init_values_of_first_second()` 하나를 쓰고, 규칙이 그 튜플을 셀에 두고 이름별 함수(`first()`, `second()`)를 씁니다.
@@ -193,6 +235,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - 언제 계산하느냐에 따라 달라지는 처음 값은 원본과 같은 자리에서 한 번만 계산합니다(issue #155, 중간 표현의 `in_order`).
   - 대상: 처음 값(부르는 프로젝트 함수까지 따라감)이 프로그램이 바꾸는 변수를 읽거나, 던질 수 있거나, 언어 자체의 함수가 아닌 것(`console.log`, `readFileSync`, `process.cwd()`)이나 `Math.random`을 부를 때입니다. 예: `const lines = readFileSync(0, "utf8").split("\n")`, `const start = counter`. `const`, `let`, 구조 분해가 모두 같습니다. 코드에 이름이 없는 함수(매개변수나 지역 이름이 담은 것 `const h = table[name]; h()`, 값으로 넘긴 것 `xs.map(printer.print)`)를 부르면서 제자리에서 계산하는 상수를 읽는 처음 값도 같습니다. 그 함수는 상수가 담고 있고, 출력하는 함수를 담은 상수는 제자리에서 계산하기 때문입니다. 그 밖의 처음 값은 언제 계산해도 같으므로 앞에서처럼 읽을 때 계산합니다.
   - 값은 셀(`LINES_CELL`)에 두고 규칙이 쓴 `lines()`가 돌려줍니다. 모델은 값을 만드는 `init_value_of_lines()`를 씁니다. 바뀌는 상수는 `LINES_STATE`에 둡니다.
+  - 호출이 만든 함수가 부를 때마다 이어지는 것을 담고 있어도 같은 자리에서 한 번만 만듭니다(issue #239). 캐시를 담은 `const fib = memoize(..)`, 변수를 담은 `const next = counter()`, 그런 함수를 필드나 배열, 맵에 담은 `const ticks = clock()`이 그렇습니다. 타입을 `Record<string, F>`나 `Readonly<Api>`로 적은 상수와 `Object.freeze(..)`가 준 값도 같습니다. 전에는 읽거나 부를 때마다 새로 만들어서 캐시가 비고 숫자가 처음부터 시작했습니다.
+    - 대상: 만드는 코드(부르는 프로젝트 함수까지 따라감) 안의 나중에 불릴 함수가 바깥 지역 변수에 대입하거나, 거기서 만든 객체를 쓰거나, 매개변수로 받은 객체를 바꿀 때입니다. 만든 객체를 읽기만 해도 대상이 되지만, 한 번 만든 것을 계속 쓰므로 결과는 같습니다. `const addTwo = twice((n) => n + 1)`처럼 담은 것이 없는 함수는 전과 같습니다.
+    - 함수 타입인 상수는 규칙이 `fib(n)`을 쓰고 그 안에서 `FIB_CELL`의 함수를 부릅니다. 모델은 함수를 만드는 `init_value_of_fib()`를 씁니다. 타입에 별칭이 있으면(`const next: Step`) 다른 값처럼 `next()`가 함수를 돌려줍니다.
   - `src/main.rs`가 소스 순서대로 부릅니다. 그런 상수가 최상위 문장 사이에 있으면 문장을 그 앞뒤로 나눠 `module_init()`, `module_init_2()`처럼 자리를 여러 개 둡니다. 각 자리의 요청에는 그 문장들의 원문이 들어갑니다.
   - 실제로는 부르지 않는 함수 안의 호출(`const steps = [() => console.log("a")]`)도 셉니다. 자리가 늘 뿐 값은 같습니다.
 - 어떤 코드가 상수를 그 자리에서 바꾸면(`seen.add(x)`, `push`, `set`, `delete`, `sort` 같은 메서드 호출, `totals[k] = v`, `stats.n += 1`) 읽을 때마다 새로 계산해서는 안 됩니다. 이런 상수는 스레드 로컬 `thread_local! { pub static SEEN_STATE: RefCell<T> = RefCell::new(seen()); }`에 두고, 함수 `seen()`은 처음 값만 만듭니다. 모델은 이 상수를 `SEEN_STATE.with_borrow(..)`와 `with_borrow_mut(..)`로만 읽고 바꿉니다. 이 상수를 가져오는 다른 모듈도 `SEEN_STATE`를 함께 가져옵니다. 바꾸는지는 프런트엔드가 TypeScript 심볼로 판단해 중간 표현의 상수에 `mutated`로 적습니다(`frontends/ts/extract.mjs`의 `scanUnit`). 함수, 메서드, 생성자 본문과 모듈 최상위 코드(문장, 상수 초기값)를 모두 봅니다.
@@ -332,7 +377,7 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
     - 어느 쪽인지는 프런트엔드(`json_shapes.mjs`)가 TypeScript 타입으로 정합니다. 그 타입이나 그 안의 객체 타입의 값이 다음 자리에 닿을 수 있으면 `js::json_as`입니다: `JSON.stringify`와 `console.log`처럼 `any`나 `unknown`을 받는 자리, `Object.keys`, `Object.entries`, `Object.values`, `for..in`, `in`, `hasOwnProperty`(`Object.prototype.hasOwnProperty.call(..)` 포함), 타입에 없는 키로 꺼내기, `throw`. 스프레드, 대입, 인자, 반환으로 다른 타입이 되는 것도 따라갑니다. 옮겨 간 타입에 필드가 더 있으면(`nick?: string`) 파일에 있던 그 이름의 키가 드러나므로 역시 `js::json_as`입니다. `{ ...item, total: 1 }`처럼 스프레드 뒤에 적어 덮어쓰는 필드는 드러나지 않는 것으로 봅니다.
     - 판정 단위는 값이 아니라 타입입니다. 같은 타입의 값이 한 곳에서라도 그런 자리에 닿으면 그 타입의 읽기는 모두 `js::json_as`입니다. 그런 자리에 타입 매개변수가 있거나 검사가 상한(단계 50만, 값 하나에 든 객체 타입 2,000개, 다른 타입과 견주는 깊이 100)을 넘으면 프로그램의 모든 타입이 `js::json_as`입니다. 타입 검사기가 말하는 타입만 보므로, `@ts-ignore`로 타입을 어긴 코드는 놓칠 수 있습니다.
     - 프런트엔드는 `JSON.parse`가 있는 프로그램에서 `any`나 `unknown` 값에 선언한 타입이 붙는 자리(`as T`, 타입을 적은 변수와 반환과 인자, `x is T`, 콜백 매개변수)를 IR `json_reads`에 적습니다. `Array.isArray`나 `typeof`로 검사해 `any[]`나 `object`가 된 값도 변수, 필드, 매개변수, 반환을 거슬러 올라가 `JSON.parse`에 닿으면 적습니다. 거슬러 올라가지 못하는 모양도 있습니다: 객체에 넣었다가 다시 꺼낸 값, 매개변수의 기본값, 반환한 함수를 부른 결과, `Map`의 `set`과 `get`, `Object.assign(config, JSON.parse(..))`, 자기 자신을 담는 `Json` 타입. 이런 읽기는 적히지 않으므로 프롬프트에 규칙이 들어가지 않을 수 있습니다. 그 타입에 필드가 있는 객체나 타입 매개변수가 있으면 프로그램의 구조체, 판별 유니언, 문자열 유니언에 `serde::Deserialize`가 붙고, 프롬프트에 어느 함수를 쓰라는 한 줄이 들어갑니다. 두 가지가 다 있는 프로그램이면 그 줄이 `js::json_as_declared`로 읽을 타입의 이름을 적고, 나머지는 `js::json_as`입니다. 다른 프로그램의 뼈대와 프롬프트는 그대로입니다.
-    - class, `Map`, `Set`, `Date`, 함수가 든 타입은 JSON에서 만들 수 없어 `Deserialize`가 붙지 않습니다. 그런 타입으로의 변환과, 필드를 하나씩 꺼내 객체를 만드는 코드는 모델이 씁니다. 응답이 두 함수 가운데 맞는 것을 실제로 불렀는지는 검사하지 않습니다.
+    - class, `Map`, `Set`, `Date`, 함수, [불리언이나 숫자로 구분하는 유니언](#불리언과-숫자-판별-필드)이 든 타입은 JSON에서 만들 수 없어 `Deserialize`가 붙지 않습니다. 그런 타입으로의 변환과, 필드를 하나씩 꺼내 객체를 만드는 코드는 모델이 씁니다. 응답이 두 함수 가운데 맞는 것을 실제로 불렀는지는 검사하지 않습니다.
   - 깊이 상한(issue #31): 배열과 객체는 `JSON_MAX_DEPTH`(5000)단까지 읽고, 더 깊으면 `RangeError: Maximum call stack size exceeded`를 돌려줍니다. 프로그램이 `catch`로 잡을 수 있는 오류입니다. 전에는 5만 단쯤에서 스택이 넘쳐 프로세스가 abort로 끝났습니다. Node 26.12.1은 100만 단도 읽으므로 이것은 알려진 차이입니다. 읽기, 출력(`json_stringify`, 들여쓰기 포함), 해제는 재귀입니다. 5000단에서 이 셋을 합쳐 release 빌드 스택 2~4 MiB를 써서, 생성 프로그램의 주 스레드(8 MiB)에 들어갑니다(서버에서 잰 값).
   - V8은 위치 10부터 문맥 앞에 `...`를 붙입니다. 위치 10은 앞이 잘리지 않는데도 붙습니다(issue #31, 위치 9·10·11을 Node 표와 대조).
 - 객체: `Object`는 모양이 정해지지 않은 객체입니다. 전개 `{ ...p, start, end }`, 나중에 키를 더하거나 지우는 객체, 데이터에서 온 키가 해당합니다(issue #27).
@@ -524,11 +569,13 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `top-level-names`: 최상위 `let`과 구조 분해, 문장 사이에서 한 번 계산해야 하는 상수(issue #155).
-  - `class-interfaces`: 클래스의 객체를 담는 interface(바뀌는 것과 안 바뀌는 것), 생성자 매개변수 속성(issue #157).
+  - `made-functions`: 호출이 만든 함수를 담은 최상위 상수. 만들 때 출력하는 것, 캐시와 숫자를 담은 것, 아무것도 담지 않은 것(issue #239).
+  - `class-interfaces`: 클래스의 객체를 담는 interface(바뀌는 것과 안 바뀌는 것, 메서드가 함수를 받는 것), 생성자 매개변수 속성(issue #157).
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
   - `refused-names`, `refused-names-py`, `refused-names-c`, `refused-names-go`: 모듈, 필드, 함수, 메서드, 매개변수의 이름이 `include`, `unsafe`, `extern`, `macro`인 프로그램. `_`가 붙은 이름으로 크레이트 검사를 통과합니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
   - `unused-params`, `unused-params-py`: 필드가 쓰지 않는 타입 매개변수를 가진 클래스, interface, 유니언, 별칭.
+  - `literal-tags`: 불리언과 숫자 판별 필드를 가진 유니언, `Map`의 키와 `Set`의 원소로 쓰는 타입 매개변수(issue #162).
   - `generic-unnamed`: 제네릭 선언의 매개변수를 쓰는 이름 없는 타입(필드, 유니언, 사전의 값, 함수 타입, 메서드의 매개변수, 자기 자신을 담는 타입).
   - `generic-tuples-py`: 제네릭 `NamedTuple`. `json.dumps`는 매개변수가 없을 때와 같이 목록을 씁니다.
   - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
