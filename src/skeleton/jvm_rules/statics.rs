@@ -6,6 +6,7 @@
 //! in Java's order. Whatever initialises the class in Java calls it first,
 //! unless nobody can tell when it runs.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde_json::Value;
@@ -36,6 +37,10 @@ impl<'p> Gen<'p> {
     /// Whether the static initialiser of the class, or of one above it, does
     /// anything that the first values of the cells do not say.
     pub(super) fn needs_init(&self, id: Id) -> bool {
+        *self.inits[id].get_or_init(|| self.finds_init(id))
+    }
+
+    fn finds_init(&self, id: Id) -> bool {
         let steps = &self.decls[id].jvm.static_init;
         let fields = self.has_constant_fields(id);
         let own = match self.decls[id].form {
@@ -73,11 +78,7 @@ impl<'p> Gen<'p> {
     /// The value a field can start with, for a step that only gives it one
     /// the compiler can write.
     fn first_value(&self, id: Id, step: &InitStep) -> Option<String> {
-        let name = step.field.as_ref()?;
-        let field = self.decls[id]
-            .statics()
-            .into_iter()
-            .find(|f| f.name == *name)?;
+        let field = self.decls[id].static_field(step.field.as_ref()?)?;
         let java = field.initializer.as_deref()?;
         let value = literal(&field.ty, &source::tokens(java, 1))?;
         (!value.contains(".into()")).then_some(value)
@@ -233,6 +234,8 @@ impl<'p> Gen<'p> {
             lines.push(format!("{above}::class_init();"));
         }
         let variants = self.variants_of(id);
+        let of_field: BTreeMap<&str, &Cell> =
+            cells.iter().map(|c| (c.field.name.as_str(), c)).collect();
         let steps: Vec<&'p InitStep> = self.decls[id].jvm.static_init.iter().collect();
         for step in steps {
             let constant = self.is_constant_step(id, step);
@@ -258,11 +261,7 @@ impl<'p> Gen<'p> {
                     given.give(name, |_| vec![]),
                     Some(format!("{}Fields", self.names.types[id])),
                 )
-            } else if let Some(c) = step
-                .field
-                .as_ref()
-                .and_then(|f| cells.iter().find(|c| c.field.name == *f))
-            {
+            } else if let Some(c) = step.field.as_ref().and_then(|f| of_field.get(f.as_str())) {
                 let known = c
                     .field
                     .initializer
@@ -285,9 +284,7 @@ impl<'p> Gen<'p> {
                     self.cell(id, CONSTANTS)
                 ),
                 (Some(_), false) => {
-                    let c = cells
-                        .iter()
-                        .find(|c| Some(&c.field.name) == step.field.as_ref());
+                    let c = step.field.as_ref().and_then(|f| of_field.get(f.as_str()));
                     let cell = c.map_or("", |c| &c.cell);
                     format!("let value = {call};\n{cell}.with(|x| x.set(value));")
                 }

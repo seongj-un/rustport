@@ -820,13 +820,3 @@ pub(super) fn matching(of: &str, arms: &[(String, String)]) -> String {
 pub(super) fn indented(text: &str, by: usize) -> String {
     text.replace('\n', &format!("\n{}", " ".repeat(by)))
 }
-
-impl Decl<'_> {
-    /// The step of the static initialiser that gives `field` its value.
-    pub fn static_step(&self, field: &str) -> Option<&ir::InitStep> {
-        self.jvm
-            .static_init
-            .iter()
-            .find(|s| s.field.as_deref() == Some(field))
-    }
-}

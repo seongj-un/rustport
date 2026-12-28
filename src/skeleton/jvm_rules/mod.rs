@@ -22,6 +22,7 @@ mod source;
 mod statics;
 mod types;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -85,6 +86,8 @@ struct Gen<'p> {
     cells: BTreeMap<String, names::Given>,
     /// Those of each type, by what they hold.
     cell_names: BTreeMap<(Id, String), String>,
+    /// By type: [`Gen::needs_init`], once it has been asked.
+    inits: Vec<OnceCell<bool>>,
     stops: Vec<ir::Unsupported>,
 }
 
@@ -153,6 +156,7 @@ impl<'p> Gen<'p> {
         Gen {
             program,
             out: out.collect(),
+            inits: vec![OnceCell::new(); decls.ids().len()],
             decls,
             names,
             heads: BTreeMap::new(),

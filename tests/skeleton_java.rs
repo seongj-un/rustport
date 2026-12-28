@@ -10,6 +10,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use rustport::frontend_jvm::extract_java;
 use rustport::ir::Program;
@@ -2853,6 +2854,42 @@ fn a_long_line_of_classes_stops() {
     );
     let written = made.file("main_java").len();
     assert!(written < 10_000, "{written} bytes");
+}
+
+/// Whether a class has to be initialised is asked by each of its static
+/// methods, and answered by looking at each of its static fields. Four times
+/// the fields and methods take less than eight times as long (they took 47
+/// times as long).
+#[test]
+fn static_fields_and_methods_take_time_in_proportion() {
+    let program = |count: usize| {
+        let body: String = (0..count)
+            .map(|i| {
+                format!("    static int f{i} = {i};\n    static int g{i}() {{ return f{i}; }}\n")
+            })
+            .collect();
+        let source = format!(
+            "public class Main {{\n    static class Many {{\n{body}    static {{ System.out.println(f1); }}\n    }}\n    public static void main(String[] args) {{ Many.g0(); }}\n}}\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Main.java"), source).unwrap();
+        extract_java(dir.path()).unwrap()
+    };
+    let programs = [program(250), program(1000)];
+    let mut took = [f64::MAX; 2];
+    for _ in 0..5 {
+        for (program, fastest) in programs.iter().zip(&mut took) {
+            let started = Instant::now();
+            let made = skeleton::generate(program, "probe");
+            *fastest = fastest.min(started.elapsed().as_secs_f64());
+            let guarded = made.slots.iter().filter(|s| s.name.ends_with("_body"));
+            assert_eq!(guarded.count() * 4 + 3, made.slots.len());
+        }
+        if took[1] < 8.0 * took[0] {
+            return;
+        }
+    }
+    panic!("{took:?}");
 }
 
 /// The sample goes through the rules as a whole, and compiles. The runtime

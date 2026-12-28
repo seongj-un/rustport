@@ -75,6 +75,14 @@ pub(super) struct Decl<'p> {
     pub methods: Vec<Meth<'p>>,
     /// The words of its source.
     pub tokens: Vec<Token<'p>>,
+    /// [`Decl::statics`] by name, and the steps of the static initialiser
+    /// that give one its value.
+    static_fields: BTreeMap<&'p str, &'p ir::ClassField>,
+    static_steps: BTreeMap<&'p str, &'p ir::InitStep>,
+    /// `describe` of `super.describe()`, which the source has somewhere.
+    pub of_super: BTreeSet<&'p str>,
+    /// How many methods have a name.
+    pub named: BTreeMap<&'p str, usize>,
 }
 
 impl<'p> Decl<'p> {
@@ -104,6 +112,15 @@ impl<'p> Decl<'p> {
         let own = self.class().map_or(&[][..], |c| &c.fields);
         let own = own.iter().filter(|f| f.is_static);
         own.chain(&self.jvm.fields).collect()
+    }
+
+    pub fn static_field(&self, name: &str) -> Option<&'p ir::ClassField> {
+        self.static_fields.get(name).copied()
+    }
+
+    /// The step of the static initialiser that gives `field` its value.
+    pub fn static_step(&self, field: &str) -> Option<&'p ir::InitStep> {
+        self.static_steps.get(field).copied()
     }
 
     pub fn is_abstract(&self) -> bool {
@@ -190,7 +207,11 @@ impl<'p> Decls<'p> {
                 let (file, name) = (module.file.as_str(), item.name());
                 decls.by_name.insert((file, name), decls.all.len());
                 let source = snippet(item);
-                decls.all.push(Decl {
+                let tokens = source::tokens(&source.source, source.span.line);
+                let of_super = tokens.windows(3);
+                let of_super = of_super.filter(|w| w[0].is("super") && w[1].is("."));
+                let steps = jvm.static_init.iter();
+                let mut decl = Decl {
                     item,
                     file,
                     name,
@@ -199,8 +220,17 @@ impl<'p> Decls<'p> {
                     supers: Vec::new(),
                     subs: Vec::new(),
                     methods: Vec::new(),
-                    tokens: source::tokens(&source.source, source.span.line),
-                });
+                    of_super: of_super.map(|w| w[2].text).collect(),
+                    named: BTreeMap::new(),
+                    tokens,
+                    static_fields: BTreeMap::new(),
+                    static_steps: steps
+                        .filter_map(|s| Some((s.field.as_deref()?, s)))
+                        .collect(),
+                };
+                let statics = decl.statics().into_iter();
+                decl.static_fields = statics.map(|f| (f.name.as_str(), f)).collect();
+                decls.all.push(decl);
             }
         }
         decls.link();
@@ -376,6 +406,7 @@ impl<'p> Decls<'p> {
         for decl in &mut self.all {
             for m in &mut decl.methods {
                 m.group = root(&of, m.group);
+                *decl.named.entry(m.java).or_default() += 1;
             }
         }
     }
