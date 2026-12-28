@@ -1,0 +1,12 @@
+tab              orders    charged       owed stamps
+mina+theo             3      12.50       7.50      2
+joon                  2       7.50       0.00      1
+sora                  2      11.50      11.50      2
+people:
+  joon -> joon
+  theo -> mina+theo
+  mina -> mina+theo
+  sora -> sora
+sold: {cake=1, espresso=1, latte=3, scone=2, tea=3}
+over 7.5: sora
+owed in all: 19.0
