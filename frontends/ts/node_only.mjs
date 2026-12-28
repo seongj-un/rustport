@@ -17,7 +17,7 @@ import { bare, isAccess, keyOf, wrapped } from "./syntax.mjs";
 /** Modules of Node of which nothing can be converted; `x/promises` is also
  * the member `promises` of `x`. */
 const MODULES = new Set([
-  // Until `await` is converted (issue #269).
+  // `await` is not converted (issue #269).
   "fs/promises",
   "child_process", "cluster", "worker_threads", "http", "http2", "https", "net", "dgram", "dns", "dns/promises", "tls",
   "inspector", "repl", "vm", "v8", "perf_hooks", "timers", "timers/promises", "sqlite", "wasi",

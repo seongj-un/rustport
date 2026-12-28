@@ -825,6 +825,11 @@ fn module_order(program: &Program) -> Vec<String> {
     done
 }
 
+/// How many values one sentence of [`Gen::copy_hints`] names, and how many
+/// sentences a slot has.
+const COPY_VALUES: usize = 5;
+const COPY_SENTENCES: usize = 8;
+
 struct Gen<'p> {
     program: &'p Program,
     types: Types<'p>,
@@ -1133,16 +1138,20 @@ impl Gen<'_> {
         )
     }
 
-    /// What the prompt says where the code at `span` of `file` changes
-    /// what a function gave it, a copy in Rust (issue #156).
-    fn copy_hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+    /// What the prompt says where the code at the lines `here` of `file` changes
+    /// what a function gave it, a copy in Rust (issue #156). The code can
+    /// reach what it names from any module: the thread-locals and all
+    /// fields are `pub`, `#name` ones too, and the frontend counts such a
+    /// change as one of the object, so the code has it as `&mut`. A long
+    /// program may name many: past the first few only their number is told.
+    fn copy_hints(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
         // One sentence for all the changes of what one function gives.
-        let mut found: Vec<(&ir::CopyChange, Vec<String>)> = Vec::new();
+        let mut found: Vec<(&ir::CopyChange, Vec<u32>)> = Vec::new();
         for change in &self.program.copy_changes {
-            if change.file != file || !(span.line..=span.end_line).contains(&change.line) {
+            if change.file != file || !here(&change.line) {
                 continue;
             }
-            let line = change.line.to_string();
+            let line = change.line;
             let same = found.iter_mut().find(|(first, _)| {
                 let key = |c: &ir::CopyChange| (c.of_object, c.by_interface);
                 (&first.from, &first.values, key(first))
@@ -1154,11 +1163,16 @@ impl Gen<'_> {
                 None => found.push((change, vec![line])),
             }
         }
-        let sentence = |(change, lines): (&ir::CopyChange, Vec<String>)| {
+        let at = |lines: &[u32]| {
+            let list: Vec<String> = lines.iter().map(u32::to_string).collect();
+            let lines = if list.len() == 1 { "line" } else { "lines" };
+            format!("{lines} {}", list.join(", "))
+        };
+        let sentence = |(change, lines): (&ir::CopyChange, Vec<u32>)| {
             let from = escape_controls(&change.from);
             let mut places = Vec::new();
             let mut ways = Vec::new();
-            for value in &change.values {
+            for value in change.values.iter().take(COPY_VALUES) {
                 places.push(format!("`{}`", escape_controls(&value.name)));
                 let module = self.modules_by_file.get(&value.file);
                 ways.push(format!(
@@ -1166,6 +1180,10 @@ impl Gen<'_> {
                     module.map_or("", String::as_str),
                     shared_state_name(&value.name)
                 ));
+            }
+            if let Some(more @ 1..) = change.values.len().checked_sub(COPY_VALUES) {
+                places.push(format!("{more} more"));
+                ways.push(format!("the {more} more the same way"));
             }
             if change.of_object {
                 places.push(format!("the object `{from}` is asked of"));
@@ -1176,20 +1194,33 @@ impl Gen<'_> {
                 });
             }
             format!(
-                "`{from}` gives a copy here ({} {}); in the original the change stays in {}. Change it in its place ({}), not in what `{from}` gives.",
-                if lines.len() == 1 { "line" } else { "lines" },
-                lines.join(", "),
+                "`{from}` gives a copy here ({}); in the original the change stays in {}, as long as the value is still in there. Change it in its place ({}), not in what `{from}` gives.",
+                at(&lines),
                 places.join(" or "),
                 ways.join("; ")
             )
         };
-        found.into_iter().map(sentence).collect()
+        let rest = found.split_off(found.len().min(COPY_SENTENCES));
+        let mut sentences: Vec<String> = found.into_iter().map(sentence).collect();
+        if !rest.is_empty() {
+            let mut lines: Vec<u32> = rest.iter().flat_map(|(_, lines)| lines).copied().collect();
+            lines.sort_unstable();
+            lines.dedup();
+            let functions = match rest.len() {
+                1 => "1 other function gives".to_string(),
+                n => format!("{n} other functions give"),
+            };
+            sentences.push(format!(
+                "The same holds here for what {functions} ({}).",
+                at(&lines)
+            ));
+        }
+        sentences
     }
 
-    /// What the prompt says about the values the code at `spans` of `file`
-    /// prints with `console.log` and its like (issue #268).
-    fn print_hint(&self, file: &str, spans: &[&ir::Span]) -> Option<String> {
-        let here = |line: &u32| spans.iter().any(|s| (s.line..=s.end_line).contains(line));
+    /// What the prompt says about the values the code `here` prints with
+    /// `console.log` and its like (issue #268).
+    fn print_hint(&self, file: &str, here: impl Fn(&u32) -> bool) -> Option<String> {
         let prints = self.program.prints.iter();
         let prints: Vec<&ir::Print> = prints.filter(|p| p.file == file && here(&p.line)).collect();
         if prints.is_empty() {
@@ -1214,11 +1245,16 @@ impl Gen<'_> {
         Some(hint)
     }
 
-    /// What the prompt says about the patterns the code at `span` of
-    /// `file` makes or uses, the copies it changes, and the runtime
-    /// functions of `os`, `os.path` and `time` it calls.
-    fn hints_at(&self, file: &str, span: &ir::Span) -> Vec<String> {
-        let here = |line: &u32| (span.line..=span.end_line).contains(line);
+    /// What the prompt says about the patterns the code at `spans` of
+    /// `file`, one slot's, makes or uses, the copies it changes, the runtime
+    /// functions of `os`, `os.path` and `time` it calls, the enums of other
+    /// files it names, and the values it prints.
+    fn hints<'s>(&self, file: &str, spans: impl IntoIterator<Item = &'s ir::Span>) -> Vec<String> {
+        let spans: Vec<&ir::Span> = spans.into_iter().collect();
+        let here = |line: &u32| {
+            let mut spans = spans.iter();
+            spans.any(|s| (s.line..=s.end_line).contains(line))
+        };
         let calls: BTreeSet<&str> = self
             .program
             .modules
@@ -1246,8 +1282,37 @@ impl Gen<'_> {
                 )
             })
             .chain(folders)
-            .chain(self.copy_hints(file, span))
+            .chain(self.copy_hints(file, here))
             .chain(self.system_calls(file, here))
+            .chain(self.enum_values(file, here))
+            .chain(self.print_hint(file, here))
+            .collect()
+    }
+
+    /// Issue #271: what the members of enums of other files that the code
+    /// `here` names are, one sentence for each enum.
+    fn enum_values(&self, file: &str, here: impl Fn(&u32) -> bool) -> Vec<String> {
+        let mut enums: Vec<((&str, &str), Vec<String>)> = Vec::new();
+        for v in &self.program.enum_values {
+            if v.file != file || !here(&v.line) {
+                continue;
+            }
+            let key = (v.declared.as_str(), v.enum_name.as_str());
+            let shown = format!("`{}` is {}", v.member, v.value);
+            match enums.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, values)) if values.contains(&shown) => {}
+                Some((_, values)) => values.push(shown),
+                None => enums.push((key, vec![shown])),
+            }
+        }
+        enums
+            .into_iter()
+            .map(|((declared, name), values)| {
+                escape_controls(&format!(
+                    "Of the enum `{name}` of `{declared}`, {}.",
+                    values.join(", ")
+                ))
+            })
             .collect()
     }
 
@@ -1291,13 +1356,6 @@ impl Gen<'_> {
                 Some(format!("`{call}{python}` is `py::ospath::{rust}`. {PATH}"))
             })
             .collect()
-    }
-
-    /// What the prompt says about the code at `spans` of `file`
-    /// ([`Slot::hints`]).
-    fn hints(&self, file: &str, spans: &[&ir::Span]) -> Vec<String> {
-        let hints = spans.iter().flat_map(|span| self.hints_at(file, span));
-        hints.chain(self.print_hint(file, spans)).collect()
     }
 
     /// Python: the thread-locals of the attributes of `class` the program
@@ -1534,7 +1592,7 @@ impl Gen<'_> {
                 writes_files: writes_files(&guard.source),
                 file_modes: Vec::new(),
                 regex_helper: self.regex_helper(&module.file, &guard.span),
-                hints: self.hints(&module.file, &[&guard.span]),
+                hints: self.hints(&module.file, [&guard.span]),
                 ts_source: guard.source.clone(),
                 rule_body: None,
             });
@@ -1598,8 +1656,6 @@ impl Gen<'_> {
                 .filter(|m| whole || (lines.0..=lines.1).contains(&m.line))
                 .cloned()
                 .collect();
-            let spans: Vec<&ir::Span> = run.iter().map(|s| &s.span).collect();
-            let mut told = BTreeSet::new();
             self.slots.push(Slot {
                 id: format!("{rust_mod}::{name}"),
                 module: rust_mod.to_string(),
@@ -1617,11 +1673,7 @@ impl Gen<'_> {
                 writes_files: self.writes_files(&source, &file_modes),
                 file_modes,
                 regex_helper: run.iter().any(|s| self.regex_helper(&module.file, &s.span)),
-                hints: self
-                    .hints(&module.file, &spans)
-                    .into_iter()
-                    .filter(|hint| told.insert(hint.clone()))
-                    .collect(),
+                hints: self.hints(&module.file, run.iter().map(|s| &s.span)),
                 ts_source: source,
                 rule_body: None,
             });
@@ -1837,7 +1889,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
-            hints: self.hints(&module.file, &[&c.snippet.span]),
+            hints: self.hints(&module.file, [&c.snippet.span]),
         });
     }
 
@@ -1867,7 +1919,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
-            hints: self.hints(&module.file, &[&c.snippet.span]),
+            hints: self.hints(&module.file, [&c.snippet.span]),
         }
     }
 
@@ -2203,7 +2255,9 @@ impl Gen<'_> {
             file_modes: Vec::new(),
             rule_body,
             regex_helper: self.class_body_regex_helper(&module.file, class),
-            hints: Vec::new(),
+            hints: self.enum_values(&module.file, |line| {
+                (class.snippet.span.line..=class.snippet.span.end_line).contains(line)
+            }),
         });
     }
 
@@ -2292,7 +2346,7 @@ impl Gen<'_> {
             writes_files: self.writes_files(&f.snippet.source, &f.file_modes),
             file_modes: f.file_modes.clone(),
             regex_helper: self.regex_helper(&module.file, &f.snippet.span),
-            hints: self.hints(&module.file, &[&f.snippet.span]),
+            hints: self.hints(&module.file, [&f.snippet.span]),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }
