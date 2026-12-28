@@ -5593,11 +5593,21 @@ fn what_is_done_to_a_copy_is_not_done_to_the_original() {
             "",
             vec![],
         ),
-        // `reduce` gives one of the elements, or of an `any[]` maybe what it began with.
+        // `reduce` gives one of the elements, or what it began with.
         (
             "function best(rows: Row[]): Row { return rows.reduce((a, b) => (a.n > b.n ? a : b)); }\nfunction go(rows: Row[]): void { best(rows).n = 5; }\n",
             "go.rows",
             vec![told(4, "best", &["rows"])],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { open(rows).reduce((a, b) => (a.n > b.n ? a : b)).n = 5; }\n",
+            "go.rows",
+            vec![told(4, "open", &["rows"])],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { const byN = open(rows).reduce((all, r) => ({ ...all, [r.n]: r.n }), {} as Record<string, number>); byN[\"0\"] = 5; }\n",
+            "",
+            vec![],
         ),
         (
             "function apply(steps: any[], row: Row): Row { return steps.reduce((r, step) => step(r), row); }\nfunction go(steps: any[]): void { apply(steps, { n: 1 }).n = 5; }\n",
