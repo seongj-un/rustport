@@ -2,6 +2,7 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::llm::{LlmResponse, LlmUsage};
+use crate::text::escape_controls;
 
 /// Answers from a list, one per request, and keeps the requests.
 struct Scripted {
@@ -151,6 +152,9 @@ fn a_missing_recording_whose_key_holds_429_is_no_rate_limit() {
         reported("429"),
         reported("failed with 429."),
         reported("429, try again later"),
+        // `claude` said it at the start of a line.
+        reported(&escape_controls("failed\n429 Too many tokens")),
+        exited(&escape_controls("failed\r\n429\nretry later")),
         reported("Rate limit reached"),
         exited("status=429"),
         exited("Too Many Requests"),
@@ -164,6 +168,7 @@ fn a_missing_recording_whose_key_holds_429_is_no_rate_limit() {
         reported("request req_01h4299x failed"),
         reported("took 14290 ms"),
         reported("error429"),
+        reported(&escape_controls("failed\nn429")),
         reported("429x"),
         reported("used 1,429 tokens"),
         reported("took 0.429 s"),

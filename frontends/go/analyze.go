@@ -680,20 +680,21 @@ func (x *extractor) indexPkgVarUses() {
 	}
 }
 
-// returnsFresh: the function gives back `*T` made on the spot: every
+// returnsNew: the function gives back `*T` made on the spot: every
 // return's first result is `&T{...}`, `new(T)`, a local bound once to one
-// of those, or nil next to an error.
-func (x *extractor) returnsFresh(p *pkg, d *ast.FuncDecl, sig *types.Signature) bool {
+// of those, or nil next to an error. The locals are returned too.
+func (x *extractor) returnsNew(p *pkg, d *ast.FuncDecl, sig *types.Signature) (map[*types.Var]bool, bool) {
 	if d.Body == nil || sig.Results().Len() == 0 {
-		return false
+		return nil, false
 	}
 	if _, ok := sig.Results().At(0).Type().(*types.Pointer); !ok {
-		return false
+		return nil, false
 	}
 	withError := sig.Results().Len() == 2 && types.Identical(sig.Results().At(1).Type(), types.Universe.Lookup("error").Type())
 	if sig.Results().Len() > 1 && !withError {
-		return false
+		return nil, false
 	}
+	locals := map[*types.Var]bool{}
 	fresh := true
 	returns := 0
 	ast.Inspect(d.Body, func(n ast.Node) bool {
@@ -710,17 +711,20 @@ func (x *extractor) returnsFresh(p *pkg, d *ast.FuncDecl, sig *types.Signature) 
 			if isNil(first, p.info) && withError {
 				return false
 			}
-			if !x.freshValue(first, p.info, d.Body) {
+			if !x.newValue(first, p.info, d.Body, locals) {
 				fresh = false
 			}
 			return false
 		}
 		return true
 	})
-	return fresh && returns > 0
+	return locals, fresh && returns > 0
 }
 
-func (x *extractor) freshValue(e ast.Expr, info *types.Info, body ast.Node) bool {
+// newValue: e is `&T{...}`, `new(T)` or a local bound once to one of
+// those, which is noted in locals; one that is read for the second time
+// (`a, b = b, a`) is not.
+func (x *extractor) newValue(e ast.Expr, info *types.Info, body ast.Node, locals map[*types.Var]bool) bool {
 	switch e := unparen(e).(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
@@ -737,6 +741,10 @@ func (x *extractor) freshValue(e ast.Expr, info *types.Info, body ast.Node) bool
 		if !ok || v.Parent() == v.Pkg().Scope() {
 			return false
 		}
+		if made, read := locals[v]; read {
+			return made
+		}
+		locals[v] = false
 		var def ast.Expr
 		defs := 0
 		ast.Inspect(body, func(n ast.Node) bool {
@@ -762,7 +770,10 @@ func (x *extractor) freshValue(e ast.Expr, info *types.Info, body ast.Node) bool
 			}
 			return true
 		})
-		return defs == 1 && def != nil && x.freshValue(def, info, body)
+		if defs == 1 && def != nil && x.newValue(def, info, body, locals) {
+			locals[v] = true
+			return true
+		}
 	}
 	return false
 }
