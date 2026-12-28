@@ -1,7 +1,8 @@
 // What the converted program cannot do as Node does (issue #267): values
-// that differ on every run, timers, other processes and the network, npm
-// packages, the place of the program's own files, and an error printed
-// whole (its stack names files and lines of the original).
+// that differ on every run, timers and other code that runs later, other
+// processes and the network, code made while it runs, npm packages, the
+// place of the program's own files, and an error printed whole (its stack
+// names files and lines of the original).
 //
 // Names count where they are mentioned, not only where they are called, so
 // `const id = randomUUID` and `rows.sort(() => Math.random())` count too.
@@ -30,7 +31,15 @@ const MEMBERS = {
     "availableParallelism", "cpus", "freemem", "hostname", "loadavg", "machine", "networkInterfaces", "release",
     "totalmem", "uptime", "userInfo", "version",
   ]),
-  process: new Set(["hrtime", "uptime", "memoryUsage", "cpuUsage", "resourceUsage", "pid", "ppid", "version", "versions", "execPath"]),
+  process: new Set([
+    "hrtime", "uptime", "memoryUsage", "cpuUsage", "resourceUsage", "pid", "ppid", "version", "versions", "execPath",
+    "nextTick", "kill", "abort",
+  ]),
+  // These give what they read to a function that runs later. The ones that
+  // write are stops of their own (`file operation outside the v1 range`).
+  fs: new Set([
+    "readFile", "readdir", "readlink", "realpath", "stat", "lstat", "access", "exists", "opendir", "createReadStream", "watch", "watchFile",
+  ]),
   Math: new Set(["random"]),
   console: new Set(["time", "timeEnd", "timeLog", "trace"]),
 };
@@ -38,7 +47,7 @@ const GLOBAL_OBJECTS = new Set(["crypto", "process", "Math", "console", "globalT
 /** Objects that may not go where they cannot be followed (`f(Math)`). */
 const NOT_PASSED = new Set(["crypto", "os", "process", "Math", "globalThis"]);
 const GLOBALS = new Set([
-  "setTimeout", "setInterval", "setImmediate", "fetch", "WebSocket", "performance", "__dirname", "__filename",
+  "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "fetch", "WebSocket", "performance", "__dirname", "__filename", "eval",
 ]);
 /** Of `process.stdin`: `readFileSync(process.stdin.fd)` is converted, and
  * so is `readline.createInterface({ input: process.stdin })`, but not what
@@ -67,7 +76,8 @@ const isImportMeta = (node) => ts.isMetaProperty(node) && node.keywordToken === 
 /** What the files `sources` of the program use of the above, as
  * `{ node, name, isTest }`, and the questions "was this file started
  * directly?" whose answer is certain, as `{ node, answer }`. `packages`
- * are the names in `uses` that are npm packages. */
+ * are the names in `uses` that are npm packages, `messages` every
+ * `error.message || error`. */
 export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
   /** The other files each file imports. */
   const imports = new Map(sources.map((source) => {
@@ -164,7 +174,27 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     return from !== undefined && plain(from.from) === module ? from.name : undefined;
   };
 
-  const { isError, isOneError, isHanded, isHeld } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
+  /** `e` in `createInterface({ input: e })`. */
+  const isLineInput = (e) => {
+    const p = wrapped(e).parent;
+    const call = ts.isObjectLiteralElementLike(p) && p.name?.text === "input" ? p.parent.parent : undefined;
+    return call !== undefined && ts.isCallExpression(call) && calledOf(call, "readline") === "createInterface";
+  };
+  /** Whether the stream that the call `opened` gives, or the name set to it,
+   * stands nowhere else. Other files are not looked at. */
+  const isReadByLine = (opened) => {
+    const outer = wrapped(opened);
+    const p = outer.parent;
+    if (!ts.isVariableDeclaration(p) || p.initializer !== outer || !ts.isIdentifier(p.name)) return isLineInput(opened);
+    if ((ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Export) !== 0) return false;
+    const symbol = symbolOf(p.name);
+    const isOther = (node) => (ts.isIdentifier(node) && node !== p.name && node.text === p.name.text
+      && (symbolOf(node) === symbol || ts.isExportSpecifier(node.parent)) && !isLineInput(node))
+      || ts.forEachChild(node, isOther) === true;
+    return !isOther(p.getSourceFile());
+  };
+
+  const { isError, isOneError, isHanded, isHeld, isMessageFirst } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
   /** The function of `console` that `e` is: `console.error`, a name set to
    * it, `console.error.bind(console)`. */
   const printOf = (e, names = 0) => {
@@ -196,8 +226,17 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     return Object.hasOwn(MEMBERS, object ?? "") && MEMBERS[object].has(name) ? `${object}.${name}` : undefined;
   };
 
+  /** The call whose function `node` is. */
+  const callAt = (node) => {
+    const { parent } = wrapped(node);
+    return (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && bare(parent.expression) === node ? parent : undefined;
+  };
   /** What `node` itself uses that cannot be converted. */
   const useAt = (node) => {
+    const name = nameAt(node);
+    return name === "fs.createReadStream" && callAt(node) !== undefined && isReadByLine(callAt(node)) ? undefined : name;
+  };
+  const nameAt = (node) => {
     if (isImportMeta(node)) return "import.meta";
     if (ts.isCallExpression(node)) {
       const how = node.expression.kind === ts.SyntaxKind.ImportKeyword ? "import" : isRequire(node) ? "require" : undefined;
@@ -240,6 +279,8 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     const p = node.parent;
     if (!ts.isIdentifier(node) || (p.name === node && !ts.isShorthandPropertyAssignment(p)) || p.propertyName === node) return undefined;
     if (GLOBALS.has(node.text) && isGlobal(node, node.text)) return node.text;
+    // Not `x instanceof Function`.
+    if (node.text === "Function" && callAt(node) !== undefined && isGlobal(node, "Function")) return "Function";
     const from = importedAs(node);
     if (from === undefined) return undefined;
     const module = plain(from.from);
@@ -286,6 +327,7 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
 
   const uses = [];
   const answers = [];
+  const messages = [];
   const visit = (node) => {
     // Types make no value; `extends Base` does.
     if ((ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)
@@ -306,8 +348,9 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     }
     const name = useAt(node);
     if (name !== undefined) uses.push({ node, name, isTest });
+    if (isMessageFirst(node) && node.operatorToken.kind === ts.SyntaxKind.BarBarToken && isError(node.right)) messages.push(node);
     ts.forEachChild(node, visit);
   };
   sources.forEach(visit);
-  return { uses, answers, packages };
+  return { uses, answers, packages, messages };
 }

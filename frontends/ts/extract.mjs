@@ -4075,6 +4075,9 @@ for (const { node, name, isTest } of onlyInNode.uses) {
   if (isRun) markUnsupported(node, `${NODE_OUTSIDE_V1} (${name})`);
   else notes.push(`${file}:${spanOf(node).line}: ${name}: Node에서만 되는 것(v1 범위 밖)이지만 ${isTest ? "시험 파일에만" : "진입점에서 닿지 않는 함수에만"} 있어 멈추지 않습니다`);
 }
+for (const node of onlyInNode.messages) {
+  notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: error.message || error: 메시지가 빈 오류면 원본은 오류 자체를 씁니다. 그것을 찍으면 스택까지 나오는데 스택은 옮길 수 없어서 그때는 출력이 다릅니다`);
+}
 for (const { node, answer } of onlyInNode.answers) {
   notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: 이 파일을 직접 실행했는지 묻는 식을 ${answer}로 옮깁니다. 다른 파일이 불러오지 않는 유일한 파일이라 프로그램은 늘 이 파일에서 시작합니다`);
 }

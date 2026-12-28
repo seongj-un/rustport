@@ -19,7 +19,9 @@ const EITHER = new Set([ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestio
 
 /** `isError(e)`: `e` is an error or has one inside. `isOneError(e)`: it is
  * one itself. `isHanded(call, fn)`: `call` gives an error to its argument
- * `fn` (`.catch(fn)`, `.then(.., fn)`, `.on("error", fn)`). */
+ * `fn` (`.catch(fn)`, `.then(.., fn)`, `.on("error", fn)`).
+ * `isMessageFirst(e)`: `e` is `error.message || error`, which is the error
+ * only where the message is empty. */
 export function errorValues({ checker, sources, inProgram, symbolOf }) {
   const isErrorType = (type) => {
     const stack = (type.flags & ts.TypeFlags.Object) !== 0 ? checker.getPropertyOfType(type, "stack") : undefined;
@@ -65,20 +67,55 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     if (!ts.isParameter(decl) || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) return undefined;
     return checker.getContextualType(fn)?.getCallSignatures()[0]?.declaration?.parameters[fn.parameters.indexOf(decl)];
   };
+  /** Whether `test` being `truth` shows that `symbol` is no error:
+   * `x instanceof Error` that is false, `!(x instanceof Error)` that is true. */
+  const rulesOut = (test, truth, symbol) => {
+    const asked = bare(test);
+    if (ts.isPrefixUnaryExpression(asked) && asked.operator === ts.SyntaxKind.ExclamationToken) return rulesOut(asked.operand, !truth, symbol);
+    return !truth && ts.isBinaryExpression(asked) && asked.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && ts.isIdentifier(asked.right)
+      && asked.right.text === "Error" && ts.isIdentifier(asked.left) && symbolOf(asked.left) === symbol;
+  };
+  /** Whether what stands below `statement` does not run after it. */
+  const leaves = (statement) => {
+    if (ts.isBlock(statement)) return statement.statements.some(leaves);
+    return ts.isReturnStatement(statement) || ts.isThrowStatement(statement) || ts.isBreakOrContinueStatement(statement)
+      // `process.exit(1)`
+      || (ts.isExpressionStatement(statement) && (checker.getTypeAtLocation(statement.expression).flags & ts.TypeFlags.Never) !== 0);
+  };
+  const isSetIn = (node, symbol) => (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    && ts.isIdentifier(bare(node.left)) && symbolOf(bare(node.left)) === symbol) || ts.forEachChild(node, (child) => isSetIn(child, symbol)) === true;
   /** Whether `id` stands where a test has shown that it is no error: in
-   * `else` of `if (id instanceof Error)`, or after `:` of the same. */
+   * `else` of `if (id instanceof Error)`, after `:` of the same, or below
+   * one whose code leaves. */
   const isNoError = (id) => {
     const symbol = symbolOf(id);
     for (let at = id; at.parent !== undefined && !ts.isFunctionLike(at); at = at.parent) {
       const p = at.parent;
-      const test = ts.isIfStatement(p) && p.elseStatement === at ? p.expression
-        : ts.isConditionalExpression(p) && p.whenFalse === at ? p.condition : undefined;
-      if (test === undefined) continue;
-      const asked = bare(test);
-      if (ts.isBinaryExpression(asked) && asked.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && ts.isIdentifier(asked.right)
-        && asked.right.text === "Error" && ts.isIdentifier(asked.left) && symbolOf(asked.left) === symbol) return true;
+      if ((ts.isIfStatement(p) && p.expression !== at && rulesOut(p.expression, p.thenStatement === at, symbol))
+        || (ts.isConditionalExpression(p) && p.condition !== at && rulesOut(p.condition, p.whenTrue === at, symbol))) return !isSetIn(at, symbol);
+      for (let i = (p.statements?.indexOf(at) ?? 0) - 1; i >= 0; i--) {
+        const above = p.statements[i];
+        if (ts.isIfStatement(above) && rulesOut(above.expression, false, symbol) && leaves(above.thenStatement)) {
+          return !p.statements.slice(i + 1, p.statements.indexOf(at) + 1).some((s) => isSetIn(s, symbol));
+        }
+      }
     }
     return false;
+  };
+  /** Whether `a` and `b` are the same name, or the same property of one. */
+  const isSame = (a, b) => {
+    [a, b] = [bare(a), bare(b)];
+    if (ts.isIdentifier(a)) return ts.isIdentifier(b) && symbolOf(a) !== undefined && symbolOf(a) === symbolOf(b);
+    if (a.kind === ts.SyntaxKind.ThisKeyword) return b.kind === a.kind;
+    return isAccess(a) && isAccess(b) && keyOf(a) !== undefined && keyOf(a) === keyOf(b) && isSame(a.expression, b.expression);
+  };
+  const isMessageFirst = (e) => {
+    if (!ts.isBinaryExpression(e) || (e.operatorToken.kind !== ts.SyntaxKind.BarBarToken && e.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken)) return false;
+    const message = bare(e.left);
+    if (!isAccess(message) || keyOf(message) !== "message" || !isSame(message.expression, e.right)) return false;
+    // Not an object of the program that has an error beside a message.
+    const type = checker.getTypeAtLocation(e.right);
+    return (type.isUnion() ? type.types : [type]).every((t) => (t.flags & (ANY | PLAIN)) !== 0 || isErrorType(t));
   };
 
   /** Parameters, variables and properties an error was given to. */
@@ -93,7 +130,7 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     if (ts.isArrayLiteralExpression(e)) return e.elements.some(isError);
     if (ts.isSpreadElement(e)) return isError(e.expression);
     if (ts.isConditionalExpression(e)) return isError(e.whenTrue) || isError(e.whenFalse);
-    if (ts.isBinaryExpression(e)) return EITHER.has(e.operatorToken.kind) && (isError(e.left) || isError(e.right));
+    if (ts.isBinaryExpression(e)) return EITHER.has(e.operatorToken.kind) && !isMessageFirst(e) && (isError(e.left) || isError(e.right));
     if (ts.isLiteralExpression(e) || ts.isTemplateExpression(e) || ts.isFunctionLike(e) || ts.isPrefixUnaryExpression(e)) return false;
     const type = checker.getTypeAtLocation(e);
     if ((type.flags & PLAIN) !== 0 || (ts.isIdentifier(e) && isNoError(e))) return false;
@@ -101,9 +138,13 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
     const inside = insideOf(type);
     return inside.isError || inside.properties.some((p) => held.has(p));
   };
-  /** `reason` of what `Promise.allSettled` gives. */
-  const isReason = (e, type) => isAccess(e) && keyOf(e) === "reason" && (type.flags & ANY) !== 0
-    && declarationOf(e) !== undefined && !inProgram(declarationOf(e));
+  /** `reason` of what `Promise.allSettled` gives, `cause` of an error. */
+  const isReason = (e, type) => {
+    const key = isAccess(e) && (type.flags & ANY) !== 0 ? keyOf(e) : undefined;
+    if (key !== "reason" && key !== "cause") return false;
+    const decl = declarationOf(e);
+    return decl !== undefined ? !inProgram(decl) : key === "cause" && isOneError(e.expression);
+  };
   const isOneError = (e) => {
     const type = checker.getTypeAtLocation(e);
     if ((type.flags & ANY) !== 0) return isError(e);
@@ -173,5 +214,5 @@ export function errorValues({ checker, sources, inProgram, symbolOf }) {
       return false;
     });
   }
-  return { isError, isOneError, isHanded, isHeld };
+  return { isError, isOneError, isHanded, isHeld, isMessageFirst };
 }
