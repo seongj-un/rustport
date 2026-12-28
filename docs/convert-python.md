@@ -104,12 +104,12 @@ TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰�
 - **모듈 이름**: `a/b.py`는 `src/a_b.rs`입니다. ASCII가 아닌 글자는 뺍니다(`도구/계산.py`는 `module`. [convert.md](convert.md)의 "뼈대 규칙"). Rust나 뼈대가 쓰는 이름(`main`, `thrown`, `lib`, `std` 등)과 런타임·의존성 이름(`py`, `indexmap`, `serde`, `serde_json`, `regex`)에는 `_py`를 붙입니다(`main.py`는 `main_py`). 모듈 머리에는 `use crate::py;`가 들어갑니다.
 - **메서드 이름**: snake_case로 옮기고, 앞의 `_`는 뗍니다. 던더 메서드는 `py_`를 붙입니다(`__str__`은 `py_str`, `__len__`은 `py_len`).
 - **상수**: 정수 리터럴은 `i64`, 실수 리터럴은 `f64`인 `pub const`입니다. 그 밖의 상수는 TypeScript와 같이 값을 돌려주는 함수이고, 바뀌는 상수는 스레드 로컬입니다. 프로그램이 다시 대입하는 리터럴 상수(`global VERBOSE; VERBOSE = True`, 최상위 `COUNT += 1`)도 바뀌는 상수입니다. `VERBOSE_STATE` 스레드 로컬에 두고, 처음 값을 돌려주는 함수 `verbose()`의 본문은 규칙이 씁니다.
-  - 모듈이 자기 코드로 바꾸는 것도 셉니다(issue #294). 최상위 문장 안쪽(`while ..: items.append(x)`), `if __name__ == "__main__":` 본문(`count += 1`), 다른 상수의 처음 값(`first = queue.pop()`)이 바꾸는 상수, 그 객체를 바꾸는 메서드를 부르거나 바꾸는 함수에 넘긴 상수가 모두 바뀌는 상수입니다.
+  - 모듈이 자기 코드로 바꾸는 것도 셉니다(issue #294). 최상위 문장 안쪽(`while ..: items.append(x)`), `if __name__ == "__main__":` 본문(`count += 1`), 다른 상수의 처음 값(`first = queue.pop()`)이 바꾸는 상수, 그 객체를 바꾸는 메서드를 부르거나 바꾸는 함수에 넘긴 상수가 모두 바뀌는 상수입니다. `next(ids)`도 `ids = itertools.count(1)`을 바꾸는 것으로 봅니다. `for i in ids`나 `zip(ids, xs)`가 다음 값을 꺼내는 것은 보지 않습니다.
   - 언제 계산하느냐에 따라 달라지는 처음 값은 원본과 같은 자리에서 한 번만 계산합니다(issue #294, 중간 표현의 `in_order`). 최상위의 `name = input("이름: ")`을 두 번 읽어도 한 번만 묻습니다. 셀(`NAME_CELL`), `init_value_of_name()`, `module_init_2()`처럼 나눈 자리는 TypeScript와 같습니다([convert.md](convert.md)의 "뼈대 규칙", issue #155).
-    - 대상은 처음 값이(부르는 프로젝트 함수까지 따라감) 다음 중 하나일 때입니다: `input`, `print`, `open`, `next`나 `sys.stdin`을 쓰거나, 파일을 읽고 쓰거나, `argparse`의 `parse_args`를 부르거나, 표준 라이브러리에서 계산만 하는 것으로 정한 모듈(`math`, `re`, `json`, `collections`, `itertools` 등) 밖의 함수를 부를 때. 프로그램이 바꾸는 상수나 클래스 속성을 읽거나, 이렇게 계산하는 다른 상수를 읽을 때(`account = Account(name)`). 예외를 낼 수 있을 때(`int(sys.argv[1])`. 조회와 나눗셈은 세지 않습니다).
+    - 대상은 처음 값이(부르는 프로젝트 함수까지 따라감. 클래스를 부르면 물려받은 `__init__`과 dataclass의 `default_factory`도) 다음 중 하나일 때입니다: `input`, `print`, `open`, `next`나 `sys.stdin`을 쓰거나, 파일을 읽고 쓰거나, `argparse`의 `parse_args`를 부르거나, 표준 라이브러리에서 계산만 하는 것으로 정한 모듈(`math`, `re`, `json`, `collections`, `itertools` 등) 밖의 함수를 부를 때. 프로그램이 바꾸는 상수나 클래스 속성을 읽거나, 이렇게 계산하는 다른 상수를 읽을 때(`account = Account(name)`). 그래서 최상위의 `buf = io.StringIO()`와 그것을 속성에 담은 객체도 하나만 만듭니다. 예외를 낼 수 있을 때(`int(sys.argv[1])`. 조회와 나눗셈은 세지 않습니다).
     - 함수를 값으로 넘기면(`sorted(xs, key=ask)`) 부르는 것으로 봅니다. 담기만 하면(`{"a": ask}`) 아니고, 이름이 없는 함수를 부르는 값(`table[k]()`)은 프로그램이 담아 둔 함수 가운데 그런 것이 있을 때 대상입니다.
     - 힌트가 없는 처음 값의 타입은 `input`, `int`, `float`, `len`, `str`과 문자열 메서드로 만든 숫자와 문자열, `input().split()`, 반환 힌트가 있는 프로젝트 함수의 결과면 규칙이 정합니다. 그 밖에는 모델이 타입까지 쓰고 값은 스레드 로컬에 둡니다.
-    - 문장이 안에서 정한 이름(`while True: n = int(input()) ..`)은 그 문장이 든 함수의 지역 변수입니다. 그 이름을 읽는 상수(`xs = [0] * n`)와, 정한 문장과 읽는 문장 사이에서 자리를 나누게 될 상수는 상수로 두지 않고 문장으로 남깁니다. 그런 상수를 함수, 클래스 본문, main 가드, 다른 모듈이 읽으면 `convert`가 `module value between a name set inside a statement and its use (n)`으로 표시하고 모델을 부르기 전에 멈춥니다(보고서 `names_inside_statements`).
+    - 문장이 안에서 정한 이름(`while True: n = int(input()) ..`)은 그 문장이 든 함수의 지역 변수입니다. 그 이름을 읽는 상수(`xs = [0] * n`)와, 정한 문장과 그 이름을 읽는 문장이나 상수 사이에서 자리를 나누게 될 상수는 상수로 두지 않고 문장으로 남깁니다. 그런 상수를 함수, 클래스 본문, main 가드, 다른 모듈이 읽으면 `convert`가 `module value between a name set inside a statement and its use (n)`으로 표시하고 모델을 부르기 전에 멈춥니다(보고서 `names_inside_statements`).
     - 문장이 안에서 정한 이름(`for ..: last = i`, `with open(p) as f:`, `if ..: def f(): ..`)을 함수, 클래스, main 가드, 다른 모듈이 쓰면 `module name set inside a statement and used by other code (last)`로 표시하고 같은 방법으로 멈춥니다(issue #315). main 가드 안에서 정한 이름을 함수가 읽을 때와 `a = b = 0`으로 정한 이름도 같습니다. 힌트에만 쓰는 이름(`if TYPE_CHECKING: Rows = list[int]`)은 표시하지 않습니다. 그 문장 앞에 `last = 0`처럼 처음 값을 따로 두면 바뀌는 상수가 되어 옮겨집니다.
     - 한계: `@property`나 `__str__`처럼 부르는 모양이 없는 호출이 묻거나 출력하는 것도 보지 않습니다.
   - 다른 모듈이 최상위에서 `from state import total`로 가져온 이름을 나중에 함수가 다시 묶으면(`state.py`의 `global total`, 다른 모듈의 `state.total = 5`) `module variable imported by name and set later`로 멈춥니다(issue #182). Python에서 가져온 이름은 그때 값의 사본이라 바뀌지 않는데, 뼈대는 값을 하나만 두기 때문입니다. 함수 안의 `from state import total`(부를 때의 값)과, 제자리에서만 바뀌는 값(`names.append(..)`)은 멈추지 않습니다.
@@ -309,6 +309,7 @@ issue #271의 규칙입니다. 전에는 알림만 남기고 모델을 불렀습
 | 찾지 못한 프로젝트 모듈 | `from .store import total`인데 `store.py`가 없음, `src` 옆에 있는 `shop/` | `src`가 프로그램을 실행하는 폴더인지 확인하고, 빠진 파일을 넣습니다. |
 | 실행 중에 만드는 코드 | `eval`, `exec`, `compile`, `__import__` | 읽을 값의 형식을 정해 직접 읽거나 `json.loads`를 씁니다. |
 | 빠져도 컴파일 오류가 나지 않는 구문 | 프로젝트의 데코레이터(`@timed`), 기반 클래스 둘 이상, `metaclass=`, `__getattr__` | 데코레이터가 하던 일을 함수 안에서 부르고, 기반 클래스를 하나로 줄입니다. |
+| `sys.stdout`, `sys.stderr`, `sys.stdin`에 다른 값을 넣는 것 | `sys.stdout = io.StringIO()`, `setattr(sys, "stdout", f)` | 런타임의 `print`는 늘 실제 표준 출력에 씁니다. 스트림을 함수의 인자로 넘기고 `print(.., file=out)`으로 씁니다. |
 
 - 이름마다 한 줄로 알려 줍니다. `datetime.datetime.now: main.py:12, main.py:40, store.py:3 외 2곳`처럼 처음 세 곳과 남은 수를 적고, 종류마다 이유를 한 번 적습니다. 보고서 `outside_uses`에는 `kind`, `name`, 모든 자리(`places`)가 있습니다.
 - 모듈이 아니라 쓰는 이름을 봅니다. `import random`이 있어도 실행되는 코드가 쓰지 않으면 멈추지 않습니다. 타입 힌트에만 쓴 이름과 `if TYPE_CHECKING:` 안의 import도 세지 않습니다. `string`의 상수(`string.digits` 등)와 `abc`의 `ABC`, `ABCMeta`, `abstractmethod`는 없어도 옮길 수 있어 멈추지 않습니다.
@@ -336,7 +337,7 @@ issue #271의 규칙입니다. 전에는 알림만 남기고 모델을 불렀습
 - `operator.setitem`, `iadd`처럼 인자를 바꾸는 함수와 `methodcaller`(부르는 메서드가 받은 값을 바꿀 수 있음)는 멈춥니다. `attrgetter`는 제 이름으로 바로 부를 때만 됩니다.
 - `date`는 부르거나(`date(2024, 1, 2)`, `date.fromisoformat(s)`) 타입으로 쓸 때(`isinstance(x, date)`, `list[date]`)만 됩니다. `D = date`처럼 값으로 쓰면 뒤에서 `D.today()`를 부를 수 있어 멈춥니다.
 - 이 이름을 기반 클래스로 쓰면(`class Log(io.StringIO)`) 멈춥니다.
-- `date(..)`, `date.fromisoformat(..)` 등은 `ValueError`를 낼 수 있는 호출로 봅니다(`date(2024, 1, 2)`처럼 올바른 날짜를 리터럴로 쓴 것 제외). `heappop`의 `IndexError`와 `operator.truediv`의 `ZeroDivisionError`는 `xs.pop()`, `a / b`와 같이 프로그램이 그 예외를 잡을 때만 셉니다. `heapq.nlargest(n, xs, key=f)`와 `bisect.insort(xs, x, key=f)`에 넘긴 `f`의 예외는 `sorted(xs, key=f)`처럼 그 자리에서 나는 것으로 봅니다.
+- `date(..)`, `date.fromisoformat(..)` 등은 `ValueError`를 낼 수 있는 호출로 봅니다(`date(2024, 1, 2)`처럼 올바른 날짜를 리터럴로 쓴 것 제외). `operator.indexOf`도 같습니다. `heappop`의 `IndexError`와 `operator.truediv`의 `ZeroDivisionError`는 `xs.pop()`, `a / b`와 같이 프로그램이 그 예외를 잡을 때만 셉니다. `heapq.nlargest(n, xs, key=f)`와 `bisect.insort(xs, x, key=f)`에 넘긴 `f`의 예외는 `sorted(xs, key=f)`처럼 그 자리에서 나는 것으로 봅니다.
 
 #### `os.path`, `os.getcwd`, `time.sleep`
 
