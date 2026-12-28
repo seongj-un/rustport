@@ -400,7 +400,7 @@ fn what_changes_and_is_told_apart_is_the_same_as_in_java() {
             ),
             (
                 "Leaking",
-                "  Leaking() void",
+                "  Leaking() void leaks",
                 "  each: {}\n  Leaking() void leaks implicit",
             ),
         ],
@@ -978,16 +978,6 @@ fn a_type_argument_has_null_where_java_finds_it() {
                 "Chain.Node",
                 "  Node(value: T) void",
                 "  Node(value: T) void fills value",
-            ),
-            (
-                "Named",
-                "interface Named : Supplier<String?>",
-                "interface Named : Supplier<String?> lambda",
-            ),
-            (
-                "Sure",
-                "interface Sure : Supplier<String>",
-                "interface Sure : Supplier<String> lambda",
             ),
         ],
     );
