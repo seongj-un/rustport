@@ -6961,9 +6961,10 @@ fn a_change_through_names_bound_to_each_other_is_followed() {
 }
 
 /// A chain of variables is walked once, however many of them are changed:
-/// each change was followed from its own variable, so a chain of 2000 took
-/// over a minute. `again` binds every variable twice, `ring` to two others,
-/// and `calls` asks for the class of the object at each of 40 calls.
+/// each change was followed from its own variable, in the square of their
+/// number (over a minute for `again`, out of memory for `names`). `again`
+/// binds every variable twice, `ring` to two others, and `calls` asks for the
+/// class of the object at each of 40 calls.
 #[test]
 fn chains_of_changed_names_read_in_time() {
     for (shape, n, stops) in [

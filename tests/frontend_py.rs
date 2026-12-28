@@ -9710,15 +9710,16 @@ print(shop.count("tea"), shop.sold_copy(), first(shop.rows))
 }
 
 /// A chain of variables is walked once, however many of them are changed:
-/// each change was followed from its own variable, so a chain of 2000 took
-/// over a minute. `again` binds every variable twice, `ring` to two others,
-/// and `calls` asks for the class of the object at each of 40 calls.
+/// each change was followed from its own variable, in the square of their
+/// number (23 seconds for the 2000 of `names`, now one). `again` binds every
+/// variable twice, `ring` to two others, and `calls` asks for the class of
+/// the object at each of 40 calls.
 #[test]
 fn chains_of_changed_names_read_in_time() {
     for (shape, n, stops) in [
-        ("names", 2000, 0),
-        ("again", 2000, 1),
-        ("ring", 1000, 1),
+        ("names", 3000, 0),
+        ("again", 3000, 1),
+        ("ring", 2000, 1),
         ("calls", 40, 0),
     ] {
         let mut main = String::from(
