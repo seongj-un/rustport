@@ -456,6 +456,22 @@ pub fn isolation() -> Result<Isolation, Error> {
     Ok(isolation)
 }
 
+/// `--record-llm` takes a new or empty folder only: a recording folder
+/// with answers from another run would answer this run's repeated
+/// requests with that run's text. For a whole conversion and for the
+/// fill of a partial one.
+pub(crate) fn check_record_dir(options: &ConvertOptions) -> Result<(), Error> {
+    if let Some(dir) = &options.record_llm
+        && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+    {
+        return Err(Error::usage(format!(
+            "--record-llm 폴더가 비어 있지 않습니다(새 폴더나 빈 폴더만 받습니다): {}",
+            show_path(dir)
+        )));
+    }
+    Ok(())
+}
+
 /// `rustport convert`. Returns whether the conversion is complete: the
 /// crate builds and, for a sample, every case passes (`--skeleton-only`:
 /// the skeleton passes `cargo check`).
@@ -466,16 +482,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             show_path(&options.out)
         )));
     }
-    // A recording folder with answers from another run would answer this
-    // run's repeated requests with that run's text.
-    if let Some(dir) = &options.record_llm
-        && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
-    {
-        return Err(Error::usage(format!(
-            "--record-llm 폴더가 비어 있지 않습니다(새 폴더나 빈 폴더만 받습니다): {}",
-            show_path(dir)
-        )));
-    }
+    check_record_dir(options)?;
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
     let mut skeleton = skeleton::generate(&input.program, &input.package);
@@ -685,7 +692,7 @@ fn stop_outside_v1(
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
-    let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, docs/convert.md)";
+    let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, 클래스의 멤버가 아닌 함수가 쓰는 this, docs/convert.md)";
     let declared = "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다(값을 실행 환경이 주므로 소스만으로는 옮길 수 없습니다, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
