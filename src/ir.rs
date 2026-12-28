@@ -1148,6 +1148,10 @@ pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and s
 /// before any model call.
 pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set inside a statement";
 
+/// The same for such a name that a function, a class, the main guard or
+/// another module uses (issue #315).
+pub const NAME_INSIDE_STATEMENT: &str = "module name set inside a statement";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
@@ -1155,6 +1159,14 @@ pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set insi
 /// but for the `en-US` calls the runtime answers (issue #183). `convert`
 /// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
+
+/// The `construct` of an [`Unsupported`] entry for what only Node can do
+/// (`Node feature outside the v1 range (Math.random)`, issue #267) in
+/// TypeScript code the entry point reaches: values that differ on every
+/// run, timers, other processes and the network, npm packages, the place of
+/// the program's own files, an error printed whole. `convert` stops before
+/// any model call; elsewhere it is a note.
+pub const NODE_OUTSIDE_V1: &str = "Node feature outside the v1 range";
 
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
 /// use of a class that would go another way in Rust (issue #156): `class use
