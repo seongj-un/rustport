@@ -151,7 +151,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **`malloc`/`free`**: 뼈대는 다루지 않습니다. 소유권(`Vec`, `Box`, `Option<Box<_>>`)으로 옮기는 것은 모델의 몫입니다(결정 3, 3B).
 - **`static` 함수**는 `pub` 없이, 나머지는 `pub`으로 씁니다. 다른 모듈의 함수와 규칙 타입은 `#include "..."`를 따라 `use crate::<모듈>::{...}`로 가져옵니다.
   - 헤더에 정의한 `static`(`static inline` 포함) 함수는 그 헤더를 읽는 파일마다 복사본이 생깁니다. 뼈대는 헤더의 모듈에 하나만 두고 `pub(crate)`로 써서, 헤더를 읽는 모듈이 가져오게 합니다. 중간 표현에서는 `decorators: ["static"]`입니다(issue #28).
-- **이름**: 모든 모듈이 `crate::c::Arg`를 가져오므로, C 타입 `arg`는 `Arg2`처럼 다른 이름이 됩니다. Rust가 기본으로 가져오는 이름(`Option`, `Vec`, `String`, `Result`, `Box` 등, TypeScript와 같은 목록)도 가리지 않게 `option`은 `Option2`, `vec`은 `Vec2`가 됩니다.
+- **이름**: 모든 모듈이 `crate::c::Arg`를 가져오므로, C 타입 `arg`는 `Arg2`처럼 다른 이름이 됩니다. Rust가 기본으로 가져오는 이름(`Option`, `Vec`, `String`, `Result`, `Box` 등, TypeScript와 같은 목록)도 가리지 않게 `option`은 `Option2`, `vec`은 `Vec2`가 됩니다. 한 모듈이 선언하거나 가져오는 두 타입의 Rust 이름이 같아질 때도(헤더의 `typedef struct point Point;`와 다른 파일의 `struct point`) 하나에 번호를 붙입니다(`Point2`, issue #316).
 - **`main`**: `int main(int argc, char **argv)`는 `pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32`가 됩니다. `src/main.rs`가 `c::args()`(프로그램 이름부터, 인자는 바이트)로 부르고, 돌려받은 값으로 `c::exit`합니다. `main(void)`는 `pub fn main() -> i32`입니다.
 - **크레이트**: `#![forbid(unsafe_code)]`이고 의존성은 다른 언어와 같습니다. C에는 예외가 없으므로 `src/thrown.rs`는 만들지 않습니다.
 
