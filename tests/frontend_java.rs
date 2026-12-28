@@ -2748,6 +2748,49 @@ fn a_small_program_is_read_in_little_time() {
     assert!(!unsupported(&program).is_empty());
 }
 
+/// Reads what `text` gives for `n` and for four times as much, which must
+/// take less than eight times as long (work that grows with the square takes
+/// up to sixteen times). Past the bound both are read again, up to four
+/// times, and the fastest counts. Returns the smaller program.
+fn assert_in_proportion(n: usize, text: impl Fn(usize) -> String) -> Program {
+    let dirs = [n, 4 * n].map(|n| folder(&[("Main.java", &text(n))]));
+    let mut took = [f64::MAX; 2];
+    let mut read = Vec::new();
+    for _ in 0..5 {
+        for (dir, fastest) in dirs.iter().zip(&mut took) {
+            let started = Instant::now();
+            let program = extract_java(&dir.path().join("src")).unwrap_or_else(|e| panic!("{e}"));
+            *fastest = fastest.min(started.elapsed().as_secs_f64());
+            read.push(program);
+        }
+        if took[1] < 8.0 * took[0] {
+            return read.swap_remove(0);
+        }
+    }
+    panic!("n={n} {:.2}s, n={} {:.2}s", took[0], 4 * n, took[1]);
+}
+
+/// The collection that a chain goes over is looked up once, not again from
+/// the start for each function that the chain gets.
+#[test]
+fn a_long_chain_of_functions_is_read_in_proportion() {
+    let program = assert_in_proportion(2000, |n| {
+        format!(
+            "import java.util.*;\n\npublic class Main {{\n    static void run(List<String> all) {{\n        all.stream(){}.forEach(x -> all.add(x));\n    }}\n    public static void main(String[] args) {{ run(new ArrayList<>(List.of(args))); }}\n}}\n",
+            ".map(x -> x)".repeat(n)
+        )
+    });
+    // The far end of the chain still knows what it goes over.
+    let run = function(&program, "Main", "run(java.util.List)");
+    assert!(
+        facts(&run)
+            .traps
+            .contains(&"java.util.ConcurrentModificationException".to_string()),
+        "{:?}",
+        facts(&run).traps
+    );
+}
+
 #[test]
 fn what_is_outside_the_range_is_listed_with_its_place() {
     let program = read("outside");
