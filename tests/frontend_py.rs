@@ -11953,6 +11953,105 @@ fn effects(source: &str) -> (Vec<String>, Vec<String>) {
     (found, expected)
 }
 
+/// Issue #368: what a method raises was counted for a call on `self` or on a
+/// name, not on an element or on what a method gives back: its caller had no
+/// `Result`, and nothing said so.
+const ELEMENTS_THAT_RAISE: &str = r#"class Dog:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def sell(self, k: int) -> None:  # &mut self, ValueError
+        if k > self.n:
+            raise ValueError("sold out")
+        self.n -= k
+
+    def label(self) -> str:  #
+        return str(self.n)
+
+
+class Cat:
+    def __init__(self) -> None:
+        self.sold = False
+
+    def sell(self, k: int) -> None:  # &mut self, KeyError
+        if self.sold:
+            raise KeyError("sold")
+        self.sold = True
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.rows: list[Dog] = []
+        self.by: dict[str, Dog] = {}
+        self.both: list[Dog | Cat] = []
+        self.plain = []
+        self.named = {}
+
+    def find(self, i: int) -> Dog:  #
+        return self.rows[i]
+
+    def look(self, i: int):  #
+        return self.rows[i]
+
+    def by_index(self) -> None:  # &mut self, ValueError
+        self.rows[0].sell(1)
+
+    def by_key(self) -> None:  # &mut self, ValueError
+        self.by["a"].sell(1)
+
+    def by_get(self) -> None:  # &mut self, ValueError
+        self.by.get("a").sell(1)
+
+    def found(self) -> None:  # &mut self, ValueError
+        self.find(0).sell(1)
+
+    def looked(self) -> None:  # &mut self, KeyError, ValueError
+        self.look(0).sell(1)
+
+    def unknown(self) -> None:  # &mut self, KeyError, ValueError
+        self.plain[0].sell(1)
+
+    def unknown_key(self) -> None:  # &mut self, KeyError, ValueError
+        self.named["a"].sell(1)
+
+    def either(self) -> None:  # &mut self, KeyError, ValueError
+        self.both[0].sell(1)
+
+    def least(self) -> None:  # &mut self, KeyError, ValueError
+        min(self.rows, key=str).sell(1)
+
+    def or_new(self) -> None:  # &mut self, ValueError
+        (self.rows[0] or Dog(1)).sell(1)
+
+    def new(self) -> None:  # ValueError
+        Dog(1).sell(1)
+
+    def caught(self) -> None:  # &mut self
+        try:
+            self.rows[0].sell(1)
+        except ValueError:
+            print("none left")
+
+    def labels(self) -> str:  #
+        return self.rows[0].label() + self.find(0).label()
+
+
+class Late(Shop):
+    def twice(self) -> None:  # &mut self, ValueError
+        super().by_index()
+        super().by_index()
+
+
+print(Late().labels())
+"#;
+
+#[test]
+fn a_method_of_an_element_raises_in_its_caller() {
+    let (found, expected) = effects(ELEMENTS_THAT_RAISE);
+    assert_eq!(expected.len(), 19);
+    assert_eq!(found, expected);
+}
+
 /// Issue #369: a container changed by the name of its type, and a list that
 /// is a new one after one branch only. A list is the caller's own again only
 /// where every way to the change made a new one.

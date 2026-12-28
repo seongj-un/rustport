@@ -5861,6 +5861,8 @@ class Analyzer:
             # `rows[:]` is a new list.
             return parts_of(self.value(e.value), isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Slice))
         if isinstance(e, ast.Call):
+            if self.is_super(e):
+                return (("self", False),) if self.self_name else ()
             e = self.program.bound_call(self.scope, e) or e
             if isinstance(e.func, ast.Attribute):
                 # `find` of a string, not one that the program writes.
@@ -6199,6 +6201,10 @@ class Analyzer:
         of = e.args[0] if isinstance(e, ast.Call) else e.value
         return isinstance(of, ast.Name) and of.id == self.self_name
 
+    def is_super(self, e):
+        """`super()`: the object that the method runs on, as its parent."""
+        return isinstance(e, ast.Call) and self.unit.cls is not None and self.scope.dotted(e.func) == ("builtin", None, "super")
+
     def callee(self, call):
         """The unit key a call goes to, when it is a project function,
         class or method this analysis can name."""
@@ -6218,6 +6224,8 @@ class Analyzer:
         if isinstance(func, ast.Attribute):
             if isinstance(func.value, ast.Name) and func.value.id == self.self_name and self.unit.cls or self.is_own_class(func.value):
                 return self.program.inherited(self.unit.cls, func.attr)
+            if self.is_super(func.value):
+                return self.program.inherited(self.program.parent(self.unit.cls), func.attr)
             key = self.unit_of(self.named(func))
             if key is None:
                 found = self.named(func.value)
@@ -6486,20 +6494,6 @@ class Analyzer:
         if attr.startswith("__") or attr in BUILTIN_METHOD_NAMES:
             return []
         return self.program.methods_by_name().get(attr, [])
-
-    def unknown_receiver(self, e):
-        """A receiver this analysis cannot type: a parameter without a
-        hint, a local of unknown origin, or an attribute of one."""
-        if isinstance(e, ast.Name):
-            if e.id == self.self_name:
-                return False
-            if e.id not in self.locals and e.id not in self.params and self.scope.lookup(e.id):
-                # A module, a class or another imported name.
-                return False
-            return self.type_of(e) is None
-        if isinstance(e, ast.Attribute):
-            return self.type_of(e) is None and not (self.scope.dotted(e) or ("",))[0] in ("std", "builtin")
-        return False
 
     def std_call(self, call):
         func = call.func
@@ -6771,7 +6765,9 @@ class Analyzer:
     def call(self, node, handlers, line):
         unit = self.unit
         func = node.func
-        callee = self.callee(node) or self.program.function_values.called(self, node)
+        values = self.program.function_values
+        # The class of an element is what the hints say: `self.rows[0].sell(1)`.
+        callee = self.callee(node) or values.called(self, node) or values.callee(self, node)
         if callee is not None:
             name = "a function value" if callee[0] == "<type>" else callee[1].removesuffix(".__init__")
             unit.sites.append((callee, f"calls {name} (line {line})", handlers))
@@ -6780,14 +6776,23 @@ class Analyzer:
                 self.timing.given = True
             self.given_to(callee, node)
             return
-        callee = self.program.function_values.callee(self, node)
-        if callee is not None:
-            self.given_to(callee, node)
-        elif isinstance(func, ast.Attribute) and self.program.function_values.methods_at(self, node) is None:
-            # An object of unknown class (`self._items[name].finish()` with
-            # `_items = {}`): any method of the name may be the one called,
-            # so one that changes its object is enough (issue #347).
-            self.run_on(func.value, ("<name>", func.attr))
+        if isinstance(func, ast.Attribute):
+            methods = values.methods_at(self, node)
+            if methods is None:
+                # An object of unknown class (`self._items[name].finish()`
+                # with `_items = {}`): any method of the name may be the one
+                # called, so one that changes its object is enough (issue
+                # #347), and what any of them raises may come out. A `Result`
+                # too many is safer than one missing, which the model could
+                # not add.
+                self.run_on(func.value, ("<name>", func.attr))
+                methods = self.methods_named(func.attr)
+            else:
+                for key in methods:  # one for each class of a union
+                    self.given_to(key, node)
+            for key in methods:
+                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+                self.timing.calls.add(key)
         self.outside_call(node, handlers, line)
         given = self.function_given(node)
         if given is not None and self.callee(given) is not None:
@@ -6846,18 +6851,10 @@ class Analyzer:
                 unit.const_calls.setdefault(who, set()).add(callee)
 
     def outside_call(self, node, handlers, line):
-        """Notes what a call can raise that goes to no project function
-        this analysis can name: a standard call, or a method on a receiver
-        of unknown class."""
+        """Notes what a standard call can raise, or one that this analysis
+        cannot name."""
         unit = self.unit
         func = node.func
-        if isinstance(func, ast.Attribute) and self.class_of(func.value) is None and self.unknown_receiver(func.value):
-            # A receiver of unknown class: any project method of this name
-            # may be the one called. A `Result` too many is safer than one
-            # missing, which the model could not add.
-            for key in self.methods_named(func.attr):
-                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
-                self.timing.calls.add(key)
         self.note_time(node)
         raised = self.item_errors(node)
         self.timing.raises |= bool(raised)
