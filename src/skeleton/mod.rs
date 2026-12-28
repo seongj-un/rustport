@@ -3416,3 +3416,14 @@ mod runtime_go_tests;
 #[cfg(test)]
 #[path = "runtime_go/tests.rs"]
 mod runtime_go_go;
+
+/// The JVM runtime, compiled the same way, and its tests against what JDK
+/// 25 printed (`runtime_jvm/expected.rs`, written by
+/// `runtime_jvm/JvmExpected.java`).
+#[cfg(test)]
+#[path = "runtime_jvm/mod.rs"]
+mod runtime_jvm_tests;
+
+#[cfg(test)]
+#[path = "runtime_jvm/tests.rs"]
+mod runtime_jvm_jdk;
