@@ -1,0 +1,2 @@
+tabbook: --by needs a value
+usage: tabbook [--csv] [--by name|owed|opened] [--limit AMOUNT] [-o FILE] [-k] [FILE ...]

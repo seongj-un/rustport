@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use common::{parse_report, rustport, shared_target, stderr_text, stdout_text, tree, write};
+use common::{parse_report, repo, rustport, shared_target, stderr_text, stdout_text, tree, write};
 
 /// The original of the mini sample. Case `main` prints three lines, notes
 /// on stderr, writes `out.txt`, deletes `trash.txt` and exits 3. Case
@@ -1292,6 +1292,7 @@ fn help_and_version_exit_0() {
         "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
         "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
         "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
+        "           Java는 아직 받지 않습니다. Java 샘플은 record와 compare만 됩니다.",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}\n{text}");
     }
@@ -1300,49 +1301,106 @@ fn help_and_version_exit_0() {
     assert!(stdout_text(&version).starts_with("rustport "));
 }
 
-/// The Go file does not parse, so a run that reads the project first ends
-/// with another error (as does one without the Go toolchain).
+/// The source file does not parse, so a run that reads the project first
+/// ends with another error (as does one without the Go or Java toolchain).
 #[test]
-fn a_partial_conversion_refuses_a_go_project_before_reading_it() {
+fn a_partial_conversion_refuses_a_go_or_java_project_before_reading_it() {
+    refuses_a_partial_conversion(
+        "go",
+        &[
+            ("src/go.mod", "module p\n\ngo 1.24\n"),
+            ("src/main.go", "not a Go file\n"),
+        ],
+        "main.go:main",
+    );
+    refuses_a_partial_conversion(
+        "java",
+        &[("src/app/Main.java", "not a Java file\n")],
+        "app/Main.java:Main.main",
+    );
+}
+
+fn refuses_a_partial_conversion(lang: &str, files: &[(&str, &str)], function: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let project = tmp.path().join("p");
-    write(&project.join("src/go.mod"), "module p\n\ngo 1.24\n");
-    write(&project.join("src/main.go"), "not a Go file\n");
+    for (file, text) in files {
+        write(&project.join(file), text);
+    }
     let sample = mini_sample(tmp.path(), "args = []\n");
     let toml = fs::read_to_string(sample.join("sample.toml")).unwrap();
     write(
         &sample.join("sample.toml"),
-        &toml.replace("lang = \"python\"", "lang = \"go\""),
+        &toml.replace("lang = \"python\"", &format!("lang = \"{lang}\"")),
     );
     let project = project.display().to_string();
     let sample = sample.display().to_string();
     let out = tmp.path().join("out");
     let out_arg = out.display().to_string();
-    let convert = [
-        "--out",
-        &out_arg,
-        "--skeleton-only",
-        "--partial",
-        "main.go:main",
-    ];
+    let convert = ["--out", &out_arg, "--skeleton-only", "--partial", function];
     let runs: [Vec<&str>; 6] = [
         vec!["suggest", &project, "--out", &out_arg],
-        vec!["suggest", &project, "--out", &out_arg, "--lang", "go"],
+        vec!["suggest", &project, "--out", &out_arg, "--lang", lang],
         vec!["suggest", &sample, "--out", &out_arg],
         [&["convert", &project][..], &convert].concat(),
-        [&["convert", &project, "--lang", "go"][..], &convert].concat(),
+        [&["convert", &project, "--lang", lang][..], &convert].concat(),
         vec!["compare", &sample, "--partial", &out_arg],
     ];
     for args in &runs {
         let run = rustport().args(args).output().unwrap();
         assert_eq!(
             stderr_text(&run),
-            "rustport: 부분 변환(suggest, convert --partial, compare --partial)은 TypeScript, Python, C만 받습니다: go\n",
+            format!(
+                "rustport: 부분 변환(suggest, convert --partial, compare --partial)은 TypeScript, Python, C만 받습니다: {lang}\n"
+            ),
             "{args:?}"
         );
         assert_eq!(run.status.code(), Some(2), "{args:?}");
         assert_eq!(stdout_text(&run), "", "{args:?}");
         assert!(!out.exists(), "{args:?}");
+    }
+}
+
+/// Issue #344: Java has `record` and `compare` first. `convert` says so
+/// before it writes anything or asks a model, however it learned the
+/// language.
+#[test]
+fn convert_refuses_a_java_project_until_its_frontend_is_here() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main =
+        "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n";
+    let guessed = tmp.path().join("guessed");
+    write(&guessed.join("src/app/Main.java"), main);
+    // `--lang java` is taken at its word, whatever the files are.
+    let told = tmp.path().join("told");
+    write(&told.join("src/main.py"), "LIMIT = 3\n");
+    let sample = repo().join("samples/java/tabbook");
+    let to = tmp.path().join("out");
+    let runs: [(&Path, &[&str]); 4] = [
+        (&guessed, &[]),
+        (&guessed, &["--skeleton-only"]),
+        (&told, &["--lang", "java"]),
+        (&sample, &["--skeleton-only"]),
+    ];
+    for (project, options) in runs {
+        let out = rustport()
+            .arg("convert")
+            .arg(project)
+            .arg("--out")
+            .arg(&to)
+            .args(options)
+            .output()
+            .unwrap();
+        assert_eq!(
+            stderr_text(&out),
+            format!(
+                "rustport: Java 변환은 아직 지원하지 않습니다. Java 샘플은 record와 compare만 됩니다: {}\n",
+                project.display()
+            ),
+            "{options:?}"
+        );
+        assert_eq!(out.status.code(), Some(2), "{options:?}");
+        assert_eq!(stdout_text(&out), "", "{options:?}");
+        assert!(!to.exists(), "{options:?}");
     }
 }
 
