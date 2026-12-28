@@ -51,18 +51,6 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
             },
         });
     }
-    // A lambda or a class of the program becomes one without any call of the
-    // JDK.
-    if !library::makes_comparators() {
-        let first = words.iter().find_map(|(id, tokens)| {
-            let token = tokens.iter().find(|t| t.is("Comparator"))?;
-            Some((*id, token.line))
-        });
-        found.extend(first.map(|(id, line)| {
-            let reason = "the JVM runtime has no java.util.Comparator of a lambda or a class";
-            at(decls, id, line, reason.into())
-        }));
-    }
     for (id, tokens) in &words {
         found.extend(splits(program, decls, *id, tokens));
     }

@@ -39,6 +39,9 @@ type Row = (&'static str, &'static [A], &'static str);
 
 include!("expected.rs");
 
+#[path = "tests_collections.rs"]
+mod collections;
+
 /// A string of the tables: U+10D800 to U+10DFFF stand for the unpaired
 /// surrogates, which a Rust string cannot hold.
 fn js(text: &str) -> JString {
@@ -145,6 +148,36 @@ fn res<T: Show>(result: Result<T, Throwable>) -> String {
 
 #[derive(Default)]
 struct Fails(Vec<String>);
+
+/// The programs of one table of `JvmCases.java`.
+struct Cases {
+    table: &'static [(&'static str, &'static str)],
+    run: usize,
+    fails: Fails,
+}
+
+impl Cases {
+    fn of(table: &'static [(&'static str, &'static str)]) -> Cases {
+        Cases {
+            table,
+            run: 0,
+            fails: Fails::default(),
+        }
+    }
+
+    /// The next program of the table.
+    fn case(&mut self, name: &str, body: impl FnOnce() -> String) {
+        let (next, want) = self.table[self.run];
+        assert_eq!(name, next);
+        self.fails.check(name, &body(), want);
+        self.run += 1;
+    }
+
+    fn report(self) {
+        assert_eq!(self.run, self.table.len());
+        self.fails.report();
+    }
+}
 
 impl Fails {
     fn check(&mut self, what: impl std::fmt::Debug, got: &str, want: &str) {
@@ -939,7 +972,7 @@ fn builders_match_the_jdk() {
 
 // ---------------------------------------------------- hash codes, maps
 
-use jvm::{Cursor, RawHashMap, RawLinkedHashMap, Walk};
+use jvm::{HashMap, HashSet, LinkedHashMap, Map};
 
 /// A key whose hash code is chosen, as `Slot` in `JvmExpected.java`.
 #[derive(Clone)]
@@ -992,47 +1025,12 @@ impl Object for Two {
     }
 }
 
-type Map<K> = RawHashMap<K, i32>;
-
 /// The values in the order of the map, and -1.
-fn order<K: Object>(m: &Map<K>, d: &mut Digest) {
-    for (_, v) in m.iter() {
-        d.add_int(*v);
+fn order<K: Object>(m: &Map<K, i32>, d: &mut Digest) {
+    for v in m.values() {
+        d.add_int(v);
     }
     d.add_int(-1);
-}
-
-fn put_all<K: Object>(m: &mut Map<K>, from: &Map<K>) {
-    m.reserve(from.size());
-    for (k, v) in from.iter() {
-        m.put(k.clone(), *v);
-    }
-}
-
-fn copy<K: Object>(from: &Map<K>) -> Map<K> {
-    let mut m = RawHashMap::new();
-    put_all(&mut m, from);
-    m
-}
-
-/// `compute` and the others with a function that gives the value a new key
-/// gets.
-fn compute<K: Object>(m: &mut Map<K>, key: K, value: i32) -> bool {
-    if m.find_to_compute(&key).is_some() {
-        return false;
-    }
-    m.add_computed(key, value);
-    true
-}
-
-fn remove_if<M: Walk>(m: &mut M, mut remove: impl FnMut(&M, jvm::RawEntry) -> bool) {
-    let mut cursor = Cursor::new(m);
-    while cursor.has_next() {
-        let at = cursor.next(m).unwrap();
-        if remove(m, at) {
-            cursor.remove(m).unwrap();
-        }
-    }
 }
 
 /// One random map, the same as in `JvmExpected.java`.
@@ -1041,13 +1039,15 @@ fn map_run<K: Object>(r: &mut Rng, key: impl Fn(i32) -> K, d: &mut Digest) {
         of[r.below(of.len() as u64) as usize]
     }
     let range: u64 = pick(r, &[10, 24, 90, 400]);
-    let mut m: Map<K> = match r.below(4) {
-        0 => RawHashMap::with_capacity(pick(r, &[0, 1, 2, 3, 12, 16, 17, 64, 100])).unwrap(),
+    let mut load_factor = 0.75;
+    let m: Map<K, i32> = match r.below(4) {
+        0 => HashMap::with_capacity(pick(r, &[0, 1, 2, 3, 12, 16, 17, 64, 100])).unwrap(),
         1 => {
             let capacity = pick(r, &[0, 1, 5, 33]);
-            RawHashMap::with_load_factor(capacity, pick(r, &[0.5, 0.7, 0.75, 1.0, 3.0])).unwrap()
+            load_factor = pick(r, &[0.5, 0.7, 0.75, 1.0, 3.0]);
+            HashMap::with_load_factor(capacity, load_factor).unwrap()
         }
-        _ => RawHashMap::new(),
+        _ => HashMap::new(),
     };
     let steps = 20 + r.below(120);
     let adding = 3 + r.below(9);
@@ -1069,64 +1069,66 @@ fn map_run<K: Object>(r: &mut Rng, key: impl Fn(i32) -> K, d: &mut Digest) {
                     m.remove(&key(r.below(range) as i32));
                 }
             }
-            9 | 10 => {
-                compute(&mut m, key(i), i);
+            9 => {
+                m.compute_if_absent(key(i), |_| Ok(i)).unwrap();
+            }
+            10 => {
+                m.merge(key(i), i, |a, _| Ok(a)).unwrap();
             }
             11 => {
-                if !compute(&mut m, key(i), i) {
-                    m.remove(&key(i));
-                }
+                let change = |_, old: Option<i32>| Ok(old.is_none().then_some(i));
+                m.compute(key(i), change).unwrap();
             }
             12 => {
                 for _ in 0..=r.below(12) {
                     let at = r.below(range) as i32;
-                    compute(&mut m, key(at), at);
+                    m.compute_if_absent(key(at), |_| Ok(at)).unwrap();
                 }
             }
             13 => {
-                m.put(key(i), i);
+                m.put_if_absent(key(i), i);
             }
             14 => {
                 let by = 2 + r.below(5) as i32;
-                remove_if(&mut m, |m, at| m.value(at) % by == 0);
+                let is_doomed = |k| Ok(m.get(&k).unwrap() % by == 0);
+                m.key_set().remove_if(is_doomed).unwrap();
             }
             15 => {
-                let mut other = RawHashMap::new();
+                let other = HashMap::new();
                 for _ in 0..r.below(30) {
                     let at = r.below(range) as i32;
                     other.put(key(at), at);
                 }
-                put_all(&mut m, &other);
+                m.put_all(&other);
             }
             16 => {
-                let copy = copy(&m);
+                let copy = HashMap::from(&m);
                 order(&copy, d);
                 if i % 2 == 0 {
                     m.clear();
-                    put_all(&mut m, &copy);
+                    m.put_all(&copy);
                 }
             }
-            17 => order(&m.clone(), d),
+            17 => {
+                // What `clone()` gives.
+                let copy = HashMap::with_load_factor(0, load_factor).unwrap();
+                copy.put_all(&m);
+                order(&copy, d);
+            }
             18 => {
-                let mut set = RawHashMap::for_elements(m.size());
-                for (k, v) in m.iter() {
-                    set.put(k.clone(), *v);
-                }
-                order_of_set(&set, d);
-                let mut some = Vec::new();
-                for _ in 0..r.below(20) {
-                    some.push(key(r.below(range) as i32));
-                }
-                if set.size() as usize > some.len() {
-                    for k in &some {
-                        set.remove(k);
+                let set = HashSet::from(&m.key_set());
+                let mut order = |set: &jvm::Set<K>| {
+                    for k in set {
+                        d.add_int(m.get(&k).unwrap());
                     }
-                } else {
-                    remove_if(&mut set, |set, at| {
-                        some.iter().any(|k| k.equals(set.key(at)))
-                    });
+                };
+                order(&set);
+                let some = jvm::ArrayList::new();
+                for _ in 0..r.below(20) {
+                    some.add(key(r.below(range) as i32));
                 }
-                order_of_set(&set, d);
+                set.remove_all(&some);
+                order(&set);
             }
             _ => {
                 if i % 4 == 0 {
@@ -1137,16 +1139,8 @@ fn map_run<K: Object>(r: &mut Rng, key: impl Fn(i32) -> K, d: &mut Digest) {
         order(&m, d);
     }
     d.add_int(m.size());
-    let sum = |hashes: &mut dyn Iterator<Item = i32>| hashes.fold(0, i32::wrapping_add);
-    d.add_int(sum(&mut m.iter().map(|(k, _)| k.hash_code())));
-    let entry = |(k, v): (&K, &i32)| jvm::hash::of_entry(k.hash_code(), *v);
-    d.add_int(sum(&mut m.iter().map(entry)));
-}
-
-fn order_of_set<K: Object>(set: &Map<K>, d: &mut Digest) {
-    for (_, v) in set.iter() {
-        d.add_int(*v);
-    }
+    d.add_int(m.key_set().hash_code());
+    d.add_int(m.hash_code());
 }
 
 #[test]
@@ -1206,48 +1200,32 @@ fn random_maps_match_the_jdk() {
 
 /// One random `LinkedHashMap`, the same as in `JvmExpected.java`.
 fn linked_run(r: &mut Rng, d: &mut Digest) {
-    let mut m = match r.below(2) {
-        0 => RawLinkedHashMap::by_access(4, 0.75).unwrap(),
-        _ => RawLinkedHashMap::new(),
+    let by_access = r.below(2) == 0;
+    let mut m: Map<JString, i32> = match by_access {
+        true => LinkedHashMap::with_access_order(4, 0.75, true).unwrap(),
+        false => LinkedHashMap::new(),
     };
     let range = [4, 12, 60][r.below(3) as usize];
     for step in 0..60 {
         let (op, i) = (r.below(16), r.below(range));
         let k = JString::from(format!("k{i}"));
-        // A use of the entry, and its value.
-        let used = |m: &mut RawLinkedHashMap<JString, i32>| {
-            let at = m.find(&k)?;
-            m.touch(at);
-            Some(at)
-        };
         let got = match op {
-            5 | 6 => m.get(&k).copied().show(),
-            7 => m.get(&k).map_or(-1, |v| *v).show(),
+            5 | 6 => m.get(&k).show(),
+            7 => m.get_or_default(&k, -1).show(),
             8 => m.contains_key(&k).show(),
-            9 => m.remove(&k).map(|(_, v)| v).show(),
-            10 | 11 => match used(&mut m) {
-                Some(at) => m.value(at).show(),
-                None => {
-                    m.add(k.clone(), step);
-                    if op == 10 { "null".into() } else { step.show() }
-                }
-            },
-            12 => {
-                let at = match used(&mut m) {
-                    Some(at) => {
-                        *m.value_mut(at) += 1;
-                        at
-                    }
-                    None => m.add(k.clone(), 1),
-                };
-                m.value(at).show()
-            }
+            9 => m.remove(&k).show(),
+            10 => m.put_if_absent(k, step).show(),
+            11 => m.compute_if_absent(k, |_| Ok(step)).unwrap().show(),
+            12 => m.merge(k, 1, |a, b| Ok(a + b)).unwrap().show(),
             13 => {
-                remove_if(&mut m, |m, at| m.value(at) % 3 == 0);
+                m.values().remove_if(|v| Ok(v % 3 == 0)).unwrap();
                 String::new()
             }
             14 => {
-                m = m.clone();
+                // What `clone()` gives.
+                let copy = LinkedHashMap::with_access_order(16, 0.75, by_access).unwrap();
+                copy.put_all(&m);
+                m = copy;
                 String::new()
             }
             15 if i == 0 => {
@@ -1255,66 +1233,52 @@ fn linked_run(r: &mut Rng, d: &mut Digest) {
                 assert!(m.is_empty());
                 String::new()
             }
-            15 => m
-                .last()
-                .map(|at| format!("{}={}", rs(m.key(at)), m.value(at)))
-                .show(),
-            _ => m.put(k.clone(), step).show(),
+            15 => {
+                let last = m.entry_set().into_iter().last();
+                last.map(|e| rs(&e.to_jstring())).show()
+            }
+            _ => m.put(k, step).show(),
         };
-        d.add(&format!("{got} {} {}", m.size(), map_text(m.iter())));
+        d.add(&format!("{got} {} {}", m.size(), rs(&m.to_jstring())));
     }
 }
 
-/// `{a=1, b=2}`.
-fn map_text<'a>(entries: impl Iterator<Item = (&'a JString, &'a i32)>) -> String {
-    let entries: Vec<String> = entries.map(|(k, v)| format!("{}={v}", rs(k))).collect();
-    format!("{{{}}}", entries.join(", "))
-}
-
 fn iterators() -> Result<String, Throwable> {
-    let mut m: Map<i32> = RawHashMap::new();
+    let m: Map<i32, i32> = HashMap::new();
     for i in 0..4 {
         m.put(i, i);
     }
     let mut out = String::new();
-    let mut it = Cursor::new(&m);
-    out += &m.key(it.next(&m)?).to_string();
-    out += &m.key(it.next(&m)?).to_string();
+    let it = m.key_set().iterator();
+    out += &it.next()?.to_string();
+    out += &it.next()?.to_string();
     m.put(9, 9);
     out += &it.has_next().to_string();
-    out += &res(it.next(&m).map(|at| *m.key(at)));
-    out += &res(it.remove(&mut m).map(|()| "removed"));
-    let mut second = Cursor::new(&m);
-    out += &res(second.remove(&mut m).map(|()| "removed"));
-    out += &m.key(second.next(&m)?).to_string();
-    second.remove(&mut m)?;
-    out += &res(second.remove(&mut m).map(|()| "removed"));
+    out += &res(it.next());
+    out += &res(it.remove().map(|()| "removed"));
+    let second = m.key_set().iterator();
+    out += &res(second.remove().map(|()| "removed"));
+    out += &second.next()?.to_string();
+    second.remove()?;
+    out += &res(second.remove().map(|()| "removed"));
     while second.has_next() {
-        out += &m.key(second.next(&m)?).to_string();
+        out += &second.next()?.to_string();
     }
-    out += &res(second.next(&m).map(|at| *m.key(at)));
-    let mut walk = Cursor::new(&m);
-    while walk.has_next() {
-        let k = *m.key(walk.next(&m)?);
+    out += &res(second.next());
+    for k in m.key_set() {
         if k == 9 {
             m.remove(&k);
         }
     }
-    let text = |m: &Map<i32>| {
-        let entries: Vec<String> = m.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        format!("{{{}}}", entries.join(", "))
-    };
-    out += &text(&m);
-    let mut remove_all = || {
-        let mut walk = Cursor::new(&m);
-        while walk.has_next() {
-            let k = *m.key(walk.next(&m)?);
+    out += &rs(&m.to_jstring());
+    let remove_all = || {
+        for k in m.key_set() {
             m.remove(&k);
         }
         Ok("done")
     };
-    out += &res(remove_all());
-    Ok(out + &text(&m))
+    out += &res(jvm::attempt(remove_all));
+    Ok(out + &rs(&m.to_jstring()))
 }
 
 #[test]
@@ -1331,10 +1295,16 @@ fn hashes_match_the_jdk() {
             })
         };
         let by_access = || {
-            let mut m = RawLinkedHashMap::by_access(16, 0.75).unwrap();
+            let m = LinkedHashMap::with_access_order(16, 0.75, true).unwrap();
             for w in words() {
                 let length = w.length();
                 m.put(w, length);
+            }
+            m
+        };
+        let count = |m: Map<JString, i32>| {
+            for w in words() {
+                m.merge(w, 1, |a, b| Ok(a + b)).unwrap();
             }
             m
         };
@@ -1344,55 +1314,30 @@ fn hashes_match_the_jdk() {
             "List.hashCode" => ok(hash::of_items(hashes)),
             "record" => ok(hash::of_record(hashes)),
             "HashSet" => {
-                let mut set = RawHashMap::for_elements(args.len() as i32);
-                for w in words() {
-                    set.put(w, ());
-                }
-                let set: Vec<JString> = set.iter().map(|(k, ())| k.clone()).collect();
-                ok(Array::from(set))
+                let words = Array::of(words());
+                ok(HashSet::from(&jvm::arrays::as_list(&words)).to_array())
             }
-            "HashMap" => {
-                let mut m = RawHashMap::new();
-                for w in words() {
-                    match m.find_to_compute(&w) {
-                        Some(at) => *m.value_mut(at) += 1,
-                        None => {
-                            m.add_computed(w, 1);
-                        }
-                    }
-                }
-                ok(map_text(m.iter()))
-            }
+            "HashMap" => ok(count(HashMap::new()).to_jstring()),
             "LinkedHashMap" => {
-                let mut m = RawLinkedHashMap::new();
-                for w in words() {
-                    match m.find(&w) {
-                        Some(at) => *m.value_mut(at) += 1,
-                        None => {
-                            m.add(w, 1);
-                        }
-                    }
-                }
+                let m = count(LinkedHashMap::new());
                 m.remove(&js("fox"));
                 m.put(js("fox"), 9);
                 m.put(js("quick"), 8);
-                ok(map_text(m.clone().iter()))
+                ok(m.to_jstring())
             }
             "LinkedHashMap access order" => {
-                let mut m = by_access();
+                let m = by_access();
                 m.get(&js("quick"));
                 m.contains_key(&js("brown"));
-                m.get(&js("lazy"));
+                m.get_or_default(&js("lazy"), 0);
                 m.put(js("fox"), 9);
                 m.get(&js("none"));
-                ok(map_text(m.clone().iter()))
+                ok(m.to_jstring())
             }
             "LinkedHashMap access order, get while walking" => {
-                let mut m = by_access();
-                let mut walk = |all: bool| -> Result<&str, Throwable> {
-                    let mut it = Cursor::new(&m);
-                    while it.has_next() {
-                        let w = m.key(it.next(&m)?).clone();
+                let m = by_access();
+                let walk = |all: bool| {
+                    for w in m.key_set() {
                         if all || w == "jugs" {
                             m.get(&w);
                         }
@@ -1400,11 +1345,13 @@ fn hashes_match_the_jdk() {
                     Ok("no exception")
                 };
                 walk(false).unwrap();
-                res(walk(true))
+                res(jvm::attempt(|| walk(true)))
             }
-            "HashMap(-1)" => res(Map::<i32>::with_capacity(-1).map(|_| "")),
-            "HashMap(1, 0)" => res(Map::<i32>::with_load_factor(1, 0.0).map(|_| "")),
-            "HashMap(1, NaN)" => res(Map::<i32>::with_load_factor(1, f32::NAN).map(|_| "")),
+            "HashMap(-1)" => res(HashMap::with_capacity::<i32, i32>(-1).map(|_| "")),
+            "HashMap(1, 0)" => res(HashMap::with_load_factor::<i32, i32>(1, 0.0).map(|_| "")),
+            "HashMap(1, NaN)" => {
+                res(HashMap::with_load_factor::<i32, i32>(1, f32::NAN).map(|_| ""))
+            }
             "iterator" => res(iterators()),
             other => panic!("{other}"),
         };
@@ -1437,30 +1384,30 @@ impl Object for Unordered {
 
 #[test]
 fn an_order_that_changes_from_run_to_run_stops() {
-    let stops = |m: &Map<Unordered>| {
-        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.first()));
-        first.is_err()
+    let stops = |m: &Map<Unordered, i32>| {
+        let walk = std::panic::AssertUnwindSafe(|| m.values().iterator());
+        std::panic::catch_unwind(walk).is_err()
     };
-    let mut m = RawHashMap::with_capacity(64).unwrap();
+    let m = HashMap::with_capacity(64).unwrap();
     for i in 0..8 {
         m.put(Unordered(i, 5), i);
     }
     // A list keeps the order in which they came.
-    assert!(m.iter().map(|(_, v)| *v).eq(0..8));
+    assert!(m.values().into_iter().eq(0..8));
     for i in 8..200 {
         m.put(Unordered(i, 5), i);
         assert!(stops(&m));
     }
     assert_eq!(m.size(), 200);
     for i in 0..200 {
-        assert_eq!(m.get(&Unordered(i, 5)), Some(&i));
+        assert_eq!(m.get(&Unordered(i, 5)), Some(i));
     }
     for i in 0..199 {
-        assert!(m.remove(&Unordered(i, 5)).is_some_and(|(_, v)| v == i));
+        assert_eq!(m.remove(&Unordered(i, 5)), Some(i));
         assert!(!m.contains_key(&Unordered(i, 5)));
     }
     // With one entry there is one order.
-    assert_eq!(m.iter().count(), 1);
+    assert_eq!(m.values().into_iter().count(), 1);
     m.clear();
     m.put(Unordered(1, 1), 1);
     m.put(Unordered(2, 2), 2);
@@ -1724,6 +1671,27 @@ fn printf_writes_what_comes_before_a_failure() {
 
 /// Each call stops the program with a message that names it, and does not
 /// give a result that the JDK would not.
+/// A converted crate gets the files of `RUNTIME_JVM`: one that is missing
+/// would only be found out by its compiler.
+#[test]
+fn every_module_is_in_the_list_of_files() {
+    let list = include_str!("../mod.rs");
+    let modules = include_str!("mod.rs").lines().filter_map(|line| {
+        let name = line.trim_start_matches("pub ").strip_prefix("mod ")?;
+        name.strip_suffix(';')
+    });
+    let mut count = 0;
+    for name in modules {
+        let file = format!("include_str!(\"runtime_jvm/{name}.rs\")");
+        assert!(list.contains(&file), "{name}");
+        count += 1;
+    }
+    assert_eq!(
+        list.matches("include_str!(\"runtime_jvm/").count(),
+        count + 1
+    );
+}
+
 #[test]
 fn what_is_not_known_stops_with_a_message() {
     fn stops<T>(call: impl FnOnce() -> T, what: &str) {
@@ -1843,7 +1811,7 @@ fn small_functions() {
     assert_eq!(jvm::string_of(&Some(e)), "java.lang.Error: m");
     let mut words = std::collections::HashSet::new();
     assert!(words.insert(js("a")) && !words.insert(js("a")));
-    let mut m: Map<i32> = RawHashMap::new();
+    let m = HashMap::new();
     assert!(m.is_empty() && m.put(1, 2).is_none() && !m.is_empty());
 }
 

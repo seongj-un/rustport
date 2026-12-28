@@ -174,6 +174,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/enum_map.rs",
         include_str!("runtime_jvm/enum_map.rs"),
     ),
+    (
+        "src/jvm/enum_set.rs",
+        include_str!("runtime_jvm/enum_set.rs"),
+    ),
     ("src/jvm/enums.rs", include_str!("runtime_jvm/enums.rs")),
     (
         "src/jvm/exceptions.rs",
@@ -187,6 +191,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     (
         "src/jvm/fixed_map.rs",
         include_str!("runtime_jvm/fixed_map.rs"),
+    ),
+    (
+        "src/jvm/fixed_set.rs",
+        include_str!("runtime_jvm/fixed_set.rs"),
     ),
     ("src/jvm/float.rs", include_str!("runtime_jvm/float.rs")),
     ("src/jvm/format.rs", include_str!("runtime_jvm/format.rs")),
@@ -203,6 +211,14 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/hash_set.rs",
         include_str!("runtime_jvm/hash_set.rs"),
     ),
+    (
+        "src/jvm/hash_table.rs",
+        include_str!("runtime_jvm/hash_table.rs"),
+    ),
+    (
+        "src/jvm/hash_trees.rs",
+        include_str!("runtime_jvm/hash_trees.rs"),
+    ),
     ("src/jvm/integer.rs", include_str!("runtime_jvm/integer.rs")),
     (
         "src/jvm/iterator.rs",
@@ -213,6 +229,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/linked_list.rs"),
     ),
     ("src/jvm/list.rs", include_str!("runtime_jvm/list.rs")),
+    (
+        "src/jvm/list_iterator.rs",
+        include_str!("runtime_jvm/list_iterator.rs"),
+    ),
     ("src/jvm/long.rs", include_str!("runtime_jvm/long.rs")),
     ("src/jvm/map.rs", include_str!("runtime_jvm/map.rs")),
     ("src/jvm/math.rs", include_str!("runtime_jvm/math.rs")),
@@ -223,6 +243,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/optional.rs"),
     ),
     (
+        "src/jvm/past_arrays.rs",
+        include_str!("runtime_jvm/past_arrays.rs"),
+    ),
+    (
         "src/jvm/priority_queue.rs",
         include_str!("runtime_jvm/priority_queue.rs"),
     ),
@@ -230,15 +254,20 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ("src/jvm/radix.rs", include_str!("runtime_jvm/radix.rs")),
     ("src/jvm/random.rs", include_str!("runtime_jvm/random.rs")),
     (
-        "src/jvm/raw_hash_map.rs",
-        include_str!("runtime_jvm/raw_hash_map.rs"),
+        "src/jvm/red_black.rs",
+        include_str!("runtime_jvm/red_black.rs"),
     ),
     (
-        "src/jvm/raw_linked_hash_map.rs",
-        include_str!("runtime_jvm/raw_linked_hash_map.rs"),
+        "src/jvm/reversed_list.rs",
+        include_str!("runtime_jvm/reversed_list.rs"),
     ),
     ("src/jvm/set.rs", include_str!("runtime_jvm/set.rs")),
     ("src/jvm/short.rs", include_str!("runtime_jvm/short.rs")),
+    (
+        "src/jvm/sorted_set.rs",
+        include_str!("runtime_jvm/sorted_set.rs"),
+    ),
+    ("src/jvm/sorting.rs", include_str!("runtime_jvm/sorting.rs")),
     ("src/jvm/stack.rs", include_str!("runtime_jvm/stack.rs")),
     (
         "src/jvm/strict_math.rs",
@@ -253,6 +282,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/sub_list.rs",
         include_str!("runtime_jvm/sub_list.rs"),
     ),
+    ("src/jvm/sub_map.rs", include_str!("runtime_jvm/sub_map.rs")),
     ("src/jvm/system.rs", include_str!("runtime_jvm/system.rs")),
     ("src/jvm/tables.rs", include_str!("runtime_jvm/tables.rs")),
     ("src/jvm/throw.rs", include_str!("runtime_jvm/throw.rs")),
@@ -260,6 +290,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/throwable.rs",
         include_str!("runtime_jvm/throwable.rs"),
     ),
+    ("src/jvm/tree.rs", include_str!("runtime_jvm/tree.rs")),
     (
         "src/jvm/tree_map.rs",
         include_str!("runtime_jvm/tree_map.rs"),
@@ -268,6 +299,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/tree_set.rs",
         include_str!("runtime_jvm/tree_set.rs"),
     ),
+    ("src/jvm/views.rs", include_str!("runtime_jvm/views.rs")),
 ];
 
 /// The module of [`RUNTIME_GO`] the prompts describe only when the program

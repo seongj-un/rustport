@@ -389,11 +389,6 @@ pub(super) fn has(member: &str) -> bool {
     }
 }
 
-/// Whether `Comparator::new`, which a lambda needs, has a body.
-pub(super) fn makes_comparators() -> bool {
-    in_file("comparator", "new")
-}
-
 /// Every file of the row is there.
 fn in_files(row: &Row) -> bool {
     row.files.iter().all(|f| file(f).is_some())

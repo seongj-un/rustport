@@ -1,6 +1,13 @@
 //! `java.util.HashMap` and `LinkedHashMap`.
 
-use super::{Map, Object, Throwable};
+use std::rc::Rc;
+
+use super::entry::Pair;
+use super::exceptions::concurrent_modification;
+use super::hash_table::{Cursor, HashTable, Order, spread};
+use super::map::{Change, Each, MapOps, View, When, not_null};
+use super::red_black::NONE;
+use super::{Entry, Iterator, Map, Object, Throwable};
 
 /// Makes a `Map<K, V>` in the JDK's order of hash codes: `HashMap::new()`.
 pub struct HashMap;
@@ -9,26 +16,29 @@ pub struct HashMap;
 impl HashMap {
     /// `new HashMap<>()`.
     pub fn new<K: Object, V: Object>() -> Map<K, V> {
-        todo!()
+        Map(Rc::new(HashTable::new(Order::Bins)))
     }
 
     /// `new HashMap<>(capacity)`: `IllegalArgumentException` for a negative
     /// one. The order depends on it.
-    pub fn with_capacity<K: Object, V: Object>(_capacity: i32) -> Result<Map<K, V>, Throwable> {
-        todo!()
+    pub fn with_capacity<K: Object, V: Object>(capacity: i32) -> Result<Map<K, V>, Throwable> {
+        HashMap::with_load_factor(capacity, 0.75)
     }
 
     /// `new HashMap<>(capacity, loadFactor)`.
     pub fn with_load_factor<K: Object, V: Object>(
-        _capacity: i32,
-        _load_factor: f32,
+        capacity: i32,
+        load_factor: f32,
     ) -> Result<Map<K, V>, Throwable> {
-        todo!()
+        let table = HashTable::with_load_factor(Order::Bins, capacity, load_factor)?;
+        Ok(Map(Rc::new(table)))
     }
 
     /// `new HashMap<>(map)`.
-    pub fn from<K: Object, V: Object>(_map: &Map<K, V>) -> Map<K, V> {
-        todo!()
+    pub fn from<K: Object, V: Object>(map: &Map<K, V>) -> Map<K, V> {
+        let copy = HashMap::new();
+        copy.put_all(map);
+        copy
     }
 }
 
@@ -39,35 +49,224 @@ pub struct LinkedHashMap;
 impl LinkedHashMap {
     /// `new LinkedHashMap<>()`.
     pub fn new<K: Object, V: Object>() -> Map<K, V> {
-        todo!()
+        Map(Rc::new(HashTable::new(Order::Came)))
     }
 
     /// `new LinkedHashMap<>(capacity)`: `IllegalArgumentException` for a
     /// negative one.
-    pub fn with_capacity<K: Object, V: Object>(_capacity: i32) -> Result<Map<K, V>, Throwable> {
-        todo!()
+    pub fn with_capacity<K: Object, V: Object>(capacity: i32) -> Result<Map<K, V>, Throwable> {
+        LinkedHashMap::with_load_factor(capacity, 0.75)
     }
 
     /// `new LinkedHashMap<>(capacity, loadFactor)`.
     pub fn with_load_factor<K: Object, V: Object>(
-        _capacity: i32,
-        _load_factor: f32,
+        capacity: i32,
+        load_factor: f32,
     ) -> Result<Map<K, V>, Throwable> {
-        todo!()
+        LinkedHashMap::with_access_order(capacity, load_factor, false)
     }
 
     /// `new LinkedHashMap<>(capacity, loadFactor, byAccess)`: with `true` an
     /// entry goes to the end whenever it is used.
     pub fn with_access_order<K: Object, V: Object>(
-        _capacity: i32,
-        _load_factor: f32,
-        _by_access: bool,
+        capacity: i32,
+        load_factor: f32,
+        by_access: bool,
     ) -> Result<Map<K, V>, Throwable> {
-        todo!()
+        let order = if by_access { Order::Used } else { Order::Came };
+        let table = HashTable::with_load_factor(order, capacity, load_factor)?;
+        Ok(Map(Rc::new(table)))
     }
 
     /// `new LinkedHashMap<>(map)`.
-    pub fn from<K: Object, V: Object>(_map: &Map<K, V>) -> Map<K, V> {
-        todo!()
+    pub fn from<K: Object, V: Object>(map: &Map<K, V>) -> Map<K, V> {
+        let copy = LinkedHashMap::new();
+        copy.put_all(map);
+        copy
+    }
+}
+
+impl<K: Object, V: Object> HashTable<K, V> {
+    /// The entry of a key that is there, or the key's hash code.
+    fn seek(&self, key: &K) -> Result<u32, (i32, bool)> {
+        let hash = spread(key);
+        match self.find(hash.0, key) {
+            NONE => Err(hash),
+            at => Ok(at),
+        }
+    }
+
+    /// A use of the entry at `at` that gives it a value, if there is one.
+    fn use_entry(&self, at: u32, value: Option<V>) {
+        if let Some(value) = value {
+            self.pair(at).set_value(value);
+        }
+        self.touch(at);
+    }
+}
+
+impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
+    fn class_name(&self) -> &'static str {
+        match self.order {
+            Order::Bins => "java.util.HashMap",
+            _ => "java.util.LinkedHashMap",
+        }
+    }
+
+    fn view_class(&self, view: View) -> &'static str {
+        match (self.order, view) {
+            (Order::Bins, View::Keys) => "java.util.HashMap$KeySet",
+            (Order::Bins, View::Values) => "java.util.HashMap$Values",
+            (Order::Bins, View::Entries) => "java.util.HashMap$EntrySet",
+            (_, View::Keys) => "java.util.LinkedHashMap$LinkedKeySet",
+            (_, View::Values) => "java.util.LinkedHashMap$LinkedValues",
+            (_, View::Entries) => "java.util.LinkedHashMap$LinkedEntrySet",
+        }
+    }
+
+    fn size(&self) -> i32 {
+        self.len() as i32
+    }
+
+    fn find(&self, key: &K) -> Option<Rc<Pair<K, V>>> {
+        self.seek(key).ok().map(|at| self.pair(at))
+    }
+
+    fn walk(self: Rc<Self>) -> Iterator<Rc<Pair<K, V>>> {
+        Iterator::new(Cursor::new(self))
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        let at = self.seek(key).ok()?;
+        self.touch(at);
+        Some(self.value(at))
+    }
+
+    fn get_or_default(&self, key: &K, value: V) -> V {
+        self.get(key).unwrap_or(value)
+    }
+
+    fn put(&self, key: K, value: V) -> Option<V> {
+        match self.seek(&key) {
+            Ok(at) => {
+                let old = self.pair(at).set_value(value);
+                self.touch(at);
+                Some(old)
+            }
+            Err(hash) => {
+                self.add(hash, key, value);
+                None
+            }
+        }
+    }
+
+    fn put_if_absent(&self, key: K, value: V) -> Option<V> {
+        match self.seek(&key) {
+            Ok(at) => {
+                let old = self.value(at);
+                self.use_entry(at, old.is_null().then_some(value));
+                Some(old)
+            }
+            Err(hash) => {
+                self.add(hash, key, value);
+                None
+            }
+        }
+    }
+
+    fn put_all(&self, other: &Map<K, V>) {
+        let size = other.size();
+        if size > 0 {
+            self.reserve(size);
+            self.put_each(other);
+        }
+    }
+
+    fn replace(&self, key: K, value: V) -> Option<V> {
+        let at = self.seek(&key).ok()?;
+        let old = self.value(at);
+        self.use_entry(at, Some(value));
+        Some(old)
+    }
+
+    fn remove(&self, key: &K) -> Option<V> {
+        let at = self.seek(key).ok()?;
+        Some(self.take(at, true).value())
+    }
+
+    fn remove_entry(&self, entry: &Entry<K, V>) -> bool {
+        let is = |at: &u32| entry.get_value().equals(&self.value(*at));
+        let at = self.seek(&entry.get_key()).ok().filter(is);
+        at.map(|at| self.take(at, true)).is_some()
+    }
+
+    fn alter(
+        &self,
+        key: K,
+        when: When,
+        change: &mut Change<'_, V>,
+    ) -> Result<Option<V>, Throwable> {
+        let hash = spread(&key);
+        if when != When::Present {
+            self.make_room();
+        }
+        let at = self.find(hash.0, &key);
+        let old = match at {
+            NONE => None,
+            _ => not_null(Some(self.value(at))),
+        };
+        match (when, &old) {
+            (When::Absent, Some(_)) => {
+                self.touch(at);
+                return Ok(old);
+            }
+            (When::Present, None) => return Ok(None),
+            _ => {}
+        }
+        let changes = self.changes();
+        let new = not_null(change(old)?);
+        if self.changes() != changes {
+            return Err(concurrent_modification());
+        }
+        match &new {
+            Some(value) if at == NONE => self.add_computed(hash, key, value.clone()),
+            Some(value) => self.use_entry(at, Some(value.clone())),
+            None if at != NONE && when != When::Absent => {
+                self.take(at, true);
+            }
+            None => {}
+        }
+        Ok(new)
+    }
+
+    fn clear(self: Rc<Self>) {
+        self.remove_all_entries();
+    }
+
+    fn each_of_view(self: Rc<Self>, action: &mut Each<'_, K, V>) -> Result<(), Throwable> {
+        self.walk_through(action)
+    }
+
+    fn varies(&self) -> bool {
+        HashTable::varies(self)
+    }
+
+    fn in_any_order(self: Rc<Self>) -> Vec<Rc<Pair<K, V>>> {
+        self.pairs()
+    }
+
+    fn put_in_any_order(&self, pairs: Vec<(K, V)>) -> bool {
+        if self.order != Order::Bins {
+            return false;
+        }
+        let mut added = Vec::new();
+        for (key, value) in pairs {
+            match self.seek(&key) {
+                Ok(at) => self.use_entry(at, Some(value)),
+                Err(hash) => added.push(self.add(hash, key, value)),
+            }
+        }
+        self.came_in_any_order(&added);
+        true
     }
 }

@@ -96,11 +96,10 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 멈출 때 적는 이유와 함께 봅니다.
 
 - 프런트엔드가 멈추는 것: 스레드, 리플렉션, 시각, 허용 목록(`frontends/java/LibraryTable.java`)에 없는 JDK 멤버와 라이브러리, 실행마다 달라지는 순서와 글. [ir.md](ir.md)의 `unsupported`에 있습니다.
-- 런타임에 아직 없는 JDK 멤버와 타입: `the JVM runtime has no java.lang.Math.sin(double)`.
+- 런타임에 아직 없는 JDK 멤버와 타입(지금은 스트림과 파일, 표준 입력): `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴이 리터럴이나 문자열 상수가 아니면 `String.split with a pattern that is no literal`입니다.
-- 람다나 클래스로 만든 `Comparator`: `the JVM runtime has no java.util.Comparator of a lambda or a class`. 런타임의 `Comparator::new`에 아직 본문이 없습니다.
 - 규칙이 쓰지 못하는 것
   - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
   - 다른 타입과 비교하는 `Comparable`

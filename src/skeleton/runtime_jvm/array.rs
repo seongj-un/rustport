@@ -24,12 +24,18 @@ impl<T> Clone for Array<T> {
 
 /// What the places of a new array hold: 0, `false`, `'\0'` or `null`.
 pub trait Initial: Clone {
+    /// What the JVM calls an array of them.
+    #[doc(hidden)]
+    const ARRAY: &'static str = "object array";
+
     fn initial() -> Self;
 }
 
 macro_rules! initial {
-    ($($t:ty: $x:expr),*) => {$(
+    ($($t:ty, $name:literal: $x:expr;)*) => {$(
         impl Initial for $t {
+            const ARRAY: &'static str = $name;
+
             fn initial() -> $t {
                 $x
             }
@@ -37,7 +43,16 @@ macro_rules! initial {
     )*};
 }
 
-initial!(bool: false, i8: 0, i16: 0, u16: 0, i32: 0, i64: 0, f32: 0.0, f64: 0.0);
+initial! {
+    bool, "boolean": false;
+    i8, "byte": 0;
+    i16, "short": 0;
+    u16, "char": 0;
+    i32, "int": 0;
+    i64, "long": 0;
+    f32, "float": 0.0;
+    f64, "double": 0.0;
+}
 
 impl<T: Clone> Initial for Option<T> {
     fn initial() -> Option<T> {
@@ -55,6 +70,14 @@ pub(super) fn bad_index(index: i32, length: usize) -> Throwable {
     Throwable::new(
         "java.lang.ArrayIndexOutOfBoundsException",
         format!("Index {index} out of bounds for length {length}"),
+    )
+}
+
+/// The exception of an array copied from or to places it does not have.
+pub(super) fn bad_copy(what: &str) -> Throwable {
+    Throwable::new(
+        "java.lang.ArrayIndexOutOfBoundsException",
+        ["arraycopy: ", what].concat(),
     )
 }
 
@@ -148,6 +171,10 @@ impl<T: Clone> Array<T> {
 
     /// What `f` makes of the elements, while they are borrowed: `f` must not
     /// run code of the program.
+    pub(super) fn places(&self) -> &RefCell<Vec<T>> {
+        &self.0
+    }
+
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut Vec<T>) -> R) -> R {
         f(&mut self.0.borrow_mut())
     }
@@ -203,11 +230,19 @@ impl<T: Clone> IntoIterator for Array<T> {
 }
 
 /// An array equals only itself; `jvm::arrays::equals` compares elements.
-impl<T: Clone + 'static> Object for Array<T> {
+impl<T: Object> Object for Array<T> {
     identity_methods!("an array");
 
     fn to_jstring(&self) -> JString {
         identity_text(self.class_name())
+    }
+
+    fn deep_text(&self) -> JString {
+        super::arrays::deep_to_string(self)
+    }
+
+    fn deep_equals(&self, other: &Array<T>) -> bool {
+        self.same(other) || super::arrays::deep_equals(self, other)
     }
 }
 
