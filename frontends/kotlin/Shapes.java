@@ -15,13 +15,21 @@ import org.jetbrains.kotlin.types.Variance;
  * the list. Two places a value goes between are linked part by part.
  */
 final class Shapes {
-    /** Marks that go on to the parts of a value of an unknown type. */
-    private static final int INSIDE = Graph.TEXT | Graph.HASH;
+    /** Marks of a value that may be those of its parts, where nothing says which they are. */
+    private static final int MAYBE_INSIDE = Graph.TEXT | Graph.HASH;
 
-    /** {@code args}: one for each type argument of the class, or the element of an array. */
-    record Shape(IrType type, int node, Shape[] args) {
+    /**
+     * {@code args}: one for each type argument of the class, or the element
+     * of an array. {@code inside}: for a value of any type, what all its
+     * parts have, for the code that asks what it is ({@code is List<*>}).
+     */
+    record Shape(IrType type, int node, Shape[] args, int inside) {
+        Shape(IrType type, int node, Shape[] args) {
+            this(type, node, args, Graph.NONE);
+        }
+
         Shape at(int other) {
-            return new Shape(type, other, args);
+            return new Shape(type, other, args, inside);
         }
 
         /** What an array holds. */
@@ -30,6 +38,7 @@ final class Shapes {
         }
     }
 
+    private static final List<String> COLLECTIONS = List.of("java.lang.Iterable", "java.util.Map", "java.util.Map.Entry");
     private static final Shape[] EMPTY = {};
     static final Map<IrTypeParameter, Shape> NOTHING = Map.of();
 
@@ -40,6 +49,9 @@ final class Shapes {
     private final Map<IrClass, Map<String, Shape>> supers = new HashMap<>();
     /** The type parameters whose bound is being written out. */
     private final Set<IrTypeParameter> bounded = new HashSet<>();
+
+    /** Whether some code puts a value into a List or a Map: it asks whether it is one that can be changed. */
+    boolean areAllWritten;
 
     Shapes(Project project) {
         this.project = project;
@@ -63,7 +75,7 @@ final class Shapes {
     /** New places for a value of the type; {@code env} has those of the type parameters that are known. */
     Shape fresh(IrType type, Map<IrTypeParameter, Shape> env) {
         if (type == null) {
-            return new Shape(null, graph.node(), EMPTY);
+            return new Shape(null, graph.node(), EMPTY, graph.node());
         }
         Shape known = Types.parameter(type) == null ? null : env.get(Types.parameter(type));
         if (known != null) {
@@ -86,7 +98,12 @@ final class Shapes {
         if (opens) {
             bounded.remove(param);
         }
-        return new Shape(type, graph.node(), args.length == 0 ? EMPTY : args);
+        return args.length > 0 ? new Shape(type, graph.node(), args) : new Shape(type, graph.node(), EMPTY, isAny(type) ? graph.node() : Graph.NONE);
+    }
+
+    private boolean isAny(IrType type) {
+        String name = types.name(Types.bound(type));
+        return name == null || name.equals(Types.OBJECT);
     }
 
     /** The type parameters of the class of a value with their places; {@code self} has them for its class or one below. */
@@ -180,11 +197,14 @@ final class Shapes {
         graph.edge(from.node, to.node);
         if (to.args.length == 0) {
             show(from, to.node);
+            graph.edge(from.inside, to.inside);
+            hold(from, to.inside);
             return;
         }
         if (from.args.length == 0 && (from.type == null || Types.classOf(Types.bound(from.type)) == null || project.type(from.type) == null)) {
+            boolean isKnown = from.inside != Graph.NONE;
             for (Shape arg : to.args) {
-                spread(from.node, arg);
+                spread(isKnown ? from.inside : from.node, arg, isKnown ? Graph.SHOWN : MAYBE_INSIDE);
             }
             return;
         }
@@ -200,6 +220,14 @@ final class Shapes {
         parts(at, to, type);
     }
 
+    /** A collection that is read only: {@code List<out T>}. */
+    boolean onlyGives(IrType type) {
+        IrClass of = type == null ? null : Types.classOf(Types.bound(type));
+        List<IrTypeParameter> params = of == null ? List.of() : of.getTypeParameters();
+        return !params.isEmpty() && params.get(params.size() - 1).getVariance() == Variance.OUT_VARIANCE
+                && COLLECTIONS.stream().anyMatch(c -> types.isSubtype(type, c));
+    }
+
     private void parts(Shape from, Shape to, IrClass type) {
         for (int i = 0; i < Math.min(from.args.length, to.args.length); i++) {
             Variance variance = type == null || i >= type.getTypeParameters().size() ? Variance.INVARIANT
@@ -208,16 +236,26 @@ final class Shapes {
                 flow(from.args[i], to.args[i]);
             }
             // Through a list that can be changed, a value goes both ways.
-            if (variance != Variance.OUT_VARIANCE) {
+            if (variance != Variance.OUT_VARIANCE || areAllWritten && (onlyGives(from.type) || onlyGives(to.type))) {
                 flow(to.args[i], from.args[i]);
             }
         }
     }
 
-    private void spread(int from, Shape to) {
-        graph.edge(from, to.node, INSIDE);
+    private void spread(int from, Shape to, int marks) {
+        graph.edge(from, to.node, marks);
+        graph.edge(from, to.inside, marks);
         for (Shape arg : to.args) {
-            spread(from, arg);
+            spread(from, arg, marks);
+        }
+    }
+
+    /** The node gets what each part of a value has. */
+    private void hold(Shape shape, int node) {
+        for (Shape arg : shape.args) {
+            graph.edge(arg.node, node, Graph.SHOWN);
+            graph.edge(arg.inside, node, Graph.SHOWN);
+            hold(arg, node);
         }
     }
 

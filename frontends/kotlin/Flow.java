@@ -112,6 +112,9 @@ final class Flow {
         project.declared.forEach(this::unifyOverrides);
         project.declared.forEach(t -> construction.readEarly(t).forEach(early::isEarly));
         for (Unit each : project.units) {
+            asksToWrite.scan(each.tree);
+        }
+        for (Unit each : project.units) {
             unit = each;
             each.tree.getDeclarations().forEach(this::declaration);
         }
@@ -121,6 +124,22 @@ final class Flow {
             }
         }
     }
+
+    /** Looks for {@code all is MutableList} of a List: through a type that only gives, values are put in too. */
+    private final Walk asksToWrite = new Walk() {
+        @Override
+        public void visitTypeOperator(IrTypeOperatorCall tree) {
+            boolean isCast = switch (tree.getOperator()) {
+                case CAST, SAFE_CAST, IMPLICIT_CAST -> true;
+                default -> false;
+            };
+            if (isCast && shapes.onlyGives(tree.getArgument().getType()) && !shapes.onlyGives(tree.getTypeOperand())
+                    && !Types.arguments(tree.getTypeOperand()).isEmpty()) {
+                shapes.areAllWritten = true;
+            }
+            visitElement(tree);
+        }
+    };
 
     /** The uses that show an order, a text or a hash code that differs from run to run. */
     void report() {
@@ -633,7 +652,7 @@ final class Flow {
             }
             case IMPLICIT_CAST, REINTERPRET_CAST -> {
                 // After `x is String` the marks of what else x can be are no longer there.
-                return Shapes.isUnmarked(tree.getType()) && !Types.isFlexible(tree.getType()) ? shapes.none(tree.getType()) : given;
+                return Shapes.isUnmarked(tree.getType()) && !Types.isFlexible(tree.getType()) ? shapes.none(tree.getType()) : narrowed(given, tree.getType());
             }
             case CAST, SAFE_CAST -> {
                 if (!types.isUpcast(tree.getArgument().getType(), tree.getTypeOperand())) {
@@ -656,6 +675,19 @@ final class Flow {
                 return shapes.none(tree.getType());
             }
         }
+    }
+
+    /** After `x is List<*>` the value has places for what it holds, which its own type need not have. */
+    private Shapes.Shape narrowed(Shapes.Shape given, IrType type) {
+        IrClass of = Types.classOf(Types.bound(type));
+        boolean isOther = given != null && of != null && !Types.arguments(type).isEmpty()
+                && (given.type() == null || Types.classOf(Types.bound(given.type())) != of);
+        if (!isOther) {
+            return given;
+        }
+        Shapes.Shape result = shapes.fresh(type);
+        shapes.flow(given, result);
+        return result;
     }
 
     /** A function becomes an object of an interface with one method. */

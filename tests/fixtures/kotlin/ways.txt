@@ -407,3 +407,205 @@ class Low<T>(var v: T?) { fun <U : T?> take(u: U) { v = u } }
 -- println(listOf(1).associateTo(HashMap<Int, $X>()) { it to ($V as $X) }[1])
 ## spread
 -- fun <T> all(vararg t: T): List<T> { return listOf(*t) }; println(all(*arrayOf<$X>($V))[0])
+## st_is
+class Box<T>(val value: T)
+-- val b: Any = Box<$X>($V); if (b is Box<*>) println(b.value)
+## st_as
+class Box<T>(val value: T)
+-- val b: Any = Box<$X>($V); println((b as Box<*>).value)
+## st_as_safe
+class Box<T>(val value: T)
+-- val b: Any = Box<$X>($V); println((b as? Box<*>)?.value)
+## st_when
+class Box<T>(val value: T)
+-- val b: Any = Box<$X>($V); when (b) { is Box<*> -> println(b.value); else -> println("n") }
+## st_param
+class Box<T>(val value: T)
+fun show(b: Box<*>) { println(b.value) }
+-- show(Box<$X>($V))
+## st_param_method
+class Box<T>(val value: T) { fun get(): T = value }
+fun show(b: Box<*>) { println(b.get()) }
+-- show(Box<$X>($V))
+## st_field
+class Box<T>(val value: T)
+class Holds(val b: Box<*>)
+-- println(Holds(Box<$X>($V)).b.value)
+## st_return
+class Box<T>(val value: T)
+fun any(): Any = Box<$X>($V)
+-- val b = any(); if (b is Box<*>) println(b.value)
+## st_return_star
+class Box<T>(val value: T)
+fun star(): Box<*> = Box<$X>($V)
+-- println(star().value)
+## st_list_of_star
+class Box<T>(val value: T)
+-- val l = listOf<Box<*>>(Box<$X>($V)); for (b in l) println(b.value)
+## st_list_of_any
+class Box<T>(val value: T)
+-- val l = listOf<Any>(Box<$X>($V)); for (b in l) if (b is Box<*>) println(b.value)
+## st_list_star
+-- val l: Any = listOf<$X>($V); if (l is List<*>) println(l[0])
+## st_list_star_loop
+-- val l: Any = listOf<$X>($V); if (l is List<*>) for (x in l) println(x)
+## st_list_star_param
+fun show(l: List<*>) { for (x in l) println(x) }
+-- show(listOf<$X>($V))
+## st_map_star
+-- val m: Any = mapOf("a" to ($V as $X)); if (m is Map<*, *>) for ((_, v) in m) println(v)
+## st_map_star_values
+-- val m: Any = mapOf("a" to ($V as $X)); if (m is Map<*, *>) println(m.values.first())
+## st_pair_star
+-- val p: Any = Pair<$X, Int>($V, 1); if (p is Pair<*, *>) println(p.first)
+## st_pair_star_destr
+-- val p: Any = Pair<$X, Int>($V, 1); if (p is Pair<*, *>) { val (a, b) = p; println(a); println(b) }
+## st_array_star
+-- val a: Any = arrayOf<$X>($V); if (a is Array<*>) println(a[0])
+## st_filterIsInstance
+class Box<T>(val value: T)
+-- println(listOf<Any>(Box<$X>($V)).filterIsInstance<Box<*>>()[0].value)
+## st_iface
+interface Has<T> { val value: T }
+class Box<T>(override val value: T) : Has<T>
+-- val b: Any = Box<$X>($V); if (b is Has<*>) println(b.value)
+## st_iface_method
+interface Has<T> { fun value(): T }
+class Box<T>(val held: T) : Has<T> { override fun value(): T = held }
+-- val b: Any = Box<$X>($V); if (b is Has<*>) println(b.value())
+## st_sealed
+sealed interface Opt<out T>
+class Some<T>(val value: T) : Opt<T>
+data object Non : Opt<Nothing>
+fun show(o: Opt<*>) { when (o) { is Some<*> -> println(o.value); Non -> println("n") } }
+-- show(Some<$X>($V)); show(Non)
+## st_sealed_typed
+sealed interface Opt<out T>
+data class Some<T>(val value: T) : Opt<T>
+data object Non : Opt<Nothing>
+fun <T> show(o: Opt<T>) { when (o) { is Some -> println(o.value); Non -> println("n") } }
+-- show(Some<$X>($V)); show(Non)
+## st_out
+class Box<T>(val value: T)
+fun show(b: Box<out Any>) { println(b.value) }
+-- show(Box<$X>($V))
+## st_var_set
+class Box<T>(var value: T)
+-- val b = Box<$X>($G); b.value = $V; val a: Any = b; if (a is Box<*>) println(a.value)
+## st_set_after
+class Box<T>(var value: T)
+-- val b = Box<$X>($G); val a: Any = b; b.value = $V; if (a is Box<*>) println(a.value)
+## st_method_generic
+class Box<T>(val value: T)
+fun <T> opened(b: Box<T>): T = b.value
+-- val b: Any = Box<$X>($V); if (b is Box<*>) println(opened(b))
+## st_unchecked_field
+class Box<T>(val value: T)
+class Keeps(val any: Any) { fun show() { if (any is Box<*>) println(any.value) } }
+-- Keeps(Box<$X>($V)).show()
+## st_text
+data class Box<T>(val value: T)
+-- val b: Any = Box<$X>($V); if (b is Box<*>) println(b)
+## st_equals
+class Box<T>(val value: T) { override fun equals(other: Any?): Boolean { if (other is Box<*>) println(other.value); return true }; override fun hashCode() = 1 }
+-- println(Box<$X>($V) == Box<$X>($V))
+## de_data
+data class Row(val a: $X, val b: Int)
+-- val (a, b) = Row($V, 1); println(a); println(b)
+## de_data_generic
+data class Row<T>(val a: T, val b: Int)
+-- val (a, _) = Row<$X>($V, 1); println(a)
+## de_data_star
+data class Row<T>(val a: T, val b: Int)
+-- val r: Any = Row<$X>($V, 1); if (r is Row<*>) { val (a, _) = r; println(a) }
+## de_data_param
+data class Row<T>(val a: T, val b: Int)
+fun show(r: Row<*>) { val (a, _) = r; println(a) }
+-- show(Row<$X>($V, 1))
+## de_data_loop
+data class Row<T>(val a: T, val b: Int)
+-- for ((a, _) in listOf(Row<$X>($V, 1))) println(a)
+## de_data_lambda
+data class Row<T>(val a: T, val b: Int)
+-- listOf(Row<$X>($V, 1)).forEach { (a, _) -> println(a) }
+## de_data_copy
+data class Row<T>(val a: T, val b: Int)
+-- val (a, _) = Row<$X>($G, 1).copy(a = $V); println(a)
+## de_data_copy_keep
+data class Row<T>(val a: T, val b: Int)
+-- val (a, _) = Row<$X>($V, 1).copy(b = 2); println(a)
+## de_data_nested
+data class Row<T>(val a: T, val b: Int)
+data class Two<T>(val row: Row<T>)
+-- val (row) = Two(Row<$X>($V, 1)); val (a, _) = row; println(a)
+## de_component
+data class Row<T>(val a: T, val b: Int)
+-- println(Row<$X>($V, 1).component1())
+## de_component_own
+class Row<T>(val a: T) { operator fun component1(): T = a }
+-- val (a) = Row<$X>($V); println(a)
+## de_component_ext
+class Row<T>(val a: T)
+operator fun <T> Row<T>.component1(): T = a
+-- val (a) = Row<$X>($V); println(a)
+## de_component_star
+class Row<T>(val a: T) { operator fun component1(): T = a }
+-- val r: Any = Row<$X>($V); if (r is Row<*>) { val (a) = r; println(a) }
+## de_when_sealed
+sealed class Shape
+data class One<T>(val a: T) : Shape()
+class Zero : Shape()
+fun show(s: Shape) { when (s) { is One<*> -> { val (a) = s; println(a) }; is Zero -> println("z") } }
+-- show(One<$X>($V)); show(Zero())
+## de_map_entry_star
+-- val m: Any = mapOf("a" to ($V as $X)); if (m is Map<*, *>) for (e in m.entries) { val (_, v) = e; println(v) }
+## de_result_star
+-- val r: Any = Result.success<$X>($V); if (r is Result<*>) println(r.getOrNull())
+## st_list_as
+-- val l: Any = listOf<$X>($V); println((l as List<*>)[0])
+## st_list_as_loop
+-- val l: Any = listOf<$X>($V); for (x in l as List<*>) println(x)
+## st_map_as
+-- val m: Any = mapOf("a" to ($V as $X)); println((m as Map<*, *>)["a"])
+## st_pair_as
+-- val p: Any = Pair<$X, Int>($V, 1); println((p as Pair<*, *>).first)
+## st_array_as
+-- val a: Any = arrayOf<$X>($V); println((a as Array<*>)[0])
+## st_coll_to_list
+fun show(c: Collection<$X>) { if (c is List) println(c[0]) }
+-- show(listOf<$X>($V))
+## st_coll_to_mutable
+fun put(c: Collection<$X>) { if (c is MutableList) c.add($V) }
+-- val l = mutableListOf<$X>($G); put(l); println(l[1])
+## st_iterable_to_list
+fun show(c: Iterable<$X>) { if (c is List<$X>) println(c.first()) }
+-- show(listOf<$X>($V))
+## st_list_nested_star
+-- val l: Any = listOf(listOf<$X>($V)); if (l is List<*>) { val m = l[0]; if (m is List<*>) println(m[0]) }
+## st_filter_list
+-- println(listOf<Any>(listOf<$X>($V)).filterIsInstance<List<*>>()[0][0])
+## st_when_list
+-- val l: Any = listOf<$X>($V); when (l) { is Map<*, *> -> println(l.size); is Collection<*> -> println(l.first()) }
+## st_list_joined
+-- val l: Any = listOf<$X>($V); if (l is List<*>) println(l.joinToString())
+## st_list_mapped
+-- val l: Any = listOf<$X>($V); if (l is List<*>) println(l.map { it }[0])
+## st_any_in_map
+-- val m = HashMap<String, Any>(); m["a"] = listOf<$X>($V); val v = m["a"]; if (v is List<*>) println(v[0])
+## st_any_vararg
+fun show(vararg all: Any) { for (a in all) if (a is List<*>) for (x in a) println(x) else println("n") }
+-- show(1, listOf<$X>($V))
+## st_mutable_as
+fun put(c: Collection<$X>) { (c as MutableCollection<$X>).add($V) }
+-- val l = mutableListOf<$X>($G); put(l); println(l[1])
+## st_map_mutable
+fun put(m: Map<String, $X>) { if (m is MutableMap) m["a"] = $V }
+-- val m = hashMapOf<String, $X>(); put(m); println(m["a"])
+## st_later
+-- val l = mutableListOf<$X>(); val a: Any = l; l.add($V); if (a is List<*>) println(a[0])
+## st_any_param
+fun first(a: Any?): Any? = if (a is List<*>) first(a[0]) else a
+-- println(first(listOf(listOf<$X>($V))))
+## st_t_down
+fun <T> first(t: T): Any? = if (t is List<*>) t[0] else t
+-- println(first(listOf<$X>($V)))

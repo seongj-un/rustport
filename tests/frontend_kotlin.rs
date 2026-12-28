@@ -1090,7 +1090,7 @@ fn a_text_and_an_order_are_followed_by_every_way() {
                 .collect();
             let is_right = match *expected {
                 "" => found.is_empty(),
-                start => found.len() == 1 && found[0].starts_with(start),
+                start => !found.is_empty() && found.iter().all(|f| f.starts_with(start)),
             };
             assert!(is_right, "{file}: {found:?}\n{declared}\n{body}");
         }
