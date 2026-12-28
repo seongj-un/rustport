@@ -1347,5 +1347,9 @@ export function functionValues({
     }
   }
 
-  return { register, called, named, takes, literals: () => literals.values(), read, takeAlike, spread, finish };
+  return {
+    register, called, named, takes, literals: () => literals.values(), read, takeAlike, spread, finish,
+    /** What the program changes, and by which way, for shared_objects.mjs. */
+    found: { changes, holding, declared, membersOf, memberAt, stepOf, symbolOf, usesOf, usesIn, touches },
+  };
 }

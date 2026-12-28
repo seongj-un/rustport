@@ -18,6 +18,7 @@ import { classObjects } from "./objects.mjs";
 import { readsDates } from "./date_reads.mjs";
 import { isPackage, nodeOnly, requiredBy } from "./node_only.mjs";
 import { reachedUnits } from "./reach.mjs";
+import { sharedObjects } from "./shared_objects.mjs";
 import { jsonParser, shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
 import { libraryCalls } from "./library_calls.mjs";
@@ -5099,6 +5100,26 @@ const classUses = [
 for (const { node, why, what, runs } of classUses) {
   if (runs) markUnsupported(node, `${CLASS_USE_OUTSIDE_V1} (${why})`);
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${what}(v1 범위 밖)이지만 진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다`);
+}
+
+/** An object that two places hold, one of which changes it before the other
+ * is used (issue #272), read like local time: in Rust each has its own.
+ * `SHARED_OUTSIDE_V1 (<the object> is also <the other place>)`. */
+const SHARED_OUTSIDE_V1 = "shared object outside the v1 range";
+const shared = sharedObjects({
+  checker, sources: files.map((file) => program.getSourceFile(path.join(root, file))), units, constItems, handedOut: handedOutBy,
+  topLevelOf: partsOf, targetSymbol, unchangeable, isObject: (type) => byInterface.isObject(type), runs, found: callbacks.found,
+});
+/** `Service.store` for a member, `store` for a variable or a member of a type
+ * without a name. */
+function placeName(symbol) {
+  const at = symbol.valueDeclaration;
+  const holder = ts.isParameter(at) ? at.parent.parent : at.parent;
+  return ts.isVariableDeclaration(at) || holder.name === undefined ? symbol.name : `${holder.name.text}.${symbol.name}`;
+}
+for (const { node, name, field, isRun } of shared) {
+  if (isRun) markUnsupported(node, `${SHARED_OUTSIDE_V1} (${excerptOf(name)} is also ${placeName(field)})`);
+  else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${excerptOf(name)}: 두 곳에 담겨 바뀌는 객체(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
 }
 
 /** Where the program prints more than one text (issue #268), and the shapes

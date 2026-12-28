@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustport::frontend::{extract_ts, ts_frontend_dir};
-use rustport::ir::{Accessor, CALLBACK_OUTSIDE_V1, Item, NODE_OUTSIDE_V1, Program, Type};
+use rustport::ir::{
+    Accessor, CALLBACK_OUTSIDE_V1, Item, NODE_OUTSIDE_V1, Program, SHARED_OUTSIDE_V1, Type,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -6886,6 +6888,251 @@ fn functions_named_by_a_type_change_and_throw_for_their_callers() {
             (true, true),
             "{source}"
         );
+    }
+}
+
+/// Objects that two places hold: a top-level value or an argument that gets
+/// into a field, and what a function gives inside an object or an array or
+/// from a member. In Rust each place has a value of its own, so a change by
+/// one name is missing in the other (issue #272).
+const HELD_TWICE: &str = r##"interface Store { items: string[] }
+class Repo { rows: number[] = []; add(n: number): void { this.rows.push(n); } }
+class Service { constructor(private repo: Repo) {} add(n: number): void { this.repo.add(n); } }
+
+// A top-level value that a first value, a constructor or an argument keeps.
+class Logger {
+  lines: string[] = [];
+  private static one = new Logger();
+  static getInstance(): Logger { return Logger.one; }
+  log(s: string): void { this.lines.push(s); }
+}
+class Logged { private logger = Logger.getInstance(); run(): void { this.logger.log("run"); } } // shared
+new Logged().run();
+console.log(Logger.getInstance().lines.length);
+
+const byField: Store = { items: [] };
+class Adds { private store: Store; constructor() { this.store = byField; } add(s: string): void { this.store.items.push(s); } } // shared
+new Adds().add("a");
+console.log(byField.items.length);
+
+const byName: Store = { items: [] };
+class Sizes { private store: Store; constructor() { this.store = byName; } size(): number { return this.store.items.length; } } // shared
+const sizes = new Sizes();
+byName.items.push("a");
+console.log(sizes.size());
+
+const given: Store = { items: [] };
+class Given { constructor(private store: Store) {} add(s: string): void { this.store.items.push(s); } }
+new Given(given).add("a"); // shared
+console.log(given.items.length);
+
+// An object of a function that two others get, or that it uses itself later.
+class Writer { constructor(private repo: Repo) {} write(n: number): void { this.repo.add(n); } }
+class Reader { constructor(private repo: Repo) {} count(): number { return this.repo.rows.length; } }
+function twoHolders(): void {
+  const repo = new Repo();
+  const writer = new Writer(repo); // shared
+  const reader = new Reader(repo); // shared
+  writer.write(1);
+  console.log(reader.count());
+}
+function usedAfter(): void { const repo = new Repo(); new Service(repo).add(1); console.log(repo.rows.length); } // shared
+function make(repo: Repo): Service { return new Service(repo); }
+function throughFunction(): void { const repo = new Repo(); make(repo).add(1); console.log(repo.rows.length); } // shared
+class Counter { n = 0; up(): void { this.n++; } }
+class User { constructor(private counter: Counter) {} go(): number { this.counter.up(); return this.counter.n; } }
+function inLoop(): void {
+  const counter = new Counter();
+  const users: User[] = [];
+  for (const _ of [1, 2]) users.push(new User(counter)); // shared
+  for (const user of users) console.log(user.go());
+}
+class App {
+  private repo = new Repo();
+  private service: Service;
+  constructor() { const repo = this.repo; this.service = new Service(repo); } // shared
+  run(): void { this.service.add(1); console.log(this.repo.rows.length); }
+}
+interface Task { done: boolean }
+class View { constructor(private task: Task) {} show(): string { return this.task.done ? "x" : "-"; } }
+function element(): void {
+  const tasks: Task[] = [{ done: false }];
+  const views = tasks.map((task) => new View(task)); // shared
+  tasks[0].done = true;
+  console.log(views.map((view) => view.show()).join(""));
+}
+interface Deps { repo: Repo; name: string }
+class WithDeps { private repo: Repo; constructor({ repo }: Deps) { this.repo = repo; } add(n: number): void { this.repo.add(n); } }
+function options(): void { const repo = new Repo(); new WithDeps({ repo, name: "a" }).add(1); console.log(repo.rows.length); } // shared
+interface Context { args: string[]; lines: string[] }
+function fill(context: Context): void { for (const arg of context.args) context.lines.push(arg); }
+function changedByCallee(): void { const lines: string[] = []; fill({ args: ["a"], lines }); console.log(lines.length); } // shared
+
+// What a function in a member gives, and what is inside a result.
+class Box { store: Store = { items: [] }; get = (): Store => this.store; open() { return { items: this.store.items }; } } // shared
+const box = new Box();
+box.get().items.push("a"); // shared
+console.log(box.store.items.length);
+box.open().items.push("a");
+console.log(box.store.items.length);
+const inApi: Store = { items: [] };
+const api = { get: (): Store => inApi };
+api.get().items.push("a"); // shared
+console.log(inApi.items.length);
+const inside: Store = { items: [] };
+function open(): { store: Store; n: number } { return { store: inside, n: 1 }; } // shared
+const { store: got } = open();
+got.items.push("a");
+console.log(inside.items.length);
+const listed: Store = { items: [] };
+function pair(): [Store, number] { return [listed, 1]; }
+const [first] = pair(); // shared
+first.items.push("a");
+console.log(listed.items.length);
+function state() {
+  const kept: Store = { items: [] };
+  return { kept, add: (s: string): void => { kept.items.push(s); } }; // shared
+}
+const made = state();
+made.add("a");
+console.log(made.kept.items.length);
+
+twoHolders(); usedAfter(); throughFunction(); inLoop(); new App().run(); element(); options(); changedByCallee();
+"##;
+
+/// The same with one of the places alone in use after the change, with
+/// nothing changed, and with an object by its interface, which is one object.
+const HELD_ONCE: &str = r##"interface Config { name: string; tags: string[] }
+class Store { rows: number[] = []; add(n: number): void { this.rows.push(n); } }
+class App { constructor(private store: Store) {} run(): void { this.store.add(1); console.log(this.store.rows.length); } }
+const top = new Store();
+top.add(5);
+new App(top).run();
+function handedOver(): void { const store = new Store(); store.add(0); const app = new App(store); app.run(); }
+
+class Single {
+  private static one: Single | null = null;
+  rows: number[] = [];
+  static get(): Single { if (!Single.one) Single.one = new Single(); return Single.one; }
+  add(n: number): void { this.rows.push(n); }
+}
+class Holder { private single = Single.get(); run(): void { this.single.add(1); console.log(this.single.rows.length); } }
+new Holder().run();
+
+const config: Config = { name: "a", tags: [] };
+for (const arg of process.argv.slice(2)) config.tags.push(arg);
+class Names { constructor(private config: Config) {} show(): string { return this.config.name; } }
+class Tags { constructor(private config: Config) {} show(): number { return this.config.tags.length; } }
+console.log(new Names(config).show(), new Tags(config).show(), config.name);
+const readers = { get: (): Config => config, tags: (): string[] => [...config.tags] };
+readers.tags().push("b");
+console.log(readers.get().tags.length, config.tags.length);
+
+interface Sink { put(s: string): void; count(): number }
+class Memory implements Sink { lines: string[] = []; put(s: string): void { this.lines.push(s); } count(): number { return this.lines.length; } }
+class Puts { constructor(private sink: Sink) {} run(): void { this.sink.put("a"); } }
+class Counts { constructor(private sink: Sink) {} run(): void { console.log(this.sink.count()); } }
+function byInterface(): void { const sink: Sink = new Memory(); new Puts(sink).run(); new Counts(sink).run(); }
+
+class Item { constructor(public value: number, public next: Item | null = null) {} }
+class List {
+  private head: Item | null = null;
+  push(value: number): void { const item = new Item(value, this.head); this.head = item; }
+  reverse(): void { let prev: Item | null = null; let at = this.head; while (at) { const next = at.next; at.next = prev; prev = at; at = next; } this.head = prev; }
+}
+const list = new List(); list.push(1); list.push(2); list.reverse();
+
+interface State { log: string[]; config: Config }
+class Shows { constructor(private config: Config) {} show(): string { return this.config.name; } }
+function otherPart(): void { const state: State = { log: [], config: { name: "a", tags: [] } }; const shows = new Shows(state.config); state.log.push("x"); console.log(shows.show(), state.log.length); }
+
+interface Task { name: string; done: boolean }
+class View { constructor(private task: Task) {} finish(): void { this.task.done = true; } show(): string { return this.task.name + this.task.done; } }
+function views(): void {
+  const all: View[] = [];
+  for (const task of [{ name: "a", done: true }]) { task.done = false; all.push(new View(task)); }
+  for (const view of all) { view.finish(); console.log(view.show()); }
+}
+class Report { private rows: number[] = []; add(n: number): void { this.rows.push(n); } done(): { rows: number[]; total: number } { return { rows: this.rows, total: this.rows.length }; } }
+const report = new Report(); report.add(1);
+const { rows, total } = report.done();
+console.log(rows.join(","), total);
+interface Shape { width: number; lines: string[] }
+function render({ width, lines }: Shape): string { return lines.map((line) => line.padEnd(width)).join("|"); }
+function rendered(): void { const lines: string[] = []; lines.push("a"); console.log(render({ width: 3, lines })); lines.push("b"); console.log(render({ width: 3, lines }), lines.length); }
+handedOver(); byInterface(); otherPart(); views(); rendered();
+"##;
+
+#[test]
+fn an_object_that_two_places_hold_is_refused_where_one_changes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stops = Vec::new();
+    for source in [HELD_TWICE, HELD_ONCE] {
+        fs::write(dir.path().join("main.ts"), source).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let found: Vec<(usize, String)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line as usize, u.construct.clone()))
+            .filter(|(_, construct)| {
+                construct.starts_with(SHARED_OUTSIDE_V1)
+                    || construct.starts_with(CALLBACK_OUTSIDE_V1)
+            })
+            .collect();
+        let expected: Vec<usize> = (1..)
+            .zip(source.lines())
+            .filter(|(_, line)| line.ends_with("// shared"))
+            .map(|(n, _)| n)
+            .collect();
+        let lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, expected, "{found:?}");
+        stops.push(found);
+    }
+    assert_eq!((stops[0].len(), stops[1].len()), (19, 0));
+    assert_eq!(
+        stops[0][0].1,
+        "shared object outside the v1 range (Logger.getInstance() is also Logged.logger)"
+    );
+    assert_eq!(
+        stops[0].last().unwrap().1,
+        "shared object outside the v1 range (kept is also kept)"
+    );
+}
+
+/// Where the entry point reaches no such code it is a note, and a change that
+/// nothing runs is none.
+#[test]
+fn an_object_that_two_places_hold_is_a_note_where_nothing_runs_that() {
+    let classes = "class Repo { rows: number[] = []; add(n: number): void { this.rows.push(n); } }\nclass Service { constructor(private repo: Repo) {} size(): number { return this.repo.rows.length; } }\n";
+    let note = "두 곳에 담겨 바뀌는 객체(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다";
+    for (rest, stops, notes) in [
+        (
+            "export function build(): number { const repo = new Repo(); const service = new Service(repo); repo.add(1); return service.size(); }\n",
+            0,
+            vec![format!("main.ts:3: repo: {note}")],
+        ),
+        (
+            "const repo = new Repo();\nconst service = new Service(repo);\nexport function never(): void { repo.add(1); }\nconsole.log(service.size());\n",
+            0,
+            vec![],
+        ),
+        (
+            "const repo = new Repo();\nconst service = new Service(repo);\nfunction add(): void { repo.add(1); }\nadd();\nconsole.log(service.size());\n",
+            1,
+            vec![],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.ts"), format!("{classes}{rest}")).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let found = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with(SHARED_OUTSIDE_V1))
+            .count();
+        assert_eq!(found, stops, "{rest}");
+        let told: Vec<&String> = program.notes.iter().filter(|n| n.contains(note)).collect();
+        assert_eq!(told, notes.iter().collect::<Vec<_>>(), "{rest}");
     }
 }
 

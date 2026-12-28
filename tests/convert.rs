@@ -2929,27 +2929,45 @@ fn what_changes_no_constant_goes_on_to_the_model() {
 /// Issue #158: a kept function that uses what the program changes (the
 /// object of a class, a parameter) would hold a copy in Rust, so the
 /// conversion stops before any model call (an empty replay folder: a call
-/// would fail) and lists each under `callbacks_outside_v1`.
+/// would fail) and lists each under `callbacks_outside_v1`. So does an object
+/// that two places hold and one changes, under `shared_outside_v1` (issue #272).
 #[test]
 fn callbacks_outside_v1_stop_before_any_model_call() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
-    for (lang, file, source, calls) in [
+    let callbacks = (
+        "callbacks_outside_v1",
+        "담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다",
+    );
+    let shared = (
+        "shared_outside_v1",
+        "한 객체를 두 곳에 담고 한쪽에서 바꾸는 코드가 있어 모델을 부르지 않고 멈췄습니다",
+    );
+    for (lang, file, source, (key, why), calls) in [
         (
             "ts",
             "main.ts",
             "class Counter {\n  private n = 0;\n  private commands = new Map<string, () => number>();\n  constructor() {\n    this.commands.set(\"up\", () => this.up());\n  }\n  up(): number { this.n += 1; return this.n; }\n  run(name: string): number { return this.commands.get(name)?.() ?? -1; }\n}\nconsole.log(new Counter().run(\"up\"));\n",
+            callbacks,
             ["main.ts:5: stored callback outside the v1 range (it uses `this`, which changes)"],
         ),
         (
             "python",
             "main.py",
             "from typing import Callable\n\n\ndef adder(items: list[str]) -> Callable[[str], None]:\n    return lambda s: items.append(s)\n\n\nif __name__ == \"__main__\":\n    found: list[str] = []\n    adder(found)(\"a\")\n    print(found)\n",
+            callbacks,
             [
                 "main.py:5: stored callback outside the v1 range (it uses the parameter items, which adder changes)",
             ],
+        ),
+        (
+            "ts-shared",
+            "main.ts",
+            "class Repo {\n  rows: number[] = [];\n  add(n: number): void { this.rows.push(n); }\n}\nclass Service {\n  constructor(private repo: Repo) {}\n  add(n: number): void { this.repo.add(n); }\n}\nconst repo = new Repo();\nconst service = new Service(repo);\nservice.add(1);\nconsole.log(repo.rows.length);\n",
+            shared,
+            ["main.ts:10: shared object outside the v1 range (repo is also Service.repo)"],
         ),
     ] {
         let project = dir.path().join(lang);
@@ -2973,16 +2991,12 @@ fn callbacks_outside_v1_stop_before_any_model_call() {
             "{stdout}\n{}",
             stderr_text(&run)
         );
-        assert!(
-            stdout
-                .contains("담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다"),
-            "{stdout}"
-        );
+        assert!(stdout.contains(why), "{stdout}");
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
                 .unwrap();
         assert_eq!(report["llm"]["calls"], 0);
-        let listed = report["callbacks_outside_v1"].as_array().unwrap();
+        let listed = report[key].as_array().unwrap();
         assert_eq!(listed.len(), calls.len(), "{lang}: {listed:?}");
         for (line, want) in listed.iter().zip(calls) {
             assert!(line.as_str().unwrap().starts_with(want), "{lang}: {line}");
