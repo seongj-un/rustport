@@ -1367,6 +1367,220 @@ const rows: Rows = { b: 1, a: 2, *[Symbol.iterator]() { yield 1; } }; console.lo
     assert_eq!(order(&chain(60, &twice)), is("b a c", 0));
 }
 
+/// Issue #224: a value gets in under a key that its own type does not name:
+/// by an index signature, by `[Symbol.iterator]`, by a cast to a type with
+/// more keys, and by `for (out of rows)` with an `out` that is there already.
+/// Nothing was noted for these, and the fields were moved. `Q` is made as
+/// `a b` and `R` as `b a`: where a `Q` gets into `R` the order is not certain.
+/// In the others (`false`) none does, and `R` has the order it is made in.
+#[test]
+fn values_under_keys_their_type_does_not_name_are_followed() {
+    let shapes = [
+        (
+            "json_cast",
+            true,
+            "type Json = string | number | boolean | null | Json[] | { [k: string]: Json };
+const data: Json = JSON.parse('{\"rows\":[{\"a\":1,\"b\":2}]}');
+const out = (data as { rows: R[] }).rows[0];",
+        ),
+        (
+            "record_optional",
+            true,
+            "const rec: Record<string, Q> = { first: q };
+const h: { first?: R } = rec;
+const out = h.first!;",
+        ),
+        (
+            "record_cast",
+            true,
+            "const rec: Record<string, Q> = { first: q };
+const h = rec as { first: R };
+const out = h.first;",
+        ),
+        (
+            "number_index",
+            true,
+            "const rec: { [n: number]: Q } = { 7: q };
+const h: { 7?: R } = rec;
+const out = h[7]!;",
+        ),
+        (
+            "template_index",
+            true,
+            "const rec: { [k: `on${string}`]: Q } = { onA: q };
+const h: { onA?: R } = rec;
+const out = h.onA!;",
+        ),
+        (
+            "iterator_class",
+            true,
+            "class C { *[Symbol.iterator]() { yield q; } }
+const rows: Iterable<R> = new C();
+const [out] = rows;",
+        ),
+        (
+            "iterator_next",
+            true,
+            "class It { n = 0; next(): { done: boolean; value: Q } { this.n += 1; return { done: this.n > 1, value: q }; } }
+class C { [Symbol.iterator]() { return new It(); } }
+const rows: Iterable<R> = new C();
+const [out] = rows;",
+        ),
+        (
+            "iterator_async",
+            true,
+            "class C { async *[Symbol.asyncIterator]() { yield q; } }
+const rows: AsyncIterable<R> = new C();
+let out: R = none;
+for await (const x of rows) out = x;",
+        ),
+        (
+            "symbol_data",
+            true,
+            "const tag: unique symbol = Symbol('t');
+interface A { n: number; [tag]: Q }
+interface B { n: number; [tag]: R }
+const x: A = { n: 1, [tag]: q };
+const y: B = x;
+const out = y[tag];",
+        ),
+        (
+            "for_of",
+            true,
+            "const qs: Q[] = [q];
+let out: R = none;
+for (out of qs) { }",
+        ),
+        (
+            "for_of_set",
+            true,
+            "const qs = new Set([q]);
+let out: R = none;
+for (out of qs) { }",
+        ),
+        (
+            "for_of_member",
+            true,
+            "const qs: Q[] = [q];
+const box: { r: R } = { r: none };
+for (box.r of qs) { }
+const out = box.r;",
+        ),
+        (
+            "for_of_pattern",
+            true,
+            "const hs: { r: Q }[] = [{ r: q }];
+let out: R = none;
+for ({ r: out } of hs) { }",
+        ),
+        (
+            "down_base",
+            true,
+            "interface Base { k: number }
+interface A1 extends Base { r: Q }
+interface A2 extends Base { r: R }
+const one: A1 = { k: 1, r: q };
+const base: Base = one;
+const out = (base as A2).r;",
+        ),
+        (
+            "down_empty",
+            true,
+            "const held: {} = { r: q };
+const out = (held as { r: R }).r;",
+        ),
+        (
+            "record_same",
+            false,
+            "const rec: Record<string, R> = { first: r };
+const h = rec as { first: R };
+const out = h.first;",
+        ),
+        (
+            "number_index_other",
+            false,
+            "const rec: { [n: number]: Q } = { 7: q };
+const h: { size?: R; 7?: Q } = rec;
+const out = h.size ?? r; if (h[7] === undefined) console.log(h);",
+        ),
+        (
+            "array_optional",
+            false,
+            "interface L { length: number; r?: R }
+const h: L = [q];
+const out = h.r ?? r; if (h.length > 9) console.log(h);",
+        ),
+        (
+            "iterator_same",
+            false,
+            "class C { *[Symbol.iterator]() { yield r; } }
+const rows: Iterable<R> = new C();
+const [out] = rows;",
+        ),
+        (
+            "to_primitive",
+            false,
+            "class D { [Symbol.toPrimitive]() { return 1; } get() { return r; } }
+const d: { get(): R } = new D();
+const out = d.get();",
+        ),
+        (
+            "for_of_same",
+            false,
+            "const rs: R[] = [r];
+let out: R = none;
+for (out of rs) { }",
+        ),
+        (
+            "for_of_later",
+            false,
+            "interface T { a: number; b: number; c?: number }
+const t: T = { b: 1, a: 2 };
+for (t.c of [1]) { }
+const out = r; console.log(JSON.stringify([t]).length);",
+        ),
+        (
+            "down_literal",
+            false,
+            "const h = {} as { r: R };
+h.r = r;
+const out = h.r;",
+        ),
+        (
+            "union_member",
+            false,
+            "interface Add { kind: 'add'; r: R }
+interface Drop { kind: 'drop'; id: number }
+const act = (x: Add | Drop): R => (x as Add).r;
+if (process.argv.length > 9) act({ kind: 'drop', id: 1 });
+const out = act({ kind: 'add', r });",
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, _, body) in shapes {
+        let text = format!(
+            "interface Q {{ a: number; b: number }}\n\
+             interface R {{ a: number; b: number }}\n\
+             const none: R = {{ b: 0, a: 0 }};\n\
+             const q: Q = {{ a: 1, b: 2 }};\n\
+             const r: R = {{ b: 1, a: 2 }};\n\
+             {body}\nconsole.log(JSON.stringify(out));\nexport {{}};\n"
+        );
+        fs::write(dir.path().join(format!("{name}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap();
+    for (name, gets_in, _) in shapes {
+        let file = format!("{name}.ts");
+        let module = program.modules.iter().find(|m| m.file == file).unwrap();
+        let noted = order_notes(&program)
+            .filter(|n| n.starts_with(&format!("{file}:")) && n.contains(": R:"))
+            .count();
+        let fields = fields_of(module, "R").join(" ");
+        let wanted = if gets_in { ("a b", 1) } else { ("b a", 0) };
+        assert_eq!((fields.as_str(), noted), wanted, "{name}");
+    }
+}
+
 /// How often the frontend puts something into a set, which does not depend
 /// on how busy the machine is: twice as many literals of one type took four
 /// times as many, and the time grew with them.
