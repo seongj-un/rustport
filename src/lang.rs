@@ -17,6 +17,7 @@ pub enum Lang {
     Ts,
     C,
     Go,
+    Java,
 }
 
 /// Folders a language guess never looks into (dependencies, build output,
@@ -26,19 +27,20 @@ const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "venv",
 const MAX_GUESS_ENTRIES: usize = 10_000;
 
 /// The names `sample.toml` and `--lang` accept, for messages.
-pub const LANG_NAMES: &str = "python, ts, c, go";
+pub const LANG_NAMES: &str = "python, ts, c, go, java";
 
 impl Lang {
-    pub const ALL: [Lang; 4] = [Lang::Python, Lang::Ts, Lang::C, Lang::Go];
+    pub const ALL: [Lang; 5] = [Lang::Python, Lang::Ts, Lang::C, Lang::Go, Lang::Java];
 
     /// The name used in `sample.toml` and `--lang`: `python`, `ts`, `c`,
-    /// `go`.
+    /// `go`, `java`.
     pub fn parse(name: &str) -> Option<Lang> {
         match name {
             "python" => Some(Lang::Python),
             "ts" => Some(Lang::Ts),
             "c" => Some(Lang::C),
             "go" => Some(Lang::Go),
+            "java" => Some(Lang::Java),
             _ => None,
         }
     }
@@ -49,6 +51,7 @@ impl Lang {
             Lang::Ts => "ts",
             Lang::C => "c",
             Lang::Go => "go",
+            Lang::Java => "java",
         }
     }
 
@@ -58,6 +61,7 @@ impl Lang {
             Lang::Ts => 1,
             Lang::C => 2,
             Lang::Go => 3,
+            Lang::Java => 4,
         }
     }
 
@@ -72,6 +76,7 @@ impl Lang {
             "ts" | "mts" | "cts" => Some(Lang::Ts),
             "c" | "h" => Some(Lang::C),
             "go" => Some(Lang::Go),
+            "java" => Some(Lang::Java),
             _ => None,
         }
     }
@@ -85,7 +90,8 @@ impl fmt::Display for Lang {
 
 /// Guesses the language of the project in `dir`: the `lang` of its
 /// `sample.toml` when there is one, otherwise the only language whose source
-/// files (`.py`; `.ts`/`.mts`/`.cts`; `.c`/`.h`; `.go`) appear under it.
+/// files (`.py`; `.ts`/`.mts`/`.cts`; `.c`/`.h`; `.go`; `.java`) appear
+/// under it.
 /// Hidden folders and dependency or build folders are not searched.
 pub fn detect(dir: &Path) -> Result<Lang, Error> {
     let manifest = dir.join("sample.toml");
@@ -154,7 +160,7 @@ pub fn detect(dir: &Path) -> Result<Lang, Error> {
     match found.as_slice() {
         [(lang, _)] => Ok(*lang),
         [] => Err(Error::usage(format!(
-            "언어를 추정할 .py, .ts, .c, .go 파일이 없습니다. --lang으로 언어를 지정하세요: {}",
+            "언어를 추정할 .py, .ts, .c, .go, .java 파일이 없습니다. --lang으로 언어를 지정하세요: {}",
             show_path(dir)
         ))),
         several => {
@@ -183,14 +189,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_accepts_only_the_four_names() {
+    fn parse_accepts_only_the_five_names() {
         assert_eq!(Lang::parse("python"), Some(Lang::Python));
         assert_eq!(Lang::parse("ts"), Some(Lang::Ts));
         assert_eq!(Lang::parse("c"), Some(Lang::C));
         assert_eq!(Lang::parse("go"), Some(Lang::Go));
+        assert_eq!(Lang::parse("java"), Some(Lang::Java));
         assert_eq!(Lang::parse("typescript"), None);
         assert_eq!(Lang::parse("C"), None);
         assert_eq!(Lang::parse("golang"), None);
+        assert_eq!(Lang::parse("Java"), None);
+        assert_eq!(Lang::parse("javascript"), None);
+        assert_eq!(Lang::parse("jav"), None);
         for lang in Lang::ALL {
             assert_eq!(Lang::parse(lang.as_str()), Some(lang));
             assert!(LANG_NAMES.contains(lang.as_str()), "{lang}");
@@ -205,6 +215,34 @@ mod tests {
         touch(dir.path(), "internal/stock/stock.go");
         touch(dir.path(), "vendor/example.com/x/x.c");
         assert_eq!(detect(dir.path()).unwrap(), Lang::Go);
+    }
+
+    #[test]
+    fn detect_finds_java_by_its_sources_only() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(dir.path(), "src/main/java/app/Main.java");
+        touch(dir.path(), "src/main/java/app/Tab.java");
+        // Build output (Maven's `target/`), class files and Kotlin sources
+        // are no Java sources.
+        touch(dir.path(), "target/generated-sources/x.c");
+        touch(dir.path(), "out/app/Main.class");
+        touch(dir.path(), "src/main/kotlin/app/Extra.kt");
+        assert_eq!(detect(dir.path()).unwrap(), Lang::Java);
+
+        touch(dir.path(), "tools/gen.py");
+        let err = detect(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        assert!(
+            err.message().contains("python 1개, java 2개"),
+            "{}",
+            err.message()
+        );
+
+        let classes = tempfile::tempdir().unwrap();
+        touch(classes.path(), "app/Main.class");
+        let err = detect(classes.path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        assert!(err.message().contains(".java"), "{}", err.message());
     }
 
     #[test]
