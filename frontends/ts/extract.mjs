@@ -2250,6 +2250,7 @@ function scanUnit(body, params, unit) {
   // `before`: the given value `from` was called on (`theBank().get(id)`);
   // `args`: what it was called with; `read`: where `who` is read, and of
   // "this" the `field`; `key`: what the element of it was read by.
+  // `moves`: read by a name that has another value too, at another time.
   // `made`: a new object that has members of `who`; what is done to it may
   // be done to them. `fresh`: a new array of such ones.
   // `undefined` for anything else.
@@ -2334,14 +2335,14 @@ function scanUnit(body, params, unit) {
   const within = (e) => {
     const found = { parts: [], known: true };
     for (const of of membersOf(e)) {
-      if (unchangeable(checker.getTypeAtLocation(of))) continue;
-      const v = value(of);
-      const more = v !== undefined ? { parts: [v], known: true } : isNew(of) ? within(of) : { parts: [], known: false };
+      const more = held(of, value(of));
       found.parts.push(...more.parts);
       found.known &&= more.known;
     }
     return found;
   };
+  const held = (e, v) => (v !== undefined ? { parts: [v], known: true } : isNew(e) ? within(e)
+    : { parts: [], known: unchangeable(checker.getTypeAtLocation(e)) });
   const element = (v, key) => v && { ...v, copy: v.fresh === true, fresh: false, made: v.fresh === true, inner: true, deep: true, key: keyIn(v, key) };
   // The array `v` that a function gave (`from`), after `map`, `flatMap` or
   // `Array.from` made another one of it: of the same elements, or of new ones
@@ -2362,10 +2363,14 @@ function scanUnit(body, params, unit) {
     copy: false, ...v, who: v === undefined || (v.shared && units.has(v.who)) ? from : v.who, from, deep: false, free: false, unsure: false, shared: false, fresh: false, made: false, loose: v?.unsure || v?.loose,
     before: v?.from !== undefined && !v.unsure && !v.shared ? v : undefined, args: call && argumentsOf(call),
   });
-  // What the arguments of `call` are part of, up to one that is spread out.
+  // What the arguments of `call` are part of, up to one that is spread out,
+  // and what they have in them.
   const argumentsOf = (call) => {
     const spread = call.arguments.findIndex(ts.isSpreadElement);
-    return call.arguments.slice(0, spread < 0 ? undefined : spread).map((node) => ({ node, v: value(node) }));
+    return call.arguments.slice(0, spread < 0 ? undefined : spread + 1).map((node) => {
+      const v = value(node);
+      return { node, v, ...held(node, v) };
+    });
   };
   const bind = (name, v) => {
     if (ts.isIdentifier(name)) {
@@ -2374,7 +2379,7 @@ function scanUnit(body, params, unit) {
       // `let p = head; while (p) { p.n = 1; p = p.next; }`
       const moves = assignedIn(name.getSourceFile()).has(symbol);
       renewed.delete(symbol);
-      if (symbol !== undefined) aliases.set(symbol, moves ? { ...v, inner: true } : v);
+      if (symbol !== undefined) aliases.set(symbol, moves ? { ...v, inner: true, moves } : v);
     } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
       for (const part of name.elements) {
         if (ts.isOmittedExpression(part)) continue;
@@ -2540,7 +2545,7 @@ function scanUnit(body, params, unit) {
               if (index === 0 && accumulating) return;
               const v = byType(elements, checker.getTypeAtLocation(p));
               usesGiven(v, { callee: callback, index });
-              for (const who of owners(v)) facts.argUses.push({ who, by: v.from, decl: callback, index });
+              for (const who of owners(v)) facts.argUses.push({ who, by: v.from, args: v.args, decl: callback, index });
             });
             continue;
           }
@@ -2597,7 +2602,7 @@ function scanUnit(body, params, unit) {
           const v = value(argument);
           if (v === undefined || (v.copy && !v.made)) return;
           if (!v.made) usesGiven(v, { callee: decl, index });
-          for (const who of owners(v)) facts.argUses.push({ who, by: v.from, decl, index });
+          for (const who of owners(v)) facts.argUses.push({ who, by: v.from, args: v.args, decl, index });
         });
       } else if (ts.isCallExpression(node)) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
@@ -4243,8 +4248,22 @@ const handedOutSurely = handOuts(true);
 const handedOutBy = handOuts(false);
 const ownGivers = givingTheirOwn();
 /** Whether `who` is what the method `by` was called on, and `by` gives a part
- * of its arguments only: `rel` of `bump(rel.get(day))`. */
-const isOnlyAsked = ({ who, by }) => by !== undefined && who !== by && !ownGivers.has(by) && handedOutBy.get(by).params.size > 0;
+ * of its arguments only: `rel` of `bump(rel.get(day))`. Not where one of them
+ * may have a part of `who`: `bump(rel.orMake(day, () => rel.days[0]!))`. */
+const isOnlyAsked = ({ who, by, args }) => by !== undefined && who !== by && !ownGivers.has(by) && handedOutBy.get(by).params.size > 0
+  && areApart(args, who);
+/** Whether the arguments `args` surely have no part of `who`. */
+function areApart(args = [], who, seen = new Set()) {
+  if (seen.has(args)) return true;
+  seen.add(args);
+  const isApart = (v) => {
+    if (v === undefined) return true;
+    // A method of an object that is not known (`box.first()`) gave it.
+    if (v.moves || owners(v).has(who) || (v.who === v.from && units.get(v.from).method)) return false;
+    return isApart(v.before) && areApart(v.args, who, seen);
+  };
+  return args.every(({ parts, known }) => known && parts.every(isApart));
+}
 const allFacts = [...[...units.values()].map((u) => u.facts), ...topLevelFacts];
 for (const facts of allFacts) {
   for (const use of facts.argUses) use.asked = isOnlyAsked(use);
@@ -4259,7 +4278,7 @@ for (const facts of allFacts) {
       else if (index === undefined) tellCall(facts, part, callee);
       else {
         for (const who of owners(part)) {
-          const asked = isOnlyAsked({ who, by: part.from });
+          const asked = isOnlyAsked({ who, by: part.from, args: part.args });
           if (unseen(passed, who, `${way} ${asked}`)) facts.argUses.push({ who, decl: callee, index, asked });
         }
       }
@@ -4322,8 +4341,7 @@ function givingTheirOwn() {
   const found = new Set();
   for (const decl of units.keys()) {
     const { values, self } = handedOutBy.get(decl);
-    const visit = (node) => ((node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword) && goesOn(node))
-      || ts.forEachChild(node, visit) === true;
+    const visit = (node) => (mayHoldOwn(node) && goesOn(node)) || ts.forEachChild(node, visit) === true;
     if (values.size === 0 && self === undefined && !visit(decl)) continue;
     found.add(decl);
     // It may run where the method of a class above is called, or of an interface.
@@ -4333,6 +4351,14 @@ function givingTheirOwn() {
   }
   for (const [signature, methods] of behind) if (methods.some((method) => found.has(method))) found.add(signature);
   return found;
+}
+
+/** Whether `node` is the object of a method, or what a `catch` names: a
+ * method that was tried may have thrown a part of the object. */
+function mayHoldOwn(node) {
+  if (node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword) return true;
+  const decl = ts.isIdentifier(node) ? namedSymbol(node)?.valueDeclaration : undefined;
+  return decl?.parent !== undefined && ts.isCatchClause(decl.parent) && node.parent !== decl;
 }
 
 /** Whether something of `e` (`this`) that can change goes on to a name, a
@@ -4361,7 +4387,7 @@ function goesOn(e) {
     } else if (bare(parent) === parent && !ts.isAwaitExpression(parent)) break;
     e = parent;
   }
-  if (ts.isExpressionStatement(e.parent) || ts.isIfStatement(e.parent) || ts.isPrefixUnaryExpression(e.parent)) return false;
+  if (ts.isExpressionStatement(e.parent) || ts.isIfStatement(e.parent) || ts.isPrefixUnaryExpression(e.parent) || ts.isThrowStatement(e.parent)) return false;
   const type = checker.getTypeAtLocation(e);
   return !unchangeable((ts.isSpreadElement(e.parent) ? checker.getIndexTypeOfType(type, ts.IndexKind.Number) : undefined) ?? type);
 }

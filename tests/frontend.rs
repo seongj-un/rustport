@@ -6014,12 +6014,51 @@ go(rel);
     }
 }
 
+/// A `Rel` that a method gives and one that a function gives, each changed by
+/// its `touch`.
+const REL_GIVEN: &str = "class Holder { all = [new Rel()]; first(): Rel { return this.all[0]!; } }
+const holder = new Holder();
+const REG = new Rel();
+function reg(): Rel { return REG; }
+holder.first().touch({ n: 1 });
+reg().touch({ n: 1 });
+";
+
+/// Whether the changes of the two `Rel` of [`REL_GIVEN`] are told of: in the
+/// list, in the prompt and by the mark of the top-level one.
+fn assert_told_of_rel(text: &str, own: bool) {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    let program = read_main(text);
+    let line = |start: &str| {
+        let before = text.lines().take_while(|line| !line.starts_with(start));
+        before.count() as u32 + 1
+    };
+    let given = line("class Holder");
+    let mut stops = listed(&program);
+    stops.retain(|(line, _)| *line >= given);
+    let lost = [(given, LOST), (line("function reg"), LOST)];
+    assert_eq!(stops, &lost[..if own { 2 } else { 0 }], "{text}");
+    let copies = program.copy_changes.iter().filter(|c| c.line >= given);
+    let found: Vec<_> = copies.map(|c| (c.line, c.from.as_str())).collect();
+    let told = [
+        (line("holder.first()"), "first"),
+        (line("reg().touch"), "reg"),
+    ];
+    assert_eq!(found, &told[..if own { 2 } else { 0 }], "{text}");
+    let state = constants(&program);
+    let reg = state.iter().find(|(name, ..)| name == "REG");
+    assert_eq!(reg.unwrap().2, own, "{text}");
+    // `&mut self` for both: that it is missing would not be seen.
+    let rel = class_of(&program, "Rel");
+    let touch = rel.methods.iter().find(|m| m.function.name == "touch");
+    assert!(touch.unwrap().mutates_this, "{text}");
+}
+
 /// Review of PR #324: `this.collect(out)` may put something of the object in
 /// `out`, so a method that calls it may give that. Its object is told of as
 /// changed, whoever gave it: a function or a method.
 #[test]
 fn a_method_that_lets_a_call_fill_what_it_gives_may_give_its_own() {
-    const LOST: &str = "returned top-level value or field that the caller changes";
     let before = "type Row = { n: number; next?: Row };
 function bump(r: Row): void { r.n = 9; if (r.next) r.next.n = 9; }
 class Store { rows: Row[] = [{ n: 1 }]; copy(out: Row[]): void { out.push(this.rows[0]!); } }
@@ -6035,14 +6074,6 @@ class Rel {
   link(e: Row): void { e.next = this.rows[0]!; }
   log(n: number): void { console.log(n); }
   touch(e: Row): void { bump(this.get(e)); }
-";
-    let after = "}
-class Holder { all = [new Rel()]; first(): Rel { return this.all[0]!; } }
-const holder = new Holder();
-const REG = new Rel();
-function reg(): Rel { return REG; }
-holder.first().touch({ n: 1 });
-reg().touch({ n: 1 });
 ";
     for (get, own) in [
         (
@@ -6087,30 +6118,50 @@ reg().touch({ n: 1 });
             false,
         ),
     ] {
-        let text = format!("{before}  get(e: Row): Row {{ {get} }}\n{after}");
-        let program = read_main(&text);
-        let line = |start: &str| {
-            let before = text.lines().take_while(|line| !line.starts_with(start));
-            before.count() as u32 + 1
-        };
-        let lost = [(line("class Holder"), LOST), (line("function reg"), LOST)];
-        assert_eq!(listed(&program), &lost[..if own { 2 } else { 0 }], "{get}");
-        let copies = program.copy_changes.iter();
-        let found: Vec<_> = copies.map(|c| (c.line, c.from.as_str())).collect();
-        // In `touch`, of the argument.
-        let told = [
-            (line("  touch("), "get"),
-            (line("holder.first()"), "first"),
-            (line("reg().touch"), "reg"),
-        ];
-        assert_eq!(found, &told[..if own { 3 } else { 1 }], "{get}");
-        let state = constants(&program);
-        let reg = state.iter().find(|(name, ..)| name == "REG");
-        assert_eq!(reg.unwrap().2, own, "{get}");
-        // `&mut self` for both: that it is missing would not be seen.
-        let rel = class_of(&program, "Rel");
-        let touch = rel.methods.iter().find(|m| m.function.name == "touch");
-        assert!(touch.unwrap().mutates_this, "{get}");
+        let text = format!("{before}  get(e: Row): Row {{ {get} }}\n}}\n{REL_GIVEN}");
+        assert_told_of_rel(&text, own);
+    }
+}
+
+/// Review of PR #324: a method that gives a part of its arguments gives a part
+/// of its object where the caller puts that in one of them. So does one that
+/// gives what it caught.
+#[test]
+fn a_part_of_an_object_in_an_argument_or_an_error_is_told_of() {
+    let before = "type Row = { n: number };
+class Hit extends Error { row: Row; constructor(row: Row) { super(\"hit\"); this.row = row; } }
+class Box { row: Row; constructor(row: Row) { this.row = row; } open(): Row { return this.row; } }
+function bump(r: Row): void { r.n = 9; }
+function pick(rows: Row[], e: Row): Row { let r: Row; if (e.n === 1) { r = rows[0]!; } else { r = e; } return r; }
+class Rel {
+  rows: Row[] = [{ n: 1 }];
+  get(e: Row): Row { return e; }
+  first(rows: Row[], e: Row): Row { return rows[0] ?? e; }
+  orMake(e: Row, make: () => Row): Row { if (e.n > 5) return e; return make(); }
+  seek(n: number): void { for (const r of this.rows) if (r.n === n) throw new Hit(r); }
+  tried(e: Row): Row { try { this.seek(e.n); } catch (x) { if (x instanceof Hit) return x.row; } return e; }
+  logged(e: Row): Row { try { this.seek(5); } catch (x) { console.log((x as Error).message); } return e; }
+";
+    for (touch, own) in [
+        ("bump(this.orMake(e, () => this.rows[0]!));", true),
+        ("bump(this.first([this.rows[0]!], e));", true),
+        (
+            "let r: Row; if (e.n === 1) { r = this.rows[0]!; } else { r = e; } bump(this.get(r));",
+            true,
+        ),
+        ("bump(this.tried(e));", true),
+        // What a function, or a method of another object, was given.
+        ("bump(this.get(pick(this.rows, e)));", true),
+        (
+            "const box = new Box(this.rows[0]!); bump(this.get(box.open()));",
+            true,
+        ),
+        // Nothing of the object in the argument, nor in the error.
+        ("bump(this.first([e], e));", false),
+        ("bump(this.logged(e));", false),
+    ] {
+        let text = format!("{before}  touch(e: Row): void {{ {touch} }}\n}}\n{REL_GIVEN}");
+        assert_told_of_rel(&text, own);
     }
 }
 
