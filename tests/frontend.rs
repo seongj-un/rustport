@@ -4183,6 +4183,86 @@ fn top_level_destructuring_binds_a_constant_for_each_name() {
     );
 }
 
+/// Issue #252: a static field changes also through a name a pattern gives
+/// it, `Object.assign` and the like, and a key or a cast that hides which
+/// field it is: then every one the key may name is state. Each program with
+/// what changes and the lines that are refused.
+#[test]
+fn static_fields_change_by_whatever_way_they_are_reached() {
+    let shop = "class Shop {\n  static items: number[] = [];\n  static other: number[] = [];\n  static count = 0;\n  static label = \"a\";\n  static make = (): number => 1;\n}\n";
+    let every = [
+        "Shop.items",
+        "Shop.other",
+        "Shop.count",
+        "Shop.label",
+        "Shop.make",
+    ];
+    let cases: &[(&str, &[&str], &[u32])] = &[
+        (
+            "const { items } = Shop;\nitems.push(1);\nconsole.log(items.length, Shop.items.length);\n",
+            &["Shop.items"],
+            &[8],
+        ),
+        (
+            "const { items } = Shop;\nitems.push(1);\nconsole.log(items.length);\n",
+            &["items"],
+            &[],
+        ),
+        (
+            "const { items, count } = Shop;\nconsole.log(items.length, count, Shop.items.length);\n",
+            &[],
+            &[],
+        ),
+        (
+            "function add(): void { const { items } = Shop; items.push(1); }\nadd();\n",
+            &["Shop.items"],
+            &[],
+        ),
+        ("Object.assign(Shop, { count: 5 });\n", &["Shop.count"], &[]),
+        (
+            "const more = { count: 5 };\nObject.assign(Shop, more);\n",
+            &every,
+            &[],
+        ),
+        (
+            "const key = process.argv[2] ?? \"count\";\n(Shop as any)[key] = 7;\n",
+            &every,
+            &[],
+        ),
+        (
+            "const kind: \"items\" | \"other\" = process.argv.length > 2 ? \"items\" : \"other\";\nShop[kind].push(1);\n",
+            &["Shop.items", "Shop.other"],
+            &[],
+        ),
+        (
+            "(Shop as any).label = \"b\";\nReflect.set(Shop, \"count\", 1);\nObject.defineProperty(Shop, \"make\", { value: () => 2 });\n",
+            &["Shop.count", "Shop.label", "Shop.make"],
+            &[],
+        ),
+        (
+            "(Shop as any).items.push(1);\ndelete (Shop as any).count;\n",
+            &["Shop.items", "Shop.count"],
+            &[],
+        ),
+        (
+            "class Sub extends Shop {}\nObject.assign(Sub, { count: 5 });\n",
+            &["Shop.count"],
+            &[9],
+        ),
+    ];
+    for (more, changed, refused) in cases {
+        let program = read_main(&format!("{shop}{more}"));
+        let found = constants(&program);
+        let mutated: Vec<&str> = (found.iter())
+            .filter(|(_, _, mutated, _)| *mutated)
+            .map(|(name, ..)| name.as_str())
+            .collect();
+        assert_eq!(mutated, *changed, "{more}");
+        let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+        assert_eq!(lines, *refused, "{more}{:?}", program.unsupported);
+    }
+}
+
 /// Declarations the rules have no place for are listed with their reason.
 #[test]
 fn top_level_variables_without_a_place_are_listed() {
@@ -5768,6 +5848,7 @@ class Fixed extends Error { constructor(m: string) { super(m); this.name = \"Fir
 class Own extends Error { constructor(m: string) { super(m); this.name = Own.name; } }
 class Some extends Error { constructor(m: string) { super(m); if (m) this.name = \"Some\"; } }
 class Given extends Error { constructor(name: string) { super(\"\"); this.name = name; } }
+class Defined extends Error { constructor(m: string) { super(m); Object.defineProperty(this, \"name\", { value: \"DefinedError\" }); } }
 class Plain extends Error { constructor(m: string) { super(m); } }
 class A extends Base {}
 class B extends Made {}
@@ -5776,6 +5857,7 @@ class D extends Own {}
 class E extends Some {}
 class F extends Given {}
 class G extends Plain {}
+class H extends Defined {}
 class Alone extends Error { constructor(m: string) { super(m); this.name = \"Alone\"; } }
 console.log([new A(\"\"), new B(\"\"), new C(\"\"), new D(\"\"), new E(\"\"), new F(\"\"), new G(\"\")].map((e) => e.name));
 ",
@@ -5787,6 +5869,7 @@ console.log([new A(\"\"), new B(\"\"), new C(\"\"), new D(\"\"), new E(\"\"), ne
     assert_eq!(name("Own"), Some("\"Own\""));
     assert_eq!(name("Some"), Some("if (m) this.name = \"Some\";"));
     assert_eq!(name("Given"), Some("name"));
+    assert_eq!(name("Defined"), Some("\"DefinedError\""));
     assert_eq!(name("Plain"), None);
     // Nothing extends it.
     assert_eq!(name("Alone"), None);

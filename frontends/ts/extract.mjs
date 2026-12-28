@@ -2118,9 +2118,54 @@ function getterOf(e) {
 /** The static field (its constant's declaration) that `Shop.count`, or
  * `this.count` in a static method, names. */
 function staticField(e) {
+  const fields = staticFields(e);
+  return fields.length === 1 ? fields[0] : undefined;
+}
+
+/** The static fields that `e` may name: one of `(Shop as any).count`, all of
+ * `Shop[key]` where the type of `key` does not tell (issue #252). */
+function staticFields(e) {
+  if (!isAccess(e)) return [];
   const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e.argumentExpression);
   const decl = symbol?.valueDeclaration;
-  return decl && ts.isPropertyDeclaration(decl) && constItems.has(decl) ? decl : undefined;
+  if (decl && ts.isPropertyDeclaration(decl)) return constItems.has(decl) ? [decl] : [];
+  return ts.isPropertyAccessExpression(e) && symbol !== undefined ? [] : fieldsOf(e.expression, e).filter((d) => constItems.has(d));
+}
+
+/** The static fields of the class `owner` that `at` may name: an access, a
+ * name in an object literal or an expression that gives the key. All of them
+ * without `at`. */
+function fieldsOf(owner, at) {
+  const type = checker.getTypeAtLocation(bare(owner));
+  let members;
+  if (at === undefined) members = checker.getPropertiesOfType(type).filter((p) => !ts.isPrivateIdentifier(p.valueDeclaration?.name ?? p));
+  else if (ts.isPropertyAccessExpression(at)) members = [checker.getPropertyOfType(type, at.name.text)];
+  else if (ts.isElementAccessExpression(at)) members = membersOf(type, at.argumentExpression);
+  else if (ts.isComputedPropertyName(at)) members = membersOf(type, at.expression);
+  else if (ts.isObjectLiteralElementLike(at.parent)) members = [checker.getPropertyOfType(type, at.text)];
+  else members = membersOf(type, at);
+  return staticFieldsAmong(members);
+}
+
+/** What declares the static fields of the program among `members`. */
+const staticFieldsAmong = (members) => members.map((member) => member?.valueDeclaration)
+  .filter((d) => d !== undefined && ts.isPropertyDeclaration(d) && hasModifier(d, ts.SyntaxKind.StaticKeyword) && isProjectFile(d.getSourceFile()));
+
+/** The static fields that `call` writes, of the class it is given:
+ * `Object.assign(Shop, { count: 5 })`, `Reflect.set(Shop, key, 1)`. */
+function fieldsWritten(call) {
+  const callee = bare(call.expression);
+  if (!ts.isPropertyAccessExpression(callee) || call.arguments.length < 2) return [];
+  const { text: name } = callee.name;
+  const [owner, ...others] = call.arguments;
+  const byKey = (isGlobalName(callee.expression, "Object") && name === "defineProperty")
+    || (isGlobalName(callee.expression, "Reflect") && ["defineProperty", "deleteProperty", "set"].includes(name));
+  if (byKey) return fieldsOf(owner, others[0]);
+  if (!isGlobalName(callee.expression, "Object") || !["assign", "defineProperties"].includes(name)) return [];
+  // An object that is not written here may have any key.
+  const objects = others.map(bare);
+  const isWritten = objects.every((o) => ts.isObjectLiteralExpression(o) && o.properties.every((p) => p.name !== undefined));
+  return isWritten ? objects.flatMap((o) => o.properties).flatMap((p) => fieldsOf(owner, p.name)) : fieldsOf(owner);
 }
 
 /** What `node` assigns to: `x` of `x = 1`, `x += 1`, `x++` and `for (x of
@@ -2205,25 +2250,34 @@ const isAccessor = (symbol) => symbol !== undefined && (symbol.flags & ts.Symbol
 
 /** The accessors of `type` whose name `key`, an expression, may be: all of
  * them where its type does not tell. */
-function accessorsOf(type, key) {
+const accessorsOf = (type, key) => membersOf(type, key).filter(isAccessor);
+
+/** Likewise its members of any kind. */
+function membersOf(type, key) {
   const given = checker.getTypeAtLocation(key);
   const keys = checker.getBaseConstraintOfType(given) ?? given;
   if (keys.flags & ts.TypeFlags.NumberLike) return [];
   const names = keys.isUnion() ? keys.types : [keys];
   const of = checker.getApparentType(type);
   return (names.every((t) => t.isStringLiteral()) ? names.map((t) => checker.getPropertyOfType(of, t.value))
-    : checker.getPropertiesOfType(of)).filter(isAccessor);
+    : checker.getPropertiesOfType(of));
 }
 
 /** The accessors that taking `el` out of an object may read (`const { size }
  * = box`). */
-function boundAccessors(el) {
+const boundAccessors = (el) => boundMembers(el).filter(isAccessor);
+
+/** The members that `el` of a pattern may take its value from. */
+function boundMembers(el) {
   if (!ts.isObjectBindingPattern(el.parent) || el.dotDotDotToken) return [];
   const key = el.propertyName ?? el.name;
   const type = checker.getTypeAtLocation(el.parent);
-  if (ts.isComputedPropertyName(key)) return accessorsOf(type, key.expression);
-  return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? [checker.getPropertyOfType(type, key.text)].filter(isAccessor) : [];
+  if (ts.isComputedPropertyName(key)) return membersOf(type, key.expression);
+  return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? [checker.getPropertyOfType(type, key.text)] : [];
 }
+
+/** The static fields among them: `items` of `const { items } = Shop`. */
+const boundFields = (el) => staticFieldsAmong(boundMembers(el));
 
 /** What a unit does directly: throws not caught inside, calls, and
  * changes to `this`, to its parameters and to module constants.
@@ -2432,7 +2486,9 @@ function scanUnit(body, params, unit) {
       for (const part of name.elements) {
         if (ts.isOmittedExpression(part)) continue;
         const getter = boundAccessors(part).flatMap((s) => s.declarations ?? []).find((d) => ts.isGetAccessor(d) && units.has(d));
-        bind(part.name, getter === undefined ? element(v, part) : given(element(v, part), getter));
+        const [field, other] = boundFields(part).filter((d) => constItems.has(d));
+        if (field !== undefined && other === undefined) bind(part.name, { who: field, copy: false, read: part.pos });
+        else bind(part.name, getter === undefined ? element(v, part) : given(element(v, part), getter));
       }
     }
   };
@@ -2454,22 +2510,34 @@ function scanUnit(body, params, unit) {
       }
     }
   };
+  // The value of `e` is changed in place, also when `e` is one of several
+  // static fields (`Shop[key].push(1)`).
+  const changedIn = (e) => {
+    const fields = staticFields(bare(e));
+    if (fields.length < 2) return changed(value(e));
+    for (const field of fields) if (!unchangeable(checker.getTypeAtLocation(field.name))) changed({ who: field, copy: false });
+  };
+  // `node` gives the static `fields` of the class `owner` another value.
+  const setFields = (node, owner, fields) => {
+    const on = bare(owner);
+    const named = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
+    for (const field of fields) {
+      facts.constsMutated.add(field);
+      // `NotFound.count = 1` gives the class that extends the field's one
+      // of its own; `this` in a static method may be such a class.
+      if (extendedClasses.has(field.parent) && named !== field.parent) {
+        facts.staticSets.push({ node, below: named !== undefined && ts.isClassDeclaration(named) });
+      }
+    }
+  };
   // An assignment target, `++`/`--` operand or `delete` operand changes
   // the object it is a member or element of.
   const changedAt = (target) => {
     const e = bare(target);
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
-      const field = staticField(e);
-      if (field !== undefined) {
-        facts.constsMutated.add(field);
-        // `NotFound.count = 1` gives the class that extends the field's one
-        // of its own; `this` in a static method may be such a class.
-        const on = bare(e.expression);
-        const named = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
-        if (extendedClasses.has(field.parent) && named !== field.parent) {
-          facts.staticSets.push({ node: e, below: named !== undefined && ts.isClassDeclaration(named) });
-        }
-      } else changed(value(e.expression));
+      const fields = staticFields(e);
+      if (fields.length > 0) setFields(e, e.expression, fields);
+      else changedIn(e.expression);
     }
     // `process.exitCode = 1`
     const root = rootName(e);
@@ -2527,6 +2595,7 @@ function scanUnit(body, params, unit) {
       if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression), node.expression);
     }
     if (ts.isBindingElement(node)) {
+      for (const field of boundFields(node)) if (constItems.has(field)) facts.reads.add(field);
       const from = ts.isVariableDeclaration(node.parent.parent) ? node.parent.parent.initializer : undefined;
       for (const symbol of boundAccessors(node)) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent), from);
     }
@@ -2543,7 +2612,9 @@ function scanUnit(body, params, unit) {
       if (readsDeclaredOnly(node)) facts.localTime.push({ node, name: node.text, declared: true });
       let d = withBody(namedSymbol(node)?.valueDeclaration);
       if (d && ts.isAccessor(d)) d = undefined;
-      if (constItems.has(d)) facts.reads.add(d);
+      // `items` in `const { items } = Shop` is a name it makes.
+      const isMade = ts.isBindingElement(node.parent) && node.parent.name === node;
+      if (constItems.has(d) && !isMade) facts.reads.add(d);
       if (d && ts.isClassDeclaration(d)) facts.classes.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
       if (d && units.has(d)) {
@@ -2551,6 +2622,8 @@ function scanUnit(body, params, unit) {
         if (!caught && ts.isFunctionLike(d) && isHandedOn(node)) facts.callees.add(d);
       }
     }
+    // Where no name says it: `Shop["count"]`, `(Shop as any).count`.
+    for (const field of staticFields(node)) facts.reads.add(field);
     if (ts.isAwaitExpression(node)) facts.effects = true;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
@@ -2657,7 +2730,7 @@ function scanUnit(body, params, unit) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
-          changed(value(node.expression.expression));
+          changedIn(node.expression.expression);
           if (REMOVING_METHODS.has(node.expression.name.text)) takesOut(node.expression.expression, removedBy(node));
           else putsIn(node.arguments);
           // `process.argv.shift()`
@@ -2668,8 +2741,10 @@ function scanUnit(body, params, unit) {
         if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
           && node.expression.expression.text === "Object" && node.expression.name.text === "assign"
           && node.arguments.length > 0) {
-          changed(value(node.arguments[0]));
+          changedIn(node.arguments[0]);
         }
+        const written = fieldsWritten(node).filter((d) => constItems.has(d));
+        if (written.length > 0) setFields(node, node.arguments[0], written);
       }
     }
     ts.forEachChild(node, (child) => visit(child, caught));
@@ -3695,11 +3770,19 @@ function nameSetBy(ctor) {
   let set;
   const visit = (node, statement) => {
     if (ts.isClassLike(node) || (ts.isFunctionLike(node) && !ts.isArrowFunction(node))) return;
+    const isPlain = node.parent === statement && ts.isExpressionStatement(statement);
     if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) {
       const target = bare(node.left);
       if (ts.isPropertyAccessExpression(target) && target.name.text === "name" && bare(target.expression).kind === ts.SyntaxKind.ThisKeyword) {
-        const plain = node.operatorToken.kind === ts.SyntaxKind.EqualsToken && node.parent === statement && ts.isExpressionStatement(statement);
-        set = plain ? nameGiven(bare(node.right)) : statement.getText();
+        set = isPlain && node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? nameGiven(bare(node.right)) : statement.getText();
+      }
+    }
+    // `Object.defineProperty(this, "name", { value: "NotFound" })`
+    if (ts.isCallExpression(node) && node.expression.getText() === "Object.defineProperty" && node.arguments.length === 3) {
+      const [target, key, how] = node.arguments.map(bare);
+      if (target.kind === ts.SyntaxKind.ThisKeyword && ts.isStringLiteralLike(key) && key.text === "name") {
+        const value = ts.isObjectLiteralExpression(how) ? how.properties.find((p) => ts.isPropertyAssignment(p) && p.name.getText() === "value") : undefined;
+        set = isPlain && value ? nameGiven(bare(value.initializer)) : statement.getText();
       }
     }
     ts.forEachChild(node, (child) => visit(child, statement));
@@ -3865,9 +3948,11 @@ function memberAssigned(decl) {
     const visit = (node) => {
       for (const target of assignedBy(node)) {
         const e = bare(target);
-        const name = ts.isPropertyAccessExpression(e) ? e.name : ts.isElementAccessExpression(e) ? e.argumentExpression : undefined;
-        if (name) assignedMembers.add(checker.getSymbolAtLocation(name)?.valueDeclaration);
+        if (!isAccess(e)) continue;
+        assignedMembers.add(checker.getSymbolAtLocation(e.name ?? e.argumentExpression)?.valueDeclaration);
+        fieldsOf(e.expression, e).forEach((field) => assignedMembers.add(field));
       }
+      if (ts.isCallExpression(node)) fieldsWritten(node).forEach((field) => assignedMembers.add(field));
       ts.forEachChild(node, visit);
     };
     for (const rel of files) visit(program.getSourceFile(path.join(root, rel)));
@@ -3927,17 +4012,19 @@ function topLevelPattern(statement, decl, module, topLevel) {
   const code = [decl.initializer];
   const bound = [];
   // `sources`: the expressions the pattern's value may come from, each with
-  // the first property on the way to it.
+  // the first property on the way to it, the part of the pattern that takes
+  // that (`by`), and the next property.
   const names = new Map();
   const walk = (pattern, sources) => {
     pattern.elements.forEach((el, index) => {
       if (ts.isOmittedExpression(el)) return;
       if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) code.push(el.propertyName.expression);
-      if (boundAccessors(el).length > 0) code.push(el);
+      if (boundAccessors(el).length > 0 || boundFields(el).length > 0) code.push(el);
       else if (el.initializer) code.push(el.initializer);
       const name = el.propertyName ?? el.name;
       const key = ts.isArrayBindingPattern(pattern) ? String(index) : ts.isComputedPropertyName(name) ? null : name.text;
-      const from = sources.map((source) => ({ from: source.from, key: source.key === undefined ? key : source.key }));
+      const from = sources.map((source) => (source.key === undefined ? { from: source.from, key, by: el }
+        : { ...source, next: source.next === undefined ? key : source.next }));
       if (el.initializer) from.push({ from: el.initializer });
       // `...rest` is a new value.
       if (el.dotDotDotToken) from.length = 0;
@@ -4444,12 +4531,17 @@ function refuseSecondNames() {
       if (unchangeable(type) || type.getCallSignatures().length > 0) continue;
       // Two names of one object in Rust too (issue #157).
       if (byInterface.isObject(type)) continue;
-      for (const { from, key } of sources) {
-        for (const part of partsOf(from)) {
+      for (const { from, key: first, by, next } of sources) {
+        // `const { items } = Shop` names the constant `Shop.items`.
+        const fields = by === undefined ? [] : boundFields(by).filter((d) => constItems.has(d));
+        const key = fields.length > 0 ? next : first;
+        for (const part of fields.length > 0 ? fields.map((root) => ({ root, copy: false })) : partsOf(from)) {
           if ((part.copy && key === undefined) || part.root === decl) continue;
           links.push({ decl, value, root: part.root, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) });
-          if (!roots.has(from)) roots.set(from, new Set());
-          roots.get(from).add(part.root);
+          for (const code of fields.length > 0 ? [from, by] : [from]) {
+            if (!roots.has(code)) roots.set(code, new Set());
+            roots.get(code).add(part.root);
+          }
         }
       }
     }
