@@ -1148,6 +1148,173 @@ fn a_field_is_set_only_when_every_way_through_the_constructor_sets_it() {
     assert_eq!(held(&program, "Main.Calm"), ["own: String"]);
 }
 
+/// An object of an inner class has the one around it without a word, also
+/// when a class above declares the inner one or a lambda makes it.
+#[test]
+fn a_constructor_that_makes_an_inner_object_gives_its_own_out() {
+    let classes = [
+        // (name, what is before the braces, body, whether `name` can be null)
+        (
+            "Direct",
+            "",
+            "Direct() { new In(); name = \"x\"; } class In { }",
+            true,
+        ),
+        (
+            "Below",
+            "extends Base",
+            "Below() { new Mine(); name = \"x\"; } String tell() { return name; }",
+            true,
+        ),
+        (
+            "Referred",
+            "extends Base",
+            "Referred() { Supplier<Mine> made = Mine::new; made.get(); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Lazy",
+            "",
+            "Lazy() { Supplier<In> made = () -> new In(); made.get(); name = \"x\"; } class In { }",
+            true,
+        ),
+        (
+            "Lent",
+            "extends Base",
+            "Lent() { Supplier<Object> made = () -> { Supplier<Mine> all = Mine::new; return all.get(); }; made.get(); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Named",
+            "",
+            "Named() { Supplier<Named> self = () -> Named.this; self.get(); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Late",
+            "",
+            "Late() { name = \"x\"; new In(); } class In { }",
+            false,
+        ),
+        (
+            "Local",
+            "",
+            "Local() { class Here { String tell() { return name; } } new Here().tell(); name = \"x\"; }",
+            true,
+        ),
+        // The object itself, by every way there is.
+        (
+            "Held",
+            "",
+            "Held() { new Keeps(this); name = \"x\"; } record Keeps(Held of) { Keeps { System.out.println(of.name); } }",
+            true,
+        ),
+        (
+            "Nested",
+            "",
+            "Nested() { new Part(this); name = \"x\"; } static class Part { Part(Nested of) { System.out.println(of.name); } }",
+            true,
+        ),
+        (
+            "Unnamed",
+            "",
+            "Unnamed() { new Object() { void tell() { System.out.println(name); } }.tell(); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Listed",
+            "",
+            "static final List<Listed> ALL = new ArrayList<>(); Listed() { ALL.add(this); name = \"x\"; }",
+            true,
+        ),
+        (
+            "Last",
+            "",
+            "static Last last; Last() { last = this; name = \"x\"; }",
+            true,
+        ),
+        (
+            "Shown",
+            "",
+            "Shown() { Runnable show = this::show; show.run(); name = \"x\"; } void show() { System.out.println(name); }",
+            true,
+        ),
+        // The same in what runs before the constructor.
+        (
+            "First",
+            "",
+            "Object first = new In(); { name = \"x\"; } class In { }",
+            true,
+        ),
+        (
+            "FirstLazy",
+            "extends Base",
+            "Supplier<Mine> first = () -> new Mine(); { name = \"x\"; }",
+            true,
+        ),
+        (
+            "FirstListed",
+            "",
+            "static final List<FirstListed> ALL = new ArrayList<>(); { ALL.add(this); } { name = \"x\"; }",
+            true,
+        ),
+        (
+            "FirstShown",
+            "",
+            "Runnable show = this::show; { name = \"x\"; } void show() { System.out.println(name); }",
+            true,
+        ),
+        (
+            "FirstNested",
+            "",
+            "Part part = new Part(this); FirstNested() { name = \"x\"; } static class Part { Part(FirstNested of) { System.out.println(of.name); } }",
+            true,
+        ),
+        (
+            "FirstSet",
+            "",
+            "{ name = \"x\"; } Object in = new In(); Runnable show = this::show; FirstSet() { } void show() { } class In { }",
+            false,
+        ),
+        // Objects that have none around them, or another one.
+        (
+            "Apart",
+            "",
+            "Apart() { new On(); name = \"x\"; } static class On { }",
+            false,
+        ),
+        (
+            "Free",
+            "",
+            "Free() { Supplier<On> made = () -> new On(); made.get(); name = \"x\"; } static class On { }",
+            false,
+        ),
+        (
+            "Around",
+            "",
+            "Around() { name = \"x\"; } class Side { } class Own { String own; Own() { new Side(); Supplier<Side> s = () -> new Side(); Supplier<Around> a = () -> Around.this; own = \"y\"; } }",
+            false,
+        ),
+    ];
+    let mut text = String::from(
+        "import java.util.ArrayList;\nimport java.util.List;\nimport java.util.function.Supplier;\n\npublic class Main {\n    static class Base { class Mine { Mine() { tell(); } } String tell() { return \"\"; } }\n",
+    );
+    for (name, above, body, _) in &classes {
+        text.push_str(&format!(
+            "    static class {name} {above} {{ String name; {body} }}\n"
+        ));
+    }
+    text.push_str("    public static void main(String[] args) { }\n}\n");
+    let program = read_files(&[("Main.java", &text)]);
+    assert_eq!(unsupported(&program), []);
+    for (name, _, body, expected) in &classes {
+        let shown = shown(&field(&program, &format!("Main.{name}"), "name").ty);
+        let wanted = if *expected { "String?" } else { "String" };
+        assert_eq!(shown, wanted, "{name}: {body}");
+    }
+    assert_eq!(held(&program, "Main.Around.Own"), ["own: String"]);
+}
+
 #[test]
 fn a_static_field_read_before_its_step_is_not_set_yet() {
     let program = read_files(&[(
