@@ -598,10 +598,16 @@ function resolved(identifier) {
   return symbol;
 }
 
-/** The outside module an imported name comes from (`fs` for `node:fs`), or undefined. */
-function importedModule(identifier) {
-  const symbol = symbolAt(identifier);
-  if (!symbol || !(symbol.flags & ts.SymbolFlags.Alias)) return undefined;
+/** An outside module's name as the facts give it: `fs` for `fs/promises`,
+ * `@scope/name` for a scoped package. `bare`: without `node:`. */
+function moduleName(bare) {
+  const parts = bare.split("/");
+  return bare.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+}
+
+/** The outside module the name of an import (`symbol`, an alias) comes
+ * from (`fs` for `node:fs`), or undefined. */
+function importedModule(symbol) {
   const importOf = (d) => {
     while (d && !ts.isImportDeclaration(d) && !ts.isImportEqualsDeclaration(d)) d = d.parent;
     return d;
@@ -612,15 +618,158 @@ function importedModule(identifier) {
   const spec = ts.isImportDeclaration(decl) ? decl.moduleSpecifier
     : ts.isExternalModuleReference(decl.moduleReference) ? decl.moduleReference.expression : undefined;
   if (!spec || !ts.isStringLiteral(spec) || spec.text.startsWith(".")) return undefined;
-  const bare = spec.text.replace(/^node:/, "");
-  const parts = bare.split("/");
-  return bare.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  return moduleName(spec.text.replace(/^node:/, ""));
 }
 
-/** What an identifier in an expression refers to. */
+// What a core can write of the modules outside the project (issue #353):
+// these members of `node:path`, for which the runtime has a function
+// (`js::path_join`) or states the value (`path.sep`) and which a partial
+// core may name. `path.posix` is `path` there. `path.resolve` and
+// `path.relative` read the folder the process runs in, which a core may
+// not, and nothing of any other module is in a core's reach. Two things
+// are judged by it, both where a name would otherwise go unseen: a module
+// binding's initializer (`directInit`) and a name another file of the
+// project passes on (`passedOn`). A function that names an outside module
+// itself is left out whatever it names of it, as before. A test holds the
+// list against the runtime and the names the crate check refuses
+// (tests/partial_ts.rs).
+const CORE_PATH_MODULES = new Set(["path", "path/posix"]);
+const CORE_PATH_MEMBERS = new Set(["join", "normalize", "isAbsolute", "dirname", "basename", "extname", "parse", "format",
+  "sep", "delimiter"]);
+/** How many imports and re-exports a name is followed through. */
+const MAX_PASSED_ON = 8;
+
+/** The module an import or re-export names, a string literal, for the
+ * declaration of an alias in it; else undefined. */
+function specifierOf(d) {
+  let n = d;
+  while (n && !ts.isImportDeclaration(n) && !ts.isExportDeclaration(n) && !ts.isImportEqualsDeclaration(n)) n = n.parent;
+  if (!n) return undefined;
+  const spec = ts.isImportEqualsDeclaration(n)
+    ? (ts.isExternalModuleReference(n.moduleReference) ? n.moduleReference.expression : undefined)
+    : n.moduleSpecifier;
+  return spec && ts.isStringLiteral(spec) ? spec : undefined;
+}
+
+/** The outside modules a file of the project passes on whole (`export *
+ * from "node:url"`), without `node:`: its own and those of the files of
+ * the project it passes on whole. Once per file. */
+const starsMemo = new Map();
+function outsideStars(sf) {
+  const known = starsMemo.get(sf);
+  if (known) return known;
+  const found = new Set();
+  const seen = new Set();
+  const todo = [sf];
+  while (todo.length > 0) {
+    const file = todo.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const s of file.statements) {
+      if (!ts.isExportDeclaration(s) || s.exportClause || s.isTypeOnly || !s.moduleSpecifier
+        || !ts.isStringLiteral(s.moduleSpecifier)) continue;
+      if (!s.moduleSpecifier.text.startsWith(".")) {
+        found.add(s.moduleSpecifier.text.replace(/^node:/, ""));
+        continue;
+      }
+      const next = checker.getSymbolAtLocation(s.moduleSpecifier)?.declarations?.find((d) => ts.isSourceFile(d));
+      if (next && isProjectFile(next)) todo.push(next);
+    }
+  }
+  const list = [...found].sort();
+  starsMemo.set(sf, list);
+  return list;
+}
+
+/** Where the name of an import or re-export (`symbol`, an alias) is from
+ * when that is outside the project: every `{ spec, name }` it may be
+ * (`spec` without `node:`; `name`: its name there, `*` for the module
+ * itself), through the files of the project that pass it on (`export {
+ * readFileSync } from "node:fs"`, an import exported again, `export * as`;
+ * issue #353). A name only an `export * from "<outside>"` can give is of
+ * one of the modules passed on that way; which one is not known, so each
+ * is listed. Empty for a name of the project. Once per symbol. */
+const originsMemo = new Map();
+function outsideOrigins(symbol) {
+  let found = originsMemo.get(symbol);
+  if (found) return found;
+  found = [];
+  originsMemo.set(symbol, found);
+  // The file of the project the last step asks for the name, and the name.
+  let asked;
+  let s = symbol;
+  for (let i = 0; s !== undefined && i < MAX_PASSED_ON; i++) {
+    asked = undefined;
+    // Not only the first: a type of the same name may stand before the import.
+    for (const d of s.declarations ?? []) {
+      const spec = specifierOf(d);
+      if (spec === undefined) continue;
+      const own = ts.isImportSpecifier(d) || ts.isExportSpecifier(d) ? (d.propertyName ?? d.name).text : "default";
+      // Node's modules are their own default export.
+      const name = own === "default" ? "*" : own;
+      if (!spec.text.startsWith(".")) {
+        found.push({ spec: spec.text.replace(/^node:/, ""), name });
+        return found;
+      }
+      asked = { spec, name };
+      break;
+    }
+    if (!(s.flags & ts.SymbolFlags.Alias)) return found;
+    try {
+      s = checker.getImmediateAliasedSymbol(s);
+    } catch {
+      return found;
+    }
+  }
+  // The file has no such name of its own: an outside module it passes on
+  // whole may (a default export is not passed on that way).
+  if (s === undefined && asked !== undefined && asked.name !== "*") {
+    const file = checker.getSymbolAtLocation(asked.spec)?.declarations?.find((d) => ts.isSourceFile(d));
+    if (file && isProjectFile(file)) for (const spec of outsideStars(file)) found.push({ spec, name: asked.name });
+  }
+  return found;
+}
+
+/** Whether a core can write what `node` is used for, `node` being a name
+ * from outside as `origins` say: a member of `node:path` in the list
+ * above, named itself or read of the module (`path.join`,
+ * `path.posix.join`). The module used any other way is not. */
+function coreCanWrite(node, origins) {
+  return origins.some(({ spec, name }) => {
+    if (!CORE_PATH_MODULES.has(spec)) return false;
+    let at = node;
+    let member = name;
+    while (member === "*" || member === "posix") {
+      const read = namespaceRead(at);
+      if (!read) return false;
+      at = read.node;
+      member = read.name;
+    }
+    return CORE_PATH_MEMBERS.has(member);
+  });
+}
+
+/** What a name that files of the project pass on from outside is where
+ * `node` uses it (issue #353): a use of the modules it may be from. Or
+ * undefined: a name of the project, or one a core can write (`join` of
+ * `node:path`), which stays what it was before, a global of that name. */
+function passedOn(symbol, node) {
+  if (!symbol || !(symbol.flags & ts.SymbolFlags.Alias)) return undefined;
+  const origins = outsideOrigins(symbol);
+  if (origins.length === 0 || coreCanWrite(node, origins)) return undefined;
+  return { kind: "external", names: [...new Set(origins.map((o) => moduleName(o.spec)))].sort() };
+}
+
+/** What an identifier in an expression refers to. `external`: the outside
+ * modules (`names`) it is from, one unless only an `export *` gives it. */
 function kindOf(identifier) {
-  const outside = importedModule(identifier);
-  if (outside !== undefined) return { kind: "external", name: outside };
+  const symbol = symbolAt(identifier);
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) {
+    const outside = importedModule(symbol);
+    if (outside !== undefined) return { kind: "external", names: [outside] };
+    const passed = passedOn(symbol, identifier);
+    if (passed !== undefined) return passed;
+  }
   return symbolKind(resolved(identifier), identifier.text);
 }
 
@@ -656,10 +805,12 @@ function symbolKind(symbol, text) {
 // a computed key, spread) may reach every export. Its exports by name,
 // once per module.
 const exportsMemo = new Map();
+const ownExportsMemo = new Map();
 function exportsOf(moduleSymbol) {
   let byName = exportsMemo.get(moduleSymbol);
   if (byName) return byName;
   byName = new Map();
+  const own = new Map();
   let list = [];
   try {
     list = checker.getExportsOfModule(moduleSymbol);
@@ -676,9 +827,19 @@ function exportsOf(moduleSymbol) {
       }
     }
     byName.set(s.name, target);
+    own.set(s.name, s);
   }
   exportsMemo.set(moduleSymbol, byName);
+  ownExportsMemo.set(moduleSymbol, own);
   return byName;
+}
+
+/** A project module's export `name` as the module declares it: an alias
+ * where it passes the name on (`export { x } from "./other.ts"`), not what
+ * that stands for; undefined without such an export. */
+function exportOf(moduleSymbol, name) {
+  exportsOf(moduleSymbol);
+  return ownExportsMemo.get(moduleSymbol).get(name);
 }
 
 /** The member read `o.name` or `o["name"]` a namespace identifier starts
@@ -946,21 +1107,24 @@ function aliasText(init) {
   return undefined;
 }
 
-/** The globals a module binding's initializer names, as a function names
- * them (`Date`, `Date.now`), with those of the bindings it reads: its
- * readers name them too. Not inside a function it holds: that runs only
- * when called, and calling through such a binding (opaque by its type)
- * counts as changing it. Once per declaration. */
-const initGlobalsMemo = new Map();
+/** What a module binding's initializer names that its readers name with
+ * it: the globals, as a function names them (`Date`, `Date.now`), and the
+ * modules outside the project of which it uses what a core cannot write
+ * (`external`; issue #353: `const home = homedir()` was a constant of the
+ * core, which has no `homedir`), with those of the bindings it reads. Not
+ * inside a function it holds: that runs only when called, and calling
+ * through such a binding (opaque by its type) counts as changing it. Once
+ * per declaration. */
+const initNamesMemo = new Map();
 const directInitMemo = new Map();
 const membersOfAnyKey = new Map(); // type -> what `x[k]` may read from it
 
-/** The globals `decl`'s initializer names itself and the module bindings
- * it reads, once per declaration. */
+/** The globals and outside modules `decl`'s initializer names itself and
+ * the module bindings it reads, once per declaration. */
 function directInit(decl) {
   let info = directInitMemo.get(decl);
   if (info) return info;
-  info = { globals: new Set(), deps: [] };
+  info = { globals: new Set(), external: new Set(), deps: [] };
   directInitMemo.set(decl, info);
   const walk = (n) => {
     if (ts.isIdentifier(n)) {
@@ -973,6 +1137,15 @@ function directInit(decl) {
         if (!name.includes(".") && ts.isPropertyAccessExpression(p) && p.expression === n) info.globals.add(`${name}.${p.name.text}`);
       } else if (k.kind === "state" && k.decl !== decl) {
         info.deps.push(k.decl);
+      } else if (k.kind === "external") {
+        // `join("data", "names.txt")` of `node:path` is the core's to
+        // write; `homedir()`, `readFileSync(..)` and `resolve(..)` are not.
+        if (!coreCanWrite(n, outsideOrigins(symbolAt(n)))) for (const m of k.names) info.external.add(m);
+      } else if (k.kind === "namespace") {
+        // `io.homedir()`, `io` being a file that passes `node:os` on.
+        const read = namespaceRead(n);
+        const passed = read ? passedOn(exportOf(k.symbol, read.name), read.node) : undefined;
+        if (passed) for (const m of passed.names) info.external.add(m);
       }
       return;
     }
@@ -985,8 +1158,8 @@ function directInit(decl) {
   return info;
 }
 
-function initGlobals(decl) {
-  const known = initGlobalsMemo.get(decl);
+function initNames(decl) {
+  const known = initNamesMemo.get(decl);
   if (known) return known;
   // Without recursion: a chain of n bindings, each reading the next one
   // declared after it, is n deep.
@@ -994,19 +1167,24 @@ function initGlobals(decl) {
   const open = new Set();
   while (stack.length > 0) {
     const [d, done] = stack.pop();
-    if (initGlobalsMemo.has(d)) continue;
+    if (initNamesMemo.has(d)) continue;
     const info = directInit(d);
     if (!done) {
       open.add(d);
       stack.push([d, true]);
-      for (const dep of info.deps) if (!initGlobalsMemo.has(dep) && !open.has(dep)) stack.push([dep, false]);
+      for (const dep of info.deps) if (!initNamesMemo.has(dep) && !open.has(dep)) stack.push([dep, false]);
       continue;
     }
-    const found = new Set(info.globals);
-    for (const dep of info.deps) for (const g of initGlobalsMemo.get(dep) ?? []) found.add(g);
-    initGlobalsMemo.set(d, found);
+    const found = { globals: new Set(info.globals), external: new Set(info.external) };
+    for (const dep of info.deps) {
+      const read = initNamesMemo.get(dep);
+      if (!read) continue;
+      for (const g of read.globals) found.globals.add(g);
+      for (const m of read.external) found.external.add(m);
+    }
+    initNamesMemo.set(d, found);
   }
-  return initGlobalsMemo.get(decl);
+  return initNamesMemo.get(decl);
 }
 
 const CONTAINER_INTERFACES = new Set(["Array", "ReadonlyArray", "Map", "ReadonlyMap", "Set", "ReadonlySet", "String",
@@ -2252,7 +2430,7 @@ function factsOf(entry) {
   const use = (n, k, name) => {
     if (k.kind === "function") calls.add(k.id);
     else if (k.kind === "class") classes.add(k.id);
-    else if (k.kind === "external") external.add(k.name);
+    else if (k.kind === "external") for (const m of k.names) external.add(m);
     else if (k.kind === "state") {
       readsState.add(k.id);
       // Its initializer's globals (`const NOW = Date.now()`; through
@@ -2261,10 +2439,15 @@ function factsOf(entry) {
       // `re.test(s)`).
       const p = n.parent;
       const prop = ts.isPropertyAccessExpression(p) && p.expression === n ? p.name.text : undefined;
-      for (const g of initGlobals(k.decl)) {
+      const init = initNames(k.decl);
+      for (const g of init.globals) {
         builtins.add(g);
         if (prop !== undefined && !g.includes(".")) builtins.add(`${g}.${prop}`);
       }
+      // The outside modules its initializer needs and a core cannot write
+      // (`const home = homedir()`, issue #353): the function reads what
+      // only they give.
+      for (const m of init.external) external.add(m);
       // What the function does with it (issue #99, above `harmless`).
       if (k.opaque) {
         const hold = (decl, part) => holdInto(decl, part, k.id);
@@ -2286,7 +2469,11 @@ function factsOf(entry) {
       const read = k.kind === "namespace" ? namespaceRead(n) : undefined;
       const exports = read ? exportsOf(k.symbol) : undefined;
       if (read && exports.has(read.name) && exports.get(read.name) !== undefined) {
-        use(read.node, symbolKind(exports.get(read.name), read.name), read.name);
+        // `io.readFileSync`, `io` being a file that passes `node:fs` on, is
+        // a use of `fs` (issue #353).
+        const member = passedOn(exportOf(k.symbol, read.name), read.node)
+          ?? symbolKind(exports.get(read.name), read.name);
+        use(read.node, member, read.name);
       } else {
         // Handed on, a computed key, spread, a name it does not export, an
         // export of unknown kind: any of its exports may run or change.

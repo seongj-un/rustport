@@ -698,8 +698,12 @@ fn names_number_map(ts: &str) -> bool {
 /// `new Date(text)`, issue #183), and `ts` does not: every other prompt,
 /// and the recordings keyed by it, stay as they were. `new Date()` and
 /// `new Date(0)` read no text.
-fn hidden_without_use(name: &str, ts: &str) -> bool {
+fn hidden_without_use(name: &str, ts: &str, node: NodeUse) -> bool {
     match name {
+        "cwd" => !node.cwd,
+        "homedir" => !node.homedir,
+        "format_log" => !node.prints,
+        _ if name.starts_with("path_") => !node.path,
         "locale_compare" | "locale_compare_with" => !ts.contains("localeCompare"),
         "to_locale_string" | "to_locale_string_with" => {
             !ts.contains("toLocaleString") && !ts.contains("NumberFormat")
@@ -718,19 +722,67 @@ fn hidden_without_use(name: &str, ts: &str) -> bool {
     }
 }
 
+/// What a TypeScript program uses of Node whose runtime functions only its
+/// prompts show (`node:path`, `process.cwd()`, `os.homedir()`, issue #266;
+/// `console.log` of more than one text, issue #268).
+/// Asked of the whole program: a function that calls `join(dir, name)` does
+/// not show where `join` is from.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NodeUse {
+    path: bool,
+    cwd: bool,
+    homedir: bool,
+    /// Set from the notes on the slots ([`Slot::hints`]).
+    pub prints: bool,
+}
+
+impl NodeUse {
+    pub fn of<'a>(sources: impl Iterator<Item = &'a str>) -> NodeUse {
+        sources.fold(NodeUse::default(), |found, ts| NodeUse {
+            path: found.path || names_path_module(ts),
+            cwd: found.cwd || ts.contains("cwd"),
+            homedir: found.homedir || ts.contains("homedir"),
+            prints: false,
+        })
+    }
+}
+
+/// Whether `ts` loads `path`, with or without `node:` and `/posix`
+/// (`from "path"`, `require("node:path")`).
+fn names_path_module(ts: &str) -> bool {
+    ["path", "path/posix"].iter().any(|name| {
+        ts.match_indices(name).any(|(at, _)| {
+            let before = &ts[..at];
+            let before = before.strip_suffix("node:").unwrap_or(before);
+            let after = &ts[at + name.len()..];
+            ['"', '\'', '`'].iter().any(|&quote| {
+                let loads = |b: &str| b.ends_with("from") || b.ends_with('(');
+                after.starts_with(quote)
+                    && before
+                        .strip_suffix(quote)
+                        .is_some_and(|b| loads(b.trim_end()))
+            })
+        })
+    })
+}
+
 /// Signatures (with their documentation) of the public items of the
 /// runtime `crate::js`, for a crate whose outline is `crate_outline`, in a
 /// prompt that shows the TypeScript `ts_shown` (the functions to write or
-/// the modules shown).
-pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
+/// the modules shown), of a program that uses `node`.
+pub fn runtime_outline(crate_outline: &str, ts_shown: &str, node: NodeUse) -> String {
     let Ok(file) = syn::parse_file(RUNTIME_JS) else {
         return String::new();
     };
     let number_map = names_number_map(ts_shown);
-    let hidden = |name: &str| {
-        RUNTIME_JS_ON_USE.contains(&name)
-            && !crate_outline.contains(&format!("js::{name}"))
-            && !(name == "NumKey" && number_map)
+    let hidden = |name: &str| match name {
+        "PathParts" => !node.path,
+        "Shown" => !node.prints,
+        _ => {
+            RUNTIME_JS_ON_USE.contains(&name)
+                && !crate_outline.contains(&format!("js::{name}"))
+                && !(name == "NumKey" && number_map)
+        }
     };
     let mut out = String::new();
     for item in &file.items {
@@ -739,7 +791,9 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
                 continue;
             }
             syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
-            syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown) => continue,
+            syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown, node) => {
+                continue;
+            }
             syn::Item::Impl(imp) if hidden(&squash(&imp.self_ty.to_token_stream().to_string())) => {
                 continue;
             }
@@ -879,6 +933,17 @@ fn describe(slot: &Slot, words: &Words) -> String {
             " It returns the values the top-level destructuring gives the names {}, as a tuple in that order, defaults applied and None where the original has undefined. src/main.rs or the first read runs it once; code reads each name through the function of that name the rules wrote.",
             slot.ts_name
         ),
+        // One that a call makes (issue #239): an alias of a function type is
+        // read as a value.
+        SlotKind::Constant
+            if slot.name.starts_with("init_value_of_")
+                && slot.signature.as_ref().is_some_and(|s| s.contains("() -> Rc<dyn Fn(")) =>
+        {
+            format!(
+                " It makes the function the {lang} constant `{}` holds: src/main.rs runs it once, at its place among the top-level statements, and what the function keeps between its calls (a cache, a counter) lives in the value it returns; code calls the function of that name the rules wrote.",
+                slot.ts_name
+            )
+        }
         SlotKind::Constant if slot.name.starts_with("init_value_of_") => format!(
             " It returns the value of the {lang} constant `{}`: src/main.rs runs it once, at its place among the top-level statements, and the function the rules wrote for that constant keeps it; code reads the constant through that function.",
             slot.ts_name
@@ -887,7 +952,7 @@ fn describe(slot: &Slot, words: &Words) -> String {
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
         SlotKind::SharedConstant => {
-            let state = crate::skeleton::shared_state_name(&slot.ts_name);
+            let state = slot.state_name();
             let declared = if slot.signature.is_some() {
                 "the module declares".to_string()
             } else {
@@ -948,8 +1013,15 @@ fn describe(slot: &Slot, words: &Words) -> String {
     }
 }
 
-/// `ts_shown`: the TypeScript the prompt shows (see `runtime_outline`).
-fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown: &str) {
+/// `ts_shown`: the TypeScript the prompt shows, of the program `sources`
+/// (see `runtime_outline`).
+fn push_context(
+    out: &mut String,
+    skeleton: &Skeleton,
+    filled: &Filled,
+    ts_shown: &str,
+    sources: &BTreeMap<String, String>,
+) {
     if skeleton.is_c() {
         // The runtime first: the same in every prompt of a conversion.
         out.push_str("The runtime module `crate::c` (src/c.rs), imported in every module as `c` (and its `Arg` as `Arg`):\n\n```rust\n");
@@ -998,7 +1070,12 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
     let outline = skeleton.outline(filled);
     out.push_str(&outline);
     out.push_str("```\n\nThe runtime module `crate::js` (src/js.rs), imported in every module as `js`:\n\n```rust\n");
-    out.push_str(&runtime_outline(&outline, ts_shown));
+    let mut hints = skeleton.slots.iter().flat_map(|slot| &slot.hints);
+    let node = NodeUse {
+        prints: hints.any(|hint| hint.contains("js::format_log")),
+        ..NodeUse::of(sources.values().map(String::as_str))
+    };
+    out.push_str(&runtime_outline(&outline, ts_shown, node));
     out.push_str("```\n\n");
     out.push_str(&json_rule(&skeleton.json_reads));
 }
@@ -1111,7 +1188,7 @@ pub fn fill(
     let mut out = String::new();
     // The functions to write.
     let shown: String = slots.iter().map(|s| s.ts_source.as_str()).collect();
-    push_context(&mut out, skeleton, filled, &shown);
+    push_context(&mut out, skeleton, filled, &shown, sources);
     let ts_file = skeleton
         .modules
         .iter()
@@ -1220,7 +1297,7 @@ pub fn compile_fix(
         .unwrap_or_default();
     // The module's source, which the prompt shows.
     let shown = sources.get(ts_file).map_or("", String::as_str);
-    push_context(&mut out, skeleton, filled, shown);
+    push_context(&mut out, skeleton, filled, shown, sources);
     push_module_source(&mut out, skeleton, sources, module, ts_file);
     let _ = write!(
         out,
@@ -1269,7 +1346,7 @@ pub fn case_fix(
     let mut out = String::new();
     // Every source, which the prompt shows.
     let shown: String = sources.values().map(String::as_str).collect();
-    push_context(&mut out, skeleton, filled, &shown);
+    push_context(&mut out, skeleton, filled, &shown, sources);
     for (file, source) in sources {
         push_source(&mut out, words(skeleton), file, source);
     }

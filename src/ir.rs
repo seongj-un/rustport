@@ -113,6 +113,10 @@ pub struct Program {
     /// Rust gives as a copy (issue #156), sorted by file and line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_changes: Vec<CopyChange>,
+    /// TypeScript: the calls of `console.log` and its like that print more
+    /// than one text, and how Node shows the values (issue #268).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prints: Vec<Print>,
     /// Python: the version that ran the sample's cases (`3.12.3`), set by
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +274,28 @@ pub struct CopyChange {
     /// ([`Interface::objects`]), which shows no field of the object.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_interface: bool,
+}
+
+/// TypeScript: a call of `console.log`, `info`, `debug`, `error` or `warn`
+/// that prints something other than one text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Print {
+    pub file: String,
+    pub line: u32,
+    /// The arguments that are not of a plain text, number or boolean type.
+    pub shapes: Vec<PrintedShape>,
+}
+
+/// How Node shows an argument, as a type: `Task { id: number, note?:
+/// string }` with the keys in the order they are made and the name of the
+/// class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintedShape {
+    /// The argument as it is written.
+    pub text: String,
+    pub shape: String,
 }
 
 /// A constant of a module, by the name of its item (`Config.instance`).
@@ -614,6 +640,11 @@ pub struct Method {
     /// does not know counts (issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writes_receiver: bool,
+    /// Go: a call may leave the pointer it is called on somewhere
+    /// (`a.Add("help", &help{app: a})`), and values of the type are shared
+    /// by pointers (issue #245).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_receiver: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -676,6 +707,11 @@ pub struct Function {
     /// next to an error), so the caller owns the value and `*T` is `T`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub returns_fresh: bool,
+    /// Go: the function gives back a pointer to a value it made, which it
+    /// put somewhere else too (`a.Add("help", &help{app: a}); return a`):
+    /// both are one value (issue #245). Not [`Function::returns_fresh`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_kept: bool,
     /// Go: the function returns a value of a [`Interface::shared`]
     /// interface with no error beside it, and some return may give nil
     /// (`h := registry[name]; return h`), which a handle cannot say
@@ -768,10 +804,14 @@ pub struct Param {
     /// The function changes what the parameter refers to (assigns to its
     /// properties or calls a changing method on it).
     pub mutated: bool,
-    /// TypeScript, for the type of an interface with `objects`: the function
-    /// takes an `Rc` of the object and does not borrow it, because it keeps
-    /// the object (in a field or a container, as its result, in a closure)
-    /// or runs other code of the program, which may use the same one.
+    /// The function takes the value itself, not a borrow of it. TypeScript,
+    /// Python, for a function type: the function given is there after the
+    /// call has returned (put in a field, a module's state or a container,
+    /// given back, used by a function that is). TypeScript, for the type of
+    /// an interface with `objects`: an `Rc` of the object, because the
+    /// function keeps it (in a field or a container, as its result, in a
+    /// closure) or runs other code of the program, which may use the same
+    /// one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool,
     /// Python: the types seen for this parameter while running the cases
@@ -885,11 +925,11 @@ pub struct Const {
     /// constant of its own, a pattern of one name among them (issue #155).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pattern: Vec<String>,
-    /// TypeScript: the first value depends on when it is computed (it
-    /// calls code that prints, reads a file or throws, or it reads a
-    /// variable the program changes): it is computed once, at its place
-    /// among the module's top-level statements. The default, `false`: the
-    /// value is the same whenever it is computed (issue #155).
+    /// TypeScript and Python: the first value depends on when it is
+    /// computed (it calls code that prints, reads a file or throws, or it
+    /// reads a variable the program changes): it is computed once, at its
+    /// place among the module's top-level statements. The default, `false`:
+    /// the value is the same whenever it is computed (issues #155, #294).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_order: bool,
 }
@@ -950,9 +990,13 @@ pub enum Type {
     Object {
         fields: Vec<Field>,
     },
+    /// A function type. A parameter's `mutated` and `throws` say what some
+    /// function of that type in the program does.
     Function {
         params: Vec<Param>,
         returns: Box<Type>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        throws: bool,
     },
     /// A type declared in the project (interface, class or type alias).
     Named {
@@ -1128,6 +1172,17 @@ pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
 /// (issue #182).
 pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and set later";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a Python
+/// module value that would cut the statements between a name one of them
+/// sets inside and its use, and that other code reads (issue #294): the
+/// name is a local of the Rust function of the statements. `convert` stops
+/// before any model call.
+pub const VALUE_BETWEEN_STATEMENTS: &str = "module value between a name set inside a statement";
+
+/// The same for such a name that a function, a class, the main guard or
+/// another module uses (issue #315).
+pub const NAME_INSIDE_STATEMENT: &str = "module name set inside a statement";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
@@ -1135,6 +1190,19 @@ pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and s
 /// but for the `en-US` calls the runtime answers (issue #183). `convert`
 /// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
+
+/// The `construct` of an [`Unsupported`] entry for what only Node can do
+/// (`Node feature outside the v1 range (Math.random)`, issue #267) in
+/// TypeScript code the entry point reaches: values that differ on every
+/// run, timers, other processes and the network, npm packages, the place of
+/// the program's own files, an error printed whole. `convert` stops before
+/// any model call; elsewhere it is a note.
+pub const NODE_OUTSIDE_V1: &str = "Node feature outside the v1 range";
+
+/// How the frontends mark a function kept past the call it is made in that
+/// uses what Rust can only copy into it, though the program changes it: a
+/// parameter of that call, the object its method runs on (issue #158).
+pub const CALLBACK_OUTSIDE_V1: &str = "stored callback outside the v1 range";
 
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
 /// use of a class that would go another way in Rust (issue #156): `class use
@@ -1398,7 +1466,9 @@ pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
             types.iter().for_each(|t| walk_type(t, f))
         }
         Type::Object { fields } => fields.iter().for_each(|x| walk_type(&x.ty, f)),
-        Type::Function { params, returns } => {
+        Type::Function {
+            params, returns, ..
+        } => {
             params.iter().for_each(|p| walk_type(&p.ty, f));
             walk_type(returns, f);
         }

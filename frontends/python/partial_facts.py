@@ -27,6 +27,10 @@ import os
 import re
 import sys
 
+# `python3 -I` leaves the folder of the script out.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from source_dirs import is_source_dir, shown_dir
+
 MAX_FILE_BYTES = 1 << 20
 MAX_FILES = 5000
 # A surrogate code point (`"\ud800"`): a Python str may hold one, no Rust
@@ -349,12 +353,10 @@ class Project:
         def unreadable(error):
             # Passed over, its modules would be missing from every fact
             # (issue #145).
-            rel = os.path.relpath(error.filename, self.src).replace(os.sep, "/")
-            sys.exit(f"partial_facts.py: cannot read the folder {'src' if rel == '.' else rel}: {error.strerror}")
+            sys.exit(f"partial_facts.py: cannot read the folder {shown_dir(error.filename, self.src)}: {error.strerror}")
 
         for root, dirs, files in os.walk(self.src, onerror=unreadable, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__"
-                             and not os.path.islink(os.path.join(root, d)))
+            dirs[:] = sorted(d for d in dirs if is_source_dir(d) and not os.path.islink(os.path.join(root, d)))
             for name in sorted(files):
                 if not name.endswith(".py"):
                     continue

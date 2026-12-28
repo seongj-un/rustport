@@ -239,6 +239,36 @@ fn a_function_that_keeps_failing_goes_back_to_todo_and_the_call_limit_stops() {
     );
 }
 
+/// Issue #206: the report names a function and its file in the characters
+/// the screen would show, as its notes do.
+#[test]
+fn the_report_names_a_function_in_visible_characters() {
+    let fill = format!("```rust\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+    let run = convert_shout_with(
+        &[&fill],
+        rustport::fill::DEFAULT_LIMITS,
+        Setup {
+            edit: Some(|skeleton| {
+                let slot = skeleton
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.id == "main_ts::shout")
+                    .unwrap();
+                slot.ts_name = "sh\u{202e}out".into();
+                slot.ts_file = "ma\u{1b}[2Jin.ts".into();
+            }),
+            ..Setup::default()
+        },
+    );
+    assert!(run.complete, "{:#}", run.report);
+    let shout = function(&run.report, "main_ts::shout");
+    assert_eq!(shout["ts_name"], "sh\\u{202e}out");
+    assert_eq!(shout["ts_file"], "ma\\u{1b}[2Jin.ts");
+    let main = function(&run.report, "main_ts::main");
+    assert_eq!(main["ts_name"], "main");
+    assert_eq!(main["ts_file"], "main.ts");
+}
+
 fn function<'a>(report: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
     report["functions"]
         .as_array()
@@ -852,8 +882,8 @@ pub fn module_init() {
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
 /// Infinity and NaN fields, a generic class, types that hold themselves,
-/// those in Python too), written out with `todo!()` bodies, passes the
-/// confined `cargo check`.
+/// stored callbacks, those in Python too), written out with `todo!()`
+/// bodies, passes the confined `cargo check`.
 #[test]
 fn every_fixture_skeleton_passes_cargo_check() {
     let _serial = serial();
@@ -1155,6 +1185,31 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(order.contains(expect), "{expect}\n{order}");
     }
+    // A function made by a call that prints, or that keeps something
+    // between its calls, is made once (issue #239).
+    let out = dir.path().join("made-functions/src");
+    let main = fs::read_to_string(out.join("main.rs")).unwrap();
+    assert!(
+        main.contains("    counter::shared();\n    main_ts::SAY_CELL.with(|_| ());\n    main_ts::module_init();\n    main_ts::FIB_CELL.with(|_| ());\n    main_ts::next();\n    main_ts::ticks();\n    main_ts::CHECK_CELL.with(|_| ());\n    main_ts::module_init_2();\n"),
+        "{main}"
+    );
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "pub static FIB_CELL: Rc<dyn Fn(f64) -> f64> = init_value_of_fib();",
+        "pub fn fib(n: f64) -> f64 {\n    FIB_CELL.with(|made| made.clone())(n)\n}",
+        "pub fn init_value_of_fib() -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn say(text: &str) {\n    SAY_CELL.with(|made| made.clone())(text)\n}",
+        // One that throws, with a name Rust reserves.
+        "pub fn check(r#type: &str, sizes: &[f64]) -> Result<String, Exception> {\n    CHECK_CELL.with(|made| made.clone())(r#type, sizes)\n}",
+        // Through an alias of its type it is a value.
+        "pub fn next() -> crate::counter::Step {\n    NEXT_CELL.with(|cell| cell.get_or_init(init_value_of_next).clone())\n}",
+        "pub fn ticks() -> Clock {\n    TICKS_CELL.with(",
+        // Nothing is kept here: the function as ever.
+        "pub fn add_two(n: f64) -> f64 {\n    todo!()\n}",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("ADD_TWO"), "{main}");
     // A type parameter no field uses has a field of its own, which the
     // constructors the rules write set.
     let code = fs::read_to_string(dir.path().join("unused-params/src/main_ts.rs")).unwrap();
@@ -1348,6 +1403,15 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub fn fill(sink: &mut dyn crate::sink::Sink, n: f64) -> Result<(), Exception> {",
     ] {
         assert!(logger.contains(expect), "{expect}\n{logger}");
+    }
+    // A function its methods take has one form in all of them (issue #158).
+    let events = fs::read_to_string(out.join("events.rs")).unwrap();
+    for expect in [
+        "    fn on(&mut self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) -> Result<(), Exception>;\n",
+        "    pub fn on(&mut self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) {",
+        "    pub fn on(&self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) -> Result<(), Exception> {",
+    ] {
+        assert!(events.contains(expect), "{expect}\n{events}");
     }
     let shapes = fs::read_to_string(out.join("shapes.rs")).unwrap();
     for expect in [
@@ -1621,6 +1685,50 @@ fn every_fixture_skeleton_passes_cargo_check() {
     );
     let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
     assert!(main.contains("first_of"), "{main}");
+    // Stored callbacks (issue #158): a parameter that outlives the call is
+    // an `Rc`, one that is only called stays borrowed, and a function type
+    // takes and returns what the functions of that type do.
+    let code = fs::read_to_string(dir.path().join("stored-callbacks/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub type Command = Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>;",
+        "pub fn register(name: &str, run: Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>) {",
+        "pub fn dispatch(store: &mut Store, line: &str) -> Result<String, Exception> {",
+        "    pub fn on(&mut self, name: &str, handler: Rc<dyn Fn(f64)>) {",
+        "pub fn compose(f: Rc<dyn Fn(f64) -> f64>, g: Rc<dyn Fn(f64) -> f64>) -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn thrice(f: Rc<dyn Fn(f64) -> f64>) -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn count(list: &[f64], keep: &dyn Fn(f64) -> bool) -> f64 {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("stored-callbacks-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub fn commands() -> IndexMap<String, Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>> {",
+        "pub fn register(name: &str, run: Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>) {",
+        "    pub handlers: IndexMap<String, Vec<Rc<dyn Fn(i64)>>>,\n    pub any: Option<Rc<dyn Fn(&str)>>,",
+        "    pub fn on(&mut self, name: &str, handler: Rc<dyn Fn(i64)>) {",
+        "    pub fn new(times: i64, work: Rc<dyn Fn(i64) -> bool>, on_fail: Option<Rc<dyn Fn(i64)>>) -> Self {",
+        "pub fn compose(f: Rc<dyn Fn(i64) -> i64>, g: Rc<dyn Fn(i64) -> i64>) -> Rc<dyn Fn(i64) -> i64> {",
+        "pub fn count(items: &[i64], keep: &dyn Fn(i64) -> bool) -> i64 {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    // Unions told apart by a boolean or a number, and type parameters that
+    // are keys (issue #162).
+    let code = fs::read_to_string(dir.path().join("literal-tags/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub enum Result2<T> {\n    True {\n        value: T,\n    },\n    False {\n        reason: String,\n    },\n}",
+        "    pub fn ok(&self) -> bool {\n",
+        "pub enum Reply {\n    V200 {\n        body: String,\n    },\n    V301 {\n        to: String,\n    },\n    V302 {\n        to: String,\n    },\n    V404,\n}",
+        "                object.serialize_entry(\"status\", &404.0)?;\n",
+        "pub struct Registry<K: Eq + std::hash::Hash> {\n    pub counts: IndexMap<K, f64>,\n    pub seen: IndexSet<K>,\n}",
+        "impl<K: Clone + Eq + std::hash::Hash + std::fmt::Debug> Registry<K> {\n",
+        "pub struct Shelf<K: Eq + std::hash::Hash, V> {\n",
+        "pub fn parse(text: &str) -> Result2<f64> {\n",
+        "pub fn describe(reply: &Reply) -> String {\n",
+        "pub fn put(shelf: &mut Shelf<String, f64>, key: &str, value: f64) -> f64 {\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Types that hold themselves (issue #154): a `Box` on the fields of the
     // circle and none on the holder outside it, an alias of itself as a
     // struct, and constructors that take what the fields hold.
@@ -1786,7 +1894,7 @@ fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
             let what = format!("convert {}", project.display());
             assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
             let root = fs::read_to_string(out.join("src/main.rs")).unwrap();
-            let raised = root.contains("\n#![recursion_limit = \"4000\"]\n");
+            let raised = root.contains("\n#![recursion_limit = \"4128\"]\n");
             assert_eq!(raised, n == 1000, "{what}:\n{root}");
             let text = fs::read_to_string(out.join(module)).unwrap();
             let last = format!("pub struct E{} {{\n    pub next: Box<E0>,\n}}", n - 1);
@@ -2533,7 +2641,8 @@ fn ordinary_locale_calls_and_date_text_reach_the_model() {
 /// like Python and a TypeScript `localeCompare`/`normalize`/`Intl` call the
 /// entry point reaches stop before any model call (an empty replay folder:
 /// a call would fail), each listed under its own report key; the TS one in
-/// a function nothing calls is a note only.
+/// a function nothing calls is a note only. So does what only Node can do
+/// (issue #267).
 #[test]
 fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     let _serial = serial();
@@ -2564,6 +2673,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\n",
     )
     .unwrap();
+    let node = dir.path().join("node");
+    fs::create_dir_all(node.join("src")).unwrap();
+    fs::write(
+        node.join("src/main.ts"),
+        "import { randomUUID } from \"crypto\";\nimport chalk from \"chalk\";\n\nexport function add(name: string): string {\n  return `${randomUUID()} ${name}`;\n}\n\ntry {\n  console.log(chalk.red(add(\"a\")));\n} catch (error) {\n  console.error(\"failed\", error);\n}\n",
+    )
+    .unwrap();
     // Issue #265: a name without a value in the source.
     let declared = dir.path().join("declared");
     fs::create_dir_all(declared.join("src")).unwrap();
@@ -2575,6 +2691,17 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
+        (
+            &node,
+            "ts",
+            "변환한 프로그램이 Node와 똑같이 할 수 없는 것이 있어 모델을 부르지 않고 멈췄습니다",
+            "node_outside_v1",
+            vec![
+                "main.ts:5: Node feature outside the v1 range (crypto.randomUUID)",
+                "main.ts:9: Node feature outside the v1 range (chalk)",
+                "main.ts:11: Node feature outside the v1 range (console.error(error))",
+            ],
+        ),
         (
             &classes,
             "ts",
@@ -2647,7 +2774,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         for (line, want) in listed.iter().zip(&calls) {
             assert!(line.starts_with(want), "{lang}: {line} vs {want}");
         }
-        if lang == "ts" {
+        if key == "locale_outside_v1" {
             assert!(
                 stdout.contains("main.ts:6: normalize: 로캘·유니코드 데이터 함수(v1 범위 밖)이지만 진입점에서 닿지 않는"),
                 "{stdout}"
@@ -2799,6 +2926,70 @@ fn what_changes_no_constant_goes_on_to_the_model() {
     }
 }
 
+/// Issue #158: a kept function that uses what the program changes (the
+/// object of a class, a parameter) would hold a copy in Rust, so the
+/// conversion stops before any model call (an empty replay folder: a call
+/// would fail) and lists each under `callbacks_outside_v1`.
+#[test]
+fn callbacks_outside_v1_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    for (lang, file, source, calls) in [
+        (
+            "ts",
+            "main.ts",
+            "class Counter {\n  private n = 0;\n  private commands = new Map<string, () => number>();\n  constructor() {\n    this.commands.set(\"up\", () => this.up());\n  }\n  up(): number { this.n += 1; return this.n; }\n  run(name: string): number { return this.commands.get(name)?.() ?? -1; }\n}\nconsole.log(new Counter().run(\"up\"));\n",
+            ["main.ts:5: stored callback outside the v1 range (it uses `this`, which changes)"],
+        ),
+        (
+            "python",
+            "main.py",
+            "from typing import Callable\n\n\ndef adder(items: list[str]) -> Callable[[str], None]:\n    return lambda s: items.append(s)\n\n\nif __name__ == \"__main__\":\n    found: list[str] = []\n    adder(found)(\"a\")\n    print(found)\n",
+            [
+                "main.py:5: stored callback outside the v1 range (it uses the parameter items, which adder changes)",
+            ],
+        ),
+    ] {
+        let project = dir.path().join(lang);
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src").join(file), source).unwrap();
+        let out = dir.path().join(format!("{lang}-out"));
+        let run = rustport()
+            .arg("convert")
+            .arg(&project)
+            .arg("--out")
+            .arg(&out)
+            .arg("--replay")
+            .arg(&replay)
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        let stdout = stdout_text(&run);
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "{stdout}\n{}",
+            stderr_text(&run)
+        );
+        assert!(
+            stdout
+                .contains("담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다"),
+            "{stdout}"
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["llm"]["calls"], 0);
+        let listed = report["callbacks_outside_v1"].as_array().unwrap();
+        assert_eq!(listed.len(), calls.len(), "{lang}: {listed:?}");
+        for (line, want) in listed.iter().zip(calls) {
+            assert!(line.as_str().unwrap().starts_with(want), "{lang}: {line}");
+        }
+    }
+}
+
 /// Issue #120: what the rules write as a constant and the program changes
 /// (a class attribute the rules cannot keep as state, a module constant
 /// through the module as a value or `globals()`) stops before any model
@@ -2908,7 +3099,9 @@ fn constants_the_program_changes_stop_before_any_model_call() {
 /// attribute, a compiled pattern with a `$`, a counter in a module
 /// variable. Each with one thing more that the rules cannot see through
 /// stops as before: a subclass, a group in a repeat, a copy of the
-/// variable in another module.
+/// variable in another module. So does a value that a function reads and
+/// that stands between a name set inside a loop and its use (issue #294),
+/// and such a name that a function reads (issue #315).
 #[test]
 fn counters_and_compiled_patterns_reach_the_model() {
     let _serial = serial();
@@ -2917,6 +3110,9 @@ fn counters_and_compiled_patterns_reach_the_model() {
     let state = "total = 0\n\n\ndef add(n: int) -> int:\n    global total\n    total += n\n    return total\n";
     let child = format!("{account}\n\nclass Child(Account):\n    pass\n");
     let repeat = line.replace("(.*)$", "(?:(\\w)-)*$");
+    let asks = "for n in range(3):\n    last = n\n\nname = input()\n\n\ndef show() -> None:\n    print(name)\n\n\nshow()\n";
+    let between = format!("{asks}print(last)\n");
+    let inside = asks.replace("print(name)", "print(name, last)");
     for (what, files, stopped) in [
         ("a class attribute", vec![("main.py", account)], None),
         (
@@ -2949,6 +3145,17 @@ fn counters_and_compiled_patterns_reach_the_model() {
             ],
             Some("constants_changed"),
         ),
+        ("a value that is asked", vec![("main.py", asks)], None),
+        (
+            "between a name and its use",
+            vec![("main.py", &*between)],
+            Some("names_inside_statements"),
+        ),
+        (
+            "a name that a function reads",
+            vec![("main.py", &*inside)],
+            Some("names_inside_statements"),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let replay = dir.path().join("empty-replay");
@@ -2964,7 +3171,11 @@ fn counters_and_compiled_patterns_reach_the_model() {
             stopped.is_none(),
             "{what}: {stdout}"
         );
-        for key in ["constants_changed", "regex_outside_v1"] {
+        for key in [
+            "constants_changed",
+            "regex_outside_v1",
+            "names_inside_statements",
+        ] {
             assert_eq!(
                 report.get(key).map(|found| found.as_array().unwrap().len()),
                 (stopped == Some(key)).then_some(1),
@@ -3181,7 +3392,7 @@ fn half_character_names_stop_and_enum_values_of_other_files_reach_the_prompt() {
         "export enum MatchResult { HomeWin = \"H\", AwayWin = \"A\", Draw = \"D\" }\nexport enum Level { Low, High = 5, \"odd one\", Now = Date.now() }\nexport function low(): Level {\n  return Level.Low;\n}\n",
     )
     .unwrap();
-    let main = "import { MatchResult as Result, Level, low } from \"./result.ts\";\n\nexport function won(r: Result): boolean {\n  return r === Result.HomeWin || r === Result[\"AwayWin\"] || r === Result.HomeWin;\n}\n\nexport function levels(): number {\n  return Object.keys(Level).length;\n}\n\nexport function draw(r: Result): Result {\n  return r;\n}\n\nconsole.log(won(draw(Result.Draw)), levels(), low());\n";
+    let main = "import { MatchResult as Result, Level, low } from \"./result.ts\";\n\nexport function won(r: Result): boolean {\n  return r === Result.HomeWin || r === Result[\"AwayWin\"] || r === Result.HomeWin;\n}\n\nexport function levels(): number {\n  return Object.keys(Level).length;\n}\n\nexport function draw(r: Result): Result {\n  return r;\n}\n\nconsole.log(`${won(draw(Result.Draw))} ${levels()} ${low()}`);\n";
     fs::write(project.join("src/main.ts"), main).unwrap();
     let input = convert::read_input(&project, None).unwrap();
     let skeleton = rustport::skeleton::generate(&input.program, &input.package);
@@ -4042,20 +4253,22 @@ pub fn main_guard() {
 }
 ```"#;
 
-/// Issue #250: a program that calls `input()` with and without a prompt,
-/// next to `sys.stdin.readline()`, writes the same and ends the same as
-/// under CPython: with all it asks for, with a number that is none, and
-/// where the input ends early (`EOFError`, caught and not). The bodies are
-/// written by hand, on the signatures the frontend's `EOFError` gives.
-#[test]
-fn a_program_that_asks_for_input_runs_like_the_original() {
+/// Fills the Python project `tests/fixtures/skeleton/<name>` with
+/// `answer`, written by hand, builds it, and compares it with the original
+/// under CPython for each case: standard input, exit code and the last
+/// line of standard error. The prompts are returned.
+fn filled_by_hand_runs_like_the_original(
+    name: &str,
+    answer: &str,
+    cases: &[(&str, i32, &str)],
+) -> Vec<String> {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let project = repo().join("tests/fixtures/skeleton/asks-input");
-    let target = shared_target("convert-asks-input");
+    let project = repo().join("tests/fixtures/skeleton").join(name);
+    let target = shared_target(&format!("convert-{name}"));
     let options = ConvertOptions {
         project: project.clone(),
-        out: dir.path().join("asks-input-rs"),
+        out: dir.path().join(format!("{name}-rs")),
         lang: Some(rustport::lang::Lang::Python),
         model: "scripted".into(),
         record_llm: None,
@@ -4067,7 +4280,7 @@ fn a_program_that_asks_for_input_runs_like_the_original() {
     let input = convert::read_input(&options.project, options.lang).unwrap();
     convert::prepare_out(&options.out).unwrap();
     let skeleton = rustport::skeleton::generate(&input.program, &input.package);
-    let backend = Scripted::new(&[ASKS_INPUT]);
+    let backend = Scripted::new(&[answer]);
     rustport::verify::run_with(
         &input,
         &skeleton,
@@ -4082,30 +4295,9 @@ fn a_program_that_asks_for_input_runs_like_the_original() {
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["build_ok"], true, "{report:#}");
     assert_eq!(report["counts"]["failed"], 0, "{report:#}");
-    let prompts = backend.prompts.borrow();
-    assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
 
     let program = target.join("release").join(&skeleton.package);
-    let end = "EOFError: EOF when reading a line";
-    for (stdin, code, error) in [
-        ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
-        ("사과\nx3\n\n 4 \r\n1 2\n1e3\n", 0, ""),
-        (
-            "사과\n3\n1 z\n",
-            1,
-            "ValueError: invalid literal for int() with base 10: 'z'",
-        ),
-        (
-            "사과\n3\n1 2\nabc",
-            1,
-            "ValueError: could not convert string to float: 'abc'",
-        ),
-        ("사과\nx", 1, end),
-        ("사과\n3", 1, end),
-        ("사과\n3\n1 2\n", 1, end),
-        ("", 1, end),
-    ] {
+    for (stdin, code, error) in cases {
         let run = |program: &mut common::Run| {
             let mut spec = program
                 .env("LC_ALL", "C.UTF-8")
@@ -4117,11 +4309,167 @@ fn a_program_that_asks_for_input_runs_like_the_original() {
             (out.status.code(), text(&out.stdout), last)
         };
         let original = run(common::Run::new("python3").arg(project.join("src/main.py")));
-        assert_eq!(original.0, Some(code), "{stdin:?}: {original:?}");
-        assert_eq!(original.2, error, "{stdin:?}");
+        assert_eq!(original.0, Some(*code), "{stdin:?}: {original:?}");
+        assert_eq!(original.2, *error, "{stdin:?}");
         let ours = run(&mut common::Run::new(&program));
         assert_eq!(ours, original, "{stdin:?}");
     }
+    backend.prompts.into_inner()
+}
+
+const END_OF_INPUT: &str = "EOFError: EOF when reading a line";
+
+/// Issue #250: a program that calls `input()` with and without a prompt,
+/// next to `sys.stdin.readline()`, writes the same and ends the same as
+/// under CPython: with all it asks for, with a number that is none, and
+/// where the input ends early (`EOFError`, caught and not). The bodies are
+/// written by hand, on the signatures the frontend's `EOFError` gives.
+#[test]
+fn a_program_that_asks_for_input_runs_like_the_original() {
+    let no_int = "ValueError: invalid literal for int() with base 10: 'z'";
+    let no_float = "ValueError: could not convert string to float: 'abc'";
+    let prompts = filled_by_hand_runs_like_the_original(
+        "asks-input",
+        ASKS_INPUT,
+        &[
+            ("사과\n3\n1 2\n1.5\nx\r\n\ny", 0, ""),
+            ("사과\nx3\n\n 4 \r\n1 2\n1e3\n", 0, ""),
+            ("사과\n3\n1 z\n", 1, no_int),
+            ("사과\n3\n1 2\nabc", 1, no_float),
+            ("사과\nx", 1, END_OF_INPUT),
+            ("사과\n3", 1, END_OF_INPUT),
+            ("사과\n3\n1 2\n", 1, END_OF_INPUT),
+            ("", 1, END_OF_INPUT),
+        ],
+    );
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains(rustport::fill::prompt::PY_INPUT));
+}
+
+/// The bodies of `tests/fixtures/skeleton/module-input`, written by hand.
+const MODULE_INPUT: &str = r#"```rust
+fn or_end<T>(value: Result<T, py::PyErr>) -> T {
+    match value {
+        Ok(value) => value,
+        Err(e) => end(e.into()),
+    }
+}
+
+fn end(e: Exception) -> ! {
+    py::eprint(&format!("{}: {}", e.class_name(), e.message()));
+    py::sys::exit(1)
+}
+
+impl Person {
+    pub fn new(name: &str, age: i64) -> Self {
+        Self {
+            name: name.to_string(),
+            age,
+            answers: 0,
+        }
+    }
+
+    pub fn answered(&mut self) {
+        self.answers += 1;
+    }
+}
+
+pub fn miles_to_km(miles: f64) -> f64 {
+    miles / 0.621371
+}
+
+pub fn km_to_miles(km: f64) -> f64 {
+    km * 0.621371
+}
+
+pub fn greet() {
+    py::print(&format!("Hello, {} ({})", name(), age()));
+}
+
+pub fn init_value_of_name() -> String {
+    or_end(py::input("Name: "))
+}
+
+pub fn init_value_of_age() -> i64 {
+    or_end(py::int_parse(&or_end(py::input("Age: "))))
+}
+
+pub fn person() -> Person {
+    Person::new(&name(), age())
+}
+
+pub fn init_value_of_choice() -> String {
+    py::strip(&or_end(py::input("Choose conversion (1-2): ")), None)
+}
+
+pub fn module_init() {
+    py::print("Unit Converter");
+}
+
+pub fn module_init_2() {
+    greet();
+}
+
+pub fn module_init_3() {
+    py::print("1. Kilometers to Miles");
+    py::print("2. Miles to Kilometers");
+}
+
+fn convert() -> Result<(), Exception> {
+    if choice() == "1" {
+        let km = py::float_parse(&py::input("Enter Kilometers: ")?)?;
+        PERSON_STATE.with_borrow_mut(|p| p.answered());
+        let miles = py::format(&km_to_miles(km), ".2f")?;
+        py::print(&format!("{} km = {miles} miles", py::str(&km)));
+    } else if choice() == "2" {
+        let miles = py::float_parse(&py::input("Enter Miles: ")?)?;
+        PERSON_STATE.with_borrow_mut(|p| p.answered());
+        let km = py::format(&miles_to_km(miles), ".2f")?;
+        py::print(&format!("{} miles = {km} km", py::str(&miles)));
+    } else {
+        py::print("Invalid choice");
+    }
+    Ok(())
+}
+
+pub fn module_init_4() {
+    match convert() {
+        Ok(()) => {}
+        Err(e) if e.is_instance("ValueError") => py::print("Please enter a valid number"),
+        Err(e) => end(e),
+    }
+}
+
+pub fn main_guard() {
+    PERSON_STATE.with_borrow(|p| {
+        py::print(&format!("{}: {} ({})", p.name, p.answers, choice()));
+    });
+}
+```"#;
+
+/// Issue #294: a script asks at its top level and reads the answers more
+/// than once, in statements, a function, an object that it changes and the
+/// main guard. Each question comes once, at its place between the other
+/// output, and an answer that is no number ends the program there.
+#[test]
+fn a_program_that_asks_at_its_top_level_asks_once() {
+    filled_by_hand_runs_like_the_original(
+        "module-input",
+        MODULE_INPUT,
+        &[
+            ("Kim\n20\n2\n5\n", 0, ""),
+            ("Kim\n20\n 1 \n3.5\n", 0, ""),
+            ("Kim\n20\n9\n", 0, ""),
+            ("Kim\n20\n2\nfive\n", 0, ""),
+            (
+                "Kim\nx\n",
+                1,
+                "ValueError: invalid literal for int() with base 10: 'x'",
+            ),
+            ("Kim\n20\n1", 1, END_OF_INPUT),
+            ("", 1, END_OF_INPUT),
+        ],
+    );
 }
 
 /// Issue #35 (Cassandra): a recording says whether c2rust's translations

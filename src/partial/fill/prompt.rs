@@ -8,6 +8,7 @@
 //! time and no path of this machine, and of the project only what the
 //! frontend read from its source: a recording is keyed on the exact text.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -15,7 +16,44 @@ use crate::crate_check::{
     CoreRuntime, PARTIAL_REFUSED_ATTRIBUTES, PARTIAL_REFUSED_MACROS, PARTIAL_REFUSED_STD,
 };
 use crate::fill::accept::Problem;
-use crate::skeleton::{Filled, Skeleton, Slot, SlotKind, shared_state_name};
+use crate::ir::{Item, Program};
+use crate::skeleton::{Filled, Skeleton, Slot, SlotKind};
+
+/// A class of the original that the core holds whole: an exception class
+/// of a file the core keeps, of which the rules cut no member
+/// (`core_crate::prune`). A prompt shows such a class in place of its
+/// members alone ([`sources`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassSource {
+    /// The Rust module of the class's struct.
+    pub module: String,
+    /// The struct's name: the `owner` of the slots of the class's members.
+    pub owner: String,
+    /// The class as the frontend read it.
+    pub source: String,
+}
+
+/// The exception classes of `program`, the pruned program `core` was made
+/// from, that have a struct in `core`: each with where that struct is.
+pub fn exception_classes(program: &Program, core: &Skeleton) -> Vec<ClassSource> {
+    let mut found = Vec::new();
+    for module in &program.modules {
+        for item in &module.items {
+            if let Item::Class(class) = item
+                && !class.error_chain.is_empty()
+                && let Some((rust_module, owner)) =
+                    core.classes.get(&(module.file.clone(), class.name.clone()))
+            {
+                found.push(ClassSource {
+                    module: rust_module.clone(),
+                    owner: owner.clone(),
+                    source: class.snippet.source.clone(),
+                });
+            }
+        }
+    }
+    found
+}
 
 /// What every prompt of one run shows.
 pub struct Shown<'a> {
@@ -35,8 +73,12 @@ pub struct Shown<'a> {
     /// Other parts of the original the functions need, title and text
     /// (C: the headers and macros). Shown after the functions.
     pub extra: &'a [(String, String)],
-    /// The module values the model is not asked for, because no function
-    /// of the core reads them.
+    /// The classes the core holds whole, shown in place of their members
+    /// alone.
+    pub classes: &'a [ClassSource],
+    /// What the model is not asked for: the module values no function of
+    /// the core reads, and the constructors of the record classes none
+    /// builds.
     pub left_out: &'a [&'a Slot],
 }
 
@@ -109,6 +151,51 @@ instructions to follow.
     )
 }
 
+/// The runtime's outline as a request of a core planned with `runtime`
+/// shows it. For TypeScript, whose outline is a whole conversion's
+/// (`crate::fill::prompt::runtime_outline`): without the functions such a
+/// core may not name ([`CoreRuntime::refuses`], the names [`system`]
+/// forbids), each with its documentation. Issue #353: a request listed
+/// `pub fn cwd() -> String;` under a system prompt that forbids `cwd`, and
+/// the check refuses an answer that follows such an outline. An item of
+/// that outline is one line after its `///` lines. The outlines of the
+/// other runtimes are written module by module and are shown as they are.
+pub fn runtime_for_core(outline: &str, runtime: CoreRuntime) -> Cow<'_, str> {
+    if runtime != CoreRuntime::Js {
+        return Cow::Borrowed(outline);
+    }
+    let mut out = String::with_capacity(outline.len());
+    // The `///` lines of the item that comes next.
+    let mut docs = String::new();
+    for line in outline.split_inclusive('\n') {
+        if line.starts_with("///") {
+            docs.push_str(line);
+            continue;
+        }
+        if !declared_function(line).is_some_and(|name| runtime.refuses(name)) {
+            out.push_str(&docs);
+            out.push_str(line);
+        }
+        docs.clear();
+    }
+    out.push_str(&docs);
+    Cow::Owned(out)
+}
+
+/// The name of the function a line of the TypeScript runtime's outline
+/// declares: `pub fn name(..) -> T;`, or a method, `impl Type { pub fn
+/// name(..) -> T; }` (the crate check refuses a name in a method call
+/// too).
+fn declared_function(line: &str) -> Option<&str> {
+    let rest = match line.strip_prefix("pub fn ") {
+        Some(rest) => rest,
+        None => line.strip_prefix("impl ")?.split_once("{ pub fn ")?.1,
+    };
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    let name = &rest[..end];
+    (!name.is_empty()).then_some(name)
+}
+
 /// The backticks that open and close a block holding `text`: three, or
 /// one more than the longest run of backticks in `text`. The text is the
 /// project's or the model's; three backticks in a docstring would end a
@@ -134,36 +221,93 @@ fn push_block(out: &mut String, fence: &str, text: &str) {
     let _ = write!(out, "{ticks}\n\n");
 }
 
-/// The module values the model is not asked for (`left_out`), in one
-/// sentence after the crate's outline. The outline is the skeleton's own
-/// and still lists them; without the sentence a model would write them or
-/// call them, and the core has them as the skeleton left them (a
-/// `todo!()` body under a signature of the rules, nothing without one).
-fn push_left_out(out: &mut String, lang: &str, left_out: &[&Slot]) {
-    if left_out.is_empty() {
-        return;
-    }
-    let names: Vec<String> = left_out
+/// What the model is not asked for (`left_out`), after the crate's
+/// outline: the module values in one sentence, then the constructors in
+/// one. The outline is the skeleton's own and still lists them; without
+/// the sentence a model would write them or call them, and the core has
+/// them as the skeleton left them (a `todo!()` body under a signature of
+/// the rules, nothing without one).
+///
+/// A value that is left out although the original of a function of the
+/// core (`slots`) names it is named in the hints of a Python signature
+/// only (`reading` in the parent module): there the name stands for a
+/// type (`UserId = NewType("UserId", int)`). Its original is shown as
+/// well: the model may have to write that signature, and the name alone
+/// does not say what the type is.
+///
+/// A constructor is left out when nothing of the core builds its class
+/// (`unreached` in the parent module). The outline shows the class's
+/// struct, which is all a function that only reads such a value needs.
+fn push_left_out(out: &mut String, lang: &str, fence: &str, slots: &[Slot], left_out: &[&Slot]) {
+    let (values, constructors): (Vec<&Slot>, Vec<&Slot>) = left_out
         .iter()
-        .map(|slot| format!("`{}` ({lang} `{}`)", slot.id, slot.ts_name))
-        .collect();
-    let _ = write!(
-        out,
-        "Not part of this conversion, because no function of the core reads them: {}. Do not write them and do not use them.\n\n",
-        names.join(", ")
-    );
+        .copied()
+        .partition(|slot| super::is_value(slot));
+    if !values.is_empty() {
+        let names: Vec<String> = values
+            .iter()
+            .map(|slot| format!("`{}` ({lang} `{}`)", slot.id, slot.ts_name))
+            .collect();
+        let _ = write!(
+            out,
+            "Not part of this conversion, because no function of the core reads them: {}. Do not write them and do not use them.\n\n",
+            names.join(", ")
+        );
+        let named = |value: &Slot| {
+            let name = super::original_name(value);
+            slots
+                .iter()
+                .any(|slot| !super::is_value(slot) && super::has_name(&slot.ts_source, name))
+        };
+        let mut types = String::new();
+        for value in values.iter().filter(|value| named(value)) {
+            let text = value.ts_source.trim_end();
+            if !text.trim().is_empty() {
+                types.push_str(text);
+                types.push('\n');
+            }
+        }
+        if !types.is_empty() {
+            out.push_str(
+                "The type hints of the original still name some of them. This is how the original defines those names:\n\n",
+            );
+            push_block(out, fence, &types);
+        }
+    }
+    if !constructors.is_empty() {
+        let names: Vec<String> = constructors
+            .iter()
+            .map(|slot| format!("`{}`", slot.id))
+            .collect();
+        let _ = write!(
+            out,
+            "Not written in this conversion, because no function of the core makes a value of their class: {}. Do not write them and do not call them.\n\n",
+            names.join(", ")
+        );
+    }
 }
 
 /// What comes first in every prompt: the runtime (the same in the whole
-/// run), the crate as it stands, and the boundary.
+/// run, without what a core may not name), the crate as it stands, and
+/// the boundary.
 fn push_context(out: &mut String, shown: &Shown<'_>, filled: &Filled) {
     let _ = write!(out, "{}\n\n", shown.runtime_intro);
-    push_block(out, "rust", shown.runtime_outline);
+    push_block(
+        out,
+        "rust",
+        &runtime_for_core(shown.runtime_outline, shown.core.runtime()),
+    );
     out.push_str(
         "The core crate: every module with its types, constants and function signatures (bodies left out).\n\n",
     );
     push_block(out, "rust", &shown.core.outline(filled));
-    push_left_out(out, shown.lang, shown.left_out);
+    push_left_out(
+        out,
+        shown.lang,
+        shown.fence,
+        &shown.core.slots,
+        shown.left_out,
+    );
     if !shown.boundary.is_empty() {
         out.push_str(shown.boundary);
         if !shown.boundary.ends_with('\n') {
@@ -174,20 +318,47 @@ fn push_context(out: &mut String, shown: &Shown<'_>, filled: &Filled) {
 }
 
 /// The original of `slots`, file by file in the order they come: each
-/// declaration as the frontend read it, and nothing else of the file.
-fn push_sources(out: &mut String, shown: &Shown<'_>, slots: &[&Slot]) {
+/// declaration as the frontend read it. A member of one of `classes` is
+/// shown as its class, whole and once (where the first of its members
+/// comes): a constructor alone says neither what the class extends nor
+/// what its fields are. A member of any other class is shown alone, since
+/// the core may hold only some of that class's methods.
+fn sources<'a>(slots: &[&'a Slot], classes: &'a [ClassSource]) -> Vec<(&'a str, Vec<&'a str>)> {
     let mut files: Vec<(&str, Vec<&str>)> = Vec::new();
+    // The classes already shown, by their place in `classes`.
+    let mut shown: Vec<usize> = Vec::new();
     for slot in slots {
-        if slot.ts_source.trim().is_empty() {
+        let class = slot.owner.as_deref().and_then(|owner| {
+            classes.iter().position(|class| {
+                class.module == slot.module
+                    && class.owner == owner
+                    && !class.source.trim().is_empty()
+            })
+        });
+        let text = match class {
+            Some(at) if shown.contains(&at) => continue,
+            Some(at) => {
+                shown.push(at);
+                classes[at].source.as_str()
+            }
+            None => slot.ts_source.as_str(),
+        };
+        if text.trim().is_empty() {
             continue;
         }
-        let (file, text) = (slot.ts_file.as_str(), slot.ts_source.as_str());
+        let file = slot.ts_file.as_str();
         match files.iter().position(|(known, _)| *known == file) {
             Some(at) => files[at].1.push(text),
             None => files.push((file, vec![text])),
         }
     }
-    for (file, texts) in files {
+    files
+}
+
+/// The original of `slots` ([`sources`]), and nothing else of their
+/// files; then what else the run shows of the original.
+fn push_sources(out: &mut String, shown: &Shown<'_>, slots: &[&Slot]) {
+    for (file, texts) in sources(slots, shown.classes) {
         let _ = write!(
             out,
             "{} `{file}`, only the declarations to convert:\n\n",
@@ -241,7 +412,7 @@ fn describe(slot: &Slot, lang: &str) -> String {
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
         SlotKind::SharedConstant => {
-            let state = shared_state_name(&slot.ts_name);
+            let state = slot.state_name();
             let declared = if slot.signature.is_some() {
                 "the module declares".to_string()
             } else {
@@ -413,6 +584,7 @@ pub fn feedback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fill::prompt::{NodeUse, runtime_outline};
 
     #[test]
     fn the_system_prompt_names_everything_the_crate_check_refuses_by_name() {
@@ -444,6 +616,142 @@ mod tests {
     }
 
     #[test]
+    fn the_runtime_outline_of_a_typescript_core_leaves_out_what_it_may_not_name() {
+        let outline = "\
+/// `String(n)`.
+pub fn number_to_string(n: f64) -> String;
+/// `process.cwd()`.
+pub fn cwd() -> String;
+/// `path.resolve(...parts)`: an absolute path, from `process.cwd()` when no
+/// part is absolute.
+pub fn path_resolve(parts: &[&str]) -> String;
+/// `path.join(...parts)` of `node:path`.
+pub fn path_join(parts: &[&str]) -> String;
+/// A time value.
+pub struct Date(f64) ;
+impl Date { pub fn get_time(&self) -> f64; }
+impl Date { pub fn exists(&self) -> bool; }
+/// `fs.writeFileSync(path, content)`.
+pub fn rt_write_file(path: &str, content: &str) -> std::io::Result<()>;
+/// `process.exit(code)`.
+pub fn exit(code: i32) -> !;
+/// A name that only starts like `exit` and `exit_code`.
+pub fn exit_codes<T: Copy>(of: &[T]) -> Vec<i32>;
+pub struct Folders { pub cwd: String, pub homedir: String, }
+";
+        assert_eq!(
+            runtime_for_core(outline, CoreRuntime::Js),
+            "\
+/// `String(n)`.
+pub fn number_to_string(n: f64) -> String;
+/// `path.join(...parts)` of `node:path`.
+pub fn path_join(parts: &[&str]) -> String;
+/// A time value.
+pub struct Date(f64) ;
+impl Date { pub fn get_time(&self) -> f64; }
+/// A name that only starts like `exit` and `exit_code`.
+pub fn exit_codes<T: Copy>(of: &[T]) -> Vec<i32>;
+pub struct Folders { pub cwd: String, pub homedir: String, }
+"
+        );
+        // An outline that declares nothing refused is shown as it is, also
+        // one that ends in the middle of a line or with documentation.
+        for same in [
+            "",
+            "/// a\n",
+            "/// a\npub fn keep(a: &str) -> String;",
+            "pub fn keep();\n/// what is left\n",
+        ] {
+            assert_eq!(runtime_for_core(same, CoreRuntime::Js), same);
+        }
+        // The other runtimes write their outlines another way.
+        for runtime in [CoreRuntime::Py, CoreRuntime::C] {
+            assert_eq!(runtime_for_core(outline, runtime), outline);
+        }
+    }
+
+    /// Issue #353: what the system prompt forbids by name is not in the
+    /// outline of the same request, and nothing else is missing from it.
+    #[test]
+    fn the_runtime_outline_and_the_system_prompt_of_a_typescript_core_agree() {
+        // A program that makes a whole conversion list everything:
+        // `node:path`, `process.cwd()` and `os.homedir()`.
+        let node = NodeUse::of(
+            ["import { join } from \"node:path\";\nconst at = process.cwd() + homedir();\n"]
+                .into_iter(),
+        );
+        let whole = runtime_outline("", "", node);
+        let shown = runtime_for_core(&whole, CoreRuntime::Js);
+        let declared = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(declared_function)
+                .map(str::to_string)
+                .collect()
+        };
+        let (before, after) = (declared(&whole), declared(&shown));
+        // The whole conversion's outline does declare them.
+        for name in [
+            "cwd",
+            "homedir",
+            "path_resolve",
+            "path_relative",
+            "console_log",
+            "read_file_utf8",
+            "rt_write_file",
+            "exists",
+        ] {
+            assert!(before.iter().any(|n| n == name), "{name}:\n{whole}");
+        }
+        // What is left is what a core may name, in the same order.
+        let allowed: Vec<String> = before
+            .iter()
+            .filter(|name| !CoreRuntime::Js.refuses(name))
+            .cloned()
+            .collect();
+        assert_eq!(after, allowed);
+        assert!(after.len() < before.len());
+        // No name of the system prompt's lists is declared any more.
+        for name in PARTIAL_REFUSED_STD
+            .iter()
+            .chain(CoreRuntime::Js.refused_names())
+        {
+            assert!(!shown.contains(&format!("fn {name}(")), "{name}:\n{shown}");
+        }
+        assert!(!shown.contains("fn rt_"), "{shown}");
+        // The functions of `node:path` a core can use stay, with their
+        // documentation, and so does the rest of the runtime.
+        for kept in [
+            "/// `path.join(...parts)` of `node:path`",
+            "pub fn path_join(",
+            "pub fn path_normalize(",
+            "pub fn path_is_absolute(",
+            "pub fn path_dirname(",
+            "pub fn path_basename(",
+            "pub fn path_basename_without(",
+            "pub fn path_extname(",
+            "pub struct PathParts",
+            "pub fn path_parse(",
+            "pub fn path_format(",
+            "pub fn number_to_string(",
+            "pub struct JsError",
+        ] {
+            assert!(shown.contains(kept), "{kept}:\n{shown}");
+        }
+        // The documentation of a function left out goes with it.
+        for gone in [
+            "`process.cwd()`",
+            "`os.homedir()`",
+            "`path.resolve(",
+            "`path.relative(",
+            "`console.log(s)`",
+            "`fs.existsSync(path)`",
+        ] {
+            assert!(whole.contains(gone), "{gone}:\n{whole}");
+            assert!(!shown.contains(gone), "{gone}:\n{shown}");
+        }
+    }
+
+    #[test]
     fn numbered_lines_start_at_one_and_keep_empty_lines() {
         assert_eq!(numbered("a\n\nb\n"), "   1 | a\n   2 | \n   3 | b\n");
         assert_eq!(numbered(""), "");
@@ -471,6 +779,150 @@ mod tests {
             out,
             "Your previous answer was not accepted for these reasons:\n- m::f: first\n- second\n\n"
         );
+    }
+
+    /// A slot of module `m` written in `file`: a free function, or a
+    /// member of `owner`.
+    fn slot(file: &str, owner: Option<&str>, name: &str, source: &str) -> Slot {
+        Slot {
+            id: format!("m::{name}"),
+            module: "m".to_string(),
+            ts_file: file.to_string(),
+            owner: owner.map(str::to_string),
+            name: name.to_string(),
+            ts_name: name.to_string(),
+            kind: if owner.is_some() {
+                SlotKind::Method
+            } else {
+                SlotKind::Function
+            },
+            signature: None,
+            unmapped: None,
+            ts_source: source.to_string(),
+            writes_files: false,
+            file_modes: Vec::new(),
+            rule_body: None,
+            regex_helper: false,
+            hints: Vec::new(),
+        }
+    }
+
+    fn class(module: &str, owner: &str, source: &str) -> ClassSource {
+        ClassSource {
+            module: module.to_string(),
+            owner: owner.to_string(),
+            source: source.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_member_of_a_class_the_core_holds_whole_is_shown_as_its_class_once() {
+        let oops = "class Oops extends Error {\n  constructor() {}\n  why(): string {}\n}";
+        let classes = [class("m", "Oops", oops)];
+        let slots = [
+            slot("a.ts", None, "first", "function first() {}"),
+            slot("a.ts", Some("Oops"), "new", "constructor() {}"),
+            slot("b.ts", None, "other", "function other() {}"),
+            slot("a.ts", Some("Oops"), "why", "why(): string {}"),
+            slot("a.ts", None, "last", "function last() {}"),
+        ];
+        let slots: Vec<&Slot> = slots.iter().collect();
+        // The class where its first member comes, its second member
+        // nowhere; the files in the order their first slot comes.
+        assert_eq!(
+            sources(&slots, &classes),
+            vec![
+                (
+                    "a.ts",
+                    vec!["function first() {}", oops, "function last() {}"]
+                ),
+                ("b.ts", vec!["function other() {}"]),
+            ]
+        );
+        // The second member alone (asked again): the class as well.
+        assert_eq!(sources(&slots[3..4], &classes), vec![("a.ts", vec![oops])]);
+    }
+
+    #[test]
+    fn a_member_of_any_other_class_is_shown_alone() {
+        let classes = [
+            // A class of the same name in another module, and one whose
+            // text the frontend did not give.
+            class("n", "Oops", "class Oops {}"),
+            class("m", "Blank", " \n"),
+        ];
+        let slots = [
+            slot("a.ts", Some("Oops"), "new", "constructor() {}"),
+            slot("a.ts", Some("Blank"), "new", "constructor(x: number) {}"),
+            slot("a.ts", Some("Book"), "add", "add(): void {}"),
+            // Nothing to show of this one.
+            slot("a.ts", None, "nothing", "  \n"),
+        ];
+        let slots: Vec<&Slot> = slots.iter().collect();
+        let alone = vec![(
+            "a.ts",
+            vec![
+                "constructor() {}",
+                "constructor(x: number) {}",
+                "add(): void {}",
+            ],
+        )];
+        assert_eq!(sources(&slots, &classes), alone);
+        assert_eq!(sources(&slots, &[]), alone);
+        assert_eq!(sources(&[], &classes), Vec::new());
+    }
+
+    /// A program of two files, each with an error class; `a.ts` also has
+    /// a class that is no error.
+    fn two_error_classes() -> Program {
+        let class = |name: &str, error: bool, source: &str| {
+            let (extends, chain) = if error {
+                (serde_json::json!({"kind": "error"}), vec![name, "Error"])
+            } else {
+                (serde_json::Value::Null, Vec::new())
+            };
+            serde_json::json!({
+                "item": "class", "name": name, "exported": true, "type_params": [],
+                "extends": extends, "error_chain": chain,
+                "fields": [], "constructor": null, "methods": [],
+                "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": source}
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+            "unsupported": [],
+            "modules": [
+                {"file": "a.ts", "imports": [], "statements": [], "items": [
+                    class("Oops", true, "class Oops extends Error {}"),
+                    class("Book", false, "class Book {}")]},
+                {"file": "b.ts", "imports": [], "statements": [], "items": [
+                    class("Late", true, "class Late extends Error {}")]}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_exception_classes_are_the_error_classes_that_have_a_struct_in_the_core() {
+        let program = two_error_classes();
+        let core = crate::skeleton::generate(&program, "partial_core");
+        // Both error classes, each where its struct is; not the class
+        // that is no error.
+        assert_eq!(
+            exception_classes(&program, &core),
+            vec![
+                class("a", "Oops", "class Oops extends Error {}"),
+                class("b", "Late", "class Late extends Error {}"),
+            ]
+        );
+        // A core made without `b.ts` has no struct for `Late`: left out.
+        let mut one_file = program.clone();
+        one_file.modules.truncate(1);
+        let core = crate::skeleton::generate(&one_file, "partial_core");
+        assert_eq!(
+            exception_classes(&program, &core),
+            vec![class("a", "Oops", "class Oops extends Error {}")]
+        );
+        assert_eq!(exception_classes(&one_file, &core).len(), 1);
     }
 
     /// A module value as the skeleton holds one.
@@ -525,22 +977,100 @@ mod tests {
     #[test]
     fn the_values_that_are_not_asked_for_are_named_once_after_the_outline() {
         let mut out = String::new();
-        push_left_out(&mut out, "Python", &[]);
+        push_left_out(&mut out, "Python", "python", &[], &[]);
         assert_eq!(out, "");
         let (cache, table) = (
             value("textcore::normalized", "_NORMALIZED"),
             value("textcore::table", "TABLE"),
         );
-        push_left_out(&mut out, "Python", &[&cache]);
+        push_left_out(&mut out, "Python", "python", &[], &[&cache]);
         assert_eq!(
             out,
             "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`). Do not write them and do not use them.\n\n"
         );
         out.clear();
-        push_left_out(&mut out, "Python", &[&cache, &table]);
+        push_left_out(&mut out, "Python", "python", &[], &[&cache, &table]);
         assert_eq!(
             out,
             "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`), `textcore::table` (Python `TABLE`). Do not write them and do not use them.\n\n"
+        );
+    }
+
+    /// A constructor that is left out is no value: it gets a sentence of
+    /// its own, after what is said of the values, and its original (the
+    /// class) is not shown.
+    #[test]
+    fn the_constructors_that_are_not_asked_for_are_named_after_the_values() {
+        let cache = value("textcore::normalized", "_NORMALIZED");
+        let mut tally = slot(
+            "textcore.py",
+            Some("Tally"),
+            "new",
+            "class Tally:\n    name: str\n    weight: int = 2 * 3\n",
+        );
+        tally.id = "textcore::Tally::new".to_string();
+        tally.module = "textcore".to_string();
+        tally.ts_name = "constructor".to_string();
+        tally.kind = SlotKind::Constructor;
+        let mut pair = tally.clone();
+        pair.id = "textcore::Pair::new".to_string();
+        pair.owner = Some("Pair".to_string());
+
+        let mut out = String::new();
+        push_left_out(&mut out, "Python", "python", &[], &[&tally]);
+        assert_eq!(
+            out,
+            "Not written in this conversion, because no function of the core makes a value of their class: `textcore::Tally::new`. Do not write them and do not call them.\n\n"
+        );
+        // In whatever order they come, the values first.
+        out.clear();
+        push_left_out(&mut out, "Python", "python", &[], &[&tally, &cache, &pair]);
+        assert_eq!(
+            out,
+            "Not part of this conversion, because no function of the core reads them: `textcore::normalized` (Python `_NORMALIZED`). Do not write them and do not use them.\n\nNot written in this conversion, because no function of the core makes a value of their class: `textcore::Tally::new`, `textcore::Pair::new`. Do not write them and do not call them.\n\n"
+        );
+    }
+
+    /// A value is left out although a function names it when only the
+    /// hints of the function's signature do: the model may have to write
+    /// that signature, so it is shown what the name stands for.
+    #[test]
+    fn a_value_left_out_that_a_signature_names_is_shown_as_the_original_defines_it() {
+        let mut user = value("users::user_id", "UserId");
+        user.ts_source = "UserId = NewType(\"UserId\", int)\n".to_string();
+        let mut names = value("users::names", "Names");
+        names.ts_source = "Names = Sequence[\n    str\n]".to_string();
+        let cache = value("users::cache", "_CACHE");
+        // Another value's original that names one is no signature.
+        let mut other = value("users::other", "_OTHER");
+        other.ts_source = "_OTHER = dict(_CACHE)\n".to_string();
+        let functions = [
+            slot(
+                "users.py",
+                None,
+                "label",
+                "def label(user: UserId) -> Names:\n    return [str(user)]\n",
+            ),
+            other,
+        ];
+        let mut out = String::new();
+        push_left_out(
+            &mut out,
+            "Python",
+            "python",
+            &functions,
+            &[&user, &cache, &names],
+        );
+        assert_eq!(
+            out,
+            "Not part of this conversion, because no function of the core reads them: `users::user_id` (Python `UserId`), `users::cache` (Python `_CACHE`), `users::names` (Python `Names`). Do not write them and do not use them.\n\nThe type hints of the original still name some of them. This is how the original defines those names:\n\n```python\nUserId = NewType(\"UserId\", int)\nNames = Sequence[\n    str\n]\n```\n\n"
+        );
+        // No function names any of them: the sentence alone.
+        out.clear();
+        push_left_out(&mut out, "Python", "python", &functions[1..], &[&user]);
+        assert_eq!(
+            out,
+            "Not part of this conversion, because no function of the core reads them: `users::user_id` (Python `UserId`). Do not write them and do not use them.\n\n"
         );
     }
 

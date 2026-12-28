@@ -16,7 +16,7 @@ samples/<lang>/<name>/
   reference-rust/        사람이 손으로 옮긴 Rust 정답 크레이트
 ```
 
-- `<lang>`은 `python`, `ts`, `c`, `go` 중 하나입니다.
+- `<lang>`은 `python`, `ts`, `c`, `go`, `java`, `kotlin` 중 하나입니다.
 - 케이스 폴더 이름에는 영문, 숫자, `-`, `_`, `.`만 쓸 수 있고 `.`으로 시작할 수 없습니다. 케이스는 폴더 이름순으로 실행합니다. `.`으로 시작하는 폴더와 일반 파일은 케이스로 보지 않습니다.
 - `cases/` 아래에 링크가 있으면 사용법 오류(종료 코드 2)입니다. 링크를 말없이 건너뛰면 케이스 하나가 빠진 채로 전부 통과로 판정될 수 있기 때문입니다. `cases` 폴더 자체가 링크여도 사용법 오류입니다.
 - `sample.toml`과 `case.toml`은 링크가 아닌 일반 파일이어야 합니다. 링크면 따라가지 않고 사용법 오류(종료 코드 2)로 끝냅니다.
@@ -26,7 +26,7 @@ samples/<lang>/<name>/
 
 ```toml
 name = "csvsum"                 # 영문, 숫자, -, _
-lang = "python"                 # python | ts | c | go
+lang = "python"                 # python | ts | c | go | java | kotlin
 description = "판매 CSV를 지정한 열로 묶어 집계하는 CLI"
 
 [original]
@@ -46,7 +46,10 @@ bin = "csvsum"                  # cargo build --release가 만드는 실행 파�
   - `argv[0]`에 `/`가 있을 때만 도는 분기(`strrchr(argv[0], '/')`로 폴더를 떼는 코드)는 케이스로 확인되지 않습니다.
 - `run`이 인터프리터에 스크립트를 주면(`python3 {src}/main.py`, `node {src}/main.ts`) 원본은 `sys.argv[0]`이나 `process.argv[1]`로 그 절대 경로를 받습니다. 경로는 컴퓨터마다 다르므로, 케이스의 stdout, stderr, 만든 파일의 내용에 이 경로가 나오면 파일 이름(`main.py`, `main.ts`)으로 바꿔 기록하고 비교합니다(issue #190). 변환한 프로그램의 `sys.argv[0]`과 `process.argv[1]`도 이 파일 이름입니다. 그래서 `usage: %s <file>`에 스크립트 이름을 찍는 케이스를 쓸 수 있습니다.
   - 원본이 실행 중에 보는 값은 절대 경로 그대로여서, 스크립트 옆의 파일을 찾는 코드는 전과 같이 돕니다. 변환한 프로그램에는 폴더가 없으므로 그런 코드의 결과는 다를 수 있습니다.
-  - 바꾸는 것은 `run`에서 `{src}/`로 시작하는 첫 낱말의 경로뿐입니다. 스크립트의 폴더만 따로 찍거나 경로의 길이로 줄을 맞추는 출력, Node의 `process.argv[0]`(원본은 `node`의 절대 경로, 변환 결과는 `node`)은 여전히 다르다고 나옵니다.
+  - 스크립트는 `run`에서 `{src}/`로 시작하는 첫 낱말입니다. `node`가 먼저 불러들이는 파일(`--import`, `-r`, `--require`, `--loader`, `--experimental-loader`, `--env-file`, `--env-file-if-exists` 바로 다음 낱말)은 세지 않습니다. `node --import {src}/hook.mjs {src}/main.ts`의 스크립트는 `main.ts`입니다(issue #225).
+  - 같은 경로를 다르게 적은 것도 바꿉니다(issue #225). `json.dumps`가 ASCII로 적은 것(`/home/\ub098/main.py`), 파일 URL로 적은 것(`import.meta.url`의 `%EB%82%98`), 작업 폴더에서 거슬러 올라가는 상대 경로(`os.path.relpath`의 `../../home/me/src/main.py`)입니다. 상대 경로는 앞의 `../`까지 함께 지웁니다. 작업 폴더와 샘플이 앞부분을 같이 쓰면(둘 다 `/tmp` 아래) 상대 경로에 스크립트의 전체 경로가 없으므로 바꾸지 못합니다.
+  - 바꾸는 것은 이 경로뿐입니다. 스크립트의 폴더만 따로 찍거나 경로의 길이로 줄을 맞추는 출력, Node의 `process.argv[0]`(원본은 `node`의 절대 경로, 변환 결과는 `node`)은 여전히 다르다고 나옵니다.
+  - 바꾼 뒤에도 기록할 stdout, stderr, 만든 파일의 내용에 샘플 `src/`의 절대 경로가 남아 있으면 `record`가 케이스 이름과 함께 경고합니다(issue #225). 그 기대 결과는 다른 컴퓨터에서 맞지 않습니다.
   - 이 규칙이 생기기 전에 절대 경로가 기록된 케이스는 다시 기록해야 합니다.
 - 권장: `run`은 셸 스크립트나 `npx`, `npm run` 같은 래퍼 없이 인터프리터(`python3`, `node`)나 빌드 결과(`{bin}`)를 바로 부릅니다. Landlock ABI 5 이하의 커널(이 서버는 ABI 4)에서는 rustport가 띄운 프로세스만 자기 자신에게 신호를 보낼 수 있고, 그 자손은 `raise`, `abort`, 자기 스레드로 보내는 신호가 거절됩니다([docs/sandbox.md](sandbox.md)의 seccomp 신호 규칙). 래퍼를 거치면 실제 프로그램이 자손이 되어 원본만 다르게 동작할 수 있습니다. 래퍼가 하는 일(작업 폴더, 환경 변수)은 `case.toml`과 `args`로 옮깁니다.
 - `build`와 `run`은 임의 명령입니다. 샘플 폴더를 받아 `record`나 `compare`를 실행하는 것은 그 코드를 실행하는 것과 같습니다. 격리 안에서 돌지만([docs/sandbox.md](sandbox.md)), 남이 준 샘플 폴더는 남이 준 프로그램처럼 다뤄야 합니다.
@@ -54,6 +57,17 @@ bin = "csvsum"                  # cargo build --release가 만드는 실행 파�
 - Python 샘플은 `python3 -B`로 실행합니다. `-B`가 없으면 Python이 `src/__pycache__`를 써서 샘플 폴더가 바뀝니다.
 - TypeScript 샘플은 Node의 타입 제거로 `.ts`를 바로 실행합니다(`node --disable-warning=ExperimentalWarning {src}/main.ts`, Node 22.18 이상). 경고를 끄는 옵션은 Node 버전에 따라 stderr가 달라지지 않게 합니다.
 - Go 샘플은 `src/`가 모듈 하나입니다(`go.mod`, 표준 라이브러리만). 빌드는 `["go", "-C", "{src}", "build", "-trimpath", "-o", "{bin}", "."]`, 실행은 `["{bin}"]`입니다. 빌드는 임시 폴더에서 돌기 때문에 `-C {src}`로 모듈 폴더에서 빌드합니다. Go 빌드에는 Go 설정이 더해집니다(`GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod -buildvcs=false`(빌드가 git을 부르지 않음), `CGO_ENABLED=0`, `GOWORK=off`, `GOENV=off`, `GOTELEMETRY=off`, 빌드 임시 폴더 안의 `GOCACHE`·`GOPATH`·`GOMODCACHE`). 그래서 내려받기 없이 설치된 Go만 쓰고, 캐시는 빌드가 끝나면 함께 지워집니다. 케이스는 빌드된 실행 파일을 다른 언어와 같은 환경으로 실행합니다.
+- Java 샘플은 `src/`가 패키지의 뿌리입니다(`src/tabbook/Main.java`는 `tabbook.Main`). 표준 라이브러리만 쓰고 Maven이나 Gradle은 부르지 않습니다. 빌드는 `["javac", <JVM 옵션>, "--release", "25", "-d", "{bin}", "-sourcepath", "{src}", "{src}/tabbook/Main.java"]`, 실행은 `["java", <JVM 옵션>, "-cp", "{bin}", "tabbook.Main"]`입니다.
+  - `{bin}`은 실행 파일이 아니라 `javac -d`가 만드는 클래스 폴더입니다.
+  - 소스는 진입 클래스 하나만 적습니다. 나머지는 `-sourcepath {src}`로 찾으므로, 진입 클래스에서 쓰지 않는 파일은 컴파일하지 않습니다.
+  - 기대 출력은 JDK 25의 것입니다. `Double.toString`의 결과가 JDK 19에서 바뀌었기 때문입니다. `--release 25`는 더 낮은 JDK에서 빌드를 멈추게 합니다(`error: release version 25 not supported`).
+  - JVM 옵션은 `-Xmx256m`(빌드는 `-J-Xmx512m`), `-XX:+UseSerialGC`, `-XX:ActiveProcessorCount=2`, `-XX:-UsePerfData`입니다. 이유는 [docs/sandbox.md](sandbox.md#5-jvm)에 있습니다. `JAVA_TOOL_OPTIONS`나 `JDK_JAVA_OPTIONS`로 주지 않습니다. JVM이 그 값을 stderr에 한 줄로 알려서 케이스의 stderr가 바뀌기 때문입니다.
+- Kotlin 샘플은 `src/`가 패키지의 뿌리입니다(`src/stride/Main.kt`의 `main`은 `stride.MainKt`). 표준 라이브러리만 쓰고 Gradle이나 Maven은 부르지 않습니다. 빌드는 `["kotlinc", <JVM 옵션>, "-Dkotlin.colors.enabled=false", "-Xjdk-release=25", "-include-runtime", "-d", "{bin}.jar", "{src}"]`, 실행은 `["java", <JVM 옵션>, "-cp", "{bin}.jar", "stride.MainKt"]`입니다.
+  - 빌드 결과는 `{bin}.jar` 하나입니다. `-include-runtime`이 Kotlin 표준 라이브러리를 함께 넣으므로 실행에는 `java`만 필요합니다. `-include-runtime`은 `-d`가 `.jar`일 때만 됩니다.
+  - `{src}`를 폴더로 주므로 그 아래의 `.kt` 파일을 모두 컴파일합니다.
+  - 실행에 `kotlin` 명령을 쓰지 않습니다. 셸 스크립트이고, 2.5.0에서는 실행할 때마다 stderr에 폐기 예정 경고를 냅니다.
+  - 기대 출력은 JDK 25와 Kotlin 2.5.0의 것입니다. `-Xjdk-release=25`는 더 낮은 JDK에서 빌드를 멈추게 합니다(`option is not supported by used JDK`). 다른 판의 `kotlinc`는 멈추지 않습니다.
+  - JVM 옵션은 Java 샘플과 같고, 컴파일러의 힙만 `-J-Xmx1g`입니다. `-Dkotlin.colors.enabled=false`의 이유는 [docs/sandbox.md](sandbox.md#5-jvm)에 있습니다.
 
 ## case.toml
 
@@ -243,6 +257,14 @@ stdout에 JSON 객체 하나와 줄바꿈 하나만 씁니다. 다른 안내와 
 - Python 샘플은 3.12와 3.14에서 결과가 같아야 합니다. CI는 러너 기본 `python3`(지금 3.14)으로 모든 샘플을 확인하고, `actions/setup-python`으로 설치한 3.12로 `record samples/python/csvsum --check`를 한 번 더 돌립니다. 이 서버에서는 `PATH=/usr/bin:$PATH rustport record <샘플> --check`로 3.12를 확인할 수 있습니다(`/usr/bin/python3`이 3.12). argparse의 `choices` 오류 문구와 `--help` 형식은 버전마다 달라서 케이스로 쓰지 않습니다.
 - TypeScript 샘플은 타입 제거로 실행되지 않는 문법(enum, namespace, 생성자 매개변수 프로퍼티, 데코레이터)을 쓰지 않고, `localeCompare`와 `Intl`처럼 ICU 버전에 따라 결과가 달라지는 API를 쓰지 않습니다.
 - C 샘플은 `-Werror`로 경고 없이 빌드합니다.
+- Java 샘플은 다음을 지킵니다.
+  - 예외는 모두 잡아 한 줄로 알립니다. 잡지 않은 예외는 스택의 줄 번호까지 stderr에 찍습니다.
+  - 실행마다 순서가 달라지는 것을 출력하지 않습니다. `Set.of`와 `Map.of`의 순회, `hashCode`를 정하지 않은 클래스나 enum을 키로 쓴 `HashMap`의 순회가 그렇습니다. 문자열 키의 `HashMap` 순서는 늘 같아서 출력해도 됩니다.
+  - 임시 파일은 폴더를 정해서 만듭니다. `Files.createTempFile("a", ".txt")`는 `TMPDIR`과 상관없이 `/tmp`에 만들려 하고, 격리가 거절합니다.
+- Kotlin 샘플은 Java 샘플의 규칙에 더해 다음을 지킵니다.
+  - `mutableMapOf`, `mapOf`, `groupBy`, `associate`의 결과는 넣은 순서를 지키므로 순회해도 됩니다. `HashMap`과 `hashMapOf`는 Java와 같은 규칙입니다.
+  - 컴파일러 판에 따라 달라지는 글을 출력하지 않습니다. 람다의 `toString`, null이 아닌 매개변수에 null이 왔을 때의 예외 문구가 그렇습니다.
+  - `readln`과 `readlnOrNull`은 UTF-8이 아닌 표준 입력에서 예외를 던집니다. `File.bufferedReader`는 같은 바이트를 `U+FFFD`로 바꿉니다.
 - 파일 권한 변경(`chmod`, `fs.chmodSync`, `os.chmod`)의 결과나 오류에 기대는 케이스는 만들지 않습니다. 케이스 실행에서는 권한 변경이 아무것도 바꾸지 않고 항상 성공하기 때문에(없는 파일도 성공), 그런 케이스는 실제 동작과 다른 기대 결과를 기록하고 틀린 변환도 통과시킵니다([docs/sandbox.md](sandbox.md)의 케이스 실행 권한 규칙).
 
 ## 새 샘플 추가 순서

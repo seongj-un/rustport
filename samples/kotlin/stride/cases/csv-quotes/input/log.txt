@@ -1,0 +1,4 @@
+run 5 25:00 "the,loop"
+rest cold, wet and "windy"
+rest plain words
+swim 10 -

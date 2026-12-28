@@ -6,6 +6,8 @@ use super::runtime_js_tests as js;
 
 include!("expected.rs");
 include!("expected_locale.rs");
+include!("expected_log.rs");
+include!("expected_path.rs");
 
 /// Every `JSON.parse` input: the value printed back by `JSON.stringify`,
 /// or V8's `SyntaxError` message, word for word (issue #25).
@@ -77,7 +79,10 @@ fn json_depth_is_capped_with_a_range_error() {
                 let value = js::json_parse(&text).unwrap();
                 assert_eq!(js::json_stringify(&value, 0), text);
                 assert!(js::json_stringify(&value, 2).len() > text.len());
-                drop(value);
+                // `console.log` of it, which shows the first levels.
+                let shown = js::format_log(&[js::Shown::from(value)]);
+                let cut = ["[Array]", "[Object]"];
+                assert!(cut.iter().any(|name| shown.contains(name)), "{shown}");
             }
         })
         .unwrap()
@@ -406,4 +411,155 @@ fn date_texts_match_node() {
         message,
         "a date without a time zone, which needs the local one (\"2024-01-05T10:20\"), is outside rustport v1"
     );
+}
+
+/// Issue #266: `node:path` word for word, where `std::path` differs (`..`,
+/// an absolute second part, `//`, a name that starts with a dot).
+#[test]
+fn paths_match_node() {
+    for (path, normal, dir, base, ext, [root, in_dir, in_base, in_ext, name], absolute) in PATHS {
+        assert_eq!(js::path_normalize(path), *normal, "normalize {path:?}");
+        assert_eq!(js::path_dirname(path), *dir, "dirname {path:?}");
+        assert_eq!(js::path_basename(path), *base, "basename {path:?}");
+        assert_eq!(js::path_extname(path), *ext, "extname {path:?}");
+        assert_eq!(js::path_is_absolute(path), *absolute, "{path:?}");
+        let parts = js::PathParts {
+            root: root.to_string(),
+            dir: in_dir.to_string(),
+            base: in_base.to_string(),
+            ext: in_ext.to_string(),
+            name: name.to_string(),
+        };
+        assert_eq!(js::path_parse(path), parts, "parse {path:?}");
+    }
+    for (path, suffix, want) in BASENAME_WITHOUT {
+        let got = js::path_basename_without(path, suffix);
+        assert_eq!(got, *want, "basename {path:?} {suffix:?}");
+    }
+    let cwd = || "/work/app".to_string();
+    for (parts, join, resolve) in JOINS {
+        assert_eq!(js::path_join(parts), *join, "join {parts:?}");
+        let got = js::path_resolve_from(cwd, parts);
+        assert_eq!(got, *resolve, "resolve {parts:?}");
+    }
+    for (from, to, want) in RELATIVE {
+        let got = js::path_relative_from(cwd, from, to);
+        assert_eq!(got, *want, "relative {from:?} {to:?}");
+    }
+    for ([root, dir, base, ext, name], want) in FORMATS {
+        let parts = js::PathParts {
+            root: root.to_string(),
+            dir: dir.to_string(),
+            base: base.to_string(),
+            ext: ext.to_string(),
+            name: name.to_string(),
+        };
+        assert_eq!(js::path_format(&parts), *want, "format {parts:?}");
+    }
+}
+
+/// `process.cwd()` and `os.homedir()` of this test's own process.
+#[test]
+fn the_folder_and_the_home_are_those_of_the_process() {
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(js::cwd(), here.to_str().unwrap());
+    assert_eq!(js::path_resolve(&["a", "../b"]), format!("{}/b", js::cwd()));
+    assert_eq!(js::path_relative("", "x/y"), "x/y");
+    if let Some(home) = std::env::var_os("HOME") {
+        assert_eq!(js::homedir(), home.to_str().unwrap());
+    }
+}
+
+/// An argument in [`LOGS`], as `node_log.mjs` writes it.
+fn shown(value: &serde_json::Value) -> js::Shown {
+    let fields = |list: &serde_json::Value| -> Vec<(String, js::Shown)> {
+        let fields = list.as_array().unwrap().iter();
+        let field = |f: &serde_json::Value| (f[0].as_str().unwrap().to_string(), shown(&f[1]));
+        fields.map(field).collect()
+    };
+    let text = |i: usize| value[i].as_str().unwrap();
+    match text(0) {
+        "undefined" => js::Shown::undefined(),
+        "null" => js::Shown::null(),
+        "boolean" => js::Shown::from(value[1].as_bool().unwrap()),
+        "number" => js::Shown::from(text(1).parse::<f64>().unwrap()),
+        "text" => js::Shown::from(text(1)),
+        "date" => js::Shown::from(js::Date::from_ms(value[1].as_f64().unwrap_or(f64::NAN))),
+        "array" => js::Shown::array(value[1].as_array().unwrap().iter().map(shown).collect()),
+        "object" => {
+            let fields = fields(&value[1]);
+            let fields = fields.iter().map(|(k, v)| (&**k, v.clone()));
+            js::Shown::object(fields.collect())
+        }
+        "class" => {
+            let fields = fields(&value[2]);
+            let fields = fields.iter().map(|(k, v)| (&**k, v.clone()));
+            js::Shown::class(text(1), fields.collect())
+        }
+        kind => panic!("no kind {kind}"),
+    }
+}
+
+/// Issue #268: `console.log` of several arguments, objects and arrays gives
+/// Node's text to the character: the 72 columns of a line, the columns of a
+/// long array, two levels of depth, 100 items, the quotes and escapes.
+#[test]
+fn printed_values_match_node() {
+    for (args, want) in LOGS {
+        let values: serde_json::Value = serde_json::from_str(args).unwrap();
+        let values: Vec<js::Shown> = values.as_array().unwrap().iter().map(shown).collect();
+        assert_eq!(js::format_log(&values), *want, "{args}");
+    }
+}
+
+/// What the crate holds becomes a [`js::Shown`] without a detour; a format
+/// (`%s`), a very long text and a character of unknown width end the
+/// program instead of printing something else than Node.
+#[test]
+fn printed_values_are_made_from_what_the_crate_holds() {
+    let mut object = js::Object::new();
+    object.set("b", &1);
+    object.set("2", &"x");
+    let name = "ab".to_string();
+    let json = serde_json::json!({"rows": [1, 2.5, null, true, "t"], "none": {}});
+    let values = [
+        js::Shown::from(&name),
+        js::Shown::from(name.clone()),
+        js::Shown::from(name.len()),
+        js::Shown::from(-1i32),
+        js::Shown::from(7u32),
+        js::Shown::from(object),
+        js::Shown::from(json),
+    ];
+    assert_eq!(
+        js::format_log(&values),
+        "ab ab 2 -1 7 { '2': 'x', b: 1 } { rows: [ 1, 2.5, null, true, 't' ], none: {} }"
+    );
+    let text = |s: &str| js::Shown::from(s);
+    let long = "x".repeat(10_001);
+    let odd: Vec<js::Shown> = (0..7).map(|_| text("\u{0e01}")).collect();
+    for (values, why) in [
+        (
+            vec![text("%s: %d"), text("a")],
+            "console.log with the format \"%s: %d\"",
+        ),
+        (
+            vec![text("100%%"), text("a")],
+            "console.log with the format \"100%%\"",
+        ),
+        (
+            vec![js::Shown::array(vec![text(&long)])],
+            "a text of more than 10000 characters in a printed value",
+        ),
+        (
+            vec![js::Shown::array(odd)],
+            "a printed array with the character U+0E01",
+        ),
+    ] {
+        let stop = std::panic::catch_unwind(|| js::format_log(&values)).unwrap_err();
+        let message = stop.downcast_ref::<String>().unwrap();
+        assert_eq!(*message, format!("{why} is outside rustport v1"));
+    }
+    assert_eq!(js::format_log(&[text("%s")]), "%s");
+    assert_eq!(js::format_log(&[text(&long)]), long);
 }

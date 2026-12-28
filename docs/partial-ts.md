@@ -1,6 +1,6 @@
 # 부분 변환: TypeScript(5A-ts)
 
-[docs/partial.md](partial.md)의 부분 변환을 TypeScript 프로젝트에 씁니다. 후보 판정, `core` 크레이트, 계획, 판정 구조는 Python과 같고, 도구가 Node의 것으로 바뀝니다. `bind` 크레이트는 napi-rs 네이티브 애드온이고, 연결된 원본 복사본이 `require("./rustport.node")`로 그 애드온을 부릅니다. 모델은 부르지 않습니다(`--skeleton-only`).
+[docs/partial.md](partial.md)의 부분 변환을 TypeScript 프로젝트에 씁니다. 후보 판정, `core` 크레이트, 계획, 판정 구조는 Python과 같고, 도구가 Node의 것으로 바뀝니다. `bind` 크레이트는 napi-rs 네이티브 애드온이고, 연결된 원본 복사본이 `require("./rustport.node")`로 그 애드온을 부릅니다. 아래 절들은 뼈대만 쓰는 5A(`--skeleton-only`, 모델을 부르지 않음)이고, 모델이 core 본문을 채우는 5B는 끝의 "모델이 core를 채움(5B)"에 적습니다.
 
 ```sh
 target/debug/rustport suggest samples/ts/namematch
@@ -29,6 +29,11 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
   - `arg_types`: 케이스의 모든 호출이 경계 타입과 맞지 않음
   - `entry_script`: 진입 파일이 import 때 코드를 실행함
   - `bundle`: 함께 옮길 함수의 이유가 퍼진 것
+- **바깥 모듈을 쓴 것으로 세는 것**(issue #353): 함수가 프로젝트 밖 모듈에서 가져온 이름을 쓰면 그 모듈을 쓴 것이고(`external`), 모듈에 따라 `io`, `nondeterministic`, `dynamic`, `framework`가 붙습니다. 아래 두 경우도 같이 셉니다. 전에는 세지 않았습니다. core는 파일이나 홈 폴더를 읽는 런타임 함수를 쓸 수 없어서, 이런 함수는 후보가 되어도 채울 수 없습니다.
+  - **프로젝트 파일이 넘겨 준 이름**: 프로젝트 파일이 바깥 모듈의 이름을 다시 내보낸 것입니다. `export { readFileSync } from "node:fs"`, `export { homedir as home } from "node:os"`, 가져온 이름을 `export { appendFileSync }`로 내보낸 것, `export * from "node:url"`, `export * as nodePath from "node:path"`가 그렇습니다. 다른 프로젝트 파일을 더 거쳐도(`export * from "./handed.ts"`), 그 파일의 이름공간으로 읽어도(`handed.readFileSync`) 같습니다. 전에는 이런 이름이 자기 이름의 전역(`readFileSync`)으로 적혔습니다. 가져오기와 다시 내보내기를 합쳐 여덟 번까지 따라가고, 그보다 긴 사슬과 서로를 다시 내보내는 파일의 이름은 전과 같이 전역으로 남습니다. 한 파일이 바깥 모듈 여러 개를 `export *`로 넘기면 그 이름이 어느 모듈의 것인지 알 수 없으므로 그 모듈을 모두 적습니다.
+  - **초기값**: 모듈 상태를 읽는 함수에는 그 초기값이 쓴 바깥 모듈도 더합니다(`export const home = homedir()`를 읽으면 `os`). 초기값이 읽는 다른 모듈 상태의 것도 따라가고, 초기값 안 함수의 본문은 보지 않습니다(아래 "초기값의 전역"과 같음). 이 규칙 말고는 빠질 이유가 없는 모양은 두 가지입니다. 상수를 비교만 하는 함수(`p === home`)와, 초기값이 호출을 원시값으로 감싼 상수(`` `${homedir()}/.config` ``, `Number(readFileSync(..))`)를 읽는 함수입니다. 호출로 정한 상수를 다르게 쓰는 함수(`home + "/x"`, `home.length`)는 아래 불투명 바인딩 규칙으로 이미 상태 쓰기입니다.
+  - **core가 쓸 수 있는 `node:path`**: 위 두 경우에서 `node:path`(`path`, `path/posix`, `path.posix`)의 `join`, `normalize`, `isAbsolute`, `dirname`, `basename`, `extname`, `parse`, `format`, `sep`, `delimiter`는 세지 않습니다. 런타임에 그 함수가 있고(`js::path_join` 등) core가 쓸 수 있기 때문입니다. 그래서 `export const dataFile = join("data", "names.txt")`를 읽는 함수와 다시 내보낸 `join`을 쓰는 함수는 전과 같습니다. `resolve`와 `relative`(현재 폴더를 읽음), `path.win32`, 다른 모듈의 이름은 셉니다. 한 파일이 `node:path`와 다른 모듈을 함께 `export *`로 넘기면 위 이름들은 `node:path`의 것으로 봅니다. 함수가 `node:path`를 직접 import해 쓰는 것은 전과 같이 무엇을 쓰든 `framework`입니다. 이 목록은 스크립트 안에 따로 있어서, 시험 `the_path_members_a_ts_core_can_write_are_the_ones_its_requests_list`가 요청의 런타임 개요에 남는 `path_` 함수와 같은지 봅니다.
+  - 시험(`tests/partial_ts.rs`): `ts_facts_follow_an_outside_name_another_file_passes_on`, `ts_facts_follow_a_passed_on_name_through_eight_steps`, `ts_facts_count_the_outside_modules_of_an_initializer_for_its_readers`.
 - **모듈 상태와 전역 별칭**(issue #94)
   - 모듈 수준 바인딩은 모두 상태입니다. 원시 리터럴로 초기화한 `const`(숫자, 문자열, 치환 없는 템플릿, 불리언, `null`, `undefined`), 함수, 전역의 별칭만 뺍니다.
   - **전역 별칭**: 초기값이 전역이나 그 속성(`const out = console`, `const m = Math`, `const { random } = Math`, 별칭의 별칭)이면 상태가 아니라 별칭입니다. 함수 안의 지역 별칭도 같습니다. 쓰는 곳에서 그 전역 이름을 `builtins`에 더하므로(`out.log`는 `console.log`, `m.random()`은 `Math.random`) 위의 `io`·`nondeterministic`이 그대로 붙습니다. 별칭을 64단계 넘게 거치면 상태로 남습니다.
@@ -169,6 +174,67 @@ Python과 같은 판정입니다.
 - `reference-partial/`: `matchAll`, `rank`, `summarize`를 고르고(함께 옮길 함수 `distance`, `fold`, `similarity`), 손으로 쓴 core `matchcore.rs`를 둡니다.
 
 서버(2 vCPU, Node 26)에서 reference로 잰 값: 14/14 통과, 함수 대조 차이 0, core 실패 0, 되돌아간 호출 `exception 3`, 경계 1회 0.46µs. 벤치 케이스는 원본 423.9ms, 부분 변환 204.1ms입니다. 호출당 `matchAll` 2.8배, `rank` 2.3배 빨라졌습니다(실행마다 조금씩 다릅니다). `summarize`는 원본이 짧은 반복문(0.3µs)이라, 인자의 Match 객체 약 60개를 값 성질까지 확인하며 읽는 비용(약 100µs) 때문에 느려집니다. `suggest`도 이 함수를 6위로 둡니다. 샘플에 넣은 것은 Map, 객체, 선택 속성, `null` 경계를 실제로 지나게 하려는 것입니다. `suggest`의 상위 3개는 `matchAll`, `rank`, `distance`입니다.
+
+## 모델이 core를 채움(5B)
+
+`--skeleton-only`를 빼면 모델이 core 본문을 채웁니다. 순서, 답 검사, 수락 조건, 되먹임, 채우기 보고서, 녹화와 재생은 [docs/partial.md](partial.md)의 "모델이 core를 채움(5B)" 그대로이고, TypeScript에서 다른 것만 여기 적습니다.
+
+```sh
+target/debug/rustport convert samples/ts/namematch \
+    --partial matchcore.ts:matchAll,matchcore.ts:rank,matchcore.ts:distance \
+    --out /tmp/namematch-filled --record-llm /tmp/namematch-rec --target-dir target/partial-ts   # 실제 모델 호출(구독 한도 사용)
+```
+
+- 시스템 프롬프트의 주의점(`src/partial/fill/ts.rs`)은 다음과 같습니다.
+  - 경계: 인자가 시그니처가 선언한 그대로일 때만 호출이 core에 닿고, 나머지는 원본 함수가 답합니다.
+  - `number`는 항상 f64입니다. 경계에 정수 타입이 없고 -0, NaN, 무한대가 비트 그대로 넘어옵니다.
+  - 인자는 바꾸지 않고, 돌려주는 값은 새로 만듭니다(비교가 인자도 확인함).
+  - 수의 글자 표기(`js::number_to_string`, `js::to_fixed`), UTF-16 단위로 세는 문자열, 안정 정렬과 UTF-16 단위 문자열 비교, 넣은 순서를 지키는 Map·Set(`IndexMap`, `IndexSet`), 정규식의 차이
+  - 32비트 연산자와 시프트: `x | 0` 같은 연산자는 `js::to_int32(x)`로 계산합니다. 시프트는 횟수의 아래 다섯 비트만 쓰고 `>>>`는 왼쪽을 부호 없는 수로 읽으므로, 세 시프트(`<<`, `>>`, `>>>`)를 `js::to_int32`로 풀어 쓴 식을 그대로 적어 줍니다(`-1 >>> 0`은 4294967295, `1 << 32`는 1). `js::to_int32`만 따르면 `-1 >>> 0`이 -1이 되고, 다섯 비트로 자르지 않은 32 이상의 횟수는 Rust의 시프트에서 패닉합니다(PR #180 리뷰). 런타임에 `to_uint32`는 없습니다.
+  - 예외: throw할 수 있는 함수는 `Result<_, Exception>`이고, 원본이 throw하는 자리에서 이름과 메시지가 글자까지 같은 `Err`를 돌려줘야 합니다.
+- `js` 런타임의 이름은 전체 변환의 프롬프트가 쓰는 것 가운데 부분 변환 core가 쓸 수 있는 것만 주의점에 적습니다(출력, 파일, 프로세스는 뺌).
+- 런타임 개요는 전체 변환이 같은 core에 보여 주는 `js` 개요에서 core가 쓸 수 없는 함수를 문서 주석과 함께 뺀 것입니다(issue #353, `partial::fill::prompt::runtime_for_core`).
+  - 빼는 이름은 시스템 프롬프트가 금지하는 이름과 같은 함수(`CoreRuntime::refuses`)로 정합니다: `PARTIAL_REFUSED_STD`, `PARTIAL_REFUSED_JS`, `rt_`로 시작하는 이름입니다. 그래서 `cwd`, `homedir`, `path_resolve`, `path_relative`, `argv`, `console_log`, `read_file_utf8`, `exit`, `exists`, `rt_write_file` 같은 줄이 요청에 없습니다. 구조체(`JsError`, `PathParts`)와 나머지 함수는 그대로입니다.
+  - 전에는 `pub fn cwd() -> String;` 같은 줄이 그 이름을 금지하는 시스템 프롬프트와 한 요청에 있었습니다. 개요를 따라 그 함수를 부른 답은 답 검사가 거절합니다.
+  - `node:path`의 함수(`path_join` 등)는 전체 변환과 같이 프로그램의 어느 파일이든 `path`를 불러올 때 개요에 나옵니다(issue #266). core에 들어오는 상수의 초기값이 `join(..)`을 부를 수 있기 때문입니다(위 suggest의 "core가 쓸 수 있는 `node:path`").
+  - 전체 변환의 프롬프트와 Python, C의 개요는 바뀌지 않습니다.
+- 경계 줄은 고른 함수마다 TypeScript 함수가 core의 어느 함수를 부르는지, 인자를 어떤 Rust 타입으로 어떻게 넘기는지(값, 참조, `.as_deref()`, `.as_ref()`), 무엇이 돌아오는지, `Err`가 TypeScript에서 throw되는지를 계획에서 읽어 적습니다.
+- core에 남는 클래스는 core에 남는 파일의 예외 클래스뿐입니다(TypeScript 부분 변환은 다른 클래스를 옮기지 않음). 그 생성자와 메서드를 물을 때 요청은 멤버 대신 클래스 전체를 보여 줍니다([docs/partial.md](partial.md)의 "프롬프트에 들어가는 것").
+- 다른 파일의 상수: core에 남는 코드가 다른 파일의 상수를 읽으면(`import { daysInYear } from "./consts.ts"`와 `days / daysInYear`) 그 파일도 상수, 타입, 예외 클래스만 가지고 core에 들어옵니다(PR #180 리뷰). 자르는 규칙은 [docs/partial.md](partial.md)의 "다른 모듈의 상수" 그대로이고, `--skeleton-only`로 쓰는 뼈대도 같습니다. 전에는 그 파일이 import와 함께 빠져서, 요청의 원본, core 개요, 묻지 않는 값의 문장 어디에도 그 값이 없었습니다.
+  - 수, 문자열, 불리언 리터럴인 상수는 규칙이 값을 써서 core 개요에 보입니다(`pub const DAYS_IN_YEAR: f64 = 365.2425;`). 읽는 모듈에는 `use crate::consts::{DAYS_IN_YEAR};` 줄이 있습니다.
+  - 규칙이 값을 쓰지 못하는 상수(배열, 객체, `Map`)는 그 파일의 요청에서 원본과 함께 묻습니다. 요청은 import된 파일부터 나가므로 읽는 함수의 요청보다 앞섭니다(두 파일이 서로를 import하면 이 순서는 보장되지 않습니다). 다른 이름으로 가져오면(`import { monthDays as md }`) `use` 줄은 `use crate::consts::{month_days as md};`입니다.
+  - 그 파일의 값 가운데 core의 코드가 읽지 않는 것은 묻지 않고, 묻지 않는 값으로 적습니다. 함수를 담은 상수(`export const fmt = makeFormatter()`)는 뼈대가 값이 아니라 함수 자리로 쓰므로, 읽지 않아도 묻습니다(원래 남는 파일에서도 같습니다).
+  - 다른 파일의 이름을 다시 내보내는 문장(`export { x } from "./inner.ts"`)은 변환 범위 밖이라 프런트엔드가 import로 적지 않습니다. 그 문장을 거쳐 가져온 상수는 이 규칙이 따라가지 못합니다. 읽는 모듈에 `use` 줄이 없고, 정의한 파일이 다른 이유로 core에 남지 않으면 그 값은 전과 같이 요청에 없을 수 있습니다. 이 모양을 돌린 시험은 없습니다.
+  - 제자리에서 계산해야 하는 상수(첫 값이 출력, 파일, 예외, 바뀌는 변수에 달린 것)를 다른 이름으로 가져와 그 이름으로만 읽으면 묻지 않는 값이 됩니다. 묻는지는 원본에 나온 상수의 이름이나 `use` 줄의 이름으로 보는데, 이 상수는 값을 계산하는 자리의 이름(`init_value_of_…`)이 `use` 줄의 이름과 다르기 때문입니다. 그 값은 `todo!()`로 남아 읽을 때 패닉이 나고 비교에서 걸립니다.
+- core를 빌드하기 전 검사는 `compare --partial`이 TypeScript core에 하는 검사와 같은 함수입니다(`partial::ts::compare`의 bind 템플릿).
+- 속도 기준은 Python과 같은 `faster`입니다.
+
+**시험**(`tests/partial_fill.rs`). `claude`는 실행하지 않습니다. 가짜 백엔드가 손으로 쓴 답(`tests/fixtures/partial-fill/namematch/matchcore.rs`. `matchcore.ts`만 보고 쓴 것)을 돌려주고, 샘플은 `reference-partial/` 없이 복사해 씁니다. 고른 함수는 `matchAll`, `rank`, `distance`로 고정합니다(함께 옮기는 함수 `fold`, `similarity`).
+
+- 수락과 재생: 요청 한 번으로 14/14, 다섯 조건을 채웁니다. `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청과 녹화 파일에 표식, 두 폴더의 이름, 이 머신의 경로가 없는지 봅니다. 요청에는 묶음의 다섯 함수만 있고 `summarize`는 없습니다. 그 녹화를 참조 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다.
+- 예외 클래스가 있는 파일: 시험이 `matchcore.ts` 사본의 끝에 어느 함수도 쓰지 않는 예외 클래스(`EmptyQuery extends Error`) 하나를 더합니다. 요청에는 그 클래스가 통째로 한 번 들어가고(생성자만 따로 들어가지 않음), 생성자를 다른 다섯 함수와 함께 묻습니다. 손으로 쓴 생성자를 더한 답으로 14/14 수락합니다.
+- 두 파일에 걸친 선택: 이 시험만 `matchAll`, `rank`와 `minihttp.ts`의 `text`를 고릅니다(이 글을 쓸 때 `suggest`가 namematch에서 앞세운 세 함수입니다. 시험은 선택을 적어 주고 `suggest`를 부르지 않습니다). 손으로 쓴 답이 하나 더 있습니다(`tests/fixtures/partial-fill/namematch/minihttp.rs`. `minihttp.ts`만 보고 쓴 것).
+  - 모듈마다 요청이 하나씩 나갑니다. 두 번째 요청은 `minihttp.ts`에서 `HttpError` 클래스 전체와 `text`만 보여 주고, `text`가 쓰지 않아도 뼈대가 남긴 그 생성자를 `text`와 함께 묻습니다. 라우터(`Router`)와 다른 파일의 함수는 그 요청에 없습니다.
+  - `text`가 돌려주는 객체에는 Rust 예약어와 이름이 같은 필드가 있습니다(`type`, core에서는 `r#type`).
+  - 답 두 개로 14/14 수락하고, 답 두 개가 든 녹화를 같은 방식으로 재생합니다.
+- 다른 파일의 상수: 시험이 만들어 기록한 작은 프로젝트에서 `ages.ts`의 `age`가 `consts.ts`의 수(`daysInYear = 365.2425`)와 표(`monthDays`, `md`라는 이름으로 가져옴)를 읽습니다. `age`만 고르고 답은 주지 않아서 첫 요청에서 멈춥니다.
+  - 첫 요청은 `consts.ts`의 `monthDays`를 원본과 함께 묻습니다. core 개요에는 `pub const DAYS_IN_YEAR: f64 = 365.2425;`와 `use crate::consts::{DAYS_IN_YEAR, month_days as md};`가 있습니다.
+  - core의 코드가 읽지 않는 `holidays`(TypeScript에 남는 함수만 읽음)는 묻지 않는 값으로 적히고, 원본도 요청에 없습니다.
+  - 같은 선택의 뼈대(`--skeleton-only`)가 `cargo check`를 통과하는지 봅니다. 채운 core의 수락까지는 보지 않습니다.
+- 런타임 개요(issue #353, `a_typescript_fill_lists_the_node_functions_a_core_can_call`): 같은 작은 프로젝트에서 `consts.ts`가 `export const dataFile = join("data", "names.txt")`를 더 가지고, `ages.ts`의 `isDataFile`이 이름을 그 상수와 비교합니다. `main.ts`의 주석에는 `process.cwd()`와 `os.homedir()`이 있습니다. `isDataFile`만 고르고 답은 주지 않습니다.
+  - 첫 요청은 `consts.ts`의 `dataFile`을 원본과 함께 묻고, 개요에 `path_join`, `path_basename`, `PathParts`가 있습니다. import 줄(`from "node:path"`)과 `main.ts`의 주석은 요청에 없습니다.
+  - `cwd`, `homedir`, `path_resolve`, `path_relative`, `console_log`, `read_file_utf8`, `argv`, `exit`, `exists`와 `rt_`로 시작하는 함수는 개요에 없고, 같은 요청의 시스템 프롬프트에 금지 이름으로 있습니다.
+  - `src/partial/fill/prompt.rs`의 단위 시험 둘이 걸러 내는 규칙을 봅니다. 손으로 쓴 개요에서 남는 줄과 빠지는 줄(`the_runtime_outline_of_a_typescript_core_leaves_out_what_it_may_not_name`), 그리고 실제 런타임의 개요에서 빠진 함수가 `CoreRuntime::refuses`가 거절하는 이름과 정확히 같은지입니다(`the_runtime_outline_and_the_system_prompt_of_a_typescript_core_agree`).
+- 되먹임: 틀린 `distance`(바꾸기 비용을 2로 셈)를 먼저 주면 다음 요청에 차이 난 호출의 인자, 원본의 결과(`expected`), 연결된 함수의 결과(`got`)가 들어가고 시간 값은 없습니다. 고친 답으로 수락합니다.
+- `sample.toml`이 없는 프로젝트와 다른 언어의 녹화는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
+
+손으로 쓴 답으로 잰 속도는 [docs/partial.md](partial.md)의 "속도"에 적은 이유로 합계와 벤치 케이스가 갈립니다. macOS의 Docker(2코어, Node 24)에서 위 수락 시험이 한 번 잰 값은 다음과 같습니다(실행마다 조금씩 다릅니다).
+
+- 14/14 통과, 되돌아간 호출 `exception 3`, 경계 1회 0.13µs
+- 벤치 케이스(`bench-generated`)는 원본 108.6ms, 부분 변환 72.8ms입니다. 호출당 `matchAll` 1.8배, `rank` 1.6배 빨라졌고 `distance`는 0.98배로 같은 수준입니다.
+- 나머지 케이스 13개는 실행 하나가 40ms쯤인 짧은 실행이고, 부분 변환 쪽이 케이스마다 1.7~5.6ms(평균 3.5ms) 더 걸렸습니다. 옵션 오류로 core를 부르기 전에 끝나는 `unknown-option`도 40.3ms에서 44.4ms로 4.1ms 더 걸렸습니다. core가 일하지 않는 실행에서도 같은 크기의 차이가 나므로 프로세스마다 드는 시간으로 봅니다(애드온을 읽어 들이는 시간으로 보이며, 그 안을 나눠 재지는 않았습니다).
+- 그래서 케이스 합계는 원본 646.9ms, 부분 변환 656.5ms로 `faster`를 채우지 못합니다(`speed.met`은 `false`, `speed.heaviest_case.met`은 `true`). 짧은 케이스가 많은 샘플에서는 `speed.heaviest_case`를 함께 봐야 합니다.
+- 두 파일에 걸친 선택(`matchAll`, `rank`, `text`)에서 `text`는 호출당 0.03배였습니다(원본 0.015~0.016µs, 부분 변환 0.48~0.52µs. 같은 환경에서 두 번 잰 값). 객체 하나를 만들어 돌려주는 한 줄짜리 함수라, 경계를 넘는 비용이 함수가 하는 일보다 큽니다. `suggest`는 이 함수를 세 번째로 추천했으므로, 추천을 그대로 고른 뒤에는 `speed.functions`의 함수별 값을 함께 봐야 합니다. 이 선택에서도 `matchAll`은 1.9배, `rank`는 1.7배였고, 케이스 합계는 `faster`를 채우지 못했으며 벤치 케이스는 채웠습니다.
 
 ## 시간 상한 시험
 

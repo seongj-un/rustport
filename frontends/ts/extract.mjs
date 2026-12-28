@@ -12,12 +12,15 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { functionValues } from "./callbacks.mjs";
 import { classObjects } from "./objects.mjs";
 
 import { readsDates } from "./date_reads.mjs";
+import { isPackage, nodeOnly, requiredBy } from "./node_only.mjs";
 import { reachedUnits } from "./reach.mjs";
 import { shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
+import { isAccess, keyOf, wrapped } from "./syntax.mjs";
 
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
@@ -160,7 +163,21 @@ function spanOf(node) {
   return { line: start.line + 1, column: start.character + 1, end_line: end.line + 1 };
 }
 
-const snippetOf = (node) => ({ span: spanOf(node), source: node.getText(node.getSourceFile()) });
+/** What only Node can do, and the questions "was this file started
+ * directly?" the entry point answers (issue #267). */
+const onlyInNode = nodeOnly({ checker, sources: program.getSourceFiles().filter(isProjectFile), isProjectFile, relOf });
+
+/** The source of `node`, with `true` or `false` for the questions answered
+ * above: the converted program has no file to compare. */
+function snippetOf(node) {
+  const start = node.getStart(node.getSourceFile());
+  let source = node.getText(node.getSourceFile());
+  for (const { node: asked, answer } of onlyInNode.answers.toReversed()) {
+    if (asked.getSourceFile() !== node.getSourceFile() || asked.getStart() < start || asked.end > node.end) continue;
+    source = `${source.slice(0, asked.getStart() - start)}${answer}${source.slice(asked.end - start)}`;
+  }
+  return { span: spanOf(node), source };
+}
 
 function markUnsupported(node, construct) {
   const span = spanOf(node);
@@ -173,6 +190,9 @@ function markUnsupported(node, construct) {
     excerpt: [...firstLine].slice(0, EXCERPT_CHARS).join(""),
   });
 }
+
+/** The source of an expression on one line, as much as a reason shows. */
+const excerptOf = (node) => [...node.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join("");
 
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
@@ -519,7 +539,9 @@ function convertSignature(signature, depth) {
       mutated: false,
     };
   });
-  return { kind: "function", params, returns: convert(checker.getReturnTypeOfSignature(signature), depth + 1) };
+  const type = { kind: "function", params, returns: convert(checker.getReturnTypeOfSignature(signature), depth + 1) };
+  callbacks.register(type, signature);
+  return type;
 }
 
 /** The IR type of a written type annotation. Unions are split by the
@@ -721,6 +743,10 @@ const FILE_CHANGES_OUTSIDE_V1 = new Set([
 ]);
 const FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range";
 
+/** What only Node can do ([`nodeOnly`]): `NODE_OUTSIDE_V1 (<what>)`, read
+ * like local time. */
+const NODE_OUTSIDE_V1 = "Node feature outside the v1 range";
+
 /** Marks `call` when it changes files in a way v1 cannot (once per call).
  * `fs.writeSync(1 | 2 | process.stdout.fd | process.stderr.fd, s)` is
  * output (`js::stdout_write`/`js::stderr_write`), not a file change.
@@ -770,7 +796,9 @@ function markUmaskValue(node) {
   markFileOperationOnce(node, "process.umask");
 }
 
-/** Marks a `node:fs` function that makes a file or folder where it is not
+const changesFiles = (name) => MODE_CALLS.has(name) || FILE_CHANGES_OUTSIDE_V1.has(name);
+
+/** Marks a `node:fs` function that changes files where it is not
  * called by a name the frontend follows (issue #45): `fs["mkdirSync"](..)`,
  * `(0, fs.mkdirSync)(..)`, passed or stored as a value (outside a `const`
  * alias), or the declared type of a value (`mk: typeof fs.mkdirSync`). The
@@ -791,14 +819,10 @@ function markFsWriteValue(node) {
   if (ts.isElementAccessExpression(node) && fsModule(node.expression)) {
     const key = node.argumentExpression;
     if (!ts.isStringLiteralLike(key)) markFileOperationOnce(node, "fs[...]");
-    else if (MODE_CALLS.has(key.text)) markFileOperationOnce(node, `fs["${key.text}"]`);
+    else if (changesFiles(key.text)) markFileOperationOnce(node, `fs["${key.text}"]`);
     return;
   }
   if (!ts.isPropertyAccessExpression(node) && !ts.isIdentifier(node)) return;
-  if (ts.isPropertyAccessExpression(node) && fsModule(node)) {
-    if (moduleAsValue(node)) markFileOperationOnce(node, "fs.promises as a value");
-    return;
-  }
   if (ts.isIdentifier(node)) {
     const p = node.parent;
     // `{ mkdirSync }`, `{ fs }`: the imported function or module as a
@@ -808,7 +832,7 @@ function markFsWriteValue(node) {
       if (decl === undefined || !fsImport(decl)) return;
       if (ts.isImportSpecifier(decl)) {
         const name = (decl.propertyName ?? decl.name).text;
-        if (MODE_CALLS.has(name)) markFileOperationOnce(node, `${name} as a value`);
+        if (changesFiles(name)) markFileOperationOnce(node, `${name} as a value`);
       } else {
         markFileOperationOnce(node, "fs as a value");
       }
@@ -821,13 +845,13 @@ function markFsWriteValue(node) {
     // The module object (a namespace or default import), not a function
     // imported by name (`[readFileSync]` is no write).
     const decl = declarationOf(checker.getSymbolAtLocation(node));
-    if (decl !== undefined && (ts.isNamespaceImport(decl) || ts.isImportClause(decl)) && fsImport(decl)) {
+    if (decl !== undefined && (ts.isNamespaceImport(decl) || ts.isImportClause(decl) || ts.isImportEqualsDeclaration(decl)) && fsImport(decl)) {
       if (moduleAsValue(node)) markFileOperationOnce(node, "fs as a value");
       return;
     }
   }
   const name = fsFunctionOf(node);
-  if (name === undefined || !MODE_CALLS.has(name)) return;
+  if (name === undefined || !changesFiles(name)) return;
   let outer = node;
   while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
   const p = outer.parent;
@@ -835,6 +859,67 @@ function markFsWriteValue(node) {
   if (ts.isVariableDeclaration(p) && p.initializer === outer && ts.isIdentifier(p.name)
     && ts.isVariableDeclarationList(p.parent) && (p.parent.flags & ts.NodeFlags.Const) !== 0) return;
   markFileOperationOnce(node, `${name} as a value`);
+}
+
+/** Whether `node` takes `fs/promises`, or a function of it, to where its calls
+ * are not known as such ([`callsPromisedFs`]): nothing there would tell of a
+ * file that changes, or of a call that nothing waits for (PR #307). The module
+ * may only be called through (`fsp.readFile(..)`), and `require(..)` of it may
+ * be set to a `const` of this file. A function may get another name where its
+ * type tells of the promise. */
+function losesPromises(node) {
+  // Nothing is called through `fsp.constants`.
+  const isUntyped = (e) => (isAccess(e) ? keyOf(e) : e.text) !== "constants" && (checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any) !== 0;
+  if (ts.isExportDeclaration(node)) {
+    // `export * from "fs"`, `export * as fsp from "fs/promises"`
+    return !node.isTypeOnly && THROWING_MODULES.has(node.moduleSpecifier?.text) && !(node.exportClause && ts.isNamedExports(node.exportClause));
+  }
+  if (ts.isBindingElement(node)) {
+    const from = ts.walkUpBindingElementsAndPatterns(node).initializer;
+    if (from === undefined) return false;
+    // `const { stat } = fs.promises`, `const { promises } = fs`
+    if (isPromisesModule(from)) return node.dotDotDotToken !== undefined || !ts.isIdentifier(node.name) || isUntyped(node.name);
+    return (node.propertyName ?? node.name).text === "promises" && fsModule(from);
+  }
+  if (ts.isExportSpecifier(node) || ts.isShorthandPropertyAssignment(node)) {
+    if (node.isTypeOnly || node.parent.parent.isTypeOnly) return false;
+    const from = node.parent.parent.moduleSpecifier?.text;
+    const name = (node.propertyName ?? node.name).text;
+    if (from !== undefined) return PROMISING_MODULES.has(from) ? name === "default" || isUntyped(node.name) : THROWING_MODULES.has(from) && name === "promises";
+    const id = declarationOf(ts.isExportSpecifier(node) ? checker.getExportSpecifierLocalTargetSymbol(node) : checker.getShorthandAssignmentValueSymbol(node))?.name;
+    return id !== undefined && (isPromisesModule(id) || (isPromisesFunction(id) && isUntyped(id)));
+  }
+  if (!ts.isIdentifier(node) && !isAccess(node) && !ts.isCallExpression(node)) return false;
+  const p = node.parent;
+  if (p.name === node || p.propertyName === node || ts.isTypeQueryNode(p) || ts.isQualifiedName(p) || ts.isPartOfTypeNode(node)) return false;
+  const outer = wrapped(node);
+  const { parent } = outer;
+  if (isPromisesModule(node)) {
+    if (isAccess(parent) && parent.expression === outer) return false;
+    if (!ts.isVariableDeclaration(parent) || parent.initializer !== outer) return true;
+    return !ts.isObjectBindingPattern(parent.name) && !(ts.isCallExpression(node) && (parent.parent.flags & ts.NodeFlags.Const) !== 0
+      && (ts.getCombinedModifierFlags(parent) & ts.ModifierFlags.Export) === 0);
+  }
+  if (isPromisesFunction(node)) return isUntyped(node) && (ts.isElementAccessExpression(node) || !ts.isCallExpression(parent) || parent.expression !== outer);
+  // `fs["promises"]`, or `fs.promises` of an `fs` from another file
+  return isAccess(node) && keyOf(node) === "promises"
+    && (fsModule(node.expression) || PROMISING_MODULES.has(checker.getTypeAtLocation(node).symbol?.name.slice(1, -1)));
+}
+
+/** Whether `e` is the module `fs/promises` in a form that is followed. */
+function isPromisesModule(e) {
+  e = bare(e);
+  if (!fsModule(e) || !givesPromises(e)) return false;
+  const decl = ts.isIdentifier(e) ? declarationOf(checker.getSymbolAtLocation(e)) : undefined;
+  return decl === undefined || !ts.isImportSpecifier(decl) || ["promises", "default"].includes((decl.propertyName ?? decl.name).text);
+}
+
+/** Whether `e` is a function of `fs/promises`: `fsp.stat`, or one imported by
+ * name. */
+function isPromisesFunction(e) {
+  e = bare(e);
+  if (isAccess(e)) return isPromisesModule(e.expression);
+  return ts.isIdentifier(e) && fsModule(e) && givesPromises(e) && !isPromisesModule(e);
 }
 
 /** Whether the `fs` module name `id` is used as a value: anything but
@@ -1059,6 +1144,7 @@ const waits = new Map();
 let unhandled = false;
 /** Without one of these words nothing is asked of the checker. */
 const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|promises|then)\b|\bimport\s*\(/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
+const namesPromises = files.some((rel) => /\bpromises\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
 
 /** Whether `type` is a `Promise`, or may be one. */
 function isPromise(type) {
@@ -1787,22 +1873,35 @@ function reexportedFsName(symbol) {
   return undefined;
 }
 
-/** `decl` is part of an import of `node:fs` or `fs`. */
+/** `decl` is part of an import of `node:fs` or `fs`, also `import fs =
+ * require("fs")`. */
 function fsImport(decl) {
-  let importDecl = decl.parent;
-  while (importDecl && !ts.isImportDeclaration(importDecl)) importDecl = importDecl.parent;
-  return importDecl !== undefined && THROWING_MODULES.has(importDecl.moduleSpecifier.text);
+  return THROWING_MODULES.has(moduleImported(decl));
+}
+
+/** The name of the module that `decl` is part of an import of. */
+function moduleImported(decl) {
+  const importDecl = ts.findAncestor(decl, (at) => ts.isImportDeclaration(at) || ts.isImportEqualsDeclaration(at));
+  return importDecl && (importDecl.moduleSpecifier ?? requiredBy(importDecl))?.text;
 }
 
 /** `e` names an import of `node:fs` or `fs` (its default or namespace
- * import, `fs` in `fs.mkdirSync`). */
+ * import, `fs` in `fs.mkdirSync`), or is `require("fs")` or a `const` set
+ * to it. */
 function fsModule(e) {
   e = bare(e);
+  if (ts.isCallExpression(e)) {
+    const [from] = e.arguments;
+    return isGlobalName(e.expression, "require") && from !== undefined && ts.isStringLiteralLike(from) && THROWING_MODULES.has(from.text);
+  }
   // `fs.promises`
   if (ts.isPropertyAccessExpression(e)) return e.name.text === "promises" && fsModule(e.expression);
   if (!ts.isIdentifier(e)) return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
-  return decl !== undefined && fsImport(decl);
+  if (decl === undefined) return false;
+  const value = ts.isVariableDeclaration(decl) && (decl.parent.flags & ts.NodeFlags.Const) !== 0 && decl.initializer !== undefined
+    ? bare(decl.initializer) : undefined;
+  return fsImport(decl) || (value !== undefined && ts.isCallExpression(value) && fsModule(value));
 }
 
 /** Whether `of`, an fs module or a name imported from one, is of
@@ -1811,10 +1910,13 @@ function givesPromises(of) {
   if (!ts.isImportSpecifier(of)) {
     of = bare(of);
     if (ts.isPropertyAccessExpression(of)) return of.name.text === "promises";
+    // `require("fs/promises")`, also through a `const`
+    if (ts.isCallExpression(of)) return PROMISING_MODULES.has(of.arguments[0].text);
     of = declarationOf(checker.getSymbolAtLocation(of));
+    if (ts.isVariableDeclaration(of)) return givesPromises(of.initializer);
   }
   if (ts.isImportSpecifier(of) && (of.propertyName ?? of.name).text === "promises") return true;
-  return PROMISING_MODULES.has(ts.findAncestor(of, ts.isImportDeclaration)?.moduleSpecifier.text);
+  return PROMISING_MODULES.has(moduleImported(of));
 }
 
 /** Whether `call` is one of a function of `fs/promises`, whose type a project
@@ -2482,11 +2584,11 @@ function scanUnit(body, params, unit) {
         for (const argument of node.arguments) {
           // A project function passed by name gets the elements as its
           // parameters, the same ones an inline callback's would be.
-          const callback = callbackUnit(argument);
+          const callback = callbackUnit(argument) ?? callbacks.named(argument);
           if (callback !== undefined) {
-            callback.parameters.forEach((p, index) => {
+            (callback.parameters ?? callback.fn.params).forEach((p, index) => {
               if (index === 0 && accumulating) return;
-              const v = byType(elements, checker.getTypeAtLocation(p));
+              const v = byType(elements, callback.parameters ? checker.getTypeAtLocation(p) : callbacks.takes(argument, index));
               usesGiven(v, { callee: callback, index });
               for (const who of owners(v)) facts.argUses.push({ who, decl: callback, index });
             });
@@ -2531,7 +2633,8 @@ function scanUnit(body, params, unit) {
       takesOut(node.expression);
     }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-      const decl = resolvedDeclaration(node);
+      const own = resolvedDeclaration(node);
+      const decl = own ?? callbacks.called(node);
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -2547,7 +2650,10 @@ function scanUnit(body, params, unit) {
           usesGiven(v, { callee: decl, index });
           for (const who of owners(v)) facts.argUses.push({ who, decl, index });
         });
-      } else if (ts.isCallExpression(node)) {
+      }
+      // Of a function in a field (`cache.set(..)`) the name says what it
+      // does, too: that it changes a variable of its own is in no type.
+      if (own === undefined && ts.isCallExpression(node)) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
@@ -2738,7 +2844,7 @@ function fileModesOf(body) {
         records.push({
           call: name,
           line: spanOf(node).line,
-          options: arg === undefined ? null : [...arg.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join(""),
+          options: arg === undefined ? null : excerptOf(arg),
           mode: recorded,
           ...(inFunction > 0 ? { in_function_literal: true } : {}),
           ...(bound !== undefined ? { bound } : {}),
@@ -2779,9 +2885,14 @@ function projectDeclared(id) {
  * no one can follow (issue #45). A project method or a member of a
  * parameter's type (`disk.writeFileSync`, `deps: { writeFileSync(..):
  * void }`) is not fs and is left out; comments, strings and type
- * annotations are no calls. */
+ * annotations are no calls. A function of `fs/promises` is known by its type,
+ * whatever its name (`export const { writeFile: save } = fs.promises`). */
 function unresolvedModeCall(call) {
   const callee = bare(call.expression);
+  if (namesPromises) {
+    const [declared] = checker.getSignaturesOfType(checker.getTypeAtLocation(callee), ts.SignatureKind.Call).map((s) => s.declaration);
+    if (isNodeFile(declared?.getSourceFile()) && PROMISED.has(declared.name?.text)) return promisedName(declared.name.text, true);
+  }
   const id = ts.isIdentifier(callee) ? callee : ts.isPropertyAccessExpression(callee) ? callee.name : undefined;
   if (id === undefined || !MODE_CALLS.has(id.text) || projectDeclared(id)) return undefined;
   return id.text;
@@ -3931,7 +4042,7 @@ function resolveImport(rel) {
 }
 
 function importOf(node, fromFile) {
-  const from = node.moduleSpecifier.text;
+  const from = (node.moduleSpecifier ?? requiredBy(node)).text;
   let file = null;
   if (from.startsWith(".")) {
     const target = path.resolve(path.dirname(path.join(root, fromFile)), from);
@@ -3945,7 +4056,7 @@ function importOf(node, fromFile) {
       if (found === undefined) markUnsupported(node, "import of a file that is not a .ts source");
       else file = found;
     }
-  } else if (!from.startsWith("node:")) {
+  } else if (isPackage(from)) {
     markUnsupported(node, "import from a package");
   }
   const clause = node.importClause;
@@ -3955,6 +4066,8 @@ function importOf(node, fromFile) {
     markUnsupported(node, `${ASYNC_OUTSIDE_V1} (${from})`);
   }
   const names = [];
+  // `import fs = require("fs")`
+  if (ts.isImportEqualsDeclaration(node)) names.push({ name: "*", alias: node.name.text, type_only: node.isTypeOnly });
   if (clause?.name) names.push({ name: "default", alias: clause.name.text, type_only: typeOnly });
   const bindings = clause?.namedBindings;
   if (bindings && ts.isNamespaceImport(bindings)) names.push({ name: "*", alias: bindings.name.text, type_only: typeOnly });
@@ -3976,7 +4089,7 @@ function moduleOf(rel) {
   for (const statement of sf.statements) {
     // No value to convert; the places that read the name are listed.
     if (isAmbient(statement) && !ts.isEnumDeclaration(statement) && !ts.isModuleDeclaration(statement)) continue;
-    if (ts.isImportDeclaration(statement)) {
+    if (ts.isImportDeclaration(statement) || requiredBy(statement)) {
       module.imports.push(importOf(statement, rel));
     } else if (ts.isTypeAliasDeclaration(statement)) {
       module.items.push(aliasItem(statement));
@@ -4016,7 +4129,8 @@ function moduleOf(rel) {
   }
   topLevelBodies.push(topLevel);
   const markValues = (node) => {
-    markFsWriteValue(node);
+    if (losesPromises(node)) markFileOperationOnce(node, "fs.promises as a value");
+    else markFsWriteValue(node);
     ts.forEachChild(node, markValues);
   };
   markValues(sf);
@@ -4024,6 +4138,20 @@ function moduleOf(rel) {
   if (modes.length > 0) module.file_modes = modes;
   return module;
 }
+
+/** What kept functions hold a copy of, for the report. */
+const copied = [];
+const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${spanOf(node).line} ${name}`);
+
+/** The function values of the program (issue #158). */
+const callbacks = functionValues({
+  ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
+  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
+  isObject: (type) => byInterface.isObject(type),
+  files: program.getSourceFiles().filter(isProjectFile),
+});
+/** The unit a call goes to: a function's, or a function type's own. */
+const unitOf = (callee) => units.get(callee) ?? callee;
 
 const notes = [];
 const modules = files.map(moduleOf);
@@ -4040,12 +4168,15 @@ const byInterface = readObjects();
 // a module read later, counts too.
 for (const [decl, unit] of units) unit.facts = scanUnit(unit.body, unit.params, ts.isFunctionLike(decl) ? decl : undefined);
 const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
+for (const [decl, unit] of units) callbacks.read(unit.body, decl);
+for (const body of topLevelBodies) callbacks.read(body, undefined);
 // A call through an interface may run the method of any of its classes, and
 // gives what that one gives.
 const behind = new Map();
 for (const { signature, methods } of byInterface.implementations()) {
   const { fn, facts } = units.get(signature);
   behind.set(signature, methods);
+  callbacks.takeAlike(signature, methods);
   for (const decl of methods) {
     facts.gives.push({ who: "this", from: decl, copy: false });
     for (const known of [facts.calls, facts.callees, facts.thisCallees]) known.add(decl);
@@ -4067,7 +4198,7 @@ for (const [decl, unit] of units) {
 /** Whether the callee changes what its `index`-th argument refers to (a
  * rest parameter takes every later argument). */
 function changesArgument(decl, index) {
-  const params = units.get(decl).fn.params;
+  const params = unitOf(decl).fn.params;
   const param = index < params.length ? params[index] : params[params.length - 1];
   return param !== undefined && (index < params.length || param.rest) && param.mutated;
 }
@@ -4080,21 +4211,21 @@ function passesToChange(facts, who) {
 // Uncaught throws, and changes to `this` or parameters, flow up through
 // calls until nothing changes.
 for (let changed = true; changed;) {
-  changed = false;
-  for (const { fn, facts, method } of units.values()) {
-    if (!fn.throws && (facts.throws || [...facts.callees].some((d) => units.get(d).fn.throws))) {
+  changed = callbacks.spread();
+  for (const { fn, facts, method } of [...units.values(), ...callbacks.literals()]) {
+    if (!fn.throws && (facts.throws || [...facts.callees].some((d) => unitOf(d).fn.throws))) {
       fn.throws = true;
       changed = true;
     }
     if (method && !method.is_static && !method.mutates_this
-      && (facts.thisMutated || [...facts.thisCallees].some((d) => units.get(d).method?.mutates_this)
+      && (facts.thisMutated || [...facts.thisCallees].some((d) => unitOf(d).method?.mutates_this)
         || passesToChange(facts, "this"))) {
       method.mutates_this = true;
       changed = true;
     }
     for (const param of fn.params) {
       const callees = facts.paramCallees.get(param.name) ?? new Set();
-      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => units.get(d).method?.mutates_this)
+      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => unitOf(d).method?.mutates_this)
         || passesToChange(facts, param.name))) {
         param.mutated = true;
         changed = true;
@@ -4103,13 +4234,15 @@ for (let changed = true; changed;) {
   }
 }
 
+callbacks.finish();
+
 /** The module constants some code changes in place: directly (`own`), by
  * calling a method on one that changes `this`, or by passing one where a
  * callee changes its parameter. */
 function changesOf(facts, own = facts.constsMutated) {
   const changes = new Set(own);
   for (const [decl, callees] of facts.constCallees) {
-    if ([...callees].some((d) => units.get(d).method?.mutates_this)) changes.add(decl);
+    if ([...callees].some((d) => unitOf(d).method?.mutates_this)) changes.add(decl);
   }
   for (const use of facts.argUses) {
     if (typeof use.who !== "string" && changesArgument(use.decl, use.index)) changes.add(use.who);
@@ -4199,7 +4332,7 @@ function copyChanges() {
   const surely = handOuts(true);
   const found = new Map();
   for (const { v, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
-    if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
+    if (callee !== undefined && !(index === undefined ? unitOf(callee).method?.mutates_this : changesArgument(callee, index))) continue;
     // `theBank().get(id).pay(5)`: what `theBank` gave is a copy too.
     for (let given = v, whole = true; given !== undefined && whole; given = given.before) {
       const lost = (decl) => lostOf(decl, surely, given !== v || v.deep);
@@ -4388,9 +4521,10 @@ function refuseSecondNames() {
 // A first value that depends on when it is computed (it reads a variable
 // the program changes) or does something besides (it prints, reads stdin,
 // throws) is computed once, at its place among the top-level statements
-// (issue #155), and so is one that holds an object by an interface, which
-// others may hold too (issue #157). Any other gives the same value
-// whenever it is read.
+// (issue #155), and so is a function that keeps something between its calls
+// (issue #239) and a value that holds an object by an interface, which others
+// may hold too (issue #157). Any other gives the same value whenever it is
+// read.
 const timed = (facts) => facts.effects || facts.throws || facts.localTime.length > 0
   || [...facts.reads].some((decl) => constItems.get(decl).mutated);
 const callersOf = new Map();
@@ -4407,7 +4541,92 @@ function reaching(is) {
   return found;
 }
 const calls = (facts, found) => [...facts.calls].some((decl) => found.has(decl));
+
+/** Whether `code` makes a function that keeps something from one call to
+ * the next (issue #239): it assigns to a variable of the code around it
+ * (`() => ++n`), or uses an object made there (`cache.get(n)`) or changes
+ * one given there. Only a function that may run later counts, and what is
+ * inside such a function is new at every call. */
+function keepsBetweenCalls(code) {
+  const outside = (e, fn) => {
+    const decl = declarationOf(namedSymbol(e));
+    const own = decl && (ts.isVariableDeclaration(decl) || ts.isBindingElement(decl) || ts.isParameter(decl));
+    if (!own || ts.findAncestor(decl, (n) => n === fn)) return undefined;
+    return ts.findAncestor(decl, ts.isFunctionLike) && decl;
+  };
+  const keeps = (node, fn) => {
+    for (const target of assignedBy(node)) if (rootName(target) && outside(rootName(target), fn)) return true;
+    if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
+      const decl = outside(node, fn);
+      const type = decl && checker.getTypeAtLocation(node);
+      if (decl && !unchangeable(type) && type.getCallSignatures().length === 0) {
+        if (ts.getRootDeclaration(decl).kind !== ts.SyntaxKind.Parameter) return true;
+        // What is done with it or a part of it: `log.lines.push(x)`,
+        // `groups.get(k)!.push(x)`.
+        let e = node;
+        for (let p = e.parent; e !== p; p = e.parent) {
+          if (ts.isCallExpression(p) && p.expression === e) {
+            const callee = resolvedDeclaration(p);
+            if (callee === undefined ? MUTATING_METHODS.has(e.name?.text) : units.get(callee).method?.mutates_this) return true;
+          } else if (p.expression !== e || ts.isCallExpression(p) || !ts.isExpression(p)) break;
+          e = p;
+        }
+        if (ts.isDeleteExpression(e)) return true;
+        if (ts.isVariableDeclaration(e.parent) && !unchangeable(checker.getTypeAtLocation(e))) return true;
+        const callee = ts.isCallExpression(e.parent) ? resolvedDeclaration(e.parent) : undefined;
+        if (callee !== undefined && changesArgument(callee, e.parent.arguments.indexOf(e))) return true;
+      }
+    }
+    return ts.forEachChild(node, (child) => keeps(child, fn)) ?? false;
+  };
+  const look = (node) => {
+    if (ts.isFunctionLike(node) && !ts.isTypeNode(node)) {
+      let e = node;
+      while (ts.isParenthesizedExpression(e.parent)) e = e.parent;
+      const atOnce = ts.isCallExpression(e.parent) && (e.parent.expression === e || !holdsLater(node));
+      if (!atOnce) return keeps(node, node);
+    }
+    return ts.forEachChild(node, look) ?? false;
+  };
+  return code.some(look);
+}
+
+/** Whether a value of `type` is or holds a function (not a class's
+ * methods, which keep nothing but what the object has). */
+function holdsFunction(type, seen = new Set()) {
+  if (type.isUnionOrIntersection()) return type.types.some((t) => holdsFunction(t, seen));
+  if (type.getCallSignatures().length > 0) return true;
+  if ((type.flags & ts.TypeFlags.Object) === 0 || seen.has(type) || seen.size > 200) return false;
+  seen.add(type);
+  const library = isLibFile(type.symbol?.declarations?.[0]?.getSourceFile());
+  // `Map<string, F>` holds what its arguments say. `Record<string, F>` and
+  // `Readonly<Api>` are the library's too, but have properties or an index.
+  if ((library && (type.objectFlags & ts.ObjectFlags.Reference) !== 0) || checker.isTupleType(type)) {
+    return checker.getTypeArguments(type).some((t) => holdsFunction(t, seen));
+  }
+  if (checker.getIndexInfosOfType(type).some((info) => holdsFunction(info.type, seen))) return true;
+  return type.getProperties().some((p) => {
+    // The methods of a `Date`.
+    if (library && p.declarations?.every((d) => isLibFile(d.getSourceFile()))) return false;
+    const inClass = p.declarations?.some((d) => ts.isClassLike(d.parent));
+    return !(inClass && p.flags & ts.SymbolFlags.Method) && holdsFunction(checker.getTypeOfSymbol(p), seen);
+  });
+}
+
 const timedUnits = reaching(timed);
+let keepingUnits;
+/** Whether the first value `value` is or holds a function that keeps
+ * something between its calls: read again, it would start over. A value in
+ * a cell already (state, a destructuring) is made once anyway. */
+function makesKeeping({ code, items, names, facts }) {
+  if (items.every((item) => item.mutated || item.pattern)) return false;
+  if (!names.some(({ decl }) => holdsFunction(checker.getTypeAtLocation(decl.name)))) return false;
+  if (keepingUnits === undefined) {
+    for (const unit of units.values()) unit.facts.keeps = keepsBetweenCalls(unit.body);
+    keepingUnits = reaching((facts) => facts.keeps);
+  }
+  return keepsBetweenCalls(code) || calls(facts, keepingUnits);
+}
 const givenUnits = reaching((facts) => facts.given);
 // A function the code does not name (`dispatch(handlers, "list")`) is held
 // by a constant, and one holding a function that prints is computed in
@@ -4420,8 +4639,11 @@ for (let before = -1; before !== left.length;) {
   before = left.length;
   const reads = (facts) => [...facts.reads].some((decl) => tied.has(decl));
   const readers = reaching(reads);
-  left = left.filter(({ facts, items, names }) => {
-    const own = timed(facts) || calls(facts, timedUnits) || names.some(({ decl }) => byInterface.holds(checker.getTypeAtLocation(decl.name)));
+  left = left.filter((value) => {
+    const { facts, items, names } = value;
+    value.keeps ??= makesKeeping(value);
+    const own = timed(facts) || calls(facts, timedUnits) || value.keeps
+      || names.some(({ decl }) => byInterface.holds(checker.getTypeAtLocation(decl.name)));
     if (!own && !reads(facts) && !calls(facts, readers)) return true;
     if (own || facts.given || calls(facts, givenUnits)) for (const item of items) item.in_order = true;
     for (const { decl } of names) tied.add(decl);
@@ -4470,6 +4692,10 @@ for (const { node, name, runs } of asyncUses) {
   if (runs) markUnsupported(node, `${ASYNC_OUTSIDE_V1} (${name})`);
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 비동기 코드(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
 }
+if (copied.length > 0) {
+  const shown = copied.slice(0, 6).join(", ") + (copied.length > 6 ? ` 외 ${copied.length - 6}개` : "");
+  notes.push(`담아 두는 콜백은 함수가 받은 객체의 사본을 담습니다. 뒤에 바뀐 것은 콜백에 보이지 않습니다: ${shown}`);
+}
 let datesRead;
 const isOwnFile = (sf) => inside(sf.fileName, root);
 const readsDate = () => (datesRead ??= readsDates({ checker, isOwnFile, fsFunctionName, sources: program.getSourceFiles().filter(isOwnFile) }));
@@ -4489,6 +4715,39 @@ for (const { node, name, runs, locale, enUs, declared } of localUses) {
     const what = declared ? "선언만 있고 값이 없는 이름" : `${locale ? "로캘·유니코드 데이터 함수" : "지역 시각·현재 시각"}(v1 범위 밖)`;
     notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
   }
+}
+
+/** Whether the program runs `node`: code outside every function runs by
+ * itself, and so does what a class needs to exist. */
+function runs(node) {
+  for (let at = node; at !== undefined; at = at.parent) {
+    if (ts.isAccessor(at) && !units.has(at)) return true;
+    if (units.has(at)) return reached.has(at);
+    if (ts.isHeritageClause(at) || ts.isDecorator(at) || ts.isClassStaticBlockDeclaration(at)
+      || (ts.isPropertyDeclaration(at) && hasModifier(at, ts.SyntaxKind.StaticKeyword))) return true;
+  }
+  return true;
+}
+// What only Node can do stops the conversion where the program runs it,
+// like local time. Of a package the first use in each file is enough.
+const packagesNamed = new Set();
+const nodeUses = onlyInNode.findUses();
+for (const { node, name, isTest } of nodeUses.uses) {
+  const file = relOf(node.getSourceFile());
+  const isRun = !isTest && runs(node);
+  if (nodeUses.packages.has(name)) {
+    const use = `${file} ${name} ${isRun}`;
+    if (packagesNamed.has(use)) continue;
+    packagesNamed.add(use);
+  }
+  if (isRun) markUnsupported(node, `${NODE_OUTSIDE_V1} (${name})`);
+  else notes.push(`${file}:${spanOf(node).line}: ${name}: Node에서만 되는 것(v1 범위 밖)이지만 ${isTest ? "시험 파일에만" : "진입점에서 닿지 않는 함수에만"} 있어 멈추지 않습니다`);
+}
+for (const node of nodeUses.messages) {
+  notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: error.message || error: 메시지가 빈 오류면 원본은 오류 자체를 씁니다. 그것을 찍으면 스택까지 나오는데 스택은 옮길 수 없어서 그때는 출력이 다릅니다`);
+}
+for (const { node, answer } of onlyInNode.answers) {
+  notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: 이 파일을 직접 실행했는지 묻는 식을 ${answer}로 옮깁니다. 다른 파일이 불러오지 않는 유일한 파일이라 프로그램은 늘 이 파일에서 시작합니다`);
 }
 
 /** The enum, or the member of one, that the expression `node` names. */
@@ -4634,6 +4893,9 @@ function orderFields() {
   if (seen.length === 0) return;
   const inOrder = createdOrder(ts, checker, sourceFiles(), isProjectFile, isRead);
   const place = (node) => `${relOf(node.getSourceFile())}:${spanOf(node).line}`;
+  // They were found in an order that follows what the checker was asked before.
+  const fileOf = (node) => files.indexOf(relOf(node.getSourceFile()));
+  const inSource = (nodes) => [...nodes].sort((a, b) => fileOf(a) - fileOf(b) || a.pos - b.pos);
   const said = new Map();
   for (const { type, fields } of seen) {
     const names = fields.map((f) => f.name);
@@ -4643,7 +4905,7 @@ function orderFields() {
     const tagLater = tag !== undefined && (keys ?? names)[0] !== tag;
     if (!places && !tagLater) continue;
     said.set(node, places
-      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(places.map(place))].join(", ")}) 선언 순서로 둡니다`
+      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(inSource(places).map(place))].join(", ")}) 선언 순서로 둡니다`
       : `유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다(${tag}, ${place(made)})`);
   }
   for (const [node, why] of said) {
@@ -4703,6 +4965,10 @@ for (const { node, why, what, runs } of classUses) {
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${what}(v1 범위 밖)이지만 진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다`);
 }
 
+/** Where the program prints more than one text (issue #268), and the shapes
+ * of the values. */
+const prints = nodeUses.prints.map(({ node, shapes }) => ({ file: relOf(node.getSourceFile()), line: spanOf(node).line, shapes }));
+
 unsupported.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.column - b.column));
 const out = {
   schema_version: SCHEMA_VERSION,
@@ -4715,5 +4981,6 @@ const out = {
   ...(waits.size > 0 ? { waits: [...waits.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line)) } : {}),
   ...(reads.length > 0 ? { json_reads: reads } : {}),
   ...(changedCopies.length > 0 ? { copy_changes: changedCopies } : {}),
+  ...(prints.length > 0 ? { prints } : {}),
 };
 process.stdout.write(JSON.stringify(out) + "\n");

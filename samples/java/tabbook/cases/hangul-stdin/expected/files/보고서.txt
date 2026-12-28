@@ -1,0 +1,7 @@
+tab              orders    charged       owed stamps
+지민                    1       7.00       7.00      1
+😀                    1       4.50       4.50      0
+people:
+  지민 -> 지민
+  😀 -> 😀
+sold: {아메리카노=2, 카페라떼=1}

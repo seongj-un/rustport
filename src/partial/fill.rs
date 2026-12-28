@@ -20,9 +20,12 @@
 //! linking code, and nothing here reads `reference-partial/` or
 //! `reference-rust/`.
 
+pub mod c;
 pub mod prompt;
 pub mod python;
+pub mod ts;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,6 +143,9 @@ pub struct Job<'a> {
     pub boundary: String,
     /// Other parts of the original the functions need, title and text.
     pub extra: Vec<(String, String)>,
+    /// The classes the core holds whole ([`prompt::exception_classes`]):
+    /// a prompt shows such a class in place of its members alone.
+    pub classes: Vec<prompt::ClassSource>,
     pub speed: SpeedRule,
     pub check_core: CheckCore,
 }
@@ -281,6 +287,11 @@ fn is_value(slot: &Slot) -> bool {
     matches!(slot.kind, SlotKind::Constant | SlotKind::SharedConstant)
 }
 
+/// Whether `slot` is the constructor of a class.
+fn is_constructor(slot: &Slot) -> bool {
+    matches!(slot.kind, SlotKind::Constructor)
+}
+
 /// Whether `text` has `name` as a whole name: no letter, digit, `_` or
 /// `$` right before or after it. A name that is not known counts as there.
 pub(super) fn has_name(text: &str, name: &str) -> bool {
@@ -294,33 +305,114 @@ pub(super) fn has_name(text: &str, name: &str) -> bool {
     })
 }
 
-/// The ids of the module values among `slots` that nothing of the core
-/// reads: no function of the core (one the rules wrote too) names the
-/// value in its original, no value that is read does, no other part of
-/// the original the model is shown (`extra`) does, and no other module
-/// imports it. A partial core keeps every value of its modules
-/// (`core_crate::prune`), also the ones only code left in the original
-/// uses. Such a value is not asked for: its answer would be compiled and
-/// reported for nothing, a missing one would stand in the way of
-/// acceptance, and `K = TypeVar("K")` has no Rust form at all (review of
-/// PR #179).
+/// The name a module value has in the original: the part after the last
+/// dot of what the frontend calls it. Empty when it is not known.
+fn original_name(slot: &Slot) -> &str {
+    slot.ts_name.rsplit('.').next().unwrap_or_default()
+}
+
+/// What of a function's original can read a module value: all of it, or
+/// for a function of a Python file the text without the type hints of
+/// its signature ([`python::without_hints`]). A hint names types, and in
+/// the Python frontend `UserId = NewType("UserId", int)` and `Names =
+/// Sequence[str]` stay module values: asked for, such a value has no
+/// Rust form to write, and left unwritten it stood in the way of
+/// acceptance (re-review of PR #179).
+fn reading(slot: &Slot) -> Cow<'_, str> {
+    if slot.ts_file.ends_with(".py") {
+        python::without_hints(&slot.ts_source)
+    } else {
+        Cow::Borrowed(slot.ts_source.as_str())
+    }
+}
+
+/// The name the class of the constructor `slot` has in the original: the
+/// part after the last dot of the name its struct is listed under in
+/// `structs` (the skeleton's `classes`: file and class name to Rust
+/// module and struct). Empty when it is not known.
+fn class_name<'s>(
+    slot: &Slot,
+    structs: &'s BTreeMap<(String, String), (String, String)>,
+) -> &'s str {
+    let Some(owner) = slot.owner.as_deref() else {
+        return "";
+    };
+    structs
+        .iter()
+        .find(|((file, _), (module, name))| {
+            *file == slot.ts_file && *module == slot.module && name == owner
+        })
+        .map_or("", |((_, class), _)| {
+            class.rsplit('.').next().unwrap_or_default()
+        })
+}
+
+/// Whether the `use` line `line` brings `name` in under another name
+/// (`name as other`).
+fn renames(line: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(name).any(|(at, found)| {
+        !line[..at].chars().next_back().is_some_and(part)
+            && line[at + found.len()..].starts_with(" as ")
+    })
+}
+
+/// The ids of the slots among `slots` that nothing of the core reaches:
+/// the module values nothing reads, and the constructors of the record
+/// classes nothing builds.
 ///
-/// The names are looked for as text. A value named only in a comment, in
-/// a string or by a local variable of the same name still counts as read,
-/// so a value that is read is not left out. One left out wrongly (a name
-/// put together at run time) keeps the skeleton's `todo!()`, panics where
-/// it is read and fails the comparison.
-fn unread_values<'a>(
+/// A value is read when a function of the core (one the rules wrote too)
+/// names it in its original ([`reading`]), when a value that is read or
+/// a constructor that is reached does, when another part of the original
+/// the model is shown does (`extra`, and the `classes` shown whole: a
+/// field of a class may start from a value, and no slot holds that
+/// line), or when another module imports it. A partial core keeps every
+/// value of its modules (`core_crate::prune`), also the ones only code
+/// left in the original uses. Such a value is not asked for: its answer
+/// would be compiled and reported for nothing, a missing one would stand
+/// in the way of acceptance, and `K = TypeVar("K")` has no Rust form at
+/// all (review of PR #179).
+///
+/// A Python core keeps every record class of the program too, each with
+/// its constructor, whatever was chosen. The rules write most of those
+/// constructors; one they leave to the model (a default that is no
+/// literal) was asked for although no function of the core builds the
+/// class, and left unwritten it stood in the way of acceptance like such
+/// a value (second re-review of PR #179). The boundary builds a record
+/// field by field and never through its constructor, so only the core's
+/// own code reaches one: a text as above that names the class as the
+/// original does (`structs`: the skeleton's `classes`), a member of the
+/// class in the core (it can build its own class without the name:
+/// `cls(..)`), or a module that brings the class in under another name,
+/// which is not looked for. The constructor of a class shown whole
+/// (`classes`: the exception classes) is not weighed: it is asked for
+/// as before, with the class as its original.
+///
+/// The names are looked for as text. A name only in a comment, in a
+/// string or of a local variable still counts, so what is reached is not
+/// left out. One left out wrongly (a name put together at run time)
+/// keeps the skeleton's `todo!()`, panics where it is used and fails the
+/// comparison.
+fn unreached<'a>(
     slots: &'a [Slot],
     modules: &[RustModule],
+    structs: &BTreeMap<(String, String), (String, String)>,
     extra: &[(String, String)],
+    classes: &[prompt::ClassSource],
 ) -> BTreeSet<&'a str> {
-    let values: Vec<&Slot> = slots.iter().filter(|s| is_value(s)).collect();
-    let mut texts: Vec<&str> = slots
+    let whole = |slot: &Slot| {
+        classes
+            .iter()
+            .any(|c| c.module == slot.module && Some(c.owner.as_str()) == slot.owner.as_deref())
+    };
+    let weighed = |slot: &Slot| is_value(slot) || (is_constructor(slot) && !whole(slot));
+    let candidates: Vec<&Slot> = slots.iter().filter(|s| weighed(s)).collect();
+    let mut texts: Vec<Cow<'_, str>> = slots
         .iter()
-        .filter(|s| !is_value(s))
-        .map(|s| s.ts_source.as_str())
-        .chain(extra.iter().map(|(_, text)| text.as_str()))
+        .filter(|s| !weighed(s))
+        .map(reading)
+        .chain(extra.iter().map(|(_, text)| Cow::Borrowed(text.as_str())))
+        .chain(classes.iter().map(|c| Cow::Borrowed(c.source.as_str())))
         .collect();
     let imported = |slot: &Slot| {
         let from = format!("use crate::{}::", slot.module);
@@ -330,41 +422,70 @@ fn unread_values<'a>(
             .flat_map(|m| m.header.lines())
             .any(|line| line.trim_start().starts_with(&from) && has_name(line, &slot.name))
     };
-    let mut read: BTreeSet<&str> = BTreeSet::new();
+    // A member of the constructor's class other than the constructor.
+    let has_member = |slot: &Slot| {
+        slots.iter().any(|s| {
+            !is_value(s) && !is_constructor(s) && s.module == slot.module && s.owner == slot.owner
+        })
+    };
+    let renamed = |slot: &Slot| {
+        slot.owner.as_deref().is_some_and(|owner| {
+            modules
+                .iter()
+                .flat_map(|m| m.header.lines())
+                .any(|line| line.contains("use crate::") && renames(line, owner))
+        })
+    };
+    let mut reached: BTreeSet<&str> = BTreeSet::new();
     loop {
-        let before = read.len();
-        for slot in &values {
-            if read.contains(slot.id.as_str()) {
+        let before = reached.len();
+        for slot in &candidates {
+            if reached.contains(slot.id.as_str()) {
                 continue;
             }
-            // Without a name to look for, nothing shows it is unread.
-            let name = slot.ts_name.rsplit('.').next().unwrap_or_default();
-            if name.is_empty() || imported(slot) || texts.iter().any(|text| has_name(text, name)) {
-                read.insert(&slot.id);
-                texts.push(&slot.ts_source);
+            // Without a name to look for, nothing shows it is not reached.
+            let found = if is_value(slot) {
+                let name = original_name(slot);
+                name.is_empty() || imported(slot) || texts.iter().any(|text| has_name(text, name))
+            } else {
+                let name = class_name(slot, structs);
+                name.is_empty()
+                    || has_member(slot)
+                    || renamed(slot)
+                    || texts.iter().any(|text| has_name(text, name))
+            };
+            if found {
+                reached.insert(&slot.id);
+                texts.push(Cow::Borrowed(slot.ts_source.as_str()));
             }
         }
-        if read.len() == before {
+        if reached.len() == before {
             break;
         }
     }
-    values
+    candidates
         .into_iter()
         .map(|s| s.id.as_str())
-        .filter(|id| !read.contains(id))
+        .filter(|id| !reached.contains(id))
         .collect()
 }
 
 /// The slots the rules left a body to, apart: the ones the model writes,
-/// and the module values nothing of the core reads, which it is not
-/// asked for ([`unread_values`]).
+/// and the ones nothing of the core reaches, which it is not asked for
+/// ([`unreached`]): module values, and constructors of record classes.
 fn asked_and_left_out<'a>(job: &Job<'a>) -> (Vec<&'a Slot>, Vec<&'a Slot>) {
     let core: &'a Skeleton = job.core;
-    let unread = unread_values(&core.slots, &core.modules, &job.extra);
+    let left = unreached(
+        &core.slots,
+        &core.modules,
+        &core.classes,
+        &job.extra,
+        &job.classes,
+    );
     core.slots
         .iter()
         .filter(|s| s.rule_body.is_none())
-        .partition(|s| !unread.contains(s.id.as_str()))
+        .partition(|s| !left.contains(s.id.as_str()))
 }
 
 /// What the model writes.
@@ -465,10 +586,21 @@ fn fill_modules(
     limits: Limits,
 ) -> Result<(), Error> {
     let (asked, left_out) = asked_and_left_out(job);
-    if !left_out.is_empty() {
-        let ids: Vec<String> = left_out.iter().map(|s| s.id.clone()).collect();
+    let (values, constructors): (Vec<&Slot>, Vec<&Slot>) =
+        left_out.iter().copied().partition(|s| is_value(s));
+    for (slots, what) in [
+        (&values, "core의 어떤 함수도 읽지 않는 모듈 값"),
+        (
+            &constructors,
+            "core의 어떤 함수도 만들지 않는 클래스의 생성자",
+        ),
+    ] {
+        if slots.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = slots.iter().map(|s| s.id.clone()).collect();
         let note = format!(
-            "core의 어떤 함수도 읽지 않는 모듈 값 {}개는 모델에 묻지 않습니다(core에는 뼈대대로 남습니다): {}",
+            "{what} {}개는 모델에 묻지 않습니다(core에는 뼈대대로 남습니다): {}",
             ids.len(),
             some_names(&ids)
         );
@@ -2084,6 +2216,7 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
         runtime_outline: &job.runtime_outline,
         boundary: &job.boundary,
         extra: &job.extra,
+        classes: &job.classes,
         left_out: &left_out,
     };
     let scrub = Scrub::new(job.options, &target);
@@ -2906,9 +3039,25 @@ Cases whose calls could not be recorded: b
         }
     }
 
-    /// The ids [`unread_values`] gives for `slots` of the one module `m`.
+    /// The ids [`unreached`] gives for `slots` of the one module `m`, when
+    /// no class's name in the original is known.
     fn unread(slots: &[Slot]) -> Vec<&str> {
-        unread_values(slots, &[module("m", "")], &[])
+        unreached(slots, &[module("m", "")], &BTreeMap::new(), &[], &[])
+            .into_iter()
+            .collect()
+    }
+
+    /// The same when the core holds the classes `sources` whole.
+    fn unread_beside<'a>(slots: &'a [Slot], sources: &[&str]) -> Vec<&'a str> {
+        let classes: Vec<prompt::ClassSource> = sources
+            .iter()
+            .map(|source| prompt::ClassSource {
+                module: "m".to_string(),
+                owner: "Oops".to_string(),
+                source: (*source).to_string(),
+            })
+            .collect();
+        unreached(slots, &[module("m", "")], &BTreeMap::new(), &[], &classes)
             .into_iter()
             .collect()
     }
@@ -3000,7 +3149,7 @@ Cases whose calls could not be recorded: b
             module("m", ""),
             module("n", "use crate::m::{limit, other};\n"),
         ];
-        assert!(unread_values(&slots, &imports, &[]).is_empty());
+        assert!(unreached(&slots, &imports, &BTreeMap::new(), &[], &[]).is_empty());
         // A longer name, another module's item of that name, and the
         // module's own header are no import of it.
         let near = [
@@ -3008,7 +3157,7 @@ Cases whose calls could not be recorded: b
             module("n", "use crate::m::limits;\nuse crate::k::limit;\n"),
         ];
         assert_eq!(
-            unread_values(&slots, &near, &[])
+            unreached(&slots, &near, &BTreeMap::new(), &[], &[])
                 .into_iter()
                 .collect::<Vec<_>>(),
             ["m::limit"]
@@ -3016,10 +3165,10 @@ Cases whose calls could not be recorded: b
         // The original's name is the part after the last dot, and the
         // other parts of the original the model is shown count as readers.
         let extra = [("Macros".to_string(), "#define MAX LIMIT\n".to_string())];
-        assert!(unread_values(&slots, &[module("m", "")], &extra).is_empty());
+        assert!(unreached(&slots, &[module("m", "")], &BTreeMap::new(), &extra, &[]).is_empty());
         let not_it = [("Macros".to_string(), "#define MAX LIMITS\n".to_string())];
         assert_eq!(
-            unread_values(&slots, &[module("m", "")], &not_it)
+            unreached(&slots, &[module("m", "")], &BTreeMap::new(), &not_it, &[])
                 .into_iter()
                 .collect::<Vec<_>>(),
             ["m::limit"]
@@ -3027,6 +3176,94 @@ Cases whose calls could not be recorded: b
         // A value whose original name is not known is never left out.
         let unnamed = [slot("x", "", SlotKind::Constant, "")];
         assert!(unread(&unnamed).is_empty());
+    }
+
+    /// A class the core holds whole is shown as the file has it, and only
+    /// its members have slots. A field that starts from a module value is
+    /// in no slot's original: the class reads the value all the same.
+    #[test]
+    fn a_value_only_a_class_shown_whole_names_is_read() {
+        let code = slot(
+            "code",
+            "DEFAULT_CODE",
+            SlotKind::Constant,
+            "const DEFAULT_CODE = loadCode();\n",
+        );
+        let table = slot("table", "TABLE", SlotKind::Constant, "TABLE = build()\n");
+        let mut constructor = slot(
+            "new",
+            "constructor",
+            SlotKind::Constructor,
+            "constructor(message: string) {\n    super(message);\n  }",
+        );
+        constructor.owner = Some("Oops".to_string());
+        constructor.ts_file = "m.ts".to_string();
+        let slots = [code, table, constructor];
+        // No member of the class names either value.
+        assert_eq!(unread(&slots), ["m::code", "m::table"]);
+        let oops = "class Oops extends Error {\n  code = DEFAULT_CODE;\n  constructor(message: string) {\n    super(message);\n  }\n}";
+        assert_eq!(unread_beside(&slots, &[oops]), ["m::table"]);
+        // A longer name in the class is another name.
+        let near = "class Oops extends Error {\n  code = DEFAULT_CODES;\n}";
+        assert_eq!(unread_beside(&slots, &[near]), ["m::code", "m::table"]);
+    }
+
+    /// `UserId = NewType("UserId", int)` and `Names = Sequence[str]` stay
+    /// module values in the Python frontend. A signature that names one
+    /// in a hint reads no value: asked for, such a value had no Rust form
+    /// to write, and left unwritten it stood in the way of acceptance
+    /// (re-review of PR #179).
+    #[test]
+    fn a_value_only_the_hints_of_a_python_signature_name_is_not_asked_for() {
+        let user = slot(
+            "user_id",
+            "UserId",
+            SlotKind::Constant,
+            "UserId = NewType(\"UserId\", int)\n",
+        );
+        let names = slot(
+            "names",
+            "Names",
+            SlotKind::Constant,
+            "Names = Sequence[str]\n",
+        );
+        let limit = slot("limit", "LIMIT", SlotKind::Constant, "LIMIT = load()\n");
+        let label = slot(
+            "label",
+            "label",
+            SlotKind::Function,
+            "def label(user: UserId, most: int = LIMIT) -> Names:\n    return [str(user)] * most\n",
+        );
+        // The hints name two of them; the default value reads the third.
+        assert_eq!(
+            unread(&[user.clone(), names.clone(), limit, label]),
+            ["m::names", "m::user_id"]
+        );
+        // Code that names one reads it: a call in the body, and the hint
+        // of a local variable, which is left as it is.
+        let make = slot(
+            "make",
+            "make",
+            SlotKind::Function,
+            "def make(raw: int) -> UserId:\n    return UserId(raw)\n",
+        );
+        assert_eq!(unread(&[user.clone(), make]), [] as [&str; 0]);
+        let local = slot(
+            "found",
+            "found",
+            SlotKind::Function,
+            "def found(raw: list) -> Names:\n    kept: Names = list(raw)\n    return kept\n",
+        );
+        assert_eq!(unread(&[names.clone(), local]), [] as [&str; 0]);
+        // The original of another language is read whole.
+        let mut typed = slot(
+            "f",
+            "f",
+            SlotKind::Function,
+            "function f(user: UserId): Names { return []; }\n",
+        );
+        typed.ts_file = "m.ts".to_string();
+        assert_eq!(unread(&[user, names, typed]), [] as [&str; 0]);
     }
 
     /// What a core imports of a module decides what is asked for there
@@ -3044,17 +3281,251 @@ Cases whose calls could not be recorded: b
             module("n", "use crate::m::{rates as r};\n"),
         ];
         assert_eq!(
-            unread_values(&slots, &renamed, &[])
+            unreached(&slots, &renamed, &BTreeMap::new(), &[], &[])
                 .into_iter()
                 .collect::<Vec<_>>(),
             ["m::step"]
         );
         let whole = [module("m", ""), module("n", "use crate::m as m;\n")];
         assert_eq!(
-            unread_values(&slots, &whole, &[])
+            unreached(&slots, &whole, &BTreeMap::new(), &[], &[])
                 .into_iter()
                 .collect::<Vec<_>>(),
             ["m::rates", "m::step"]
+        );
+    }
+
+    /// The constructor of the class `class` of module `m`, a dataclass's
+    /// generated `__init__`: its original is the class.
+    fn constructor(class: &str, source: &str) -> Slot {
+        let mut new = slot("new", "constructor", SlotKind::Constructor, source);
+        new.id = format!("m::{class}::new");
+        new.owner = Some(class.to_string());
+        new
+    }
+
+    /// A skeleton's `classes` for the classes `names` of `m.py`: each has
+    /// a struct of its own name in `m`.
+    fn structs(names: &[&str]) -> BTreeMap<(String, String), (String, String)> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    ("m.py".to_string(), (*name).to_string()),
+                    ("m".to_string(), (*name).to_string()),
+                )
+            })
+            .collect()
+    }
+
+    /// The ids [`unreached`] gives for `slots` of the one module `m` when
+    /// the classes `names` are known by their names in the original.
+    fn unbuilt<'a>(slots: &'a [Slot], names: &[&str]) -> Vec<&'a str> {
+        unreached(slots, &[module("m", "")], &structs(names), &[], &[])
+            .into_iter()
+            .collect()
+    }
+
+    const NODE: &str = "class Node:\n    weight: int\n    left: \"Node | None\" = field(default=None, compare=False)\n";
+
+    /// `encode` names no class.
+    fn encode() -> Slot {
+        slot(
+            "encode",
+            "encode",
+            SlotKind::Function,
+            "def encode(text: str, codes: dict[str, str]) -> str:\n    return \"\".join(codes[c] for c in text)\n",
+        )
+    }
+
+    /// `leaf` builds a `Node`.
+    fn leaf() -> Slot {
+        slot(
+            "leaf",
+            "leaf",
+            SlotKind::Function,
+            "def leaf(weight: int) -> Node:\n    return Node(weight)\n",
+        )
+    }
+
+    /// A Python core keeps every record class of the program with its
+    /// constructor. One the rules left to the model (the default of
+    /// `left` is no literal) was asked for although nothing of the core
+    /// builds a `Node`, and left unwritten it stood in the way of
+    /// acceptance (second re-review of PR #179).
+    #[test]
+    fn the_constructor_of_a_record_class_nothing_of_the_core_builds_is_not_asked_for() {
+        let node = constructor("Node", NODE);
+        // A hint names types: `weigh` reads a `Node` and builds none. The
+        // class's own original names the class and builds none either.
+        let weigh = slot(
+            "weigh",
+            "weigh",
+            SlotKind::Function,
+            "def weigh(node: Node) -> int:\n    return node.weight\n",
+        );
+        assert_eq!(
+            unbuilt(&[encode(), weigh, node.clone()], &["Node"]),
+            ["m::Node::new"]
+        );
+        // A function that builds one reaches the constructor.
+        assert_eq!(
+            unbuilt(&[encode(), leaf(), node.clone()], &["Node"]),
+            [] as [&str; 0]
+        );
+        // A longer name is another class.
+        let many = slot(
+            "many",
+            "many",
+            SlotKind::Function,
+            "def many():\n    return NodeList([_Node(1)])\n",
+        );
+        assert_eq!(unbuilt(&[many, node.clone()], &["Node"]), ["m::Node::new"]);
+        // Without the class's name in the original there is nothing to
+        // look for: the constructor is asked for as before.
+        assert_eq!(unread(&[encode(), node.clone()]), [] as [&str; 0]);
+        assert_eq!(
+            unbuilt(&[encode(), node.clone()], &["Other"]),
+            [] as [&str; 0]
+        );
+        // A constructor the rules wrote is weighed like one they left to
+        // the model (what is asked for is chosen after this).
+        let mut ruled = node;
+        ruled.rule_body = Some("{ Node { weight, left } }".to_string());
+        assert_eq!(unbuilt(&[encode(), ruled], &["Node"]), ["m::Node::new"]);
+    }
+
+    /// What reaches a constructor without the class's name in a function:
+    /// a member of the class in the core (`type(self)(..)`, `cls(..)`)
+    /// and a module that brings the class in under another name.
+    #[test]
+    fn a_member_of_the_class_and_a_renamed_import_reach_its_constructor() {
+        let node = constructor("Node", NODE);
+        let mut merged = slot(
+            "merged",
+            "Node.merged",
+            SlotKind::Method,
+            "def merged(self, other):\n    return type(self)(self.weight + other.weight)\n",
+        );
+        merged.owner = Some("Node".to_string());
+        assert_eq!(
+            unbuilt(&[encode(), merged.clone(), node.clone()], &["Node"]),
+            [] as [&str; 0]
+        );
+        // A member of another class is none of this one's.
+        merged.owner = Some("Tree".to_string());
+        assert_eq!(
+            unbuilt(&[encode(), merged, node.clone()], &["Node"]),
+            ["m::Node::new"]
+        );
+
+        let slots = [encode(), node];
+        let known = structs(&["Node"]);
+        let renamed = [
+            module("m", ""),
+            module("n", "use crate::m::{Node as Leaf};\n"),
+        ];
+        assert!(unreached(&slots, &renamed, &known, &[], &[]).is_empty());
+        // Brought in under its own name, the class is built only where a
+        // function names it; a longer name renamed is another class.
+        for header in [
+            "use crate::m::{Node};\n",
+            "use crate::m::{TreeNode as Leaf};\n",
+        ] {
+            let plain = [module("m", ""), module("n", header)];
+            assert_eq!(
+                unreached(&slots, &plain, &known, &[], &[])
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                ["m::Node::new"],
+                "{header}"
+            );
+        }
+    }
+
+    /// The constructor of a class the core holds whole (an exception
+    /// class) is asked for as before, whoever names the class: the model
+    /// is shown the class with it.
+    #[test]
+    fn the_constructor_of_a_class_shown_whole_is_asked_for_as_before() {
+        let slots = [
+            encode(),
+            constructor(
+                "Oops",
+                "def __init__(self, index: int):\n        super().__init__(\"empty\")\n",
+            ),
+        ];
+        let known = structs(&["Oops"]);
+        let classes = [prompt::ClassSource {
+            module: "m".to_string(),
+            owner: "Oops".to_string(),
+            source: "class Oops(ValueError):\n    def __init__(self, index: int):\n        super().__init__(\"empty\")\n".to_string(),
+        }];
+        assert!(unreached(&slots, &[module("m", "")], &known, &[], &classes).is_empty());
+        // The same class when the core does not hold it whole.
+        assert_eq!(unbuilt(&slots, &["Oops"]), ["m::Oops::new"]);
+    }
+
+    /// A class is built through another class and through a value, and a
+    /// value is read through a class: each only when that one is reached
+    /// itself, in whatever order the slots come.
+    #[test]
+    fn constructors_and_values_are_reached_through_each_other() {
+        let node = constructor("Node", NODE);
+        // `Tree` holds a `Node`, and the rules wrote its constructor.
+        let mut tree = constructor("Tree", "class Tree:\n    root: Node\n    size: int = 0\n");
+        tree.rule_body = Some("{ Tree { root, size: size.unwrap_or_else(|| 0) } }".to_string());
+        let grow = slot(
+            "grow",
+            "grow",
+            SlotKind::Function,
+            "def grow(root):\n    return Tree(root)\n",
+        );
+        // `Node` comes before the class that names it: one pass in order
+        // would not find it.
+        assert_eq!(
+            unbuilt(&[grow, node.clone(), tree.clone()], &["Node", "Tree"]),
+            [] as [&str; 0]
+        );
+        // Without a function that builds a `Tree`, neither is built.
+        assert_eq!(
+            unbuilt(&[encode(), node.clone(), tree], &["Node", "Tree"]),
+            ["m::Node::new", "m::Tree::new"]
+        );
+
+        // A value that is read builds the class it starts from.
+        let root = slot("root", "ROOT", SlotKind::Constant, "ROOT = Node(0)\n");
+        let top = slot(
+            "top",
+            "top",
+            SlotKind::Function,
+            "def top():\n    return ROOT.weight\n",
+        );
+        assert_eq!(
+            unbuilt(&[top, node.clone(), root.clone()], &["Node"]),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            unbuilt(&[encode(), node, root], &["Node"]),
+            ["m::Node::new", "m::root"]
+        );
+
+        // A value only a class's field starts from is read when the class
+        // is built, and not asked for when it is not.
+        let weighted = constructor("Node", "class Node:\n    weight: int = DEFAULT\n");
+        let default = slot(
+            "default",
+            "DEFAULT",
+            SlotKind::Constant,
+            "DEFAULT = load()\n",
+        );
+        assert_eq!(
+            unbuilt(&[leaf(), default.clone(), weighted.clone()], &["Node"]),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            unbuilt(&[encode(), default, weighted], &["Node"]),
+            ["m::Node::new", "m::default"]
         );
     }
 

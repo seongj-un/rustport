@@ -16,9 +16,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
+  # The checks in three parts of about the same length, side by side: two run
+  # the slow test files, the third the other tests, fmt, clippy and the samples.
+  parts:
+    name: part (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      # Every part ends, so one run shows all failures.
+      fail-fast: false
+      matrix:
+        part: [slow-1, slow-2, rest]
     env:
       CARGO_TERM_COLOR: never
     steps:
@@ -49,6 +57,26 @@ jobs:
         with:
           go-version: "1.27.5"
           cache: false
+      # The JDK for the Java sample (issue #344); pinned because the sample's
+      # recorded results are this JDK's output.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25.0.5.1+2"
+      # The compiler for the Kotlin sample (issue #345), from its official
+      # release; pinned because the sample's recorded results come from this
+      # version's standard library. The job stops when the download fails or
+      # is not the file that was checked. The runner has a kotlinc of its own,
+      # which this one goes before.
+      - name: kotlinc 2.5.0
+        env:
+          KOTLIN_ZIP: https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip
+          KOTLIN_SHA256: eed3e0c994d7588d27f74e80c5623a97118006d78ed2c5bb756af97903815a27
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kotlin-compiler.zip" "$KOTLIN_ZIP"
+          echo "$KOTLIN_SHA256  $RUNNER_TEMP/kotlin-compiler.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/kotlin-compiler.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
       - name: Tool versions
         run: |
           rustc --version
@@ -56,36 +84,49 @@ jobs:
           python3 --version
           "${{ steps.py312.outputs.python-path }}" --version
           cc --version | head -n 1
-          clang-18 --version | head -n 1
+          "$(command -v clang-18 || command -v clang)" --version | head -n 1
           go version
+          java --version
+          javac --version
+          kotlinc -version
           uname -r
           cat /sys/kernel/security/lsm; echo
       # The TypeScript frontend's pinned compiler (typescript 6.0.3).
       - name: npm ci (TypeScript frontend)
         run: npm ci --prefix frontends/ts
       - name: cargo fmt
+        if: matrix.part == 'rest'
         run: |
           cargo fmt --all --check
           find samples \( -path '*/reference-rust/src/*.rs' -o -path '*/reference-partial/core/src/*.rs' \) -print0 | xargs -0 rustfmt --edition 2021 --check
       - name: cargo clippy
+        if: matrix.part == 'rest'
         run: cargo clippy --locked --all-targets -- -D warnings
       # tests/sandbox.rs fails (never skips) when Landlock is not enforced.
       - name: cargo test
-        # Every test program runs even when one fails, so one run shows all failures.
-        run: cargo test --locked --no-fail-fast
+        run: .github/run-tests.sh ${{ matrix.part }}
+      # The steps of the samples run the program itself.
+      - name: cargo build
+        if: matrix.part == 'rest'
+        run: cargo build --locked --bins --examples
       - name: rustport record --check
+        if: matrix.part == 'rest'
         run: |
           for sample in samples/*/*/; do
             target/debug/rustport record "$sample" --check
           done
       - name: rustport record --check with Python 3.12
+        if: matrix.part == 'rest'
         run: |
           py312_bin="$(dirname "${{ steps.py312.outputs.python-path }}")"
           PATH="$py312_bin:$PATH" python3 --version
           PATH="$py312_bin:$PATH" target/debug/rustport record samples/python/csvsum --check
       # The Go sample has no hand-written reference (stage 4A): its
-      # conversion is compared in stage 4B.
+      # conversion is compared in stage 4B. Neither have the Java and the
+      # Kotlin sample (issues #344 and #345); tests/java.rs compares a small
+      # crate with a Java original.
       - name: rustport compare with reference-rust
+        if: matrix.part == 'rest'
         run: |
           for sample in samples/*/*/; do
             if [ ! -d "${sample}reference-rust" ]; then
@@ -97,12 +138,14 @@ jobs:
       # A crate with an allowed dependency (serde_json) and no Cargo.lock:
       # lockfile and fetch outside the sandbox, the --frozen build inside it.
       - name: rustport compare with a crate that depends on serde_json
+        if: matrix.part == 'rest'
         run: |
           target/debug/rustport record tests/fixtures/deps/sample --check
           target/debug/rustport compare tests/fixtures/deps/sample --rust tests/fixtures/deps/crate --target-dir target/deps
       # The recorded real conversion, replayed (no model call), built and
       # run confined, then compared on its own.
       - name: rustport convert --replay (ts/ledger)
+        if: matrix.part == 'rest'
         run: |
           target/debug/rustport convert samples/ts/ledger --out "$RUNNER_TEMP/ledger-rs" --replay tests/replay/ts-ledger --target-dir target/convert
           target/debug/rustport compare samples/ts/ledger --rust "$RUNNER_TEMP/ledger-rs" --target-dir target/convert
@@ -111,6 +154,7 @@ jobs:
       # the prompts (and the recording keys) must not depend on the
       # Python version.
       - name: rustport convert --replay (python/csvsum)
+        if: matrix.part == 'rest'
         run: |
           target/debug/rustport convert samples/python/csvsum --out "$RUNNER_TEMP/csvsum-rs" --replay tests/replay/py-csvsum --target-dir target/convert
           target/debug/rustport compare samples/python/csvsum --rust "$RUNNER_TEMP/csvsum-rs" --target-dir target/convert
@@ -118,25 +162,30 @@ jobs:
       # the cases with the runner's python3), every body todo!(), must
       # compile; no model call.
       - name: rustport convert --skeleton-only (python/csvsum)
+        if: matrix.part == 'rest'
         run: target/debug/rustport convert samples/python/csvsum --out "$RUNNER_TEMP/csvsum-skeleton" --skeleton-only --target-dir target/convert
       # The C skeleton of wordstat (clang's syntax tree; no c2rust on the
       # runner, so no machine translations), every body todo!(), must
       # compile; no model call.
       - name: rustport convert --skeleton-only (c/wordstat)
+        if: matrix.part == 'rest'
         run: target/debug/rustport convert samples/c/wordstat --out "$RUNNER_TEMP/wordstat-skeleton" --skeleton-only --target-dir target/convert
       # The recorded real Go conversion (stage 4B), replayed the same way.
       - name: rustport convert --replay (go/invstock)
+        if: matrix.part == 'rest'
         run: |
           target/debug/rustport convert samples/go/invstock --out "$RUNNER_TEMP/invstock-rs" --replay tests/replay/go-invstock --target-dir target/convert
           target/debug/rustport compare samples/go/invstock --rust "$RUNNER_TEMP/invstock-rs" --target-dir target/convert
       # The Go skeleton of invstock (the Go frontend's IR, the Go rules
       # and runtime), every body todo!(), must compile; no model call.
       - name: rustport convert --skeleton-only (go/invstock)
+        if: matrix.part == 'rest'
         run: target/debug/rustport convert samples/go/invstock --out "$RUNNER_TEMP/invstock-skeleton" --skeleton-only --target-dir target/convert
       # Stage 5A-py (docs/partial.md): the candidates of the partial
       # conversion sample, its reference selection converted (skeleton),
       # the hand-written core put in, then compared; no model call.
       - name: rustport suggest, convert --partial, compare --partial (python/dupfind)
+        if: matrix.part == 'rest'
         run: |
           target/debug/rustport suggest samples/python/dupfind --out "$RUNNER_TEMP/dupfind-suggest.json"
           target/debug/rustport convert samples/python/dupfind --partial samples/python/dupfind/reference-partial/rustport-partial.toml --skeleton-only --out "$RUNNER_TEMP/dupfind-partial" --target-dir target/partial
@@ -145,6 +194,7 @@ jobs:
       # Stage 5A-py2: the same for the record sample, whose core is the
       # methods of dataclasses and NamedTuples.
       - name: rustport suggest, convert --partial, compare --partial (python/depots)
+        if: matrix.part == 'rest'
         run: |
           target/debug/rustport suggest samples/python/depots --out "$RUNNER_TEMP/depots-suggest.json"
           target/debug/rustport convert samples/python/depots --partial samples/python/depots/reference-partial/rustport-partial.toml --skeleton-only --out "$RUNNER_TEMP/depots-partial" --target-dir target/partial
@@ -153,8 +203,23 @@ jobs:
       # Stage 5A-ts: the TypeScript sample, a napi-rs addon for its core
       # (framework layer and I/O stay in TypeScript); no model call.
       - name: rustport suggest, convert --partial, compare --partial (ts/namematch)
+        if: matrix.part == 'rest'
         run: |
           target/debug/rustport suggest samples/ts/namematch --out "$RUNNER_TEMP/namematch-suggest.json"
           target/debug/rustport convert samples/ts/namematch --partial samples/ts/namematch/reference-partial/rustport-partial.toml --skeleton-only --out "$RUNNER_TEMP/namematch-partial" --target-dir target/partial-ts
           cp samples/ts/namematch/reference-partial/core/src/matchcore.rs "$RUNNER_TEMP/namematch-partial/core/src/matchcore.rs"
           target/debug/rustport compare samples/ts/namematch --partial "$RUNNER_TEMP/namematch-partial" --target-dir target/partial-ts
+
+  # One result for all parts, under the name of the job that ran them all.
+  check:
+    needs: parts
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every part passed
+        env:
+          RESULT: ${{ needs.parts.result }}
+        run: |
+          echo "parts: $RESULT"
+          [ "$RESULT" = success ]

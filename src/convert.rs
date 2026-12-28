@@ -192,6 +192,20 @@ fn read_input_inner(
             program
         }
         Lang::Go => crate::frontend_go::extract_go(&src)?,
+        // Issue #344: the original's side (`record`, `compare`) comes first.
+        Lang::Java => {
+            return Err(Error::usage(format!(
+                "Java 변환은 아직 지원하지 않습니다. Java 샘플은 record와 compare만 됩니다: {}",
+                show_path(project)
+            )));
+        }
+        // Issue #345: the same for Kotlin.
+        Lang::Kotlin => {
+            return Err(Error::usage(format!(
+                "Kotlin 변환은 아직 지원하지 않습니다. Kotlin 샘플은 record와 compare만 됩니다: {}",
+                show_path(project)
+            )));
+        }
     };
     // An empty crate would build and be called done (issue #145).
     if program.modules.is_empty() {
@@ -365,6 +379,8 @@ fn no_modules(src: &Path, lang: Lang, program: &ir::Program) -> String {
         Lang::Ts => ".ts",
         Lang::C => ".c",
         Lang::Go => ".go",
+        Lang::Java => ".java",
+        Lang::Kotlin => ".kt",
     };
     let mut text = format!(
         "변환할 소스가 없습니다: {}에서 읽은 {files} 파일이 0개입니다",
@@ -550,6 +566,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         std_functions: not_go(ir::STD_FUNCTION_OUTSIDE_V1),
         regex: not_go(ir::REGEX_OUTSIDE_V1),
         locale: not_go(ir::LOCALE_OUTSIDE_V1),
+        node: not_go(ir::NODE_OUTSIDE_V1),
         class_uses: not_go(ir::CLASS_USE_OUTSIDE_V1),
         declared: not_go(ir::DECLARED_WITHOUT_VALUE),
         changed_constants: [
@@ -561,7 +578,12 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         .into_iter()
         .flat_map(not_go)
         .collect(),
+        names_inside: [ir::NAME_INSIDE_STATEMENT, ir::VALUE_BETWEEN_STATEMENTS]
+            .into_iter()
+            .flat_map(not_go)
+            .collect(),
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
+        callbacks: not_go(ir::CALLBACK_OUTSIDE_V1),
         half_names: listed(ir::HALF_A_CHARACTER_NAME),
         uses: input.program.outside_names(),
         go: go_constructs,
@@ -633,6 +655,8 @@ struct Outside<'a> {
     regex: Vec<String>,
     /// [`ir::LOCALE_OUTSIDE_V1`] (TypeScript, issue #51).
     locale: Vec<String>,
+    /// [`ir::NODE_OUTSIDE_V1`] (TypeScript, issue #267).
+    node: Vec<String>,
     /// [`ir::CLASS_USE_OUTSIDE_V1`] (TypeScript, issue #156).
     class_uses: Vec<String>,
     /// [`ir::DECLARED_WITHOUT_VALUE`] (TypeScript, issue #265).
@@ -643,8 +667,13 @@ struct Outside<'a> {
     /// [`ir::MODULE_GLOBAL_SET`], [`ir::MODULE_VARIABLE_COPIED`] (Python,
     /// issues #120 and #182).
     changed_constants: Vec<String>,
+    /// [`ir::NAME_INSIDE_STATEMENT`], [`ir::VALUE_BETWEEN_STATEMENTS`]
+    /// (Python, issues #294 and #315).
+    names_inside: Vec<String>,
     /// [`ir::UNPAIRED_SURROGATE`] (Python, issue #135).
     surrogates: Vec<String>,
+    /// [`ir::CALLBACK_OUTSIDE_V1`] (TypeScript and Python, issue #158).
+    callbacks: Vec<String>,
     /// [`ir::HALF_A_CHARACTER_NAME`] (TypeScript).
     half_names: Vec<String>,
     /// Python: [`ir::Program::outside_uses`] (issue #271).
@@ -663,10 +692,13 @@ impl Outside<'_> {
             && self.std_functions.is_empty()
             && self.regex.is_empty()
             && self.locale.is_empty()
+            && self.node.is_empty()
             && self.class_uses.is_empty()
             && self.declared.is_empty()
             && self.changed_constants.is_empty()
+            && self.names_inside.is_empty()
             && self.surrogates.is_empty()
+            && self.callbacks.is_empty()
             && self.half_names.is_empty()
             && self.uses.is_empty()
             && self.go.is_empty()
@@ -692,10 +724,13 @@ fn stop_outside_v1(
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
+    let node = "변환한 프로그램이 Node와 똑같이 할 수 없는 것이 있어 모델을 부르지 않고 멈췄습니다(난수, 타이머, 다른 프로세스, 네트워크, npm 패키지, 소스 파일의 위치, 오류를 통째로 찍는 출력, docs/convert.md)";
     let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, 클래스의 멤버가 아닌 함수가 쓰는 this, docs/convert.md)";
     let declared = "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다(값을 실행 환경이 주므로 소스만으로는 옮길 수 없습니다, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
+    let names_inside = "모듈의 문장이 안에서 정한 이름이 그 문장을 옮긴 Rust 함수 밖에서도 필요한 코드가 있어 모델을 부르지 않고 멈췄습니다(그 이름은 함수의 지역 변수가 됩니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
+    let callbacks = "담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다(Rust에서는 콜백이 그 객체의 사본만 담을 수 있어 바뀐 것이 서로 보이지 않습니다, docs/convert.md)";
     let half_names = "짝 없는 서러게이트가 든 멤버 이름이 있어 모델을 부르지 않고 멈췄습니다(Rust String에 담을 수 없어 JSON의 키로 쓸 수 없습니다, docs/convert.md)";
     let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
     let stopped: Vec<&str> = [
@@ -706,10 +741,13 @@ fn stop_outside_v1(
         (std, &outside.std_functions),
         (regex, &outside.regex),
         (locale, &outside.locale),
+        (node, &outside.node),
         (class_uses, &outside.class_uses),
         (declared, &outside.declared),
         (changed_constants, &outside.changed_constants),
+        (names_inside, &outside.names_inside),
         (surrogates, &outside.surrogates),
+        (callbacks, &outside.callbacks),
         (half_names, &outside.half_names),
         (go, &outside.go),
     ]
@@ -753,6 +791,10 @@ fn stop_outside_v1(
     if !outside.locale.is_empty() {
         report["locale_outside_v1"] = serde_json::json!(outside.locale);
     }
+    // Only when there are some, as above (issue #267).
+    if !outside.node.is_empty() {
+        report["node_outside_v1"] = serde_json::json!(outside.node);
+    }
     // Only when there are some, as above (issue #156).
     if !outside.class_uses.is_empty() {
         report["class_uses_outside_v1"] = serde_json::json!(outside.class_uses);
@@ -765,8 +807,15 @@ fn stop_outside_v1(
     if !outside.changed_constants.is_empty() {
         report["constants_changed"] = serde_json::json!(outside.changed_constants);
     }
+    // Only when there are some, as above (issue #294).
+    if !outside.names_inside.is_empty() {
+        report["names_inside_statements"] = serde_json::json!(outside.names_inside);
+    }
     if !outside.surrogates.is_empty() {
         report["unpaired_surrogates"] = serde_json::json!(outside.surrogates);
+    }
+    if !outside.callbacks.is_empty() {
+        report["callbacks_outside_v1"] = serde_json::json!(outside.callbacks);
     }
     if !outside.half_names.is_empty() {
         report["half_a_character_names"] = serde_json::json!(outside.half_names);
@@ -801,10 +850,13 @@ fn stop_outside_v1(
         .chain(&outside.std_functions)
         .chain(&outside.regex)
         .chain(&outside.locale)
+        .chain(&outside.node)
         .chain(&outside.class_uses)
         .chain(&outside.declared)
         .chain(&outside.changed_constants)
+        .chain(&outside.names_inside)
         .chain(&outside.surrogates)
+        .chain(&outside.callbacks)
         .chain(&outside.half_names)
         .chain(&outside.go)
     {

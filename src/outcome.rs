@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::exec::MAX_OUTPUT_BYTES;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::sample::{Case, StderrMode};
-use crate::text::{excerpt, show_path};
+use crate::text::{escape_controls, excerpt, show_path};
 
 /// Characters of a line shown in a report.
 const EXCERPT_CHARS: usize = 200;
@@ -384,8 +384,10 @@ fn modes_text(modes: &BTreeMap<String, u32>) -> String {
 /// [`MODES_FILE`], `None` when there is none (recorded before modes were).
 fn read_modes(case: &Case, name: &str) -> Result<Option<BTreeMap<String, u32>>, ExpectedError> {
     let path = case.expected_dir().join(name);
-    let invalid =
-        |why: &dyn fmt::Display| ExpectedError::Invalid(format!("{}: {why}", show_path(&path)));
+    let invalid = |why: &dyn fmt::Display| {
+        let why = escape_controls(&why.to_string());
+        ExpectedError::Invalid(format!("{}: {why}", show_path(&path)))
+    };
     let bytes = match read_expected_file(case, name) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -676,6 +678,15 @@ mod tests {
             );
         }
         fs::remove_file(dir.path().join("expected/modes.json")).unwrap();
+        // Issue #206: the path a wrong value has comes with the sample.
+        let requested = dir.path().join("expected").join(REQUESTED_MODES_FILE);
+        fs::write(&requested, "{\"a\\nb\\u001b[2J\\u202ec\": \"644\"}").unwrap();
+        let message = read_requested_modes(&case).unwrap_err().to_string();
+        assert!(
+            message.ends_with("8진수 네 자리로 씁니다: a\\nb\\u{1b}[2J\\u{202e}c"),
+            "{message:?}"
+        );
+        fs::remove_file(&requested).unwrap();
         // A file of `expected/` that is a link is not followed: its target
         // would end up in the report and in the prompt.
         let outside = tempfile::tempdir().unwrap();

@@ -1294,8 +1294,8 @@ impl<'a> Report<'a> {
                 };
                 FunctionReport {
                     id: slot.id.clone(),
-                    ts_name: slot.ts_name.clone(),
-                    ts_file: slot.ts_file.clone(),
+                    ts_name: escape_controls(&slot.ts_name),
+                    ts_file: escape_controls(&slot.ts_file),
                     kind: slot.kind,
                     origin,
                     signature_by: if slot.signature.is_some() {

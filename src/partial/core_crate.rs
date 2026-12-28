@@ -7,11 +7,12 @@
 //! `unsafe`; the crate check refuses `fs`, `process` and any dependency
 //! outside the allowlist as for any converted crate.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{Import, ImportedName, Item, Module, Program};
-use crate::partial::fill::has_name;
+use crate::partial::fill::{has_name, python};
 use crate::skeleton::{Filled, Rendered, Skeleton};
 
 /// `program` with only the functions in `keep` (file to names; a method
@@ -94,6 +95,7 @@ pub fn prune(
         .regex_patterns
         .retain(|p| kept_items.contains_key(&p.file));
     pruned.float_sums.retain(|l| keep.contains_key(&l.file));
+    pruned.prints.retain(|p| keep.contains_key(&p.file));
     // A core reads no input: its runtime refuses `py::input`.
     pruned.inputs.clear();
     pruned.entry = None;
@@ -137,6 +139,22 @@ fn source(item: &Item) -> &str {
         Item::Function(f) => &f.snippet.source,
         Item::Const(c) => &c.snippet.source,
         Item::Enum(e) => &e.snippet.source,
+    }
+}
+
+/// What of an item of the core can read a constant: its source, or for a
+/// function of a Python file the source without the type hints of its
+/// signature ([`python::without_hints`]), which is how a fill reads a
+/// function for the values it asks for (`fill::unreached`). To the
+/// Python frontend `UserId = NewType("UserId", int)` and `Names =
+/// Sequence[str]` are constants. A function that names one of another
+/// module only in a hint would bring that module into the core, and the
+/// import that stays with it has the value asked for, which has no Rust
+/// form to write.
+fn reading<'a>(file: &str, item: &'a Item) -> Cow<'a, str> {
+    match item {
+        Item::Function(f) if file.ends_with(".py") => python::without_hints(&f.snippet.source),
+        item => Cow::Borrowed(source(item)),
     }
 }
 
@@ -184,9 +202,10 @@ fn defined<'a>(program: &'a Program, file: &str, name: &str) -> Option<(&'a str,
 /// gives it (`from consts import RATES as R` beside `R.get(k, 0)`), one
 /// of a module imported whole by its own name beside the module's
 /// (`import consts` and `consts.RATES`). A comment or a string names one
-/// as well, so more may count as read than is. A constant counts where
-/// it is defined ([`defined`]): one that a package's `__init__.py` hands
-/// on leads to its own module.
+/// as well, so more may count as read than is; the hints of a Python
+/// function's signature do not count ([`reading`]). A constant counts
+/// where it is defined ([`defined`]): one that a package's `__init__.py`
+/// hands on leads to its own module.
 fn constants_read<'a>(
     program: &'a Program,
     keep: &BTreeMap<String, BTreeSet<String>>,
@@ -196,12 +215,12 @@ fn constants_read<'a>(
     let none = BTreeSet::new();
     // Code that is read, with its file: the names in it are still to
     // follow.
-    let mut texts: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut texts: Vec<(&'a str, Cow<'a, str>)> = Vec::new();
     for module in program.modules.iter().filter(|m| stays(m, keep, records)) {
         let names = keep.get(&module.file).unwrap_or(&none);
         for item in &module.items {
             if !matches!(item, Item::Const(_)) && keeps(item, names, &module.file, records) {
-                texts.push((module.file.as_str(), source(item)));
+                texts.push((module.file.as_str(), reading(&module.file, item)));
             }
         }
     }
@@ -213,7 +232,7 @@ fn constants_read<'a>(
     loop {
         for (home, item) in found.drain(..) {
             if matches!(item, Item::Const(_)) && read.insert((home, item.name())) {
-                texts.push((home, source(item)));
+                texts.push((home, Cow::Borrowed(source(item))));
             }
         }
         let Some((file, text)) = texts.pop() else {
@@ -222,7 +241,7 @@ fn constants_read<'a>(
         let Some(module) = program.module(file) else {
             continue;
         };
-        let named = |name: &str| has_name(text, name);
+        let named = |name: &str| has_name(&text, name);
         found.extend(
             module
                 .items
@@ -269,17 +288,19 @@ fn constants_read<'a>(
     read
 }
 
-/// [`prune`] for a Python core, with the constants of other modules that
-/// its code reads ([`constants_read`]): `from consts import RATES as R`
-/// beside a function that says `R`. [`prune`] alone leaves a module only
-/// for a function of `keep` or a record class, so `consts.py` went and
-/// its import with it: the model was shown `R.get(k, 0)` and nothing of
-/// `R`, and was not asked for it either (review of PR #179).
+/// [`prune`] for a Python or TypeScript core, with the constants of other
+/// modules that its code reads ([`constants_read`]): `from consts import
+/// RATES as R` beside a function that says `R`, `import { daysInYear }
+/// from "./consts.ts"` beside one that says `daysInYear`. [`prune`] alone
+/// leaves a module only for a function of `keep` or a record class, so
+/// `consts.py` went and its import with it: the model was shown `R.get(k,
+/// 0)` and nothing of `R`, and was not asked for it either (review of PR
+/// #179; a TypeScript core was cut that way until the review of PR #180).
 ///
 /// The module of such a constant stays as well, with its constants and
 /// types and none of its functions, so the constant is a value of the
 /// core like one of the function's own module: shown, asked for when it
-/// is read (`fill::unread_values`) and compiled.
+/// is read (`fill::unreached`) and compiled.
 ///
 /// A value that another module imports is asked for whatever reads it
 /// (a core whose `use` names a value nobody wrote does not compile). So
@@ -464,20 +485,20 @@ mod tests {
     #[test]
     fn a_filled_core_raises_the_limit_of_rustc_as_the_skeleton_does() {
         let root = |rendered: BTreeMap<String, String>| rendered["src/lib.rs"].clone();
-        // 49 interfaces are 98 deep, over the 96 the rules allow: four
-        // times that.
-        let deep = ring(49);
+        // 9 interfaces are 18 deep, over the 16 that need no line: rustc's
+        // own 128 and four times that.
+        let deep = ring(9);
         let skeleton = root(library_files(&deep));
         assert!(
-            skeleton.contains("#![forbid(unsafe_code)]\n#![recursion_limit = \"392\"]\n#![allow("),
+            skeleton.contains("#![forbid(unsafe_code)]\n#![recursion_limit = \"200\"]\n#![allow("),
             "{skeleton}"
         );
         assert_eq!(
             root(filled_library(&deep, &Filled::default()).files),
             skeleton
         );
-        // One interface fewer is 96 deep: no line in either.
-        let flat = ring(48);
+        // One interface fewer is 16 deep: no line in either.
+        let flat = ring(8);
         let skeleton = root(library_files(&flat));
         assert!(!skeleton.contains("recursion_limit"), "{skeleton}");
         assert_eq!(
@@ -710,7 +731,7 @@ mod tests {
         let cut = prune_with_constants(&program, &keep, &none, &none);
         assert_eq!(files(&cut), ["consts.py", "calc.py"]);
         // The module stays with its constants; which of them the model is
-        // asked for is `fill::unread_values`' to say.
+        // asked for is `fill::unreached`' to say.
         assert_eq!(
             items(&cut, "consts.py"),
             ["RATES", "STEP", "UNUSED", "TABLE"]
@@ -885,6 +906,79 @@ mod tests {
             imports(&cut, "shapes.py"),
             [("limits.py", vec![("CAP", "CAP")])]
         );
+    }
+
+    /// A `NewType` and an alias are constants to the Python frontend. A
+    /// function that names one of another module only in the hints of its
+    /// signature reads none of it: its module does not come for that, and
+    /// beside a constant that is read it is not imported, which is what
+    /// has a value asked for (`fill::unreached`).
+    #[test]
+    fn a_constant_only_the_hints_of_a_signature_name_is_not_read() {
+        let kinds = module(
+            "kinds.py",
+            vec![],
+            vec![
+                constant("UserId", "UserId = NewType(\"UserId\", int)"),
+                constant("Names", "Names = Sequence[str]"),
+                constant("LIMIT", "LIMIT = max(3, 4)"),
+            ],
+        );
+        let uses = module(
+            "calc.py",
+            vec![import(
+                "kinds",
+                "kinds.py",
+                &[("LIMIT", "LIMIT"), ("Names", "Names"), ("UserId", "UserId")],
+            )],
+            vec![
+                function(
+                    "owner",
+                    "def owner(u: UserId, names: Names) -> UserId:\n    return int(u) + len(names)",
+                ),
+                function(
+                    "capped",
+                    "def capped(n: int) -> int:\n    return min(n, LIMIT)",
+                ),
+                function("padded", "def padded(n: int = LIMIT) -> int:\n    return n"),
+                function(
+                    "made",
+                    "def made(n: int) -> int:\n    return int(UserId(n)) + 1",
+                ),
+                function(
+                    "local",
+                    "def local(raw: list) -> int:\n    kept: Names = list(raw)\n    return len(kept)",
+                ),
+            ],
+        );
+        let project = program(vec![kinds, uses]);
+        let none = BTreeSet::new();
+        // `owner` alone: cut as before, without `kinds.py`.
+        let keep = calc(&["owner"]);
+        let before = prune(&project, &keep, &none);
+        assert_eq!(files(&before), ["calc.py"]);
+        assert_eq!(prune_with_constants(&project, &keep, &none, &none), before);
+        // Beside `capped`, which reads `LIMIT`, the module comes, and of
+        // its constants only that one stays imported.
+        let keep = calc(&["owner", "capped"]);
+        let cut = prune_with_constants(&project, &keep, &none, &none);
+        assert_eq!(files(&cut), ["kinds.py", "calc.py"]);
+        assert_eq!(items(&cut, "kinds.py"), ["UserId", "Names", "LIMIT"]);
+        assert_eq!(
+            imports(&cut, "calc.py"),
+            [("kinds.py", vec![("LIMIT", "LIMIT")])]
+        );
+        // What is computed is read: a default value, a call in the body,
+        // and the hint of a local variable, which stays in the text.
+        for (name, read) in [("padded", "LIMIT"), ("made", "UserId"), ("local", "Names")] {
+            let cut = prune_with_constants(&project, &calc(&[name]), &none, &none);
+            assert_eq!(files(&cut), ["kinds.py", "calc.py"], "{name}");
+            assert_eq!(
+                imports(&cut, "calc.py"),
+                [("kinds.py", vec![(read, read)])],
+                "{name}"
+            );
+        }
     }
 
     /// `calc.py` reads `DEEP` through `m0.py`: `hops` modules in a row

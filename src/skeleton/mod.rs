@@ -31,6 +31,7 @@ mod go_rules;
 mod json_reads;
 mod mode_caps;
 pub use json_reads::JsonReads;
+use json_reads::on_a_line;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -104,6 +105,7 @@ pub const RUNTIME_C_ON_USE: &[(&str, &[&str])] = &[
     ("ftell", &["ftell", "ftello"]),
     ("rewind", &["rewind"]),
     ("ungetc", &["ungetc"]),
+    ("bsearch_by", &["bsearch"]),
 ];
 
 /// The Go runtime every converted Go crate gets, by the path it gets
@@ -259,7 +261,8 @@ pub struct Slot {
     /// What the prompt adds about this slot, a sentence each. Python: the
     /// patterns it uses that the rules wrote as statics of the module, and
     /// the runtime's `os.makedirs` (issue #182). TypeScript: the changes it
-    /// makes to what a function gave it (issue #156).
+    /// makes to what a function gave it (issue #156), and how Node shows
+    /// the values it prints (issue #268).
     pub hints: Vec<String>,
 }
 
@@ -394,8 +397,8 @@ struct PythonEntry {
     /// none (nothing runs `main_guard`).
     module: Option<String>,
     script: String,
-    /// Modules with top-level statements that the entry file loads,
-    /// directly or not, imports first.
+    /// Modules that the entry file loads, directly or not, imports first:
+    /// `main` runs what loading them does ([`RustModule::inits`]).
     inits: Vec<String>,
     /// The program may add floats with the built-in `sum` (issue #188).
     float_sums: bool,
@@ -611,6 +614,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         }
     }
     notes.append(&mut types.boxed);
+    notes.append(&mut types.json_notes);
 
     let mut builder = Gen {
         program,
@@ -660,7 +664,9 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     Skeleton {
         package: package.to_string(),
         modules,
-        json_reads: builder.types.json.map(|j| j.reads).unwrap_or_default(),
+        json_reads: (builder.types.json.as_ref())
+            .map(|j| j.reads.clone())
+            .unwrap_or_default(),
         slots: builder.slots,
         notes: one_line_each(builder.notes),
         thrown,
@@ -684,14 +690,16 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
 
 /// rustc gives up at 128 types inside each other when it looks for what a
 /// value drops (E0320) and how large it is: 64 interfaces whose field is
-/// `Next | null`. For a program that comes near it, the attribute of the
-/// crate's root that raises the limit, with room for what one level of
-/// `depth` may cost rustc in the steps after the check.
+/// `Next | null`. A release build looks into the library's types as well
+/// and gives up sooner (E0275, issue #200): at 18 interfaces whose field is
+/// a `Map` of the next, a `depth` of 36, and 240 of those levels took a
+/// limit of 896. The attribute of the crate's root that raises the limit,
+/// for a program more than half as deep as that.
 fn recursion_limit(depth: usize) -> String {
-    if depth <= 96 {
+    if depth <= 16 {
         return String::new();
     }
-    format!("#![recursion_limit = \"{}\"]\n", depth * 4)
+    format!("#![recursion_limit = \"{}\"]\n", 128 + depth * 4)
 }
 
 /// A Python method name in Rust: a dunder method is `py_` and its name
@@ -858,7 +866,7 @@ struct Gen<'p> {
     /// (file, TypeScript name) of constants kept in a thread-local, to
     /// the thread-local's name.
     shared: BTreeMap<(String, String), String>,
-    /// TypeScript: the constants of the module being written that are
+    /// The constants of the module being written that are
     /// computed at their place ([`ir::Const::in_order`]), by the line and
     /// column of their statement.
     in_order: Vec<((u32, u32), Init)>,
@@ -898,10 +906,23 @@ pub fn shared_state_name(ts_name: &str) -> String {
     format!("{}_STATE", names::screaming(ts_name))
 }
 
+/// The thread-local of the shared constant `ts_name`, whose first value the
+/// function `fn_name` gives. C's `count` and `Count` give one name: their
+/// functions are `COUNT` and `COUNT2`, and the number goes with it
+/// (`COUNT2_STATE`, issue #242).
+fn state_name_of(ts_name: &str, fn_name: &str) -> String {
+    // Only the C rules name such a function in capitals.
+    if fn_name.contains(char::is_uppercase) {
+        format!("{fn_name}_STATE")
+    } else {
+        shared_state_name(ts_name)
+    }
+}
+
 /// The thread-local of a shared constant (`ts_name`, read by the function
 /// `fn_name`) holding a `ty`.
 fn shared_state_decl(ts_name: &str, fn_name: &str, ty: &str) -> String {
-    let state = shared_state_name(ts_name);
+    let state = state_name_of(ts_name, fn_name);
     let shown = escape_controls(ts_name);
     format!(
         "thread_local! {{\n    /// `{shown}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({fn_name}());\n}}"
@@ -912,6 +933,14 @@ fn shared_state_decl(ts_name: &str, fn_name: &str, ty: &str) -> String {
 fn cell_decl(cell: &str, value: &str, ty: &str) -> String {
     format!(
         "thread_local! {{\n    /// What `{value}()` gave, computed once.\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n"
+    )
+}
+
+/// The thread-local that holds the function `value()` made, a `ty`: it runs
+/// at the first use.
+fn made_decl(cell: &str, value: &str, ty: &str) -> String {
+    format!(
+        "thread_local! {{\n    /// The function `{value}()` made, once.\n    pub static {cell}: {ty} = {value}();\n}}\n"
     )
 }
 
@@ -946,6 +975,11 @@ fn return_type_of(code: &str) -> Option<String> {
 }
 
 impl Slot {
+    /// The thread-local that holds the value of a shared constant.
+    pub fn state_name(&self) -> String {
+        state_name_of(&self.ts_name, &self.name)
+    }
+
     /// For a shared constant whose type the model writes: the
     /// thread-local that goes after the model's function (`code`), typed
     /// by its return type.
@@ -1042,9 +1076,11 @@ impl Gen<'_> {
     /// Rust names of every function and constant, so imports and other
     /// modules can refer to them.
     fn name_values(&mut self) {
+        // `struct N(..)` is a function `N` as well: `const n` is `N2`, in
+        // every module, for one can import them both.
+        let wrappers = self.types.wrappers();
         for module in &self.program.modules {
-            // `struct N(..)` is a function `N` as well: `const n` is `N2`.
-            let mut taken = self.types.wrappers(&self.modules_by_file[&module.file]);
+            let mut taken: BTreeSet<String> = BTreeSet::new();
             for item in &module.items {
                 let mut name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
@@ -1059,14 +1095,14 @@ impl Gen<'_> {
                 let python = self.python;
                 // `module_init_2` with a number after it (`module_init_22`)
                 // is such a name again, a billion times over.
-                if !python && name != "module_init" && is_module_init(&name) {
+                if name != "module_init" && is_module_init(&name) {
                     name.push('_');
                 }
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
                     taken.contains(n)
-                        || n == "module_init"
-                        || (!python && is_module_init(n))
+                        || wrappers.contains(n)
+                        || is_module_init(n)
                         || (python && n == "main_guard")
                         || runtime.reserves(n)
                 });
@@ -1242,10 +1278,42 @@ impl Gen<'_> {
         sentences
     }
 
+    /// What the prompt says about the values the code `here` prints with
+    /// `console.log` and its like (issue #268).
+    fn print_hint(&self, file: &str, here: impl Fn(&u32) -> bool) -> Option<String> {
+        let prints = self.program.prints.iter();
+        let prints: Vec<&ir::Print> = prints.filter(|p| p.file == file && here(&p.line)).collect();
+        if prints.is_empty() {
+            return None;
+        }
+        let lines: BTreeSet<u32> = prints.iter().map(|p| p.line).collect();
+        let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+        // Each shape once, with all the values that have it.
+        let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for s in prints.iter().flat_map(|p| &p.shapes) {
+            let values = texts.entry(on_a_line(&s.shape)).or_default();
+            values.insert(format!("`{}`", on_a_line(&s.text)));
+        }
+        let shapes: BTreeSet<String> = texts
+            .into_iter()
+            .map(|(shape, values)| format!("{} as `{shape}`", Vec::from_iter(values).join(", ")))
+            .collect();
+        let mut hint = format!(
+            "The console calls in {} {} print something other than one text: write them as js::console_log(&js::format_log(&[..])) (js::console_error for error and warn), one js::Shown for each argument and for each item of `...x`.",
+            if lines.len() == 1 { "line" } else { "lines" },
+            lines.join(", "),
+        );
+        if !shapes.is_empty() {
+            let shapes = Vec::from_iter(shapes).join("; ");
+            hint.push_str(&format!(" Node shows {shapes}."));
+        }
+        Some(hint)
+    }
+
     /// What the prompt says about the patterns the code at `spans` of
     /// `file`, one slot's, makes or uses, the copies it changes, the runtime
-    /// functions of `os`, `os.path` and `time` it calls, and the enums of
-    /// other files it names.
+    /// functions of `os`, `os.path` and `time` it calls, the enums of other
+    /// files it names, and the values it prints.
     fn hints<'s>(&self, file: &str, spans: impl IntoIterator<Item = &'s ir::Span>) -> Vec<String> {
         let spans: Vec<&ir::Span> = spans.into_iter().collect();
         let here = |line: &u32| {
@@ -1283,6 +1351,7 @@ impl Gen<'_> {
             .chain(self.copy_hints(file, here))
             .chain(self.system_calls(file, here))
             .chain(self.enum_values(file, here))
+            .chain(self.print_hint(file, here))
             .collect()
     }
 
@@ -1745,14 +1814,17 @@ impl Gen<'_> {
             _ => {}
         }
         // A constant holding a function is that function. A `let` that
-        // holds one function after another is a state like any other.
+        // holds one function after another is a state like any other, and
+        // one made at its place is made once (below).
         let function_type = match &c.ty {
-            Type::Function { params, returns } if !c.mutated => {
-                Some((params.clone(), (**returns).clone()))
-            }
+            Type::Function {
+                params,
+                returns,
+                throws,
+            } if !c.mutated && !c.in_order => Some((params.clone(), (**returns).clone(), *throws)),
             _ => None,
         };
-        if let Some((params, returns)) = function_type {
+        if let Some((params, returns, throws)) = function_type {
             let f = ir::Function {
                 name: c.name.clone(),
                 exported: c.exported,
@@ -1762,7 +1834,7 @@ impl Gen<'_> {
                 generator: false,
                 is_async: false,
                 arrow: true,
-                throws: false,
+                throws,
                 snippet: c.snippet.clone(),
                 raises: vec![],
                 throws_because: vec![],
@@ -1771,6 +1843,7 @@ impl Gen<'_> {
                 machine_translation: None,
                 file_modes: c.file_modes.clone(),
                 returns_fresh: false,
+                returns_kept: false,
                 may_be_nil: false,
                 reentrant: false,
             };
@@ -1787,14 +1860,48 @@ impl Gen<'_> {
             && !c.mutated
             && let Ok(ty) = &ty
         {
-            let ty = ty.owned();
             // `r#match` in a longer name is `match`.
             let value = format!("init_value_of_{}", names::bare(&name));
             let cell = format!("{}_CELL", names::bare(&name).to_uppercase());
+            // What a call made (`memoize(..)`) is a function like any other
+            // for the code that calls it (issue #239).
+            if let (RTy::Fn(args, ret), Type::Function { params, .. }) = (ty, &c.ty) {
+                let mut taken = Vec::new();
+                for p in params {
+                    let p = names::unique(names::value(names::snake(&p.name)), |n| {
+                        taken.iter().any(|t| t == n)
+                    });
+                    taken.push(p);
+                }
+                let typed = taken.iter().zip(args).map(|(p, ty)| format!("{p}: {ty}"));
+                let _ = write!(
+                    header,
+                    "\n{}\n/// {} `{}`, made once, at its place among the top-level statements (`src/main.rs`).\npub fn {name}({}){} {{\n    {cell}.with(|made| made.clone())({})\n}}\n",
+                    made_decl(&cell, &value, &ty.owned()),
+                    if self.python { "Python" } else { "TypeScript" },
+                    escape_controls(&c.name),
+                    typed.collect::<Vec<_>>().join(", "),
+                    types::arrow(ret),
+                    taken.join(", "),
+                );
+                self.in_order.push((
+                    place,
+                    Init {
+                        code: format!("{cell}.with(|_| ())"),
+                        after: None,
+                    },
+                ));
+                let ty = ty.owned();
+                self.slots
+                    .push(self.value_slot(module, rust_mod, c, value, c.name.clone(), &ty));
+                return;
+            }
+            let ty = ty.owned();
             let _ = write!(
                 header,
-                "\n{}\n/// TypeScript `{}`, computed at its place among the top-level statements (`src/main.rs`).\npub fn {name}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
+                "\n{}\n/// {} `{}`, computed at its place among the top-level statements (`src/main.rs`).\npub fn {name}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
                 cell_decl(&cell, &value, &ty),
+                if self.python { "Python" } else { "TypeScript" },
                 escape_controls(&c.name),
             );
             self.in_order.push((
@@ -1882,7 +1989,7 @@ impl Gen<'_> {
             signature,
             unmapped,
             ts_source: c.snippet.source.clone(),
-            writes_files: !c.file_modes.is_empty(),
+            writes_files: self.writes_files(&c.snippet.source, &c.file_modes),
             file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
@@ -1890,7 +1997,7 @@ impl Gen<'_> {
         });
     }
 
-    /// The slot that computes a TypeScript constant's cell (`c` alone, or
+    /// The slot that computes a constant's cell (`c` alone, or
     /// the names of its destructuring as a tuple).
     fn value_slot(
         &self,
@@ -1912,10 +2019,10 @@ impl Gen<'_> {
             kind: SlotKind::Constant,
             unmapped: None,
             ts_source: c.snippet.source.clone(),
-            writes_files: !c.file_modes.is_empty(),
+            writes_files: self.writes_files(&c.snippet.source, &c.file_modes),
             file_modes: c.file_modes.clone(),
             rule_body: None,
-            regex_helper: false,
+            regex_helper: self.regex_helper(&module.file, &c.snippet.span),
             hints: self.hints(&module.file, [&c.snippet.span]),
         }
     }
@@ -2474,7 +2581,8 @@ impl Gen<'_> {
     }
 
     /// Python: what `main` runs: the top-level statements of the modules
-    /// the entry file loads, in load order, then its `main_guard`.
+    /// the entry file loads and the constants computed between them, in
+    /// load order, then its `main_guard`.
     fn python_entry(&self, order: &[String]) -> PythonEntry {
         let entry = self.entry_file();
         let files = match &entry {
@@ -2483,11 +2591,6 @@ impl Gen<'_> {
         };
         let inits = files
             .iter()
-            .filter(|f| {
-                self.program
-                    .module(f)
-                    .is_some_and(|m| !m.statements.is_empty())
-            })
             .filter_map(|f| self.modules_by_file.get(f).cloned())
             .collect();
         let script = entry.as_deref().map(file_name).unwrap_or_default();
@@ -2899,7 +3002,7 @@ impl Skeleton {
                 let _ = writeln!(code, "    py::set_python_minor({minor});");
             }
             for module in &entry.inits {
-                let _ = writeln!(code, "    {module}::module_init();");
+                code.push_str(&self.loading(module, &written));
             }
             if let Some(module) = &entry.module {
                 let _ = writeln!(code, "    {module}::main_guard();");
@@ -2918,14 +3021,21 @@ impl Skeleton {
             let _ = writeln!(code, "    js::set_script({script:?});");
         }
         for module in &self.modules {
-            for init in &module.inits {
-                if init.after.as_deref().is_none_or(&written) {
-                    let _ = writeln!(code, "    {}::{};", module.name, init.code);
-                }
-            }
+            code.push_str(&self.loading(&module.name, &written));
         }
         code.push_str("    js::exit(js::exit_code());\n}\n");
         code
+    }
+
+    /// The lines of `main` that load the Rust module `name`
+    /// ([`RustModule::inits`]).
+    fn loading(&self, name: &str, written: impl Fn(&str) -> bool) -> String {
+        let inits = self.modules.iter().filter(|m| m.name == name);
+        inits
+            .flat_map(|m| &m.inits)
+            .filter(|init| init.after.as_deref().is_none_or(&written))
+            .map(|init| format!("    {name}::{};\n", init.code))
+            .collect()
     }
 
     /// `src/main.rs` of a C crate: the modules, and `main`, which calls the
@@ -3196,7 +3306,8 @@ impl Skeleton {
                 let close = if slot.owner.is_some() { " }" } else { "" };
                 match sig {
                     Some(sig) => {
-                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}");
+                        let c_name = self.numbered_c_name(slot);
+                        let _ = writeln!(out, "{place}{sig} {{ ... }}{close}{c_name}");
                     }
                     None => {
                         let lang = if self.c.is_some() {
@@ -3227,7 +3338,7 @@ impl Skeleton {
                             let _ = writeln!(
                                 out,
                                 "/* thread_local {}: std::cell::RefCell<the return type of {}()>, declared once {}() is written */",
-                                shared_state_name(&slot.ts_name),
+                                slot.state_name(),
                                 slot.name,
                                 slot.name
                             );
@@ -3268,6 +3379,23 @@ impl Skeleton {
             out.push('\n');
         }
         out
+    }
+
+    /// C: what the outline says after `pub fn is_empty2(..)`, whose number
+    /// keeps it apart from another C name (issue #242): which of the two C
+    /// calls so. Nothing for a name without one.
+    fn numbered_c_name(&self, slot: &Slot) -> String {
+        if self.c.is_none() {
+            return String::new();
+        }
+        let plain = match slot.kind {
+            SlotKind::Function => c_rules::value_name(&slot.ts_name),
+            _ => names::screaming(&slot.ts_name),
+        };
+        if slot.name == plain {
+            return String::new();
+        }
+        format!(" // C `{}`", escape_controls(&slot.ts_name))
     }
 }
 
@@ -3412,3 +3540,14 @@ mod runtime_go_tests;
 #[cfg(test)]
 #[path = "runtime_go/tests.rs"]
 mod runtime_go_go;
+
+/// The JVM runtime, compiled the same way, and its tests against what JDK
+/// 25 printed (`runtime_jvm/expected.rs`, written by
+/// `runtime_jvm/JvmExpected.java`).
+#[cfg(test)]
+#[path = "runtime_jvm/mod.rs"]
+mod runtime_jvm_tests;
+
+#[cfg(test)]
+#[path = "runtime_jvm/tests.rs"]
+mod runtime_jvm_jdk;
