@@ -12,6 +12,8 @@
 // that is not known counts as one that shows the value (issue #222): then a
 // key that would be lost ends the program with a message.
 
+import { keyOf as keyRead } from "./syntax.mjs";
+
 /** Whether `call` is `Object.assign(..)`. */
 export const isAssign = (ts, call) => ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
   && call.expression.name.text === "assign" && call.expression.expression.getText() === "Object" && call.arguments.length > 0;
@@ -25,6 +27,8 @@ const MAX_TYPES = 2_000;
 const MAX_DEPTH = 100;
 /** How deep in a type `any` or `object` is looked for. */
 const MAX_LOOSE_DEPTH = 8;
+/** How many names of fields are told apart; past it any field may be meant. */
+const MAX_FIELDS = 64;
 
 /** Calls that take `any` (or give another type back) and show no key. */
 const QUIET = new Set([
@@ -627,8 +631,9 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
 
   const isAssignment = (kind) => kind >= SyntaxKind.FirstAssignment && kind <= SyntaxKind.LastAssignment;
   let given; // a variable, parameter or field -> the expressions put into it
-  /** `part`: what is put in is a field of what `node` gives. */
-  const put = (symbol, node, part = false) => {
+  /** `part`: what is put in is this field of what `node` gives, `true` for
+   * one that is not known. */
+  const put = (symbol, node, part) => {
     if (symbol === undefined || node === undefined) return;
     if (!given.has(symbol)) given.set(symbol, []);
     given.get(symbol).push({ node, part });
@@ -654,10 +659,13 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
       ? checker.getSymbolsOfParameterPropertyDeclaration(parameter, parameter.name.text) : [symbolOf(parameter.name)];
     for (const symbol of symbols) put(symbol, node);
   }
-  function putApart(pattern, node, inner = false) {
-    const part = inner || ts.isObjectBindingPattern(pattern);
+  function putApart(pattern, node, inner) {
     for (const element of pattern.elements) {
       if (!ts.isBindingElement(element)) continue;
+      const name = element.propertyName ?? element.name;
+      // `{ id, ...rest }`: what is left has the keys that `node` gives.
+      const isField = ts.isObjectBindingPattern(pattern) && element.dotDotDotToken === undefined;
+      const part = !isField ? inner : inner === undefined && !ts.isComputedPropertyName(name) ? name.text : true;
       if (ts.isIdentifier(element.name)) put(symbolOf(element.name), node, part);
       else putApart(element.name, node, part);
     }
@@ -692,7 +700,9 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
       if (!ts.isPropertyAccessExpression(node.expression)) return;
       // `rows.push(row)` puts a value in, `rows.map(f)` hands one on.
       const owner = node.expression.expression;
-      if (["push", "unshift", "splice", "fill", "set", "add"].includes(node.expression.name.text)) args.forEach((arg) => put(symbolOf(owner), arg));
+      const method = node.expression.name.text;
+      if (method === "set") put(symbolOf(owner), args[1]);
+      else if (["push", "unshift", "splice", "fill", "add"].includes(method)) args.forEach((arg) => put(symbolOf(owner), arg));
       for (const arg of args) functionOf(arg)?.parameters.forEach((parameter) => putInto(parameter, owner));
     }
   }
@@ -709,9 +719,10 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
   }
 
   /** Whether the value of `node` is one JSON.parse gave (true), else the
-   * expressions it may come from, `{ node, part }` where only a field of what
-   * one gives may be it. `inside`: a field of it is asked for. */
-  function origins(node, inside) {
+   * expressions it may come from, `{ node, part }` where that field of what
+   * one gives may be it. `field`: this one of its fields is asked for, `true`
+   * for any part of it. */
+  function origins(node, field) {
     if (isParse(node)) return true;
     if (ts.isCallExpression(node)) {
       const declaration = checker.getResolvedSignature(node)?.declaration;
@@ -732,8 +743,11 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     // The program writes the keys of an object literal, but not those of
     // what it spreads into it or puts in a field.
     if (ts.isObjectLiteralExpression(node)) {
-      return node.properties.flatMap((p) => (ts.isSpreadAssignment(p) ? [p] : !inside ? []
-        : ts.isPropertyAssignment(p) ? [p.initializer] : ts.isShorthandPropertyAssignment(p) ? [p.name] : []));
+      const isNamed = (p) => p.name !== undefined && !ts.isComputedPropertyName(p.name);
+      const own = typeof field === "string" ? node.properties.filter((p) => isNamed(p) && p.name.text === field) : [];
+      const from = own.length > 0 ? own : node.properties.filter((p) => ts.isSpreadAssignment(p) || field === true || (field !== undefined && !isNamed(p)));
+      return from.flatMap((p) => (ts.isSpreadAssignment(p) ? [p] : ts.isPropertyAssignment(p) ? [{ node: p.initializer, isField: true }]
+        : ts.isShorthandPropertyAssignment(p) ? [{ node: p.name, isField: true }] : []));
     }
     const isPart = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
     if (!isPart && !ts.isIdentifier(node)) return [];
@@ -741,7 +755,8 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     const from = given.get(symbol) ?? [];
     if (isPart) {
       const whole = at(node.expression);
-      return [...from, { node: node.expression, part: !checker.isArrayType(whole) && !checker.isTupleType(whole) }];
+      const isList = checker.isArrayType(whole) || checker.isTupleType(whole);
+      return [...from, { node: node.expression, part: isList ? undefined : keyRead(node) ?? true }];
     }
     const own = symbol?.valueDeclaration;
     if (symbol === undefined || from.some((put) => put.node !== own?.initializer || !ts.isParameter(own))) return from;
@@ -753,32 +768,48 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     return !caught && isUntyped(checker.getTypeOfSymbol(symbol)) ? true : from;
   }
 
-  // The answers so far, [for the value itself, for a field of it]. One that
-  // comes from another name is asked for once, however long the chain is.
-  const read = [new Set(), new Set()];
-  const notRead = [new Set(), new Set()];
+  // What is asked of an expression: its value, any part of it, or one field.
+  const [VALUE, PART] = [0, 1];
+  const fields = [undefined, true]; // by the number of what is asked
+  const numbers = new Map();
+  const asked = (field) => {
+    if (field === undefined) return VALUE;
+    if (field === true || (!numbers.has(field) && numbers.size >= MAX_FIELDS)) return PART;
+    if (!numbers.has(field)) numbers.set(field, fields.push(field) - 1);
+    return numbers.get(field);
+  };
+  // The answers so far, by what was asked. One that comes from another name
+  // is asked for once, however long the chain is.
+  const read = [];
+  const notRead = [];
+  const has = (answers, what, node) => answers[what]?.has(node) ?? false;
+  const add = (answers, what, node) => (answers[what] ??= new Set()).add(node);
   function isRead(start) {
-    const seen = [new Map(), new Map()]; // an expression -> the step whose value it may be
-    const pending = [{ node: start, inside: 0 }];
+    const seen = []; // by what is asked, an expression -> the step whose value it may be
+    const pending = [{ node: start, what: VALUE }];
     while (pending.length > 0) {
       const step = pending.pop();
-      const { inside } = step;
+      const { what } = step;
       let { node } = step;
       while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)
         || ts.isNonNullExpression(node) || ts.isTypeAssertionExpression(node) || ts.isAwaitExpression(node)
         || ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) node = node.expression;
-      if (seen[inside].has(node) || notRead[inside].has(node)) continue;
-      seen[inside].set(node, step.to);
-      const from = read[inside].has(node) || origins(node, inside === 1);
-      const here = { node, inside };
+      if (has(seen, what, node) || has(notRead, what, node) || has(notRead, PART, node)) continue;
+      (seen[what] ??= new Map()).set(node, step.to);
+      const from = has(read, what, node) || origins(node, fields[what]);
+      const here = { node, what };
       if (from === true) {
-        for (let at = here; at !== undefined; at = seen[at.inside].get(at.node)) read[at.inside].add(at.node);
+        for (let at = here; at !== undefined; at = seen[at.what].get(at.node)) add(read, at.what, at.node);
         return true;
       }
       // An array literal may hold more than a call takes.
-      for (const next of from) pending.push({ node: next.node ?? next, inside: inside || next.part ? 1 : 0, to: here });
+      for (const next of from) {
+        // The field asked for is that value; a field of a field is any part.
+        const more = next.isField && what !== PART ? VALUE : next.part === undefined ? what : what === VALUE ? asked(next.part) : PART;
+        pending.push({ node: next.node ?? next, what: more, to: here });
+      }
     }
-    for (const which of [0, 1]) for (const node of seen[which].keys()) notRead[which].add(node);
+    seen.forEach((nodes, what) => { for (const node of nodes.keys()) add(notRead, what, node); });
     return false;
   }
 

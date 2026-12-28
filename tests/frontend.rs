@@ -550,6 +550,9 @@ declare const lines: string[];
         // The program made these values.
         ("own_array", "", "const all: any[] = [{ id: 1, title: text }]; console.log((all as Todo[]).length, JSON.parse(text));".into()),
         ("own_in_object", "", "const o: { rows: unknown[] } = { rows: [{ id: 1, title: text }] }; console.log((o.rows as Todo[]).length, JSON.parse(text));".into()),
+        ("own_by_json", "", "const o: { rows: unknown[]; raw: unknown } = { rows: [{ id: 1, title: text }], raw: JSON.parse(text) }; console.log((o.rows as Todo[]).length, o.raw);".into()),
+        ("own_by_json_in_pattern", "", "function f(o: { rows: unknown[]; raw: unknown }): number { const { rows, raw } = o; return raw ? (rows as Todo[]).length : 0; } console.log(f({ rows: [{ id: 1, title: text }], raw: JSON.parse(text) }));".into()),
+        ("own_in_map", "", "const m = new Map<string, unknown[]>(); m.set(JSON.parse(text), [{ id: 1, title: text }]); for (const rows of m.values()) console.log((rows as Todo[]).length);".into()),
         ("own_pushed", "", "const all: unknown[] = []; all.push({ id: 1, title: text }); console.log((all as Todo[]).length, JSON.parse(text));".into()),
         ("own_object", "", "const o: unknown = { todos: [], name: text }; if (typeof o === 'object' && o !== null) console.log((o as Config).name, JSON.parse(text));".into()),
         ("own_parameter", "", "function f(p: object): string { return (p as Config).name; } console.log(f({ todos: [], name: text }), JSON.parse(text));".into()),
