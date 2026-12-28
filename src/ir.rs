@@ -162,6 +162,10 @@ pub struct OutsideUse {
 pub enum OutsideKind {
     /// A name of a standard module the runtime does not have.
     Standard,
+    /// A function of `os`, `os.path` or `time` the runtime has, but that
+    /// came with a star (`from common import *`, `from time import *`): the
+    /// rules read only what a file imports from them itself.
+    StarImport,
     /// A name of a package.
     Package,
     /// An import of the project's own that no source file answers.

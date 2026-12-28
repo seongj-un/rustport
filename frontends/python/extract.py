@@ -14,6 +14,7 @@ uses and the converted program would not have.
 """
 
 import ast
+import datetime
 import itertools
 import json
 import keyword
@@ -134,6 +135,20 @@ RAISING_CALLS = {
     ("os", "makedirs"): ["OSError"],
     ("os.path", "getsize"): ["OSError"],
     ("time", "sleep"): ["ValueError", "OverflowError"],
+    ("datetime", "date"): ["ValueError"],
+    ("datetime.date", "fromisocalendar"): ["ValueError"],
+    ("datetime.date", "fromisoformat"): ["ValueError"],
+    ("datetime.date", "fromordinal"): ["ValueError"],
+}
+# Those that raise as `xs.pop()` and `a / b` do: it counts where a handler of
+# the program names it.
+RAISING_IF_CAUGHT = {
+    ("heapq", "heappop"): {"IndexError"},
+    ("heapq", "heapreplace"): {"IndexError"},
+    ("operator", "floordiv"): DIVISION_ERRORS,
+    ("operator", "getitem"): LOOKUP_ERRORS,
+    ("operator", "mod"): DIVISION_ERRORS,
+    ("operator", "truediv"): DIVISION_ERRORS,
 }
 # Methods known to raise, by name, on any receiver: file and path access.
 RAISING_METHODS = {
@@ -156,8 +171,17 @@ CALLERS = {
     (None, "sorted"): (None, "key"),
     (None, "min"): (None, "key"),
     (None, "max"): (None, "key"),
+    ("bisect", "bisect"): (None, "key"),
+    ("bisect", "bisect_left"): (None, "key"),
+    ("bisect", "bisect_right"): (None, "key"),
+    ("bisect", "insort"): (None, "key"),
+    ("bisect", "insort_left"): (None, "key"),
+    ("bisect", "insort_right"): (None, "key"),
     ("functools", "cmp_to_key"): (0, "mycmp"),
     ("functools", "reduce"): (0, None),
+    ("heapq", "merge"): (None, "key"),
+    ("heapq", "nlargest"): (2, "key"),
+    ("heapq", "nsmallest"): (2, "key"),
     ("itertools", "accumulate"): (1, "func"),
     ("itertools", "dropwhile"): (0, None),
     ("itertools", "filterfalse"): (0, None),
@@ -879,6 +903,11 @@ MUTATING_METHODS = {
     "appendleft", "extendleft", "popleft", "move_to_end",
     # argparse: a parser gains an argument, its commands or defaults.
     "add_argument", "add_subparsers", "add_parser", "set_defaults",
+}
+# Standard functions that change their first argument (issue #271).
+CHANGING_FUNCTIONS = {
+    "bisect": {"insort", "insort_left", "insort_right"},
+    "heapq": {"heapify", "heappop", "heappush", "heappushpop", "heapreplace"},
 }
 # Methods that give a new container of the receiver's elements: changing it
 # leaves the receiver as it was, changing one of its elements does not.
@@ -2417,6 +2446,16 @@ class Program:
     def resolve_module(self, name, rel, level):
         """The project file an import names, or None for a standard module."""
         return self.by_module.get(self.dotted_module(name, rel, level))
+
+    def changes_argument(self, scope, call):
+        """Whether `call` is seen to be one of a standard function that
+        changes its first argument: `heapq.heappush(h, x)`, but not `*args`
+        or a function that came through a module of the project."""
+        found = scope.dotted(call.func)
+        if not found or found[0] != "std" or found[2] not in CHANGING_FUNCTIONS.get(found[1], ()):
+            return False
+        root = call.func.value if isinstance(call.func, ast.Attribute) else call.func
+        return bool(call.args) and not isinstance(call.args[0], ast.Starred) and not self.bound_here_at(scope.rel, root, root.id)
 
     def dotted_module(self, name, rel, level):
         """The dotted name an import in `rel` means, whether or not the
@@ -5064,7 +5103,10 @@ class Analyzer:
         if found and found[0] == "std":
             if found[1:] == ("time", "sleep") and self.program.not_negative(self.scope.rel, call):
                 return None
-            return RAISING_CALLS.get((found[1], found[2]))
+            if found[1] in ("datetime", "datetime.date") and makes_date(call, found[2]):
+                return None
+            caught = RAISING_IF_CAUGHT.get((found[1], found[2]), set()) & self.program.caught_names()
+            return RAISING_CALLS.get((found[1], found[2])) or sorted(caught)
         return None
 
     def function_given(self, call):
@@ -5327,6 +5369,9 @@ class Analyzer:
         if isinstance(func, ast.Attribute):
             if func.attr in MUTATING_METHODS:
                 self.changed(self.value(func.value))
+        if self.program.changes_argument(self.scope, node):
+            self.changed(self.value(node.args[0]))
+        if isinstance(func, ast.Attribute):
             found = self.scope.dotted(func)
             if found and found[0] == "std" and (found[1], found[2]) == ("sys", "exit"):
                 return
@@ -6453,6 +6498,22 @@ PLAIN_NAMES = {f"string.{name}" for name in (
     "ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits", "hexdigits", "octdigits", "punctuation",
     "printable", "whitespace",
 )} | {"abc.ABC", "abc.ABCMeta", "abc.abstractmethod"}
+# Those that only compute, which the model can write itself (see
+# `OutsideUses.computes`). Any other name of these modules stops, and so does
+# `operator.methodcaller`: the method may change what it is given.
+COMPUTING_NAMES = {
+    "bisect": {"bisect", "bisect_left", "bisect_right"} | CHANGING_FUNCTIONS["bisect"],
+    "datetime": {"date", "timedelta"},
+    "heapq": {"merge", "nlargest", "nsmallest"} | CHANGING_FUNCTIONS["heapq"],
+    "io": {"StringIO"},
+    "operator": {
+        "abs", "add", "and_", "attrgetter", "concat", "contains", "countOf", "eq", "floordiv", "ge", "getitem", "gt",
+        "index", "indexOf", "inv", "invert", "is_", "is_not", "itemgetter", "le", "lshift", "lt", "matmul",
+        "mod", "mul", "ne", "neg", "not_", "or_", "pos", "pow", "rshift", "sub", "truediv", "truth", "xor",
+    },
+}
+# What of `datetime.date` reads the clock or the time zone.
+CLOCK_NAMES = {"today", "fromtimestamp"}
 # Calls whose code is known only while the program runs.
 CODE_CALLS = {"eval", "exec", "compile", "__import__"}
 # Built-in calls that may run what the code does not name: those, and
@@ -6974,6 +7035,8 @@ class OutsideUses:
             for a in n.names:
                 if a.name == "*" or resolve(f"{n.module}.{a.name}" if n.module else a.name, rel, n.level) is None:
                     self.add(rel, n, "project_module", spec if n.module else spec + a.name)
+        elif n.module in SYSTEM_MODULES and any(a.name == "*" for a in n.names):
+            self.add(rel, n, "star_import", f"{n.module}.*")
         elif top not in SUPPORTED_MODULES and any(a.name == "*" for a in n.names):
             self.add(rel, n, "standard" if top in sys.stdlib_module_names else "package", f"{n.module}.*")
 
@@ -6984,12 +7047,41 @@ class OutsideUses:
         while isinstance(parents.get(id(node)), ast.Attribute):
             node = parents[id(node)]
             what = f"{what}.{node.attr}"
-        if ".".join(what.split(".")[:2]) in PLAIN_NAMES:
+        if ".".join(what.split(".")[:2]) in PLAIN_NAMES or self.computes(rel, node, what):
             return
-        if what.split(".")[0] in sys.stdlib_module_names:
+        if what in SYSTEM_FUNCTIONS or what in self.system.folder_calls():
+            # `given` leaves to `SystemCalls` what no star brought.
+            self.add(rel, name, "star_import", what)
+        elif what.split(".")[0] in sys.stdlib_module_names:
             self.add_std(rel, name, what)
         else:
             self.add(rel, name, "package", what)
+
+    def computes(self, rel, node, what):
+        """Whether the use `node` of `what` only computes. Where the rules
+        have to see more than the name, only the form they read counts: a
+        call of a function that changes its argument, `attrgetter("name")`,
+        and `date(..)`, a check of a type or a type (`list[date]`), since
+        another name for `date` may be asked for `today` later. A base class
+        is more than that."""
+        module, _, name = what.partition(".")
+        first, *rest = name.split(".")
+        parents = self.program.parents(rel)
+        parent = parents.get(id(node))
+        if first not in COMPUTING_NAMES.get(module, ()) or isinstance(parent, ast.ClassDef):
+            return False
+        called = isinstance(parent, ast.Call) and parent.func is node
+        if first in CHANGING_FUNCTIONS.get(module, ()):
+            return called and self.program.changes_argument(self.scopes[rel], parent)
+        if first == "attrgetter":
+            return called and first == (node.attr if isinstance(node, ast.Attribute) else node.id)
+        if name != "date":
+            return first != "date" or not CLOCK_NAMES & set(rest)
+        while isinstance(parent, (ast.Tuple, ast.List)):
+            node, parent = parent, parents.get(id(parent))
+        checked = isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id in ("isinstance", "issubclass")
+        typed = isinstance(parent, ast.BinOp) or isinstance(parent, ast.Subscript) and parent.slice is node
+        return called or checked or typed or isinstance(parent, ast.Compare)
 
     def own_decorators(self, rel, node):
         """Decorators of the project's own on what module code defines:
@@ -7026,6 +7118,18 @@ class OutsideUses:
 
 
 # ---------------------------------------------------------------- main
+
+
+def makes_date(call, name):
+    """Whether `date(2024, 1, 2)`, or the class method `name` of `date`, is
+    given only literals and they are a date: it cannot raise."""
+    if call.keywords or not all(isinstance(a, ast.Constant) for a in call.args):
+        return False
+    make = datetime.date if name == "date" else getattr(datetime.date, name, None)
+    try:
+        return isinstance(make(*(a.value for a in call.args)), datetime.date)
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def nonzero_number(e):
