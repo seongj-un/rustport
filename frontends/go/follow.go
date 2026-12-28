@@ -540,7 +540,7 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 			s.call(stack[:at+1], -1, as)
 		}
 	case *ast.IndexExpr:
-		if p.X == cur && as == within {
+		if p.X == cur && as != whole && as != part {
 			s.opened(up, as)
 		} else if p.X == cur {
 			if as != part && hasElements(s.info.TypeOf(p.X)) {
@@ -649,7 +649,49 @@ func (s *scan) opened(stack []ast.Node, as shape) {
 		}
 	case whole: // another value, but its address is a part
 		s.partOf(stack)
+		// A parameter that gets a struct with a copy or an address in it.
+		if p, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && !refers(typeOf(s.info, p.X)) && s.carries(s.info.TypeOf(p), as) {
+			s.goes(stack, as, 0)
+		}
+	case copied, partIn: // `h.own.err = a; list[0] = h.own`
+		if s.carries(s.info.TypeOf(stack[len(stack)-1].(ast.Expr)), as) {
+			s.goes(stack, as, 0)
+		}
 	}
+}
+
+// carries: a value of type t may be what has it as as, or have that in it.
+func (s *scan) carries(t types.Type, as shape) bool {
+	if of, ok := t.(*types.Tuple); ok {
+		t = of.At(0).Type()
+	}
+	if as == copied && isPointer(s.of) {
+		return s.may.be(t, s.of) || s.may.hold(t, s.of)
+	}
+	return t != nil && pointsAway(t, map[types.Type]bool{})
+}
+
+// pointsAway: a value of type t has a pointer, a slice, a function or an
+// interface's value in it.
+func pointsAway(t types.Type, seen map[types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch t := t.Underlying().(type) {
+	case *types.Basic:
+		return false
+	case *types.Array:
+		return pointsAway(t.Elem(), seen)
+	case *types.Struct:
+		for f := range t.Fields() {
+			if pointsAway(f.Type(), seen) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // partOf: the expression at the top of stack is in the value the pointer
@@ -738,14 +780,14 @@ func (s shape) at(x *extractor, t types.Type) shape {
 	return s
 }
 
-// hasElements: t is a slice or a map whose elements may be pointers or have
-// some in them.
+// hasElements: t is a slice, a map or an array whose elements may be
+// pointers or have some in them.
 func hasElements(t types.Type) bool {
 	if t == nil {
 		return false
 	}
 	switch t.Underlying().(type) {
-	case *types.Slice, *types.Map:
+	case *types.Slice, *types.Map, *types.Array:
 		_, plain := elemType(t).Underlying().(*types.Basic)
 		return !plain
 	}
@@ -886,7 +928,10 @@ func (s *scan) inside(v *types.Var) bool {
 
 // store: a value with some of it is put in a part of what place has.
 func (s *scan) store(place ast.Expr, as shape, pos token.Pos) {
-	at := s.rootOf(place)
+	s.storeAt(s.rootOf(place), as, pos)
+}
+
+func (s *scan) storeAt(at origin, as shape, pos token.Pos) {
 	if at.root != nil || !at.fresh {
 		s.put(at, as, pos)
 	} else if as.shared() {
@@ -915,15 +960,18 @@ func (s *scan) put(at origin, as shape, pos token.Pos) {
 	} else if v != nil {
 		s.inOther(as, v.Type())
 	}
+	behind := at.far || at.behind
+	// A parameter that is a struct is the function's own, but not what that
+	// points at.
+	given := s.params[v] && (behind || refers(v.Type()))
 	switch {
-	case v == nil || isPkgVar(v) || s.made != nil && (s.params[v] || !s.inside(v)):
+	case v == nil || isPkgVar(v) || s.made != nil && (given || !s.inside(v)):
 		s.outside(as, pos)
 		return
-	case s.params[v] || !s.inside(v):
+	case given || !s.inside(v):
 		earliest(s.out.puts, put{v, as}, pos)
 		return
 	}
-	behind := at.far || at.behind
 	_, known := s.placed[put{v, as}]
 	known = known && (!behind || s.behind[put{v, as}])
 	earliest(s.placed, put{v, as}, pos)
@@ -936,6 +984,7 @@ func (s *scan) put(at origin, as shape, pos token.Pos) {
 		return
 	}
 	values, all := s.valuesOf(v)
+	all = all || s.params[v]
 	// `o := defaults(); o.err = a`: a struct is a new one wherever its value
 	// is from, but not what it points at.
 	copies := !refers(v.Type()) && !behind
@@ -1472,15 +1521,20 @@ func (s *scan) through(stack []ast.Node, call *ast.CallExpr, sig *types.Signatur
 		if expr {
 			n++
 		}
+		var arg ast.Expr
 		if se, ok := unparen(call.Fun).(*ast.SelectorExpr); n >= 0 {
-			if arg := argOf(call, n, s.info); arg != nil {
-				s.store(arg, got, where(pos))
+			if arg = argOf(call, n, s.info); arg == nil {
+				continue
 			}
 		} else if ok && calleeOf(call, s.info) != nil {
-			s.store(se.X, got, where(pos))
+			arg = se.X
 		} else { // of a method value
 			s.put(origin{}, got, where(pos))
+			continue
 		}
+		at := s.rootOf(arg)
+		at.far = at.far || !refers(to.Type()) // in what the struct points at
+		s.storeAt(at, got, where(pos))
 	}
 	for _, got := range sortedKeys(k.flags, cmp.Compare[shape]) {
 		s.flag(stack, as.does(got), where(k.flags[got]))

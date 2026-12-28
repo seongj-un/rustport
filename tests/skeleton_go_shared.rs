@@ -3539,6 +3539,130 @@ func held() holder { return holder{last: sessions[0], list: list} }
     );
 }
 
+/// Issue #231: what is put in a struct that is the function's own is followed
+/// when a part of the struct is taken out, also in a function that gets it.
+/// What a method or a function does with its copy is seen by nobody, but what
+/// it puts behind a pointer of the copy is.
+#[test]
+fn a_part_of_a_struct_that_has_a_new_value_is_followed() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type user struct {
+	name string
+	n    int
+}
+
+func (u *user) Error() string { return u.name }
+
+type session struct {
+	id  int
+	num *int
+	err error
+}
+
+type holder struct {
+	own  session
+	last *session
+	two  [2]session
+}
+
+type store struct{ last *session }
+
+var sessions = []*session{{}}
+
+var list = []session{{}}
+
+var errs []error
+
+var nums []*int
+
+var users []*user
+
+func held() holder { return holder{last: sessions[0]} }
+
+func (h holder) mine(u *user) { h.own.err = u; fmt.Println(h.own.err) }
+
+func own(h holder, u *user) { h.own.err = u; fmt.Println(h.own.err) }
+
+func note(s session) { errs = append(errs, s.err) }
+
+func show(s session) { fmt.Println(s.id, s.err) }
+";
+    logins_give_back(
+        HEAD,
+        &[
+            ("stop", "h := held(); h.own.err = u; list[0] = h.own"),
+            ("stop", "h := held(); h.own.err = u; h.last.err = h.own.err"),
+            (
+                "stop",
+                "h := held(); h.own.err = u; errs = append(errs, h.own.err)",
+            ),
+            ("stop", "h := held(); h.own.err = u; note(h.own)"),
+            (
+                "stop",
+                "h := held(); h.two[1].err = u; for _, x := range h.two { errs = append(errs, x.err) }",
+            ),
+            ("part", "h := held(); h.own.num = &u.n; list[0] = h.own"),
+            (
+                "part",
+                "h := held(); h.own.num = &u.n; p := h.own.num; nums = append(nums, p)",
+            ),
+            (
+                "fresh",
+                "h := held(); h.mine(u); own(h, u); errs = append(errs, h.own.err)",
+            ),
+            (
+                "fresh",
+                "h := held(); h.own.err = u; show(h.own); u.n = h.own.id",
+            ),
+            (
+                "fresh",
+                "h := held(); h.own.num = &u.n; list[0].id = *h.own.num",
+            ),
+        ],
+    );
+
+    // The stop is where the function puts it.
+    for (line, decl, body) in [
+        (
+            Some("h.last.err = u"),
+            "func (h holder) set(u *user) {\n\th.last.err = u\n}",
+            "h := held(); h.set(u)",
+        ),
+        (
+            Some("h.last.err = u"),
+            "func set(h holder, u *user) {\n\th.last.err = u\n}",
+            "set(held(), u)",
+        ),
+        (
+            Some("list[0] = h.own"),
+            "func set(h holder, u *user) {\n\th.own.err = u\n\tlist[0] = h.own\n}",
+            "set(held(), u)",
+        ),
+        (
+            None,
+            "func build(h holder) *user {\n\tu := &user{}\n\th.own.err = u\n\tfmt.Println(h.own.err)\n\treturn u\n}",
+            "u = build(held())",
+        ),
+    ] {
+        let text = format!(
+            "{HEAD}\n{decl}\n\nfunc login() *user {{ u := &user{{}}; {body}; return u }}\n\nfunc main() {{ fmt.Println(login(), nums, users, store{{}}) }}\n"
+        );
+        let found: Vec<(String, String)> = extract(&[("main.go", &text)])
+            .unsupported
+            .into_iter()
+            .map(|u| (u.construct, u.excerpt))
+            .collect();
+        let want: Vec<(String, String)> = line
+            .map(|line| ("pointer that a function returns after giving it to an error or a standard library value".to_string(), line.to_string()))
+            .into_iter()
+            .collect();
+        assert_eq!(found, want, "{decl}\n{body}");
+    }
+}
+
 /// The signatures that go with it: the pointer itself, also next to an
 /// error and for a type that no interface is in, the methods of a type
 /// with commands in it as if a package variable held it, a parameter that
