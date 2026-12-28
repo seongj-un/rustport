@@ -6,7 +6,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use super::{Throwable, character, tables};
+use super::{Array, Throwable, character, tables};
 
 /// A Java `String`: a sequence of UTF-16 units (`char`), which may hold an
 /// unpaired surrogate. Copies share the text. `==`, `<` and `Hash` are those
@@ -87,7 +87,7 @@ pub(super) fn index_or_minus_one(at: Option<usize>) -> i32 {
 /// Adds the one or two units of `code`.
 fn push_code_point(units: &mut Vec<u16>, code: i32) {
     // Every caller has a code point.
-    units.extend(character::to_chars(code).unwrap_or_default());
+    units.extend(character::units_of(code).unwrap_or_default());
 }
 
 /// The code point that the unit at `i` is, or is half of, and where its last
@@ -121,6 +121,11 @@ impl JString {
     }
 
     /// `new String(chars)`, `String.valueOf(chars)`.
+    pub fn from_char_array(chars: &Array<u16>) -> JString {
+        chars.with(|units| JString::from_units(units))
+    }
+
+    /// The string with these units.
     pub fn from_units(units: &[u16]) -> JString {
         if units.iter().all(|u| *u < 0x80) {
             let text: String = units.iter().map(|u| char::from(*u as u8)).collect();
@@ -163,7 +168,11 @@ impl JString {
     }
 
     /// `s.toCharArray()`.
-    pub fn to_char_array(&self) -> Vec<u16> {
+    pub fn to_char_array(&self) -> Array<u16> {
+        self.to_units().into()
+    }
+
+    pub(super) fn to_units(&self) -> Vec<u16> {
         self.units().into_owned()
     }
 
@@ -501,13 +510,13 @@ impl JString {
     /// escaped character (`\\.`, `\\|`), one character in brackets (`[.]`),
     /// `\\Q..\\E` and the empty one (between all units). Any other
     /// (`\\s+`) stops the program with a message.
-    pub fn split(&self, regex: impl Into<JString>) -> Vec<JString> {
+    pub fn split(&self, regex: impl Into<JString>) -> Array<JString> {
         self.split_limit(regex, 0)
     }
 
     /// `s.split(regex, limit)`: at most `limit` parts when it is positive;
     /// the empty ones at the end stay unless it is 0.
-    pub fn split_limit(&self, regex: impl Into<JString>, limit: i32) -> Vec<JString> {
+    pub fn split_limit(&self, regex: impl Into<JString>, limit: i32) -> Array<JString> {
         let regex = regex.into();
         let Some(by) = fixed_text(&regex.units()) else {
             super::unsupported(&format!("split by the regular expression {regex}"));
@@ -524,7 +533,7 @@ impl JString {
             done = at + by.len();
         }
         if done == 0 && parts.is_empty() {
-            return vec![self.clone()];
+            return Array::of([self.clone()]);
         }
         parts.push(self.slice(done..units.len()));
         if limit == 0 {
@@ -532,14 +541,18 @@ impl JString {
                 parts.pop();
             }
         }
-        parts
+        parts.into()
     }
 
-    /// `String.join(separator, parts)`: `null` for a `None`.
-    pub fn join<T: Text>(separator: impl Into<JString>, parts: &[T]) -> JString {
+    /// `String.join(separator, parts)` for an array, a collection or single
+    /// strings (`["a", "b"]`): `null` for a `None`.
+    pub fn join<T: Text>(
+        separator: impl Into<JString>,
+        parts: impl IntoIterator<Item = T>,
+    ) -> JString {
         let separator = separator.into();
         let mut units = Vec::new();
-        for (i, part) in parts.iter().enumerate() {
+        for (i, part) in parts.into_iter().enumerate() {
             if i > 0 {
                 units.extend_from_slice(&separator.units());
             }
@@ -816,7 +829,7 @@ impl Needle for str {
 
 impl Needle for JString {
     fn needle(&self) -> Option<Vec<u16>> {
-        Some(self.to_char_array())
+        Some(self.to_units())
     }
 }
 
@@ -828,7 +841,7 @@ impl Needle for u16 {
 
 impl Needle for i32 {
     fn needle(&self) -> Option<Vec<u16>> {
-        character::to_chars(*self).ok()
+        character::units_of(*self).ok()
     }
 }
 

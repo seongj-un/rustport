@@ -67,7 +67,7 @@ fn magnitude(digits: &[u16], radix: i32, limit: u64) -> Result<u64, Bad> {
 /// `parseInt` and `parseLong`: `max` is the type's `MAX_VALUE`.
 pub fn parse(text: impl Text, radix: i32, max: i64) -> Result<i64, Throwable> {
     let text = input(text, radix)?;
-    let units = text.to_char_array();
+    let units = text.to_units();
     let negative = units.first() == Some(&(b'-' as u16));
     let signed = negative || units.first() == Some(&(b'+' as u16));
     let limit = max as u64 + u64::from(negative);
@@ -95,7 +95,7 @@ pub fn parse_narrow(text: impl Text, radix: i32, max: i64) -> Result<i64, Throwa
 /// `parseUnsignedInt` and `parseUnsignedLong`; `name` is `int` or `long`.
 pub fn parse_unsigned(text: impl Text, radix: i32, max: u64, name: &str) -> Result<u64, Throwable> {
     let text = input(text, radix)?;
-    let units = text.to_char_array();
+    let units = text.to_units();
     if units.first() == Some(&(b'-' as u16)) {
         return Err(number_format(
             JString::new("Illegal leading minus sign on unsigned string ")
@@ -118,7 +118,7 @@ pub fn parse_unsigned(text: impl Text, radix: i32, max: u64, name: &str) -> Resu
 /// name the radix.
 pub fn decode(text: impl Into<JString>, max: i64) -> Result<i64, Throwable> {
     let text = text.into();
-    let units = text.to_char_array();
+    let units = text.to_units();
     let at = |i: usize| units.get(i).copied().map_or(0, u32::from);
     if units.is_empty() {
         return Err(number_format("Zero length string"));
