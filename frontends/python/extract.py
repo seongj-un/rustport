@@ -1,6 +1,6 @@
 """rustport's Python frontend (docs/ir.md, docs/convert-python.md).
 
-    python3 -I -B extract.py <src> [--observed <file>]
+    python3 -I -B extract.py <src> [--observed <file>] [--entry <file>]
 
 Reads every .py file under <src> with `ast` and `symtable` only (no third
 party type checker) and writes the intermediate representation as JSON on
@@ -8,7 +8,9 @@ stdout. Types come from the type hints; with `--observed` (the type names
 `observe.py` wrote while the cases ran) a parameter or return without a
 hint takes the types seen, and a hint the run disagrees with is kept and
 reported in `notes`. Constructs outside the v1 range are listed in
-`unsupported` with their position, never dropped.
+`unsupported` with their position, never dropped. `--entry` is the file of
+<src> the program starts from: `outside_uses` lists what the code it reaches
+uses and the converted program would not have.
 """
 
 import ast
@@ -2363,6 +2365,21 @@ class Program:
                 return int(flag)
         return None
 
+    def gives_with_star(self, rel, name):
+        """Whether `from rel import *` may give `name`: what a literal
+        `__all__` lists, else each name without an underscore in front."""
+        cache = self.__dict__.setdefault("_star_lists", {})
+        if rel not in cache:
+            found = [
+                stmt.value for stmt in self.trees[rel].body
+                if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets)
+            ]
+            listed = found[0].elts if len(found) == 1 and isinstance(found[0], (ast.List, ast.Tuple)) else [None]
+            values = [getattr(e, "value", None) for e in listed]
+            sure = self.module_bindings(rel).get("__all__") == 1 and all(isinstance(v, str) for v in values)
+            cache[rel] = set(values) if sure else None
+        return not name.startswith("_") if cache[rel] is None else name in cache[rel]
+
     def top_names(self, rel):
         """Names module `rel` binds in its own top-level code (definitions,
         assignments, imports, also inside top-level if/try/with): what
@@ -2402,14 +2419,17 @@ class Program:
 
     def resolve_module(self, name, rel, level):
         """The project file an import names, or None for a standard module."""
+        return self.by_module.get(self.dotted_module(name, rel, level))
+
+    def dotted_module(self, name, rel, level):
+        """The dotted name an import in `rel` means, whether or not the
+        project has a file of it."""
         if level:
             base = rel.split("/")[:-1]
             if level > 1:
                 base = base[: len(base) - (level - 1)]
-            dotted = ".".join(base + ([name] if name else []))
-        else:
-            dotted = name or ""
-        return self.by_module.get(dotted)
+            return ".".join(base + ([name] if name else []))
+        return name or ""
 
 
 # ---------------------------------------------------------------- snippets
@@ -7729,6 +7749,8 @@ class SystemCalls:
         self.scopes = scopes
         self.calls = set()
         self.taken = None
+        # (file, node, name) of the uses the runtime does not serve.
+        self.missing = []
 
     def find(self):
         for rel, tree in self.program.trees.items():
@@ -7767,11 +7789,15 @@ class SystemCalls:
                 outside[local] |= whats
             if local in self.read_elsewhere(rel):
                 outside[local] |= whats
+                self.missing.extend((rel, node, what) for node, name, what in imports if name == local)
+        unknown = {local for local, names in outside.items() if names}
         given = self.functions_given(rel, tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and node.id in meaning and not self.program.bound_here_at(rel, node, node.id):
                 for what in sorted(meaning[node.id]):
                     self.use(rel, node, what, given, outside[node.id])
+                    if node.id in unknown:
+                        self.missing.append((rel, node, what))
         for node, local, what in imports:
             names = set(outside[local])
             if what not in SYSTEM_MODULES and what not in SYSTEM_FUNCTIONS and what not in self.folder_calls():
@@ -7840,10 +7866,12 @@ class SystemCalls:
             or (not called and tuple(what.rsplit(".", 1)) in RAISING_CALLS and id(node) not in given)
         ):
             outside.add(what)
+            self.missing.append((rel, name, what))
             return
         script = self.script_in(self.scopes[rel], above) if called else None
         if script is not None:
             outside.add(f"{what} of {script}")
+            self.missing.append((rel, name, f"{what} of {script}"))
             return
         self.calls.add((rel, node.lineno, what))
 
@@ -7884,6 +7912,588 @@ class SystemCalls:
         return all(isinstance(a.value, kinds) for a in given if isinstance(a, ast.Constant))
 
 
+# ---------------------------------------------- what the runtime lacks
+
+
+# Issue #271: names of standard modules outside SUPPORTED_MODULES the
+# converted program needs nothing for: fixed texts, and what only marks a
+# class or a method. The first two parts of a use's dotted name.
+PLAIN_NAMES = {f"string.{name}" for name in (
+    "ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits", "hexdigits", "octdigits", "punctuation",
+    "printable", "whitespace",
+)} | {"abc.ABC", "abc.ABCMeta", "abc.abstractmethod"}
+# Calls whose code is known only while the program runs.
+CODE_CALLS = {"eval", "exec", "compile", "__import__"}
+# Built-in calls that may run what the code does not name: those, and
+# reads of a namespace by names computed while the program runs.
+NAMELESS_CALLS = CODE_CALLS | {"globals", "locals", "vars"}
+# Decorators that keep the function under its own name only.
+QUIET_DECORATORS = KNOWN_DECORATORS | {"abstractmethod", "cached_property", "getter", "deleter"}
+# Methods of a class that answer for names it does not define.
+DYNAMIC_ATTRIBUTES = DYNAMIC_DUNDERS - {"__slots__"}
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+class Reach:
+    """The code that can run from the entry point: the top-level code of
+    the entry file and of each module such code imports, then each function
+    that code names, and each method it names of a class it names. Names,
+    not types, are followed, so this errs toward more (`x.close()` reaches
+    the `close` of every class named), and code that reads names computed
+    while it runs (`getattr(self, "do_" + word)`) reaches all there is."""
+
+    def __init__(self, program, scopes, entry):
+        self.program = program
+        self.scopes = scopes
+        guarded = [rel for rel in program.files if any(Extractor.is_main_guard(n) for n in program.trees[rel].body)]
+        if entry not in program.trees:
+            entry = guarded[0] if len(guarded) == 1 else None
+        # None when the entry is not known: every module may be it.
+        self.entry = entry
+        self.functions = {}  # (file, name) -> functions of module code
+        self.classes = {}  # (file, name) -> classes of module code
+        self.methods = {}  # id of a class -> name -> its methods and classes
+        self.owners = {}  # name of one of these -> classes that define it
+        self.defined = set()  # ids of all these functions
+        self.stars = {}  # file -> project files it star-imports
+        self.modules = {}  # (file, name) -> dotted names of the modules it is
+        self.modules_found = {}  # what `modules_of` gives
+        # Every module and every folder of one (`pkg` of `pkg/util.py`).
+        self.packages = {name[:i] for name in program.by_module for i in [*(i for i, c in enumerate(name) if c == "."), len(name)]}
+        for rel in program.files:
+            self.define(rel, program.trees[rel].body, None)
+            self.bind_modules(rel)
+        self.loaded = set()
+        self.seen = set()  # ids of the functions reached
+        self.named = {}  # id of a class reached -> (file, class)
+        self.inside = set()  # ids of classes without a base from outside
+        self.attributes = set()
+        self.everything = False
+        self.whole = set()  # files whose every definition is reached
+        self.todo = []
+        self.nodes = []  # (file, node) of all the code reached
+        self.through = {}  # id of `util.random` -> [(file of util, "random")]
+        for rel in [entry] if entry else program.files:
+            self.load(rel)
+        while self.todo:
+            rel, node = self.todo.pop()
+            for n in self.runs(rel, node):
+                self.nodes.append((rel, n))
+                self.read(rel, n)
+        self.ids = {id(n) for _, n in self.nodes}
+
+    def define(self, rel, body, owner):
+        """Indexes the definitions of module code, also inside its `if` and
+        `try`, and of the classes there."""
+        for n in body:
+            if isinstance(n, FUNCTIONS):
+                self.defined.add(id(n))
+                if owner is None:
+                    self.functions.setdefault((rel, n.name), []).append(n)
+                else:
+                    self.methods[id(owner)].setdefault(n.name, []).append(n)
+                    self.owners.setdefault(n.name, []).append(owner)
+            elif isinstance(n, ast.ClassDef):
+                self.classes.setdefault((rel, n.name), []).append(n)
+                if owner is not None:
+                    self.methods[id(owner)].setdefault(n.name, []).append(n)
+                    self.owners.setdefault(n.name, []).append(owner)
+                self.methods[id(n)] = {}
+                self.define(rel, n.body, n)
+            else:
+                if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names):
+                    source = self.program.resolve_module(n.module, rel, n.level)
+                    if source is not None:
+                        self.stars.setdefault(rel, []).append(source)
+                for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+                    inner = getattr(n, field, None)
+                    if isinstance(inner, list):
+                        for each in inner:
+                            self.define(rel, each.body if isinstance(each, (ast.ExceptHandler, ast.match_case)) else [each], owner)
+
+    def bind_modules(self, rel):
+        """The names that the imports of `rel` give modules of the project:
+        `import pkg.util` binds `pkg`, whether or not that has a file."""
+        program = self.program
+        for n in ast.walk(program.trees[rel]):
+            if isinstance(n, ast.Import):
+                given = [(a.asname or a.name.split(".")[0], a.name if a.asname else a.name.split(".")[0]) for a in n.names]
+            elif isinstance(n, ast.ImportFrom):
+                source = program.resolve_module(n.module, rel, n.level)
+                # What the package itself binds comes before its modules;
+                # its own `from . import util` is the module.
+                bound = program.top_names(source) if source and source != rel else ()
+                given = [
+                    (a.asname or a.name, program.dotted_module(f"{n.module}.{a.name}" if n.module else a.name, rel, n.level))
+                    for a in n.names if a.name not in bound
+                ]
+            else:
+                continue
+            for local, dotted in given:
+                if dotted in self.packages:
+                    self.modules.setdefault((rel, local), set()).add(dotted)
+
+    def modules_of(self, rel, name):
+        """The modules of the project that `name` may be in module `rel`,
+        also through the module that `rel` has it from."""
+        key = (rel, name)
+        if key not in self.modules_found:
+            self.modules_found[key] = self.follow_modules(rel, name, set())
+        return self.modules_found[key]
+
+    def follow_modules(self, rel, name, tried):
+        if (rel, name) in tried:
+            return set()
+        tried.add((rel, name))
+        found = set(self.modules.get((rel, name), ()))
+        source, other = self.scopes[rel].project.get(name, (None, None))
+        if other is not None:
+            found |= self.follow_modules(source, other, tried)
+        for source in self.stars.get(rel, ()):
+            found |= self.follow_modules(source, name, tried)
+        inner = f"{module_name_of(rel)}.{name}"
+        if rel.endswith("/__init__.py") and inner in self.packages and name not in self.program.top_names(rel):
+            found.add(inner)
+        return found
+
+    def modules_at(self, rel, node):
+        """The modules of the project that the expression `node` is
+        (`util`, `pkg.util`), if the first name is not another value
+        there."""
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name):
+            return set()
+        modules = self.modules_of(rel, node.id)
+        by_module = self.program.by_module
+        for part in reversed(parts):
+            if not modules:
+                break
+            inner = set()
+            for module in modules:
+                if module in by_module:
+                    inner |= self.modules_of(by_module[module], part)
+                elif f"{module}.{part}" in self.packages:
+                    inner.add(f"{module}.{part}")
+            modules = inner
+        return set() if modules and self.program.bound_here_at(rel, node, node.id) else modules
+
+    def members(self, rel, node):
+        """What the attribute `pkg.util.go` names where the project's
+        modules lead to it: (file of `pkg.util`, "go"). Nothing for the
+        attribute of another value."""
+        if not isinstance(node, ast.Attribute):
+            return []
+        by_module = self.program.by_module
+        return [(by_module[module], node.attr) for module in sorted(self.modules_at(rel, node.value)) if module in by_module]
+
+    def runs(self, rel, node):
+        """Every node that runs with `node` (a module or a function), but
+        no annotation. Of a definition in module code or in a class there,
+        only its decorators, defaults and class body run with it."""
+        inside = isinstance(node, FUNCTIONS)
+        todo = list(node.body)
+        while todo:
+            n = todo.pop()
+            if isinstance(n, ast.If) and self.never(rel, n):
+                todo.extend(n.orelse)
+                continue
+            yield n
+            if isinstance(n, FUNCTIONS):
+                todo.extend([*n.decorator_list, *n.args.defaults, *(d for d in n.args.kw_defaults if d is not None)])
+                if inside:
+                    todo.extend(n.body)
+                continue
+            for field, value in ast.iter_fields(n):
+                if field in ("annotation", "type_params") or isinstance(n, ast.TypeAlias):
+                    continue
+                todo.extend(v for v in (value if isinstance(value, list) else [value]) if isinstance(v, ast.AST))
+
+    def never(self, rel, node):
+        """Whether the body of an `if` does not run: the main guard of a
+        file that is not the entry, `if TYPE_CHECKING:`."""
+        if Extractor.is_main_guard(node):
+            return self.entry is not None and rel != self.entry
+        return self.scopes[rel].dotted(node.test) == ("std", "typing", "TYPE_CHECKING")
+
+    def load(self, rel):
+        if rel is not None and rel not in self.loaded:
+            self.loaded.add(rel)
+            self.todo.append((rel, self.program.trees[rel]))
+            if self.everything:
+                self.reach_module(rel)
+
+    def read(self, rel, n):
+        program = self.program
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            self.load_imports(rel, n)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+            self.module_value(rel, n)
+            if n.id in NAMELESS_CALLS and self.builtin(rel, n):
+                self.reach_all()
+            elif (rel, n.id) in self.functions or (rel, n.id) in self.classes or n.id in self.scopes[rel].project or rel in self.stars:
+                if not program.bound_here_at(rel, n, n.id):
+                    self.name(rel, n.id, set())
+        elif isinstance(n, ast.Attribute):
+            self.module_value(rel, n)
+            found = self.members(rel, n)
+            if found:
+                self.through[id(n)] = found
+                for file, name in found:
+                    self.name(file, name, set())
+            elif n.attr == "__dict__":
+                self.reach_all()
+            else:
+                self.attribute(n.attr)
+        elif isinstance(n, ast.Call):
+            self.read_by_name(rel, n)
+        elif isinstance(n, FUNCTIONS):
+            # The decorator may keep the function and call it later.
+            if id(n) in self.defined and any(decorator_name(d) not in QUIET_DECORATORS for d in n.decorator_list):
+                self.function(rel, n)
+        elif isinstance(n, ast.MatchClass):
+            for attr in n.kwd_attrs:
+                self.attribute(attr)
+
+    def module_value(self, rel, node):
+        """A module as a value (`m = util`, `run(util)`): what is taken
+        from it is not followed, so all of it counts."""
+        if not isinstance(self.program.parents(rel).get(id(node)), ast.Attribute):
+            for module in sorted(self.modules_at(rel, node)):
+                if module in self.program.by_module:
+                    self.reach_module(self.program.by_module[module])
+
+    def read_by_name(self, rel, call):
+        """`getattr(x, "name")`, `attrgetter("name")`: the attribute, or
+        everything when the name is computed."""
+        target = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", None)
+        if target in ("getattr", "hasattr"):
+            given = call.args[1:2]
+        elif target in ("attrgetter", "methodcaller"):
+            given = call.args if target == "attrgetter" else call.args[:1]
+        else:
+            return
+        if not given or any(isinstance(a, ast.Starred) for a in call.args):
+            self.reach_all()
+        for a in given:
+            if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                for part in a.value.split("."):
+                    self.attribute(part)
+            else:
+                self.reach_all()
+
+    def builtin(self, rel, n):
+        """Whether the name `n` is Python's own there."""
+        scope = self.scopes[rel]
+        return (
+            n.id not in scope.std and n.id not in scope.project and not self.program.module_bindings(rel).get(n.id)
+            and not self.program.bound_here_at(rel, n, n.id)
+        )
+
+    def load_imports(self, rel, n):
+        """Loads the project modules an import runs, the packages above
+        them too."""
+        program = self.program
+        if isinstance(n, ast.Import):
+            names = [(a.name, 0) for a in n.names]
+        else:
+            names = [(n.module, n.level), *(((f"{n.module}." if n.module else "") + a.name, n.level) for a in n.names if a.name != "*")]
+        for name, level in names:
+            parts = (name or "").split(".")
+            for i in range(1, len(parts) + 1):
+                self.load(program.resolve_module(".".join(parts[:i]) or None, rel, level))
+
+    def name(self, rel, name, tried):
+        """Reaches what module `rel` means by `name`, also through its
+        imports."""
+        if (rel, name) in tried or name is None:
+            return
+        tried.add((rel, name))
+        for function in self.functions.get((rel, name), ()):
+            self.function(rel, function)
+        for each in self.classes.get((rel, name), ()):
+            self.reach_class(rel, each)
+        if name in self.scopes[rel].project:
+            self.name(*self.scopes[rel].project[name], tried)
+        for source in self.stars.get(rel, ()):
+            self.name(source, name, tried)
+
+    def function(self, rel, node):
+        if id(node) not in self.seen:
+            self.seen.add(id(node))
+            self.todo.append((rel, node))
+
+    def reach_class(self, rel, node):
+        if id(node) in self.named:
+            return
+        self.named[id(node)] = (rel, node)
+        called = rel in self.whole or self.called_from_outside(rel, node)
+        for name, methods in self.methods[id(node)].items():
+            # Python calls `__len__` or an enum's `_missing_` itself.
+            if called or name in self.attributes or name.startswith("_") and name.endswith("_"):
+                for method in methods:
+                    self.member(rel, method)
+
+    def member(self, rel, node):
+        """A method, or a class inside a class."""
+        if isinstance(node, ast.ClassDef):
+            self.reach_class(rel, node)
+        else:
+            self.function(rel, node)
+
+    def called_from_outside(self, rel, node):
+        """Whether a base that is no class of the project may call the
+        class's methods (`json.JSONEncoder` its `default`), also the base
+        of a base."""
+        tried = {id(node)}
+        todo = [(rel, node)]
+        while todo:
+            rel, node = todo.pop()
+            if id(node) in self.inside:
+                continue
+            for b in node.bases:
+                b = b.value if isinstance(b, ast.Subscript) else b
+                found = self.scopes[rel].dotted(b)
+                if found and found[0] == "std":
+                    if found[1] not in ("abc", "typing", "enum"):
+                        return True
+                    continue
+                names = [(rel, b.id)] if isinstance(b, ast.Name) else self.members(rel, b)
+                own = [each for file, name in names for each in self.classes_named(file, name, set())]
+                if not own and found is None:
+                    return True
+                todo.extend(each for each in own if id(each[1]) not in tried)
+                tried.update(id(each) for _, each in own)
+        self.inside |= tried
+        return False
+
+    def classes_named(self, rel, name, tried):
+        """(file, class) for the classes module `rel` means by `name`."""
+        if (rel, name) in tried or name is None:
+            return []
+        tried.add((rel, name))
+        found = [(rel, each) for each in self.classes.get((rel, name), ())]
+        if name in self.scopes[rel].project:
+            found += self.classes_named(*self.scopes[rel].project[name], tried)
+        for source in self.stars.get(rel, ()):
+            found += self.classes_named(source, name, tried)
+        return found
+
+    def attribute(self, name):
+        if name in self.attributes:
+            return
+        self.attributes.add(name)
+        for owner in self.owners.get(name, ()):
+            if id(owner) in self.named:
+                for method in self.methods[id(owner)][name]:
+                    self.member(self.named[id(owner)][0], method)
+
+    def reach_all(self):
+        """Every definition of the modules that are loaded, now or later:
+        no computed name finds one of a file nothing imports."""
+        if self.everything:
+            return
+        self.everything = True
+        for rel in sorted(self.loaded):
+            self.reach_module(rel)
+
+    def reach_module(self, rel):
+        """Every definition of the module, and every method."""
+        if rel in self.whole:
+            return
+        self.whole.add(rel)
+        for (file, _), functions in self.functions.items():
+            for function in functions if file == rel else ():
+                self.function(rel, function)
+        for (file, _), classes in self.classes.items():
+            for each in classes if file == rel else ():
+                self.named.pop(id(each), None)
+                self.reach_class(rel, each)
+
+
+class OutsideUses:
+    """What the converted program would not have, in the code the entry
+    point reaches (issue #271): names of standard modules and packages the
+    runtime lacks, project modules that are not there, code made while the
+    program runs, and constructs whose loss no compile error shows.
+    `convert` stops for them before any model call. The marks on the
+    imports and constructs themselves stay notes."""
+
+    def __init__(self, program, scopes, entry, system):
+        self.program = program
+        self.scopes = scopes
+        self.reach = Reach(program, scopes, entry)
+        self.system = system
+        self.found = set()
+        self.imports = {}  # file -> what `imported` gives for it
+        self.names_given = {}  # (file, name) -> what `given` gives for it
+        # Every folder and module name of the project: an import of one of
+        # these that finds no file is no package.
+        self.own = {part for rel in program.files for part in rel[: -len(".py")].split("/")}
+
+    def find(self):
+        self.files_changed = {
+            (u["file"], u["line"]) for u in self.program.unsupported if u["construct"].startswith(FILE_OPERATION_OUTSIDE_V1)
+        }
+        for rel, n in self.reach.nodes:
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                self.statement(rel, n)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                given = self.given(rel, n.id)
+                if given and not self.program.bound_here_at(rel, n, n.id):
+                    for what in given:
+                        self.use(rel, n, what)
+                elif n.id in CODE_CALLS and self.reach.builtin(rel, n):
+                    self.add(rel, n, "run_time_code", n.id)
+            elif id(n) in self.reach.through:
+                # `util.random.randint()`: what `util` imports.
+                for what in {what for each in self.reach.through[id(n)] for what in self.given(*each)}:
+                    self.use(rel, n, what)
+            elif isinstance(n, (*FUNCTIONS, ast.ClassDef)):
+                self.own_decorators(rel, n)
+        for rel, n, what in self.system.missing:
+            if id(n) in self.reach.ids:
+                self.add_std(rel, n, what)
+        for rel, node in self.reach.named.values():
+            if rel in self.reach.loaded:
+                self.class_constructs(rel, node)
+        return [{"file": f, "line": line, "kind": kind, "name": name} for f, line, kind, name in sorted(self.found)]
+
+    def add(self, rel, node, kind, name):
+        # The text of a decorator is as long as the source makes it.
+        name = name if len(name) <= EXCERPT_CHARS else f"{name[:EXCERPT_CHARS]}..."
+        self.found.add((rel, node.lineno, kind, name))
+
+    def add_std(self, rel, node, name):
+        # A change of a file stops under its own reason.
+        if (rel, node.lineno) not in self.files_changed or tuple(name.rsplit(".", 1)) not in STD_CHANGES_OUTSIDE_V1:
+            self.add(rel, node, "standard", name)
+
+    def given(self, rel, name):
+        """What `name` of module `rel` is that comes from no module of the
+        project, also where another module of it imports that: `from util
+        import random`, `from common import *`."""
+        key = (rel, name)
+        if key not in self.names_given:
+            self.names_given[key] = self.follow(rel, name, False, set())
+        return self.names_given[key]
+
+    def follow(self, rel, name, starred, tried):
+        if (rel, name) in tried or name is None:
+            return set()
+        tried.add((rel, name))
+        if rel not in self.imports:
+            self.imports[rel] = self.imported(rel)
+        # `SystemCalls` reads the `os` a file imports itself and marks the
+        # one it takes by name; what comes with a star is left to here.
+        found = {what for what in self.imports[rel].get(name, ()) if starred or what.split(".")[0] not in SYSTEM_MODULES}
+        if name in self.scopes[rel].project:
+            found |= self.follow(*self.scopes[rel].project[name], starred, tried)
+        elif not found and not self.program.module_bindings(rel).get(name):
+            for source in self.reach.stars.get(rel, ()):
+                if self.program.gives_with_star(source, name):
+                    found |= self.follow(source, name, True, tried)
+        return found
+
+    def imported(self, rel):
+        """Name -> what it is, for the imports of no project module that
+        are outside the v1 range."""
+        found = {}
+        for n in ast.walk(self.program.trees[rel]):
+            if isinstance(n, ast.Import):
+                names = [(a.name, a.asname or a.name.split(".")[0], a.name if a.asname else a.name.split(".")[0]) for a in n.names]
+            elif isinstance(n, ast.ImportFrom) and not n.level:
+                names = [(n.module, a.asname or a.name, f"{n.module}.{a.name}") for a in n.names if a.name != "*"]
+            else:
+                continue
+            for module, local, what in names:
+                top = module.split(".")[0]
+                if top not in SUPPORTED_MODULES and not self.project(rel, module, what):
+                    found.setdefault(local, set()).add(what)
+        return found
+
+    def project(self, rel, module, what):
+        """Whether an absolute import means the project: a file of it, or
+        a name of its own that no file answers (`statement` marks that)."""
+        top = module.split(".")[0]
+        return (
+            any(self.program.resolve_module(name, rel, 0) is not None for name in (module, what))
+            or top not in sys.stdlib_module_names and top in self.own
+        )
+
+    def statement(self, rel, n):
+        """An import that runs: a project module that is not there, and
+        `from tkinter import *`, whose names cannot be told. That of a
+        module of the v1 range stays a note, as its names do."""
+        resolve = self.program.resolve_module
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                top = a.name.split(".")[0]
+                if resolve(a.name, rel, 0) is None and top not in sys.stdlib_module_names and top in self.own:
+                    self.add(rel, n, "project_module", a.name)
+            return
+        spec = "." * n.level + (n.module or "")
+        top = (n.module or "").split(".")[0]
+        own = n.level > 0 or top not in sys.stdlib_module_names and top in self.own
+        if resolve(n.module, rel, n.level) is not None:
+            return
+        if own:
+            for a in n.names:
+                if a.name == "*" or resolve(f"{n.module}.{a.name}" if n.module else a.name, rel, n.level) is None:
+                    self.add(rel, n, "project_module", spec if n.module else spec + a.name)
+        elif top not in SUPPORTED_MODULES and any(a.name == "*" for a in n.names):
+            self.add(rel, n, "standard" if top in sys.stdlib_module_names else "package", f"{n.module}.*")
+
+    def use(self, rel, name, what):
+        """The use of `what` that `name` starts: `datetime.date.today`."""
+        parents = self.program.parents(rel)
+        node = name
+        while isinstance(parents.get(id(node)), ast.Attribute):
+            node = parents[id(node)]
+            what = f"{what}.{node.attr}"
+        if ".".join(what.split(".")[:2]) in PLAIN_NAMES:
+            return
+        if what.split(".")[0] in sys.stdlib_module_names:
+            self.add_std(rel, name, what)
+        else:
+            self.add(rel, name, "package", what)
+
+    def own_decorators(self, rel, node):
+        """Decorators of the project's own on what module code defines:
+        the converted callers would call the function without them."""
+        if isinstance(node, FUNCTIONS) and id(node) not in self.reach.defined:
+            return
+        for d in node.decorator_list:
+            target = d.func if isinstance(d, ast.Call) else d
+            root = target
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if decorator_name(d) not in QUIET_DECORATORS and not (isinstance(root, ast.Name) and root.id in self.scopes[rel].std):
+                self.add(rel, d, "construct", f"@{ast.unparse(target)}")
+
+    def class_constructs(self, rel, node):
+        """What makes a class answer in ways its struct does not."""
+        scope = self.scopes[rel]
+        for kw in node.keywords:
+            if kw.arg == "metaclass" and scope.dotted(kw.value) != ("std", "abc", "ABCMeta"):
+                self.add(rel, node, "construct", f"metaclass={ast.unparse(kw.value)}")
+        names = [ast.unparse(b.value if isinstance(b, ast.Subscript) else b).split(".")[-1] for b in node.bases]
+        enum = any(name in ("Enum", "IntEnum", "StrEnum", "Flag", "IntFlag") for name in names)
+        given = [n for n in names if n not in PLAIN_BASES | {"object"} and not (enum and n in ("str", "int", "float"))]
+        if len(given) > 1:
+            self.add(rel, node, "construct", f"class {node.name}({', '.join(given)})")
+        for name, methods in self.reach.methods[id(node)].items():
+            if name in DYNAMIC_ATTRIBUTES:
+                self.add(rel, methods[0], "construct", f"{node.name}.{name}")
+        for member in node.body:
+            if isinstance(member, ast.Assign):
+                for t in member.targets:
+                    if isinstance(t, ast.Name) and t.id in DYNAMIC_ATTRIBUTES:
+                        self.add(rel, member, "construct", f"{node.name}.{t.id}")
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -7904,8 +8514,15 @@ def main(argv):
             fail("--observed needs a file")
         observed_path = args[i + 1]
         args = args[:i] + args[i + 2:]
+    entry = None
+    if "--entry" in args:
+        i = args.index("--entry")
+        if i + 1 >= len(args):
+            fail("--entry needs a file of the source folder")
+        entry = args[i + 1]
+        args = args[:i] + args[i + 2:]
     if len(args) != 1:
-        fail("usage: extract.py <src> [--observed <file>]")
+        fail("usage: extract.py <src> [--observed <file>] [--entry <file>]")
     if os.path.islink(args[0]):
         fail(f"links are not supported: {args[0]}")
     root = os.path.realpath(args[0])
@@ -7942,7 +8559,9 @@ def main(argv):
     inputs = program.builtin_lines("input")
     # After the observations: they fill the types the hints leave open.
     float_sums = FloatSums(program, scopes, type_aliases(modules)).find()
-    system_calls = SystemCalls(program, scopes).find()
+    system = SystemCalls(program, scopes)
+    system_calls = system.find()
+    outside_uses = OutsideUses(program, scopes, entry, system).find()
     program.unsupported.sort(key=lambda u: (u["file"], u["line"], u["column"]))
     out = {
         "schema_version": SCHEMA_VERSION,
@@ -7959,6 +8578,8 @@ def main(argv):
         out["regex_patterns"] = [program.patterns[at] for at in sorted(program.patterns)]
     if system_calls:
         out["system_calls"] = system_calls
+    if outside_uses:
+        out["outside_uses"] = outside_uses
     if float_sums:
         out["float_sums"] = float_sums
     if inputs:

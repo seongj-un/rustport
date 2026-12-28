@@ -1123,7 +1123,7 @@ function asyncForm(node) {
     if (PROMISE_METHODS.has(callee.name.text) && makesPromise(callee.expression)) return handledPromise(node, callee) ?? settled(node);
     // It says how the program ends, not the runtime.
     const [event] = node.arguments ?? [];
-    if (isGlobalName(callee.expression, "process") && event && ts.isStringLiteralLike(event) && REJECTION_EVENTS.has(event.text)) {
+    if (isProcessObject(callee.expression) && event && ts.isStringLiteralLike(event) && REJECTION_EVENTS.has(event.text)) {
       return `process.${callee.name.text} of ${event.text}`;
     }
   }
@@ -1157,11 +1157,13 @@ const PLAIN_EXPECTED = "an async function where a plain one is expected";
  * does not: `const run: () => void = f`, or a method that stands for one of
  * the parent class that gives `void`. What calls `run` cannot wait. */
 function misplaced(node) {
+  // What it gives on is looked at instead (`placesOf`).
+  if (isChoice(withoutParens(node)) && outermostChoice(node) !== node) return undefined;
   const from = ts.isSpreadElement(node) ? node.expression : node;
   const places = ts.isClassElement(node) ? inheritedTypes(node) : ts.isExpression(node) || ts.isSpreadElement(node) ? placesOf(node) : [];
   const overloads = ts.isFunctionLike(node) && node.body ? (node.symbol?.declarations ?? []).filter((d) => ts.isFunctionLike(d) && !d.body) : [];
   if (places.length === 0 && overloads.length === 0) return undefined;
-  const type = ts.isClassElement(node) ? checker.getTypeOfSymbol(node.symbol) : checker.getTypeAtLocation(from);
+  const type = ts.isClassElement(node) ? checker.getTypeOfSymbol(node.symbol) : typeOnce(from);
   // An `async` function gives its caller the value of a promise it returns.
   const waits = returnedBy(node)?.async === true;
   if (waits && hasOwnThen(type)) return OWN_THEN;
@@ -1207,12 +1209,42 @@ function inheritedTypes(member) {
   });
 }
 
+/** The type of `node`, asked for once: the checker works out that of a
+ * literal anew each time, and each element of one asks for it. */
+const typesOnce = new Map();
+function typeOnce(node) {
+  if (!typesOnce.has(node)) typesOnce.set(node, checker.getTypeAtLocation(node));
+  return typesOnce.get(node);
+}
+
+/** Whether `e` is `a ? b : c`, `a || b`, `a && b` or `a ?? b`. */
+const isChoice = (e) => ts.isConditionalExpression(e)
+  || (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) && !ASSIGNMENTS.has(e.operatorToken.kind));
+
+/** The outermost choice that may give the value of `e`, itself or through
+ * others in it: `e` where there is none, `undefined` where the value is only
+ * tested. Its type is made of all that they give; asking for the types of
+ * those inside takes the cube of the length of a chain. */
+function outermostChoice(e) {
+  let choice = e;
+  for (let at = e; ; at = at.parent) {
+    const { parent } = at;
+    if (isChoice(parent)) {
+      // `a && b` has nothing of `a` but what is false.
+      const tested = ts.isConditionalExpression(parent) ? parent.condition === at
+        : parent.left === at && parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken;
+      if (tested) return undefined;
+      choice = parent;
+    } else if (!ts.isParenthesizedExpression(parent)) return choice;
+  }
+}
+
 /** The types of the place that the value of `e` goes to, where that place has
  * one of its own: here, and as it is declared (`() => T`). */
 function placesOf(e) {
   const { parent } = e;
   const any = checker.getAnyType();
-  const typeOf = (node) => checker.getTypeAtLocation(node);
+  const typeOf = typeOnce;
   if ((ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent))
     && parent.initializer === e) {
     const own = parent.type ? [checker.getTypeFromTypeNode(parent.type)] : ts.isIdentifier(parent.name) ? [typeOf(parent.name)] : [];
@@ -1230,11 +1262,12 @@ function placesOf(e) {
     return ts.isConstTypeReference(parent.type) ? [] : [checker.getTypeFromTypeNode(parent.type)];
   }
   // One type for both sides: that of `ok ? f : () => {}` is `() => void`.
-  if (ts.isConditionalExpression(parent)) return parent.condition === e ? [] : [typeOf(parent)];
+  if (isChoice(parent)) {
+    const choice = outermostChoice(e);
+    return choice === undefined ? [] : [typeOf(choice)];
+  }
   if (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind)) {
-    // `a && b` has nothing of `a` but what is false.
-    if (parent.left === e && (ASSIGNMENTS.has(parent.operatorToken.kind) || parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)) return [];
-    if (!ASSIGNMENTS.has(parent.operatorToken.kind)) return [typeOf(parent)];
+    if (parent.left === e) return [];
     const left = withoutParens(parent.left);
     if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) return [any];
     const declared = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(left) ? left.name : left)?.valueDeclaration;
@@ -1309,7 +1342,8 @@ const signaturesOf = (type) => [ts.SignatureKind.Call, ts.SignatureKind.Construc
 /** Whether a promise is `type`, or a part of it, or what a function in it
  * takes or gives. It counts as one when it has more than `MOST_TYPES` parts,
  * or parts that hold ever larger versions of themselves (`Filter<T>` with a
- * `Filter<WithId<T>>` in it): those have no end. */
+ * `Filter<WithId<T>>` in it): those have no end. Not for an array in an array
+ * in an array: only a type of the project can go on for ever. */
 const MOST_TYPES = 5000;
 const promising = new Map();
 function mentionsPromise(type) {
@@ -1327,7 +1361,7 @@ function mentionsPromise(type) {
   // Each type, with the one it is a part of.
   const seen = new Map([[type, undefined]]);
   const nested = (t) => {
-    const name = t.aliasSymbol ?? t.symbol;
+    const name = isLibraryType(t) ? undefined : t.aliasSymbol ?? t.symbol;
     let versions = 0;
     for (let of = seen.get(t); name !== undefined && of !== undefined; of = seen.get(of)) if ((of.aliasSymbol ?? of.symbol) === name) versions += 1;
     return versions > 3;
@@ -2022,6 +2056,31 @@ function callbackUnit(e) {
   return fn !== undefined && units.has(fn) && ts.isFunctionLike(fn) ? fn : undefined;
 }
 
+/** Whether the name `id` of a function is a value there that something else
+ * runs: passed on (`xs.map(pick)`), kept or given back. What it throws
+ * counts there, as for an arrow function written in its place (issue #288).
+ * Not where it is called, which counts as a call, compared or only read. */
+function isHandedOn(id) {
+  let e = ts.isPropertyAccessExpression(id.parent) && id.parent.name === id ? id.parent : id;
+  while (e.parent !== bare(e.parent)) e = e.parent;
+  const { parent } = e;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  if (parent.name === e || ts.isTypeOfExpression(parent) || ts.isTypeQueryNode(parent)) return false;
+  // `pick.call(this, x)` runs it and `pick.bind(this)` gives it. What
+  // `this.read = this.read.bind(this)` keeps is called as `read` still.
+  if (ts.isPropertyAccessExpression(parent)) {
+    const to = parent.parent.parent;
+    const isKept = parent.name.text === "bind" && ts.isBinaryExpression(to) && ts.isPropertyAccessExpression(to.left)
+      && checker.getSymbolAtLocation(to.left.name) === checker.getSymbolAtLocation(id);
+    return !isKept && ["call", "apply", "bind"].includes(parent.name.text);
+  }
+  if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return parent.expression !== e;
+  if (!ts.isBinaryExpression(parent)) return true;
+  // Not the name that is set.
+  const isSet = parent.left === e && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment;
+  return !isSet && EITHER_SIDE.has(parent.operatorToken.kind);
+}
+
 /** The accessors that reading or setting `e` (`box.items`, `box[key]`) may
  * run. */
 function accessorsAt(e) {
@@ -2374,7 +2433,10 @@ function scanUnit(body, params, unit) {
       if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isClassDeclaration(d)) facts.classes.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
-      if (d && units.has(d)) facts.calls.add(d);
+      if (d && units.has(d)) {
+        facts.calls.add(d);
+        if (!caught && ts.isFunctionLike(d) && isHandedOn(node)) facts.callees.add(d);
+      }
     }
     if (ts.isAwaitExpression(node)) facts.effects = true;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
@@ -4437,6 +4499,48 @@ for (const { node, name, runs, locale, enUs, declared } of localUses) {
   }
 }
 
+/** The enum, or the member of one, that the expression `node` names. */
+function enumNamed(node) {
+  const at = ts.isPropertyAccessExpression(node) ? node.name
+    : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression : node;
+  const symbol = targetSymbol(ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+    ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(at));
+  return symbol !== undefined && (symbol.flags & (ts.SymbolFlags.Enum | ts.SymbolFlags.EnumMember)) !== 0 ? symbol : undefined;
+}
+
+// The prompt of a piece of code shows its own file, so what a member of an
+// enum of another file is (`MatchResult.HomeWin` is "H") is said beside it
+// (issue #271): the members the code names, and all of them where it takes
+// the enum itself (`Object.values(MatchResult)`, `MatchResult[n]`).
+const enumValues = new Map();
+function readEnumUses(node) {
+  if (ts.isTypeNode(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+  const symbol = ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
+    ? enumNamed(node) : undefined;
+  if (symbol === undefined) {
+    ts.forEachChild(node, readEnumUses);
+    return;
+  }
+  const one = (symbol.flags & ts.SymbolFlags.EnumMember) !== 0;
+  for (const decl of symbol.declarations ?? []) {
+    const from = decl.getSourceFile();
+    if (from === node.getSourceFile() || !isProjectFile(from)) continue;
+    for (const member of one ? [decl] : decl.members) {
+      const value = checker.getConstantValue(member);
+      // A computed value is known only when the program runs.
+      if (value === undefined) continue;
+      const written = one ? node.getText()
+        : node.getText() + (ts.isIdentifier(member.name) ? `.${member.name.text}` : `[${member.name.getText()}]`);
+      const use = {
+        file: relOf(node.getSourceFile()), line: spanOf(node).line, declared: relOf(from),
+        enum: (one ? decl.parent : decl).name.text, member: written, value: JSON.stringify(value),
+      };
+      enumValues.set(JSON.stringify(use), use);
+    }
+  }
+}
+for (const sf of program.getSourceFiles()) if (isProjectFile(sf)) readEnumUses(sf);
+const enumUses = [...enumValues.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 // ------------------------------------------ JSON.parse results with a type
 
 /** Whether no object type of the program can be in `ty`: text, numbers,
@@ -4557,6 +4661,7 @@ const out = {
   modules,
   unsupported,
   ...(notes.length > 0 ? { notes } : {}),
+  ...(enumUses.length > 0 ? { enum_values: enumUses } : {}),
   ...(waits.size > 0 ? { waits: [...waits.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line)) } : {}),
   ...(reads.length > 0 ? { json_reads: reads } : {}),
   ...(changedCopies.length > 0 ? { copy_changes: changedCopies } : {}),
