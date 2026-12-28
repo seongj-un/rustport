@@ -1,19 +1,26 @@
 //! `java.lang.String`.
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use super::{character, tables};
+use super::{Throwable, character, tables};
 
 /// A Java `String`: a sequence of UTF-16 units (`char`), which may hold an
-/// unpaired surrogate. Copies share the text.
+/// unpaired surrogate. Copies share the text. `==`, `<` and `Hash` are those
+/// of `equals` and `compareTo`.
 ///
 /// A Rust `String` cannot hold an unpaired surrogate, and Java programs
 /// make them all the time without showing them: `for (char c :
 /// s.toCharArray()) r += c` holds half of an emoji after every other step.
 /// So the units themselves are kept: as one byte each while all of them are
-/// ASCII, else as `u16`. Both make `charAt` and `length` take no longer
-/// for a long string than for a short one.
+/// ASCII, else as `u16`. With both, `charAt` and `length` take no longer for
+/// a long string than for a short one.
+///
+/// Methods that take a string take a `&str`, a `JString` or a reference to
+/// one. An index is an `int`, in units.
 #[derive(Clone)]
 pub struct JString(Repr);
 
@@ -23,6 +30,71 @@ enum Repr {
     Ascii(Rc<str>),
     /// At least one unit that is not ASCII.
     Wide(Rc<[u16]>),
+}
+
+/// `StringIndexOutOfBoundsException: Index 5 out of bounds for length 3`.
+pub(super) fn bad_index(index: i32, length: usize) -> Throwable {
+    Throwable::new(
+        "java.lang.StringIndexOutOfBoundsException",
+        format!("Index {index} out of bounds for length {length}"),
+    )
+}
+
+/// The units from `begin` up to `end`, or `StringIndexOutOfBoundsException:
+/// Range [2, 1) out of bounds for length 3`.
+pub(super) fn range(
+    begin: i32,
+    end: i32,
+    length: usize,
+) -> Result<std::ops::Range<usize>, Throwable> {
+    if 0 <= begin && begin <= end && end as usize <= length {
+        return Ok(begin as usize..end as usize);
+    }
+    Err(Throwable::new(
+        "java.lang.StringIndexOutOfBoundsException",
+        format!("Range [{begin}, {end}) out of bounds for length {length}"),
+    ))
+}
+
+/// Where `what` first is in `units` at `from` or later.
+pub(super) fn find(units: &[u16], what: &[u16], from: usize) -> Option<usize> {
+    if what.is_empty() {
+        return (from <= units.len()).then_some(from);
+    }
+    let rest = units.get(from..)?;
+    rest.windows(what.len())
+        .position(|w| w == what)
+        .map(|i| from + i)
+}
+
+/// Where `what` last is in `units` at `from` or earlier.
+pub(super) fn find_last(units: &[u16], what: &[u16], from: usize) -> Option<usize> {
+    let last = units.len().checked_sub(what.len())?.min(from);
+    (0..=last).rev().find(|i| units[*i..].starts_with(what))
+}
+
+/// -1 for `None`, as `indexOf` gives it.
+pub(super) fn index_or_minus_one(at: Option<usize>) -> i32 {
+    at.map_or(-1, |i| i as i32)
+}
+
+/// Adds the one or two units of `code`.
+fn push_code_point(units: &mut Vec<u16>, code: i32) {
+    // Every caller has a code point.
+    units.extend(character::to_chars(code).unwrap_or_default());
+}
+
+/// The code point that the unit at `i` is, or is half of.
+fn code_point_with(units: &[u16], i: usize) -> i32 {
+    let pair = |i: usize| match units.get(i..i + 2) {
+        Some([a, b]) if character::is_surrogate_pair(*a, *b) => {
+            Some(character::to_code_point(*a, *b))
+        }
+        _ => None,
+    };
+    pair(i)
+        .or_else(|| i.checked_sub(1).and_then(pair))
+        .unwrap_or(units[i].into())
 }
 
 impl JString {
@@ -45,33 +117,248 @@ impl JString {
         }
     }
 
-    /// `s.length()`: UTF-16 units, so 2 for an emoji.
-    pub fn length(&self) -> i32 {
-        self.units() as i32
+    pub(super) fn units(&self) -> Cow<'_, [u16]> {
+        match &self.0 {
+            Repr::Ascii(s) => s.bytes().map(u16::from).collect(),
+            Repr::Wide(units) => Cow::Borrowed(units),
+        }
     }
 
-    fn units(&self) -> usize {
+    fn len(&self) -> usize {
         match &self.0 {
             Repr::Ascii(s) => s.len(),
             Repr::Wide(units) => units.len(),
         }
     }
 
-    /// `s.hashCode()`.
-    pub fn hash_code(&self) -> i32 {
-        self.to_char_array()
-            .iter()
-            .fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(i32::from(*u)))
+    fn unit(&self, i: usize) -> Option<u16> {
+        match &self.0 {
+            Repr::Ascii(s) => s.as_bytes().get(i).map(|b| u16::from(*b)),
+            Repr::Wide(units) => units.get(i).copied(),
+        }
     }
 
-    /// The code points; an unpaired surrogate is one of its own.
-    fn code_points(&self) -> Vec<i32> {
-        char::decode_utf16(self.to_char_array())
+    fn slice(&self, range: std::ops::Range<usize>) -> JString {
+        match &self.0 {
+            Repr::Ascii(s) => JString(Repr::Ascii(s[range].into())),
+            Repr::Wide(units) => JString::from_units(&units[range]),
+        }
+    }
+
+    /// `s.toCharArray()`.
+    pub fn to_char_array(&self) -> Vec<u16> {
+        self.units().into_owned()
+    }
+
+    /// `s.length()`: UTF-16 units, so 2 for an emoji.
+    pub fn length(&self) -> i32 {
+        self.len() as i32
+    }
+
+    /// `s.isEmpty()`.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `s.isBlank()`: empty, or only `Character.isWhitespace`.
+    pub fn is_blank(&self) -> bool {
+        self.code_points()
+            .iter()
+            .all(|c| character::is_whitespace(*c))
+    }
+
+    /// `s.charAt(index)`.
+    pub fn char_at(&self, index: i32) -> Result<u16, Throwable> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.unit(i))
+            .ok_or_else(|| bad_index(index, self.len()))
+    }
+
+    /// `s.codePointAt(index)`.
+    pub fn code_point_at(&self, index: i32) -> Result<i32, Throwable> {
+        let first = self.char_at(index)?;
+        Ok(match self.unit(index as usize + 1) {
+            Some(next) if character::is_surrogate_pair(first, next) => {
+                character::to_code_point(first, next)
+            }
+            _ => first.into(),
+        })
+    }
+
+    /// `s.codePoints().toArray()`; an unpaired surrogate is one of its own.
+    pub fn code_points(&self) -> Vec<i32> {
+        char::decode_utf16(self.units().iter().copied())
             .map(|c| match c {
                 Ok(c) => c as i32,
                 Err(e) => e.unpaired_surrogate().into(),
             })
             .collect()
+    }
+
+    /// `s.substring(begin)`.
+    pub fn substring_from(&self, begin: i32) -> Result<JString, Throwable> {
+        self.substring(begin, self.length())
+    }
+
+    /// `s.substring(begin, end)`.
+    pub fn substring(&self, begin: i32, end: i32) -> Result<JString, Throwable> {
+        Ok(self.slice(range(begin, end, self.len())?))
+    }
+
+    /// `s.indexOf(what)` for a string, a `char` or a code point: -1 when it
+    /// is not there.
+    pub fn index_of(&self, what: impl Needle) -> i32 {
+        self.index_of_from(what, 0)
+    }
+
+    /// `s.indexOf(what, from)`.
+    pub fn index_of_from(&self, what: impl Needle, from: i32) -> i32 {
+        let from = (from.max(0) as usize).min(self.len());
+        let found = what
+            .needle()
+            .and_then(|what| find(&self.units(), &what, from));
+        index_or_minus_one(found)
+    }
+
+    /// `s.lastIndexOf(what)`.
+    pub fn last_index_of(&self, what: impl Needle) -> i32 {
+        self.last_index_of_from(what, i32::MAX)
+    }
+
+    /// `s.lastIndexOf(what, from)`: at `from` or earlier.
+    pub fn last_index_of_from(&self, what: impl Needle, from: i32) -> i32 {
+        let found = what
+            .needle()
+            .zip(usize::try_from(from).ok())
+            .and_then(|(what, from)| find_last(&self.units(), &what, from));
+        index_or_minus_one(found)
+    }
+
+    /// `s.contains(what)`.
+    pub fn contains(&self, what: impl Into<JString>) -> bool {
+        self.index_of(what.into()) >= 0
+    }
+
+    /// `s.startsWith(prefix)`.
+    pub fn starts_with(&self, prefix: impl Into<JString>) -> bool {
+        self.starts_with_at(prefix, 0)
+    }
+
+    /// `s.startsWith(prefix, offset)`.
+    pub fn starts_with_at(&self, prefix: impl Into<JString>, offset: i32) -> bool {
+        let units = self.units();
+        usize::try_from(offset)
+            .ok()
+            .and_then(|i| units.get(i..))
+            .is_some_and(|rest| rest.starts_with(&prefix.into().units()))
+    }
+
+    /// `s.endsWith(suffix)`.
+    pub fn ends_with(&self, suffix: impl Into<JString>) -> bool {
+        self.units().ends_with(&suffix.into().units())
+    }
+
+    /// `s.equals(other)`: `false` for `null`.
+    pub fn equals(&self, other: impl Text) -> bool {
+        other.text().is_some_and(|other| *self == other)
+    }
+
+    /// `s.equalsIgnoreCase(other)`: `false` for `null`.
+    pub fn equals_ignore_case(&self, other: impl Text) -> bool {
+        other.text().is_some_and(|other| {
+            self.len() == other.len() && self.compare_to_ignore_case(other) == 0
+        })
+    }
+
+    /// `s.compareTo(other)`: the difference of the first units that differ,
+    /// else of the lengths; not only -1, 0 or 1.
+    pub fn compare_to(&self, other: impl Into<JString>) -> i32 {
+        let other = other.into();
+        self.units()
+            .iter()
+            .zip(other.units().iter())
+            .find(|(a, b)| a != b)
+            .map_or(self.length() - other.length(), |(a, b)| {
+                i32::from(*a) - i32::from(*b)
+            })
+    }
+
+    /// `s.compareToIgnoreCase(other)`, `String.CASE_INSENSITIVE_ORDER`: each
+    /// character in upper case, then in lower case.
+    pub fn compare_to_ignore_case(&self, other: impl Into<JString>) -> i32 {
+        let other = other.into();
+        let (a, b) = (self.units(), other.units());
+        // The JDK looks at whole pairs only when each string has a
+        // character past U+00FF.
+        let pairs = [&a, &b].iter().all(|s| s.iter().any(|u| *u > 0xFF));
+        let fold = |units: &[u16], i: usize| {
+            let code = if pairs {
+                code_point_with(units, i)
+            } else {
+                units[i].into()
+            };
+            character::to_lower_case(character::to_upper_case(code))
+        };
+        (0..a.len().min(b.len()))
+            .filter(|i| a[*i] != b[*i])
+            .map(|i| fold(&a, i) - fold(&b, i))
+            .find(|difference| *difference != 0)
+            .unwrap_or(self.length() - other.length())
+    }
+
+    /// `s.hashCode()`.
+    pub fn hash_code(&self) -> i32 {
+        let add = |h: i32, unit: u16| h.wrapping_mul(31).wrapping_add(unit.into());
+        match &self.0 {
+            Repr::Ascii(s) => s.bytes().fold(0, |h, b| add(h, b.into())),
+            Repr::Wide(units) => units.iter().fold(0, |h, u| add(h, *u)),
+        }
+    }
+
+    /// `s.concat(other)`, `s + other` for two strings; `jvm::concat!(a, b)`
+    /// takes any values.
+    pub fn concat(&self, other: impl Into<JString>) -> JString {
+        let other = other.into();
+        if let (Repr::Ascii(a), Repr::Ascii(b)) = (&self.0, &other.0) {
+            return JString(Repr::Ascii([&**a, &**b].concat().into()));
+        }
+        JString::from_units(&[&*self.units(), &*other.units()].concat())
+    }
+
+    /// `s.repeat(count)`.
+    pub fn repeat(&self, count: i32) -> Result<JString, Throwable> {
+        let Ok(times) = usize::try_from(count) else {
+            return Err(Throwable::new(
+                "java.lang.IllegalArgumentException",
+                format!("count is negative: {count}"),
+            ));
+        };
+        Ok(match &self.0 {
+            Repr::Ascii(s) => JString(Repr::Ascii(s.repeat(times).into())),
+            Repr::Wide(units) => JString::from_units(&units.repeat(times)),
+        })
+    }
+
+    /// `s.replace(a, b)` for two strings or two `char`s: every `a`, from the
+    /// left. An empty `a` is before, between and after all the units.
+    pub fn replace(&self, a: impl Needle, b: impl Needle) -> JString {
+        let (Some(a), Some(b)) = (a.needle(), b.needle()) else {
+            return self.clone();
+        };
+        let units = self.units();
+        let (mut out, mut done) = (Vec::new(), 0);
+        while let Some(at) = find(&units, &a, done) {
+            out.extend_from_slice(&units[done..at]);
+            out.extend_from_slice(&b);
+            done = at + a.len();
+            if a.is_empty() {
+                out.extend(units.get(at));
+                done += 1;
+            }
+        }
+        out.extend_from_slice(units.get(done..).unwrap_or_default());
+        JString::from_units(&out)
     }
 
     /// `s.toUpperCase()` for the root locale: `straße` is `STRASSE`.
@@ -90,42 +377,257 @@ impl JString {
         JString::from_units(&units)
     }
 
+    /// `s.toLowerCase()` for the root locale. A capital sigma at the end of a
+    /// word is `ς`; next to a character other than a letter, a space or a
+    /// bracket the JDK looks for the word's end by rules that are not here,
+    /// and the program stops with a message.
+    pub fn to_lower_case(&self) -> JString {
+        if let Repr::Ascii(s) = &self.0 {
+            return JString(Repr::Ascii(s.to_ascii_lowercase().into()));
+        }
+        let codes = self.code_points();
+        let mut units = Vec::new();
+        for (i, code) in codes.iter().enumerate() {
+            match code {
+                0x130 => units.extend([0x69, 0x307]),
+                0x3A3 => {
+                    let before = i.checked_sub(1).map(|i| codes[i]);
+                    let last =
+                        is_letter_of_word(before) && !is_letter_of_word(codes.get(i + 1).copied());
+                    units.push(if last { 0x3C2 } else { 0x3C3 });
+                }
+                _ => push_code_point(&mut units, character::to_lower_case(*code)),
+            }
+        }
+        JString::from_units(&units)
+    }
+
     /// `s.trim()`: without the characters up to U+0020 at both ends.
     pub fn trim(&self) -> JString {
-        let units = self.to_char_array();
-        let start = units.iter().take_while(|u| **u <= 0x20).count();
-        let end = units[start..]
-            .iter()
-            .rev()
-            .take_while(|u| **u <= 0x20)
-            .count();
-        JString::from_units(&units[start..units.len() - end])
+        self.without_ends(|c| c <= 0x20, true, true)
     }
 
-    /// `s.toCharArray()`.
-    pub fn to_char_array(&self) -> Vec<u16> {
-        match &self.0 {
-            Repr::Ascii(s) => s.bytes().map(u16::from).collect(),
-            Repr::Wide(units) => units.to_vec(),
-        }
+    /// `s.strip()`: without `Character.isWhitespace` at both ends.
+    pub fn strip(&self) -> JString {
+        self.without_ends(character::is_whitespace, true, true)
     }
 
-    /// `s.concat(other)`, `s + other`.
-    pub fn concat(&self, other: impl Into<JString>) -> JString {
-        let other = other.into();
-        if let (Repr::Ascii(a), Repr::Ascii(b)) = (&self.0, &other.0) {
-            return JString(Repr::Ascii([&**a, &**b].concat().into()));
+    /// `s.stripLeading()`.
+    pub fn strip_leading(&self) -> JString {
+        self.without_ends(character::is_whitespace, true, false)
+    }
+
+    /// `s.stripTrailing()`.
+    pub fn strip_trailing(&self) -> JString {
+        self.without_ends(character::is_whitespace, false, true)
+    }
+
+    fn without_ends(&self, out: impl Fn(i32) -> bool, start: bool, end: bool) -> JString {
+        // No space is a surrogate, so the units can be looked at one by one.
+        let units = self.units();
+        let is_out = |u: &&u16| out(i32::from(**u));
+        let from = if start {
+            units.iter().take_while(is_out).count()
+        } else {
+            0
+        };
+        let cut = if end {
+            units[from..].iter().rev().take_while(is_out).count()
+        } else {
+            0
+        };
+        self.slice(from..units.len() - cut)
+    }
+
+    /// `s.split(regex)`: the parts between the matches, without the empty
+    /// ones at the end. `"".split(",")` is one empty part.
+    ///
+    /// Only an expression that means a fixed text is known: plain text, an
+    /// escaped character (`\\.`, `\\|`), one character in brackets (`[.]`),
+    /// `\\Q..\\E` and the empty one (between all units). Any other
+    /// (`\\s+`) stops the program with a message.
+    pub fn split(&self, regex: impl Into<JString>) -> Vec<JString> {
+        self.split_limit(regex, 0)
+    }
+
+    /// `s.split(regex, limit)`: at most `limit` parts when it is positive;
+    /// the empty ones at the end stay unless it is 0.
+    pub fn split_limit(&self, regex: impl Into<JString>, limit: i32) -> Vec<JString> {
+        let regex = regex.into();
+        let Some(by) = fixed_text(&regex.units()) else {
+            super::unsupported(&format!("split by the regular expression {regex}"));
+        };
+        let units = self.units();
+        let (mut parts, mut done) = (Vec::new(), 0);
+        while limit <= 0 || parts.len() + 1 < limit as usize {
+            // An empty match is never at the start.
+            let from = if by.is_empty() { done + 1 } else { done };
+            let Some(at) = find(&units, &by, from) else {
+                break;
+            };
+            parts.push(self.slice(done..at));
+            done = at + by.len();
         }
-        let mut units = self.to_char_array();
-        units.extend(other.to_char_array());
-        JString(Repr::Wide(units.into()))
+        if done == 0 && parts.is_empty() {
+            return vec![self.clone()];
+        }
+        parts.push(self.slice(done..units.len()));
+        if limit == 0 {
+            while parts.last().is_some_and(JString::is_empty) {
+                parts.pop();
+            }
+        }
+        parts
+    }
+
+    /// `String.join(separator, parts)`: `null` for a `None`.
+    pub fn join<T: Text>(separator: impl Into<JString>, parts: &[T]) -> JString {
+        let separator = separator.into();
+        let mut units = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                units.extend_from_slice(&separator.units());
+            }
+            match part.text() {
+                Some(text) => units.extend_from_slice(&text.units()),
+                None => units.extend("null".encode_utf16()),
+            }
+        }
+        JString::from_units(&units)
+    }
+
+    /// `s.lines().toList()`: ended by `\n`, `\r` or `\r\n`; no empty one at
+    /// the end.
+    pub fn lines(&self) -> Vec<JString> {
+        let units = self.units();
+        let (mut lines, mut start, mut at) = (Vec::new(), 0, 0);
+        while at < units.len() {
+            if units[at] != 0x0A && units[at] != 0x0D {
+                at += 1;
+                continue;
+            }
+            lines.push(self.slice(start..at));
+            at += if units[at..].starts_with(&[0x0D, 0x0A]) {
+                2
+            } else {
+                1
+            };
+            start = at;
+        }
+        if start < units.len() {
+            lines.push(self.slice(start..units.len()));
+        }
+        lines
     }
 }
 
-/// Adds the one or two units of `code`.
-pub(super) fn push_code_point(units: &mut Vec<u16>, code: i32) {
-    // Every caller has a code point.
-    units.extend(character::to_chars(code).unwrap_or_default());
+/// Whether the character next to a capital sigma belongs to its word.
+fn is_letter_of_word(code: Option<i32>) -> bool {
+    let Some(code) = code else {
+        return false;
+    };
+    if character::is_upper_case(code) || character::is_lower_case(code) {
+        return true;
+    }
+    if character::is_whitespace(code)
+        || (code < 0x80 && b"()[]{}<>,;!?/+*=|&".contains(&(code as u8)))
+    {
+        return false;
+    }
+    super::unsupported("toLowerCase of a capital sigma next to this character")
+}
+
+/// The text a regular expression stands for, when it is a fixed one.
+fn fixed_text(regex: &[u16]) -> Option<Vec<u16>> {
+    let ascii = |c: char| c as u16;
+    if let Some(quoted) = regex.strip_prefix(&[ascii('\\'), ascii('Q')]) {
+        let quoted = quoted.strip_suffix(&[ascii('\\'), ascii('E')])?;
+        return find(quoted, &[ascii('\\'), ascii('E')], 0)
+            .is_none()
+            .then(|| quoted.to_vec());
+    }
+    if let [open, c, close] = regex {
+        if *open == ascii('[') && *close == ascii(']') {
+            let plain = *c < 0x80 && !"^[]\\&".contains(char::from(*c as u8));
+            return plain.then(|| vec![*c]);
+        }
+    }
+    let mut text = Vec::new();
+    let mut units = regex.iter().copied();
+    while let Some(unit) = units.next() {
+        if character::is_surrogate(unit) {
+            text.push(unit);
+            continue;
+        }
+        let c = char::from_u32(unit.into())?;
+        if c == '\\' {
+            let escaped = char::from_u32(units.next()?.into())?;
+            text.push(match escaped {
+                't' => 0x09,
+                'n' => 0x0A,
+                'r' => 0x0D,
+                'f' => 0x0C,
+                c if c.is_ascii() && !c.is_ascii_alphanumeric() => ascii(c),
+                _ => return None,
+            });
+        } else if "^$.|?*+()[{".contains(c) {
+            return None;
+        } else {
+            text.push(unit);
+        }
+    }
+    // Half of a pair matches no half of a pair in the text.
+    let whole = char::decode_utf16(text.iter().copied()).all(|c| c.is_ok());
+    whole.then_some(text)
+}
+
+impl PartialEq for JString {
+    fn eq(&self, other: &JString) -> bool {
+        match (&self.0, &other.0) {
+            (Repr::Ascii(a), Repr::Ascii(b)) => a == b,
+            (Repr::Wide(a), Repr::Wide(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for JString {}
+
+impl PartialEq<str> for JString {
+    fn eq(&self, other: &str) -> bool {
+        self.units().iter().copied().eq(other.encode_utf16())
+    }
+}
+
+impl PartialEq<&str> for JString {
+    fn eq(&self, other: &&str) -> bool {
+        *self == **other
+    }
+}
+
+/// The order of `compareTo`.
+impl Ord for JString {
+    fn cmp(&self, other: &JString) -> Ordering {
+        self.units().cmp(&other.units())
+    }
+}
+
+impl PartialOrd for JString {
+    fn partial_cmp(&self, other: &JString) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for JString {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash_code().hash(state);
+    }
+}
+
+impl Default for JString {
+    fn default() -> JString {
+        JString::new("")
+    }
 }
 
 impl From<&str> for JString {
@@ -201,5 +703,42 @@ impl<T: Text> Text for Option<T> {
 impl<T: Text + ?Sized> Text for &T {
     fn text(&self) -> Option<JString> {
         (**self).text()
+    }
+}
+
+/// What `indexOf`, `lastIndexOf` and `replace` look for: a string, a `char`
+/// (`u16`) or a code point (`i32`).
+pub trait Needle {
+    /// Its units; `None` for an `int` that is no code point.
+    fn needle(&self) -> Option<Vec<u16>>;
+}
+
+impl Needle for str {
+    fn needle(&self) -> Option<Vec<u16>> {
+        Some(self.encode_utf16().collect())
+    }
+}
+
+impl Needle for JString {
+    fn needle(&self) -> Option<Vec<u16>> {
+        Some(self.to_char_array())
+    }
+}
+
+impl Needle for u16 {
+    fn needle(&self) -> Option<Vec<u16>> {
+        Some(vec![*self])
+    }
+}
+
+impl Needle for i32 {
+    fn needle(&self) -> Option<Vec<u16>> {
+        character::to_chars(*self).ok()
+    }
+}
+
+impl<T: Needle + ?Sized> Needle for &T {
+    fn needle(&self) -> Option<Vec<u16>> {
+        (**self).needle()
     }
 }

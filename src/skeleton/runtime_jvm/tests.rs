@@ -6,7 +6,7 @@
 #![allow(clippy::approx_constant, clippy::type_complexity)]
 
 use super::runtime_jvm_tests as jvm;
-use jvm::{JString, Throwable, V};
+use jvm::{JString, StringBuilder, Throwable, V};
 
 /// A Java value of the tables.
 #[derive(Debug, Clone, Copy)]
@@ -172,7 +172,7 @@ impl Digest {
         if std::env::var_os("JVM_TRACE").is_some() {
             println!("{line:?}");
         }
-        for unit in line.encode_utf16().chain([0x0A]) {
+        for unit in js(line).to_char_array().into_iter().chain([0x0A]) {
             self.0 = (self.0 ^ u64::from(unit)).wrapping_mul(0x100_0000_01b3);
         }
     }
@@ -683,4 +683,203 @@ fn formats_match_the_jdk() {
     );
     fails.check("format!", &res(text), "=pen |  7|2.3|true|x|s");
     fails.report();
+}
+
+// ------------------------------------------------------------- strings
+
+impl Show for Vec<JString> {
+    fn show(self) -> String {
+        let parts: String = self.iter().map(|s| format!("[{}]", rs(s))).collect();
+        format!("{}{parts}", self.len())
+    }
+}
+
+fn about(s: &JString) -> String {
+    let mut reversed = StringBuilder::from_text(s);
+    reversed.reverse();
+    let parts = [
+        s.length().to_string(),
+        s.is_empty().to_string(),
+        s.is_blank().to_string(),
+        s.hash_code().to_string(),
+        rs(&s.trim()),
+        rs(&s.strip()),
+        rs(&s.strip_leading()),
+        rs(&s.strip_trailing()),
+        rs(&s.to_upper_case()),
+        rs(&s.to_lower_case()),
+        rs(&reversed.to_jstring()),
+        s.code_points().len().to_string(),
+        rs(&s.repeat(2).unwrap()),
+    ];
+    parts.join("|")
+}
+
+fn string_pair(a: &JString, b: &JString) -> String {
+    [
+        a.compare_to(b).to_string(),
+        a.compare_to_ignore_case(b).to_string(),
+        a.equals(b).to_string(),
+        a.equals_ignore_case(b).to_string(),
+        a.index_of(b).to_string(),
+        a.last_index_of(b).to_string(),
+        a.contains(b).to_string(),
+        a.starts_with(b).to_string(),
+        a.ends_with(b).to_string(),
+        a.starts_with_at(b, 1).to_string(),
+        a.index_of_from(b, 1).to_string(),
+        a.last_index_of_from(b, 1).to_string(),
+        rs(&a.concat(b)),
+        rs(&a.replace(b, "<>")),
+    ]
+    .join(" ")
+}
+
+const UNITS: [u16; 12] = [
+    0x61, 0x62, 0x41, 0x42, 0x20, 0x2C, 0x2E, 0xE9, 0xDF, 0xAC00, 0xD83D, 0xDE00,
+];
+
+fn some_text(r: &mut Rng, most: u64) -> JString {
+    let count = r.below(most);
+    let units: Vec<u16> = (0..count).map(|_| UNITS[r.below(12) as usize]).collect();
+    JString::from_units(&units)
+}
+
+#[test]
+fn strings_match_the_jdk() {
+    let mut fails = Fails::default();
+    for (op, args, want) in STRING_ROWS {
+        let got = match (*op, *args) {
+            ("about", [S(s)]) => ok(about(&js(s))),
+            ("charAt", [S(s), I(i)]) => res(js(s).char_at(*i).map(i32::from)),
+            ("codePointAt", [S(s), I(i)]) => res(js(s).code_point_at(*i)),
+            ("substring", [S(s), I(i)]) => res(js(s).substring_from(*i)),
+            ("substring" | "subSequence", [S(s), I(a), I(b)]) => res(js(s).substring(*a, *b)),
+            ("toLowerCase", [S(s)]) => ok(js(s).to_lower_case()),
+            ("pair", [S(a), S(b)]) => ok(string_pair(&js(a), &js(b))),
+            ("indexOf", [S(a), S(b), I(i)]) => ok(js(a).index_of_from(js(b), *i)),
+            ("indexOf", [S(a), C(b), I(i)]) => ok(js(a).index_of_from(*b, *i)),
+            ("indexOf", [S(a), I(b), I(i)]) => ok(js(a).index_of_from(*b, *i)),
+            ("indexOf", [S(a), I(b)]) => ok(js(a).index_of(*b)),
+            ("lastIndexOf", [S(a), S(b), I(i)]) => ok(js(a).last_index_of_from(js(b), *i)),
+            ("lastIndexOf", [S(a), C(b), I(i)]) => ok(js(a).last_index_of_from(*b, *i)),
+            ("lastIndexOf", [S(a), I(b)]) => ok(js(a).last_index_of(*b)),
+            ("startsWith", [S(a), S(b), I(i)]) => ok(js(a).starts_with_at(js(b), *i)),
+            ("repeat", [S(s), I(n)]) => res(js(s).repeat(*n)),
+            ("replace", [S(s), C(a), C(b)]) => ok(js(s).replace(*a, *b)),
+            ("replace", [S(s), S(a), S(b)]) => ok(js(s).replace(js(a), js(b))),
+            ("split", [S(s), S(by)]) => ok(js(s).split(js(by))),
+            ("split", [S(s), S(by), I(n)]) => ok(js(s).split_limit(js(by), *n)),
+            ("join", [S(by), parts @ ..]) => {
+                let parts: Vec<Option<JString>> = parts
+                    .iter()
+                    .map(|p| match p {
+                        S(s) => Some(js(s)),
+                        _ => None,
+                    })
+                    .collect();
+                ok(JString::join(js(by), &parts))
+            }
+            ("lines", [S(s)]) => ok(js(s).lines()),
+            other => panic!("{other:?}"),
+        };
+        fails.check((op, args), &got, want);
+    }
+    let joined = jvm::concat!("n=", 1, b'c' as u16, None::<i32>, 1.0, js("\u{1F600}"));
+    fails.check("concat!", &rs(&joined), "n=1cnull1.0\u{1F600}");
+    // Rust text and the order and equality of a map key.
+    let s = JString::new("b");
+    assert!(s == "b" && s > JString::new("a") && s.equals("b") && !s.equals(None::<JString>));
+    // U+FFFF is one unit, the emoji's first one is smaller.
+    assert!(js("\u{1F600}") < js("\u{FFFF}"));
+    fails.report();
+    let (count, want) = STRING_SWEEP;
+    let (mut r, mut d) = (Rng(INT_SWEEP.0), Digest::new());
+    for _ in 0..count {
+        let (a, b, c) = (
+            some_text(&mut r, 9),
+            some_text(&mut r, 4),
+            some_text(&mut r, 3),
+        );
+        d.add(&about(&a));
+        d.add(&string_pair(&a, &b));
+        d.add(&string_pair(&a, &a.to_upper_case()));
+        d.add(&rs(&a.replace(&b, &c)));
+        let splits = [a.split(","), a.split_limit("", 3), a.split_limit(" ", -1)];
+        d.add(&splits.map(Show::show).concat());
+    }
+    assert_eq!(d.0, want);
+}
+
+/// One random change of a builder, the same as in `JvmExpected.java`.
+fn change(r: &mut Rng, b: &mut StringBuilder) -> String {
+    let op = r.below(10);
+    let x = r.below(b.length() as u64 + 2) as i32;
+    let y = x + r.below(4) as i32 - if r.below(9) == 0 { 2 } else { 0 };
+    let s = some_text(r, 4);
+    let done = match op {
+        0..=2 => Ok(b.append(&s)),
+        3 => b.insert(x, &s),
+        4 => Ok(b.reverse()),
+        5 => b.delete_char_at(x),
+        6 => b.delete(x, y),
+        7 => b.replace(x, y, &s),
+        8 => b.set_length(y),
+        _ => {
+            let (first, last) = (b.index_of(&s), b.last_index_of(&s));
+            return format!("={first} {last} {} {}", b.length(), rs(&b.to_jstring()));
+        }
+    };
+    let got = res(done.map(|b| b.to_jstring()));
+    format!("{got} {}", rs(&b.to_jstring()))
+}
+
+#[test]
+fn builders_match_the_jdk() {
+    let mut fails = Fails::default();
+    for (op, args, want) in BUILDER_ROWS {
+        let mut b = StringBuilder::new();
+        if let [S(s), ..] = args {
+            b.append(js(s));
+        }
+        let text = |b: Result<&mut StringBuilder, Throwable>| res(b.map(|b| b.to_jstring()));
+        let got = match (*op, *args) {
+            ("append", [x]) => {
+                let mut b = StringBuilder::from_text("<");
+                b.append(value(x)).append(">");
+                ok(b.to_jstring())
+            }
+            ("charAt", [_, I(i)]) => res(b.char_at(*i).map(i32::from)),
+            ("setCharAt", [_, I(i)]) => text(b.set_char_at(*i, b'X'.into())),
+            ("deleteCharAt", [_, I(i)]) => text(b.delete_char_at(*i)),
+            ("setLength", [_, I(i)]) => text(b.set_length(*i)),
+            ("insert", [_, I(i)]) => text(b.insert(*i, "XY")),
+            ("substring", [_, I(i)]) => res(b.substring_from(*i)),
+            ("substring", [_, I(i), I(k)]) => res(b.substring(*i, *k)),
+            ("delete", [_, I(i), I(k)]) => text(b.delete(*i, *k)),
+            ("replace", [_, I(i), I(k)]) => text(b.replace(*i, *k, "XYZ")),
+            ("appendCodePoint", [I(x), I(y)]) => {
+                let done = b.append_code_point(*x).map(|_| ());
+                text(done.and_then(|()| b.append_code_point(*y)))
+            }
+            other => panic!("{other:?}"),
+        };
+        fails.check((op, args), &got, want);
+    }
+    fails.report();
+    let (count, want) = BUILDER_SWEEP;
+    // The strings of the other sweep came first.
+    let (mut r, mut d) = (Rng(INT_SWEEP.0), Digest::new());
+    for _ in 0..STRING_SWEEP.0 {
+        for most in [9, 4, 3] {
+            some_text(&mut r, most);
+        }
+    }
+    for _ in 0..count {
+        let mut b = StringBuilder::from_text(some_text(&mut r, 6));
+        for _ in 0..10 {
+            d.add(&change(&mut r, &mut b));
+        }
+    }
+    assert_eq!(d.0, want);
 }

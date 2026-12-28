@@ -44,6 +44,7 @@ public class JvmExpected {
             characters();
             doubles();
             formats();
+            strings();
         }
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
         stdout.print(out);
@@ -810,6 +811,183 @@ public class JvmExpected {
             format(f.toString(), 7, 2.5);
         }
         end();
+    }
+
+    // ------------------------------------------------------- strings
+
+    static final String[] STRINGS = {
+        "", "a", "abc", "Hello, World", "  pad\t", "\u00a0x\u2003", "\u2003\u3000", "\u0000x\u001f", "\uac00\ub098\ub2e4",
+        "stra\u00dfe", "\u0130stanbul", "TITLE", "\ud83d\ude00", "a\ud83d\ude00b", "\ud83d", "\ude00\ud83d", "\ufb01x",
+        "\ud801\udc28\ud801\udc00", "\u01c5", "\u00b5\u00ff", "aXbXc", "line\n", "\u1e9e",
+    };
+
+    /** What `toLowerCase` makes of a capital sigma. */
+    static final String[] SIGMAS = {
+        "\u03a3", "\u0391\u03a3", "\u03a3\u0391", "\u0391\u03a3\u0391", "\u039f\u0394\u039f\u03a3 \u0391", "\u0391\u03a3, x",
+        "a\u03a3", "\u03a3\u03a3", "\u0391\u03a3\n", " \u03a3 ", "\u0391\u03a3)", "(\u03a3\u0391)",
+    };
+
+    static String about(String s) {
+        StringJoiner j = new StringJoiner("|");
+        j.add("" + s.length()).add("" + s.isEmpty()).add("" + s.isBlank()).add("" + s.hashCode()).add(s.trim()).add(s.strip())
+            .add(s.stripLeading()).add(s.stripTrailing()).add(s.toUpperCase()).add(s.toLowerCase())
+            .add(new StringBuilder(s).reverse()).add("" + s.codePointCount(0, s.length())).add(s.repeat(2));
+        return j.toString();
+    }
+
+    static String pair(String a, String b) {
+        StringJoiner j = new StringJoiner(" ");
+        j.add("" + a.compareTo(b)).add("" + a.compareToIgnoreCase(b)).add("" + a.equals(b)).add("" + a.equalsIgnoreCase(b))
+            .add("" + a.indexOf(b)).add("" + a.lastIndexOf(b)).add("" + a.contains(b)).add("" + a.startsWith(b))
+            .add("" + a.endsWith(b)).add("" + a.startsWith(b, 1)).add("" + a.indexOf(b, 1)).add("" + a.lastIndexOf(b, 1))
+            .add(a.concat(b)).add(a.replace(b, "<>"));
+        return j.toString();
+    }
+
+    static final String[] SEPARATORS = {",", "", " ", "ab", "\\.", "\\|", ".", "[.]", "[|]", "\\\\", "\\t", "\\t", "\\n", ";",
+        "\\Qa.b\\E", "\ud83d\ude00", "\uac00", "]", "}", "\\$", "::", "-", "\\-", "#", "=", "\\+"};
+
+    static final String UNITS = "abAB ,.\u00e9\u00df\uac00\ud83d\ude00";
+
+    static String someText(Rng r, int most) {
+        StringBuilder b = new StringBuilder();
+        for (int n = r.below(most); n > 0; n--) b.append(UNITS.charAt(r.below(UNITS.length())));
+        return b.toString();
+    }
+
+    static void strings() {
+        table("STRING_ROWS");
+        for (String s : STRINGS) {
+            row("about", () -> about(s), s);
+            for (int i = -1; i <= Math.min(s.length(), 4); i++) {
+                int at = i;
+                row("charAt", () -> (int) s.charAt(at), s, at);
+                row("codePointAt", () -> s.codePointAt(at), s, at);
+                row("substring", () -> s.substring(at), s, at);
+            }
+        }
+        for (String s : SIGMAS) row("toLowerCase", () -> s.toLowerCase(), s);
+        for (char c : "()[]{}<>,;!?/+*=|&\t\u3000".toCharArray()) {
+            String s = "\u0391\u03a3" + c + "\u03a3\u0391";
+            row("toLowerCase", () -> s.toLowerCase(), s);
+        }
+        for (int a = -1; a <= 5; a++) {
+            for (int b = -1; b <= 5; b++) {
+                int from = a, to = b;
+                row("substring", () -> "a\ud83d\ude00z".substring(from, to), "a\ud83d\ude00z", from, to);
+                if (a < 2) row("subSequence", () -> "abc".subSequence(from, to), "abc", from, to);
+            }
+        }
+        for (String a : STRINGS) {
+            for (String b : new String[] {"", "a", "A", "abc", "ABC", "x", "\ud83d", "\ude00", "\ud83d\ude00", "STRASSE", "\uac00",
+                "title", "\ud801\udc00\ud801\udc28", "\uffff", "i\u0307stanbul", "\u00b5\u0178"}) {
+                row("pair", () -> pair(a, b), a, b);
+            }
+        }
+        for (int from : new int[] {Integer.MIN_VALUE, -1, 0, 1, 3, 4, 7, Integer.MAX_VALUE}) {
+            row("indexOf", () -> "abcabca".indexOf("a", from), "abcabca", "a", from);
+            row("indexOf", () -> "abcabca".indexOf("", from), "abcabca", "", from);
+            row("indexOf", () -> "abcabca".indexOf('c', from), "abcabca", 'c', from);
+            row("indexOf", () -> "abcabca".indexOf(0x1F600, from), "abcabca", 0x1F600, from);
+            row("lastIndexOf", () -> "abcabca".lastIndexOf("a", from), "abcabca", "a", from);
+            row("lastIndexOf", () -> "abcabca".lastIndexOf("", from), "abcabca", "", from);
+            row("lastIndexOf", () -> "abcabca".lastIndexOf('c', from), "abcabca", 'c', from);
+            row("startsWith", () -> "abcabca".startsWith("ab", from), "abcabca", "ab", from);
+        }
+        for (int c : new int[] {'a', 0xD83D, 0xDE00, 0x1F600, -1, 0x110000, 0x1006}) {
+            row("indexOf", () -> "xa\ud83d\ude00\ud83d".indexOf(c), "xa\ud83d\ude00\ud83d", c);
+            row("lastIndexOf", () -> "xa\ud83d\ude00\ud83d".lastIndexOf(c), "xa\ud83d\ude00\ud83d", c);
+        }
+        for (int n : new int[] {-1, 0, 1, 3}) row("repeat", () -> "ab".repeat(n), "ab", n);
+        row("replace", () -> "aXbXc".replace('X', '-'), "aXbXc", 'X', '-');
+        row("replace", () -> "a\ud83d\ude00".replace('\ud83d', '-'), "a\ud83d\ude00", '\ud83d', '-');
+        row("replace", () -> "aaa".replace("aa", "b"), "aaa", "aa", "b");
+        row("replace", () -> "abc".replace("", "-"), "abc", "", "-");
+        row("replace", () -> "\ud83d\ude00".replace("", "-"), "\ud83d\ude00", "", "-");
+        row("replace", () -> "a.b.c".replace(".", ""), "a.b.c", ".", "");
+        for (String s : new String[] {"", ",", ",,", "a,b,c", ",a,,b,,", "a", "a b  c ", "x.y|z", "ab1ab2ab", "a\\b", "1\t2\n3", "a.b!a.b",
+            "\ud83d\ude00a\ud83d\ude00\ud83d", "\uac00\uac01\uac00", "a::b::", "k=v=w", "a-b-c", "{x}[y]#$z$"}) {
+            for (String by : SEPARATORS) {
+                // `.` alone is a pattern, and `[.]` is none for these.
+                if (by.equals(".")) continue;
+                if (s.split(by, -1).length == 1 && !s.isEmpty() && !by.equals(",")) continue;
+                row("split", () -> s.split(by), s, by);
+                for (int limit : new int[] {-1, 1, 2, 3}) {
+                    if (by.length() < 2 || limit == 2) row("split", () -> s.split(by, limit), s, by, limit);
+                }
+            }
+        }
+        row("join", () -> String.join(", ", "a", "b", "", "c"), ", ", "a", "b", "", "c");
+        row("join", () -> String.join("-", "a", null), "-", "a", null);
+        row("join", () -> String.join("-"), "-");
+        for (String s : new String[] {"", "a", "a\nb", "a\n", "\n", "a\r\nb\rc\n\nd", "\r\n\r"}) {
+            row("lines", () -> s.lines().toArray(String[]::new), s);
+        }
+        end();
+
+        table("BUILDER_ROWS");
+        for (int i = -1; i <= 4; i++) {
+            int at = i;
+            row("charAt", () -> (int) new StringBuilder("abc").charAt(at), "abc", at);
+            row("setCharAt", () -> { StringBuilder b = new StringBuilder("abc"); b.setCharAt(at, 'X'); return b; }, "abc", at);
+            row("deleteCharAt", () -> new StringBuilder("abc").deleteCharAt(at), "abc", at);
+            row("setLength", () -> { StringBuilder b = new StringBuilder("abc"); b.setLength(at); return b; }, "abc", at);
+            row("insert", () -> new StringBuilder("abc").insert(at, "XY"), "abc", at);
+            row("substring", () -> new StringBuilder("abc").substring(at), "abc", at);
+            for (int k = -1; k <= 5; k++) {
+                int to = k;
+                row("substring", () -> new StringBuilder("abc").substring(at, to), "abc", at, to);
+                row("delete", () -> new StringBuilder("abc").delete(at, to), "abc", at, to);
+                row("replace", () -> new StringBuilder("abc").replace(at, to, "XYZ"), "abc", at, to);
+            }
+        }
+        for (Object v : new Object[] {null, true, (byte) -1, (short) 5, 'c', '\ud83d', 12, 13L, 1.0f, 1.0E10, "s", new Obj("obj", 1)}) {
+            row("append", () -> new StringBuilder("<").append(v).append(">"), v);
+            row("append", () -> new StringBuilder("<>").insert(1, v), v);
+            row("append", () -> "<" + v + ">", v);
+        }
+        row("appendCodePoint", () -> new StringBuilder().appendCodePoint(0x1F600).appendCodePoint(65), 0x1F600, 65);
+        row("appendCodePoint", () -> new StringBuilder().appendCodePoint(65).appendCodePoint(0x110000), 65, 0x110000);
+        end();
+
+        Rng r = new Rng(seed);
+        Digest d = new Digest();
+        for (int i = 0; i < 6000 * times; i++) {
+            String a = someText(r, 9), b = someText(r, 4), c = someText(r, 3);
+            d.add(about(a));
+            d.add(pair(a, b));
+            d.add(pair(a, a.toUpperCase()));
+            d.add(a.replace(b, c));
+            d.add(show(a.split(",")) + show(a.split("", 3)) + show(a.split(" ", -1)));
+        }
+        line("");
+        line("pub const STRING_SWEEP: (usize, u64) = (" + 6000 * times + ", " + d + ");");
+        d = new Digest();
+        for (int i = 0; i < 1500 * times; i++) {
+            StringBuilder b = new StringBuilder(someText(r, 6));
+            for (int k = 0; k < 10; k++) d.add(change(r, b));
+        }
+        line("");
+        line("pub const BUILDER_SWEEP: (usize, u64) = (" + 1500 * times + ", " + d + ");");
+    }
+
+    /** One random change of a builder, the same in tests.rs. */
+    static String change(Rng r, StringBuilder b) {
+        int op = r.below(10), x = r.below(b.length() + 2), y = x + r.below(4) - (r.below(9) == 0 ? 2 : 0);
+        String s = someText(r, 4);
+        String got = result(() -> {
+            switch (op) {
+                case 0: case 1: case 2: return b.append(s);
+                case 3: return b.insert(x, s);
+                case 4: return b.reverse();
+                case 5: return b.deleteCharAt(x);
+                case 6: return b.delete(x, y);
+                case 7: return b.replace(x, y, s);
+                case 8: b.setLength(y); return b;
+                default: return b.indexOf(s) + " " + b.lastIndexOf(s) + " " + b.length();
+            }
+        });
+        return got + " " + b;
     }
 
     // --------------------------------------------------------- tables

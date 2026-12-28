@@ -39,13 +39,17 @@ pub mod math;
 mod radix;
 pub mod short;
 mod string;
+mod string_builder;
 mod tables;
 mod throwable;
 mod value;
 
 #[allow(unused_imports)]
 pub use math::{Int, Num};
-pub use string::{JString, Text};
+#[allow(unused_imports)]
+pub use string::{JString, Needle, Text};
+#[allow(unused_imports)]
+pub use string_builder::StringBuilder;
 pub use throwable::Throwable;
 pub use value::{V, Value};
 
@@ -136,5 +140,15 @@ macro_rules! format_values {
     };
 }
 
+/// `a + b + ...` where one of the first two is a string: `jvm::concat!(a, 1,
+/// "x")`. Numbers before the first string are added first in Java.
+macro_rules! concat_values {
+    ($($arg:expr),+ $(,)?) => {{
+        let mut text = jvm::StringBuilder::new();
+        $(text.append(&$arg);)+
+        text.to_jstring()
+    }};
+}
+
 #[allow(unused_imports)]
-pub(crate) use format_values as format;
+pub(crate) use {concat_values as concat, format_values as format};
