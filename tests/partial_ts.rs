@@ -136,8 +136,9 @@ fn timed(times: f64, more: f64, mut measure: impl FnMut() -> Vec<f64>) -> Vec<f6
 /// core is third depends on the machine (issue #123): `similarity`, or
 /// `distance` it calls. The boundary costs a call of `similarity` 1.66 µs
 /// (its values and strings counted), about what the call takes: timed
-/// below that (0.5 µs on a fast machine) its score is no gain, and only
-/// then may a function outside the core be third.
+/// below that (0.5 µs on a fast machine), or above it by less than the
+/// profile can tell, its score is no gain, and only then may a function
+/// outside the core be third.
 #[test]
 fn suggest_puts_the_ts_core_in_the_top_three() {
     let dir = tempfile::tempdir().unwrap();
@@ -154,9 +155,13 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
     assert!(top.contains(&"matchcore.ts:matchAll"), "{top:?}");
     assert!(top.contains(&"matchcore.ts:rank"), "{top:?}");
     let similarity = entry(&report, "matchcore.ts:similarity");
+    // Its time is some 500 samples of 100 µs, which are off by about the
+    // root of their number, 4%. A CI run timed 1.667 µs a call and gave it
+    // a score of 0.1 ms of 51 ms, behind a function outside the core.
+    let total = similarity["profile"]["total_s"].as_f64().unwrap();
+    let score = similarity["score_s"].as_f64().unwrap();
     assert!(
-        top.iter().all(|id| id.starts_with("matchcore.ts:"))
-            || similarity["score_s"].as_f64().unwrap() <= 0.0,
+        top.iter().all(|id| id.starts_with("matchcore.ts:")) || score <= 0.04 * total,
         "{top:?} {similarity}"
     );
     // Not because the boundary is counted too high.

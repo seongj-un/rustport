@@ -152,7 +152,7 @@ impl Decl {
             DeclBody::Struct { fields, .. } => fields.iter().map(|f| &f.ty).collect(),
             DeclBody::Tagged { variants, .. } => variants
                 .iter()
-                .flat_map(|(_, _, fields)| fields.iter().map(|f| &f.ty))
+                .flat_map(|v| v.fields.iter().map(|f| &f.ty))
                 .collect(),
         }
     }
@@ -175,7 +175,7 @@ impl Decl {
             DeclBody::Struct { fields, .. } => named(owner, fields),
             DeclBody::Tagged { variants, .. } => variants
                 .iter_mut()
-                .flat_map(|(_, _, fields)| named(owner, fields))
+                .flat_map(|v| named(owner, &mut v.fields))
                 .collect(),
         }
     }
@@ -296,7 +296,7 @@ impl<'d> Held<'d> {
                     self.ways_to_params(t, module, way, ways);
                 }
             }
-            RTy::Param(name, _) => ways.push((name, way.clone())),
+            RTy::Param(name) => ways.push((name, way.clone())),
             RTy::Named { path, args, .. } => {
                 if let Some(number) = self.number(path, module) {
                     let params = self.by_value[number].len();
@@ -576,7 +576,7 @@ impl Types<'_> {
                 lost(&declared.module, ty);
             }
         }
-        for ((module, _), ty) in &mut self.anon {
+        for ((module, _), (ty, _)) in &mut self.anon {
             lost(module, ty);
         }
     }

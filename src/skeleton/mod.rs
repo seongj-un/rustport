@@ -613,6 +613,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         }
     }
     notes.append(&mut types.boxed);
+    notes.append(&mut types.json_notes);
 
     let mut builder = Gen {
         program,
@@ -662,7 +663,9 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     Skeleton {
         package: package.to_string(),
         modules,
-        json_reads: builder.types.json.map(|j| j.reads).unwrap_or_default(),
+        json_reads: (builder.types.json.as_ref())
+            .map(|j| j.reads.clone())
+            .unwrap_or_default(),
         slots: builder.slots,
         notes: one_line_each(builder.notes),
         thrown,
@@ -686,14 +689,16 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
 
 /// rustc gives up at 128 types inside each other when it looks for what a
 /// value drops (E0320) and how large it is: 64 interfaces whose field is
-/// `Next | null`. For a program that comes near it, the attribute of the
-/// crate's root that raises the limit, with room for what one level of
-/// `depth` may cost rustc in the steps after the check.
+/// `Next | null`. A release build looks into the library's types as well
+/// and gives up sooner (E0275, issue #200): at 18 interfaces whose field is
+/// a `Map` of the next, a `depth` of 36, and 240 of those levels took a
+/// limit of 896. The attribute of the crate's root that raises the limit,
+/// for a program more than half as deep as that.
 fn recursion_limit(depth: usize) -> String {
-    if depth <= 96 {
+    if depth <= 16 {
         return String::new();
     }
-    format!("#![recursion_limit = \"{}\"]\n", depth * 4)
+    format!("#![recursion_limit = \"{}\"]\n", 128 + depth * 4)
 }
 
 /// A Python method name in Rust: a dunder method is `py_` and its name
@@ -1052,9 +1057,11 @@ impl Gen<'_> {
     /// Rust names of every function and constant, so imports and other
     /// modules can refer to them.
     fn name_values(&mut self) {
+        // `struct N(..)` is a function `N` as well: `const n` is `N2`, in
+        // every module, for one can import them both.
+        let wrappers = self.types.wrappers();
         for module in &self.program.modules {
-            // `struct N(..)` is a function `N` as well: `const n` is `N2`.
-            let mut taken = self.types.wrappers(&self.modules_by_file[&module.file]);
+            let mut taken: BTreeSet<String> = BTreeSet::new();
             for item in &module.items {
                 let mut name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
@@ -1075,6 +1082,7 @@ impl Gen<'_> {
                 let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
                     taken.contains(n)
+                        || wrappers.contains(n)
                         || is_module_init(n)
                         || (python && n == "main_guard")
                         || runtime.reserves(n)
