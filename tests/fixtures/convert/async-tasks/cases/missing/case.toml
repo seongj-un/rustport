@@ -1,0 +1,2 @@
+# The error of `finish` goes through `main` to its `.catch`: exit code 1.
+args = ["done", "c"]

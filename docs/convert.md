@@ -162,7 +162,6 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 다음은 시그니처를 규칙으로 정하지 못합니다. 그 함수는 모델이 시그니처까지 통째로 쓰고, 이유는 보고서의 `notes`와 함수별 `unmapped`에 남습니다.
 
 - 제네릭 함수(타입 매개변수의 제약이 중간 표현에 없음)
-- `async` 함수(진입점에서 닿으면 아래 "비동기 코드"처럼 멈춤)
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
 - 키가 해시할 수 없는 타입인 `Map`/`Set`
 - 반환 타입이 `unknown`/`any`인 함수
@@ -217,6 +216,12 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 현재 시각: `new Date()`, `Date()`, `Date.now()`
   - 진입점에서 닿는 코드에 있으면 프런트엔드가 `local time outside the v1 range (<이름>)`로 표시하고, `convert`가 파일 작업처럼 모델을 부르지 않고 멈춥니다(보고서 `local_time_outside_v1`).
     - 닿는 코드는 모듈 최상위 코드에서 시작해, 부르거나 값으로 넘기는(`items.map(format)`) 함수를 따라갑니다.
+    - 호출이 이름으로 가리키지 않는 함수도 닿는 것으로 봅니다(issue #263, `frontends/ts/reach.mjs`). 전에는 인터페이스나 부모 클래스를 거쳐 불리는 메서드 안의 `Date.now()`를 "닿지 않는 함수"라고 안내하고 지나갔습니다.
+      - 닿는 코드가 `x.now`, `x["now"]`, `const { now } = x`로 꺼내는 이름과 같은 이름의 클래스 메서드는 모두 닿습니다. 정적 필드에 담은 함수(`static now = () => ..`)도 메서드로 봅니다. `x`의 타입이 프로젝트 클래스나 라이브러리 타입이면, 그 타입의 필수 멤버 이름을 모두 가진 클래스의 메서드만 닿습니다. `x[key]`처럼 키를 모르면 그 타입의 모든 이름을 꺼낸 것으로 보고, 그 타입의 이름도 다 알 수 없으면(`any`, `object`, 타입 매개변수, `Record<string, ..>`) 모든 클래스의 모든 메서드가 닿습니다. 숫자 키(`args[0]`, `rows[i]`)는 메서드를 꺼내지 않습니다.
+      - 클래스를 값으로 쓰면(`{ job: Job }`, `make(Job)`) 그 생성자와 필드 초기값이 닿고, `import * as commands`를 값으로 쓰거나 `commands[name]`으로 읽으면 내보낸 함수와 클래스가 모두 닿습니다.
+      - 언어가 스스로 부르는 `toString`, `toLocaleString`, `valueOf`, `toJSON`, `then`, `next`, `return`, `throw`와 이름을 계산하는 메서드(`[Symbol.iterator]`)는 늘 닿는 것으로 봅니다. 라이브러리 클래스의 메서드를 다시 정의한 것(`Map`의 자식 클래스의 `set`)과, 타입 검사기가 모르는 클래스(`Writable`) 아래 클래스의 메서드도 그렇습니다.
+      - 라이브러리 함수에 객체를 넘기면 그 매개변수의 타입에 있는 이름을 꺼낸 것으로 봅니다(`new Proxy(x, handler)`의 `get`).
+      - 이름으로 판단하므로, 실제로는 불리지 않는데 이름이 같아 멈추는 메서드가 있을 수 있습니다.
     - 최상위 `const`, `let`, `var`, 구조 분해의 초기값과 패턴의 기본값도 최상위 코드입니다(issue #155). 전에는 `let got = stamp()`나 `const { at } = stamp()`만 부르는 `stamp`를 닿지 않는 함수로 봐서, 그 안의 `Date.now()`에서 멈추지 않았습니다.
     - 클래스 필드의 초기값도 봅니다(issue #31). 인스턴스 필드는 생성자와 함께 `new`가 돌리므로 생성자(없으면 필드 초기값만의 단위)에 넣고, `static` 필드는 모듈이 읽힐 때 돌므로 최상위 코드로 봅니다.
     - 부모 클래스의 필드 초기값도 `new`가 돌립니다(issue #35). 생성자 없는 자식 클래스의 암묵적 `super()`, 부모에 생성자가 없을 때의 명시적 `super()`, 자기 필드도 생성자도 없는 클래스(`class Task extends Base {}`)를 모두 부모로 따라갑니다. 프로젝트 클래스의 `new`와 `super()`는 타입 검사기가 고른 생성자보다 그 클래스가 실제로 먼저 돌리는 단위를 앞세웁니다. 생성자 없는 클래스의 시그니처는 가장 가까운 조상의 생성자라, 그 사이 클래스의 필드 초기값(`Later extends Dated extends Root`에서 `Dated`의 `on = new Date()`)을 건너뛰기 때문입니다(issue #37).
@@ -234,11 +239,19 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
       - 판정에 드는 일에는 프로그램마다 상한이 있고(공개 프로그램 가운데 가장 큰 것의 약 3배), 넘으면 읽는 것으로 봅니다. 배열과 객체 리터럴이 20겹을 넘어도 그렇습니다.
       - 그래서 읽지 않는데도 멈추는 모양이 있습니다. `{ start?: Date }` 타입의 변수에 `start`가 타입에 없는 다른 변수를 담는 코드, `return this`로 이어 부르는 클래스, 아주 긴 프로그램이 그렇습니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
-- 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드는 이름을 적지 않고도 부를 수 있으므로(인터페이스, 부모 클래스, `any`) 그 메서드가 부르는 함수까지 언제나 닿는 것으로 봅니다.
-  - 형태: `async` 함수와 async 제너레이터, 최상위 `await`, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`.
-  - 만든 자리에서 기다리지 않는 약속도 표시합니다: 뒤에 다른 코드가 이어지는 호출(`save();`), 변수나 배열에 담아 둔 약속, 약속을 돌려주는 콜백(`rows.forEach(async (r) => ..)`). 진입 파일이 마지막으로 하는 `main()`은 뒤에 이어지는 코드가 없으므로 여기에 들지 않습니다(`main` 자체가 `async`면 위의 형태로 멈춥니다).
-  - `try { return f(); }`는 `f`가 거부한 오류를 그 `try`가 잡지 못하므로 표시합니다. `async`가 아닌 함수에 붙인 `.catch(..)`도 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못하므로 표시합니다.
-  - `fs/promises`와 `fs`의 `promises`에서 가져온 함수의 호출은 `@types/node`가 없어 타입을 몰라도 약속으로 봅니다. 남는 한계: 그 밖에 타입이 `any`인 값이 준 약속을 기다리지 않는 것은 찾지 못합니다.
+- 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 약속을 만든 자리에서 기다리는 코드는 원본도 적힌 순서대로 실행하므로 그대로 옮깁니다.
+  - `async` 함수는 보통 함수입니다. `Promise<T>`를 돌려주는 함수의 시그니처는 `T`(던질 수 있으면 `Result<T, Exception>`)를 돌려주고, `await f()`는 그 함수를 부르는 것입니다. 이런 자리가 있는 함수와 최상위 문장의 프롬프트에 그렇게 적습니다(중간 표현의 `waits`).
+  - `node:fs/promises`(`fs/promises`, `fs`의 `promises`)의 `readFile`, `writeFile`, `appendFile`, `mkdir`은 `Sync`가 붙은 함수와 같은 규칙을 따릅니다. 나머지 파일 변경 함수(`rm` 등)도 `rmSync` 등과 같게 멈추고, `const later = fs.promises`처럼 모듈을 값으로 쓰는 것도 멈춥니다.
+  - 진입 파일이 마지막으로 하는 `main()`, `main().catch(..)`, `(async () => { .. })()`와 진입 파일의 최상위 `await`는 뒤에 이어지는 코드가 없거나 기다리므로 옮깁니다. 아무도 잡지 않은 오류로 끝나면 종료 코드는 1입니다.
+  - 원본이 다른 순서로 실행할 수 있는 코드가 진입점에서 닿는 곳에 있으면 `asynchronous code outside the v1 range (<형태>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `async_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 클래스의 메서드는 이름을 적지 않고도 부를 수 있으므로(인터페이스, 부모 클래스, `any`) 그 메서드가 부르는 함수까지 언제나 닿는 것으로 봅니다.
+    - 형태: async 제너레이터, `for await`(`node:readline`의 줄을 읽는 것은 따로 적습니다), `new Promise`, `Promise.all` 같은 `Promise`의 함수, `then`과 `finally`, 뒤에 다른 코드가 이어지는 `catch`, `await using`, `import(..)`, `node:timers/promises`처럼 `fs/promises`가 아닌 `promises` 모듈의 import, `then` 메서드가 있는 객체의 `await`, 약속을 준 태그 템플릿.
+    - 만든 자리에서 기다리지 않는 약속: 뒤에 다른 코드가 이어지는 호출(`save();`)과 게터(`store.rows;`), 변수나 배열에 담아 둔 약속, 배열 메서드에 넘긴 콜백(`rows.forEach(async (r) => ..)`), `f() || g()`의 왼쪽(약속은 언제나 참이므로 `g`를 부르지 않습니다).
+    - 약속을 모르는 자리에 넣은 약속이나 `async` 함수: 약속, 또는 약속을 돌려주는 함수나 메서드가 있는 값은 그 자리의 타입도 약속이라고 적은 곳에만 넣을 수 있습니다. 변수, 매개변수, 필드, 반환값, `as`, 배열과 객체의 자리를 모두 보고, 제네릭은 채운 타입과 선언한 타입을 모두 봅니다. `work: () => Promise<T>`에 넘긴 콜백은 옮기고, `const run: () => void = f`, `Record<string, () => void>`에 담은 `async` 함수, `work: () => T`에 넘긴 `f`, `any`나 `unknown`에 넣은 `f`, `draw(): void`를 `async draw()`로 구현한 메서드는 멈춥니다. 타입이 너무 크거나 끝없이 커져서 끝까지 볼 수 없으면 약속이 있는 것으로 봅니다.
+    - `try { return f(); }`와 `finally`가 있는 `catch { return f(); }`: `f`가 거부한 오류를 그 `try`가 잡지 못하고, `finally`가 `f`보다 먼저 끝납니다. `async`가 아닌 함수에 붙인 `.catch(..)`: 그 함수가 약속을 돌려주기 전에 던진 오류를 잡지 못합니다.
+    - 타입을 알 수 없는 값을 기다리는 `await`(패키지가 준 값)와, 다른 파일이 가져오는 파일의 최상위 `await`.
+    - 마지막 `main()`의 오류를 아무도 잡지 않는 프로그램에서 `Error`가 아닌 값을 던지는 `throw "text"`: Node가 stderr에 쓰는 글이 `throw`와 다릅니다.
+    - `process.on("unhandledRejection", ..)`과 `"uncaughtException"`: 프로그램이 끝나는 방식을 바꿉니다.
+  - 남는 한계: 프로그램 밖에서 온, 타입이 `any`인 값(패키지가 준 값)이 준 약속을 기다리지 않는 것은 찾지 못합니다.
 - 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 아래 "런타임이 계산하는 호출" 말고는 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
   - 런타임이 계산하는 호출(issue #183)은 표시하지 않습니다. 로캘은 없거나 `undefined`, `"en"`, `"en-US"`여야 하고, 옵션은 그 자리에 쓴 객체여야 합니다(변수에 담은 옵션과 전개는 멈춤).
     - `a.localeCompare(b)`: 옵션은 `numeric`(`true`/`false`)과 `sensitivity`(`"base"`, `"accent"`, `"variant"`)만 됩니다.
@@ -289,7 +302,7 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - interface와 객체 타입의 구조체는 필드를 적힌 순서로 출력합니다. JavaScript 객체는 키를 넣은 순서로 보여 주므로, 프런트엔드(`key_order.mjs`)가 필드를 프로그램이 객체를 만드는 순서로 놓습니다(issue #224). `interface Todo { id; title }`을 늘 `{ title, id }`로 만들면 구조체도 `title`, `id` 순서입니다.
     - 그 타입으로 쓰이는 객체 리터럴을 모두 봅니다. 타입 이름 없이 만들어 나중에 넣은 것(`const t = { title, id }; todos.push(t)`)과 함수의 결과도 들어갑니다. 타입을 적지 않은 함수, 배열, `let`, `const rows = []`가 리터럴을 둘 이상 담으면 하나하나 모두 봅니다. TypeScript는 키가 같은 리터럴들의 타입을 첫 리터럴의 것 하나로 합치므로, 타입만 보면 나머지의 순서를 놓칩니다. 스프레드는 펼친 객체가 만들어진 순서로 읽습니다. 자기 타입의 값을 펼친 리터럴(`{ ...todo, due }`)에서는 앞에 쓴 키가 맨 앞, 처음 넣는 키가 맨 뒤입니다. 어느 리터럴에도 없는 선택 필드는 순서를 정하지 않고 선언 순서를 따릅니다.
     - 선언 순서를 바꾸는 것은 늘 있는 키의 자리를 리터럴이 모두 보여 주고 리터럴끼리 어긋나지 않을 때뿐입니다. 하나라도 모르면 선언 순서로 둡니다: 만드는 리터럴을 찾지 못한 값의 스프레드(`Omit`, `Pick`, `Record`, 교차 타입, `const { id, ...rest }`의 `rest`, class)에서 자리를 모르는 키가 둘 이상 오는 것, 어떤 키가 들었는지 모르는 값(`object`, `Record<string, T>`, 타입 매개변수)의 스프레드 뒤에 쓴 키, 이름을 계산하는 키(`{ [name]: value }`), 조건마다 순서가 다른 스프레드, 서로 다른 리터럴이 맨 뒤에 붙이는 키(`{ ...todo, due }`와 `{ ...todo, tags }`), 만드는 리터럴을 찾지 못한 값(`any`, class, `rest`)이 그 타입으로 들어오는 것, `Object.assign`과 `delete`의 대상. `JSON.parse`로 읽은 값은 `js::json_as`가 키 순서를 검사하므로 예외입니다.
-    - 함수의 인자와 결과, class의 메서드와 필드, `Set`이나 `Map`처럼 다른 이름의 제네릭 타입이 담은 값도 따라갑니다. 다른 이름의 타입(`Readonly<T>`, `Pick<T, K>` 포함)에서 온 값은 그 타입을 만드는 리터럴까지 따라갑니다. `any`나 class에서 온 값처럼 만드는 리터럴을 찾지 못하면 선언 순서로 두고 알립니다. 그 값이 `Record<string, Todo>`에 들어가면 안에 담긴 `Todo`도 같습니다. 그래도 놓치는 길이 있습니다(`yield*`, 펼쳐서 이어 붙인 배열, 결과 타입을 부르는 쪽이 정하는 `load<Todo>(path)` 등). 그래서 타입 이름 없이 쓴 리터럴 가운데 그 타입에 들어맞고 순서가 다른 것이 있는지도 봅니다. 있으면 그 값이 실제로 그 타입으로 쓰이는지 모르므로 옮기지 않고 알립니다. `JSON.stringify({ id, title })`나 `console.log({ id, title })`에 바로 넘긴 리터럴, 다른 이름의 타입으로 쓴 리터럴, import로 이어지지 않은 파일의 리터럴은 세지 않습니다.
+    - 함수의 인자와 결과, class의 메서드와 필드, `Set`이나 `Map`처럼 다른 이름의 제네릭 타입이 담은 값도 따라갑니다. 다른 이름의 타입(`Readonly<T>`, `Pick<T, K>` 포함)에서 온 값은 그 타입을 만드는 리터럴까지 따라갑니다. `any`나 class에서 온 값처럼 만드는 리터럴을 찾지 못하면 선언 순서로 두고 알립니다. 그 값이 `Record<string, Todo>`에 들어가면 안에 담긴 `Todo`도 같습니다. 값의 타입에 없는 키를 가진 타입으로 바꿔 쓰면(`base as Derived`) 그 키 아래의 값도 만드는 리터럴을 모르는 것으로 봅니다. 인덱스 시그니처가 있는 타입의 값을 `{ first: Todo }`로 쓰는 것, 직접 만든 `[Symbol.iterator]`, 이미 있는 변수로 도는 `for (todo of todos)`는 따라갑니다. 그래도 놓치는 길이 있습니다(`yield*`, 펼쳐서 이어 붙인 배열, 결과 타입을 부르는 쪽이 정하는 `load<Todo>(path)` 등). 그래서 타입 이름 없이 쓴 리터럴 가운데 그 타입에 들어맞고 순서가 다른 것이 있는지도 봅니다. 있으면 그 값이 실제로 그 타입으로 쓰이는지 모르므로 옮기지 않고 알립니다. `JSON.stringify({ id, title })`나 `console.log({ id, title })`에 바로 넘긴 리터럴, 다른 이름의 타입으로 쓴 리터럴, import로 이어지지 않은 파일의 리터럴은 세지 않습니다.
     - 스프레드는 리터럴 100개까지 따라갑니다. 견주는 일이 한 프로그램에서 100만 번(제네릭 타입 하나의 인스턴스끼리는 5,000번)을 넘으면, 그 뒤에 보는 타입은 선언 순서로 둡니다. 이때는 알림이 빠질 수 있습니다.
     - 키가 드러날 자리(위 `js::json_as`의 기준)를 찾지 못한 타입은 선언 순서 그대로입니다. 결과에 차이가 보이지 않는 타입의 뼈대를 바꾸지 않기 위해서입니다.
     - 리터럴마다 순서가 다르거나, 리터럴에 없는 키를 나중에 대입해(`t.due = day`, `t["due"] ??= day`, 구조 분해 대입) 맨 뒤에 붙거나, 자리를 모르는 키나 값이 있으면 순서를 짐작하지 않습니다. 선언 순서로 두고 보고서의 `frontend_notes`에 타입 이름과 그렇게 본 자리를 하나나 둘 적습니다. 함수가 아닌 필드가 둘보다 적은 타입은 JSON에 순서 차이가 없으므로, 순서가 다른 리터럴이 있을 때만 알립니다. 이런 프로그램은 JSON과 `console.log`의 키 순서가 원본과 다를 수 있습니다. 나중에 대입하는 키가 하나이고 선언에서도 리터럴의 키들보다 뒤에 있으면 선언 순서가 맞으므로 알리지 않습니다.
@@ -458,7 +471,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 ## 시험
 
 - 뼈대: 타입 매핑 단위 시험(`src/skeleton/tests.rs`, 그 픽스처도 `cargo check`), ledger 뼈대가 `todo!()` 상태로 `cargo check` 통과, `tests/fixtures/ts/*`와 `tests/fixtures/skeleton/*`의 모든 픽스처가 `--skeleton-only`로 `cargo check` 통과(`tests/convert.rs`). `tests/fixtures/skeleton/`에는 뼈대를 깨던 구문이 하나씩 있습니다.
-  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다.
+  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다. `prelude-names-go`는 `Result`, `Vec`, `HashMap`, `option`, `box`라는 타입을 가진 Go 프로그램입니다(issue #326).
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `top-level-names`: 최상위 `let`과 구조 분해, 문장 사이에서 한 번 계산해야 하는 상수(issue #155).
@@ -473,6 +486,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
 - 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
+- 비동기 코드: `tests/fixtures/convert/async-tasks`(파일을 읽고 고쳐 쓰며 마지막 `main()`의 오류를 잡음)와 `async-fails`(잡지 않은 오류로 종료 코드 1)를 손으로 채운 답과 가짜 백엔드로 변환해, Node로 기록한 케이스와 비교합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청
   - 받지 않은 컴파일 수정·케이스 수정 응답의 이유가 다음 요청에 들어가고, 그 단락 말고는 앞 프롬프트와 바이트까지 같은 것. 같은 이유로 다시 거절되면 같은 프롬프트를 다시 묻지 않는 것(issue #82)

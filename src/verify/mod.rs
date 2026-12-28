@@ -69,12 +69,20 @@ fn write_recording_info(dir: &Path, input: &Input, skeleton: &Skeleton) -> Resul
         c2rust_references: skeleton.is_c().then_some(skeleton.references.len()),
     };
     let text = serde_json::to_string_pretty(&info).unwrap_or_default();
+    write_recording_file(dir, &text)
+}
+
+/// Writes `text` as [`RECORDING_INFO`] into the recording folder. The
+/// folder may come from someone else: a link under the name is replaced by
+/// the file, and what it names stays as it was (issue #330).
+pub(crate) fn write_recording_file(dir: &Path, text: &str) -> Result<(), Error> {
+    let path = dir.join(RECORDING_INFO);
     std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(dir.join(RECORDING_INFO), format!("{text}\n")))
+        .and_then(|()| fsutil::replace_file(&path, format!("{text}\n").as_bytes()))
         .map_err(|e| {
             Error::failed(format!(
                 "녹화 정보를 쓰지 못했습니다: {}: {e}",
-                show_path(&dir.join(RECORDING_INFO))
+                show_path(&path)
             ))
         })
 }
@@ -1443,6 +1451,26 @@ impl<'a> Report<'a> {
 mod tests {
     use super::*;
     use crate::commands::{BuildFailure, ErrorReason};
+
+    /// Issue #330: the recording folder may come from someone else. A link
+    /// under the name of the info file is replaced, and what it names stays.
+    #[test]
+    fn the_recording_info_is_written_through_no_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "KEEP").unwrap();
+        let dir = tmp.path().join("recording");
+        let info = dir.join(RECORDING_INFO);
+        // A folder that is not there yet is made.
+        write_recording_file(&dir, "one").unwrap();
+        assert_eq!(std::fs::read_to_string(&info).unwrap(), "one\n");
+        std::fs::remove_file(&info).unwrap();
+        std::os::unix::fs::symlink(&victim, &info).unwrap();
+        write_recording_file(&dir, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP");
+        assert!(std::fs::symlink_metadata(&info).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&info).unwrap(), "two\n");
+    }
 
     fn failure(reason: ErrorReason, messages: &str) -> BuildFailure {
         BuildFailure {
