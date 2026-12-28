@@ -1,0 +1,1004 @@
+//! The Kotlin frontend (`frontends/kotlin`, issue #345). The skeleton rules
+//! are those of Java, so what means the same has to have the same facts: the
+//! twins below are a Java and a Kotlin program that do the same, and their
+//! outlines are one text. The rest is what only Kotlin has, the constructs
+//! it lists as unsupported and the folders it refuses. Needs `kotlinc` 2.5.0
+//! and a JDK of 17 or later on `PATH`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rustport::frontend_jvm::{extract_java, extract_kotlin, extract_kotlin_from};
+use rustport::ir::{
+    Accessor, ClassField, Function, InitStep, Item, JvmKind, JvmType, Method, Program, Type,
+    WildcardBound,
+};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/kotlin")
+        .join(name)
+}
+
+/// A source folder with these files.
+fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        let path = dir.path().join("src").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn read_files(files: &[(&str, &str)]) -> Program {
+    let dir = folder(files);
+    extract_kotlin(&dir.path().join("src")).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// A program of one file, `Main.kt`.
+fn read(text: &str) -> Program {
+    read_files(&[("Main.kt", text)])
+}
+
+/// The frontend's own words for why it does not read a folder.
+fn refusal(files: &[(&str, &str)]) -> String {
+    refused(&folder(files).path().join("src"))
+}
+
+fn refused(src: &Path) -> String {
+    let error = extract_kotlin(src).expect_err("the folder is refused");
+    error.log().expect("the frontend says why").to_string()
+}
+
+fn unsupported(program: &Program) -> Vec<(u32, &str)> {
+    let all = program.unsupported.iter();
+    all.map(|u| (u.line, u.construct.as_str())).collect()
+}
+
+/// A type on one line: `?` behind what may be null.
+fn shown(ty: &Type) -> String {
+    let all = |types: &[Type]| types.iter().map(shown).collect::<Vec<_>>().join(", ");
+    match ty {
+        Type::Void => "void".into(),
+        Type::Never => "never".into(),
+        Type::Boolean => "boolean".into(),
+        Type::String => "String".into(),
+        Type::JvmInt { bits } => format!("i{bits}"),
+        Type::JvmFloat { bits } => format!("f{bits}"),
+        Type::JvmChar => "char".into(),
+        Type::JvmBoxed { of } => format!("Box({})", shown(of)),
+        Type::JvmArray { element } => format!("{}[]", shown(element)),
+        Type::JvmNullable { target } => format!("{}?", shown(target)),
+        Type::JvmWildcard { bound, target } => match (bound, target) {
+            (WildcardBound::None, None) => "?".into(),
+            (WildcardBound::Extends, Some(t)) => format!("? extends {}", shown(t)),
+            (WildcardBound::Super, Some(t)) => format!("? super {}", shown(t)),
+            other => panic!("{other:?}"),
+        },
+        Type::TypeParam { name } => name.clone(),
+        Type::Named { name, args, .. } | Type::Runtime { name, args } if args.is_empty() => {
+            short(name)
+        }
+        Type::Named { name, args, .. } | Type::Runtime { name, args } => {
+            format!("{}<{}>", short(name), all(args))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `List` for `java.util.List`: the outlines name the packages of Kotlin
+/// only, and the tests of signatures all.
+fn short(name: &str) -> String {
+    let rest = [
+        "java.lang.",
+        "java.util.function.",
+        "java.util.",
+        "java.io.",
+    ];
+    let rest = rest.iter().find_map(|p| name.strip_prefix(p));
+    rest.filter(|r| !r.contains('.')).unwrap_or(name).into()
+}
+
+fn join(all: &[String]) -> String {
+    let all: Vec<String> = all.iter().map(|n| short(n)).collect();
+    all.join(" ")
+}
+
+/// Everything the rules know of a program beside its text, a line for each
+/// type, field, step and function.
+fn outline(program: &Program) -> String {
+    let mut text = String::new();
+    for item in program.modules.iter().flat_map(|m| &m.items) {
+        outline_of(item, &mut text);
+    }
+    text
+}
+
+fn outline_of(item: &Item, text: &mut String) {
+    let jvm = item.jvm().expect("a type of the JVM");
+    let kind = match jvm.kind {
+        JvmKind::Class => "class",
+        JvmKind::Record => "record",
+        JvmKind::Data => "data",
+        JvmKind::Enum => "enum",
+        JvmKind::Interface => "interface",
+    };
+    let _ = write!(text, "{kind} {}", item.name());
+    let above = match item {
+        Item::Class(c) => c.extends.iter().chain(&jvm.implements),
+        _ => None.iter().chain(&jvm.implements),
+    };
+    let above: Vec<String> = above.map(shown).collect();
+    if !above.is_empty() {
+        let _ = write!(text, " : {}", above.join(", "));
+    }
+    flags(
+        text,
+        &[
+            (jvm.file, "file"),
+            (jvm.object, "object"),
+            (jvm.changed, "changed"),
+            (jvm.identity, "identity"),
+            (jvm.lambda, "lambda"),
+            (jvm.holds_outer, "holds_outer"),
+            (jvm.anonymous, "anonymous"),
+        ],
+    );
+    words(text, "of", &jvm.components);
+    for taken in &jvm.captures {
+        let set = if taken.changed { " changed" } else { "" };
+        let _ = write!(text, " takes {}: {}{set}", taken.name, shown(&taken.ty));
+    }
+    text.push('\n');
+    let fields = match item {
+        Item::Class(c) => &c.fields,
+        _ => &jvm.fields,
+    };
+    fields.iter().for_each(|f| field_line(f, text));
+    for each in &jvm.constants {
+        let source = each.source.lines().next().unwrap();
+        let _ = writeln!(text, "  = {} {source}", each.name);
+    }
+    step_line(text, "static", &jvm.static_init);
+    if !jvm.static_init.is_empty() {
+        text.pop();
+        flags(text, &[(jvm.static_plain, "plain")]);
+        words(text, "raises", &jvm.static_raises);
+        text.push('\n');
+    }
+    step_line(text, "each", &jvm.instance_init);
+    jvm.constructors.iter().for_each(|f| function_line(f, text));
+    match item {
+        Item::Class(c) => c.methods.iter().for_each(|m| method_line(m, text)),
+        Item::Interface(i) => i.methods.iter().for_each(|m| method_line(m, text)),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn method_line(method: &Method, text: &mut String) {
+    function_line(&method.function, text);
+    if method.mutates_this {
+        text.pop();
+        text.push_str(" mutates\n");
+    }
+}
+
+fn flags(text: &mut String, all: &[(bool, &str)]) {
+    for (_, name) in all.iter().filter(|(is, _)| *is) {
+        let _ = write!(text, " {name}");
+    }
+}
+
+fn words(text: &mut String, name: &str, all: &[String]) {
+    if !all.is_empty() {
+        let _ = write!(text, " {name} {}", join(all));
+    }
+}
+
+fn field_line(field: &ClassField, text: &mut String) {
+    let _ = write!(text, "  .{}: {}", field.name, shown(&field.ty));
+    if let Some(value) = &field.literal {
+        let _ = write!(text, " = {value}");
+    }
+    flags(
+        text,
+        &[(field.is_static, "static"), (field.mutated, "mutated")],
+    );
+    text.push('\n');
+}
+
+fn step_line(text: &mut String, name: &str, all: &[InitStep]) {
+    if !all.is_empty() {
+        let fields = all.iter().map(|s| s.field.as_deref().unwrap_or("{}"));
+        let _ = writeln!(text, "  {name}: {}", fields.collect::<Vec<_>>().join(" "));
+    }
+}
+
+fn function_line(function: &Function, text: &mut String) {
+    let jvm = function.jvm.as_ref().expect("a method of the JVM");
+    let name = jvm.signature.split('(').next().unwrap();
+    let params = function.params.iter();
+    let params: Vec<String> = params
+        .map(|p| format!("{}: {}", p.name, shown(&p.ty)))
+        .collect();
+    let returns = shown(&function.returns);
+    let _ = write!(text, "  {name}({}) {returns}", params.join(", "));
+    words(text, "raises", &function.raises);
+    words(text, "traps", &jvm.traps);
+    if let Some(property) = &jvm.property {
+        let what = match property.kind {
+            Accessor::Get => "gets",
+            Accessor::Set => "sets",
+        };
+        let _ = write!(text, " {what} {}", property.name);
+    }
+    words(text, "fills", &jvm.sets);
+    flags(
+        text,
+        &[
+            (jvm.leaks_this, "leaks"),
+            (jvm.implicit, "implicit"),
+            (jvm.extension, "extension"),
+            (jvm.overridden, "overridden"),
+        ],
+    );
+    text.push('\n');
+}
+
+/// The type of this name; no test has two.
+fn item<'a>(program: &'a Program, name: &str) -> &'a Item {
+    let mut items = program.modules.iter().flat_map(|m| &m.items);
+    items
+        .find(|i| i.name() == name)
+        .unwrap_or_else(|| panic!("no item {name}"))
+}
+
+fn jvm<'a>(program: &'a Program, name: &str) -> &'a JvmType {
+    item(program, name).jvm().unwrap()
+}
+
+/// The lines of one type.
+fn part(program: &Program, name: &str) -> String {
+    let mut text = String::new();
+    outline_of(item(program, name), &mut text);
+    text
+}
+
+/// Reads `tests/fixtures/twins/<name>/java` and `../kotlin`. Each type has
+/// to have the same outline but for the lines in `differ`, which are those
+/// of Java and what Kotlin has in their place.
+fn assert_twins(name: &str, differ: &[(&str, &str, &str)]) -> (Program, Program) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/twins")
+        .join(name);
+    let java = extract_java(&dir.join("java")).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let kotlin = extract_kotlin(&dir.join("kotlin")).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let names = |program: &Program| -> Vec<String> {
+        let items = program.modules.iter().flat_map(|m| &m.items);
+        let mut all: Vec<String> = items.map(|i| i.name().replace("MainKt", "Main")).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(names(&java), names(&kotlin), "{name}");
+    let mut left: Vec<_> = differ.iter().collect();
+    for each in names(&java) {
+        let of_java = part(&java, &each);
+        // A file is a class without a constructor.
+        let of_java = of_java
+            .replace("class Main\n", "class Main file\n")
+            .replace("  Main() void implicit\n", "");
+        let of_kotlin = part(
+            &kotlin,
+            if each == "Main" {
+                "MainKt"
+            } else {
+                each.as_str()
+            },
+        );
+        let mut expected = String::new();
+        for line in of_java.lines() {
+            let at = left
+                .iter()
+                .position(|(of, java, _)| *of == each && *java == line);
+            let line = at.map_or(line, |at| left.remove(at).2);
+            expected.push_str(line);
+            if !line.is_empty() {
+                expected.push('\n');
+            }
+        }
+        assert_eq!(
+            of_kotlin.replace("MainKt", "Main"),
+            expected,
+            "{name}: {each}"
+        );
+    }
+    assert!(left.is_empty(), "not there any more: {left:?}");
+    (java, kotlin)
+}
+
+/// A primary constructor sets its properties itself, which Java writes out.
+macro_rules! fills {
+    ($class:literal, $param:literal, $name:literal) => {
+        (
+            $class,
+            concat!("  ", $class, "(", $param, ") void"),
+            concat!("  ", $class, "(", $param, ") void fills ", $name),
+        )
+    };
+}
+
+#[test]
+fn a_call_ends_in_the_same_as_in_java() {
+    let (_, kotlin) = assert_twins("ends", &[fills!("Row", "rank: i32", "rank")]);
+    assert_eq!(unsupported(&kotlin), []);
+    // Two of them by their own values: both frontends could be wrong alike.
+    let main = part(&kotlin, "MainKt");
+    for line in [
+        "  unnoticed(all: i32[], i: i32) i32 traps ArrayIndexOutOfBoundsException",
+        "  noticed(all: i32[], i: i32) i32 raises ArrayIndexOutOfBoundsException",
+        "  parsed(text: String) i32 raises Bad",
+        "  swallowed() void",
+        "  ordered(rows: List<Row>) void raises Bad",
+        "  removing(all: List<Box(i32)>) void traps ConcurrentModificationException",
+    ] {
+        assert!(main.lines().any(|l| l == line), "{line}\n{main}");
+    }
+}
+
+#[test]
+fn null_is_where_java_has_it() {
+    let (_, kotlin) = assert_twins(
+        "nulls",
+        &[
+            fills!("Fixed", "note: String?", "note"),
+            fills!("Box", "held: T", "held"),
+            // Java takes every method that a constructor calls as one that may
+            // read all fields; Kotlin looks at what `text()` reads.
+            ("Early", "  .before: String? mutated", "  .before: String?"),
+        ],
+    );
+    assert_eq!(unsupported(&kotlin), []);
+    let shown = part(&kotlin, "NoText") + &part(&kotlin, "Early");
+    assert_eq!(
+        shown,
+        "\
+class NoText : Box<String?>
+  NoText() void
+class Early changed
+  .before: String?
+  .name: String? mutated
+  each: before name
+  Early() void implicit
+  text() String?
+"
+    );
+}
+
+#[test]
+fn what_changes_and_is_told_apart_is_the_same_as_in_java() {
+    let (_, kotlin) = assert_twins(
+        "state",
+        &[
+            fills!("InSet", "n: i32", "n"),
+            fills!("Compared", "n: i32", "n"),
+            fills!("Plain", "n: i32", "n"),
+            fills!("Level", "weight: i32", "weight"),
+            fills!("Square", "side: f64", "side"),
+            // The body of a constructor is an `init` block, a step of its own.
+            ("Built", "  .size: i32", "  .size: i32\n  each: {}"),
+            ("Leaking", "  .ALL: List<Leaking> static", ""),
+            (
+                "Leaking",
+                "  .name: String? mutated",
+                "  .name: String? mutated\n  .ALL: List<Leaking> static",
+            ),
+            (
+                "Leaking",
+                "  Leaking() void",
+                "  each: {}\n  Leaking() void leaks implicit",
+            ),
+        ],
+    );
+    assert_eq!(unsupported(&kotlin), []);
+}
+
+#[test]
+fn what_differs_from_run_to_run_stops_as_in_java() {
+    let (java, kotlin) = assert_twins(
+        "stops",
+        &[
+            fills!("Keyed", "n: i32", "n"),
+            // `final int n = 1` is a constant in Java, a `val` in no class of Kotlin.
+            ("Bare", "  .n: i32 = 1", "  .n: i32"),
+        ],
+    );
+    let why = |program: &Program| -> Vec<String> {
+        let all = program.unsupported.iter();
+        all.map(|u| u.construct.clone()).collect()
+    };
+    assert_eq!(why(&kotlin), why(&java));
+    assert_eq!(
+        unsupported(&kotlin),
+        [
+            (16, "text that differs from run to run (toString of Bare)"),
+            (
+                24,
+                "hash code that differs from run to run (hashCode of Bare)"
+            ),
+            (
+                28,
+                "order that differs from run to run (HashSet by the hashCode of Bare)"
+            ),
+            (
+                36,
+                "order that differs from run to run (HashMap by the enum Color)"
+            ),
+            (44, "order that differs from run to run (Set.of)"),
+            (
+                47,
+                "local time outside the v1 range (java.lang.System.currentTimeMillis())"
+            ),
+            (50, "threads and the running JVM (java.lang.Thread)"),
+        ]
+    );
+}
+
+/// What a function writes: the call, the path, the options and the bits.
+fn writes(program: &Program, class: &str) -> Vec<String> {
+    let Item::Class(class) = item(program, class) else {
+        panic!("{class} is no class");
+    };
+    let functions = class.methods.iter().map(|m| &m.function);
+    functions
+        .flat_map(|f| {
+            f.file_modes.iter().map(|w| {
+                let options = w.options.as_deref().unwrap_or("-");
+                let folder = if w.folder { " folder" } else { "" };
+                let target = w.target.as_deref().unwrap_or("-");
+                format!("{}: {} {target} {options}{folder}", f.name, w.call)
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_write_has_the_same_call_path_and_options_as_in_java() {
+    let (java, kotlin) = assert_twins("writes", &[]);
+    assert_eq!(unsupported(&kotlin), []);
+    assert_eq!(writes(&kotlin, "MainKt"), writes(&java, "Main"));
+    assert_eq!(
+        writes(&kotlin, "MainKt"),
+        [
+            "text: java.nio.file.Files.writeString(Path,CharSequence,OpenOption[]) path -",
+            "added: java.nio.file.Files.writeString(Path,CharSequence,OpenOption[]) path StandardOpenOption.APPEND",
+            "writer: java.io.FileWriter.new(File,boolean) file more",
+            "folder: java.io.File.mkdirs() file - folder",
+            "folders: java.nio.file.Files.createDirectories(Path,FileAttribute[]) path - folder",
+        ]
+    );
+}
+
+/// What fails in the library or an array is raised where a `catch` can see
+/// it, through a call of itself, a lambda, an iterator and an alias.
+#[test]
+fn a_call_that_is_caught_says_so_through_every_way() {
+    let program = extract_kotlin(&fixture("ends")).unwrap();
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(
+        outline(&program),
+        r#"class DepthKt file
+  depth(n: i32, a: i32[]) i32 raises ArrayIndexOutOfBoundsException
+  menu(lines: Iterator<String>) i32 raises NumberFormatException traps NoSuchElementException
+  undo(d: i32, a: i32[]) i32 raises ArrayIndexOutOfBoundsException
+  start() void raises ArrayIndexOutOfBoundsException NumberFormatException
+class Node changed
+  .next: Node? mutated
+  .own: i32[]
+  each: next own
+  Node() void implicit
+  last() i32 raises ArrayIndexOutOfBoundsException
+class MainKt file
+  main() void
+class MenuKt file
+  menu() void raises kotlin.io.ReadAfterEOFException
+  start() void raises kotlin.io.ReadAfterEOFException
+class RefusingKt file
+  .NAMES: List<String?> static
+  static: NAMES plain
+  listed(s: String?) boolean raises NullPointerException
+  keyed(s: String?) boolean raises NullPointerException traps IllegalArgumentException
+  push(d: Deque<String?>, s: String?) void raises NullPointerException
+  put(m: Map<String?, Box(i32)>, s: String?) void raises NullPointerException
+  t(r: kotlin.Function0<kotlin.Unit>) void
+  start(args: String[]) void
+class RemovingKt file
+  each(l: List<String>) void raises ConcurrentModificationException
+  iterator(l: List<String>) void raises ConcurrentModificationException traps NoSuchElementException
+  added(l: List<String>) void raises ConcurrentModificationException
+  t(r: kotlin.Function0<kotlin.Unit>) void
+  start() void
+class Main
+  .list: List<String>
+  each: list
+  Main() void implicit
+  named() void raises ConcurrentModificationException
+"#
+    );
+}
+
+/// A data class shows its components, a property without code has an accessor
+/// nobody wrote, `@file:JvmName` names the class of a file.
+#[test]
+fn data_classes_sealed_types_and_file_names_are_read() {
+    let program = extract_kotlin(&fixture("shapes")).unwrap();
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(
+        outline(&program),
+        r#"class MainKt file
+  main() void raises IndexOutOfBoundsException
+data Point : Comparable<Point> of x y
+  .x: i32
+  .y: i32
+  .DIMS: i32 = 2 static
+  .ZERO: Point static
+  static: ZERO plain
+  Point(x: i32, y: i32) void fills x y
+  plus(other: Point) Point
+  get(i: i32) i32 raises IndexOutOfBoundsException
+  dist(o: Point) f64
+  compareTo(other: Point) i32
+  of(text: String) Point traps IndexOutOfBoundsException NumberFormatException
+class Shapes file
+  total(this: List<Shape>) f64 extension
+interface Shape
+  getArea() f64 gets area implicit overridden
+  label() String overridden
+data Circle : Shape of r
+  .r: f64
+  Circle(r: f64) void fills r
+  getArea() f64 gets area
+class Square : Shape
+  .side: f64
+  .area: f64
+  each: area
+  Square(side: f64) void fills side
+  getArea() f64 gets area implicit
+  label() String
+data Nowhere : Shape object
+  .INSTANCE: Nowhere static
+  static: INSTANCE plain
+  Nowhere() void implicit
+  getArea() f64 gets area
+"#
+    );
+}
+
+/// An object is its static members until somebody asks for it as a value: then
+/// it is one, in `INSTANCE` (`Polite`, `Named.Factory`, but not `Registry`).
+#[test]
+fn classes_and_objects_are_read() {
+    let program = extract_kotlin(&fixture("classes")).unwrap();
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(
+        outline(&program),
+        r#"class MainKt file
+  .LIMIT: i32 = 10 static
+  .names: List<String> static
+  .count: i32 static mutated
+  static: names count plain
+  greet(greeter: Greeter) String
+  main() void raises IllegalArgumentException traps kotlin.UninitializedPropertyAccessException
+class Counter changed identity
+  .step: i32
+  .value: i32 mutated
+  .limit: i32 mutated
+  .words: kotlin.Lazy<String>
+  .note: String? mutated
+  each: value limit words
+  Counter(start: i32, step: i32) void fills step
+  Counter(text: String) void traps NumberFormatException
+  setLimit(value: i32) void raises IllegalArgumentException sets limit mutates
+  getLeft() i32 gets left
+  next() i32 mutates
+enum Op
+  .sign: char
+  = PLUS PLUS('+') {
+  = MINUS MINUS('-') {
+  static: PLUS MINUS
+  Op(sign: char) void fills sign
+  apply(a: i32, b: i32) i32 overridden
+  of(c: char) Op?
+class Op.PLUS : Op anonymous
+  PLUS() void implicit
+  apply(a: i32, b: i32) i32
+class Op.MINUS : Op anonymous
+  MINUS() void implicit
+  apply(a: i32, b: i32) i32
+class Registry
+  .all: Map<String, Box(i32)> static
+  static: all plain
+  add(name: String, n: i32) void
+interface Greeter identity
+  greet(name: String) String overridden
+class Polite : Greeter object identity
+  .INSTANCE: Polite static
+  static: INSTANCE plain
+  Polite() void implicit
+  greet(name: String) String
+class Named identity
+  .name: String
+  Named(name: String) void fills name
+class Named.Factory : Greeter object identity
+  .INSTANCE: Named.Factory static
+  static: INSTANCE plain
+  Factory() void implicit
+  greet(name: String) String
+interface Scorer identity lambda
+  score(name: String) i32
+data Meters of v
+  .v: f64
+  Meters(v: f64) void fills v
+  km() f64
+class Repo identity
+  .items: Map<K, V>
+  each: items
+  Repo() void implicit
+  put(key: K, value: V) void overridden
+  find(key: K) V?
+class Names : Repo<String, Box(i32)> identity
+  Names() void
+  put(key: String, value: i32) void
+class Outer changed identity
+  .name: String
+  .seen: i32 mutated
+  each: seen
+  Outer(name: String) void fills name
+class Outer.Row identity holds_outer
+  .n: i32
+  Row(n: i32) void fills n
+  text() String
+class Outer.Apart identity
+  .n: i32
+  Apart(n: i32) void fills n
+class MainKt.1 : Runnable identity anonymous takes runs: i32 changed
+  () void implicit
+  run() void
+"#
+    );
+}
+
+/// `require`, `check`, `error` and `throw` are meant and `raises` has them; a
+/// `!!`, a cast and an index are `traps` until somebody catches them.
+#[test]
+fn functions_say_how_they_fail() {
+    let program = extract_kotlin(&fixture("functions")).unwrap();
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(
+        outline(&program),
+        r#"class MainKt file
+  shout(text: String, times: i32, more: String[]) String traps IllegalArgumentException
+  twice(this: String) String extension
+  orDash(this: String?) String extension
+  getInitial(this: String) char traps StringIndexOutOfBoundsException gets initial extension
+  biggest(all: List<T>) T traps NoSuchElementException
+  pipe(this: T, f: kotlin.Function1<T, R>) R extension
+  each(all: List<Box(i32)>, act: kotlin.Function1<Box(i32), kotlin.Unit>) void
+  fail(why: String) never raises IllegalStateException
+  kind(any: Object?) String raises IllegalStateException
+  needed(text: String?) i32 traps NullPointerException
+  wanted(text: String?) i32 raises IllegalArgumentException
+  cast(any: Object) i32 traps ClassCastException
+  tried(any: Object) Box(i32)?
+  picked(all: List<Box(i32)>) i32 traps NoSuchElementException
+  guarded(text: String) i32
+  read(path: String) List<String> raises IOException
+  missing(path: String) i32
+  checked(n: i32) i32 raises IllegalArgumentException IllegalStateException
+  parsed(text: String) kotlin.Result<Box(i32)>
+  main() void raises IllegalArgumentException IllegalStateException
+"#
+    );
+}
+
+fn field(program: &Program, class: &str, name: &str) -> String {
+    let Item::Class(of) = item(program, class) else {
+        panic!("{class} is no class");
+    };
+    let field = of.fields.iter().find(|f| f.name == name);
+    shown(
+        &field
+            .unwrap_or_else(|| panic!("no field {class}.{name}"))
+            .ty,
+    )
+}
+
+/// A `val` that is not null is null all the same to who reads it before the
+/// constructor has set it.
+#[test]
+fn a_property_that_is_read_before_it_is_set_can_be_null() {
+    let program = extract_kotlin(&fixture("early")).unwrap();
+    assert_eq!(unsupported(&program), []);
+    for (class, name, expected) in [
+        // The constructor returns first.
+        ("Early", "name", "String?"),
+        ("ReadFirst", "before", "String?"),
+        ("ReadFirst", "name", "String?"),
+        // The static parts of a file and of an object, in their order.
+        ("Copied", "copied", "String?"),
+        ("StaticsKt", "WORD", "String?"),
+        ("Later", "FIRST", "String?"),
+        // The constructor above calls what a class below overrides.
+        ("Sub", "word", "String?"),
+        ("Lower", "a", "String?"),
+        // Somebody else has the object before.
+        ("Direct", "name", "String?"),
+        ("Below", "name", "String?"),
+        ("Referred", "name", "String?"),
+        ("LazyOne", "name", "String?"),
+        ("Named", "name", "String?"),
+        ("Local", "name", "String?"),
+        ("Held", "name", "String?"),
+        ("Unnamed", "name", "String?"),
+        ("Listed", "name", "String?"),
+        ("Viewed", "name", "String?"),
+        ("Method", "name", "String?"),
+        ("Bound", "name", "String?"),
+        ("Shown", "name", "String?"),
+        ("Applied", "name", "String?"),
+        ("Read", "name", "String?"),
+        ("Late", "name", "String"),
+        ("Safe", "name", "String"),
+        // On one of the ways the object is read before.
+        ("Branch", "a", "String?"),
+        ("Looped", "b", "String?"),
+        ("Tried", "a", "String?"),
+        ("Elvis", "a", "String?"),
+        ("Second", "a", "String?"),
+        ("Each", "b", "String?"),
+        ("Filled", "a", "String?"),
+        ("Both", "a", "String"),
+        ("Opt", "a", "String"),
+        ("Given", "a", "String"),
+        ("Maybe", "a", "String"),
+        ("Maybe", "b", "String"),
+        ("Ends", "a", "String"),
+        ("Closed", "a", "String"),
+    ] {
+        assert_eq!(field(&program, class, name), expected, "{class}.{name}");
+    }
+    // A number is never null, but what asks a null for its length fails.
+    assert_eq!(field(&program, "Read", "first"), "i32");
+    assert!(
+        part(&program, "Read").contains("  told() i32 traps NullPointerException\n"),
+        "{}",
+        part(&program, "Read")
+    );
+    // Both are classes in an `init` block, whose name is that of the JVM.
+    assert_eq!(jvm(&program, "Unnamed.1").binary_name, "handed.Unnamed$1");
+    assert_eq!(
+        jvm(&program, "Local.1Here").binary_name,
+        "handed.Local$Here"
+    );
+}
+
+/// The `?` of the source is in what a class gives for the type parameter
+/// above it, and an accessor has the type of the one it overrides.
+#[test]
+fn a_type_argument_says_where_null_can_be() {
+    let program = extract_kotlin(&fixture("above")).unwrap();
+    assert_eq!(unsupported(&program), []);
+    for (class, line) in [
+        ("Rule", "  getNote() String? gets note implicit overridden"),
+        (
+            "RulesKt",
+            "  length(rule: Rule) i32 raises NullPointerException",
+        ),
+        // `getMessage` of `Throwable` stands for the one of the interface.
+        (
+            "Coded",
+            "  getMessage() String? gets message implicit overridden",
+        ),
+        (
+            "ThrownKt",
+            "  length(c: Coded) i32 raises NullPointerException",
+        ),
+        ("ThrownKt", "  name(n: Named) String"),
+        ("Eval", "class Eval : Visitor<String?>"),
+        ("Eval", "  visit(n: i32) String?"),
+        ("Show", "class Show : Visitor<String>"),
+        ("Visitor", "  visit(n: i32) R overridden"),
+        ("Sub", "class Sub : Base<String?>"),
+        ("Full", "class Full : Base<String>"),
+        ("Base", "  get() T"),
+        ("Expr", "  accept(v: Asked<R>) R overridden"),
+        ("Num", "  accept(v: Asked<R>) R"),
+        ("Linked", "  top() T traps NullPointerException"),
+        ("Linked.Node", "  .value: T"),
+        (
+            "Linked.Walk",
+            "  next() T traps NullPointerException mutates",
+        ),
+    ] {
+        let found = part(&program, class);
+        assert!(found.lines().any(|l| l == line), "{line}\n{found}");
+    }
+}
+
+/// Two objects are told apart by `===`, and by the `equals` a class has from
+/// `Any`: in a set, as a key, in `distinct`.
+#[test]
+fn a_class_without_equals_is_compared_by_identity() {
+    let program = extract_kotlin(&fixture("same")).unwrap();
+    assert_eq!(unsupported(&program), []);
+    let types = program.modules.iter().flat_map(|m| &m.items);
+    let compared: Vec<&str> = types
+        .filter(|i| i.jvm().unwrap().identity)
+        .map(Item::name)
+        .collect();
+    // `V`, which is in a set too, is a data class.
+    assert_eq!(compared, ["W", "Unit2", "P", "Q", "R", "T", "U"]);
+}
+
+/// Each with its line: nothing of a program is left out without a word.
+#[test]
+fn what_the_range_leaves_out_is_listed_with_its_line() {
+    let program = extract_kotlin(&fixture("stops")).unwrap();
+    assert_eq!(
+        unsupported(&program),
+        [
+            (11, "class delegation (by)"),
+            (14, "delegated property (only by lazy is supported)"),
+            (21, "coroutine (suspend)"),
+            (
+                23,
+                "standard library function outside the v1 runtime (kotlin.sequences.sequence(SuspendFunction1))"
+            ),
+            (23, "coroutine (suspend)"),
+            (
+                23,
+                "standard library function outside the v1 runtime (kotlin.sequences.SequenceScope)"
+            ),
+            (
+                24,
+                "standard library function outside the v1 runtime (kotlin.sequences.SequenceScope)"
+            ),
+            (27, "reified type parameter (T)"),
+            (
+                29,
+                "local time outside the v1 range (java.lang.System.currentTimeMillis())"
+            ),
+            (31, "local time outside the v1 range (java.time.LocalDate)"),
+            (
+                33,
+                "standard library function outside the v1 runtime (java.util.Date)"
+            ),
+            (
+                35,
+                "local time outside the v1 range (kotlin.system.measureTimeMillis(Function0))"
+            ),
+            (
+                37,
+                "random numbers without a seed (kotlin.random.Random.Default)"
+            ),
+            (
+                39,
+                "random numbers without a seed (kotlin.ranges.random(IntRange))"
+            ),
+            (
+                41,
+                "random numbers without a seed (kotlin.collections.shuffled(Iterable))"
+            ),
+            (43, "threads and the running JVM (java.lang.Thread)"),
+            (
+                43,
+                "threads and the running JVM (kotlin.concurrent.thread(boolean,boolean,ClassLoader,String,int,Function0))"
+            ),
+            (
+                45,
+                "threads and the running JVM (kotlin.synchronized(Object,Function0))"
+            ),
+            (47, "reflection (class literal)"),
+            (47, "reflection (kotlin.reflect.KClass.getMembers())"),
+            (49, "reflection (kotlin.jvm.getJavaClass(Object))"),
+            (49, "reflection (java.lang.Class)"),
+            (
+                51,
+                "file operation outside the v1 range (java.io.File.listFiles())"
+            ),
+            (
+                53,
+                "standard library function outside the v1 runtime (java.lang.Process)"
+            ),
+            (53, "threads and the running JVM (java.lang.Runtime)"),
+            (55, "text that differs from run to run (toString of Plain)"),
+            (
+                57,
+                "hash code that differs from run to run (hashCode of Plain)"
+            ),
+            (
+                59,
+                "text that differs from run to run (toString of an array)"
+            ),
+            (
+                62,
+                "order that differs from run to run (HashSet by the hashCode of Plain)"
+            ),
+            (
+                66,
+                "order that differs from run to run (hashMapOf by the enum Color)"
+            ),
+            (
+                69,
+                "regular expression outside the v1 range: made at run time"
+            ),
+            (71, "format string made at run time"),
+            (
+                73,
+                "standard library function outside the v1 runtime (kotlin.assert(boolean))"
+            ),
+            (
+                75,
+                "cast that the JVM does not check (java.util.List<java.lang.String>)"
+            ),
+        ]
+    );
+}
+
+/// What stands for a type parameter is not known where it is a key.
+#[test]
+fn a_key_of_any_type_is_compared_by_identity_as_in_java() {
+    let (_, kotlin) = assert_twins(
+        "same",
+        &[
+            fills!("Plain", "n: i32", "n"),
+            // Nobody has an object of the class of a file.
+            ("Main", "class Main identity", "class Main file"),
+        ],
+    );
+    assert_eq!(unsupported(&kotlin), []);
+    assert!(jvm(&kotlin, "Plain").identity);
+}
+
+/// Java follows the values and Kotlin has a `?` in its text: both say of the
+/// same places that null can be there.
+#[test]
+fn a_type_argument_has_null_where_java_finds_it() {
+    let (_, kotlin) = assert_twins(
+        "generic",
+        &[
+            fills!("Num", "n: i32", "n"),
+            fills!("Base", "held: T", "held"),
+            (
+                "Chain.Node",
+                "  Node(value: T) void",
+                "  Node(value: T) void fills value",
+            ),
+            (
+                "Named",
+                "interface Named : Supplier<String?>",
+                "interface Named : Supplier<String?> lambda",
+            ),
+            (
+                "Sure",
+                "interface Sure : Supplier<String>",
+                "interface Sure : Supplier<String> lambda",
+            ),
+        ],
+    );
+    assert_eq!(unsupported(&kotlin), []);
+    for (class, line) in [
+        ("Leaf", "class Leaf : Mid changed"),
+        ("Mid", "class Mid : Base<String?> changed"),
+        ("Handed", "class Handed : Base<T?> changed"),
+        ("Outside", "class Outside : Base<String?> changed"),
+        ("Chain", "  .head: Chain.Node? mutated"),
+        ("Chain.1", "  next() T traps NullPointerException mutates"),
+        ("MainKt", "  take(base: B) String?"),
+        ("MainKt", "  ask(visitor: V) String"),
+    ] {
+        let found = part(&kotlin, class);
+        assert!(found.lines().any(|l| l == line), "{line}\n{found}");
+    }
+}
