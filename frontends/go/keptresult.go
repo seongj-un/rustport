@@ -20,7 +20,7 @@ const keptPart = "address of a field or an element kept elsewhere by a function 
 func (x *extractor) findKeptResults() {
 	x.keptResults = map[*types.Func]bool{}
 	x.keptTypes = map[*types.TypeName]bool{}
-	x.follower = &follower{x: x, found: map[*types.Var]*keeping{}, final: map[*types.Var]bool{}}
+	x.follower = newFollower(x)
 	var hits []keptUse
 	x.follower.settle(func() {
 		hits = nil
@@ -34,12 +34,12 @@ func (x *extractor) findKeptResults() {
 			if !made || len(locals) == 0 {
 				continue
 			}
-			s := x.follower.scan(fd, newKeeping())
+			s := x.follower.scan(fd, newKeeping(), x.follower.one(sig.Results().At(0).Type()))
 			s.made = locals
 			for _, v := range sortedVars(locals) {
 				s.local(v, whole)
 			}
-			if !s.out.held {
+			if !s.out.stays {
 				continue
 			}
 			x.keptResults[fn] = true
@@ -83,7 +83,8 @@ func (x *extractor) keepsReceiver(fn *types.Func) bool {
 		return false
 	}
 	var k *keeping
-	x.follower.settle(func() { k = x.follower.param(sig.Recv()) })
+	of := x.follower.one(sig.Recv().Type())
+	x.follower.settle(func() { k = x.follower.param(sig.Recv(), whole, of) })
 	for g := range k.gives {
 		if (g.as == whole || g.as == within) && !isPointer(sig.Results().At(g.result).Type()) {
 			return true

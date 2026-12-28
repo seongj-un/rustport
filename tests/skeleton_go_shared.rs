@@ -1280,6 +1280,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -1366,7 +1368,74 @@ type help struct{ app *App }
 
 func (h *help) Run() { fmt.Println(h.app.n) }
 
+type words struct{ text string }
+
+func (w *words) Run() { fmt.Println(w.text) }
+
+type reader struct {
+	app  *App
+	cur  []string
+	at   *int
+	err  error
+	list []*App
+	set  map[*App]bool
+	pair [2]*App
+	find func() *App
+}
+
+func (r *reader) line(text string) { r.cur = append(r.cur, text); r.app.n++ }
+
+func (r *reader) flush() { r.app.Add("words", &words{strings.Join(r.cur, " ")}); r.cur = nil }
+
+func (r *reader) owner() *App { return r.app }
+
+func (r *reader) save(d *desk) { d.app = r.app }
+
+func (r *reader) help() { r.app.Add("help", &help{app: r.app}) }
+
+func (r *reader) number(d *desk) { d.num = &r.app.n }
+
+func (r *reader) with(a *App) *reader { r.app = a; return r }
+
+func readerOf(a *App) *reader { return &reader{app: a} }
+
+func setApp(r *reader, a *App) { r.app = a }
+
+func setBoth(r *reader, a *App) { r.app = a; r.at = &a.n }
+
+func (r *reader) setErr(a *App) { r.app = a; r.err = a }
+
+type node struct {
+	n    int
+	kids []*node
+	up   *node
+}
+
+func tree(texts []string) *node {
+	root := &node{}
+	open := []*node{root}
+	for range texts {
+		top := open[len(open)-1]
+		kid := &node{}
+		top.kids = append(top.kids, kid)
+		open = append(open, kid)
+	}
+	return root
+}
+
+func parents(texts []string) *node {
+	root := &node{}
+	cur := root
+	for range texts {
+		kid := &node{up: cur}
+		cur.kids = append(cur.kids, kid)
+		cur = kid
+	}
+	return root
+}
+
 type desk struct {
+	reader *reader
 	nums []*int
 	key map[*App]bool
 	keys map[string]*int
@@ -1467,7 +1536,7 @@ func NewApp(d *desk) (*App, error) {
 	return a, nil
 }
 
-func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); fmt.Println(look(nil), strings.ToUpper("x"), bufio.ScanLines) }
+func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); fmt.Println(look(nil), strings.ToUpper("x"), bufio.ScanLines, slices.Max([]int{1}), maps.Keys(map[int]int{}), tree(nil), parents(nil)) }
 "#;
     let cases = [
         ("kept", "a.Add(\"help\", &help{app: a})"),
@@ -1485,7 +1554,82 @@ func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); f
         ("kept", "d.run = a.Bump"),
         ("kept", "if d.app == nil { d.app = a }"),
         ("kept", "*d = desk{app: a}"),
-        ("kept", "h := &help{a}; h.Run()"),
+        // What only the function has is gone with it (the parser of a file).
+        ("fresh", "h := &help{a}; h.Run()"),
+        (
+            "fresh",
+            "r := &reader{app: a}; for _, w := range []string{\"x\"} { r.line(w) }; r.flush()",
+        ),
+        ("fresh", "r := reader{app: a}; r.line(\"x\"); r.flush()"),
+        ("fresh", "r := &reader{}; r.app = a; r.line(\"x\")"),
+        ("fresh", "r := readerOf(a); r.line(\"x\")"),
+        ("fresh", "r := &reader{}; setApp(r, a); r.owner().n = 2"),
+        (
+            "fresh",
+            "r := &reader{app: a}; r.app.focus(0); r.app.cmds[\"x\"] = &words{}",
+        ),
+        (
+            "fresh",
+            "list := []*App{a}; list = append(list, a); list[0].n = 1",
+        ),
+        // .. unless that, or what is read out of it, is put somewhere.
+        ("kept", "r := &reader{app: a}; d.reader = r"),
+        ("kept", "r := &reader{app: a}; d.app = r.app"),
+        ("kept", "r := &reader{app: a}; b := r.owner(); d.app = b"),
+        ("kept", "r := &reader{app: a}; r.save(d)"),
+        ("kept", "r := &reader{app: a}; save := r.save; save(d)"),
+        ("kept", "enroll := a.enroll; enroll(d)"),
+        ("kept", "r := &reader{app: a}; r.help()"),
+        (
+            "kept",
+            "r := &reader{app: a}; r.app.cmds[\"help\"] = &help{a}",
+        ),
+        ("kept", "r := &reader{}; setApp(r, a); r.save(d)"),
+        ("kept", "r := &reader{app: a}; q := *r; d.app = q.app"),
+        ("kept", "r := &reader{list: []*App{a}}; d.app = r.list[0]"),
+        (
+            "kept",
+            "r := &reader{list: []*App{a}}; for _, b := range r.list { d.app = b }",
+        ),
+        (
+            "kept",
+            "r := &reader{set: map[*App]bool{a: true}}; for b := range r.set { d.app = b }",
+        ),
+        (
+            "kept",
+            "r := &reader{pair: [2]*App{a, nil}}; d.app = r.pair[0]",
+        ),
+        (
+            "kept",
+            "r := &reader{find: func() *App { return a }}; d.app = r.find()",
+        ),
+        (
+            "kept",
+            "find := func() (int, *App) { return 1, a }; _, b := find(); d.app = b",
+        ),
+        ("kept", "p := &a; d.app = *p"),
+        ("kept", "var c Command = &help{a}; d.app = c.(*help).app"),
+        (
+            "kept",
+            "m := map[string]*App{\"x\": a}; d.all = slices.Collect(maps.Values(m))",
+        ),
+        (
+            "kept",
+            "slices.SortFunc([]*App{a}, func(b, c *App) int { d.app = b; return 0 })",
+        ),
+        ("part", "r := &reader{app: a}; d.num = &r.app.n"),
+        ("part", "r := &reader{app: a}; r.number(d)"),
+        ("part", "r := &reader{app: a}; r.app.seat.Take(d)"),
+        ("part", "take := a.seat.Take; take(d)"),
+        ("part", "found(d).num = &a.n"),
+        // The struct may be somewhere else already.
+        (
+            "kept",
+            "r := &reader{}; list := []*reader{r}; list[0].app = a; d.reader = r",
+        ),
+        ("kept", "r := d.reader; r.app = a"),
+        ("fresh", "r := &reader{}; setBoth(r, a); r.line(\"x\")"),
+        ("fresh", "r := &reader{}; r.setErr(a); r.line(\"x\")"),
         ("stop", "d.err = a"),
         ("stop", "d.out = bufio.NewWriter(a)"),
         ("stop", "w := bufio.NewWriter(a); d.out = w"),
@@ -1724,6 +1868,73 @@ func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); f
         };
         assert_eq!(got, *want, "{body}\n{stops:?}");
     }
+}
+
+/// What only the function's own variables have is gone when it returns: the
+/// parser of a document has a pointer to it, and nothing else does then. Its
+/// blocks need no `go::Ptr`, so a slice that goes into one stops nothing.
+#[test]
+fn a_new_value_that_only_a_local_struct_has_is_given_back_itself() {
+    let program = extract(&[(
+        "main.go",
+        r#"package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+type block interface{ render() string }
+
+type para struct{ lines []string }
+
+func (p *para) render() string { return "<p>" + strings.Join(p.lines, " ") + "</p>" }
+
+type doc struct{ blocks []block }
+
+type parser struct {
+	doc *doc
+	cur []string
+}
+
+func (p *parser) line(text string) {
+	if text == "" {
+		p.flush()
+		return
+	}
+	p.cur = append(p.cur, text)
+}
+
+func (p *parser) flush() {
+	if len(p.cur) > 0 {
+		p.doc.blocks = append(p.doc.blocks, &para{lines: p.cur})
+		p.cur = nil
+	}
+}
+
+func parse(text string) *doc {
+	d := &doc{}
+	p := &parser{doc: d}
+	for _, l := range strings.Split(text, "\n") {
+		p.line(l)
+	}
+	p.flush()
+	return d
+}
+
+func main() {
+	for _, b := range parse("a\nb\n\nc").blocks {
+		fmt.Println(b.render())
+	}
+}
+"#,
+    )]);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let parse = program.modules[0].items.iter().find_map(|i| match i {
+        Item::Function(f) if f.name == "parse" => Some((f.returns_fresh, f.returns_kept)),
+        _ => None,
+    });
+    assert_eq!(parse, Some((true, false)));
 }
 
 /// A struct that has the pointer and then gets an address of a part of the

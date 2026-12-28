@@ -1,10 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -63,9 +66,10 @@ func (s shape) shared() bool { return s == whole || s == within }
 // keeping is what a function does with a pointer that one of its variables
 // has when it is called.
 type keeping struct {
-	// held: something else may have the pointer when the function is
-	// done, whatever that is.
-	held bool
+	// held: the pointer is put in some other value, be it one that is gone
+	// when the function is done. stays: something else may have it then.
+	// Not noted here when that is what a parameter has, which puts tells.
+	held, stays bool
 	// puts are the places it, or what there is of it, is known to be put
 	// in, and where in the source.
 	puts map[put]token.Pos
@@ -95,8 +99,10 @@ func newKeeping() *keeping {
 
 func (k *keeping) size() int {
 	n := len(k.puts) + len(k.gives) + len(k.flags)
-	if k.held {
-		n++
+	for _, is := range []bool{k.held, k.stays} {
+		if is {
+			n++
+		}
 	}
 	return n
 }
@@ -108,63 +114,128 @@ func earliest[K comparable](at map[K]token.Pos, key K, pos token.Pos) {
 	}
 }
 
+// sortedKeys are m's keys in the order of the source, then by the rest.
+func sortedKeys[K comparable](m map[K]token.Pos, before func(a, b K) int) []K {
+	keys := slices.Collect(maps.Keys(m))
+	slices.SortFunc(keys, func(a, b K) int { return cmp.Or(cmp.Compare(m[a], m[b]), before(a, b)) })
+	return keys
+}
+
+func (k *keeping) sortedPuts() []put {
+	at := func(p put) token.Pos {
+		if p.into == nil {
+			return token.NoPos
+		}
+		return p.into.Pos()
+	}
+	return sortedKeys(k.puts, func(a, b put) int { return cmp.Or(cmp.Compare(at(a), at(b)), cmp.Compare(a.as, b.as)) })
+}
+
+func sortedGives(gives map[given]bool) []given {
+	return slices.SortedFunc(maps.Keys(gives), func(a, b given) int {
+		return cmp.Or(cmp.Compare(a.result, b.result), cmp.Compare(a.as, b.as))
+	})
+}
+
 // follower follows a pointer through the variables and functions that get
 // it. What is found of a parameter is kept, for a function has many
 // callers; functions that call each other are read again until nothing
 // more is found.
 type follower struct {
 	x       *extractor
-	found   map[*types.Var]*keeping
-	final   map[*types.Var]bool
-	visited map[*types.Var]bool
+	found   map[entry]*keeping
+	final   map[entry]bool
+	visited map[entry]bool
 	grew    bool
+	pointed map[*types.TypeName]types.Type
+	others  []types.Type
+	may     mayHold
+}
+
+// entry is a parameter that gets a pointer of type `of` (follower.one):
+// the pointer itself or, when in, a value it is in.
+type entry struct {
+	v  *types.Var
+	in bool
+	of types.Type
+}
+
+func newFollower(x *extractor) *follower {
+	return &follower{
+		x: x, found: map[entry]*keeping{}, final: map[entry]bool{},
+		pointed: map[*types.TypeName]types.Type{}, may: newMayHold(x),
+	}
+}
+
+// one is the same type for all that are t.
+func (f *follower) one(t types.Type) types.Type {
+	if name := pointee(t); name != nil {
+		if _, ok := f.pointed[name]; !ok {
+			f.pointed[name] = t
+		}
+		return f.pointed[name]
+	}
+	for _, had := range f.others {
+		if types.Identical(had, t) {
+			return had
+		}
+	}
+	f.others = append(f.others, t)
+	return t
 }
 
 func (f *follower) settle(read func()) {
 	for {
-		f.visited, f.grew = map[*types.Var]bool{}, false
+		f.visited, f.grew = map[entry]bool{}, false
 		read()
 		if !f.grew {
 			break
 		}
 	}
-	for v := range f.visited {
-		f.final[v] = true
+	for p := range f.visited {
+		f.final[p] = true
 	}
 }
 
 // param is what the project's function (or literal) whose parameter or
-// receiver v is does with the pointer v gets.
-func (f *follower) param(v *types.Var) *keeping {
-	k := f.found[v]
+// receiver v is does with a pointer of type `of` that v gets as as: of what
+// is not the pointer or a value it is in, what it does with v's.
+func (f *follower) param(v *types.Var, as shape, of types.Type) *keeping {
+	if !as.shared() {
+		of = f.one(v.Type())
+	}
+	p := entry{v, as == within, of}
+	k := f.found[p]
 	if k == nil {
 		k = newKeeping()
-		f.found[v] = k
+		f.found[p] = k
 	}
-	if f.final[v] || f.visited[v] {
+	if f.final[p] || f.visited[p] {
 		return k
 	}
-	f.visited[v] = true
+	f.visited[p] = true
 	owner, ok := f.x.paramOwner()[v]
 	if !ok {
 		owner, ok = f.x.litOwner[v]
 	}
 	before := k.size()
-	if ok {
-		f.scan(owner, k).local(v, whole)
+	if !ok {
+		k.held, k.stays = true, true
+	} else if p.in {
+		f.scan(owner, k, of).local(v, within)
 	} else {
-		k.held = true
+		f.scan(owner, k, of).local(v, whole)
 	}
 	f.grew = f.grew || k.size() != before
 	return k
 }
 
-func (f *follower) scan(owner funcDecl, out *keeping) *scan {
+func (f *follower) scan(owner funcDecl, out *keeping, of types.Type) *scan {
 	s := &scan{
-		follower: f, owner: owner, info: owner.p.info, out: out,
+		follower: f, owner: owner, info: owner.p.info, out: out, of: of,
 		params: map[*types.Var]bool{}, has: map[*types.Var]map[shape]bool{},
-		lits: map[*ast.FuncLit]map[shape]bool{}, litGives: map[shape]bool{},
-		placed: map[put]bool{}, went: map[visit]bool{},
+		lits: map[*ast.FuncLit]map[shape]bool{}, litGives: map[given]bool{},
+		placed: map[put]token.Pos{}, deep: map[put]token.Pos{}, went: map[visit]bool{},
 	}
 	for _, list := range []*ast.FieldList{owner.d.Recv, owner.d.Type.Params} {
 		if list == nil {
@@ -192,33 +263,67 @@ type visit struct {
 // scan reads one function's body.
 type scan struct {
 	*follower
-	owner  funcDecl
-	info   *types.Info
-	out    *keeping
+	owner funcDecl
+	info  *types.Info
+	out   *keeping
+	// of is the type of the pointer.
+	of     types.Type
 	params map[*types.Var]bool
 	// has are the function's own variables that have some of it by now.
 	has map[*types.Var]map[shape]bool
 	// lits are the function literals that read it, and litGives what those
 	// give back.
 	lits     map[*ast.FuncLit]map[shape]bool
-	litGives map[shape]bool
-	placed   map[put]bool
-	went     map[visit]bool
+	litGives map[given]bool
+	// placed is what is put in a part of what a variable has, deep what of
+	// that is put where origin.deep says.
+	placed map[put]token.Pos
+	deep   map[put]token.Pos
+	went   map[visit]bool
 	// made are the locals a constructor returns, nil for any other
 	// function; hit is its first use that Rust cannot share.
 	made map[*types.Var]bool
 	hit  *keptUse
 }
 
+// read are the shapes of what is read, as a value of type t, out of one that
+// the pointer is in as as.
+func (s *scan) read(as shape, t types.Type) []shape {
+	if as != within {
+		return []shape{as}
+	}
+	var got []shape
+	if s.may.be(t, s.of) {
+		got = append(got, whole)
+	}
+	if s.may.hold(t, s.of) {
+		got = append(got, within)
+	}
+	return got
+}
+
 // local follows v, a variable of the function that has some of the pointer.
 func (s *scan) local(v *types.Var, as shape) {
-	if s.has[v][as] {
+	if s.has[v][as] || len(s.read(as, v.Type())) == 0 {
 		return
 	}
 	if s.has[v] == nil {
 		s.has[v] = map[shape]bool{}
 	}
 	s.has[v][as] = true
+	// What was put in it before is in the value itself.
+	var before map[put]token.Pos
+	switch as {
+	case whole, part:
+		before = s.placed
+	case within:
+		before = s.deep
+	}
+	for p, pos := range before {
+		if p.into == v {
+			s.itself(p.as, pos)
+		}
+	}
 	result := -1
 	if s.owner.d.Type.Results != nil {
 		i := 0
@@ -285,7 +390,8 @@ func (s *scan) address(stack []ast.Node, v *types.Var, as shape, method *types.F
 	case *ast.UnaryExpr:
 		if localOf(e.X, s.info) == v { // of the variable
 			s.out.held = s.out.held || as.shared()
-			inner = as.in()
+			s.goes(stack, as.in(), 0)
+			return
 		}
 	case *ast.SelectorExpr:
 		if localOf(e.X, s.info) == v {
@@ -297,9 +403,13 @@ func (s *scan) address(stack []ast.Node, v *types.Var, as shape, method *types.F
 			}
 			return
 		}
-		inner = as.in() // a function that reads v
+		s.bound(e, inner)
+		s.goes(stack, as.in(), 0) // a function that reads v
+		return
 	}
-	s.goes(stack, inner, 0)
+	for _, got := range s.read(inner, s.info.TypeOf(stack[len(stack)-1].(ast.Expr))) {
+		s.goes(stack, got, 0)
+	}
 }
 
 // callAt is the index of the call that calls stack[i], or -1.
@@ -333,7 +443,9 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 	}
 	cur, up := stack[i], stack[:i]
 	switch p := stack[i-1].(type) {
-	case *ast.ExprStmt, *ast.DeferStmt, *ast.GoStmt, *ast.StarExpr, *ast.BinaryExpr, *ast.SwitchStmt, *ast.CaseClause:
+	case *ast.ExprStmt, *ast.DeferStmt, *ast.GoStmt, *ast.BinaryExpr, *ast.SwitchStmt, *ast.CaseClause:
+	case *ast.StarExpr:
+		s.opened(up, as)
 	case *ast.UnaryExpr:
 		if _, lit := unparen(p.X).(*ast.CompositeLit); lit && p.Op == token.AND {
 			s.goes(up, as, 0)
@@ -341,19 +453,23 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 	case *ast.SelectorExpr:
 		sel := s.info.Selections[p]
 		if sel == nil || sel.Kind() != types.MethodVal {
-			return // a field: another value
+			s.opened(up, as)
+			return
 		}
 		fn := sel.Obj().(*types.Func)
 		if t := receiverOf(fn); isPointer(t) && !isPointer(s.info.TypeOf(p.X)) || as.copiedBy(t, s.info.TypeOf(p.X)) {
 			return // address has it, or nothing does
 		}
 		if at := callAt(stack, i-1); at < 0 {
+			s.bound(p, as)
 			s.goes(up, as.in(), 0)
 		} else if !s.x.stdPkg(fn.Pkg()) || types.IsInterface(receiverOf(fn)) {
 			s.call(stack[:at+1], -1, as)
 		}
 	case *ast.IndexExpr:
-		if p.X == cur {
+		if p.X == cur && as == within {
+			s.opened(up, as)
+		} else if p.X == cur {
 			if as != part && hasElements(s.info.TypeOf(p.X)) {
 				s.goes(up, as, 0)
 			}
@@ -365,13 +481,21 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 			s.goes(up, as, 0)
 		}
 	case *ast.TypeAssertExpr:
-		if p.Type != nil {
-			s.goes(up, as, 0)
-		} else {
-			s.out.held = s.out.held || as.shared()
+		if p.Type == nil {
+			s.stays(as)
+			return
+		}
+		for _, got := range s.read(as, s.info.TypeOf(p.Type)) {
+			s.goes(up, got, 0)
 		}
 	case *ast.RangeStmt:
-		if p.X == cur && p.Value != nil && as != part && hasElements(s.info.TypeOf(p.X)) {
+		if p.X == cur && as == within {
+			for _, l := range []ast.Expr{p.Key, p.Value} {
+				if l != nil {
+					s.assignRead(l, as, cur.Pos())
+				}
+			}
+		} else if p.X == cur && p.Value != nil && as != part && hasElements(s.info.TypeOf(p.X)) {
 			s.assign(p.Value, as, cur.Pos())
 		}
 	case *ast.KeyValueExpr:
@@ -420,8 +544,11 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 		s.returned(stack[:i+1], p, as, res)
 	case *ast.CallExpr:
 		if p.Fun == cur {
-			for got := range s.litGives {
-				s.goes(up, got, 0)
+			for _, got := range sortedGives(s.litGives) {
+				s.goes(up, got.as, got.result)
+			}
+			if sig, ok := s.info.TypeOf(p.Fun).Underlying().(*types.Signature); ok && as == within {
+				s.results(up, sig)
 			}
 			return
 		}
@@ -431,8 +558,100 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 			}
 		}
 	default:
-		s.out.held = s.out.held || as.shared()
+		s.stays(as)
 	}
+}
+
+// opened: the expression at the top of stack is a field or an element of the
+// value that has it, or what a pointer points at.
+func (s *scan) opened(stack []ast.Node, as shape) {
+	switch as {
+	case within:
+		t := s.info.TypeOf(stack[len(stack)-1].(ast.Expr))
+		if of, ok := t.(*types.Tuple); ok { // `v, ok := m[k]`
+			t = of.At(0).Type()
+		}
+		for _, got := range s.read(as, t) {
+			s.goes(stack, got, 0)
+		}
+	case whole: // another value, but its address is a part
+		s.partOf(stack)
+	}
+}
+
+// partOf: the expression at the top of stack is in the value the pointer
+// points at. Its address, or that of a part of it, may be taken.
+func (s *scan) partOf(stack []ast.Node) {
+	for i := len(stack) - 1; i > 0; i-- {
+		cur := stack[i].(ast.Expr)
+		t := s.info.TypeOf(cur)
+		if t == nil {
+			return
+		}
+		_, array := t.Underlying().(*types.Array)
+		_, slice := t.Underlying().(*types.Slice)
+		switch p := stack[i-1].(type) {
+		case *ast.ParenExpr:
+			continue
+		case *ast.UnaryExpr:
+			if p.Op == token.AND {
+				s.goes(stack[:i], part, 0)
+			}
+			return
+		case *ast.SliceExpr:
+			if p.X == cur && array {
+				s.goes(stack[:i], part, 0)
+			}
+			return
+		case *ast.IndexExpr:
+			if p.X == cur && (array || slice) {
+				continue
+			}
+			return
+		case *ast.SelectorExpr:
+			if sel := s.info.Selections[p]; isPointer(t) || sel == nil {
+				return
+			} else if sel.Kind() == types.FieldVal {
+				continue
+			}
+			fn, _ := s.info.Uses[p.Sel].(*types.Func)
+			if fn == nil || !isPointer(receiverOf(fn)) || s.x.stdPkg(fn.Pkg()) {
+				return
+			}
+			if at := callAt(stack, i-1); at >= 0 {
+				s.call(stack[:at+1], -1, part)
+			} else {
+				s.bound(p, part)
+				s.goes(stack[:i], within, 0) // a function that reads the pointer
+			}
+			return
+		default:
+			return
+		}
+	}
+}
+
+// results follows what the call at the top of stack may give, by the types
+// of sig, of a value the pointer is in.
+func (s *scan) results(stack []ast.Node, sig *types.Signature) {
+	for i := range sig.Results().Len() {
+		for _, got := range s.read(within, sig.Results().At(i).Type()) {
+			s.goes(stack, got, i)
+		}
+	}
+}
+
+// assignRead: l is given what is read out of a value that has it.
+func (s *scan) assignRead(l ast.Expr, as shape, pos token.Pos) {
+	for _, got := range s.read(as, s.info.TypeOf(l)) {
+		s.assign(l, got, pos)
+	}
+}
+
+// stays: it is somewhere that is not known.
+func (s *scan) stays(as shape) {
+	s.out.held = s.out.held || as.shared()
+	s.out.stays = s.out.stays || as.shared()
 }
 
 // at is the shape of a value put in a place of type t: only the pointer
@@ -493,8 +712,25 @@ func (s *scan) literalType(lit ast.Node) types.Type {
 func (s *scan) literal(stack []ast.Node, as shape) {
 	if as.shared() && !s.fails(stack) {
 		s.out.held = true
+		s.inOther(as, s.info.TypeOf(stack[len(stack)-1].(ast.Expr)))
 	}
 	s.goes(stack, as.in(), 0)
+}
+
+// inOther: a value of type t has it. When that is of the type the pointer
+// points at, or a pointer to one, it stays there for all that is known: a
+// pointer of that type that is read out of something is the followed one or
+// one with nothing of it (mayHold).
+func (s *scan) inOther(as shape, t types.Type) {
+	if s.same(t) {
+		s.stays(as)
+	}
+}
+
+// same: t is the type the pointer points at, or a pointer to it.
+func (s *scan) same(t types.Type) bool {
+	name := pointee(s.of)
+	return name != nil && (name == pointee(t) || name == declared(t))
 }
 
 // fails: the node at the top of stack is in a constructor's `return nil,
@@ -516,7 +752,12 @@ func (s *scan) fails(stack []ast.Node) bool {
 func (s *scan) returned(stack []ast.Node, ret *ast.ReturnStmt, as shape, res int) {
 	if litOf(stack) != nil {
 		s.out.held = s.out.held || as.shared()
-		s.litGives[as] = true
+		for j, r := range ret.Results {
+			if r == stack[len(stack)-1] && len(ret.Results) > 1 {
+				res = j
+			}
+		}
+		s.litGives[given{res, as}] = true
 		return
 	}
 	var results []types.Type
@@ -533,7 +774,7 @@ func (s *scan) returned(stack []ast.Node, ret *ast.ReturnStmt, as shape, res int
 	as = as.at(s.x, results[res])
 	if s.made == nil {
 		s.out.gives[given{res, as}] = true
-	} else if v := localOf(ret.Results[0], s.info); v != nil && s.made[v] && !as.shared() {
+	} else if v := localOf(ret.Results[0], s.info); v != nil && s.made[v] && (res > 0 || !as.shared()) {
 		s.outside(as, stack[len(stack)-1].Pos())
 	}
 }
@@ -544,14 +785,25 @@ func (s *scan) assign(l ast.Expr, as shape, pos token.Pos) {
 		return
 	}
 	as = as.at(s.x, s.info.TypeOf(l))
-	v := localOf(l, s.info)
-	if v == nil {
-		s.store(l, as, pos)
-	} else if s.params[v] || s.inside(v) {
-		s.local(v, as)
-	} else {
-		s.put(v, as, pos)
+	if v := localOf(l, s.info); v != nil {
+		if s.params[v] || s.inside(v) {
+			s.local(v, as)
+		} else {
+			s.put(origin{root: v}, as, pos)
+		}
+		return
 	}
+	switch e := unparen(l).(type) { // what it is a part of
+	case *ast.SelectorExpr:
+		if s.info.Selections[e] != nil {
+			l = e.X
+		}
+	case *ast.IndexExpr:
+		l = e.X
+	case *ast.StarExpr:
+		l = e.X
+	}
+	s.store(l, as, pos)
 }
 
 // inside: v is declared in the function's body, or is a result of it.
@@ -559,44 +811,76 @@ func (s *scan) inside(v *types.Var) bool {
 	return s.owner.d.Type.Pos() <= v.Pos() && v.Pos() < s.owner.d.Body.End()
 }
 
-// store: a value with some of it is put in place, a field or an element.
+// store: a value with some of it is put in a part of what place has.
 func (s *scan) store(place ast.Expr, as shape, pos token.Pos) {
-	root, fresh := s.rootOf(place)
-	if root == nil && fresh {
-		s.out.held = s.out.held || as.shared()
-		return
+	at := s.rootOf(place)
+	if at.root != nil || !at.fresh {
+		s.put(at, as, pos)
+	} else if as.shared() {
+		s.stays(as)
+	} else if !at.made { // `current().num = &a.n`
+		s.outside(as, pos)
 	}
-	s.put(root, as, pos)
 }
 
-// put notes that some of it is in a part of what v has, nil for a place
-// that is not known. An address in the value itself is no news, for that is
-// followed. What else v has by now does not matter: what is found must not
-// depend on the order it is found in.
-func (s *scan) put(v *types.Var, as shape, pos token.Pos) {
+// put notes that some of it is in a part of what a variable has, or in a
+// place that is not known. What a variable of the function has is gone with
+// it, unless that is put somewhere, so the variable is followed; it does not
+// matter what else that has by now, for what is found must not depend on the
+// order it is found in.
+func (s *scan) put(at origin, as shape, pos token.Pos) {
+	v := at.root
 	s.out.held = s.out.held || as.shared()
+	if at.far {
+		s.stays(as)
+	}
+	if v != nil && at.deep {
+		earliest(s.deep, put{v, as}, pos)
+		if s.has[v][within] || as.shared() {
+			s.itself(as, pos)
+		}
+	} else if v != nil {
+		s.inOther(as, v.Type())
+	}
 	switch {
 	case v == nil || isPkgVar(v) || s.made != nil && (s.params[v] || !s.inside(v)):
 		s.outside(as, pos)
+		return
 	case s.params[v] || !s.inside(v):
 		earliest(s.out.puts, put{v, as}, pos)
-	case s.has[v][whole] || s.has[v][part]:
-		if as == copied {
-			s.outside(as, pos)
+		return
+	}
+	_, known := s.placed[put{v, as}]
+	earliest(s.placed, put{v, as}, pos)
+	own := s.has[v][whole] || s.has[v][part]
+	if own {
+		s.itself(as, pos)
+	}
+	if known {
+		return
+	}
+	values, all := s.valuesOf(v)
+	for _, from := range values {
+		if !from.fresh {
+			s.put(from, as, pos)
 		}
-	case !s.placed[put{v, as}]:
-		s.placed[put{v, as}] = true
-		values := s.valuesOf(v)
-		for _, e := range values {
-			if root, fresh := s.rootOf(e); !fresh {
-				s.put(root, as, pos)
-			} else if len(values) == 1 {
-				s.local(v, as.in())
-			}
-		}
-		if len(values) != 1 {
-			s.local(v, as.in())
-		}
+		all = all && (!from.fresh || from.made && !from.far)
+	}
+	if !all { // something else may have what v is a pointer to
+		s.stays(as)
+	}
+	if !own {
+		s.local(v, as.in())
+	}
+}
+
+// itself: some of it is put in the value it points at, which has it then
+// wherever that goes. An address of a part of it is no news there.
+func (s *scan) itself(as shape, pos token.Pos) {
+	if as.shared() {
+		s.stays(as)
+	} else if as == copied {
+		s.outside(as, pos)
 	}
 }
 
@@ -604,30 +888,37 @@ func (s *scan) put(v *types.Var, as shape, pos token.Pos) {
 func (s *scan) outside(as shape, pos token.Pos) {
 	if s.made == nil {
 		earliest(s.out.puts, put{nil, as}, pos)
-	} else if !as.shared() {
-		s.out.held = true
-		construct := keptPart
-		if as == copied {
-			construct = keptOutside
-		}
-		if s.hit == nil || pos < s.hit.pos {
-			s.hit = &keptUse{pos, construct}
-		}
+		return
+	}
+	s.out.held, s.out.stays = true, true
+	if as.shared() {
+		return
+	}
+	hit := keptUse{pos, keptPart}
+	if as == copied {
+		hit.construct = keptOutside
+	}
+	if s.hit == nil || pos < s.hit.pos || pos == s.hit.pos && hit.construct < s.hit.construct {
+		s.hit = &hit
 	}
 }
 
 // valuesOf are the values v is given in the function's body, also as an
-// element of one it ranges over.
-func (s *scan) valuesOf(v *types.Var) []ast.Expr {
-	var values []ast.Expr
-	of := func(name ast.Expr, j int, names int, all []ast.Expr) {
-		if localOf(name, s.info) != v || len(all) == 0 {
+// element of one it ranges over; all when there is no other.
+func (s *scan) valuesOf(v *types.Var) (values []origin, all bool) {
+	all = v.Kind() == types.ResultVar
+	of := func(name ast.Expr, j int, names int, from []ast.Expr) {
+		if localOf(name, s.info) != v {
 			return
 		}
-		if len(all) != names {
+		all = true
+		if len(from) == 0 { // `var v T`
+			return
+		}
+		if len(from) != names {
 			j = 0
 		}
-		values = append(values, all[j])
+		values = append(values, s.rootOf(from[j]))
 	}
 	ast.Inspect(s.owner.d.Body, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -640,62 +931,110 @@ func (s *scan) valuesOf(v *types.Var) []ast.Expr {
 				of(name, j, len(n.Names), n.Values)
 			}
 		case *ast.RangeStmt:
-			if n.Value != nil {
+			if n.Value != nil && localOf(n.Value, s.info) == v {
 				of(n.Value, 0, 1, []ast.Expr{n.X})
+				last := &values[len(values)-1]
+				last.far = last.far || refers(v.Type())
 			}
 		}
 		return true
 	})
-	return values
+	return values, all
 }
 
-// rootOf is the variable that e is a part of, through pointers and
-// elements too; fresh when e is a new value. The result of a method is
-// taken for a part of what it is called on when it is not known to be new,
-// and any other function's for a new one: an address put there is followed
-// from there.
-func (s *scan) rootOf(e ast.Expr) (root *types.Var, fresh bool) {
+// origin is where the value of an expression is from.
+type origin struct {
+	// root is the variable it is a part of, through pointers and elements
+	// too. fresh: it is a new value, or the result of a function other than
+	// a method, or of a method that makes it; made when it is known to be
+	// new. An address put in one that is not is followed from there.
+	root        *types.Var
+	fresh, made bool
+	// far: a pointer, a slice or a map is on the way to it, and something
+	// else may have the same. deep: what is on the way may be the followed
+	// pointer itself or a value of the type that points at. Of root the
+	// function knows what it has.
+	far, deep bool
+}
+
+// refers: two values of type t may be one.
+func refers(t types.Type) bool {
+	switch t.Underlying().(type) {
+	case *types.Basic, *types.Struct, *types.Array:
+		return false
+	}
+	return true
+}
+
+// rootOf finds the origin of e. The result of a method is taken for a part
+// of what it is called on when it is not known to be new.
+func (s *scan) rootOf(e ast.Expr) (at origin) {
+	through := func(e ast.Expr) {
+		if tv := s.info.Types[e]; tv.IsValue() {
+			at.far = at.far || refers(tv.Type)
+			at.deep = at.deep || s.may.be(tv.Type, s.of) || s.same(tv.Type)
+		}
+	}
 	for {
 		switch t := e.(type) {
 		case *ast.ParenExpr:
 			e = t.X
 		case *ast.Ident:
-			v, _ := s.info.ObjectOf(t).(*types.Var)
-			return v, isNil(t, s.info)
+			at.root, _ = s.info.ObjectOf(t).(*types.Var)
+			at.fresh = isNil(t, s.info)
+			at.made = at.fresh
+			return at
 		case *ast.SelectorExpr:
 			if s.info.Selections[t] == nil {
-				v, _ := s.info.Uses[t.Sel].(*types.Var)
-				return v, false
+				at.root, _ = s.info.Uses[t.Sel].(*types.Var)
+				return at
 			}
+			through(t)
 			e = t.X
 		case *ast.IndexExpr:
+			through(t)
+			e = t.X
+		case *ast.StarExpr:
+			through(t)
 			e = t.X
 		case *ast.SliceExpr:
 			e = t.X
-		case *ast.StarExpr:
-			e = t.X
 		case *ast.TypeAssertExpr:
 			e = t.X
-		case *ast.UnaryExpr:
-			e = t.X
+		case *ast.UnaryExpr: // where that is
+			e = unparen(t.X)
+			switch t := e.(type) {
+			case *ast.SelectorExpr:
+				if s.info.Selections[t] != nil {
+					e = t.X
+				}
+			case *ast.IndexExpr:
+				e = t.X
+			case *ast.StarExpr:
+				e = t.X
+			}
 		case *ast.CallExpr:
-			if tv, ok := s.info.Types[t.Fun]; ok && tv.IsType() || builtinName(t, s.info) == "append" {
+			name := builtinName(t, s.info)
+			if tv, ok := s.info.Types[t.Fun]; ok && tv.IsType() || name == "append" {
 				e = t.Args[0]
 				continue
 			}
-			se, ok := unparen(t.Fun).(*ast.SelectorExpr)
 			fn := calleeOf(t, s.info)
-			if !ok || fn == nil || s.x.stdPkg(fn.Pkg()) || s.info.Selections[se] == nil {
-				return nil, true
-			}
-			if fd, ok := s.x.declOf[fn.Origin()]; ok {
-				if _, made := s.x.returnsNew(fd.p, fd.d, fn.Origin().Type().(*types.Signature)); made {
-					return nil, true
+			if fn != nil {
+				if fd, ok := s.x.declOf[fn.Origin()]; ok {
+					_, at.made = s.x.returnsNew(fd.p, fd.d, fn.Origin().Type().(*types.Signature))
 				}
 			}
+			se, ok := unparen(t.Fun).(*ast.SelectorExpr)
+			if at.made = at.made || name != ""; at.made || !ok || fn == nil || s.x.stdPkg(fn.Pkg()) || s.info.Selections[se] == nil {
+				at.fresh = true
+				return at
+			}
+			through(t)
 			e = se.X
 		default: // a literal
-			return nil, true
+			at.fresh, at.made = true, true
+			return at
 		}
 	}
 }
@@ -741,6 +1080,10 @@ func (s *scan) argument(stack []ast.Node, call *ast.CallExpr, k int, as shape) {
 			s.store(call.Args[0], as, arg.Pos())
 		}
 		return
+	case "new": // `new(a)`, a pointer to a variable that has it
+		s.out.held = s.out.held || as.shared()
+		s.goes(stack, as.in(), 0)
+		return
 	default:
 		return
 	}
@@ -753,6 +1096,9 @@ func (s *scan) argument(stack []ast.Node, call *ast.CallExpr, k int, as shape) {
 	case flagVars[key]:
 		s.flag(stack, as, arg.Pos())
 	case !keepsArgs[key] || key == "fmt.Errorf" && !wraps(call, k, s.info):
+		if as == within {
+			s.lent(stack, call, arg, fn)
+		}
 	case key == "bufio.Scanner.Buffer" || key == "bufio.Scanner.Split":
 		scanner := unparen(call.Fun).(*ast.SelectorExpr).X
 		if v := localOf(scanner, s.info); v != nil && s.inside(v) {
@@ -765,6 +1111,31 @@ func (s *scan) argument(stack []ast.Node, call *ast.CallExpr, k int, as shape) {
 			as = copied
 		}
 		s.goes(stack, as, 0)
+	}
+}
+
+// lent: a standard function that keeps nothing gets a value that has it, and
+// may give back something of that (`slices.Collect(maps.Values(m))`) or call
+// a function with it (`slices.SortFunc`).
+func (s *scan) lent(stack []ast.Node, call *ast.CallExpr, it ast.Expr, fn *types.Func) {
+	if sig, ok := s.info.TypeOf(call.Fun).(*types.Signature); ok && fn.Pkg().Path() != "fmt" {
+		s.results(stack, sig)
+	}
+	for _, arg := range call.Args {
+		sig, ok := s.info.TypeOf(arg).Underlying().(*types.Signature)
+		if !ok || arg == it {
+			continue
+		}
+		lit, _ := unparen(arg).(*ast.FuncLit)
+		for i := range sig.Params().Len() {
+			for _, got := range s.read(within, sig.Params().At(i).Type()) {
+				if lit == nil {
+					s.stays(got)
+				} else {
+					s.local(sig.Params().At(i), got)
+				}
+			}
+		}
 	}
 }
 
@@ -812,8 +1183,6 @@ func (s *scan) flag(stack []ast.Node, as shape, pos token.Pos) {
 	case s.parsed(stack):
 	case s.made == nil:
 		earliest(s.out.flags, as, pos)
-	case as.shared():
-		s.out.held = true
 	default:
 		s.outside(as, pos)
 	}
@@ -920,7 +1289,7 @@ func (s *scan) call(stack []ast.Node, k int, as shape) {
 		at = argOf(call, k, s.info).Pos()
 	}
 	if !known {
-		s.out.held = s.out.held || as.shared()
+		s.stays(as)
 	}
 	for _, sig := range sigs {
 		n := k
@@ -941,24 +1310,62 @@ func (s *scan) call(stack []ast.Node, k int, as shape) {
 		} else if v == nil || as.copiedBy(v.Type(), s.info.TypeOf(unparen(call.Fun).(*ast.SelectorExpr).X)) {
 			continue
 		}
-		s.through(stack, call, sig, expr, s.param(v), got, at)
+		if len(s.read(got, v.Type())) > 0 {
+			s.through(stack, call, sig, expr, v, got, at)
+		}
 	}
 }
 
-// through adds what a function that got it in the call at the top of stack
-// does with it.
-func (s *scan) through(stack []ast.Node, call *ast.CallExpr, sig *types.Signature, expr bool, k *keeping, as shape, at token.Pos) {
+// bound: the method fun is used as a value. It does what it does with its
+// receiver when that is called, with arguments that are not known here.
+func (s *scan) bound(fun *ast.SelectorExpr, as shape) {
+	fn := s.info.Uses[fun.Sel].(*types.Func)
+	if s.x.stdPkg(fn.Pkg()) && !types.IsInterface(receiverOf(fn)) {
+		return
+	}
+	sigs, known := s.x.callees(&ast.CallExpr{Fun: fun}, s.info)
+	if !known {
+		s.stays(as)
+	}
+	for _, sig := range sigs {
+		v := sig.Recv()
+		if v == nil || as.copiedBy(v.Type(), s.info.TypeOf(fun.X)) || len(s.read(as, v.Type())) == 0 {
+			continue
+		}
+		k := s.param(v, as, s.of)
+		s.out.held = s.out.held || k.held && as.shared()
+		s.out.stays = s.out.stays || k.stays && as.shared()
+		for _, p := range k.sortedPuts() {
+			if p.into == v {
+				s.store(fun.X, as.does(p.as), fun.Pos())
+			} else {
+				s.put(origin{}, as.does(p.as), fun.Pos())
+			}
+		}
+	}
+}
+
+// through adds what a function whose parameter v got it as as, in the call
+// at the top of stack, does with it.
+func (s *scan) through(stack []ast.Node, call *ast.CallExpr, sig *types.Signature, expr bool, v *types.Var, as shape, at token.Pos) {
+	k := s.param(v, as, s.of)
 	s.out.held = s.out.held || k.held && as.shared()
+	s.out.stays = s.out.stays || k.stays && as.shared()
 	where := func(pos token.Pos) token.Pos {
-		if as == whole {
+		if as.shared() {
 			return pos
 		}
 		return at
 	}
-	for p, pos := range k.puts {
-		to, got := p.into, as.of(p.as)
+	for _, p := range k.sortedPuts() {
+		pos := k.puts[p]
+		to, got := p.into, as.does(p.as)
 		if to == nil {
-			s.put(nil, got, where(pos))
+			s.put(origin{}, got, where(pos))
+			continue
+		}
+		if to == v && as == whole {
+			s.itself(got, where(pos))
 			continue
 		}
 		n := -1
@@ -966,7 +1373,7 @@ func (s *scan) through(stack []ast.Node, call *ast.CallExpr, sig *types.Signatur
 			for n = 0; n < sig.Params().Len() && sig.Params().At(n) != to; n++ {
 			}
 			if n == sig.Params().Len() { // of the function a literal is in
-				s.put(to, got, where(pos))
+				s.put(origin{root: to}, got, where(pos))
 				continue
 			}
 		}
@@ -980,15 +1387,24 @@ func (s *scan) through(stack []ast.Node, call *ast.CallExpr, sig *types.Signatur
 		} else if ok && calleeOf(call, s.info) != nil {
 			s.store(se.X, got, where(pos))
 		} else { // of a method value
-			s.put(nil, got, where(pos))
+			s.put(origin{}, got, where(pos))
 		}
 	}
-	for got, pos := range k.flags {
-		s.flag(stack, as.of(got), where(pos))
+	for _, got := range sortedKeys(k.flags, cmp.Compare[shape]) {
+		s.flag(stack, as.does(got), where(k.flags[got]))
 	}
-	for g := range k.gives {
-		s.goes(stack, as.of(g.as), g.result)
+	for _, g := range sortedGives(k.gives) {
+		s.goes(stack, as.does(g.as), g.result)
 	}
+}
+
+// does is the shape of what a function calls t when it got the pointer as
+// s: one that got a value it is in is read as such (follower.param).
+func (s shape) does(t shape) shape {
+	if s == within {
+		return t
+	}
+	return s.of(t)
 }
 
 // receiverOf is the type of fn's receiver, or nil's for a function.
