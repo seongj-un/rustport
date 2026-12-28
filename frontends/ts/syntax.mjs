@@ -2,7 +2,7 @@
 
 import ts from "typescript";
 
-const isWrapper = (e) => ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e)
+export const isWrapper = (e) => ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e)
   || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e);
 /** `e` without parentheses, `!`, `as T`, `<T>` and `satisfies T`. */
 export function bare(e) {

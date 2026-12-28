@@ -18,6 +18,7 @@ import { classObjects } from "./objects.mjs";
 import { readsDates } from "./date_reads.mjs";
 import { isPackage, nodeOnly, requiredBy } from "./node_only.mjs";
 import { reachedUnits } from "./reach.mjs";
+import { runOrder } from "./order.mjs";
 import { sharedObjects } from "./shared_objects.mjs";
 import { jsonParser, shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
@@ -4266,9 +4267,10 @@ const copied = [];
 const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${spanOf(node).line} ${name}`);
 
 /** The function values of the program (issue #158). */
+const order = runOrder({ checker, runsAtOnce: (fn) => runsAtOnce(fn, true) });
 const callbacks = functionValues({
   ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
-  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, libraryCall, markUnsupported, note: noteCopy, excerptOf,
+  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, libraryCall, markUnsupported, note: noteCopy, excerptOf, order,
   isObject: (type) => byInterface.isObject(type),
   files: program.getSourceFiles().filter(isProjectFile),
 });
@@ -4541,14 +4543,16 @@ function holdsLater(node) {
 }
 
 /** Whether `fn` is the callback of one of `CALLING_METHODS` and runs only
- * before that returns. An `async` one or a generator goes on later. */
-function runsAtOnce(fn) {
+ * before that returns. An `async` one or a generator goes on later. `isGuess`
+ * takes the name for it where the receiver has no type of an array
+ * (`process.argv.slice(2)`, a value of type `any`). */
+function runsAtOnce(fn, isGuess = false) {
   const call = fn.parent;
   if (hasModifier(fn, ts.SyntaxKind.AsyncKeyword) || fn.asteriskToken || !ts.isCallExpression(call) || call.arguments[0] !== fn
     || !ts.isPropertyAccessExpression(call.expression) || !CALLING_METHODS.has(call.expression.name.text)) return false;
   const receiver = checker.getTypeAtLocation(call.expression.expression);
   const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
-  return collection || checker.isArrayType(receiver) || checker.isTupleType(receiver);
+  return collection || checker.isArrayType(receiver) || checker.isTupleType(receiver) || (isGuess && ((receiver.flags & ts.TypeFlags.Any) !== 0 || checker.isArrayLikeType(receiver)));
 }
 
 /** Two top-level names for one object (`let tail = head`, `const { todos }
@@ -5140,7 +5144,7 @@ for (const { node, why, what, runs } of classUses) {
 const SHARED_OUTSIDE_V1 = "shared object outside the v1 range";
 const shared = sharedObjects({
   checker, sources: files.map((file) => program.getSourceFile(path.join(root, file))), units, constItems, handedOut: handedOutBy,
-  topLevelOf: partsOf, targetSymbol, unchangeable, isObject: (type) => byInterface.isObject(type), runs, found: callbacks.found,
+  topLevelOf: partsOf, targetSymbol, unchangeable, isObject: (type) => byInterface.isObject(type), runs, order, found: callbacks.found,
 });
 /** `Service.store` for a member, `store` for a variable or a member of a type
  * without a name. */

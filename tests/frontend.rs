@@ -7194,11 +7194,62 @@ function rendered(): void { const lines: string[] = []; lines.push("a"); console
 handedOver(); byInterface(); otherPart(); views(); rendered();
 "##;
 
+/// The same by what runs after what: code further down does not run after a
+/// `return`, a `throw`, a `break` or `process.exit`, nor one branch after the
+/// other. `finally`, a `case` below and the next round of a loop do.
+const ONE_AFTER_THE_OTHER: &str = r##"class View { constructor(readonly rows: string[]) {} size(): number { return this.rows.length; } }
+class Failed extends Error { constructor(readonly rows: string[]) { super("failed"); } }
+interface Box { rows: string[] }
+const words = process.argv.slice(2);
+const later: (() => number)[] = [];
+function on(rows: string[]): void { later.push(() => rows.length); }
+function told(box: Box): void { console.log(box.rows.length); }
+
+function inFinally(): Box { const rows: string[] = []; try { return { rows }; } finally { rows.push("a"); } } // shared
+function inCatch(): number { const rows: string[] = []; const all: View[] = []; try { all.push(new View(rows)); JSON.parse(words[0]); } catch { rows.push("a"); } return all[0].size(); } // shared
+function nextRound(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) { rows.push(w); all.push(new View(rows)); } return all[0].size(); } // shared
+function byContinue(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) { if (w === "a") { all.push(new View(rows)); continue; } rows.push(w); } return all[0].size(); } // shared
+function outerRound(): number { const rows: string[] = []; const all: View[] = []; next: for (const w of words) { for (const c of w) { if (c === "a") { all.push(new View(rows)); continue next; } } rows.push(w); } return all[0].size(); } // shared
+function afterBreak(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) { if (w === "a") { all.push(new View(rows)); break; } } rows.push("z"); return all[0].size(); } // shared
+function nextCase(k: number): number { const rows: string[] = []; const all: View[] = []; switch (k) { case 1: all.push(new View(rows)); case 2: rows.push("a"); break; default: } return all[0].size(); } // shared
+function eachRound(): number { const rows: string[] = []; const all: View[] = []; words.forEach((w) => { rows.push(w); all.push(new View(rows)); }); return all[0].size(); } // shared
+function leavesRound(): number { const rows: string[] = []; const all: View[] = []; words.forEach((w) => { if (w === "a") { all.push(new View(rows)); return; } rows.push(w); }); return all[0].size(); } // shared
+function doRound(): number { const rows: string[] = []; const all: View[] = []; do { rows.push("a"); all.push(new View(rows)); } while (rows.length < 3); return all[0].size(); } // shared
+function belowIf(): number { const rows: string[] = []; const view = new View(rows); if (words.length > 9) return 0; rows.push("a"); return view.size(); } // shared
+function inHead(): number { const all: View[] = []; for (const box = new View([]); box.size() < 3; box.rows.push("a")) all.push(new View(box.rows)); return all[0].size(); } // shared
+function caught(): number { const rows: string[] = []; try { throw new Failed(rows); } catch (e) { rows.push("a"); return (e as Failed).rows.length; } } // shared
+function keptInRound(): void { const rows: string[] = []; words.forEach((w) => { rows.push(w); on(rows); }); } // shared
+function keptInTry(): number { const rows: string[] = []; try { on(rows); return 1; } finally { rows.push("a"); } } // shared
+
+function atReturn(): Box { const rows: string[] = []; for (const w of words) { if (w === "") return { rows }; rows.push(w); } return { rows }; }
+function atThrow(): Box { const rows: string[] = []; for (const w of words) { if (w === "") throw new Failed(rows); rows.push(w); } return { rows }; }
+function atBreak(): number { const rows: string[] = []; let view = new View([]); for (const w of words) { if (w === "a") { view = new View(rows); break; } rows.push(w); } return view.size(); }
+function atExit(): number { const rows: string[] = []; for (const w of words) { if (w === "") { told({ rows }); process.exit(1); } rows.push(w); } return rows.length; }
+function inElse(k: number): number { const rows: string[] = []; let view = new View([]); if (k === 1) { view = new View(rows); } else { rows.push("a"); } return view.size() + rows.length; }
+function byCase(k: number): number { const rows: string[] = []; let view = new View([]); switch (k) { case 1: view = new View(rows); break; case 2: rows.push("a"); break; default: } return view.size() + rows.length; }
+function eitherSide(k: number): number { const rows: string[] = []; const view = k === 1 ? new View(rows) : rows.push("a"); return typeof view === "number" ? rows.length : view.size(); }
+function endless(): Box { const rows: string[] = []; while (true) { rows.push("a"); if (rows.length > 3) return { rows }; } }
+function innerLoop(): Box { const rows: string[] = []; for (const w of words) { for (const c of w) { if (c === "a") return { rows }; } rows.push(w); } return { rows }; }
+function inTry(): Box { const rows: string[] = []; for (const w of words) { try { if (w === "") return { rows }; } catch { return { rows: [] }; } rows.push(w); } return { rows }; }
+function givenInTry(): Box { const rows: string[] = []; for (const w of words) { try { if (w === "") return { rows }; } catch { rows.push("bad"); } rows.push(w); } return { rows }; }
+function warned(): Box { const rows: string[] = []; try { JSON.parse(words[0]); return { rows }; } catch { rows.push("bad"); } return { rows }; }
+function keptAtReturn(): number { const rows: string[] = []; for (const w of words) { if (w === "") { on(rows); return 1; } rows.push(w); } return 0; }
+function keptAfterEach(): void { const rows: string[] = []; words.forEach((w) => { rows.push(w); }); on(rows); }
+
+// Changed in a callback, and used in a method that many call.
+function inEach(): number { const rows: string[] = []; const all: View[] = []; words.forEach((w) => { all.push(new View(rows)); rows.push(w); }); return all[0].size(); } // shared
+function byEach(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) all.push(new View(rows)); words.forEach((w) => { rows.push(w); }); return all[0].size(); } // shared
+
+console.log(inFinally(), inCatch(), nextRound(), byContinue(), outerRound(), afterBreak(), nextCase(1), eachRound(), leavesRound(), doRound(), belowIf(), inHead(), caught(), keptInRound(), keptInTry());
+console.log(atReturn(), atThrow(), atBreak(), atExit(), inElse(1), byCase(1), eitherSide(1), endless(), innerLoop(), inTry(), givenInTry(), warned(), keptAtReturn(), keptAfterEach());
+console.log(inEach(), byEach(), later.length);
+"##;
+
 #[test]
 fn an_object_that_two_places_hold_is_refused_where_one_changes_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut stops = Vec::new();
-    for source in [HELD_TWICE, HELD_ONCE] {
+    for source in [HELD_TWICE, HELD_ONCE, ONE_AFTER_THE_OTHER] {
         fs::write(dir.path().join("main.ts"), source).unwrap();
         let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
         let found: Vec<(usize, String)> = program
@@ -7219,7 +7270,7 @@ fn an_object_that_two_places_hold_is_refused_where_one_changes_it() {
         assert_eq!(lines, expected, "{found:?}");
         stops.push(found);
     }
-    assert_eq!((stops[0].len(), stops[1].len()), (20, 0));
+    assert_eq!(stops.iter().map(Vec::len).collect::<Vec<_>>(), [20, 0, 17]);
     assert_eq!(
         stops[0][0].1,
         "shared object outside the v1 range (Logger.getInstance() is also Logged.logger)"

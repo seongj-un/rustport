@@ -97,7 +97,7 @@ function touches({ path, anew }, held, used) {
  * (`entry.run(store)`) counts like a call of a function by name. */
 export function functionValues({
   ts, checker, units, assignments, assignedBy, mutating, scan, bare, convertSignature, resolvedDeclaration, targetSymbol, unchangeable, parentClass,
-  isObject, isProjectFile, isLibFile, libraryCall, markUnsupported, note, excerptOf, files,
+  isObject, isProjectFile, isLibFile, libraryCall, markUnsupported, note, excerptOf, order, files,
 }) {
   const inProject = (node) => node !== undefined && isProjectFile(node.getSourceFile());
 
@@ -1218,20 +1218,9 @@ export function functionValues({
    * another function. `somewhere` says that it does change, be it at a place
    * not seen. */
   function changesAfter(origin, node, somewhere, held, uses) {
-    const loop = (at) => ts.isIterationStatement(at, false);
-    const within = (node, outer) => ts.findAncestor(node, (at) => at === outer) !== undefined;
-    const made = origin?.valueDeclaration;
-    const home = ts.findAncestor(node.parent, ts.isFunctionLike);
-    const after = (change) => {
-      if (ts.findAncestor(change, ts.isFunctionLike) !== home || change.pos > node.end) return true;
-      for (let at = node.parent; at !== undefined && at !== home; at = at.parent) {
-        if (loop(at) && within(change, at) && !within(made, at)) return true;
-      }
-      return false;
-    };
     const known = changes().places.get(origin) ?? [];
     if (known.length === 0) return somewhere;
-    const late = (change) => change.node !== node && after(change.node);
+    const late = (change) => change.node !== node && order.mayFollow(node, change.node, origin?.valueDeclaration);
     const seen = (places) => places.some((change) => touches(change, held, uses) && late(change));
     // Where only another part changes: does this one, by another name?
     return seen(known) || (known.some(late) && seen(through(origin)));

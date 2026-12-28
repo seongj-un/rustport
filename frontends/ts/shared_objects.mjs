@@ -30,10 +30,16 @@ const MAX_STEPS = 200_000;
  * `field`: a call that gives it to a function that stays. `found` are the
  * answers of `functionValues` on changes, `topLevelOf(e)` the top-level
  * values an expression is or is a part of, `runs(node)` whether the program
- * runs code. */
-export function sharedObjects({ checker, sources, units, constItems, handedOut, topLevelOf, targetSymbol, unchangeable, isObject, runs, found }) {
+ * runs code, `order` what runs after what in one function. */
+export function sharedObjects({ checker, sources, units, constItems, handedOut, topLevelOf, targetSymbol, unchangeable, isObject, runs: isReached, order, found }) {
   const { changes, holding, declared, membersOf, memberAt, stepOf, symbolOf, usesOf, usesIn, touches } = found;
+  const { within } = order;
   const typeAt = (node) => checker.getTypeAtLocation(node);
+  const reached = new Map();
+  const runs = (node) => {
+    if (!reached.has(node)) reached.set(node, isReached(node));
+    return reached.get(node);
+  };
 
   // ------------------------------------------------- what the code names
 
@@ -158,34 +164,60 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
     }
     return around.get(home);
   };
-  const within = (node, outer) => outer !== undefined && ts.findAncestor(node, (n) => n === outer) !== undefined;
-  /** Whether a loop runs `a` and `b` more than once for one `made`. */
-  const inLoop = (a, b, made) => ts.findAncestor(a, (n) => repeats(n, a) && repeats(n, b) && !within(made, n)) !== undefined;
-  /** Whether a loop runs `node` every time: `rows` of `for (const row of
-   * rows)` it runs once. */
-  const repeats = (loop, node) => ts.isIterationStatement(loop, false) && within(node, loop)
-    && !within(node, ts.isForStatement(loop) ? loop.initializer : ts.isForOfStatement(loop) || ts.isForInStatement(loop) ? loop.expression : undefined);
+  /** Whether a loop runs `node` more than once for one `made`. */
+  const isRepeated = (node, made) => order.comesRound(node, node, made);
   const again = (home, made, deep = 0) => {
     if (ts.isSourceFile(home) || within(made, home)) return false;
     const calls = callsOf(home);
-    return calls?.length !== 1 || deep > 32 || inLoop(calls[0], calls[0], made) || again(homeOf(calls[0]), made, deep + 1);
+    return calls?.length !== 1 || deep > 32 || isRepeated(calls[0], made) || again(homeOf(calls[0]), made, deep + 1);
   };
+  /** Whether some call of the function, or of one that calls it, is not known. */
+  const isLoose = (home) => [...outsideOf(home)].some((each) => !ts.isSourceFile(each) && callsOf(each) === undefined);
+  /** Whether `made` is a variable or a parameter of the function `home`, and
+   * no member. A member of a mapped type is declared nowhere. */
+  const isLocal = (made, home) => made !== undefined && (ts.isParameter(made) ? !ts.isParameterPropertyDeclaration(made, made.parent) : !ts.isPropertyDeclaration(made))
+    && ts.findAncestor(made.parent, ts.isFunctionLike) === home;
   let steps = 0;
-  /** Whether `a` may run before `b`, both on the object of the variable, or
-   * the member, that `made` declares. */
-  const before = (a, b, made, seen = new Set()) => {
-    if (++steps > MAX_STEPS) return true;
-    const [one, other] = [homeOf(a), homeOf(b)];
-    // In `new App().run()` the object is made before the method runs.
-    if (one === other) return b.pos >= a.end || (a !== b && within(a, b)) || inLoop(a, b, made) || again(one, made);
-    if (ts.isSourceFile(one) && ts.isSourceFile(other)) return other !== made.getSourceFile();
-    const up = outsideOf(one).has(other) || ts.isSourceFile(other);
-    const key = up ? one : other;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    const calls = callsOf(key);
-    if (calls === undefined) return true;
-    return calls.some((call) => (up ? before(call, b, made, seen) : before(a, call, made, seen)));
+  /** For each `made`, what is known not to run before what. */
+  const never = new Map();
+  const has = (pairs, a, b) => pairs.get(a)?.has(b) === true;
+  const put = (pairs, a, b) => {
+    if (!pairs.has(a)) pairs.set(a, new Set());
+    pairs.get(a).add(b);
+  };
+  /** Whether `first` may run before `second`, both on the object of the
+   * variable, or the member, that `made` declares: goes up the calls of the
+   * two functions until both are in one. */
+  const before = (first, second, made) => {
+    if (!never.has(made)) never.set(made, new Map());
+    const [no, seen, work] = [never.get(made), new Map(), []];
+    const ask = (a, b) => {
+      if (has(no, a, b) || has(seen, a, b)) return;
+      put(seen, a, b);
+      work.push([a, b]);
+    };
+    ask(first, second);
+    for (const [a, b] of work) {
+      if (++steps > MAX_STEPS) return true;
+      const [one, other] = [homeOf(a), homeOf(b)];
+      if (one === other) {
+        // In `new App().run()` the object is made before the method runs.
+        if (order.follows(a, b, made) || again(one, made)) return true;
+      } else if (ts.isSourceFile(one) && ts.isSourceFile(other)) {
+        if (other !== made?.getSourceFile()) return true;
+      } else {
+        const up = outsideOf(one).has(other) || ts.isSourceFile(other);
+        if (!up && isLocal(made, other)) { // another call of `other` has a variable of its own
+          if (isLoose(one)) return true;
+          continue;
+        }
+        const calls = callsOf(up ? one : other);
+        if (calls === undefined) return true;
+        for (const call of calls) if (up) ask(call, b); else ask(a, call);
+      }
+    }
+    for (const [a, b] of work) put(no, a, b);
+    return false;
   };
 
   // ------------------------------------------------- the places of one object
@@ -322,11 +354,16 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
    * what they hold in common, and where (`at`) it got into a field, `names`
    * being the places it was in there. `counts` says which code does. */
   const isLost = (one, other, made, counts) => {
+    const changes = changesAt(one.place);
+    if (changes.length === 0) return false;
     const used = usesAt(other.place).filter(({ node }) => counts(node) && (other.at !== undefined || one.at === undefined || !within(node, one.at)));
-    return changesAt(one.place).some((change) => counts(change.node) && (other.at === undefined || before(other.at, change.node, made))
-      && (one.at !== undefined || isOf(change, other, one.place))
-      && used.some((use) => touches({ ...change, path: [...one.path, ...change.path] }, other.path, use.path)
-        && (one.at === undefined || before(one.at, use.node, made)) && before(change.node, use.node, made)));
+    return changes.some((change) => {
+      const whole = { ...change, path: [...one.path, ...change.path] };
+      const seen = used.filter((use) => touches(whole, other.path, use.path));
+      return seen.length > 0 && counts(change.node) && (one.at !== undefined || isOf(change, other, one.place))
+        && (other.at === undefined || before(other.at, change.node, made))
+        && seen.some((use) => (one.at === undefined || before(one.at, use.node, made)) && before(change.node, use.node, made));
+    });
   };
 
   /** Whether `place` gets another object right after its own went into a
@@ -408,7 +445,7 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
     const made = place.valueDeclaration;
     const own = { place, path: [] };
     fields.forEach((one, i) => {
-      const twice = one.names[0] === place && (again(homeOf(one.at), made) || inLoop(one.at, one.at, made));
+      const twice = one.names[0] === place && (again(homeOf(one.at), made) || isRepeated(one.at, made));
       const isShared = (counts) => isLost(one, own, made, counts) || (!one.brief && isLost(own, one, made, counts))
         || fields.some((other, j) => (i !== j || twice) && counts(other.at)
           && ((!other.brief && isLost(one, other, made, counts)) || (!one.brief && isLost(other, one, made, counts))));
