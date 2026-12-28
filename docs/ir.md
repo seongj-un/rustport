@@ -101,7 +101,7 @@ Python 프런트엔드만 채우고, 비어 있으면 JSON에서 빠집니다.
 - 매개변수: `observed`(케이스 실행 중 본 타입 이름), `keywords`(`**kwargs`).
 - 타입: `int`, `float`, `num`(같은 자리에 `int`와 `float`이 모두 오는 수. `self.total = 0`으로 시작한 힌트 없는 필드에 실행 중 `float`도 온 것 포함, issue #212), `counter`(`key`, `value`), `default_dict`(`key`, `value`), `runtime`(`name`, `args`. 런타임이 대신하는 표준 모듈 타입. `typing.TextIO`, `csv.DictReader`, `argparse.Namespace`, `pathlib.Path` 등). Python의 `None` 값 타입은 `null`, 아무것도 돌려주지 않는 함수의 반환은 `void`입니다.
 - 문서의 `system_calls`: 런타임의 `py::ospath`와 `py::time`이 맡는 `os.path`, `os.getcwd`, `time.sleep`을 쓰는 곳의 `file`, `line`, `call`(issue #256).
-- 문서의 `outside_uses`: 진입 파일에서 닿는 코드가 쓰는데 변환한 프로그램에는 없는 것(issue #271). `file`, `line`, `kind`(`standard`, `package`, `project_module`, `run_time_code`, `construct`), `name`(`datetime.datetime.now`처럼 원래 이름). 진입 파일은 프런트엔드의 `--entry`로 받습니다. `convert`는 이 목록이 있으면 모델을 부르지 않습니다([convert-python.md](convert-python.md)). 프로젝트 폴더에서 `src` 옆에 있는 모듈은 `convert`가 `package`를 `project_module`로 바꿉니다.
+- 문서의 `outside_uses`: 진입 파일에서 닿는 코드가 쓰는데 변환한 프로그램에는 없는 것(issue #271). `file`, `line`, `kind`(`standard`, `star_import`(런타임에 있는 `os`, `time`의 함수를 `from .. import *`로 받은 것), `package`, `project_module`, `run_time_code`, `construct`), `name`(`datetime.datetime.now`처럼 원래 이름). 진입 파일은 프런트엔드의 `--entry`로 받습니다. `convert`는 이 목록이 있으면 모델을 부르지 않습니다([convert-python.md](convert-python.md)). 프로젝트 폴더에서 `src` 옆에 있는 모듈은 `convert`가 `package`를 `project_module`로 바꿉니다.
 
 ## 프런트엔드 실행
 
