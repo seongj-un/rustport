@@ -657,6 +657,56 @@ fn a_move_that_fails_leaves_the_stream_where_it_was() {
     assert!(!c::feof(&f));
 }
 
+/// Issue #316: `fread` may be handed any size, as C code with a size of its
+/// own does; after a byte was read the sum overflowed.
+#[test]
+fn a_read_of_any_size_after_a_byte_gives_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "abc").unwrap();
+    let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+    assert_eq!(c::getc(&f), i32::from(b'a'));
+    assert_eq!(
+        (c::fread(usize::MAX, &f), c::feof(&f)),
+        (b"bc".to_vec(), true)
+    );
+}
+
+/// Issue #316: a file on tmpfs may be at `LONG_MAX`, and a byte that waits
+/// to be written is past every position.
+#[test]
+fn a_position_past_the_last_one_is_an_error() {
+    let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+    let path = dir.path().join("a.txt");
+    let f = c::rt_fopen_write(path.to_str().unwrap().as_bytes(), b"w").unwrap();
+    assert_eq!(c::stdin::fseek(&f, i64::MAX, c::stdin::SEEK_SET), 0);
+    assert_eq!(c::stdin::ftell(&f), i64::MAX);
+    assert_eq!(c::fputc(i32::from(b'x'), &f), i32::from(b'x'));
+    c::set_errno(0);
+    assert_eq!((c::stdin::ftell(&f), c::errno()), (-1, c::EINVAL));
+}
+
+/// Issue #316: each byte put back before the first one moved all the others,
+/// so the time grew with the square of their number. They come back last
+/// first, then the file.
+#[test]
+fn a_million_bytes_put_back_do_not_move_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "end").unwrap();
+    let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+    let bytes: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    let started = std::time::Instant::now();
+    for &byte in &bytes {
+        assert_eq!(c::stdin::ungetc(i32::from(byte), &f), i32::from(byte));
+    }
+    let took = started.elapsed();
+    let mut wanted: Vec<u8> = bytes.into_iter().rev().collect();
+    wanted.extend_from_slice(b"end");
+    assert!(c::fread(2_000_000, &f) == wanted);
+    assert!(took.as_secs() < 10, "{took:?}");
+}
+
 /// `rand` gives glibc's numbers for a seed, and those of seed 1 without
 /// `srand` (issue #184). Each test has its own thread, so its own state.
 #[test]
