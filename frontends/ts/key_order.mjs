@@ -153,6 +153,24 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     }
   }
 
+  /** `[Symbol.iterator]`: the checker does not find it by its name. */
+  const isSymbolKey = ({ escapedName }) => escapedName.startsWith("__@");
+  /** The property of `type` with the key of `p`. */
+  const sameKey = (type, p) => (isSymbolKey(p)
+    ? checker.getPropertiesOfType(type).find(({ escapedName }) => escapedName === p.escapedName)
+    : checker.getPropertyOfType(type, p.name));
+  /** What the index signatures of `type` say is under the key of `p`. */
+  const underKey = (type, p) => checker.getIndexInfosOfType(type).filter(({ keyType }) => (keyType.flags & TypeFlags.Number
+    ? String(Number(p.name)) === p.name : isSymbolKey(p) === ((keyType.flags & TypeFlags.ESSymbol) !== 0)));
+  /** A value is used as a `b` that has more keys than all `types` it may
+   * have: a `Base` as a `Derived`. Nobody knows what is under those. */
+  function added(types, b, depth) {
+    for (const p of checker.getPropertiesOfType(b)) {
+      if (p.flags & SymbolFlags.Optional || types.some((type) => sameKey(type, p) || underKey(type, p).length > 0)) continue;
+      unseen(typeNode(b) || isMade(b) ? checker.getTypeOfSymbol(p) : b, false, depth);
+    }
+  }
+
   /** A value of the type `from` is used as a `to`. */
   function used(from, to, depth = 0) {
     if (from === to || depth > MAX_DEPTH || compared.get(from)?.get(to) <= depth || !step()) return;
@@ -170,6 +188,7 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
       note(byKey, keyOf(b), []);
       byKey.get(keyOf(b)).push(b);
     }
+    const larger = new Set(); // those of `all` with a key that a type of the value does not have
     for (const a of all.length > 0 ? members(from) : []) {
       if (isOpen(a)) unseen(to, isRead(place));
       if (!isObject(a)) continue;
@@ -203,9 +222,13 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
           instances.get(keyOf(a)).set(keyOf(b), times);
           tooMany ||= times > MAX_INSTANCES;
           for (const p of checker.getPropertiesOfType(b)) {
-            const own = checker.getPropertyOfType(a, p.name);
+            const own = sameKey(a, p);
             const type = own && checker.getTypeOfSymbol(own);
             if (type && !(same.length > 0 && isFunction(type))) used(type, checker.getTypeOfSymbol(p), depth + 1);
+            if (own) continue;
+            const under = underKey(a, p);
+            for (const info of under) used(info.type, checker.getTypeOfSymbol(p), depth + 1);
+            if (under.length === 0 && !literal) larger.add(b);
           }
           if (same.length > 0) madeWith(a, b, depth + 1);
         } else if (isInstance || (checker.isArrayLikeType(a) && checker.isArrayLikeType(b))) {
@@ -216,6 +239,7 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
         }
       }
     }
+    for (const b of larger) added(members(from).filter(isObject), b, depth + 1);
   }
 
   /** The texts a key in brackets may have, if they are known. */
@@ -367,6 +391,14 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
       assigned(node.left, node);
       putIn(ts.isElementAccessExpression(node.left) ? node.left.expression : node.left, [node.right]);
     }
+    // `for (todo of rows)` with a `todo` that is there already.
+    if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+      assigned(node.initializer, node);
+      place = node.expression;
+      const element = ts.isForOfStatement(node) && checker.getIndexTypeOfType(at(node.expression), ts.IndexKind.Number);
+      if (element) used(element, at(node.initializer));
+      else unseen(at(node.initializer), false);
+    }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
       && ["push", "unshift"].includes(node.expression.name.text)) putIn(node.expression.expression, node.arguments);
     if (ts.isCallExpression(node) && node.arguments.length > 0 && node.expression.getText() === "Object.assign") {
@@ -471,14 +503,19 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
    * the checker keeps the type of one: what gets into that type gets in. So
    * does what gets into another type whose values do. */
   function valuesOf(key, first = []) {
-    const literals = new Set([...first, ...(made.get(key) ?? [])]);
+    const literals = new Set();
     const keys = new Set([key]);
+    // Its type at once, and not those of all literals again for each key.
+    const add = (literal) => {
+      literals.add(literal);
+      keys.add(literal.symbol);
+    };
+    [...first, ...(made.get(key) ?? [])].forEach(add);
     let open;
     for (const one of keys) {
       if (!step()) break;
       open ??= unknown.get(one);
-      for (const literal of made.get(one) ?? []) literals.add(literal);
-      for (const { symbol } of literals) keys.add(symbol);
+      (made.get(one) ?? []).forEach(add);
       for (const [from, at] of typed.get(one) ?? []) {
         // Read from a file, given a key later, or made where nothing shows.
         if (from !== key && (parsed.has(from) || later.has(from) || !(made.has(from) || typed.has(from)))) open ??= at;

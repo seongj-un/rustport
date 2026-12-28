@@ -1135,7 +1135,7 @@ fn interfaces_the_model_writes_are_named_in_the_cells() {
             "pub static ADDED_STATE: std::cell::RefCell<HashMap<String, Printer>>",
             "#[derive(Clone)]\npub struct Printer;",
             "#[derive(Clone)]\npub struct Entry;",
-            "/// `Fn`, which you write, needs an `impl Runner for Fn` of yours.",
+            "/// `Fn2`, which you write, needs an `impl Runner for Fn2` of yours.",
         ],
     );
     // No cell names `unused`: the model writes it as it likes.
