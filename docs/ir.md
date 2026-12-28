@@ -122,6 +122,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
 - 필드의 `literal`: 컴파일 시점 상수의 값(`char`는 숫자). NaN과 무한대는 JSON에 쓸 수 없어 빠집니다. `mutated`: 객체(정적 필드는 클래스)가 만들어진 뒤에 바뀜.
 - `jvm`(메서드와 생성자)
   - `signature`: 이름과 지운 매개변수 타입(`add(java.lang.String,int)`). 이름이 같은 메서드가 여럿이라 이것으로 구분합니다. `type_bounds`, `modifiers`, `overrides`(재정의한 메서드), `overridden`(프로그램의 다른 메서드가 재정의함), `compact`(레코드의 짧은 생성자), `implicit`(Java가 만든 생성자. 원문이 비어 있음). 레코드의 접근자처럼 Java가 만든 메서드는 적지 않습니다.
+  - `mutates_this`(메서드의 필드): 자기 객체의 필드에 대입하거나, 그런 메서드를 자기 객체에서 부르거나, 그런 메서드가 재정의함. 필드가 담은 컬렉션을 바꾸는 것과 바깥 객체의 필드에 대입하는 것은 세지 않습니다.
   - `declared_throws`: `throws` 절.
   - `raises`(함수의 필드)와 `traps`: 잡히지 않고 밖으로 나갈 수 있는 예외의 바이너리 이름. `traps`는 연산과 JDK 호출이 내는 검사하지 않는 예외(`a[i]`, `list.get(i)`, null) 가운데 프로그램의 어떤 코드도 알아차릴 수 없는 것입니다. 위로 올라가는 길에 잡는 `catch`도, 도는 `finally`나 `close()`도 없어서 그 자리에서 스택 추적과 상태 1로 끝납니다. `throw`가 던지는 것과 나머지는 `raises`이고, `raises`가 있을 때만 `throws`가 참입니다. 재정의되는 메서드의 `raises`는 재정의한 메서드들의 것을 합칩니다.
 - `file_modes`: 파일이나 폴더를 만드는 호출. `target`은 경로의 원문이고, 권한을 줄 수 있는 호출은 범위 밖이라 `mode`는 언제나 `null`, `bound`는 파일 438(0666), 폴더 511(0777)입니다. `static_init`과 `instance_init`의 단계에도 있습니다.

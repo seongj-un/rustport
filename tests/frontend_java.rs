@@ -693,6 +693,57 @@ fn a_class_says_what_changes_and_whether_two_are_told_apart() {
     assert_eq!(apart, ["Token", "Key", "Item", "Same"]);
 }
 
+/// Through what it calls on its own object, and what overrides it.
+#[test]
+fn a_method_that_changes_its_object_is_known_by_its_calls() {
+    let program = read_files(&[(
+        "A.java",
+        r#"class A {
+    int n;
+
+    static class Base {
+        int level;
+        void up() { level++; }
+        void both() { up(); }
+        void hook() { }
+        void none() { new Base().up(); }
+    }
+
+    static class Sub extends Base {
+        void more() { super.up(); }
+        void inherited() { level = 3; }
+        void hook() { this.more(); }
+    }
+
+    class In {
+        int own;
+        void outer() { n++; }
+        void around() { bump(); }
+        void later() { Runnable r = () -> own++; r.run(); }
+    }
+
+    void bump() { n++; }
+    void other(A a) { a.bump(); }
+    void loop(int i) { if (i > 0) back(i - 1); }
+    void back(int i) { loop(i); }
+
+    public static void main(String[] args) { new A().new In().around(); }
+}
+"#,
+    )]);
+    let changing = |class: &str| -> Vec<String> {
+        let Item::Class(class) = item(&program, class) else {
+            panic!("{class}")
+        };
+        let all = class.methods.iter().filter(|m| m.mutates_this);
+        all.map(|m| m.function.name.clone()).collect()
+    };
+    assert_eq!(changing("A"), ["bump"]);
+    assert_eq!(changing("A.Base"), ["up", "both", "hook"]);
+    assert_eq!(changing("A.Sub"), ["more", "inherited", "hook"]);
+    assert_eq!(changing("A.In"), ["later"]);
+}
+
 #[test]
 fn a_write_has_its_path_and_the_bits_of_a_new_file() {
     let program = read("writes");

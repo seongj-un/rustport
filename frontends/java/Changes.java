@@ -5,6 +5,7 @@ import com.sun.source.tree.BlockTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompoundAssignmentTree;
 import com.sun.source.tree.ExpressionTree;
+import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
 import com.sun.source.tree.LambdaExpressionTree;
 import com.sun.source.tree.MemberReferenceTree;
@@ -25,6 +26,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
@@ -54,6 +56,8 @@ final class Changes extends TreePathScanner<Void, Void> {
     private final Map<Project.TypeInfo, List<Setting>> made = new LinkedHashMap<>();
     private final Set<VariableElement> mutated = new HashSet<>();
     private final Set<ExecutableElement> setsOwn = new HashSet<>();
+    /** For a method, those that change their object when it does: they call it on theirs, or it overrides them. */
+    private final Map<ExecutableElement, List<ExecutableElement>> follow = new HashMap<>();
     private final Set<Project.TypeInfo> compared = new HashSet<>();
     private boolean allCompared;
     private final Set<Project.TypeInfo> equalled = new HashSet<>();
@@ -78,6 +82,7 @@ final class Changes extends TreePathScanner<Void, Void> {
         }
         made.forEach(this::settle);
         spread();
+        followCalls();
         List.copyOf(compared).forEach(t -> below(t, compared));
         List.copyOf(equalled).forEach(t -> below(t, equalled));
     }
@@ -107,6 +112,35 @@ final class Changes extends TreePathScanner<Void, Void> {
                     && m.overrides.stream().anyMatch(o -> !project.isProject(o)));
         }
         return allCompared || compared.contains(of) || !own && (allEqualled || equalled.contains(of));
+    }
+
+    private void followCalls() {
+        for (Project.TypeInfo each : project.declared) {
+            for (Project.MethodInfo over : each.methods) {
+                over.overrides.stream().filter(project::isProject).forEach(o -> follows(o, over.element));
+            }
+        }
+        List<ExecutableElement> queue = new ArrayList<>(setsOwn);
+        for (int i = 0; i < queue.size(); i++) {
+            for (ExecutableElement next : follow.getOrDefault(queue.get(i), List.of())) {
+                if (setsOwn.add(next)) {
+                    queue.add(next);
+                }
+            }
+        }
+    }
+
+    private void follows(ExecutableElement one, ExecutableElement other) {
+        follow.computeIfAbsent(other, m -> new ArrayList<>()).add(one);
+    }
+
+    /** Whether {@code f}, {@code this.f} or {@code super.f} is a member of the object the code runs on, not of one around it. */
+    private boolean isOwn(ExpressionTree tree, Element member) {
+        boolean named = tree instanceof IdentifierTree || tree instanceof MemberSelectTree select
+                && select.getExpression() instanceof IdentifierTree on
+                && (on.getName().contentEquals("this") || on.getName().contentEquals("super"));
+        return named && project.types.isSubtype(project.types.erasure(type.element.asType()),
+                project.types.erasure(member.getEnclosingElement().asType()));
     }
 
     /** Fields set in a constructor count when the object was given out before. */
@@ -259,7 +293,7 @@ final class Changes extends TreePathScanner<Void, Void> {
             made.computeIfAbsent(owner, t -> new ArrayList<>()).add(new Setting(field, because));
             return;
         }
-        if (own && method != null) {
+        if (method != null && isOwn(bare, field)) {
             setsOwn.add(method.element);
         }
         mutated.add(field);
@@ -295,7 +329,11 @@ final class Changes extends TreePathScanner<Void, Void> {
     @Override
     public Void visitMethodInvocation(MethodInvocationTree tree, Void unused) {
         ExpressionTree on = tree.getMethodSelect() instanceof MemberSelectTree select ? select.getExpression() : null;
-        calls((ExecutableElement) project.element(unit, tree), on == null ? null : project.typeOf(unit, on), tree.getArguments());
+        ExecutableElement called = (ExecutableElement) project.element(unit, tree);
+        if (method != null && project.isProject(called) && isOwn(tree.getMethodSelect(), called)) {
+            follows(method.element, called);
+        }
+        calls(called, on == null ? null : project.typeOf(unit, on), tree.getArguments());
         return super.visitMethodInvocation(tree, null);
     }
 

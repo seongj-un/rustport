@@ -628,8 +628,8 @@ pub struct Method {
     /// a changing method (`push`, `set`, ...) on something reached from
     /// `this`, or calls a method of this class that does. Go: the method
     /// has a pointer receiver (`func (l *Ledger)`, stage 4 decision 4).
-    /// Java: it sets a field of its own object or calls such a method on it;
-    /// what a collection in a field does is not counted.
+    /// Java: it sets a field of its own object, calls such a method on it, or
+    /// is overridden by one; what a collection in a field does is not counted.
     pub mutates_this: bool,
     /// Python: the method decorators by name (`property`, `staticmethod`,
     /// `classmethod`).
