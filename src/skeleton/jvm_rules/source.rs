@@ -28,7 +28,9 @@ impl Token<'_> {
 }
 
 /// The words of `source`, whose first line is line `first`. Comments are
-/// left out.
+/// left out. Unicode escapes are read as they are written: the frontend
+/// stops at those that Java would take for something else
+/// (`frontends/java/Escapes.java`).
 pub(super) fn tokens(source: &str, first: u32) -> Vec<Token<'_>> {
     let mut found = Vec::new();
     let (mut at, mut line) = (0, first);
@@ -37,7 +39,7 @@ pub(super) fn tokens(source: &str, first: u32) -> Vec<Token<'_>> {
         let (kind, len) = if c.is_whitespace() {
             (None, c.len_utf8())
         } else if rest.starts_with("//") {
-            (None, rest.find('\n').unwrap_or(rest.len()))
+            (None, rest.find(['\n', '\r']).unwrap_or(rest.len()))
         } else if let Some(comment) = rest.strip_prefix("/*") {
             (None, comment.find("*/").map_or(rest.len(), |end| end + 4))
         } else if rest.starts_with("\"\"\"") {
@@ -60,14 +62,18 @@ pub(super) fn tokens(source: &str, first: u32) -> Vec<Token<'_>> {
         if let Some(kind) = kind {
             found.push(Token { kind, text, line });
         }
-        line += text.matches('\n').count() as u32;
         at += len;
+        let returns = text.matches('\r').count() - text.matches("\r\n").count();
+        let halved = text.ends_with('\r') && source[at..].starts_with('\n');
+        line += (text.matches('\n').count() + returns - usize::from(halved)) as u32;
     }
     found
 }
 
+/// Outside of literals and comments Java takes nothing beyond ASCII but
+/// names.
 fn in_a_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
+    c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
 }
 
 /// The length of a literal up to its closing `quote`.
@@ -156,9 +162,10 @@ pub(super) fn text_of(literal: &str) -> Option<String> {
             }
             digit @ '0'..='7' => {
                 let mut value = digit.to_digit(8)?;
-                while let Some(next) = chars.peek().and_then(|c| c.to_digit(8))
-                    && value * 8 + next < 256
-                {
+                for _ in 0..if digit <= '3' { 2 } else { 1 } {
+                    let Some(next) = chars.peek().and_then(|c| c.to_digit(8)) else {
+                        break;
+                    };
                     value = value * 8 + next;
                     chars.next();
                 }
@@ -200,6 +207,13 @@ mod tests {
             ["x", "=", "\"\"\"\n  \"a\" b\n  \"\"\"", "+", "y"]
         );
         assert_eq!(words("\"open"), ["\"open"]);
+        // A line of Java also ends with a carriage return.
+        assert_eq!(words("a // no\r+ b // no\r\nc"), ["a", "+", "b", "c"]);
+        // Whatever is beyond ASCII is of a name: Java takes nothing else.
+        assert_eq!(
+            words("cafe\u{301} + \u{20ac}1"),
+            ["cafe\u{301}", "+", "\u{20ac}1"]
+        );
         assert_eq!(words("/* open"), [""; 0]);
     }
 
@@ -212,6 +226,8 @@ mod tests {
             .map(|t| (t.text, t.line))
             .collect();
         assert_eq!(lines, [("a", 10), ("b", 11), ("c", 13), ("e", 14)]);
+        let lines: Vec<u32> = tokens("a\rb\r\nc\n\rd", 1).iter().map(|t| t.line).collect();
+        assert_eq!(lines, [1, 2, 3, 5]);
     }
 
     #[test]
@@ -238,6 +254,11 @@ mod tests {
         assert_eq!(
             text_of(r#""\u00e9\uu0041\0\101\18""#).unwrap(),
             "\u{e9}A\0A\u{1}8"
+        );
+        // An octal escape has three digits at most.
+        assert_eq!(
+            text_of(r#""\0331\0001\477\400""#).unwrap(),
+            "\u{1b}1\01'7 0"
         );
         assert_eq!(text_of(r#""\ud800""#), None);
         assert_eq!(text_of("\"\"\"\nx\"\"\""), None);
