@@ -12,7 +12,7 @@ use super::array::bad_copy;
 use super::{Array, Chars, InputStream, JString, PrintStream, Throwable, V, Value, utf8};
 
 thread_local! {
-    static IN: InputStream = InputStream::over(std::io::stdin());
+    static IN: InputStream = InputStream::system();
     static OUT: PrintStream = PrintStream::over(std::io::stdout());
     static ERR: PrintStream = PrintStream::over(std::io::stderr());
 }

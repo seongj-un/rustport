@@ -2,10 +2,10 @@
 //! `JvmFiles.java`, which wrote `expected_files.rs`.
 
 use std::io::Write as _;
-use std::path::PathBuf;
 
 use super::io::{
-    HIGH, LOW, Sink, below, brief, brief_bytes, caught, half, pick, run_again, runs, units,
+    HIGH, LOW, NewFolder, Sink, below, brief, brief_bytes, caught, half, own_folder, pick,
+    run_again, runs, units,
 };
 use super::{Cases, Digest, Fails, Rng, js, jvm, res, rs};
 use jvm::StandardOpenOption::{self, *};
@@ -18,18 +18,23 @@ use jvm::{
 include!("expected_files.rs");
 
 /// A folder for one test, which is `~` in the table.
-struct Folder(PathBuf);
+struct Folder(NewFolder);
+
+impl std::ops::Deref for Folder {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0.0
+    }
+}
 
 impl Folder {
     fn new(name: &str) -> Folder {
-        let name = format!("rustport-jvm-files-{name}-{}", std::process::id());
-        let folder = std::env::temp_dir().canonicalize().unwrap().join(name);
-        std::fs::create_dir(&folder).unwrap();
-        Folder(folder)
+        Folder(NewFolder::new(name))
     }
 
     fn name(&self) -> &str {
-        self.0.to_str().unwrap()
+        self.to_str().unwrap()
     }
 
     fn path(&self, name: &str) -> Path {
@@ -48,19 +53,13 @@ impl Folder {
     /// Makes the files that the cases begin with.
     fn again(&self) {
         use std::os::unix::fs::symlink;
-        std::fs::remove_dir_all(&self.0).unwrap();
-        std::fs::create_dir(&self.0).unwrap();
-        std::fs::write(self.0.join("ok"), "a\nb\r\nc\rd").unwrap();
-        std::fs::create_dir(self.0.join("dir")).unwrap();
+        std::fs::remove_dir_all(&**self).unwrap();
+        own_folder(self).unwrap();
+        std::fs::write(self.join("ok"), "a\nb\r\nc\rd").unwrap();
+        std::fs::create_dir(self.join("dir")).unwrap();
         for (name, to) in [("link", "ok"), ("broken", "nothing"), ("dirlink", "dir")] {
-            symlink(self.0.join(to), self.0.join(name)).unwrap();
+            symlink(self.join(to), self.join(name)).unwrap();
         }
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -567,7 +566,7 @@ fn read_run(folder: &Folder, r: &mut Rng, d: &mut Digest) {
         }
     }
     let (name, path) = (folder.file("read"), folder.path("read"));
-    std::fs::write(folder.0.join("read"), &all).unwrap();
+    std::fs::write(folder.join("read"), &all).unwrap();
     let whole = files::read_string(&path).map(|s| js(&brief(&s)));
     let lines = files::read_all_lines(&path).map(|lines| lines.size());
     let bytes = files::read_all_bytes(&path).map(|bytes| bytes.length());
@@ -754,7 +753,7 @@ fn files_are_opened_as_the_options_say() {
     let folder = Folder::new("options");
     let mut c = Cases::of(OPTION_CASES);
     let all = [Read, Write, Append, TruncateExisting, Create, CreateNew];
-    let (real, path) = (folder.0.join("options"), folder.path("options"));
+    let (real, path) = (folder.join("options"), folder.path("options"));
     for there in [true, false] {
         let name = if there {
             "a file that is there"
@@ -876,7 +875,7 @@ fn writes(folder: &Folder, name: &str) -> String {
             14 => done(pw(PrintWriter::open(&s))),
             _ => done(pw(PrintWriter::open(&f))),
         };
-        b += &tree(&folder.0);
+        b += &tree(folder);
         b += "\n";
         folder.again();
     }
@@ -941,14 +940,14 @@ fn files_are_made_and_read_as_by_the_jdk() {
                 folder.shown(FileReader::open(&f)),
                 folder.shown(FileWriter::open(&f)),
                 f.mkdirs().to_string(),
-                tree(&folder.0),
+                tree(&folder),
             ];
             folder.again();
             got.concat()
         });
     }
     c.case("wrong UTF-8", || {
-        let (real, path) = (folder.0.join("wrong"), folder.path("wrong"));
+        let (real, path) = (folder.join("wrong"), folder.path("wrong"));
         let mut b = String::new();
         for before in ["", "41", "41420A"] {
             for wrong in WRONG.split(' ') {
@@ -987,7 +986,7 @@ fn files_are_made_and_read_as_by_the_jdk() {
         b
     });
     c.case("wrong UTF-8 in a Scanner", || {
-        let (real, path) = (folder.0.join("scanned"), folder.path("scanned"));
+        let (real, path) = (folder.join("scanned"), folder.path("scanned"));
         let mut b = String::new();
         for before in ["", "41420A", &"4120".repeat(700), &"EAB080".repeat(2731)] {
             for wrong in WRONG.split(' ') {
@@ -1010,7 +1009,7 @@ fn files_are_made_and_read_as_by_the_jdk() {
         b
     });
     c.case("text that is not UTF-16", || {
-        let (real, path) = (folder.0.join("half"), folder.path("half"));
+        let (real, path) = (folder.join("half"), folder.path("half"));
         let read = || folder.shown(files::read_string(&path));
         let mut b = String::new();
         for s in [
@@ -1106,16 +1105,16 @@ fn files_that_may_not_be_touched_are_as_in_the_jdk() {
     use std::os::unix::fs::PermissionsExt;
     let folder = Folder::new("denied");
     folder.again();
-    let locked = folder.0.join("locked");
-    std::fs::write(folder.0.join("secret"), "s").unwrap();
+    let locked = folder.join("locked");
+    std::fs::write(folder.join("secret"), "s").unwrap();
     std::fs::create_dir(&locked).unwrap();
     let allow = |name: &str, bits| {
         let bits = std::fs::Permissions::from_mode(bits);
-        std::fs::set_permissions(folder.0.join(name), bits).unwrap();
+        std::fs::set_permissions(folder.join(name), bits).unwrap();
     };
     allow("secret", 0);
     allow("locked", 0o555);
-    if std::fs::read(folder.0.join("secret")).is_ok() {
+    if std::fs::read(folder.join("secret")).is_ok() {
         // The superuser may do everything.
         return;
     }
@@ -1152,11 +1151,11 @@ fn new_files_have_the_usual_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let folder = Folder::new("bits");
     let bits = |name: &str| {
-        let what = std::fs::metadata(folder.0.join(name)).unwrap();
+        let what = std::fs::metadata(folder.join(name)).unwrap();
         what.permissions().mode() & 0o777
     };
-    std::fs::write(folder.0.join("file"), "").unwrap();
-    std::fs::create_dir(folder.0.join("folder")).unwrap();
+    std::fs::write(folder.join("file"), "").unwrap();
+    std::fs::create_dir(folder.join("folder")).unwrap();
     FileWriter::open(folder.file("a")).unwrap();
     folder.file("b").create_new_file().unwrap();
     files::create_file(&folder.path("c")).unwrap();
@@ -1349,7 +1348,7 @@ fn programs_with_files_match_the_jdk() {
             ("EMPTY", ""),
             ("KOREAN", "\u{AC00}"),
         ];
-        let got = run_again(&variables, b"", &folder.0) + &tree(&folder.0);
+        let got = run_again(&variables, b"", &folder) + &tree(&folder);
         fails.check(name, &got, want);
     }
     fails.report();

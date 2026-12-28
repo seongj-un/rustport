@@ -1,7 +1,9 @@
 //! `java.io.InputStream`: `System.in` and the files that are read.
 
 use std::cell::RefCell;
+use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::os::fd::AsFd;
 use std::rc::Rc;
 
 use super::exceptions::{io_error, stream_closed};
@@ -21,18 +23,74 @@ struct State {
     /// A `FileInputStream`, which does not read ahead.
     file: bool,
     /// `None` once the stream is closed.
-    from: Option<Box<dyn Read>>,
+    from: Option<Box<dyn Supply>>,
     /// What was read ahead, and how much of it is given already.
     ahead: Vec<u8>,
     given: usize,
-    /// The last read gave less than it was asked for: a file is at its end,
-    /// and a terminal has nothing more for now.
-    short: bool,
     /// All of it was asked for once.
     all: bool,
 }
 
 const AHEAD: usize = 8192;
+
+/// Where the bytes come from.
+trait Supply: Read {
+    /// Whether there may be more without waiting, after a read.
+    fn more(&self) -> bool;
+}
+
+/// A file: a read that gave less than it was asked for was the last one.
+struct Ready<R> {
+    from: R,
+    short: bool,
+}
+
+impl<R: Read> Read for Ready<R> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.from.read(to)?;
+        self.short = n < to.len();
+        Ok(n)
+    }
+}
+
+impl<R: Read> Supply for Ready<R> {
+    fn more(&self) -> bool {
+        !self.short
+    }
+}
+
+/// A pipe or a terminal. A read that filled its room says nothing of what
+/// is left, and one more could wait for it, so this asks for more than
+/// there can be at a time and hands that out.
+struct Waited<R> {
+    from: R,
+    room: Vec<u8>,
+    /// What of the room is read, and how much of that is given already.
+    end: usize,
+    given: usize,
+}
+
+/// More than a pipe holds, which is 65536 bytes.
+const ROOM: usize = 2 * 65536;
+
+impl<R: Read> Read for Waited<R> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        if self.given == self.end {
+            self.room.resize(ROOM, 0);
+            (self.end, self.given) = (self.from.read(&mut self.room)?, 0);
+        }
+        let n = to.len().min(self.end - self.given);
+        to[..n].copy_from_slice(&self.room[self.given..][..n]);
+        self.given += n;
+        Ok(n)
+    }
+}
+
+impl<R: Read> Supply for Waited<R> {
+    fn more(&self) -> bool {
+        self.given < self.end || self.end == ROOM
+    }
+}
 
 impl State {
     fn is_empty(&self) -> bool {
@@ -46,15 +104,13 @@ impl State {
             false => stream_closed(),
         };
         let from = self.from.as_mut().ok_or_else(closed)?;
-        let n = loop {
+        loop {
             match from.read(to) {
-                Ok(n) => break n,
+                Ok(n) => return Ok(n),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(io_error(&e)),
             }
-        };
-        self.short = n < to.len();
-        Ok(n)
+        }
     }
 
     /// Reads ahead; nothing at the end.
@@ -68,26 +124,52 @@ impl State {
     }
 
     fn more(&self) -> bool {
-        self.from.is_some() && (!self.is_empty() || !self.short)
+        let from = self.from.as_ref();
+        from.is_some_and(|from| !self.is_empty() || from.more())
     }
 }
 
 impl InputStream {
+    /// `System.in`.
+    pub(super) fn system() -> InputStream {
+        let from = std::io::stdin();
+        let file = from.as_fd().try_clone_to_owned().map(File::from);
+        match file.and_then(|file| file.metadata()) {
+            Ok(what) if what.is_file() => InputStream::over(from),
+            _ => InputStream::waited(from),
+        }
+    }
+
+    /// As `System.in` when that is a file.
     pub(crate) fn over(from: impl Read + 'static) -> InputStream {
+        InputStream::made(Ready { from, short: false }, false)
+    }
+
+    /// As `System.in` when that is a pipe or a terminal.
+    pub(crate) fn waited(from: impl Read + 'static) -> InputStream {
+        let from = Waited {
+            from,
+            room: Vec::new(),
+            end: 0,
+            given: 0,
+        };
         InputStream::made(from, false)
     }
 
-    pub(super) fn of_file(file: std::fs::File) -> InputStream {
-        InputStream::made(file, true)
+    pub(super) fn of_file(file: File) -> InputStream {
+        let from = Ready {
+            from: file,
+            short: false,
+        };
+        InputStream::made(from, true)
     }
 
-    fn made(from: impl Read + 'static, file: bool) -> InputStream {
+    fn made(from: impl Supply + 'static, file: bool) -> InputStream {
         InputStream(Rc::new(RefCell::new(State {
             file,
             from: Some(Box::new(from)),
             ahead: Vec::new(),
             given: 0,
-            short: false,
             all: false,
         })))
     }
@@ -109,13 +191,14 @@ impl InputStream {
     /// `s.read(bytes)`: how many bytes it put at the start of the array, or
     /// -1 at the end.
     pub fn read_into(&self, bytes: &Array<i8>) -> Result<i32, Throwable> {
-        let mut to = vec![0; bytes.length() as usize];
-        let n = self.fetch(&mut to)?;
+        let (mut to, mut n) = (vec![0; bytes.length() as usize], 0);
+        let read = self.fetch_until(&mut to, &mut n);
         bytes.with(|bytes| {
             for (byte, new) in bytes.iter_mut().zip(&to[..n]) {
                 *byte = *new as i8;
             }
         });
+        read?;
         Ok(if n == 0 && !to.is_empty() {
             -1
         } else {
@@ -154,19 +237,25 @@ impl InputStream {
     /// Fills `to` as far as that takes no waiting once there is something:
     /// how many bytes it has, 0 at the end.
     pub(super) fn fetch(&self, to: &mut [u8]) -> Result<usize, Throwable> {
+        let mut n = 0;
+        self.fetch_until(to, &mut n)?;
+        Ok(n)
+    }
+
+    /// The same, with how many bytes it has by the time the reading fails.
+    fn fetch_until(&self, to: &mut [u8], n: &mut usize) -> Result<(), Throwable> {
         let state = &mut *self.0.borrow_mut();
         if state.file && state.is_empty() {
-            return match to.is_empty() {
-                true => Ok(0),
-                false => state.read(to),
-            };
+            if !to.is_empty() {
+                *n = state.read(to)?;
+            }
+            return Ok(());
         }
         if state.from.is_none() {
             return Err(stream_closed());
         }
-        let mut n = 0;
-        while n < to.len() {
-            let rest = &mut to[n..];
+        while *n < to.len() {
+            let rest = &mut to[*n..];
             let got = if state.is_empty() && rest.len() >= AHEAD {
                 state.read(rest)?
             } else {
@@ -179,12 +268,12 @@ impl InputStream {
                 state.given += got;
                 got
             };
-            n += got;
+            *n += got;
             if got == 0 || !state.more() {
                 break;
             }
         }
-        Ok(n)
+        Ok(())
     }
 
     /// Whether there may be more without waiting.

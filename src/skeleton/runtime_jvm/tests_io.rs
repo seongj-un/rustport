@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::{Cases, Digest, Fails, Rng, js, jvm, ok, res, rs};
@@ -50,6 +50,59 @@ fn source(all: impl Into<Vec<u8>>, most: usize) -> (InputStream, Rc<Cell<usize>>
 
 fn input(all: &str) -> InputStream {
     source(all, 0).0
+}
+
+/// A pipe: the parts come one after another, and each is waited for.
+struct Pipe {
+    all: Vec<u8>,
+    /// They begin again after the last one.
+    sizes: Vec<usize>,
+    /// Whether it breaks at its end.
+    fails: bool,
+    at: usize,
+    left: usize,
+    /// How many parts have come.
+    came: Rc<Cell<usize>>,
+}
+
+impl Read for Pipe {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            let rest = self.all.len() - self.at;
+            if rest == 0 && self.fails {
+                return Err(std::io::Error::other("broken"));
+            }
+            if rest > 0 {
+                let came = self.came.replace(self.came.get() + 1);
+                self.left = self.sizes[came % self.sizes.len()].min(rest);
+            }
+        }
+        let n = to.len().min(self.left);
+        to[..n].copy_from_slice(&self.all[self.at..][..n]);
+        self.at += n;
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+impl Pipe {
+    fn new(all: impl Into<Vec<u8>>, sizes: &[usize]) -> Pipe {
+        Pipe {
+            all: all.into(),
+            sizes: sizes.to_vec(),
+            fails: false,
+            at: 0,
+            left: 0,
+            came: Rc::default(),
+        }
+    }
+}
+
+/// `System.in` as such a pipe, and how many parts have come.
+fn pipe(all: impl Into<Vec<u8>>, sizes: &[usize]) -> (InputStream, Rc<Cell<usize>>) {
+    let pipe = Pipe::new(all, sizes);
+    let came = pipe.came.clone();
+    (InputStream::waited(pipe), came)
 }
 
 /// What is out.
@@ -585,12 +638,21 @@ enum Any {
     Stream,
 }
 
+const PARTS: [usize; 9] = [1, 100, 3000, 8191, 8192, 8192, 8193, 16384, 70000];
+
 /// Up to three readers of one `System.in`, each of which keeps what it read
 /// ahead.
 fn scan_run(r: &mut Rng, d: &mut Digest) {
-    let most = pick(r, &[0, 0, 0, 0, 1, 5, 100, 1000]);
+    let most = pick(r, &[0, 0, 0, 0, 1, 5, 100, 1000, -1, -1]);
     let ready = most == 0 && r.below(4) == 0;
-    let (from, at) = source(random_input(r), most);
+    let input = random_input(r);
+    let (from, at) = match usize::try_from(most) {
+        Ok(most) => source(input, most),
+        Err(_) => {
+            let sizes = [(); 3].map(|()| pick(r, &PARTS));
+            pipe(input + &random_input(r), &sizes)
+        }
+    };
     let decoded = || InputStreamReader::new(from.clone());
     let mut readers = Vec::new();
     for _ in 0..25 {
@@ -889,6 +951,55 @@ fn small_inputs_are_read_as_by_the_jdk() {
         }
         b
     });
+    c.case("an array of byte when the reading fails", || {
+        let mut b = String::new();
+        for length in [10, 8191, 8192, 10000, 16383, 20000] {
+            // A file that breaks: the read before has filled its room.
+            let mut file = Pipe::new([b'a'; 8192], &[8192]);
+            file.fails = true;
+            let from = InputStream::over(file);
+            let to = Array::<i8>::new(length).unwrap();
+            b += &res(from.read());
+            b += &res(from.read_into(&to));
+            let n: i32 = to.to_vec().iter().map(|x| i32::from(*x)).sum();
+            b += &format!("{}{} ", n / 97, res(from.read()));
+        }
+        b
+    });
+    let sizes: [&[usize]; 7] = [
+        &[8191, 5],
+        &[8192, 5],
+        &[8193, 5],
+        &[16384, 5],
+        &[65536, 5],
+        &[65537, 5],
+        &[8192, 8192, 5],
+    ];
+    for sizes in sizes {
+        let name = format!("what comes at once is not waited behind: {sizes:?}");
+        c.case(&name, || {
+            let mut b = String::new();
+            for way in 0..4 {
+                let (from, came) = pipe(vec![b'a'; sizes.iter().sum()], sizes);
+                let mut reader = InputStreamReader::new(from.clone());
+                if way == 3 {
+                    reader = BufferedReader::new(reader).into();
+                }
+                let mut add = |got: String| b += &format!("{got}@{}", came.get());
+                for _ in 0..5 {
+                    add(match way {
+                        0 | 1 => res(from.read_into(&Array::new(70000).unwrap())),
+                        _ => res(reader.read_into(&Array::new(70000).unwrap())),
+                    });
+                    if way == 1 {
+                        add(res(from.read()));
+                    }
+                }
+                b += " ";
+            }
+            b
+        });
+    }
     c.case("bytes", || {
         let from = input("a\u{AC00}\n");
         let b = Array::new(2).unwrap();
@@ -1126,18 +1237,47 @@ fn programs_of_their_own_match_the_jdk() {
     fails.report();
 }
 
+/// A folder that no one else has made or can write in, for as long as this
+/// value is there.
+pub(super) struct NewFolder(pub(super) PathBuf);
+
+impl NewFolder {
+    pub(super) fn new(name: &str) -> NewFolder {
+        let folder = std::env::temp_dir().canonicalize().unwrap();
+        for i in 0.. {
+            let name = format!("rustport-jvm-{name}-{}-{i}", std::process::id());
+            let folder = folder.join(name);
+            match own_folder(&folder) {
+                Ok(()) => return NewFolder(folder),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("{}: {e}", folder.display()),
+            }
+        }
+        unreachable!()
+    }
+}
+
+/// Makes a folder for this account only.
+pub(super) fn own_folder(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(folder)
+}
+
+impl Drop for NewFolder {
+    fn drop(&mut self) {
+        _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Runs this test again with these variables in this folder: what it writes
 /// between the marks, and how it ends.
 pub(super) fn run_again(variables: &[(&str, &str)], input: &[u8], folder: &Path) -> String {
     let test = std::thread::current();
     let test = test.name().unwrap();
-    let file = format!(
-        "rustport-{}-{}",
-        std::process::id(),
-        test.replace("::", "-")
-    );
-    let file = std::env::temp_dir().join(file);
-    std::fs::write(&file, input).unwrap();
+    let own = NewFolder::new("input");
+    let file = own.0.join("input");
+    let mut new = std::fs::File::create_new(&file).unwrap();
+    new.write_all(input).unwrap();
     let variable = |(name, value): &(&str, &str)| (name.into(), value.into());
     let run = crate::exec::run(&crate::exec::Spec {
         argv: vec![
@@ -1148,13 +1288,12 @@ pub(super) fn run_again(variables: &[(&str, &str)], input: &[u8], folder: &Path)
         ],
         cwd: folder.into(),
         env: crate::exec::Env::Clean(variables.iter().map(variable).collect()),
-        stdin: crate::exec::Stdin::File(file.clone()),
+        stdin: crate::exec::Stdin::File(file),
         timeout: std::time::Duration::from_secs(60),
         output_cap: 64 * 1024,
         limits: None,
         confine: None,
     });
-    std::fs::remove_file(&file).unwrap();
     let run = run.unwrap();
     // The test harness writes around it.
     let out = String::from_utf8(run.stdout).unwrap();
