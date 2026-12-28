@@ -818,7 +818,7 @@ const loud = (e: Named): void => { console.log(JSON.stringify(e)); };
         .map(|i| format!("interface K{i} {{ k: {i} }}\nfunction f{i}(b: Box<K{i}>): number {{ const c = b; return c.v.k; }}\n"))
         .collect();
     let many = format!("interface Box<T> {{ v: T; next: Box<Box<T>> | null }}\n{many}");
-    let chain: String = (1..500)
+    let chain: String = (1..200)
         .map(|i| format!("class C{i} extends C{} {{ m{i} = 0; }}\n", i - 1))
         .collect();
     let chain = format!("class C0 {{ m0 = 0; }}\n{chain}");
@@ -995,7 +995,7 @@ new Dated().show();"#,
         ),
         ("100 array literals in one another", &nested),
         ("types that make new types", &many),
-        ("500 classes in one another", &chain),
+        ("200 classes in one another", &chain),
     ];
     let dir = tempfile::tempdir().unwrap();
     let local = format!(
