@@ -14,11 +14,13 @@
 //! way in or during the call, another type), `(3, message)` for another
 //! panic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use syn::{FnArg, GenericArgument, PathArguments, ReturnType, Type};
+
+use crate::skeleton::names;
 
 /// The fixed conversion file, `bind/src/conv.rs`.
 pub const CONV_RS: &str = include_str!("bind_py/conv.rs");
@@ -211,7 +213,8 @@ pub struct BoundFn {
     /// The Python file and function name.
     pub file: String,
     pub name: String,
-    /// The extension module beside the file (`_rustport_textcore`).
+    /// The extension module beside the file (`_rustport_textcore`), one
+    /// of [`extensions`].
     pub extension: String,
     /// The core function's path (`partial_core::textcore::near_pairs`).
     pub rust_path: String,
@@ -799,10 +802,37 @@ pub fn files(functions: &[BoundFn], records: &[BoundRecord]) -> BTreeMap<String,
     ])
 }
 
-/// The extension module of a Python file: `_rustport_` and its path
-/// without `.py`, `/` as `_` (`pkg/text.py` is `_rustport_pkg_text`), so
-/// two files of one name in different folders get different modules.
-pub fn extension_of(file: &str) -> String {
+/// The extension module of each file a plan chooses functions of. Two
+/// paths can be spelled alike (`a_b.py` and `a/b.py`, `도구/계산.py` and
+/// `도구/출력.py`): the first of them in the order of the paths keeps that
+/// name and the others get a number that no other file has, since one
+/// module for two files calls the function of one of them for both (issue
+/// #233). Only this gives a file its name; the plan holds it.
+pub fn extensions<'a>(files: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'a str, String> {
+    let files: BTreeSet<&str> = files.into_iter().collect();
+    let mut extensions = BTreeMap::new();
+    let mut plain = BTreeSet::new();
+    let mut used = names::Given::default();
+    let mut alike = Vec::new();
+    for file in files {
+        let name = extension_of(file);
+        if plain.insert(name.clone()) {
+            used.reserve(name.clone());
+            extensions.insert(file, name);
+        } else {
+            alike.push((file, name));
+        }
+    }
+    for (file, name) in alike {
+        extensions.insert(file, used.give(name, |_| Vec::new()));
+    }
+    extensions
+}
+
+/// `_rustport_` and the path of a Python file without `.py`, every
+/// character but ASCII letters, digits and `_` as `_` (`pkg/text.py` is
+/// `_rustport_pkg_text`).
+fn extension_of(file: &str) -> String {
     let stem = file.trim_end_matches(".py").replace('/', "_");
     let stem: String = stem
         .chars()
@@ -852,6 +882,84 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// Issue #233: files whose paths are spelled alike get modules of their
+    /// own. A name that only one file has stays as it was, also one that
+    /// looks like a numbered one, and the order the files come in changes
+    /// nothing.
+    #[test]
+    fn files_spelled_alike_get_an_extension_each() {
+        let cases: &[&[(&str, &str)]] = &[
+            &[
+                ("pkg/text-2.py", "_rustport_pkg_text_2"),
+                ("pkg/text.py", "_rustport_pkg_text"),
+                ("text.py", "_rustport_text"),
+            ],
+            &[("a/b.py", "_rustport_a_b"), ("a_b.py", "_rustport_a_b2")],
+            &[
+                ("a-b.py", "_rustport_a_b"),
+                ("a/b.py", "_rustport_a_b3"),
+                ("a_b.py", "_rustport_a_b4"),
+                ("a_b2.py", "_rustport_a_b2"),
+            ],
+            &[
+                ("도구/계산.py", "_rustport______"),
+                ("도구/출력.py", "_rustport______2"),
+            ],
+            // Alone, such a file keeps the name it had.
+            &[("도구/출력.py", "_rustport______")],
+            &[],
+        ];
+        for case in cases {
+            let want: BTreeMap<&str, String> = case
+                .iter()
+                .map(|(file, name)| (*file, name.to_string()))
+                .collect();
+            let files = || case.iter().map(|(file, _)| *file);
+            assert_eq!(extensions(files()), want);
+            assert_eq!(extensions(files().rev().chain(files())), want);
+        }
+    }
+
+    /// Two files with a function of one name: a module for each, with its
+    /// own wrapper. In one module the second `add_function` took the place
+    /// of the first (issue #233).
+    #[test]
+    fn functions_of_one_name_stay_in_the_modules_of_their_files() {
+        let files = ["a_b.py", "a/b.py"];
+        let extensions = extensions(files);
+        let functions = files.map(|file| BoundFn {
+            id: format!("{file}:rate"),
+            file: file.into(),
+            name: "rate".into(),
+            extension: extensions[file].clone(),
+            rust_path: format!("{CORE_LIB}::m::rate"),
+            params: Vec::new(),
+            returns: "i64".into(),
+            throws: false,
+            owner: None,
+            kind: FnKind::Function,
+        });
+        let code = lib_rs(&functions, &[]);
+        // Each module and the wrappers it adds.
+        let until = |text: &'_ str, end: char| text[..text.find(end).unwrap()].to_string();
+        let modules: Vec<(String, Vec<String>)> = code
+            .split("#[pymodule]\nfn ")
+            .skip(1)
+            .map(|module| {
+                let added = module.split("m.add_function(wrap_pyfunction!(").skip(1);
+                (until(module, '('), added.map(|f| until(f, ',')).collect())
+            })
+            .collect();
+        assert_eq!(
+            modules,
+            [
+                ("_rustport_a_b".to_string(), vec!["f1".to_string()]),
+                ("_rustport_a_b2".to_string(), vec!["f0".to_string()]),
+            ],
+            "{code}"
+        );
     }
 
     /// A record's methods: `&self` is the record, `Self` and the struct's
