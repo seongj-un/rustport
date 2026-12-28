@@ -629,6 +629,59 @@ fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
     }
 }
 
+/// Issue #224: the program makes a todo in another order than it declares.
+/// Its file has the keys in the order of the original, and it can read back
+/// what it or the original wrote: with the fields as declared, the first case
+/// wrote another file, and the second stopped at the order of the keys.
+#[test]
+fn a_program_reads_the_json_it_wrote_in_the_order_it_makes_objects() {
+    const FILL: &str = "```rust
+pub fn load() -> Result<Vec<Todo>, Exception> {
+    let text = js::read_file_utf8(\"todos.json\")?;
+    Ok(js::json_as::<Vec<Todo>>(js::json_parse(&text)?))
+}
+
+pub fn save(todos: &[Todo]) -> Result<(), Exception> {
+    js::rt_write_file(\"todos.json\", &(js::json_stringify(todos, 2) + \"\\n\"), None)?;
+    Ok(())
+}
+
+pub fn add(todos: &[Todo], title: &str) -> Vec<Todo> {
+    let mut all = todos.to_vec();
+    all.push(Todo { id: todos.len() as f64 + 1.0, title: title.to_string(), done: false });
+    all
+}
+
+fn run() -> Result<usize, Exception> {
+    let argv = js::argv();
+    let start = if argv[2] == \"new\" { Vec::new() } else { load()? };
+    save(&add(&start, &argv[3]))?;
+    Ok(load()?.len())
+}
+
+pub fn module_init() {
+    match run() {
+        Ok(n) => js::stdout_write(&format!(\"{} todos\\n\", js::number_to_string(n as f64))),
+        Err(e) => panic!(\"{e:?}\"),
+    }
+}
+```";
+    let run = convert_shout_with(
+        &[FILL],
+        Limits {
+            max_calls: 1,
+            compile_retries: 0,
+            fix_rounds: 0,
+        },
+        Setup {
+            fixture: Some("keyorder"),
+            ..Setup::default()
+        },
+    );
+    assert_eq!(run.report["compare"]["passed"], 2, "{:#}", run.report);
+    assert_eq!(run.report["compare"]["failing"], serde_json::json!([]));
+}
+
 /// Issue #244: the tag of a union is the value its literal enum has for it,
 /// also where values have one name before they are numbered (`+`, `-` and `*`
 /// are `V`, `a` and `A` are `A`) and the union lists them in another order.
@@ -2563,12 +2616,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end(\\s)*$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
     )
     .unwrap();
-    // Issue #156: a subclass gets a static field of its own.
+    // Issue #156: a subclass gets a static field of its own. Issue #297: a
+    // method of an object literal has no way to the object.
     let classes = dir.path().join("classes");
     fs::create_dir_all(classes.join("src")).unwrap();
     fs::write(
         classes.join("src/main.ts"),
-        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
+        "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconst own = { n: 0, inc(): number { return ++this.n; } };\nconsole.log(own.inc(), own.n);\n",
     )
     .unwrap();
     // Issue #265: a name without a value in the source.
@@ -2589,6 +2643,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             "class_uses_outside_v1",
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
+                "main.ts:8: class use outside the v1 range (this in a function that is no class member)",
             ],
         ),
         (

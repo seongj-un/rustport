@@ -15,7 +15,10 @@ import ts from "typescript";
 import { functionValues } from "./callbacks.mjs";
 import { classObjects } from "./objects.mjs";
 
+import { readsDates } from "./date_reads.mjs";
+import { reachedUnits } from "./reach.mjs";
 import { shownShapes, untypedValues } from "./json_shapes.mjs";
+import { createdOrder } from "./key_order.mjs";
 
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
@@ -388,6 +391,13 @@ function convertObject(type, depth, next) {
   return unnamed(type, decl, depth, next);
 }
 
+/** The object types whose fields are written out, for `orderFields`. */
+const layouts = [];
+function laidOut(type, fields) {
+  layouts.push({ type, fields });
+  return fields;
+}
+
 /** An object type by what is in it: a function, a dictionary (`{ [word:
  * string]: number }` is `Record<string, number>`, issue #149) or its
  * fields. One of two kinds at once has no Rust type to be, nor has a
@@ -416,7 +426,9 @@ function unnamed(type, decl, depth, next) {
       : calls.length > 0 ? "a call signature with type parameters" : "a construct signature");
   }
   if (keyed.length > 0) return onlyNamed(type, `an index signature beside ${props.length > 0 ? "properties" : "another"}`);
-  return writtenOut(type, 3, () => ({ kind: "object", fields: inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth)) }), true);
+  return writtenOut(type, 3, () => ({
+    kind: "object", fields: laidOut(type, inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth))),
+  }), true);
 }
 
 /** `other` for a type that is not read: how the checker writes it, and `why`
@@ -959,6 +971,8 @@ function writesStandardStream(fd) {
 /** Local time and the current time, which the runtime's `Date` (UTC only)
  * does not do: `LOCAL_TIME_OUTSIDE_V1 (<what>)`. */
 const LOCAL_TIME_OUTSIDE_V1 = "local time outside the v1 range";
+/** The local time that only makes a `Date` (`new Date(2024, 0, 31)`). */
+const LOCAL_DATE = "new Date(year, month, ...)";
 const LOCAL_DATE_METHODS = new Set([
   "getFullYear", "getYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes", "getSeconds",
   "getMilliseconds", "getTimezoneOffset", "setFullYear", "setYear", "setMonth", "setDate", "setHours",
@@ -1022,7 +1036,7 @@ function localTimeUse(node) {
   if (ts.isNewExpression(node) && isGlobalDate(node.expression)) {
     const n = node.arguments?.length ?? 0;
     if (n === 0) return "new Date()";
-    if (n >= 2) return "new Date(year, month, ...)";
+    if (n >= 2) return LOCAL_DATE;
     return readsLocalText(node.arguments[0]) ? "new Date(text)" : undefined;
   }
   if (!ts.isCallExpression(node)) return undefined;
@@ -3496,7 +3510,7 @@ function interfaceItem(node) {
     name: node.name.text,
     exported: isExported(node),
     type_params: (node.typeParameters ?? []).map((t) => t.name.text),
-    fields: checker.getPropertiesOfType(type).map((p) => fieldOf(p, node)),
+    fields: laidOut(type, checker.getPropertiesOfType(type).map((p) => fieldOf(p, node))),
     snippet: snippetOf(node),
   };
   interfaceItems.push({ node, item, marked });
@@ -4535,7 +4549,12 @@ for (let before = -1; before !== left.length;) {
 // top-level code of every module is where running starts (a module the
 // entry does not import counts too, which only errs toward stopping). A
 // call that follows the machine's locale is converted as `en-US`, with a
-// note where it runs.
+// note where it runs. A local date is a note too when the program reads no
+// `Date` at all (issue #236).
+const reached = reachedUnits({
+  checker, units, isProjectFile, namedSymbol, targetSymbol, constructionUnit,
+  topLevel: topLevelBodies.map((code, i) => ({ code, calls: topLevelFacts[i].calls })),
+});
 function reachedFrom(pending) {
   const found = new Set();
   while (pending.length > 0) {
@@ -4546,8 +4565,6 @@ function reachedFrom(pending) {
   }
   return found;
 }
-const startsAt = topLevelFacts.flatMap((facts) => [...facts.calls]);
-const reached = reachedFrom([...startsAt]);
 for (const [decl, { facts }] of units) {
   const form = asyncUse(decl);
   if (form !== undefined) facts.asyncUses.push({ node: decl, name: form });
@@ -4557,9 +4574,9 @@ for (const [decl, { facts }] of units) {
 if (unhandled) {
   for (const facts of allFacts) for (const node of facts.throwsOther) facts.asyncUses.push({ node, name: "a rejection that is not an Error" });
 }
-// What runs a method without its name (an interface, a parent class, `any`, a
-// `for..of` over `[Symbol.iterator]`) is not known to reach it.
-const mayRun = reachedFrom([...startsAt, ...[...units.keys()].filter(ts.isClassElement)]);
+// Asynchronous code counts in every method, whoever calls it, and in what
+// `reached` finds besides (the function of a static field).
+const mayRun = reachedFrom([...reached, ...[...units.keys()].filter(ts.isClassElement)]);
 const asyncUses = [
   ...topLevelFacts.flatMap((facts) => facts.asyncUses.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.asyncUses.map((use) => ({ ...use, runs: mayRun.has(decl) }))),
@@ -4572,6 +4589,9 @@ if (copied.length > 0) {
   const shown = copied.slice(0, 6).join(", ") + (copied.length > 6 ? ` 외 ${copied.length - 6}개` : "");
   notes.push(`담아 두는 콜백은 함수가 받은 객체의 사본을 담습니다. 뒤에 바뀐 것은 콜백에 보이지 않습니다: ${shown}`);
 }
+let datesRead;
+const isOwnFile = (sf) => inside(sf.fileName, root);
+const readsDate = () => (datesRead ??= readsDates({ checker, isOwnFile, fsFunctionName, sources: program.getSourceFiles().filter(isOwnFile) }));
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
@@ -4579,6 +4599,8 @@ const localUses = [
 for (const { node, name, runs, locale, enUs, declared } of localUses) {
   if (enUs) {
     if (runs) notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 로캘을 적지 않아 en-US로 계산합니다. 원본은 컴퓨터의 로캘을 따르므로 다른 로캘에서는 결과가 다를 수 있습니다`);
+  } else if (runs && name === LOCAL_DATE && !readsDate()) {
+    notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 지역 시각(v1 범위 밖)이지만 프로그램 어디에서도 Date 값을 읽지 않아 멈추지 않습니다. 크레이트에서는 js::Date이고 UTC로만 계산하므로 담긴 시각은 원본과 시간대만큼 다를 수 있습니다`);
   } else if (runs) {
     markUnsupported(node, `${declared ? DECLARED_WITHOUT_VALUE : locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
   } else {
@@ -4665,9 +4687,9 @@ function jsonReads() {
   if (!sources.some((sf) => sf.text.includes("JSON"))) return [];
   const found = new Map();
   const converted = new Map();
-  let parses = false;
   const unknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
-  const { isLoose, isUntypedValue } = untypedValues(ts, checker, sources, isProjectFile);
+  const { isLoose, isUntypedValue, comesFromJson } = untypedValues(ts, checker, sources, isProjectFile);
+  isRead = (node) => parses && comesFromJson(node);
   const typeAt = (node) => checker.getTypeAtLocation(node);
   /** `Iterable<any>`: a library type that asks for nothing of the program. */
   const asksNothing = (type) => (type.isUnion() ? type.types.every((t) => (t.flags & ts.TypeFlags.Object) === 0 || asksNothing(t))
@@ -4713,10 +4735,43 @@ function jsonReads() {
   };
   for (const sf of sources) visit(sf);
   if (!parses || found.size === 0) return [];
-  const isShown = shownShapes(ts, checker, sources, isProjectFile);
-  return [...found.values()].map(({ read, types }) => (types.some(isShown) ? read : { ...read, keys_unseen: true }));
+  const isShown = keysShown();
+  return [...found.values()].map(({ read, types }) => (types.some((t) => isShown(t)) ? read : { ...read, keys_unseen: true }));
+}
+
+let parses = false; // whether the program calls JSON.parse
+let isRead = () => false; // whether an expression may give a value it read, set by `jsonReads`
+let shown;
+const sourceFiles = () => files.map((file) => program.getSourceFile(path.join(root, file)));
+const keysShown = () => (shown ??= shownShapes(ts, checker, sourceFiles(), isProjectFile));
+
+/** Puts the fields of the object types whose keys can be seen in the order
+ * in which the program makes such objects (issue #224). It runs last: what
+ * it asks the checker would change the order of the members of unions. */
+function orderFields() {
+  const seen = layouts.filter(({ type }) => keysShown()(type, false));
+  if (seen.length === 0) return;
+  const inOrder = createdOrder(ts, checker, sourceFiles(), isProjectFile, isRead);
+  const place = (node) => `${relOf(node.getSourceFile())}:${spanOf(node).line}`;
+  const said = new Map();
+  for (const { type, fields } of seen) {
+    const names = fields.map((f) => f.name);
+    const { keys, places, node, made, tag } = inOrder(type, names);
+    if (keys && keys !== names) fields.sort((a, b) => keys.indexOf(a.name) - keys.indexOf(b.name));
+    // The Rust enum of a union writes the field that tells its members apart first.
+    const tagLater = tag !== undefined && (keys ?? names)[0] !== tag;
+    if (!places && !tagLater) continue;
+    said.set(node, places
+      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(places.map(place))].join(", ")}) 선언 순서로 둡니다`
+      : `유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다(${tag}, ${place(made)})`);
+  }
+  for (const [node, why] of said) {
+    const named = ts.isInterfaceDeclaration(node) ? node : ts.isTypeAliasDeclaration(node.parent) ? node.parent : undefined;
+    notes.push(`${place(node)}: ${named?.name.text ?? "이름 없는 타입"}: ${why}. JSON과 console.log에 나오는 키 순서가 원본과 다를 수 있습니다`);
+  }
 }
 const reads = jsonReads();
+orderFields();
 
 // The uses of classes that go another way, as local time.
 const running = new Set([...topLevelFacts, ...[...reached].map((decl) => units.get(decl).facts)]);
@@ -4727,7 +4782,32 @@ for (const decl of belowOwn) for (const callee of units.get(decl).facts.thisCall
 // one below it, is enough for a getter.
 const named = new Set([...running].flatMap((facts) => [...facts.classes]));
 for (const cls of named) if (parentClass(cls) !== undefined) named.add(parentClass(cls));
+/** The functions that use `this` and are no members of a class: methods and
+ * accessors of object literals, `function` declarations and expressions
+ * (issue #297). `this` is the object they are called on, and in Rust a
+ * function in a field cannot reach the others. An arrow function has the
+ * `this` around it. */
+function functionsWithThis() {
+  const found = new Set();
+  const visit = (node) => {
+    if (node.kind === ts.SyntaxKind.ThisKeyword) {
+      const home = ts.findAncestor(node.parent, (at) => ts.isClassLike(at) || (ts.isFunctionLike(at) && !ts.isArrowFunction(at)));
+      if (home !== undefined && !ts.isClassLike(home) && !ts.isClassLike(home.parent)) found.add(home);
+    }
+    ts.forEachChild(node, visit);
+  };
+  program.getSourceFiles().filter(isProjectFile).forEach(visit);
+  return [...found];
+}
 const classUses = [
+  ...functionsWithThis().map((node) => {
+    // A method may be called through an interface: its class is enough.
+    const unit = ts.findAncestor(node, (at) => units.has(at));
+    return {
+      node, why: "this in a function that is no class member", what: "클래스의 멤버가 아닌 함수가 this를 쓰는 코드",
+      runs: unit === undefined || reached.has(unit) || named.has(ts.findAncestor(unit, ts.isClassLike)),
+    };
+  }),
   ...allFacts.flatMap((facts) => facts.staticSets.map(({ node, below }) => ({
     node, why: "a static field assigned through a subclass", what: "상속한 클래스로 정적 필드에 대입하는 코드",
     runs: running.has(facts) && (below || ts.findAncestor(node, (n) => belowOwn.has(n)) !== undefined),
