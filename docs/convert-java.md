@@ -71,6 +71,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 인터페이스가 선언한 `name()`, `toString()`, `getMessage()`처럼 JDK의 상위 클래스가 이미 가진 메서드는, 프로그램에 코드가 없으면 규칙이 JDK의 것으로 잇습니다.
 - JDK의 인터페이스를 구현하는 클래스는 규칙이 런타임의 타입으로 잇습니다: `Iterator`와 `Iterable`은 `jvm::Iterate`와 `jvm::Iterable`의 구현, `Runnable`과 `java.util.function`의 것은 `.into()`로 `jvm::Func0` 등. 코드가 하위 클래스나 상수의 몸에만 있으면(`enum Op implements IntBinaryOperator { ADD { .. } }`) 위의 타입에 객체를 보고 고르는 메서드를 둡니다.
 - 상위 클래스의 필드는 `base: ShapeFields`에 있고 `Deref`로 이어집니다. 하위 클래스가 있는 클래스의 생성자는 필드 묶음(`ShapeFields::new`)을 만듭니다.
+- 하위 클래스가 있는 클래스의 생성자가 만들고 있는 객체를 쓰면(`ALL.add(this)`, 자기 메서드 호출, 람다, 안쪽 객체) 다른 코드가 하위 클래스의 생성자보다 먼저 그 객체를 봅니다. 그래서 상속으로 이어진 클래스 모두가 Java와 같은 순서로 만들어집니다. 규칙이 쓴 `new`가 `ShapeFields::blank()`(0, `false`, null)로 객체를 먼저 만들고 `construct`를 부르며, 모델은 `construct`에서 필드를 `set`으로 채웁니다. `super(..)`는 `Shape::from(self.clone()).construct(..)`입니다. 값을 받기 전에는 null인데 타입이 null을 모르는 필드는 `jvm::Late<T>`이고, 값을 받기 전에 읽으면 프로그램이 멈춥니다.
 - 안쪽 클래스가 바깥 객체를 쓰면 `outer`에, 메서드 안의 클래스가 쓰는 지역 변수는 그 이름의 필드에 담습니다. 생성자가 그것을 먼저 받습니다.
 - 안쪽 클래스가 바깥의 타입 매개변수를 쓰면(`class Chain<T> { class Node { T value; } }`) 그 매개변수를 자기 것으로 더합니다: `Node<T>`.
 
@@ -89,7 +90,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 ### 모델이 채울 자리
 
-본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`).
+본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`).
 
 ## 범위 밖
 
@@ -100,18 +101,26 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴이 리터럴이나 문자열 상수가 아니면 `String.split with a pattern that is no literal`입니다.
+- 실행마다 달라지는 값: 씨앗 없는 `new Random()`, `Math.random()`, 지금 시각. 출력이 실행마다 달라 똑같이 실행되는지 확인할 수 없습니다. 씨앗을 주거나(`new Random(42L)`) 인자로 받게 고치면 됩니다.
+- `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
 - 규칙이 쓰지 못하는 것
   - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
   - 다른 타입과 비교하는 `Comparable`
+  - `Object`에 담긴 값이 무엇인지 런타임이 답할 수 없는 `instanceof`와 `case`: `List`, `Set`, `Map`이 아닌 컬렉션(`o instanceof ArrayList`), JDK의 인터페이스와 추상 클래스(`Runnable`, `Comparable`, `CharSequence`, `Number`, `Record`), 객체의 배열(`Object[]`, `String[]`). 런타임은 객체의 Rust 타입 하나만 알고, `ArrayList`와 `LinkedList`는 둘 다 `jvm::List`입니다. 상자 타입, `String`, `StringBuilder`, 예외, `int[]` 같은 기본형 배열, 프로그램의 타입은 그대로 물을 수 있습니다.
+  - 그런 컬렉션과 함수 인터페이스로 바꾸는 형 변환(`(LinkedList<String>) o`, `(Runnable) o`). 람다에 타입을 적는 `(Comparator<String>) (a, b) -> 0`은 괜찮습니다.
   - JDK의 인터페이스를 구현하는 클래스인데, 그 인터페이스의 디폴트 메서드를 하위 클래스만 재정의한 것(`Iterator`의 `remove`)
   - `getMessage`, `getCause`, `toString` 등을 재정의한 예외
   - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
   - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
-  - 하위 클래스가 있는 클래스나 열거형의 생성자가 만들고 있는 객체를 쓰는 것(`register(this)`, 자기 메서드 호출)
+  - 만들고 있는 객체를 쓰는(`register(this)`, 자기 메서드 호출) 열거형의 생성자. 하위 클래스가 있는 클래스는, 그 클래스가 바깥 객체나 메서드의 지역 변수를 쓸 때만 멈춥니다.
   - 하위 클래스가 제네릭 상위 클래스의 타입 인자를 정하는 것(`class Names extends Bag<String>`)
   - 필드가 있는 몸을 가진 열거형 상수, 열거형에는 없고 상수의 몸에만 있는 `toString`
   - 필드를 채우는 것 말고 다른 일을 할 수 있는 열거형의 정적 초기화, 디폴트 메서드가 있는 인터페이스의 정적 초기화
   - 제네릭 클래스의 안쪽 클래스를 그 클래스 밖에서 이름으로 쓰는 것(`Chain<String>.Node`), `native` 메서드
+
+## 알려진 차이
+
+- 스택이 넘치거나 메모리가 모자라면 Java는 `StackOverflowError`와 `OutOfMemoryError`를 던지고, 옮긴 프로그램은 그 자리에서 끝납니다. 이름을 적어 잡는 `catch`는 변환을 멈추지만, `catch (Error e)`와 `catch (Throwable t)`는 다른 오류를 잡는 데도 흔히 쓰므로 멈추지 않습니다. 이런 프로그램은 두 경우에만 다르게 끝납니다.
 
 ## 파일 권한
 
