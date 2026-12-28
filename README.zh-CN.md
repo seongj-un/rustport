@@ -33,11 +33,10 @@ rustport 把 Python、TypeScript、C 和 Go 程序转换成 Rust，然后与原�
 
 - **整体转换：** CI 重放 Claude 在 2026 年 12 月给出的回答（`tests/replay/`）。转换后的代码没有经过人工修改。此后规则和提示词有过改动，当前版本下模型转换其他程序的效果尚未测试。
 - **部分转换：** 函数体是人工编写的 Rust（`reference-partial/`）。这些数字说明连接两种语言的代码能正常工作，并不代表模型能写出函数体。
-- **由模型填写的部分转换：** 只在 Python 上测试过，而且用的是返回预设答案的假模型（`tests/partial_fill.rs`）。
+- **由模型填写的部分转换：** 在 Python、TypeScript 和 C 上测试过，但用的都是返回预设答案的假模型（`tests/partial_fill.rs`）。还没有用真实模型填写过部分转换。
 
 尚不支持：
 
-- TypeScript 和 C 的部分转换中由模型编写函数体（[#110](https://github.com/seongj-un/rustport/issues/110)）。这两种语言使用 `convert --partial` 时必须加上 `--skeleton-only`。
 - Go 的 `flag.NewFlagSet`、`flag.Value` 和 `cmp.Or`（[#104](https://github.com/seongj-un/rustport/issues/104)）。
 
 v1 的目标是：把只使用标准库的小型命令行程序整体转换，并让结果与原程序行为一致。各语言支持的语法和库函数见[文档](#文档)。
@@ -140,7 +139,7 @@ target/debug/rustport convert wordcount --out wordcount-rs
 | `convert <项目> --out <文件夹>` | 转换整个程序 | 是 |
 | `convert <项目> --out <文件夹> --skeleton-only` | 只写类型和签名 | 否 |
 | `suggest <项目>` | 推荐值得转换的函数（不支持 Go） | 否 |
-| `convert <示例> --partial <函数> --out <文件夹>` | 只转换选定的函数（Python） | 是 |
+| `convert <示例> --partial <函数> --out <文件夹>` | 只转换选定的函数（不支持 Go） | 是 |
 
 退出码：全部通过为 0，结果不同、运行失败或转换未完成为 1，用法错误或沙箱不可用为 2。所有选项见 `rustport --help`。
 

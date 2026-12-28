@@ -33,11 +33,10 @@ rustport는 Python, TypeScript, C, Go 프로그램을 Rust로 옮긴 뒤, 원본
 
 - **전체 변환:** Claude가 2026년 12월에 준 답을 녹화해 두고(`tests/replay/`) CI가 재생한 결과입니다. 변환된 코드를 사람이 고치지 않았습니다. 그 뒤로 규칙과 프롬프트가 바뀌었고, 지금 버전에서 모델이 다른 프로그램을 얼마나 잘 옮기는지는 시험하지 않았습니다.
 - **부분 변환:** 함수 본문은 사람이 쓴 Rust입니다(`reference-partial/`). 두 언어를 잇는 코드가 제대로 동작한다는 뜻이고, 모델이 본문을 쓸 수 있다는 뜻은 아닙니다.
-- **모델이 채우는 부분 변환:** Python에서만, 준비해 둔 답을 돌려주는 가짜 모델로만 시험했습니다(`tests/partial_fill.rs`).
+- **모델이 채우는 부분 변환:** Python, TypeScript, C에서 준비해 둔 답을 돌려주는 가짜 모델로만 시험했습니다(`tests/partial_fill.rs`). 실제 모델로 부분 변환을 채워 본 적은 아직 없습니다.
 
 아직 지원하지 않는 것은 다음과 같습니다.
 
-- TypeScript와 C의 부분 변환에서 모델이 본문을 쓰는 것([#110](https://github.com/seongj-un/rustport/issues/110)). 두 언어에서는 `convert --partial`에 `--skeleton-only`를 함께 줘야 합니다.
 - Go의 `flag.NewFlagSet`, `flag.Value`, `cmp.Or`([#104](https://github.com/seongj-un/rustport/issues/104))
 
 v1의 목표는 표준 라이브러리만 쓰는 작은 명령줄 프로그램을 통째로 옮겨 원본과 똑같이 동작하게 하는 것입니다. 언어마다 지원하는 문법과 라이브러리 함수는 [문서](#문서)에 있습니다.
@@ -140,7 +139,7 @@ target/debug/rustport convert wordcount --out wordcount-rs
 | `convert <프로젝트> --out <폴더>` | 프로그램 전체를 변환 | 있음 |
 | `convert <프로젝트> --out <폴더> --skeleton-only` | 타입과 시그니처만 작성 | 없음 |
 | `suggest <프로젝트>` | 옮길 만한 함수를 추천(Go 제외) | 없음 |
-| `convert <샘플> --partial <함수> --out <폴더>` | 고른 함수만 변환(Python) | 있음 |
+| `convert <샘플> --partial <함수> --out <폴더>` | 고른 함수만 변환(Go 제외) | 있음 |
 
 종료 코드는 모두 통과하면 0, 결과가 다르거나 실행에 실패하거나 변환을 끝내지 못하면 1, 사용법이 틀리거나 격리를 쓸 수 없으면 2입니다. 모든 옵션은 `rustport --help`에 나옵니다.
 
