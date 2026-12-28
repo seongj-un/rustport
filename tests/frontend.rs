@@ -7240,9 +7240,31 @@ function keptAfterEach(): void { const rows: string[] = []; words.forEach((w) =>
 function inEach(): number { const rows: string[] = []; const all: View[] = []; words.forEach((w) => { all.push(new View(rows)); rows.push(w); }); return all[0].size(); } // shared
 function byEach(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) all.push(new View(rows)); words.forEach((w) => { rows.push(w); }); return all[0].size(); } // shared
 
+// A method in a member that gives back what it is given, and a new array.
+class Store { rows: string[] = []; n = 0; }
+const pass = { get: (store: Store): Store => store };
+function throughMember(): number { const store = new Store(); pass.get(store).n = 1; return store.n; } // shared
+function fresh(): number { pass.get(new Store()).n = 1; return pass.get(new Store()).n; }
+const one = new Store();
+function listed(): Store[] { return [one]; }
+function first(): number { listed()[0].n = 1; return one.n; } // shared
+function longer(): number { const all = listed(); all.push(new Store()); return all.length + one.n; }
+
+// What `...game` has put there already, text for a parameter of any type, and
+// the options of a library call.
+interface Game { id: number; kills: string[] }
+function addKill(games: Game[], name: string): void { const kills = games[games.length - 1].kills; kills.push(name); games[games.length - 1] = { ...games[games.length - 1], kills }; }
+function count(): number { const games: Game[] = [{ id: 1, kills: [] }]; addKill(games, "a"); addKill(games, "b"); return games[0].kills.length; }
+function withKills(from: Game[], to: Game): Game { const kills = from[0].kills; return { ...to, kills }; }
+function ofOther(): number { const games: Game[] = [{ id: 1, kills: [] }, { id: 2, kills: [] }]; const next = withKills(games, games[1]); games[0].kills.push("a"); return next.kills.length; } // shared
+class Param { constructor(readonly value: any, readonly type: string) {} show(): string { return `${this.value} ${this.type}`; } }
+function text(): string { let name = "a"; const param = new Param(name, "text"); name += "b"; return param.show() + name; }
+function define(on: object, key: string, value: string[]): void { Object.defineProperty(on, key, { value, enumerable: true }); }
+function defined(): number { const rows: string[] = []; const by: Record<string, string[]> = {}; define(by, "rows", rows); Object.getOwnPropertyDescriptor(by, "other")?.value.push("a"); return rows.length; }
+
 console.log(inFinally(), inCatch(), nextRound(), byContinue(), outerRound(), afterBreak(), nextCase(1), eachRound(), leavesRound(), doRound(), belowIf(), inHead(), caught(), keptInRound(), keptInTry());
 console.log(atReturn(), atThrow(), atBreak(), atExit(), inElse(1), byCase(1), eitherSide(1), endless(), innerLoop(), inTry(), givenInTry(), warned(), keptAtReturn(), keptAfterEach());
-console.log(inEach(), byEach(), later.length);
+console.log(inEach(), byEach(), throughMember(), fresh(), first(), longer(), count(), ofOther(), text(), defined(), later.length);
 "##;
 
 #[test]
@@ -7270,7 +7292,7 @@ fn an_object_that_two_places_hold_is_refused_where_one_changes_it() {
         assert_eq!(lines, expected, "{found:?}");
         stops.push(found);
     }
-    assert_eq!(stops.iter().map(Vec::len).collect::<Vec<_>>(), [20, 0, 17]);
+    assert_eq!(stops.iter().map(Vec::len).collect::<Vec<_>>(), [20, 0, 20]);
     assert_eq!(
         stops[0][0].1,
         "shared object outside the v1 range (Logger.getInstance() is also Logged.logger)"

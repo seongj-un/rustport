@@ -109,7 +109,8 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
       const own = checker.getSymbolAtLocation(node.name);
       const asked = checker.getContextualType(node.parent);
       const typed = asked && own && checker.getPropertyOfType(checker.getNonNullableType(asked), own.name);
-      for (const field of new Set([own, typed])) store(e, field, node);
+      // `{ value }` for `Object.defineProperty` has a field of the library: all such calls share that one.
+      for (const field of new Set([own, typed])) if (field === own || (field && isHere(field))) store(e, field, node);
     }
     ts.forEachChild(node, read);
   };
@@ -227,11 +228,13 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
    * `this`, and the way from there. An object that no name tells is known by
    * the member it is read from. */
   const THIS = {};
+  /** The part at `path` of what is at `p`. */
+  const further = (p, path) => ({ ...p, path: [...p.path, ...path], isList: p.isList && path.length === 0 });
   const placesOf = (e) => placesAt(e, 0).filter(({ place }) => place !== THIS);
   const placesAt = (e, depth) => {
     e = bare(e);
     if (depth > 16) return [];
-    const inside = (from, path = ["*"]) => placesAt(from, depth + 1).map((p) => ({ ...p, path: [...p.path, ...path] }));
+    const inside = (from, path = ["*"]) => placesAt(from, depth + 1).map((p) => further(p, path));
     if (e.kind === SyntaxKind.ThisKeyword) return [{ place: THIS, path: [] }];
     if (ts.isConditionalExpression(e)) return [...placesAt(e.whenTrue, depth + 1), ...placesAt(e.whenFalse, depth + 1)];
     if (ts.isBinaryExpression(e)) return EITHER.has(e.operatorToken.kind) ? [...placesAt(e.left, depth + 1), ...placesAt(e.right, depth + 1)] : [];
@@ -242,7 +245,7 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
       // A member the library names. `next().value` is the element itself.
       if (!isHere(field)) return inside(e.expression, field.name === "value" ? [] : [stepOf(e)]);
       if (field.flags & (ts.SymbolFlags.Accessor | ts.SymbolFlags.Method)) return [];
-      const all = placesAt(e.expression, depth + 1).map((p) => (p.place === THIS ? { place: field, path: [] } : { ...p, path: [...p.path, stepOf(e)] }));
+      const all = placesAt(e.expression, depth + 1).map((p) => (p.place === THIS ? { place: field, path: [] } : further(p, [stepOf(e)])));
       return all.length > 0 ? all : [{ place: field, path: [] }];
     }
     if (ts.isCallExpression(e)) {
@@ -266,7 +269,7 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
   /** Those of a variable, followed once. */
   const ofNames = new Map();
   const placesOfName = (symbol, depth) => {
-    const inside = (from, path) => placesAt(from, depth + 1).map((p) => ({ ...p, path: [...p.path, ...path] }));
+    const inside = (from, path) => placesAt(from, depth + 1).map((p) => further(p, path));
     const { decl, steps: way } = declared(symbol);
     const own = [{ place: symbol, path: [] }];
     if (decl !== undefined && ts.isVariableDeclaration(decl)) {
@@ -293,14 +296,18 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
   };
   /** The places of what `call` gives a copy of where no hint of issue #156
    * says so: from a function in a member (`api.get()`), and in a new array
-   * (`return [store]`). */
+   * (`return [store]`, `isList`). A parameter is what the call gives it. */
   const copiesOf = (call, depth) => {
     const decl = checker.getResolvedSignature(call)?.declaration;
     const name = memberAt(bare(call.expression));
     const held = units.has(decl) || !name ? [] : functions.get(same(checker.getSymbolAtLocation(name))) ?? [];
-    const whole = held.flatMap(resultsOf).flatMap((e) => placesAt(e, depth + 1));
-    const listed = (units.has(decl) ? [decl] : held).flatMap(resultsOf).map(bare).filter(ts.isArrayLiteralExpression)
-      .flatMap((list) => list.elements).flatMap((e) => placesAt(e, depth + 1));
+    const given = (fn, e) => placesAt(e, depth + 1).flatMap((p) => {
+      const argument = fn.parameters.includes(p.place.valueDeclaration) ? call.arguments?.[fn.parameters.indexOf(p.place.valueDeclaration)] : e;
+      return argument === e ? [p] : argument === undefined ? [] : placesAt(argument, depth + 1).map((from) => further(from, p.path));
+    });
+    const whole = held.flatMap((fn) => resultsOf(fn).flatMap((e) => given(fn, e)));
+    const listed = (units.has(decl) ? [decl] : held).flatMap((fn) => resultsOf(fn).map(bare).filter(ts.isArrayLiteralExpression)
+      .flatMap((list) => list.elements).flatMap((e) => given(fn, e))).map((p) => ({ ...p, isList: true }));
     return [...whole, ...listed].filter(({ place }) => place !== THIS).map((p) => ({ ...p, path: ["*", ...p.path], copy: call }));
   };
   const symbolFor = (decl) => same(checker.getSymbolAtLocation(decl.name));
@@ -333,7 +340,8 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
         const by = new Set([...places.map((p) => p.place), ...members.map(({ member }) => same(member))]);
         const add = (at, path) => push(changed, at, { node, path: [...path, ...part], anew, by });
         for (const { member, path } of members) add(same(member), path);
-        for (const { place: at, path, copy } of places) {
+        for (const { place: at, path, copy, isList } of places) {
+          if (isList && part.length === 0) continue; // the new array changes, not what is in it
           if (copy !== undefined) push(ofCopies, at, { node, path: [...path, ...part], anew, by, call: copy });
           else if (!isField(at)) add(at, path);
         }
@@ -410,6 +418,17 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
     return { e, rest };
   };
 
+  /** Whether `e`, the value of `node` in an object literal, is what `...x`
+   * before it has put there: `{ ...game, kills }` after `const kills =
+   * game.kills`. */
+  const isSpreadToo = (e, node) => {
+    const { decl, steps } = ts.isIdentifier(bare(e)) ? declared(same(symbolOf(bare(e)))) : {};
+    const from = bare(decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer && steps.length === 0
+      && (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0 ? decl.initializer : e);
+    return ts.isObjectLiteralExpression(node.parent) && ts.isPropertyAccessExpression(from) && from.name.text === node.name?.text
+      && node.parent.properties.some((p) => ts.isSpreadAssignment(p) && p.pos < node.pos && bare(p.expression).getText() === bare(from.expression).getText());
+  };
+
   // What a field holds is a copy where the rules make it: of a top-level
   // value, of what a call gives and of what its result has. An object that
   // gets from one name into a field in one function is before the eyes of
@@ -417,12 +436,13 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
   const kept = new Map();
   for (const { e, field, at: first } of stores) {
     const type = checker.getNonNullableType(typeAt(e));
-    if (unchangeable(type) || type.getCallSignatures().length > 0 || isObject(type)) continue;
+    if (unchangeable(type) || type.getCallSignatures().length > 0 || isObject(type) || isSpreadToo(e, first)) continue;
     const seen = new Set();
     const brief = isBrief(first.parent);
     const work = [{ e, at: first, rest: [], isGiven: isHandedOn(first.parent) }];
     for (const { e: given, at, rest: steps, isGiven } of work) {
       const { e, rest } = inLiteral(given, steps);
+      if (unchangeable(checker.getNonNullableType(typeAt(e)))) continue; // text given to a parameter of any type
       const places = placesOf(e);
       const names = places.map((p) => p.place);
       for (const { place, path } of places) {
@@ -449,6 +469,7 @@ export function sharedObjects({ checker, sources, units, constItems, handedOut, 
       const isShared = (counts) => isLost(one, own, made, counts) || (!one.brief && isLost(own, one, made, counts))
         || fields.some((other, j) => (i !== j || twice) && counts(other.at)
           && ((!other.brief && isLost(one, other, made, counts)) || (!one.brief && isLost(other, one, made, counts))));
+      if (out.get(one.at)?.isRun) return;
       const isRun = runs(one.at) && isShared(runs);
       if (isRun || (!out.has(one.at) && isShared(() => true))) out.set(one.at, { node: one.at, name: one.name, field: one.place, isRun });
     });
