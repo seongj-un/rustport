@@ -2789,15 +2789,16 @@ class Program:
 
     def changes_argument(self, scope, call):
         """Whether `call` is seen to be one of a standard function that
-        changes its first argument: `heapq.heappush(h, x)`, but not `*args`
-        or a function that came through a module of the project."""
+        changes its first argument: `heapq.heappush(h, x)`, also through a
+        module of the project (`util.heapq.heappush(h, x)`), but not
+        `*args`."""
         bound = self.bound_call(scope, call)
         if bound is not None:
             return bound.func.attr in MUTATING_METHODS or bound.func.attr in ("__setitem__", "__delitem__")
         found = scope.dotted(call.func)
         if not found or found[0] != "std" or found[2] not in CHANGING_FUNCTIONS.get(found[1], ()):
             return False
-        root = call.func.value if isinstance(call.func, ast.Attribute) else call.func
+        root = root_of(call.func)
         return bool(call.args) and not isinstance(call.args[0], ast.Starred) and not self.bound_here_at(scope.rel, root, root.id)
 
     def bound_call(self, scope, call):
@@ -2807,9 +2808,7 @@ class Program:
         if not isinstance(func, ast.Attribute) or not isinstance(func.value, (ast.Name, ast.Attribute)) or not call.args or (
                 isinstance(call.args[0], ast.Starred) or scope.dotted(func.value) not in CONTAINER_TYPES):
             return None
-        root = func.value
-        while isinstance(root, ast.Attribute):
-            root = root.value
+        root = root_of(func)
         if self.bound_here_at(scope.rel, root, root.id):
             return None
         on = ast.copy_location(ast.Attribute(value=call.args[0], attr=func.attr, ctx=ast.Load()), func)

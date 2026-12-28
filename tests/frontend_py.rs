@@ -12585,3 +12585,49 @@ fn a_defaultdict_of_a_class_or_a_partial_that_raises_stops() {
         assert_eq!(uses_of(&[("main.py", &text)], None), expected, "{maker}");
     }
 }
+
+/// Review of PR #370: a function of a standard module that changes what it
+/// is given is one through a module of the project too. The frontend ended
+/// with an `AttributeError` at `util.heapq.heappush(h, x)`.
+#[test]
+fn a_standard_function_through_a_module_changes_its_argument() {
+    for (util, import, call, expected) in [
+        (
+            "import heapq\n",
+            "import util",
+            "util.heapq.heappush(h, x)",
+            "push(mut h, x)",
+        ),
+        (
+            "import bisect\n",
+            "import util as u",
+            "u.bisect.insort(h, x)",
+            "push(mut h, x)",
+        ),
+        (
+            "from heapq import heappush\n",
+            "import util",
+            "util.heappush(h, x)",
+            "push(mut h, x)",
+        ),
+        (
+            "import heapq\n",
+            "import util",
+            "util.heapq.nlargest(x, h)",
+            "push(h, x)",
+        ),
+        (
+            "import heapq\n",
+            "import util",
+            "util = x\n    util.heapq.heappush(h, x)",
+            "push(h, x)",
+        ),
+    ] {
+        let main = format!("{import}\n\n\ndef push(h, x):\n    {call}\n\n\npush([], 1)\n");
+        let program = program_of(&[("util.py", util), ("main.py", &main)]);
+        let facts = facts_of_main(&program);
+        let (signature, _) = facts[0].split_once(" raises").unwrap();
+        assert_eq!(signature, expected, "{call}");
+        assert_eq!(program.outside_uses.len(), 0, "{call}");
+    }
+}
