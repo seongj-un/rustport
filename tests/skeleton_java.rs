@@ -4017,6 +4017,61 @@ fn a_type_of_another_package_hides_none_of_the_jdk() {
     );
 }
 
+/// The source of a class has that of the classes in it. A name there is what
+/// Java finds from the innermost one, and it is asked once.
+#[test]
+fn a_type_in_a_class_of_a_class_is_the_one_of_the_program() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+import java.util.Map.Entry;
+public class Main {
+    sealed interface Expr {
+        record Num(int v) implements Expr { }
+        record Late(Expr l, Runnable r) implements Expr { }
+        default int eval() {
+            return switch (this) {
+                case Num n -> n.v();
+                case Late(Expr l, Runnable r) -> l.eval();
+            };
+        }
+    }
+    static class Table {
+        static class Entry {
+            String key = "k";
+            @Override public boolean equals(Object o) { return o instanceof Entry e && e.key.equals(key); }
+            @Override public int hashCode() { return 1; }
+        }
+        static String key(Object o) { return o instanceof Stack ? "" : ((Entry) o).key; }
+    }
+    static class Base { static class Item { } }
+    static class Low extends Base {
+        boolean is(Object o) { return o instanceof Item; }
+    }
+    static class Solver {
+        void one() { record P(int x) { boolean is(Object o) { return o instanceof P; } } } void two() { record P(int x) { boolean is(Object o) { return o instanceof P; } } }
+        Object made() {
+            return new Object() {
+                class Deep { boolean is(Object o) { return o instanceof Deep || o instanceof Vector; } }
+            };
+        }
+    }
+    static boolean after(Object o) { return o instanceof Entry; }
+    public static void main(String[] args) { }
+}
+"#,
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        made.stops(),
+        [
+            format!("Main.java:21: instanceof java.util.Stack: {only}"),
+            format!("Main.java:31: instanceof java.util.Vector: {only}"),
+            format!("Main.java:35: instanceof java.util.Map.Entry: {only}"),
+        ]
+    );
+}
+
 /// Every type with others below it is an enum of all of them, and each is
 /// made into those above it: in a line of `n` classes that is `n * n * n`
 /// lines (200 of them, 5 KB of Java, took 139 MB).

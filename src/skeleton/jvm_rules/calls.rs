@@ -44,8 +44,8 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
         }
     }
     let asking = Asking::new(program, decls);
-    for id in decls.ids() {
-        found.extend(asking.asked(id, &decls[id].tokens));
+    for (id, code) in decls.ids().zip(asking.code()) {
+        found.extend(asking.asked(id, &code));
     }
     found
 }
@@ -107,6 +107,36 @@ impl<'a, 'p> Asking<'a, 'p> {
             asking.type_params.extend(params.map(String::as_str));
         }
         asking
+    }
+
+    /// The words of each type without those of the types in it, which its
+    /// source has too: Java looks for the names in them from there.
+    fn code(&self) -> Vec<Vec<Token<'p>>> {
+        let mut inner: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+        for id in self.decls.ids() {
+            if let Some(outer) = self.outer(id) {
+                inner.entry(outer).or_default().push(id);
+            }
+        }
+        let code = self.decls.ids().map(|id| {
+            let mut inner = inner.remove(&id).unwrap_or_default();
+            inner.sort_by_key(|id| {
+                let span = &self.decls[*id].snippet().span;
+                (span.line, span.column)
+            });
+            let mut rest = &self.decls[id].tokens[..];
+            let mut code = Vec::new();
+            for within in inner.into_iter().map(|id| &self.decls[id].tokens) {
+                let mut places = rest.windows(within.len().max(1));
+                if let Some(at) = places.position(|there| there == within) {
+                    code.extend(&rest[..at]);
+                    rest = &rest[at + within.len()..];
+                }
+            }
+            code.extend(rest);
+            code
+        });
+        code.collect()
     }
 
     /// `o instanceof ArrayList`, `(LinkedList<String>) o` and `case Runnable
