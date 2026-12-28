@@ -2255,6 +2255,97 @@ func pong#(k int) *page { p := &page{}; if k > 0 { p.n = ping#(k - 1).id }; page
     }
 }
 
+/// Issue #231: what a function gives may be what others have, so a new value
+/// put in it as an error, or by the address of a part of it, is kept there
+/// as in a field of theirs. And `append(xs[:0], a)` writes into xs.
+#[test]
+fn a_new_value_put_in_what_a_function_gives_or_a_slice_has_is_kept() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type user struct {
+	name string
+	n    int
+}
+
+func (u *user) Error() string { return u.name }
+
+type session struct {
+	id  int
+	num *int
+	err error
+}
+
+type store struct{ users []*user }
+
+var sessions = []*session{{}}
+
+var users []*user
+
+func current() *session { return sessions[0] }
+
+func try() (*session, error) { return sessions[0], nil }
+
+func made() *session { return &session{} }
+";
+    let cases = [
+        ("stop", "h := current(); h.err = u"),
+        ("stop", "h, _ := try(); h.err = u"),
+        (
+            "stop",
+            "h := made(); if s.users != nil { h = current() }; h.err = u",
+        ),
+        ("part", "h := current(); h.num = &u.n"),
+        ("fresh", "h := made(); h.err = u; h.num = &u.n"),
+        ("fresh", "var h session; h.err = u; h.num = &u.n"),
+        ("fresh", "h := current(); h.id = u.n; h.err = nil"),
+        (
+            "kept",
+            "xs := make([]*user, 1); ys := append(xs[:0], u); users = xs; u.n = len(ys)",
+        ),
+        (
+            "kept",
+            "xs, us := make([]*user, 1), []*user{u}; ys := append(xs[:0], us...); users = xs; u.n = len(ys)",
+        ),
+        ("kept", "ys := append(s.users[:0], u); u.n = len(ys)"),
+        (
+            "fresh",
+            "xs := make([]*user, 1); ys := append(xs[:0], u); u.n = len(xs) + len(ys)",
+        ),
+        (
+            "fresh",
+            "xs := make([]*user, 0, 9); ys := append(xs, u); users = xs; u.n = len(ys)",
+        ),
+    ];
+    let mut text = HEAD.to_string();
+    for (n, (_, body)) in cases.iter().enumerate() {
+        text +=
+            &format!("\nfunc login{n}(s *store) *user {{ u := &user{{}}; {body}; return u }}\n");
+    }
+    let calls: String = (0..cases.len()).map(|n| format!("login{n}(s), ")).collect();
+    text += &format!("\nfunc main() {{ s := &store{{}}; fmt.Println({calls}len(users)) }}\n");
+    let program = extract(&[("main.go", &text)]);
+    for (n, (want, body)) in cases.iter().enumerate() {
+        let name = format!("login{n}");
+        let login = program.modules[0]
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Function(f) if f.name == name => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let stops: Vec<&str> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.line == login.snippet.span.line)
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert_eq!(given_back(login, &stops), *want, "{body}\n{stops:?}");
+    }
+}
+
 /// The signatures that go with it: the pointer itself, also next to an
 /// error and for a type that no interface is in, the methods of a type
 /// with commands in it as if a package variable held it, a parameter that

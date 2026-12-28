@@ -874,8 +874,12 @@ func (s *scan) put(at origin, as shape, pos token.Pos) {
 		}
 		all = all && (!from.fresh || from.made && !from.far)
 	}
-	if !all { // something else may have what v is a pointer to
+	switch { // something else may have what v is a pointer to
+	case all:
+	case as.shared():
 		s.stays(as)
+	default: // `h := current(); h.err = a`
+		s.outside(as, pos)
 	}
 	if !own {
 		s.local(v, as.in())
@@ -1082,6 +1086,9 @@ func (s *scan) argument(stack []ast.Node, call *ast.CallExpr, k int, as shape) {
 		if k > 0 && !spread {
 			as = as.at(s.x, elemType(s.info.TypeOf(call))).in()
 			s.out.held = s.out.held || as.shared()
+		}
+		if to, ok := unparen(call.Args[0]).(*ast.SliceExpr); ok && k > 0 {
+			s.store(to.X, as, arg.Pos()) // `append(xs[:0], a)` writes into xs
 		}
 		s.goes(stack, as, 0)
 		return
