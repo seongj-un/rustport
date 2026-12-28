@@ -11,8 +11,9 @@ use super::{Cases, Digest, Fails, Rng, js, jvm, res, rs};
 use jvm::StandardOpenOption::{self, *};
 use jvm::{
     Array, BufferedReader, BufferedWriter, File, FileInputStream, FileOutputStream, FileReader,
-    FileWriter, InputStreamReader, JString, Object, OutputStreamWriter, Path, PrintStream,
-    PrintWriter, Reader, Scanner, StringWriter, Throwable, Value, Writer, files,
+    FileWriter, InputStream, InputStreamReader, JString, Object, OutputStreamWriter, Path,
+    PrintStream, PrintWriter, Reader, Scanner, StringWriter, Throwable, Value, Writer, files,
+    for_tests,
 };
 
 include!("expected_files.rs");
@@ -137,7 +138,7 @@ fn written(r: &mut Rng) -> JString {
 
 fn write_run(r: &mut Rng, d: &mut Digest) {
     let sink = Sink::default();
-    let out = PrintStream::over(sink.clone());
+    let out = for_tests::output(sink.clone());
     let kept = StringWriter::new();
     let (kind, size) = (r.below(10), pick(r, &[1, 2, 7, 600, 8192, 9000]));
     let encoder = || OutputStreamWriter::new(out.clone());
@@ -158,7 +159,7 @@ fn write_run(r: &mut Rng, d: &mut Digest) {
             .clone()
             .into(),
         7 => {
-            let strict = OutputStreamWriter::made(out.clone().into(), "", true);
+            let strict = for_tests::strict_writer(out.clone().into());
             b.insert(sized(strict)).clone().into()
         }
         8 => p.insert(PrintWriter::new(kept.clone())).clone().into(),
@@ -254,11 +255,11 @@ fn writers_match_the_jdk() {
 }
 
 fn screen() -> PrintStream {
-    PrintStream::over(Sink::default())
+    for_tests::output(Sink::default())
 }
 
 fn strict(to: PrintStream) -> BufferedWriter {
-    BufferedWriter::new(OutputStreamWriter::made(to.into(), "", true))
+    BufferedWriter::new(for_tests::strict_writer(to.into()))
 }
 
 fn bytes(bytes: impl IntoIterator<Item = u8>) -> Array<i8> {
@@ -475,7 +476,7 @@ fn writers_do_as_in_the_jdk() {
             ];
             for (from, length) in ranges {
                 let sink = Sink::default();
-                let out = PrintStream::over(sink.clone());
+                let out = for_tests::output(sink.clone());
                 out.write(0x61);
                 let some = Array::new(n).unwrap();
                 b += "\n";
@@ -538,6 +539,55 @@ fn writers_do_as_in_the_jdk() {
 }
 
 // ------------------------------------------------------------- reading
+
+/// An array of the JDK has no more than `Integer.MAX_VALUE` elements, and
+/// `length()` of a longer one would be negative here. The limits are looked
+/// at with the numbers alone, and each way to read a whole file with little
+/// room.
+#[test]
+fn more_bytes_than_an_array_holds_are_refused() {
+    let most = i32::MAX as u64;
+    let too_large = "!java.lang.OutOfMemoryError: Required array size too large";
+    let grown = "!java.lang.OutOfMemoryError: Required array length 2147483647 + 1 is too large";
+    for (bytes, want) in [
+        (0, ["="; 3]),
+        (most - 8, ["="; 3]),
+        (most - 7, ["=", too_large, "="]),
+        (most, ["=", too_large, "="]),
+        (most + 1, [too_large, too_large, grown]),
+        (1 << 40, [too_large, too_large, grown]),
+    ] {
+        let got = for_tests::check_length(bytes).map(|r| res(r.map(|()| "")));
+        assert_eq!(got, want, "{bytes}");
+    }
+
+    let folder = Folder::new("room");
+    std::fs::write(folder.join("five"), "12345").unwrap();
+    let (name, path) = (folder.file("five"), folder.path("five"));
+    let whole = |room| res(for_tests::file_length(&path, [room, 0]).map(|n| n.to_string()));
+    assert_eq!([whole(5), whole(4)], ["=5", too_large]);
+    let rest = |from: &InputStream, room| {
+        let rest = for_tests::rest(from, room);
+        folder.shown(rest.map(|bytes| bytes.length()))
+    };
+    let open = || FileInputStream::open(&name).unwrap();
+    assert_eq!(rest(&open(), [5, 0]), "=5");
+    let from = open();
+    let sizes = |sizes: &str| format!("{too_large} for ~/five: {sizes}");
+    assert_eq!(rest(&from, [4, 9]), sizes("5 = 5 - 0"));
+    // It has read nothing by then.
+    assert_eq!(from.read().unwrap(), 0x31);
+    assert_eq!(rest(&from, [3, 9]), sizes("4 = 5 - 1"));
+    assert_eq!(rest(&from, [4, 0]), "=4");
+    let ways: [fn(&'static [u8]) -> InputStream; 2] = [
+        |all| for_tests::input(all),
+        |all| for_tests::piped_input(all),
+    ];
+    for system in ways {
+        assert_eq!(rest(&system(b"12345"), [0, 5]), "=5");
+        assert_eq!(rest(&system(b"12345"), [9, 4]), too_large);
+    }
+}
 
 fn read_run(folder: &Folder, r: &mut Rng, d: &mut Digest) {
     let mut all = Vec::new();
@@ -969,8 +1019,8 @@ fn files_are_made_and_read_as_by_the_jdk() {
             for after in ["", "42", "42424242"] {
                 for room in 2..6 {
                     let from = std::io::Cursor::new(hex(&["414243", wrong, after].concat()));
-                    let from = jvm::InputStream::over(from);
-                    let strict = InputStreamReader::made(from, "", true);
+                    let from = for_tests::input(from);
+                    let strict = for_tests::strict_reader(from);
                     for _ in 0..3 {
                         let to = Array::new(room).unwrap();
                         b += &match strict.read_into(&to) {

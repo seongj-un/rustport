@@ -26,6 +26,10 @@ pub(super) fn illegal_argument(message: impl Text) -> Throwable {
     Throwable::new("java.lang.IllegalArgumentException", message)
 }
 
+pub(super) fn out_of_memory(message: impl Text) -> Throwable {
+    Throwable::new("java.lang.OutOfMemoryError", message)
+}
+
 pub(super) fn index_out_of_bounds(message: &str) -> Throwable {
     Throwable::new("java.lang.IndexOutOfBoundsException", message)
 }

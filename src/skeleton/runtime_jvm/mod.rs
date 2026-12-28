@@ -278,7 +278,7 @@ pub use writer::Writer;
 /// Stops the program where the JDK goes on with an answer this runtime does
 /// not know. A panic, not an exception: the program must not catch it and
 /// go on with something else.
-pub(crate) fn unsupported(what: &str) -> ! {
+fn unsupported(what: &str) -> ! {
     panic!("{what} is outside rustport's JVM runtime");
 }
 
@@ -414,3 +414,70 @@ pub(crate) use {
     concat_values as concat, error_print_format as eprintf, format_values as format,
     hash_values as hash, print_format as printf, value_list as values,
 };
+
+/// What the runtime's own tests need and a program does not: streams over
+/// something other than the system's, the strict readers and writers of
+/// `Files`, and `readAllBytes` with less room.
+#[cfg(test)]
+pub(crate) mod for_tests {
+    use std::io::{Read, Write};
+
+    use super::input_stream::Most;
+    use super::{
+        Array, InputStream, InputStreamReader, OutputStream, OutputStreamWriter, Path, PrintStream,
+        Reader, Throwable, Writer, files,
+    };
+
+    /// `System.in` when it is a file.
+    pub(crate) fn input(from: impl Read + 'static) -> InputStream {
+        InputStream::over(from)
+    }
+
+    /// `System.in` when it is a pipe.
+    pub(crate) fn piped_input(from: impl Read + 'static) -> InputStream {
+        InputStream::waited(from)
+    }
+
+    pub(crate) fn output(to: impl Write + 'static) -> PrintStream {
+        PrintStream::over(to)
+    }
+
+    pub(crate) fn strict_reader(from: InputStream) -> Reader {
+        InputStreamReader::made(from, "", true)
+    }
+
+    pub(crate) fn strict_writer(to: OutputStream) -> Writer {
+        OutputStreamWriter::made(to, "", true)
+    }
+
+    /// The most bytes of a file whose length is known, and of what is
+    /// counted as it comes.
+    pub(crate) fn most_bytes() -> [u64; 2] {
+        [Most::OF_JAVA.known, Most::OF_JAVA.counted]
+    }
+
+    fn most([known, counted]: [u64; 2]) -> Most {
+        Most { known, counted }
+    }
+
+    /// What `readAllBytes` says of a file that long, of that many bytes that
+    /// came, and of a file that has that many when its length was another.
+    pub(crate) fn check_length(bytes: u64) -> [Result<(), Throwable>; 3] {
+        let java = Most::OF_JAVA;
+        [
+            java.check_known(bytes, super::JString::default),
+            java.check_counted(bytes as usize),
+            java.check_grown(bytes as usize),
+        ]
+    }
+
+    /// `readAllBytes` where an array holds no more than `room`.
+    pub(crate) fn rest(from: &InputStream, room: [u64; 2]) -> Result<Array<i8>, Throwable> {
+        from.rest(most(room))
+    }
+
+    /// `Files.readAllBytes` where an array holds no more than `room`.
+    pub(crate) fn file_length(path: &Path, room: [u64; 2]) -> Result<usize, Throwable> {
+        files::bytes(path, most(room)).map(|bytes| bytes.len())
+    }
+}

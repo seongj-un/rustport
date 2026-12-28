@@ -11,6 +11,7 @@ use std::io::{self, ErrorKind, Read, Write};
 
 use super::StandardOpenOption::{self, *};
 use super::exceptions::{illegal_argument, io_error, system_text};
+use super::input_stream::Most;
 use super::output_stream_writer::both;
 use super::{
     Array, ArrayList, BufferedReader, BufferedWriter, FileOutputStream, InputStream,
@@ -82,24 +83,33 @@ fn open(path: &Path) -> Result<fs::File, Throwable> {
 }
 
 pub(super) fn open_to_read(path: &Path) -> Result<InputStream, Throwable> {
-    Ok(InputStream::of_file(open(path)?))
+    Ok(InputStream::of_file(open(path)?, path.to_jstring()))
 }
 
-fn bytes(path: &Path) -> Result<Vec<u8>, Throwable> {
+/// All bytes of a file: `OutOfMemoryError` for more than an array holds.
+pub(super) fn bytes(path: &Path, most: Most) -> Result<Vec<u8>, Throwable> {
+    let file = open(path)?;
+    let length = file.metadata().map_err(|e| io_error(&e))?.len();
+    most.check_known(length, JString::default)?;
     let mut bytes = Vec::new();
-    let read = open(path)?.read_to_end(&mut bytes);
+    let read = file.take(most.known + 1).read_to_end(&mut bytes);
     read.map_err(|e| io_error(&e))?;
+    most.check_grown(bytes.len())?;
     Ok(bytes)
 }
 
-/// `Files.readString(path)`: the text of the file.
+/// `Files.readString(path)`: the text of the file. `OutOfMemoryError` for a
+/// file of 2 GiB or more.
 pub fn read_string(path: &Path) -> Result<JString, Throwable> {
-    Ok(utf8::text(bytes(path)?)?.into())
+    Ok(utf8::text(bytes(path, Most::OF_JAVA)?)?.into())
 }
 
-/// `Files.readAllBytes(path)`.
+/// `Files.readAllBytes(path)`: `OutOfMemoryError` for a file of 2 GiB or
+/// more.
 pub fn read_all_bytes(path: &Path) -> Result<Array<i8>, Throwable> {
-    Ok(Array::of(bytes(path)?.into_iter().map(|b| b as i8)))
+    Ok(Array::of(
+        bytes(path, Most::OF_JAVA)?.into_iter().map(|b| b as i8),
+    ))
 }
 
 /// `Files.readAllLines(path)`: the lines without their ends, in an
