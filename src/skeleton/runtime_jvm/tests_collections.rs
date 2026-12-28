@@ -8,9 +8,12 @@ use std::rc::Rc;
 use super::{Digest, Rng, Show, jvm, res};
 use jvm::{
     Array, ArrayDeque, ArrayList, Collection, Comparator, Deque, Iterator, JString, LinkedList,
-    List, Object, PriorityQueue, Queue, Random, Stack, Throwable, ToCollection, arrays,
-    collections,
+    List, Object, PriorityQueue, Queue, Random, Set, Stack, Throwable, ToCollection, TreeSet,
+    arrays, collections,
 };
+
+#[path = "tests_maps.rs"]
+mod maps;
 
 include!("expected_collections.rs");
 
@@ -598,6 +601,12 @@ enum C {
     Deque(Deque<E>),
     Stack(Stack<E>),
     Queue(Queue<E>),
+    Set(Set<E>),
+    Tree(TreeSet<E>),
+    /// One of `Collections.unmodifiableSortedSet`, which is no
+    /// `NavigableSet`.
+    Sorted(TreeSet<E>),
+    Other(Collection<E>),
 }
 
 impl C {
@@ -607,6 +616,9 @@ impl C {
             C::Deque(c) => c.to_collection(),
             C::Stack(c) => c.to_collection(),
             C::Queue(c) => c.to_collection(),
+            C::Set(c) => c.to_collection(),
+            C::Tree(c) | C::Sorted(c) => c.to_collection(),
+            C::Other(c) => c.clone(),
         }
     }
 }
@@ -695,7 +707,7 @@ fn run_collections(
             line += " new";
             line += &call(|| {
                 vars[at] = make(r, &vars)?;
-                Ok("")
+                Ok(vars[at].all().class_name().to_string())
             });
         }
         if r.below(3) == 0 {
@@ -743,7 +755,7 @@ fn step_iterator(what: u64, it: &Iterator<E>) -> String {
 
 fn collection_step(r: &mut Rng, c: &Collection<E>, vars: &[C]) -> String {
     let other = pick(r, vars).all();
-    let op = if c.size() > 40 { 0 } else { r.below(18) };
+    let op = if size_of(c) > 40 { 0 } else { r.below(18) };
     let rest = r.below(4) as i32;
     let x = some(r);
     let side = change(r, vars);

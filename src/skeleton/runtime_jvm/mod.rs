@@ -54,16 +54,20 @@ mod deque;
 pub mod double;
 mod entry;
 mod enum_map;
+mod enum_set;
 pub mod enums;
 mod exceptions;
 mod fixed_list;
 mod fixed_map;
+mod fixed_set;
 pub mod float;
 pub mod format;
 mod function;
 pub mod hash;
 mod hash_map;
 mod hash_set;
+mod hash_table;
+mod hash_trees;
 pub mod integer;
 mod iterator;
 mod linked_list;
@@ -80,23 +84,26 @@ mod priority_queue;
 mod queue;
 mod radix;
 mod random;
-mod raw_hash_map;
-mod raw_linked_hash_map;
+mod red_black;
 mod reversed_list;
 mod set;
 pub mod short;
+mod sorted_set;
 mod sorting;
 mod stack;
 pub mod strict_math;
 mod string;
 mod string_builder;
 mod sub_list;
+mod sub_map;
 pub mod system;
 mod tables;
 mod throw;
 mod throwable;
+mod tree;
 mod tree_map;
 mod tree_set;
+mod views;
 
 #[allow(unused_imports)]
 pub use array::{Array, Initial};
@@ -113,7 +120,9 @@ pub use deque::Deque;
 #[allow(unused_imports)]
 pub use entry::{Entry, SimpleEntry};
 #[allow(unused_imports)]
-pub use enum_map::{EnumMap, EnumSet};
+pub use enum_map::EnumMap;
+#[allow(unused_imports)]
+pub use enum_set::EnumSet;
 #[allow(unused_imports)]
 pub use enums::Enum;
 #[allow(unused_imports)]
@@ -143,10 +152,6 @@ pub use queue::Queue;
 #[allow(unused_imports)]
 pub use random::Random;
 #[allow(unused_imports)]
-pub use raw_hash_map::{Cursor, Entry as RawEntry, RawHashMap, Walk};
-#[allow(unused_imports)]
-pub use raw_linked_hash_map::RawLinkedHashMap;
-#[allow(unused_imports)]
 pub use set::Set;
 #[allow(unused_imports)]
 pub use stack::Stack;
@@ -161,7 +166,7 @@ pub use string_builder::StringBuilder;
 pub use throw::{OrThrow, attempt, run_main, throw};
 pub use throwable::Throwable;
 #[allow(unused_imports)]
-pub use tree_map::TreeMap;
+pub use tree_map::{ToMap, TreeMap};
 #[allow(unused_imports)]
 pub use tree_set::TreeSet;
 

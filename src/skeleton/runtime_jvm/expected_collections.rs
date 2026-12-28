@@ -6,6 +6,16 @@ pub const ARRAY_SWEEP: (u64, u32, u64) = (0x3c9bc7c, 600, 0xfb954c8f4e9f0024);
 
 pub const LIST_SWEEP: (u64, u32, u64) = (0x32eae1, 1500, 0xf7281dde2a2b6467);
 
-pub const DEQUE_SWEEP: (u64, u32, u64) = (0x3ee18c3, 1000, 0xb2fd63edd2d3a3c6);
+pub const DEQUE_SWEEP: (u64, u32, u64) = (0x3ee18c3, 1000, 0x91eaafb960eca84f);
 
-pub const QUEUE_SWEEP: (u64, u32, u64) = (0x4ac6334, 1000, 0xeabb0f12386c0d9e);
+pub const QUEUE_SWEEP: (u64, u32, u64) = (0x4ac6334, 1000, 0xd9cefbfa159331a5);
+
+pub const MAP_SWEEP: (u64, u32, u64) = (0x106b7f, 1500, 0x4e1d7d00d307082c);
+
+pub const SET_SWEEP: (u64, u32, u64) = (0x108285, 1000, 0x8fe49f056adc141d);
+
+pub const TREE_SWEEP: (u64, u32, u64) = (0x36ade1, 600, 0x234ddf53d2742275);
+
+pub const PART_SWEEP: (u64, u32, u64) = (0x349e36, 600, 0x65025c5dab0c69d);
+
+pub const ENUM_SWEEP: (u64, u32, u64) = (0x2fcf44, 400, 0xf0e1751c0bdff303);

@@ -1,5 +1,6 @@
 //! `java.lang.Enum`.
 
+use super::exceptions::{illegal_argument, null_pointer_message};
 use super::{JString, Object, Text, Throwable, hash};
 
 /// What an enum of the program implements. It is an [`Object`] by that: its
@@ -52,6 +53,13 @@ impl<E: Enum> Object for E {
 
 /// `Color.valueOf(name)`: `IllegalArgumentException: No enum constant
 /// shop.Main.Color.PINK`.
-pub fn value_of<E: Enum>(_name: impl Text) -> Result<E, Throwable> {
-    todo!()
+pub fn value_of<E: Enum>(name: impl Text) -> Result<E, Throwable> {
+    let name = name.text();
+    let name = name.ok_or_else(|| null_pointer_message("Name is null"))?;
+    let mut constants = E::values().into_iter();
+    constants.find(|x| name == x.name()).ok_or_else(|| {
+        let class = E::CLASS.replace('$', ".");
+        let message = JString::new("No enum constant ").concat(class);
+        illegal_argument(message.concat(".").concat(name))
+    })
 }

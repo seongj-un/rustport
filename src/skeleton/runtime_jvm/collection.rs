@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use super::exceptions::unsupported_operation;
+use super::map::{View, holds};
 use super::{Comparator, Iterator, JString, List, Object, OrThrow, Throwable, hash};
 
 /// A collection whose static type is `Collection<T>`: a list, a set, a
@@ -55,10 +56,41 @@ pub(super) trait CollectionOps<T: Object> {
 
     fn size(&self) -> i32;
 
+    fn is_empty(&self) -> bool {
+        self.size() == 0
+    }
+
+    /// The map this is a view of, by its address, and which view it is. The
+    /// JDK makes each view once.
+    fn view_of(&self) -> Option<(*const (), View)> {
+        None
+    }
+
+    /// The set whose `equals` an unmodifiable view of a set asks.
+    fn viewed(&self) -> Option<Collection<T>> {
+        None
+    }
+
+    /// Whether `equals` is `false` where `contains` throws a
+    /// `NullPointerException` or a `ClassCastException`.
+    fn equals_all(&self) -> bool {
+        true
+    }
+
     fn iterator(self: Rc<Self>) -> Iterator<T>;
 
     fn to_vec(self: Rc<Self>) -> Vec<T> {
         self.iterator().into_iter().collect()
+    }
+
+    /// Whether a walk stops, since the JDK's order changes from run to run.
+    fn varies(&self) -> bool {
+        false
+    }
+
+    /// The elements where their order does not matter.
+    fn in_any_order(self: Rc<Self>) -> Vec<T> {
+        self.to_vec()
     }
 
     fn contains(self: Rc<Self>, x: &T) -> bool {
@@ -167,7 +199,7 @@ macro_rules! collection_handle {
 
             /// `c.containsAll(other)`.
             pub fn contains_all(&self, other: &impl super::ToCollection<T>) -> bool {
-                let mut others = other.to_collection().into_iter();
+                let mut others = other.to_collection().any_order();
                 others.all(|x| self.contains(&x))
             }
 
@@ -232,6 +264,7 @@ macro_rules! collection_handle {
                 let (a, b) = (&self.0, &other.0);
                 std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b))
                     || a.is_shared() && b.is_shared() && a.class_name() == b.class_name()
+                    || a.view_of().is_some() && a.view_of() == b.view_of()
             }
         }
 
@@ -387,9 +420,22 @@ into_collection!(List, LinkedList, Stack, Set, TreeSet, Queue, Deque);
 
 collection_handle!(Collection);
 
+impl<T: Object> Collection<T> {
+    /// The elements where their order does not matter.
+    pub(super) fn any_order(&self) -> Box<dyn std::iter::Iterator<Item = T>> {
+        match self.0.varies() {
+            true => Box::new(self.0.clone().in_any_order().into_iter()),
+            false => Box::new(self.into_iter()),
+        }
+    }
+}
+
 fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
     if a.same(b) {
         return true;
+    }
+    if let Some(a) = a.0.viewed() {
+        return equal(&a, b);
     }
     match (a.0.sort_of(), b.0.sort_of()) {
         (Sort::List, Sort::List) => {
@@ -401,7 +447,9 @@ fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
             }
             !a.has_next() && !b.has_next()
         }
-        (Sort::Set, Sort::Set) => a.size() == b.size() && a.contains_all(b),
+        (Sort::Set, Sort::Set) if a.size() != b.size() => false,
+        (Sort::Set, Sort::Set) if a.0.equals_all() => holds(|| a.contains_all(b)),
+        (Sort::Set, Sort::Set) => a.contains_all(b),
         _ => false,
     }
 }
@@ -410,7 +458,7 @@ fn hash_code<T: Object>(c: &Collection<T>) -> i32 {
     match c.0.sort_of() {
         Sort::List => hash::of_items(c.into_iter().map(|x| x.hash_code())),
         Sort::Set => c
-            .into_iter()
+            .any_order()
             .fold(0, |sum, x| sum.wrapping_add(x.hash_code())),
         Sort::Other => hash::identity(&c.0),
     }

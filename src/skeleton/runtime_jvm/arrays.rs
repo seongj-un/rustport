@@ -30,7 +30,7 @@ pub fn sort_with<T: Object>(a: &Array<T>, by: &Comparator<T>) {
 
 fn range<T: Clone>(a: &Array<T>, from: i32, to: i32) -> Result<(usize, usize), Throwable> {
     if from > to {
-        return Err(illegal_argument(&format!(
+        return Err(illegal_argument(format!(
             "fromIndex({from}) > toIndex({to})"
         )));
     }
@@ -93,7 +93,7 @@ pub fn copy_of_range<T: Object + Initial>(
     to: i32,
 ) -> Result<Array<T>, Throwable> {
     if from > to {
-        return Err(illegal_argument(&format!("{from} > {to}")));
+        return Err(illegal_argument(format!("{from} > {to}")));
     }
     let mut copy = a.to_vec();
     let (size, kind) = (copy.len(), T::ARRAY);

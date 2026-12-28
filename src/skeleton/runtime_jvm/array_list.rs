@@ -30,7 +30,7 @@ impl ArrayList {
     /// negative one.
     pub fn with_capacity<T: Object>(capacity: i32) -> Result<List<T>, Throwable> {
         let Ok(size) = usize::try_from(capacity) else {
-            return Err(illegal_argument(&format!("Illegal Capacity: {capacity}")));
+            return Err(illegal_argument(format!("Illegal Capacity: {capacity}")));
         };
         let list = Growing::new(Kind::Array, Vec::new());
         list.capacity.set(Some(size));

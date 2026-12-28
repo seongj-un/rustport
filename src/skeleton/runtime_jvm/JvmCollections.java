@@ -3,7 +3,8 @@
 //
 //   java -XX:-OmitStackTraceInFastThrow JvmCollections.java > expected_collections.rs
 //
-// It stands beside JvmExpected.java, whose helpers it uses, and takes the
+// It stands beside JvmExpected.java, whose helpers it uses, and JvmMaps.java,
+// which has the programs with maps and sets. It takes the
 // same arguments (a seed, and how many times the runs) and JVM_TRACE, which can
 // also name one of the sweeps.
 //
@@ -29,6 +30,7 @@ public class JvmCollections extends JvmExpected {
         sweep("LIST", 1500, JvmCollections::listRun);
         sweep("DEQUE", 1000, JvmCollections::dequeRun);
         sweep("QUEUE", 1000, JvmCollections::queueRun);
+        JvmMaps.sweeps();
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
         stdout.print(out);
         stdout.flush();
@@ -68,7 +70,7 @@ public class JvmCollections extends JvmExpected {
     static int sizeOf(Collection<?> c) {
         try {
             return c.size();
-        } catch (ConcurrentModificationException e) {
+        } catch (RuntimeException e) {
             return 3;
         }
     }
@@ -470,7 +472,7 @@ public class JvmCollections extends JvmExpected {
             if (r.below(3) == 0) {
                 all.append(" new").append(result(() -> {
                     vars.set(at, make.apply(r, vars));
-                    return "";
+                    return vars.get(at).getClass().getName();
                 }));
             }
             if (r.below(3) == 0) {
@@ -503,7 +505,7 @@ public class JvmCollections extends JvmExpected {
 
     static String collectionStep(Rng r, Collection<Integer> c, List<Collection<Integer>> vars) {
         Collection<Integer> other = vars.get(r.below(vars.size()));
-        int o = c.size() > 40 ? 0 : r.below(18), rest = r.below(4);
+        int o = sizeOf(c) > 40 ? 0 : r.below(18), rest = r.below(4);
         Integer x = some(r);
         Side side = change(r, vars);
         StringBuilder seen = new StringBuilder();

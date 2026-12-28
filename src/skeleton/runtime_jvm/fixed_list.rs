@@ -387,7 +387,7 @@ impl<T: Object> CollectionOps<T> for ReadOnly<T> {
     }
 
     fn iterator(self: Rc<Self>) -> Iterator<T> {
-        super::fixed_map::read_only_iterator(self.0.iterator())
+        super::fixed_set::read_only_iterator(self.0.iterator())
     }
 
     fn to_vec(self: Rc<Self>) -> Vec<T> {

@@ -1,26 +1,87 @@
 //! `java.util.Map.Entry`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
 use super::exceptions::unsupported_operation;
-use super::{Comparator, JString, Object, Throwable, hash};
+use super::{Comparator, JString, Object, Throwable, hash, throw, unsupported};
 
 /// A `Map.Entry<K, V>`. Copies are the same entry. One that comes from
 /// `map.entrySet()` shows the value the map has now, and `set_value` changes
 /// it there.
 #[derive(Clone)]
 pub struct Entry<K, V> {
-    pub(super) data: Rc<Pair<K, V>>,
-    /// `setValue` throws `UnsupportedOperationException`.
-    pub(super) fixed: bool,
+    data: Rc<Pair<K, V>>,
+    set: SetValue,
+}
+
+/// What `setValue` does: it changes the entry, or it throws an
+/// `UnsupportedOperationException`, whose message `Map.entry` and `Map.of`
+/// give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SetValue {
+    Works,
+    Throws,
+    ThrowsNotSupported,
 }
 
 /// The key and value of an entry, which it may share with a map.
 pub(super) struct Pair<K, V> {
-    pub(super) key: RefCell<K>,
-    pub(super) value: RefCell<V>,
+    key: RefCell<K>,
+    value: RefCell<V>,
+    state: Cell<State>,
+}
+
+/// An entry of a table, or its free place.
+pub(super) type Slot<K, V> = Option<Rc<Pair<K, V>>>;
+
+/// Whether an entry still is in its map. Only those of an `EnumMap` show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    There,
+    /// The map removed the key: the value is `null`.
+    Gone,
+    /// An iterator removed it. The entry which that iterator gave throws
+    /// then, and others show `null`; here they are one, so any use stops.
+    Removed,
+}
+
+impl<K: Clone, V: Clone> Pair<K, V> {
+    pub(super) fn new(key: K, value: V) -> Rc<Pair<K, V>> {
+        Rc::new(Pair {
+            key: RefCell::new(key),
+            value: RefCell::new(value),
+            state: Cell::new(State::There),
+        })
+    }
+
+    pub(super) fn state(&self) -> State {
+        self.state.get()
+    }
+
+    pub(super) fn set_state(&self, state: State) {
+        self.state.set(state);
+    }
+
+    pub(super) fn key(&self) -> K {
+        self.key.borrow().clone()
+    }
+
+    pub(super) fn value(&self) -> V {
+        self.value.borrow().clone()
+    }
+
+    /// The value that was there.
+    pub(super) fn set_value(&self, value: V) -> V {
+        self.value.replace(value)
+    }
+
+    /// Becomes the entry `other`, as in a `TreeMap` that `remove` changes.
+    pub(super) fn become_copy_of(&self, other: &Pair<K, V>) {
+        self.key.replace(other.key());
+        self.value.replace(other.value());
+    }
 }
 
 /// Makes an `Entry<K, V>`: `SimpleEntry::new(key, value)`.
@@ -30,35 +91,60 @@ pub struct SimpleEntry;
 impl SimpleEntry {
     /// `new AbstractMap.SimpleEntry<>(key, value)`.
     pub fn new<K: Object, V: Object>(key: K, value: V) -> Entry<K, V> {
-        Entry::of(key, value, false)
+        Entry::over(Pair::new(key, value), SetValue::Works)
     }
 }
 
 impl<K: Object, V: Object> Entry<K, V> {
-    pub(super) fn of(key: K, value: V, fixed: bool) -> Entry<K, V> {
-        let (key, value) = (RefCell::new(key), RefCell::new(value));
-        Entry {
-            data: Rc::new(Pair { key, value }),
-            fixed,
-        }
+    pub(super) fn over(data: Rc<Pair<K, V>>, set: SetValue) -> Entry<K, V> {
+        Entry { data, set }
+    }
+
+    /// `new AbstractMap.SimpleImmutableEntry<>(entry)`: a copy that cannot
+    /// be changed.
+    pub(super) fn copy_of(pair: &Pair<K, V>) -> Entry<K, V> {
+        Entry::over(Pair::new(pair.key(), pair.value()), SetValue::Throws)
     }
 
     /// `e.getKey()`.
     pub fn get_key(&self) -> K {
-        self.data.key.borrow().clone()
+        self.check();
+        self.data.key()
     }
 
     /// `e.getValue()`.
     pub fn get_value(&self) -> V {
-        self.data.value.borrow().clone()
+        self.check();
+        match self.data.state() {
+            State::Gone => {
+                V::null().unwrap_or_else(|| unsupported("the value of a removed EnumMap entry"))
+            }
+            _ => self.data.value(),
+        }
+    }
+
+    fn check(&self) {
+        if self.data.state() == State::Removed {
+            unsupported("an EnumMap entry that an iterator removed");
+        }
     }
 
     /// `e.setValue(value)`: the value that was there.
     pub fn set_value(&self, value: V) -> V {
-        if self.fixed {
-            unsupported_operation();
+        match self.set {
+            SetValue::Works => {
+                self.check();
+                if self.data.state() == State::Gone {
+                    unsupported("setValue on an EnumMap entry whose key the map removed");
+                }
+                self.data.set_value(value)
+            }
+            SetValue::Throws => unsupported_operation(),
+            SetValue::ThrowsNotSupported => throw(Throwable::new(
+                "java.lang.UnsupportedOperationException",
+                "not supported",
+            )),
         }
-        self.data.value.replace(value)
     }
 
     /// `e == other`: the same entry.
@@ -94,7 +180,9 @@ impl<K: Object, V: Object> Object for Entry<K, V> {
     }
 
     fn equals(&self, other: &Entry<K, V>) -> bool {
-        self.get_key().equals(&other.get_key()) && self.get_value().equals(&other.get_value())
+        self.same(other)
+            || self.get_key().equals(&other.get_key())
+                && self.get_value().equals(&other.get_value())
     }
 
     fn hash_code(&self) -> i32 {

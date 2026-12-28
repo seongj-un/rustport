@@ -1,6 +1,6 @@
 //! The exceptions of the collections.
 
-use super::{Throwable, throw};
+use super::{Text, Throwable, throw};
 
 fn plain(class: &str) -> Throwable {
     Throwable::without_message(class)
@@ -18,7 +18,7 @@ pub(super) fn illegal_state() -> Throwable {
     plain("java.lang.IllegalStateException")
 }
 
-pub(super) fn illegal_argument(message: &str) -> Throwable {
+pub(super) fn illegal_argument(message: impl Text) -> Throwable {
     Throwable::new("java.lang.IllegalArgumentException", message)
 }
 

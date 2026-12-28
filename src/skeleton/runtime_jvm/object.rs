@@ -146,6 +146,28 @@ plain_object! {
         JString::hash_code, JString::clone, |a, b| JString::compare_to(a, b);
 }
 
+/// The value of a set's elements where a set is a map without values, and
+/// what a `Func0<()>` gives.
+impl Object for () {
+    const PLAIN: bool = true;
+
+    fn class_name(&self) -> &str {
+        ""
+    }
+
+    fn equals(&self, _other: &()) -> bool {
+        true
+    }
+
+    fn hash_code(&self) -> i32 {
+        0
+    }
+
+    fn to_jstring(&self) -> JString {
+        JString::default()
+    }
+}
+
 /// `None` is `null`: it equals only itself, its hash code is 0, and its text
 /// is `null`. Natural order has no place for it.
 impl<T: Object> Object for Option<T> {
