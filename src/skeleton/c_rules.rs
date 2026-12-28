@@ -1135,7 +1135,12 @@ impl Gen<'_> {
                         if c.mutated
                             && let Some(ty) = self.variable_ty(c)
                         {
-                            let state = super::shared_state_decl(&c.name, &slot.name, &ty);
+                            let state = super::shared_state_decl(
+                                &c.name,
+                                &slot.state_name(),
+                                &slot.name,
+                                &ty,
+                            );
                             let _ = write!(header, "\n{state}\n");
                         }
                         if let Some(why) = &slot.unmapped {
@@ -1239,6 +1244,7 @@ impl Gen<'_> {
                     self.within_limits(|left| self.value_text(&c.ty, value, left))
                 });
             return Slot {
+                state: None,
                 id: format!("{rust_mod}::{rust}"),
                 module: rust_mod.to_string(),
                 ts_file: module.file.clone(),
@@ -1271,6 +1277,7 @@ impl Gen<'_> {
             _ => why,
         };
         Slot {
+            state: None,
             id: format!("{rust_mod}::{rust}"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -1298,6 +1305,7 @@ impl Gen<'_> {
             self.signature(f, &rust)
         };
         Slot {
+            state: None,
             id: format!("{rust_mod}::{rust}"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),

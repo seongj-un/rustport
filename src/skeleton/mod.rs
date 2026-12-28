@@ -236,6 +236,9 @@ pub struct Slot {
     pub name: String,
     /// The TypeScript name (`Ledger.add`, `parseArgs`).
     pub ts_name: String,
+    /// The thread-local of a shared constant where the rules gave it
+    /// another name than [`shared_state_name`] does.
+    pub state: Option<String>,
     pub kind: SlotKind,
     /// `pub fn add(&mut self, tx: &Transaction)`; `None` when the model
     /// writes the signature too.
@@ -625,6 +628,8 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         impl_generics: BTreeMap::new(),
         shared: BTreeMap::new(),
         in_order: Vec::new(),
+        used: BTreeSet::new(),
+        states: BTreeMap::new(),
         pattern_names: vec![String::new(); program.regex_patterns.len()],
         class_states: BTreeMap::new(),
         python,
@@ -869,6 +874,12 @@ struct Gen<'p> {
     /// computed at their place ([`ir::Const::in_order`]), by the line and
     /// column of their statement.
     in_order: Vec<((u32, u32), Init)>,
+    /// (file, TypeScript name) of constants that change or are computed at
+    /// their place, to the name of their thread-local.
+    states: BTreeMap<(String, String), String>,
+    /// The names of functions, constants and thread-locals that the module
+    /// being written has or imports.
+    used: BTreeSet<String>,
     /// Python: the static of each of the program's `regex_patterns`.
     pattern_names: Vec<String>,
     /// Python: the thread-local of each class attribute the program
@@ -905,10 +916,9 @@ pub fn shared_state_name(ts_name: &str) -> String {
     format!("{}_STATE", names::screaming(ts_name))
 }
 
-/// The thread-local of a shared constant (`ts_name`, read by the function
-/// `fn_name`) holding a `ty`.
-fn shared_state_decl(ts_name: &str, fn_name: &str, ty: &str) -> String {
-    let state = shared_state_name(ts_name);
+/// The thread-local `state` of a shared constant (`ts_name`, read by the
+/// function `fn_name`) holding a `ty`.
+fn shared_state_decl(ts_name: &str, state: &str, fn_name: &str, ty: &str) -> String {
     let shown = escape_controls(ts_name);
     format!(
         "thread_local! {{\n    /// `{shown}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({fn_name}());\n}}"
@@ -961,6 +971,13 @@ fn return_type_of(code: &str) -> Option<String> {
 }
 
 impl Slot {
+    /// The thread-local of a shared constant.
+    pub fn state_name(&self) -> String {
+        self.state
+            .clone()
+            .unwrap_or_else(|| shared_state_name(&self.ts_name))
+    }
+
     /// For a shared constant whose type the model writes: the
     /// thread-local that goes after the model's function (`code`), typed
     /// by its return type.
@@ -969,7 +986,12 @@ impl Slot {
             return None;
         }
         let ty = return_type_of(code)?;
-        Some(shared_state_decl(&self.ts_name, &self.name, &ty))
+        Some(shared_state_decl(
+            &self.ts_name,
+            &self.state_name(),
+            &self.name,
+            &ty,
+        ))
     }
 }
 
@@ -1091,8 +1113,48 @@ impl Gen<'_> {
                 self.fn_names
                     .insert((module.file.clone(), item.name().to_string()), name);
             }
+            self.name_states(module, &mut taken);
             self.name_statics(module, taken);
         }
+    }
+
+    /// Names the thread-locals of the constants that `module` changes or
+    /// computes at their place. Two of them may ask for one name (`count`
+    /// and `Count`, `Id.next` and `idNext`), and a literal may have it
+    /// (`const COUNT_STATE = 1`): the later one gets a number (issues #240
+    /// and #252).
+    fn name_states(&mut self, module: &ir::Module, taken: &mut BTreeSet<String>) {
+        let constants = |mutated: bool| {
+            module.items.iter().filter_map(move |item| match item {
+                Item::Const(c) if c.mutated == mutated => Some(c),
+                _ => None,
+            })
+        };
+        // One that nothing changes has a thread-local only where the rules
+        // do not know its type.
+        let computed = constants(false).filter(|c| c.in_order);
+        for c in constants(true).chain(computed) {
+            let state = names::unique(shared_state_name(&c.name), |n| taken.contains(n));
+            taken.insert(state.clone());
+            self.states
+                .insert((module.file.clone(), c.name.clone()), state);
+        }
+    }
+
+    /// The thread-local of the constant `name` of the module `file`.
+    fn state(&self, file: &str, name: &str) -> String {
+        self.states
+            .get(&(file.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| shared_state_name(name))
+    }
+
+    /// `name`, or `name` with a number where the module being written has
+    /// such a name already.
+    fn unused(&mut self, name: String) -> String {
+        let name = names::unique(name, |n| self.used.contains(n));
+        self.used.insert(name.clone());
+        name
     }
 
     /// Python: names the statics the rules write for `module` besides its
@@ -1103,7 +1165,7 @@ impl Gen<'_> {
     fn name_statics(&mut self, module: &ir::Module, mut taken: BTreeSet<String>) {
         for item in &module.items {
             if let Item::Const(c) = item {
-                taken.insert(shared_state_name(&c.name));
+                taken.insert(self.state(&module.file, &c.name));
             }
         }
         for item in &module.items {
@@ -1219,7 +1281,7 @@ impl Gen<'_> {
                 ways.push(format!(
                     "`crate::{}::{}.with_borrow_mut(|v| ...)`",
                     module.map_or("", String::as_str),
-                    shared_state_name(&value.name)
+                    self.state(&value.file, &value.name)
                 ));
             }
             if let Some(more @ 1..) = change.values.len().checked_sub(COPY_VALUES) {
@@ -1559,7 +1621,7 @@ impl Gen<'_> {
                 taken.insert(name.clone(), String::new());
             }
             if let Item::Const(c) = item {
-                taken.insert(shared_state_name(&c.name), String::new());
+                taken.insert(self.state(&module.file, &c.name), String::new());
             }
         }
         for import in &module.imports {
@@ -1608,6 +1670,7 @@ impl Gen<'_> {
             }
         }
         header.push('\n');
+        self.used = taken.into_keys().collect();
         for item in &module.items {
             self.item(module, &rust_mod, item, &mut header);
         }
@@ -1627,6 +1690,7 @@ impl Gen<'_> {
             && self.entry_file().as_deref() == Some(module.file.as_str())
         {
             self.slots.push(Slot {
+                state: None,
                 id: format!("{rust_mod}::main_guard"),
                 module: rust_mod.clone(),
                 ts_file: module.file.clone(),
@@ -1704,6 +1768,7 @@ impl Gen<'_> {
                 .cloned()
                 .collect();
             self.slots.push(Slot {
+                state: None,
                 id: format!("{rust_mod}::{name}"),
                 module: rust_mod.to_string(),
                 ts_file: module.file.clone(),
@@ -1842,8 +1907,8 @@ impl Gen<'_> {
             && let Ok(ty) = &ty
         {
             // `r#match` in a longer name is `match`.
-            let value = format!("init_value_of_{}", names::bare(&name));
-            let cell = format!("{}_CELL", names::bare(&name).to_uppercase());
+            let value = self.unused(format!("init_value_of_{}", names::bare(&name)));
+            let cell = self.unused(format!("{}_CELL", names::bare(&name).to_uppercase()));
             // What a call made (`memoize(..)`) is a function like any other
             // for the code that calls it (issue #239).
             if let (RTy::Fn(args, ret), Type::Function { params, .. }) = (ty, &c.ty) {
@@ -1901,11 +1966,10 @@ impl Gen<'_> {
         // which the function only fills. Without a Rust type the model
         // writes the function, and the thread-local follows its return
         // type ([`Skeleton::render`]); so does one computed at its place.
+        let state = self.state(&module.file, &c.name);
         let kind = if c.mutated || c.in_order {
-            self.shared.insert(
-                (module.file.clone(), c.name.clone()),
-                shared_state_name(&c.name),
-            );
+            self.shared
+                .insert((module.file.clone(), c.name.clone()), state.clone());
             SlotKind::SharedConstant
         } else {
             SlotKind::Constant
@@ -1915,7 +1979,7 @@ impl Gen<'_> {
             Ok(ty) => {
                 if c.mutated {
                     header.push('\n');
-                    header.push_str(&shared_state_decl(&c.name, &name, &ty.owned()));
+                    header.push_str(&shared_state_decl(&c.name, &state, &name, &ty.owned()));
                     header.push('\n');
                 }
                 (Some(format!("pub fn {name}() -> {}", ty.owned())), None)
@@ -1932,7 +1996,7 @@ impl Gen<'_> {
             self.in_order.push((
                 place,
                 Init {
-                    code: format!("{}.with(|_| ())", shared_state_name(&c.name)),
+                    code: format!("{state}.with(|_| ())"),
                     after: signature.is_none().then(|| format!("{rust_mod}::{name}")),
                 },
             ));
@@ -1966,6 +2030,7 @@ impl Gen<'_> {
             owner: None,
             name,
             ts_name: c.name.clone(),
+            state: (state != shared_state_name(&c.name)).then_some(state),
             kind,
             signature,
             unmapped,
@@ -1990,6 +2055,7 @@ impl Gen<'_> {
         ty: &str,
     ) -> Slot {
         Slot {
+            state: None,
             id: format!("{rust_mod}::{name}"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -2055,8 +2121,8 @@ impl Gen<'_> {
             .iter()
             .map(|c| self.fn_names[&(module.file.clone(), c.name.clone())].clone())
             .collect();
-        let value = format!("init_values_of_{}", joined(&rust));
-        let cell = format!("{}_VALUES", joined(&rust).to_uppercase());
+        let value = self.unused(format!("init_values_of_{}", joined(&rust)));
+        let cell = self.unused(format!("{}_VALUES", joined(&rust).to_uppercase()));
         let tuple = format!("({})", types.join(", "));
         let _ = write!(header, "\n{}", cell_decl(&cell, &value, &tuple));
         for (i, ((c, name), ty)) in bound.iter().zip(&rust).zip(&types).enumerate() {
@@ -2068,11 +2134,11 @@ impl Gen<'_> {
                 escape_controls(&shown),
             );
             if c.mutated {
-                self.shared.insert(
-                    (module.file.clone(), c.name.clone()),
-                    shared_state_name(&c.name),
-                );
-                let _ = write!(header, "\n{}\n", shared_state_decl(&c.name, name, ty));
+                let state = self.state(&module.file, &c.name);
+                let decl = shared_state_decl(&c.name, &state, name, ty);
+                let _ = write!(header, "\n{decl}\n");
+                self.shared
+                    .insert((module.file.clone(), c.name.clone()), state);
             }
         }
         if first.in_order {
@@ -2235,6 +2301,7 @@ impl Gen<'_> {
             )
         };
         self.slots.push(Slot {
+            state: None,
             id: format!("{rust_mod}::{owner}::new"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -2326,6 +2393,7 @@ impl Gen<'_> {
             }
         });
         self.slots.push(Slot {
+            state: None,
             id: format!("{rust_mod}::{owner}::new"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -2419,6 +2487,7 @@ impl Gen<'_> {
             }
         };
         Slot {
+            state: None,
             id,
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -3318,7 +3387,7 @@ impl Skeleton {
                             let _ = writeln!(
                                 out,
                                 "/* thread_local {}: std::cell::RefCell<the return type of {}()>, declared once {}() is written */",
-                                shared_state_name(&slot.ts_name),
+                                slot.state_name(),
                                 slot.name,
                                 slot.name
                             );
