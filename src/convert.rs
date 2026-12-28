@@ -203,6 +203,13 @@ fn read_input_inner(
             )));
         }
         Lang::Java => crate::frontend_jvm::extract_java(&src)?,
+        // Issue #345: the same for Kotlin.
+        Lang::Kotlin => {
+            return Err(Error::usage(format!(
+                "Kotlin 변환은 아직 지원하지 않습니다. Kotlin 샘플은 record와 compare만 됩니다: {}",
+                show_path(project)
+            )));
+        }
     };
     // An empty crate would build and be called done (issue #145).
     if program.modules.is_empty() {
@@ -377,6 +384,7 @@ fn no_modules(src: &Path, lang: Lang, program: &ir::Program) -> String {
         Lang::C => ".c",
         Lang::Go => ".go",
         Lang::Java => ".java",
+        Lang::Kotlin => ".kt",
     };
     let mut text = format!(
         "변환할 소스가 없습니다: {}에서 읽은 {files} 파일이 0개입니다",

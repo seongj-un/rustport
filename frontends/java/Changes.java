@@ -52,6 +52,8 @@ final class Changes extends TreePathScanner<Void, Void> {
 
     private final Project project;
     private final Construction construction;
+    /** Static fields that code can read before they are set: it sees them change. */
+    private final Set<VariableElement> readEarly;
     private final Map<Project.TypeInfo, Set<String>> changed = new LinkedHashMap<>();
     private final Map<Project.TypeInfo, List<Setting>> made = new LinkedHashMap<>();
     private final Set<VariableElement> mutated = new HashSet<>();
@@ -70,9 +72,10 @@ final class Changes extends TreePathScanner<Void, Void> {
     private boolean making;
     private boolean isStatic;
 
-    Changes(Project project, Construction construction) {
+    Changes(Project project, Construction construction, Set<VariableElement> readEarly) {
         this.project = project;
         this.construction = construction;
+        this.readEarly = readEarly;
     }
 
     void run() {
@@ -80,7 +83,8 @@ final class Changes extends TreePathScanner<Void, Void> {
             unit = each;
             scan(each.tree(), null);
         }
-        made.forEach(this::settle);
+        project.declared.stream().filter(t -> !t.isInterface()).forEach(this::settle);
+        mutated.addAll(readEarly);
         spread();
         followCalls();
         List.copyOf(compared).forEach(t -> below(t, compared));
@@ -143,16 +147,21 @@ final class Changes extends TreePathScanner<Void, Void> {
                 project.types.erasure(member.getEnclosingElement().asType()));
     }
 
-    /** Fields set in a constructor count when the object was given out before. */
-    private void settle(Project.TypeInfo of, List<Setting> all) {
-        Set<VariableElement> first = construction.setFirst(of);
-        Map<VariableElement, Integer> times = new HashMap<>();
-        all.forEach(s -> times.merge(s.field(), 1, Integer::sum));
-        boolean given = construction.givesOut(of);
-        for (Setting each : all) {
-            if (given && !(first.contains(each.field()) && times.get(each.field()) == 1)) {
-                mutated.add(each.field());
+    /** Fields set while the object is made count when the object was given out before. */
+    private void settle(Project.TypeInfo of) {
+        Set<VariableElement> late = construction.setLate(of);
+        if (late.isEmpty()) {
+            return;
+        }
+        for (Setting each : made.getOrDefault(of, List.of())) {
+            if (late.contains(each.field())) {
                 changes(of, each.because());
+            }
+        }
+        for (VariableElement field : of.components()) {
+            // By its initialiser, or by the end of a record's constructor.
+            if (late.contains(field) && mutated.add(field) && changed.getOrDefault(of, Set.of()).isEmpty()) {
+                changes(of, "sets " + field.getSimpleName() + " in " + of.name + ".new (line " + of.unit.line(of.tree) + ")");
             }
         }
     }
@@ -333,26 +342,39 @@ final class Changes extends TreePathScanner<Void, Void> {
         if (method != null && project.isProject(called) && isOwn(tree.getMethodSelect(), called)) {
             follows(method.element, called);
         }
-        calls(called, on == null ? null : project.typeOf(unit, on), tree.getArguments());
+        if (on instanceof IdentifierTree name && name.getName().contentEquals("super") && !project.isProject(called)) {
+            if (called.getSimpleName().contentEquals("equals") || called.getSimpleName().contentEquals("hashCode")) {
+                // The one of Object, whatever the class has for itself.
+                compared.add(type);
+            }
+        } else {
+            calls(called, on == null ? null : project.typeOf(unit, on), types(tree.getArguments()), project.typeOf(unit, tree));
+        }
         return super.visitMethodInvocation(tree, null);
     }
 
     @Override
     public Void visitNewClass(NewClassTree tree, Void unused) {
-        calls((ExecutableElement) project.element(unit, tree), project.typeOf(unit, tree), tree.getArguments());
+        calls((ExecutableElement) project.element(unit, tree), project.typeOf(unit, tree), types(tree.getArguments()), null);
         return super.visitNewClass(tree, null);
+    }
+
+    private List<TypeMirror> types(List<? extends ExpressionTree> trees) {
+        List<TypeMirror> all = new ArrayList<>();
+        trees.forEach(t -> all.add(project.typeOf(unit, t)));
+        return all;
     }
 
     @Override
     public Void visitMemberReference(MemberReferenceTree tree, Void unused) {
         if (project.element(unit, tree) instanceof ExecutableElement called) {
-            calls(called, project.typeOf(unit, tree.getQualifierExpression()), List.of());
+            calls(called, project.typeOf(unit, tree.getQualifierExpression()), project.exchanged(project.typeOf(unit, tree)), null);
         }
         return super.visitMemberReference(tree, null);
     }
 
     /** The JDK compares what it gets or holds by equals or a hash code. */
-    private void calls(ExecutableElement called, TypeMirror on, List<? extends ExpressionTree> args) {
+    private void calls(ExecutableElement called, TypeMirror on, List<TypeMirror> given, TypeMirror result) {
         if (project.isProject(called)) {
             String name = called.getSimpleName().toString();
             if (project.type(called.getEnclosingElement()).isRecord() && (name.equals("equals") || name.equals("hashCode"))) {
@@ -361,12 +383,10 @@ final class Changes extends TreePathScanner<Void, Void> {
             return;
         }
         TypeElement start = Project.element(on);
-        Library.Member member = project.library.method(start != null ? start : (TypeElement) called.getEnclosingElement(), called);
+        Library.Member member = project.library.method(start != null ? start : Project.owner(called), called);
         if (member != null && (member.is("equals") || member.is("hash"))) {
-            List<TypeMirror> given = new ArrayList<>();
-            args.forEach(a -> given.add(project.typeOf(unit, a)));
             String name = called.getSimpleName().toString();
-            project.compared(name, on != null ? on : type.element.asType(), given).forEach(t -> equalled(t, 0));
+            project.compared(name, on != null ? on : type.element.asType(), given, result).forEach(t -> equalled(t, 0));
         }
     }
 

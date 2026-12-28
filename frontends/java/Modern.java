@@ -20,6 +20,13 @@ final class Modern {
                 .map(label -> (Tree) call(label, "PatternCaseLabelTree", "getPattern")).toList();
     }
 
+    /** {@code default} and {@code case null, default}. */
+    static boolean isDefault(CaseTree tree) {
+        List<Tree> labels = trees(tree, "CaseTree", "getLabels");
+        return labels.stream().anyMatch(label -> label.getKind().name().equals("DEFAULT_CASE_LABEL"))
+                || labels.isEmpty() && tree.getExpressions().isEmpty();
+    }
+
     /** The condition after {@code when}; null without one. */
     static ExpressionTree guard(CaseTree tree) {
         return (ExpressionTree) call(tree, "CaseTree", "getGuard");

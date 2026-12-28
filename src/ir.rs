@@ -117,6 +117,10 @@ pub struct Program {
     /// Rust gives as a copy (issue #156), sorted by file and line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_changes: Vec<CopyChange>,
+    /// TypeScript: the calls of `console.log` and its like that print more
+    /// than one text, and how Node shows the values (issue #268).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prints: Vec<Print>,
     /// Python: the version that ran the sample's cases (`3.12.3`), set by
     /// `convert`. The frontend may run with another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,6 +282,28 @@ pub struct CopyChange {
     /// ([`Interface::objects`]), which shows no field of the object.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_interface: bool,
+}
+
+/// TypeScript: a call of `console.log`, `info`, `debug`, `error` or `warn`
+/// that prints something other than one text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Print {
+    pub file: String,
+    pub line: u32,
+    /// The arguments that are not of a plain text, number or boolean type.
+    pub shapes: Vec<PrintedShape>,
+}
+
+/// How Node shows an argument, as a type: `Task { id: number, note?:
+/// string }` with the keys in the order they are made and the name of the
+/// class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintedShape {
+    /// The argument as it is written.
+    pub text: String,
+    pub shape: String,
 }
 
 /// A constant of a module, by the name of its item (`Config.instance`).
@@ -606,8 +632,9 @@ pub struct ClassField {
     /// Python: a class attribute the program changes, all of whose stores
     /// the frontend knows (issue #182): state of the class's module, not a
     /// constant. Its `initializer` is a number, `True`, `False`, a JSON
-    /// string or an empty container. Java: code sets the field after the
-    /// object (a static field: the class) was made.
+    /// string or an empty container. Java: code can see the field change: it
+    /// is set after the object (a static field: the class) was made, or read
+    /// before it was set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mutated: bool,
     /// Java: the value of a compile-time constant (`static final int MAX =
@@ -883,9 +910,10 @@ pub struct JvmFunction {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_throws: Vec<String>,
     /// The unchecked exceptions that an operation or a call of the JDK in
-    /// its own code can end in (`a[i]`, `list.get(i)`) and that no code of
-    /// the program could notice: nothing between it and the end of the
-    /// program catches them, and no `finally` or `close()` runs on the way.
+    /// its own code, lambdas included, can end in (`a[i]`, `list.get(i)`)
+    /// and that no code of the program could notice: nothing between it and
+    /// the end of the program catches them, and no `finally` or `close()`
+    /// runs on the way.
     /// The program ends there with a stack trace and status 1. All others
     /// are in [`Function::raises`], and so is what a `throw` names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -894,7 +922,9 @@ pub struct JvmFunction {
     /// `java.lang.Object.toString()`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<String>,
-    /// A method of the program overrides it.
+    /// A method of the program overrides it, or one that is not in the text
+    /// stands for it: the accessor of a record, the `name()` of an enum, a
+    /// method inherited from a class of the JDK.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overridden: bool,
     /// The constructor of a record without its parameters (`Range { .. }`).
@@ -924,8 +954,11 @@ pub struct FileMode {
     pub call: String,
     pub line: u32,
     /// The options argument as written (one line, cut at 120 characters);
-    /// `None` without one. Go: the permission argument. Java: the open
-    /// options (`StandardOpenOption.APPEND`).
+    /// `None` without one. Go: the permission argument. Java: what says how
+    /// the file is opened: open options (`StandardOpenOption.APPEND`, a
+    /// variable with an array of them) or whether to append (the `true` of
+    /// `new FileWriter(name, true)`); of a method reference whose caller
+    /// says it, the reference.
     pub options: Option<String>,
     /// `None` when the call gives no mode: no options argument, a string
     /// as an encoding, an object whose type or value has no `mode`. Go:
@@ -950,6 +983,10 @@ pub struct FileMode {
     /// Java: the path as written (one line, cut at 120 characters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Java: the call makes a folder, not a file: `Files.createDirectory` has
+    /// no `mkdir` in its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
 }
 
 /// Where a call's permission bits come from. The answer meets it by

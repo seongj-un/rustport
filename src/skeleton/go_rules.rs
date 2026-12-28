@@ -1455,19 +1455,28 @@ impl<'p> Gen<'p> {
     /// of the methods that become functions beside them: `store_type` for
     /// `store.Type`, whose `r#type` is no part of a longer name
     /// (issue #241). A variable's cell, the function that gives its first
-    /// value and its state are names of the package as well (issue #274).
+    /// value and its state are names of the package as well (issue #274), and
+    /// so is a type over another one: `pub struct N(pub i64)` is a function
+    /// too, which `pub const N` cannot stand beside (issue #326).
     fn name_values(&mut self) {
         let mut used: BTreeMap<String, names::Given> = BTreeMap::new();
         for module in &self.program.modules {
             let Some(dir) = self.file_pkg.get(&module.file) else {
                 continue;
             };
+            let used = used.entry(dir.clone()).or_default();
             for item in &module.items {
                 if let Item::Const(c) = item
                     && c.mutated
                 {
-                    let used = used.entry(dir.clone()).or_default();
                     used.reserve(super::shared_state_name(&c.name));
+                }
+                // The model may write its types that way as well.
+                let key = (module.file.clone(), item.name().to_string());
+                if let Some(info) = self.types.get(&key)
+                    && matches!(info.kind, Kind::Defined(_) | Kind::Model(_))
+                {
+                    used.reserve(info.rust.clone());
                 }
             }
         }

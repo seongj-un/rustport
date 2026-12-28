@@ -14,7 +14,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 옵션
 
-- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python에서 다른 점은 [convert-python.md](convert-python.md)에 있습니다. C(`c`)와 Go(`go`)도 변환하며, 다른 점은 [convert-c.md](convert-c.md)와 [convert-go.md](convert-go.md)에 있습니다. Java(`java`)는 `--skeleton-only`로 뼈대까지만 씁니다([convert-java.md](convert-java.md)). 그것 없이 부르면 아무것도 쓰지 않고 사용법 오류(종료 코드 2)로 멈춥니다. Java 샘플의 `record`와 `compare`는 됩니다(issue #344).
+- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python에서 다른 점은 [convert-python.md](convert-python.md)에 있습니다. C(`c`)와 Go(`go`)도 변환하며, 다른 점은 [convert-c.md](convert-c.md)와 [convert-go.md](convert-go.md)에 있습니다. Java(`java`)는 `--skeleton-only`로 뼈대까지만 씁니다([convert-java.md](convert-java.md)). 그것 없이 부르면 아무것도 쓰지 않고 사용법 오류(종료 코드 2)로 멈춥니다(issue #344). Kotlin(`kotlin`)은 아직 변환하지 않습니다. 프로젝트를 주면 역시 사용법 오류로 멈추고, 샘플의 `record`와 `compare`만 됩니다(issue #345). `.java`와 `.kt`가 함께 있으면 언어를 정하지 않고 `--lang`을 묻습니다. Kotlin 스크립트(`.kts`)는 소스로 세지 않습니다.
 - `--model <이름>`: 함수를 채울 모델. 기본 `sonnet`.
 - `--record-llm <폴더>`: 모델에 보낸 요청과 응답을 요청마다 파일 하나로 남깁니다(`src/llm.rs`의 `ReplayBackend` 형식). 새 폴더나 빈 폴더만 받습니다. 한 실행에서 같은 요청이 다시 나오면(검사가 거절한 수정은 크레이트를 그대로 두므로 다음 프롬프트도 같습니다) 두 번째부터는 `<키>-2.json`, `<키>-3.json`으로 남기고, 재생은 같은 순서로 답합니다. 첫 번째는 번호 없는 `<키>.json`이라 이전 녹화도 그대로 맞습니다. 파일마다 몇 번째 응답인지 `"seq": n`으로 적습니다. 재생에서 녹화된 횟수보다 더 물으면 재생이 녹화 때와 다른 길로 간 것이므로, 대신 답하지 않고 "녹화된 응답이 없습니다"(몇 번 녹화됐고 몇 번째로 물었는지)로 멈춥니다. `seq`가 없는 파일은 순번 녹화 이전 형식이라(그때는 같은 요청을 한 번만 남겼습니다) 몇 번을 물어도 마지막 파일로 답합니다. 파일의 `seq`와 파일 이름의 순번이 다르면 쓸 수 없는 녹화로 봅니다.
 - `--replay <폴더>`: 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 거기서 멈춥니다. 시험과 CI는 이 방식만 씁니다. 멈출 때 그 요청을 폴더에 `<키>.missed.json`으로 남깁니다(아래 "다시 녹화하기"). 이 파일은 폴더 안에 새 파일로 만든 뒤 그 이름으로 바꿔 넣습니다. 그래서 같은 이름의 링크가 폴더에 있어도 링크가 가리키는 파일에는 쓰지 않고, 링크를 이 파일로 바꿉니다(issue #191).
@@ -38,7 +38,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ### 모듈과 이름
 
-- `a/b.ts`는 `src/a_b.rs`가 됩니다. rustc는 ASCII가 아닌 이름의 모듈 파일을 읽지 않으므로(E0754, issue #213), 네 언어 모두 파일과 폴더 이름에서 ASCII가 아닌 글자는 뺍니다(`2024년/결산_v2.ts`는 `n2024_v2`). 남는 글자가 없으면 `module`이고, 이름이 겹치면 번호를 붙입니다(`도구/계산.ts`는 `module`, `도구/출력.ts`는 `module2`). 원래 이름은 모듈의 첫 줄(`Converted from ...`)에 그대로 있습니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
+- `a/b.ts`는 `src/a_b.rs`가 됩니다. rustc는 ASCII가 아닌 이름의 모듈 파일을 읽지 않으므로(E0754, issue #213), 네 언어 모두 파일과 폴더 이름에서 ASCII가 아닌 글자는 `_`로 바꾸고, 이어진 `_`는 하나로 줄이며 맨 앞과 맨 뒤의 `_`는 뺍니다(`naïve.ts`는 `na_ve`, `2024년/결산_v2.ts`는 `n2024_v2`). 남는 글자가 없으면 `module`이고, 이름이 겹치면 번호를 붙입니다(`도구/계산.ts`는 `module`, `도구/출력.ts`는 `module2`). 원래 이름은 모듈의 첫 줄(`Converted from ...`)에 그대로 있습니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
 - 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import, 매개변수, 필드 이름 `process`도 `process_`가 됩니다. 필드는 `#[serde(rename = "process")]`로 JSON 이름을 지킵니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
   - `include`, `include_str`, `include_bytes`, `macro_rules`, `unsafe`, `extern`, `macro`도 같은 자리에서 `_`가 붙습니다(`include_`, issue #169). 응답 검사와 크레이트 검사는 이 낱말을 매크로나 예약어로 보고 어디에 있든 거절하며, `r#unsafe`도 같게 읽습니다. 검사는 그대로 두고 규칙이 이름을 바꿉니다. 이런 이름의 모듈은 `include_ts`, `include_py`처럼 언어가 붙습니다. 네 언어에 모두 적용됩니다.
   - 지역 변수의 이름은 모델이 정합니다. 함수의 원문에 이런 이름이 있으면 그 함수의 요청에 `include_`로 쓰라는 문장이 하나 붙고, 없으면 요청은 전과 같습니다(C의 `#include`와 `extern`은 세지 않습니다).
@@ -272,13 +272,35 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - npm 패키지. 파일마다 이름 하나에 한 번만 적습니다. `import type`은 해당하지 않습니다. `node:`를 붙이지 않은 Node 모듈(`import fs from "fs"`)은 패키지가 아니라 붙인 것과 같게 봅니다.
     - 원본 파일의 위치: `__dirname`, `__filename`, `import.meta`
     - `path.win32`, `path.matchesGlob`, 작업 폴더를 바꾸는 `process.chdir`
-    - 오류를 통째로 찍는 출력: `console.error(err)`, `console.error(err.cause)`, `util.inspect(err)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다. `err.message ?? err`도 해당하지 않습니다. `err.message || err`는 메시지가 빈 오류에서만 오류를 찍으므로 멈추지 않고 노트를 남깁니다.
+    - 오류를 통째로 찍는 출력: `console.error(err)`, `console.error(err.cause)`, `err.stack`. 스택에 원본의 파일과 줄 번호가 들어갑니다. `err.message`와 `String(err)`는 해당하지 않습니다. `err.message ?? err`도 해당하지 않습니다. `err.message || err`는 메시지가 빈 오류에서만 오류를 찍으므로 멈추지 않고 노트를 남깁니다.
   - 이름은 부르는 자리만이 아니라 나오는 자리에서 봅니다. import(별칭, `import x = require(..)`, 다른 파일을 거친 것), `require`, `globalThis`, 별칭(`const m = Math`), 구조 분해(`const { random } = Math`)를 따라갑니다. `Math`나 `process.stdin`을 함수에 넘기거나 필드에 담으면 따라갈 수 없어서 그 자리에서 멈춥니다.
   - 오류인지는 타입으로 봅니다. `Error`가 든 객체와 배열도 오류로 봅니다. 잡은 오류는 타입이 `unknown`이나 `any`이므로, 그 값을 받은 매개변수(인터페이스와 콜백을 거친 것 포함), 변수, 필드를 따라갑니다. `if (e instanceof Error)`의 `else`, `if (!(e instanceof Error))`의 안, `if (e instanceof Error) { ..; process.exit(1); }`처럼 끝에서 나가는 블록의 뒤에서는 오류로 보지 않습니다.
   - "이 파일을 직접 실행했는가"를 묻는 식은 답이 정해져 있으면 옮깁니다. `require.main === module`, `import.meta.main`, `import.meta.url === pathToFileURL(process.argv[1]).href`, `fileURLToPath(import.meta.url) === process.argv[1]`, `__filename === process.argv[1]` 같은 식이고, 다른 파일이 불러오지 않는 파일이 하나뿐이면 프로그램은 그 파일에서 시작하므로 모델이 보는 소스에 식 대신 `true`(`!==`이면 `false`)를 씁니다. 노트를 남깁니다. 시작하는 파일이 확실하지 않으면 `import.meta`, `__filename`, `require.main`으로 멈춥니다.
   - 파일을 바꾸는 함수는 `import fs = require("fs")`와 `require("fs")`를 거쳐도 위의 파일 작업 규칙으로 봅니다.
   - `for await (.. of process.stdin)`은 여기가 아니라 위의 비동기 코드로 표시합니다.
   - 남는 한계: `process.on("SIGINT", ..)`은 표시하지 않습니다. 이름으로 넘긴 함수(`run({ onError: report })`)가 받은 오류를 찍는 것은 찾지 못합니다. `.catch(report)`, `.then(.., report)`, `.on("error", report)`는 찾습니다.
+- `console.log`가 문자열 하나가 아닌 것을 찍는 자리(issue #268): `console.log(a, b)`, 객체, 배열, 숫자, `undefined`를 Node의 `util.inspect`와 같은 모양으로 찍습니다. `info`, `debug`, `error`, `warn`도 같습니다.
+  - Rust 구조체에는 키를 만든 순서, 클래스 이름, 없는 키와 `undefined`인 키의 차이가 없습니다. 그래서 프런트엔드(`print_values.mjs`)가 찍는 값마다 모양을 정해 IR `prints`에 적고, 프롬프트는 그 줄이 있는 함수에만 모양을 알려 줍니다. 예: `` `task` as `Task { id: number, note?: string }` ``
+    - 키 순서는 프로그램의 객체 리터럴에서 읽습니다. 클래스는 부모의 필드, 생성자 매개변수로 만든 필드, 선언한 필드 순서입니다. `?`는 값이 없으면 키도 찍지 않는다는 뜻입니다.
+    - `JSON.parse`로 읽은 값은 `any`로 적고, 크레이트가 담은 `serde_json::Value`를 그대로 찍습니다.
+    - 모양이 같은 값은 묶어서 한 번만 적습니다(`` `other`, `todo` as `Todo { .. }` ``). 함수 하나가 찍는 값과 모양의 글이 모두 2만 자를 넘으면 멈춥니다.
+    - 이런 출력이 없는 프로그램의 프롬프트에는 `js::Shown`과 `js::format_log`도 나오지 않습니다.
+  - 모양은 확실할 때만 알려 줍니다. 확실한 것은 다음뿐입니다.
+    - 문자열, 숫자, 불리언, `null`, `undefined`, 프로그램이 만든 `Date`와 이들의 배열
+    - 객체와 그 배열: 그 타입으로 들어오는 값이 모두 프로그램 안의 객체 리터럴이고, 리터럴들의 키 순서가 같고, `...x`는 모든 필드가 필수인 타입만 펼친 것. 선택 키가 있으면 어디서도 그 키에 `undefined`일 수 있는 값을 넣지 않고, 나중에 대입하지도 않을 때만입니다.
+    - 클래스: 모두 `new C()`로 만들고 하위 클래스가 없는 것. `Record<string, T>`는 `T`가 확실할 때
+    - `JSON.parse(text)`가 준 `any`나 그 일부: 프로그램이 `any`인 값에 아무것도 넣지 않을 때
+    - 경로, 파일 내용, `process.argv`, 오류의 `message`처럼 Node가 글이나 숫자로 주는 값. `fs.constants`는 `constants.F_OK`처럼 하나씩 찍을 때만 됩니다. 인코딩 없이 읽은 파일은 `readFileSync(path).toString()`처럼 글로 바꾼 것만 됩니다.
+  - 나머지는 위의 `node_outside_v1`로 멈추고 이유를 이름에 적습니다. 예: `console.log of an object whose keys main.ts:7 writes in another order`
+    - 출력에 `Map`이나 `Set`이 들어가면 멈춥니다. 그 밖의 라이브러리 객체, 함수, getter나 setter가 있는 객체 리터럴, `bigint`, 심볼, 정규식 결과, `import * as x`의 `x`, 자기와 같은 것을 담을 수 있는 객체, 객체 타입 둘 이상의 유니언도 같습니다.
+    - 만든 곳을 다 볼 수 없는 타입: 어떤 값이 어느 타입으로 들어가는지는 `made_objects.mjs`가 대입, 인자, 반환, 배열과 `Map`에 넣기, 하위 클래스가 다시 쓴 메서드와 필드를 따라가며 봅니다. `any`, 타입 단언(`JSON.parse(text) as Task`), 부르는 쪽이 정하는 타입(`load<Task>(path)`), 타입 검사 함수(`x is Task`), 키가 더 많은 객체에서 온 값이 들어가면 멈춥니다.
+    - 키: 리터럴마다 순서가 다르거나, 나중에 새 키를 넣거나(`t.note = note`), 지우거나(`delete t.note`), `Record`나 선택 키가 있는 타입을 펼친 것(`{ a: 1, ...r }`, `{ ...(due && { due }) }`)
+    - `JSON.parse`의 결과: 프로그램이 `any`인 값에 키나 항목을 넣거나, `JSON.parse(text, reviver)`로 읽은 것. JSON에서 읽은 타입의 `Date`
+    - 빈자리가 있을 수 있는 배열: `new Array(3)`, `delete xs[0]`, `xs.length = n`, 끝을 넘겨 쓸 수 있는 `xs[3] = 1`. `xs[xs.length] = v`, `i < xs.length`까지 도는 반복문의 `xs[i] = v`, `fill`로 만든 배열에 쓰는 것은 됩니다.
+    - 어디서 왔는지 모르는 `any`, `unknown`과 타입 매개변수. `function log(x: unknown) { console.log(x); }`도 멈춥니다. `catch (e)`의 `e`와 오류만 받는 매개변수는 오류로 보지만, 다른 객체를 던지거나 넘기는 곳이 있으면 멈춥니다.
+    - `Object.create`, `Object.defineProperty`, `Object.groupBy`, `Reflect`, `Proxy`가 있는 프로그램의 객체
+  - 다른 출력 방법도 멈춥니다. `console.table`, `dir`, `group`, `count`, `assert`와 `util.inspect`, `util.format`, 첫 문자열의 `%s`·`%d` 같은 지시자, 함수로 넘긴 `console.log`(`xs.forEach(console.log)`. 문자열 하나만 받는 자리는 됩니다)
+  - 남는 한계: TypeScript의 타입이 실제 값과 다른 것은 찾지 못합니다. 없는 자리를 읽은 `xs[9]`를 `string` 매개변수로 넘기면 실제로는 `undefined`인데 `string`으로 봅니다.
 - 값 없이 선언만 한 이름(issue #265): `declare const`, `declare let`, `declare var`, `declare function`, `declare class`와 `declare global`, `.d.ts` 파일의 전역은 실행 환경이 값을 주는 이름이라 뼈대에 자리를 두지 않습니다.
   - 진입점에서 닿는 코드가 그 이름을 읽으면 `name declared without a value (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `declared_without_value`). 닿지 않는 함수에만 있으면 노트만 남깁니다. 선언만 하고 읽지 않으면 아무것도 적지 않습니다.
   - `process`와 `console`은 런타임에 있으므로 직접 선언했어도 멈추지 않고 Node의 것으로 봅니다. 타입은 적은 선언을 따릅니다(`declare const process: any`면 `process.argv`도 `any`).
@@ -339,6 +361,10 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - `cwd`는 `process.cwd()`, `homedir`은 `os.homedir()`입니다. 케이스는 원본과 변환한 프로그램을 서로 다른 임시 폴더에서 돌리므로, 작업 폴더의 절대 경로를 찍는 케이스는 비교에서 늘 다르다고 나옵니다.
   - 이 함수들의 설명은 쓰는 프로그램의 프롬프트에만 들어갑니다. `path`를 불러오는 파일이 하나라도 있거나 소스에 `cwd`, `homedir`이라는 글자가 있으면 넣습니다.
   - Node 24.14.0의 출력 표 `src/skeleton/runtime_js_node/expected_path.rs`와 대조합니다. 표는 `node_path.mjs`가 만듭니다.
+- 출력하는 값(issue #268): `format_log(&[Shown])`은 `console.log(a, b, ..)`가 찍는 글을 줄바꿈 없이 줍니다. 값은 `Shown::from(x)`, `Shown::array(..)`, `Shown::object(..)`, `Shown::class("Task", ..)`, `Shown::undefined()`, `Shown::null()`로 만듭니다.
+  - Node와 같게 하는 것: 안에 든 문자열의 따옴표와 이스케이프, `-0`, 72자에서 줄바꿈, 7개부터의 배열 열 맞춤, 100개까지만 찍는 배열, 세 단계보다 깊은 `[Object]`와 `[Array]`
+  - 첫 문자열에 `%s` 같은 지시자가 있거나, 안에 든 문자열이 10,000자를 넘거나, 열을 맞출 배열에 너비를 모르는 글자(타이 문자, 아랍 문자 등)가 있으면 위의 로캘 함수처럼 종료 코드 101로 멈춥니다.
+  - Node 24.14.0의 출력 표 `src/skeleton/runtime_js_node/expected_log.rs`와 대조합니다. 표는 `node_log.mjs`가 만듭니다.
 - 프로세스: `argv`, `stdout_write`, `stderr_write`, `console_log`, `console_error`, `set_exit_code`, `exit_code`, `exit`
 - 파일: 읽기는 `read_file_utf8`, `read_stdin_utf8`, `exists`입니다. 파일을 바꾸는 함수는 이름이 `rt_`로 시작합니다: `rt_write_file(path, data, mode)`(`writeFileSync`), `rt_append_file(path, data, mode)`(`appendFileSync`), `rt_mkdir(path, recursive, mode)`(`mkdirSync`, `{ recursive: true }`). `mode`는 원본의 `{ mode: 0o600 }`(또는 `mkdirSync(p, 0o700)`의 숫자)를 `Some(0o600)`으로 옮긴 것이고, 원본에 없으면 `None`(Node 기본값 0o666, 0o777)입니다. Node처럼 umask가 적용되고, 이미 있는 파일은 권한을 그대로 두며, `recursive`면 새로 만든 폴더 모두가 그 권한을 받습니다(Node 26.12.1에서 확인, issue #21). 오류 문구는 Node 26의 실제 출력과 같습니다(`EEXIST: file already exists, mkdir 'd'`, `ENOTDIR: not a directory, open 'f/a.txt'`). `recursive`일 때 Node가 돌려주는 값(처음 만든 폴더)은 v1 범위 밖입니다.
 

@@ -1294,6 +1294,7 @@ fn help_and_version_exit_0() {
         "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
         "           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다. Java는",
         "           --skeleton-only로 뼈대까지만 받습니다(docs/convert-java.md).",
+        "           Kotlin은 아직 받지 않습니다. 샘플의 record와 compare만 됩니다.",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}\n{text}");
     }
@@ -1303,9 +1304,9 @@ fn help_and_version_exit_0() {
 }
 
 /// The source file does not parse, so a run that reads the project first
-/// ends with another error (as does one without the Go or Java toolchain).
+/// ends with another error (as does one without the language's toolchain).
 #[test]
-fn a_partial_conversion_refuses_a_go_or_java_project_before_reading_it() {
+fn a_partial_conversion_refuses_a_go_java_or_kotlin_project_before_reading_it() {
     refuses_a_partial_conversion(
         "go",
         &[
@@ -1318,6 +1319,11 @@ fn a_partial_conversion_refuses_a_go_or_java_project_before_reading_it() {
         "java",
         &[("src/app/Main.java", "not a Java file\n")],
         "app/Main.java:Main.main",
+    );
+    refuses_a_partial_conversion(
+        "kotlin",
+        &[("src/app/Main.kt", "not a Kotlin file\n")],
+        "app/Main.kt:main",
     );
 }
 
@@ -1361,25 +1367,44 @@ fn refuses_a_partial_conversion(lang: &str, files: &[(&str, &str)], function: &s
     }
 }
 
-/// Issue #344: the model's part of a Java conversion is not here yet.
-/// `convert` says so before it writes anything or asks a model, however it
-/// learned the language.
+/// Issues #344 and #345: the model's part of a Java conversion is not here
+/// yet, and Kotlin has only `record` and `compare`. `convert` says so before
+/// it writes anything or asks a model, however it learned the language.
 #[test]
-fn convert_writes_only_the_skeleton_of_a_java_project() {
+fn convert_refuses_what_it_cannot_do_for_java_and_kotlin_yet() {
+    refuses_to_convert(
+        "java",
+        "Java는 아직 뼈대까지만 변환합니다. 함수의 본문을 모델이 채우는 변환은 준비 중이니 --skeleton-only를 주세요(docs/convert-java.md)",
+        &[],
+        "app/Main.java",
+        "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n",
+        "java/tabbook",
+    );
+    refuses_to_convert(
+        "kotlin",
+        "Kotlin 변환은 아직 지원하지 않습니다. Kotlin 샘플은 record와 compare만 됩니다",
+        &["--skeleton-only"],
+        "app/Main.kt",
+        "package app\n\nfun main() {}\n",
+        "kotlin/stride",
+    );
+}
+
+/// `more` are the options that change nothing about it.
+fn refuses_to_convert(lang: &str, why: &str, more: &[&str], file: &str, main: &str, sample: &str) {
     let tmp = tempfile::tempdir().unwrap();
-    let main =
-        "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n";
     let guessed = tmp.path().join("guessed");
-    write(&guessed.join("src/app/Main.java"), main);
-    // `--lang java` is taken at its word, whatever the files are.
+    write(&guessed.join("src").join(file), main);
+    // `--lang` is taken at its word, whatever the files are.
     let told = tmp.path().join("told");
     write(&told.join("src/main.py"), "LIMIT = 3\n");
-    let sample = repo().join("samples/java/tabbook");
+    let sample = repo().join("samples").join(sample);
     let to = tmp.path().join("out");
-    let runs: [(&Path, &[&str]); 3] = [
+    let runs: [(&Path, &[&str]); 4] = [
         (&guessed, &[]),
-        (&told, &["--lang", "java"]),
-        (&sample, &[]),
+        (&guessed, more),
+        (&told, &["--lang", lang]),
+        (&sample, more),
     ];
     for (project, options) in runs {
         let out = rustport()
@@ -1392,15 +1417,12 @@ fn convert_writes_only_the_skeleton_of_a_java_project() {
             .unwrap();
         assert_eq!(
             stderr_text(&out),
-            format!(
-                "rustport: Java는 아직 뼈대까지만 변환합니다. 함수의 본문을 모델이 채우는 변환은 준비 중이니 --skeleton-only를 주세요(docs/convert-java.md): {}\n",
-                project.display()
-            ),
-            "{options:?}"
+            format!("rustport: {why}: {}\n", project.display()),
+            "{lang} {options:?}"
         );
-        assert_eq!(out.status.code(), Some(2), "{options:?}");
-        assert_eq!(stdout_text(&out), "", "{options:?}");
-        assert!(!to.exists(), "{options:?}");
+        assert_eq!(out.status.code(), Some(2), "{lang} {options:?}");
+        assert_eq!(stdout_text(&out), "", "{lang} {options:?}");
+        assert!(!to.exists(), "{lang} {options:?}");
     }
 }
 

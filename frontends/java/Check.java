@@ -71,7 +71,8 @@ final class Check extends TreePathScanner<Void, Void> {
             "java.nio.file", "java.nio.charset", "java.math");
     /** Methods with a body of their own that a program may replace. */
     private static final Set<String> REPLACED = Set.of("java.lang.Object.equals(Object)", "java.lang.Object.hashCode()",
-            "java.lang.Object.toString()", "java.lang.Enum.toString()", "java.lang.Throwable.getMessage()", "java.lang.Throwable.toString()",
+            "java.lang.Object.toString()", "java.lang.Record.equals(Object)", "java.lang.Record.hashCode()", "java.lang.Record.toString()",
+            "java.lang.Enum.toString()", "java.lang.Throwable.getMessage()", "java.lang.Throwable.toString()",
             "java.util.Iterator.remove()");
     private static final Set<String> THREADS = Set.of("java.lang.Thread", "java.lang.ThreadLocal", "java.lang.Runtime");
     private static final Set<String> REFLECTION = Set.of("java.lang.Class", "java.lang.ClassLoader", "java.lang.Module",
@@ -125,7 +126,7 @@ final class Check extends TreePathScanner<Void, Void> {
         if (tree != null && Modern.isRecordPattern(tree)) {
             Project.TypeInfo record = project.type(Project.element(type(Modern.recordType(tree))));
             // The pattern would run the program's code, and wrap what it throws.
-            if (record != null && record.methods.stream().anyMatch(m -> record.isAccessor(m) && !project.isImplicit(m))) {
+            if (record != null && record.methods.stream().anyMatch(m -> record.component(m) != null)) {
                 outside(tree, "record pattern on a record with an accessor of its own (" + record.name + ")");
             }
         }
@@ -172,6 +173,9 @@ final class Check extends TreePathScanner<Void, Void> {
                 if (!project.isProject(over) && !mayReplace(over)) {
                     outside(method.tree, "a method of the Java runtime overridden (" + path(over) + ")");
                 }
+            }
+            for (ExecutableElement given : method.givenByLibrary) {
+                called(method.tree, (TypeElement) given.getEnclosingElement(), given, null);
             }
         }
         return super.visitClass(tree, null);
@@ -246,6 +250,7 @@ final class Check extends TreePathScanner<Void, Void> {
         Element element = project.source.trees.getElement(getCurrentPath());
         if (element != null) {
             raw(tree, element.asType());
+            surrogate(tree, ((VariableElement) element).getConstantValue());
         }
         return super.visitVariable(tree, null);
     }
@@ -521,10 +526,15 @@ final class Check extends TreePathScanner<Void, Void> {
 
     @Override
     public Void visitLiteral(LiteralTree tree, Void unused) {
-        if (tree.getValue() instanceof String text && text.codePoints().anyMatch(c -> c >= 0xD800 && c <= 0xDFFF)) {
-            outside(tree, Report.UNPAIRED_SURROGATE + " in a string");
-        }
+        surrogate(tree, tree.getValue());
         return null;
+    }
+
+    /** Half a character: no string of the converted program can hold it. */
+    private void surrogate(Tree at, Object value) {
+        if (value instanceof String text && text.codePoints().anyMatch(c -> c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE)) {
+            outside(at, Report.UNPAIRED_SURROGATE + " in a string");
+        }
     }
 
     @Override
@@ -603,7 +613,18 @@ final class Check extends TreePathScanner<Void, Void> {
                         + project.plain(right) + ")");
             }
         }
+        if (tree.getKind() == Tree.Kind.PLUS && !type(tree).getKind().isPrimitive()) {
+            joins(tree.getLeftOperand());
+            joins(tree.getRightOperand());
+        }
         return super.visitBinary(tree, null);
+    }
+
+    /** {@code text + '\ud83d'}. */
+    private void joins(ExpressionTree operand) {
+        if (type(operand).getKind() == TypeKind.CHAR && Formats.constant(project, unit, operand) instanceof Character unit) {
+            surrogate(operand, unit.toString());
+        }
     }
 
     /** Strings and boxed numbers: whether two are one object is the JVM's choice. */

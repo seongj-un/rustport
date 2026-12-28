@@ -28,6 +28,7 @@ You need Linux with Landlock ABI 3 or later (Linux 6.2 or later). On macOS or Wi
 - `cc` and `clang-18`
 - Go 1.27 (CI uses 1.27.5)
 - JDK 25 (CI uses Temurin 25.0.5.1), with `java` and `javac` on your `PATH`
+- Kotlin 2.5.0, with `kotlinc` on your `PATH` (unpack `kotlin-compiler-2.5.0.zip` from the [release](https://github.com/JetBrains/kotlin/releases/tag/v2.5.0))
 
 To send a pull request, fork the repository first. In the fork form, clear "Copy the `main` branch only", because you need `staging` too. Then use the address of your fork below.
 

@@ -37,6 +37,7 @@
 - `enum_values`(TypeScript만, issue #271): 다른 파일에 선언한 `enum`의 멤버를 쓰는 곳. `file`, `line`, `declared`(선언한 파일), `enum`, `member`(쓴 그대로, `Result.HomeWin`), `value`(`"H"`나 `5`). `enum` 자체를 쓰는 곳(`Object.keys(Level)`)에는 멤버를 모두 적습니다. 실행 중에 계산하는 값은 적지 않습니다. 없으면 빠집니다.
 - `waits`(TypeScript만, issue #269): `async` 함수가 시작하는 줄과 약속을 기다리는 줄(`await f()`, 진입 파일의 마지막 `main()`). `file`과 `line`. 모두 적힌 순서대로 실행되므로 뼈대에서는 보통 함수와 호출이고, 프롬프트에 그렇게 적습니다. 없으면 빠집니다.
 - `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부), `by_interface`(trait이 된 interface로 부른 메서드가 줌, issue #157. `false`면 빠짐). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 준 함수가 그 값을 꺼내고 비웠으면(`const all = this.rows; this.rows = []; return all;`) 더는 객체의 일부가 아니므로 넣지 않습니다. 다른 열쇠를 지우거나, 지운 뒤 다른 `return`이나 `throw`로 끝나는 가지는 세지 않습니다. 꺼냈는지 알 수 없는 것(`this.rows = this.rows.filter(..)`)이 있으므로 프롬프트는 "값이 아직 그 안에 있으면"이라고 적습니다. 한 문장에는 값 5개, 한 슬롯에는 문장 8개까지만 적고 나머지는 개수와 줄 번호로 적습니다. 없으면 빠집니다.
+- `prints`(TypeScript만, 비어 있으면 빠짐, issue #268): `console.log`, `info`, `debug`, `error`, `warn`이 문자열 하나가 아닌 것을 찍는 자리. `file`, `line`, `shapes`(문자열, 숫자, 불리언이 아닌 인자마다 `text`는 인자의 소스, `shape`는 Node가 보여 주는 모양)
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
 - `library_calls`: C와 Go, Java만 채우고, 비어 있으면 JSON에서 빠집니다. Java는 아래 "Java 필드"에 적은 대로 쓰고, 다음은 C와 Go의 설명입니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(C는 `sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184. Go는 `fmt.Scan`과 `Fscan`, `Sscan` 계열, `skeleton::RUNTIME_GO_SCAN`, issue #312).
 - 모든 선언과 함수에는 `snippet`(`span`과 원문 `source`)이 있습니다. 모델에게 보내는 원문이 이것입니다.
@@ -116,22 +117,22 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
   - `kind`(`class`, `record`, `enum`, `interface`), `binary_name`(`shop.Main$Row`), `modifiers`(언어가 붙이는 것 포함), `type_bounds`(타입 매개변수의 상한), `implements`, `permits`(봉인된 타입을 잇는 클래스, 적지 않았어도 채움).
   - `outer`(둘러싼 클래스), `holds_outer`(바깥 객체를 정말 쓸 때만 참), `local`(선언한 메서드의 `signature`), `anonymous`, `captures`(가져다 쓰는 지역 변수).
   - `changed`: 만들어진 뒤에, 또는 다른 코드가 볼 수 있게 된 뒤에 필드가 바뀌는 객체가 있음. 이때 뼈대는 공유 손잡이를 씁니다. 상속으로 이어진 클래스는 함께 참입니다. 필드가 담은 컬렉션이나 배열을 바꾸는 것은 세지 않습니다(그 컬렉션이 따로 객체입니다). `changed_because`에 이유를 5개까지 적습니다.
-  - `identity`: 두 객체가 같은 객체인지 묻는 코드가 있음(`==`, 자기 `equals`나 `hashCode`가 없는 클래스의 것).
+  - `identity`: 두 객체가 같은 객체인지 묻는 코드가 있음(`==`, `Object`의 `equals`나 `hashCode`). 자기 `equals`가 없는 클래스가 집합의 원소나 맵의 키가 되는 것(`Collectors.toSet()`, `Set.copyOf`)과 `super.equals(o)`도 셉니다.
   - `constants`(열거형: `name`, `source`, `line`, 몸이 있는 상수면 그 클래스 `body`), `constructors`.
   - `static_init`: 클래스를 처음 쓸 때 한 번 도는 것을 도는 순서로. 열거형의 상수, 그 뒤에 컴파일 시점 상수가 아닌 정적 필드와 `static { .. }`. `field`가 없으면 블록입니다. `static_plain`이 참이면 값만 만들어서 언제 돌아도 차이가 없습니다. `static_raises`는 그 코드가 끝날 수 있는 예외이고, 그때 클래스를 처음 쓴 자리는 `ExceptionInInitializerError`로 끝납니다. `instance_init`은 `super(..)` 뒤에 객체마다 도는 것입니다.
-- 필드의 `literal`: 컴파일 시점 상수의 값(`char`는 숫자). NaN과 무한대는 JSON에 쓸 수 없어 빠집니다. `mutated`: 객체(정적 필드는 클래스)가 만들어진 뒤에 바뀜.
+- 필드의 `literal`: 컴파일 시점 상수의 값(`char`는 숫자). NaN과 무한대는 JSON에 쓸 수 없어 빠집니다. `mutated`: 바뀌는 것이 다른 코드에 보임. 객체(정적 필드는 클래스)가 만들어진 뒤에 바뀌거나, 값을 넣기 전에 읽습니다(생성자가 부른 메서드, 정적 초기화 도중에 부른 코드). 넣기 전에 읽을 수 있는 필드에는 `jvm_nullable`도 붙습니다.
 - `jvm`(메서드와 생성자)
-  - `signature`: 이름과 지운 매개변수 타입(`add(java.lang.String,int)`). 이름이 같은 메서드가 여럿이라 이것으로 구분합니다. `type_bounds`, `modifiers`, `overrides`(재정의한 메서드), `overridden`(프로그램의 다른 메서드가 재정의함), `compact`(레코드의 짧은 생성자), `implicit`(Java가 만든 생성자. 원문이 비어 있음). 레코드의 접근자처럼 Java가 만든 메서드는 적지 않습니다.
+  - `signature`: 이름과 지운 매개변수 타입(`add(java.lang.String,int)`). 이름이 같은 메서드가 여럿이라 이것으로 구분합니다. `type_bounds`, `modifiers`, `overrides`(재정의한 메서드), `overridden`(프로그램의 다른 메서드가 재정의함. 원문에 없는 메서드가 대신하는 것도 셈: 레코드의 접근자, 열거형의 `name()`, JDK 클래스에서 물려받은 `getMessage()`), `compact`(레코드의 짧은 생성자), `implicit`(Java가 만든 생성자. 원문이 비어 있음). 레코드의 접근자처럼 Java가 만든 메서드는 적지 않습니다.
   - `mutates_this`(메서드의 필드): 자기 객체의 필드에 대입하거나, 그런 메서드를 자기 객체에서 부르거나, 그런 메서드가 재정의함. 필드가 담은 컬렉션을 바꾸는 것과 바깥 객체의 필드에 대입하는 것은 세지 않습니다.
   - `declared_throws`: `throws` 절.
-  - `raises`(함수의 필드)와 `traps`: 잡히지 않고 밖으로 나갈 수 있는 예외의 바이너리 이름. `traps`는 연산과 JDK 호출이 내는 검사하지 않는 예외(`a[i]`, `list.get(i)`, null) 가운데 프로그램의 어떤 코드도 알아차릴 수 없는 것입니다. 위로 올라가는 길에 잡는 `catch`도, 도는 `finally`나 `close()`도 없어서 그 자리에서 스택 추적과 상태 1로 끝납니다. `throw`가 던지는 것과 나머지는 `raises`이고, `raises`가 있을 때만 `throws`가 참입니다. 재정의되는 메서드의 `raises`는 재정의한 메서드들의 것을 합칩니다.
-- `file_modes`: 파일이나 폴더를 만드는 호출. `target`은 경로의 원문이고, 권한을 줄 수 있는 호출은 범위 밖이라 `mode`는 언제나 `null`, `bound`는 파일 438(0666), 폴더 511(0777)입니다. `static_init`과 `instance_init`의 단계에도 있습니다.
+  - `raises`(함수의 필드)와 `traps`: 잡히지 않고 밖으로 나갈 수 있는 예외의 바이너리 이름. `traps`는 함수의 코드와 그 안의 람다에서 연산과 JDK 호출이 내는 검사하지 않는 예외(`a[i]`, `list.get(i)`, null) 가운데 프로그램의 어떤 코드도 알아차릴 수 없는 것입니다. 위로 올라가는 길에 잡는 `catch`도, 도는 `finally`나 `close()`도 없어서 그 자리에서 스택 추적과 상태 1로 끝납니다. `throw`가 던지는 것과 나머지는 `raises`이고, `raises`가 있을 때만 `throws`가 참입니다. 재정의되는 메서드의 `raises`는 재정의한 메서드들의 것을 합칩니다.
+- `file_modes`: 파일이나 폴더를 만드는 호출. `target`은 경로의 원문이고, 권한을 줄 수 있는 호출은 범위 밖이라 `mode`는 언제나 `null`, `bound`는 파일 438(0666), 폴더 511(0777)입니다. `folder`가 참이면 폴더를 만드는 호출입니다(`Files.createDirectory`는 이름에 `mkdir`가 없어 이름으로는 모릅니다). `options`는 파일을 어떻게 여는지 정하는 인자의 원문입니다: 여는 옵션(그 배열을 담은 변수 포함), 덧쓸지 정하는 참과 거짓(`new FileWriter(name, true)`의 `true`), 부르는 쪽이 정하는 메서드 참조이면 그 참조. 그런 인자가 없으면 `null`이고 새로 씁니다. 메서드 말고도 `jvm.constructors`와, `static_init`과 `instance_init`의 단계에 있습니다.
 - 타입
   - `jvm_int`(`bits` 8, 16, 32, 64), `jvm_float`(`bits` 32, 64), `jvm_char`(UTF-16 단위). `jvm_int`는 부호가 있습니다. Kotlin의 `UInt`가 필요해지면 `unsigned: true`를 더할 수 있고, 없으면 부호가 있는 것입니다.
   - `jvm_boxed`(`of`): `Integer` 같은 객체. `jvm_array`(`element`). `jvm_wildcard`(`bound`: `none`, `extends`, `super`. `none`이 아니면 `target`).
   - `jvm_nullable`(`target`): null이 올 수 있음. 이것이 없는 참조 타입에는 null이 오지 않음을 프로그램 전체의 값 흐름으로 확인했습니다. 타입 매개변수 `T`에는 그 메서드나 클래스가 스스로 null을 만들 때만 붙습니다(`return all.isEmpty() ? null : all.get(0)`). 부르는 쪽이 null을 넣는 것은 부르는 쪽의 타입에만 보입니다.
   - JDK의 클래스는 `runtime`(`java.util.List`), `String`은 `string`입니다.
-- 알려진 빈틈(적지 않습니다): `StackOverflowError`와 `OutOfMemoryError`, 더 좁은 타입의 배열을 넓은 타입으로 받아 넣을 때의 `ArrayStoreException`, 도는 중인 컬렉션을 다른 메서드가 바꿀 때의 `ConcurrentModificationException`, 기본 로캘에 따라 달라지는 서식(C 로캘로 봅니다).
+- 알려진 빈틈(적지 않습니다): `StackOverflowError`와 `OutOfMemoryError`, 더 좁은 타입의 배열을 넓은 타입으로 받아 넣을 때의 `ArrayStoreException`, 도는 중인 컬렉션을 다른 메서드가 바꾸거나 다른 이름으로 바꿀 때의 `ConcurrentModificationException`, 기본 로캘에 따라 달라지는 서식(C 로캘로 봅니다).
 
 ## 프런트엔드 실행
 

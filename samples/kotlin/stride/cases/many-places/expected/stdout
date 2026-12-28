@@ -1,0 +1,36 @@
+day  what    km   time  pace  note
+  1  run   2.00  12:00  6:00  ann
+  2  run   2.25  13:02  5:48  bay
+  3  run   2.50  14:04  5:38  creek
+  4  run   2.75  15:06  5:29  dam
+  5  run   3.00  16:08  5:23  east
+  6  run   3.25  17:10  5:17  field
+  7  run   3.50  18:12  5:12  gate
+  8  run   3.75  19:14  5:08  hill
+  9  run   4.00  20:16  5:04  isle
+ 10  run   4.25  21:18  5:01  jetty
+ 11  run   4.50  22:20  4:58  keep
+ 12  run   4.75  23:22  4:55  lake
+ 13  run   5.00  24:24  4:53  mill
+ 14  run   5.25  25:26  4:51  north
+ 15  run   5.50  26:28  4:49  oaks
+ 16  run   5.75  27:30  4:47  park
+ 17  run   6.00  28:32  4:45  quay
+ 18  run   6.25  29:34  4:44  river
+ 19  run   6.50  30:36  4:42  south
+ 20  run   6.75  31:38  4:41  track
+ 21  run   7.00  32:40  4:40  union
+ 22  run   7.25  33:42  4:39  vale
+ 23  run   7.50  34:44  4:38  wood
+ 24  run   7.75  35:46  4:37  yard
+week  1 |========= 19.3
+week  2 |=============== 31.5
+week  3 |===================== 43.8
+week  4 |=========== 22.5
+         0    10   20   30   40
+kinds: {run=24}
+places: {ann=2.0, yard=7.75, south=6.5, north=5.25, quay=6.0, oaks=5.5, union=7.0, mill=5.0, hill=3.75, dam=2.75, isle=4.0, east=3.0, vale=7.25, field=3.25, creek=2.5, keep=4.5, wood=7.5, river=6.25, jetty=4.25, gate=3.5, bay=2.25, track=6.75, lake=4.75, park=5.75}
+best pace over 0-5 km: 4:55/km
+best pace over 5-10 km: 4:37/km
+longest: 7.75 km on day 24, yard
+km in all: 117.0

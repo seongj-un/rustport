@@ -27,6 +27,8 @@
  * <li>{@code equals}, {@code hash}, {@code order}, {@code text}: calls the
  *     {@code equals}, {@code hashCode}, {@code compareTo} or
  *     {@code toString} of what it gets or holds
+ * <li>{@code refuses}: gives a collection that may fail on a null key or
+ *     element, also when it is only looked for
  * <li>{@code file}, {@code folder}: makes one, with the permission bits 0666 or 0777
  * <li>{@code format}, {@code regex}: its first String is a format or a
  *     pattern, which may be wrong
@@ -44,7 +46,7 @@ final class LibraryTable {
         clone()
         = java.lang.Record
         = java.lang.Enum
-        name(); ordinal(); compareTo(Enum); equals(Object); toString(); hashCode() hash
+        name(); ordinal(); compareTo(Enum) nonnull; equals(Object); toString(); hashCode() hash
         = java.lang.Comparable implement
         compareTo(Object) order
         = java.lang.Iterable implement
@@ -206,7 +208,7 @@ final class LibraryTable {
         getFirst() NoSuchElementException; getLast() NoSuchElementException; reversed()
         addFirst(Object) changes; addLast(Object) changes
         removeFirst() changes NoSuchElementException; removeLast() changes NoSuchElementException
-        of(*) fixed nonnull; copyOf(Collection) fixed nonnull
+        of(*) fixed nonnull refuses; copyOf(Collection) fixed nonnull refuses
         = java.util.ArrayList
         new(); new(int) IllegalArgumentException; new(Collection)
         = java.util.LinkedList
@@ -223,14 +225,15 @@ final class LibraryTable {
         removeFirst() NoSuchElementException; removeLast() NoSuchElementException
         getFirst() NoSuchElementException; getLast() NoSuchElementException; descendingIterator()
         = java.util.ArrayDeque
-        new(); new(int); new(Collection) nonnull
+        new() refuses; new(int) refuses; new(Collection) nonnull refuses
         add(Object) nonnull; push(Object) nonnull; offer(Object) nonnull; addFirst(Object) nonnull; addLast(Object) nonnull
         offerFirst(Object) nonnull; offerLast(Object) nonnull
         = java.util.PriorityQueue
-        new(); new(int) IllegalArgumentException; new(Comparator); new(int,Comparator) IllegalArgumentException; new(Collection) order
+        new() refuses; new(int) refuses IllegalArgumentException; new(Comparator) refuses
+        new(int,Comparator) refuses IllegalArgumentException; new(Collection) order refuses
         add(Object) nonnull order ClassCastException; offer(Object) nonnull order ClassCastException
         = java.util.Set
-        of(*) fixed salted nonnull IllegalArgumentException; copyOf(Collection) fixed salted nonnull
+        of(*) fixed salted nonnull refuses hash IllegalArgumentException; copyOf(Collection) fixed salted nonnull refuses hash
         = java.util.HashSet
         new() hashed; new(int) hashed IllegalArgumentException; new(int,float) hashed IllegalArgumentException
         new(Collection) hashed hash
@@ -245,10 +248,11 @@ final class LibraryTable {
         headSet(Object,boolean) order; tailSet(Object,boolean) order
         subSet(Object,boolean,Object,boolean) order IllegalArgumentException
         = java.util.TreeSet
-        new(); new(Comparator); new(Collection) order ClassCastException
+        new() refuses; new(Comparator) refuses; new(Collection) order refuses ClassCastException
         add(Object) nonnull order ClassCastException
         = java.util.EnumSet
-        noneOf(Class); allOf(Class); of(*); range(Enum,Enum) IllegalArgumentException; copyOf(Collection) IllegalArgumentException
+        noneOf(Class) refuses; allOf(Class) refuses; of(*) nonnull refuses; range(Enum,Enum) nonnull refuses IllegalArgumentException
+        copyOf(Collection) refuses IllegalArgumentException
         = java.util.Map
         size(); isEmpty(); get(Object) null hash order; getOrDefault(Object,Object) hash order; containsKey(Object) hash order
         containsValue(Object) equals; put(Object,Object) null changes hash order; putAll(Map) changes hash order
@@ -257,8 +261,9 @@ final class LibraryTable {
         merge(Object,Object,BiFunction) null changes hash order; compute(Object,BiFunction) null changes hash order
         computeIfAbsent(Object,Function) changes hash order; computeIfPresent(Object,BiFunction) null changes hash order
         replace(Object,Object) null changes hash order
-        of(*) fixed salted nonnull IllegalArgumentException; ofEntries(Entry[]) fixed salted nonnull IllegalArgumentException
-        copyOf(Map) fixed salted nonnull; entry(Object,Object) nonnull
+        of(*) fixed salted nonnull refuses hash IllegalArgumentException
+        ofEntries(Entry[]) fixed salted nonnull refuses hash IllegalArgumentException
+        copyOf(Map) fixed salted nonnull refuses hash; entry(Object,Object) nonnull
         = java.util.HashMap
         new() hashed; new(int) hashed IllegalArgumentException; new(int,float) hashed IllegalArgumentException
         new(Map) hashed hash
@@ -276,10 +281,10 @@ final class LibraryTable {
         headMap(Object,boolean) order; tailMap(Object,boolean) order
         subMap(Object,boolean,Object,boolean) order IllegalArgumentException
         = java.util.TreeMap
-        new(); new(Comparator); new(Map) order ClassCastException
+        new() refuses; new(Comparator) refuses; new(Map) order refuses ClassCastException
         put(Object,Object) null order ClassCastException
         = java.util.EnumMap
-        new(Class); new(Map) IllegalArgumentException
+        new(Class) refuses; new(Map) refuses IllegalArgumentException
         = java.util.Map.Entry
         getKey(); getValue(); setValue(Object) changes; comparingByKey(); comparingByValue()
         comparingByKey(Comparator); comparingByValue(Comparator)
@@ -503,10 +508,10 @@ final class LibraryTable {
         anyMatch(DoublePredicate); allMatch(DoublePredicate); noneMatch(DoublePredicate); findFirst(); summaryStatistics()
         = java.util.stream.Collector lazy
         = java.util.stream.Collectors
-        toList(); toSet() hashed hash; toUnmodifiableList() fixed nonnull; toUnmodifiableSet() fixed salted nonnull hash
+        toList(); toSet() hashed hash; toUnmodifiableList() fixed nonnull refuses; toUnmodifiableSet() fixed salted nonnull refuses hash
         toCollection(Supplier) hash order; toMap(Function,Function) hashed hash IllegalStateException
         toMap(Function,Function,BinaryOperator) hashed hash; toMap(Function,Function,BinaryOperator,Supplier) hash order
-        toUnmodifiableMap(Function,Function) fixed salted nonnull hash IllegalStateException
+        toUnmodifiableMap(Function,Function) fixed salted nonnull refuses hash IllegalStateException
         groupingBy(Function) hashed hash; groupingBy(Function,Collector) hashed hash; groupingBy(Function,Supplier,Collector) hash order
         partitioningBy(Predicate); partitioningBy(Predicate,Collector)
         joining(); joining(CharSequence); joining(CharSequence,CharSequence,CharSequence)

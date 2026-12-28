@@ -1,0 +1,18 @@
+day  what     km   time   pace  note
+  1  run   10.00  50:00   5:00
+  1  run    5.50  30:00   5:27
+  1  run    5.00  25:00   5:00
+  1  run    0.50   2:30   5:00
+  1  run    8.00  40:00   5:00
+  1  swim   0.25
+  1  swim   1.00  20:00  20:00
+  7  run    0.00   0:00   0:00
+week  1 |=============== 30.3
+         0    10   20   30
+kinds: {run=6, swim=2}
+places: {}
+best pace over 0-5 km: 0:00/km
+best pace over 5-10 km: 5:00/km
+best pace over 10-15 km: 5:00/km
+longest: 10.0 km on day 1
+km in all: 30.25001

@@ -12,6 +12,9 @@ import java.util.List;
 import java.util.stream.Collectors;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.TypeElement;
+import javax.lang.model.element.VariableElement;
+import javax.lang.model.type.ArrayType;
+import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 
 /** The calls in a piece of code that make files or folders, with every permission bit they can give. */
@@ -20,8 +23,15 @@ final class FileWrites extends TreeScanner<Void, Void> {
     private static final int FILE = 0666;
     private static final int FOLDER = 0777;
 
-    /** {@code target}: the path as written; {@code options}: the open options as written. */
-    record Write(String call, int line, String target, String options, int bound, boolean inFunction) {}
+    /**
+     * {@code target}: the path as written; {@code options}: what says how the
+     * file is opened, as written; null when nothing does.
+     */
+    record Write(String call, int line, String target, String options, boolean folder, boolean inFunction) {
+        int bound() {
+            return folder ? FOLDER : FILE;
+        }
+    }
 
     private final Project project;
     private final Source.Unit unit;
@@ -87,13 +97,25 @@ final class FileWrites extends TreeScanner<Void, Void> {
         boolean isFile = member.owner().equals("java.io.File");
         String target = isFile ? on == null ? null : shown(on) : args.isEmpty() ? null : shown(args.get(0));
         String options = args.stream().filter(a -> isOption(project.typeOf(unit, a))).map(this::shown).collect(Collectors.joining(", "));
-        found.add(new Write(member.path(), unit.line(at), target, options.isEmpty() ? null : cut(options),
-                member.is("folder") ? FOLDER : FILE, functions > 0));
+        if (at instanceof MemberReferenceTree && takesOption(called, project.functionalMethod(Project.element(project.typeOf(unit, at))))) {
+            // Who calls it gives the options.
+            options = shown(at);
+        }
+        found.add(new Write(member.path(), unit.line(at), target, options.isEmpty() ? null : cut(options), member.is("folder"), functions > 0));
     }
 
+    /** An open option, an array of them, or whether to append: {@code new FileWriter(name, true)}. */
     private boolean isOption(TypeMirror type) {
+        if (type instanceof ArrayType array) {
+            return isOption(array.getComponentType());
+        }
         TypeElement element = Project.element(type);
-        return element != null && project.isSubtype(element, "java.nio.file.OpenOption");
+        return type.getKind() == TypeKind.BOOLEAN || element != null && project.isSubtype(element, "java.nio.file.OpenOption");
+    }
+
+    private boolean takesOption(ExecutableElement called, ExecutableElement asked) {
+        List<? extends VariableElement> params = called.getParameters();
+        return asked != null && asked.getParameters().size() >= params.size() && params.stream().anyMatch(p -> isOption(p.asType()));
     }
 
     private String shown(Tree tree) {

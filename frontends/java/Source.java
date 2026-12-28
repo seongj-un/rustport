@@ -4,6 +4,7 @@ import com.sun.source.tree.Tree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
 import com.sun.source.util.Trees;
+import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -46,10 +47,10 @@ final class Source {
     private static final int EXCERPT = 120;
     /** Errors and dependencies named in one message. */
     private static final int SHOWN = 20;
+    /** What the JDK reads for the bytes of a name that are no character. */
+    private static final int UNREADABLE = 0xFFFD;
 
-    private static final Pattern XML_COMMENT = Pattern.compile("<!--.*?-->", Pattern.DOTALL);
     private static final Pattern XML_DEPENDENCY = Pattern.compile("<dependency[\\s>]");
-    private static final Pattern CODE_COMMENT = Pattern.compile("/\\*.*?\\*/|//[^\\n]*", Pattern.DOTALL);
     /** A block that is not empty. */
     private static final Pattern GRADLE_DEPENDENCIES = Pattern.compile("\\bdependencies\\s*\\{\\s*(?=[^\\s}])");
     private static final Pattern MANIFEST_MAIN = Pattern.compile("(?m)^Main-Class:\\s*(\\S+)\\s*$");
@@ -214,20 +215,27 @@ final class Source {
             if (texts.size() == MAX_FILES || total > MAX_TOTAL) {
                 throw new Refused("more than " + MAX_FILES + " Java files or " + MAX_TOTAL + " bytes");
             }
-            texts.put(name, content(file, name, attributes));
+            if (name.codePoints().anyMatch(c -> Character.isISOControl(c) || c == UNREADABLE)) {
+                throw new Refused("file name with a control character, or not in UTF-8: " + name);
+            }
+            if (texts.put(name, content(file, name, attributes)) != null) {
+                throw new Refused("two files with one name: " + name);
+            }
         } else if (last.endsWith(".kt") || last.endsWith(".kts") && !last.startsWith("build.") && !last.startsWith("settings.")) {
             report.unsupported(name, "source file of another language (Kotlin)");
         } else if (last.equals("pom.xml") || last.equals("ivy.xml")) {
-            buildFile(name, content(file, name, attributes), XML_COMMENT, XML_DEPENDENCY);
+            buildFile(name, withoutComments(content(file, name, attributes), "<!--", "-->", null), XML_DEPENDENCY);
         } else if (last.endsWith(".gradle") || last.endsWith(".gradle.kts")) {
-            buildFile(name, content(file, name, attributes), CODE_COMMENT, GRADLE_DEPENDENCIES);
+            buildFile(name, withoutComments(content(file, name, attributes), "/*", "*/", "//"), GRADLE_DEPENDENCIES);
         } else if (last.equals("MANIFEST.MF")) {
             manifest(name, content(file, name, attributes));
         }
     }
 
     private String relative(Path file) {
-        return root.relativize(file).toString().replace('\\', '/');
+        String name = root.relativize(file).toString();
+        // Elsewhere a backslash is a character of the name like any other.
+        return File.separatorChar == '\\' ? name.replace('\\', '/') : name;
     }
 
     private static String content(Path file, String name, BasicFileAttributes attributes) throws Refused, IOException {
@@ -246,14 +254,44 @@ final class Source {
     }
 
     /** Adds the places where a build file names a dependency, comments left out. */
-    private void buildFile(String name, String text, Pattern comment, Pattern dependency) {
-        String code = comment.matcher(text).replaceAll(m -> m.group().replaceAll("[^\\n]", ""));
+    private void buildFile(String name, String code, Pattern dependency) {
         Matcher places = dependency.matcher(code);
+        int line = 1;
+        int counted = 0;
         while (places.find()) {
             // A Gradle match ends where the first dependency starts.
             int at = dependency == GRADLE_DEPENDENCIES ? places.end() : places.start();
-            dependencies.add(name + ":" + (1 + code.substring(0, at).chars().filter(c -> c == '\n').count()));
+            line += (int) code.substring(counted, at).chars().filter(c -> c == '\n').count();
+            counted = at;
+            dependencies.add(name + ":" + line);
         }
+    }
+
+    /** The text with nothing but the line breaks of its comments; {@code line} starts one that ends with the line. */
+    private static String withoutComments(String text, String open, String close, String line) {
+        StringBuilder code = new StringBuilder(text.length());
+        boolean closes = true;
+        int at = 0;
+        while (at < text.length()) {
+            int end = at;
+            if (closes && text.startsWith(open, at)) {
+                int found = text.indexOf(close, at + open.length());
+                closes = found >= 0;
+                end = closes ? found + close.length() : at;
+            } else if (line != null && text.startsWith(line, at)) {
+                int found = text.indexOf('\n', at);
+                end = found < 0 ? text.length() : found;
+            }
+            if (end == at) {
+                code.append(text.charAt(at++));
+            }
+            for (; at < end; at++) {
+                if (text.charAt(at) == '\n') {
+                    code.append('\n');
+                }
+            }
+        }
+        return code.toString();
     }
 
     private void manifest(String name, String text) {

@@ -1,0 +1,16 @@
+day  what    km   time   pace  note
+  1  run   5.20  31:20   6:02  한강
+  2  rest                      무릎이 아픔
+  2  run   3.30  20:01   6:04  올림픽공원
+  2  swim  0.50  11:00  22:00
+  8  run   7.00  40:00   5:43  한강
+  8  run   2.00  12:00   6:00  뒷산🏔
+week  1 |==== 9.0
+week  2 |==== 9.0
+         0
+kinds: {run=4, rest=1, swim=1}
+places: {한강=12.2, 뒷산🏔=2.0, 올림픽공원=3.3}
+best pace over 0-5 km: 6:00/km
+best pace over 5-10 km: 5:43/km
+longest: 7.0 km on day 8, 한강
+km in all: 18.0

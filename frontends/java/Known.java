@@ -48,12 +48,6 @@ final class Known {
         }
     }
 
-    /** The name gets another value. */
-    void assign(String key, int node) {
-        forget(key);
-        put(key, node);
-    }
-
     void forget(String key) {
         String root = root(key);
         if (!root.equals(key)) {

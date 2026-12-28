@@ -1,6 +1,7 @@
 import com.sun.source.tree.AnnotationTree;
 import com.sun.source.tree.ArrayAccessTree;
 import com.sun.source.tree.AssertTree;
+import com.sun.source.tree.AssignmentTree;
 import com.sun.source.tree.BinaryTree;
 import com.sun.source.tree.BlockTree;
 import com.sun.source.tree.CatchTree;
@@ -34,6 +35,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,11 +58,16 @@ import javax.lang.model.util.ElementFilter;
 /** Fills the {@link CallGraph}: what each piece of code calls and where it can fail. */
 final class Calls extends TreePathScanner<Void, Void> {
     private static final String LANG = "java.lang.";
+    /** What gives another look at a collection: a change of the one is a change of the other. */
+    private static final Set<String> VIEWS = Set.of("keySet", "values", "entrySet", "stream", "iterator", "descendingIterator", "subList",
+            "reversed", "headSet", "tailSet", "subSet", "descendingSet", "headMap", "tailMap", "subMap", "descendingMap", "descendingKeySet",
+            "navigableKeySet");
 
     private final Project project;
     private final Shapes shapes;
     private final Flow flow;
     private final Statics statics;
+    private final Callbacks callbacks;
     private final CallGraph graph;
 
     private final List<CallGraph.Unit> units = new ArrayList<>();
@@ -69,32 +76,53 @@ final class Calls extends TreePathScanner<Void, Void> {
     private final Map<TypeElement, CallGraph.Unit> instances = new HashMap<>();
     private final Map<ExecutableElement, CallGraph.Unit> choices = new HashMap<>();
     private final Map<Tree, CallGraph.Unit> functions = new IdentityHashMap<>();
-    private final Map<TypeElement, Map<String, CallGraph.Unit>> callbacks = new HashMap<>();
-    private final Map<String, ExecutableElement> named = new HashMap<>();
+    /** By a type of the program and a method of the JDK: what the objects of the type have for it. */
+    private final Map<TypeElement, Map<ExecutableElement, CallGraph.Unit>> versions = new HashMap<>();
     /** Runs the functions that streams hold. */
-    private final CallGraph.Unit streams = unit();
-    private final CallGraph.Unit collectors = unit();
+    private final CallGraph.Unit streams = unit(null);
+    private final CallGraph.Unit collectors = unit(null);
 
     private Source.Unit file;
     private CallGraph.Unit current;
     private CallGraph.Handler handler;
     private Project.TypeInfo type;
-    /** The collections that a loop around goes over. */
+    /** The name that gets a value where the scan is: it is not read. */
+    private ExpressionTree target;
+    /** The collections that a loop or a call around goes over, and those the method has an iterator of. */
     private final Deque<String> walked = new ArrayDeque<>();
+    private Set<String> iterated = new HashSet<>();
 
-    Calls(Project project, Shapes shapes, Flow flow, Statics statics) {
+    Calls(Project project, Shapes shapes, Flow flow, Statics statics, Callbacks callbacks) {
         this.project = project;
         this.shapes = shapes;
         this.flow = flow;
         this.statics = statics;
-        this.graph = new CallGraph(project::isSubtype, named("Throwable"), named("ExceptionInInitializerError"));
+        this.callbacks = callbacks;
+        this.graph = new CallGraph(project::isSubtype, named("Throwable"), named("ExceptionInInitializerError"), shapes.graph);
     }
 
+    /** Reads the code; what a call can end in is known after {@link #solve}. */
     void run() {
+        project.declared.forEach(this::added);
         for (Source.Unit each : project.source.units) {
             file = each;
             scan(each.tree(), null);
         }
+    }
+
+    /** The static fields that code can read before their class has set them. */
+    Set<VariableElement> readEarly() {
+        Set<VariableElement> early = new HashSet<>();
+        for (Project.TypeInfo each : project.declared) {
+            Map<VariableElement, Long> setAt = statics.setAt(each);
+            if (!setAt.isEmpty()) {
+                early.addAll(graph.readBefore(startOf(each), setAt));
+            }
+        }
+        return early;
+    }
+
+    void solve() {
         graph.solve(units);
     }
 
@@ -105,30 +133,30 @@ final class Calls extends TreePathScanner<Void, Void> {
 
     /** What a call can do that runs this method or one that overrides it. */
     CallGraph.Unit anyOf(Project.MethodInfo method) {
-        return isOpen(method) ? choice(method.element) : body(method.element);
-    }
-
-    private static boolean isOpen(Project.MethodInfo method) {
-        return method.tree.getBody() == null || !method.overriddenBy.isEmpty();
+        return method.isOpen() ? choice(method.element) : body(method.element);
     }
 
     /** The static initialisation of a class. */
     CallGraph.Unit startOf(Project.TypeInfo of) {
-        return starts.computeIfAbsent(of.element, t -> unit());
+        return starts.computeIfAbsent(of.element, t -> {
+            CallGraph.Unit unit = unit(null);
+            unit.isStart = true;
+            return unit;
+        });
     }
 
-    private CallGraph.Unit unit() {
-        CallGraph.Unit unit = new CallGraph.Unit();
+    private CallGraph.Unit unit(CallGraph.Unit around) {
+        CallGraph.Unit unit = new CallGraph.Unit(around);
         units.add(unit);
         return unit;
     }
 
     private CallGraph.Unit body(ExecutableElement method) {
-        return bodies.computeIfAbsent(method, m -> unit());
+        return bodies.computeIfAbsent(method, m -> unit(null));
     }
 
     private CallGraph.Unit instance(TypeElement of) {
-        return instances.computeIfAbsent(of, t -> unit());
+        return instances.computeIfAbsent(of, t -> unit(null));
     }
 
     private TypeElement named(String simpleName) {
@@ -150,22 +178,34 @@ final class Calls extends TreePathScanner<Void, Void> {
     private CallGraph.Unit choice(ExecutableElement method) {
         CallGraph.Unit known = choices.get(method);
         if (known == null) {
-            known = unit();
+            known = unit(null);
             choices.put(method, known);
             Project.MethodInfo info = project.method(method);
             List<Project.MethodInfo> others = info == null ? project.libraryOverrides.getOrDefault(method, List.of()) : info.overriddenBy;
-            if (info != null && info.tree.getBody() != null) {
+            if (info != null && info.hasBody()) {
                 known.calls(null, body(method), "calls " + info.path());
             }
             for (Project.MethodInfo other : others) {
                 known.calls(null, body(other.element), "calls " + other.path());
             }
+            for (ExecutableElement given : info == null ? List.<ExecutableElement>of() : info.givenByLibrary) {
+                known.calls(null, choice(given), "calls " + pathOf(given));
+            }
+            if (info == null) {
+                for (ExecutableElement run : callbacks.runBy(method)) {
+                    known.calls(null, choice(run), "calls " + pathOf(run));
+                }
+            }
         }
         return known;
     }
 
+    private String pathOf(ExecutableElement method) {
+        return Project.owner(method).getQualifiedName() + "." + project.library.signature(method);
+    }
+
     private void calls(Tree at, Project.MethodInfo method, boolean exact) {
-        boolean one = exact || !isOpen(method);
+        boolean one = exact || !method.isOpen();
         current.calls(handler, one ? body(method.element) : choice(method.element),
                 "calls " + method.place() + line(at));
     }
@@ -195,12 +235,10 @@ final class Calls extends TreePathScanner<Void, Void> {
                 TypeElement element = Project.element(on);
                 Project.TypeInfo info = project.type(element);
                 if (info != null) {
-                    current.calls(handler, callback(info, method), calling(method, at));
+                    current.calls(handler, version(info, method), calling(method, at));
                     return;
                 }
-                boolean open = element.getQualifiedName().contentEquals("java.lang.Object")
-                        || project.library.is(element, "implement") || project.library.is(element, "extend");
-                if (open) {
+                if (project.isOpen(element)) {
                     current.calls(handler, choice(method), calling(method, at));
                 }
                 ((DeclaredType) on).getTypeArguments().forEach(a -> callsBack(at, a, method, depth + 1));
@@ -214,36 +252,69 @@ final class Calls extends TreePathScanner<Void, Void> {
     }
 
     /** The versions of a method of the JDK that objects of a project type may have. */
-    private CallGraph.Unit callback(Project.TypeInfo of, ExecutableElement method) {
-        Map<String, CallGraph.Unit> known = callbacks.computeIfAbsent(of.element, t -> new HashMap<>());
-        String name = method.getSimpleName().toString();
-        if (known.containsKey(name)) {
-            return known.get(name);
+    private CallGraph.Unit version(Project.TypeInfo of, ExecutableElement method) {
+        Map<ExecutableElement, CallGraph.Unit> known = versions.computeIfAbsent(of.element, t -> new HashMap<>());
+        if (known.containsKey(method)) {
+            return known.get(method);
         }
-        CallGraph.Unit unit = unit();
-        known.put(name, unit);
-        Set<Project.TypeInfo> related = new HashSet<>();
+        CallGraph.Unit unit = unit(null);
+        known.put(method, unit);
+        Set<Project.TypeInfo> related = new LinkedHashSet<>();
         above(of, related);
         below(of, related);
-        for (Project.TypeInfo each : related) {
-            boolean own = false;
-            for (Project.MethodInfo info : each.methods) {
-                if (info.element.getSimpleName().contentEquals(name) && info.overrides.contains(method)) {
-                    unit.calls(null, body(info.element), "calls " + info.path());
-                    own = true;
-                }
-            }
-            if (!own && each.isRecord()) {
-                CallGraph.Unit before = current;
-                CallGraph.Handler outer = handler;
-                current = unit;
-                handler = null;
-                each.components().forEach(c -> callsBack(each.tree, c.asType(), method, 0));
-                current = before;
-                handler = outer;
+        versions(unit, related, method);
+        for (ExecutableElement run : callbacks.runBy(method)) {
+            // An iterator is an object of its own, which may be any of the program.
+            if (Project.owner(run).getQualifiedName().contentEquals("java.util.Iterator")) {
+                unit.calls(null, choice(run), "calls " + pathOf(run));
+            } else {
+                versions(unit, related, run);
             }
         }
         return unit;
+    }
+
+    private void versions(CallGraph.Unit unit, Set<Project.TypeInfo> types, ExecutableElement method) {
+        String name = method.getSimpleName().toString();
+        for (Project.TypeInfo each : types) {
+            for (Project.MethodInfo info : each.allMethods()) {
+                if (info.element.getSimpleName().contentEquals(name) && info.overrides.contains(method)) {
+                    unit.calls(null, body(info.element), "calls " + info.path());
+                }
+            }
+            // A lambda may stand for it.
+            ExecutableElement asked = each.isInterface() ? project.functionalMethod(each.element) : null;
+            if (asked == method || asked != null && project.method(asked) != null && project.method(asked).overrides.contains(method)) {
+                unit.calls(null, choice(method), "calls " + pathOf(method));
+            }
+        }
+    }
+
+    /** A method that the JDK, a loop or a try statement calls on a value of the type. */
+    private void runs(Tree at, TypeMirror on, ExecutableElement method) {
+        TypeMirror held = on;
+        while (held instanceof TypeVariable variable) {
+            held = variable.getUpperBound();
+        }
+        TypeElement element = Project.element(held);
+        Project.TypeInfo info = project.type(element);
+        if (info != null && project.isSubtype(element, Project.owner(method))) {
+            current.calls(handler, version(info, method), calling(method, at));
+        } else if (element == null ? held.getKind() == TypeKind.INTERSECTION : project.isOpen(element)) {
+            current.calls(handler, choice(method), calling(method, at));
+        }
+    }
+
+    /** What the methods do that Java adds to a record: they ask the fields. */
+    private void added(Project.TypeInfo of) {
+        file = of.unit;
+        for (Project.MethodInfo method : of.isRecord() ? of.added : List.<Project.MethodInfo>of()) {
+            String name = method.element.getSimpleName().toString();
+            if (of.component(method) == null && (name.equals("toString") || name.equals("hashCode") || name.equals("equals"))) {
+                in(body(method.element), () -> of.components().forEach(c ->
+                        callsBack(of.tree, c.asType(), callbacks.method("java.lang.Object." + name), 0)));
+            }
+        }
     }
 
     private static void above(Project.TypeInfo of, Set<Project.TypeInfo> all) {
@@ -259,12 +330,6 @@ final class Calls extends TreePathScanner<Void, Void> {
                 below(each, all);
             }
         }
-    }
-
-    private ExecutableElement method(String owner, String name) {
-        return named.computeIfAbsent(owner + "." + name, n -> ElementFilter.methodsIn(
-                project.named(owner).getEnclosedElements()).stream()
-                .filter(m -> m.getSimpleName().contentEquals(name)).findFirst().orElseThrow());
     }
 
     // Trees.
@@ -287,17 +352,25 @@ final class Calls extends TreePathScanner<Void, Void> {
 
     @Override
     public Void scan(Tree tree, Void unused) {
+        CallGraph.Unit unit = current;
+        long around = unit == null ? 0 : unit.at;
+        if (unit != null && unit.isStart && tree != null) {
+            unit.at = file.start(tree);
+        }
         super.scan(tree, null);
-        if (current != null && !(tree instanceof LambdaExpressionTree)) {
-            meetsNull(tree);
+        if (unit != null) {
+            if (!(tree instanceof LambdaExpressionTree)) {
+                meetsNull(tree);
+            }
+            unit.at = around;
         }
         return null;
     }
 
     private void meetsNull(Tree tree) {
         Integer node = flow.nullAt.get(tree);
-        if (node != null && shapes.graph.has(node, Graph.NULL)) {
-            fails(tree, "NullPointerException", "a null");
+        if (node != null) {
+            current.needs(handler, named("NullPointerException"), node, Graph.NONE, line(tree));
         }
     }
 
@@ -337,6 +410,8 @@ final class Calls extends TreePathScanner<Void, Void> {
         type = info;
         Project.TypeInfo above = project.type(Project.element(info.element.getSuperclass()));
         if (above != null && !statics.isPlain(above)) {
+            // Before every step of the class itself.
+            startOf(info).at = -1;
             startOf(info).starts(null, startOf(above), "initialises " + above.name + line(tree));
         }
         for (Tree member : tree.getMembers()) {
@@ -356,7 +431,7 @@ final class Calls extends TreePathScanner<Void, Void> {
     @Override
     public Void visitMethod(MethodTree tree, Void unused) {
         Project.MethodInfo info = project.method(element(tree));
-        if (info != null && isOpen(info)) {
+        if (info != null && info.isOpen()) {
             choice(info.element);
         }
         if (info == null || tree.getBody() == null) {
@@ -373,7 +448,10 @@ final class Calls extends TreePathScanner<Void, Void> {
                     current.calls(null, instance(type.element), "sets the fields of " + type.name + line(tree));
                 }
             }
+            Set<String> outer = iterated;
+            iterated = new HashSet<>();
             scan(tree.getBody(), null);
+            iterated = outer;
         });
         return null;
     }
@@ -449,6 +527,9 @@ final class Calls extends TreePathScanner<Void, Void> {
                     calls(resource, info, false);
                 } else {
                     declared(resource, method, method.getThrownTypes(), held.getSimpleName() + ".close");
+                    if (project.isOpen(held)) {
+                        current.calls(handler, choice(method), calling(method, resource));
+                    }
                 }
             }
         }
@@ -486,8 +567,8 @@ final class Calls extends TreePathScanner<Void, Void> {
         divides(tree, tree.getRightOperand());
         TypeElement result = Project.element(typeOf(tree));
         if (result != null) {
-            callsBack(tree, typeOf(tree.getLeftOperand()), method("java.lang.Object", "toString"), 0);
-            callsBack(tree, typeOf(tree.getRightOperand()), method("java.lang.Object", "toString"), 0);
+            callsBack(tree, typeOf(tree.getLeftOperand()), callbacks.method("java.lang.Object.toString"), 0);
+            callsBack(tree, typeOf(tree.getRightOperand()), callbacks.method("java.lang.Object.toString"), 0);
         }
         return null;
     }
@@ -514,7 +595,7 @@ final class Calls extends TreePathScanner<Void, Void> {
         super.visitCompoundAssignment(tree, null);
         divides(tree, tree.getExpression());
         if (Project.element(typeOf(tree)) != null) {
-            callsBack(tree, typeOf(tree.getExpression()), method("java.lang.Object", "toString"), 0);
+            callsBack(tree, typeOf(tree.getExpression()), callbacks.method("java.lang.Object.toString"), 0);
         }
         return null;
     }
@@ -550,28 +631,24 @@ final class Calls extends TreePathScanner<Void, Void> {
     @Override
     public Void visitEnhancedForLoop(EnhancedForLoopTree tree, Void unused) {
         scan(tree.getExpression(), null);
-        TypeElement over = Project.element(typeOf(tree.getExpression()));
-        if (over != null && (project.type(over) != null || over.getQualifiedName().contentEquals("java.lang.Iterable"))) {
-            iterates(tree, over);
-        }
-        walked.push(tree.getExpression().toString().replaceAll("\\.(keySet|values|entrySet)\\(\\)$", ""));
+        callbacks.runOf(project.named("java.lang.Iterable")).forEach(m -> runs(tree, typeOf(tree.getExpression()), m));
+        walked.push(whole(tree.getExpression()));
         scan(tree.getVariable(), null);
         scan(tree.getStatement(), null);
         walked.pop();
         return null;
     }
 
-    /** The loop calls the iterator of a class of the program. */
-    private void iterates(Tree at, TypeElement over) {
-        for (Project.MethodInfo info : project.libraryOverrides.getOrDefault(method("java.lang.Iterable", "iterator"), List.of())) {
-            if (project.isSubtype(info.owner.element, over) || project.isSubtype(over, info.owner.element)) {
-                calls(at, info, false);
-            }
+    /** The name of the collection that an expression looks at: {@code all} of {@code this.all.keySet()}. */
+    private String whole(ExpressionTree tree) {
+        ExpressionTree at = bare(tree);
+        while (at instanceof MethodInvocationTree call && call.getMethodSelect() instanceof MemberSelectTree select
+                && !project.isProject(element(call))
+                && (VIEWS.contains(select.getIdentifier().toString()) || isStream(Project.element(typeOf(select.getExpression()))))) {
+            at = bare(select.getExpression());
         }
-        for (String step : List.of("hasNext", "next")) {
-            ExecutableElement method = method("java.util.Iterator", step);
-            current.calls(handler, choice(method), calling(method, at));
-        }
+        String name = at.toString();
+        return name.startsWith("this.") ? name.substring(5) : name;
     }
 
     // Names.
@@ -588,19 +665,28 @@ final class Calls extends TreePathScanner<Void, Void> {
         return super.visitMemberSelect(tree, null);
     }
 
-    private void field(Tree tree) {
+    private void field(ExpressionTree tree) {
         Element element = element(tree);
         if (current != null && element instanceof VariableElement variable && variable.getKind().isField()
                 && variable.getModifiers().contains(Modifier.STATIC) && variable.getConstantValue() == null) {
-            uses(tree, (TypeElement) variable.getEnclosingElement());
+            uses(tree, Project.owner(variable));
+            if (tree != target && project.isProject(variable)) {
+                current.reads(variable);
+            }
         }
+    }
+
+    @Override
+    public Void visitAssignment(AssignmentTree tree, Void unused) {
+        target = bare(tree.getVariable());
+        return super.visitAssignment(tree, null);
     }
 
     // Functions as values.
 
     @Override
     public Void visitLambdaExpression(LambdaExpressionTree tree, Void unused) {
-        CallGraph.Unit unit = unit();
+        CallGraph.Unit unit = unit(current);
         functions.put(tree, unit);
         in(unit, () -> {
             scan(tree.getBody(), null);
@@ -613,7 +699,7 @@ final class Calls extends TreePathScanner<Void, Void> {
     @Override
     public Void visitMemberReference(MemberReferenceTree tree, Void unused) {
         scan(tree.getQualifierExpression(), null);
-        CallGraph.Unit unit = unit();
+        CallGraph.Unit unit = unit(current);
         functions.put(tree, unit);
         if (element(tree) instanceof ExecutableElement called) {
             TypeMirror on = typeOf(tree.getQualifierExpression());
@@ -672,10 +758,24 @@ final class Calls extends TreePathScanner<Void, Void> {
 
     @Override
     public Void visitMethodInvocation(MethodInvocationTree tree, Void unused) {
-        super.visitMethodInvocation(tree, null);
         ExecutableElement called = (ExecutableElement) element(tree);
         ExpressionTree select = tree.getMethodSelect();
         ExpressionTree on = select instanceof MemberSelectTree member ? member.getExpression() : null;
+        boolean goes = on != null && !project.isProject(called) && !called.getModifiers().contains(Modifier.STATIC);
+        scan(select, null);
+        for (ExpressionTree arg : tree.getArguments()) {
+            if (goes && (bare(arg) instanceof LambdaExpressionTree || bare(arg) instanceof MemberReferenceTree)) {
+                // all.forEach(x -> ..) and all.stream().filter(x -> ..): it runs while they go over all.
+                walked.push(whole(on));
+                scan(arg, null);
+                walked.pop();
+            } else {
+                scan(arg, null);
+            }
+        }
+        if (goes && called.getParameters().isEmpty() && called.getSimpleName().toString().endsWith("terator")) {
+            iterated.add(whole(on));
+        }
         if (called.getKind() == ElementKind.CONSTRUCTOR) {
             constructor(tree, called, new ArrayList<>(tree.getArguments()));
             return null;
@@ -693,26 +793,15 @@ final class Calls extends TreePathScanner<Void, Void> {
         }
         Project.MethodInfo info = project.method(called);
         if (info != null) {
+            if (info.isAdded() && called.getSimpleName().contentEquals("valueOf")) {
+                fails(at, "IllegalArgumentException", info.owner.name + ".valueOf");
+                return;
+            }
             boolean exact = isStatic || called.getModifiers().contains(Modifier.PRIVATE)
                     || on instanceof IdentifierTree name && name.getName().contentEquals("super");
             calls(at, info, exact);
-        } else if (project.isProject(called)) {
-            added(at, called);
         } else if (onType == null || onType.getKind() != TypeKind.ARRAY) {
             library(at, called, on, onType, args, thrown);
-        }
-    }
-
-    /** A method the compiler adds to a record or an enum. */
-    private void added(Tree at, ExecutableElement called) {
-        String name = called.getSimpleName().toString();
-        Project.TypeInfo owner = project.type(called.getEnclosingElement());
-        if (owner.is(ElementKind.ENUM)) {
-            if (name.equals("valueOf")) {
-                fails(at, "IllegalArgumentException", owner.name + ".valueOf");
-            }
-        } else if (name.equals("toString") || name.equals("hashCode") || name.equals("equals")) {
-            callsBack(at, owner.element.asType(), method("java.lang.Object", name), 0);
         }
     }
 
@@ -725,9 +814,16 @@ final class Calls extends TreePathScanner<Void, Void> {
         String shown = owner.getSimpleName() + "." + name;
         declared(at, called, thrown, shown);
         ExecutableElement asked = project.functionalMethod(owner);
-        if (asked == called || project.libraryOverrides.containsKey(called)) {
+        if (asked == called) {
             current.calls(handler, choice(called), calling(called, at));
+        } else {
+            TypeMirror object = onType != null ? onType : type.element.asType();
+            if (project.libraryOverrides.containsKey(called)) {
+                runs(at, object, called);
+            }
+            callbacks.runBy(called).forEach(m -> runs(at, object, m));
         }
+        gets(at, called, args);
         if (member == null) {
             return;
         }
@@ -737,7 +833,9 @@ final class Calls extends TreePathScanner<Void, Void> {
             if (changed != null && shapes.graph.has(changed, Graph.FIXED)) {
                 fails(at, "UnsupportedOperationException", shown);
             }
-            if (on != null && walked.contains(on.toString())) {
+            ExpressionTree named = at instanceof MemberReferenceTree reference ? reference.getQualifierExpression() : on;
+            String whole = named == null ? "" : whole(named);
+            if (walked.contains(whole) || iterated.contains(whole)) {
                 fails(at, "java.util.ConcurrentModificationException", "a change in a loop over it");
             }
         }
@@ -746,6 +844,15 @@ final class Calls extends TreePathScanner<Void, Void> {
             current.calls(handler, streams, "runs a stream" + line(at));
         }
         given(at, called, args, onType);
+        refused(at);
+    }
+
+    /** A null for a collection that fails on one. */
+    private void refused(Tree at) {
+        Flow.Refused refused = flow.refusedAt.get(at);
+        if (refused != null) {
+            current.needs(handler, named("NullPointerException"), refused.value(), refused.collection(), line(at));
+        }
     }
 
     private void raises(Tree at, Library.Member member, String shown, List<? extends ExpressionTree> args) {
@@ -759,25 +866,37 @@ final class Calls extends TreePathScanner<Void, Void> {
 
     /** The program's toString, equals, hashCode and compareTo that the call runs. */
     private void callbacks(Tree at, Library.Member member, String name, TypeMirror on, List<? extends ExpressionTree> args) {
-        List<TypeMirror> values = new ArrayList<>();
+        List<TypeMirror> values = new ArrayList<>(at instanceof MemberReferenceTree ? project.exchanged(typeOf(at)) : List.of());
         args.forEach(a -> values.add(typeOf(a)));
-        List<TypeMirror> compared = project.compared(name, on, values);
+        List<TypeMirror> compared = project.compared(name, on, values, at instanceof MethodInvocationTree ? typeOf(at) : null);
         Consumer<ExecutableElement> all = method -> compared.forEach(v -> callsBack(at, v, method, 0));
         if (member.is("text")) {
-            values.forEach(v -> callsBack(at, v, method("java.lang.Object", "toString"), 0));
-            callsBack(at, on, method("java.lang.Object", "toString"), 0);
+            values.forEach(v -> callsBack(at, v, callbacks.method("java.lang.Object.toString"), 0));
+            callsBack(at, on, callbacks.method("java.lang.Object.toString"), 0);
         }
         if (member.is("equals")) {
-            all.accept(method("java.lang.Object", "equals"));
+            all.accept(callbacks.method("java.lang.Object.equals"));
         }
         if (member.is("hash")) {
-            all.accept(method("java.lang.Object", "hashCode"));
-            all.accept(method("java.lang.Object", "equals"));
+            all.accept(callbacks.method("java.lang.Object.hashCode"));
+            all.accept(callbacks.method("java.lang.Object.equals"));
         }
         if (member.is("order")) {
-            all.accept(method("java.lang.Comparable", "compareTo"));
-            ExecutableElement compare = method("java.util.Comparator", "compare");
+            all.accept(callbacks.method("java.lang.Comparable.compareTo"));
+            ExecutableElement compare = callbacks.method("java.util.Comparator.compare");
             current.calls(handler, choice(compare), calling(compare, at));
+        }
+    }
+
+    /** What a method of the JDK runs of the objects it gets. */
+    private void gets(Tree at, ExecutableElement called, List<? extends ExpressionTree> args) {
+        List<? extends VariableElement> params = called.getParameters();
+        for (int i = 0; i < args.size(); i++) {
+            TypeElement asked = Project.element(params.get(Math.min(i, params.size() - 1)).asType());
+            TypeMirror given = asked == null ? null : typeOf(args.get(i));
+            if (given != null) {
+                callbacks.runOf(asked).forEach(m -> runs(at, given, m));
+            }
         }
     }
 
@@ -811,6 +930,11 @@ final class Calls extends TreePathScanner<Void, Void> {
                 function = isChain(arg) ? null : collectors;
             } else if (function == null && asked != null) {
                 function = choice(asked);
+            } else if (function == null && project.type(type) != null) {
+                // A class of the program that is a function: new ByName().
+                List<? extends VariableElement> params = called.getParameters();
+                function = version(project.type(type), project.functionalMethod(
+                        Project.element(params.get(Math.min(i, params.size() - 1)).asType())));
             }
             if (function == null) {
                 continue;
@@ -864,6 +988,7 @@ final class Calls extends TreePathScanner<Void, Void> {
             raises(at, member, shown, args);
             callbacks(at, member, "new", at instanceof NewClassTree ? typeOf(at) : made.asType(), args);
         }
+        gets(at, constructor, args);
         // A sorted collection keeps the comparator it gets.
         given(at, constructor, args, null);
     }

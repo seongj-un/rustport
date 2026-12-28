@@ -1,0 +1,11 @@
+day  what    km  time   pace  note
+  1  run   0.00  0:01  41:40
+  1  run   0.00  0:00   0:00
+week  1 | 0.0
+         0
+kinds: {run=2}
+places: {}
+best pace over 0-5 km: 0:00/km
+longest: 4.0E-4 km on day 1
+goal: 0.0% of 1.0E7 km
+km in all: 5.0E-4
