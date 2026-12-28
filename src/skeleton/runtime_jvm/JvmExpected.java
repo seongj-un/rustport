@@ -32,7 +32,7 @@ public class JvmExpected {
     static long seed = 1;
     static int times = 1;
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         Locale.setDefault(Locale.ROOT);
         if (args.length > 0 && args[0].equals("tables")) {
             tables();
@@ -47,6 +47,7 @@ public class JvmExpected {
             strings();
             hashes();
             randoms();
+            throwables();
         }
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
         stdout.print(out);
@@ -1304,9 +1305,120 @@ public class JvmExpected {
         return l.toString();
     }
 
+    // ------------------------------------------------------ Throwable
+
+    static class AppException extends IllegalStateException {
+        AppException(String message, Throwable cause) { super(message, cause); }
+    }
+
+    static class NotFound extends AppException {
+        NotFound(String message) { super(message, null); }
+    }
+
+    static final String[] THROWN = {"message", "no message", "null message", "empty message", "hangul", "cause", "cause only", "null cause", "chain",
+        "lines", "suppressed", "suppressed twice", "circle", "own", "own with cause"};
+
+    /** The same exceptions are in tests.rs. */
+    static Throwable thrown(String name) {
+        switch (name) {
+            case "message": return new RuntimeException("boom");
+            case "no message": return new IllegalStateException();
+            case "null message": return new IllegalStateException((String) null);
+            case "empty message": return new IllegalStateException("");
+            case "hangul": return new IllegalArgumentException("\ud55c\uae00 \ud83d\ude00 \ud83d");
+            case "cause": return new RuntimeException("outer", new java.io.IOException("inner"));
+            case "cause only": return new RuntimeException(new java.io.IOException("inner"));
+            case "null cause": return new RuntimeException((Throwable) null);
+            case "chain": return new RuntimeException(new IllegalStateException("middle", new ArithmeticException()));
+            case "lines": return new RuntimeException("one\ntwo");
+            case "suppressed": {
+                Throwable e = new RuntimeException("top", new java.io.IOException("cause"));
+                Throwable first = new IllegalStateException("first", new Error("its cause"));
+                first.addSuppressed(new RuntimeException("deeper"));
+                e.addSuppressed(first);
+                e.addSuppressed(new IllegalStateException("second"));
+                return e;
+            }
+            case "suppressed twice": {
+                Throwable e = new RuntimeException("top"), s = new RuntimeException("again");
+                e.addSuppressed(s);
+                e.addSuppressed(s);
+                return e;
+            }
+            case "circle": {
+                Throwable e = new RuntimeException("e");
+                e.addSuppressed(new RuntimeException("s", e));
+                return e;
+            }
+            case "own": return new NotFound("no such key");
+            case "own with cause": return new AppException("outer", new NotFound("no such key"));
+            default: throw new AssertionError(name);
+        }
+    }
+
+    /** What a program that ends with this exception writes to stderr, without
+     *  the lines of the stack. */
+    static String uncaught(Throwable e) throws Exception {
+        java.io.PrintStream old = System.err;
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        System.setErr(new java.io.PrintStream(bytes, true, "UTF-8"));
+        try {
+            Thread main = new Thread(() -> JvmExpected.<RuntimeException>sneak(e), "main");
+            main.start();
+            main.join();
+        } finally {
+            System.setErr(old);
+        }
+        return bytes.toString("UTF-8").replaceAll("(?m)^\\t+(at .*\\(.*\\)|\\.\\.\\. \\d+ more)\\n", "");
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T extends Throwable> void sneak(Throwable e) throws T { throw (T) e; }
+
+    static void throwables() throws Exception {
+        table("THROWABLES");
+        for (String name : THROWN) {
+            row("uncaught", () -> uncaught(thrown(name)), name);
+            row("toString", () -> thrown(name).toString(), name);
+            row("getMessage", () -> thrown(name).getMessage(), name);
+            row("getCause", () -> thrown(name).getCause(), name);
+            row("getSuppressed", () -> Arrays.toString(thrown(name).getSuppressed()), name);
+        }
+        row("addSuppressed", () -> {
+            Throwable e = new RuntimeException("e");
+            e.addSuppressed(e);
+            return e;
+        });
+        for (Class<?> c : exceptions()) {
+            StringJoiner supers = new StringJoiner(" ");
+            for (Class<?> s = c; s != Object.class; s = s.getSuperclass()) supers.add(s.getName());
+            row("superclasses", () -> supers, c.getName());
+        }
+        end();
+    }
+
+    /** The public exceptions and errors of the packages a small program uses. */
+    static List<Class<?>> exceptions() throws Exception {
+        List<Class<?>> all = new ArrayList<>();
+        java.nio.file.Path base = java.nio.file.FileSystems.getFileSystem(java.net.URI.create("jrt:/")).getPath("modules/java.base");
+        for (String p : new String[] {"java.lang", "java.util", "java.io", "java.util.concurrent", "java.util.regex", "java.text", "java.nio.file",
+            "java.nio.charset", "java.time", "java.time.format", "java.net"}) {
+            try (var files = java.nio.file.Files.list(base.resolve(p.replace('.', '/')))) {
+                for (java.nio.file.Path f : files.toList()) {
+                    String name = f.getFileName().toString();
+                    if (!name.matches("\\w+\\.class")) continue;
+                    Class<?> c = Class.forName(p + "." + name.substring(0, name.length() - 6), false, null);
+                    if (Throwable.class.isAssignableFrom(c) && java.lang.reflect.Modifier.isPublic(c.getModifiers())) all.add(c);
+                }
+            }
+        }
+        all.sort(Comparator.comparing(Class::getName));
+        return all;
+    }
+
     // --------------------------------------------------------- tables
 
-    static void tables() {
+    static void tables() throws Exception {
         line("// Generated by JvmExpected.java with JDK " + Runtime.version() + ". Do not edit; run it again.");
         line("//! The JDK's Unicode classes and case mappings (`Character.isLetter`,");
         line("//! `isDigit`, `isUpperCase`, ..., `String.toUpperCase`), which");
@@ -1344,6 +1456,14 @@ public class JvmExpected {
             while (last < Character.MAX_CODE_POINT && Character.getNumericValue(last + 1) == v + step * (last + 1 - c)) last++;
             line("    (" + hex(c) + ", " + hex(last) + ", " + v + ", " + step + "),");
             c = last + 1;
+        }
+        line("];");
+        line("");
+        line("/// The public exceptions and errors of the JDK's usual packages, sorted, each");
+        line("/// with its superclass.");
+        line("pub const EXCEPTIONS: &[(&str, &str)] = &[");
+        for (Class<?> c : exceptions()) {
+            if (c != Throwable.class) line("    (" + rs(c.getName()) + ", " + rs(c.getSuperclass().getName()) + "),");
         }
         line("];");
     }

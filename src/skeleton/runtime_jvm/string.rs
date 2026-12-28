@@ -695,6 +695,12 @@ impl Text for str {
     }
 }
 
+impl Text for String {
+    fn text(&self) -> Option<JString> {
+        Some(self.into())
+    }
+}
+
 impl Text for JString {
     fn text(&self) -> Option<JString> {
         Some(self.clone())

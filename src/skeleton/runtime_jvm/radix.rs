@@ -6,7 +6,7 @@ use super::{JString, Text, Throwable, character};
 pub const MIN_RADIX: i32 = 2;
 pub const MAX_RADIX: i32 = 36;
 
-pub fn number_format(message: impl Into<JString>) -> Throwable {
+pub fn number_format(message: impl Text) -> Throwable {
     Throwable::new("java.lang.NumberFormatException", message)
 }
 

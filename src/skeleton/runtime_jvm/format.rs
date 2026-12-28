@@ -10,7 +10,7 @@
 
 use super::decimal::{self, Decimal};
 use super::value::code_point_text;
-use super::{JString, Throwable, V};
+use super::{JString, Text, Throwable, V};
 
 /// `String.format(format, args...)`: `jvm::format::format("%d %s",
 /// &[jvm::v(&n), jvm::v(&name)])`, or `jvm::format!("%d %s", n, name)`.
@@ -66,7 +66,7 @@ pub fn format_to(
     Ok(())
 }
 
-fn thrown(kind: &str, message: impl Into<JString>) -> Throwable {
+fn thrown(kind: &str, message: impl Text) -> Throwable {
     Throwable::new(&format!("java.util.{kind}Exception"), message)
 }
 

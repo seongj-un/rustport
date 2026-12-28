@@ -45,6 +45,7 @@ pub mod short;
 pub mod strict_math;
 mod string;
 mod string_builder;
+pub mod system;
 mod tables;
 mod throwable;
 mod value;
@@ -153,6 +154,20 @@ macro_rules! format_values {
     };
 }
 
+/// `System.out.printf(format, args...)`: `jvm::printf!("%d%n", n)?`.
+macro_rules! print_format {
+    ($format:expr $(, $arg:expr)* $(,)?) => {
+        jvm::system::out_printf($format, &[$(jvm::v(&$arg)),*])
+    };
+}
+
+/// `System.err.printf(format, args...)`: `jvm::eprintf!("%d%n", n)?`.
+macro_rules! error_print_format {
+    ($format:expr $(, $arg:expr)* $(,)?) => {
+        jvm::system::err_printf($format, &[$(jvm::v(&$arg)),*])
+    };
+}
+
 /// `a + b + ...` where one of the first two is a string: `jvm::concat!(a, 1,
 /// "x")`. Numbers before the first string are added first in Java.
 macro_rules! concat_values {
@@ -164,4 +179,7 @@ macro_rules! concat_values {
 }
 
 #[allow(unused_imports)]
-pub(crate) use {concat_values as concat, format_values as format};
+pub(crate) use {
+    concat_values as concat, error_print_format as eprintf, format_values as format,
+    print_format as printf,
+};

@@ -1414,3 +1414,149 @@ fn random_matches_the_jdk() {
     }
     assert_eq!(d.0, logs);
 }
+
+// ----------------------------------------------------------- Throwable
+
+/// The same exceptions as in `JvmExpected.java`.
+fn thrown(name: &str) -> Throwable {
+    let runtime = |message: &str| Throwable::new("java.lang.RuntimeException", message);
+    let state = |message: &str| Throwable::new("java.lang.IllegalStateException", message);
+    let io = |message: &str| Throwable::new("java.io.IOException", message);
+    let own = |message: &str| state(message).declared_as(&["JvmExpected$AppException"]);
+    let not_found = || {
+        let classes = ["JvmExpected$NotFound", "JvmExpected$AppException"];
+        state("no such key")
+            .with_cause(None::<Throwable>)
+            .declared_as(&classes)
+    };
+    match name {
+        "message" => runtime("boom"),
+        "no message" => Throwable::without_message("java.lang.IllegalStateException"),
+        "null message" => Throwable::new("java.lang.IllegalStateException", None::<JString>),
+        "empty message" => state(""),
+        "hangul" => {
+            let message = js("\u{d55c}\u{ae00} \u{1F600} \u{10D83D}");
+            Throwable::new("java.lang.IllegalArgumentException", message)
+        }
+        "cause" => runtime("outer").with_cause(io("inner")),
+        "cause only" => Throwable::from_cause("java.lang.RuntimeException", io("inner")),
+        "null cause" => Throwable::from_cause("java.lang.RuntimeException", None),
+        "chain" => {
+            let last = Throwable::without_message("java.lang.ArithmeticException");
+            Throwable::from_cause(
+                "java.lang.RuntimeException",
+                state("middle").with_cause(last),
+            )
+        }
+        "lines" => runtime("one\ntwo"),
+        "suppressed" => {
+            let e = runtime("top").with_cause(io("cause"));
+            let first = state("first").with_cause(Throwable::new("java.lang.Error", "its cause"));
+            first.add_suppressed(&runtime("deeper")).unwrap();
+            e.add_suppressed(&first).unwrap();
+            e.add_suppressed(&state("second")).unwrap();
+            e
+        }
+        "suppressed twice" => {
+            let (e, s) = (runtime("top"), runtime("again"));
+            e.add_suppressed(&s).unwrap();
+            e.add_suppressed(&s).unwrap();
+            e
+        }
+        "circle" => {
+            let e = runtime("e");
+            e.add_suppressed(&runtime("s").with_cause(e.clone()))
+                .unwrap();
+            e
+        }
+        "own" => not_found(),
+        "own with cause" => own("outer").with_cause(not_found()),
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn throwables_match_the_jdk() {
+    let mut fails = Fails::default();
+    let text = |e: Throwable| rs(&e.to_jstring());
+    for (op, args, want) in THROWABLES {
+        let got = match (*op, *args) {
+            ("uncaught", [S(name)]) => ok(jvm::system::uncaught_text(&thrown(name))),
+            ("toString", [S(name)]) => ok(text(thrown(name))),
+            ("getMessage", [S(name)]) => ok(thrown(name).get_message()),
+            ("getCause", [S(name)]) => ok(thrown(name).get_cause().map(text)),
+            ("getSuppressed", [S(name)]) => {
+                let all: Vec<String> = thrown(name)
+                    .get_suppressed()
+                    .into_iter()
+                    .map(text)
+                    .collect();
+                ok(format!("[{}]", all.join(", ")))
+            }
+            ("addSuppressed", []) => {
+                let e = thrown("message");
+                res(e.add_suppressed(&e).map(|()| ""))
+            }
+            ("superclasses", [S(class)]) => {
+                let e = Throwable::without_message(class);
+                let own = e.clone().declared_as(&["app.Own", "app.Base"]);
+                let mut supers = Vec::new();
+                let mut classes: Vec<&str> = jvm_exceptions();
+                classes.push("java.lang.Throwable");
+                for name in classes {
+                    assert_eq!(e.is_instance(name), own.is_instance(name));
+                    if e.is_instance(name) {
+                        supers.push(name);
+                    }
+                }
+                assert!(own.is_instance("app.Own") && own.is_instance("app.Base"));
+                assert!(!e.is_instance("app.Own") && !own.is_instance("app.Other"));
+                // From the class itself up: each is an instance of the next.
+                supers.sort_by_key(|name| {
+                    let e = Throwable::without_message(name);
+                    std::cmp::Reverse(supers_of(&e))
+                });
+                ok(supers.join(" "))
+            }
+            other => panic!("{other:?}"),
+        };
+        fails.check((op, args), &got, want);
+    }
+    fails.report();
+    // Two references to one exception are equal, two alike are not.
+    let e = thrown("message");
+    assert!(e == e.clone() && e != thrown("message"));
+}
+
+/// Every class of the rows.
+fn jvm_exceptions() -> Vec<&'static str> {
+    THROWABLES
+        .iter()
+        .filter_map(|(op, args, _)| match (*op, *args) {
+            ("superclasses", [S(class)]) if *class != "java.lang.Throwable" => Some(*class),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many classes `e` is an instance of.
+fn supers_of(e: &Throwable) -> usize {
+    let known = jvm_exceptions();
+    known.into_iter().filter(|name| e.is_instance(name)).count()
+}
+
+#[test]
+fn printf_writes_what_comes_before_a_failure() {
+    use jvm::system::write_format;
+    let mut out = Vec::new();
+    let text = js("\u{d55c}\u{10D83D}");
+    write_format(&mut out, "%s %d%n", &[jvm::v(&text), jvm::v(&7)]).unwrap();
+    assert_eq!(out, "\u{d55c}? 7\n".as_bytes());
+    out.clear();
+    let error = write_format(&mut out, "a%db%d", &[jvm::v(&1)]).unwrap_err();
+    assert_eq!(out, b"a1b");
+    assert_eq!(
+        error.to_string(),
+        "java.util.MissingFormatArgumentException: Format specifier '%d'"
+    );
+}

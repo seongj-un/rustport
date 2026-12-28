@@ -2987,3 +2987,444 @@ pub const NUMERIC: &[(u32, u32, i32, i32)] = &[
     (0x1fbf0, 0x1fbf9, 0, 1),
     (0x2f890, 0x2f890, 9, 0),
 ];
+
+/// The public exceptions and errors of the JDK's usual packages, sorted, each
+/// with its superclass.
+pub const EXCEPTIONS: &[(&str, &str)] = &[
+    ("java.io.CharConversionException", "java.io.IOException"),
+    ("java.io.EOFException", "java.io.IOException"),
+    ("java.io.FileNotFoundException", "java.io.IOException"),
+    ("java.io.IOError", "java.lang.Error"),
+    ("java.io.IOException", "java.lang.Exception"),
+    ("java.io.InterruptedIOException", "java.io.IOException"),
+    (
+        "java.io.InvalidClassException",
+        "java.io.ObjectStreamException",
+    ),
+    (
+        "java.io.InvalidObjectException",
+        "java.io.ObjectStreamException",
+    ),
+    (
+        "java.io.NotActiveException",
+        "java.io.ObjectStreamException",
+    ),
+    (
+        "java.io.NotSerializableException",
+        "java.io.ObjectStreamException",
+    ),
+    ("java.io.ObjectStreamException", "java.io.IOException"),
+    (
+        "java.io.OptionalDataException",
+        "java.io.ObjectStreamException",
+    ),
+    (
+        "java.io.StreamCorruptedException",
+        "java.io.ObjectStreamException",
+    ),
+    ("java.io.SyncFailedException", "java.io.IOException"),
+    ("java.io.UTFDataFormatException", "java.io.IOException"),
+    ("java.io.UncheckedIOException", "java.lang.RuntimeException"),
+    (
+        "java.io.UnsupportedEncodingException",
+        "java.io.IOException",
+    ),
+    (
+        "java.io.WriteAbortedException",
+        "java.io.ObjectStreamException",
+    ),
+    (
+        "java.lang.AbstractMethodError",
+        "java.lang.IncompatibleClassChangeError",
+    ),
+    (
+        "java.lang.ArithmeticException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.lang.ArrayIndexOutOfBoundsException",
+        "java.lang.IndexOutOfBoundsException",
+    ),
+    (
+        "java.lang.ArrayStoreException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.lang.AssertionError", "java.lang.Error"),
+    ("java.lang.BootstrapMethodError", "java.lang.LinkageError"),
+    ("java.lang.ClassCastException", "java.lang.RuntimeException"),
+    ("java.lang.ClassCircularityError", "java.lang.LinkageError"),
+    ("java.lang.ClassFormatError", "java.lang.LinkageError"),
+    (
+        "java.lang.ClassNotFoundException",
+        "java.lang.ReflectiveOperationException",
+    ),
+    (
+        "java.lang.CloneNotSupportedException",
+        "java.lang.Exception",
+    ),
+    (
+        "java.lang.EnumConstantNotPresentException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.lang.Error", "java.lang.Throwable"),
+    ("java.lang.Exception", "java.lang.Throwable"),
+    (
+        "java.lang.ExceptionInInitializerError",
+        "java.lang.LinkageError",
+    ),
+    (
+        "java.lang.IllegalAccessError",
+        "java.lang.IncompatibleClassChangeError",
+    ),
+    (
+        "java.lang.IllegalAccessException",
+        "java.lang.ReflectiveOperationException",
+    ),
+    (
+        "java.lang.IllegalArgumentException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.lang.IllegalCallerException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.lang.IllegalMonitorStateException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.lang.IllegalStateException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.lang.IllegalThreadStateException",
+        "java.lang.IllegalArgumentException",
+    ),
+    (
+        "java.lang.IncompatibleClassChangeError",
+        "java.lang.LinkageError",
+    ),
+    (
+        "java.lang.IndexOutOfBoundsException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.lang.InstantiationError",
+        "java.lang.IncompatibleClassChangeError",
+    ),
+    (
+        "java.lang.InstantiationException",
+        "java.lang.ReflectiveOperationException",
+    ),
+    ("java.lang.InternalError", "java.lang.VirtualMachineError"),
+    ("java.lang.InterruptedException", "java.lang.Exception"),
+    (
+        "java.lang.LayerInstantiationException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.lang.LinkageError", "java.lang.Error"),
+    ("java.lang.MatchException", "java.lang.RuntimeException"),
+    (
+        "java.lang.NegativeArraySizeException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.lang.NoClassDefFoundError", "java.lang.LinkageError"),
+    (
+        "java.lang.NoSuchFieldError",
+        "java.lang.IncompatibleClassChangeError",
+    ),
+    (
+        "java.lang.NoSuchFieldException",
+        "java.lang.ReflectiveOperationException",
+    ),
+    (
+        "java.lang.NoSuchMethodError",
+        "java.lang.IncompatibleClassChangeError",
+    ),
+    (
+        "java.lang.NoSuchMethodException",
+        "java.lang.ReflectiveOperationException",
+    ),
+    (
+        "java.lang.NullPointerException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.lang.NumberFormatException",
+        "java.lang.IllegalArgumentException",
+    ),
+    (
+        "java.lang.OutOfMemoryError",
+        "java.lang.VirtualMachineError",
+    ),
+    (
+        "java.lang.ReflectiveOperationException",
+        "java.lang.Exception",
+    ),
+    ("java.lang.RuntimeException", "java.lang.Exception"),
+    ("java.lang.SecurityException", "java.lang.RuntimeException"),
+    (
+        "java.lang.StackOverflowError",
+        "java.lang.VirtualMachineError",
+    ),
+    (
+        "java.lang.StringIndexOutOfBoundsException",
+        "java.lang.IndexOutOfBoundsException",
+    ),
+    ("java.lang.ThreadDeath", "java.lang.Error"),
+    (
+        "java.lang.TypeNotPresentException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.lang.UnknownError", "java.lang.VirtualMachineError"),
+    ("java.lang.UnsatisfiedLinkError", "java.lang.LinkageError"),
+    (
+        "java.lang.UnsupportedClassVersionError",
+        "java.lang.ClassFormatError",
+    ),
+    (
+        "java.lang.UnsupportedOperationException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.lang.VerifyError", "java.lang.LinkageError"),
+    ("java.lang.VirtualMachineError", "java.lang.Error"),
+    (
+        "java.lang.WrongThreadException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.net.BindException", "java.net.SocketException"),
+    ("java.net.ConnectException", "java.net.SocketException"),
+    ("java.net.HttpRetryException", "java.io.IOException"),
+    ("java.net.MalformedURLException", "java.io.IOException"),
+    (
+        "java.net.NoRouteToHostException",
+        "java.net.SocketException",
+    ),
+    (
+        "java.net.PortUnreachableException",
+        "java.net.SocketException",
+    ),
+    ("java.net.ProtocolException", "java.io.IOException"),
+    ("java.net.SocketException", "java.io.IOException"),
+    (
+        "java.net.SocketTimeoutException",
+        "java.io.InterruptedIOException",
+    ),
+    ("java.net.URISyntaxException", "java.lang.Exception"),
+    ("java.net.UnknownHostException", "java.io.IOException"),
+    ("java.net.UnknownServiceException", "java.io.IOException"),
+    (
+        "java.nio.charset.CharacterCodingException",
+        "java.io.IOException",
+    ),
+    ("java.nio.charset.CoderMalfunctionError", "java.lang.Error"),
+    (
+        "java.nio.charset.IllegalCharsetNameException",
+        "java.lang.IllegalArgumentException",
+    ),
+    (
+        "java.nio.charset.MalformedInputException",
+        "java.nio.charset.CharacterCodingException",
+    ),
+    (
+        "java.nio.charset.UnmappableCharacterException",
+        "java.nio.charset.CharacterCodingException",
+    ),
+    (
+        "java.nio.charset.UnsupportedCharsetException",
+        "java.lang.IllegalArgumentException",
+    ),
+    (
+        "java.nio.file.AccessDeniedException",
+        "java.nio.file.FileSystemException",
+    ),
+    (
+        "java.nio.file.AtomicMoveNotSupportedException",
+        "java.nio.file.FileSystemException",
+    ),
+    (
+        "java.nio.file.ClosedDirectoryStreamException",
+        "java.lang.IllegalStateException",
+    ),
+    (
+        "java.nio.file.ClosedFileSystemException",
+        "java.lang.IllegalStateException",
+    ),
+    (
+        "java.nio.file.ClosedWatchServiceException",
+        "java.lang.IllegalStateException",
+    ),
+    (
+        "java.nio.file.DirectoryIteratorException",
+        "java.util.ConcurrentModificationException",
+    ),
+    (
+        "java.nio.file.DirectoryNotEmptyException",
+        "java.nio.file.FileSystemException",
+    ),
+    (
+        "java.nio.file.FileAlreadyExistsException",
+        "java.nio.file.FileSystemException",
+    ),
+    (
+        "java.nio.file.FileSystemAlreadyExistsException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.nio.file.FileSystemException", "java.io.IOException"),
+    (
+        "java.nio.file.FileSystemLoopException",
+        "java.nio.file.FileSystemException",
+    ),
+    (
+        "java.nio.file.FileSystemNotFoundException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.nio.file.InvalidPathException",
+        "java.lang.IllegalArgumentException",
+    ),
+    (
+        "java.nio.file.NoSuchFileException",
+        "java.nio.file.FileSystemException",
+    ),
+    (
+        "java.nio.file.NotDirectoryException",
+        "java.nio.file.FileSystemException",
+    ),
+    (
+        "java.nio.file.NotLinkException",
+        "java.nio.file.FileSystemException",
+    ),
+    (
+        "java.nio.file.ProviderMismatchException",
+        "java.lang.IllegalArgumentException",
+    ),
+    (
+        "java.nio.file.ProviderNotFoundException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.nio.file.ReadOnlyFileSystemException",
+        "java.lang.UnsupportedOperationException",
+    ),
+    ("java.text.ParseException", "java.lang.Exception"),
+    ("java.time.DateTimeException", "java.lang.RuntimeException"),
+    (
+        "java.time.format.DateTimeParseException",
+        "java.time.DateTimeException",
+    ),
+    (
+        "java.util.ConcurrentModificationException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.util.DuplicateFormatFlagsException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.EmptyStackException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.util.FormatFlagsConversionMismatchException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.FormatterClosedException",
+        "java.lang.IllegalStateException",
+    ),
+    (
+        "java.util.IllegalFormatCodePointException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.IllegalFormatConversionException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.IllegalFormatException",
+        "java.lang.IllegalArgumentException",
+    ),
+    (
+        "java.util.IllegalFormatFlagsException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.IllegalFormatPrecisionException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.IllegalFormatWidthException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.IllformedLocaleException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.util.InputMismatchException",
+        "java.util.NoSuchElementException",
+    ),
+    (
+        "java.util.InvalidPropertiesFormatException",
+        "java.io.IOException",
+    ),
+    (
+        "java.util.MissingFormatArgumentException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.MissingFormatWidthException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.MissingResourceException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.util.NoSuchElementException",
+        "java.lang.RuntimeException",
+    ),
+    ("java.util.ServiceConfigurationError", "java.lang.Error"),
+    ("java.util.TooManyListenersException", "java.lang.Exception"),
+    (
+        "java.util.UnknownFormatConversionException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.UnknownFormatFlagsException",
+        "java.util.IllegalFormatException",
+    ),
+    (
+        "java.util.concurrent.BrokenBarrierException",
+        "java.lang.Exception",
+    ),
+    (
+        "java.util.concurrent.CancellationException",
+        "java.lang.IllegalStateException",
+    ),
+    (
+        "java.util.concurrent.CompletionException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.util.concurrent.ExecutionException",
+        "java.lang.Exception",
+    ),
+    (
+        "java.util.concurrent.RejectedExecutionException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.util.concurrent.StructureViolationException",
+        "java.lang.RuntimeException",
+    ),
+    (
+        "java.util.concurrent.TimeoutException",
+        "java.lang.Exception",
+    ),
+    (
+        "java.util.regex.PatternSyntaxException",
+        "java.lang.IllegalArgumentException",
+    ),
+];
