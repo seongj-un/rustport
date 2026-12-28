@@ -923,6 +923,9 @@ COPYING_METHODS = {"copy", "items", "keys", "values", "most_common", "elements"}
 COPYING_FUNCTIONS = {"list", "tuple", "set", "frozenset", "dict", "sorted", "reversed", "enumerate", "zip", "iter", "filter", "map"}
 # Functions that give one item of what they are given.
 ITEM_FUNCTIONS = {"min", "max", "next"}
+# What a program may set in a standard module without another result: where
+# Python looks for modules, and whether it keeps what it compiled.
+SET_WITHOUT_EFFECT = {("sys", None, "path"), ("sys", None, "dont_write_bytecode")}
 # Methods whose result is a new value unrelated to the receiver (strings).
 FRESH_METHODS = {
     "split", "rsplit", "splitlines", "strip", "lstrip", "rstrip", "lower", "upper",
@@ -10056,30 +10059,41 @@ class OutsideUses:
                     self.use(rel, n, what)
             elif isinstance(n, (*FUNCTIONS, ast.ClassDef)):
                 self.own_decorators(rel, n)
-            stream = self.stream_set(rel, n)
-            if stream is not None:
-                self.add(rel, n, "construct", f"sys.{stream} = ..")
+            replaced = self.replaced(rel, n)
+            if replaced is not None:
+                self.add(rel, n, "construct", replaced)
         for rel, n, what in self.system.missing:
-            if id(n) in self.reach.ids:
+            if id(n) in self.reach.ids and self.replaced(rel, n) is None:
                 self.add_std(rel, n, what)
         for rel, node in self.reach.named.values():
             if rel in self.reach.loaded:
                 self.class_constructs(rel, node)
         return [{"file": f, "line": line, "kind": kind, "name": name} for f, line, kind, name in sorted(self.found)]
 
-    def stream_set(self, rel, n):
-        """`stdout` for a node that puts another value in `sys.stdout`
-        (review of PR #332): what `print` writes goes there, and the
-        runtime's goes to the real one."""
-        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
+    def replaced(self, rel, n):
+        """`json.dumps = ..` for a node that puts another value in a name of
+        a standard module or takes it away (issue #229): the converted
+        program calls the runtime's (`print` writes to the real `sys.stdout`,
+        review of PR #332). It is the one reason given for the node."""
+        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load):
             of, name = n.value, n.attr
-        elif attribute_set_of(n) is not None and len(n.args) == 3:
-            of, name = n.args[0], literal_of(n.args[1])
+        elif attribute_set_of(n) is not None:
+            of, name = n.args[0], literal_of(n.args[1]) if len(n.args) > 1 else None
         else:
             return None
-        if name not in ("stdin", "stdout", "stderr") or isinstance(of, ast.Name) and self.program.bound_here_at(rel, of, of.id):
+        root = of
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or self.program.bound_here_at(rel, root, root.id):
             return None
-        return name if self.scopes[rel].dotted(of) == ("std", "sys", None) else None
+        kind, module, inner = self.scopes[rel].dotted(of) or (None, None, None)
+        if (kind, inner) == ("builtin", "__builtins__"):
+            module, inner = inner, None
+        elif kind != "std" or (module or "").split(".")[0] not in sys.stdlib_module_names or (module, inner, name) in SET_WITHOUT_EFFECT:
+            return None
+        what = ".".join(filter(None, (module, inner, name if isinstance(name, str) else None)))
+        taken_away = isinstance(getattr(n, "ctx", None), ast.Del) or isinstance(n, ast.Call) and len(n.args) < 3
+        return f"del {what}" if taken_away else f"{what} = .."
 
     def add(self, rel, node, kind, name):
         # The text of a decorator is as long as the source makes it.
@@ -10170,7 +10184,7 @@ class OutsideUses:
         while isinstance(parents.get(id(node)), ast.Attribute):
             node = parents[id(node)]
             what = f"{what}.{node.attr}"
-        if ".".join(what.split(".")[:2]) in PLAIN_NAMES or self.computes(rel, node, what):
+        if ".".join(what.split(".")[:2]) in PLAIN_NAMES or self.computes(rel, node, what) or self.replaced(rel, node) is not None:
             return
         if what in SYSTEM_FUNCTIONS or what in self.system.folder_calls():
             # `given` leaves to `SystemCalls` what no star brought.

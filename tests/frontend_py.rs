@@ -11707,3 +11707,68 @@ fn a_known_class_is_asked_for_its_own_method() {
         .collect();
     assert_eq!(changes, [("pen", true), ("stamp", false), ("any", true)]);
 }
+
+/// The `outside_uses` of a program, a line each.
+fn uses_of(files: &[(&str, &str)], entry: Option<&str>) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let program =
+        frontend::extract_py_from(dir.path(), None, entry).unwrap_or_else(|e| panic!("{e:?}"));
+    let line =
+        |u: &rustport::ir::OutsideUse| format!("{:?} {} {}:{}", u.kind, u.name, u.file, u.line);
+    program.outside_uses.iter().map(line).collect()
+}
+
+/// Issue #229: a program that gives a name of a standard module or a
+/// built-in function another value reads its own value from there on, and
+/// the runtime has the standard one. It stops where the value is given.
+/// Where Python looks for modules has no meaning in Rust, and a name of the
+/// program's own is no standard module.
+#[test]
+fn a_standard_name_given_another_value_stops() {
+    let own = "def own(*args: object) -> str:\n    return \"\"\n\n\n";
+    for (import, statement, expected) in [
+        ("import json", "json.dumps = own", Some("json.dumps = ..")),
+        ("import json as j", "j.dumps = own", Some("json.dumps = ..")),
+        (
+            "import json",
+            "setattr(json, \"dumps\", own)",
+            Some("json.dumps = .."),
+        ),
+        ("import json", "del json.dumps", Some("del json.dumps")),
+        (
+            "import json",
+            "delattr(json, \"dumps\")",
+            Some("del json.dumps"),
+        ),
+        (
+            "import string",
+            "string.digits += \"a\"",
+            Some("string.digits = .."),
+        ),
+        ("import sys", "sys.argv = [\"a\"]", Some("sys.argv = ..")),
+        ("import sys", "sys.path = [\"a\"]", None),
+        ("import sys", "sys.dont_write_bytecode = True", None),
+        ("import shapes", "shapes.SIDE = 5", None),
+        (
+            "import builtins",
+            "builtins.print = own",
+            Some("builtins.print = .."),
+        ),
+        (
+            "import json",
+            "def put(json: object) -> None:\n    json.dumps = own",
+            None,
+        ),
+    ] {
+        let main = format!("{import}\n\n\n{own}{statement}\nprint(1)\n");
+        let files = [("main.py", main.as_str()), ("shapes.py", "SIDE = 1\n")];
+        let found = uses_of(&files, Some("main.py"));
+        let expected: Vec<String> = (expected.iter())
+            .map(|name| format!("Construct {name} main.py:8"))
+            .collect();
+        assert_eq!(found, expected, "{import}\n{statement}");
+    }
+}

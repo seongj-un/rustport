@@ -3346,6 +3346,67 @@ fn what_only_computes_goes_on_and_a_star_import_has_its_own_reason() {
     }
 }
 
+/// Issues #229 and #315: a name of a standard module that the program gives
+/// another value, and two functions of one name in a file, stop before any
+/// model call, each with its place. A package that hands on the names of
+/// its files goes on: it stopped as an answer of the frontend that the
+/// reader does not take.
+#[test]
+fn a_replaced_standard_name_and_a_name_defined_twice_stop() {
+    let _serial = serial();
+    let replaced = "import json\n\n\ndef own(x: object) -> str:\n    return \"\"\n\n\njson.dumps = own\nprint(json.dumps(1))\n";
+    let twice = "def size(x: int) -> int:\n    return x\n\n\ndef size(x: int) -> int:\n    return x + 1\n\n\nprint(size(1))\n";
+    let main = "from zoo import Dog\n\n\nclass Pup(Dog):\n    pass\n\n\ndef name(d: Dog) -> str:\n    return d.name\n\n\nprint(name(Pup(\"a\")))\n";
+    let dog = "class Dog:\n    def __init__(self, name: str) -> None:\n        self.name = name\n";
+    let uses = serde_json::json!([{
+        "kind": "construct", "name": "json.dumps = ..", "places": ["main.py:8"],
+    }]);
+    let names = serde_json::json!([
+        "main.py:5: module name defined twice (size): def size(x: int) -> int:"
+    ]);
+    for (files, why, key, listed) in [
+        (
+            vec![("main.py", replaced)],
+            "표준 모듈의 이름을 바꾸는 대입",
+            "outside_uses",
+            Some(uses),
+        ),
+        (
+            vec![("main.py", twice)],
+            "같은 이름의 함수, 클래스, 값을 두 번 정해",
+            "names_defined_twice",
+            Some(names),
+        ),
+        (
+            vec![
+                ("main.py", main),
+                ("zoo/__init__.py", "from .dog import Dog\n"),
+                ("zoo/dog.py", dog),
+            ],
+            "녹화된 응답이 없습니다",
+            "names_defined_twice",
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &files,
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains(why), "{why}: {stdout}");
+        assert_eq!(
+            stdout.contains("녹화된 응답이 없습니다"),
+            listed.is_none(),
+            "{stdout}"
+        );
+        assert_eq!(report.get(key), listed.as_ref(), "{report}");
+    }
+}
+
 /// Issue #271: a TypeScript member name with half a character is another
 /// name in the skeleton, and compiles; it stops before any model call. The
 /// prompt of code shows its own file, so what the members of an enum of
