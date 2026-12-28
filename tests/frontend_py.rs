@@ -6977,6 +6977,97 @@ fn a_name_set_inside_a_statement_and_used_by_other_code_stops() {
     );
 }
 
+/// Review of PR #327: a name that only hints use (`if TYPE_CHECKING: Rows =
+/// list[int]`) is not needed when the program runs, so it does not stop the
+/// conversion.
+#[test]
+fn a_name_set_inside_a_statement_and_used_only_by_hints_does_not_stop() {
+    let rows = [
+        (
+            "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    Rows = list[int]\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "import typing as t\n\nif t.TYPE_CHECKING:\n    Rows = list[int]\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "from typing import TYPE_CHECKING, Protocol\n\nif TYPE_CHECKING:\n    class Rows(Protocol):\n        def size(self) -> int: ...\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "from typing import TYPE_CHECKING, TypeVar\n\nif TYPE_CHECKING:\n    Rows = TypeVar(\"Rows\")\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    Rows = list[int]\n\n\nclass A:\n    rows: Rows\n\n    def put(self, *rows: Rows, **more: Rows) -> None:\n        self.rows = rows\n",
+            false,
+        ),
+        (
+            "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    Rows = list[int]\n\n\nasync def f(rows: Rows) -> Rows:\n    return rows\n",
+            false,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\ndef f(rows: Rows) -> Rows:\n    got: Rows = rows\n    return got\n",
+            false,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\nif __name__ == \"__main__\":\n    got: Rows = []\n    print(got)\n",
+            false,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\nif __name__ == \"__main__\":\n    def f(rows: Rows) -> None:\n        print(rows)\n    f([])\n",
+            false,
+        ),
+        // Code that runs uses it.
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\ndef f(rows: Rows) -> bool:\n    return isinstance(rows, Rows)\n",
+            true,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\ndef f(rows=Rows) -> None:\n    print(rows)\n",
+            true,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\nclass A(Rows):\n    pass\n",
+            true,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\nif __name__ == \"__main__\":\n    print(Rows)\n",
+            true,
+        ),
+        (
+            "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n\n\ndef f() -> None:\n    got: list = Rows()\n    print(got)\n",
+            true,
+        ),
+    ];
+    let stops = |files: &[(&str, &str)]| {
+        let program = program_of(files);
+        let mut found = program.unsupported.iter();
+        found.any(|u| u.construct.starts_with(rustport::ir::NAME_INSIDE_STATEMENT))
+    };
+    for (code, used) in rows {
+        assert_eq!(stops(&[("main.py", code)]), used, "{code}");
+    }
+    let state = "import sys\n\nif sys.version_info >= (3, 9):\n    Rows = list[int]\nelse:\n    Rows = list\n";
+    for (code, used) in [
+        (
+            "import state\n\n\ndef f(rows: state.Rows) -> None:\n    print(rows)\n",
+            false,
+        ),
+        (
+            "import state\n\n\ndef f(rows) -> None:\n    print(state.Rows)\n",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            stops(&[("state.py", state), ("main.py", code)]),
+            used,
+            "{code}"
+        );
+    }
+}
+
 /// Issue #294: the statements before and after a value computed at its
 /// place are functions of their own, so a name that a statement sets inside
 /// is lost between them. The value stays one of the statements then, or the

@@ -1088,11 +1088,26 @@ TEXT_FROM_TEXT = {
 }
 
 
+# The fields of a node that hold hints, which the Rust code does not compute.
+HINTS = ("annotation", "returns", "type_params")
+
+
+def walk_without_hints(node):
+    """`ast.walk`, but for the hints."""
+    todo = [node]
+    while todo:
+        node = todo.pop()
+        yield node
+        for field, part in ast.iter_fields(node):
+            if field not in HINTS:
+                todo.extend(child for child in (part if isinstance(part, list) else [part]) if isinstance(child, ast.AST))
+
+
 def names_in_order(node):
     """(name, whether it is set) for the names of the module's code in the
     order it runs, a branch after the other; None for one that is imported.
     Those of the scopes inside are left out, but for what these read from
-    outside."""
+    outside, and so are those of hints."""
     todo = [node]
     while todo:
         node = todo.pop()
@@ -1101,13 +1116,13 @@ def names_in_order(node):
         elif isinstance(node, ast.Name):
             yield node.id, not isinstance(node.ctx, ast.Load)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *COMPREHENSIONS)):
-            every = list(ast.walk(node))
+            every = list(walk_without_hints(node))
             own = {n.id for n in every if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)} | {n.arg for n in every if isinstance(n, ast.arg)}
             yield from ((n.id, False) for n in every if isinstance(n, ast.Name) and n.id not in own)
             if hasattr(node, "name"):
                 yield node.name, True
         else:
-            parts = [part for _, part in ast.iter_fields(node)]
+            parts = [part for field, part in ast.iter_fields(node) if field not in HINTS]
             if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
                 # The value before the target.
                 first = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
@@ -4854,7 +4869,8 @@ class Extractor:
         """A name that a top-level statement sets inside (`for ..: last =
         i`) is a local of the Rust function of the statements. The code of
         a function, a class, the main guard or another module that uses it
-        finds nothing there, which stops the conversion (issue #315)."""
+        finds nothing there, which stops the conversion (issue #315). A
+        hint is no use (`if TYPE_CHECKING: Rows = list[int]`)."""
         program = self.program
 
         def parts(rel):
@@ -4901,10 +4917,10 @@ class Extractor:
                         used.add((rel, name))
             ran = {id(node) for node, _ in program.module_code[rel]}
             for top in program.trees[rel].body:
-                for node in ast.walk(top) if id(top) not in ran else ():
+                for node in walk_without_hints(top) if id(top) not in ran else ():
                     if isinstance(node, ast.Name) and (rel, node.id) in inside and program.global_at(rel, node, node.id):
                         used.add((rel, node.id))
-            for node in ast.walk(program.trees[rel]):
+            for node in walk_without_hints(program.trees[rel]):
                 if isinstance(node, ast.Attribute) and node.attr in attributes:
                     found = scopes[rel].dotted(node)
                     if found and found[0] == "project" and found[1:] in inside:
