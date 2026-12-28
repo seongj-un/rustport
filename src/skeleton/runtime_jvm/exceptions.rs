@@ -26,6 +26,21 @@ pub(super) fn index_out_of_bounds(message: &str) -> Throwable {
     Throwable::new("java.lang.IndexOutOfBoundsException", message)
 }
 
+/// `IOException: Stream closed`.
+pub(super) fn stream_closed() -> Throwable {
+    Throwable::new("java.io.IOException", "Stream closed")
+}
+
+/// `IOException` for an error of the system, with the system's text.
+pub(super) fn io_error(e: &std::io::Error) -> Throwable {
+    let text = e.to_string();
+    let code = e.raw_os_error().map(|n| format!(" (os error {n})"));
+    let text = code
+        .and_then(|code| text.strip_suffix(&code))
+        .unwrap_or(&text);
+    Throwable::new("java.io.IOException", text)
+}
+
 /// `NullPointerException` with the text the JVM makes for it.
 pub(super) fn null_pointer_message(message: &str) -> Throwable {
     Throwable::new("java.lang.NullPointerException", message)

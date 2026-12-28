@@ -144,6 +144,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/array_list.rs"),
     ),
     ("src/jvm/arrays.rs", include_str!("runtime_jvm/arrays.rs")),
+    (
+        "src/jvm/buffered_reader.rs",
+        include_str!("runtime_jvm/buffered_reader.rs"),
+    ),
     ("src/jvm/byte.rs", include_str!("runtime_jvm/byte.rs")),
     (
         "src/jvm/character.rs",
@@ -214,6 +218,14 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/hash_trees.rs",
         include_str!("runtime_jvm/hash_trees.rs"),
     ),
+    (
+        "src/jvm/input_stream.rs",
+        include_str!("runtime_jvm/input_stream.rs"),
+    ),
+    (
+        "src/jvm/input_stream_reader.rs",
+        include_str!("runtime_jvm/input_stream_reader.rs"),
+    ),
     ("src/jvm/integer.rs", include_str!("runtime_jvm/integer.rs")),
     (
         "src/jvm/iterator.rs",
@@ -242,12 +254,17 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/past_arrays.rs"),
     ),
     (
+        "src/jvm/print_stream.rs",
+        include_str!("runtime_jvm/print_stream.rs"),
+    ),
+    (
         "src/jvm/priority_queue.rs",
         include_str!("runtime_jvm/priority_queue.rs"),
     ),
     ("src/jvm/queue.rs", include_str!("runtime_jvm/queue.rs")),
     ("src/jvm/radix.rs", include_str!("runtime_jvm/radix.rs")),
     ("src/jvm/random.rs", include_str!("runtime_jvm/random.rs")),
+    ("src/jvm/reader.rs", include_str!("runtime_jvm/reader.rs")),
     (
         "src/jvm/red_black.rs",
         include_str!("runtime_jvm/red_black.rs"),
@@ -256,6 +273,8 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/reversed_list.rs",
         include_str!("runtime_jvm/reversed_list.rs"),
     ),
+    ("src/jvm/scanned.rs", include_str!("runtime_jvm/scanned.rs")),
+    ("src/jvm/scanner.rs", include_str!("runtime_jvm/scanner.rs")),
     ("src/jvm/set.rs", include_str!("runtime_jvm/set.rs")),
     ("src/jvm/short.rs", include_str!("runtime_jvm/short.rs")),
     (
@@ -272,6 +291,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     (
         "src/jvm/string_builder.rs",
         include_str!("runtime_jvm/string_builder.rs"),
+    ),
+    (
+        "src/jvm/string_reader.rs",
+        include_str!("runtime_jvm/string_reader.rs"),
     ),
     (
         "src/jvm/sub_list.rs",
@@ -294,6 +317,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/tree_set.rs",
         include_str!("runtime_jvm/tree_set.rs"),
     ),
+    ("src/jvm/utf8.rs", include_str!("runtime_jvm/utf8.rs")),
     ("src/jvm/views.rs", include_str!("runtime_jvm/views.rs")),
 ];
 
