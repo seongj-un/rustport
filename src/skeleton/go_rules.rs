@@ -140,10 +140,12 @@ struct Gen<'p> {
     /// The types a function gives back a pointer to while something else
     /// holds it too (`returns_kept` of the IR, issue #245).
     kept: BTreeSet<Key>,
-    /// The types whose methods' receivers follow what the method does:
-    /// the ones of `in_shared`, and the ones that hold a shared interface's
-    /// values and are a package variable themselves (`var commands =
-    /// &Registry{..}`, [`Gen::find_registries`]) or in `kept`.
+    /// The types whose methods' receivers follow what the method does
+    /// (`by_effect` of the IR): the ones of `in_shared`, and the ones that
+    /// hold a shared interface's values and are a package variable
+    /// themselves (`var commands = &Registry{..}`), in `kept`, or in a
+    /// value of one of all these (`app.commands`), also of one the model
+    /// writes (`help.reg`).
     by_effect: BTreeSet<Key>,
     /// The types whose values are behind a `go::Ptr` that others may have
     /// too: the ones of `in_shared` and `kept`, and the ones a package
@@ -372,7 +374,7 @@ fn package_files(g: &Gen<'_>, order: &[String]) -> BTreeMap<String, Vec<String>>
 }
 
 /// The project types a value of `ty` holds values of, by themselves or in
-/// slices, arrays, maps and pointers.
+/// slices, arrays, maps, pointers and structs without a name.
 fn named_in(ty: &Type) -> Vec<Key> {
     let mut found = Vec::new();
     let mut todo = vec![ty];
@@ -381,6 +383,7 @@ fn named_in(ty: &Type) -> Vec<Key> {
             Type::GoSlice { element } | Type::GoArray { element, .. } => todo.push(element),
             Type::GoMap { key, value } => todo.extend([&**key, &**value]),
             Type::GoPointer { target } => todo.push(target),
+            Type::Object { fields } => todo.extend(fields.iter().map(|f| &f.ty)),
             Type::Named { name, file, .. } => found.push((file.clone(), name.clone())),
             _ => {}
         }
@@ -894,18 +897,17 @@ impl<'p> Gen<'p> {
         }
     }
 
-    /// The types with shared interfaces' values in them that a package
-    /// variable is, and whether by a pointer only. A type of [`Gen::kept`]
-    /// is one behind a pointer.
+    /// The types of [`Gen::by_effect`] that a package variable is by
+    /// itself, and whether by a pointer only. A type of [`Gen::kept`] is one
+    /// behind a pointer. One that is only in a value of those, or of a type
+    /// of [`Gen::in_shared`], is borrowed with that value: there is no
+    /// pointer to it alone (issue #231).
     fn find_registries(&self) -> BTreeMap<Key, bool> {
+        let registry = |key: &Key| self.by_effect.contains(key) && self.holders.contains(key);
         let mut found: BTreeMap<Key, bool> = self
             .kept
             .iter()
-            .filter(|key| {
-                let info = self.types.get(*key);
-                self.holders.contains(*key)
-                    && info.is_some_and(|i| matches!(i.kind, Kind::Struct | Kind::Defined(_)))
-            })
+            .filter(|key| registry(key))
             .map(|key| (key.clone(), true))
             .collect();
         for module in &self.program.modules {
@@ -917,11 +919,7 @@ impl<'p> Gen<'p> {
                 };
                 if let Type::Named { name, file, .. } = ty {
                     let key = (file.clone(), name.clone());
-                    let declared = self
-                        .types
-                        .get(&key)
-                        .is_some_and(|i| matches!(i.kind, Kind::Struct | Kind::Defined(_)));
-                    if declared && self.holders.contains(&key) {
+                    if registry(&key) {
                         *found.entry(key).or_insert(true) &= pointer;
                     }
                 }
@@ -1381,9 +1379,17 @@ impl<'p> Gen<'p> {
             }
         }
         self.find_kept();
+        for (key, info) in &self.types {
+            let by_effect = match self.items.get(key) {
+                Some(Item::Class(c)) => c.by_effect,
+                Some(Item::TypeAlias(t)) => t.by_effect,
+                _ => false,
+            };
+            if by_effect && matches!(info.kind, Kind::Struct | Kind::Defined(_)) {
+                self.by_effect.insert(key.clone());
+            }
+        }
         let registries = self.find_registries();
-        self.by_effect = self.in_shared.clone();
-        self.by_effect.extend(registries.keys().cloned());
         self.pointed = self.in_shared.union(&self.kept).cloned().collect();
         self.pointed.extend(
             registries
@@ -1393,7 +1399,10 @@ impl<'p> Gen<'p> {
         );
         for key in &self.by_effect {
             // A variable that is the value itself has no pointer to give.
-            let pointer = registries.get(key).copied().unwrap_or(true);
+            let pointer = registries
+                .get(key)
+                .copied()
+                .unwrap_or_else(|| self.in_shared.contains(key));
             let traits = self.impls.get(key).map_or(&[][..], Vec::as_slice);
             if pointer && !self.crowded.contains(key) && self.lends_itself(key, traits) {
                 self.lent.insert(key.clone());
@@ -1609,6 +1618,7 @@ impl Gen<'_> {
             Err(why) => (None, Some(why)),
         };
         Slot {
+            state: None,
             id,
             module: module.to_string(),
             ts_file: snippet.file.clone().unwrap_or_else(|| file.file.clone()),

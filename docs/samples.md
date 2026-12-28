@@ -62,6 +62,7 @@ bin = "csvsum"                  # cargo build --release가 만드는 실행 파�
   - 소스는 진입 클래스 하나만 적습니다. 나머지는 `-sourcepath {src}`로 찾으므로, 진입 클래스에서 쓰지 않는 파일은 컴파일하지 않습니다.
   - 기대 출력은 JDK 25의 것입니다. `Double.toString`의 결과가 JDK 19에서 바뀌었기 때문입니다. `--release 25`는 더 낮은 JDK에서 빌드를 멈추게 합니다(`error: release version 25 not supported`).
   - JVM 옵션은 `-Xmx256m`(빌드는 `-J-Xmx512m`), `-XX:+UseSerialGC`, `-XX:ActiveProcessorCount=2`, `-XX:-UsePerfData`입니다. 이유는 [docs/sandbox.md](sandbox.md#5-jvm)에 있습니다. `JAVA_TOOL_OPTIONS`나 `JDK_JAVA_OPTIONS`로 주지 않습니다. JVM이 그 값을 stderr에 한 줄로 알려서 케이스의 stderr가 바뀌기 때문입니다.
+  - 케이스의 `env`로 `LC_ALL`을 바꾸지 않습니다. JDK 25는 표준 입력을 로캘과 관계없이 UTF-8로 읽지만, `System.out`과 `System.err`의 문자 집합은 로캘에서 정합니다(`stdout.encoding`, `stderr.encoding`). 기본값인 `LC_ALL=C.UTF-8`에서는 UTF-8이고, `LC_ALL=C`면 원본만 한글을 `?`로 씁니다. 변환한 프로그램은 언제나 UTF-8로 씁니다.
 - Kotlin 샘플은 `src/`가 패키지의 뿌리입니다(`src/stride/Main.kt`의 `main`은 `stride.MainKt`). 표준 라이브러리만 쓰고 Gradle이나 Maven은 부르지 않습니다. 빌드는 `["kotlinc", <JVM 옵션>, "-Dkotlin.colors.enabled=false", "-Xjdk-release=25", "-include-runtime", "-d", "{bin}.jar", "{src}"]`, 실행은 `["java", <JVM 옵션>, "-cp", "{bin}.jar", "stride.MainKt"]`입니다.
   - 빌드 결과는 `{bin}.jar` 하나입니다. `-include-runtime`이 Kotlin 표준 라이브러리를 함께 넣으므로 실행에는 `java`만 필요합니다. `-include-runtime`은 `-d`가 `.jar`일 때만 됩니다.
   - `{src}`를 폴더로 주므로 그 아래의 `.kt` 파일을 모두 컴파일합니다.

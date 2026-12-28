@@ -1,15 +1,17 @@
 //! `java.lang.StringBuilder`.
 
+use std::cell::{Ref, RefCell, RefMut};
 use std::fmt;
+use std::rc::Rc;
 
-use super::character;
+use super::object::identity_methods;
 use super::string::{bad_index, find, find_last, index_or_minus_one, range};
-use super::{JString, Throwable, V, Value};
+use super::{Array, JString, Object, Throwable, Value, character};
 
-/// A Java `StringBuilder` (or `StringBuffer`). What changes it gives it
-/// back, as in Java: `b.append(1).append("x")`.
+/// A Java `StringBuilder` (or `StringBuffer`). Copies are the same one. What
+/// changes it gives it back, as in Java: `b.append(&1).append("x")`.
 #[derive(Clone, Default)]
-pub struct StringBuilder(Vec<u16>);
+pub struct StringBuilder(Rc<RefCell<Vec<u16>>>);
 
 impl StringBuilder {
     /// `new StringBuilder()`.
@@ -19,129 +21,151 @@ impl StringBuilder {
 
     /// `new StringBuilder(text)`.
     pub fn from_text(text: impl Into<JString>) -> StringBuilder {
-        StringBuilder(text.into().to_char_array())
+        StringBuilder(Rc::new(RefCell::new(text.into().to_units())))
+    }
+
+    fn units(&self) -> Ref<'_, Vec<u16>> {
+        self.0.borrow()
+    }
+
+    fn units_mut(&self) -> RefMut<'_, Vec<u16>> {
+        self.0.borrow_mut()
+    }
+
+    /// `b == other`: the same builder.
+    pub fn same(&self, other: &StringBuilder) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
     }
 
     /// `b.append(x)` for any value: a `u16` is a `char`, `None` is `null`.
-    pub fn append(&mut self, x: impl Value) -> &mut StringBuilder {
-        self.0.extend_from_slice(&x.value().text().units());
+    pub fn append<T: Value + ?Sized>(&self, x: &T) -> &StringBuilder {
+        // Its `toString()` may use this builder.
+        let text = x.to_value_v().to_jstring();
+        self.units_mut().extend_from_slice(&text.units());
         self
     }
 
     /// `b.append(chars)`.
-    pub fn append_chars(&mut self, chars: &[u16]) -> &mut StringBuilder {
-        self.0.extend_from_slice(chars);
+    pub fn append_chars(&self, chars: &Array<u16>) -> &StringBuilder {
+        self.units_mut().extend(chars.to_vec());
         self
     }
 
     /// `b.appendCodePoint(code)`.
-    pub fn append_code_point(&mut self, code: i32) -> Result<&mut StringBuilder, Throwable> {
-        self.0.extend(character::to_chars(code)?);
+    pub fn append_code_point(&self, code: i32) -> Result<&StringBuilder, Throwable> {
+        self.units_mut().extend(character::units_of(code)?);
         Ok(self)
     }
 
     /// `b.insert(offset, x)` for any value.
-    pub fn insert(&mut self, offset: i32, x: impl Value) -> Result<&mut StringBuilder, Throwable> {
-        let at = range(offset, self.length(), self.0.len())?.start;
-        self.0
-            .splice(at..at, x.value().text().units().iter().copied());
+    pub fn insert<T: Value + ?Sized>(
+        &self,
+        offset: i32,
+        x: &T,
+    ) -> Result<&StringBuilder, Throwable> {
+        let text = x.to_value_v().to_jstring();
+        let at = range(offset, self.length(), self.units().len())?.start;
+        self.units_mut()
+            .splice(at..at, text.units().iter().copied());
         Ok(self)
     }
 
     /// `b.delete(start, end)`: an `end` past the end is the end.
-    pub fn delete(&mut self, start: i32, end: i32) -> Result<&mut StringBuilder, Throwable> {
-        let at = range(start, end.min(self.length()), self.0.len())?;
-        self.0.drain(at);
+    pub fn delete(&self, start: i32, end: i32) -> Result<&StringBuilder, Throwable> {
+        let at = range(start, end.min(self.length()), self.units().len())?;
+        self.units_mut().drain(at);
         Ok(self)
     }
 
     /// `b.deleteCharAt(index)`.
-    pub fn delete_char_at(&mut self, index: i32) -> Result<&mut StringBuilder, Throwable> {
+    pub fn delete_char_at(&self, index: i32) -> Result<&StringBuilder, Throwable> {
         let at = self.index(index)?;
-        self.0.remove(at);
+        self.units_mut().remove(at);
         Ok(self)
     }
 
     /// `b.replace(start, end, text)`: an `end` past the end is the end.
     pub fn replace(
-        &mut self,
+        &self,
         start: i32,
         end: i32,
         text: impl Into<JString>,
-    ) -> Result<&mut StringBuilder, Throwable> {
-        let at = range(start, end.min(self.length()), self.0.len())?;
-        self.0.splice(at, text.into().units().iter().copied());
+    ) -> Result<&StringBuilder, Throwable> {
+        let at = range(start, end.min(self.length()), self.units().len())?;
+        let text = text.into();
+        self.units_mut().splice(at, text.units().iter().copied());
         Ok(self)
     }
 
     /// `b.reverse()`: a surrogate pair keeps its order.
-    pub fn reverse(&mut self) -> &mut StringBuilder {
-        let units: Vec<u16> = self.0.drain(..).rev().collect();
-        let mut i = 0;
+    pub fn reverse(&self) -> &StringBuilder {
+        let mut units = self.units_mut();
+        units.reverse();
+        let mut i = 1;
         while i < units.len() {
-            match units.get(i + 1) {
-                Some(next) if character::is_surrogate_pair(*next, units[i]) => {
-                    self.0.extend([*next, units[i]]);
-                    i += 2;
-                }
-                _ => {
-                    self.0.push(units[i]);
-                    i += 1;
-                }
+            if character::is_surrogate_pair(units[i], units[i - 1]) {
+                units.swap(i - 1, i);
+                i += 1;
             }
+            i += 1;
         }
+        drop(units);
         self
     }
 
     /// `b.setCharAt(index, c)`.
-    pub fn set_char_at(&mut self, index: i32, c: u16) -> Result<&mut StringBuilder, Throwable> {
+    pub fn set_char_at(&self, index: i32, c: u16) -> Result<&StringBuilder, Throwable> {
         let at = self.index(index)?;
-        self.0[at] = c;
+        self.units_mut()[at] = c;
         Ok(self)
     }
 
     /// `b.setLength(length)`: cut, or filled with `'\0'`.
-    pub fn set_length(&mut self, length: i32) -> Result<&mut StringBuilder, Throwable> {
+    pub fn set_length(&self, length: i32) -> Result<&StringBuilder, Throwable> {
         let Ok(units) = usize::try_from(length) else {
             return Err(Throwable::new(
                 "java.lang.StringIndexOutOfBoundsException",
                 format!("String index out of range: {length}"),
             ));
         };
-        self.0.resize(units, 0);
+        self.units_mut().resize(units, 0);
         Ok(self)
     }
 
     fn index(&self, index: i32) -> Result<usize, Throwable> {
         usize::try_from(index)
             .ok()
-            .filter(|i| *i < self.0.len())
-            .ok_or_else(|| bad_index(index, self.0.len()))
+            .filter(|i| *i < self.units().len())
+            .ok_or_else(|| bad_index(index, self.units().len()))
     }
 
     /// `b.length()`.
     pub fn length(&self) -> i32 {
-        self.0.len() as i32
+        self.units().len() as i32
     }
 
     /// `b.isEmpty()`.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.units().is_empty()
     }
 
     /// `b.charAt(index)`.
     pub fn char_at(&self, index: i32) -> Result<u16, Throwable> {
-        self.index(index).map(|i| self.0[i])
+        self.index(index).map(|i| self.units()[i])
     }
 
     /// `b.indexOf(text)`.
     pub fn index_of(&self, text: impl Into<JString>) -> i32 {
-        index_or_minus_one(find(&self.0, &text.into().units(), 0))
+        index_or_minus_one(find(&self.units(), &text.into().units(), 0))
     }
 
     /// `b.lastIndexOf(text)`.
     pub fn last_index_of(&self, text: impl Into<JString>) -> i32 {
-        index_or_minus_one(find_last(&self.0, &text.into().units(), self.0.len()))
+        index_or_minus_one(find_last(
+            &self.units(),
+            &text.into().units(),
+            self.units().len(),
+        ))
     }
 
     /// `b.substring(start)`.
@@ -151,13 +175,13 @@ impl StringBuilder {
 
     /// `b.substring(start, end)`.
     pub fn substring(&self, start: i32, end: i32) -> Result<JString, Throwable> {
-        let at = range(start, end, self.0.len())?;
-        Ok(JString::from_units(&self.0[at]))
+        let at = range(start, end, self.units().len())?;
+        Ok(JString::from_units(&self.units()[at]))
     }
 
     /// `b.toString()`.
     pub fn to_jstring(&self) -> JString {
-        JString::from_units(&self.0)
+        JString::from_units(&self.units())
     }
 }
 
@@ -173,8 +197,11 @@ impl fmt::Debug for StringBuilder {
     }
 }
 
-impl Value for StringBuilder {
-    fn value(&self) -> V {
-        V::object("java.lang.StringBuilder", self.to_jstring(), None)
+/// A builder equals only itself.
+impl Object for StringBuilder {
+    identity_methods!("java.lang.StringBuilder");
+
+    fn to_jstring(&self) -> JString {
+        self.to_jstring()
     }
 }

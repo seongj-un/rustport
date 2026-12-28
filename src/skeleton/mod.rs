@@ -132,6 +132,197 @@ pub const RUNTIME_GO: &[(&str, &str)] = &[
     ("src/go/utf8.rs", include_str!("runtime_go/utf8.rs")),
 ];
 
+/// The JVM runtime every converted Java or Kotlin crate gets, by the path it
+/// gets: `src/jvm.rs` and its modules in `src/jvm/`.
+pub const RUNTIME_JVM: &[(&str, &str)] = &[
+    ("src/jvm.rs", include_str!("runtime_jvm/mod.rs")),
+    ("src/jvm/array.rs", include_str!("runtime_jvm/array.rs")),
+    (
+        "src/jvm/array_deque.rs",
+        include_str!("runtime_jvm/array_deque.rs"),
+    ),
+    (
+        "src/jvm/array_list.rs",
+        include_str!("runtime_jvm/array_list.rs"),
+    ),
+    ("src/jvm/arrays.rs", include_str!("runtime_jvm/arrays.rs")),
+    (
+        "src/jvm/buffered_reader.rs",
+        include_str!("runtime_jvm/buffered_reader.rs"),
+    ),
+    ("src/jvm/byte.rs", include_str!("runtime_jvm/byte.rs")),
+    (
+        "src/jvm/character.rs",
+        include_str!("runtime_jvm/character.rs"),
+    ),
+    (
+        "src/jvm/collection.rs",
+        include_str!("runtime_jvm/collection.rs"),
+    ),
+    (
+        "src/jvm/collections.rs",
+        include_str!("runtime_jvm/collections.rs"),
+    ),
+    (
+        "src/jvm/comparator.rs",
+        include_str!("runtime_jvm/comparator.rs"),
+    ),
+    ("src/jvm/decimal.rs", include_str!("runtime_jvm/decimal.rs")),
+    ("src/jvm/deque.rs", include_str!("runtime_jvm/deque.rs")),
+    ("src/jvm/double.rs", include_str!("runtime_jvm/double.rs")),
+    ("src/jvm/entry.rs", include_str!("runtime_jvm/entry.rs")),
+    (
+        "src/jvm/enum_map.rs",
+        include_str!("runtime_jvm/enum_map.rs"),
+    ),
+    (
+        "src/jvm/enum_set.rs",
+        include_str!("runtime_jvm/enum_set.rs"),
+    ),
+    ("src/jvm/enums.rs", include_str!("runtime_jvm/enums.rs")),
+    ("src/jvm/erased.rs", include_str!("runtime_jvm/erased.rs")),
+    (
+        "src/jvm/exceptions.rs",
+        include_str!("runtime_jvm/exceptions.rs"),
+    ),
+    (
+        "src/jvm/fixed_list.rs",
+        include_str!("runtime_jvm/fixed_list.rs"),
+    ),
+    (
+        "src/jvm/fixed_map.rs",
+        include_str!("runtime_jvm/fixed_map.rs"),
+    ),
+    (
+        "src/jvm/fixed_set.rs",
+        include_str!("runtime_jvm/fixed_set.rs"),
+    ),
+    ("src/jvm/float.rs", include_str!("runtime_jvm/float.rs")),
+    ("src/jvm/format.rs", include_str!("runtime_jvm/format.rs")),
+    (
+        "src/jvm/function.rs",
+        include_str!("runtime_jvm/function.rs"),
+    ),
+    ("src/jvm/hash.rs", include_str!("runtime_jvm/hash.rs")),
+    (
+        "src/jvm/hash_map.rs",
+        include_str!("runtime_jvm/hash_map.rs"),
+    ),
+    (
+        "src/jvm/hash_set.rs",
+        include_str!("runtime_jvm/hash_set.rs"),
+    ),
+    (
+        "src/jvm/hash_table.rs",
+        include_str!("runtime_jvm/hash_table.rs"),
+    ),
+    (
+        "src/jvm/hash_trees.rs",
+        include_str!("runtime_jvm/hash_trees.rs"),
+    ),
+    (
+        "src/jvm/input_stream.rs",
+        include_str!("runtime_jvm/input_stream.rs"),
+    ),
+    (
+        "src/jvm/input_stream_reader.rs",
+        include_str!("runtime_jvm/input_stream_reader.rs"),
+    ),
+    ("src/jvm/integer.rs", include_str!("runtime_jvm/integer.rs")),
+    (
+        "src/jvm/iterator.rs",
+        include_str!("runtime_jvm/iterator.rs"),
+    ),
+    (
+        "src/jvm/linked_list.rs",
+        include_str!("runtime_jvm/linked_list.rs"),
+    ),
+    ("src/jvm/list.rs", include_str!("runtime_jvm/list.rs")),
+    (
+        "src/jvm/list_iterator.rs",
+        include_str!("runtime_jvm/list_iterator.rs"),
+    ),
+    ("src/jvm/long.rs", include_str!("runtime_jvm/long.rs")),
+    ("src/jvm/map.rs", include_str!("runtime_jvm/map.rs")),
+    ("src/jvm/math.rs", include_str!("runtime_jvm/math.rs")),
+    ("src/jvm/object.rs", include_str!("runtime_jvm/object.rs")),
+    ("src/jvm/objects.rs", include_str!("runtime_jvm/objects.rs")),
+    (
+        "src/jvm/optional.rs",
+        include_str!("runtime_jvm/optional.rs"),
+    ),
+    (
+        "src/jvm/past_arrays.rs",
+        include_str!("runtime_jvm/past_arrays.rs"),
+    ),
+    (
+        "src/jvm/print_stream.rs",
+        include_str!("runtime_jvm/print_stream.rs"),
+    ),
+    (
+        "src/jvm/priority_queue.rs",
+        include_str!("runtime_jvm/priority_queue.rs"),
+    ),
+    ("src/jvm/queue.rs", include_str!("runtime_jvm/queue.rs")),
+    ("src/jvm/radix.rs", include_str!("runtime_jvm/radix.rs")),
+    ("src/jvm/random.rs", include_str!("runtime_jvm/random.rs")),
+    ("src/jvm/reader.rs", include_str!("runtime_jvm/reader.rs")),
+    (
+        "src/jvm/red_black.rs",
+        include_str!("runtime_jvm/red_black.rs"),
+    ),
+    (
+        "src/jvm/reversed_list.rs",
+        include_str!("runtime_jvm/reversed_list.rs"),
+    ),
+    ("src/jvm/scanned.rs", include_str!("runtime_jvm/scanned.rs")),
+    ("src/jvm/scanner.rs", include_str!("runtime_jvm/scanner.rs")),
+    ("src/jvm/set.rs", include_str!("runtime_jvm/set.rs")),
+    ("src/jvm/short.rs", include_str!("runtime_jvm/short.rs")),
+    (
+        "src/jvm/sorted_set.rs",
+        include_str!("runtime_jvm/sorted_set.rs"),
+    ),
+    ("src/jvm/sorting.rs", include_str!("runtime_jvm/sorting.rs")),
+    ("src/jvm/stack.rs", include_str!("runtime_jvm/stack.rs")),
+    (
+        "src/jvm/strict_math.rs",
+        include_str!("runtime_jvm/strict_math.rs"),
+    ),
+    ("src/jvm/string.rs", include_str!("runtime_jvm/string.rs")),
+    (
+        "src/jvm/string_builder.rs",
+        include_str!("runtime_jvm/string_builder.rs"),
+    ),
+    (
+        "src/jvm/string_reader.rs",
+        include_str!("runtime_jvm/string_reader.rs"),
+    ),
+    (
+        "src/jvm/sub_list.rs",
+        include_str!("runtime_jvm/sub_list.rs"),
+    ),
+    ("src/jvm/sub_map.rs", include_str!("runtime_jvm/sub_map.rs")),
+    ("src/jvm/system.rs", include_str!("runtime_jvm/system.rs")),
+    ("src/jvm/tables.rs", include_str!("runtime_jvm/tables.rs")),
+    ("src/jvm/throw.rs", include_str!("runtime_jvm/throw.rs")),
+    (
+        "src/jvm/throwable.rs",
+        include_str!("runtime_jvm/throwable.rs"),
+    ),
+    ("src/jvm/tree.rs", include_str!("runtime_jvm/tree.rs")),
+    (
+        "src/jvm/tree_map.rs",
+        include_str!("runtime_jvm/tree_map.rs"),
+    ),
+    (
+        "src/jvm/tree_set.rs",
+        include_str!("runtime_jvm/tree_set.rs"),
+    ),
+    ("src/jvm/utf8.rs", include_str!("runtime_jvm/utf8.rs")),
+    ("src/jvm/views.rs", include_str!("runtime_jvm/views.rs")),
+];
+
 /// The module of [`RUNTIME_GO`] the prompts describe only when the program
 /// calls `fmt.Scan` or one of its forms ([`Program::library_calls`], issue
 /// #312): every other program's prompt stays as it was, and recordings are
@@ -238,6 +429,10 @@ pub struct Slot {
     pub name: String,
     /// The TypeScript name (`Ledger.add`, `parseArgs`).
     pub ts_name: String,
+    /// The thread-local of a shared constant where the rules of TypeScript
+    /// and Python gave it another name than [`shared_state_name`] does. C's
+    /// has the number of the function's name.
+    pub state: Option<String>,
     pub kind: SlotKind,
     /// `pub fn add(&mut self, tx: &Transaction)`; `None` when the model
     /// writes the signature too.
@@ -632,6 +827,8 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         impl_generics: BTreeMap::new(),
         shared: BTreeMap::new(),
         in_order: Vec::new(),
+        used: BTreeSet::new(),
+        states: BTreeMap::new(),
         pattern_names: vec![String::new(); program.regex_patterns.len()],
         class_states: BTreeMap::new(),
         python,
@@ -876,6 +1073,12 @@ struct Gen<'p> {
     /// computed at their place ([`ir::Const::in_order`]), by the line and
     /// column of their statement.
     in_order: Vec<((u32, u32), Init)>,
+    /// (file, TypeScript name) of constants that change or are computed at
+    /// their place, to the name of their thread-local.
+    states: BTreeMap<(String, String), String>,
+    /// The names of functions, constants and thread-locals that the module
+    /// being written has or imports.
+    used: BTreeSet<String>,
     /// Python: the static of each of the program's `regex_patterns`.
     pattern_names: Vec<String>,
     /// Python: the thread-local of each class attribute the program
@@ -977,6 +1180,9 @@ fn return_type_of(code: &str) -> Option<String> {
 impl Slot {
     /// The thread-local that holds the value of a shared constant.
     pub fn state_name(&self) -> String {
+        if let Some(state) = &self.state {
+            return state.clone();
+        }
         // By the file and not by the capitals of `name`: `값` has none, and
         // `값2` is a number all the same.
         if self.ts_file.ends_with(".c") || self.ts_file.ends_with(".h") {
@@ -1122,8 +1328,48 @@ impl Gen<'_> {
                 self.fn_names
                     .insert((module.file.clone(), item.name().to_string()), name);
             }
+            self.name_states(module, &mut taken);
             self.name_statics(module, taken);
         }
+    }
+
+    /// Names the thread-locals of the constants that `module` changes or
+    /// computes at their place. Two of them may ask for one name (`count`
+    /// and `Count`, `Id.next` and `idNext`), and a literal may have it
+    /// (`const COUNT_STATE = 1`): the later one gets a number (issues #240
+    /// and #252).
+    fn name_states(&mut self, module: &ir::Module, taken: &mut BTreeSet<String>) {
+        let constants = |mutated: bool| {
+            module.items.iter().filter_map(move |item| match item {
+                Item::Const(c) if c.mutated == mutated => Some(c),
+                _ => None,
+            })
+        };
+        // One that nothing changes has a thread-local only where the rules
+        // do not know its type.
+        let computed = constants(false).filter(|c| c.in_order);
+        for c in constants(true).chain(computed) {
+            let state = names::unique(shared_state_name(&c.name), |n| taken.contains(n));
+            taken.insert(state.clone());
+            self.states
+                .insert((module.file.clone(), c.name.clone()), state);
+        }
+    }
+
+    /// The thread-local of the constant `name` of the module `file`.
+    fn state(&self, file: &str, name: &str) -> String {
+        self.states
+            .get(&(file.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| shared_state_name(name))
+    }
+
+    /// `name`, or `name` with a number where the module being written has
+    /// such a name already.
+    fn unused(&mut self, name: String) -> String {
+        let name = names::unique(name, |n| self.used.contains(n));
+        self.used.insert(name.clone());
+        name
     }
 
     /// Python: names the statics the rules write for `module` besides its
@@ -1134,7 +1380,7 @@ impl Gen<'_> {
     fn name_statics(&mut self, module: &ir::Module, mut taken: BTreeSet<String>) {
         for item in &module.items {
             if let Item::Const(c) = item {
-                taken.insert(shared_state_name(&c.name));
+                taken.insert(self.state(&module.file, &c.name));
             }
         }
         for item in &module.items {
@@ -1250,7 +1496,7 @@ impl Gen<'_> {
                 ways.push(format!(
                     "`crate::{}::{}.with_borrow_mut(|v| ...)`",
                     module.map_or("", String::as_str),
-                    shared_state_name(&value.name)
+                    self.state(&value.file, &value.name)
                 ));
             }
             if let Some(more @ 1..) = change.values.len().checked_sub(COPY_VALUES) {
@@ -1589,8 +1835,8 @@ impl Gen<'_> {
             {
                 taken.insert(name.clone(), String::new());
             }
-            if let Item::Const(c) = item {
-                taken.insert(shared_state_name(&c.name), String::new());
+            if let Some(state) = self.states.get(&key) {
+                taken.insert(state.clone(), String::new());
             }
         }
         for import in &module.imports {
@@ -1639,6 +1885,7 @@ impl Gen<'_> {
             }
         }
         header.push('\n');
+        self.used = taken.into_keys().collect();
         for item in &module.items {
             self.item(module, &rust_mod, item, &mut header);
         }
@@ -1658,6 +1905,7 @@ impl Gen<'_> {
             && self.entry_file().as_deref() == Some(module.file.as_str())
         {
             self.slots.push(Slot {
+                state: None,
                 id: format!("{rust_mod}::main_guard"),
                 module: rust_mod.clone(),
                 ts_file: module.file.clone(),
@@ -1735,6 +1983,7 @@ impl Gen<'_> {
                 .cloned()
                 .collect();
             self.slots.push(Slot {
+                state: None,
                 id: format!("{rust_mod}::{name}"),
                 module: rust_mod.to_string(),
                 ts_file: module.file.clone(),
@@ -1858,6 +2107,7 @@ impl Gen<'_> {
                 returns_kept: false,
                 may_be_nil: false,
                 reentrant: false,
+                jvm: None,
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);
@@ -1873,8 +2123,8 @@ impl Gen<'_> {
             && let Ok(ty) = &ty
         {
             // `r#match` in a longer name is `match`.
-            let value = format!("init_value_of_{}", names::bare(&name));
-            let cell = format!("{}_CELL", names::bare(&name).to_uppercase());
+            let value = self.unused(format!("init_value_of_{}", names::bare(&name)));
+            let cell = self.unused(format!("{}_CELL", names::bare(&name).to_uppercase()));
             // What a call made (`memoize(..)`) is a function like any other
             // for the code that calls it (issue #239).
             if let (RTy::Fn(args, ret), Type::Function { params, .. }) = (ty, &c.ty) {
@@ -1932,11 +2182,10 @@ impl Gen<'_> {
         // which the function only fills. Without a Rust type the model
         // writes the function, and the thread-local follows its return
         // type ([`Skeleton::render`]); so does one computed at its place.
+        let state = self.state(&module.file, &c.name);
         let kind = if c.mutated || c.in_order {
-            self.shared.insert(
-                (module.file.clone(), c.name.clone()),
-                shared_state_name(&c.name),
-            );
+            self.shared
+                .insert((module.file.clone(), c.name.clone()), state.clone());
             SlotKind::SharedConstant
         } else {
             SlotKind::Constant
@@ -1946,7 +2195,6 @@ impl Gen<'_> {
             Ok(ty) => {
                 if c.mutated {
                     header.push('\n');
-                    let state = shared_state_name(&c.name);
                     header.push_str(&shared_state_decl(&c.name, &state, &name, &ty.owned()));
                     header.push('\n');
                 }
@@ -1964,7 +2212,7 @@ impl Gen<'_> {
             self.in_order.push((
                 place,
                 Init {
-                    code: format!("{}.with(|_| ())", shared_state_name(&c.name)),
+                    code: format!("{state}.with(|_| ())"),
                     after: signature.is_none().then(|| format!("{rust_mod}::{name}")),
                 },
             ));
@@ -1991,6 +2239,7 @@ impl Gen<'_> {
         } else {
             None
         };
+        let state = (state != shared_state_name(&c.name)).then_some(state);
         self.slots.push(Slot {
             id: format!("{rust_mod}::{name}"),
             module: rust_mod.to_string(),
@@ -1998,6 +2247,7 @@ impl Gen<'_> {
             owner: None,
             name,
             ts_name: c.name.clone(),
+            state,
             kind,
             signature,
             unmapped,
@@ -2022,6 +2272,7 @@ impl Gen<'_> {
         ty: &str,
     ) -> Slot {
         Slot {
+            state: None,
             id: format!("{rust_mod}::{name}"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -2087,8 +2338,8 @@ impl Gen<'_> {
             .iter()
             .map(|c| self.fn_names[&(module.file.clone(), c.name.clone())].clone())
             .collect();
-        let value = format!("init_values_of_{}", joined(&rust));
-        let cell = format!("{}_VALUES", joined(&rust).to_uppercase());
+        let value = self.unused(format!("init_values_of_{}", joined(&rust)));
+        let cell = self.unused(format!("{}_VALUES", joined(&rust).to_uppercase()));
         let tuple = format!("({})", types.join(", "));
         let _ = write!(header, "\n{}", cell_decl(&cell, &value, &tuple));
         for (i, ((c, name), ty)) in bound.iter().zip(&rust).zip(&types).enumerate() {
@@ -2100,7 +2351,7 @@ impl Gen<'_> {
                 escape_controls(&shown),
             );
             if c.mutated {
-                let state = shared_state_name(&c.name);
+                let state = self.state(&module.file, &c.name);
                 let decl = shared_state_decl(&c.name, &state, name, ty);
                 let _ = write!(header, "\n{decl}\n");
                 self.shared
@@ -2267,6 +2518,7 @@ impl Gen<'_> {
             )
         };
         self.slots.push(Slot {
+            state: None,
             id: format!("{rust_mod}::{owner}::new"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -2358,6 +2610,7 @@ impl Gen<'_> {
             }
         });
         self.slots.push(Slot {
+            state: None,
             id: format!("{rust_mod}::{owner}::new"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -2451,6 +2704,7 @@ impl Gen<'_> {
             }
         };
         Slot {
+            state: None,
             id,
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
