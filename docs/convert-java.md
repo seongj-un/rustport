@@ -100,7 +100,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 런타임에 아직 없는 JDK 멤버와 타입(지금은 스트림과 파일, 표준 입력): `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
-- 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴이 리터럴이나 문자열 상수가 아니면 `String.split with a pattern that is no literal`입니다.
+- 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴의 값을 모르면 프런트엔드가 `regular expression outside the v1 range`로 멈춥니다.
 - 실행마다 달라지는 값: 씨앗 없는 `new Random()`, `Math.random()`, 지금 시각. 출력이 실행마다 달라 똑같이 실행되는지 확인할 수 없습니다. 씨앗을 주거나(`new Random(42L)`) 인자로 받게 고치면 됩니다.
 - `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
 - 규칙이 쓰지 못하는 것
