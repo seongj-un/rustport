@@ -6163,23 +6163,11 @@ class Analyzer:
             self.timing.calls.add(callee)
             if callee[0] == "<type>":
                 self.timing.given = True
-            if isinstance(func, ast.Attribute):
-                v = self.value(func.value)
-                if v is not None and not v[1]:
-                    who = v[0]
-                    if who == "self":
-                        unit.self_calls.add(callee)
-                    elif isinstance(who, str):
-                        unit.param_calls.setdefault(who, set()).add(callee)
-                    else:
-                        unit.const_calls.setdefault(who, set()).add(callee)
-            for index, arg in enumerate(node.args):
-                v = self.value(arg)
-                if v is not None and not v[1]:
-                    unit.arg_uses.append((v[0], callee, index))
-            if isinstance(func, ast.Name) or isinstance(func, ast.Attribute) and not isinstance(func.value, ast.Name):
-                pass
+            self.given_to(callee, node)
             return
+        callee = self.program.function_values.callee(self, node)
+        if callee is not None:
+            self.given_to(callee, node)
         self.outside_call(node, handlers, line)
         given = self.function_given(node)
         if given is not None and self.callee(given) is not None:
@@ -6200,6 +6188,25 @@ class Analyzer:
             return
         if isinstance(func, ast.Name) and func.id == "setattr":
             return
+
+    def given_to(self, callee, node):
+        """Notes the objects that a call of `callee` runs on or is given,
+        which it may change."""
+        unit = self.unit
+        if isinstance(node.func, ast.Attribute):
+            v = self.value(node.func.value)
+            if v is not None and not v[1]:
+                who = v[0]
+                if who == "self":
+                    unit.self_calls.add(callee)
+                elif isinstance(who, str):
+                    unit.param_calls.setdefault(who, set()).add(callee)
+                else:
+                    unit.const_calls.setdefault(who, set()).add(callee)
+        for index, arg in enumerate(node.args):
+            v = self.value(arg)
+            if v is not None and not v[1]:
+                unit.arg_uses.append((v[0], callee, index))
 
     def outside_call(self, node, handlers, line):
         """Notes what a call can raise that goes to no project function
@@ -6463,9 +6470,19 @@ class FunctionValues:
     # ---- what a call calls
 
     def callee(self, an, call):
-        """The key of the project function `call` calls, else None."""
+        """The key of the project function `call` calls, else None. The
+        class of an object that is no name and no field of `self`
+        (`self.rows[0].mark()`, `row.next.mark()`) is what the hints say."""
+        func = call.func
         key = an.callee(call)
+        if key is None and isinstance(func, ast.Attribute):
+            key = self.method_of(self.type_of(an, func.value), func.attr)
         return key if key in self.program.units else None
+
+    def method_of(self, ty, name):
+        """The unit of the method `name` of an object of a type."""
+        ty = self.open(ty)
+        return self.inherited((ty["file"], ty["name"]), name) if ty is not None and ty.get("kind") == "named" else None
 
     def function_of(self, an, e):
         """The key of the project function a value is (`add`, `self.add`)."""
@@ -6523,14 +6540,16 @@ class FunctionValues:
                 return whole["elements"][e.slice.value] if -len(whole["elements"]) <= e.slice.value < len(whole["elements"]) else None
             return whole["element"] if kind == "array" else None
         elif isinstance(e, ast.Call):
-            callee = self.callee(an, e)
-            if callee is not None:
+            # Asked for once: `self.callee` would ask again at every step of
+            # `s.add(1).add(2)...`.
+            whole = inner(e.func.value) if isinstance(e.func, ast.Attribute) else None
+            callee = an.callee(e) or whole and self.method_of(whole, e.func.attr)
+            if callee in self.program.units:
                 unit = self.program.units[callee]
                 if callee[1].endswith(".__init__"):
                     return {"kind": "named", "file": callee[0], "name": callee[1].removesuffix(".__init__"), "args": []}
                 return unit.fn["returns"]
             if isinstance(e.func, ast.Attribute):
-                whole = inner(e.func.value)
                 if whole and whole.get("kind") in ("map", "default_dict"):
                     if e.func.attr in ("get", "pop", "setdefault"):
                         return whole["value"]

@@ -9227,6 +9227,92 @@ fn a_chain_of_names_reads_within_256_mib() {
     assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
 }
 
+/// A method that changes its object only by a method of an element changes
+/// it (issue #347): it had `&self`, which the body cannot be written with.
+#[test]
+fn a_method_that_changes_an_element_changes_its_object() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from __future__ import annotations
+
+
+class Item:
+    def __init__(self, left: int) -> None:
+        self.left = left
+
+    def sell(self, n: int) -> None:
+        self.left -= n
+
+    def count(self) -> int:
+        return self.left
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.items: dict[str, Item] = {"tea": Item(3)}
+        self.rows: list[Item] = [Item(1)]
+
+    def sell(self, name: str, n: int) -> None:
+        self.items[name].sell(n)
+
+    def sell_all(self) -> None:
+        for row in self.rows:
+            row.sell(row.count())
+
+    def count(self, name: str) -> int:
+        return self.items[name].count()
+
+    def sold_copy(self) -> int:
+        item = Item(self.items["tea"].left)
+        item.sell(1)
+        return item.count()
+
+
+def sell_first(rows: list[Item]) -> None:
+    rows[0].sell(1)
+
+
+def first(rows: list[Item]) -> int:
+    return rows[0].count()
+
+
+shop = Shop()
+shop.sell("tea", 1)
+shop.sell_all()
+sell_first(shop.rows)
+print(shop.count("tea"), shop.sold_copy(), first(shop.rows))
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut methods = Vec::new();
+    let mut functions = Vec::new();
+    for item in &program.modules[0].items {
+        match item {
+            Item::Class(c) if c.name == "Shop" => {
+                methods.extend(
+                    c.methods
+                        .iter()
+                        .map(|m| (m.function.name.as_str(), m.mutates_this)),
+                );
+            }
+            Item::Function(f) => functions.push((f.name.as_str(), f.params[0].mutated)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        methods,
+        [
+            ("sell", true),
+            ("sell_all", true),
+            ("count", false),
+            ("sold_copy", false)
+        ]
+    );
+    assert_eq!(functions, [("sell_first", true), ("first", false)]);
+}
+
 /// `rows += [..]` changes the list a kept function holds (issue #292), also
 /// where the type of the list is known only from its value, computed at its
 /// place among the statements (issue #294); a number is only bound anew.
