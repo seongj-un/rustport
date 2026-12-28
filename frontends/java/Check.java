@@ -84,6 +84,8 @@ final class Check extends TreePathScanner<Void, Void> {
 
     /** Places kept of one member, or of one with the same pattern. */
     private static final int PLACES = 3;
+    /** The longest regular expression that is read, which each of its places is written with. */
+    private static final int LONGEST_REGEX = 1000;
 
     /** A member of the JDK; {@code regex}: the regular expression it is given, empty for one that takes none. */
     record Used(String member, Optional<String> regex) {}
@@ -93,9 +95,9 @@ final class Check extends TreePathScanner<Void, Void> {
 
     private final Project project;
     private final Report report;
-    /** The members of the JDK the program uses, as the table names them. */
     /** What the program uses of the JDK, each member with the first places that do. */
-    final Map<Used, TreeSet<Use>> uses = new TreeMap<>(Comparator.comparing(Used::member).thenComparing(u -> u.regex().orElse("")));
+    final Map<Used, TreeSet<Use>> uses = new TreeMap<>(Comparator.comparing(Used::member).thenComparing(u -> u.regex().isPresent())
+            .thenComparing(u -> u.regex().orElse("")));
     private Source.Unit unit;
 
     Check(Project project) {
@@ -501,6 +503,10 @@ final class Check extends TreePathScanner<Void, Void> {
         Object text = args == null ? null : Formats.constant(project, unit, args.get(0));
         if (!(text instanceof String known)) {
             outside(at, Report.REGEX + ": made at run time");
+            return null;
+        }
+        if (known.length() > LONGEST_REGEX) {
+            outside(at, Report.REGEX + ": longer than " + LONGEST_REGEX + " characters");
             return null;
         }
         if (!Formats.isRegex(known)) {

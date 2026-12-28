@@ -3288,6 +3288,56 @@ fn a_regular_expression_is_there_by_its_value() {
     );
 }
 
+/// A program that stops for one it does not know still lists the empty one
+/// as its own.
+#[test]
+fn an_empty_regular_expression_is_not_an_unknown_one() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    public static void main(String[] args) {
+        System.out.println("a".split(args[0]).length);
+        System.out.println("a".split("").length);
+    }
+}
+"#,
+    )]);
+    let split = "java.lang.String.split(String)";
+    let given: Vec<(u32, Option<&str>)> = program
+        .library_uses
+        .iter()
+        .filter(|u| u.member == split)
+        .map(|u| (u.line, u.regex.as_deref()))
+        .collect();
+    assert_eq!(given, [(3, None), (4, Some(""))]);
+}
+
+/// It is written at every place that uses it, so there is an end to its
+/// length: a longer one stops the program and is written nowhere.
+#[test]
+fn a_regular_expression_has_an_end_to_its_length() {
+    let read = |length: usize| {
+        let text = "a".repeat(length);
+        read_files(&[(
+            "Main.java",
+            &format!(
+                "public class Main {{\n    static final String LONG = \"{text}\";\n    public static void main(String[] args) {{\n        System.out.println(args[0].split(LONG).length);\n        System.out.println(args[0].matches(LONG));\n    }}\n}}\n"
+            ),
+        )])
+    };
+    let given = |program: &Program| -> Vec<usize> {
+        let all = program.library_uses.iter();
+        all.filter_map(|u| Some(u.regex.as_ref()?.len())).collect()
+    };
+    let longest = read(1000);
+    assert_eq!(unsupported(&longest), []);
+    assert_eq!(given(&longest), [1000, 1000]);
+    let longer = read(1001);
+    let why = "regular expression outside the v1 range: longer than 1000 characters";
+    assert_eq!(unsupported(&longer), [(4, why), (5, why)]);
+    assert_eq!(given(&longer), [0; 0]);
+}
+
 /// What stands before the `::` is a value unless it names a type: it is what
 /// the method is called on, and not the first argument.
 #[test]
