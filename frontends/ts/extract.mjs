@@ -9,7 +9,7 @@
 // files: the compiler host refuses every other path. Exit codes: 0 written,
 // 1 the sources have syntax errors, 2 usage or I/O errors.
 
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { classObjects } from "./objects.mjs";
@@ -56,6 +56,7 @@ try {
 if (!rootStat.isDirectory()) fail(`not a folder: ${args[0]}`);
 
 const unsupported = [];
+const declarationFiles = [];
 
 /** Every .ts file under the folder, sorted, as "/"-separated relative paths. */
 function listFiles(dir, prefix) {
@@ -70,6 +71,7 @@ function listFiles(dir, prefix) {
       files.push(...listFiles(full, rel + "/"));
     } else if (name.endsWith(".d.ts")) {
       unsupported.push({ file: rel, line: 1, column: 1, construct: "declaration file", excerpt: "" });
+      declarationFiles.push(full);
     } else if (name.endsWith(".ts")) {
       files.push(rel);
     } else if (/\.(m|c)?[jt]sx?$/.test(name)) {
@@ -166,6 +168,31 @@ function markUnsupported(node, construct) {
 
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
+/** Whether `statement` only says that a name is there when the program runs
+ * (`declare const VERSION: string`, issue #265). A `declare type` is a type
+ * like any other, and a `const enum` has its values in the source. */
+const isAmbient = (statement) => hasModifier(statement, ts.SyntaxKind.DeclareKeyword)
+  && !ts.isTypeAliasDeclaration(statement) && !ts.isInterfaceDeclaration(statement) && !ts.isPropertyDeclaration(statement)
+  && !(ts.isEnumDeclaration(statement) && hasModifier(statement, ts.SyntaxKind.ConstKeyword));
+/** Whether `node` is a `declare global { .. }`. */
+const isGlobalBlock = (node) => ts.isModuleDeclaration(node) && (node.flags & ts.NodeFlags.GlobalAugmentation) !== 0;
+/** Whether `decl` is in such a statement, which has no value for it. */
+const isDeclaredOnly = (decl) => ts.findAncestor(decl, isAmbient) !== undefined;
+/** Whether the project's own code gives `decl` its value: any other name is
+ * the runtime's, also where the project declares it (`declare const process`). */
+const isOwn = (decl) => decl !== undefined && isProjectFile(decl.getSourceFile()) && !isDeclaredOnly(decl);
+/** The names the project's `.d.ts` files declare for all its files. These
+ * files are not part of the program. */
+const declaredGlobals = new Set();
+for (const file of declarationFiles) {
+  const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), options.target, true);
+  const statements = ts.isExternalModule(sf) ? sf.statements.filter(isGlobalBlock).flatMap((s) => [...s.body.statements]) : sf.statements;
+  for (const s of statements) {
+    const names = ts.isVariableStatement(s) ? s.declarationList.declarations.map((d) => d.name)
+      : ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s) ? [] : [s.name];
+    for (const name of names) if (name && ts.isIdentifier(name)) declaredGlobals.add(name.text);
+  }
+}
 /** A class member's name as the program sees it, `JSON.stringify`
  * included: `"content-type"` without its quotes and `0x10` as `16`
  * (issue #147), `#secret` without the `#`. */
@@ -212,7 +239,7 @@ function interfaceOf(type) {
 /** Whether `decl` is an item of its module, which a type can name. One
  * declared in a function, a block or a `namespace` is not (issue #148):
  * by its name it was a missing item, or another one of that name. */
-const isItem = (decl) => decl !== undefined && isProjectFile(decl.getSourceFile()) && ts.isSourceFile(decl.parent);
+const isItem = (decl) => isOwn(decl) && ts.isSourceFile(decl.parent);
 
 function literalValue(type) {
   if (type.flags & ts.TypeFlags.BooleanLiteral) return checker.typeToString(type) === "true";
@@ -800,7 +827,7 @@ function isGlobalProcess(e, member) {
   const base = e.expression;
   if (!ts.isIdentifier(base) || base.text !== "process") return false;
   const decl = declarationOf(checker.getSymbolAtLocation(base));
-  return decl === undefined || !isProjectFile(decl.getSourceFile());
+  return !isOwn(decl);
 }
 
 const PROCESS_MODULES = new Set(["node:process", "process"]);
@@ -824,7 +851,7 @@ function isKey(key, name) {
 function isGlobalName(e, name) {
   if (!ts.isIdentifier(e) || e.text !== name) return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
-  return decl === undefined || !isProjectFile(decl.getSourceFile());
+  return !isOwn(decl);
 }
 
 /** Whether `e` is Node's `process` object: the global (not a project name
@@ -847,7 +874,7 @@ function isProcessObject(e, depth = 0) {
   if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer !== undefined && depth < 8) {
     return isProcessObject(decl.initializer, depth + 1);
   }
-  return e.text === "process" && !isProjectFile(decl.getSourceFile());
+  return e.text === "process" && !isOwn(decl);
 }
 
 /** Whether `call` calls Node's `umask` (issue #29): on `process` (global,
@@ -908,7 +935,7 @@ const LOCAL_DATE_METHODS = new Set([
 function isGlobalDate(e) {
   if (!ts.isIdentifier(e) || e.text !== "Date") return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
-  return decl === undefined || !isProjectFile(decl.getSourceFile());
+  return !isOwn(decl);
 }
 
 /** Whether `e` is a `Date` object (the library's `Date` type), also when
@@ -976,6 +1003,131 @@ function localTimeUse(node) {
   return undefined;
 }
 
+/** Code that may go on after what follows it (issue #269), read like local
+ * time: a stop where the entry point reaches it, a note elsewhere.
+ * `ASYNC_OUTSIDE_V1 (<form>)`. */
+const ASYNC_OUTSIDE_V1 = "asynchronous code outside the v1 range";
+const PROMISE_METHODS = new Set(["then", "catch", "finally"]);
+/** Without one of these words nothing is asked of the checker. */
+const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|promises|then)\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
+
+/** Whether `type` is a `Promise`, or may be one. */
+function isPromise(type) {
+  if (type.isUnionOrIntersection()) return type.types.some(isPromise);
+  const { symbol } = type;
+  return (symbol?.name === "Promise" || symbol?.name === "PromiseLike") && isLibFile(declarationOf(symbol)?.getSourceFile());
+}
+
+/** Whether calling `e`, a function, gives a promise. */
+function givesPromise(e) {
+  return checker.getTypeAtLocation(e).getCallSignatures().some((signature) => isPromise(checker.getReturnTypeOfSignature(signature)));
+}
+
+/** The form in which `node` is asynchronous, if it is. */
+function asyncUse(node) {
+  if (!namesAsync) return undefined;
+  if (ts.isFunctionLike(node)) {
+    if (!hasModifier(node, ts.SyntaxKind.AsyncKeyword)) return undefined;
+    return node.asteriskToken ? "async generator" : "async function";
+  }
+  if (ts.isForOfStatement(node)) {
+    if (!node.awaitModifier) return undefined;
+    return readsLines(node.expression) ? "for await over the lines of readline" : "for await";
+  }
+  // One in a function is told by the function.
+  if (ts.isAwaitExpression(node)) return ts.findAncestor(node, ts.isFunctionLike) === undefined ? "await at the top level" : undefined;
+  if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+  const callee = bare(node.expression);
+  if (isGlobalName(callee, "Promise")) return "new Promise";
+  if (ts.isPropertyAccessExpression(callee)) {
+    if (isGlobalName(callee.expression, "Promise")) return `Promise.${callee.name.text}`;
+    if (PROMISE_METHODS.has(callee.name.text) && isPromise(checker.getTypeAtLocation(callee.expression))) return handledPromise(node, callee);
+  }
+  if ((node.arguments ?? []).some((a) => !ts.isSpreadElement(a) && givesPromise(a))) return "a callback that gives a promise";
+  return isPromise(checker.getTypeAtLocation(node)) || isPromised(callee) ? unawaited(node) : undefined;
+}
+
+/** Whether `callee` is of `fs/promises` or of `promises` of `fs`: a project
+ * without `@types/node` does not know that it gives a promise. */
+function isPromised(callee) {
+  if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "promises" || isPromised(bare(callee.expression));
+  const decl = ts.isIdentifier(callee) ? declarationOf(checker.getSymbolAtLocation(callee)) : undefined;
+  const from = decl && ts.findAncestor(decl, ts.isImportDeclaration);
+  return from !== undefined && (from.moduleSpecifier.text.endsWith("/promises") || (ts.isImportSpecifier(decl) && (decl.propertyName ?? decl.name).text === "promises"));
+}
+
+/** Whether `e` is an interface of `node:readline`, or the name of one. */
+function readsLines(e) {
+  e = bare(e);
+  if (ts.isIdentifier(e)) {
+    const decl = declarationOf(namedSymbol(e));
+    e = decl && ts.isVariableDeclaration(decl) && decl.initializer ? bare(decl.initializer) : e;
+  }
+  if (!ts.isCallExpression(e)) return false;
+  const callee = bare(e.expression);
+  return (ts.isPropertyAccessExpression(callee) ? callee.name.text : callee.text) === "createInterface";
+}
+
+/** What `call`, `f().catch(h)`, is. Awaited, or at the end of the program,
+ * it is a `try` around `f()` when `f` is `async`: what another function
+ * throws before it gives its promise does not come to `h`. */
+function handledPromise(call, callee) {
+  const name = `Promise.prototype.${callee.name.text}`;
+  const from = bare(callee.expression);
+  if (callee.name.text !== "catch" || call.arguments.length !== 1 || !ts.isCallExpression(from)
+    || givesPromise(call.arguments[0]) || unawaited(call) !== undefined) return name;
+  const direct = bare(from.expression);
+  const called = ts.isFunctionLike(direct) ? direct : resolvedDeclaration(from);
+  if (called === undefined || !ts.isFunctionLike(called)) return name;
+  return hasModifier(called, ts.SyntaxKind.AsyncKeyword) ? undefined : `${name} of a function that is not async`;
+}
+
+/** What becomes of the promise that `call` gives when nothing waits for it
+ * where it is made: `undefined` for `await f()`, for a function that hands
+ * it on to its own caller, and for the last thing the program does. */
+function unawaited(call) {
+  let at = call;
+  let { parent } = at;
+  const passesOn = () => bare(parent) !== parent || ts.isVoidExpression(parent)
+    || (ts.isConditionalExpression(parent) && parent.condition !== at)
+    || (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind));
+  while (passesOn()) [at, parent] = [parent, parent.parent];
+  if (ts.isAwaitExpression(parent)) return undefined;
+  if (ts.isReturnStatement(parent)) {
+    // `try { return f(); } catch { .. }` does not catch what `f` rejects.
+    const around = ts.findAncestor(parent, (n) => ts.isFunctionLike(n) || (ts.isBlock(n) && ts.isTryStatement(n.parent)
+      && (n.parent.tryBlock === n || (n.parent.catchClause !== undefined && n.parent.finallyBlock !== undefined))));
+    return around !== undefined && ts.isBlock(around) ? "a promise returned out of a try" : undefined;
+  }
+  if (ts.isArrowFunction(parent)) return undefined;
+  // `f().catch(h)` and `Promise.all([f(), g()])` tell of it themselves.
+  if (ts.isPropertyAccessExpression(parent) && PROMISE_METHODS.has(parent.name.text)) return undefined;
+  const given = ts.isArrayLiteralExpression(parent) ? parent.parent : parent;
+  if (ts.isCallExpression(given) && ts.isPropertyAccessExpression(given.expression)
+    && isGlobalName(given.expression.expression, "Promise")) return undefined;
+  if (!ts.isExpressionStatement(parent)) return "a promise kept for later";
+  return endsProgram(parent) ? undefined : "a call that nothing waits for";
+}
+
+/** Whether nothing of the program runs after `statement`: it is the last one
+ * at the top level of a file that no other one imports, maybe in an `if`
+ * there. */
+function endsProgram(statement) {
+  let at = statement;
+  while (!ts.isSourceFile(at.parent)) {
+    const { parent } = at;
+    if (ts.isBlock(parent) && !ts.isFunctionLike(parent.parent) && !ts.isTryStatement(parent.parent)) {
+      if (parent.statements.at(-1) !== at) return false;
+    } else if (!ts.isIfStatement(parent)) return false;
+    at = parent;
+  }
+  const file = at.parent;
+  const runs = (s) => !(ts.isFunctionDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)
+    || ts.isExportDeclaration(s) || ts.isImportDeclaration(s) || s.kind === ts.SyntaxKind.EmptyStatement);
+  return !file.statements.slice(file.statements.indexOf(at) + 1).some(runs)
+    && !modules.some((m) => m.imports.some((i) => i.file === relOf(file) && !(i.names.length > 0 && i.names.every((n) => n.type_only))));
+}
+
 /** Text functions whose result depends on ICU's locale and Unicode data
  * (issue #51): but for the calls `runtimeLocaleCall` names, the runtime has
  * none of them, and the model's stand-in differs from Node (`localeCompare`
@@ -989,6 +1141,34 @@ const LOCALE_OUTSIDE_V1 = "locale or Unicode data function outside the v1 range"
  * #156), read like local time: a stop where the entry point reaches it, a
  * note elsewhere. `CLASS_USE_OUTSIDE_V1 (<why>)`. */
 const CLASS_USE_OUTSIDE_V1 = "class use outside the v1 range";
+
+/** A name the program reads and only declares (issue #265), listed as local
+ * time is: `DECLARED_WITHOUT_VALUE (<name>)`. */
+const DECLARED_WITHOUT_VALUE = "name declared without a value";
+const RUNTIME_GLOBALS = new Set(["process", "console"]);
+
+/** Whether the name `id` in an expression is one the project only declares,
+ * and the runtime does not have it. */
+function readsDeclaredOnly(id) {
+  if (RUNTIME_GLOBALS.has(id.text)) return false;
+  const { parent } = id;
+  const symbol = namedSymbol(id);
+  if (symbol === undefined) {
+    // Nor has a member of an `any` value a symbol.
+    const isMember = (ts.isPropertyAccessExpression(parent) && parent.name === id) || (ts.isBindingElement(parent) && parent.propertyName === id);
+    return !isMember && declaredGlobals.has(id.text);
+  }
+  const decl = symbol.valueDeclaration;
+  if (decl === undefined || ts.isSourceFile(decl)) return false;
+  // The checker knows a `.d.ts` file that a `/// <reference path>` names.
+  const file = decl.getSourceFile();
+  if (!isProjectFile(file) && !declarationFiles.includes(file.fileName)) return false;
+  // Not `name` of `Host.name`: `Host` is the name that is read.
+  let statement = decl;
+  while (ts.isBindingElement(statement)) statement = statement.parent.parent;
+  if (ts.isVariableDeclaration(statement)) statement = statement.parent.parent;
+  return isAmbient(statement) || (ts.isModuleBlock(statement.parent) && isGlobalBlock(statement.parent.parent));
+}
 const LOCALE_METHODS = new Set([
   "localeCompare", "normalize", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
   "toLocaleUpperCase", "toLocaleLowerCase",
@@ -1429,6 +1609,31 @@ function callbackUnit(e) {
   return fn !== undefined && units.has(fn) && ts.isFunctionLike(fn) ? fn : undefined;
 }
 
+/** Whether the name `id` of a function is a value there that something else
+ * runs: passed on (`xs.map(pick)`), kept or given back. What it throws
+ * counts there, as for an arrow function written in its place (issue #288).
+ * Not where it is called, which counts as a call, compared or only read. */
+function isHandedOn(id) {
+  let e = ts.isPropertyAccessExpression(id.parent) && id.parent.name === id ? id.parent : id;
+  while (e.parent !== bare(e.parent)) e = e.parent;
+  const { parent } = e;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  if (parent.name === e || ts.isTypeOfExpression(parent) || ts.isTypeQueryNode(parent)) return false;
+  // `pick.call(this, x)` runs it and `pick.bind(this)` gives it. What
+  // `this.read = this.read.bind(this)` keeps is called as `read` still.
+  if (ts.isPropertyAccessExpression(parent)) {
+    const to = parent.parent.parent;
+    const isKept = parent.name.text === "bind" && ts.isBinaryExpression(to) && ts.isPropertyAccessExpression(to.left)
+      && checker.getSymbolAtLocation(to.left.name) === checker.getSymbolAtLocation(id);
+    return !isKept && ["call", "apply", "bind"].includes(parent.name.text);
+  }
+  if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return parent.expression !== e;
+  if (!ts.isBinaryExpression(parent)) return true;
+  // Not the name that is set.
+  const isSet = parent.left === e && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment;
+  return !isSet && EITHER_SIDE.has(parent.operatorToken.kind);
+}
+
 /** The accessors that reading or setting `e` (`box.items`, `box[key]`) may
  * run. */
 function accessorsAt(e) {
@@ -1495,6 +1700,8 @@ function scanUnit(body, params, unit) {
     // on a class below their own, and the static fields it may give such a
     // class.
     classes: new Set(), subclassCalls: new Set(), staticSets: [],
+    // What of it is asynchronous, as `asyncUse` has it.
+    asyncUses: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1707,7 +1914,7 @@ function scanUnit(body, params, unit) {
     }
     // `process.exitCode = 1`
     const root = rootName(e);
-    if (root !== undefined && !isProjectFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
+    if (root !== undefined && !isOwn(declarationOf(namedSymbol(root)))) facts.effects = true;
   };
   // `decl`, called on `v`, can change what `v` is part of.
   const calledOn = (v, decl) => {
@@ -1767,12 +1974,16 @@ function scanUnit(body, params, unit) {
     // as a value (`items.map(format)`), for what the entry point reaches.
     // A name in a type (`e: Event`) runs nothing (issue #35).
     if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
+      if (readsDeclaredOnly(node)) facts.localTime.push({ node, name: node.text, declared: true });
       let d = withBody(namedSymbol(node)?.valueDeclaration);
       if (d && ts.isAccessor(d)) d = undefined;
       if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isClassDeclaration(d)) facts.classes.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
-      if (d && units.has(d)) facts.calls.add(d);
+      if (d && units.has(d)) {
+        facts.calls.add(d);
+        if (!caught && ts.isFunctionLike(d) && isHandedOn(node)) facts.callees.add(d);
+      }
     }
     if (ts.isAwaitExpression(node)) facts.effects = true;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
@@ -1831,6 +2042,8 @@ function scanUnit(body, params, unit) {
     }
     if (ts.isThrowStatement(node) && !caught) facts.throws = true;
     markUmaskValue(node);
+    const later = asyncUse(node);
+    if (later !== undefined) facts.asyncUses.push({ node, name: later });
     if (ts.isTryStatement(node)) {
       visit(node.tryBlock, caught || node.catchClause !== undefined);
       if (node.catchClause) visit(node.catchClause.block, caught);
@@ -2001,7 +2214,6 @@ function paramOf(param, index) {
 /** A function, arrow function, method or constructor. `outer` is the node
  * whose text is the snippet (the whole `const` statement of an arrow). */
 function functionOf(node, name, exported, outer, asItem = false) {
-  if (hasModifier(node, ts.SyntaxKind.AsyncKeyword)) markUnsupported(node, "async function");
   const signature = checker.getSignatureFromDeclaration(node);
   let returns;
   if (ts.isConstructorDeclaration(node) || signature === undefined) returns = { kind: "void" };
@@ -2959,7 +3171,10 @@ function classItem(node, module, topLevel) {
   const methods = [];
   const statics = [];
   const parent = parentClass(node);
-  if (parent !== undefined) extendedClasses.add(parent);
+  if (parent !== undefined) {
+    extendedClasses.add(parent);
+    if (isDeclaredOnly(parent)) topLevel.push(extendsClause.types[0].expression);
+  }
   // `constructor(public name: string)` declares a field too, before the
   // class's own (issue #157).
   const written = node.members.find((m) => ts.isConstructorDeclaration(m) && m.body);
@@ -3130,7 +3345,6 @@ function topLevelVariable(statement, decl, module, topLevel) {
     if (init) topLevel.push(init);
   };
   if ((flags & ts.NodeFlags.Using) !== 0) return refuse("top-level using");
-  if (!isConst && hasModifier(statement, ts.SyntaxKind.DeclareKeyword)) return refuse("declare let or var");
   if (!ts.isIdentifier(decl.name)) return topLevelPattern(statement, decl, module, topLevel);
   if ((checker.getSymbolAtLocation(decl.name)?.declarations ?? []).filter(ts.isVariableDeclaration).length > 1) {
     return refuse("top-level var declared more than once");
@@ -3312,6 +3526,8 @@ function moduleOf(rel) {
   const topLevel = [];
   const statements = [];
   for (const statement of sf.statements) {
+    // No value to convert; the places that read the name are listed.
+    if (isAmbient(statement) && !ts.isEnumDeclaration(statement) && !ts.isModuleDeclaration(statement)) continue;
     if (ts.isImportDeclaration(statement)) {
       module.imports.push(importOf(statement, rel));
     } else if (ts.isTypeAliasDeclaration(statement)) {
@@ -3858,30 +4074,91 @@ for (let before = -1; before !== left.length;) {
 // entry does not import counts too, which only errs toward stopping). A
 // call that follows the machine's locale is converted as `en-US`, with a
 // note where it runs.
-const reached = new Set();
-const pending = topLevelFacts.flatMap((facts) => [...facts.calls]);
-while (pending.length > 0) {
-  const decl = pending.pop();
-  if (reached.has(decl) || !units.has(decl)) continue;
-  reached.add(decl);
-  pending.push(...units.get(decl).facts.calls);
+function reachedFrom(pending) {
+  const found = new Set();
+  while (pending.length > 0) {
+    const decl = pending.pop();
+    if (found.has(decl) || !units.has(decl)) continue;
+    found.add(decl);
+    pending.push(...units.get(decl).facts.calls);
+  }
+  return found;
+}
+const startsAt = topLevelFacts.flatMap((facts) => [...facts.calls]);
+const reached = reachedFrom([...startsAt]);
+for (const [decl, { facts }] of units) {
+  const form = asyncUse(decl);
+  if (form !== undefined) facts.asyncUses.push({ node: decl, name: form });
+}
+// What runs a method without its name (an interface, a parent class, `any`, a
+// `for..of` over `[Symbol.iterator]`) is not known to reach it.
+const mayRun = reachedFrom([...startsAt, ...[...units.keys()].filter(ts.isClassElement)]);
+const asyncUses = [
+  ...topLevelFacts.flatMap((facts) => facts.asyncUses.map((use) => ({ ...use, runs: true }))),
+  ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.asyncUses.map((use) => ({ ...use, runs: mayRun.has(decl) }))),
+];
+for (const { node, name, runs } of asyncUses) {
+  if (runs) markUnsupported(node, `${ASYNC_OUTSIDE_V1} (${name})`);
+  else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 비동기 코드(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
 }
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
 ];
-for (const { node, name, runs, locale, enUs } of localUses) {
+for (const { node, name, runs, locale, enUs, declared } of localUses) {
   if (enUs) {
     if (runs) notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 로캘을 적지 않아 en-US로 계산합니다. 원본은 컴퓨터의 로캘을 따르므로 다른 로캘에서는 결과가 다를 수 있습니다`);
   } else if (runs) {
-    markUnsupported(node, `${locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
+    markUnsupported(node, `${declared ? DECLARED_WITHOUT_VALUE : locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
   } else {
     const span = spanOf(node);
-    const what = locale ? "로캘·유니코드 데이터 함수" : "지역 시각·현재 시각";
-    notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
+    const what = declared ? "선언만 있고 값이 없는 이름" : `${locale ? "로캘·유니코드 데이터 함수" : "지역 시각·현재 시각"}(v1 범위 밖)`;
+    notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
   }
 }
 
+/** The enum, or the member of one, that the expression `node` names. */
+function enumNamed(node) {
+  const at = ts.isPropertyAccessExpression(node) ? node.name
+    : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression : node;
+  const symbol = targetSymbol(ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+    ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(at));
+  return symbol !== undefined && (symbol.flags & (ts.SymbolFlags.Enum | ts.SymbolFlags.EnumMember)) !== 0 ? symbol : undefined;
+}
+
+// The prompt of a piece of code shows its own file, so what a member of an
+// enum of another file is (`MatchResult.HomeWin` is "H") is said beside it
+// (issue #271): the members the code names, and all of them where it takes
+// the enum itself (`Object.values(MatchResult)`, `MatchResult[n]`).
+const enumValues = new Map();
+function readEnumUses(node) {
+  if (ts.isTypeNode(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+  const symbol = ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
+    ? enumNamed(node) : undefined;
+  if (symbol === undefined) {
+    ts.forEachChild(node, readEnumUses);
+    return;
+  }
+  const one = (symbol.flags & ts.SymbolFlags.EnumMember) !== 0;
+  for (const decl of symbol.declarations ?? []) {
+    const from = decl.getSourceFile();
+    if (from === node.getSourceFile() || !isProjectFile(from)) continue;
+    for (const member of one ? [decl] : decl.members) {
+      const value = checker.getConstantValue(member);
+      // A computed value is known only when the program runs.
+      if (value === undefined) continue;
+      const written = one ? node.getText()
+        : node.getText() + (ts.isIdentifier(member.name) ? `.${member.name.text}` : `[${member.name.getText()}]`);
+      const use = {
+        file: relOf(node.getSourceFile()), line: spanOf(node).line, declared: relOf(from),
+        enum: (one ? decl.parent : decl).name.text, member: written, value: JSON.stringify(value),
+      };
+      enumValues.set(JSON.stringify(use), use);
+    }
+  }
+}
+for (const sf of program.getSourceFiles()) if (isProjectFile(sf)) readEnumUses(sf);
+const enumUses = [...enumValues.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 // ------------------------------------------ JSON.parse results with a type
 
 /** Whether no object type of the program can be in `ty`: text, numbers,
@@ -4002,6 +4279,7 @@ const out = {
   modules,
   unsupported,
   ...(notes.length > 0 ? { notes } : {}),
+  ...(enumUses.length > 0 ? { enum_values: enumUses } : {}),
   ...(reads.length > 0 ? { json_reads: reads } : {}),
   ...(changedCopies.length > 0 ? { copy_changes: changedCopies } : {}),
 };

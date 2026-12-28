@@ -590,6 +590,133 @@ export class Bag {
     assert!(bag.methods[0].mutates_this);
 }
 
+/// A project function passed by name throws where it is passed, as an arrow
+/// function written there does (issue #288). Not inside a `try` with a
+/// `catch`, where it is only compared, or where another name is meant.
+#[test]
+fn a_function_passed_by_name_throws_where_it_is_passed() {
+    let cases = [
+        ("arrow", true, "return xs.map((x) => pick(x));"),
+        ("by_name", true, "return xs.map(pick);"),
+        ("for_each", true, "xs.forEach(pick); return [];"),
+        ("array_from", true, "return Array.from(xs, pick);"),
+        ("to_own", true, "return each(xs, pick);"),
+        ("through_another", true, "return passes(xs);"),
+        ("imported", true, "return xs.map(util.parse);"),
+        ("of_a_const", true, "return xs.map(arrow);"),
+        (
+            "method",
+            true,
+            "const b = new Box(); return xs.map(b.read);",
+        ),
+        ("static_method", true, "return xs.map(Box.parse);"),
+        (
+            "bound",
+            true,
+            "const b = new Box(); return xs.map(b.read.bind(b));",
+        ),
+        ("called", true, "return [pick.call(null, xs[0])];"),
+        (
+            "conditional",
+            true,
+            "return xs.map(xs.length > 1 ? pick : fine);",
+        ),
+        ("as_a_type", true, "return xs.map(pick as Read);"),
+        ("other_name", true, "const g = pick; return xs.map(g);"),
+        (
+            "table",
+            true,
+            "const t: Record<string, Read> = { pick, fine }; return [t[xs[0]](xs[1])];",
+        ),
+        (
+            "nested",
+            true,
+            "return xs.flatMap((x) => x.split(\",\").map(pick));",
+        ),
+        (
+            "finally",
+            true,
+            "try { return xs.map(pick); } finally { console.log(1); }",
+        ),
+        (
+            "in_the_catch",
+            true,
+            "try { return []; } catch { return xs.map(pick); }",
+        ),
+        (
+            "caught",
+            false,
+            "try { return xs.map(pick); } catch { return []; }",
+        ),
+        ("fine_by_name", false, "return xs.map(fine);"),
+        ("fine_to_own", false, "return each(xs, fine);"),
+        (
+            "compared",
+            false,
+            "const g: Read = fine; return g === pick ? [] : [1];",
+        ),
+        ("its_name", false, "return [pick.name.length];"),
+        (
+            "in_a_type",
+            false,
+            "const g: typeof pick = fine; return xs.map(g);",
+        ),
+        (
+            "local_name",
+            false,
+            "const pick = (x: string) => x.length; return xs.map(pick);",
+        ),
+        ("class", false, "const made = [Box]; return [made.length];"),
+        ("bound_to_its_name", false, "return [new Bound().n];"),
+        ("bound_to_another", true, "return [new Other().n];"),
+        (
+            "bound_and_called",
+            true,
+            "const b = new Bound(); return [b.read(xs[0])];",
+        ),
+    ];
+    let head = r#"import * as util from "./util.ts";
+type Read = (x: string) => number;
+function pick(x: string): number {
+  if (!x) throw new Error("empty");
+  return 1;
+}
+const arrow = (x: string): number => pick(x);
+function fine(x: string): number { return x.length; }
+function each(xs: string[], f: Read): number[] { return xs.map(f); }
+function passes(xs: string[]): number[] { return xs.map(pick); }
+class Box {
+  static parse(x: string): number { return pick(x); }
+  read(x: string): number { return pick(x); }
+}
+class Bound {
+  n = 1;
+  constructor() { this.read = this.read.bind(this); }
+  read(x: string): number { return pick(x); }
+}
+class Other {
+  n = 1;
+  run: Read;
+  constructor() { this.run = this.read.bind(this); }
+  read(x: string): number { return pick(x); }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let util = "export function parse(x: string): number { return JSON.parse(x) as number; }\n";
+    fs::write(dir.path().join("util.ts"), util).unwrap();
+    for (name, _, body) in &cases {
+        let text = format!("{head}export function f(xs: string[]): number[] {{ {body} }}\n");
+        fs::write(dir.path().join(format!("{name}.ts")), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap();
+    for (name, throws, _) in &cases {
+        let file = format!("{name}.ts");
+        assert_eq!(function(&program, &file, "f").throws, *throws, "{name}");
+        // The function that only runs what it is given says nothing of it.
+        assert!(!function(&program, &file, "each").throws, "{name}");
+    }
+}
+
 /// A string, number or boolean is never changed in place: changing the
 /// new array `split` gives (directly, through a local or a callback) does
 /// not change the parameter, `this` or the constant it came from. A
@@ -745,10 +872,219 @@ fn unsupported_constructs_are_listed_not_dropped() {
         "import from a package",
         "enum",
         "namespace",
-        "async function",
         "export list",
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
+    }
+    assert!(program.notes[0].starts_with("odd.ts:16: async function: 비동기 코드"));
+}
+
+/// Issue #269: code that may go on after what follows it is listed where the
+/// entry point reaches it, by its form, and is a note elsewhere.
+#[test]
+fn asynchronous_code_is_listed_by_its_form() {
+    let base = "async function f(n: number): Promise<number> { if (n < 0) throw new Error(\"below\"); return n; }
+function hands(n: number): Promise<number> { return f(n); }
+";
+    for (text, want) in [
+        // Awaited, handed on, or the last thing the program does: only the
+        // functions themselves.
+        (
+            "async function main() { console.log(await f(1), await (f(2)), await hands(3)); }\nmain();\n",
+            vec![],
+        ),
+        (
+            "async function main() { console.log(await f(1).catch(() => 0)); }\nif (process.argv.length > 2) main();\nelse { void main(); }\n",
+            vec![],
+        ),
+        (
+            "f(1).catch((e: Error) => { console.error(e.message); process.exitCode = 1; });\nfunction below() {}\n",
+            vec![],
+        ),
+        (
+            "(async () => { await f(1); })().catch(console.error);\n",
+            vec![],
+        ),
+        // A `try` does not catch what is returned out of it.
+        (
+            "async function g() { try { return f(-1); } catch { return 0; } }\ng();\n",
+            vec![(3, "a promise returned out of a try")],
+        ),
+        (
+            "async function g() { try { return f(-1); } finally { console.log(1); } }\ng();\n",
+            vec![(3, "a promise returned out of a try")],
+        ),
+        (
+            "async function g() { try { return await f(-1); } catch { return f(1); } }\ng();\n",
+            vec![],
+        ),
+        (
+            "hands(1).catch(() => 0);\n",
+            vec![(3, "Promise.prototype.catch of a function that is not async")],
+        ),
+        // Something runs before it is over.
+        (
+            "f(1);\nconsole.log(2);\n",
+            vec![(3, "a call that nothing waits for")],
+        ),
+        (
+            "function g() { void f(1); }\ng();\n",
+            vec![(3, "a call that nothing waits for")],
+        ),
+        (
+            "try { f(-1); } catch { console.log(1); }\n",
+            vec![(3, "a call that nothing waits for")],
+        ),
+        (
+            "for (const n of [1, 2]) f(n);\n",
+            vec![(3, "a call that nothing waits for")],
+        ),
+        (
+            "async function g() { const p = f(1); console.log(2); return await p; }\ng();\n",
+            vec![(3, "a promise kept for later")],
+        ),
+        (
+            "f(1).catch(() => 0);\nconsole.log(2);\n",
+            vec![(3, "Promise.prototype.catch")],
+        ),
+        (
+            "f(1).then((n) => console.log(n));\n",
+            vec![(3, "Promise.prototype.then")],
+        ),
+        (
+            "async function g() { await Promise.all([f(1), f(2)]); }\ng();\n",
+            vec![(3, "Promise.all")],
+        ),
+        (
+            "async function g() { await new Promise<void>((done) => done()); }\ng();\n",
+            vec![(3, "new Promise")],
+        ),
+        (
+            "[1, 2].forEach(async (n) => { await f(n); });\n",
+            vec![(3, "a callback that gives a promise")],
+        ),
+        (
+            "console.log([1, 2].map(f).length);\n",
+            vec![(3, "a callback that gives a promise")],
+        ),
+        (
+            "export {};\nconsole.log(await f(1));\n",
+            vec![(4, "await at the top level")],
+        ),
+        (
+            "async function* g() { yield 1; }\nasync function h() { for await (const n of g()) console.log(n); }\nh();\n",
+            vec![(3, "async generator"), (4, "for await")],
+        ),
+        (
+            "import { createInterface } from \"node:readline\";\nasync function g() {\n  const lines = createInterface({ input: process.stdin });\n  for await (const line of lines) console.log(line);\n}\ng();\n",
+            vec![(6, "for await over the lines of readline")],
+        ),
+        // Without `@types/node` nothing tells that these give a promise.
+        (
+            "import { promises as fs } from \"node:fs\";\nimport { writeFile } from \"node:fs/promises\";\nwriteFile(\"a.txt\", \"x\");\nfs.mkdir(\"d\");\nhands(1);\nf(1);\n",
+            vec![
+                (5, "a call that nothing waits for"),
+                (6, "a call that nothing waits for"),
+                (7, "a call that nothing waits for"),
+            ],
+        ),
+    ] {
+        let program = read_main(&format!("{base}{text}"));
+        let mut others: Vec<(u32, &str)> = program
+            .unsupported
+            .iter()
+            .filter_map(|u| {
+                let form = u.construct.strip_prefix(rustport::ir::ASYNC_OUTSIDE_V1)?;
+                Some((u.line, form.strip_prefix(" (")?.strip_suffix(')')?))
+            })
+            .collect();
+        let all = others.len();
+        others.retain(|(_, form)| *form != "async function");
+        assert!(others.len() < all, "{text}: no async function listed");
+        assert_eq!(others, want, "{text}");
+    }
+    // Nothing calls it.
+    let program = read_main(&format!(
+        "{base}export function g() {{ f(1); }}\nconsole.log(1);\n"
+    ));
+    assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
+    let lines: Vec<&str> = program
+        .notes
+        .iter()
+        .map(|n| n.split(": 비동기 코드(v1 범위 밖)").next().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "main.ts:1: async function",
+            "main.ts:3: a call that nothing waits for"
+        ]
+    );
+    // A program without any.
+    let program = read_main("const then = [1].map((n) => n + 1);\nconsole.log(then);\n");
+    assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
+}
+
+/// Issue #269: a method may run where the code does not name it, so its
+/// asynchronous code is a stop and no note.
+#[test]
+fn an_asynchronous_method_is_listed_whoever_calls_it() {
+    let form = "asynchronous code outside the v1 range (async function)";
+    for (text, line) in [
+        (
+            "type Command = { run: () => void };\nclass Add {\n  async run() { await null; }\n}\nfunction go(c: Command) { c.run(); console.log(\"after\"); }\ngo(new Add());\n",
+            3,
+        ),
+        (
+            "class Shape { draw(): void {} paint() { this.draw(); } }\nclass Dot extends Shape { async draw() { await null; } }\nnew Dot().paint();\n",
+            2,
+        ),
+        (
+            "class Job { async run() { await null; } }\nfunction go(job: any) { job.run(); }\ngo(new Job());\n",
+            1,
+        ),
+        (
+            "async function save() { await null; }\nclass Box { get saved(): Promise<void> { return save(); } }\nnew Box().saved;\n",
+            1,
+        ),
+        (
+            "class Jobs {\n  *[Symbol.iterator](): Generator<() => void> { yield async () => { await null; }; }\n}\nfor (const job of new Jobs()) job();\n",
+            2,
+        ),
+    ] {
+        let program = read_main(text);
+        assert_eq!(listed(&program), [(line, form)], "{text}");
+        assert!(program.notes.is_empty(), "{:?}", program.notes);
+    }
+    let text = "class Job { run() { return 1; } }\nfunction go(job: Job) { return job.run(); }\nconsole.log(go(new Job()));\n";
+    let program = read_main(text);
+    assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
+}
+
+/// Issue #269: only the entry file does its last call last. What a file
+/// waits for nothing before is over goes on while its importer runs.
+#[test]
+fn only_the_entry_file_may_end_with_an_unawaited_call() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("lib.ts"),
+        "export type Row = { n: number };\nexport async function load(): Promise<number> { return 1; }\nload();\n",
+    )
+    .unwrap();
+    for (import, lines) in [
+        ("import { load } from \"./lib.ts\";", vec![("lib.ts", 3)]),
+        ("import type { Row } from \"./lib.ts\";", vec![]),
+    ] {
+        let main = format!("{import}\nconsole.log(1);\n");
+        fs::write(dir.path().join("main.ts"), main).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let listed: Vec<(&str, u32)> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.ends_with("(a call that nothing waits for)"))
+            .map(|u| (u.file.as_str(), u.line))
+            .collect();
+        assert_eq!(listed, lines, "{import}");
     }
 }
 
@@ -1736,15 +2072,17 @@ fn top_level_destructuring_binds_a_constant_for_each_name() {
         ]
     );
     assert_eq!(program.unsupported.len(), 1, "{:?}", program.unsupported);
-    assert_eq!(program.unsupported[0].construct, "overload signature");
+    assert_eq!(
+        program.unsupported[0].construct,
+        "name declared without a value (box)"
+    );
 }
 
 /// Declarations the rules have no place for are listed with their reason.
 #[test]
 fn top_level_variables_without_a_place_are_listed() {
-    let program = read_main(
-        "var twice = 1;\nvar twice = 2;\ndeclare let ambient: number;\nconst {} = { a: 1 };\nexport const ok = 1;\n",
-    );
+    let program =
+        read_main("var twice = 1;\nvar twice = 2;\n\nconst {} = { a: 1 };\nexport const ok = 1;\n");
     let found: Vec<(u32, &str)> = program
         .unsupported
         .iter()
@@ -1755,11 +2093,170 @@ fn top_level_variables_without_a_place_are_listed() {
         [
             (1, "top-level var declared more than once"),
             (2, "top-level var declared more than once"),
-            (3, "declare let or var"),
             (4, "top-level destructuring that binds no name"),
         ]
     );
     assert_eq!(constants(&program).len(), 1);
+}
+
+/// Issue #265: what a program only declares has its value from whatever
+/// runs it. It is no item, and where the program reads it is listed, but
+/// for the names the runtime has.
+#[test]
+fn names_declared_without_a_value_are_listed_where_they_are_read() {
+    let program = read_main(
+        "declare const process: { argv: string[] };
+declare const console: { log(...xs: unknown[]): void };
+declare const VERSION: string;
+declare let counter: number;
+declare var unread: number;
+declare function now(): number;
+declare class Buf { size: number; static of(n: number): Buf }
+declare namespace Host { const name: string }
+declare type Row = { n: number };
+declare interface Col { n: number }
+const args = process.argv.slice(2);
+function banner(): string { return `v${VERSION}`; }
+function unused(row: Row, col: Col): number { return now() + row.n + col.n; }
+const made = new Buf().size + counter;
+class Big extends Buf { more = { VERSION, unread: 1 }; }
+function own(VERSION: string): string { return VERSION; }
+console.log(banner(), args.length, made, Host.name, new Big().size, own(\"a\"));
+",
+    );
+    let names: Vec<&str> = program.modules[0].items.iter().map(Item::name).collect();
+    assert_eq!(
+        names,
+        [
+            "Row", "Col", "args", "banner", "unused", "made", "Big", "own"
+        ]
+    );
+    let reads = |name: &str| format!("name declared without a value ({name})");
+    let found: Vec<(u32, String)> = listed(&program)
+        .into_iter()
+        .map(|(line, construct)| (line, construct.to_string()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (8, "namespace".to_string()),
+            (12, reads("VERSION")),
+            (14, reads("Buf")),
+            (14, reads("counter")),
+            (15, reads("Buf")),
+            (15, reads("VERSION")),
+            (17, reads("Host")),
+        ]
+    );
+    assert_eq!(
+        program.notes,
+        [
+            "main.ts:13: now: 선언만 있고 값이 없는 이름이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다"
+        ]
+    );
+    // `process` is Node's own, declared or not: reading its arguments does
+    // nothing else, so `args` needs no place in the order.
+    let args = &constants(&program)[0];
+    assert_eq!((args.0.as_str(), args.3), ("args", false));
+
+    // A pattern declares each of its names.
+    let program = read_main(
+        "declare const { VERSION, at: { day } }: { VERSION: string; at: { day: number } };
+const { own } = { own: 1 };
+console.log(VERSION, day, own);
+",
+    );
+    let names: Vec<&str> = program.modules[0].items.iter().map(Item::name).collect();
+    assert_eq!(names, ["own"]);
+    assert_eq!(
+        listed(&program),
+        [(3, reads("VERSION").as_str()), (3, reads("day").as_str())]
+    );
+}
+
+/// Issue #265: the same for the globals of a `.d.ts` file and of `declare
+/// global`, and for an exported name read in another file. A name the
+/// program has itself is its own.
+#[test]
+fn globals_of_declaration_files_are_listed_where_they_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        (
+            "globals.d.ts",
+            "declare const BUILD: string, LEVEL: number;\ndeclare function trace(text: string): void;\ndeclare module \"pkg\" { export const inner: number }\n",
+        ),
+        (
+            "more.d.ts",
+            "export const hidden: number;\ndeclare global { var FLAG: boolean; interface Seen { n: number } }\n",
+        ),
+        (
+            "lib.ts",
+            "export declare const TAG: string;\ndeclare global { var seen: number }\nexport const ok = 1;\n",
+        ),
+        (
+            "main.ts",
+            "import * as lib from \"./lib.ts\";
+import { TAG as tag, ok } from \"./lib.ts\";
+const hidden = 1;
+const inner = 2;
+const options: any = { BUILD, LEVEL: 3 };
+function show(BUILD: string): string { return BUILD; }
+const { BUILD: renamed } = options;
+console.log(options.BUILD, options.trace(1), hidden, inner, show(\"a\"), renamed);
+if (FLAG) trace(tag);
+let kind: typeof tag | undefined;
+setTimeout(() => console.log(lib.TAG, lib.ok, ok, kind, seen), 1);
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.file == "main.ts")
+        .map(|u| (u.construct.as_str(), u.line, u.excerpt.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("name declared without a value (BUILD)", 5, "BUILD"),
+            ("name declared without a value (FLAG)", 9, "FLAG"),
+            ("name declared without a value (trace)", 9, "trace"),
+            ("name declared without a value (tag)", 9, "tag"),
+            ("name declared without a value (TAG)", 11, "TAG"),
+            ("name declared without a value (seen)", 11, "seen"),
+        ]
+    );
+    let lib = program.module("lib.ts").unwrap();
+    let names: Vec<&str> = lib.items.iter().map(Item::name).collect();
+    assert_eq!(names, ["ok"]);
+
+    // A reference to the file changes nothing.
+    fs::write(
+        dir.path().join("main.ts"),
+        "/// <reference path=\"./globals.d.ts\" />
+console.log(BUILD, LEVEL.toFixed(1), setTimeout);
+export function unused(): void { trace(\"a\"); }
+",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(&str, u32)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.file == "main.ts")
+        .map(|u| (u.construct.as_str(), u.line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("name declared without a value (BUILD)", 2),
+            ("name declared without a value (LEVEL)", 2),
+        ]
+    );
+    assert!(program.notes[0].starts_with("main.ts:3: trace: 선언만 있고"));
 }
 
 /// Issue #155: a first value that reads what the program changes, or does
@@ -1946,12 +2443,20 @@ const args = process.argv.slice(2);
 const x: RustportNode = { mine: "a" };
 "#,
     );
-    // The `process` of the project is a constant too.
-    let all = constants(&program);
-    let args = all.iter().find(|(name, ..)| name == "args");
+    // `process` itself is no constant of the project (issue #265), and
+    // `RustportNode` is the project's own.
+    let types: Vec<(String, String)> = constants(&program)
+        .into_iter()
+        .map(|(name, ty, ..)| (name, shown(&ty)))
+        .collect();
     assert_eq!(
-        args.map(|(_, ty, ..)| shown(ty)).as_deref(),
-        Some("number[]")
+        types,
+        owned(&[("args", "number[]"), ("x", "@RustportNode")])
+    );
+    let x = &constants(&program)[1].1;
+    assert!(
+        matches!(x, Type::Named { file, .. } if file == "main.ts"),
+        "{x:?}"
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -2368,7 +2873,11 @@ console.log(cwd.size, root.size);
     let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
     for (i, (text, refused, in_order)) in cases.iter().enumerate() {
         let file = format!("case{i}.ts");
-        let found = program.unsupported.iter().filter(|u| u.file == file);
+        // One case has an `async` callback, which stops for its own reason.
+        let found = program
+            .unsupported
+            .iter()
+            .filter(|u| u.file == file && !u.construct.starts_with(rustport::ir::ASYNC_OUTSIDE_V1));
         let lines: Vec<u32> = found.map(|u| u.line).collect();
         assert_eq!(&lines, refused, "{text}");
         let items = &program.module(&file).unwrap().items;
