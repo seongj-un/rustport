@@ -8156,3 +8156,80 @@ fn a_state_of_another_file_is_followed_through_imports() {
         assert_eq!(found, [("DOG", true)], "{main}");
     }
 }
+
+/// Review of PR #342: `n` of the `for` may still be what `print(n)` reads
+/// when the statement in between sets `n` only on some way, so all of them
+/// must be one Rust function, with `a` in it. The controls set `n` on every
+/// way: `a` can stay a value of the module.
+#[test]
+fn a_name_that_is_perhaps_set_again_keeps_the_values_since_its_first_place() {
+    let rows = [
+        ("if a > 2:\n    n = 5\n", true),
+        ("if a > 2:\n    n = 5\nelif a > 1:\n    n = 4\n", true),
+        ("for n in range(a):\n    print(a)\n", true),
+        ("while a > 2:\n    n = 5\n    break\n", true),
+        (
+            "while True:\n    if a > 2:\n        break\n    n = 5\n    break\n",
+            true,
+        ),
+        (
+            "while True:\n    for i in range(2):\n        print(i)\n    else:\n        break\n    n = 5\n    break\n",
+            true,
+        ),
+        (
+            "try:\n    n = int(input())\nexcept ValueError:\n    print(a)\n",
+            true,
+        ),
+        (
+            "match a:\n    case 1:\n        n = 5\n    case _:\n        print(a)\n",
+            true,
+        ),
+        ("if a > 2:\n    n = 5\nelse:\n    n = 6\n", false),
+        (
+            "while True:\n    n = int(input())\n    if n > a:\n        break\n",
+            false,
+        ),
+        (
+            "while True:\n    try:\n        n = int(input())\n        break\n    except ValueError:\n        print(a)\n",
+            false,
+        ),
+        (
+            "try:\n    n = int(input())\nexcept ValueError:\n    sys.exit(1)\n",
+            false,
+        ),
+        ("try:\n    print(a)\nfinally:\n    n = 5\n", false),
+    ];
+    for (again, perhaps) in rows {
+        let code = format!(
+            "import sys\n\nfor n in range(3):\n    print(n)\na = int(input())\n{again}print(n)\n"
+        );
+        let program = program_of(&[("main.py", &code)]);
+        let names: Vec<&str> = constants(&program)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let statements = &program.module("main.py").unwrap().statements;
+        let at: Vec<u32> = statements.iter().take(3).map(|s| s.span.line).collect();
+        let last = 6 + again.lines().count() as u32;
+        let expected = if perhaps {
+            (vec![], vec![3, 5, 6])
+        } else {
+            (vec!["a"], vec![3, 6, last])
+        };
+        assert_eq!((names, at), expected, "{again}");
+        assert!(program.unsupported.is_empty(), "{again}");
+    }
+
+    // The function reads `member`, which cannot stay a value of the module.
+    let code = "age = int(input())\nif age < 13:\n    price = 5\nelse:\n    price = 10\nmember = input()\n\n\ndef show():\n    print(member)\n\n\nshow()\nif member == 'y':\n    price = 3\nprint(price)\n";
+    let program = program_of(&[("main.py", code)]);
+    let marks: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert_eq!(
+        marks,
+        ["module value between a name set inside a statement and its use (price)"]
+    );
+}

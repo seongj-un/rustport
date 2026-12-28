@@ -1167,6 +1167,48 @@ def names_in_order(node):
             todo.extend(reversed(nodes))
 
 
+def always_set(body, known, breaks):
+    """The names of `known` and those that the statements `body` set
+    whichever way they run to their end; None when they have no end.
+    `breaks` gets the names that are set at each `break` out of them. Of the
+    loops only `while True` surely runs. An error that a `with` block
+    swallows is not seen."""
+    for n in body:
+        if isinstance(n, ast.Break):
+            breaks.append(known)
+        if isinstance(n, (ast.Return, ast.Raise, ast.Continue, ast.Break)):
+            return None
+        if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) in ("sys.exit", "exit", "quit"):
+            return None
+        ways = [known]
+        if isinstance(n, ast.If):
+            ways = [always_set(part, set(known), breaks) for part in (n.body, n.orelse)]
+        elif isinstance(n, ast.While) and isinstance(n.test, ast.Constant) and n.test.value:
+            ways = []
+            always_set(n.body, set(known), ways)
+        elif isinstance(n, (ast.For, ast.AsyncFor, ast.While)):
+            always_set(n.orelse, set(known), breaks)
+        elif isinstance(n, ast.Match):
+            ways += [always_set(case.body, set(known), breaks) for case in n.cases]
+        elif isinstance(n, (ast.Try, ast.TryStar)):
+            ways = [always_set(part, set(known), breaks) for part in ([*n.body, *n.orelse], *(h.body for h in n.handlers))]
+        elif isinstance(n, (ast.With, ast.AsyncWith)):
+            made = {name for each in n.items for name, stored in names_in_order(each) if stored}
+            ways = [always_set(n.body, known | made, breaks)]
+        else:
+            known |= {name for name, stored in names_in_order(n) if stored}
+            continue
+        ways = [way for way in ways if way is not None]
+        if not ways:
+            return None
+        known = set.intersection(*ways)
+        if isinstance(n, (ast.Try, ast.TryStar)):
+            known = always_set(n.finalbody, known, breaks)
+            if known is None:
+                return None
+    return known
+
+
 def run_at_definition(node):
     """The code that a `def` or `class` statement runs itself: class
     bodies, default values and decorators, not function bodies."""
@@ -5092,7 +5134,12 @@ class Extractor:
                         left[place] = name
                         inside[code[place][1]["name"]] = place
             if item is None:
-                inside.update((name, at) for name in own - imported if (rel, name) not in consts)
+                own = {name for name in own - imported if (rel, name) not in consts}
+                # After `if ..: n = 5`, `n` may be what an earlier statement
+                # set, which must stay in the same function then.
+                again = own & inside.keys()
+                always = always_set([node], set(), []) if again else set()
+                inside.update((name, at) for name in own if name not in again or always is None or name in always)
             elif at in left:
                 inside[item["name"]] = at
             elif item.get("in_order"):
