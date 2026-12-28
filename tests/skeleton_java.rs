@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 use rustport::frontend_jvm::extract_java;
-use rustport::ir::{Item, Program, Type};
+use rustport::ir::Program;
 use rustport::skeleton::{self, Filled, Rendered, Skeleton, Slot};
 
 use common::{Run, repo};
@@ -886,11 +886,11 @@ for worse in [false, true] {
 /// says so, and a `T?` of a generic type is then an `Option` in an `Option`.
 #[test]
 fn a_type_argument_that_can_be_null_is_an_option() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = r#"
+    let made = Made::good(
+        r#"
 public class Main {
     interface Maker<R> { R make(); }
-    interface Slot<T> { T take(); }
+    interface Slot<T> { T take(); default T other() { return null; } }
     static class One implements Maker<String> {
         public String make() { return null; }
     }
@@ -901,43 +901,22 @@ public class Main {
     }
     static class Name implements Slot<String> {
         public String take() { return null; }
+        @Override public String other() { return "other"; }
     }
     static <R> R once(Maker<R> from) { return from.make(); }
-    static <T> String shown(Slot<T> from) { T it = from.take(); return it == null ? "none" : "some " + it; }
+    static <T> String shown(Slot<T> from) { T it = from.take(); return (it == null ? "none" : "some " + it) + from.other(); }
     public static void main(String[] args) {
         Box<String> box = new Box<>("a");
         System.out.println(once(new One()) + " " + shown(new Name()) + " " + shown(box) + " " + shown(box));
     }
 }
-"#;
-    fs::write(dir.path().join("Main.java"), source).unwrap();
-    let mut program = extract_java(dir.path()).unwrap();
-    let nullable = |ty: &mut Type| {
-        if !matches!(ty, Type::JvmNullable { .. }) {
-            let target = Box::new(ty.clone());
-            *ty = Type::JvmNullable { target };
-        }
-    };
-    for item in &mut program.modules[0].items {
-        match item {
-            Item::Class(c) if ["Main.One", "Main.Name"].contains(&c.name.as_str()) => {
-                let implements = &mut c.jvm.as_mut().unwrap().implements;
-                let Type::Named { args, .. } = &mut implements[0] else {
-                    panic!("{implements:?}");
-                };
-                nullable(&mut args[0]);
-            }
-            Item::Interface(i) if i.name == "Main.Slot" => {
-                nullable(&mut i.methods[0].function.returns);
-            }
-            _ => {}
-        }
-    }
-    let made = Made::with(program);
-    assert_eq!(made.stops(), [] as [&str; 0]);
+"#,
+    );
     made.has(&[
         "impl MakerMethods<Option<jvm::JString>> for One {\n    fn make(&self) -> Option<jvm::JString> {\n        One::make(self)\n    }",
-        "impl SlotMethods<Option<jvm::JString>> for Name {\n    fn take(&self) -> Option<Option<jvm::JString>> {\n        Name::take(self).map(Some)\n    }",
+        "impl SlotMethods<Option<jvm::JString>> for Name {\n    fn take(&self) -> Option<jvm::JString> {\n        Name::take(self)\n    }",
+        "    fn other(&self) -> Option<Option<jvm::JString>> {\n        Name::other(self).map(Some)\n    }",
+        "impl<T: jvm::Object> SlotMethods<Option<T>> for Box2<T> {\n    fn take(&self) -> Option<T> {\n        Box2::take(self)\n    }",
     ]);
     let ask = "`jvm::Object::is_null(&x)`";
     assert!(
@@ -957,7 +936,7 @@ public class Main {
         ("Main::once", "from.make()"),
         (
             "Main::shown",
-            "let it = from.take();\nif jvm::Object::is_null(&it) { \"none\".into() } else { jvm::concat!(\"some \", it) }",
+            "let it = from.take();\nlet it: jvm::JString = if jvm::Object::is_null(&it) { \"none\".into() } else { jvm::concat!(\"some \", it) };\njvm::concat!(it, from.other())",
         ),
         (
             "Main::main",
@@ -969,8 +948,10 @@ jvm::system::out_println(&jvm::concat!(Main::once(&One::new().into()), " ", Main
         ("Box2::new", "Box2(Rc::new(Box2Fields { held: jvm::Field::new(Some(held)) }))"),
         ("Box2::take", "let it = self.held.get();\nself.held.set(None);\nit"),
         ("Name::take", "None"),
+        ("Name::other", "Some(\"other\".into())"),
+        ("Slot::slot_other", "None"),
     ]);
-    assert_eq!(printed, "null none some a none\n");
+    assert_eq!(printed, "null noneother some anull nonenull\n");
 }
 
 /// A class with others below it is an enum of them: the class of the object
@@ -1895,7 +1876,7 @@ public class Main {
     let printed = made.runs(&[
         ("Main::most", r##"let best = Best::new();
 let c = all.cursor();
-while c.more() { best.take(&Some(c.next())); }
+while c.more() { best.take(&c.next()); }
 best.best.get()"##),
         ("Main::main", r##"let chain = Chain::<jvm::JString>::new();
 for s in ["b", "dd", "c"] { chain.add(&s.into()); }
@@ -1923,11 +1904,9 @@ Cursor(Rc::new(CursorFields { outer, at }))"##),
 self.at.set(at.next.get());
 self.outer.seen.set(self.outer.seen.get() + 1);
 at.value.clone()"##),
-        ("Best::take", r##"let more = match (x, self.best.get()) {
-    (Some(x), Some(best)) => jvm::Object::compare_to(x, &best).unwrap() > 0,
-    _ => true,
-};
-if more { self.best.set(x.clone()); }"##),
+        ("Best::take",
+            r##"if self.best.get().is_none_or(|b| jvm::Object::compare_to(x, &b).unwrap() > 0) { self.best.set(Some(x.clone())); }"##,
+        ),
     ]);
     assert_eq!(
         printed,
@@ -2432,6 +2411,214 @@ s.starts_with(&self.with)"##),
         r#"+starts ab/20;+longer3/3L;+;-;-;+starts ab/20;
 +starts ab/20;-longer3/3L;-;+;-;+starts ab/20;8
 true true longer3
+"#
+    );
+}
+
+/// A method with a type parameter of its own on an interface with known
+/// objects, for visitors that fix it: one gives null.
+#[test]
+fn a_visitor_fixes_what_it_gives() {
+    let made = Made::good(
+        r#"
+public class Main {
+    interface Expr { <R> R accept(Visitor<R> v); }
+    record Num(int value) implements Expr {
+        public <R> R accept(Visitor<R> v) { return v.num(this); }
+    }
+    record Add(Expr a, Expr b) implements Expr {
+        public <R> R accept(Visitor<R> v) { return v.add(this); }
+    }
+    interface Visitor<R> { R num(Num n); R add(Add a); }
+    static class Eval implements Visitor<Integer> {
+        int steps;
+        public Integer num(Num n) { steps++; return n.value(); }
+        public Integer add(Add a) { return a.a().accept(this) + a.b().accept(this); }
+    }
+    static class Show implements Visitor<String> {
+        public String num(Num n) { return "" + n.value(); }
+        public String add(Add a) { return "(" + a.a().accept(this) + "+" + a.b().accept(this) + ")"; }
+    }
+    static class First implements Visitor<String> {
+        final int over;
+        First(int over) { this.over = over; }
+        public String num(Num n) { return n.value() > over ? "n" + n.value() : null; }
+        public String add(Add a) {
+            String left = a.a().accept(this);
+            return left != null ? left : a.b().accept(this);
+        }
+    }
+    sealed interface Tree permits Leaf, Fork {}
+    record Leaf(int n) implements Tree {}
+    record Fork(Tree l, Tree r) implements Tree {}
+    static int sum(Tree t) {
+        return switch (t) {
+            case Leaf l -> l.n();
+            case Fork f -> sum(f.l()) + sum(f.r());
+        };
+    }
+    public static void main(String[] args) {
+        Expr e = new Add(new Num(1), new Add(new Num(2), new Num(3)));
+        Eval eval = new Eval();
+        System.out.println(e.accept(new Show()) + "=" + e.accept(eval) + " " + eval.steps + " " + e);
+        System.out.println(e.accept(new First(1)) + e.accept(new First(3)));
+        System.out.println(sum(new Fork(new Leaf(4), new Fork(new Leaf(5), new Leaf(6)))));
+    }
+}
+"#,
+    );
+    made.has(&[
+        r#"pub fn accept<R: jvm::Object>(&self, v: &Visitor<R>) -> R {"#,
+        r#"impl VisitorMethods<Option<jvm::JString>> for First {"#,
+    ]);
+    let printed = made.runs(&[
+        ("Main::sum", r##"match t {
+    Tree::Leaf(l) => l.n(),
+    Tree::Fork(f) => Main::sum(&f.l()) + Main::sum(&f.r()),
+}"##),
+        ("Main::main", r##"let num = |n| Expr::from(Num::new(n));
+let e: Expr = Add::new(num(1), Add::new(num(2), num(3)).into()).into();
+let eval = Eval::new();
+let text = e.accept(&Show::new().into());
+jvm::system::out_println(&jvm::concat!(text, "=", e.accept(&eval.clone().into()), " ", eval.steps.get(), " ", e));
+jvm::system::out_println(&jvm::concat!(e.accept(&First::new(1).into()), e.accept(&First::new(3).into())));
+let leaf = |n| Tree::from(Leaf::new(n));
+jvm::system::out_println(&Main::sum(&Fork::new(leaf(4), Fork::new(leaf(5), leaf(6)).into()).into()));"##),
+        ("Num::accept", r##"v.num(self)"##),
+        ("Add::accept", r##"v.add(self)"##),
+        ("Eval::num", r##"self.steps.set(self.steps.get() + 1);
+n.value()"##),
+        ("Eval::add", r##"let own: Visitor<i32> = self.clone().into();
+a.a().accept(&own) + a.b().accept(&own)"##),
+        ("Show::num", r##"jvm::concat!("", n.value())"##),
+        ("Show::add", r##"let own: Visitor<jvm::JString> = self.clone().into();
+jvm::concat!("(", a.a().accept(&own), "+", a.b().accept(&own), ")")"##),
+        ("First::new", r##"First(Rc::new(FirstFields { over }))"##),
+        ("First::num", r##"(n.value() > self.over).then(|| jvm::concat!("n", n.value()))"##),
+        ("First::add", r##"let own: Visitor<Option<jvm::JString>> = self.clone().into();
+a.a().accept(&own).or_else(|| a.b().accept(&own))"##),
+    ]);
+    assert_eq!(
+        printed,
+        r#"(1+(2+3))=6 3 Add[a=Num[value=1], b=Add[a=Num[value=2], b=Num[value=3]]]
+n2null
+15
+"#
+    );
+}
+
+/// A generic list of the program in a `for` loop: its iterator has no name and
+/// reaches the nodes, and a class in a generic method keeps the best.
+#[test]
+fn a_generic_list_gives_an_iterator() {
+    let made = Made::good(
+        r#"
+import java.util.Iterator;
+import java.util.NoSuchElementException;
+public class Main {
+    static class Chain<T> implements Iterable<T> {
+        private class Node {
+            T value;
+            Node next;
+            Node(T value) { this.value = value; }
+        }
+        private Node head, tail;
+        private int size;
+        void add(T value) {
+            Node node = new Node(value);
+            if (head == null) head = node; else tail.next = node;
+            tail = node;
+            size++;
+        }
+        T get(int at) {
+            Node node = head;
+            while (at-- > 0) node = node.next;
+            return node.value;
+        }
+        public Iterator<T> iterator() {
+            return new Iterator<T>() {
+                private Node at = head;
+                public boolean hasNext() { return at != null; }
+                public T next() {
+                    if (at == null) throw new NoSuchElementException("end of " + size);
+                    T value = at.value;
+                    at = at.next;
+                    return value;
+                }
+            };
+        }
+    }
+    interface Taker<A> { void take(A a); }
+    static <T extends Comparable<T>> T most(Chain<T> all) {
+        class Best implements Taker<T> {
+            T best;
+            public void take(T x) { if (best == null || x.compareTo(best) > 0) best = x; }
+        }
+        Best best = new Best();
+        for (T x : all) best.take(x);
+        return best.best;
+    }
+    public static void main(String[] args) {
+        Chain<String> chain = new Chain<>();
+        for (String s : new String[] {"b", "d", "c"}) chain.add(s);
+        String text = "";
+        for (String s : chain) text += s;
+        System.out.println(text + chain.size + chain.get(2) + most(chain));
+        try {
+            Iterator<String> it = chain.iterator();
+            while (true) it.next();
+        } catch (NoSuchElementException e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        ("Main::most", r##"let best = Best::new();
+for x in all.iterator() { best.take(&x); }
+Ok(best.best.get())"##),
+        ("Main::main", r##"let chain = Chain::<jvm::JString>::new();
+for s in ["b", "d", "c"] { chain.add(&s.into()); }
+let mut text = jvm::JString::from("");
+for s in chain.iterator() { text = jvm::concat!(text, s); }
+jvm::system::out_println(&jvm::concat!(text, chain.size.get(), chain.get(2), Main::most(&chain)?));
+let it = chain.iterator();
+loop {
+    match it.next() {
+        Err(e) if e.is_instance("java.util.NoSuchElementException") => {
+            jvm::system::out_println(&e.get_message());
+            return Ok(());
+        }
+        other => { other?; }
+    }
+}"##),
+        ("Chain::add", r##"let node = Node::new(value.clone());
+match self.tail.get() {
+    Some(tail) => tail.next.set(Some(node.clone())),
+    None => self.head.set(Some(node.clone())),
+}
+self.tail.set(Some(node));
+self.size.set(self.size.get() + 1);"##),
+        ("Chain::get", r##"let mut node = self.head.get();
+for _ in 0..at { node = node.unwrap().next.get(); }
+node.unwrap().value.clone()"##),
+        ("Chain::iterator", r##"Iterator1::new(self.clone()).into()"##),
+        ("Node::new", r##"Node(Rc::new(NodeFields { value, next: jvm::Field::new(None) }))"##),
+        ("Iterator1::new", r##"let at = jvm::Field::new(outer.head.get());
+Iterator1(Rc::new(Iterator1Fields { outer, at }))"##),
+        ("Iterator1::has_next", r##"self.at.get().is_some()"##),
+        ("Iterator1::next", r##"let Some(at) = self.at.get() else {
+    return Err(jvm::Throwable::new("java.util.NoSuchElementException", jvm::concat!("end of ", self.outer.size.get())));
+};
+self.at.set(at.next.get());
+Ok(at.value.clone())"##),
+        ("Best::take", r##"if self.best.get().is_none_or(|b| jvm::Object::compare_to(x, &b).unwrap() > 0) { self.best.set(Some(x.clone())); }"##),
+    ]);
+    assert_eq!(
+        printed,
+        r#"bdc3cd
+end of 3
 "#
     );
 }
