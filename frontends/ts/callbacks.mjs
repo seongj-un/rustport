@@ -147,7 +147,15 @@ export function functionValues({
 
   /** The type a function value is given to, else its own; undefined where a
    * library function calls it (`rows.map(..)`). */
-  const kindAt = (e) => kindOf(signatureOf(checker.getContextualType(e)) ?? signatureOf(checker.getTypeAtLocation(e)));
+  const kindAt = (e) => kindOf(signatureOf(ts.isMethodDeclaration(e) ? askedOf(e) : checker.getContextualType(e)) ?? signatureOf(checker.getTypeAtLocation(e)));
+  /** The type a method of an object literal is given to: it may take less
+   * than is asked for (`{ run(store) { .. } }` for `run: (store, args) => ..`). */
+  function askedOf(method) {
+    const type = checker.getContextualType(method.parent);
+    const own = checker.getSymbolAtLocation(method.name);
+    const asked = type && own && checker.getPropertyOfType(checker.getNonNullableType(type), own.name);
+    return asked && checker.getTypeOfSymbol(asked);
+  }
 
   /** The type of the function value `call` calls (`entry.run(store)`,
    * `visit(row)`), undefined where a unit or a library function runs. */

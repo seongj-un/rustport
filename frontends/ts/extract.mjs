@@ -699,7 +699,12 @@ function resolvedDeclaration(call) {
   }
   const decl = withBody(checker.getResolvedSignature(call)?.declaration);
   if (decl && units.has(decl)) return decl;
-  return undefined;
+  // `const bump: Run = (store) => ..`: the signature is the one of `Run`.
+  const callee = bare(call.expression);
+  const named = ts.isCallExpression(call) && (ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee))
+    ? targetSymbol(checker.getSymbolAtLocation(callee))?.valueDeclaration : undefined;
+  const isConst = named !== undefined && ts.isVariableDeclaration(named) && (ts.getCombinedNodeFlags(named) & ts.NodeFlags.Const) !== 0;
+  return isConst && units.has(named.initializer) ? named.initializer : undefined;
 }
 
 /** The class a class declaration extends, when it is a project class. */

@@ -6850,6 +6850,45 @@ fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
     assert_eq!(found, expected);
 }
 
+/// What a function does counts for its callers also where only the type of a
+/// constant or of a member names it: `const bump: Run = (store) => ..`, and a
+/// method that takes less than its type gives (issue #232).
+#[test]
+fn functions_named_by_a_type_change_and_throw_for_their_callers() {
+    let types = "interface Store { n: number }\ntype Run = (store: Store) => void;\ninterface Command { run: (store: Store, args: string[]) => void; help: string }\n";
+    for (callee, call) in [
+        (
+            r#"const bump: Run = (store) => { store.n++; if (store.n > 3) throw new Error("big"); };"#,
+            r#"bump(store)"#,
+        ),
+        (
+            r#"const bump: Run = function (store) { store.n++; if (store.n > 3) throw new Error("big"); };"#,
+            r#"bump(store)"#,
+        ),
+        (
+            r#"const all: Record<string, Command> = { bump: { run(store) { store.n++; if (store.n > 3) throw new Error("big"); }, help: "" } };"#,
+            r#"all["bump"].run(store, [])"#,
+        ),
+        (
+            r#"const command: Command = { run(store) { store.n++; if (store.n > 3) throw new Error("big"); }, help: "" };"#,
+            r#"command.run(store, [])"#,
+        ),
+    ] {
+        let source = format!(
+            "{types}{callee}\nfunction use(store: Store): void {{ {call}; }}\nconst store: Store = {{ n: 0 }};\nuse(store);\nconsole.log(store.n);\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.ts"), &source).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let user = function(&program, "main.ts", "use");
+        assert_eq!(
+            (user.params[0].mutated, user.throws),
+            (true, true),
+            "{source}"
+        );
+    }
+}
+
 /// Functions given back that change an item of their parameter, or give
 /// back one more function: used at once by their caller, and still refused.
 const CHANGES_AN_ITEM: &str = r#"interface Item { id: number; done: boolean }
