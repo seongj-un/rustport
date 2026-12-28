@@ -70,6 +70,9 @@ pub(super) struct Decl<'p> {
     pub methods: Vec<Meth<'p>>,
     /// The words of its source.
     pub tokens: Vec<Token<'p>>,
+    /// The object is there before its constructor runs: a constructor of the
+    /// class, or of one above or below it, uses the object it makes.
+    pub late: bool,
 }
 
 impl<'p> Decl<'p> {
@@ -192,6 +195,7 @@ impl<'p> Decls<'p> {
                     subs: Vec::new(),
                     methods: Vec::new(),
                     tokens: source::tokens(&source.source, source.span.line),
+                    late: false,
                 });
             }
         }
@@ -610,6 +614,97 @@ impl<'p> Decls<'p> {
         }
         self.open(has_lambdas(program));
         self.values();
+        self.late();
+    }
+
+    /// Finds the classes whose object has to be there before their
+    /// constructor runs. One without a class below it makes the object in the
+    /// middle of its constructor instead.
+    fn late(&mut self) {
+        for id in self.ids() {
+            let decl = &self.all[id];
+            let mut constructors = decl.jvm.constructors.iter();
+            if decl.form != Form::Closed || !constructors.any(|f| self.leaks_this(id, f)) {
+                continue;
+            }
+            let mut family = vec![id];
+            while let Some(above) = self.superclass(family[0]) {
+                family.insert(0, above);
+            }
+            family.extend(self.below(family[0]));
+            // What Java hands to such a class without a word comes from the
+            // constructor below it, which has not run.
+            let hidden = |id: &Id| {
+                let decl = &self.all[*id];
+                !decl.subs.is_empty() && (decl.jvm.holds_outer || !decl.jvm.captures.is_empty())
+            };
+            if !family.iter().any(hidden) {
+                family.into_iter().for_each(|id| self.all[id].late = true);
+            }
+        }
+    }
+
+    /// Whether the constructor, or the initialisers with it, use `this` as
+    /// a whole: hand it on or call a method of it. A word that could mean
+    /// one counts.
+    pub fn leaks_this(&self, id: Id, f: &Function) -> bool {
+        const OF_OBJECT: &[&str] = &["equals", "getClass", "hashCode", "toString"];
+        const OF_ENUM: &[&str] = &[
+            "compareTo",
+            "describeConstable",
+            "getDeclaringClass",
+            "name",
+            "ordinal",
+        ];
+        let decl = &self.all[id];
+        let methods: Vec<&str> = std::iter::once(id)
+            .chain(self.above(id))
+            .flat_map(|d| self.all[d].methods.iter())
+            .filter(|m| !m.is_static)
+            .map(|m| m.java)
+            .collect();
+        // The classes whose objects have this one around them.
+        let ids = [vec![id], self.above(id)].concat();
+        let around = |d: &&Decl| {
+            let outer = d.jvm.outer.as_ref();
+            let outer = outer.and_then(|o| self.find(&o.file, &o.name));
+            d.jvm.holds_outer && outer.is_some_and(|o| ids.contains(&o))
+        };
+        let inner: Vec<&Decl> = self.all.iter().filter(around).collect();
+        let steps = decl.jvm.instance_init.iter().map(|s| &s.snippet);
+        steps.chain([&f.snippet]).any(|snippet| {
+            let lines = snippet.span.line..=snippet.span.end_line;
+            let anonymous = |d: &&Decl| d.simple().is_none() && lines.contains(&d.line());
+            if inner.iter().any(anonymous) {
+                return true;
+            }
+            let tokens = source::tokens(&snippet.source, 1);
+            tokens.iter().enumerate().any(|(i, t)| {
+                let next = |n: usize| tokens.get(i + n);
+                // A lambda reaches the fields by their names alone.
+                if t.is("->") && decl.form != Form::Enum {
+                    return true;
+                }
+                if t.is("new")
+                    && next(1).is_some_and(|n| inner.iter().any(|d| d.simple() == Some(n.text)))
+                {
+                    return true;
+                }
+                if t.is("this") {
+                    let call = next(3).is_some_and(|n| n.is("("));
+                    return match next(1) {
+                        Some(n) if n.is(".") => call,
+                        Some(n) if n.is("(") => false,
+                        _ => true,
+                    };
+                }
+                let call = t.kind == Kind::Word && next(1).is_some_and(|n| n.is("("));
+                let of_other = i > 0 && (tokens[i - 1].is(".") || tokens[i - 1].is("new"));
+                let of_java = OF_OBJECT.contains(&t.text)
+                    || decl.form == Form::Enum && OF_ENUM.contains(&t.text);
+                call && !of_other && (of_java || methods.contains(&t.text))
+            })
+        })
     }
 
     /// Every name after `new` and before `::new`.

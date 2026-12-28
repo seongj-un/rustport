@@ -130,7 +130,7 @@ pub use enum_set::EnumSet;
 #[allow(unused_imports)]
 pub use enums::Enum;
 #[allow(unused_imports)]
-pub use field::{Constants, Field, Static};
+pub use field::{Constants, Field, Late, Static};
 #[allow(unused_imports)]
 pub use function::{Func0, Func1, Func2};
 #[allow(unused_imports)]

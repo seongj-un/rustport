@@ -2623,6 +2623,343 @@ end of 3
     );
 }
 
+/// `ALL.add(this)`, a method of its own, a lambda or an inner object: others
+/// see the object before the constructors below have run, so it is there
+/// first, with 0 and null in its fields.
+#[test]
+fn an_object_is_seen_before_its_constructor_has_run() {
+    let made = Made::good(
+        r#"
+import java.util.ArrayList;
+import java.util.List;
+public class Main {
+    static abstract class Day {
+        static final List<Day> ALL = new ArrayList<>();
+        private final int number;
+        protected String log = "log";
+        Day(int number) {
+            this.number = number;
+            ALL.add(this);
+            log += solve();
+        }
+        Day() { this(ALL.size() + 10); log += "!"; }
+        abstract String solve();
+        int number() { return number; }
+        @Override public String toString() { return number + ":" + log; }
+    }
+    static class First extends Day {
+        int tries = 5;
+        final int extra;
+        String seen;
+        First() { extra = 7; log += tries + "," + extra + seen; }
+        @Override String solve() { tries++; seen = "s" + tries + extra; return "<" + number() + " " + tries + ">"; }
+    }
+    static class Second extends First {
+        final List<String> words = new ArrayList<>(List.of("w"));
+        final String name;
+        Second(String word) { super(); words.add(word); name = word; log += words; }
+        @Override String solve() { return super.solve() + (words == null) + name; }
+    }
+    static class Plain extends Day {
+        int k = 3;
+        String solve() { return "k" + k; }
+    }
+    static class Register {
+        static String all = "";
+        final String of;
+        Register(String of) { this.of = of; show(this); }
+        static void show(Register r) { all += r + ";"; }
+        @Override public String toString() { return "r" + of; }
+    }
+    static class Twice extends Register {
+        private int times = 2;
+        Twice(int n) { super("t" + n); times *= n; show(this); }
+        @Override public String toString() { return super.toString() + times; }
+    }
+    static class Count {
+        int n = 1;
+        final Runnable more;
+        Count() { more = () -> n++; more.run(); }
+    }
+    static class Tally extends Count { }
+    static class Ring {
+        String text = "ring";
+        final Link link;
+        Ring() { link = new Link(); text += link.of(); }
+        class Link { String of() { return "<" + text + ">"; } }
+    }
+    static class Big extends Ring { }
+    public static void main(String[] args) {
+        new First();
+        new Second("x");
+        Day plain = new Plain();
+        Day anon = new Day(40) {
+            String solve() { return "anon" + args.length; }
+        };
+        System.out.println(Day.ALL + " " + plain.number() + anon);
+        new Register("a");
+        System.out.println(new Twice(4) + " " + Register.all);
+        Count count = new Tally();
+        count.more.run();
+        System.out.println(count.n + new Big().text);
+    }
+}
+"#,
+    );
+    made.has(&[
+        "    pub number: jvm::Field<i32>,\n    pub log: jvm::Late<jvm::JString>,\n",
+        "    pub fn blank() -> DayFields {\n        DayFields {\n            number: jvm::Field::new(0),\n            log: jvm::Late::unset(),\n        }\n    }\n",
+        "            base: DayFields::blank(),\n",
+        "    pub fn blank(args: jvm::Array<jvm::JString>) -> Day1Fields {\n",
+        // What Java adds is written by the rules.
+        "    pub fn construct(&self) {\n        Day::from(self.clone()).construct();\n        self.k.set(3);\n    }\n",
+        "        let made = Day1(Rc::new(Day1Fields::blank(args)));\n        made.construct(number);\n        made\n",
+    ]);
+    let source = &made.slot("First::construct").ts_source;
+    assert!(
+        source.starts_with("super(); // Java does this first\n// For each object"),
+        "{source}"
+    );
+    assert!(
+        !made
+            .slot("Second::construct")
+            .ts_source
+            .starts_with("super(); //")
+    );
+    let hints = made.slot("Day::construct").hints.join("\n");
+    assert!(
+        hints.contains(
+            "`this(..)` calls on `self` `construct_int` for `Day(int)`, `construct` for `Day()`."
+        ),
+        "{hints}"
+    );
+    let hints = made.slot("Twice::construct").hints.join("\n");
+    assert!(
+        hints.contains("`super(..)` calls on `Register::from(self.clone())` `construct` for `Register(java.lang.String)`."),
+        "{hints}"
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let _ = First::new();
+let _ = Second::new("x".into());
+let plain: Day = Plain::new().into();
+let anon: Day = Day1::new(args.clone(), 40).into();
+jvm::system::out_println(&jvm::concat!(Day::all(), " ", plain.number(), anon));
+let _ = Register::new("a".into());
+jvm::system::out_println(&jvm::concat!(Twice::new(4), " ", Register::all()));
+let count: Count = Tally::new().into();
+count.more.get().unwrap()().or_throw();
+jvm::system::out_println(&jvm::concat!(count.n.get(), Big::new().text.get()));"#,
+        ),
+        ("Day::init_all", "jvm::ArrayList::new()"),
+        (
+            "Day::construct_int",
+            "self.number.set(number);\nself.log.set(\"log\".into());\nDay::all().add(self.clone());\nself.log.set(jvm::concat!(self.log.get(), self.solve()));",
+        ),
+        (
+            "Day::construct",
+            "self.construct_int(Day::all().size() + 10);\nself.log.set(jvm::concat!(self.log.get(), \"!\"));",
+        ),
+        ("Day::number", "self.number.get()"),
+        ("Day::to_string", "jvm::concat!(self.number.get(), \":\", self.log.get())"),
+        (
+            "First::construct",
+            "Day::from(self.clone()).construct();\nself.tries.set(5);\nself.extra.set(7);\nself.log.set(jvm::concat!(self.log.get(), self.tries.get(), \",\", self.extra.get(), self.seen.get()));",
+        ),
+        (
+            "First::first_solve",
+            "self.tries.set(self.tries.get() + 1);\nself.seen.set(Some(jvm::concat!(\"s\", self.tries.get(), self.extra.get())));\njvm::concat!(\"<\", self.number(), \" \", self.tries.get(), \">\")",
+        ),
+        (
+            "Second::construct",
+            r#"First::from(self.clone()).construct();
+self.words.set(Some(jvm::ArrayList::from(&jvm::List::of(["w".into()]))));
+self.words.get().unwrap().add(word.clone());
+self.name.set(Some(word));
+self.log.set(jvm::concat!(self.log.get(), self.words.get()));"#,
+        ),
+        (
+            "Second::solve",
+            "jvm::concat!(First::from(self.clone()).first_solve(), self.words.get().is_none(), self.name.get())",
+        ),
+        ("Plain::solve", "jvm::concat!(\"k\", self.k.get())"),
+        ("Day1::solve", "jvm::concat!(\"anon\", self.args.length())"),
+        ("Register::construct", "self.of.set(of);\nRegister::show(self);"),
+        ("Register::show", "Register::set_all(jvm::concat!(Register::all(), r, \";\"));"),
+        ("Register::register_to_string", "jvm::concat!(\"r\", self.of.get())"),
+        (
+            "Twice::construct",
+            "Register::from(self.clone()).construct(jvm::concat!(\"t\", n));\nself.times.set(2);\nself.times.set(self.times.get() * n);\nRegister::show(&self.clone().into());",
+        ),
+        (
+            "Twice::to_string",
+            "jvm::concat!(Register::from(self.clone()).register_to_string(), self.times.get())",
+        ),
+        (
+            "Count::construct",
+            "self.n.set(1);\nlet this = self.clone();\nself.more.set(Some(Rc::new(move || { this.n.set(this.n.get() + 1); Ok(()) })));\nself.more.get().unwrap()().or_throw();",
+        ),
+        (
+            "Ring::construct",
+            "self.text.set(\"ring\".into());\nself.link.set(Some(Link::new(self.clone())));\nself.text.set(jvm::concat!(self.text.get(), self.link.get().unwrap().of()));",
+        ),
+        ("Link::of", "jvm::concat!(\"<\", self.outer.text.get(), \">\")"),
+    ]);
+    assert_eq!(
+        printed,
+        "[10:log<10 1>!5,7s10, 11:log<11 1>truenull!5,7s10[w, x], 12:logk0!, 40:loganon0] 1240:loganon0\nrt48 ra;rt40;rt48;\n3ring<ring>\n"
+    );
+}
+
+/// The same with type parameters, a constructor that throws, and a Java
+/// method that has the name of the one that the rules add.
+#[test]
+fn a_generic_object_is_seen_before_its_constructor_has_run() {
+    let made = Made::good(
+        r#"
+import java.util.ArrayList;
+import java.util.List;
+public class Main {
+    static class Refused extends Exception {
+        Refused(String why) { super(why); }
+    }
+    static abstract class Cell<T> {
+        final T value;
+        final List<T> seen = new ArrayList<>();
+        Cell(T first, int times) throws Refused {
+            if (times < 0) throw new Refused("times " + times);
+            for (int i = 0; i < times; i++) seen.add(pass(first));
+            value = first;
+        }
+        abstract T pass(T x);
+    }
+    static class Same<T> extends Cell<T> {
+        private int passed;
+        Same(T x, int times) throws Refused { super(x, times); passed += 10; }
+        T pass(T x) { passed++; return x; }
+        int construct() { return -passed; }
+    }
+    static class Twice<T> extends Same<T> {
+        String log = "log";
+        Twice(T x) throws Refused { this(x, 2); log += seen.size(); }
+        Twice(T x, int times) throws Refused { super(x, times); log += ":" + times; }
+        @Override T pass(T x) { log = "lost"; return super.pass(x); }
+    }
+    public static void main(String[] args) {
+        try {
+            Twice<String> twice = new Twice<>("a");
+            System.out.println(twice.value + twice.seen + twice.log + ((Same<String>) twice).passed + twice.construct());
+            Cell<Integer> one = new Same<>(5, 1);
+            System.out.println(one.value + one.seen.get(0));
+            new Same<>("x", -1);
+        } catch (Refused e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
+"#,
+    );
+    made.has(&[
+        "    pub fn blank() -> TwiceFields<T> {\n",
+        "    pub fn new(x: T, times: i32) -> Result<Same<T>, jvm::Throwable> {\n        let made = Same::Same(SameObject(Rc::new(SameFields::blank())));\n        made.construct2(x, times)?;\n        Ok(made)\n    }\n",
+    ]);
+    let hints = made.slot("Twice::construct_object_int").hints.join("\n");
+    assert!(
+        hints.contains("`construct2` for `Same(java.lang.Object,int)`."),
+        "{hints}"
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let made = || -> Result<(), jvm::Throwable> {
+    let twice = Twice::new_object(jvm::JString::from("a"))?;
+    let same = Same::from(twice.clone());
+    jvm::system::out_println(&jvm::concat!(twice.value.get(), twice.seen.get(), twice.log.get(), same.passed.get(), same.construct()));
+    let one: Cell<i32> = Same::new(5, 1)?.into();
+    jvm::system::out_println(&(one.value.get().unwrap() + one.seen.get().at(0)));
+    Same::new(jvm::JString::from("x"), -1)?;
+    Ok(())
+};
+let e = Refused::catch(&made().err().unwrap()).unwrap();
+jvm::system::out_println(&e.get_message());"#,
+        ),
+        (
+            "Cell::construct",
+            r#"self.seen.set(jvm::ArrayList::new());
+if times < 0 { return Err(Refused::new(jvm::concat!("times ", times)).into()); }
+for _ in 0..times { self.seen.get().add(self.pass(&first)); }
+self.value.set(Some(first));
+Ok(())"#,
+        ),
+        (
+            "Same::construct2",
+            r#"Cell::from(self.clone()).construct(x, times)?;
+self.passed.set(self.passed.get() + 10);
+Ok(())"#,
+        ),
+        (
+            "Same::same_pass",
+            r#"self.passed.set(self.passed.get() + 1);
+x.clone()"#,
+        ),
+        (
+            "Same::construct",
+            r#"-self.passed.get()"#,
+        ),
+        (
+            "Twice::construct_object",
+            r#"self.construct_object_int(x, 2)?;
+self.log.set(Some(jvm::concat!(self.log.get(), self.seen.get().size())));
+Ok(())"#,
+        ),
+        (
+            "Twice::construct_object_int",
+            r#"Same::from(self.clone()).construct2(x, times)?;
+self.log.set(Some("log".into()));
+self.log.set(Some(jvm::concat!(self.log.get(), ":", times)));
+Ok(())"#,
+        ),
+        (
+            "Twice::pass",
+            r#"self.log.set(Some("lost".into()));
+self.super_pass(x)"#,
+        ),
+    ]);
+    assert_eq!(printed, "a[a, a]log:2212-12\n10\ntimes -1\n");
+}
+
+/// Outside of a family of classes that Java hands an object or a variable to
+/// without a word: those come before the constructor.
+#[test]
+fn an_object_seen_early_with_one_around_it_is_told() {
+    let made = Made::from(
+        r#"
+public class Main {
+    String all = "";
+    class Item {
+        Item() { all += name(); }
+        String name() { return "item"; }
+    }
+    class Named extends Item {
+        String name() { return "named"; }
+    }
+    public static void main(String[] args) {
+        Main main = new Main();
+        main.new Named();
+        System.out.println(main.all);
+    }
+}
+"#,
+    );
+    assert_eq!(
+        made.stops(),
+        [
+            "Main.java:5: a constructor that uses the object it makes, in a class with others below it that has an object or a variable around it (Main.Item)"
+        ]
+    );
+}
+
 /// The places of an array are empty before they are filled, so sorting it
 /// hands null to `compareTo`: `Comparable<Pair?>` is still its own type.
 #[test]
@@ -2725,13 +3062,7 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:2: the class Main.Words, which has java.util.Iterator.remove only from a class below it",
         ],
     );
-    // The object is not there yet when its fields are made.
-    stops(
-        "    static class A {\n        A() { hook(); }\n        void hook() {}\n    }\n    static class B extends A {\n        @Override void hook() {}\n    }\n    static A f() { return new B(); }",
-        &[
-            "Main.java:3: a constructor that uses the object it makes, in a class with others below it (Main.A)",
-        ],
-    );
+    // Its constants have no object to hand on while their fields are made.
     stops(
         "    enum Op {\n        ADD;\n        final int at;\n        Op() { at = ordinal(); }\n    }\n    static int f() { return Op.ADD.at; }",
         &["Main.java:5: a constructor that uses the object it makes, in an enum (Main.Op)"],
