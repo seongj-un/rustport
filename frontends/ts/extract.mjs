@@ -4876,6 +4876,10 @@ for (const { node, why, what, runs } of classUses) {
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${what}(v1 범위 밖)이지만 진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다`);
 }
 
+/** Where the program prints more than one text (issue #268), and the shapes
+ * of the values. */
+const prints = nodeUses.prints.map(({ node, shapes }) => ({ file: relOf(node.getSourceFile()), line: spanOf(node).line, shapes }));
+
 unsupported.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.column - b.column));
 const out = {
   schema_version: SCHEMA_VERSION,
@@ -4888,5 +4892,6 @@ const out = {
   ...(waits.size > 0 ? { waits: [...waits.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line)) } : {}),
   ...(reads.length > 0 ? { json_reads: reads } : {}),
   ...(changedCopies.length > 0 ? { copy_changes: changedCopies } : {}),
+  ...(prints.length > 0 ? { prints } : {}),
 };
 process.stdout.write(JSON.stringify(out) + "\n");

@@ -312,6 +312,8 @@ pub fn plan_for(
         })
         .map(|s| ((s.ts_file.as_str(), s.ts_name.as_str()), s))
         .collect();
+    let extensions =
+        bind_py::extensions(selected.iter().filter_map(|id| Some(id.split_once(':')?.0)));
     let mut functions = Vec::new();
     for id in &selected {
         let (file, name) = id.split_once(':').expect("checked ids");
@@ -431,7 +433,7 @@ pub fn plan_for(
             id: id.clone(),
             file: file.to_string(),
             name: f.name.clone(),
-            extension: bind_py::extension_of(file),
+            extension: extensions[file].clone(),
             rust_path,
             params: bound,
             returns,

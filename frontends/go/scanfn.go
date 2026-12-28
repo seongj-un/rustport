@@ -4,8 +4,11 @@ import (
 	"go/ast"
 	"go/constant"
 	"go/types"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // scanStd are fmt's scanning functions, with the index of the first
@@ -26,8 +29,9 @@ func scanWrites(key string, k int) bool {
 
 // scanCall notes a call of one of scanStd and stops one the runtime cannot
 // make: a reader other than os.Stdin and a *bufio.Reader (what Go's scanner
-// can put back is up to the reader's own methods), or a target that is not
-// the address of a bool, number, string or []byte.
+// can put back is up to the reader's own methods), a target that is not
+// the address of a bool, number, string or []byte, or a verb that Go reads
+// into the target and the runtime refuses.
 func (x *extractor) scanCall(p *pkg, f *file, call *ast.CallExpr) {
 	fn := calleeOf(call, p.info)
 	if fn == nil || !x.stdPkg(fn.Pkg()) {
@@ -42,9 +46,7 @@ func (x *extractor) scanCall(p *pkg, f *file, call *ast.CallExpr) {
 	stop := func(at ast.Expr, what string) {
 		x.m.unsupported(f.rel, at.Pos(), stdOutside+" ("+key+" "+what+")")
 	}
-	typeName := func(e ast.Expr) string {
-		return types.TypeString(p.info.TypeOf(e), func(q *types.Package) string { return q.Name() })
-	}
+	typeName := func(e ast.Expr) string { return shortType(p.info.TypeOf(e)) }
 	if strings.HasPrefix(key, "fmt.Fscan") && len(call.Args) > 0 && !scanSource(p, call.Args[0]) {
 		stop(call.Args[0], "from "+typeName(call.Args[0]))
 	}
@@ -52,18 +54,92 @@ func (x *extractor) scanCall(p *pkg, f *file, call *ast.CallExpr) {
 		stop(call.Args[len(call.Args)-1], "with a slice of targets")
 		return
 	}
+	var verbs []rune
+	known := true
+	if strings.HasSuffix(key, "canf") && first <= len(call.Args) {
+		verbs, known = scanVerbs(p, call.Args[first-1])
+	}
 	text := false
-	for _, arg := range call.Args[min(first, len(call.Args)):] {
+	for i, arg := range call.Args[min(first, len(call.Args)):] {
 		b := scanTarget(p.info.TypeOf(arg))
 		if b == nil {
 			stop(arg, "into "+typeName(arg))
 			continue
 		}
 		text = text || b.Info()&types.IsString != 0
+		// Go checks the verb of a *float64 but not of a *temp (`type temp
+		// float64`), which it reads by reflection.
+		if i < len(verbs) && b.Info()&types.IsFloat != 0 && definedTarget(p.info.TypeOf(arg)) && !strings.ContainsRune("beEfFgGv", verbs[i]) {
+			stop(arg, strconv.Quote("%"+string(verbs[i]))+" into "+typeName(arg))
+		}
 	}
-	if text && strings.HasSuffix(key, "canf") && bytesFormat(p, call.Args[first-1]) {
+	// %x and %q can make a string that is not UTF-8.
+	if text && (!known || slices.ContainsFunc(verbs, func(v rune) bool { return strings.ContainsRune("xXq", v) })) {
 		x.lossy[key] = true
 	}
+}
+
+// shortType is t with its packages' names, only its outer part where t is
+// long: a generic function that returns a struct of two T makes the text of
+// its type twice as long at each call of its own result (issue #326).
+func shortType(t types.Type) string {
+	if left := 64; fewParts(t, &left) {
+		return types.TypeString(t, func(q *types.Package) string { return q.Name() })
+	}
+	switch t := types.Unalias(t).(type) {
+	case *types.Pointer:
+		return "*" + shortType(t.Elem())
+	case *types.Slice:
+		return "[]" + shortType(t.Elem())
+	case *types.Named:
+		return t.Obj().Pkg().Name() + "." + t.Obj().Name() + "[...]"
+	case *types.Struct:
+		return "struct{...}"
+	}
+	return "..."
+}
+
+// fewParts: the text of t names at most *left types, which it takes from
+// left. It stops at the first one over, as t may have millions.
+func fewParts(t types.Type, left *int) bool {
+	*left--
+	if *left < 0 {
+		return false
+	}
+	var parts []types.Type
+	switch t := t.(type) {
+	case *types.Map:
+		parts = []types.Type{t.Key(), t.Elem()}
+	case interface{ Elem() types.Type }:
+		parts = []types.Type{t.Elem()}
+	case *types.Struct:
+		for f := range t.Fields() {
+			parts = append(parts, f.Type())
+		}
+	case *types.Signature:
+		parts = []types.Type{t.Params(), t.Results()}
+	case *types.Tuple:
+		for v := range t.Variables() {
+			parts = append(parts, v.Type())
+		}
+	case *types.Interface:
+		for m := range t.ExplicitMethods() {
+			parts = append(parts, m.Type())
+		}
+		for e := range t.EmbeddedTypes() {
+			parts = append(parts, e)
+		}
+	case interface{ TypeArgs() *types.TypeList }:
+		for a := range t.TypeArgs().Types() {
+			parts = append(parts, a)
+		}
+	}
+	for _, part := range parts {
+		if !fewParts(part, left) {
+			return false
+		}
+	}
+	return true
 }
 
 // scanSource: e is a reader the runtime can scan: os.Stdin itself or a
@@ -108,20 +184,38 @@ func scanTarget(t types.Type) *types.Basic {
 	return nil
 }
 
-// bytesFormat: format reads or may read a string with %x or %q, which can
-// make one that is not UTF-8.
-func bytesFormat(p *pkg, format ast.Expr) bool {
+// definedTarget: t points at a type of its own (`type temp float64`), not at
+// float64 itself or an alias of it.
+func definedTarget(t types.Type) bool {
+	ptr, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	_, ok = types.Unalias(ptr.Elem()).(*types.Named)
+	return ok
+}
+
+// scanVerbs are the verbs of a format, one for each target in order, and
+// whether the format is a constant whose verbs are known.
+func scanVerbs(p *pkg, format ast.Expr) ([]rune, bool) {
 	tv := p.info.Types[format]
 	if tv.Value == nil || tv.Value.Kind() != constant.String {
-		return true
+		return nil, false
 	}
-	parts := strings.Split(strings.ReplaceAll(constant.StringVal(tv.Value), "%%", ""), "%")
-	for _, part := range parts[1:] {
-		if verb := strings.TrimLeft(part, "0123456789"); verb != "" && strings.Contains("xXq", verb[:1]) {
-			return true
+	var verbs []rune
+	rest := constant.StringVal(tv.Value)
+	for {
+		_, after, found := strings.Cut(rest, "%")
+		if !found {
+			return verbs, true
 		}
+		after = strings.TrimLeft(after, "0123456789")
+		verb, size := utf8.DecodeRuneInString(after)
+		if size > 0 && verb != '%' {
+			verbs = append(verbs, verb)
+		}
+		rest = after[size:]
 	}
-	return false
 }
 
 // libraryCalls are the scanning functions the program calls, sorted: the
