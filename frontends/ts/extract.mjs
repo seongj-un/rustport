@@ -1336,7 +1336,8 @@ const signaturesOf = (type) => [ts.SignatureKind.Call, ts.SignatureKind.Construc
 /** Whether a promise is `type`, or a part of it, or what a function in it
  * takes or gives. It counts as one when it has more than `MOST_TYPES` parts,
  * or parts that hold ever larger versions of themselves (`Filter<T>` with a
- * `Filter<WithId<T>>` in it): those have no end. */
+ * `Filter<WithId<T>>` in it): those have no end. Not for an array in an array
+ * in an array: only a type of the project can go on for ever. */
 const MOST_TYPES = 5000;
 const promising = new Map();
 function mentionsPromise(type) {
@@ -1354,7 +1355,7 @@ function mentionsPromise(type) {
   // Each type, with the one it is a part of.
   const seen = new Map([[type, undefined]]);
   const nested = (t) => {
-    const name = t.aliasSymbol ?? t.symbol;
+    const name = isLibraryType(t) ? undefined : t.aliasSymbol ?? t.symbol;
     let versions = 0;
     for (let of = seen.get(t); name !== undefined && of !== undefined; of = seen.get(of)) if ((of.aliasSymbol ?? of.symbol) === name) versions += 1;
     return versions > 3;
