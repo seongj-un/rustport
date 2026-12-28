@@ -2398,6 +2398,74 @@ public class Main {
     assert_eq!(options, [Some("FileWriter::new".to_string())]);
 }
 
+/// The value before a `::` is made where the reference is, and a null fails
+/// there: `make()::size` runs `make`, and no `static_plain` may hide it.
+#[test]
+fn a_method_reference_makes_the_value_before_it() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
+
+public class Main {
+    static List<String> make() { System.out.println("made"); return List.of("a"); }
+    static class Item { int n() { return 1; } }
+
+    static class Runs { static final IntSupplier SIZE = make()::size; }
+    static class Within { static final IntSupplier SIZE = List.of(make())::size; }
+    static class Other { static final IntSupplier SIZE = Runs.SIZE::getAsInt; }
+    static class Null { static final String S = null; static final IntSupplier SIZE = S::length; }
+    static class Unset { static final IntSupplier SIZE = System.getenv("UNSET")::length; }
+    static class Early {
+        static final Consumer<String> ADD = Early.ALL::add;
+        static final List<String> ALL = new ArrayList<>();
+    }
+    static class Given {
+        static final Given ONE = new Given(null);
+        final IntSupplier size;
+        Given(String s) { size = s::length; }
+    }
+
+    static class Out { static final Consumer<String> OUT = System.out::println; }
+    static class Typed {
+        static final Function<String, Integer> SIZE = String::length;
+        static final Supplier<List<String>> NEW = ArrayList::new;
+        static final IntFunction<int[]> NUMBERS = int[]::new;
+        static final Function<List<String>, Integer> ALL = List<String>::size;
+    }
+    static class Text {
+        static final String S = "ab";
+        static final IntSupplier ONE = "abc"::length;
+        static final IntSupplier TWO = S::length;
+    }
+    static class Own {
+        static final List<String> ALL = new ArrayList<>();
+        static final Consumer<String> ADD = ALL::add;
+    }
+    static class Made { static final IntSupplier N = (new Item())::n; }
+    static class Listed { static final IntSupplier SIZE = List.of(1, 2)::size; }
+    static class Self {
+        static final Self ONE = new Self();
+        final IntSupplier n = this::n;
+        int n() { return 1; }
+    }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    let plain = |name: &&&str| jvm(&program, &format!("Main.{name}")).static_plain;
+    let not = ["Runs", "Within", "Other", "Null", "Unset", "Early", "Given"];
+    assert_eq!(not.iter().filter(plain).collect::<Vec<_>>(), [&""; 0]);
+    let all = ["Out", "Typed", "Text", "Own", "Made", "Listed", "Self"];
+    assert_eq!(all.iter().filter(plain).count(), all.len());
+}
+
 #[test]
 fn a_static_field_read_before_its_step_is_not_set_yet() {
     let program = read_files(&[(
