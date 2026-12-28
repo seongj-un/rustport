@@ -1977,6 +1977,43 @@ func main() {
     }
 }
 
+/// Issue #326: a type named like one of Rust that the skeleton writes gets a
+/// number. `struct Result` made every `Result<T, go::Error>` of the module an
+/// error, and `struct HashMap` was the import's name again.
+#[test]
+fn types_named_like_rusts_own_are_numbered() {
+    let (s, r) = rendered(&repo().join("tests/fixtures/skeleton/prelude-names-go/src"));
+    for (id, want) in [
+        (
+            "main_go::Result2::add",
+            "pub fn add(&mut self, mut v: Vec2)",
+        ),
+        (
+            "main_go::parse",
+            "pub fn parse(mut text: String) -> Result<Result2, go::Error>",
+        ),
+        (
+            "main_go::tally",
+            "pub fn tally(mut results: &[Result2], mut by: &HashMap<String, Vec2>) -> HashMap2",
+        ),
+        (
+            "main_go::total",
+            "pub fn total(mut boxes: &[Box<dyn Box2>], mut o: Option2) -> i64",
+        ),
+    ] {
+        assert_eq!(signature(&s, id), want);
+    }
+    let module = &r.files["src/main_go.rs"];
+    for want in [
+        "use std::collections::HashMap;\n",
+        "/// Go `type Result struct` (main.go).\n",
+        "pub struct Result2 {\n    pub name: String,\n    pub parts: Vec<Vec2>,\n}",
+        "pub struct HashMap2 {\n    pub sizes: HashMap<String, i64>,\n}",
+    ] {
+        assert!(module.contains(want), "lacks {want:?}:\n{module}");
+    }
+}
+
 /// Issue #241: the methods of a type the model writes are functions named
 /// after both. Neither part is escaped, only the whole name, and one that
 /// is taken gets a number: `store_r#type` was no name at all.

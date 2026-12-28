@@ -14,7 +14,9 @@ import path from "node:path";
 import ts from "typescript";
 import { classObjects } from "./objects.mjs";
 
+import { readsDates } from "./date_reads.mjs";
 import { shownShapes, untypedValues } from "./json_shapes.mjs";
+import { createdOrder } from "./key_order.mjs";
 
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
@@ -32,6 +34,9 @@ const MUTATING_METHODS = new Set([
   "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin",
   "set", "delete", "clear", "add",
 ]);
+
+/** Those of them that take out what they are not given. */
+const REMOVING_METHODS = new Set(["pop", "shift", "splice", "delete", "clear"]);
 
 /** Runtime modules whose synchronous calls throw on failure. */
 const THROWING_MODULES = new Set(["node:fs", "fs"]);
@@ -357,6 +362,13 @@ function convertObject(type, depth, next) {
   return unnamed(type, decl, depth, next);
 }
 
+/** The object types whose fields are written out, for `orderFields`. */
+const layouts = [];
+function laidOut(type, fields) {
+  layouts.push({ type, fields });
+  return fields;
+}
+
 /** An object type by what is in it: a function, a dictionary (`{ [word:
  * string]: number }` is `Record<string, number>`, issue #149) or its
  * fields. One of two kinds at once has no Rust type to be, nor has a
@@ -385,7 +397,9 @@ function unnamed(type, decl, depth, next) {
       : calls.length > 0 ? "a call signature with type parameters" : "a construct signature");
   }
   if (keyed.length > 0) return onlyNamed(type, `an index signature beside ${props.length > 0 ? "properties" : "another"}`);
-  return writtenOut(type, 3, () => ({ kind: "object", fields: inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth)) }), true);
+  return writtenOut(type, 3, () => ({
+    kind: "object", fields: laidOut(type, inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth))),
+  }), true);
 }
 
 /** `other` for a type that is not read: how the checker writes it, and `why`
@@ -921,6 +935,8 @@ function writesStandardStream(fd) {
 /** Local time and the current time, which the runtime's `Date` (UTC only)
  * does not do: `LOCAL_TIME_OUTSIDE_V1 (<what>)`. */
 const LOCAL_TIME_OUTSIDE_V1 = "local time outside the v1 range";
+/** The local time that only makes a `Date` (`new Date(2024, 0, 31)`). */
+const LOCAL_DATE = "new Date(year, month, ...)";
 const LOCAL_DATE_METHODS = new Set([
   "getFullYear", "getYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes", "getSeconds",
   "getMilliseconds", "getTimezoneOffset", "setFullYear", "setYear", "setMonth", "setDate", "setHours",
@@ -984,7 +1000,7 @@ function localTimeUse(node) {
   if (ts.isNewExpression(node) && isGlobalDate(node.expression)) {
     const n = node.arguments?.length ?? 0;
     if (n === 0) return "new Date()";
-    if (n >= 2) return "new Date(year, month, ...)";
+    if (n >= 2) return LOCAL_DATE;
     return readsLocalText(node.arguments[0]) ? "new Date(text)" : undefined;
   }
   if (!ts.isCallExpression(node)) return undefined;
@@ -1563,25 +1579,31 @@ function staticField(e) {
 /** What `node` assigns to: `x` of `x = 1`, `x += 1`, `x++` and `for (x of
  * ..)`, and each target of a pattern (`[a[i], { b: this.c }] = ..`). */
 function* assignedBy(node) {
-  if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) yield* targetsOf(node.left);
+  if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) yield* targetsOf(node.left, node.right);
   else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
     && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) yield node.operand;
   else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
-    yield* targetsOf(node.initializer);
+    yield* targetsOf(node.initializer, node.expression);
   }
 }
 
-function* targetsOf(target) {
+/** The object patterns among the targets, each with the value taken apart.
+ * Not those below a spread (`[...{ length }] = xs`): TypeScript's checker
+ * throws when it is asked for the property that a name in them reads. */
+const patterns = new Map();
+
+function* targetsOf(target, from) {
   const e = bare(target);
-  if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part);
-  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression);
+  if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part, from);
+  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression, undefined);
   // `[x = 1] = ..`
-  else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left);
+  else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left, from);
   else if (ts.isObjectLiteralExpression(e)) {
+    if (from !== undefined) patterns.set(e, from);
     for (const p of e.properties) {
       if (ts.isShorthandPropertyAssignment(p)) yield p.name;
-      else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer);
-      else if (ts.isSpreadAssignment(p)) yield* targetsOf(p.expression);
+      else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer, from);
+      else if (ts.isSpreadAssignment(p)) yield* targetsOf(p.expression, from);
     }
   } else yield target;
 }
@@ -1625,14 +1647,35 @@ function isHandedOn(id) {
   return !isSet && EITHER_SIDE.has(parent.operatorToken.kind);
 }
 
-/** The accessor that taking `el` out of an object reads (`const { size } =
- * box`), if it is one. */
-function boundAccessor(el) {
-  if (!ts.isObjectBindingPattern(el.parent) || el.dotDotDotToken) return undefined;
+/** The accessors that reading or setting `e` (`box.items`, `box[key]`) may
+ * run. */
+function accessorsAt(e) {
+  if (ts.isPropertyAccessExpression(e)) return [checker.getSymbolAtLocation(e.name)].filter(isAccessor);
+  return ts.isElementAccessExpression(e) ? accessorsOf(checker.getTypeAtLocation(e.expression), e.argumentExpression) : [];
+}
+
+const isAccessor = (symbol) => symbol !== undefined && (symbol.flags & ts.SymbolFlags.Accessor) !== 0;
+
+/** The accessors of `type` whose name `key`, an expression, may be: all of
+ * them where its type does not tell. */
+function accessorsOf(type, key) {
+  const given = checker.getTypeAtLocation(key);
+  const keys = checker.getBaseConstraintOfType(given) ?? given;
+  if (keys.flags & ts.TypeFlags.NumberLike) return [];
+  const names = keys.isUnion() ? keys.types : [keys];
+  const of = checker.getApparentType(type);
+  return (names.every((t) => t.isStringLiteral()) ? names.map((t) => checker.getPropertyOfType(of, t.value))
+    : checker.getPropertiesOfType(of)).filter(isAccessor);
+}
+
+/** The accessors that taking `el` out of an object may read (`const { size }
+ * = box`). */
+function boundAccessors(el) {
+  if (!ts.isObjectBindingPattern(el.parent) || el.dotDotDotToken) return [];
   const key = el.propertyName ?? el.name;
-  if (!ts.isIdentifier(key) && !ts.isStringLiteralLike(key)) return undefined;
-  const symbol = checker.getPropertyOfType(checker.getTypeAtLocation(el.parent), key.text);
-  return symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor ? symbol : undefined;
+  const type = checker.getTypeAtLocation(el.parent);
+  if (ts.isComputedPropertyName(key)) return accessorsOf(type, key.expression);
+  return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? [checker.getPropertyOfType(type, key.text)].filter(isAccessor) : [];
 }
 
 /** What a unit does directly: throws not caught inside, calls, and
@@ -1663,11 +1706,12 @@ function scanUnit(body, params, unit) {
     effects: false, reads: new Set(), given: false,
     // What its `return` statements give, as `value` has it.
     gives: [],
-    // Where it changes, passes or calls a method on what a function gave it
-    // (`from`): `inside` for a member or an element of that.
+    // Where (`at`) it changes, passes or calls a method on what a function
+    // gave it (`v`, as `value` has it).
     givenUses: [],
-    // The project classes it names, the static methods it calls on a class
-    // below their own, and the static fields it may give such a class.
+    // The project classes it names, the static methods and accessors it runs
+    // on a class below their own, and the static fields it may give such a
+    // class.
     classes: new Set(), subclassCalls: new Set(), staticSets: [],
     // What of it is asynchronous, as `asyncUse` has it.
     asyncUses: [],
@@ -1677,6 +1721,58 @@ function scanUnit(body, params, unit) {
   const aliases = new Map();
   // Assignment targets, and whether they are read too (`x += 1`).
   const targets = new Map();
+  // Where it takes something out of a field or a constant (`place`), and the
+  // names of what it puts in one.
+  const takenOut = [];
+  const putIn = new Set();
+  const place = (e) => {
+    e = bare(e);
+    if (ts.isIdentifier(e)) return constant(checker.getSymbolAtLocation(e))?.who;
+    if (!ts.isPropertyAccessExpression(e)) return undefined;
+    return staticField(e) ?? (bare(e.expression).kind === ts.SyntaxKind.ThisKeyword ? e.name.text : undefined);
+  };
+  // `this.lines = []` takes out all; `this.rows[0] = last` and
+  // `this.byId.delete(id)` what is read by `keys`, or names it there.
+  const takesOut = (e, keys) => {
+    e = bare(e);
+    if (place(e) === undefined && (ts.isElementAccessExpression(e) || ts.isPropertyAccessExpression(e))) {
+      [e, keys] = [bare(e.expression), [e.argumentExpression ?? e.name]];
+    }
+    const from = place(e);
+    if (from !== undefined) takenOut.push({ from, node: e, keys });
+  };
+  // What `call`, of a method that removes elements, takes out of its array,
+  // map or set.
+  const removedBy = (call) => {
+    switch (call.expression.name.text) {
+      case "clear": return [];
+      case "shift": return ["0"];
+      case "pop": return ["last"];
+      default: return call.arguments.slice(0, 1);
+    }
+  };
+  const putsIn = (parts) => {
+    for (const part of parts) if (ts.isIdentifier(bare(part))) putIn.add(checker.getSymbolAtLocation(bare(part)));
+  };
+  // `const all = this.lines; this.lines = []; return all;`: `v`, named by
+  // `e`, is no longer a part of what it was read from. Not where that is
+  // unsure: the hint says "as long as the value is in there".
+  const isTakenOut = (e, v) => {
+    const symbol = ts.isIdentifier(e) ? checker.getSymbolAtLocation(e) : undefined;
+    if (symbol !== undefined && putIn.has(symbol)) return false;
+    return takenOut.some(({ from, node, keys }) => {
+      if (node.pos <= v.read || from !== (v.who === "this" ? v.field : v.who) || !goesOnTo(node, e)) return false;
+      const names = (key) => symbol !== undefined && mentions(key, symbol);
+      if (keys === undefined) {
+        // `this.rows = this.rows.filter((r) => r !== found)`
+        const now = ts.isBinaryExpression(node.parent) ? node.parent.right : undefined;
+        return now === undefined || !readsPlace(now, from) || names(now);
+      }
+      if (v.key === undefined) return false;
+      return keys.length === 0 || keys.some((key) => (typeof key === "string" ? key === placeOfKey(v.key) : sameText(key, v.key) || names(key)));
+    });
+  };
+  const readsPlace = (node, from) => place(node) === from || ts.forEachChild(node, (child) => readsPlace(child, from) || undefined) === true;
   const constant = (symbol) => {
     const target = targetSymbol(symbol);
     const decl = target?.valueDeclaration ?? target?.declarations?.[0];
@@ -1693,7 +1789,9 @@ function scanUnit(body, params, unit) {
   // only the type (`driver.open()`) gave it, maybe anew; `loose`: `from` was
   // called on such a value. `shared`: an object by its interface, or a part
   // of one; in Rust too that is the object itself, not a copy (issue #157).
-  // `undefined` for anything else.
+  // `before`: the given value `from` was called on (`theBank().get(id)`);
+  // `read`: where `who` is read, and of "this" the `field`; `key`: what the
+  // element of it was read by. `undefined` for anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const byType = (v, type) => (v && byInterface.isObject(type) ? { ...v, shared: true } : v);
   const value = (e) => {
@@ -1705,17 +1803,18 @@ function scanUnit(body, params, unit) {
       || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
     if (ts.isConditionalExpression(e)) return either(value(e.whenTrue), value(e.whenFalse));
     if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return either(value(e.left), value(e.right));
-    if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false };
+    if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false, read: e.pos };
     if (ts.isIdentifier(e)) {
       const symbol = checker.getSymbolAtLocation(e);
       if (symbol === undefined) return undefined;
       if (aliases.has(symbol)) return aliases.get(symbol);
       if (paramSymbols.has(symbol)) return { who: paramSymbols.get(symbol), copy: false };
-      return constant(symbol);
+      const read = constant(symbol);
+      return read && { ...read, read: e.pos };
     }
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       const field = staticField(e);
-      if (field !== undefined) return { who: field, copy: false };
+      if (field !== undefined) return { who: field, copy: false, read: e.pos };
       // `data.rooms` on a namespace import `data` is the constant `rooms`.
       if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
         const ns = targetSymbol(checker.getSymbolAtLocation(e.expression));
@@ -1725,7 +1824,9 @@ function scanUnit(body, params, unit) {
         }
       }
       // A member or an element is part of the same value, also of a copy.
-      const whole = element(value(e.expression));
+      const of = value(e.expression);
+      const whole = element(of, e.argumentExpression ?? e.name);
+      if (whole?.who === "this" && whole.field === undefined && whole.from === undefined) whole.field = place(e);
       const getter = getterOf(e);
       return getter === undefined ? whole : given(whole, getter);
     }
@@ -1745,7 +1846,7 @@ function scanUnit(body, params, unit) {
       // part of their receiver.
       const whole = value(callee.expression);
       const copies = COPYING_METHODS.has(callee.name.text);
-      const part = whole && { ...whole, copy: copies, inner: true };
+      const part = whole && { ...whole, copy: copies, inner: true, key: keyIn(whole, e.arguments[0] ?? e) };
       const own = resolvedDeclaration(e);
       if (own !== undefined) return units.get(own).method?.returns_this ? part : given(part, own);
       return part && {
@@ -1759,11 +1860,15 @@ function scanUnit(body, params, unit) {
     }
     return undefined;
   };
-  const element = (v) => v && { ...v, copy: false, inner: true, deep: true };
+  const element = (v, key) => v && { ...v, copy: false, inner: true, deep: true, key: keyIn(v, key) };
+  // What reads the element of the field or constant that `v` is in, `key`
+  // when `v` is the field itself.
+  const keyIn = (v, key) => (v.who === "this" && v.field === undefined ? undefined : v.key ?? key);
   // Not of who gave the object by its interface that `from` is a method of:
   // it is the same object for whoever has it.
   const given = (v, from) => ({
     copy: false, ...v, who: v === undefined || (v.shared && units.has(v.who)) ? from : v.who, from, deep: false, free: false, unsure: false, shared: false, loose: v?.unsure || v?.loose,
+    before: v?.from !== undefined && !v.unsure && !v.shared ? v : undefined,
   });
   // Whom a change of `v` is told of: a function only where it gives a copy.
   const owners = (v) => new Set([v.who, v.from].filter((who) => who !== undefined && !(v.shared && units.has(who))));
@@ -1777,15 +1882,15 @@ function scanUnit(body, params, unit) {
     } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
       for (const part of name.elements) {
         if (ts.isOmittedExpression(part)) continue;
-        const getter = boundAccessor(part)?.declarations?.find((d) => ts.isGetAccessor(d) && units.has(d));
-        bind(part.name, getter === undefined ? element(v) : given(element(v), getter));
+        const getter = boundAccessors(part).flatMap((s) => s.declarations ?? []).find((d) => ts.isGetAccessor(d) && units.has(d));
+        bind(part.name, getter === undefined ? element(v, part) : given(element(v, part), getter));
       }
     }
   };
   // The node being read, for where a use of a given value is.
   let at;
   const usesGiven = (v, how) => {
-    if (v.from !== undefined && !v.unsure && !v.shared) facts.givenUses.push({ from: v.from, inside: v.deep, at, ...how });
+    if (v.from !== undefined && !v.unsure && !v.shared) facts.givenUses.push({ v, at, ...how });
   };
   // `v` is changed in place (not when it is a new array of elements).
   const changed = (v) => {
@@ -1837,9 +1942,17 @@ function scanUnit(body, params, unit) {
   };
   // Reading `box.size` or assigning to it runs the getter or the setter
   // (issue #156), as a call does; `const { size } = box` runs the getter.
-  const runsAccessor = (symbol, kind, caught, on) => {
+  // `decl`, of `on`, may be static and run with `this` a class below its own.
+  const mayRunBelow = (on, decl) => {
+    if (!hasModifier(decl, ts.SyntaxKind.StaticKeyword)) return;
+    const cls = on.kind === ts.SyntaxKind.ThisKeyword ? ts.findAncestor(on, ts.isClassLike)
+      : ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
+    if (on.kind === ts.SyntaxKind.SuperKeyword || (cls !== undefined && ts.isClassLike(cls) && cls !== decl.parent)) facts.subclassCalls.add(decl);
+  };
+  const runsAccessor = (symbol, kind, caught, on, through) => {
     for (const decl of symbol?.declarations ?? []) {
       if (decl.kind !== kind || !units.has(decl)) continue;
+      if (through !== undefined) mayRunBelow(bare(through), decl);
       facts.calls.add(decl);
       if (!caught) facts.callees.add(decl);
       calledOn(on, decl);
@@ -1854,22 +1967,25 @@ function scanUnit(body, params, unit) {
     }
     if (of.initializer) return value(of.initializer);
     const loop = of.parent.parent;
-    return ts.isForOfStatement(loop) ? element(value(loop.expression)) : undefined;
+    return ts.isForOfStatement(loop) ? element(value(loop.expression), loop) : undefined;
   };
   // The parameters of callbacks, and what they are given.
   const elementsGiven = new Map();
   const visit = (node, caught) => {
     at = node;
-    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-      const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
-      if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) {
-        if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, value(node.expression));
-        if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression));
-      }
+    for (const symbol of accessorsAt(node)) {
+      if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, value(node.expression), node.expression);
+      if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression), node.expression);
     }
-    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
-      const symbol = boundAccessor(node);
-      if (symbol !== undefined) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent));
+    if (ts.isBindingElement(node)) {
+      const from = ts.isVariableDeclaration(node.parent.parent) ? node.parent.parent.initializer : undefined;
+      for (const symbol of boundAccessors(node)) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent), from);
+    }
+    // `({ hour } = clock)`
+    if (patterns.has(node.parent) && node.name !== undefined && ts.isIdentifier(node.name)) {
+      const symbol = checker.getPropertySymbolOfDestructuringAssignment(node.name);
+      const from = patterns.get(node.parent);
+      runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(from), from);
     }
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
@@ -1904,7 +2020,7 @@ function scanUnit(body, params, unit) {
     }
     // Names that refer into something, before the code that uses them.
     if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
-      for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression)));
+      for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression), node));
     }
     if (ts.isVariableDeclaration(node) && node.initializer) {
       bind(node.name, value(node.initializer));
@@ -1913,7 +2029,7 @@ function scanUnit(body, params, unit) {
       bind(node.left, value(node.right));
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && resolvedDeclaration(node) === undefined) {
-      const elements = element(value(node.expression.expression));
+      const elements = element(value(node.expression.expression), node);
       if (elements !== undefined) {
         const accumulating = ACCUMULATING_METHODS.has(node.expression.name.text);
         for (const argument of node.arguments) {
@@ -1956,7 +2072,14 @@ function scanUnit(body, params, unit) {
       targets.set(bare(target), !ts.isForOfStatement(node)
         && !(ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken));
     }
-    if (ts.isDeleteExpression(node)) changedAt(node.expression);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      takesOut(node.left);
+      if (!ts.isIdentifier(node.left)) putsIn(ts.isArrayLiteralExpression(node.right) ? node.right.elements : [node.right]);
+    }
+    if (ts.isDeleteExpression(node)) {
+      changedAt(node.expression);
+      takesOut(node.expression);
+    }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) {
@@ -1964,9 +2087,7 @@ function scanUnit(body, params, unit) {
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
           const on = bare(node.expression.expression);
           calledOn(value(on), decl);
-          const cls = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
-          if (hasModifier(decl, ts.SyntaxKind.StaticKeyword) && (on.kind === ts.SyntaxKind.SuperKeyword
-            || (cls !== undefined && ts.isClassDeclaration(cls) && cls !== decl.parent))) facts.subclassCalls.add(decl);
+          mayRunBelow(on, decl);
         }
         // Passed where the callee changes its parameter (worked out below).
         (node.arguments ?? []).forEach((argument, index) => {
@@ -1981,6 +2102,8 @@ function scanUnit(body, params, unit) {
         markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
           changed(value(node.expression.expression));
+          if (REMOVING_METHODS.has(node.expression.name.text)) takesOut(node.expression.expression, removedBy(node));
+          else putsIn(node.arguments);
           // `process.argv.shift()`
           const root = rootName(node.expression.expression);
           if (root !== undefined && isNodeFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
@@ -2002,11 +2125,40 @@ function scanUnit(body, params, unit) {
       : ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind) ? [e.left, e.right] : undefined;
     if (sides !== undefined) return sides.forEach(gives);
     const v = value(e);
-    if (v !== undefined && !v.free) facts.gives.push(v);
+    if (v !== undefined && !v.free) facts.gives.push(isTakenOut(e, v) ? { ...v, unsure: true } : v);
   };
   for (const node of [].concat(body ?? [])) visit(node, false);
   if (unit !== undefined && ts.isArrowFunction(unit) && !ts.isBlock(unit.body)) gives(unit.body);
   return facts;
+}
+
+/** Whether what follows `node` may be `end`: not where the block `node` is in
+ * leaves before it (`if (old) { this.byId.delete(id); return undefined; }`),
+ * nor from another function. */
+function goesOnTo(node, end) {
+  if (ts.findAncestor(node, ts.isFunctionLike) !== ts.findAncestor(end, ts.isFunctionLike)) return false;
+  for (let at = node.parent; at !== undefined && !ts.isFunctionLike(at); at = at.parent) {
+    if (holds(at, end)) return !(ts.isIfStatement(at) && holds(at.thenStatement, node) && at.elseStatement && holds(at.elseStatement, end));
+    const last = ts.isBlock(at) || ts.isCaseOrDefaultClause(at) ? at.statements.at(-1) : undefined;
+    if (last !== undefined && (ts.isReturnStatement(last) || ts.isThrowStatement(last))) return false;
+  }
+  return true;
+}
+
+const holds = (whole, part) => whole.pos <= part.pos && part.end <= whole.end;
+
+/** Whether `node` names `symbol`. */
+function mentions(node, symbol) {
+  if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) return true;
+  return ts.forEachChild(node, (child) => mentions(child, symbol) || undefined) === true;
+}
+
+const sameText = (a, b) => a.getText().replace(/\s/g, "") === b.getText().replace(/\s/g, "");
+
+/** `"0"` for the key of an array's first element, `"last"` for its last. */
+function placeOfKey(key) {
+  const text = key.getText().replace(/\s/g, "");
+  return text === "-1" || text.endsWith(".length-1") ? "last" : text;
 }
 
 /** Whether the method `name` is one of an array, a `Map`, a `Set` or an
@@ -2896,7 +3048,7 @@ function interfaceItem(node) {
     name: node.name.text,
     exported: isExported(node),
     type_params: (node.typeParameters ?? []).map((t) => t.name.text),
-    fields: checker.getPropertiesOfType(type).map((p) => fieldOf(p, node)),
+    fields: laidOut(type, checker.getPropertiesOfType(type).map((p) => fieldOf(p, node))),
     snippet: snippetOf(node),
   };
   interfaceItems.push({ node, item, marked });
@@ -3215,7 +3367,7 @@ function topLevelPattern(statement, decl, module, topLevel) {
     pattern.elements.forEach((el, index) => {
       if (ts.isOmittedExpression(el)) return;
       if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) code.push(el.propertyName.expression);
-      if (boundAccessor(el) !== undefined) code.push(el);
+      if (boundAccessors(el).length > 0) code.push(el);
       else if (el.initializer) code.push(el.initializer);
       const name = el.propertyName ?? el.name;
       const key = ts.isArrayBindingPattern(pattern) ? String(index) : ts.isComputedPropertyName(name) ? null : name.text;
@@ -3587,22 +3739,24 @@ function lostOf(decl, handedOut, inside) {
 function copyChanges() {
   const surely = handOuts(true);
   const found = new Map();
-  for (const { from, inside, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
+  for (const { v, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
     if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
-    const lost = (decl) => {
-      const { values, self } = lostOf(decl, surely, inside);
-      return values.length > 0 || self;
-    };
-    // Through an interface, whichever class the object is of.
-    const through = behind.get(from);
-    if (!lost(from) || (through && !through.every(lost))) continue;
-    const { values, self } = lostOf(from, surely, inside);
-    const change = {
-      file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(from).fn.name,
-      values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
-      ...(through ? { by_interface: true } : {}),
-    };
-    found.set(JSON.stringify(change), change);
+    // `theBank().get(id).pay(5)`: what `theBank` gave is a copy too.
+    for (let given = v, whole = true; given !== undefined && whole; given = given.before) {
+      const lost = (decl) => lostOf(decl, surely, given !== v || v.deep);
+      const { values, self } = lost(given.from);
+      whole = self;
+      const loses = (of) => of.values.length > 0 || of.self;
+      // Through an interface, whichever class the object is of.
+      const through = behind.get(given.from);
+      if (!loses({ values, self }) || (through && !through.every((decl) => loses(lost(decl))))) continue;
+      const change = {
+        file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(given.from).fn.name,
+        values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
+        ...(through ? { by_interface: true } : {}),
+      };
+      found.set(JSON.stringify(change), change);
+    }
   }
   return [...found.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 }
@@ -3820,7 +3974,8 @@ for (let before = -1; before !== left.length;) {
 // top-level code of every module is where running starts (a module the
 // entry does not import counts too, which only errs toward stopping). A
 // call that follows the machine's locale is converted as `en-US`, with a
-// note where it runs.
+// note where it runs. A local date is a note too when the program reads no
+// `Date` at all (issue #236).
 function reachedFrom(pending) {
   const found = new Set();
   while (pending.length > 0) {
@@ -3848,6 +4003,9 @@ for (const { node, name, runs } of asyncUses) {
   if (runs) markUnsupported(node, `${ASYNC_OUTSIDE_V1} (${name})`);
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 비동기 코드(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
 }
+let datesRead;
+const isOwnFile = (sf) => inside(sf.fileName, root);
+const readsDate = () => (datesRead ??= readsDates({ checker, isOwnFile, fsFunctionName, sources: program.getSourceFiles().filter(isOwnFile) }));
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
@@ -3855,6 +4013,8 @@ const localUses = [
 for (const { node, name, runs, locale, enUs, declared } of localUses) {
   if (enUs) {
     if (runs) notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 로캘을 적지 않아 en-US로 계산합니다. 원본은 컴퓨터의 로캘을 따르므로 다른 로캘에서는 결과가 다를 수 있습니다`);
+  } else if (runs && name === LOCAL_DATE && !readsDate()) {
+    notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 지역 시각(v1 범위 밖)이지만 프로그램 어디에서도 Date 값을 읽지 않아 멈추지 않습니다. 크레이트에서는 js::Date이고 UTC로만 계산하므로 담긴 시각은 원본과 시간대만큼 다를 수 있습니다`);
   } else if (runs) {
     markUnsupported(node, `${declared ? DECLARED_WITHOUT_VALUE : locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
   } else {
@@ -3941,9 +4101,9 @@ function jsonReads() {
   if (!sources.some((sf) => sf.text.includes("JSON"))) return [];
   const found = new Map();
   const converted = new Map();
-  let parses = false;
   const unknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
-  const { isLoose, isUntypedValue } = untypedValues(ts, checker, sources, isProjectFile);
+  const { isLoose, isUntypedValue, comesFromJson } = untypedValues(ts, checker, sources, isProjectFile);
+  isRead = (node) => parses && comesFromJson(node);
   const typeAt = (node) => checker.getTypeAtLocation(node);
   /** `Iterable<any>`: a library type that asks for nothing of the program. */
   const asksNothing = (type) => (type.isUnion() ? type.types.every((t) => (t.flags & ts.TypeFlags.Object) === 0 || asksNothing(t))
@@ -3989,10 +4149,43 @@ function jsonReads() {
   };
   for (const sf of sources) visit(sf);
   if (!parses || found.size === 0) return [];
-  const isShown = shownShapes(ts, checker, sources, isProjectFile);
-  return [...found.values()].map(({ read, types }) => (types.some(isShown) ? read : { ...read, keys_unseen: true }));
+  const isShown = keysShown();
+  return [...found.values()].map(({ read, types }) => (types.some((t) => isShown(t)) ? read : { ...read, keys_unseen: true }));
+}
+
+let parses = false; // whether the program calls JSON.parse
+let isRead = () => false; // whether an expression may give a value it read, set by `jsonReads`
+let shown;
+const sourceFiles = () => files.map((file) => program.getSourceFile(path.join(root, file)));
+const keysShown = () => (shown ??= shownShapes(ts, checker, sourceFiles(), isProjectFile));
+
+/** Puts the fields of the object types whose keys can be seen in the order
+ * in which the program makes such objects (issue #224). It runs last: what
+ * it asks the checker would change the order of the members of unions. */
+function orderFields() {
+  const seen = layouts.filter(({ type }) => keysShown()(type, false));
+  if (seen.length === 0) return;
+  const inOrder = createdOrder(ts, checker, sourceFiles(), isProjectFile, isRead);
+  const place = (node) => `${relOf(node.getSourceFile())}:${spanOf(node).line}`;
+  const said = new Map();
+  for (const { type, fields } of seen) {
+    const names = fields.map((f) => f.name);
+    const { keys, places, node, made, tag } = inOrder(type, names);
+    if (keys && keys !== names) fields.sort((a, b) => keys.indexOf(a.name) - keys.indexOf(b.name));
+    // The Rust enum of a union writes the field that tells its members apart first.
+    const tagLater = tag !== undefined && (keys ?? names)[0] !== tag;
+    if (!places && !tagLater) continue;
+    said.set(node, places
+      ? `객체의 키 순서가 하나로 정해지지 않아(${[...new Set(places.map(place))].join(", ")}) 선언 순서로 둡니다`
+      : `유니언을 가르는 필드를 맨 앞에 쓰지만 원본은 다른 자리에 넣습니다(${tag}, ${place(made)})`);
+  }
+  for (const [node, why] of said) {
+    const named = ts.isInterfaceDeclaration(node) ? node : ts.isTypeAliasDeclaration(node.parent) ? node.parent : undefined;
+    notes.push(`${place(node)}: ${named?.name.text ?? "이름 없는 타입"}: ${why}. JSON과 console.log에 나오는 키 순서가 원본과 다를 수 있습니다`);
+  }
 }
 const reads = jsonReads();
+orderFields();
 
 // The uses of classes that go another way, as local time.
 const running = new Set([...topLevelFacts, ...[...reached].map((decl) => units.get(decl).facts)]);

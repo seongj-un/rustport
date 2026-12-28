@@ -270,6 +270,37 @@ fn a_chosen_static_c_function_is_public_in_the_core() {
     assert_eq!(f["core_failed"], 0, "{f}");
 }
 
+/// Issue #191: an earlier C output kept its `c/` when the folder was
+/// written again, so the linked copy went through a link left in it and
+/// the text of the project's file landed outside the folder.
+#[test]
+fn a_c_output_written_again_goes_through_no_link_left_in_it() {
+    let wordstat = repo().join("samples/c/wordstat");
+    let dir = tempfile::tempdir().unwrap();
+    let selection = dir.path().join("rustport-partial.toml");
+    write(&selection, "functions = [\"table.c:hash\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&wordstat, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let linked = out_dir.join("c/table.c");
+    let mark = "static uint32_t __rustport_orig_hash(";
+    let first = fs::read_to_string(&linked).unwrap();
+    assert!(first.contains(mark), "{first}");
+
+    // The copy's file becomes a link out of the folder.
+    let victim = dir.path().join("victim");
+    write(&victim, "KEEP");
+    fs::remove_file(&linked).unwrap();
+    std::os::unix::fs::symlink(&victim, &linked).unwrap();
+    let out = convert(&wordstat, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
+    // The copy has a file of its own under the name again.
+    assert!(fs::symlink_metadata(&linked).unwrap().is_file());
+    let again = fs::read_to_string(&linked).unwrap();
+    assert!(again.contains(mark), "{again}");
+}
+
 /// A file, a function, parameters and fields named like a Rust keyword
 /// (`match` is an everyday C function): the check of the plan refused the
 /// `r#match` the rules write.

@@ -899,7 +899,10 @@ pub(crate) fn report(
     let text = serde_json::to_string_pretty(&report)
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
     let report_path = options.partial.join(REPORT_FILE);
-    fs::write(&report_path, format!("{text}\n")).map_err(|e| {
+    // The folder may come from someone else, and every comparison writes
+    // into it: the report is put there as a new file, never written
+    // through a link under its name (as issue #191's two places).
+    fsutil::replace_file(&report_path, format!("{text}\n").as_bytes()).map_err(|e| {
         Error::failed(format!(
             "보고서를 쓰지 못했습니다: {}: {e}",
             show_path(&report_path)
@@ -1944,5 +1947,36 @@ mod tests {
                 "{what}: {err}"
             );
         }
+    }
+
+    /// The report goes into the partial folder as a new file. Written with
+    /// `fs::write`, it went through a link under its name, so a partial
+    /// folder from someone else could overwrite a file of the user's with
+    /// the report (the kind of issue #191).
+    #[test]
+    fn the_report_is_written_through_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("partial");
+        fs::create_dir(&partial).unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "KEEP").unwrap();
+        let path = partial.join(REPORT_FILE);
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/python/dupfind");
+        let sample = sample::load(&folder).unwrap();
+        let options = PartialCompareOptions {
+            sample: folder,
+            partial,
+            json: true,
+            target_dir: None,
+            no_sandbox: false,
+        };
+        // No case and no function: only the writing is looked at.
+        report(&options, &sample, &[], &BTreeMap::new(), &[], &[], "", None).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["sample"], json!(sample.name));
+        assert_eq!(written["passed"], 0);
     }
 }
