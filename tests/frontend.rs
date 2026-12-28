@@ -1051,6 +1051,11 @@ fn an_asynchronous_method_is_listed_whoever_calls_it() {
             "class Jobs {\n  *[Symbol.iterator](): Generator<() => void> { yield async () => { await null; }; }\n}\nfor (const job of new Jobs()) job();\n",
             2,
         ),
+        // Not a method: the walk of issue #263 finds it.
+        (
+            "class Jobs { static run = async () => { await null; }; }\nfunction go(jobs: any) { jobs.run(); }\ngo(Jobs);\n",
+            1,
+        ),
     ] {
         let program = read_main(text);
         assert_eq!(listed(&program), [(line, form)], "{text}");
