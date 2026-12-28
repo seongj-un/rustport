@@ -2152,10 +2152,11 @@ fn an_array_gives_what_was_put_in_it_by_a_wider_type() {
     assert_only_what_differs_is_listed(&ways);
 }
 
-/// Nothing hides in an array of the same type, and a narrower one holds what
-/// it says.
+/// Through a wider type anything can go in an array: what that type does not
+/// name may be null, also where nothing is put in. One of the same type adds
+/// nothing.
 #[test]
-fn an_array_of_one_type_holds_no_null_for_its_wider_uses() {
+fn an_array_may_hold_a_null_where_a_wider_type_does_not_name_it() {
     let program = read_files(&[(
         "Main.java",
         r#"public class Main {
@@ -2183,11 +2184,11 @@ fn an_array_of_one_type_holds_no_null_for_its_wider_uses() {
     assert_eq!(of("same(Main.Box[])"), "(Main.Box<String>[]) -> String");
     assert_eq!(
         of("above(Main.Two[])"),
-        "(Main.Two<i32, String>[]) -> String"
+        "(Main.Two<Box(i32)?, String>[]) -> String"
     );
     assert_eq!(
         of("put(Main.Two[])"),
-        "(Main.Two<i32?, String?>[]) -> String?"
+        "(Main.Two<Box(i32)?, String?>[]) -> String?"
     );
 }
 
