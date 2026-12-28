@@ -1933,7 +1933,37 @@ xs: number[]
 const xs = [3, 1]; for (let i = 0; i < xs.length; i++) xs[i] = xs[i]! > 2 ? 0 : 1; console.log(xs);
 ---
 mk(1): { id: number, note?: string }, mk(2, "x"): { id: number, note?: string }
-interface T { id: number; note?: string } const mk = (id: number, note?: string): T => (note === undefined ? { id } : { id, note }); console.log(mk(1), mk(2, "x"));"##;
+interface T { id: number; note?: string } const mk = (id: number, note?: string): T => (note === undefined ? { id } : { id, note }); console.log(mk(1), mk(2, "x"));
+---
+stop console.log of an object that may have more keys than its type
+interface Res { ok: boolean } const none: Res = { ok: false }; const handlers: Record<string, (s: string) => Res> = { add: (s) => { return { ok: true, id: s }; } }; console.log(handlers["add"]?.("x") ?? none);
+---
+stop console.log of an object that may have more keys than its type
+interface Sum { total: number } const rows = [{ n: 1 }]; console.log(rows.reduce<Sum>((acc, r) => { return { total: acc.total + r.n, count: 1 }; }, { total: 0 }));
+---
+stop console.log of an object that may have more keys than its type
+interface Row { a: number } const one: Row = { a: 0 }; const f: () => Promise<Row> = async () => { return { a: 1, b: 2 }; }; console.log(await f(), one);
+---
+stop console.log of an object that may have more keys than its type
+interface Row { a: number } const one: Row = { a: 0 }; const g: () => Generator<Row> = function* () { yield { a: 1, b: 2 }; }; for (const r of g()) console.log(r, one);
+---
+stop console.log of an object that may have more keys than its type
+interface Res { at: { x: number } } const one: Res = { at: { x: 0 } }; const f: () => Res = () => { return { at: { x: 1, y: 2 } }; }; console.log(f(), one);
+---
+stop console.log of an object that may have more keys than its type
+interface Row { a: number } interface Maker { make(): Row } const one: Row = { a: 0 }; const m: Maker = { make() { return { a: 1, b: 2 }; } }; console.log(m.make(), one);
+---
+handlers["add"]?.("x") ?? none: { ok: boolean }
+interface Res { ok: boolean } const none: Res = { ok: false }; const handlers: Record<string, (s: string) => Res> = { add: (s) => { return { ok: s !== "" }; } }; console.log(handlers["add"]?.("x") ?? none);
+---
+rows.reduce<Sum>((acc, r) => { return { total: acc.total + r...: { total: number }
+interface Sum { total: number } const rows = [{ n: 1 }]; console.log(rows.reduce<Sum>((acc, r) => { return { total: acc.total + r.n }; }, { total: 0 }));
+---
+rows: { a: number }[], twice: { a: number }[], by: { [key: string]: number }, rows.filter((r) => { return r.a > 1; }): { a: number }[], rows.find((r) => r.a === 2): { a: number } | undefined
+interface Row { a: number } const rows: Row[] = [{ a: 1 }, { a: 2 }]; const by: Record<string, number> = {}; rows.forEach((r) => { by["x"] = r.a; }); const twice = rows.map((r) => { return { a: r.a * 2 }; }); rows.sort((x, y) => { return y.a - x.a; }); console.log(rows, twice, by, rows.filter((r) => { return r.a > 1; }), rows.find((r) => r.a === 2));
+---
+m.make(): { a: number }, one: { a: number }
+interface Row { a: number } interface Maker { make(): Row; "say it"(): string } const one: Row = { a: 0 }; const m: Maker = { make() { return { a: 1 }; }, "say it"() { return "x"; } }; const k = "b"; const n = { [k]() { return 1; } }; console.log(m.make(), one, n[k]());"##;
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for (i, program) in programs.split("\n---\n").enumerate() {

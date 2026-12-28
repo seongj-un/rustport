@@ -272,7 +272,11 @@ export function madeObjects({ checker, sources, inProgram, symbolOf, memberOf })
     if (isWritten(node) && !hasSpread(node)) {
       if (ts.isObjectLiteralExpression(node)) {
         for (const to of [asked, whole]) if (to !== undefined) for (const t of partsOf(to)) if (isObject(t) && isClass(t)) unsure.add(idOf(t));
-      } else if (ts.isFunctionLike(node) && asked !== undefined && (node.type !== undefined || node.parameters.some((p) => p.type !== undefined))) flow(typeAt(node), asked);
+      } else if (ts.isFunctionLike(node) && asked !== undefined) {
+        // Also `(s) => { return { ok: true, id: s }; }` without a type: the
+        // compiler lets it give more keys than are asked for.
+        flow(typeAt(node), asked);
+      }
       return;
     }
     const type = typeAt(node);
@@ -290,6 +294,15 @@ export function madeObjects({ checker, sources, inProgram, symbolOf, memberOf })
       // What the library is given as `any` is only read.
       const isRead = (to.flags & ANY) !== 0 && ts.isCallExpression(node.parent) && !isOwnCall(node.parent);
       if (!isRead) flow(type, to);
+    }
+  };
+  /** `{ make() { return .. } }`: the method gets into what the type of the
+   * object has under its name. */
+  const visitMethod = (node) => {
+    const name = ts.isComputedPropertyName(node.name) ? undefined : node.name.text;
+    for (const type of partsOf(checker.getContextualType(node.parent) ?? checker.getVoidType()).filter(isObject)) {
+      const own = name === undefined ? undefined : checker.getPropertyOfType(type, name);
+      for (const to of own !== undefined ? [checker.getTypeOfSymbol(own)] : checker.getIndexInfosOfType(type).map((info) => info.type)) flow(typeAt(node), to);
     }
   };
   const isOwnCall = (call) => {
@@ -436,6 +449,7 @@ export function madeObjects({ checker, sources, inProgram, symbolOf, memberOf })
     if (ts.isObjectLiteralExpression(node)) made.literals.push(node);
     if (ts.isClassLike(node)) made.classes.push({ node, parent: parentOf(node) });
     if (ts.isExpression(node)) visitValue(node);
+    if (ts.isMethodDeclaration(node) && ts.isObjectLiteralExpression(node.parent)) visitMethod(node);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) visitCall(node);
     if ((ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && !ts.isConstTypeReference(node.type)) flow(typeAt(node.expression), typeAt(node));
     if (ts.isBinaryExpression(node) && node.operatorToken.kind >= SyntaxKind.FirstAssignment && node.operatorToken.kind <= SyntaxKind.LastAssignment) {
