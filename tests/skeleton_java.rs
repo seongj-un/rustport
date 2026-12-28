@@ -1936,6 +1936,506 @@ if more { self.best.set(x.clone()); }"##),
     );
 }
 
+/// A class of the program that the JDK asks: an iterator without a name, one
+/// with it, a `Supplier` that is a `Runnable` too, and an enum whose constants
+/// answer for a function.
+#[test]
+fn a_class_answers_for_an_interface_of_the_jdk() {
+    let made = Made::good(
+        r#"
+import java.util.Iterator;
+import java.util.NoSuchElementException;
+import java.util.function.IntBinaryOperator;
+import java.util.function.Supplier;
+public class Main {
+    static class Span implements Iterable<Integer> {
+        final int from, to;
+        int walks;
+        Span(int from, int to) { this.from = from; this.to = to; }
+        @Override public Iterator<Integer> iterator() {
+            walks++;
+            return new Iterator<Integer>() {
+                int at = from;
+                @Override public boolean hasNext() { return at < to; }
+                @Override public Integer next() {
+                    if (at >= to) throw new NoSuchElementException("past " + to);
+                    return at++;
+                }
+            };
+        }
+    }
+    static class Words implements Iterator<String> {
+        final String text;
+        int at;
+        Words(String text) { this.text = text; }
+        public boolean hasNext() { return at < text.length(); }
+        public String next() {
+            int end = text.indexOf(' ', at);
+            if (end < 0) end = text.length();
+            String word = text.substring(at, end);
+            at = end + 1;
+            return word;
+        }
+    }
+    static class Count implements Supplier<String>, Runnable {
+        int n;
+        @Override public String get() { return "n" + n; }
+        @Override public void run() { n += 2; }
+    }
+    enum Op implements IntBinaryOperator {
+        ADD { public int applyAsInt(int a, int b) { return a + b; } },
+        MUL { public int applyAsInt(int a, int b) { return a * b; } }
+    }
+    static void twice(Runnable r) { r.run(); r.run(); }
+    static String ask(Supplier<String> s) { return s.get() + s.get(); }
+    static int fold(Span all, int from, IntBinaryOperator op) {
+        for (int x : all) from = op.applyAsInt(from, x);
+        return from;
+    }
+    public static void main(String[] args) {
+        Span span = new Span(1, 5);
+        System.out.println(fold(span, 0, Op.ADD) + " " + fold(span, 1, Op.MUL) + " " + span.walks);
+        String text = "";
+        for (Words w = new Words("a bc  d"); w.hasNext();) text += "[" + w.next() + "]";
+        Iterator<String> plain = new Words("x y");
+        while (plain.hasNext()) text += plain.next();
+        System.out.println(text);
+        Count count = new Count();
+        twice(count);
+        System.out.println(ask(count) + ask(() -> "s") + count.n);
+        Iterator<Integer> it = new Span(7, 8).iterator();
+        System.out.println(it.next());
+        try {
+            it.next();
+        } catch (NoSuchElementException e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
+"#,
+    );
+    made.has(&[r#"        match self {
+            Op::Add => self.add_apply_as_int(a, b),
+            Op::Mul => self.mul_apply_as_int(a, b),
+        }
+"#]);
+    let printed = made.runs(&[
+        ("Main::twice", r##"r().or_throw();
+r().or_throw();"##),
+        ("Main::ask", r##"jvm::concat!(s().or_throw(), s().or_throw())"##),
+        ("Main::fold", r##"let mut from = from;
+for x in all.iterator() { from = op(from, x)?; }
+Ok(from)"##),
+        ("Main::main", r##"let span = Span::new(1, 5);
+jvm::system::out_println(&jvm::concat!(Main::fold(&span, 0, &Op::Add.into())?, " ", Main::fold(&span, 1, &Op::Mul.into())?, " ", span.walks.get()));
+let mut text = jvm::JString::from("");
+let w = Words::new("a bc  d".into());
+while w.has_next() { text = jvm::concat!(text, "[", w.next(), "]"); }
+let plain: jvm::Iterator<jvm::JString> = Words::new("x y".into()).into();
+while plain.has_next() { text = jvm::concat!(text, plain.next()?); }
+jvm::system::out_println(&text);
+let count = Count::new();
+Main::twice(&count.clone().into());
+let s: jvm::Func0<jvm::JString> = Rc::new(|| Ok("s".into()));
+jvm::system::out_println(&jvm::concat!(Main::ask(&count.clone().into()), Main::ask(&s), count.n.get()));
+let it = Span::new(7, 8).iterator();
+jvm::system::out_println(&it.next()?);
+match it.next() {
+    Err(e) if e.is_instance("java.util.NoSuchElementException") => jvm::system::out_println(&e.get_message()),
+    other => { other?; }
+}
+Ok(())"##),
+        ("Span::new", r##"Span(Rc::new(SpanFields { from, to, walks: jvm::Field::new(0) }))"##),
+        ("Span::iterator", r##"self.walks.set(self.walks.get() + 1);
+Iterator1::new(self.clone()).into()"##),
+        ("Iterator1::new", r##"let at = jvm::Field::new(outer.from);
+Iterator1(Rc::new(Iterator1Fields { outer, at }))"##),
+        ("Iterator1::has_next", r##"self.at.get() < self.outer.to"##),
+        ("Iterator1::next", r##"let at = self.at.get();
+if at >= self.outer.to { return Err(jvm::Throwable::new("java.util.NoSuchElementException", jvm::concat!("past ", self.outer.to))); }
+self.at.set(at + 1);
+Ok(at)"##),
+        ("Words::new", r##"Words(Rc::new(WordsFields { text, at: jvm::Field::new(0) }))"##),
+        ("Words::has_next", r##"self.at.get() < self.text.length()"##),
+        ("Words::next", r##"let at = self.at.get();
+let mut end = self.text.index_of_from(" ", at);
+if end < 0 { end = self.text.length(); }
+self.at.set(end + 1);
+self.text.substring(at, end).or_throw()"##),
+        ("Count::get", r##"jvm::concat!("n", self.n.get())"##),
+        ("Count::run", r##"self.n.set(self.n.get() + 2);"##),
+        ("Op::add_apply_as_int", r##"a + b"##),
+        ("Op::mul_apply_as_int", r##"a * b"##),
+    ]);
+    assert_eq!(
+        printed,
+        r#"10 24 2
+[a][bc][][d]xy
+n4n4ss4
+7
+past 8
+"#
+    );
+}
+
+/// Only the types below have the code: the one that says it implements the
+/// interface of the JDK asks the object, whether a constant, a class two below
+/// it or one that throws.
+#[test]
+fn the_types_below_answer_for_an_interface_of_the_jdk() {
+    let made = Made::good(
+        r#"
+import java.util.function.Function;
+import java.util.function.IntBinaryOperator;
+public class Main {
+    enum Op implements IntBinaryOperator {
+        ADD("+") { @Override public int applyAsInt(int a, int b) { return a + b; } },
+        DIV("/") { @Override public int applyAsInt(int a, int b) { return a / b; } };
+        final String sign;
+        Op(String sign) { this.sign = sign; }
+    }
+    static abstract class Job implements Runnable, Comparable<Job> {
+        static String log = "";
+        final int cost;
+        Job(int cost) { this.cost = cost; }
+        void both() { run(); log += cost + ";"; }
+    }
+    static abstract class Quiet extends Job {
+        Quiet(int cost) { super(cost); }
+        @Override public int compareTo(Job o) { return cost - o.cost; }
+    }
+    static class Sweep extends Quiet {
+        Sweep() { super(3); }
+        @Override public void run() { log += "sweep"; }
+    }
+    static class Twice extends Job {
+        final Job of;
+        Twice(Job of) { super(of.cost * 2); this.of = of; }
+        @Override public void run() { of.run(); of.both(); }
+        @Override public int compareTo(Job o) { return o.cost > 5 ? -1 : 1; }
+    }
+    interface Res extends AutoCloseable { String read(); }
+    static class Box implements Res {
+        int left = 2;
+        @Override public String read() { return left-- > 0 ? "r" + left : null; }
+        @Override public void close() { Job.log += "closed" + left; }
+    }
+    static class Null implements Res {
+        @Override public String read() { return "null"; }
+        @Override public void close() throws Exception { throw new Exception("no close"); }
+    }
+    static abstract class Named implements Function<String, Integer> { String name() { return "f"; } }
+    static class Len extends Named { @Override public Integer apply(String s) { return s.length(); } }
+    static class Digit extends Named {
+        @Override public Integer apply(String s) { return s.isEmpty() ? -1 : s.charAt(0) - '0'; }
+        @Override String name() { return "d"; }
+    }
+    static int fold(int[] all, IntBinaryOperator op) {
+        int r = all[0];
+        for (int i = 1; i < all.length; i++) r = op.applyAsInt(r, all[i]);
+        return r;
+    }
+    static void go(Runnable r) { r.run(); }
+    static String ask(Function<String, Integer> f, String s) { return "" + f.apply(s); }
+    static void use(Res r) {
+        try (r) {
+            Job.log += r.read() + r.read() + r.read() + ",";
+        } catch (Exception e) {
+            Job.log += e.getMessage() + ";";
+        }
+    }
+    public static void main(String[] args) {
+        int[] all = {90, 5, 3};
+        for (Op op : Op.values()) System.out.println(op + op.sign + fold(all, op) + " " + op.applyAsInt(7, 2));
+        try {
+            fold(new int[] {1, 0}, Op.DIV);
+        } catch (ArithmeticException e) {
+            System.out.println(e.getMessage());
+        }
+        Job sweep = new Sweep();
+        Job twice = new Twice(sweep);
+        go(sweep);
+        go(twice);
+        twice.both();
+        System.out.println(Job.log + " " + sweep.compareTo(twice) + twice.compareTo(sweep) + twice.compareTo(twice));
+        Job.log = "";
+        use(new Box());
+        use(new Null());
+        Named[] named = {new Len(), new Digit()};
+        for (Named n : named) Job.log += n.name() + n.apply("42") + ask(n, "") + ";";
+        System.out.println(Job.log);
+    }
+}
+"#,
+    );
+    made.has(&[r#"impl From<Job> for jvm::Func0<()> {"#]);
+    let printed = made.runs(&[
+        ("Main::fold", r##"let mut r = all.get(0)?;
+for i in 1..all.length() { r = op(r, all.get(i)?)?; }
+Ok(r)"##),
+        ("Main::go", r##"r().or_throw()"##),
+        ("Main::ask", r##"jvm::concat!("", f(s.clone()).or_throw())"##),
+        ("Main::r#use", r##"let read = jvm::concat!(Job::log(), r.read(), r.read(), r.read(), ",");
+Job::set_log(read);
+if let Err(e) = r.close() { Job::set_log(jvm::concat!(Job::log(), e.get_message(), ";")); }"##),
+        ("Main::main", r##"let all = jvm::Array::of([90, 5, 3]);
+for op in <Op as jvm::Enum>::values() {
+    let op = op.clone();
+    jvm::system::out_println(&jvm::concat!(op, op.sign, Main::fold(&all, &op.into())?, " ", op.apply_as_int(7, 2)?));
+}
+match Main::fold(&jvm::Array::of([1, 0]), &Op::Div.into()) {
+    Err(e) if e.is_instance("java.lang.ArithmeticException") => jvm::system::out_println(&e.get_message()),
+    other => { other?; }
+}
+let sweep: Job = Sweep::new().into();
+let twice: Job = Twice::new(sweep.clone()).into();
+Main::go(&sweep.clone().into());
+Main::go(&twice.clone().into());
+twice.both();
+jvm::system::out_println(&jvm::concat!(Job::log(), " ", sweep.compare_to(&twice), jvm::Object::compare_to(&twice, &sweep).unwrap(), twice.compare_to(&twice)));
+Job::set_log("".into());
+Main::r#use(&Box2::new().into());
+Main::r#use(&Null::new().into());
+for n in [Named::from(Len::new()), Digit::new().into()] {
+    let more = jvm::concat!(Job::log(), n.name(), n.apply(&"42".into()), Main::ask(&n.clone().into(), &"".into()), ";");
+    Job::set_log(more);
+}
+jvm::system::out_println(&Job::log());
+Ok(())"##),
+        ("Op::add_apply_as_int", r##"a + b"##),
+        ("Op::div_apply_as_int", r##"jvm::div(a, b)"##),
+        ("OpFields::new", r##"OpFields { sign }"##),
+        ("Job::both", r##"self.run();
+Job::set_log(jvm::concat!(Job::log(), self.cost, ";"));"##),
+        ("JobFields::new", r##"JobFields { cost }"##),
+        ("Quiet::compare_to", r##"self.cost - o.cost"##),
+        ("QuietFields::new", r##"QuietFields { base: JobFields::new(cost) }"##),
+        ("Sweep::new_body", r##"Sweep(Rc::new(SweepFields { base: QuietFields::new(3) }))"##),
+        ("Sweep::run", r##"Job::set_log(jvm::concat!(Job::log(), "sweep"));"##),
+        ("Twice::new_body", r##"Twice(Rc::new(TwiceFields { base: JobFields::new(of.cost * 2), of }))"##),
+        ("Twice::run", r##"self.of.run();
+self.of.both();"##),
+        ("Twice::compare_to", r##"if o.cost > 5 { -1 } else { 1 }"##),
+        ("Box2::read", r##"let left = self.left.get();
+self.left.set(left - 1);
+(left > 0).then(|| jvm::concat!("r", left - 1))"##),
+        ("Box2::close", r##"Job::set_log(jvm::concat!(Job::log(), "closed", self.left.get()));"##),
+        ("Null::read", r##"Some("null".into())"##),
+        ("Null::close", r##"Err(jvm::Throwable::new("java.lang.Exception", "no close"))"##),
+        ("Named::named_name", r##""f".into()"##),
+        ("Len::apply", r##"s.length()"##),
+        ("Digit::apply", r##"if s.is_empty() { -1 } else { i32::from(s.char_at(0).or_throw()) - 48 }"##),
+        ("Digit::name", r##""d".into()"##),
+    ]);
+    assert_eq!(
+        printed,
+        r#"ADD+98 9
+DIV/6 3
+/ by zero
+sweepsweepsweep3;sweepsweep3;6; -31-1
+r1r0null,closed-1nullnullnull,no close;f20;d4-1;
+"#
+    );
+}
+
+/// A sealed interface with records and a class: `switch` over it is a `match`,
+/// and an exception carries one of them.
+#[test]
+fn a_sealed_interface_is_matched() {
+    let made = Made::good(
+        r#"
+public class Main {
+    sealed interface Expr permits Num, Bin, Neg {
+        default int size() { return 1; }
+    }
+    record Num(int value) implements Expr {}
+    record Bin(char op, Expr left, Expr right) implements Expr {
+        @Override public int size() { return 1 + left.size() + right.size(); }
+    }
+    static final class Neg implements Expr {
+        final Expr of;
+        Neg(Expr of) { this.of = of; }
+        @Override public int size() { return 1 + of.size(); }
+    }
+    static class DivisionException extends RuntimeException {
+        final Expr where;
+        DivisionException(Expr where) { super("zero under " + show(where)); this.where = where; }
+    }
+    static int eval(Expr e) {
+        return switch (e) {
+            case Num n -> n.value();
+            case Neg n -> -eval(n.of);
+            case Bin b when b.op() == '/' -> {
+                int d = eval(b.right());
+                if (d == 0) throw new DivisionException(b);
+                yield eval(b.left()) / d;
+            }
+            case Bin(char op, Expr l, Expr r) -> op == '+' ? eval(l) + eval(r) : eval(l) * eval(r);
+        };
+    }
+    static String show(Expr e) {
+        if (e instanceof Num(int v)) return "" + v;
+        if (e instanceof Bin b) return "(" + show(b.left()) + b.op() + show(b.right()) + ")";
+        return "-" + show(((Neg) e).of);
+    }
+    static Expr parse(String text, int[] at) {
+        char c = text.charAt(at[0]++);
+        if (c >= '0' && c <= '9') return new Num(c - '0');
+        if (c == '-') return new Neg(parse(text, at));
+        Expr left = parse(text, at);
+        return new Bin(c, left, parse(text, at));
+    }
+    public static void main(String[] args) {
+        for (String text : new String[] {"+1*23", "/-93", "*2/5-+11", "/4+1-1"}) {
+            Expr e = parse(text, new int[] {0});
+            String line = show(e) + " #" + e.size() + " = ";
+            try {
+                System.out.println(line + eval(e));
+            } catch (DivisionException x) {
+                System.out.println(line + x.getMessage() + " " + x.where.equals(e) + x.where.equals(parse(text, new int[1])));
+            }
+        }
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        ("Main::eval", r##"if let Some(n) = e.as_num() { return Ok(n.value()); }
+if let Some(n) = e.as_neg() { return Ok(-Main::eval(&n.of)?); }
+let b = e.as_bin().unwrap();
+if b.op() == u16::from(b'/') {
+    let d = Main::eval(&b.right())?;
+    if d == 0 { return Err(DivisionException::new(b.into()).into()); }
+    return jvm::div(Main::eval(&b.left())?, d);
+}
+let (l, r) = (Main::eval(&b.left())?, Main::eval(&b.right())?);
+Ok(if b.op() == u16::from(b'+') { l + r } else { l * r })"##),
+        ("Main::show", r##"match e {
+    Expr::Num(n) => jvm::concat!("", n.value()),
+    Expr::Bin(b) => jvm::concat!("(", Main::show(&b.left()), b.op(), Main::show(&b.right()), ")"),
+    Expr::Neg(n) => jvm::concat!("-", Main::show(&n.of)),
+}"##),
+        ("Main::parse", r##"let c = text.char_at(at.at(0)).or_throw();
+at.put(0, at.at(0) + 1);
+if (48..=57).contains(&c) { return Num::new(i32::from(c) - 48).into(); }
+if c == u16::from(b'-') { return Neg::new(Main::parse(text, at)).into(); }
+let left = Main::parse(text, at);
+Bin::new(c, left, Main::parse(text, at)).into()"##),
+        ("Main::main", r##"for text in ["+1*23", "/-93", "*2/5-+11", "/4+1-1"] {
+    let text = jvm::JString::from(text);
+    let e = Main::parse(&text, &jvm::Array::of([0]));
+    let line = jvm::concat!(Main::show(&e), " #", e.size(), " = ");
+    match Main::eval(&e) {
+        Ok(x) => jvm::system::out_println(&jvm::concat!(line, x)),
+        Err(x) => {
+            let Some(x) = DivisionException::catch(&x) else { jvm::throw(x) };
+            let at = &x.fields.r#where;
+            let again = Main::parse(&text, &jvm::Array::of([0]));
+            jvm::system::out_println(&jvm::concat!(line, x.get_message(), " ", jvm::Object::equals(at, &e), jvm::Object::equals(at, &again)));
+        }
+    }
+}"##),
+        ("Expr::expr_size", r##"1"##),
+        ("Bin::size", r##"1 + self.left.size() + self.right.size()"##),
+        ("Neg::new", r##"Neg(Rc::new(NegFields { of }))"##),
+        ("Neg::size", r##"1 + self.of.size()"##),
+        ("DivisionException::new", r##"let message = jvm::concat!("zero under ", Main::show(&r#where));
+DivisionException::with_super(jvm::Throwable::new("java.lang.RuntimeException", message), DivisionExceptionFields { r#where })"##),
+    ]);
+    assert_eq!(
+        printed,
+        r#"(1+(2*3)) #5 = 7
+(-9/3) #4 = -3
+(2*(5/-(1+1))) #8 = -4
+(4/(1+-1)) #6 = zero under (4/(1+-1)) truefalse
+"#
+    );
+}
+
+/// An interface whose objects are all known extends one that a lambda can be:
+/// the same object behind both.
+#[test]
+fn a_closed_interface_extends_an_open_one() {
+    let made = Made::good(
+        r#"
+public class Main {
+    interface Rule { boolean ok(String s); default Rule and(Rule o) { return s -> ok(s) && o.ok(s); } static Rule not(Rule r) { return s -> !r.ok(s); } }
+    interface Named extends Rule { String name(); int weight(); }
+    record Longer(int than) implements Named {
+        public boolean ok(String s) { return s.length() > than; }
+        public String name() { return "longer" + than; }
+        public int weight() { return than; }
+    }
+    static class Starts implements Named {
+        private final String with;
+        int asked;
+        Starts(String with) { this.with = with; }
+        public boolean ok(String s) { asked++; return s.startsWith(with); }
+        public String name() { return "starts " + with; }
+        public int weight() { return with.length() * 10; }
+    }
+    static String report(Rule[] rules, String s) {
+        String out = "";
+        for (Rule r : rules) {
+            out += r.ok(s) ? "+" : "-";
+            if (r instanceof Named n) out += n.name() + "/" + n.weight();
+            out += r instanceof Longer ? "L;" : ";";
+        }
+        return out;
+    }
+    static Named heavier(Named a, Named b) { return a.weight() >= b.weight() ? a : b; }
+    public static void main(String[] args) {
+        Starts ab = new Starts("ab");
+        Named three = new Longer(3);
+        Rule both = ab.and(three);
+        Rule[] rules = {ab, three, both, Rule.not(both), String::isEmpty, heavier(ab, three)};
+        System.out.println(report(rules, "abcd"));
+        System.out.println(report(rules, "abc") + ab.asked);
+        System.out.println((heavier(three, ab) == rules[5]) + " " + rules[1].equals(new Longer(3)) + " " + three.name());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        ("Main::report", r##"let mut out = jvm::JString::from("");
+for r in rules {
+    out = jvm::concat!(out, if r.ok(s) { "+" } else { "-" });
+    let any = jvm::v(&r);
+    if let Some(n) = Named::from_v(&any) { out = jvm::concat!(out, n.name(), "/", n.weight()); }
+    out = jvm::concat!(out, if any.downcast::<Longer>().is_some() { "L;" } else { ";" });
+}
+out"##),
+        ("Main::heavier", r##"if a.weight() >= b.weight() { a.clone() } else { b.clone() }"##),
+        ("Main::main", r##"let ab = Starts::new("ab".into());
+let three: Named = Longer::new(3).into();
+let both = ab.and(&three.clone().into());
+let rules: jvm::Array<Rule> = jvm::Array::of([ab.clone().into(), three.clone().into(), both.clone(), Rule::not(&both), Rule::from_fn(|s| s.is_empty()), Main::heavier(&ab.clone().into(), &three).into()]);
+jvm::system::out_println(&Main::report(&rules, &"abcd".into()));
+jvm::system::out_println(&jvm::concat!(Main::report(&rules, &"abc".into()), ab.asked.get()));
+let heavy: Rule = Main::heavier(&three, &ab.clone().into()).into();
+jvm::system::out_println(&jvm::concat!(jvm::Object::same(&heavy, &rules.at(5)), " ", jvm::Object::equals(&rules.at(1), &Longer::new(3).into()), " ", three.name()));"##),
+        ("Rule::and", r##"let (own, o) = (self.clone(), o.clone());
+Rule::from_fn(move |s| own.ok(s) && o.ok(s))"##),
+        ("Rule::not", r##"let r = r.clone();
+Rule::from_fn(move |s| !r.ok(s))"##),
+        ("Longer::ok", r##"s.length() > self.than"##),
+        ("Longer::name", r##"jvm::concat!("longer", self.than)"##),
+        ("Longer::weight", r##"self.than"##),
+        ("Starts::new", r##"Starts(Rc::new(StartsFields { with, asked: jvm::Field::new(0) }))"##),
+        ("Starts::ok", r##"self.asked.set(self.asked.get() + 1);
+s.starts_with(&self.with)"##),
+        ("Starts::name", r##"jvm::concat!("starts ", self.with)"##),
+        ("Starts::weight", r##"self.with.length() * 10"##),
+    ]);
+    assert_eq!(
+        printed,
+        r#"+starts ab/20;+longer3/3L;+;-;-;+starts ab/20;
++starts ab/20;-longer3/3L;-;+;-;+starts ab/20;8
+true true longer3
+"#
+    );
+}
+
 /// What the rules or the runtime cannot do stops the conversion, each with its
 /// reason and place.
 #[test]
@@ -1986,6 +2486,13 @@ fn what_cannot_be_written_stops_with_its_place() {
     stops(
         "    static class A {}\n    static class B implements Comparable<A> {\n        public int compareTo(A a) { return 0; }\n    }\n    static int f() { return new B().compareTo(new A()); }",
         &["Main.java:3: the class Main.B, which is Comparable to another type"],
+    );
+    // An iterator made of `Words` would not know what `Taken` has.
+    stops(
+        "    static class Words implements java.util.Iterator<String> {\n        public boolean hasNext() { return true; }\n        public String next() { return \"\"; }\n    }\n    static class Taken extends Words {\n        @Override public void remove() {}\n    }\n    static Words f() { return new Taken(); }",
+        &[
+            "Main.java:2: the class Main.Words, which has java.util.Iterator.remove only from a class below it",
+        ],
     );
     // The object is not there yet when its fields are made.
     stops(

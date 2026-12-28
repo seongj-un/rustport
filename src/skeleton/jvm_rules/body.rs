@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use crate::ir::{Function, JvmKind, Type};
 use crate::skeleton::{SlotKind, names};
 
-use super::decls::{Form, Id};
+use super::decls::{Form, Id, Meth};
 use super::family::{Seen, argument};
 use super::items::indented;
 use super::{Gen, Put, library, naming, source, statics};
@@ -253,20 +253,20 @@ impl<'p> Gen<'p> {
     /// would ask the class for.
     fn answers(&self, id: Id, interface: &str, known: &[&str]) -> Result<Answers, String> {
         let prefix = format!("{interface}.");
+        let of_it = |m: &Meth| {
+            m.overridden().iter().any(|o| {
+                let rest = o
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.split('(').next());
+                rest.is_some_and(|n| !n.contains('.'))
+            })
+        };
         let mut found: Answers = Vec::new();
         let mut ids = vec![id];
         ids.extend(self.decls.above(id));
         for of in ids {
             for (at, m) in self.decls[of].methods.iter().enumerate() {
-                let Some(jvm) = m.func.and_then(|f| f.jvm.as_ref()) else {
-                    continue;
-                };
-                if !jvm.overrides.iter().any(|o| {
-                    let rest = o
-                        .strip_prefix(&prefix)
-                        .and_then(|rest| rest.split('(').next());
-                    rest.is_some_and(|n| !n.contains('.'))
-                }) {
+                if !of_it(m) {
                     continue;
                 }
                 if !known.contains(&m.java) {
@@ -280,7 +280,19 @@ impl<'p> Gen<'p> {
                 }
             }
         }
-        Ok(found)
+        // What only a class below has would go unheard here.
+        let below = self.decls.below(id);
+        let more = below
+            .iter()
+            .flat_map(|of| &self.decls[*of].methods)
+            .find(|m| of_it(m) && !found.iter().any(|(java, _)| java == m.java));
+        match more {
+            Some(m) => Err(format!(
+                "the class {}, which has {interface}.{} only from a class below it",
+                self.decls[id].name, m.java
+            )),
+            None => Ok(found),
+        }
     }
 
     /// `impl jvm::Iterate` or `jvm::Iterable`, so that a `for` loop and the

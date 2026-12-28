@@ -48,6 +48,14 @@ pub(super) struct Meth<'p> {
     pub group: usize,
 }
 
+impl<'p> Meth<'p> {
+    /// The methods the compiler says it overrides: `Main.Shape.area()`.
+    pub fn overridden(&self) -> &'p [String] {
+        let jvm = self.func.and_then(|f| f.jvm.as_ref());
+        jvm.map_or(&[], |j| &j.overrides)
+    }
+}
+
 pub(super) struct Decl<'p> {
     pub item: &'p Item,
     pub file: &'p str,
@@ -120,6 +128,18 @@ pub(super) fn snippet(item: &Item) -> &ir::Snippet {
         Item::Interface(i) => &i.snippet,
         _ => unreachable!("Java has classes and interfaces"),
     }
+}
+
+/// Whether the types of the method name a type parameter.
+fn names_param(f: &Function) -> bool {
+    let mut found = false;
+    let mut look = |ty: &Type| found |= matches!(ty, Type::TypeParam { .. });
+    f.params
+        .iter()
+        .map(|p| &p.ty)
+        .chain([&f.returns])
+        .for_each(|ty| ir::walk_type(ty, &mut look));
+    found
 }
 
 pub(super) fn has(modifiers: &[String], word: &str) -> bool {
@@ -303,6 +323,7 @@ impl<'p> Decls<'p> {
                 groups += 1;
             }
         }
+        let same = self.answered_below(&mut groups);
         let mut of: Vec<usize> = (0..groups).collect();
         fn root(of: &[usize], mut at: usize) -> usize {
             while of[at] != at {
@@ -322,11 +343,116 @@ impl<'p> Decls<'p> {
                 }
             }
         }
+        for (a, b) in same {
+            let (a, b) = (root(&of, a), root(&of, b));
+            of[a.max(b)] = a.min(b);
+        }
         for decl in &mut self.all {
             for m in &mut decl.methods {
                 m.group = root(&of, m.group);
             }
         }
+    }
+
+    /// `enum Op implements IntBinaryOperator { ADD { .. } }`: only the types
+    /// below have the code for a method of a JDK interface, and the source
+    /// says nothing where the interface is named. That type gets the method
+    /// without code, so that a call by it finds the one of the object. Gives
+    /// the groups that are one.
+    fn answered_below(&mut self, groups: &mut usize) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        for id in self.ids() {
+            let decl = &self.all[id];
+            let open = decl.is_abstract() || decl.jvm.kind == JvmKind::Enum;
+            if !open || !decl.type_params().is_empty() {
+                continue;
+            }
+            let below = self.below(id);
+            let known: BTreeSet<&String> = std::iter::once(id)
+                .chain(self.above(id))
+                .flat_map(|of| &self.all[of].methods)
+                .flat_map(|m| m.overridden())
+                .collect();
+            for ty in &decl.jvm.implements {
+                let Type::Runtime { name, .. } = ty else {
+                    continue;
+                };
+                let of_it = |o: &&'p String| {
+                    let rest = o.strip_prefix(name.as_str());
+                    let rest = rest.and_then(|r| r.strip_prefix('.')?.split('(').next());
+                    rest.is_some_and(|java| !java.contains('.'))
+                };
+                let asked: BTreeSet<&'p String> = below
+                    .iter()
+                    .flat_map(|b| &self.all[*b].methods)
+                    .flat_map(|m| m.overridden())
+                    .filter(|o| of_it(o) && !known.contains(o))
+                    .collect();
+                for one in asked {
+                    if let Some((method, others)) = self.asked(&below, one) {
+                        found.push((id, method, others));
+                    }
+                }
+            }
+        }
+        let mut same = Vec::new();
+        for (id, mut method, others) in found {
+            method.group = *groups;
+            *groups += 1;
+            same.extend(others.into_iter().map(|other| (method.group, other)));
+            self.all[id].methods.push(method);
+        }
+        same
+    }
+
+    /// The method the types `below` answer for `one`, a method of a JDK
+    /// interface, with the groups of theirs. `None` when an object among
+    /// them has no code for it, or when they do not agree on its types.
+    fn asked(&self, below: &[Id], one: &String) -> Option<(Meth<'p>, Vec<usize>)> {
+        let answers = |id: Id| {
+            let methods = self.all[id].methods.iter();
+            methods.filter(|m| m.overridden().contains(one))
+        };
+        let all: Vec<&Meth> = below.iter().flat_map(|b| answers(*b)).collect();
+        for id in below {
+            let mut class = Some(*id);
+            while let Some(at) = class.filter(|_| !self.all[*id].is_abstract()) {
+                if answers(at).any(|m| !m.is_abstract) {
+                    break;
+                }
+                class = Some(self.superclass(at)?);
+            }
+        }
+        // One that takes and gives null where any of them does.
+        let holds = |a: &Type, b: &Type| {
+            a == b || matches!(a, Type::JvmNullable { target } if **target == *b)
+        };
+        let wide = |a: &Function, b: &Function| {
+            let params = a.params.iter().zip(&b.params);
+            a.params.len() == b.params.len()
+                && holds(&a.returns, &b.returns)
+                && params.into_iter().all(|(a, b)| holds(&a.ty, &b.ty))
+                && (b.raises.is_empty() || !a.raises.is_empty())
+        };
+        let first = all.iter().find(|m| {
+            let others = all.iter().filter_map(|o| o.func);
+            m.func.is_some_and(|f| {
+                f.type_params.is_empty()
+                    && !names_param(f)
+                    && others.into_iter().all(|o| wide(f, o))
+            })
+        })?;
+        let method = Meth {
+            java: first.java,
+            signature: first.signature.clone(),
+            func: first.func,
+            field: None,
+            is_static: false,
+            private: false,
+            is_abstract: true,
+            group: 0,
+        };
+        Some((method, all.iter().map(|m| m.group).collect()))
     }
 
     fn overrides(&self, m: &Meth, above: Id, other: &Meth) -> bool {
