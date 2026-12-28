@@ -176,7 +176,11 @@ fn read_input_inner(
                     *slot = Some(facts);
                     program
                 }
-                None => frontend_c::extract_c(&src, build)?,
+                None => {
+                    let program = frontend_c::extract_c(&src, build)?;
+                    unread_declarations(&program)?;
+                    program
+                }
             }
         }
         Lang::Ts => {
@@ -388,6 +392,25 @@ fn unresolved_imports(program: &ir::Program) -> Result<(), Error> {
     )))
 }
 
+/// A usage error when a C program includes a file the frontend does not read
+/// and that declares something (issue #195): the skeleton would not have it,
+/// and a table only its functions change would be a constant.
+fn unread_declarations(program: &ir::Program) -> Result<(), Error> {
+    let found: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == ir::DECLARATION_NOT_READ)
+        .map(|u| escape_controls(&format!("{}:{}: {}", u.file, u.line, u.excerpt)))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(Error::usage(format!(
+        "#include한 파일에 함수, 변수, 타입이 있지만 읽지 못합니다. src 안의 .c와 .h만 읽고 링크는 따라가지 않습니다. 이름을 .h로 바꾸거나 내용을 .c나 .h로 옮겨 주세요: {}",
+        found.join("; ")
+    )))
+}
+
 /// Writes the rendered crate into `out`.
 pub fn write_crate(out: &Path, files: &BTreeMap<String, String>) -> Result<(), Error> {
     for (rel, text) in files {
@@ -501,6 +524,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         regex: not_go(ir::REGEX_OUTSIDE_V1),
         locale: not_go(ir::LOCALE_OUTSIDE_V1),
         class_uses: not_go(ir::CLASS_USE_OUTSIDE_V1),
+        declared: not_go(ir::DECLARED_WITHOUT_VALUE),
         changed_constants: [
             ir::CLASS_ATTRIBUTE_SET,
             ir::MODULE_USED_AS_VALUE,
@@ -578,6 +602,8 @@ struct Outside {
     locale: Vec<String>,
     /// [`ir::CLASS_USE_OUTSIDE_V1`] (TypeScript, issue #156).
     class_uses: Vec<String>,
+    /// [`ir::DECLARED_WITHOUT_VALUE`] (TypeScript, issue #265).
+    declared: Vec<String>,
     /// What the rules write as a constant and the program changes, or may
     /// change where the frontend cannot see it:
     /// [`ir::CLASS_ATTRIBUTE_SET`], [`ir::MODULE_USED_AS_VALUE`],
@@ -602,6 +628,7 @@ impl Outside {
             && self.regex.is_empty()
             && self.locale.is_empty()
             && self.class_uses.is_empty()
+            && self.declared.is_empty()
             && self.changed_constants.is_empty()
             && self.surrogates.is_empty()
             && self.callbacks.is_empty()
@@ -628,6 +655,7 @@ fn stop_outside_v1(
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
     let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, docs/convert.md)";
+    let declared = "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다(값을 실행 환경이 주므로 소스만으로는 옮길 수 없습니다, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
     let callbacks = "담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다(Rust에서는 콜백이 그 객체의 사본만 담을 수 있어 바뀐 것이 서로 보이지 않습니다, docs/convert.md)";
@@ -640,6 +668,7 @@ fn stop_outside_v1(
         (regex, &outside.regex),
         (locale, &outside.locale),
         (class_uses, &outside.class_uses),
+        (declared, &outside.declared),
         (changed_constants, &outside.changed_constants),
         (surrogates, &outside.surrogates),
         (callbacks, &outside.callbacks),
@@ -678,6 +707,10 @@ fn stop_outside_v1(
     if !outside.class_uses.is_empty() {
         report["class_uses_outside_v1"] = serde_json::json!(outside.class_uses);
     }
+    // Only when there are some, as above (issue #265).
+    if !outside.declared.is_empty() {
+        report["declared_without_value"] = serde_json::json!(outside.declared);
+    }
     // Only when there are some, as above (issues #120, #135).
     if !outside.changed_constants.is_empty() {
         report["constants_changed"] = serde_json::json!(outside.changed_constants);
@@ -715,6 +748,7 @@ fn stop_outside_v1(
         .chain(&outside.regex)
         .chain(&outside.locale)
         .chain(&outside.class_uses)
+        .chain(&outside.declared)
         .chain(&outside.changed_constants)
         .chain(&outside.surrogates)
         .chain(&outside.callbacks)

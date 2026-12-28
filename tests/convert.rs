@@ -891,6 +891,34 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // Issue #256: a program that looks for its file and waits. Only the
+    // functions that may raise give a `Result`: `getsize`, and `sleep` with
+    // a number that may be negative.
+    let out = dir.path().join("py-todo/src");
+    for (file, expected) in [
+        (
+            "store.rs",
+            &[
+                "pub fn load(path: &str) -> Result<Vec<IndexMap<String, String>>, Exception> {",
+                "pub fn backup_name(path: &str) -> String {",
+                "pub fn size(path: &str) -> Result<i64, Exception> {",
+            ][..],
+        ),
+        (
+            "main_py.rs",
+            &[
+                "pub fn wait(ticks: i64) {",
+                "pub fn pause(seconds: f64) -> Result<(), Exception> {",
+            ],
+        ),
+        ("py/ospath.rs", &["pub fn exists(path: &str) -> bool {"]),
+        ("py/time.rs", &["pub fn sleep("]),
+    ] {
+        let code = fs::read_to_string(out.join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // Dictionaries by an index signature or a named `Record`, and types
     // declared in functions (issues #148, #149).
     let out = dir.path().join("index-types/src");
@@ -1068,6 +1096,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
         let slot = format!("pub fn {name}(");
         assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
     }
+    // Values from `process` and `node:fs` have types (issue #159).
+    let code = fs::read_to_string(dir.path().join("node-values/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub fn args() -> Vec<String> {",
+        "pub fn command() -> Option<String> {",
+        "pub fn init_values_of_path_others() -> (String, Vec<String>) {",
+        "pub fn init_value_of_lines() -> Vec<String> {",
+        "pub fn init_value_of_there() -> bool {",
+        "pub fn log(line: &str) -> Result<(), Exception> {",
+        "pub fn say(line: &str) -> bool {",
+        "pub fn option(at: f64) -> Option<String> {",
+        "pub fn fail(message: &str) {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Getters, setters, static fields, methods that return `this` and the
     // names of error classes (issue #156).
     let out = dir.path().join("class-members/src");
@@ -1113,6 +1156,49 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "        Plain {\n            name: \"Error\".to_string(),\n",
     ] {
         assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
+    // An interface that stands for objects of classes is a trait, and a
+    // parameter property a field (issue #157).
+    let out = dir.path().join("class-interfaces/src");
+    let sink = fs::read_to_string(out.join("sink.rs")).unwrap();
+    for expect in [
+        "pub trait Sink {\n    fn name(&self) -> String;\n    fn lines(&self) -> &Vec<String>;\n    fn lines_mut(&mut self) -> &mut Vec<String>;\n    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception>;\n    fn flush(&mut self) -> f64;\n}",
+        "impl Sink for Memory {\n    fn name(&self) -> String {\n        self.name.clone()\n    }",
+        "    fn lines_mut(&mut self) -> &mut Vec<String> {\n        &mut self.lines\n    }",
+        "    fn write(&mut self, line: &str, level: Option<f64>) -> Result<(), Exception> {\n        Memory::write(self, line);\n        Ok(())\n    }",
+        "impl Sink for Strict {\n    fn name(&self) -> String {\n        Strict::name(self)\n    }",
+        "        Strict::write(self, line, level)\n",
+        "    pub fn write(&mut self, line: &str) {",
+        "pub struct Memory {\n    pub name: String,\n    pub lines: Vec<String>,\n}",
+    ] {
+        assert!(sink.contains(expect), "{expect}\n{sink}");
+    }
+    let logger = fs::read_to_string(out.join("logger.rs")).unwrap();
+    for expect in [
+        "    pub sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>,\n    pub prefix: String,\n    pub count: f64,",
+        "pub fn new(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, prefix: &str) -> Self {",
+        "pub fn log(&mut self, text: &str) -> Result<(), Exception> {",
+        "pub fn both(sink: Rc<std::cell::RefCell<dyn crate::sink::Sink>>, logger: &mut Logger) -> Result<f64, Exception> {",
+        "pub fn report(sink: &dyn crate::sink::Sink) -> String {",
+        "pub fn fill(sink: &mut dyn crate::sink::Sink, n: f64) -> Result<(), Exception> {",
+    ] {
+        assert!(logger.contains(expect), "{expect}\n{logger}");
+    }
+    let shapes = fs::read_to_string(out.join("shapes.rs")).unwrap();
+    for expect in [
+        "    fn kind(&self) -> String;\n    fn corners(&self) -> &Vec<f64>;\n    fn area(&self) -> f64;\n    fn name(&self) -> String;\n}",
+        "pub fn shapes() -> Vec<Rc<dyn Shape>> {\n    SHAPES_CELL.with(",
+        "pub fn largest(all: &[Rc<dyn Shape>]) -> Option<Rc<dyn Shape>> {",
+    ] {
+        assert!(shapes.contains(expect), "{expect}\n{shapes}");
+    }
+    let props = fs::read_to_string(out.join("props.rs")).unwrap();
+    for expect in [
+        "    pub id: f64,\n    pub label: String,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub note: Option<String>,\n    pub tags: Vec<String>,\n    pub count: f64,\n    pub twice: f64,\n}",
+        "pub struct Failure {\n    pub name: String,\n    pub message: String,\n    pub code: f64,\n}",
+        "pub struct Refused {\n    pub name: String,\n    pub message: String,\n    pub retry: bool,\n}",
+    ] {
+        assert!(props.contains(expect), "{expect}\n{props}");
     }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
@@ -2339,6 +2425,14 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         "class AppError extends Error { static count = 0; }\nclass NotFound extends AppError {}\nNotFound.count = 5;\nconsole.log(AppError.count);\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n",
     )
     .unwrap();
+    // Issue #265: a name without a value in the source.
+    let declared = dir.path().join("declared");
+    fs::create_dir_all(declared.join("src")).unwrap();
+    fs::write(
+        declared.join("src/main.ts"),
+        "declare const VERSION: string;\nexport function banner(): string {\n  return `v${VERSION}`;\n}\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\nconsole.log(banner());\n",
+    )
+    .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, why, key, calls) in [
@@ -2350,6 +2444,13 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
             vec![
                 "main.ts:3: class use outside the v1 range (a static field assigned through a subclass)",
             ],
+        ),
+        (
+            &declared,
+            "ts",
+            "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다",
+            "declared_without_value",
+            vec!["main.ts:3: name declared without a value (VERSION)"],
         ),
         (
             &ts,

@@ -102,6 +102,9 @@ export function functionValues({
   /** The type of a function value passed by name (`rows.forEach(visit)`). */
   const named = (e) => (ts.isIdentifier(e) ? kindOf(signatureOf(checker.getTypeAtLocation(e))) : undefined);
 
+  /** The type of the parameter `index` of the function value `e`. */
+  const takes = (e, index) => checker.getTypeOfSymbolAtLocation(signatureOf(checker.getTypeAtLocation(e)).parameters[index], e);
+
   // --------------------------------------------- functions without a unit
 
   /** The functions that are no unit (an arrow in an argument, a function in
@@ -1030,5 +1033,5 @@ export function functionValues({
     }
   }
 
-  return { register, called, named, literals: () => literals.values(), read, spread, finish };
+  return { register, called, named, takes, literals: () => literals.values(), read, spread, finish };
 }
