@@ -2813,6 +2813,77 @@ fn c_variables_without_capitals_get_numbers() {
     }
 }
 
+/// Issue #316: a file can use a name that no header it reads itself
+/// defines: one of a header's header, one whose definition is in a `.c` of
+/// another name, and one it declares itself. `count` of the C code was then
+/// the file's own `Count`, with no error.
+#[test]
+fn c_names_read_through_any_declaration_get_numbers() {
+    const MAIN: &str = "static int Count = 8;
+static int isEmpty(int n) { return n + 1; }
+int main(void) { Count++; count += 2; return is_empty(Count) + isEmpty(count); }
+";
+    const LEFT: &str = "int count = 7;\nint is_empty(int n) { return n == 0; }\n";
+    const DECLARED: &str = "extern int count;\nint is_empty(int n);\n";
+    let main = |start: &str| format!("{start}{MAIN}");
+    let own = |text: &str| text.to_string();
+    for (at, files) in [
+        (
+            "left",
+            vec![
+                ("left.h", own(DECLARED)),
+                ("left.c", format!("#include \"left.h\"\n{LEFT}")),
+                ("all.h", own("#include \"left.h\"\n")),
+                ("main.c", main("#include \"all.h\"\n")),
+            ],
+        ),
+        (
+            "defs",
+            vec![
+                ("all.h", own(DECLARED)),
+                ("defs.c", format!("#include \"all.h\"\n{LEFT}")),
+                ("main.c", main("#include \"all.h\"\n")),
+            ],
+        ),
+        (
+            "defs",
+            vec![("defs.c", own(LEFT)), ("main.c", main(DECLARED))],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, source) in &files {
+            fs::write(dir.path().join(name), source).unwrap();
+        }
+        let program = extract_c(dir.path(), None).unwrap();
+        let skeleton = skeleton::generate(&program, "declared");
+        let rendered = skeleton.render_alone().files;
+        for (file, wants) in [
+            (
+                format!("src/{at}.rs"),
+                [
+                    "    /// `count`, which functions change. Read it with `COUNT_STATE.with_borrow(",
+                    "pub fn is_empty(mut n: i32) -> i32 {",
+                ],
+            ),
+            (
+                "src/main_c.rs".to_string(),
+                [
+                    "    /// `Count`, which functions change. Read it with `COUNT2_STATE.with_borrow(",
+                    "fn is_empty2(mut n: i32) -> i32 {",
+                ],
+            ),
+        ] {
+            for want in wants {
+                let code = &rendered[&file];
+                assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+            }
+        }
+        let outline = skeleton.outline(&skeleton::Filled::default());
+        let want = "fn is_empty2(mut n: i32) -> i32 { ... } // C `isEmpty`\n";
+        assert!(outline.contains(want), "{want}\n---\n{outline}");
+    }
+}
+
 /// Issue #316: a variable of a typedef read through another header starts as
 /// `PointS { .. }`, the struct behind it, which the module did not import
 /// (E0422). So do a struct in a struct, and an enum.

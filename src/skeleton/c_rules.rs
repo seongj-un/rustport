@@ -476,7 +476,7 @@ fn field_names(s: &ir::Interface) -> Vec<String> {
     value_names(s.fields.iter().map(|f| f.name.as_str()))
 }
 
-/// The modules that have each item, by its file and name: its own, those
+/// The modules that have each type, by its file and name: its own, those
 /// that import it and those whose declarations name it.
 fn seen_by<'p>(
     program: &'p Program,
@@ -484,13 +484,11 @@ fn seen_by<'p>(
 ) -> BTreeMap<(&'p str, &'p str), BTreeSet<usize>> {
     let mut seen_by: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
     for (at, module) in program.modules.iter().enumerate() {
-        let own = module
-            .items
-            .iter()
-            .map(|item| (module.file.as_str(), item.name()));
+        let own = module.items.iter().filter(|item| item.is_type());
+        let own = own.map(|item| (module.file.as_str(), item.name()));
         let imported = module.imports.iter().flat_map(|import| {
             let file = import.file.as_deref();
-            let names = import.names.iter();
+            let names = import.names.iter().filter(|n| n.type_only);
             names.filter_map(move |n| Some((file?, n.name.as_str())))
         });
         for of in own.chain(imported).chain(used_types(module, items)) {
@@ -1047,26 +1045,43 @@ impl<'p> Gen<'p> {
     }
 
     /// Rust names of functions and constants. C's `isEmpty` and `is_empty`
-    /// are both `is_empty`: they get two names where a module has both, its
-    /// own or from the headers it reads (issue #242).
+    /// are both `is_empty`: they get two names where one file can use both
+    /// (issue #242).
+    ///
+    /// A file can use what any other file defines but its `static` names: it
+    /// may read the declaration in a header another header reads, or write
+    /// it itself (`extern int count;`), which the program here does not say
+    /// (issue #316). So such a name is told apart from all of the program's,
+    /// and a file's own from those and the file's others.
     fn name_values(&mut self) {
         let program = self.program;
-        let seen_by = seen_by(program, &self.items);
         let items = || {
-            let modules = program.modules.iter();
-            modules.flat_map(|m| m.items.iter().map(|item| (m.file.as_str(), item)))
+            let modules = program.modules.iter().enumerate();
+            modules.flat_map(|(at, m)| m.items.iter().map(move |item| (at, m, item)))
         };
-        // The names each module has, with the C name each is for. Functions
-        // and constants live in the value namespace, the declared types in
-        // the type namespace: only values can clash.
-        let mut used: Vec<BTreeMap<String, &str>> = vec![BTreeMap::new(); program.modules.len()];
+        // The Rust names given, with the C names each is for: those of every
+        // file, those other files can use, and those of one file alone.
+        // Functions and constants live in the value namespace, the declared
+        // types in the type namespace: only values can clash.
+        let mut all: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        let mut shared: BTreeMap<String, &str> = BTreeMap::new();
+        let mut alone: BTreeMap<(usize, String), &str> = BTreeMap::new();
+        let mut numbers = names::Numbers::default();
         // The model reads calls of `is_empty` in the C code: the function C
         // calls so keeps the name, and `isEmpty` is `is_empty2`.
         for as_written in [true, false] {
-            for (file, item) in items() {
-                let (name, rust) = match item {
-                    Item::Function(f) => (f.name.as_str(), value_name(&f.name)),
-                    Item::Const(c) => (c.name.as_str(), names::screaming(&c.name)),
+            for (at, module, item) in items() {
+                let (name, rust, own) = match item {
+                    Item::Function(f) => {
+                        // A header's is for all its readers.
+                        let copied = f.decorators.iter().any(|d| d == "static");
+                        (f.name.as_str(), value_name(&f.name), !f.exported && !copied)
+                    }
+                    Item::Const(c) => (
+                        c.name.as_str(),
+                        names::screaming(&c.name),
+                        !c.exported && !module.file.ends_with(".h"),
+                    ),
                     _ => continue,
                 };
                 if (names::bare(&rust) == name) != as_written {
@@ -1077,20 +1092,27 @@ impl<'p> Gen<'p> {
                 let state = |n: &str| changed.then(|| super::c_state_name(n));
                 // One C name twice is no clash: a file's own function hides
                 // the one of another file, and is not imported over.
-                let seen_by = &seen_by[&(file, name)];
                 let taken = |n: &str| {
-                    let other = |at: &usize| used[*at].get(n).is_some_and(|of| *of != name);
-                    seen_by.iter().any(other)
+                    let other = |of: &&str| *of != name;
+                    if own {
+                        let here = alone.get(&(at, n.to_string()));
+                        here.is_some_and(other) || shared.get(n).is_some_and(other)
+                    } else {
+                        all.get(n).is_some_and(|of| of.iter().any(other))
+                    }
                 };
-                let rust = names::unique(rust, |n| {
-                    taken(n) || state(n).is_some_and(|state| taken(&state))
-                });
-                for at in seen_by {
-                    used[*at].insert(rust.clone(), name);
-                    used[*at].extend(state(&rust).map(|state| (state, name)));
+                let taken = |n: &str| taken(n) || state(n).is_some_and(|state| taken(&state));
+                let rust = numbers.unique(rust, (own.then_some(at), changed), taken);
+                for given in state(&rust).into_iter().chain([rust.clone()]) {
+                    all.entry(given.clone()).or_default().insert(name);
+                    if own {
+                        alone.insert((at, given), name);
+                    } else {
+                        shared.insert(given, name);
+                    }
                 }
                 self.values
-                    .insert((file.to_string(), name.to_string()), rust);
+                    .insert((module.file.clone(), name.to_string()), rust);
             }
         }
     }
