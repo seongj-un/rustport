@@ -84,8 +84,9 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
     - `(sscanf with a character outside ASCII in its format)`: glibc가 로케일에 따라 다르게 읽음
   - 위치 저장과 버퍼 설정: `fgetpos`, `fsetpos`, `getdelim`, `setvbuf`, `vprintf`와 `vscanf` 계열
   - 다른 프로그램 실행: `system`, `popen`
-  - 프로세스, 스레드, 시그널, 함수 밖으로 건너뛰기(issue #317): `fork`, `vfork`, `posix_spawn`, `exec`와 `wait` 계열, `pthread_create`, `thrd_create`, `signal`, `sigaction`, `setjmp`, `longjmp`(`sigsetjmp`, `siglongjmp` 포함). `main`에서 닿는 함수가 부를 때만 표시합니다. 직접 부르는 것, 함수 이름을 넘기는 것, 전역 변수의 처음 값에 있는 것, 변수의 `cleanup` 속성이 부르는 것을 모두 닿는 것으로 봅니다. `constructor`나 `destructor` 속성이 붙은 함수는 C가 저절로 부르므로 `main`과 같은 출발점입니다(issue #316). 닿지 않는 함수가 부르면 멈추지 않고 `frontend_notes`에 함수 이름과 함께 남깁니다. 스레드에서 멈추는 이유는 런타임의 출력 버퍼가 스레드마다 따로 있어서, 다른 스레드가 출력한 내용이 사라질 수 있기 때문입니다. 스레드를 만들지 않고 `pthread_mutex_lock` 같은 함수만 부르면 멈추지 않습니다.
-  - OpenMP(issue #316): 빌드 명령에 `-fopenmp`가 있어도 멈추지 않습니다. `#pragma omp`를 없는 것으로 보고 읽고, `_OPENMP`가 있을 때만 쓰는 코드는 빠집니다. 변환한 코드는 스레드 하나로 계산하므로, 결과가 스레드 수나 계산하는 순서에 따라 달라지면(출력하는 순서, `reduction`으로 더한 실수) 원본과 다를 수 있습니다. `frontend_notes`에 이 안내를 남깁니다.
+  - 프로세스, 스레드, 시그널, 함수 밖으로 건너뛰기(issue #317): `fork`, `vfork`, `posix_spawn`, `exec`와 `wait` 계열, `pthread_create`, `thrd_create`, `signal`, `sigaction`, `setjmp`, `longjmp`(`sigsetjmp`, `siglongjmp` 포함). `main`에서 닿는 함수가 부를 때만 표시합니다. 직접 부르는 것, 함수 이름을 넘기는 것, 전역 변수의 처음 값에 있는 것, 변수의 `cleanup` 속성이나 배열의 크기(`char row[size()]`)가 부르는 것을 모두 닿는 것으로 봅니다. `constructor`나 `destructor` 속성이 붙은 함수는 C가 저절로 부르므로 `main`과 같은 출발점입니다(issue #316). 닿지 않는 함수가 부르면 멈추지 않고 `frontend_notes`에 함수 이름과 함께 남깁니다. 스레드에서 멈추는 이유는 런타임의 출력 버퍼가 스레드마다 따로 있어서, 다른 스레드가 출력한 내용이 사라질 수 있기 때문입니다. 스레드를 만들지 않고 `pthread_mutex_lock` 같은 함수만 부르면 멈추지 않습니다.
+  - 위의 함수는 부르는 곳뿐 아니라 이름이 나오는 곳에서 모두 표시합니다(issue #316). `(*signal)(...)`, `set = signal`, 전역 변수의 처음 값(`static clock_of now = time;`), `cleanup(wait)`, `char row[wait(0) + 2]`가 그렇습니다. 파일 작업과 `scanf` 계열은 직접 부를 때만 표시합니다. 다른 이름으로 선언한 것(`int w(int *) __asm__("wait");`)은 알아보지 못합니다.
+  - OpenMP(issue #316): 빌드 명령에 `-fopenmp`가 있어도 멈추지 않습니다. `#pragma omp`를 없는 것으로 보고 읽고, `_OPENMP`가 있을 때만 쓰는 코드는 빠집니다. 변환한 코드는 스레드 하나로 계산하므로, 결과가 스레드 수나 계산하는 순서에 따라 달라지면(출력하는 순서, `reduction`으로 더한 실수) 원본과 다를 수 있습니다. `frontend_notes`에 이 안내를 남깁니다. `-fno-openmp`는 앞에 있는 `-fopenmp`만, `-fno-openmp-simd`는 앞에 있는 `-fopenmp-simd`만 끕니다.
   - 같은 이름의 함수를 프로젝트가 직접 정의했으면 표시하지 않습니다. 선언만 했으면(`int fork(void);`) 라이브러리 함수로 보고 표시합니다. 문자열과 메모리 함수(`strlen`, `memcpy`, `malloc`)는 모델이 Rust 타입으로 옮기므로 범위 안입니다. `write`, `strtok`, `opendir`처럼 모델이 `std`로 옮길 수 있는 것도 표시하지 않습니다.
 - `qsort`의 같은 값 순서(issue #219): glibc의 `qsort`는 병합 정렬이라 같은 값끼리 원래 순서가 남습니다. 변환한 코드가 쓰는 `sort_by`도 안정 정렬이므로 결과가 같습니다. 2.35부터 2.42까지는 소스를 읽었고, 2.39와 2.41은 실행해서 확인했습니다. 다음 세 경우는 다를 수 있습니다. `qsort`를 쓰면 앞의 두 가지를 `frontend_notes`에 남깁니다.
   - 정렬용 임시 버퍼를 얻지 못할 때: glibc가 안정 정렬이 아닌 방법으로 바꿉니다. 2.38까지는 버퍼가 실제 메모리의 4분의 1을 넘거나 `malloc`이 실패하면 퀵 정렬, 2.39부터는 `malloc`이 실패하면 힙 정렬입니다. 1024바이트보다 작은 버퍼는 스택에 두므로 해당하지 않습니다.
@@ -151,14 +152,25 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **이유**: 모델이 시그니처를 정하는 함수와 모델이 정하는 전역 변수는 하나에 한 줄씩 보고서 `notes`에 이유를 남깁니다(issue #160). 화면의 `참고`에도 앞의 100개까지 나옵니다. 매개변수가 여럿이면 처음 막힌 것만 적습니다.
 - **`malloc`/`free`**: 뼈대는 다루지 않습니다. 소유권(`Vec`, `Box`, `Option<Box<_>>`)으로 옮기는 것은 모델의 몫입니다(결정 3, 3B).
 - **`static` 함수**는 `pub` 없이, 나머지는 `pub`으로 씁니다. 다른 모듈의 함수와 규칙 타입은 `#include "..."`를 따라 `use crate::<모듈>::{...}`로 가져옵니다.
+  - 전역 변수의 처음 값에 이름이 나오는 구조체와 enum(`static point p = {1, 2};`의 `PointS`)은 `#include`를 직접 하지 않은 헤더의 것이어도 가져옵니다(issue #316).
   - 헤더에 정의한 `static`(`static inline` 포함) 함수는 그 헤더를 읽는 파일마다 복사본이 생깁니다. 뼈대는 헤더의 모듈에 하나만 두고 `pub(crate)`로 써서, 헤더를 읽는 모듈이 가져오게 합니다. 중간 표현에서는 `decorators: ["static"]`입니다(issue #28).
 - **이름**: 모든 모듈이 `crate::c::Arg`를 가져오므로, C 타입 `arg`는 `Arg2`처럼 다른 이름이 됩니다. Rust가 기본으로 가져오는 이름(`Option`, `Vec`, `String`, `Result`, `Box` 등, TypeScript와 같은 목록)도 가리지 않게 `option`은 `Option2`, `vec`은 `Vec2`가 됩니다. 한 모듈이 선언하거나 가져오는 두 타입의 Rust 이름이 같아질 때도(헤더의 `typedef struct point Point;`와 다른 파일의 `struct point`) 하나에 번호를 붙입니다(`Point2`, issue #316).
-  - 필드, 매개변수, 함수, 상수의 이름도 같습니다(issue #242). C는 `n`과 `N`, `isEmpty`와 `is_empty`를 구별하지만 Rust에서는 한 이름이 되기 때문입니다. 필드는 한 구조체 안에서, 매개변수는 한 함수 안에서, 함수와 상수는 한 모듈이 선언하거나 헤더를 따라 가져오는 것끼리 겹치지 않게 합니다.
+  - 필드, 매개변수, 함수, 상수의 이름도 같습니다(issue #242). C는 `n`과 `N`, `isEmpty`와 `is_empty`를 구별하지만 Rust에서는 한 이름이 되기 때문입니다. 필드는 한 구조체 안에서, 매개변수는 한 함수 안에서, 함수와 상수는 한 파일이 쓸 수 있는 것끼리 겹치지 않게 합니다.
+  - 다른 파일이 쓸 수 있는 이름(`static`이 아닌 함수와 변수, 헤더의 상수와 `static` 함수)은 프로그램 전체의 이름과 비교하고, `.c`의 `static`은 같은 파일의 이름과 그 이름들하고만 비교합니다(issue #316). 헤더가 다시 읽는 헤더의 `count`나 파일에 직접 적은 `extern int count;`도 파일의 `static int Count`와 나뉩니다. 서로 모르는 두 파일의 `isEmpty`와 `is_empty`에도 번호가 붙을 수 있지만, 가리키는 함수는 달라지지 않습니다. `.c`의 `static`끼리는 파일이 다르면 이름이 같아도 그대로 둡니다.
   - C에 적힌 이름이 이미 Rust 이름과 같은 쪽이 그 이름을 갖고, 다른 쪽에 번호가 붙습니다. `int W, int w`는 `w2`, `w`입니다. C 코드의 `is_empty(x)`를 모델이 그대로 옮겨도 다른 함수를 부르지 않게 하려는 것입니다.
   - 바뀌는 전역 변수는 thread-local의 이름에도 같은 번호가 붙습니다(`count`는 `COUNT_STATE`, `Count`는 `COUNT2_STATE`). 전에는 둘이 한 이름이라, 헤더의 `count`와 파일의 `static int Count`를 한 변수로 읽고 썼습니다.
   - 번호가 붙은 필드에는 C 이름을 주석으로 적고(``/// C `N`.``), 번호가 붙은 함수는 프롬프트의 크레이트 개요에 C 이름을 함께 적습니다. 겹치는 이름이 없는 프로그램의 뼈대와 프롬프트는 그대로입니다.
   - 파일의 `static` 함수와 다른 파일의 함수가 C 이름까지 같으면(`twice`와 `twice`) 번호를 붙이지 않습니다. C처럼 자기 파일의 함수가 우선이고, 다른 파일의 것은 가져오지 않습니다.
 - **`main`**: `int main(int argc, char **argv)`는 `pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32`가 됩니다. `src/main.rs`가 `c::args()`(프로그램 이름부터, 인자는 바이트)로 부르고, 돌려받은 값으로 `c::exit`합니다. `main(void)`는 `pub fn main() -> i32`입니다.
+- **`constructor`와 `destructor`**(issue #316): C가 `main` 앞과 프로그램이 끝날 때 저절로 부르는 함수입니다. `src/main.rs`가 같은 자리에서 부릅니다. `destructor`는 `c::atexit`으로 등록하므로 프로그램이 `exit`으로 끝나도 실행됩니다.
+  - 순서는 우선순위로만 정합니다. 숫자가 작은 `constructor`가 먼저이고 `destructor`는 반대입니다. 숫자가 없으면 65535입니다(gcc 문서의 "Common Attributes"). 프로그램이 `atexit`에 넘긴 함수가 모두 끝난 뒤에 `destructor`가 실행됩니다. glibc가 `main`과 `constructor`보다 먼저 등록하기 때문입니다(glibc 2.39의 `csu/libc-start.c`를 읽음).
+  - 원본과 같은 순서나 인자로 부를 수 없으면 `convert`가 모델 호출 전에 멈춥니다. 표시는 `function outside the v1 range that C runs by itself (constructor init: 이유)`이고, 보고서에는 `run_by_itself_outside_v1`로 나옵니다.
+    - 우선순위가 같은 함수가 둘 이상일 때. 숫자를 적지 않은 둘도 같습니다. gcc는 `-O0`에서만 파일에 적힌 순서를 지키고(`-fno-toplevel-reorder`), LLVM 문서는 순서가 정해지지 않았다고 적습니다(`llvm.global_ctors`). 파일 사이의 순서는 링커가 정합니다. 서로 다른 숫자를 적으면 변환합니다.
+    - 우선순위가 숫자 하나가 아닐 때(`constructor(FIRST)`, `constructor(0101)`)
+    - 인자를 받거나 숫자가 아닌 값을 돌려줄 때, 여러 파일이 읽는 헤더에 정의했을 때(읽는 파일마다 한 번씩 실행됨), `alias`나 `ifunc`으로 만든 이름일 때
+  - `static`이면 `pub(crate)`로 쓰되 다른 모듈이 가져오지는 않습니다. 두 파일이 같은 이름을 쓸 수 있기 때문입니다. 중간 표현의 `decorators`에는 `constructor`, `destructor`로 적습니다. 프롬프트의 크레이트 개요에는 `src/main.rs`가 부른다는 말을 함께 적어, 모델이 `main`에 호출을 더하지 않게 합니다.
+  - `main`이 없는 프로그램의 `src/main.rs`도 이 함수들은 부릅니다.
+  - 정의한 뒤에 다시 선언하면서 붙인 속성은 알아보지 못합니다. clang은 이 속성을 버리고 문법 트리에도 남기지 않습니다.
 - **크레이트**: `#![forbid(unsafe_code)]`이고 의존성은 다른 언어와 같습니다. C에는 예외가 없으므로 `src/thrown.rs`는 만들지 않습니다.
 
 ### 알려진 한계
@@ -211,7 +223,8 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
   - `rand`, `srand`, `scanf`, `fscanf`, `getline`의 설명이 이 순서를 알리고, 값을 먼저 지역 변수에 담게 합니다. 기준은 x86-64의 gcc이고, 케이스의 출력이 다르면 그쪽을 따릅니다.
   - `t[rand() % n] = rand();`처럼 값이 호출 하나뿐인 대입은 gcc가 첨자를 먼저, clang과 Rust가 값을 먼저 계산합니다. `rand() % m`처럼 값이 식이면 모두 값을 먼저 계산합니다(gcc 14.2와 clang 18로 실행). 이 차이는 프롬프트에 없습니다.
   - 이 함수들을 부르지 않고 `getchar()`만 한 호출에 두 번 쓰는 프로그램의 프롬프트에는 이 안내가 없습니다(녹화한 프롬프트를 바꾸지 않으려는 것입니다).
-- **쓸 때만 보이는 함수**(issue #184): 위의 `scanf` 계열, `getline`, `fseek`, `ftell`, `rewind`, `ungetc`, `rand`, `srand`와 `strtoll`, `strtoul`, `strtof`, `atof`, `atol`, `bsearch`는 프로그램이 그 C 함수를 부를 때만 프롬프트에 나옵니다(`skeleton::RUNTIME_C_ON_USE`, IR의 `library_calls`). 다른 프로그램의 프롬프트와 녹화는 그대로입니다. `src/c.rs` 파일은 어느 크레이트에서나 같습니다.
+- **쓸 때만 보이는 함수**(issue #184): 위의 `scanf` 계열, `getline`, `fseek`, `ftell`, `rewind`, `ungetc`, `rand`, `srand`와 `strtoll`, `strtoul`, `strtof`, `atof`, `atol`, `bsearch`, `atexit`은 프로그램이 그 C 함수를 부를 때만 프롬프트에 나옵니다(`skeleton::RUNTIME_C_ON_USE`, IR의 `library_calls`). 다른 프로그램의 프롬프트와 녹화는 그대로입니다. `src/c.rs` 파일은 어느 크레이트에서나 같습니다.
+- **`atexit`**(issue #316): `c::atexit(cleanup)`. `exit`과 `main`이 끝날 때, 나중에 넘긴 함수부터 부르고 그 뒤에 열린 파일을 씁니다. 부르는 도중에 넘긴 함수는 바로 다음에 부릅니다(glibc 2.39의 `stdlib/exit.c`를 읽음). 늘 0을 돌려줍니다.
 - **`bsearch_by`**(issue #219): glibc의 `bsearch`와 같은 순서로 비교하고 같은 원소를 찾습니다. 포인터 대신 첨자를 돌려주고, `NULL`은 `None`입니다. 시험 `bsearch_by_finds_what_the_c_library_finds`가 `c_bsearch.c`를 그 자리에서 `cc`로 빌드해, 크기 64까지의 표에 같은 키가 이어지는 모든 경우, 키가 없는 경우, 정렬되지 않은 표의 비교 순서와 결과를 견줍니다.
 - **오류**: `errno`/`set_errno`, `strerror`(glibc 영어 문구, `Unknown error 1000`), `perror`
 - **숫자**: `strtol`/`strtoll`/`strtoul`/`strtod`/`strtof`는 읽은 바이트 수를 함께 돌려줍니다(`end - s`). 잘린 입력, 진법 접두사, 넘침(`ERANGE`와 `LONG_MAX`), `inf`/`nan`, 16진 실수를 다룹니다. `atoi`/`atol`/`atof`는 값만 돌려줍니다. `strtoull`과 `strtoumax`는 `strtoul`로, `strtoimax`는 `strtoll`로, `atoll`은 `atol`로 옮깁니다.
