@@ -2925,6 +2925,42 @@ func pong#(k int) *page { p := &page{}; if k > 0 { p.n = ping#(k - 1).id }; page
     }
 }
 
+/// What `login`, which makes a user, runs each of these bodies and gives the
+/// user back, says of it ([`given_back`]). A program has five of them, for
+/// the frontend lists five places of a file for each reason.
+fn logins_give_back(head: &str, cases: &[(&str, &str)]) {
+    for cases in cases.chunks(5) {
+        let mut text = head.to_string();
+        let mut calls = String::new();
+        for (n, (_, body)) in cases.iter().enumerate() {
+            text += &format!(
+                "\nfunc login{n}(s *store) *user {{ u := &user{{}}; {body}; return u }}\n"
+            );
+            calls += &format!("login{n}(s), ");
+        }
+        text += &format!("\nfunc main() {{ s := &store{{}}; fmt.Println({calls}len(users)) }}\n");
+        let program = extract(&[("main.go", &text)]);
+        for (n, (want, body)) in cases.iter().enumerate() {
+            let name = format!("login{n}");
+            let login = program.modules[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Function(f) if f.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let stops: Vec<&str> = program
+                .unsupported
+                .iter()
+                .filter(|u| u.line == login.snippet.span.line)
+                .map(|u| u.construct.as_str())
+                .collect();
+            assert_eq!(given_back(login, &stops), *want, "{body}\n{stops:?}");
+        }
+    }
+}
+
 /// Issue #231: what a function gives may be what others have, so a new value
 /// put in it as an error, or by the address of a part of it, is kept there
 /// as in a field of theirs. And `append(xs[:0], a)` writes into xs.
@@ -2988,32 +3024,88 @@ func made() *session { return &session{} }
             "xs := make([]*user, 0, 9); ys := append(xs, u); users = xs; u.n = len(ys)",
         ),
     ];
-    let mut text = HEAD.to_string();
-    for (n, (_, body)) in cases.iter().enumerate() {
-        text +=
-            &format!("\nfunc login{n}(s *store) *user {{ u := &user{{}}; {body}; return u }}\n");
-    }
-    let calls: String = (0..cases.len()).map(|n| format!("login{n}(s), ")).collect();
-    text += &format!("\nfunc main() {{ s := &store{{}}; fmt.Println({calls}len(users)) }}\n");
-    let program = extract(&[("main.go", &text)]);
-    for (n, (want, body)) in cases.iter().enumerate() {
-        let name = format!("login{n}");
-        let login = program.modules[0]
-            .items
-            .iter()
-            .find_map(|i| match i {
-                Item::Function(f) if f.name == name => Some(f),
-                _ => None,
-            })
-            .unwrap();
-        let stops: Vec<&str> = program
-            .unsupported
-            .iter()
-            .filter(|u| u.line == login.snippet.span.line)
-            .map(|u| u.construct.as_str())
-            .collect();
-        assert_eq!(given_back(login, &stops), *want, "{body}\n{stops:?}");
-    }
+    logins_give_back(HEAD, &cases);
+}
+
+/// Issue #231: a struct or an array that a function gives by value is a new
+/// one, whatever it was copied from. What it has a pointer to, or a slice or
+/// a map of, is not.
+#[test]
+fn a_struct_that_a_function_gives_by_value_is_a_new_one() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type user struct {
+	name string
+	n    int
+}
+
+func (u *user) Error() string { return u.name }
+
+type session struct {
+	id  int
+	num *int
+	err error
+}
+
+type holder struct {
+	own  session
+	last *session
+	list []session
+	two  [2]session
+}
+
+type store struct{ last *session }
+
+var sessions = []*session{{}}
+
+var list = make([]session, 1)
+
+var users []*user
+
+func defaults() session { return session{} }
+
+func current() session { return *sessions[0] }
+
+func try() (session, error) { return *sessions[0], nil }
+
+func pair() [2]session { return [2]session{} }
+
+func all() []session { return list }
+
+func held() holder { return holder{last: sessions[0], list: list} }
+";
+    logins_give_back(
+        HEAD,
+        &[
+            (
+                "fresh",
+                "h := defaults(); h.err = u; h.num = &u.n; u.n = h.id",
+            ),
+            ("fresh", "h := current(); h.err = u"),
+            ("fresh", "h, _ := try(); h.err = u"),
+            ("fresh", "h := pair(); h[0].err = u"),
+            ("fresh", "h := held(); h.own.err = u; h.two[1].num = &u.n"),
+            ("fresh", "h := defaults(); g := h; g.err = u; u.n = h.id"),
+            ("fresh", "h := defaults(); p := &h; p.err = u"),
+            ("fresh", "for _, h := range all() { h.err = u; u.n = h.id }"),
+            ("stop", "h := held(); h.last.err = u"),
+            ("part", "h := held(); h.last.num = &u.n"),
+            ("stop", "h := held(); g := h; g.last.err = u"),
+            ("stop", "h := held(); p := h.last; p.err = u"),
+            ("stop", "h := held(); h.list[0].err = u"),
+            ("stop", "h := all(); h[0].err = u"),
+            (
+                "stop",
+                "h := defaults(); h.err = u; sessions = append(sessions, &h)",
+            ),
+            ("stop", "h := defaults(); h.err = u; list[0] = h"),
+            ("stop", "h := defaults(); h.err = u; *sessions[0] = h"),
+            ("stop", "h := defaults(); p := &h; p.err = u; s.last = p"),
+            ("part", "h := defaults(); h.num = &u.n; list[0] = h"),
+        ],
+    );
 }
 
 /// The signatures that go with it: the pointer itself, also next to an

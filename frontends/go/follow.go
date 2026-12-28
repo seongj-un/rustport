@@ -241,7 +241,7 @@ func (f *follower) scan(owner funcDecl, out *keeping, of types.Type) *scan {
 		follower: f, owner: owner, info: owner.p.info, out: out, of: of,
 		params: map[*types.Var]bool{}, has: map[*types.Var]map[shape]bool{},
 		lits: map[*ast.FuncLit]map[shape]bool{}, litGives: map[given]bool{},
-		placed: map[put]token.Pos{}, deep: map[put]token.Pos{}, went: map[visit]bool{},
+		placed: map[put]token.Pos{}, deep: map[put]token.Pos{}, behind: map[put]bool{}, went: map[visit]bool{},
 	}
 	for _, list := range []*ast.FieldList{owner.d.Recv, owner.d.Type.Params} {
 		if list == nil {
@@ -284,6 +284,9 @@ type scan struct {
 	// placed is what is put in a part of what a variable has, deep what of
 	// that is put where origin.deep says.
 	placed map[put]token.Pos
+	// behind are the ones of placed that are put behind a pointer, a slice
+	// or a map of what the variable has.
+	behind map[put]bool
 	deep   map[put]token.Pos
 	went   map[visit]bool
 	// made are the locals a constructor returns, nil for any other
@@ -856,8 +859,11 @@ func (s *scan) put(at origin, as shape, pos token.Pos) {
 		earliest(s.out.puts, put{v, as}, pos)
 		return
 	}
+	behind := at.far || at.behind
 	_, known := s.placed[put{v, as}]
+	known = known && (!behind || s.behind[put{v, as}])
 	earliest(s.placed, put{v, as}, pos)
+	s.behind[put{v, as}] = s.behind[put{v, as}] || behind
 	own := s.has[v][whole] || s.has[v][part]
 	if own {
 		s.itself(as, pos)
@@ -866,13 +872,17 @@ func (s *scan) put(at origin, as shape, pos token.Pos) {
 		return
 	}
 	values, all := s.valuesOf(v)
+	// `o := defaults(); o.err = a`: a struct is a new one wherever its value
+	// is from, but not what it points at.
+	copies := !refers(v.Type()) && !behind
 	for _, from := range values {
 		if !from.fresh {
+			from.behind = from.behind || behind
 			s.put(from, as, pos)
 		} else if from.kept {
 			s.outside(as, pos)
 		}
-		all = all && (!from.fresh || from.made && !from.far)
+		all = all && (!from.fresh || copies || from.made && !from.far)
 	}
 	switch { // something else may have what v is a pointer to
 	case all:
@@ -966,8 +976,9 @@ type origin struct {
 	// far: a pointer, a slice or a map is on the way to it, and something
 	// else may have the same. deep: what is on the way may be the followed
 	// pointer itself or a value of the type that points at. Of root the
-	// function knows what it has.
-	far, deep bool
+	// function knows what it has. behind: something is put that far into the
+	// variable whose value is from here.
+	far, deep, behind bool
 }
 
 // refers: two values of type t may be one.
