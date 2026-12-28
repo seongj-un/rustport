@@ -83,15 +83,29 @@ equals(Object) equals@object
 = java.lang.Math | math | math
 round(float) round_float
 = java.lang.System | system | system
-out -; err -; in stdin; arraycopy(Object,int,Object,int,int) array_copy
-= java.io.PrintStream | - | system
+out -; err -; in input
+= java.io.PrintStream | PrintStream | system
 println() out_println; print(char[]) out_print_chars; println(char[]) out_println_chars
 print(boolean) out_print; print(char) out_print; print(int) out_print; print(long) out_print; print(float) out_print
 print(double) out_print; print(String) out_print; print(Object) out_print
 println(boolean) out_println; println(char) out_println; println(int) out_println; println(long) out_println
 println(float) out_println; println(double) out_println; println(String) out_println; println(Object) out_println
 printf(String,Object[]) out_printf; format(String,Object[]) out_printf; printf(Locale,String,Object[]) out_printf
-format(Locale,String,Object[]) out_printf; flush() -; * out_*
+format(Locale,String,Object[]) out_printf; flush() -; write(int) write@print_stream; close() close@print_stream
+append(CharSequence) append@print_stream; append(char) append@print_stream; * out_*
+= java.io.InputStream | InputStream | input_stream
+read(byte[]) read_into
+= java.io.Reader | Reader | reader
+read(char[]) read_into
+= java.io.InputStreamReader | Reader | input_stream_reader
+new(InputStream,Charset) new
+= java.io.StringReader | Reader | string_reader
+= java.io.BufferedReader | BufferedReader | buffered_reader
+new(Reader,int) with_size
+= java.util.Scanner | Scanner | scanner
+new(InputStream,Charset) new; new(String) from_text; new(File) from_file; new(Path) from_file
+= java.nio.charset.StandardCharsets | - |
+UTF_8 -
 = java.util.Locale | - |
 * -
 = java.lang.Throwable | Throwable | throwable
@@ -718,15 +732,26 @@ mod tests {
         assert_eq!(
             absent.into_iter().collect::<Vec<_>>(),
             [
+                "java.io.BufferedReader.new(Reader,int) with_size",
+                "java.io.InputStream.read(byte[]) read_into",
+                "java.io.InputStreamReader.new(InputStream,Charset) new",
+                "java.io.PrintStream.append(CharSequence) append@print_stream",
+                "java.io.PrintStream.append(char) append@print_stream",
+                "java.io.PrintStream.close() close@print_stream",
                 "java.io.PrintStream.print(char[]) out_print_chars",
                 "java.io.PrintStream.println(char[]) out_println_chars",
+                "java.io.PrintStream.write(int) write@print_stream",
+                "java.io.Reader.read(char[]) read_into",
                 "java.lang.String.new(char[],int,int) from_char_array_range",
                 "java.lang.StringBuilder.append(CharSequence,int,int) append_range",
                 "java.lang.StringBuilder.indexOf(String,int) index_of_from",
-                "java.lang.System.arraycopy(Object,int,Object,int,int) array_copy",
-                "java.lang.System.in stdin",
+                "java.lang.System.in input",
                 "java.lang.Throwable.new(String,String,String) for_files",
                 "java.lang.Throwable.new(int) for_index",
+                "java.util.Scanner.new(File) from_file",
+                "java.util.Scanner.new(InputStream,Charset) new",
+                "java.util.Scanner.new(Path) from_file",
+                "java.util.Scanner.new(String) from_text",
             ]
         );
     }
