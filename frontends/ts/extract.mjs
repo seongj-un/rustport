@@ -3964,6 +3964,7 @@ const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${s
 const callbacks = functionValues({
   ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
   resolvedDeclaration, targetSymbol, unchangeable, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
+  isObject: (type) => byInterface.isObject(type),
   files: program.getSourceFiles().filter(isProjectFile),
 });
 /** The unit a call goes to: a function's, or a function type's own. */
@@ -3992,6 +3993,7 @@ const behind = new Map();
 for (const { signature, methods } of byInterface.implementations()) {
   const { fn, facts } = units.get(signature);
   behind.set(signature, methods);
+  callbacks.takeAlike(signature, methods);
   for (const decl of methods) {
     facts.gives.push({ who: "this", from: decl, copy: false });
     for (const known of [facts.calls, facts.callees, facts.thisCallees]) known.add(decl);

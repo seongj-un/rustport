@@ -1296,6 +1296,15 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(logger.contains(expect), "{expect}\n{logger}");
     }
+    // A function its methods take has one form in all of them (issue #158).
+    let events = fs::read_to_string(out.join("events.rs")).unwrap();
+    for expect in [
+        "    fn on(&mut self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) -> Result<(), Exception>;\n",
+        "    pub fn on(&mut self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) {",
+        "    pub fn on(&self, run: Rc<dyn Fn(f64) -> Result<(), Exception>>) -> Result<(), Exception> {",
+    ] {
+        assert!(events.contains(expect), "{expect}\n{events}");
+    }
     let shapes = fs::read_to_string(out.join("shapes.rs")).unwrap();
     for expect in [
         "    fn kind(&self) -> String;\n    fn corners(&self) -> &Vec<f64>;\n    fn area(&self) -> f64;\n    fn name(&self) -> String;\n}",

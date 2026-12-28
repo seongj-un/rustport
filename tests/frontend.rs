@@ -5929,3 +5929,100 @@ console.log(ops.map((op) => use(op, new Dot())));
         .collect();
     assert_eq!(constructs, ["interface member other than a property"]);
 }
+
+/// Issues #157 and #158: the method of a trait and those of its classes take
+/// a function alike, an `Rc` for all of them where one class keeps it, and so
+/// does a function that gives it on. Where no class keeps it, all borrow it.
+#[test]
+fn the_methods_behind_a_trait_take_a_function_alike() {
+    let program = read_main(
+        r#"interface Source { on(run: (n: number) => void): void; fire(n: number): void }
+class Kept implements Source {
+  private runs: ((n: number) => void)[] = [];
+  on(run: (n: number) => void): void { this.runs.push(run); }
+  fire(n: number): void { for (const run of this.runs) run(n); }
+}
+class Once implements Source {
+  private last = 0;
+  on(run: (n: number) => void): void { run(this.last); }
+  fire(n: number): void { this.last = n; }
+}
+interface Each { visit(run: (n: number) => void): void }
+class Two implements Each { visit(run: (n: number) => void): void { run(1); run(2); } }
+function wire(source: Source, run: (n: number) => void): void { source.on(run); }
+function walk(each: Each, run: (n: number) => void): void { each.visit(run); }
+const source: Source = process.argv[2] === "once" ? new Once() : new Kept();
+wire(source, (n) => console.log(n));
+source.fire(2);
+walk(new Two(), (n) => console.log(n));
+"#,
+    );
+    assert_eq!(listed(&program), []);
+    let kept = |methods: &[rustport::ir::Method], name: &str| {
+        let method = methods.iter().find(|m| m.function.name == name).unwrap();
+        method.function.params[0].kept
+    };
+    let on = [
+        kept(&interface(&program, "Source").methods, "on"),
+        kept(&class(&program, "Kept").methods, "on"),
+        kept(&class(&program, "Once").methods, "on"),
+        function_of(&program, "wire").params[1].kept,
+    ];
+    assert_eq!(on, [true; 4]);
+    let visit = [
+        kept(&interface(&program, "Each").methods, "visit"),
+        kept(&class(&program, "Two").methods, "visit"),
+        function_of(&program, "walk").params[1].kept,
+    ];
+    assert_eq!(visit, [false; 3]);
+}
+
+/// A kept function that uses an object by its interface has the same object
+/// as the rest of the program, not a copy (issue #157), so nothing is refused
+/// where that changes. Another object there, and a list, are still refused.
+const OVER_AN_OBJECT_BY_ITS_INTERFACE: &str = r#"interface Log { add(line: string): void; count(): number }
+class Memory implements Log {
+  private lines: string[] = [];
+  add(line: string): void { this.lines.push(line); }
+  count(): number { return this.lines.length; }
+}
+class App {
+  private runs: (() => void)[] = [];
+  constructor(private log: Log) {}
+  own(name: string): void { this.runs.push(() => this.log.add(name)); }
+  given(log: Log): void {
+    this.runs.push(() => log.add("later"));
+    log.add("now");
+  }
+  rows(rows: string[]): void {
+    this.runs.push(() => console.log(rows.length)); // refused
+    rows.push("more");
+  }
+  run(): void { for (const run of this.runs) run(); }
+}
+class Moves {
+  private runs: (() => void)[] = [];
+  constructor(private log: Log) {}
+  own(): void { this.runs.push(() => this.log.add("x")); } // refused
+  to(log: Log): void { this.log = log; }
+  run(): void { for (const run of this.runs) run(); }
+}
+const log: Log = new Memory();
+const app = new App(log);
+app.own("a");
+app.given(log);
+app.rows(["one"]);
+app.run();
+const moves = new Moves(log);
+moves.own();
+moves.to(new Memory());
+moves.run();
+console.log(log.count());
+"#;
+
+#[test]
+fn a_kept_function_shares_an_object_by_its_interface() {
+    let (found, expected) = refused_lines(OVER_AN_OBJECT_BY_ITS_INTERFACE);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(found, expected);
+}

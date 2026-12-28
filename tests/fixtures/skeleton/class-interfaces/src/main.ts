@@ -1,3 +1,4 @@
+import { type Events, Kept, Once, tell } from "./events.ts";
 import { Logger, both, fill, open, report } from "./logger.ts";
 import { Failure, Item, Refused } from "./props.ts";
 import { Circle, largest, shapes } from "./shapes.ts";
@@ -54,3 +55,11 @@ function pick(name: string): Sink {
 pick("x").write("1");
 pick("x").write("2");
 for (const [key, sink] of Object.entries(named)) console.log(key, sink.lines.join("|"));
+
+// A function kept behind an interface writes to the object the program has.
+const told: Sink = new Memory("told");
+for (const events of [new Kept(), new Once()] as Events[]) {
+  tell(events, told);
+  events.fire(3);
+}
+console.log(told.lines.join("|"));
