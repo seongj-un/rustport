@@ -780,6 +780,12 @@ type pkgVarUse struct {
 	info  *types.Info
 }
 
+// initial is the initial value of a package variable.
+type initial struct {
+	value ast.Expr
+	info  *types.Info
+}
+
 // pkgVarFlags reads the uses of package variable v file by file, as
 // usesOf over each file would, from an index of every package variable's
 // uses built in one walk (indexPkgVarUses). Walking every file once per
@@ -800,10 +806,20 @@ func (x *extractor) pkgVarFlags(v *types.Var) []useFlags {
 	return out
 }
 
+// funcUse is where a function is named first, from the file down, and how
+// many times it is.
+type funcUse struct {
+	stack []ast.Node
+	info  *types.Info
+	times int
+}
+
 // indexPkgVarUses notes every use of a package variable in the program,
-// in file order.
+// in file order, the initial values, and where the functions are named.
 func (x *extractor) indexPkgVarUses() {
 	x.pkgUses = map[*types.Var][]pkgVarUse{}
+	x.initials = map[*types.Var]initial{}
+	x.funcUses = map[*types.Func]*funcUse{}
 	for _, p := range x.m.order {
 		for _, f := range p.files {
 			var stack []ast.Node
@@ -813,8 +829,23 @@ func (x *extractor) indexPkgVarUses() {
 					return true
 				}
 				stack = append(stack, n)
+				if spec, ok := n.(*ast.ValueSpec); ok && len(stack) == 3 {
+					for i, name := range spec.Names {
+						if v, ok := p.info.Defs[name].(*types.Var); ok && len(spec.Values) > 0 {
+							x.initials[v] = initial{spec.Values[min(i, len(spec.Values)-1)], p.info}
+						}
+					}
+				}
 				id, ok := n.(*ast.Ident)
 				if !ok {
+					return true
+				}
+				if fn, ok := p.info.Uses[id].(*types.Func); ok {
+					if u := x.funcUses[fn.Origin()]; u != nil {
+						u.times++
+					} else if _, own := x.declOf[fn.Origin()]; own {
+						x.funcUses[fn.Origin()] = &funcUse{append([]ast.Node(nil), stack...), p.info, 1}
+					}
 					return true
 				}
 				v, ok := p.info.Uses[id].(*types.Var)

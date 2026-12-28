@@ -63,8 +63,12 @@ type extractor struct {
 	flagTargets    map[*types.Var][]flagTarget
 	otherAddressed map[*types.Var]bool
 	constOf        map[*types.Var]*Const
-	// pkgUses indexes every use of a package variable (pkgVarFlags).
-	pkgUses map[*types.Var][]pkgVarUse
+	// pkgUses indexes every use of a package variable (pkgVarFlags),
+	// initials their initial values, and funcUses where each function of
+	// the project is named (oneRun).
+	pkgUses  map[*types.Var][]pkgVarUse
+	initials map[*types.Var]initial
+	funcUses map[*types.Func]*funcUse
 	// bounds holds what the permission bounds of the file modes read
 	// (issue #71, modebound.go), built at first use.
 	bounds bounds
@@ -115,8 +119,9 @@ type extractor struct {
 	funcValues    []*types.Signature
 	unknownValues []types.Type
 	litOwner      map[*types.Var]funcDecl
-	// partsIn holds what holdsParts found of a type.
-	partsIn map[types.Type]bool
+	// partsIn holds what holdsParts found of a type, reachedAll reached.
+	partsIn    map[types.Type]bool
+	reachedAll map[reachedBy]*touched
 	// litFlags is what the literals do with their parameters, for the
 	// analysis of keepers only (analyzeParams).
 	litFlags map[*types.Var]useFlags

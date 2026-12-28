@@ -296,7 +296,7 @@ func (x *extractor) checkKept() {
 		}
 	}
 	for v, uses := range x.pkgUses {
-		if len(uses) == 1 && takenOnce(uses[0].stack) {
+		if len(uses) == 1 && x.takenOnce(uses[0]) && x.ownValues(v) {
 			continue // `for _, d := range table { register(&say{d.words}) }`
 		}
 		flags := make([]useFlags, len(uses))
@@ -326,10 +326,10 @@ func (x *extractor) checkKept() {
 	}
 }
 
-// takenOnce: the use in stack, from the file down, gives the parts of a
-// variable to a local one, by a `range` or as `d := table[0]`, and runs at
-// most once: it is in `main` or `init`, and in no loop or literal there.
-func takenOnce(stack []ast.Node) bool {
+// takenOnce: the use gives the parts of a variable to a local one, by a
+// `range` or as `d := table[0]`, and runs at most once (oneRun).
+func (x *extractor) takenOnce(u pkgVarUse) bool {
+	stack := u.stack
 	part := false
 	k := len(stack) - 2
 climb:
@@ -353,23 +353,88 @@ climb:
 	default:
 		return false
 	}
-	for k, n := range stack {
-		switch n := n.(type) {
-		case *ast.FuncDecl:
-			file, _ := stack[0].(*ast.File)
-			main := n.Name.Name == "main" && file != nil && file.Name.Name == "main"
-			if n.Recv != nil || !main && n.Name.Name != "init" {
+	return x.oneRun(stack, u.info)
+}
+
+// oneRun: what is at the top of stack, from the file down, runs at most
+// once: it is in no loop or literal, in `main`, an `init`, or a function
+// that is named in one place only, a call that runs at most once itself.
+func (x *extractor) oneRun(stack []ast.Node, info *types.Info) bool {
+	seen := map[*types.Func]bool{}
+	for {
+		var in *ast.FuncDecl
+		for k, n := range stack {
+			switch n := n.(type) {
+			case *ast.FuncDecl:
+				in = n
+			case *ast.FuncLit, *ast.ForStmt:
 				return false
-			}
-		case *ast.FuncLit, *ast.ForStmt:
-			return false
-		case *ast.RangeStmt: // what it goes over is read before the loop
-			if stack[k+1] != ast.Node(n.X) {
-				return false
+			case *ast.RangeStmt: // what it goes over is read before the loop
+				if stack[k+1] != ast.Node(n.X) {
+					return false
+				}
 			}
 		}
+		if in == nil || in.Recv != nil {
+			return false
+		}
+		if in.Name.Name == "init" {
+			return true
+		}
+		fn, _ := info.Defs[in.Name].(*types.Func)
+		if fn == nil || seen[fn] {
+			return false
+		}
+		seen[fn] = true
+		use := x.funcUses[fn]
+		if fn.Name() == "main" && fn.Pkg().Name() == "main" {
+			return use == nil
+		}
+		if use == nil || use.times != 1 {
+			return false
+		}
+		stack, info = use.stack, use.info
+		k := len(stack) - 2
+		cur := stack[k+1]
+		if sel, ok := stack[k].(*ast.SelectorExpr); ok && sel.Sel == cur { // `setup.All()`
+			cur = sel
+			k--
+		}
+		if call, ok := stack[k].(*ast.CallExpr); !ok || ast.Node(call.Fun) != cur {
+			return false
+		}
 	}
-	return true
+}
+
+// ownValues: the initial value of v has nothing in it that another variable
+// has too: it names none with a slice or map, and calls no function of the
+// project that gives one.
+func (x *extractor) ownValues(v *types.Var) bool {
+	of := x.initials[v]
+	if of.value == nil {
+		return true
+	}
+	own := true
+	ast.Inspect(of.value, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.Ident:
+			if v, ok := of.info.Uses[n].(*types.Var); ok && !v.IsField() && x.holdsParts(v.Type()) {
+				own = false
+			}
+		case *ast.CallExpr:
+			if tv, ok := of.info.Types[n.Fun]; ok && tv.IsType() || builtinName(n, of.info) != "" {
+				return true
+			}
+			fn := calleeOf(n, of.info)
+			if (fn == nil || !x.stdPkg(fn.Pkg())) && x.holdsParts(of.info.TypeOf(n)) {
+				own = false
+			}
+		}
+		return own
+	})
+	return own
 }
 
 // stopped: the initial value this is in is outside already
@@ -389,12 +454,19 @@ type localUse struct {
 	v     *types.Var
 	pos   token.Pos
 	flags useFlags
+	// touches is what the use reads or writes that another value may share,
+	// and of the type of what is used (`c.words` of c).
+	touches *touched
+	of      types.Type
 	// last: nothing in the function runs after it (`return &add{items}`).
 	last bool
 	// loop is where the outermost loop around it starts that may give it
 	// the same value again: the variable, or what it was taken from, is
 	// declared outside of it.
 	loop token.Pos
+	// turn is the loop where it starts that gives it another value in every
+	// turn, which some other use may have in another turn too.
+	turn token.Pos
 	// literal: in a function literal, which may run at any time, with a
 	// value from outside of it.
 	literal bool
@@ -405,8 +477,9 @@ type localUse struct {
 
 type span struct{ from, to token.Pos }
 
-// taken tells that a variable was given what from has, or a part of it, by
-// the range statement in when it is one of its variables.
+// taken tells that a variable was given what from has, or a part of it. in
+// is the `range` that gives it another part in every turn: it is one of its
+// variables, or was taken out by one (ownElements).
 type taken struct {
 	from *types.Var
 	in   *ast.RangeStmt
@@ -417,10 +490,14 @@ type taken struct {
 // groups`.
 func (x *extractor) takenFrom(body ast.Node, info *types.Info) map[*types.Var][]taken {
 	found := map[*types.Var][]taken{}
+	var uses *localUses
 	link := func(lhs, rhs ast.Expr, in *ast.RangeStmt) {
 		v := localOf(lhs, info)
-		if v == nil || !x.holdsParts(v.Type()) {
+		if v == nil {
 			return
+		}
+		if to, ok := unparen(rhs).(*ast.UnaryExpr); (!ok || to.Op != token.AND) && !x.holdsParts(v.Type()) {
+			return // but for `n := &items[0].n`
 		}
 		for {
 			switch e := rhs.(type) {
@@ -431,6 +508,12 @@ func (x *extractor) takenFrom(body ast.Node, info *types.Info) map[*types.Var][]
 				rhs = e.X
 				continue
 			case *ast.IndexExpr:
+				if in == nil && localOf(e.X, info) != nil {
+					if uses == nil {
+						uses = x.usesInBody(body, info)
+					}
+					in = uses.ownElements(e)
+				}
 				rhs = e.X
 				continue
 			case *ast.SliceExpr:
@@ -480,41 +563,14 @@ func (x *extractor) takenFrom(body ast.Node, info *types.Info) map[*types.Var][]
 	return found
 }
 
-// apart: the use in stack is of a field that shares nothing
-// (`cfg.title`), whatever else the variable has.
-func apart(stack []ast.Node, info *types.Info) bool {
-	cur, _ := stack[len(stack)-1].(ast.Expr)
-	field := false
-	for i := len(stack) - 2; i >= 0; i-- {
-		switch p := stack[i].(type) {
-		case *ast.ParenExpr:
-			cur = p
-			continue
-		case *ast.StarExpr:
-			cur = p
-			continue
-		case *ast.SelectorExpr:
-			if sel := info.Selections[p]; p.X == cur && sel != nil && sel.Kind() == types.FieldVal {
-				cur, field = p, true
-				continue
-			}
-		}
-		break
-	}
-	t := info.TypeOf(cur)
-	if !field || t == nil {
-		return false
-	}
-	_, basic := t.Underlying().(*types.Basic)
-	return basic
-}
-
 // keptLocals are the places in a function where a slice or map one of its
 // variables holds is given to a value package variables may hold, and is
 // used again after that, when either of the two changes it. The variables
-// that may have the same one (takenFrom) count as one.
+// that may have the same one (takenFrom) count as one; a use that has
+// nothing to do with what was given does not count (touched.meets).
 func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 	from := x.takenFrom(fd.Body, info)
+	taken := func(v *types.Var) bool { return len(from[v]) > 0 }
 	// outside: v, or a variable it was taken from, is declared before start
 	// or after end, those of a loop or a function literal (loop is nil).
 	var outside func(v *types.Var, start, end token.Pos, loop ast.Node, seen map[*types.Var]bool) bool
@@ -569,10 +625,10 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 		case *types.Basic, *types.Signature, *types.Interface:
 			return true
 		}
-		if apart(stack, info) {
-			return true
-		}
 		u := localUse{v: v, pos: id.Pos()}
+		if u.touches, u.of = x.touches(stack, info, taken); u.touches.nothing() {
+			return true // `cfg.title`
+		}
 		// The other names have uses of their own here.
 		x.classify(id, stack, info, fd.Body, maxAliasDepth, &u.flags)
 		for k, p := range stack {
@@ -595,8 +651,13 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 					u.loop = p.Pos()
 				}
 			case *ast.RangeStmt:
-				if !u.loop.IsValid() && outside(v, p.Pos(), p.End(), p, map[*types.Var]bool{}) {
+				if u.loop.IsValid() {
+					break
+				}
+				if outside(v, p.Pos(), p.End(), p, map[*types.Var]bool{}) {
 					u.loop = p.Pos()
+				} else if !u.turn.IsValid() && outside(v, p.Pos(), p.End(), nil, map[*types.Var]bool{}) {
+					u.turn = p.Pos()
 				}
 			case *ast.FuncLit:
 				u.literal = u.literal || outside(v, p.Pos(), p.End(), nil, map[*types.Var]bool{})
@@ -614,31 +675,8 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 	var found []token.Pos
 	for _, all := range uses {
 		received := recv != nil && find(all[0].v) == find(recv)
-		// done counts the uses that do something with the value and the
-		// ones that may change it; before[i] is for the ones before the
-		// i-th.
-		type done struct{ used, changed int }
-		before := make([]done, len(all)+1)
-		var anytime done
-		for i, u := range all {
-			var d done
-			if (u.flags != useFlags{rebound: true}) {
-				d.used = 1
-			}
-			if u.flags.mutated || u.flags.behind || u.flags.passed || u.flags.addressed || u.flags.keptWritten {
-				d.changed = 1
-			}
-			if u.literal {
-				anytime = done{anytime.used + d.used, anytime.changed + d.changed}
-			}
-			if u.v == recv {
-				d = done{} // see received below
-			}
-			before[i+1] = done{before[i].used + d.used, before[i].changed + d.changed}
-		}
-		between := func(i, k int) done {
-			return done{before[k].used - before[i].used, before[k].changed - before[i].changed}
-		}
+		// By the type of what is given: the uses that have to do with it.
+		counted := map[types.Type]*useCounts{}
 		at := func(pos token.Pos) int {
 			return sort.Search(len(all), func(k int) bool { return all[k].pos >= pos })
 		}
@@ -646,17 +684,40 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 			if !u.flags.kept {
 				continue
 			}
-			later := between(i+1, len(all))
+			c := counted[u.of]
+			if c == nil {
+				given := &touched{any: true}
+				if len(counted) < manyTouched {
+					given = x.reached(u.of, true)
+				}
+				c = countUses(all, given, recv)
+				counted[u.of] = c
+			}
+			later := c.between(i+1, len(all))
 			switch {
 			case u.last && !u.literal:
 				later = done{}
 			case u.loop.IsValid():
-				later = between(at(u.loop), len(all))
+				later = c.between(at(u.loop), len(all))
 			case !u.literal:
 				for _, other := range u.others {
-					not := between(at(other.from), at(other.to))
+					not := c.between(at(other.from), at(other.to))
 					later = done{later.used - not.used, later.changed - not.changed}
 				}
+			}
+			if u.turn.IsValid() && !u.loop.IsValid() {
+				// `show(groups)` above it, which the next turn runs again.
+				t := c.turns[u.turn]
+				if t == nil {
+					t = &turnCount{upto: at(u.turn)}
+					c.turns[u.turn] = t
+				}
+				for ; t.upto < i; t.upto++ {
+					if of := all[t.upto]; of.loop.IsValid() && of.loop <= u.turn {
+						t.done = t.done.plus(c.done[t.upto])
+					}
+				}
+				later = later.plus(t.done)
 			}
 			if received { // the value it is called on still has it then
 				later.used++
@@ -664,10 +725,61 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 					later.changed++
 				}
 			}
-			if later.used+anytime.used > 0 && (u.flags.keptWritten || later.changed+anytime.changed > 0) {
+			if later.used+c.anytime.used > 0 && (u.flags.keptWritten || later.changed+c.anytime.changed > 0) {
 				found = append(found, u.pos)
 			}
 		}
 	}
 	return found
+}
+
+// done counts the uses that do something with a value and the ones that may
+// change it.
+type done struct{ used, changed int }
+
+func (d done) plus(o done) done { return done{d.used + o.used, d.changed + o.changed} }
+
+// useCounts is what the uses of some variables do with one thing they have:
+// each of them, the ones before each, and the ones in function literals,
+// which may run at any time. turns has, by the start of a loop, the ones in
+// it so far that may be of what another turn had.
+type useCounts struct {
+	done, before []done
+	anytime      done
+	turns        map[token.Pos]*turnCount
+}
+
+type turnCount struct {
+	done
+	upto int
+}
+
+func (c *useCounts) between(i, k int) done {
+	return done{c.before[k].used - c.before[i].used, c.before[k].changed - c.before[i].changed}
+}
+
+// countUses counts the uses that have to do with given. The ones of the
+// receiver recv are counted by whoever asks.
+func countUses(all []localUse, given *touched, recv *types.Var) *useCounts {
+	c := &useCounts{done: make([]done, len(all)), before: make([]done, len(all)+1), turns: map[token.Pos]*turnCount{}}
+	for i, u := range all {
+		var d done
+		if u.touches.meets(given) {
+			if (u.flags != useFlags{rebound: true}) {
+				d.used = 1
+			}
+			if u.flags.mutated || u.flags.behind || u.flags.passed || u.flags.addressed || u.flags.keptWritten {
+				d.changed = 1
+			}
+		}
+		if u.literal {
+			c.anytime = c.anytime.plus(d)
+		}
+		if u.v == recv {
+			d = done{} // see received in keptLocals
+		}
+		c.done[i] = d
+		c.before[i+1] = c.before[i].plus(d)
+	}
+	return c
 }

@@ -992,8 +992,18 @@ var commands = map[string]Command{}
 /// The lines, cut as the frontend does, that stop because a value which
 /// package variables hold has a slice or map in common with others.
 fn kept_stops(decls: &str, body: &str) -> Vec<String> {
+    let used = |name: &str| {
+        [decls, body]
+            .iter()
+            .any(|t| t.contains(&format!("{name}.")))
+    };
+    let imports: String = ["maps", "slices", "sort"]
+        .iter()
+        .filter(|name| used(name))
+        .map(|name| format!("import \"{name}\"\n"))
+        .collect();
     let text = format!(
-        "package main\n\nimport \"fmt\"\n{MAP_COMMANDS}\n{decls}\n\nfunc main() {{\n\t{body}\n}}\n"
+        "package main\n\nimport \"fmt\"\n{imports}{MAP_COMMANDS}\n{decls}\n\nfunc main() {{\n\t{body}\n}}\n"
     );
     let mut stops: Vec<String> = extract(&[("main.go", &text)])
         .unsupported
@@ -1445,6 +1455,166 @@ fn a_copy_that_has_the_same_pointer_stops() {
         ),
     ] {
         kept_stops_at(stops, decls, &body.replace("GROUP ", GROUP));
+    }
+}
+
+/// Issue #231: what a small program does with the rest of what the map came
+/// from is no use of the map: another field, the number of the elements, the
+/// element of the next turn. And a function that runs once takes a table out
+/// once.
+#[test]
+fn only_a_use_that_reaches_the_map_stops() {
+    const GROUPS: &str = "groups := map[string]map[string]int{\"x\": {}}; ";
+    const SAY: &str = "type say struct{ words []string }\nfunc (s *say) Run(args []string) { fmt.Println(s.words) }";
+    const WORDS: &str = "words := map[string][]string{\"x\": {\"b\", \"a\"}}; ";
+    const CONF: &str = "type conf struct { title string; items, more map[string]int; seen map[string]bool; list []row }\ntype row struct { name string; tags map[string]int }";
+    const TABLE: &str = "var table = []map[string]int{{}}\nfunc setup() {\n\tfor _, m := range table { register(fmt.Sprint(len(commands)), add{m}) }\n}";
+    const TAKEN: &str = "for _, m := range table { register(fmt.Sprint(len(commands)), add{m}) }";
+    // (the line that stops, declarations, body of `main`)
+    for (stops, decls, body) in [
+        // What the other use has of it.
+        (
+            None,
+            CONF,
+            "c := &conf{items: map[string]int{}, seen: map[string]bool{}}; register(\"a\", add{c.items}); c.seen[\"q\"] = true; fmt.Println(c.title, c.seen)",
+        ),
+        (
+            Some("register(\"a\", add{c.items})"),
+            CONF,
+            "c := &conf{items: map[string]int{}}; register(\"a\", add{c.items}); fmt.Println(c)",
+        ),
+        (
+            Some("register(\"a\", add{c.items})"),
+            CONF,
+            "c := &conf{items: map[string]int{}}; c.more = c.items; register(\"a\", add{c.items}); fmt.Println(c.more)",
+        ),
+        (
+            None,
+            CONF,
+            "c := conf{list: []row{{name: \"a\", tags: map[string]int{}}}}; for _, r := range c.list { register(r.name, add{r.tags}) }; for _, r := range c.list { fmt.Println(r.name) }",
+        ),
+        (
+            Some("for _, r := range c.list { register(r.name, add{r.tags}) }"),
+            CONF,
+            "c := conf{list: []row{{name: \"a\", tags: map[string]int{}}}}; for _, r := range c.list { register(r.name, add{r.tags}) }; for _, r := range c.list { fmt.Println(r.tags) }",
+        ),
+        (
+            None,
+            "",
+            "GROUPS for n, m := range groups { register(n, add{m}) }; fmt.Println(len(groups))",
+        ),
+        (
+            Some("register(\"a\", add{m})"),
+            "",
+            "m := map[string]int{}; register(\"a\", add{m}); fmt.Println(len(m))",
+        ),
+        (
+            Some("register(\"s\", &show{rows})"),
+            "type cell struct{ n int }\ntype show struct{ rows []cell }\nfunc (s *show) Run(args []string) { fmt.Println(s.rows) }",
+            "rows := []cell{{1}}; n := &rows[0].n; register(\"s\", &show{rows}); *n = 5",
+        ),
+        (
+            None,
+            "type cell struct{ n int }\ntype show struct{ rows []cell }\nfunc (s *show) Run(args []string) { fmt.Println(s.rows) }",
+            "rows := []cell{{1}}; n := rows[0].n; register(\"s\", &show{rows}); n = 5; fmt.Println(n)",
+        ),
+        // An element of its own in every turn, or not.
+        (
+            None,
+            SAY,
+            "WORDS keys := []string{}; for k := range words { keys = append(keys, k) }; sort.Strings(keys); for _, k := range keys { ws := words[k]; sort.Strings(ws); register(k, &say{ws}) }",
+        ),
+        (
+            None,
+            SAY,
+            "WORDS for _, k := range slices.Sorted(maps.Keys(words)) { ws := words[k]; slices.Sort(ws); register(k, &say{ws}) }",
+        ),
+        (
+            None,
+            SAY,
+            "WORDS for k := range words { ws := words[k]; ws[0] = k; register(k, &say{ws}) }",
+        ),
+        (
+            Some("register(k, &say{ws}) }"),
+            SAY,
+            "WORDS for _, k := range []string{\"x\", \"x\"} { ws := words[k]; ws[0] += \"q\"; register(k, &say{ws}) }",
+        ),
+        (
+            Some("register(k, &say{ws}) }"),
+            SAY,
+            "WORDS keys := []string{}; for range 2 { for k := range words { keys = append(keys, k) } }; for _, k := range keys { ws := words[k]; ws[0] += \"q\"; register(k, &say{ws}) }",
+        ),
+        (
+            Some("register(k, &say{ws}) }"),
+            SAY,
+            "WORDS keys := []string{}; for k := range words { keys = append(keys, k) }; keys = append(keys, \"x\"); for _, k := range keys { ws := words[k]; ws[0] += \"q\"; register(k, &say{ws}) }",
+        ),
+        (
+            Some("register(k, &say{ws}) }"),
+            SAY,
+            "WORDS for k := range words { k = \"x\"; ws := words[k]; ws[0] += \"q\"; register(k, &say{ws}) }",
+        ),
+        (
+            Some("register(k, &say{ws}) }"),
+            SAY,
+            "w := []string{\"b\", \"a\"}; words := map[string][]string{\"x\": w, \"y\": w}; for k := range words { ws := words[k]; ws[0] += \"q\"; register(k, &say{ws}) }",
+        ),
+        (
+            Some("register(k, &say{ws}) }"),
+            SAY,
+            "WORDS words[\"y\"] = words[\"x\"]; for k := range words { ws := words[k]; ws[0] += \"q\"; register(k, &say{ws}) }",
+        ),
+        (
+            Some("register(k, &say{ws}) } }"),
+            SAY,
+            "WORDS for range 2 { for k := range words { ws := words[k]; ws[0] += \"q\"; register(k, &say{ws}) } }",
+        ),
+        (
+            Some("register(k, &say{ws}) }"),
+            SAY,
+            "WORDS for k := range words { fmt.Println(words); ws := words[k]; ws[0] += \"q\"; register(k, &say{ws}) }",
+        ),
+        (
+            Some("register(k, &say{ws})"),
+            SAY,
+            "WORDS for k := range words { ws := words[k]; register(k, &say{ws}); ws[0] += \"q\" }",
+        ),
+        // A table that a function goes through once, or not.
+        (None, TABLE, "setup()"),
+        (
+            None,
+            "var table = []map[string]int{{}}\nfunc setup() {\n\tfor _, m := range table { register(fmt.Sprint(len(commands)), add{m}) }\n}\nfunc all() { setup() }",
+            "all()",
+        ),
+        (Some(TAKEN), TABLE, "for range 2 { setup() }"),
+        (Some(TAKEN), TABLE, "setup(); again := setup; again()"),
+        (
+            Some(TAKEN),
+            "var table = []map[string]int{{}}\nfunc setup() {\n\tfor _, m := range table { register(fmt.Sprint(len(commands)), add{m}) }\n\tif len(commands) < 2 { setup() }\n}",
+            "setup()",
+        ),
+        (
+            Some(TAKEN),
+            "var table = []map[string]int{{}}\nfunc setup() {\n\tfor _, m := range table { register(fmt.Sprint(len(commands)), add{m}) }\n}\nfunc all() { setup() }",
+            "all(); all()",
+        ),
+        (Some(TAKEN), TABLE, "setup(); fmt.Println(table)"),
+        (
+            Some(TAKEN),
+            "var items = map[string]int{}\nvar table = []map[string]int{items}\nfunc setup() {\n\tfor _, m := range table { register(fmt.Sprint(len(commands)), add{m}) }\n}",
+            "setup(); fmt.Println(items)",
+        ),
+        (
+            Some(TAKEN),
+            "var items = map[string]int{}\nfunc get() map[string]int { return items }\nvar table = []map[string]int{get()}\nfunc setup() {\n\tfor _, m := range table { register(fmt.Sprint(len(commands)), add{m}) }\n}",
+            "setup(); fmt.Println(items)",
+        ),
+    ] {
+        kept_stops_at(
+            stops,
+            decls,
+            &body.replace("GROUPS ", GROUPS).replace("WORDS ", WORDS),
+        );
     }
 }
 
