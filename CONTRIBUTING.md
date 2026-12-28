@@ -20,13 +20,14 @@ One principle decides most questions: **rustport must not be wrong without sayin
 
 ## Set up
 
-You need Linux with Landlock ABI 3 or later (Linux 6.2 or later). On macOS or Windows, use a Linux virtual machine. The tests cover all four languages, so install all of these:
+You need Linux with Landlock ABI 3 or later (Linux 6.2 or later). On macOS or Windows, use a Linux virtual machine. The tests cover every language, so install all of these:
 
 - Rust 1.100.0 with `rustfmt` and `clippy`
 - Node.js 22.18 or later, with `npm`
 - Python 3.12 or later
 - `cc` and `clang-18`
 - Go 1.27 (CI uses 1.27.5)
+- JDK 25 (CI uses Temurin 25.0.5.1), with `java` and `javac` on your `PATH`
 
 To send a pull request, fork the repository first. In the fork form, clear "Copy the `main` branch only", because you need `staging` too. Then use the address of your fork below.
 

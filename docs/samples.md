@@ -16,7 +16,7 @@ samples/<lang>/<name>/
   reference-rust/        사람이 손으로 옮긴 Rust 정답 크레이트
 ```
 
-- `<lang>`은 `python`, `ts`, `c`, `go` 중 하나입니다.
+- `<lang>`은 `python`, `ts`, `c`, `go`, `java` 중 하나입니다.
 - 케이스 폴더 이름에는 영문, 숫자, `-`, `_`, `.`만 쓸 수 있고 `.`으로 시작할 수 없습니다. 케이스는 폴더 이름순으로 실행합니다. `.`으로 시작하는 폴더와 일반 파일은 케이스로 보지 않습니다.
 - `cases/` 아래에 링크가 있으면 사용법 오류(종료 코드 2)입니다. 링크를 말없이 건너뛰면 케이스 하나가 빠진 채로 전부 통과로 판정될 수 있기 때문입니다. `cases` 폴더 자체가 링크여도 사용법 오류입니다.
 - `sample.toml`과 `case.toml`은 링크가 아닌 일반 파일이어야 합니다. 링크면 따라가지 않고 사용법 오류(종료 코드 2)로 끝냅니다.
@@ -26,7 +26,7 @@ samples/<lang>/<name>/
 
 ```toml
 name = "csvsum"                 # 영문, 숫자, -, _
-lang = "python"                 # python | ts | c | go
+lang = "python"                 # python | ts | c | go | java
 description = "판매 CSV를 지정한 열로 묶어 집계하는 CLI"
 
 [original]
@@ -54,6 +54,11 @@ bin = "csvsum"                  # cargo build --release가 만드는 실행 파�
 - Python 샘플은 `python3 -B`로 실행합니다. `-B`가 없으면 Python이 `src/__pycache__`를 써서 샘플 폴더가 바뀝니다.
 - TypeScript 샘플은 Node의 타입 제거로 `.ts`를 바로 실행합니다(`node --disable-warning=ExperimentalWarning {src}/main.ts`, Node 22.18 이상). 경고를 끄는 옵션은 Node 버전에 따라 stderr가 달라지지 않게 합니다.
 - Go 샘플은 `src/`가 모듈 하나입니다(`go.mod`, 표준 라이브러리만). 빌드는 `["go", "-C", "{src}", "build", "-trimpath", "-o", "{bin}", "."]`, 실행은 `["{bin}"]`입니다. 빌드는 임시 폴더에서 돌기 때문에 `-C {src}`로 모듈 폴더에서 빌드합니다. Go 빌드에는 Go 설정이 더해집니다(`GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod -buildvcs=false`(빌드가 git을 부르지 않음), `CGO_ENABLED=0`, `GOWORK=off`, `GOENV=off`, `GOTELEMETRY=off`, 빌드 임시 폴더 안의 `GOCACHE`·`GOPATH`·`GOMODCACHE`). 그래서 내려받기 없이 설치된 Go만 쓰고, 캐시는 빌드가 끝나면 함께 지워집니다. 케이스는 빌드된 실행 파일을 다른 언어와 같은 환경으로 실행합니다.
+- Java 샘플은 `src/`가 패키지의 뿌리입니다(`src/tabbook/Main.java`는 `tabbook.Main`). 표준 라이브러리만 쓰고 Maven이나 Gradle은 부르지 않습니다. 빌드는 `["javac", <JVM 옵션>, "--release", "25", "-d", "{bin}", "-sourcepath", "{src}", "{src}/tabbook/Main.java"]`, 실행은 `["java", <JVM 옵션>, "-cp", "{bin}", "tabbook.Main"]`입니다.
+  - `{bin}`은 실행 파일이 아니라 `javac -d`가 만드는 클래스 폴더입니다.
+  - 소스는 진입 클래스 하나만 적습니다. 나머지는 `-sourcepath {src}`로 찾으므로, 진입 클래스에서 쓰지 않는 파일은 컴파일하지 않습니다.
+  - 기대 출력은 JDK 25의 것입니다. `Double.toString`의 결과가 JDK 19에서 바뀌었기 때문입니다. `--release 25`는 더 낮은 JDK에서 빌드를 멈추게 합니다(`error: release version 25 not supported`).
+  - JVM 옵션은 `-Xmx256m`(빌드는 `-J-Xmx512m`), `-XX:+UseSerialGC`, `-XX:ActiveProcessorCount=2`, `-XX:-UsePerfData`입니다. 이유는 [docs/sandbox.md](sandbox.md#5-jvm)에 있습니다. `JAVA_TOOL_OPTIONS`나 `JDK_JAVA_OPTIONS`로 주지 않습니다. JVM이 그 값을 stderr에 한 줄로 알려서 케이스의 stderr가 바뀌기 때문입니다.
 
 ## case.toml
 
@@ -243,6 +248,10 @@ stdout에 JSON 객체 하나와 줄바꿈 하나만 씁니다. 다른 안내와 
 - Python 샘플은 3.12와 3.14에서 결과가 같아야 합니다. CI는 러너 기본 `python3`(지금 3.14)으로 모든 샘플을 확인하고, `actions/setup-python`으로 설치한 3.12로 `record samples/python/csvsum --check`를 한 번 더 돌립니다. 이 서버에서는 `PATH=/usr/bin:$PATH rustport record <샘플> --check`로 3.12를 확인할 수 있습니다(`/usr/bin/python3`이 3.12). argparse의 `choices` 오류 문구와 `--help` 형식은 버전마다 달라서 케이스로 쓰지 않습니다.
 - TypeScript 샘플은 타입 제거로 실행되지 않는 문법(enum, namespace, 생성자 매개변수 프로퍼티, 데코레이터)을 쓰지 않고, `localeCompare`와 `Intl`처럼 ICU 버전에 따라 결과가 달라지는 API를 쓰지 않습니다.
 - C 샘플은 `-Werror`로 경고 없이 빌드합니다.
+- Java 샘플은 다음을 지킵니다.
+  - 예외는 모두 잡아 한 줄로 알립니다. 잡지 않은 예외는 스택의 줄 번호까지 stderr에 찍습니다.
+  - 실행마다 순서가 달라지는 것을 출력하지 않습니다. `Set.of`와 `Map.of`의 순회, `hashCode`를 정하지 않은 클래스나 enum을 키로 쓴 `HashMap`의 순회가 그렇습니다. 문자열 키의 `HashMap` 순서는 늘 같아서 출력해도 됩니다.
+  - 임시 파일은 폴더를 정해서 만듭니다. `Files.createTempFile("a", ".txt")`는 `TMPDIR`과 상관없이 `/tmp`에 만들려 하고, 격리가 거절합니다.
 - 파일 권한 변경(`chmod`, `fs.chmodSync`, `os.chmod`)의 결과나 오류에 기대는 케이스는 만들지 않습니다. 케이스 실행에서는 권한 변경이 아무것도 바꾸지 않고 항상 성공하기 때문에(없는 파일도 성공), 그런 케이스는 실제 동작과 다른 기대 결과를 기록하고 틀린 변환도 통과시킵니다([docs/sandbox.md](sandbox.md)의 케이스 실행 권한 규칙).
 
 ## 새 샘플 추가 순서

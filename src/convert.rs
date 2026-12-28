@@ -192,6 +192,13 @@ fn read_input_inner(
             program
         }
         Lang::Go => crate::frontend_go::extract_go(&src)?,
+        // Issue #344: the original's side (`record`, `compare`) comes first.
+        Lang::Java => {
+            return Err(Error::usage(format!(
+                "Java 변환은 아직 지원하지 않습니다. Java 샘플은 record와 compare만 됩니다: {}",
+                show_path(project)
+            )));
+        }
     };
     // An empty crate would build and be called done (issue #145).
     if program.modules.is_empty() {
@@ -365,6 +372,7 @@ fn no_modules(src: &Path, lang: Lang, program: &ir::Program) -> String {
         Lang::Ts => ".ts",
         Lang::C => ".c",
         Lang::Go => ".go",
+        Lang::Java => ".java",
     };
     let mut text = format!(
         "변환할 소스가 없습니다: {}에서 읽은 {files} 파일이 0개입니다",

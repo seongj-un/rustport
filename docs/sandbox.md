@@ -88,6 +88,24 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
 - 한계: 한 rustport 프로세스 안에서 여러 실행이 동시에 돌면(라이브러리 시험), 한 실행의 정리가 다른 실행이 남긴 고아를 조금 일찍 끝낼 수 있습니다. `rustport` 명령은 케이스를 하나씩 돌리므로 해당하지 않습니다.
 - 규칙: rustport 안에서 자식 프로세스는 `exec::run`(그리고 이를 쓰는 `exec::run_case`)으로만 띄웁니다. 정리는 rustport의 자식 중 `exec::run`이 기다리는 중이 아닌 것을 모두 고아로 보고 끝냅니다. 그래서 `std::process::Command`로 직접 띄운 자식은 다른 실행이 끝나는 순간 `SIGKILL`로 끝날 수 있습니다. 지금은 `cargo fetch`, `cargo generate-lockfile`, `claude` 백엔드를 포함한 모든 자식이 `exec::run`을 거칩니다. 격리 없이 띄울 것은 `Spec`의 `confine`을 `None`으로 둡니다. 이 규칙은 `clippy.toml`의 `disallowed-methods`가 지킵니다. `std::process::Command::new`는 `src/exec.rs`의 한 곳(`#[allow]`)에서만 쓸 수 있고, 시험 코드도 같습니다. 통합 시험은 `rustport` 바이너리를 `tests/common`의 `Run`(`exec::run`으로 끝까지 실행)으로, 오래 살아 있어야 하는 밖의 프로세스는 `exec::run`을 도는 스레드로 띄웁니다.
 
+### 5. JVM
+
+Java 샘플(`samples/java/*`)의 `javac`와 `java`도 위의 규칙 그대로 돕니다. JVM 때문에 넓힌 규칙은 없고, 아래 옵션을 `sample.toml`의 명령에 적습니다. 이유는 OpenJDK 25의 소스에서 확인했습니다.
+
+| 옵션 | 이유 |
+|---|---|
+| `-Xmx256m`, 빌드는 `-J-Xmx512m` | JVM은 힙의 최댓값을 컴퓨터 메모리의 1/4로 정합니다. 메모리가 8GiB를 넘으면 `RLIMIT_DATA`(2GiB)보다 커집니다. |
+| `-XX:ActiveProcessorCount=2` | GC와 컴파일러의 스레드 수가 컴퓨터마다 달라지지 않습니다. |
+| `-XX:+UseSerialGC` | GC 스레드와 GC용 메모리가 가장 적습니다. |
+| `-XX:-UsePerfData` | JVM은 `/tmp/hsperfdata_<계정>/<pid>`에 성능 자료를 씁니다. 격리 안에서는 쓰지 못하고, `--no-sandbox`에서는 실행 폴더 밖에 파일이 남습니다. |
+
+- **메모리**: JVM은 힙, 클래스 영역(1GiB), 컴파일한 코드 영역(240MiB)의 주소를 `PROT_NONE`으로 먼저 잡습니다. `RLIMIT_DATA`는 쓰기 가능한 메모리만 세므로 실제로 쓰기 시작한 만큼만 들어갑니다.
+- **읽지 못하는 `/proc` 파일**: 컨테이너 확인(`/proc/self/cgroup`, `/proc/self/mountinfo`)과 `/proc/self/coredump_filter`는 거절되고, JVM은 아무 말 없이 넘어갑니다. 컨테이너의 메모리와 CPU 상한을 알 수 없으므로 위 옵션으로 직접 정합니다.
+- **소켓**: 파일을 처음 열 때 함께 올라오는 네트워크 라이브러리가 IPv4와 IPv6를 쓸 수 있는지 소켓을 만들어 봅니다. 거절되면 없는 것으로 보고 넘어갑니다.
+- **신호**: JVM이 자기 스레드에 보내는 신호는 rustport가 띄운 프로세스 안의 것이라 ABI 5 이하의 신호 규칙에서도 됩니다. `java`를 셸 스크립트로 감싸면 자손이 되어 거절됩니다.
+- **임시 폴더**: `java.io.tmpdir`은 `TMPDIR`을 따르지 않고 늘 `/tmp`입니다. 폴더를 정하지 않은 `Files.createTempFile`은 케이스 실행에서 `AccessDeniedException`으로 끝납니다.
+- **시험**: `tests/java.rs`가 커널의 ABI와 ABI 4의 규칙에서 `tabbook`과 같은 옵션으로 작은 Java 프로그램을 짓고 실행합니다. 메모리 100MiB와 스레드 64개를 쓰는 것, stderr가 비어 있는 것, `HOME`과 `TMPDIR`에 아무것도 남기지 않는 것, 밖의 파일과 소켓이 거절되는 것을 봅니다.
+
 ## 신뢰 구분과 Landlock이 없을 때
 
 | | Landlock 있음 | Landlock 없음 |

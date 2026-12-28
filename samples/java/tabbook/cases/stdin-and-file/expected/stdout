@@ -1,0 +1,8 @@
+tab              orders    charged       owed stamps
+mina                  2       6.50       6.50      1
+theo                  1       4.00       4.00      0
+people:
+  theo -> theo
+  mina -> mina
+sold: {latte=1, tea=3}
+owed in all: 10.5
