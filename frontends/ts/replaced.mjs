@@ -87,6 +87,9 @@ export function replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, 
   return (node) => {
     if (isAccess(node) && isWritten(node)) {
       const owner = valueOf(node.expression);
+      // `(this as any).__proto__ = new.target.prototype` gives one object a
+      // prototype, as `Object.setPrototypeOf(this, ..)` does.
+      if (keyOf(node) === "__proto__" && !isPrototype(owner) && !isBuiltIn(owner)) return undefined;
       const member = declared(owner, keyOf(node));
       const isReplaced = isPrototype(node) || isPrototype(owner)
         || (member !== undefined ? isFunction(member) : isBuiltIn(owner) && !SETTINGS.has(`${objectOf(owner) ?? nameOf(owner)}.${keyOf(node)}`));
