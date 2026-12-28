@@ -1398,6 +1398,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         inputs: Vec::new(),
         copy_changes: Vec::new(),
         python: None,
+        main_class: None,
     }
 }
 
@@ -1700,6 +1701,7 @@ impl Builder<'_> {
                     returns_kept: false,
                     may_be_nil: false,
                     reentrant: false,
+                    jvm: None,
                 }))
             }
             "VarDecl" => {
@@ -2076,6 +2078,7 @@ impl Builder<'_> {
             methods: Vec::new(),
             objects: None,
             shared: false,
+            jvm: None,
         })
     }
 

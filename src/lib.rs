@@ -36,6 +36,7 @@ pub mod fill;
 pub mod frontend;
 pub mod frontend_c;
 pub mod frontend_go;
+pub mod frontend_jvm;
 pub mod fsutil;
 pub mod ir;
 pub mod lang;
