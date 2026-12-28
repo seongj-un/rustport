@@ -2534,7 +2534,7 @@ function scanUnit(body, params, unit) {
               if (index === 0 && accumulating) return;
               const v = byType(elements, checker.getTypeAtLocation(p));
               usesGiven(v, { callee: callback, index });
-              for (const who of owners(v)) facts.argUses.push({ who, decl: callback, index });
+              for (const who of owners(v)) facts.argUses.push({ who, by: v.from, decl: callback, index });
             });
             continue;
           }
@@ -2591,7 +2591,7 @@ function scanUnit(body, params, unit) {
           const v = value(argument);
           if (v === undefined || (v.copy && !v.made)) return;
           if (!v.made) usesGiven(v, { callee: decl, index });
-          for (const who of owners(v)) facts.argUses.push({ who, decl, index });
+          for (const who of owners(v)) facts.argUses.push({ who, by: v.from, decl, index });
         });
       } else if (ts.isCallExpression(node)) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
@@ -4226,7 +4226,17 @@ function passesToChange(facts, who) {
 // What changes a part of a parameter that a function gave changes what the
 // function was called with (`const t = byId(todos, 1); t.done = true;`).
 const handedOutSurely = handOuts(true);
-for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
+const handedOutBy = handOuts(false);
+/** Whether `who` is what the method `by` was called on, and `by` gives a part
+ * of its arguments only: `rel` of `bump(rel.get(day))`. */
+const isOnlyAsked = ({ who, by }) => {
+  if (by === undefined || who === by) return false;
+  const { values, self, params } = handedOutBy.get(by);
+  return values.size === 0 && self === undefined && params.size > 0;
+};
+const allFacts = [...[...units.values()].map((u) => u.facts), ...topLevelFacts];
+for (const facts of allFacts) {
+  facts.argUses = facts.argUses.filter((use) => !isOnlyAsked(use));
   // What was walked for each way to change something: all uses share it.
   const walked = new Map();
   const passed = new Map();
@@ -4237,7 +4247,7 @@ for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFact
       if (callee === undefined) tellChange(facts, part);
       else if (index === undefined) tellCall(facts, part, callee);
       else {
-        for (const who of owners(part)) if (unseen(passed, who, way)) facts.argUses.push({ who, decl: callee, index });
+        for (const who of owners(part)) if (!isOnlyAsked({ who, by: part.from }) && unseen(passed, who, way)) facts.argUses.push({ who, decl: callee, index });
       }
     }
   }
@@ -4336,8 +4346,6 @@ function handOuts(sure) {
   }
   return out;
 }
-const handedOutBy = handOuts(false);
-const allFacts = [...[...units.values()].map((u) => u.facts), ...topLevelFacts];
 for (const facts of allFacts) {
   for (const decl of changesOf(facts)) if (constItems.has(decl)) constItems.get(decl).mutated = true;
 }

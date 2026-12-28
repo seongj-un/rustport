@@ -5614,6 +5614,60 @@ fn what_is_done_to_a_copy_is_not_done_to_the_original() {
     }
 }
 
+/// Review of PR #324: `rel.get(day)` gives a part of `day` only, so what
+/// changes that does not change `rel`. A method that may give something of its
+/// own, or keeps its argument, still changes with it.
+#[test]
+fn a_method_that_gives_a_part_of_its_argument_is_not_changed_with_it() {
+    let base = "type Row = { n: number };
+type Day = { row: Row; rows: Row[] };
+class Rel {
+  own: Row = { n: 0 }; last?: Day;
+  get(d: Day): Row { return d.row; }
+  all(d: Day): Row[] { return d.rows; }
+  either(d: Day, own: boolean): Row { return own ? this.own : d.row; }
+  keep(d: Day): Row { this.last = d; return d.row; }
+  find(rows: Row[]): Row { return rows[0]!; }
+}
+function bump(r: Row): void { r.n += 1; }
+function same(r: Row): Row { return r; }
+";
+    for (body, itself, day) in [
+        ("const r = this.rel.get(d); bump(r);", false, true),
+        ("bump(same(this.rel.get(d)));", false, true),
+        ("this.rel.all(d).forEach(bump);", false, true),
+        ("bump(this.rel.either(d, false));", true, true),
+        ("bump(this.rel.keep(d));", true, true),
+        ("bump(this.rel.find(this.rows));", true, false),
+        ("bump(this.rel.get(d)); bump(this.rel.own);", true, true),
+    ] {
+        let program = read_main(&format!(
+            "{base}class Col {{
+  rel = new Rel(); rows: Row[] = [];
+  go(d: Day): number {{ {body} return d.row.n; }}
+}}
+"
+        ));
+        let go = &class_of(&program, "Col").methods[0];
+        assert_eq!(go.mutates_this, itself, "{body}");
+        assert_eq!(go.function.params[0].mutated, day, "{body}");
+    }
+    // Nobody is told to change what `first` gives, since `go` does not.
+    let program = read_main(&format!(
+        "{base}class Col {{
+  rel = new Rel();
+  go(d: Day): number {{ const r = this.rel.get(d); bump(r); return r.n; }}
+}}
+class Meta {{ cols = [new Col()]; first(): Col {{ return this.cols[0]!; }} }}
+class Top {{ meta = new Meta(); run(d: Day): number {{ return this.meta.first().go(d); }} }}
+"
+    ));
+    assert_eq!(listed(&program), []);
+    let copies = program.copy_changes.into_iter();
+    let told: Vec<_> = copies.map(|c| (c.line, c.from, c.of_params)).collect();
+    assert_eq!(told, [(15, "get".to_string(), vec!["d".to_string()])]);
+}
+
 /// Issue #278, for a method called through an interface (issue #157): told
 /// only where the method of each class gives a part of the argument.
 #[test]
