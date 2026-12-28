@@ -364,7 +364,7 @@ const IMPORT_FROM_OUTSIDE: &str = "import from outside the source folder";
 
 /// One line for a construct outside the range, whatever the file name and
 /// the source line in it hold (issue #136).
-fn listed_line(u: &ir::Unsupported) -> String {
+pub(crate) fn listed_line(u: &ir::Unsupported) -> String {
     escape_controls(&format!(
         "{}:{}: {}: {}",
         u.file, u.line, u.construct, u.excerpt
