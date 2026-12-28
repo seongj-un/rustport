@@ -85,6 +85,10 @@ final class KotlinTable {
         unaryMinus(); inc(); dec()
         = kotlin.math
         getPI(); getE()
+        [UInt]
+        min(UInt); max(UInt)
+        [ULong]
+        min(ULong); max(ULong)
         [double float]
         abs(); getAbsoluteValue(); getSign(); sign(); ceil(); floor(); round(); truncate(); sqrt(); cbrt(); exp(); ln(); log10(); log2()
         sin(); cos(); tan(); asin(); acos(); atan(); roundToInt() IllegalArgumentException; roundToLong() IllegalArgumentException; pow(int)
@@ -121,6 +125,12 @@ final class KotlinTable {
         getFirst(); getLast(); getStep(); isEmpty(); iterator(); toString(); hashCode(); equals(Object)
         = kotlin.ranges.CharProgression
         getFirst(); getLast(); getStep(); isEmpty(); iterator(); toString(); hashCode(); equals(Object)
+        = kotlin.ranges.IntProgression.Companion
+        fromClosedRange(int,int,int) IllegalArgumentException
+        = kotlin.ranges.LongProgression.Companion
+        fromClosedRange(long,long,long) IllegalArgumentException
+        = kotlin.ranges.CharProgression.Companion
+        fromClosedRange(char,char,int) IllegalArgumentException
         = kotlin.ranges.IntRange
         new(int,int); contains(int); isEmpty(); toString(); hashCode(); equals(Object)
         = kotlin.ranges.LongRange
@@ -169,10 +179,10 @@ final class KotlinTable {
         List(int,Function1) IllegalArgumentException; MutableList(int,Function1) IllegalArgumentException
         setOf() fixed; setOf(Object) fixed; setOf(Object[]) hash; setOfNotNull(Object) fixed; setOfNotNull(Object[]) hash; emptySet() fixed
         mutableSetOf(); mutableSetOf(Object[]) hash; linkedSetOf(); linkedSetOf(Object[]) hash; hashSetOf() hashed; hashSetOf(Object[]) hashed hash
-        sortedSetOf(Object[]) order ClassCastException refuses; sortedSetOf(Comparator,Object[]) order refuses
+        sortedSetOf(Object[]) order refuses; sortedSetOf(Comparator,Object[]) order refuses
         mapOf() fixed; mapOf(Pair) fixed; mapOf(Pair[]) hash; emptyMap() fixed
         mutableMapOf(); mutableMapOf(Pair[]) hash; linkedMapOf(); linkedMapOf(Pair[]) hash; hashMapOf() hashed; hashMapOf(Pair[]) hashed hash
-        sortedMapOf(Pair[]) order ClassCastException refuses; sortedMapOf(Comparator,Pair[]) order refuses
+        sortedMapOf(Pair[]) order refuses; sortedMapOf(Comparator,Pair[]) order refuses
         buildList(Function1) builds fixed; buildList(int,Function1) builds fixed IllegalArgumentException
         buildSet(Function1) builds fixed; buildSet(int,Function1) builds fixed IllegalArgumentException
         buildMap(Function1) builds fixed; buildMap(int,Function1) builds fixed IllegalArgumentException
@@ -221,7 +231,7 @@ final class KotlinTable {
         maxOfWith(Comparator,Function1) order NoSuchElementException; minOfWith(Comparator,Function1) order NoSuchElementException
         firstNotNullOf(Function1) NoSuchElementException; firstNotNullOfOrNull(Function1)
         filter(Function1) hash; filterNot(Function1) hash; filterKeys(Function1) hash; filterValues(Function1) hash
-        mapKeys(Function1) hash; mapValues(Function1) hash; toMutableMap() hash; toSortedMap() order ClassCastException refuses
+        mapKeys(Function1) hash; mapValues(Function1) hash; toMutableMap() hash; toSortedMap() order refuses
         toSortedMap(Comparator) order refuses; toList(); withDefault(Function1)
         maxBy(Function1) order NoSuchElementException; minBy(Function1) order NoSuchElementException
         maxByOrNull(Function1) order; minByOrNull(Function1) order; maxWithOrNull(Comparator) order; minWithOrNull(Comparator) order
@@ -244,7 +254,7 @@ final class KotlinTable {
     /** What an Iterable, an array, a text and a Sequence have alike. */
     private static final String EVERY = """
         all(Function1) free; any(Function1) free; none(Function1) free; count(Function1) free; count() free; any() free; none() free
-        forEach(Function1); forEachIndexed(Function2); sumOf(Function1)
+        forEach(Function1); forEachIndexed(Function2); sumOf(Function1); sumBy(Function1); sumByDouble(Function1)
         fold(Object,Function2); foldIndexed(Object,Function3); reduce(Function2) UnsupportedOperationException; reduceOrNull(Function2)
         reduceIndexed(Function3) UnsupportedOperationException; reduceIndexedOrNull(Function3)
         maxOfWith(Comparator,Function1) order NoSuchElementException; minOfWith(Comparator,Function1) order NoSuchElementException
@@ -333,12 +343,12 @@ final class KotlinTable {
         [Object[]]
         ifEmpty(Function0); requireNoNulls() IllegalArgumentException; copyOf(int,Function1) NegativeArraySizeException; plusElement(Object)
         reverse(int,int) IndexOutOfBoundsException IllegalArgumentException; sliceArray(Collection) IndexOutOfBoundsException
-        sort(int,int) order ClassCastException IndexOutOfBoundsException IllegalArgumentException
+        sort(int,int) order IndexOutOfBoundsException IllegalArgumentException
         sortWith(Comparator,int,int) order IndexOutOfBoundsException IllegalArgumentException
         contains(Object) equals; indexOf(Object) equals; lastIndexOf(Object) equals; contentEquals(Object[]) equals; contentDeepEquals(Object[]) equals
         contentDeepToString() text; contentDeepHashCode() hash; fill(Object,int,int) IndexOutOfBoundsException IllegalArgumentException
         copyInto(Object[],int,int,int) IndexOutOfBoundsException; plus(Object); plus(Object[]); plus(Collection)
-        sort() order ClassCastException; sortBy(Function1) order; sortByDescending(Function1) order; sortWith(Comparator) order
+        sort() order; sortBy(Function1) order; sortByDescending(Function1) order; sortWith(Comparator) order
         sortedArrayWith(Comparator) order; isNullOrEmpty(); orEmpty()
         [Comparable[]]
         sort() order; sortDescending() order; sortedArray() order; sortedArrayDescending() order
@@ -361,7 +371,8 @@ final class KotlinTable {
         String one = array.substring(0, array.length() - 2);
         return "\n= kotlin.collections\n[" + array + "]\ncontains(" + one + "); indexOf(" + one + "); lastIndexOf(" + one + "); contentEquals(" + array
                 + "); fill(" + one + ",int,int) IndexOutOfBoundsException IllegalArgumentException; copyInto(" + array
-                + ",int,int,int) IndexOutOfBoundsException; plus(" + one + "); plus(" + array + "); plus(Collection)\n";
+                + ",int,int,int) IndexOutOfBoundsException; plus(" + one + "); plus(" + array + "); plus(Collection)\nzip(" + array
+                + "); zip(" + array + ",Function2)\n";
     }
 
     static final String SEQUENCES = "= kotlin.sequences.Sequence implement\niterator()\n= kotlin.sequences\n[Sequence]\n" + EVERY + STEPS + OBJECTS + ORDERED + ADDED + LISTS + """
@@ -408,7 +419,7 @@ final class KotlinTable {
         maxOf(int,int); maxOf(long,long); maxOf(double,double); maxOf(float,float); minOf(int,int); minOf(long,long); minOf(double,double)
         minOf(float,float); maxOf(int,int,int); maxOf(long,long,long); maxOf(double,double,double); minOf(int,int,int); minOf(long,long,long)
         minOf(double,double,double); maxOf(int,int[]); minOf(int,int[]); maxOf(long,long[]); minOf(long,long[]); maxOf(double,double[])
-        minOf(double,double[])
+        minOf(double,double[]); maxOf(UInt,UInt); minOf(UInt,UInt); maxOf(ULong,ULong); minOf(ULong,ULong)
         """;
 
     static final String TEXT = "= kotlin.text\n[CharSequence]\n" + EVERY + """
@@ -472,7 +483,7 @@ final class KotlinTable {
         takeWhile(Function1); dropWhile(Function1); takeLastWhile(Function1); dropLastWhile(Function1); filter(Function1); filterNot(Function1); filterIndexed(Function2)
         partition(Function1); slice(IntRange) StringIndexOutOfBoundsException; reversed()
         trim(); trimStart(); trimEnd(); trim(char[]); trimStart(char[]); trimEnd(char[]); trim(Function1); trimStart(Function1); trimEnd(Function1)
-        trimIndent(); trimMargin(String) IllegalArgumentException; prependIndent(String); replaceIndent(String); capitalize(); decapitalize()
+        trimIndent(); trimMargin(String) IllegalArgumentException; prependIndent(String); replaceIndent(String); capitalize(); decapitalize(); replaceFirstChar(Function1)
         [char]
         isDigit(); isLetter(); isLetterOrDigit(); isWhitespace(); isUpperCase(); isLowerCase(); uppercaseChar(); lowercaseChar(); uppercase(); lowercase()
         titlecase(); titlecaseChar(); digitToInt() IllegalArgumentException; digitToIntOrNull(); digitToInt(int) IllegalArgumentException
@@ -488,7 +499,7 @@ final class KotlinTable {
         concatToString(char[]); concatToString(char[],int,int) IndexOutOfBoundsException IllegalArgumentException; String(char[]); decodeToString(byte[])
         String(byte[],Charset); String(char[],int,int) StringIndexOutOfBoundsException; String(byte[]); String(StringBuilder)
         toString(byte,int) IllegalArgumentException; toString(short,int) IllegalArgumentException; toString(UInt,int) IllegalArgumentException
-        toString(ULong,int) IllegalArgumentException
+        toString(ULong,int) IllegalArgumentException; toString(UByte,int) IllegalArgumentException; toString(UShort,int) IllegalArgumentException
         [StringBuilder]
         append(byte); append(short); appendLine(byte); appendLine(short); appendLine(char[]); insert(int,byte) StringIndexOutOfBoundsException
         insert(int,short) StringIndexOutOfBoundsException; appendRange(CharSequence,int,int) IndexOutOfBoundsException

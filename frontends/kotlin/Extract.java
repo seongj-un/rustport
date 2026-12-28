@@ -183,6 +183,9 @@ public final class Extract {
         Flow flow = new Flow(project, construction);
         flow.run();
         flow.report();
+        // Its class makes it, so that is when its code runs, and not when it is asked for.
+        project.declared.stream().filter(t -> t.instance != null && isCompanion(t) && !statics.isPlain(t))
+                .forEach(t -> project.report.unsupported(t.unit, t.tree.getStartOffset(), "companion object used as a value that runs code"));
         Calls calls = new Calls(project, flow, statics);
         calls.run();
         Set<Project.FieldInfo> readEarly = calls.readEarly();

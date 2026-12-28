@@ -82,7 +82,7 @@ final class Formats {
 
     /** Whether the expression is a text that can be taken as a regular expression. */
     static boolean isRegex(Project project, IrExpression tree) {
-        return tree != null && Code.constant(project, tree) instanceof String text && isRegex(text);
+        return tree != null && Code.text(project, tree) != null && isRegex(Code.text(project, tree));
     }
 
     static boolean isRegex(String text) {

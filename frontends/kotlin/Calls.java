@@ -79,7 +79,7 @@ final class Calls extends Walk {
     private static final Set<String> RADIX = Set.of("toInt", "toLong", "toIntOrNull", "toLongOrNull", "toString", "digitToIntOrNull");
     /** Types of the libraries whose objects keep functions and run them later. */
     private static final List<String> KEEPERS = List.of("kotlin.sequences.Sequence", "java.util.stream.BaseStream", "java.util.stream.Collector",
-            "kotlin.Lazy");
+            "kotlin.Lazy", "kotlin.collections.Grouping");
 
     private final Project project;
     private final Types types;
@@ -868,7 +868,7 @@ final class Calls extends Walk {
             return;
         }
         for (String each : Code.isLoop(tree) ? List.<String>of() : member.raises()) {
-            boolean certain = member.is("regex") && args.stream().allMatch(a -> a == null || Code.constant(project, a) != null);
+            boolean certain = member.is("regex") && args.stream().allMatch(a -> a == null || Code.constant(project, a) != null || Code.text(project, a) != null);
             if (!certain && !isWithin(each, member, called, args)) {
                 fails(tree, each, shown, member.is("written") || !Throwing.isUnchecked(named(each)));
             }

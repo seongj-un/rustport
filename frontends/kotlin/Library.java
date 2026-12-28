@@ -13,6 +13,7 @@ import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction;
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter;
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression;
 import org.jetbrains.kotlin.ir.symbols.IrPropertySymbol;
+import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol;
 import org.jetbrains.kotlin.ir.util.AdditionalIrUtilsKt;
 
 /**
@@ -188,6 +189,15 @@ final class Library {
             Member member = entry == null ? null : entry.members().getOrDefault(signature, entry.members().get(any));
             if (member != null) {
                 return Optional.of(member);
+            }
+        }
+        // EnumMap.get(Enum) is Map.get(Object): a table names the one above.
+        if (lookup.method() instanceof IrSimpleFunction own) {
+            for (IrSimpleFunctionSymbol above : own.getOverriddenSymbols()) {
+                Optional<Member> member = find(new Lookup(lookup.start(), above.getOwner()));
+                if (member.isPresent()) {
+                    return member;
+                }
             }
         }
         return Optional.empty();

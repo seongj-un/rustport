@@ -6,6 +6,7 @@ import org.jetbrains.kotlin.ir.declarations.IrParameterKind;
 import org.jetbrains.kotlin.ir.declarations.IrPackageFragment;
 import org.jetbrains.kotlin.ir.declarations.IrValueDeclaration;
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter;
+import org.jetbrains.kotlin.ir.declarations.IrVariable;
 import org.jetbrains.kotlin.ir.expressions.IrCall;
 import org.jetbrains.kotlin.ir.expressions.IrConst;
 import org.jetbrains.kotlin.ir.expressions.IrExpression;
@@ -101,6 +102,20 @@ final class Code {
                 && !params.get(i).isCrossinline();
     }
 
+    /**
+     * The text of a format or of a regular expression; null for one made at
+     * run time. A {@code val} with a text of its own is known here as one
+     * with {@code const} is: whoever reads it too early finds null.
+     */
+    static String text(Project project, IrExpression tree) {
+        Object known = constant(project, tree);
+        Project.Access read = known == null && bare(tree) instanceof IrFunctionAccessExpression call ? project.access(call) : null;
+        if (read != null && !read.sets() && read.field().property != null && !read.field().property.isVar() && read.field().initializer() != null) {
+            known = constant(project, read.field().initializer());
+        }
+        return known instanceof String text ? text : null;
+    }
+
     /** The value of an expression that has only one; null for any other. */
     static Object constant(Project project, IrExpression tree) {
         IrExpression at = bare(tree);
@@ -117,6 +132,9 @@ final class Code {
                 text.append(part);
             }
             return text.toString();
+        }
+        if (at instanceof IrGetValue read && read.getSymbol().getOwner() instanceof IrVariable local && !local.isVar() && local.getInitializer() != null) {
+            return constant(project, local.getInitializer());
         }
         if (!(at instanceof IrFunctionAccessExpression call)) {
             return null;

@@ -674,7 +674,8 @@ final class Check extends Walk {
         while (at < args.size() && (args.get(at) == null || !Types.isString(args.get(at).getType()))) {
             at++;
         }
-        if (at == args.size() || !(Code.constant(project, args.get(at)) instanceof String known)) {
+        String known = at == args.size() ? null : Code.text(project, args.get(at));
+        if (known == null) {
             outside(tree, "format string made at run time");
             return;
         }
@@ -704,7 +705,8 @@ final class Check extends Walk {
         boolean onValue = tree.getSymbol().getOwner().getDispatchReceiverParameter() != null;
         Library.Member member = project.library.member(tree);
         IrExpression text = args.get(onValue || member.owner().equals("java.lang.String") && args.size() > 1 ? 1 : 0);
-        if (!(text != null && Code.constant(project, text) instanceof String known)) {
+        String known = text == null ? null : Code.text(project, text);
+        if (known == null) {
             outside(tree, Report.REGEX + ": made at run time");
             return null;
         }
