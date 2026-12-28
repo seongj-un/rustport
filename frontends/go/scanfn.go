@@ -42,9 +42,7 @@ func (x *extractor) scanCall(p *pkg, f *file, call *ast.CallExpr) {
 	stop := func(at ast.Expr, what string) {
 		x.m.unsupported(f.rel, at.Pos(), stdOutside+" ("+key+" "+what+")")
 	}
-	typeName := func(e ast.Expr) string {
-		return types.TypeString(p.info.TypeOf(e), func(q *types.Package) string { return q.Name() })
-	}
+	typeName := func(e ast.Expr) string { return shortType(p.info.TypeOf(e)) }
 	if strings.HasPrefix(key, "fmt.Fscan") && len(call.Args) > 0 && !scanSource(p, call.Args[0]) {
 		stop(call.Args[0], "from "+typeName(call.Args[0]))
 	}
@@ -64,6 +62,69 @@ func (x *extractor) scanCall(p *pkg, f *file, call *ast.CallExpr) {
 	if text && strings.HasSuffix(key, "canf") && bytesFormat(p, call.Args[first-1]) {
 		x.lossy[key] = true
 	}
+}
+
+// shortType is t with its packages' names, only its outer part where t is
+// long: a generic function that returns a struct of two T makes the text of
+// its type twice as long at each call of its own result (issue #326).
+func shortType(t types.Type) string {
+	if left := 64; fewParts(t, &left) {
+		return types.TypeString(t, func(q *types.Package) string { return q.Name() })
+	}
+	switch t := types.Unalias(t).(type) {
+	case *types.Pointer:
+		return "*" + shortType(t.Elem())
+	case *types.Slice:
+		return "[]" + shortType(t.Elem())
+	case *types.Named:
+		return t.Obj().Pkg().Name() + "." + t.Obj().Name() + "[...]"
+	case *types.Struct:
+		return "struct{...}"
+	}
+	return "..."
+}
+
+// fewParts: the text of t names at most *left types, which it takes from
+// left. It stops at the first one over, as t may have millions.
+func fewParts(t types.Type, left *int) bool {
+	*left--
+	if *left < 0 {
+		return false
+	}
+	var parts []types.Type
+	switch t := t.(type) {
+	case *types.Map:
+		parts = []types.Type{t.Key(), t.Elem()}
+	case interface{ Elem() types.Type }:
+		parts = []types.Type{t.Elem()}
+	case *types.Struct:
+		for f := range t.Fields() {
+			parts = append(parts, f.Type())
+		}
+	case *types.Signature:
+		parts = []types.Type{t.Params(), t.Results()}
+	case *types.Tuple:
+		for v := range t.Variables() {
+			parts = append(parts, v.Type())
+		}
+	case *types.Interface:
+		for m := range t.ExplicitMethods() {
+			parts = append(parts, m.Type())
+		}
+		for e := range t.EmbeddedTypes() {
+			parts = append(parts, e)
+		}
+	case interface{ TypeArgs() *types.TypeList }:
+		for a := range t.TypeArgs().Types() {
+			parts = append(parts, a)
+		}
+	}
+	for _, part := range parts {
+		if !fewParts(part, left) {
+			return false
+		}
+	}
+	return true
 }
 
 // scanSource: e is a reader the runtime can scan: os.Stdin itself or a

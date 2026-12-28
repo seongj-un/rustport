@@ -1009,6 +1009,22 @@ func main() {
     );
 }
 
+/// Where a program stops at a scanning function, and why.
+fn scan_stops(program: &Program) -> Vec<String> {
+    program
+        .unsupported
+        .iter()
+        .map(|u| {
+            let why = u
+                .construct
+                .strip_prefix("standard library function outside the v1 runtime (")
+                .and_then(|c| c.strip_suffix(')'))
+                .unwrap_or(&u.construct);
+            format!("{}:{} {why}", u.line, u.column)
+        })
+        .collect()
+}
+
 /// What the runtime's scanner cannot stand in for stops, with what it is:
 /// another reader (what is put back there is up to the reader), a target
 /// that is not the address of a bool, number, string or `[]byte`, targets
@@ -1054,20 +1070,8 @@ func main() {
 }
 "#,
     );
-    let stops: Vec<String> = program
-        .unsupported
-        .iter()
-        .map(|u| {
-            let why = u
-                .construct
-                .strip_prefix("standard library function outside the v1 runtime (")
-                .and_then(|c| c.strip_suffix(')'))
-                .unwrap_or(&u.construct);
-            format!("{}:{} {why}", u.line, u.column)
-        })
-        .collect();
     assert_eq!(
-        stops,
+        scan_stops(&program),
         [
             "14:12 fmt.Fscan from io.Reader",
             "15:14 fmt.Fscanln from *os.File",
@@ -1080,6 +1084,48 @@ func main() {
             "31:13 fmt.Scanln into any",
             "32:11 fmt.Scan into untyped nil",
             "34:14 fmt.Sscan as a value",
+        ]
+    );
+}
+
+/// The reason names a long type by its outer part only: each call of a
+/// function that returns a struct of two of its argument's type makes the
+/// text of the type twice as long, 4 MB after 18 calls (issue #326).
+#[test]
+fn a_long_type_of_a_scan_target_is_cut() {
+    let nested = |calls: usize| format!("{}0{}", "twice(".repeat(calls), ")".repeat(calls));
+    let program = program_of(&format!(
+        r#"import "fmt"
+
+type pair[A, B any] struct {{
+	a A
+	b B
+}}
+
+func twice[T any](v T) struct{{ x, y T }} {{ return struct{{ x, y T }}{{v, v}} }}
+
+func both[T any](v T) pair[T, T] {{ return pair[T, T]{{v, v}} }}
+
+func main() {{
+	short, long := {}, {}
+	fmt.Scan(&short)
+	fmt.Scan(&long)
+	named, list := both(long), []struct{{ x, y int }}{{}}
+	fmt.Scan(&named)
+	fmt.Scan(&list)
+	fmt.Println(short, long, named, list)
+}}
+"#,
+        nested(2),
+        nested(18)
+    ));
+    assert_eq!(
+        scan_stops(&program),
+        [
+            "16:11 fmt.Scan into *struct{x struct{x int; y int}; y struct{x int; y int}}",
+            "17:11 fmt.Scan into *struct{...}",
+            "19:11 fmt.Scan into *main.pair[...]",
+            "20:11 fmt.Scan into *[]struct{x int; y int}",
         ]
     );
 }
