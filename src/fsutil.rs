@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -450,6 +450,30 @@ pub fn cache_dir(name: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Writes `bytes` as the file `path` through no link at `path`: into a new
+/// file beside it (a random name, made with `O_EXCL`), which is then
+/// renamed over `path`. A link under that name is replaced by the file and
+/// what it names stays as it was, where `fs::write` would write there. For
+/// a file rustport writes again into a folder someone else may have filled
+/// (`--replay`, issue #191). The folder of `path` is used as it is given,
+/// and the file gets the permission bits `fs::write` gives a new one.
+pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut new = tempfile::Builder::new()
+        .prefix(".new-")
+        .suffix(".tmp")
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(folder)?;
+    new.write_all(bytes)?;
+    // A rename that fails gives the new file back, and dropping it removes
+    // it.
+    new.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// A new temporary folder (0700, random name starting with `prefix`) under
 /// [`temp_base`].
 pub fn temp_dir(prefix: &str) -> io::Result<TempDir> {
@@ -709,6 +733,67 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    /// What rustport writes again into a folder someone else may have
+    /// filled goes there as a new file, never where a link points
+    /// (issue #191).
+    #[test]
+    fn replace_file_writes_through_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("replay");
+        fs::create_dir(&folder).unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "KEEP").unwrap();
+        let bits = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        // A new file, with the bits `fs::write` gives one.
+        let plain = folder.join("plain.json");
+        replace_file(&plain, b"one").unwrap();
+        assert_eq!(fs::read(&plain).unwrap(), b"one");
+        fs::write(folder.join("written"), "x").unwrap();
+        assert_eq!(bits(&plain), bits(&folder.join("written")));
+        // A file under the name is replaced.
+        replace_file(&plain, b"two").unwrap();
+        assert_eq!(fs::read(&plain).unwrap(), b"two");
+
+        // A link to a file: the link is replaced and the file stays.
+        let link = folder.join("link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        replace_file(&link, b"new").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(fs::read(&link).unwrap(), b"new");
+        assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
+
+        // A link to nothing: no file is made where it points.
+        let nowhere = dir.path().join("nowhere");
+        let dangling = folder.join("dangling.json");
+        std::os::unix::fs::symlink(&nowhere, &dangling).unwrap();
+        replace_file(&dangling, b"new").unwrap();
+        assert!(fs::symlink_metadata(&dangling).unwrap().is_file());
+        assert!(fs::symlink_metadata(&nowhere).is_err());
+
+        // A folder under the name fails, and the new file does not stay.
+        let taken = folder.join("taken.json");
+        fs::create_dir(&taken).unwrap();
+        assert!(replace_file(&taken, b"new").is_err());
+        assert!(taken.is_dir());
+        let mut names: Vec<String> = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "dangling.json",
+                "link.json",
+                "plain.json",
+                "taken.json",
+                "written"
+            ]
+        );
     }
 
     #[test]
