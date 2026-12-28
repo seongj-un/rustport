@@ -72,6 +72,8 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 - `fmt.Scan`, `Scanln`, `Scanf`와 `Fscan`, `Sscan` 계열(issue #312) 중 다음 호출. 무엇 때문인지 괄호에 적습니다(`fmt.Fscan from io.Reader`, `fmt.Scan into *[]string`).
   - `Fscan` 계열이 `os.Stdin`도 `*bufio.Reader`도 아닌 것에서 읽는 호출(`io.Reader`, `*strings.Reader`, `os.Stdin`을 담은 `*os.File` 변수). `*bufio.Reader`는 타입만 보고 받습니다. 읽다 만 글자를 그 리더가 돌려받는 방식이 무엇을 감쌌는지와 상관없이 같기 때문입니다.
   - 읽어 넣을 곳이 bool, 정수, 실수, 문자열, `[]byte`나 그것을 바탕으로 한 정의 타입의 주소가 아닌 호출, 대상을 슬라이스로 펼친 호출(`fmt.Scan(args...)`), 함수를 값으로 쓰는 것
+  - 실수를 바탕으로 한 정의 타입(`type temp float64`)에 `Scanf` 계열의 `%d`처럼 실수가 아닌 동사로 읽는 호출(issue #326). Go는 값을 읽고 런타임은 `bad verb`를 돌려주기 때문입니다. `float64` 자체에는 Go도 같은 오류를 돌려주므로 멈추지 않습니다.
+  - 이유에 적는 타입이 길면 바깥쪽만 적습니다(`fmt.Scan into *struct{...}`).
 - `uintptr`, `complex64`, `complex128`
 - os 파일 함수를 값으로 쓰는 것(`write := os.WriteFile`), 내장 `print`/`println`
 - 패키지 변수 중 뼈대가 따로 둘 수 없거나 `main` 전에 계산할 수 없는 것(아래 "패키지 변수 초기화"): 호출 동안 빌려주는 것 말고 다른 곳에 남는 패키지 변수의 주소, 코드가 바꾸는 슬라이스·map을 나눠 갖는 초기값, 한 식으로 여러 변수를 정하는 것(`var a, b = f()`, `var v, ok = m["k"]`), `var _ = f()`, 규칙이 타입을 정하지 못하는 변수(함수 값, `any`, 표준 라이브러리의 인터페이스 등. 프로젝트 인터페이스는 아래 "패키지 변수가 담는 인터페이스"대로 옮깁니다)
@@ -99,6 +101,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - 패키지마다 Rust 모듈 하나입니다. 이름은 패키지 폴더의 마지막 부분이고(`internal/stock`은 `stock`), 루트의 `package main`은 `main_go`입니다. 예약된 이름(`go`, `main` 등)과 겹치면 `_go`를 붙입니다.
 - 타입: `int`는 `i64`, `byte`는 `u8`, `rune`은 `i32`, `float64`는 `f64`, `string`은 `String`, `[]T`는 `Vec<T>`, `[N]T`는 `[T; N]`, `map[K]V`는 `HashMap<K, V>`, `error`는 `go::Error`입니다.
   - 프로그램의 타입 이름이 Rust의 것과 같으면(`type Result struct`, `type Vec struct`, `type HashMap struct`, `type option int`) `Result2`처럼 숫자를 붙입니다(issue #326). 그대로 두면 뼈대가 쓰는 `Result<T, go::Error>`나 `Vec<T>`를 가립니다. Go의 이름은 선언의 주석에 남고, `%T`와 `%v`의 출력은 Go와 같습니다.
+  - 다른 타입을 바탕으로 한 타입(`type N int`)이나 모델이 쓰는 타입과 이름이 같아지는 상수(`const n`)는 `N2`가 됩니다(issue #326). `pub struct N(pub i64)`는 Rust에서 함수 이름이기도 해서 `pub const N`과 함께 둘 수 없습니다.
 - 규칙이 옮기지 못해 모델이 쓰는 타입(함수 필드가 있는 구조체, 제네릭 타입 등)의 메서드는 `<타입>_<메서드>`라는 자유 함수입니다. `store.Open`은 `store_open`, `store.Type`은 `store_type`입니다. 이름을 이은 뒤에 예약어와 검사가 거절하는 이름을 피하고(`rt.Open`은 `rt_open_`), 패키지에 같은 이름의 함수나 변수가 있으면 메서드 쪽에 숫자를 붙입니다(`store_type2`, issue #241).
 - 매개변수
   - 함수가 보관하지 않는 문자열은 `&str`입니다.
@@ -201,7 +204,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
   - `string(b)`(`b`는 `[]byte`)와 글자 중간을 자르는 `s[:n]`은 모델이 옮깁니다. 어떻게 옮겨도 결과가 `String`이라 원본의 바이트를 담지 못합니다.
   - 바이트로만 다루는 것은 같습니다: `Scanner.Bytes`, `os.ReadFile`, `io.ReadAll`로 읽어 `Write`로 쓰기.
   - 케이스가 UTF-8뿐이면 `compare`로 드러나지 않습니다. 그래서 `Scanner.Text`, `Reader.ReadString`, `os.Args`, `flag.Parse`, `os.Getenv`, `os.LookupEnv`, `strings.Builder`의 `Write`와 `WriteByte`(0x80보다 작은 상수만 쓰면 제외), `[]byte`에서 문자열로의 변환, `%x`나 `%q`로 문자열이나 `[]byte`를 읽는 `Scanf` 계열(형식이 상수가 아니면 포함) 중 하나라도 쓰는 프로젝트에는 프런트엔드가 쓴 것의 이름을 `frontend_notes`와 화면에 한 줄로 알립니다. `%s`나 `%q`로 찍는 `[]byte`, `s[:n]`, 타입 매개변수를 거친 변환, 프로젝트의 인터페이스로 부른 `Text()`, `strings.Builder`를 `io.Writer`나 `bufio.Writer`로 넘겨 쓴 바이트는 알리지 않습니다. 파일과 표준 입력으로 그런 입력을 받는 프로그램이면 그 입력을 케이스로 넣어 확인합니다. 인자와 환경 변수는 `case.toml`이 UTF-8만 담아서 케이스로 확인할 수 없습니다.
-- 실수를 바탕으로 한 정의 타입(`type temp float64`)에 `Scanf`의 `%d`처럼 실수가 아닌 동사를 쓰면 Go는 값을 읽고, 런타임은 `float64`에 쓴 것처럼 `bad verb '%d' for float64`를 돌려줍니다.
+- 실수를 바탕으로 한 정의 타입(`type temp float64`)을 상수가 아닌 형식의 `Scanf` 계열로 읽을 때, 그 형식에 `%d`처럼 실수가 아닌 동사가 있으면 Go는 값을 읽고, 런타임은 `float64`에 쓴 것처럼 `bad verb '%d' for float64`를 돌려줍니다. 형식이 상수면 변환 전에 멈춥니다.
 - `math.Exp`는 시스템의 `exp`를 씁니다. Go의 amd64 어셈블리와 일부 입력에서 마지막 비트가 다를 수 있습니다.
 - 정렬이 불안정한 `sort.Slice`에서 같은 키의 순서, map 순회 순서에 따라 출력이 달라지는 프로그램은 범위 밖입니다(Go 자체도 실행마다 다를 수 있습니다).
 - 트레이트 객체의 슬라이스를 읽기만 하는 매개변수(`&[Box<dyn T>]`)에서는 `&mut self` 메서드를 부를 수 없습니다. 이런 함수는 4단계 B에서 모델 응답 검사로 드러납니다.

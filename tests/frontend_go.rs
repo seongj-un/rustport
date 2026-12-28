@@ -1009,6 +1009,22 @@ func main() {
     );
 }
 
+/// Where a program stops at a scanning function, and why.
+fn scan_stops(program: &Program) -> Vec<String> {
+    program
+        .unsupported
+        .iter()
+        .map(|u| {
+            let why = u
+                .construct
+                .strip_prefix("standard library function outside the v1 runtime (")
+                .and_then(|c| c.strip_suffix(')'))
+                .unwrap_or(&u.construct);
+            format!("{}:{} {why}", u.line, u.column)
+        })
+        .collect()
+}
+
 /// What the runtime's scanner cannot stand in for stops, with what it is:
 /// another reader (what is put back there is up to the reader), a target
 /// that is not the address of a bool, number, string or `[]byte`, targets
@@ -1054,20 +1070,8 @@ func main() {
 }
 "#,
     );
-    let stops: Vec<String> = program
-        .unsupported
-        .iter()
-        .map(|u| {
-            let why = u
-                .construct
-                .strip_prefix("standard library function outside the v1 runtime (")
-                .and_then(|c| c.strip_suffix(')'))
-                .unwrap_or(&u.construct);
-            format!("{}:{} {why}", u.line, u.column)
-        })
-        .collect();
     assert_eq!(
-        stops,
+        scan_stops(&program),
         [
             "14:12 fmt.Fscan from io.Reader",
             "15:14 fmt.Fscanln from *os.File",
@@ -1082,6 +1086,87 @@ func main() {
             "34:14 fmt.Sscan as a value",
         ]
     );
+}
+
+/// The reason names a long type by its outer part only: each call of a
+/// function that returns a struct of two of its argument's type makes the
+/// text of the type twice as long, 4 MB after 18 calls (issue #326).
+#[test]
+fn a_long_type_of_a_scan_target_is_cut() {
+    let nested = |calls: usize| format!("{}0{}", "twice(".repeat(calls), ")".repeat(calls));
+    let program = program_of(&format!(
+        r#"import "fmt"
+
+type pair[A, B any] struct {{
+	a A
+	b B
+}}
+
+func twice[T any](v T) struct{{ x, y T }} {{ return struct{{ x, y T }}{{v, v}} }}
+
+func both[T any](v T) pair[T, T] {{ return pair[T, T]{{v, v}} }}
+
+func main() {{
+	short, long := {}, {}
+	fmt.Scan(&short)
+	fmt.Scan(&long)
+	named, list := both(long), []struct{{ x, y int }}{{}}
+	fmt.Scan(&named)
+	fmt.Scan(&list)
+	fmt.Println(short, long, named, list)
+}}
+"#,
+        nested(2),
+        nested(18)
+    ));
+    assert_eq!(
+        scan_stops(&program),
+        [
+            "16:11 fmt.Scan into *struct{x struct{x int; y int}; y struct{x int; y int}}",
+            "17:11 fmt.Scan into *struct{...}",
+            "19:11 fmt.Scan into *main.pair[...]",
+            "20:11 fmt.Scan into *[]struct{x int; y int}",
+        ]
+    );
+}
+
+/// Go reads into a type over a float with any verb and refuses one that is
+/// no float's for `float64` itself; the runtime knows both as an `f64` and
+/// refuses it (issue #326). The verb is the one of that target.
+#[test]
+fn a_verb_that_go_reads_a_defined_float_with_stops() {
+    let stops = |call: &str| {
+        scan_stops(&program_of(&format!(
+            "import \"fmt\"\n\ntype temp float64\n\ntype level int\n\ntype alias = float64\n\nfunc three() (string, string, *temp) {{ return \"1\", \"%d\", new(temp) }}\n\nfunc main() {{\n\tvar t, u temp\n\tvar l level\n\tvar a alias\n\tvar f float64\n\tvar n int\n\tform := \"%d\"\n\t{call}\n\tfmt.Println(t, u, l, a, f, n, form)\n}}\n"
+        )))
+    };
+    for (call, want) in [
+        (
+            "fmt.Scanf(\"%d\", &t)",
+            r#"20:18 fmt.Scanf "%d" into *main.temp"#,
+        ),
+        (
+            "fmt.Sscanf(\"1 2 3\", \"%d %%d %5g %3s\", &n, &t, &u)",
+            r#"20:48 fmt.Sscanf "%s" into *main.temp"#,
+        ),
+    ] {
+        assert_eq!(stops(call), [want], "{call}");
+    }
+    for call in [
+        "fmt.Scanf(\"%f %5g\", &t, &u)",
+        "fmt.Scanf(\"%v\", &t)",
+        "fmt.Scanf(\"%d %d\", &l, &n)",
+        // The same error as Go's.
+        "fmt.Scanf(\"%d %d\", &a, &f)",
+        "fmt.Scanf(\"%5%%v\", &t)",
+        "fmt.Scanf(\"%v\", &t, &u)",
+        "fmt.Scan(&t)",
+        // Not known: a limit the documentation names.
+        "fmt.Scanf(form, &t)",
+        "fmt.Sscanf(three())",
+    ] {
+        assert!(stops(call).is_empty(), "{call}: {:?}", stops(call));
+    }
 }
 
 /// `%x` and `%q` can make a string that is not UTF-8, which the runtime's
@@ -1106,6 +1191,7 @@ fn scanning_text_from_hex_or_quotes_is_noted() {
     for call in [
         "fmt.Sscanf(\"4a\", \"%x\", &n)",
         "fmt.Sscanf(\"4a\", \"%5s%%x\", &s)",
+        "fmt.Sscanf(\"4a\", \"%5s%3%x\", &s)",
         "fmt.Sscanf(\"4a\", f, &n)",
         "fmt.Sscan(\"4a\", &s, &b)",
     ] {
