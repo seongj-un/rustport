@@ -1056,6 +1056,32 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // Issue #315: names that a package hands on are used from the files that
+    // define them, each once, with what their definitions say.
+    let out = dir.path().join("reexported-names/src");
+    for (file, expected) in [
+        (
+            "main_py.rs",
+            &[
+                "use crate::zoo_animal::{Herd, oldest};\nuse crate::zoo_errors::{MissingError, ZooError};\nuse crate::zoo_animal::{Animal};\n",
+                "pub fn feed_all(herd: &mut crate::zoo_animal::Herd, names: &[String]) -> i64 {",
+                "pub fn birthday(animal: &mut crate::zoo_animal::Animal) {",
+                "pub fn checked(herd: &crate::zoo_animal::Herd, name: &str) -> Result<String, Exception> {",
+            ][..],
+        ),
+        (
+            "zoo_animal.rs",
+            &[
+                "pub fn feed(&mut self, name: &str) -> Result<(), Exception> {",
+                "pub fn show(&self, name: &str) -> Result<String, Exception> {",
+            ],
+        ),
+    ] {
+        let code = fs::read_to_string(out.join(file)).unwrap();
+        for expect in expected {
+            assert!(code.contains(expect), "{expect}\n{code}");
+        }
+    }
     // Issue #256: a program that looks for its file and waits. Only the
     // functions that may raise give a `Result`: `getsize`, and `sleep` with
     // a number that may be negative.
