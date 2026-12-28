@@ -7,6 +7,9 @@ import org.jetbrains.kotlin.ir.IrElement;
 import org.jetbrains.kotlin.ir.declarations.IrClass;
 import org.jetbrains.kotlin.ir.declarations.IrConstructor;
 import org.jetbrains.kotlin.ir.declarations.IrFunction;
+import org.jetbrains.kotlin.ir.expressions.IrBranch;
+import org.jetbrains.kotlin.ir.expressions.IrCatch;
+import org.jetbrains.kotlin.ir.expressions.IrConst;
 import org.jetbrains.kotlin.ir.expressions.IrDelegatingConstructorCall;
 import org.jetbrains.kotlin.ir.expressions.IrExpression;
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression;
@@ -14,7 +17,11 @@ import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression;
 import org.jetbrains.kotlin.ir.expressions.IrGetField;
 import org.jetbrains.kotlin.ir.expressions.IrGetValue;
 import org.jetbrains.kotlin.ir.expressions.IrInstanceInitializerCall;
+import org.jetbrains.kotlin.ir.expressions.IrLoop;
 import org.jetbrains.kotlin.ir.expressions.IrSetField;
+import org.jetbrains.kotlin.ir.expressions.IrTry;
+import org.jetbrains.kotlin.ir.expressions.IrWhen;
+
 
 /**
  * What happens while an object is made: which constructors give the object
@@ -26,11 +33,15 @@ final class Construction {
     private static final class Effect {
         /** Fields it reads without having set them. */
         final Set<Project.FieldInfo> reads = new HashSet<>();
-        final Set<Project.FieldInfo> sets = new HashSet<>();
+        /** Fields that every way to this place has set. */
+        Set<Project.FieldInfo> sets = new HashSet<>();
+        /** Fields that some way sets. */
+        final Set<Project.FieldInfo> touches = new HashSet<>();
         /** Fields set after others may have looked. */
         final Set<Project.FieldInfo> late = new HashSet<>();
         boolean gives;
     }
+
 
     private final Project project;
     private final Map<Project.MethodInfo, Effect> methods = new HashMap<>();
@@ -102,16 +113,76 @@ final class Construction {
         }
 
         private void sets(Project.FieldInfo field) {
+            touches(field);
+            effect.sets.add(field);
+        }
+
+        private void touches(Project.FieldInfo field) {
             if (effect.gives || effect.reads.contains(field)) {
                 effect.late.add(field);
             }
-            effect.sets.add(field);
+            effect.touches.add(field);
         }
 
         private void runs(Effect other) {
             other.reads.forEach(this::reads);
-            other.sets.forEach(this::sets);
+            other.touches.forEach(this::touches);
+            effect.sets.addAll(other.sets);
             effect.gives |= other.gives;
+        }
+
+        /** Runs code that may not run at all: what it sets counts for the code in it only. */
+        private void perhaps(Runnable code) {
+            Set<Project.FieldInfo> before = new HashSet<>(effect.sets);
+            code.run();
+            effect.sets = before;
+        }
+
+        /** Runs one of several ways and gives what is set behind all of them so far; one that never ends adds nothing. */
+        private Set<Project.FieldInfo> way(IrExpression code, Set<Project.FieldInfo> all) {
+            Set<Project.FieldInfo> before = new HashSet<>(effect.sets);
+            scan(code);
+            Set<Project.FieldInfo> after = effect.sets;
+            effect.sets = before;
+            if (Types.isNothing(code.getType())) {
+                return all;
+            }
+            if (all != null) {
+                after.retainAll(all);
+            }
+            return after;
+        }
+
+        @Override
+        public void visitWhen(IrWhen tree) {
+            Set<Project.FieldInfo> all = null;
+            boolean isWhole = false;
+            for (IrBranch branch : tree.getBranches()) {
+                scan(branch.getCondition());
+                isWhole |= branch.getCondition() instanceof IrConst constant && Boolean.TRUE.equals(constant.getValue());
+                all = way(branch.getResult(), all);
+            }
+            if (isWhole && all != null) {
+                effect.sets = all;
+            }
+        }
+
+        @Override
+        public void visitTry(IrTry tree) {
+            Set<Project.FieldInfo> all = way(tree.getTryResult(), null);
+            for (IrCatch each : tree.getCatches()) {
+                all = way(each.getResult(), all);
+            }
+            scan(tree.getFinallyExpression());
+            if (all != null) {
+                effect.sets.addAll(all);
+            }
+        }
+
+        @Override
+        public void visitLoop(IrLoop tree) {
+            scan(tree.getCondition());
+            perhaps(() -> scan(tree.getBody()));
         }
 
         @Override
@@ -182,7 +253,8 @@ final class Construction {
             List<IrExpression> args = tree.getArguments();
             for (int i = self + 1; i < args.size(); i++) {
                 if (Code.runsInPlace(called, i) && args.get(i) instanceof IrFunctionExpression function) {
-                    scan(function.getFunction().getBody());
+                    // Kotlin lets no such function give a field its first value.
+                    perhaps(() -> scan(function.getFunction().getBody()));
                 } else {
                     scan(args.get(i));
                 }
