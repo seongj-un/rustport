@@ -8187,6 +8187,63 @@ fn a_number_counted_by_a_class_attribute_is_taken_once() {
     }
 }
 
+/// The same for the names that `from zoo import *` brings, also through the
+/// `__init__.py` of a package.
+#[test]
+fn a_state_is_followed_through_star_imports() {
+    let zoo = "import itertools\n\nIDS = itertools.count(1)\nSEEN = [0]\nLIMIT = 3\n\n\ndef take():\n    return next(IDS)\n\n\ndef add():\n    SEEN.append(1)\n\n\ndef top():\n    return LIMIT\n\n\nclass Dog:\n    next_id = 1\n\n    @classmethod\n    def make(cls):\n        Dog.next_id += 1\n        return cls()\n\n\nclass Cat:\n    @classmethod\n    def new(cls):\n        return cls()\n";
+    for (package, import, value, once) in [
+        ("", "from zoo.animal import *", "take()", true),
+        ("", "from zoo.animal import *", "Dog.make()", true),
+        ("", "from zoo.animal import *", "len(SEEN)", true),
+        (
+            "from .animal import *\n",
+            "from zoo import take",
+            "take()",
+            true,
+        ),
+        (
+            "from .animal import *\n",
+            "from zoo import *",
+            "take()",
+            true,
+        ),
+        ("from .animal import *\n", "import zoo", "zoo.take()", true),
+        ("", "from zoo.animal import *", "top()", false),
+        ("", "from zoo.animal import *", "Cat.new()", false),
+        (
+            "from .animal import *\n",
+            "from zoo import *",
+            "top()",
+            false,
+        ),
+        // Two files that take each other's names.
+        (
+            "from .animal import *\nfrom .loop import *\n",
+            "from zoo import *",
+            "take()",
+            true,
+        ),
+    ] {
+        let main = format!("{import}\n\nMADE = {value}\nprint(MADE)\n");
+        let program = program_of(&[
+            ("main.py", &main),
+            ("zoo/__init__.py", package),
+            ("zoo/animal.py", zoo),
+            ("zoo/loop.py", "from zoo import *\n"),
+        ]);
+        let found: Vec<(&str, bool)> = constants(&program)
+            .iter()
+            .map(|c| (c.name.as_str(), c.in_order))
+            .collect();
+        assert_eq!(found, [("MADE", once)], "{package}{main}");
+        // The list itself is the same whenever it is made.
+        let animal = &program.module("zoo/animal.py").unwrap().items;
+        let timed = |item: &Item| matches!(item, Item::Const(c) if c.in_order);
+        assert!(!animal.iter().any(timed), "{package}{main}");
+    }
+}
+
 /// Review of PR #342: `n` of the `for` may still be what `print(n)` reads
 /// when the statement in between sets `n` only on some way, so all of them
 /// must be one Rust function, with `a` in it. The controls set `n` on every

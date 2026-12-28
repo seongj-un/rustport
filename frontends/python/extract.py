@@ -2753,6 +2753,8 @@ class Scope:
         self.std = {}
         # local name -> (file, name) for project names; (file, None) for a module
         self.project = {}
+        # The files that `from x import *` takes every name of.
+        self.stars = []
         self.local_types = set()
 
     def lookup(self, local):
@@ -3116,6 +3118,8 @@ class Extractor:
                 for alias in node.names:
                     if alias.name == "*":
                         program.mark_unsupported(rel, node, "star import")
+                        if target:
+                            scope.stars.append(target)
                         continue
                     local = alias.asname or alias.name
                     sub = program.resolve_module(f"{node.module}.{alias.name}" if node.module else alias.name, rel, node.level)
@@ -4992,12 +4996,22 @@ class Extractor:
                 waiting.setdefault(target, []).extend([(rel, name), name])
         for (rel, name), unit in firsts.items():
             wait(rel, [(rel, name), name], unit.node.value)
+        # `from zoo import *`: what is said of a name of `zoo.py` is said of
+        # that name here, and a value that changes there does so here
+        # (`lookup` finds neither).
+        stars = {}
+        for rel, scope in scopes.items():
+            for source in scope.stars:
+                stars.setdefault(source, []).append(rel)
+        found.extend((rel, name) for (source, name), item in program.consts.items() if item["mutated"] for rel in stars.get(source, []))
         done = set()
         while found:
             cause = found.pop()
             if cause not in done:
                 done.add(cause)
                 found.extend(waiting.pop(cause, []))
+                if isinstance(cause, tuple):
+                    found.extend((rel, cause[1]) for rel in stars.get(cause[0], []))
         return [key for key in firsts if key in done]
 
     def keep_together(self, modules):
