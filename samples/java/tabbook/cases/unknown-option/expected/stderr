@@ -1,0 +1,2 @@
+tabbook: unknown option: --json
+usage: tabbook [--csv] [--by name|owed|opened] [--limit AMOUNT] [-o FILE] [-k] [FILE ...]

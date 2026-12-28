@@ -1,0 +1,11 @@
+# Monday
+order mina latte 2 4.50
+order joon espresso 1 3.00
+join mina theo
+order theo scone 1 3.25
+pay mina 5
+order joon latte 1 4.50
+order sora tea 3 2.75
+pay joon 7.50
+order sora scone 1 3.25
+pay theo 100.005

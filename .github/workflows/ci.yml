@@ -49,6 +49,12 @@ jobs:
         with:
           go-version: "1.27.5"
           cache: false
+      # The JDK for the Java sample (issue #344); pinned because the sample's
+      # recorded results are this JDK's output.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25.0.5.1+2"
       - name: Tool versions
         run: |
           rustc --version
@@ -58,6 +64,8 @@ jobs:
           cc --version | head -n 1
           clang-18 --version | head -n 1
           go version
+          java --version
+          javac --version
           uname -r
           cat /sys/kernel/security/lsm; echo
       # The TypeScript frontend's pinned compiler (typescript 6.0.3).
@@ -84,7 +92,8 @@ jobs:
           PATH="$py312_bin:$PATH" python3 --version
           PATH="$py312_bin:$PATH" target/debug/rustport record samples/python/csvsum --check
       # The Go sample has no hand-written reference (stage 4A): its
-      # conversion is compared in stage 4B.
+      # conversion is compared in stage 4B. Neither has the Java sample
+      # (issue #344); tests/java.rs compares a small crate with a Java original.
       - name: rustport compare with reference-rust
         run: |
           for sample in samples/*/*/; do
