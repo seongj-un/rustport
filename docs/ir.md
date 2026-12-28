@@ -44,7 +44,7 @@
 ## 선언(`items[]`, `item` 필드로 구분)
 
 - `type_alias`: `name`, `exported`, `type_params`, `ty`(한 단계 펼친 타입). 속성 없이 인덱스, 호출, 생성 시그니처만 있는 interface도 이 항목입니다(`interface Lines { [word: string]: number }`의 `ty`는 `record`).
-- `interface`: `fields`(상속한 속성 포함, 선언 순서). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`, 메서드는 `interface member other than a property`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`. Go는 `methods`와 `shared`(패키지 변수가 그 값을 담을 수 있음)를 채웁니다.
+- `interface`: `fields`(상속한 속성 포함, 선언 순서. TypeScript에서 키가 드러나는 타입은 프로그램이 객체를 만드는 순서, issue #224). 속성과 함께 있는 다른 시그니처는 `unsupported`에 적습니다(상속한 인덱스 시그니처는 `index signature of an extended interface`, 메서드는 `interface member other than a property`). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`. Go는 `methods`와 `shared`(패키지 변수가 그 값을 담을 수 있음)를 채웁니다.
   - 프로그램이 클래스의 객체를 넣는, 메서드가 있는 TypeScript interface에는 `objects`가 있습니다(issue #157). `classes`(`name`, `file`), `changed`(interface로 바꿀 수 있는 속성), `lent`(여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리면서 빌리기만 하는 함수에 주는 자리. 없으면 빠짐), `refused`(옮길 수 없는 이유와 자리. 없으면 빠짐)입니다. 거절하지 않은 interface의 메서드는 `fields`가 아니라 `methods`이고, 클래스들의 메서드 가운데 하나라도 던지거나 `this`를 바꾸면 `throws`나 `mutates_this`가 참입니다. 거절한 interface는 `unsupported`에도 `object of a class as the interface Sink: ..`로 적습니다.
 - `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`. 생성자 매개변수 속성도 필드이고, 선언한 필드보다 앞이며 `initializer`가 `null`입니다(issue #157).
   - 필드의 `mutated`(Python만, issue #182): 프로그램이 바꾸는 클래스 속성이고, 바꾸는 자리를 프런트엔드가 모두 압니다. `initializer`는 숫자, `True`/`False`, JSON 문자열, 빈 컬렉션 중 하나입니다. `false`면 빠집니다.
