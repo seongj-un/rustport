@@ -46,6 +46,7 @@ mod array_list;
 pub mod arrays;
 pub mod byte;
 pub mod character;
+mod class_init;
 mod collection;
 pub mod collections;
 mod comparator;
@@ -56,6 +57,7 @@ mod entry;
 mod enum_map;
 pub mod enums;
 mod exceptions;
+mod field;
 mod fixed_list;
 mod fixed_map;
 pub mod float;
@@ -101,6 +103,8 @@ pub use array_deque::ArrayDeque;
 #[allow(unused_imports)]
 pub use array_list::ArrayList;
 #[allow(unused_imports)]
+pub use class_init::ClassInit;
+#[allow(unused_imports)]
 pub use collection::{Collection, ToCollection};
 #[allow(unused_imports)]
 pub use comparator::Comparator;
@@ -112,6 +116,8 @@ pub use entry::{Entry, SimpleEntry};
 pub use enum_map::{EnumMap, EnumSet};
 #[allow(unused_imports)]
 pub use enums::Enum;
+#[allow(unused_imports)]
+pub use field::{Constants, Field, Static};
 #[allow(unused_imports)]
 pub use function::{Func0, Func1, Func2};
 #[allow(unused_imports)]

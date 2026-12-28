@@ -149,6 +149,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/character.rs"),
     ),
     (
+        "src/jvm/class_init.rs",
+        include_str!("runtime_jvm/class_init.rs"),
+    ),
+    (
         "src/jvm/collection.rs",
         include_str!("runtime_jvm/collection.rs"),
     ),
@@ -173,6 +177,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/exceptions.rs",
         include_str!("runtime_jvm/exceptions.rs"),
     ),
+    ("src/jvm/field.rs", include_str!("runtime_jvm/field.rs")),
     (
         "src/jvm/fixed_list.rs",
         include_str!("runtime_jvm/fixed_list.rs"),
@@ -3562,3 +3567,7 @@ mod runtime_jvm_tests;
 #[cfg(test)]
 #[path = "runtime_jvm/tests.rs"]
 mod runtime_jvm_jdk;
+
+#[cfg(test)]
+#[path = "runtime_jvm/class_tests.rs"]
+mod runtime_jvm_classes;
