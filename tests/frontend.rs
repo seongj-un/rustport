@@ -658,19 +658,19 @@ declare const title: string; declare const next: number;
         (
             "function_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const make = (): Same => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "function_of_any",
             DECLARED,
-            "5 4",
+            "4 5",
             "const make = (): any => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "function_of_readonly",
             DECLARED,
-            "5 3",
+            "3 5",
             "const make = (): Readonly<Todo> => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -682,37 +682,37 @@ declare const title: string; declare const next: number;
         (
             "callback_parameter",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const all: Same[] = [{ id: next, title, done: false }]; const show = (t: Todo) => console.log(t);\nall.forEach(show);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class Made { get(): Same { return { id: next, title, done: false }; } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_instance",
             DECLARED,
-            "5 4",
+            "4 5",
             "interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class One { done = false; constructor(public id: number, public title: string) {} } class Made { get() { return new One(next, title); } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_passed",
             DECLARED,
-            "5 4",
+            "4 5",
             "class One { done = false; constructor(public id: number, public title: string) {} } const show = (C: new (id: number, title: string) => Todo) => console.log(new C(next, title));\nshow(One);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "set_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<Same>([{ id: next, title, done: false }]);\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "set_of_any",
             DECLARED,
-            "5 4",
+            "4 5",
             "const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<any>(); all.add({ id: next, title, done: false });\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -724,7 +724,7 @@ declare const title: string; declare const next: number;
         (
             "record_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const show = (r: Record<string, Todo>) => console.log(Object.values(r)); const all: { [k: string]: Same } = { a: { id: next, title, done: false } };\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -2840,6 +2840,22 @@ const add = async () => { await null; };
         (
             "function go(g?: () => void) { if ((g || f) && 1 > 0) console.log(1); }\ngo();\n",
             &[],
+        ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : (n > 1 ? f : undefined)!; h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : ((n > 1 ? f : undefined) as typeof f); h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(n: number) { const no = (): void => {}; const h = n > 9 ? no : ((n > 1 ? f : f) satisfies () => Promise<number>); h(); }\ngo(5);\n",
+            &[3],
+        ),
+        (
+            "function go(g?: () => void, k?: typeof f) { const h = g ?? (k ?? f)!; h(); }\ngo();\n",
+            &[3],
         ),
     ];
     let dir = tempfile::tempdir().unwrap();
