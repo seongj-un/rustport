@@ -1808,6 +1808,8 @@ fn a_map_that_a_defer_a_result_an_any_or_a_copy_has_stops() {
     const CONFIG: &str = "type config struct { name string; items map[string]int }\nfunc (c *config) show() { fmt.Println(c.items) }";
     const LINES: &str = "type lines struct { words []string }\nfunc (l *lines) Run(args []string) { fmt.Println(l.words) }";
     const GIVE: &str = "m := map[string]int{}; ";
+    const ITEMS: &str = "type item struct { n int; name string }\nfunc bump(p *item) { p.n++ }\ntype list struct{ all []item }\nfunc (l *list) Run(args []string) { fmt.Println(l.all) }\ntype nums struct{ all []int }\nfunc (l *nums) Run(args []string) { fmt.Println(l.all) }";
+    const GET: &str = "all := []item{{n: 1}, {n: 2}}; p := &all[0]; ";
     for (stops, decls, body) in [
         // A `defer` runs its call at the end, with what it was given before.
         (true, "", "GIVE defer show(m); register(\"a\", add{m})"),
@@ -1974,11 +1976,53 @@ fn a_map_that_a_defer_a_result_an_any_or_a_copy_has_stops() {
             "",
             "groups := map[string]map[string]int{}; for _, n := range []string{\"a\", \"b\"} { m := map[string]int{}; groups[n] = m; register(n, &count{m}) }; fmt.Println(groups)",
         ),
+        // What a slice is of, by a pointer that was given on, and an array
+        // that gets another value in its place.
+        (
+            true,
+            "ITEMS",
+            "GET r := p; register(\"a\", &list{all}); r.n = 7",
+        ),
+        (
+            true,
+            "ITEMS",
+            "GET var r *item; r = p; register(\"a\", &list{all}); bump(r)",
+        ),
+        (
+            true,
+            "ITEMS",
+            "sizes := [3]int{1}; register(\"a\", &nums{sizes[:]}); sizes = [3]int{7}",
+        ),
+        (
+            true,
+            "ITEMS",
+            "var sizes [3]int; for i := range 3 { sizes = [3]int{i}; register(fmt.Sprint(i), &nums{sizes[:]}) }",
+        ),
+        (
+            false,
+            "ITEMS",
+            "GET r := p; r.n = 7; register(\"a\", &list{all})",
+        ),
+        (
+            false,
+            "ITEMS",
+            "GET p = &item{}; r := *p; register(\"a\", &list{all}); r.n = 7; fmt.Println(r)",
+        ),
+        (
+            false,
+            "ITEMS",
+            "for i := range 3 { sizes := [3]int{}; sizes = [3]int{i}; register(fmt.Sprint(i), &nums{sizes[:]}) }",
+        ),
+        (
+            false,
+            "ITEMS",
+            "sizes := []int{1}; register(\"a\", &nums{sizes}); sizes = []int{7}; fmt.Println(\"b\")",
+        ),
     ] {
-        let body = body.replace("GIVE ", GIVE);
+        let body = body.replace("GIVE ", GIVE).replace("GET ", GET);
         let decls = format!(
             "func show(m map[string]int) {{ fmt.Println(m) }}\n{}",
-            decls.replace("CONFIG", CONFIG)
+            decls.replace("CONFIG", CONFIG).replace("ITEMS", ITEMS)
         );
         let found = kept_stops(&decls, &body);
         assert_eq!(!found.is_empty(), stops, "{decls}\n{body}\n{found:?}");

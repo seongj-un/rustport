@@ -270,7 +270,10 @@ type flow struct {
 // by its key in every turn.
 func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.IndexExpr) *ast.RangeStmt) (f flow) {
 	cur, _ := stack[len(stack)-1].(ast.Expr)
-	pointer := false // cur is, or has, a pointer to a part
+	// pointer: cur is, or has, a pointer to a part, or a variable that may be
+	// one. A pointer that is taken out of a slice or a map is none: what that
+	// is in Rust is for the model to say.
+	pointer := isPointer(info.TypeOf(cur))
 	shares := func(t types.Type) bool {
 		return x.mayShare(t) || pointer && t != nil && !x.isShared(t)
 	}
@@ -293,7 +296,7 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 			cur = p
 			continue
 		case *ast.StarExpr:
-			cur = p
+			cur, pointer = p, false
 			continue
 		case *ast.IndexExpr:
 			if p.X != cur {
@@ -302,7 +305,7 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 			if own != nil && f.in == nil && localOf(cur, info) != nil {
 				f.in = own(p)
 			}
-			cur = p
+			cur, pointer = p, false
 			continue
 		case *ast.SliceExpr:
 			if p.X != cur {
@@ -315,7 +318,7 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 			if sel != nil && (p.X != cur || sel.Kind() != types.FieldVal) {
 				return
 			}
-			cur = p
+			cur, pointer = p, false
 			continue
 		case *ast.UnaryExpr: // `p := &cfg`
 			if p.Op != token.AND {
@@ -1184,10 +1187,9 @@ func countUses(all []localUse, given *touched, recv *types.Var) *useCounts {
 	for i, u := range all {
 		var d done
 		if u.touches.meets(given) {
-			if (u.flags != useFlags{rebound: true}) {
-				d.used = 1
-			}
-			if u.flags.mutated || u.flags.behind || u.flags.passed || u.flags.addressed || u.flags.keptWritten {
+			d.used = 1
+			// `sizes = [2]int{}` writes into what `sizes[:]` is a slice of.
+			if u.flags.rebound || u.flags.mutated || u.flags.behind || u.flags.passed || u.flags.addressed || u.flags.keptWritten {
 				d.changed = 1
 			}
 		}
