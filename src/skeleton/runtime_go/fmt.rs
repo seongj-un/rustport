@@ -21,6 +21,9 @@ use super::os;
 use super::strconv;
 use super::{Ptr, unicode};
 
+#[allow(unused_imports)]
+pub use super::scan::{fscan, fscanf, fscanln, sscan, sscanf, sscanln};
+
 /// A value as Go's `fmt` sees it: its kind, its Go type and what it holds.
 #[derive(Debug, Clone)]
 pub enum V {

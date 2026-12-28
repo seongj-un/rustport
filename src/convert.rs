@@ -680,7 +680,7 @@ impl Outside<'_> {
 /// Stops before any model call: the program changes files in a way v1
 /// cannot convert (`unlinkSync`, `Path.unlink`, `remove`), uses local time
 /// where the entry point reaches it (`getFullYear`, `new Date()`), calls
-/// a standard C function the runtime does not have (`time`, `fseek`), or
+/// a standard C function the runtime does not have (`time`, `system`), or
 /// has another kind of [`Outside`].
 /// Writes a report with the calls and returns `false` (the conversion is
 /// not complete).
@@ -692,11 +692,11 @@ fn stop_outside_v1(
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
     let asynchronous = "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 적힌 순서대로만 실행합니다, docs/convert.md)";
-    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, fseek 등은 v1 범위 밖, docs/convert-c.md)";
+    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, system 등은 v1 범위 밖, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
-    let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, docs/convert.md)";
+    let class_uses = "Rust로 옮기면 원본과 다르게 동작하는 클래스 사용이 있어 모델을 부르지 않고 멈췄습니다(상속한 클래스로 정적 필드에 대입, 오류 클래스의 name·message getter, 클래스의 멤버가 아닌 함수가 쓰는 this, docs/convert.md)";
     let declared = "값 없이 선언만 한 이름(declare const, .d.ts의 전역)을 읽는 코드가 있어 모델을 부르지 않고 멈췄습니다(값을 실행 환경이 주므로 소스만으로는 옮길 수 없습니다, docs/convert.md)";
     let changed_constants = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나 규칙이 볼 수 없는 곳에서 바꿀 수 있는 코드가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 처음 값만 읽습니다, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";

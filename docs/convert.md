@@ -143,6 +143,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 정적 필드를 상속한 클래스의 이름으로 대입하면(`NotFound.count = 5`, 필드는 `AppError.count`) JavaScript는 `NotFound`에 새 필드를 만들고 `AppError.count`는 그대로 둡니다. 상태는 하나뿐이므로 `class use outside the v1 range (a static field assigned through a subclass)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `class_uses_outside_v1`). `this.count += 1`로 대입하는 정적 메서드와 정적 setter는 상속한 클래스로 부를 때(`NotFound.bump()`, `NotFound.total = 5`, `NotFound`의 정적 메서드 안의 `this.bump()`) 멈춥니다. 클래스를 변수나 매개변수에 담아 부르는 것(`const K = NotFound; K.bump()`)은 찾지 못합니다. `AppError.count += 1`은 표시하지 않습니다.
   - 오류 클래스의 `get name()`과 `get message()`는 메서드로 옮기지만, 잡은 오류의 `name()`과 `message()`는 필드를 읽으므로 `class use outside the v1 range (a getter for the name or message of an error)`로 표시하고 멈춥니다. 그 클래스나 상속한 클래스의 이름이 진입점에서 닿는 코드에 나올 때입니다.
   - 위의 두 경우를 진입점에서 닿는 코드에서 찾지 못하면 노트만 남기고 멈추지 않습니다.
+  - 클래스의 멤버가 아닌 함수가 `this`를 쓰면 `class use outside the v1 range (this in a function that is no class member)`로 표시하고 같은 방법으로 멈춥니다(issue #297). 객체 리터럴의 메서드와 접근자(`const own = { n: 0, inc() { return ++this.n; } }`), `function` 식(`own.inc = function () { .. }`), `function` 선언(`function inc(this: Counter) { .. }`)입니다. Rust에서 그 함수는 struct의 필드에 담긴 클로저라 같은 객체의 다른 필드에 닿을 수 없습니다. 클래스로 바꿔 쓰거나 화살표 함수가 바깥 변수를 쓰게 하면 옮길 수 있습니다. 화살표 함수의 `this`는 바깥의 것이고, `this`를 쓰지 않는 메서드는 전과 같습니다. 그런 함수가 진입점에서 닿지 않거나 닿지 않는 함수 안에만 있으면 노트만 남깁니다. 클래스의 메서드 안에 있으면 그 클래스의 이름이 닿는 코드에 나올 때 닿는 것으로 봅니다.
   - 정적 블록(`static { .. }`)은 옮기지 않고 "지원하지 않는 구문"으로 알립니다.
 - TypeScript의 생성자 매개변수 속성(`constructor(public readonly id: number)`)은 필드입니다(issue #157). Node가 `JSON.stringify`와 `Object.keys`에서 먼저 보여 주므로 선언한 필드보다 앞에 둡니다. `private`과 `protected`도 필드이고, `note?: string`은 다른 선택 필드처럼 `Option`입니다. 필드에 넣는 코드는 생성자를 쓰는 모델이 씁니다.
 - TypeScript의 interface에 클래스의 객체를 넣으면 trait입니다(issue #157). 모듈 최상위에 선언하고 메서드(`write(line: string): void`나 `flush: () => number`)가 있는 interface만 봅니다. 클래스에 `implements`가 없어도, interface를 기대하는 자리에 그 클래스의 객체를 주면 됩니다.
@@ -237,6 +238,12 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
   - 현재 시각: `new Date()`, `Date()`, `Date.now()`
   - 진입점에서 닿는 코드에 있으면 프런트엔드가 `local time outside the v1 range (<이름>)`로 표시하고, `convert`가 파일 작업처럼 모델을 부르지 않고 멈춥니다(보고서 `local_time_outside_v1`).
     - 닿는 코드는 모듈 최상위 코드에서 시작해, 부르거나 값으로 넘기는(`items.map(format)`) 함수를 따라갑니다.
+    - 호출이 이름으로 가리키지 않는 함수도 닿는 것으로 봅니다(issue #263, `frontends/ts/reach.mjs`). 전에는 인터페이스나 부모 클래스를 거쳐 불리는 메서드 안의 `Date.now()`를 "닿지 않는 함수"라고 안내하고 지나갔습니다.
+      - 닿는 코드가 `x.now`, `x["now"]`, `const { now } = x`로 꺼내는 이름과 같은 이름의 클래스 메서드는 모두 닿습니다. 정적 필드에 담은 함수(`static now = () => ..`)도 메서드로 봅니다. `x`의 타입이 프로젝트 클래스나 라이브러리 타입이면, 그 타입의 필수 멤버 이름을 모두 가진 클래스의 메서드만 닿습니다. `x[key]`처럼 키를 모르면 그 타입의 모든 이름을 꺼낸 것으로 보고, 그 타입의 이름도 다 알 수 없으면(`any`, `object`, 타입 매개변수, `Record<string, ..>`) 모든 클래스의 모든 메서드가 닿습니다. 숫자 키(`args[0]`, `rows[i]`)는 메서드를 꺼내지 않습니다.
+      - 클래스를 값으로 쓰면(`{ job: Job }`, `make(Job)`) 그 생성자와 필드 초기값이 닿고, `import * as commands`를 값으로 쓰거나 `commands[name]`으로 읽으면 내보낸 함수와 클래스가 모두 닿습니다.
+      - 언어가 스스로 부르는 `toString`, `toLocaleString`, `valueOf`, `toJSON`, `then`, `next`, `return`, `throw`와 이름을 계산하는 메서드(`[Symbol.iterator]`)는 늘 닿는 것으로 봅니다. 라이브러리 클래스의 메서드를 다시 정의한 것(`Map`의 자식 클래스의 `set`)과, 타입 검사기가 모르는 클래스(`Writable`) 아래 클래스의 메서드도 그렇습니다.
+      - 라이브러리 함수에 객체를 넘기면 그 매개변수의 타입에 있는 이름을 꺼낸 것으로 봅니다(`new Proxy(x, handler)`의 `get`).
+      - 이름으로 판단하므로, 실제로는 불리지 않는데 이름이 같아 멈추는 메서드가 있을 수 있습니다.
     - 최상위 `const`, `let`, `var`, 구조 분해의 초기값과 패턴의 기본값도 최상위 코드입니다(issue #155). 전에는 `let got = stamp()`나 `const { at } = stamp()`만 부르는 `stamp`를 닿지 않는 함수로 봐서, 그 안의 `Date.now()`에서 멈추지 않았습니다.
     - 클래스 필드의 초기값도 봅니다(issue #31). 인스턴스 필드는 생성자와 함께 `new`가 돌리므로 생성자(없으면 필드 초기값만의 단위)에 넣고, `static` 필드는 모듈이 읽힐 때 돌므로 최상위 코드로 봅니다.
     - 부모 클래스의 필드 초기값도 `new`가 돌립니다(issue #35). 생성자 없는 자식 클래스의 암묵적 `super()`, 부모에 생성자가 없을 때의 명시적 `super()`, 자기 필드도 생성자도 없는 클래스(`class Task extends Base {}`)를 모두 부모로 따라갑니다. 프로젝트 클래스의 `new`와 `super()`는 타입 검사기가 고른 생성자보다 그 클래스가 실제로 먼저 돌리는 단위를 앞세웁니다. 생성자 없는 클래스의 시그니처는 가장 가까운 조상의 생성자라, 그 사이 클래스의 필드 초기값(`Later extends Dated extends Root`에서 `Dated`의 `on = new Date()`)을 건너뛰기 때문입니다(issue #37).
@@ -244,6 +251,15 @@ Python에서 콜백이 쓰는 지역 변수가 `self`나 매개변수에서 꺼�
     - 시각 글자 판정은 타입 매개변수(`T extends "2024-01-01T09:00"`)도 제약을 풀어 봅니다(issue #35).
     - 필드 초기값만 있는 클래스를 값으로 넘겨도(`KINDS.push(Circle)`) 콜백으로 보지 않습니다. 전에는 함수로 여겨 프런트엔드가 `TypeError`로 멈췄습니다(issue #35).
     - 아무도 부르지 않는 함수에만 있으면 멈추지 않고 `notes`에 남깁니다.
+    - `new Date(year, month, ...)`만은 프로그램이 `Date` 값을 한 번도 읽지 않으면 멈추지 않고 `notes`에 남깁니다(issue #236, `frontends/ts/date_reads.mjs`). CSV 행을 튜플로 바꾸며 날짜를 첫 칸에 넣고 다시 쓰지 않는 프로그램이 그렇습니다. 크레이트에서 이 값의 타입은 `js::Date`입니다. UTC로만 계산하므로 담긴 시각은 원본과 시간대만큼 다를 수 있습니다.
+      - 프로젝트의 모든 코드를 봅니다. 닿지 않는 함수에서 읽어도 읽는 것이고, 한 곳에서라도 읽으면 전과 같이 멈춥니다.
+      - 타입에 `Date`가 들어 있는 값(튜플, 배열, 객체, 클래스, 함수, 타입 매개변수 포함)마다 놓인 자리를 봅니다. 읽지 않는 자리는 정해 둔 것뿐입니다. 변수·필드·매개변수·반환값에 넣기, 배열·객체 리터럴에 담기, 프로젝트 함수에 넘기기, 다른 칸이나 필드 꺼내기(`row[1]`, `const { name } = entry`), 배열의 `for...of`와 `length`, `map`, `forEach`, `filter`, `find`, `some`, `every`, `push`입니다.
+      - 나머지는 모두 읽는 것으로 봅니다. `Date`의 메서드, 비교와 `undefined` 검사, 계산, 문자열에 넣기, `console.log`·`JSON.stringify`·`sort` 같은 라이브러리 함수에 넘기기, `Map`과 `Set`에 넣기, 펼치기(`...`), `await`, `throw`가 그렇습니다.
+      - 값은 같은 타입의 자리나, 멤버마다 타입이 같은 자리로만 갈 수 있습니다. 자리의 타입에 그 `Date`가 보이지 않으면(`any`, `unknown`, `object`, `{ name: string }`) 읽는 것으로 봅니다. 배열과 객체 리터럴은 담는 값마다 비교합니다. 비교는 한 단계만 하고, 그 안의 타입이 다르면 읽는 것으로 봅니다. `map`은 콜백의 결과를 결과 배열의 원소 타입과 비교합니다(`rows.map<Named>((r) => r)`는 읽는 것).
+      - `this`는 클래스의 정적이 아닌 멤버 안에서 `this.x`로 쓸 때만 허용합니다. 그 밖의 `this`(값으로 넘기기, 돌려주기, 객체 리터럴의 메서드 안)와 부르지 않고 값으로 꺼낸 메서드(`show: plain.show`, `hooks.show`가 `(() => void) | undefined`여도)는 읽는 것으로 봅니다. 다른 객체의 메서드가 되면 그 객체의 날짜가 `this`에 들어가기 때문입니다. 있는지만 묻는 자리(`if (o.log)`, `!o.log`, `o.log && ..`)는 꺼낸 것이 아닙니다. 배열 메서드에 콜백 하나로 넘기는 것(`rows.map(this.toRow)`)은 괜찮습니다.
+      - 타입으로 알 수 없는 것도 읽는 것으로 봅니다. 유니언이나 타입 매개변수를 거친 호출, 오버로드, 타입 술어(`x is Row`), `this` 매개변수, 타입 매개변수의 멤버로 만든 타입(`Readonly<T>`, `{ [K in keyof T]: T[K] }`), 인덱스 시그니처가 있는 부모 클래스, 클래스 선언의 이름이 아닌 부모(`const Parent: typeof Base`, `extends pick()`), 날짜를 담은 정적 필드, `f(..)<string>`, `import(..)`와 `require`, `eval`, `Reflect`, `Proxy`, `prototype`, 프로그램이 필드를 더한 라이브러리 타입(`interface Error { at?: Date }`), 타입 말고 다른 선언이 든 `.d.ts`가 그렇습니다.
+      - 판정에 드는 일에는 프로그램마다 상한이 있고(공개 프로그램 가운데 가장 큰 것의 약 3배), 넘으면 읽는 것으로 봅니다. 배열과 객체 리터럴이 20겹을 넘어도 그렇습니다.
+      - 그래서 읽지 않는데도 멈추는 모양이 있습니다. `{ start?: Date }` 타입의 변수에 `start`가 타입에 없는 다른 변수를 담는 코드, `return this`로 이어 부르는 클래스, 아주 긴 프로그램이 그렇습니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
 - 비동기 코드(issue #269): 변환한 프로그램은 적힌 순서대로만 실행합니다. 약속을 만든 자리에서 기다리는 코드는 원본도 적힌 순서대로 실행하므로 그대로 옮깁니다.
   - `async` 함수는 보통 함수입니다. `Promise<T>`를 돌려주는 함수의 시그니처는 `T`(던질 수 있으면 `Result<T, Exception>`)를 돌려주고, `await f()`는 그 함수를 부르는 것입니다. 이런 자리가 있는 함수와 최상위 문장의 프롬프트에 그렇게 적습니다(중간 표현의 `waits`).
