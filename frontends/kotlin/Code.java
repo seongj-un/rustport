@@ -1,5 +1,6 @@
 import java.util.List;
 import org.jetbrains.kotlin.ir.declarations.IrClass;
+import org.jetbrains.kotlin.ir.declarations.IrConstructor;
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration;
 import org.jetbrains.kotlin.ir.declarations.IrFunction;
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind;
@@ -98,7 +99,9 @@ final class Code {
     /** Whether the function given for a parameter runs while the call does: the call's code and its own become one. */
     static boolean runsInPlace(IrFunction called, int i) {
         List<IrValueParameter> params = called.getParameters();
-        return called.isInline() && i < params.size() && Types.isFunction(params.get(i).getType()) && !params.get(i).isNoinline()
+        // Array(3) { .. } is none by its declaration.
+        boolean fills = called instanceof IrConstructor && called.getParent() instanceof IrClass of && Types.isArray(of);
+        return (called.isInline() || fills) && i < params.size() && Types.isFunction(params.get(i).getType()) && !params.get(i).isNoinline()
                 && !params.get(i).isCrossinline();
     }
 

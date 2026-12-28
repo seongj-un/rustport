@@ -1,7 +1,9 @@
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jetbrains.kotlin.ir.declarations.IrClass;
 import org.jetbrains.kotlin.ir.declarations.IrTypeParameter;
 import org.jetbrains.kotlin.ir.types.IrType;
@@ -36,6 +38,8 @@ final class Shapes {
     private final Types types;
     /** By a class of the project and the name of one above it: what the class gives for its type parameters. */
     private final Map<IrClass, Map<String, Shape>> supers = new HashMap<>();
+    /** The type parameters whose bound is being written out. */
+    private final Set<IrTypeParameter> bounded = new HashSet<>();
 
     Shapes(Project project) {
         this.project = project;
@@ -67,10 +71,16 @@ final class Shapes {
         if (Types.isArray(type) && Types.arguments(type).isEmpty()) {
             return new Shape(type, graph.node(), new Shape[] {none(null)});
         }
-        List<IrType> given = Types.parameter(type) != null ? List.of() : Types.arguments(type);
+        // Of C : MutableCollection<T> what it holds is known too, of T : Comparable<T> once.
+        IrTypeParameter param = Types.parameter(type);
+        boolean opens = param != null && bounded.add(param);
+        List<IrType> given = param == null || opens ? Types.arguments(Types.bound(type)) : List.of();
         Shape[] args = new Shape[given.size()];
         for (int i = 0; i < args.length; i++) {
             args[i] = fresh(given.get(i), env);
+        }
+        if (opens) {
+            bounded.remove(param);
         }
         return new Shape(type, graph.node(), args.length == 0 ? EMPTY : args);
     }
@@ -89,8 +99,11 @@ final class Shapes {
     Shape asSuper(Shape shape, IrClass target) {
         IrType type = shape.type == null ? null : Types.bound(shape.type);
         IrClass from = type == null ? null : Types.classOf(type);
-        if (from == null || Types.isArray(from) || target == null) {
+        if (from == null || target == null) {
             return null;
+        }
+        if (Types.isArray(from)) {
+            return from == target ? shape : null;
         }
         String name = types.name(target);
         if (types.name(from).equals(name)) {
@@ -171,7 +184,7 @@ final class Shapes {
             }
             return;
         }
-        IrClass type = to.type == null ? null : Types.classOf(to.type);
+        IrClass type = to.type == null ? null : Types.classOf(Types.bound(to.type));
         Shape at = type != null && Types.isArray(type) ? from : asSuper(from, type);
         if (at == null) {
             // Down, by a cast.

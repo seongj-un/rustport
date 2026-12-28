@@ -1,0 +1,409 @@
+## inner_new_field
+class Chain<T> { inner class Node(var value: T) }
+-- val c = Chain<$X>(); val n = c.Node($V); println(n.value)
+## inner_new_method
+class Chain<T> { inner class Node(var value: T) { fun value(): T = value } }
+-- val c = Chain<$X>(); val n = c.Node($V); println(n.value())
+## inner_given_by_outer
+class Chain<T> { inner class Node(var value: T) { fun value(): T = value }; fun node(t: T): Node = Node(t) }
+-- val c = Chain<$X>(); println(c.node($V).value())
+## inner_field_set_outside
+class Chain<T> { inner class Node { var value: T? = null }; val first = Node() }
+-- val c = Chain<$X>(); c.first.value = $V; println(c.first.value)
+## inner_setter_outside
+class Chain<T> { inner class Node { var value: T? = null; fun set(t: T) { value = t } }; val first = Node() }
+-- val c = Chain<$X>(); c.first.set($V); println(c.first.value)
+## low_take_field
+class Low<T>(var v: T) { fun <U : T> take(u: U) { v = u } }
+-- val l = Low<$X>($G); l.take($V); println(l.v)
+## up_returns
+fun <T, U : T> up(u: U): T = u
+-- val o: $X = up<$X, $X>($V); println(o)
+## give_box
+class Box<T>(var v: T)
+fun <T, U : T> give(b: Box<T>, u: U) { b.v = u }
+-- val b = Box<$X>($G); give(b, $V); println(b.v)
+## list_add
+fun <T, U : T> add(b: MutableList<T>, u: U) { b.add(u) }
+-- val b = mutableListOf<$X>(); add(b, $V); println(b[0])
+## holder
+class Raw<T> { var v: T? = null; fun set(t: T) { v = t } }
+-- val b = Raw<$X>(); b.set($V); println(b.v)
+## static_field_inner
+class Chain<T> { inner class Node(var value: T) }
+val c = Chain<$X>()
+val n = c.Node($V)
+-- println("a" + n.value)
+## inner_list
+class Chain<T> { inner class Node { val all = mutableListOf<T>(); fun add(t: T) { all.add(t) } }; val first = Node() }
+-- val c = Chain<$X>(); c.first.add($V); println(c.first.all[0])
+## inner_made_by_function
+class Chain<T> { inner class Node(var value: T) }
+fun <T> make(c: Chain<T>, t: T): Chain<T>.Node = c.Node(t)
+-- val c = Chain<$X>(); println(make(c, $V).value)
+## star_box
+class Box<T>(var v: T) { fun get(): T = v }
+-- val b: Box<*> = Box<$X>($V); println(b.get())
+## inner_below
+open class Chain<T> { inner class Node(var value: T) }
+class Lower : Chain<$X>() { fun made(): Node = Node($V) }
+-- println(Lower().made().value)
+## anonymous_below
+abstract class Ab<T>(var v: T)
+-- val a: Ab<$X> = object : Ab<$X>($V) {}; println(a.v)
+## copy
+fun <T> copy(to: MutableList<in T>, from: List<T>) { for (t in from) to.add(t) }
+-- val a = mutableListOf<$X>(); copy(a, listOf($V)); println(a[0])
+## vararg_all
+fun <T> all(to: MutableCollection<in T>, vararg from: T) { for (t in from) to.add(t) }
+-- val a = mutableListOf<$X>(); all(a, $V); println(a[0])
+## or_default
+fun <T> or(a: T?, b: T): T = a ?: b
+-- println(or(null, $V))
+## fill
+fun <T, C : MutableCollection<T>> fill(c: C, l: List<T>): C { c.addAll(l); return c }
+-- println(fill(mutableListOf<$X>(), listOf($V)))
+## with_self
+class Box<T>(var v: T) { fun <U : T> with(u: U): Box<T> { v = u; return this } }
+-- val b = Box<$X>($G); b.with($V); println(b.v)
+## registry
+class Reg<T> { val l = mutableListOf<T>(); fun <S : T> add(s: S): S { l.add(s); return s }; fun last(): T = l[l.size - 1] }
+-- val r = Reg<$X>(); r.add($V); println(r.last())
+## two_params
+class Two<T, U : T>(u: U) { var a: T = u; fun a(): T = a }
+-- println(Two<$X, $X>($V).a())
+## two_params_write
+class Two<T, U : T> { var a: T? = null; fun set(u: U) { a = u } }
+-- val t = Two<$X, $X>(); t.set($V); println(t.a)
+## interface_of_subtype
+interface Src<T> { fun get(): T }
+class Of<T, U : T>(val u: U) : Src<T> { override fun get(): T = u }
+-- val s: Src<$X> = Of<$X, $X>($V); println(s.get())
+## lambda_made
+fun <T> made(s: () -> T): T = s()
+-- println(made<$X> { $V })
+## lambda_chain
+fun <A, B, C> then(f: (A) -> B, g: (B) -> C): (A) -> C = { a -> g(f(a)) }
+-- println(then({ s: String -> val r: $X = $V; r }, { o -> o })("a"))
+## interface_default
+interface Has<T> { fun it(): T; fun again(): T = it() }
+class H : Has<$X> { override fun it(): $X = $V }
+-- val h: Has<$X> = H(); println(h.again())
+## visitor
+interface Vis<R> { fun num(n: Int): R }
+class Num { fun <R> accept(v: Vis<R>): R = v.num(1) }
+class Ev : Vis<$X> { override fun num(n: Int): $X = $V }
+-- println(Num().accept(Ev()))
+## visitor_override
+interface Vis<R> { fun num(n: Int): R }
+abstract class Ex { abstract fun <R> accept(v: Vis<R>): R }
+class Num : Ex() { override fun <R> accept(v: Vis<R>): R = v.num(1) }
+class Ev : Vis<$X> { override fun num(n: Int): $X = $V; fun go(e: Ex): String = "" + e.accept(this) }
+-- println(Ev().go(Num()))
+## abstract_twice
+abstract class Ab<T> { abstract fun make(): T; fun twice(): T { make(); return make() } }
+class Im : Ab<$X>() { override fun make(): $X = $V }
+-- val a: Ab<$X> = Im(); println(a.twice())
+## below_reads_field
+abstract class Ab<T> { var v: T? = null; fun keep(t: T) { v = t } }
+class Im : Ab<$X>() { fun go() { keep($V); println(v) } }
+-- Im().go()
+## below_generic_method
+abstract class Ab<T> { var v: T? = null; fun <U : T> keep(t: U) { v = t } }
+class Im : Ab<$X>() { fun go() { keep($V); println(v) } }
+-- Im().go()
+## listed_subtype
+fun <T, U : T> opt(u: U): List<T> = listOf(u)
+-- println(opt<$X, $X>($V)[0])
+## data_companion
+data class P<T>(val a: T) { companion object { fun <T, U : T> of(u: U): P<T> = P(u) } }
+-- val p: P<$X> = P.of<$X, $X>($V); println(p.a)
+## log_inside
+class Log<T> { var v: T? = null; fun <U : T> take(u: U) { v = u }; fun show(): String = "" + v }
+-- val l = Log<$X>(); l.take($V); println(l.show())
+## linked_anonymous
+class L<T> : Iterable<T> { inner class N(val v: T) { var next: N? = null }; var head: N? = null; fun add(t: T) { val n = N(t); n.next = head; head = n }; override fun iterator(): Iterator<T> = object : Iterator<T> { var at = head; override fun hasNext() = at != null; override fun next(): T { val t = at!!.v; at = at!!.next; return t } } }
+-- val l = L<$X>(); l.add($V); for (i in l) println(i)
+## linked_walk
+class L<T> : Iterable<T> { inner class N(val v: T) { var next: N? = null }; var head: N? = null; fun add(t: T) { val n = N(t); n.next = head; head = n }; inner class Walk : Iterator<T> { var at = head; override fun hasNext() = at != null; override fun next(): T { val t = at!!.v; at = at!!.next; return t } }; override fun iterator(): Iterator<T> = Walk() }
+-- val l = L<$X>(); l.add($V); for (i in l) println(i)
+## own_map
+class M<K, W> { inner class E(val k: K, val v: W); val all = mutableListOf<E>(); fun put(k: K, v: W) { all.add(E(k, v)) }; operator fun get(i: Int): W = all[i].v }
+-- val m = M<String, $X>(); m.put("a", $V); println(m[0])
+## inner_by_getter
+class L<T> { inner class N(val v: T) { fun v(): T = v }; var head: N? = null; fun add(t: T) { head = N(t) }; fun head(): N? = head }
+-- val l = L<$X>(); l.add($V); println(l.head()!!.v())
+## inner_set_read_inside
+class L<T> { inner class N { var v: T? = null; fun set(t: T) { v = t } }; val head = N(); fun show(): String = "" + head.v }
+-- val l = L<$X>(); l.head.set($V); println(l.show())
+## inner_builder
+class L<T> { inner class B { var v: T? = null; fun with(t: T): B { v = t; return this }; fun build(): T? = v }; fun b(): B = B() }
+-- val l = L<$X>(); println(l.b().with($V).build())
+## inner_builder_list
+class L<T> { inner class B { val v = mutableListOf<T>(); fun with(t: T): B { v.add(t); return this }; fun build(): List<T> = v }; fun b(): B = B() }
+-- val l = L<$X>(); for (s in l.b().with($V).build()) println(s)
+## inner_of_inner
+class L<T> { inner class A { inner class B(val v: T) } }
+-- val l = L<$X>(); val a = l.A(); val b = a.B($V); println(b.v)
+## not_generic_outer
+class L { inner class N<T>(val v: T) }
+-- val l = L(); val b = l.N<$X>($V); println(b.v)
+## lazy_value
+class Z<T>(make: () -> T) { val v by lazy(make) }
+-- val z = Z<$X> { $V }; println(z.v)
+## scope_functions
+fun <T> T.also2(f: (T) -> Unit): T { f(this); return this }
+-- val o: $X = $V; println(o.also2 { }.let { it }.run { this }.apply { }.also { })
+## with_receiver
+class R<T>(val t: T) { fun <Q> on(f: R<T>.() -> Q): Q = f() }
+-- println(R<$X>($V).on { t })
+## extension_generic
+fun <T> List<T>.second(): T = this[1]
+-- println(listOf<$X>($V, $V).second())
+## pair_to
+fun <A, B> swap(p: Pair<A, B>): Pair<B, A> = p.second to p.first
+-- val o: $X = $V; println(swap(o to 1).second)
+## operator_generic
+class Bag<T> { val all = mutableListOf<T>(); operator fun plusAssign(t: T) { all.add(t) }; operator fun get(i: Int): T = all[i]; operator fun invoke(): T = all[0] }
+-- val b = Bag<$X>(); b += $V; println(b[0]); println(b())
+## destructured
+data class D<T>(val a: T, val b: Int)
+-- val o: $X = $V; val (a, b) = D(o, 1); println(a)
+## when_smart
+sealed interface Res<out T>
+data class Ok<out T>(val v: T) : Res<T>
+object No : Res<Nothing>
+fun <T> value(r: Res<T>, other: T): T = when (r) { is Ok -> r.v; is No -> other }
+-- println(value(Ok<$X>($V), $G))
+## inline_reified_free
+inline fun <T, R> T.pipe(f: (T) -> R): R = f(this)
+-- val o: $X = $V; println(o.pipe { it })
+## property_generic
+class C2<T>(t: T) { val v: T = t; val w: T get() = v }
+-- println(C2<$X>($V).w)
+## extension_property
+class Box<T>(var v: T)
+val <T> Box<T>.held: T get() = v
+-- println(Box<$X>($V).held)
+## chain_of_bounds
+fun <A, B : A, C : B> far(c: C): A = c
+-- println(far<$X, $X, $X>($V))
+## nullable_bound
+class Low<T>(var v: T?) { fun <U : T?> take(u: U) { v = u } }
+-- val l = Low<$X>(null); l.take($V); println(l.v)
+## array_index
+-- val a = arrayOf<$X>($V); println(a[0])
+## array_init
+-- val a = Array<$X>(1) { $V }; println(a[0])
+## array_set
+-- val a = arrayOfNulls<$X>(1); a[0] = $V; println(a[0])
+## array_loop
+-- for (x in arrayOf<$X>($V)) println(x)
+## array_map
+-- println(arrayOf<$X>($V).map { it }.first())
+## array_grow
+-- println(arrayOf<$X>($V).copyOf(2)[0])
+## array_plus
+-- println((arrayOf<$X>($V) + $V)[1])
+## array_text
+-- println(arrayOf<$X>($V).contentToString())
+## array_deep
+-- println(arrayOf(arrayOf<$X>($V)).contentDeepToString())
+## array_nested_set
+-- val g = Array(2) { arrayOfNulls<$X>(2) }; g[0][1] = $V; println(g[0][1])
+## pair_first
+-- println(Pair<$X, Int>($V, 1).first)
+## pair_text
+-- println(Pair<$X, Int>($V, 1))
+## by_let
+-- val o: $X = $V; println(o.let { it })
+## by_run
+-- val o: $X = $V; println(o.run { this })
+## by_with
+-- val o: $X = $V; println(with(o) { this })
+## by_apply
+-- val o: $X = $V; println(o.apply { })
+## takeif
+-- val o: $X = $V; println(o.takeIf { true })
+## elvis
+-- val o: $X? = $V; println(o ?: $V)
+## notnull
+-- val o: $X? = $V; println(o!!)
+## by_requireNotNull
+-- val o: $X? = $V; println(requireNotNull(o))
+## by_if
+-- val o: $X = if (Math.abs(1) > 0) $V else $V; println(o)
+## by_when
+-- val o: $X = when (Math.abs(1)) { 1 -> $V; else -> $V }; println(o)
+## by_try
+-- val o: $X = try { $V } catch (e: Exception) { $V }; println(o)
+## template
+-- val o: $X = $V; println("a$o")
+## plus_text
+-- val o: $X = $V; println("a" + o)
+## plus_assign
+-- val o: $X = $V; var s = "a"; s += o; println(s)
+## by_toString
+-- val o: $X = $V; println(o.toString())
+## sysout
+-- val o: $X = $V; System.out.println(o)
+## by_printf
+-- val o: $X = $V; System.out.printf("%s", o)
+## by_format
+-- val o: $X = $V; println("%s".format(o))
+## string_format
+-- val o: $X = $V; println(String.format("%s", o))
+## sb_append
+-- val o: $X = $V; println(StringBuilder().append(o).toString())
+## by_buildString
+-- val o: $X = $V; println(buildString { append(o) })
+## join_list
+-- println(listOf<$X>($V).joinToString())
+## join_map_tpl
+-- println(listOf<$X>($V).joinToString("-") { "<$it>" })
+## join_array
+-- println(arrayOf<$X>($V).joinToString(", "))
+## valueOf
+-- val o: $X = $V; println(java.lang.String.valueOf(o as Any))
+## list_text
+-- println(listOf<$X>($V))
+## list_get
+-- println(listOf<$X>($V).get(0))
+## list_getOrElse
+-- println(listOf<$X>().getOrElse(0) { $V })
+## list_map
+-- println(listOf(1).map<Int, $X> { $V })
+## list_mapNotNull
+-- println(listOf<$X>($V).mapNotNull { it }[0])
+## list_flatMap
+-- println(listOf(1).flatMap { listOf<$X>($V) }[0])
+## list_flatten
+-- println(listOf(listOf<$X>($V)).flatten()[0])
+## list_plus
+-- println((listOf<$X>() + $V)[0])
+## list_chunked
+-- println(listOf<$X>($V).chunked(1)[0][0])
+## list_zip_second
+-- println(listOf(1).zip(listOf<$X>($V))[0].second)
+## list_zip_map
+-- println(listOf(1).zip(listOf<$X>($V)) { _, b -> b }[0])
+## list_withIndex
+-- for ((i, x) in listOf<$X>($V).withIndex()) println(x)
+## list_forEachIndexed
+-- listOf<$X>($V).forEachIndexed { _, x -> println(x) }
+## list_fold
+-- println(listOf(1).fold($V as $X) { a, _ -> a })
+## list_reduce
+-- println(listOf<$X>($V, $V).reduce { a, b -> b })
+## list_partition
+-- println(listOf<$X>($V).partition { true }.first[0])
+## list_groupBy_value
+-- println(listOf(1).groupBy({ it }, { $V as $X })[1])
+## list_associateWith
+-- println(listOf(1).associateWith { $V as $X }[1])
+## list_maxBy
+-- println(listOf<$X>($V).maxByOrNull { 1 })
+## list_sortedWith
+-- println(listOf<$X>($V).sortedWith { _, _ -> 0 }[0])
+## list_iterator
+-- val i = listOf<$X>($V).iterator(); while (i.hasNext()) println(i.next())
+## list_component
+-- val (a) = listOf<$X>($V); println(a)
+## list_unzip
+-- println(listOf(1 to ($V as $X)).unzip().second[0])
+## list_removeLast
+-- val l = mutableListOf<$X>($V); println(l.removeLast())
+## list_set_old
+-- val l = arrayListOf<$X>($V); println(l.set(0, $V))
+## list_plusAssign_all
+-- val l = mutableListOf<$X>(); l += listOf<$X>($V); println(l[0])
+## list_ctor
+-- println(ArrayList<$X>(listOf<$X>($V))[0])
+## list_builder
+-- println(buildList<$X> { add($V) }[0])
+## list_destruct_lambda
+-- listOf(1 to ($V as $X)).forEach { (_, b) -> println(b) }
+## deque_removeFirst
+-- val d = ArrayDeque<$X>(); d.addLast($V); println(d.removeFirst())
+## deque_java
+-- val d = java.util.ArrayDeque<$X>(); d.push($V); println(d.pop())
+## map_get
+-- val m = HashMap<String, $X>(); m["a"] = $V; println(m["a"])
+## map_put
+-- val m = HashMap<String, $X>(); m.put("a", $V); println(m.put("a", $V))
+## map_getOrPut
+-- println(HashMap<String, $X>().getOrPut("a") { $V })
+## map_values_loop
+-- for (v in mapOf("a" to ($V as $X)).values) println(v)
+## map_loop
+-- for ((k, v) in mapOf("a" to ($V as $X))) println(v)
+## map_forEach
+-- mapOf("a" to ($V as $X)).forEach { (k, v) -> println(v) }
+## map_forEach_java
+-- HashMap(mapOf("a" to ($V as $X))).forEach { k, v -> println(v) }
+## map_mapValues
+-- println(mapOf("a" to 1).mapValues { $V as $X }["a"])
+## map_plus
+-- println((mapOf<String, $X>() + ("a" to ($V as $X)))["a"])
+## map_merge
+-- val m = HashMap<String, $X>(); m.merge("a", $V) { a, _ -> a }; println(m["a"])
+## map_computeIfAbsent
+-- println(HashMap<String, $X>().computeIfAbsent("a") { $V })
+## map_tree
+-- val m = java.util.TreeMap<String, $X>(); m["a"] = $V; println(m.firstEntry().value)
+## map_iterator
+-- val i = mapOf("a" to ($V as $X)).iterator(); println(i.next().value)
+## seq_map
+-- println(listOf(1).asSequence().map { $V as $X }.first())
+## seq_generate
+-- println(generateSequence<$X>($V) { null }.first())
+## result_get
+-- println(runCatching<$X> { $V }.getOrNull())
+## result_fold
+-- println(runCatching<$X> { $V }.fold({ it }, { $V }))
+## result_onSuccess
+-- runCatching<$X> { $V }.onSuccess { println(it) }
+## by_lazy
+-- val l = lazy<$X> { $V }; println(l.value)
+## optional
+-- println(java.util.Optional.of<$X>($V).get())
+## by_stream
+-- println(listOf(1).stream().map<$X> { $V }.toList()[0])
+## supplier
+-- val s = java.util.function.Supplier<$X> { $V }; println(s.get())
+## function_invoke
+-- val f: (Int) -> $X = { $V }; println(f.invoke(1))
+## function_list
+-- val f = listOf<() -> $X>({ $V }); println(f[0]())
+## function_ref
+-- fun made(): $X { return $V }; val f = ::made; println(f())
+## function_param
+-- fun use(f: ($X) -> Unit) { f($V) }; use { println(it) }
+## function_var
+-- var o: $X? = null; val f = { o = $V }; f(); println(o)
+## closure
+-- val o: $X = $V; val f = { println(o) }; f()
+## any_smart
+-- val o: Any? = $V; if (o != null) println(o)
+## any_list
+-- val l = mutableListOf<Any>(); l.add($V); println(l[0])
+## error_text
+-- val o: $X = $V; error(o)
+## writer
+-- val o: $X = $V; val w = java.io.PrintWriter(System.out); w.println(o)
+## by_filterIsInstance
+-- println(listOf<Any>($V).filterIsInstance<Any>()[0])
+## entry_text
+-- for (e in mapOf(1 to ($V as $X))) println(e)
+## entry_toPair
+-- println(mapOf(1 to ($V as $X)).entries.first().toPair())
+## default_param
+-- fun shown(o: $X = $V) { println(o) }; shown()
+## named_param
+-- fun shown(a: Int, o: $X) { println(o) }; shown(o = $V, a = 1)
+## priority_queue
+-- val q = java.util.PriorityQueue<$X> { _, _ -> 0 }; q.add($V); println(q.poll())
+## associateTo
+-- println(listOf(1).associateTo(HashMap<Int, $X>()) { it to ($V as $X) }[1])
+## spread
+-- fun <T> all(vararg t: T): List<T> { return listOf(*t) }; println(all(*arrayOf<$X>($V))[0])

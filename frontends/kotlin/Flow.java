@@ -745,6 +745,10 @@ final class Flow {
         }
         Project.MethodInfo info = project.method(called);
         if (info == null && !project.isProject(called)) {
+            if (called.getName().asString().equals("plus") && project.library.isOperator(called)) {
+                // "a" + b; a number has no part in this.
+                text(tree, args.get(1));
+            }
             return uses.call(tree, called, args);
         }
         IrFunction target = Project.target(called);

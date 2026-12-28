@@ -92,6 +92,10 @@ final class LibraryUse {
         if (member == null) {
             return result;
         }
+        if (member.name().equals("filterIsInstance")) {
+            // Its type does not say that the elements are those of the list.
+            shapes.flow(held(args.get(0)), held(result));
+        }
         uses(tree, called, member, args);
         if (member.is("null") && Types.isFlexible(tree.getType())) {
             // The node may be the one of what the collection holds.
@@ -132,10 +136,11 @@ final class LibraryUse {
                 boolean isWhole = param.getVarargElementType() == null && isText(member, param.getType(), i);
                 IrExpression last = tree.getArguments().get(tree.getArguments().size() - 1);
                 boolean isMapped = member.is("joins") && i == 0 && last != null && Types.isFunction(last.getType());
-                flow.text(tree.getArguments().get(i), isMapped ? null : isWhole ? arg : held(arg));
+                boolean isContent = i == 0 && name.startsWith("content");
+                flow.text(tree.getArguments().get(i), isMapped ? null : isContent ? content(name, arg) : isWhole ? arg : held(arg));
             }
-            if (member.is("hash") && name.equals("hashCode")) {
-                flow.hash(tree, arg);
+            if (member.is("hash") && (name.equals("hashCode") || name.startsWith("content") && name.endsWith("HashCode"))) {
+                flow.hash(tree, name.startsWith("content") ? content(name, arg) : arg);
             }
             if (!isReceiver) {
                 nulls(tree, called, member, args, i);
@@ -181,6 +186,15 @@ final class LibraryUse {
 
     private static IrValueParameter params(IrFunction called, int i) {
         return called.getParameters().get(Math.min(i, called.getParameters().size() - 1));
+    }
+
+    /** What {@code contentToString} shows of an array, and {@code contentDeepToString} of one that holds more of them. */
+    private Shapes.Shape content(String name, Shapes.Shape array) {
+        Shapes.Shape at = held(array);
+        while (name.startsWith("contentDeep") && at != null && at.type() != null && Types.isArray(at.type())) {
+            at = held(at);
+        }
+        return at;
     }
 
     private Shapes.Shape held(Shapes.Shape shape) {

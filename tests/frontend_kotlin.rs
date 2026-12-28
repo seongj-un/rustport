@@ -34,7 +34,8 @@ fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {
 
 fn read_files(files: &[(&str, &str)]) -> Program {
     let dir = folder(files);
-    extract_kotlin(&dir.path().join("src")).unwrap_or_else(|e| panic!("{e}"))
+    extract_kotlin(&dir.path().join("src"))
+        .unwrap_or_else(|e| panic!("{e}\n{}", e.log().unwrap_or_default()))
 }
 
 /// A program of one file, `Main.kt`.
@@ -1000,5 +1001,112 @@ fn a_type_argument_has_null_where_java_finds_it() {
     ] {
         let found = part(&kotlin, class);
         assert!(found.lines().any(|l| l == line), "{line}\n{found}");
+    }
+}
+
+/// A value goes from where it is made to where its text or its order is used
+/// by every way in `ways.txt`: `$V` is the value, `$X` its type and `$G`
+/// another one that is there before it.
+#[test]
+fn a_text_and_an_order_are_followed_by_every_way() {
+    let kinds = [
+        // (name, type, value, another, what is found: none for the last two)
+        (
+            "text",
+            "Item",
+            "Item()",
+            "Item()",
+            "text that differs from run to run (toString of ",
+        ),
+        (
+            "order",
+            "Set<Color>",
+            "HashSet(listOf(Color.RED, Color.GREEN))",
+            "setOf<Color>()",
+            "order that differs from run to run (HashSet by the enum ",
+        ),
+        ("word", "String", "\"a\"", "\"b\"", ""),
+        (
+            "list",
+            "List<Color>",
+            "listOf(Color.RED)",
+            "listOf<Color>()",
+            "",
+        ),
+        ("fails", "Bad", "Bad()", "Bad()", ""),
+    ];
+    let mut ways = Vec::new();
+    for way in include_str!("fixtures/kotlin/ways.txt")
+        .split("## ")
+        .skip(1)
+    {
+        let (name, rest) = way.split_once('\n').unwrap();
+        let (declared, body) = match rest.strip_prefix("-- ") {
+            Some(body) => ("", body),
+            None => rest.split_once("\n-- ").unwrap(),
+        };
+        ways.push((name, declared, body.trim_end()));
+    }
+    let mut files = vec![(
+        "Base.kt".to_string(),
+        "package base\n\nclass Item(val n: Int = 1)\n\nenum class Color { RED, GREEN }\n\nclass Bad(val n: Int = 1) {\n    override fun toString(): String = if (n > 0) throw IllegalStateException(\"t\") else \"a\"\n}\n".to_string(),
+    )];
+    let mut main = String::from("fun main() {\n");
+    for (kind, ty, value, other, _) in &kinds {
+        for (name, declared, body) in &ways {
+            let of = |t: &str| {
+                t.replace("$X", ty)
+                    .replace("$V", value)
+                    .replace("$G", other)
+            };
+            let text = format!(
+                "package {kind}.{name}\n\nimport base.*\n\n{}\n\nfun go() {{ {} }}\n",
+                of(declared),
+                of(body)
+            );
+            files.push((format!("{kind}/{name}.kt"), text));
+            main.push_str(&format!(
+                "    try {{ {kind}.{name}.go() }} catch (e: IllegalStateException) {{ }}\n"
+            ));
+        }
+    }
+    files.push(("Main.kt".to_string(), main + "}\n"));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let program = read_files(&files);
+    for (kind, _, _, _, expected) in &kinds {
+        for (name, declared, body) in &ways {
+            let file = format!("{kind}/{name}.kt");
+            let found: Vec<&str> = program
+                .unsupported
+                .iter()
+                .filter(|u| u.file == file)
+                .map(|u| u.construct.as_str())
+                .collect();
+            let is_right = match *expected {
+                "" => found.is_empty(),
+                start => found.len() == 1 && found[0].starts_with(start),
+            };
+            assert!(is_right, "{file}: {found:?}\n{declared}\n{body}");
+        }
+    }
+    // What a text needs to run is run on every way too.
+    for module in &program.modules {
+        let functions = module.items.iter().filter_map(|i| match i {
+            Item::Class(c) if i.jvm().unwrap().file => {
+                c.methods.iter().find(|m| m.function.name == "go")
+            }
+            _ => None,
+        });
+        for method in functions.filter(|_| module.file.starts_with("fails/")) {
+            // `requireNotNull` has one of its own.
+            let raises = &method.function.raises;
+            let is_there = raises
+                .iter()
+                .any(|r| r == "java.lang.IllegalStateException");
+            assert!(is_there, "{}: {raises:?}", module.file);
+        }
     }
 }
