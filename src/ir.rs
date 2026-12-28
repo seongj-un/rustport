@@ -79,7 +79,8 @@ pub struct Program {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
     /// Java: the first places, at most three, that use each member of
-    /// `library_calls`, sorted by member and place.
+    /// `library_calls`, sorted by member and place. A member that takes a
+    /// regular expression has them for each expression it is given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_uses: Vec<LibraryUse>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
@@ -144,6 +145,11 @@ pub struct LibraryUse {
     pub file: String,
     /// The line with the name of the member.
     pub line: u32,
+    /// The regular expression the call is given (`\s+` of
+    /// `text.split("\\s+")`): a constant, or the program is outside the
+    /// range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
 }
 
 /// Python: one use of a standard function the runtime has in a module of

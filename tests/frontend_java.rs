@@ -2975,6 +2975,68 @@ public class Main {
     assert_eq!(members, program.library_calls);
 }
 
+/// Every regular expression the program gives a method, by its value,
+/// however many places come before it.
+#[test]
+fn a_regular_expression_is_there_by_its_value() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static final String COMMA = "," + "\\s*";
+
+    public static void main(String[] args) {
+        String text = args[0];
+        System.out.println(text.split("\\s+").length);
+        System.out.println(text.split(" ").length + text.split(" ").length);
+        System.out.println(text.split(" ").length);
+        System.out.println(text.split(" ").length);
+        System.out.println(text.split(" ").length);
+        System.out.println(text.split(COMMA).length + text.split("", 2).length);
+        System.out.println(text.replaceAll("[a-z]", "x").matches("x*"));
+        System.out.println(text.replace("a", "b"));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let given: Vec<(&str, u32, &str)> = program
+        .library_uses
+        .iter()
+        .filter_map(|u| {
+            let name = u.member.strip_prefix("java.lang.String.").unwrap_or("");
+            Some((name, u.line, u.regex.as_deref()?))
+        })
+        .collect();
+    assert_eq!(
+        given,
+        [
+            ("matches(String)", 12, "x*"),
+            ("replaceAll(String,String)", 12, "[a-z]"),
+            ("split(String)", 7, " "),
+            ("split(String)", 8, " "),
+            ("split(String)", 9, " "),
+            ("split(String)", 11, ",\\s*"),
+            ("split(String)", 6, "\\s+"),
+            ("split(String,int)", 11, ""),
+        ]
+    );
+    let split = "java.lang.String.split(String)".to_string();
+    let calls = program.library_calls.iter().filter(|c| **c == split);
+    assert_eq!(calls.count(), 1);
+
+    let unknown = read_files(&[(
+        "Main.java",
+        "class Main { public static void main(String[] args) { System.out.println(\"a\".split(args[0]).length); } }\n",
+    )]);
+    assert_eq!(
+        unsupported(&unknown),
+        [(
+            1,
+            "regular expression outside the v1 range: made at run time"
+        )]
+    );
+}
+
 /// A folder is told apart by the record, not by the name of the call, and a
 /// file that is added to is not one that is written anew.
 #[test]

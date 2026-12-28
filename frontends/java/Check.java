@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TreeMap;
@@ -82,17 +83,20 @@ final class Check extends TreePathScanner<Void, Void> {
             "java.lang.Package", "java.lang.StackWalker");
     private static final Set<String> CLOCK = Set.of("currentTimeMillis()", "nanoTime()");
 
-    /** Places kept of one member. */
+    /** Places kept of one member, or of one with the same pattern. */
     private static final int PLACES = 3;
 
-    /** A place that uses a member of the JDK. */
+    /** A member of the JDK; {@code regex}: the regular expression it is given, empty for one that takes none. */
+    record Used(String member, Optional<String> regex) {}
+
+    /** A place that uses it. */
     record Use(String file, int line) {}
 
     private final Project project;
     private final Report report;
     /** The members of the JDK the program uses, as the table names them. */
     /** What the program uses of the JDK, each member with the first places that do. */
-    final Map<String, TreeSet<Use>> uses = new TreeMap<>();
+    final Map<Used, TreeSet<Use>> uses = new TreeMap<>(Comparator.comparing(Used::member).thenComparing(u -> u.regex().orElse("")));
     private Source.Unit unit;
 
     Check(Project project) {
@@ -411,10 +415,15 @@ final class Check extends TreePathScanner<Void, Void> {
     }
 
     private void uses(Tree at, String member) {
+        uses(at, member, null);
+    }
+
+    private void uses(Tree at, String member, String regex) {
         Tree named = at instanceof MethodInvocationTree call ? call.getMethodSelect() : at;
         // In a chain over several lines, the line with the name.
         boolean last = named instanceof MemberSelectTree || named instanceof MemberReferenceTree;
-        TreeSet<Use> places = uses.computeIfAbsent(member, m -> new TreeSet<>(Comparator.comparing(Use::file).thenComparing(Use::line)));
+        TreeSet<Use> places = uses.computeIfAbsent(new Used(member, Optional.ofNullable(regex)),
+                u -> new TreeSet<>(Comparator.comparing(Use::file).thenComparing(Use::line)));
         places.add(new Use(unit.file(), last ? unit.line(unit.end(named) - 1) : unit.line(named)));
         if (places.size() > PLACES) {
             places.pollLast();
@@ -449,12 +458,9 @@ final class Check extends TreePathScanner<Void, Void> {
         TypeElement owner = (TypeElement) called.getEnclosingElement();
         Library.Member member = called.getSimpleName().contentEquals("getClass") ? null : project.library.method(start, called);
         if (member != null) {
-            uses(at, member.path());
+            uses(at, member.path(), member.is("regex") ? regex(at, args) : null);
             if (member.is("format")) {
                 format(at, called, args);
-            }
-            if (member.is("regex")) {
-                regex(at, args);
             }
             return;
         }
@@ -499,13 +505,17 @@ final class Check extends TreePathScanner<Void, Void> {
         }
     }
 
-    private void regex(Tree at, List<? extends ExpressionTree> args) {
+    /** The regular expression of a call; null for one that is not known, which is outside the range. */
+    private String regex(Tree at, List<? extends ExpressionTree> args) {
         Object text = args == null ? null : Formats.constant(project, unit, args.get(0));
         if (!(text instanceof String known)) {
             outside(at, Report.REGEX + ": made at run time");
-        } else if (!Formats.isRegex(known)) {
+            return null;
+        }
+        if (!Formats.isRegex(known)) {
             outside(at, Report.REGEX + ": not a regular expression");
         }
+        return known;
     }
 
     @Override

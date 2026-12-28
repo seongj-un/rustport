@@ -117,12 +117,14 @@ public final class Extract {
     }
 
     private static void uses(Json json, Check check) {
-        json.optional("library_calls", check.uses.keySet());
+        json.optional("library_calls", check.uses.keySet().stream().map(Check.Used::member).distinct().toList());
         if (!check.uses.isEmpty()) {
             json.key("library_uses").open('[');
-            check.uses.forEach((member, places) -> {
+            check.uses.forEach((used, places) -> {
                 for (Check.Use use : places) {
-                    json.open('{').field("member", member).field("file", use.file()).field("line", use.line()).close('}');
+                    json.open('{').field("member", used.member()).field("file", use.file()).field("line", use.line());
+                    used.regex().ifPresent(r -> json.field("regex", r));
+                    json.close('}');
                 }
             });
             json.close(']');
