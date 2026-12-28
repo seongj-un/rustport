@@ -20,12 +20,14 @@ use crate::skeleton::{self, Filled, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
 
 /// What the rules make of a selection; `classes`: the exception classes
-/// the core holds whole, for a fill's prompts.
+/// the core holds whole, for a fill's prompts; `node`: what the program
+/// uses of Node, for the runtime's outline in those prompts.
 pub struct Planned {
     pub plan: TsPlan,
     pub core: Skeleton,
     pub others: Vec<String>,
     pub classes: Vec<fill::prompt::ClassSource>,
+    pub node: crate::fill::prompt::NodeUse,
 }
 
 /// The rules' plan for `selected` in `project` (`convert --partial` writes
@@ -122,11 +124,16 @@ pub fn plan_for(
     };
     plan.validate()?;
     let classes = fill::prompt::exception_classes(&pruned, &core);
+    // Asked of every file of the program, as a full conversion asks (issue
+    // #266): a prompt shows the functions of the core, and `import { join }
+    // from "node:path"` stands at the top of their file or of another.
+    let node = crate::fill::prompt::NodeUse::of(input.sources.values().map(String::as_str));
     Ok(Planned {
         plan,
         core,
         others,
         classes,
+        node,
     })
 }
 
@@ -146,6 +153,7 @@ pub fn convert_partial(
         core,
         others,
         classes,
+        node,
     } = plan_for(&options.project, options.lang, selected, false)?;
     if !options.skeleton_only
         && let Some(dir) = &options.replay
@@ -185,7 +193,9 @@ pub fn convert_partial(
     if !options.skeleton_only {
         // The TypeScript the prompts show (the functions, and the classes
         // shown whole), for the runtime's outline: `js::NumKey` is listed
-        // only where a `Map<number, ...>` is.
+        // only where a `Map<number, ...>` is. The functions of `node:path`,
+        // `js::cwd` and `js::homedir` are listed by what the program uses
+        // (`node`).
         let shown: Vec<&str> = core
             .slots
             .iter()
@@ -210,6 +220,7 @@ pub fn convert_partial(
                 runtime_outline: crate::fill::prompt::runtime_outline(
                     &core.outline(&Filled::default()),
                     &shown.join("\n"),
+                    node,
                 ),
                 boundary: fill::ts::boundary(&plan.functions),
                 extra: Vec::new(),
