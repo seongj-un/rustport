@@ -6803,6 +6803,102 @@ fn a_with_item_binds_a_module_name_again() {
     }
 }
 
+/// Third review of PR #308: `balance = int(input())` that gets a float has no
+/// type, but `fee = balance * 2` was an `i64`. A value whose type comes from
+/// what it reads has one only as long as that does.
+#[test]
+fn a_value_made_from_a_name_without_a_type_has_none_either() {
+    let rows = [
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee = balance * 2\nprint(fee)\n",
+            "fee",
+            Type::Unknown,
+        ),
+        (
+            "start = int(input())\nwhile start < 9:\n    start += float(input())\nend = start\nprint(end)\n",
+            "end",
+            Type::Unknown,
+        ),
+        (
+            "start = int(input())\nwhile start < 9:\n    start += float(input())\nend = start + 1\nprint(end)\n",
+            "end",
+            Type::Unknown,
+        ),
+        (
+            "start = int(input())\nwhile start < 9:\n    start += float(input())\na = start\nb = a\nprint(b)\n",
+            "b",
+            Type::Unknown,
+        ),
+        (
+            "def ask(n=0) -> int:\n    return int(input())\n\n\nbalance = ask()\nwhile balance < 9:\n    balance += float(input())\nfee = balance * 2\nprint(fee)\n",
+            "fee",
+            Type::Unknown,
+        ),
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee = balance * 2\ntotal = int(input())\ntotal += fee\nprint(total)\n",
+            "total",
+            Type::Unknown,
+        ),
+        (
+            "start = int(input())\nwhile start < 9:\n    start += float(input())\ntwo = 2\nend = start + two\nprint(end)\n",
+            "end",
+            Type::Unknown,
+        ),
+        (
+            "name = input()\nif name == \"\":\n    name = 3\nshown = name\nprint(shown)\n",
+            "shown",
+            Type::Unknown,
+        ),
+        // Still a number or a text, whatever that one is.
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee = int(balance)\nprint(fee)\n",
+            "fee",
+            Type::Int,
+        ),
+        (
+            "def ask(n=0) -> int:\n    return int(input())\n\n\nbalance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee = ask(balance)\nprint(fee)\n",
+            "fee",
+            Type::Int,
+        ),
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nfee: int = balance * 2\nprint(fee)\n",
+            "fee",
+            Type::Int,
+        ),
+        (
+            "balance = int(input())\nwhile balance < 9:\n    balance += float(input())\nshown = str(balance)\nprint(shown)\n",
+            "shown",
+            Type::String,
+        ),
+        // Of an int that only gets ints.
+        (
+            "count = int(input())\nwhile count < 9:\n    count += 1\nlast = count\nprint(last)\n",
+            "last",
+            Type::Int,
+        ),
+        (
+            "count = int(input())\nwhile count < 9:\n    count += 1\nother = int(input())\nwhile other < 9:\n    other += float(input())\nlast = count\nprint(last)\n",
+            "last",
+            Type::Int,
+        ),
+        (
+            "count = int(input())\nwhile count < 9:\n    count += len(input())\na = count\nlast = a + 1\nprint(last)\n",
+            "last",
+            Type::Int,
+        ),
+        (
+            "balance = float(input())\nwhile balance < 9:\n    balance += float(input())\nfee = balance * 2\nprint(fee)\n",
+            "fee",
+            Type::Float,
+        ),
+    ];
+    for (code, name, ty) in rows {
+        let program = program_of(&[("main.py", code)]);
+        let found = constants(&program).into_iter().find(|c| c.name == name);
+        assert_eq!(found.map(|c| &c.ty), Some(&ty), "{code}");
+    }
+}
+
 /// Issue #294: the statements before and after a value computed at its
 /// place are functions of their own, so a name that a statement sets inside
 /// is lost between them. The value stays one of the statements then, or the
