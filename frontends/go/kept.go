@@ -434,11 +434,15 @@ func takenFrom(body ast.Node, info *types.Info) map[*types.Var][]taken {
 		switch n := n.(type) {
 		case *ast.AssignStmt:
 			for i, rhs := range n.Rhs { // the first of `m, ok := groups[k]`
-				link(n.Lhs[i], rhs, nil)
+				if i < len(n.Lhs) { // but `m = groups, k` in broken code
+					link(n.Lhs[i], rhs, nil)
+				}
 			}
 		case *ast.ValueSpec:
 			for i, rhs := range n.Values {
-				link(n.Names[i], rhs, nil)
+				if i < len(n.Names) {
+					link(n.Names[i], rhs, nil)
+				}
 			}
 		case *ast.RangeStmt:
 			if n.Value != nil {

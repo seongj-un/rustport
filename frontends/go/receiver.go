@@ -579,13 +579,13 @@ climb:
 			}
 		}
 		for j, rhs := range p.Rhs {
-			if rhs == cur && handed {
+			if rhs == cur && handed && j < len(p.Lhs) {
 				give(p.Lhs[j])
 			}
 		}
 	case *ast.ValueSpec:
 		for j, value := range p.Values {
-			if value == cur && handed {
+			if value == cur && handed && j < len(p.Names) {
 				give(p.Names[j])
 			}
 		}

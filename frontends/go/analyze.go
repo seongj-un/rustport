@@ -463,7 +463,9 @@ climb:
 			f.rebound = true
 		}
 		for j, rhs := range p.Rhs {
-			if rhs != cur { // `m, ok := groups[k]` has one of these too
+			// `m, ok := groups[k]` has one of these too; `m = groups, k`
+			// is in a program whose type errors were passed over.
+			if rhs != cur || j >= len(p.Lhs) {
 				continue
 			}
 			x.keptInPlace(p.Lhs[j], cur, info, f)
@@ -476,7 +478,7 @@ climb:
 	case *ast.ValueSpec:
 		for j, v := range p.Values {
 			switch {
-			case v != cur:
+			case v != cur || j >= len(p.Names):
 			case inside:
 				x.partInto(p.Names[j], info, root, depth, f)
 			default:

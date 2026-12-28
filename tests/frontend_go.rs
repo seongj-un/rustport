@@ -593,6 +593,48 @@ fn a_long_expression_beside_an_alias_reads_in_little_memory() {
     assert!(sum.params[0].mutated, "the alias writes into xs");
 }
 
+/// Issue #231: type errors do not stop the reading of a module that uses
+/// cgo, which is listed with its reason. An assignment with more values
+/// than names there ended the frontend with a panic instead.
+#[test]
+fn too_many_values_in_a_module_with_cgo_leave_its_reason() {
+    let text = "package main
+
+import \"C\"
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c *add) Run() { c.m[\"x\"]++ }
+
+var commands = map[string]Command{}
+
+BODY
+
+func main() {}
+";
+    for body in [
+        "func f(m, n map[string]int) {\n\tvar a map[string]int\n\ta = n, m\n\tcommands[\"a\"] = &add{a}\n}",
+        "func f(m, n map[string]int) {\n\tvar a = n, m\n\tcommands[\"a\"] = &add{a}\n}",
+        "func (c *add) Set() {\n\tvar d *add\n\td = nil, c\n\td.m[\"y\"]++\n}",
+        "func (c *add) Set() {\n\tvar d = nil, c\n\td.Run()\n}",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
+        let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
+        let found: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert_eq!(found, ["cgo (import \"C\")"], "{body}");
+    }
+}
+
 /// Issue #71: the most bits each call can give, for the runtime's cap.
 /// Constants and conversions, every value a local gets, what every call
 /// of a function passes for its parameter, os.Create's 0666; none for a
