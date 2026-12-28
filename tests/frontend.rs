@@ -3767,6 +3767,37 @@ fn what_is_done_to_a_copy_is_not_done_to_the_original() {
             "go.days",
             vec![told(4, "open", &["days"])],
         ),
+        // A name has what a function made, or what is in it, unless only the call has it.
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction load(): Day { return { rows: [{ n: 1 }] }; }\nfunction go(): void { const day = load(); first(day.rows).n = 5; console.log(day); }\n",
+            "",
+            vec![told(5, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction go(): void { const days = new Map([[\"a\", [{ n: 1 }]]]); first(days.get(\"a\")!).n = 5; console.log(days); }\n",
+            "",
+            vec![told(4, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction go(): void { const rows: Row[] = [{ n: 1 }]; first(rows.filter((r) => r.n > 0)).n = 5; console.log(rows); }\n",
+            "",
+            vec![told(4, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction go(): void { const days: Day[] = [{ rows: [{ n: 1 }] }]; first(days.find((d) => d.rows.length > 0)!.rows).n = 5; first(days.at(-1)!.rows).n = 6; console.log(days); }\n",
+            "",
+            vec![told(4, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction go(): void { const rows: Record<string, Row> = { a: { n: 1 } }; first(Object.values(rows)).n = 5; console.log(rows); }\n",
+            "",
+            vec![told(4, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction load(): Day { return { rows: [{ n: 1 }] }; }\nfunction go(): void { first(load().rows).n = 5; }\n",
+            "",
+            vec![],
+        ),
     ] {
         let program = read_main(&format!("{base}{text}"));
         assert_eq!(listed(&program), [], "{text}");

@@ -3945,7 +3945,7 @@ function copyChanges() {
         const { values, self, params } = lostOf(decl, handedOutSurely, given !== first || first.deep);
         // Not of an argument that only this call has (`first([a, b])`).
         const inside = given !== first || first.deep;
-        const kept = params.filter((i) => given.args?.[i] !== undefined && isKept(given.args[i], inside || handedOutSurely.get(decl).params.get(i).deep));
+        const kept = params.filter((i) => given.args?.[i] !== undefined && isKept(given.args[i].node, inside || handedOutSurely.get(decl).params.get(i).deep));
         return { values, self, kept, any: values.length > 0 || self || kept.length > 0 };
       };
       const { values, self, kept, any } = lost(given.from);
@@ -3967,24 +3967,42 @@ function copyChanges() {
 }
 const changedCopies = copyChanges();
 
-/** Whether something else than the call has the value `v` of its argument
- * `node` after it, or what is in it (`inside`): not a new one (`rows.slice()`,
- * `text.split(",")`), nor where what the call gives takes its place (`tree =
- * insert(tree, 1)`). */
-function isKept({ node, v }, inside) {
-  let call = node.parent;
+/** Whether something else than the call has the value of its argument `e`
+ * after it, or what is in it (`inside`). What the call gives takes its place
+ * in `tree = insert(tree, 1)`. */
+function isKept(e, inside) {
+  let call = e.parent;
   while (bare(call.parent) !== call.parent) call = call.parent;
   const { parent } = call;
-  let e = bare(node);
-  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === call && sameText(parent.left, e)) return false;
-  if (ts.isIdentifier(e)) return true;
-  if (v?.free || (v?.copy && !inside)) return false;
-  if (v?.from !== undefined) {
-    const { values, self, params } = handedOutSurely.get(v.from);
-    if (values.size === 0 && self === undefined && params.size === 0) return false;
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === call && sameText(parent.left, bare(e))) return false;
+  return isNamed(e, inside);
+}
+
+/** Whether a name has the value of `e`, or what is in it (`inside`):
+ * `state.todos` and `groups.get("a")`, not `rows.slice()`, `JSON.parse(text)`
+ * or what a function made (`load().rows`). */
+function isNamed(e, inside) {
+  e = bare(e);
+  if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) return isNamed(e.expression, true);
+  if (!ts.isCallExpression(e)) return ts.isIdentifier(e) || e.kind === ts.SyntaxKind.ThisKeyword;
+  const on = ts.isPropertyAccessExpression(e.expression) ? e.expression.expression : undefined;
+  const own = resolvedDeclaration(e);
+  if (own !== undefined) {
+    const { values, self, params } = handedOutSurely.get(own);
+    const there = (copy) => !copy || inside;
+    if ([...values.values()].some(there)) return true;
+    if (on !== undefined && units.get(own).method?.returns_this) return isNamed(on, inside);
+    return (on !== undefined && self !== undefined && there(self) && isNamed(on, true))
+      || [...params].some(([i, { copy, deep }]) => e.arguments[i] !== undefined && there(copy) && isNamed(e.arguments[i], inside || deep));
   }
-  while (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || (v !== undefined && ts.isCallExpression(e))) e = bare(e.expression);
-  return ts.isIdentifier(e) || e.kind === ts.SyntaxKind.ThisKeyword;
+  if (on === undefined) return false;
+  const method = e.expression.name.text;
+  if (e.arguments.length > 0 && ((isGlobalName(on, "Object") && ["values", "entries"].includes(method)) || (isGlobalName(on, "Array") && method === "from"))) {
+    return inside && (e.arguments.length === 1 || madeBy(e) === "part") && isNamed(e.arguments[0], true);
+  }
+  if (!isCollectionMethod(e.expression.name) || !(givesPart(e) || (MAPPING_METHODS.has(method) && madeBy(e) === "part"))) return false;
+  if (COPYING_METHODS.has(method)) return inside && isNamed(on, true);
+  return isNamed(on, inside || !SAME_METHODS.has(method));
 }
 
 /** Whether a function gives an instance of a project class that is no error,
