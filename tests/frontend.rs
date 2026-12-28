@@ -5,9 +5,10 @@
 //!
 //! Needs `npm ci --prefix frontends/ts` (CI does it).
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use rustport::frontend::{extract_ts, ts_frontend_dir};
@@ -1607,7 +1608,7 @@ process.on(\"exit\", () => process.stderr.write(String(times)));
             "interface Todo {{ a: number; b: number }}\nconst list: Todo[] = [];\n{rows}console.log(list);\nexport {{}};\n"
         );
         fs::write(src.join("main.ts"), text).unwrap();
-        let out = Command::new("node")
+        let out = common::Run::new("node")
             .arg("--import")
             .arg(&counter)
             .arg(ts_frontend_dir().join("extract.mjs"))
