@@ -200,7 +200,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 
 - `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음, UTF-8이 아닌 입력의 안내
 - `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙, 모델이 쓰는 타입의 메서드 이름(`tests/fixtures/skeleton/keyword-names-go`, 뼈대의 `cargo check`는 `tests/convert.rs`)
-- `tests/skeleton_go_shared.rs`: 패키지 변수가 담는 인터페이스의 규칙, 리시버를 바꾸는지의 판정 70가지, 도는 동안 다시 불릴 수 있는 메서드의 시그니처, map을 나눠 갖는 명령 26가지, 여전히 멈추는 모양, 다른 곳에도 담은 값을 돌려주는 함수 75가지, n=2000과 타입·인터페이스 400개씩의 시간 시험
+- `tests/skeleton_go_shared.rs`: 패키지 변수가 담는 인터페이스의 규칙, 리시버를 바꾸는지의 판정 70가지, 도는 동안 다시 불릴 수 있는 메서드의 시그니처, map을 나눠 갖는 명령 26가지, 여전히 멈추는 모양, 다른 곳에도 담은 값을 돌려주는 함수 163가지와 담는 순서를 바꾼 것, n=2000과 타입·인터페이스 400개씩의 시간 시험
 - `tests/go_registry.rs`: 값과 포인터를 섞은 registry, 모델이 쓰는 인터페이스, 도는 동안 자기 자신을 다시 부르는 명령, 읽기만 하는 값 리시버(패키지 변수 없음), 자신을 명령에 넘긴 뒤 돌려주는 생성자를 Go 1.27.5로 기록하고, 뼈대에 손으로 쓴 답을 채워 케이스마다 비교합니다. 답은 모델의 답과 같은 검사로 읽습니다.
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
 - `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 대신 녹화로 재현한 변환 결과를 비교합니다(아래 `tests/convert.rs`). 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
