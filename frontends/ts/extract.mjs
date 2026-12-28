@@ -4120,12 +4120,18 @@ function refuseSecondNames() {
   // method or a function that is given the object goes is not known.
   // `code` is the top-level code that does it, where it does it at once.
   const changes = [];
+  const whileComputed = [];
   const look = (facts, own, code) => {
     const others = (decls) => new Set([...decls].filter((decl) => !own?.has(decl)));
     for (const decl of others(facts.reads)) used.add(decl);
     const none = new Set();
     changes.push({ changed: others(changesOf(facts, none)), inside: others(changesOf(facts, none)) });
     changes.push({ changed: others(facts.constsMutated), inside: others(facts.constsInside), code });
+    // Another name may be there while the value of this one is computed
+    // (`const best = rows[0]; const all = touch(rows);`).
+    if (own === undefined || code === undefined) return;
+    const inside = new Set([...facts.constsInside, ...changesOf(facts, none)]);
+    if (inside.size > 0 || facts.constsMutated.size > 0) whileComputed.push({ changed: facts.constsMutated, inside, code });
   };
   for (const { facts } of units.values()) look(facts);
   for (const code of topLevelBodies.flat()) look(scanUnit(code, []), roots.get(code), holdsLater(code) ? undefined : code);
@@ -4162,8 +4168,17 @@ function refuseSecondNames() {
     const own = links.filter((l) => group.includes(l.decl));
     const above = (code) => code !== undefined && own.every(({ value: { statement } }) =>
       statement.getSourceFile() === code.getSourceFile() && code.end <= statement.getStart());
+    // Whether the name of a link is there when `code` runs.
+    const isBefore = ({ decl, value: { statement } }, code) => {
+      const at = ts.findAncestor(decl, ts.isVariableDeclaration) ?? statement;
+      return at.getSourceFile() !== code.getSourceFile() || (at.end <= code.getStart() && !holds(at, code));
+    };
     if (!changes.some(({ changed, inside, code }) => !above(code)
-      && group.some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))) continue;
+      && group.some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))
+      && !whileComputed.some(({ changed, inside, code }) => {
+        const deep = group.some((decl) => inside.has(decl));
+        return (deep || group.some((decl) => changed.has(decl))) && own.some((link) => (deep || link.key === undefined) && isBefore(link, code));
+      })) continue;
     for (const { value, root } of own) {
       refused.add(value);
       constItems.get(root).mutated = true;

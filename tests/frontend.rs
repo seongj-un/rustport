@@ -2642,6 +2642,39 @@ console.log(names, sorted, copy, made);
             ],
             vec![],
         ),
+        // A name is there before the value of another changes the object (review of PR
+        // #324): an element of it does, or the object is what both name.
+        (
+            "interface Row { n: number }
+const rows: Row[] = [{ n: 1 }, { n: 2 }];
+function touch(all: Row[]): Row[] { for (const row of all) row.n = 9; return all; }
+const best = rows[0]!;
+const all = touch(rows);
+console.log(best.n, all.length);
+",
+            vec![("rows", true)],
+            vec![4, 5],
+        ),
+        (
+            "const names = [\"b\", \"a\"];
+const sorted = names.sort();
+const back = names.reverse();
+console.log(sorted, back);
+",
+            vec![("names", true)],
+            vec![2, 3],
+        ),
+        // The elements stay as they are.
+        (
+            "interface Row { n: number }
+const rows: Row[] = [{ n: 2 }, { n: 1 }];
+const best = rows[0]!;
+const sorted = rows.sort((a, b) => a.n - b.n);
+console.log(best.n, sorted.length);
+",
+            vec![("rows", true), ("best", false), ("sorted", false)],
+            vec![],
+        ),
     ] {
         let program = read_main(text);
         let found = constants(&program);
