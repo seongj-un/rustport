@@ -98,6 +98,18 @@ pub fn extract_ts(src: &Path) -> Result<Program, Error> {
 /// `observed` is what [`observe_py`] recorded; without it only the type
 /// hints give types.
 pub fn extract_py(src: &Path, observed: Option<&Observations>) -> Result<Program, Error> {
+    extract_py_from(src, observed, None)
+}
+
+/// [`extract_py`] of a program that starts from the file `entry` of `src`,
+/// which says what code runs ([`crate::ir::Program::outside_uses`]).
+/// Without it that is the only file with `if __name__ == "__main__":`, and
+/// with none or several of those every file.
+pub fn extract_py_from(
+    src: &Path,
+    observed: Option<&Observations>,
+    entry: Option<&str>,
+) -> Result<Program, Error> {
     let frontend = py_frontend_dir();
     let script = frontend.join("extract.py");
     if !script.is_file() {
@@ -123,6 +135,10 @@ pub fn extract_py(src: &Path, observed: Option<&Observations>) -> Result<Program
             if record.is_some() {
                 argv.push("--observed".into());
                 argv.push(work.join("observed.json").into());
+            }
+            if let Some(entry) = entry {
+                argv.push("--entry".into());
+                argv.push(entry.into());
             }
             argv
         },
