@@ -102,7 +102,7 @@ final class Construction {
             return known;
         }
         Project.TypeInfo type = constructor.owner;
-        MethodInvocationTree call = constructorCall(constructor);
+        MethodInvocationTree call = constructorCall(constructor.tree.getBody());
         Project.MethodInfo called = call == null ? null : project.method(project.element(type.unit, call));
         Project.TypeInfo above = project.type(Project.element(type.element.getSuperclass()));
         boolean given = called == null ? call != null && above != null && made(above).givesAny
@@ -121,15 +121,22 @@ final class Construction {
         return filling;
     }
 
-    /** {@code super(..)} or {@code this(..)} of a constructor; null when it has none. */
-    static MethodInvocationTree constructorCall(Project.MethodInfo constructor) {
-        for (StatementTree statement : constructor.tree.getBody().getStatements()) {
+    /** {@code super(..)}, {@code outer.super(..)} or {@code this(..)} in the body of a constructor; null when it has none. */
+    static MethodInvocationTree constructorCall(BlockTree body) {
+        for (StatementTree statement : body.getStatements()) {
             if (statement instanceof ExpressionStatementTree expression && expression.getExpression() instanceof MethodInvocationTree call
-                    && call.getMethodSelect() instanceof IdentifierTree name && isSelf(name)) {
+                    && constructor(call) != null) {
                 return call;
             }
         }
         return null;
+    }
+
+    /** {@code super} or {@code this} when the call is one of that constructor; null for any other. */
+    static String constructor(MethodInvocationTree call) {
+        ExpressionTree select = call.getMethodSelect();
+        boolean onOuter = select instanceof MemberSelectTree outer && outer.getIdentifier().contentEquals("super");
+        return onOuter ? "super" : isSelf(select) ? select.toString() : null;
     }
 
     static boolean isSelf(ExpressionTree tree) {
