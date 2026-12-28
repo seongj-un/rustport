@@ -1839,9 +1839,10 @@ function scanUnit(body, params, unit) {
       // Other methods (`find`, `get`, `at`, a project method) may give a
       // part of their receiver.
       const whole = value(callee.expression);
-      const copies = COPYING_METHODS.has(callee.name.text);
-      const part = whole && { ...whole, copy: copies, inner: true, key: keyIn(whole, e.arguments[0] ?? e) };
       const own = resolvedDeclaration(e);
+      // `[...rows].sort()` gives the new array itself.
+      const copies = COPYING_METHODS.has(callee.name.text) || (own === undefined && whole?.copy === true && SAME_METHODS.has(callee.name.text));
+      const part = whole && { ...whole, copy: copies, inner: true, key: keyIn(whole, e.arguments[0] ?? e) };
       if (own !== undefined) return units.get(own).method?.returns_this ? part : given(part, own, e);
       return part && {
         ...part, deep: whole.deep || !(copies || SAME_METHODS.has(callee.name.text)), free: whole.free || !givesPart(e),

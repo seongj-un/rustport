@@ -3572,6 +3572,94 @@ touch();
     assert_eq!(signature, "pub fn mark(&mut self)");
 }
 
+/// Review of PR #324: `[...rows].sort()` gives the new array, so what is done
+/// to it is not done to `rows`.
+#[test]
+fn what_is_done_to_a_copy_is_not_done_to_the_original() {
+    let base = "type Row = { n: number }; type Day = { rows: Row[] };\nconst all: Row[] = [{ n: 2 }, { n: 1 }];\n";
+    // The constants, parameters and objects that the program changes.
+    let changed = |program: &rustport::ir::Program| -> String {
+        let items = program.modules[0].items.iter();
+        let names: Vec<String> = items
+            .flat_map(|item| match item {
+                Item::Const(c) if c.mutated => vec![c.name.clone()],
+                Item::Function(f) => {
+                    let params = f.params.iter().filter(|p| p.mutated);
+                    params.map(|p| format!("{}.{}", f.name, p.name)).collect()
+                }
+                Item::Class(c) => {
+                    let methods = c.methods.iter().filter(|m| m.mutates_this);
+                    methods
+                        .map(|m| format!("{}.{}", c.name, m.function.name))
+                        .collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        names.join(" ")
+    };
+    let told = |line: u32, from: &str, params: &[&str]| {
+        let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+        (line, from.to_string(), params)
+    };
+    for (text, want, hints) in [
+        // The copy a method or a function gave, and one of its own (these were wrong before issue #278 too).
+        (
+            "class Box { rows: Row[] = []; sorted(): Row[] { return [...this.rows].sort((a, b) => a.n - b.n); } }\nfunction go(): void { const box = new Box(); box.sorted().pop(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function sorted(): Row[] { return all.slice().sort((a, b) => a.n - b.n); }\nfunction go(): void { sorted().shift(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function go(): void { const queue = [...all].sort((a, b) => a.n - b.n); queue.shift(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "class Box { rows: Row[] = []; last(): Row | undefined { return this.rows.filter((r) => r.n > 0).reverse().shift(); } }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function sorted(rows: Row[]): Row[] { return [...rows].sort((a, b) => a.n - b.n); }\nconst queue = sorted(all);\nqueue.shift();\n",
+            "queue",
+            vec![],
+        ),
+        (
+            "function sorted(rows: Row[]): Row[] { return [...rows].sort((a, b) => a.n - b.n); }\nfunction go(rows: Row[]): void { sorted(rows).shift(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function back(rows: Row[]): Row[] { return Array.from(rows).reverse(); }\nfunction go(rows: Row[]): void { back(rows).push({ n: 3 }); }\n",
+            "",
+            vec![],
+        ),
+        // An element is still one of the original, and `sort` alone gives the array.
+        (
+            "function sorted(rows: Row[]): Row[] { return [...rows].sort((a, b) => a.n - b.n); }\nfunction go(rows: Row[]): void { sorted(rows)[0]!.n = 1; }\n",
+            "go.rows",
+            vec![told(4, "sorted", &["rows"])],
+        ),
+        (
+            "function go(): void { all.sort((a, b) => a.n - b.n).shift(); }\n",
+            "all",
+            vec![],
+        ),
+    ] {
+        let program = read_main(&format!("{base}{text}"));
+        assert_eq!(listed(&program), [], "{text}");
+        assert_eq!(changed(&program), want, "{text}");
+        let copies = program.copy_changes.into_iter();
+        let found: Vec<_> = copies.map(|c| (c.line, c.from, c.of_params)).collect();
+        assert_eq!(found, hints, "{text}");
+    }
+}
+
 /// Issue #278, for a method called through an interface (issue #157): told
 /// only where the method of each class gives a part of the argument.
 #[test]
