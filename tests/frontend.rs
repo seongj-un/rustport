@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustport::frontend::{extract_ts, ts_frontend_dir};
-use rustport::ir::{Accessor, Item, Program, Type};
+use rustport::ir::{Accessor, Item, NODE_OUTSIDE_V1, Program, Type};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -658,19 +658,19 @@ declare const title: string; declare const next: number;
         (
             "function_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const make = (): Same => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "function_of_any",
             DECLARED,
-            "5 4",
+            "4 5",
             "const make = (): any => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "function_of_readonly",
             DECLARED,
-            "5 3",
+            "3 5",
             "const make = (): Readonly<Todo> => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -682,37 +682,37 @@ declare const title: string; declare const next: number;
         (
             "callback_parameter",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const all: Same[] = [{ id: next, title, done: false }]; const show = (t: Todo) => console.log(t);\nall.forEach(show);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class Made { get(): Same { return { id: next, title, done: false }; } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_instance",
             DECLARED,
-            "5 4",
+            "4 5",
             "interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class One { done = false; constructor(public id: number, public title: string) {} } class Made { get() { return new One(next, title); } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_passed",
             DECLARED,
-            "5 4",
+            "4 5",
             "class One { done = false; constructor(public id: number, public title: string) {} } const show = (C: new (id: number, title: string) => Todo) => console.log(new C(next, title));\nshow(One);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "set_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<Same>([{ id: next, title, done: false }]);\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "set_of_any",
             DECLARED,
-            "5 4",
+            "4 5",
             "const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<any>(); all.add({ id: next, title, done: false });\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -724,7 +724,7 @@ declare const title: string; declare const next: number;
         (
             "record_of_another",
             DECLARED,
-            "5 3",
+            "3 5",
             "interface Same { id: number; title: string; done: boolean } const show = (r: Record<string, Todo>) => console.log(Object.values(r)); const all: { [k: string]: Same } = { a: { id: next, title, done: false } };\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -1305,6 +1305,43 @@ declare const title: string; declare const next: number;
 
 /// The notes on the order of keys: other rules note what these programs
 /// declare and never make.
+/// Issue #267: following the errors of a program asks the checker for the type
+/// of every call. Done before the modules are read, it made `"info"` first, and
+/// the fields of a mapped type follow the order in which the literals are made.
+/// A struct with these fields writes other JSON than the original.
+#[test]
+fn following_the_errors_keeps_the_order_of_mapped_fields() {
+    const HEAD: &str = r#"
+type Level = "warn" | "error" | "info";
+function worst(n: number) { return n > 1 ? "info" : "warn"; }
+"#;
+    const MADE: &str = "{ warn: 1, error: 2, info: 3 }";
+    let cases = [
+        ("alias", "type Totals = { [P in Level]: number };", ""),
+        ("optional", "type Totals = { [P in Level]?: number };", ""),
+        (
+            "caught",
+            "type Totals = { [P in Level]: number };",
+            "try { worst(3); } catch (e) { console.error(String(e)); }",
+        ),
+    ];
+    for (name, totals, more) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{HEAD}{totals}\nconst t: Totals = {MADE};\nconsole.log(worst(2), JSON.stringify(t));\n{more}\n"
+        );
+        fs::write(dir.path().join("main.ts"), text).unwrap();
+        let program = extract_ts(dir.path()).unwrap();
+        assert!(
+            program.unsupported.is_empty(),
+            "{name}: {:?}",
+            program.unsupported
+        );
+        let fields = fields_of(&program.modules[0], "Totals");
+        assert_eq!(fields, ["warn", "error", "info"], "{name}");
+    }
+}
+
 fn order_notes(program: &Program) -> impl Iterator<Item = &String> {
     (program.notes.iter()).filter(|n| n.contains("나오는 키 순서가 원본과"))
 }
@@ -3990,7 +4027,8 @@ console.log(VERSION, day, own);
 
 /// Issue #265: the same for the globals of a `.d.ts` file and of `declare
 /// global`, and for an exported name read in another file. A name the
-/// program has itself is its own.
+/// program has itself is its own. What only Node has (`setTimeout`, issue
+/// #267) is listed too and is not looked at here.
 #[test]
 fn globals_of_declaration_files_are_listed_where_they_are_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -4029,7 +4067,7 @@ setTimeout(() => console.log(lib.TAG, lib.ok, ok, kind, seen), 1);
     let found: Vec<(&str, u32, &str)> = program
         .unsupported
         .iter()
-        .filter(|u| u.file == "main.ts")
+        .filter(|u| u.file == "main.ts" && !u.construct.starts_with(NODE_OUTSIDE_V1))
         .map(|u| (u.construct.as_str(), u.line, u.excerpt.as_str()))
         .collect();
     assert_eq!(
@@ -4060,7 +4098,7 @@ export function unused(): void { trace(\"a\"); }
     let found: Vec<(&str, u32)> = program
         .unsupported
         .iter()
-        .filter(|u| u.file == "main.ts")
+        .filter(|u| u.file == "main.ts" && !u.construct.starts_with(NODE_OUTSIDE_V1))
         .map(|u| (u.construct.as_str(), u.line))
         .collect();
     assert_eq!(

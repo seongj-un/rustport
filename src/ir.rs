@@ -1157,6 +1157,14 @@ pub const NAME_INSIDE_STATEMENT: &str = "module name set inside a statement";
 /// stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
 
+/// The `construct` of an [`Unsupported`] entry for what only Node can do
+/// (`Node feature outside the v1 range (Math.random)`, issue #267) in
+/// TypeScript code the entry point reaches: values that differ on every
+/// run, timers, other processes and the network, npm packages, the place of
+/// the program's own files, an error printed whole. `convert` stops before
+/// any model call; elsewhere it is a note.
+pub const NODE_OUTSIDE_V1: &str = "Node feature outside the v1 range";
+
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
 /// use of a class that would go another way in Rust (issue #156): `class use
 /// outside the v1 range (a static field assigned through a subclass)`, which
