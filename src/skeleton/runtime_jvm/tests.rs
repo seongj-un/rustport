@@ -1814,3 +1814,38 @@ fn small_functions() {
     let m = HashMap::new();
     assert!(m.is_empty() && m.put(1, 2).is_none() && !m.is_empty());
 }
+
+/// A class of the program may have a method `value()`, as any record with a
+/// component of that name has. The macros still take the object.
+#[test]
+fn the_macros_do_not_call_a_method_of_the_program() {
+    #[derive(Clone)]
+    struct Coin;
+    impl Coin {
+        #[allow(dead_code)]
+        fn value(&self) -> jvm::V {
+            jvm::v("what is in it")
+        }
+    }
+    impl jvm::Object for Coin {
+        fn class_name(&self) -> &str {
+            "Coin"
+        }
+        fn equals(&self, _: &Coin) -> bool {
+            true
+        }
+        fn hash_code(&self) -> i32 {
+            7
+        }
+        fn to_jstring(&self) -> jvm::JString {
+            "a coin".into()
+        }
+    }
+    assert_eq!(
+        jvm::concat!("x ", Coin, &Coin, 1, "y").to_string(),
+        "x a coina coin1y"
+    );
+    let text = jvm::format!("%s %d", Coin, 2).unwrap();
+    assert_eq!(text.to_string(), "a coin 2");
+    assert_eq!(jvm::hash!(Coin), 31 + 7);
+}
