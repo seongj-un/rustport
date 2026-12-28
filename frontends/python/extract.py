@@ -30,9 +30,12 @@ try:
 except ImportError:  # Python before 3.11
     import sre_constants as REGEX_CONSTANTS, sre_parse as REGEX_PARSER
 
+# `python3 -I` leaves the folder of the script out.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from source_dirs import is_source_dir, shown_dir
+
 SCHEMA_VERSION = 2
 EXCERPT_CHARS = 120
-SKIPPED_DIRS = {"__pycache__", "venv", ".venv", "node_modules", "target"}
 
 # Standard modules in the v1 range (docs/convert-python.md).
 SUPPORTED_MODULES = {
@@ -1023,8 +1026,7 @@ def list_files(root):
     found = []
 
     def unreadable(error):
-        rel = os.path.relpath(error.filename, root).replace(os.sep, "/")
-        fail(f"cannot read the folder {'src' if rel == '.' else rel}: {error.strerror}")
+        fail(f"cannot read the folder {shown_dir(error.filename, root)}: {error.strerror}")
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
         rel_dir = os.path.relpath(dirpath, root)
@@ -1033,7 +1035,7 @@ def list_files(root):
             rel = name if rel_dir == "." else os.path.join(rel_dir, name)
             return rel.replace(os.sep, "/")
 
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIPPED_DIRS)
+        dirnames[:] = sorted(filter(is_source_dir, dirnames))
         for name in dirnames + sorted(filenames):
             if os.path.islink(os.path.join(dirpath, name)):
                 fail(f"links are not supported: {rel_of(name)}")

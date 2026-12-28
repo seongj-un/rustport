@@ -327,7 +327,8 @@ pub fn observe_py(sample: &Sample, isolation: Isolation) -> Result<Observations,
                     match serde_json::from_slice::<Value>(bytes) {
                         Ok(one) => {
                             if python.is_none() {
-                                python = one["python"].as_str().map(str::to_string);
+                                // The original can change `sys.version_info`.
+                                python = one["python"].as_str().map(escape_controls);
                             }
                             merge_record(&mut merged, &one);
                             cases += 1;

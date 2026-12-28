@@ -44,10 +44,14 @@ pub enum WalkError {
 impl fmt::Display for WalkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WalkError::Link(path) => write!(f, "링크는 다루지 않습니다: {path}"),
-            WalkError::Special(path) => {
-                write!(f, "일반 파일이나 폴더가 아닌 항목이 있습니다: {path}")
+            WalkError::Link(path) => {
+                write!(f, "링크는 다루지 않습니다: {}", escape_controls(path))
             }
+            WalkError::Special(path) => write!(
+                f,
+                "일반 파일이나 폴더가 아닌 항목이 있습니다: {}",
+                escape_controls(path)
+            ),
             WalkError::BadName(path) => {
                 write!(f, "UTF-8이 아니거나 제어 문자가 든 이름입니다: {path}")
             }
@@ -57,7 +61,7 @@ impl fmt::Display for WalkError {
             WalkError::TooLarge(max) => {
                 write!(f, "파일 크기 합계가 너무 큽니다(최대 {max}바이트)")
             }
-            WalkError::Io(path, err) => write!(f, "{path}: {err}"),
+            WalkError::Io(path, err) => write!(f, "{}: {err}", escape_controls(path)),
         }
     }
 }
@@ -511,6 +515,32 @@ mod tests {
     fn write(path: &Path, content: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+
+    /// Issue #206: a name that turns the direction of the text is no
+    /// control character, so it gets past the check of names, and the one of
+    /// a folder may be anything.
+    #[test]
+    fn why_a_walk_stopped_names_the_entry_in_visible_characters() {
+        let name = || "a\u{202e}b/c\u{1b}[2J".to_string();
+        let shown = "a\\u{202e}b/c\\u{1b}[2J";
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        for (error, said) in [
+            (
+                WalkError::Link(name()),
+                format!("링크는 다루지 않습니다: {shown}"),
+            ),
+            (
+                WalkError::Special(name()),
+                format!("일반 파일이나 폴더가 아닌 항목이 있습니다: {shown}"),
+            ),
+            (
+                WalkError::Io(name(), gone()),
+                format!("{shown}: {}", gone()),
+            ),
+        ] {
+            assert_eq!(error.to_string(), said);
+        }
     }
 
     #[test]

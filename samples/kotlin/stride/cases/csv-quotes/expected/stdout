@@ -1,0 +1,5 @@
+day,what,km,seconds,note
+1,run,5.0,1500,"""the,loop"""
+1,rest,0.0,,"cold, wet and ""windy"""
+1,rest,0.0,,plain words
+1,swim,0.25,,

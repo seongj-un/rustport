@@ -84,7 +84,8 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
     - `(sscanf with a character outside ASCII in its format)`: glibc가 로케일에 따라 다르게 읽음
   - 위치 저장과 버퍼 설정: `fgetpos`, `fsetpos`, `getdelim`, `setvbuf`, `vprintf`와 `vscanf` 계열
   - 다른 프로그램 실행: `system`, `popen`
-  - 프로세스, 스레드, 시그널, 함수 밖으로 건너뛰기(issue #317): `fork`, `vfork`, `posix_spawn`, `exec`와 `wait` 계열, `pthread_create`, `thrd_create`, `signal`, `sigaction`, `setjmp`, `longjmp`(`sigsetjmp`, `siglongjmp` 포함). `main`에서 닿는 함수가 부를 때만 표시합니다. 직접 부르는 것, 함수 이름을 넘기는 것, 전역 변수의 처음 값에 있는 것을 모두 닿는 것으로 봅니다. 닿지 않는 함수가 부르면 멈추지 않고 `frontend_notes`에 함수 이름과 함께 남깁니다. 스레드에서 멈추는 이유는 런타임의 출력 버퍼가 스레드마다 따로 있어서, 다른 스레드가 출력한 내용이 사라질 수 있기 때문입니다. 스레드를 만들지 않고 `pthread_mutex_lock` 같은 함수만 부르면 멈추지 않습니다.
+  - 프로세스, 스레드, 시그널, 함수 밖으로 건너뛰기(issue #317): `fork`, `vfork`, `posix_spawn`, `exec`와 `wait` 계열, `pthread_create`, `thrd_create`, `signal`, `sigaction`, `setjmp`, `longjmp`(`sigsetjmp`, `siglongjmp` 포함). `main`에서 닿는 함수가 부를 때만 표시합니다. 직접 부르는 것, 함수 이름을 넘기는 것, 전역 변수의 처음 값에 있는 것, 변수의 `cleanup` 속성이 부르는 것을 모두 닿는 것으로 봅니다. `constructor`나 `destructor` 속성이 붙은 함수는 C가 저절로 부르므로 `main`과 같은 출발점입니다(issue #316). 닿지 않는 함수가 부르면 멈추지 않고 `frontend_notes`에 함수 이름과 함께 남깁니다. 스레드에서 멈추는 이유는 런타임의 출력 버퍼가 스레드마다 따로 있어서, 다른 스레드가 출력한 내용이 사라질 수 있기 때문입니다. 스레드를 만들지 않고 `pthread_mutex_lock` 같은 함수만 부르면 멈추지 않습니다.
+  - OpenMP(issue #316): 빌드 명령에 `-fopenmp`가 있어도 멈추지 않습니다. `#pragma omp`를 없는 것으로 보고 읽고, `_OPENMP`가 있을 때만 쓰는 코드는 빠집니다. 변환한 코드는 스레드 하나로 계산하므로, 결과가 스레드 수나 계산하는 순서에 따라 달라지면(출력하는 순서, `reduction`으로 더한 실수) 원본과 다를 수 있습니다. `frontend_notes`에 이 안내를 남깁니다.
   - 같은 이름의 함수를 프로젝트가 직접 정의했으면 표시하지 않습니다. 선언만 했으면(`int fork(void);`) 라이브러리 함수로 보고 표시합니다. 문자열과 메모리 함수(`strlen`, `memcpy`, `malloc`)는 모델이 Rust 타입으로 옮기므로 범위 안입니다. `write`, `strtok`, `opendir`처럼 모델이 `std`로 옮길 수 있는 것도 표시하지 않습니다.
 - `qsort`의 같은 값 순서(issue #219): glibc의 `qsort`는 병합 정렬이라 같은 값끼리 원래 순서가 남습니다. 변환한 코드가 쓰는 `sort_by`도 안정 정렬이므로 결과가 같습니다. 2.35부터 2.42까지는 소스를 읽었고, 2.39와 2.41은 실행해서 확인했습니다. 다음 세 경우는 다를 수 있습니다. `qsort`를 쓰면 앞의 두 가지를 `frontend_notes`에 남깁니다.
   - 정렬용 임시 버퍼를 얻지 못할 때: glibc가 안정 정렬이 아닌 방법으로 바꿉니다. 2.38까지는 버퍼가 실제 메모리의 4분의 1을 넘거나 `malloc`이 실패하면 퀵 정렬, 2.39부터는 `malloc`이 실패하면 힙 정렬입니다. 1024바이트보다 작은 버퍼는 스택에 두므로 해당하지 않습니다.
@@ -100,11 +101,12 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 C 시스템 프롬프트(`SYSTEM_C`)에 있습니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
   - aarch64 Linux의 C는 `char`에 부호가 없습니다. 그대로 두면 원본만 다르게 돌아 맞게 옮긴 코드가 다르다고 나오므로, rustport는 원본을 읽고 빌드할 때 `-fsigned-char`를 줍니다(clang, c2rust, 원본 빌드, 부분 변환의 프로파일과 연결본, issue #163). x86_64에서는 기본값이라 바뀌는 것이 없습니다. aarch64에서 녹화한 `expected/`는 플래그 없이 직접 빌드한 프로그램의 출력과 다를 수 있습니다.
   - 플래그는 `[original] build`가 `cc`, `gcc`, `clang`(`gcc-13`처럼 버전이 붙은 이름 포함)을 바로 부를 때 컴파일러 이름 바로 뒤에 더합니다. `make`나 스크립트에는 더할 수 없으므로, `char`에 부호가 없는 컴퓨터에서는 경고만 하고 그대로 빌드합니다.
-- **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다.
+- **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다. `<stdbool.h>`나 C23의 `bool`도 같습니다. 프로그램이 `bool`이라는 이름을 직접 만들면(`typedef int bool;`) 다른 typedef와 똑같이 그 타입의 별칭(`pub type Bool = i32;`)입니다. 2를 담으면 2로 남아야 하기 때문입니다. 그 선언을 읽지 않는 파일의 `bool`은 그대로 Rust의 `bool`입니다.
 - **구조체**: 필드가 모두 값(숫자, `bool`, 크기 있는 배열, 규칙이 선언한 구조체와 enum)이면 규칙이 선언합니다. 이때 `#[derive(Debug, Clone, Copy, PartialEq)]`를 붙이고, 0 값이 있으면 `Default`도 붙입니다. 포인터 필드나 크기 없는 배열(`char word[]`)이 있으면 누가 무엇을 가지는지 타입에 없으므로 모델이 정합니다. 뼈대에는 그 이유를 주석으로 남기고, 보고서 `notes`에도 적습니다.
 - **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. Rust enum은 자기 값 가운데 하나만 담으므로, 다음 enum은 C처럼 정수 별칭(`pub type Perm = u32;`)과 상수(`pub const READ: i32 = 1;`)가 됩니다(issue #181).
   - 프로그램이 상수나 그 타입의 값을 `|`, `&`, `^`, `~`로 합침(`READ | WRITE`, `p |= EXEC`). 괄호, 캐스트, `? :` 안쪽까지 봅니다. 이름으로 찾으므로 다른 파일에 같은 이름이 있으면 그것도 정수가 됩니다.
   - 값이 겹치거나 `i64`를 넘음
+  - typedef가 `bool`이라고 부름(`typedef enum { false, true } bool;`). C에서는 비교의 결과나 다른 수(`return n;`)를 그대로 넣기 때문입니다.
 - **전역 변수**(issue #181): 타입을 규칙이 옮길 수 있으면 규칙이 씁니다.
 
   | C | Rust |
@@ -149,7 +151,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **`malloc`/`free`**: 뼈대는 다루지 않습니다. 소유권(`Vec`, `Box`, `Option<Box<_>>`)으로 옮기는 것은 모델의 몫입니다(결정 3, 3B).
 - **`static` 함수**는 `pub` 없이, 나머지는 `pub`으로 씁니다. 다른 모듈의 함수와 규칙 타입은 `#include "..."`를 따라 `use crate::<모듈>::{...}`로 가져옵니다.
   - 헤더에 정의한 `static`(`static inline` 포함) 함수는 그 헤더를 읽는 파일마다 복사본이 생깁니다. 뼈대는 헤더의 모듈에 하나만 두고 `pub(crate)`로 써서, 헤더를 읽는 모듈이 가져오게 합니다. 중간 표현에서는 `decorators: ["static"]`입니다(issue #28).
-- **이름**: 모든 모듈이 `crate::c::Arg`를 가져오므로, C 타입 `arg`는 `Arg2`처럼 다른 이름이 됩니다. Rust가 기본으로 가져오는 이름(`Option`, `Vec`, `String`, `Result`, `Box` 등, TypeScript와 같은 목록)도 가리지 않게 `option`은 `Option2`, `vec`은 `Vec2`가 됩니다.
+- **이름**: 모든 모듈이 `crate::c::Arg`를 가져오므로, C 타입 `arg`는 `Arg2`처럼 다른 이름이 됩니다. Rust가 기본으로 가져오는 이름(`Option`, `Vec`, `String`, `Result`, `Box` 등, TypeScript와 같은 목록)도 가리지 않게 `option`은 `Option2`, `vec`은 `Vec2`가 됩니다. 한 모듈이 선언하거나 가져오는 두 타입의 Rust 이름이 같아질 때도(헤더의 `typedef struct point Point;`와 다른 파일의 `struct point`) 하나에 번호를 붙입니다(`Point2`, issue #316).
 - **`main`**: `int main(int argc, char **argv)`는 `pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32`가 됩니다. `src/main.rs`가 `c::args()`(프로그램 이름부터, 인자는 바이트)로 부르고, 돌려받은 값으로 `c::exit`합니다. `main(void)`는 `pub fn main() -> i32`입니다.
 - **크레이트**: `#![forbid(unsafe_code)]`이고 의존성은 다른 언어와 같습니다. C에는 예외가 없으므로 `src/thrown.rs`는 만들지 않습니다.
 
@@ -197,7 +199,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
   - `rewind`: 옮기지 못해도(파이프) `feof`와 `ferror`를 지웁니다.
   - `ungetc`: 읽은 것과 다른 글자도, 여러 개도 되돌립니다. 파일의 내용은 바뀌지 않습니다.
   - 시험 `positions_match_the_c_library`가 `c_positions.c`를 그 자리에서 `cc`로 빌드해, 무작위로 정한 600가지 호출 순서의 결과를 런타임과 비교합니다.
-  - 알려진 차이는 두 가지입니다. 옮긴 뒤에 `getline`이 늘리는 `cap`은 glibc와 다를 수 있습니다(읽는 내용과 길이는 같음). `ungetc`로 되돌린 글자는 `fseek`가 실패해도 남습니다(glibc는 이때도 버림, C 표준은 정하지 않음).
+  - 알려진 차이는 세 가지입니다. 읽는 중인 파일을 다른 핸들로 고친 뒤 `rewind`하면 glibc는 이미 읽어 둔 예전 내용을 주고, 런타임은 파일에서 새로 읽은 내용을 줍니다(issue #316). 옮긴 뒤에 `getline`이 늘리는 `cap`은 glibc와 다를 수 있습니다(읽는 내용과 길이는 같음). `ungetc`로 되돌린 글자는 `fseek`가 실패해도 남습니다(glibc는 이때도 버림, C 표준은 정하지 않음).
 - **`rand`, `srand`**(issue #184): glibc의 가산 생성기입니다. 같은 씨앗이면 같은 수가 나오고, `srand` 없이 부르면 씨앗 1입니다.
 - **한 호출의 인자를 계산하는 순서**(issue #184): C는 순서를 정하지 않습니다. x86-64의 gcc는 마지막 인자부터, AArch64의 gcc와 clang은 첫 인자부터 계산합니다. Rust는 첫 인자부터입니다. 그래서 `printf("%d %d", rand(), rand())`를 그대로 옮기면 x86-64의 gcc로 빌드한 원본과 두 수가 뒤바뀝니다. AArch64의 gcc 14.2와 clang 18은 실행해서 확인했고, x86-64의 gcc는 13과 14의 소스를 읽었습니다(`PUSH_ARGS_REVERSED`).
   - `rand`, `srand`, `scanf`, `fscanf`, `getline`의 설명이 이 순서를 알리고, 값을 먼저 지역 변수에 담게 합니다. 기준은 x86-64의 gcc이고, 케이스의 출력이 다르면 그쪽을 따릅니다.

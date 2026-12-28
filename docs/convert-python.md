@@ -14,7 +14,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 ## 단계
 
 1. **타입 관찰** `frontends/python/observe.py`: 프로젝트가 샘플이면 `cases/`의 케이스마다 원본을 한 번씩 실행하면서, 함수마다 매개변수와 반환값, 프로젝트 클래스 인스턴스의 속성에 들어온 **타입 이름만** 기록합니다(`sys.setprofile`). 값은 기록하지 않습니다. 실행은 `compare`와 같은 격리(`exec::run`, Landlock, 깨끗한 환경 변수, 같은 작업 폴더와 `sys.argv[0]`)이고, 원본 실행에 더해 관찰기 폴더 읽기만 허용합니다. `expected/`와 `reference-rust/`는 읽지 않습니다. 값이 새지 않는지는 입력과 기대 결과에 넣은 표식 문자열이 기록과 중간 표현에 나오지 않는 시험(`tests/frontend_py.rs`)으로 확인합니다. 원소는 컬렉션마다 16개까지, 중첩은 4단계까지 봅니다.
-2. **프런트엔드** `frontends/python/extract.py`: 표준 라이브러리 `ast`와 `symtable`만으로 `src/`를 읽어 중간 표현(`docs/ir.md`, `schema_version` 2)을 stdout으로 냅니다. 서드파티 타입 검사기는 쓰지 않습니다. 실행은 `python3 -I -B`이고 TypeScript 프런트엔드처럼 격리 안에서 부릅니다. 지원하지 않는 구문은 버리지 않고 위치와 함께 `unsupported`에 남깁니다. `src/` 안의 링크(파일이든 폴더든)를 만나면 TypeScript처럼 멈추고, 변환이 소스를 다시 읽을 때도 링크를 따라가지 않습니다(소스는 프롬프트와 녹화에 들어가므로).
+2. **프런트엔드** `frontends/python/extract.py`: 표준 라이브러리 `ast`와 `symtable`만으로 `src/`를 읽어 중간 표현(`docs/ir.md`, `schema_version` 2)을 stdout으로 냅니다. 서드파티 타입 검사기는 쓰지 않습니다. 실행은 `python3 -I -B`이고 TypeScript 프런트엔드처럼 격리 안에서 부릅니다. 지원하지 않는 구문은 버리지 않고 위치와 함께 `unsupported`에 남깁니다. `src/` 안의 링크(파일이든 폴더든)를 만나면 TypeScript처럼 멈추고, 변환이 소스를 다시 읽을 때도 링크를 따라가지 않습니다(소스는 프롬프트와 녹화에 들어가므로). 이름이 `.`으로 시작하는 폴더와 `__pycache__`, `venv`, `node_modules`, `target` 폴더는 어느 깊이에 있든 읽지 않습니다. 목록은 `frontends/python/source_dirs.py`에 있고 부분 변환의 `partial_facts.py`도 같은 것을 씁니다(issue #187).
 3. **뼈대(규칙)** `src/skeleton/`: 아래 "뼈대 규칙".
 4. **런타임** `src/skeleton/runtime_py/`: 생성 크레이트에 `src/py.rs`와 `src/py/{argparse,csv,folders,json,ospath,pattern,re,time}.rs`로 그대로 복사하는 고정 파일입니다. 아래 "런타임".
 5. **채우기와 검증 루프**: TypeScript와 같습니다([convert.md](convert.md)의 "채우기와 응답 검사", "검증 루프", "상한"). Python에서 다른 점은 아래 "채우기".

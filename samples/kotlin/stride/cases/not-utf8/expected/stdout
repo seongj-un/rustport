@@ -1,0 +1,9 @@
+day  what    km   time  pace  note
+  1  run   5.00  25:00  5:00  caf�
+week  1 |== 5.0
+         0
+kinds: {run=1}
+places: {caf�=5.0}
+best pace over 5-10 km: 5:00/km
+longest: 5.0 km on day 1, caf�
+km in all: 5.0
