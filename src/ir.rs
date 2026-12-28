@@ -70,7 +70,8 @@ pub struct Program {
     /// C: the standard functions the program calls whose runtime functions
     /// the prompts describe only to programs that call them (`sscanf`,
     /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
-    /// #184).
+    /// #184). Go: the same for `fmt.Scan` and its forms
+    /// (`skeleton::RUNTIME_GO_SCAN`, issue #312).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
     /// Python: the patterns with a `$` that is not MULTILINE that the
@@ -1147,10 +1148,12 @@ pub const CALLBACK_OUTSIDE_V1: &str = "stored callback outside the v1 range";
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
 /// use of a class that would go another way in Rust (issue #156): `class use
 /// outside the v1 range (a static field assigned through a subclass)`, which
-/// gives the subclass a field of its own there, and `(a getter for the name
+/// gives the subclass a field of its own there, `(a getter for the name
 /// or message of an error)`, which the code that reports errors does not
-/// call. `convert` stops before any model call where the entry point reaches
-/// it; elsewhere it is a note.
+/// call, and `(this in a function that is no class member)`, which cannot
+/// reach the fields of the object it is called on (issue #297). `convert`
+/// stops before any model call where the entry point reaches it; elsewhere
+/// it is a note.
 pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
 
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
@@ -1163,9 +1166,11 @@ pub const DECLARED_WITHOUT_VALUE: &str = "name declared without a value";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
-/// outside the v1 runtime (time)`, issue #28): `convert` stops before any
-/// model call, as for files, instead of leaving the model to invent it. A
-/// project function of the same name is not marked.
+/// outside the v1 runtime (time)`, issue #28), or where `main` reaches it of
+/// a POSIX one it cannot imitate (`fork`, `sigaction`, issue #317):
+/// `convert` stops before any model call, as for files, instead of leaving
+/// the model to invent it. A function the project defines under the same
+/// name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
 
 /// The `construct` of an [`Unsupported`] entry for the first declaration of

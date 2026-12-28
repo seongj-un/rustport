@@ -7,7 +7,8 @@ package main
 // "Type.Name" ("Scanner.Scan"). A package that is not a key here is outside
 // stage 4 as a whole; a name missing from its list is
 // "standard library function outside the v1 runtime". rustport's
-// runtime_go tests check that every name here has its Rust counterpart.
+// tests/skeleton_go.rs checks that every name here has its Rust
+// counterpart.
 var supportedStd = map[string][]string{
 	"bufio": {
 		"ErrTooLong", "MaxScanTokenSize", "NewReader", "NewScanner", "NewWriter",
@@ -29,6 +30,8 @@ var supportedStd = map[string][]string{
 	"fmt": {
 		"Errorf", "Fprint", "Fprintf", "Fprintln", "Print", "Printf", "Println", "Sprint", "Sprintf", "Sprintln",
 		"Stringer", "Stringer.String",
+		// With the readers and targets scanCall allows (issue #312).
+		"Fscan", "Fscanf", "Fscanln", "Scan", "Scanf", "Scanln", "Sscan", "Sscanf", "Sscanln",
 	},
 	"io":   {"EOF", "ReadAll", "Reader", "Reader.Read", "WriteString", "Writer", "Writer.Write"},
 	"maps": {"Keys", "Values"},
