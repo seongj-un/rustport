@@ -1926,6 +1926,257 @@ fn a_null_a_text_and_an_order_go_through_every_type_that_holds_them() {
     }
 }
 
+/// Programs with a file for each way, once with a value whose text or order
+/// differs from run to run and once with a sure one: `$X` is the type of the
+/// value and `$V` the value. Only the first may be listed.
+fn assert_only_what_differs_is_listed(ways: &[(&str, &str, &str)]) {
+    let mut files = vec![(
+        "Main.java".to_string(),
+        r#"interface Val { }
+class Odd implements Val { }
+class Sure implements Val { @Override public String toString() { return "sure"; } }
+enum Color { RED, GREEN }
+class Box<T> { T v; Box(T v) { this.v = v; } @Override public String toString() { return "box"; } }
+class Base<T> { T self; }
+public class Main { public static void main(String[] args) { } }
+"#
+        .to_string(),
+    )];
+    let mut expected = Vec::new();
+    for (name, classes, shows) in ways {
+        for (mark, ty, odd, sure, what) in [
+            (
+                "Order",
+                "Collection<Color>",
+                "new HashSet<>(List.of(Color.RED, Color.GREEN))",
+                "new ArrayList<>(List.of(Color.RED, Color.GREEN))",
+                "order that differs from run to run (HashSet by the enum Color)",
+            ),
+            (
+                "Text",
+                "Val",
+                "new Odd()",
+                "new Sure()",
+                "text that differs from run to run (toString of Odd)",
+            ),
+        ] {
+            for (kind, value) in [("", odd), ("Sure", sure)] {
+                let file = format!("{name}{mark}{kind}");
+                let text = format!(
+                    "import java.util.*;\nimport java.util.function.*;\nclass {file} {{\n    {classes}\n    static void run() {{ {shows} }}\n}}\n"
+                );
+                let text = text.replace("$X", ty).replace("$V", value);
+                files.push((format!("{file}.java"), text));
+            }
+            expected.push((format!("{name}{mark}.java"), 5, what.to_string()));
+        }
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let program = read_files(&files);
+    let mut found: Vec<_> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.clone(), u.line, u.construct.clone()))
+        .collect();
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+/// `Comparable<Row>` asks what a Row holds while its supertypes are read: what
+/// is written after it counts all the same.
+#[test]
+fn a_class_that_names_itself_first_holds_what_is_written_after() {
+    let row = |head: &str| {
+        format!(
+            "{head} {{ @Override public $X get() {{ return $V; }} public int compareTo(Row o) {{ return 0; }} }}"
+        )
+    };
+    let first = row("static class Row implements Comparable<Row>, Supplier<$X>");
+    let found = |made: &str| {
+        format!(
+            "Object o = {made}; if (o instanceof Supplier<?> h) {{ System.out.println(h.get()); }}"
+        )
+    };
+    let ways = [
+        ("First", first.clone(), found("new Row()")),
+        (
+            "Last",
+            row("static class Row implements Supplier<$X>, Comparable<Row>"),
+            found("new Row()"),
+        ),
+        (
+            "Above",
+            row("static class Row extends Base<Row> implements Supplier<$X>"),
+            found("new Row()"),
+        ),
+        (
+            "Below",
+            format!(
+                "{first} static class Mid extends Row {{ }} static class Low extends Mid {{ }}"
+            ),
+            found("new Low()"),
+        ),
+        (
+            "Between",
+            format!(
+                "interface Both extends Comparable<Row>, Supplier<$X> {{ }} {}",
+                row("static class Row implements Both")
+            ),
+            found("new Row()"),
+        ),
+        (
+            "Other",
+            format!(
+                "{} static class Low implements Comparable<Row>, Supplier<$X> {{ @Override public $X get() {{ return $V; }} @Override public int compareTo(Row o) {{ return 0; }} }}",
+                "static class Row implements Comparable<Low>, Supplier<$X> { @Override public $X get() { return $V; } @Override public int compareTo(Low o) { return 0; } }"
+            ),
+            found("new Low()"),
+        ),
+        (
+            "Constant",
+            "enum Row implements Supplier<$X> { ONE; @Override public $X get() { return $V; } }"
+                .into(),
+            found("Row.ONE"),
+        ),
+        (
+            "Cast",
+            first,
+            "Object o = new Row(); System.out.println(((Supplier<?>) o).get());".into(),
+        ),
+    ];
+    let ways: Vec<_> = ways
+        .iter()
+        .map(|(n, c, s)| (*n, c.as_str(), s.as_str()))
+        .collect();
+    assert_only_what_differs_is_listed(&ways);
+}
+
+/// A `List<Low>` does not name what a Low holds: it goes along when the list
+/// goes on as an `Object`, however deep the Low is in it.
+#[test]
+fn what_a_class_holds_by_its_declaration_goes_along_in_what_holds_it() {
+    let low = "static class Low extends Box<$X> { Low() { super($V); } }";
+    let found = |object: &str, comes: &str| {
+        format!(
+            "Object o = {object}; if (o instanceof {comes} instanceof Box<?> b) {{ System.out.println(b.v); }}"
+        )
+    };
+    let ways = [
+        ("Listed", low.to_string(), found("List.of(new Low())", "List<?> l && l.get(0)")),
+        ("Mapped", low.into(), found("Map.of(\"k\", new Low())", "Map<?, ?> m && m.get(\"k\")")),
+        ("Kept", low.into(), found("Optional.of(new Low())", "Optional<?> l && l.get()")),
+        ("Array", low.into(), found("new Low[] {new Low()}", "Object[] l && l[0]")),
+        (
+            "Fielded",
+            format!("{low} record Full<T>(T f) {{ }}"),
+            found("new Full<>(new Low())", "Full<?> l && l.f()"),
+        ),
+        (
+            "Deeper",
+            low.into(),
+            found("List.of(List.of(new Low()))", "List<?> l && l.get(0) instanceof List<?> k && k.get(0)"),
+        ),
+        (
+            "Lower",
+            format!("{low} static class Lower extends Low {{ }}"),
+            found("List.of(new Lower())", "List<?> l && l.get(0)"),
+        ),
+        (
+            "Declared",
+            format!("{low} static class Deep extends Box<List<Low>> {{ Deep() {{ super(List.of(new Low())); }} }}"),
+            found("new Deep()", "Box<?> l && l.v instanceof List<?> k && k.get(0)"),
+        ),
+        (
+            "Given",
+            format!("{low} static void put(List<? super Low> l) {{ l.add(new Low()); }}"),
+            "List<Object> l = new ArrayList<>(); put(l); if (l.get(0) instanceof Box<?> b) { System.out.println(b.v); }".into(),
+        ),
+        (
+            "Taken",
+            format!("{low} static void put(List<? super Low> l) {{ l.add(new Low()); }}"),
+            "List<Box<? extends Object>> l = new ArrayList<>(); put(l); System.out.println(l.get(0).v);".into(),
+        ),
+        (
+            "Offered",
+            format!("{low} static void put(List<? super Low> l) {{ l.add(new Low()); }}"),
+            "List<Box<$X>> l = new ArrayList<>(); put(l); System.out.println(l.get(0).v);".into(),
+        ),
+        // The type is still there.
+        ("Typed", low.into(), "List<Low> l = List.of(new Low()); System.out.println(l.get(0).v);".into()),
+    ];
+    let ways: Vec<_> = ways
+        .iter()
+        .map(|(n, c, s)| (*n, c.as_str(), s.as_str()))
+        .collect();
+    assert_only_what_differs_is_listed(&ways);
+}
+
+/// Its own text is not made of what it holds, and nothing comes out of a
+/// `Comparable<Person>`: a printer of any value is no stop for them.
+#[test]
+fn a_class_with_its_own_text_or_order_is_no_stop() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+public class Main {
+    static class Item { }
+    static class Box<T> { T v; Box(T v) { this.v = v; } }
+    static class Low extends Box<Item> {
+        Low() { super(new Item()); }
+        @Override public String toString() { return "low"; }
+    }
+    static class Person implements Comparable<Person> {
+        final String name;
+        Person(String name) { this.name = name; }
+        @Override public int compareTo(Person o) { return name.compareTo(o.name); }
+    }
+    enum By implements Comparator<Person> {
+        NAME;
+        @Override public int compare(Person a, Person b) { return b.compareTo(a); }
+    }
+
+    static void show(Object o) {
+        if (o instanceof List<?> l) {
+            for (Object e : l) { System.out.println(e); }
+        } else if (o instanceof Map<?, ?> m) {
+            System.out.println(m.get("k"));
+        } else if (o instanceof Person p) {
+            System.out.println(p.name);
+        }
+    }
+
+    public static void main(String[] args) {
+        List<Low> all = List.of(new Low());
+        System.out.println(all);
+        System.out.println(all.get(0));
+        Object list = all;
+        System.out.println(list);
+        Object low = new Low();
+        System.out.println(low);
+        List<Person> people = new ArrayList<>(List.of(new Person("b"), new Person("a")));
+        Collections.sort(people);
+        show(people.get(0));
+        people.sort(By.NAME);
+        show(people.get(0));
+        show(By.NAME);
+        show(List.of("x", 1));
+        show(Map.of("k", 2));
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+}
+
 /// A pattern of a record says what the record holds, also where the value was
 /// given as a type above it.
 #[test]
