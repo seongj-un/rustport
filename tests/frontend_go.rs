@@ -635,6 +635,95 @@ func main() {}
     }
 }
 
+/// Issue #231: a value of an outside package has no type here. Wherever it
+/// is next to a pointer that is followed, the reason is the import; a method
+/// that gave one to a standard function ended the frontend with a panic.
+#[test]
+fn values_of_an_outside_package_leave_their_reason() {
+    let text = "package main
+
+import (
+	\"errors\"
+	\"fmt\"
+	\"os\"
+	\"slices\"
+
+	\"example.com/style\"
+)
+
+type Command interface{ Run() }
+
+type Registry struct{ cmds []Command }
+
+type line struct {
+	r    *Registry
+	hook func(*Registry)
+	any  any
+}
+
+func (l line) Error() string { return \"line\" }
+
+type App struct{ commands Registry }
+
+var app = &App{}
+
+var lines []line
+
+func (r *Registry) Show() {
+	l := line{r: r}
+	BODY
+}
+
+func made() *Registry {
+	r := &Registry{}
+	l := line{r: r}
+	BODY
+	return r
+}
+
+func main() { app.commands.Show(); fmt.Println(made(), len(lines), errors.New(\"\"), os.Args, slices.Max([]int{1})) }
+";
+    for body in [
+        "fmt.Println(l, style.Bold(\"x\"))",
+        "fmt.Println(style.Bold(\"x\"), l)",
+        "fmt.Fprintln(style.Out, l)",
+        "fmt.Println(fmt.Sprint(style.Bold, l))",
+        "slices.SortFunc([]line{l}, style.Less)",
+        "_ = errors.Join(style.Err, l)",
+        "_ = slices.Index(style.Lines, l)",
+        "lines = append(lines, style.Lines...)",
+        "xs := append(style.Lines, l); fmt.Println(xs)",
+        "t := style.Theme{Of: r}; fmt.Println(t)",
+        "t := style.New(l); t.Of = r; fmt.Println(t, l)",
+        "l.any = style.Default; l.hook = style.Hook; l.hook(r)",
+        "for _, x := range style.Lines { x.r = r; fmt.Println(x, l) }",
+        "switch x := style.Default.(type) { case *Registry: x = r; default: fmt.Println(x, l) }",
+        "f := style.Default.(func(line, int)); f(l, style.N)",
+        "copy(style.Lines, []line{l})",
+        "x, ok := style.Table[r]; fmt.Println(x, ok, l)",
+        "defer style.Close(l); defer fmt.Println(style.N, l)",
+        "func(a any, b ...any) { fmt.Println(a, l) }(style.N, l)",
+        "fmt.Println(l, style.Pair[int, string]{}, [style.N]int{}, map[style.Key]*Registry{style.K: r})",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("go.mod"),
+            "module probe\n\ngo 1.27\n\nrequire example.com/style v1.0.0\n",
+        )
+        .unwrap();
+        fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
+        let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
+        let reason = "import from outside the module and the standard library (example.com/style)";
+        assert!(
+            program.unsupported.iter().any(|u| u.construct == reason),
+            "{body}\n{:?}",
+            program.unsupported
+        );
+    }
+}
+
 /// Issue #71: the most bits each call can give, for the runtime's cap.
 /// Constants and conversions, every value a local gets, what every call
 /// of a function passes for its parameter, os.Create's 0666; none for a

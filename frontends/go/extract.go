@@ -683,7 +683,7 @@ func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
 	case *ast.ParenExpr:
 		return plainExpr(info, e.X, depth+1)
 	case *ast.CompositeLit:
-		_, isStruct := info.TypeOf(e).Underlying().(*types.Struct)
+		_, isStruct := typeOf(info, e).Underlying().(*types.Struct)
 		for _, elt := range e.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				if !isStruct && !plainExpr(info, kv.Key, depth+1) {
@@ -720,7 +720,7 @@ func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
 		switch e.Op {
 		case token.QUO, token.REM:
 			// An integer divided by a zero that is not constant panics.
-			if b, ok := info.TypeOf(e).Underlying().(*types.Basic); !ok || b.Info()&types.IsInteger != 0 {
+			if b, ok := typeOf(info, e).Underlying().(*types.Basic); !ok || b.Info()&types.IsInteger != 0 {
 				if y := info.Types[e.Y]; y.Value == nil {
 					return false
 				}
@@ -728,7 +728,7 @@ func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
 		case token.SHL, token.SHR:
 			// A negative shift count that is not constant panics.
 			if y := info.Types[e.Y]; y.Value == nil {
-				if b, ok := info.TypeOf(e.Y).Underlying().(*types.Basic); !ok || b.Info()&types.IsUnsigned == 0 {
+				if b, ok := typeOf(info, e.Y).Underlying().(*types.Basic); !ok || b.Info()&types.IsUnsigned == 0 {
 					return false
 				}
 			}

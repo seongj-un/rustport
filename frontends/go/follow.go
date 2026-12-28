@@ -553,7 +553,7 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 			for _, got := range sortedGives(s.litGives) {
 				s.goes(up, got.as, got.result)
 			}
-			if sig, ok := s.info.TypeOf(p.Fun).Underlying().(*types.Signature); ok && as == within {
+			if sig, ok := typeOf(s.info, p.Fun).Underlying().(*types.Signature); ok && as == within {
 				s.results(up, sig)
 			}
 			return
@@ -707,7 +707,7 @@ func written(stack []ast.Node) bool {
 // literalType is what a composite literal makes, a T for the `{..}` in
 // `[]*T{{..}}`.
 func (s *scan) literalType(lit ast.Node) types.Type {
-	t := s.info.TypeOf(lit.(*ast.CompositeLit)).Underlying()
+	t := typeOf(s.info, lit.(*ast.CompositeLit)).Underlying()
 	if p, ok := t.(*types.Pointer); ok {
 		t = p.Elem().Underlying()
 	}
@@ -718,7 +718,7 @@ func (s *scan) literalType(lit ast.Node) types.Type {
 func (s *scan) literal(stack []ast.Node, as shape) {
 	if as.shared() && !s.fails(stack) {
 		s.out.held = true
-		s.inOther(as, s.info.TypeOf(stack[len(stack)-1].(ast.Expr)))
+		s.inOther(as, typeOf(s.info, stack[len(stack)-1].(ast.Expr)))
 	}
 	s.goes(stack, as.in(), 0)
 }
@@ -1139,7 +1139,7 @@ func (s *scan) lent(stack []ast.Node, call *ast.CallExpr, it ast.Expr, fn *types
 		s.results(stack, sig)
 	}
 	for _, arg := range call.Args {
-		sig, ok := s.info.TypeOf(arg).Underlying().(*types.Signature)
+		sig, ok := typeOf(s.info, arg).Underlying().(*types.Signature)
 		if !ok || arg == it {
 			continue
 		}

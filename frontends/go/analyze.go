@@ -328,6 +328,15 @@ func (x *extractor) usesOf(obj types.Object, root ast.Node, info *types.Info, de
 	return f
 }
 
+// typeOf is the type of e, an invalid one when the type checker gave it
+// none: a value of a package from outside the module, which is not read.
+func typeOf(info *types.Info, e ast.Expr) types.Type {
+	if t := info.TypeOf(e); t != nil {
+		return t
+	}
+	return types.Typ[types.Invalid]
+}
+
 func unparen(e ast.Expr) ast.Expr {
 	for {
 		p, ok := e.(*ast.ParenExpr)
