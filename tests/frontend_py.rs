@@ -8106,9 +8106,11 @@ fn an_object_whose_making_uses_a_state_is_made_once() {
 }
 
 /// Review of PR #342: an alias that takes the name of a dataclass ended the
-/// frontend, which looked for the fields in the assignment.
+/// frontend, which looked for the fields in the assignment. It gives the
+/// program now, and the check of it names what stops: a file with two items
+/// of one name.
 #[test]
-fn an_alias_with_the_name_of_a_dataclass_is_read() {
+fn an_alias_with_the_name_of_a_dataclass_is_refused_with_the_name() {
     for alias in [
         "A = Optional[A]",
         "A = A | None",
@@ -8118,10 +8120,13 @@ fn an_alias_with_the_name_of_a_dataclass_is_read() {
         let code = format!(
             "from dataclasses import dataclass, field\nfrom typing import Optional, TypeAlias\n\n\n@dataclass\nclass A:\n    names: list = field(default_factory=list)\n\n\n{alias}\n"
         );
-        let program = program_of(&[("main.py", &code)]);
-        let fields = &class(&program, "main.py", "A").fields;
-        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["names"], "{alias}");
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), code).unwrap();
+        let err = extract_py(dir.path(), None).unwrap_err();
+        assert!(
+            err.message().ends_with("main.py: 이름이 두 번 나옵니다: A"),
+            "{alias}: {err:?}"
+        );
     }
 }
 
@@ -8132,8 +8137,8 @@ fn a_state_of_another_file_is_followed_through_imports() {
     let animal = "import itertools\n\nIDS = itertools.count(1)\n\n\ndef take():\n    return next(IDS)\n\n\nclass Animal:\n    def __init__(self):\n        self.id = take()\n";
     for (package, main) in [
         (
-            "from .animal import Animal as Beast\n",
-            "from zoo import Beast\n\n\nclass Dog(Beast):\n    def __init__(self):\n        super().__init__()\n\n\nDOG = Dog()\nprint(DOG)\n",
+            "from .animal import take as fresh\n",
+            "from zoo import fresh\n\n\nclass Dog:\n    def __init__(self):\n        self.id = fresh()\n\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nDOG = Dog.make()\nprint(DOG)\n",
         ),
         (
             "",
