@@ -863,6 +863,109 @@ func main() {
     }
 }
 
+/// Issue #231: a command that has a pointer to the registry is a type the
+/// model writes, but the functions it calls borrow the registry for what they
+/// do, so the methods have to as well. The frontend says of which types this
+/// is so (`by_effect`).
+#[test]
+fn a_registry_that_a_command_points_at_is_borrowed_for_what_is_done_with_it() {
+    let text = "package main
+
+import \"fmt\"
+
+type Command interface{ Name() string; Run() }
+
+type Registry struct{ cmds []Command }
+
+func (r *Registry) Add(c Command) { r.cmds = append(r.cmds, c) }
+func (r *Registry) Names() []string {
+	var names []string
+	for _, c := range r.cmds {
+		names = append(names, c.Name())
+	}
+	return names
+}
+
+type App struct {
+	commands Registry
+	title    string
+}
+
+func (a *App) Title() string    { return a.title }
+func (a *App) Rename(to string) { a.title = to }
+
+type version struct{}
+
+func (version) Name() string { return \"version\" }
+func (version) Run()         { fmt.Println(\"v1\") }
+
+type help struct{ reg *Registry }
+
+func (h *help) Name() string { return \"help\" }
+func (h *help) Run()         { fmt.Println(h.reg.Names()) }
+
+type about struct{ app *App }
+
+func (a about) Name() string { return \"about\" }
+func (a about) Run()         { fmt.Println(a.app.Title()) }
+
+type Other struct{ cmds []Command }
+
+func (o *Other) Len() int { return len(o.cmds) }
+
+var builtins = []Command{version{}}
+
+func printAll(r *Registry) {
+	for _, n := range r.Names() {
+		fmt.Println(n)
+	}
+}
+
+func dispatch(a *App) { fmt.Println(a.Title(), a.commands.Names()) }
+
+func size(o *Other) int { return o.Len() }
+
+func main() {
+	r, a := &Registry{}, &App{title: \"app\"}
+	for _, c := range builtins {
+		r.Add(c)
+	}
+	r.Add(&help{reg: r})
+	r.Add(about{app: a})
+	a.Rename(\"tool\")
+	printAll(r)
+	dispatch(a)
+	fmt.Println(size(&Other{}))
+}
+";
+    let s = rendered(&[("main.go", text)]).0;
+    for (id, want) in [
+        ("print_all", "pub fn print_all(mut r: &Registry)"),
+        ("Registry::names", "pub fn names(&self) -> Vec<String>"),
+        (
+            "Registry::add",
+            "pub fn add(&mut self, mut c: std::rc::Rc<dyn Command>)",
+        ),
+        ("dispatch", "pub fn dispatch(mut a: &App)"),
+        ("App::title", "pub fn title(&self) -> String"),
+        ("App::rename", "pub fn rename(&mut self, mut to: String)"),
+        // What no command has keeps the receiver of the source.
+        ("size", "pub fn size(mut o: &mut Other) -> i64"),
+        ("Other::len", "pub fn len(&mut self) -> i64"),
+    ] {
+        assert_eq!(signature(&s, &format!("main_go::{id}")), want);
+    }
+    let by_effect: Vec<String> = extract(&[("main.go", text)]).modules[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Class(c) if c.by_effect => Some(c.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(by_effect, ["Registry", "App", "version", "help", "about"]);
+}
+
 /// Commands that have a map: `add` changes it, `count` reads it.
 const MAP_COMMANDS: &str = "
 type Command interface{ Run(args []string) }

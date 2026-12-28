@@ -84,7 +84,7 @@ func indexBody(d *ast.FuncDecl, info *types.Info) *bodyIndex {
 // and the ones in a value of one of all these: a Registry in a field is
 // borrowed with what it is in (`app.commands.Names()`, issue #231). The
 // methods of both have the receiver that what they do asks for
-// (Gen::by_effect in go_rules.rs).
+// (followsEffect).
 func (x *extractor) findRegistered() {
 	x.registered = map[*types.TypeName]bool{}
 	x.registries = map[*types.TypeName]bool{}
@@ -239,7 +239,13 @@ func (x *extractor) takesMut(fn *types.Func) bool {
 // byEffect: fn is a method of a type whose receivers follow what the
 // methods do.
 func (x *extractor) byEffect(fn *types.Func) bool {
-	t := receiverType(fn)
+	return x.followsEffect(receiverType(fn))
+}
+
+// followsEffect is byEffect for all the methods of a type. The rules read
+// it (ByEffect of the IR): the parameters the methods are called on are
+// borrowed for what they do too, and the two must agree.
+func (x *extractor) followsEffect(t *types.TypeName) bool {
 	return x.registered[t] || x.registries[t]
 }
 
