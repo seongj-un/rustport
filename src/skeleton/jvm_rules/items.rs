@@ -128,6 +128,18 @@ impl<'p> Gen<'p> {
         Ok((bounds, plain))
     }
 
+    /// The fields that a class has in Java, each with its name in Rust.
+    pub(super) fn field_names(
+        &self,
+        id: Id,
+        given: &mut names::Given,
+    ) -> Vec<(String, &'p ClassField)> {
+        let fields = self.decls[id].fields().into_iter();
+        fields
+            .map(|f| (given.give(naming::value(&f.name), |_| vec![]), f))
+            .collect()
+    }
+
     /// The fields of the Rust struct for the objects of a class.
     pub(super) fn members(&self, id: Id) -> Result<Vec<Member<'p>>, String> {
         let decl = &self.decls[id];
@@ -135,11 +147,7 @@ impl<'p> Gen<'p> {
         let mut members = Vec::new();
         let mut given = names::Given::default();
         // The Java fields keep their names; the others make way.
-        let own: Vec<(String, &'p ClassField)> = decl
-            .fields()
-            .into_iter()
-            .map(|f| (given.give(naming::value(&f.name), |_| vec![]), f))
-            .collect();
+        let own = self.field_names(id, &mut given);
         let mut add = |given: &mut names::Given, name: &str, ty: String, what| {
             let name = given.give(naming::value(name), |_| vec![]);
             members.push(Member {
@@ -837,7 +845,11 @@ impl<'p> Gen<'p> {
             _ => format!("{ty}({object})"),
         };
         let returns = format!("{ty}{plain}");
+        let skipped = before.len();
         let whole = self.at(id).signature(f, true, Some(&returns), before)?;
+        // `construct` knows nothing of those before them, which can have
+        // the name of one.
+        let args = whole.params[skipped..].iter().map(|(n, _)| n.as_str());
         let made = whole.free("made");
         let init = self.init_first(id);
         let (end, result) = match sig.raises {
@@ -846,7 +858,7 @@ impl<'p> Gen<'p> {
         };
         let body = format!(
             "{init}let {made} = {object};\n{made}.{name}({}){end};\n{result}",
-            sig.arguments()
+            args.collect::<Vec<_>>().join(", ")
         );
         let new = self.names.constructors[id][at].clone();
         self.put(
@@ -1009,7 +1021,7 @@ impl<'p> Gen<'p> {
     fn plain_constructor(&self, id: Id, f: &Function, sig: &Sig) -> Result<Option<String>, String> {
         let decl = &self.decls[id];
         if decl.form == Form::Exception {
-            return Ok(self.plain_exception(id, f));
+            return Ok(self.plain_exception(id, f, sig));
         }
         let jvm = f.jvm.as_ref();
         if !jvm.is_some_and(|j| j.implicit) {

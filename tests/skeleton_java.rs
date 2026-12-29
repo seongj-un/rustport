@@ -6249,6 +6249,164 @@ Ok(())"#,
     );
 }
 
+/// Two names of Java that are one in Rust: the second has a number, and what
+/// the rules write uses it.
+#[test]
+fn a_name_with_a_number_is_that_of_its_own_value() {
+    let made = Made::good(
+        r#"
+public class Main {
+    record P(int aB, int a_b) {}
+    record Q(int rtOpen, int nRtOpen, String a, String A) {}
+
+    static class Bad extends RuntimeException {
+        final int first;
+        final int second;
+        Bad(int aB, int a_b) {
+            super("bad");
+            first = aB;
+            second = a_b;
+        }
+    }
+
+    static class Worse extends Bad {
+        Worse(int aB, int a_b) {
+            super(aB, a_b);
+        }
+    }
+
+    static class Swapped extends Bad {
+        Swapped(int aB, int a_b) {
+            super(a_b, aB);
+        }
+    }
+
+    static class Told extends RuntimeException {
+        Told(String why, String Why) {
+            super(Why);
+        }
+    }
+
+    public static void main(String[] args) {
+        P p = new P(1, 2);
+        Q q = new Q(3, 4, "x", "y");
+        System.out.println(p.aB() + " " + p.a_b() + " " + q.rtOpen() + " " + q.nRtOpen() + " " + q.a() + " " + q.A());
+        Bad worse = new Worse(7, 8);
+        Bad swapped = new Swapped(7, 8);
+        System.out.println(worse.first + " " + worse.second + " " + swapped.first + " " + swapped.second);
+        System.out.println(new Told("a", "b").getMessage());
+    }
+}
+"#,
+    );
+    let built = made.built(&[
+        (
+            "Bad::new",
+            r#"let above = jvm::Throwable::new("java.lang.RuntimeException", "bad");
+Bad::with_super(above, BadFields { first: a_b, second: a_b2 })"#,
+        ),
+        (
+            "Main::main",
+            r#"let p = P::new(1, 2);
+let q = Q::new(3, 4, "x".into(), "y".into());
+jvm::system::out_println(&jvm::concat!(p.a_b(), " ", p.a_b2(), " ", q.n_rt_open(), " ", q.n_rt_open2(), " ", q.a(), " ", q.a2()));
+let worse: Bad = Worse::new(7, 8).into();
+let swapped: Bad = Swapped::new(7, 8).into();
+jvm::system::out_println(&jvm::concat!(worse.fields.first, " ", worse.fields.second, " ", swapped.fields.first, " ", swapped.fields.second));
+jvm::system::out_println(&Told::new("a".into(), "b".into()).get_message());"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(built.prints(""), "1 2 3 4 x y\n7 8 8 7\nb\n");
+}
+
+/// The object around a class and the variables of the method around it come
+/// before the arguments of a constructor, which can have the same names.
+#[test]
+fn a_constructor_gets_its_arguments_and_not_what_java_hands_on() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+
+public class Main {
+    static List<Seen> made = new ArrayList<>();
+
+    static abstract class Seen {
+        Seen() {
+            made.add(this);
+        }
+    }
+
+    static String around(int n) {
+        class Box extends Seen {
+            final int own;
+            Box(int n) {
+                own = n * 10;
+            }
+            public String toString() {
+                return own + "/" + n;
+            }
+        }
+        return new Box(7).toString();
+    }
+
+    final String name;
+
+    Main(String name) {
+        this.name = name;
+    }
+
+    class Part extends Seen {
+        final String text;
+        Part(Main outer) {
+            text = outer.name;
+        }
+        public String toString() {
+            return text + " in " + name;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(around(5));
+        System.out.println(new Main("one").new Part(new Main("two")));
+        System.out.println(made.size());
+    }
+}
+"#,
+    );
+    let built = made.built(&[
+        ("Main::init_made", "jvm::ArrayList::new()"),
+        ("Main::new", "Main(Rc::new(MainFields { name }))"),
+        ("Seen::construct", "Main::made().add(self.clone());"),
+        (
+            "Box2::construct",
+            "Seen::from(self.clone()).construct();\nself.own.set(n * 10);",
+        ),
+        (
+            "Box2::to_string",
+            r#"jvm::concat!(self.own.get(), "/", self.n)"#,
+        ),
+        (
+            "Part::construct",
+            "Seen::from(self.clone()).construct();\nself.text.set(Some(outer.name.clone()));",
+        ),
+        (
+            "Part::to_string",
+            r#"jvm::concat!(self.text.get(), " in ", self.outer.name)"#,
+        ),
+        ("Main::around", "Box2::new(n, 7).to_string()"),
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&Main::around(5));
+let part = Part::new(Main::new("one".into()), Main::new("two".into()));
+jvm::system::out_println(&part.to_string());
+jvm::system::out_println(&Main::made().size());"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(built.prints(""), "70/5\ntwo in one\n2\n");
+}
+
 /// A `Path` is an `Iterable` of its names, each a path of one name.
 #[test]
 fn the_names_of_a_path_go_one_by_one() {
