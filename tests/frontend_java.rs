@@ -4826,6 +4826,20 @@ fn a_function_of_a_stream_changes_only_what_it_made() {
         "Set.of(1, 2, 3).stream().map(new StringBuilder()::append).count()",
     ];
     file("Others", 0, others.map(String::from).to_vec(), true);
+    // The streams that a function gives have an order too.
+    let flat = |of: &str, end: &str| format!("List.of(1, 2).stream().flatMap(x -> {of}){end}");
+    let order = [
+        flat("Set.of(1, 2, x + 3).stream()", ".toList().size()"),
+        flat("Set.of(1, 2, x + 3).stream().map(y -> y + x)", ".findFirst().get()"),
+        "IntStream.range(0, 2).flatMap(x -> Set.of(1, 2, x + 3).stream().mapToInt(y -> y)).limit(2).sum()".into(),
+    ];
+    file("Flat", 0, order.to_vec(), true);
+    let none = [
+        flat("Set.of(1, 2, x + 3).stream()", ".count()"),
+        flat("Set.of(1, 2, x + 3).stream()", ".sorted().toList().size()"),
+        flat("List.of(1, 2, x + 3).stream()", ".toList().size()"),
+    ];
+    file("Level", 0, none.to_vec(), false);
     let main = r#"import java.util.*;
 class Base {
     static List<Integer> kept = new ArrayList<>();
