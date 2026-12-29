@@ -2538,6 +2538,8 @@ InMapKeys | static <K, V> void cut(Map<K, V> m) { for (K k : m.keySet()) { m.put
 InBoundThree | static <A extends List<String>, B extends A, C extends B> void add(C c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
 InBoundInner | static <A extends Box<String>, B extends A> void add(List<B> l) { l.get(0).set(null); } | List<Box<String>> c = new ArrayList<>(List.of(new Box<>("x"))) | add(c); | c.get(0).get()
 InBoundLater | static <B extends A, A extends List<String>> void add(B c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
+InBoundSeveral | static <A extends Object & List<String>, B extends A> void add(B c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
+InBoundSeveralLow | static <A extends Object & List<String>, B extends A, C extends B> void add(C c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
 InCopyList | static void copy(Object from, Object to) { System.arraycopy(from, 0, to, 0, 1); } @SuppressWarnings("unchecked") static List<String>[] lists() { return new List[] {new ArrayList<>(List.of("x"))}; } | List<String>[] c = lists() | List<String> n = new ArrayList<>(); n.add(null); copy(new List<?>[] {n}, c); | c[0].get(0)
 InCopyField | static Object kept; | String[] c = {"x"} | kept = c; System.arraycopy(new String[1], 0, kept, 0, 1); | c[0]"#;
 
@@ -2780,6 +2782,138 @@ public class Main {
     );
     let kept = function(&program, "Main", "kept(Main.Opt)");
     assert_eq!(header(&kept), "(Main.Opt<String?>) -> String?");
+}
+
+/// The type parameters of a class whose bounds name them again, and its type
+/// with a `?` for each: that `?` has a bound without an end.
+const BOUNDED_BY_ITSELF: &str = "One | T extends Comparable<T> | X<?>
+Above | T extends Comparable<? super T> | X<?>
+Both | T extends Comparable<T>, U extends Comparable<U> | X<?, ?>
+First | T extends Comparable<T>, U | X<?, ?>
+Last | U, T extends Comparable<T> | X<?, ?>
+Crossed | T extends Comparable<U>, U extends Comparable<T> | X<?, ?>
+Several | T extends Object & Comparable<T> | X<?>
+Itself | T extends X<T> | X<?>
+Constant | T extends Enum<T> | X<?>";
+
+/// The ways an `equals` gets at the other object.
+const COMPARED: &str = "Class | if (o == null || getClass() != o.getClass()) { return false; } $X x = ($X) o; return v.equals(x.v);
+Instance | if (!(o instanceof X)) { return false; } $X x = ($X) o; return v.equals(x.v);
+Field | return o instanceof X && (($X) o).v.equals(v);
+Pattern | return o instanceof $X x && v.equals(x.v);";
+
+/// Other places that give such a `?` another name.
+const NAMED_AGAIN: &str = r#"Record | record X<T extends Comparable<T>>(T v, T w) { @Override public boolean equals(Object o) { return o instanceof X && ((X<?>) o).v().equals(v) && ((X<?>) o).w.equals(w); } @Override public int hashCode() { return 1; } } | new X<>("a", "b").equals(new X<>("a", "b"))
+Low | static class X<T extends Comparable<T>, U> { T v; U w; X(T v, U w) { this.v = v; this.w = w; } } static class Low extends X<String, String> { Low() { super("a", "b"); } } static boolean is(Object o) { X<?, ?> x = (X<?, ?>) o; return x.v.equals("a") && x.w.equals("b"); } | is(new Low())
+LowPlain | static class X<T, U> { T v; U w; X(T v, U w) { this.v = v; this.w = w; } } static class Low extends X<String, String> { Low() { super("a", "b"); } } static boolean is(Object o) { X<?, ?> x = (X<?, ?>) o; return x.v.equals("a") && x.w.equals("b"); } | is(new Low())
+Own | static class X<T extends Comparable<T>> { T v; X(T v) { this.v = v; } } static class Low implements Comparable<Low> { public int compareTo(Low o) { return 0; } } static boolean is(Object o) { return ((X<?>) o).v.equals("a"); } | is(new X<>(new Low()))
+Row | static class X<T extends Comparable<T>> { T v; } static int count(Object[] all) { return all.length; } | count(new X<?>[] {new X<String>()}) == 1
+RowPut | static class X<T extends Comparable<T>> { T v; } static X<?> made() { return new X<String>(); } static int count(Object[] all) { return all.length; } | count(new X<?>[] {made()}) == 1
+RowCast | static class X<T extends Comparable<T>> { T v; } static int count(Object o) { X<?>[] all = (X<?>[]) o; Object[] same = all; return same.length; } | count(new X<?>[1]) == 1
+Inner | static class X<T extends Comparable<T>> { class In { T v; } } static boolean is(Object o) { X<?>.In x = (X<?>.In) o; return x.v == null; } | is(new X<String>().new In())
+Each | static class X<T extends Comparable<T>> { T v; } static int count(List<X<?>> all) { int n = 0; for (Object o : all) { n += ((X<?>) o).v.hashCode(); } return n; } | count(List.of()) == 0"#;
+
+/// A class whose type parameter has a bound that names it is read where its
+/// `equals` takes the other object by wildcards, and to read what came out of
+/// an `Object` puts no null in it.
+#[test]
+fn a_type_whose_bound_names_it_again_is_known_by_its_wildcards() {
+    let mut classes = Vec::new();
+    for bounded in ways(BOUNDED_BY_ITSELF) {
+        for way in ways(COMPARED) {
+            let params = bounded[1];
+            let equals = way[1].replace("$X", bounded[2]);
+            classes.push((
+                format!("{}By{}", bounded[0], way[0]),
+                format!("    static class X<{params}> {{ T v; @Override public boolean equals(Object o) {{ {equals} }} @Override public int hashCode() {{ return 1; }} }}\n"),
+            ));
+        }
+    }
+    let equal = classes.len();
+    for way in ways(NAMED_AGAIN) {
+        let [name, more, read] = way[..] else {
+            panic!("{way:?}")
+        };
+        classes.push((
+            format!("In{name}"),
+            format!("    {more}\n    static boolean read() {{ return {read}; }}\n"),
+        ));
+    }
+    let program = a_file_for_each(classes.iter().cloned());
+    assert_eq!(unsupported(&program), []);
+    for (name, _) in &classes[..equal] {
+        let equals = function(&program, &format!("{name}.X"), "equals(java.lang.Object)");
+        assert_eq!(header(&equals), "(java.lang.Object?) -> boolean", "{name}");
+        assert_eq!(
+            facts(&equals).traps,
+            ["java.lang.NullPointerException"],
+            "{name}"
+        );
+    }
+    assert_eq!(above(&program, "InLow.Low"), ["InLow.X<String, String>"]);
+    assert_eq!(
+        above(&program, "InLowPlain.Low"),
+        ["InLowPlain.X<String, String>"]
+    );
+    assert_eq!(
+        above(&program, "InOwn.Low"),
+        ["java.lang.Comparable<InOwn.Low>"]
+    );
+}
+
+/// Where a null does go in by such a wildcard, the class has it. Each ends in
+/// a `NullPointerException` on a JDK.
+#[test]
+fn a_null_put_in_by_a_type_whose_bound_names_it_again_is_there() {
+    let ways = ways(
+        r#"InBounded | static class X<T extends Comparable<T>> { T v; X(T v) { this.v = v; } } static class Low extends X<String> { Low() { super("a"); } } static <T extends Comparable<T>> void cut(X<T> x) { x.v = null; } | Low c = new Low() | Object o = c; cut((X<?>) o); | c.v
+InBoundedAbove | static class X<T extends Comparable<? super T>> { T v; X(T v) { this.v = v; } } static class Low extends X<String> { Low() { super("a"); } } static <T extends Comparable<? super T>> void cut(X<T> x) { x.v = null; } | Low c = new Low() | Object o = c; cut((X<?>) o); | c.v
+InBoundedSecond | static class X<T extends Comparable<T>, U> { T v; U w; X(T v, U w) { this.v = v; this.w = w; } } static class Low extends X<String, String> { Low() { super("a", "b"); } } static <T extends Comparable<T>, U> void cut(X<T, U> x) { x.w = null; } | Low c = new Low() | Object o = c; cut((X<?, ?>) o); | c.w
+InBoundedUse | static class X<T extends Comparable<T>> { T v; X(T v) { this.v = v; } } static <T extends Comparable<T>> void cut(X<T> x) { x.v = null; } | X<String> c = new X<>("a") | Object o = c; cut((X<?>) o); | c.v
+InBoundedRow | static class X<T extends Comparable<T>> { T v; X(T v) { this.v = v; } @Override public String toString() { return "x"; } } static void cut(Object[] all) { all[0] = null; } | X<?>[] c = {new X<>("a")} | cut(c); | c[0].toString()"#,
+    );
+    assert_each_reads_a_null(&put_in_what_is_found_again(&ways), &ways);
+    // What a method gets that is called by the bound is in its class.
+    let members = r#"    static class Low implements Comparable<Low> { final String s = "a"; public int compareTo(Low o) { return s.compareTo(o.s); } }
+    static class X<T extends Comparable<T>> { T v; X(T v) { this.v = v; } int with(T o) { return v.compareTo(o); } }
+    static <T extends Comparable<T>> int none(X<T> x) { return x.with(null); }
+    static int cut(Object o) { return none((X<?>) o); }
+    static int read() { return cut(new X<>(new Low())); }
+"#;
+    let program = a_file_for_each([("Order".to_string(), members.to_string())].into_iter());
+    assert_eq!(unsupported(&program), []);
+    let compared = function(&program, "Order.Low", "compareTo(Order.Low)");
+    assert_eq!(header(&compared), "(Order.Low?) -> i32");
+    assert_eq!(facts(&compared).traps, ["java.lang.NullPointerException"]);
+}
+
+/// The parameter of a lambda that is given what a `Bag<?>` holds has the type
+/// behind the `?`. Where its bound names it again there is a `?`.
+#[test]
+fn a_type_whose_bound_names_it_again_has_an_end_where_it_is_written() {
+    let ways = ways(
+        "Any | T | java.lang.Object
+Bound | T extends List<String> | java.util.List<String>
+One | T extends Comparable<T> | java.lang.Comparable<?>
+Above | T extends Comparable<? super T> | java.lang.Comparable<?>
+Below | T extends List<? extends T> | java.util.List<?>
+Within | T extends Comparable<List<T>> | java.lang.Comparable<java.util.List<?>>
+Crossed | T extends Comparable<U>, U extends List<T> | java.lang.Comparable<java.util.List<?>>
+Chained | T extends Comparable<U>, U extends T | java.lang.Comparable<?>",
+    );
+    let program = a_file_for_each(ways.iter().map(|way| {
+        let params = way[1];
+        let any = if params.contains(", ") { "?, ?" } else { "?" };
+        let members = format!(
+            "    static class Bag<{params}> {{ final List<T> all = new ArrayList<>(); }}\n    static void each(Bag<{any}> bag) {{ bag.all.forEach(x -> {{ Runnable r = new Runnable() {{ public void run() {{ System.out.println(x == null); }} }}; r.run(); }}); }}\n"
+        );
+        (way[0].to_string(), members)
+    }));
+    for way in ways {
+        let taken = &jvm(&program, &format!("{}.1", way[0])).captures;
+        assert_eq!(taken.len(), 1, "{}", way[0]);
+        assert_eq!(shown(&taken[0].ty), way[2], "{}", way[0]);
+    }
 }
 
 /// `(Box<?>) o` asks for nothing the JVM does not look at; javac warns of the

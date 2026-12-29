@@ -100,6 +100,8 @@ final class Shapes {
     /** What the types above a class hold by its declaration. */
     private final Map<TypeElement, Integer> written = new HashMap<>();
     private final Map<TypeElement, Map<TypeElement, List<? extends TypeMirror>>> libraryArguments = new HashMap<>();
+    /** The captured types that are being written, each as its bound. */
+    private final List<Element> writing = new ArrayList<>();
     /** Whether a type parameter means itself where the scan is. */
     Predicate<Element> inScope = p -> true;
 
@@ -111,6 +113,15 @@ final class Shapes {
 
     /** What a wildcard or a captured one allows: its bound. */
     TypeMirror core(TypeMirror type) {
+        return core(type, null);
+    }
+
+    /**
+     * Also notes the captured ones on the way in {@code passed}, and stops at
+     * one that is there: the bound of the {@code ?} in a {@code Range<?>} may
+     * be a {@code Comparable} of itself, which has no end.
+     */
+    TypeMirror core(TypeMirror type, List<Element> passed) {
         for (int i = 0; i < MAX_DEPTH; i++) {
             if (type.getKind() == TypeKind.WILDCARD) {
                 WildcardType wildcard = (WildcardType) type;
@@ -118,6 +129,12 @@ final class Shapes {
                         : wildcard.getSuperBound() != null ? wildcard.getSuperBound() : object();
             } else if (isCaptured(type)) {
                 TypeVariable captured = (TypeVariable) type;
+                if (passed != null) {
+                    if (passed.contains(captured.asElement())) {
+                        return type;
+                    }
+                    passed.add(captured.asElement());
+                }
                 boolean lower = captured.getLowerBound().getKind() != TypeKind.NULL;
                 type = lower ? captured.getLowerBound() : captured.getUpperBound();
             } else {
@@ -131,7 +148,7 @@ final class Shapes {
         return project.named("java.lang.Object").asType();
     }
 
-    private static boolean isCaptured(TypeMirror type) {
+    static boolean isCaptured(TypeMirror type) {
         return type.getKind() == TypeKind.TYPEVAR
                 && ((TypeVariable) type).asElement().getSimpleName().toString().startsWith("<captured");
     }
@@ -272,6 +289,7 @@ final class Shapes {
             if (stood == null || Env.isAround(env, above.asElement())) {
                 graph.edge(arg.node(), nulls(above.asElement()), Graph.NULL);
             }
+            fitsAll(arg, boundsOf(above.asElement()), env);
             return;
         }
         Shape above = bound.args().length == 0 || element(bound) == null ? null : asSuper(arg, element(bound));
@@ -282,11 +300,21 @@ final class Shapes {
         for (int i = 0; i < Math.min(above.args().length, bound.args().length); i++) {
             Shape wanted = inside(bound.args()[i], env);
             if (compares || wanted.type() instanceof WildcardType wildcard && wildcard.getSuperBound() != null) {
-                // Its values only go in.
-                flow(wanted, above.args()[i]);
+                // Its values only go in, and no code puts them there: they are not in what the place is by its other names.
+                moves(wanted, above.args()[i]);
             } else {
                 unify(wanted, above.args()[i]);
             }
+        }
+    }
+
+    /** {@code T extends Object & List<String>}: what stands for T may have the type of one of them, but U is all of them. */
+    private void fitsAll(Shape arg, List<Shape> bounds, Env env) {
+        while (bounds.size() == 1 && core(bounds.get(0).type()) instanceof TypeVariable above) {
+            bounds = boundsOf(above.asElement());
+        }
+        for (int i = 0; bounds.size() > 1 && i < bounds.size(); i++) {
+            fits(arg, bounds.get(i), env);
         }
     }
 
@@ -383,10 +411,14 @@ final class Shapes {
     void flow(Shape from, Shape to) {
         if (from != null && to != null && from != to) {
             places.puts(from, to);
-            graph.edge(from.node(), to.node());
-            named(from, to);
-            align(from, to, false);
+            moves(from, to);
         }
+    }
+
+    private void moves(Shape from, Shape to) {
+        graph.edge(from.node(), to.node());
+        named(from, to);
+        align(from, to, false);
     }
 
     private void named(Shape from, Shape to) {
@@ -735,7 +767,9 @@ final class Shapes {
 
     /** Writes the type as the IR has it, {@code jvm_nullable} where null can be. */
     void write(Json json, Shape shape) {
-        if (shape.type().getKind() == TypeKind.WILDCARD) {
+        if (isInItself(shape.type())) {
+            any(json);
+        } else if (shape.type().getKind() == TypeKind.WILDCARD) {
             wildcard(json, (WildcardType) shape.type(), shape);
         } else if (graph.has(shape.node(), Graph.NULL)) {
             json.open('{').field("kind", "jvm_nullable").key("target");
@@ -751,11 +785,16 @@ final class Shapes {
     }
 
     private void plain(Json json, TypeMirror type, Shape[] args) {
+        if (isInItself(type)) {
+            any(json);
+            return;
+        }
         if (type.getKind() == TypeKind.WILDCARD) {
             wildcard(json, (WildcardType) type, null);
             return;
         }
-        TypeMirror core = core(type);
+        int outside = writing.size();
+        TypeMirror core = core(type, writing);
         json.open('{');
         switch (core.getKind()) {
             case BOOLEAN -> json.field("kind", "boolean");
@@ -781,6 +820,19 @@ final class Shapes {
             case DECLARED -> declared(json, (DeclaredType) core, args);
             default -> json.field("kind", "other").field("text", core.toString());
         }
+        json.close('}');
+        writing.subList(outside, writing.size()).clear();
+    }
+
+    /** The {@code Comparable} that is the bound of a captured type is one of that type again, without an end. */
+    private boolean isInItself(TypeMirror type) {
+        return !writing.isEmpty() && isCaptured(core(type, new ArrayList<>(writing)));
+    }
+
+    /** {@code ?} */
+    private static void any(Json json) {
+        json.open('{').field("kind", "jvm_wildcard").field("bound", "none").key("target");
+        json.nothing();
         json.close('}');
     }
 

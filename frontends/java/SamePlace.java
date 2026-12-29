@@ -149,16 +149,28 @@ final class SamePlace {
 
     /** What two types have to have in common to say the same. */
     private Object key(TypeMirror type) {
-        TypeMirror core = shapes.core(type);
+        return key(type, new ArrayList<>());
+    }
+
+    /** {@code around} are the captured types whose bounds this one is in. */
+    private Object key(TypeMirror type, List<Element> around) {
+        int outside = around.size();
+        TypeMirror core = shapes.core(type, around);
+        Object key = core.getKind();
         if (core instanceof ArrayType array) {
-            return List.of(TypeKind.ARRAY, key(array.getComponentType()));
-        }
-        if (core instanceof DeclaredType declared) {
+            key = List.of(TypeKind.ARRAY, key(array.getComponentType(), around));
+        } else if (core instanceof DeclaredType declared) {
             List<Object> all = new ArrayList<>(List.of(declared.asElement()));
-            Shapes.arguments(declared).forEach(a -> all.add(key(a)));
-            return all;
+            Shapes.arguments(declared).forEach(a -> all.add(key(a, around)));
+            key = all;
+        } else if (Shapes.isCaptured(core)) {
+            // Every use of a type captures its own: how far out it is says the same of all of them.
+            key = around.size() - around.indexOf(((TypeVariable) core).asElement());
+        } else if (core instanceof TypeVariable param) {
+            key = param.asElement();
         }
-        return core instanceof TypeVariable param ? param.asElement() : core.getKind();
+        around.subList(outside, around.size()).clear();
+        return key;
     }
 
     /** Gives each value to every name of the place it was put in; false when that would take too long. */
