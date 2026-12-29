@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use common::{rustport, stderr_text, stdout_text};
 use rustport::frontend_go::extract_go;
 use rustport::ir::{FileMode, Function, Item, Module, Program, Type};
+use rustport::skeleton::UNCOMPUTED_PACKAGE_VARIABLE;
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -808,7 +809,16 @@ func main() {
         fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
         fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
         let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
-        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+        // The rules cannot write the type of a table of functions.
+        let found: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert!(
+            matches!(found[..], [table] if table.starts_with(UNCOMPUTED_PACKAGE_VARIABLE)),
+            "{body}\n{found:?}"
+        );
         match item(&program, "main.go", "tags") {
             Item::Const(c) => assert_eq!(c.mutated, changed, "{body}"),
             other => panic!("{other:?}"),
@@ -858,6 +868,8 @@ func main() {}
             .unsupported
             .iter()
             .map(|u| u.construct.as_str())
+            // `app` of the last one has a type the rules cannot write.
+            .filter(|c| !c.starts_with(UNCOMPUTED_PACKAGE_VARIABLE))
             .collect();
         assert_eq!(found, ["cgo (import \"C\")"], "{body}");
     }

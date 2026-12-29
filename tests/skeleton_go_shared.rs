@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use rustport::frontend_go::extract_go;
-use rustport::ir::{Item, Program};
+use rustport::ir::{Item, Program, Unsupported};
 use rustport::skeleton::{self, Rendered, Skeleton};
 
 fn extract(files: &[(&str, &str)]) -> Program {
@@ -952,8 +952,7 @@ fn a_registry_in_place_that_its_command_uses_again_stops() {
         if var == POINTER {
             text = text.replace("commands Registry", "commands *Registry");
         }
-        let found: Vec<String> = extract(&[("main.go", &text)])
-            .unsupported
+        let found: Vec<String> = stops_but_untyped(&text)
             .into_iter()
             .map(|u| {
                 assert_eq!(
@@ -1141,6 +1140,18 @@ fn kept_stops(decls: &str, body: &str) -> Vec<String> {
         .map(|u| u.excerpt)
         .collect();
     stops.dedup();
+    stops
+}
+
+/// What stops the program, but for the package variables whose type the rules
+/// cannot write (`var app = &App{..}` with a pointer in a field): those stop
+/// on their own, whatever is done with them.
+fn stops_but_untyped(text: &str) -> Vec<Unsupported> {
+    let mut stops = extract(&[("main.go", text)]).unsupported;
+    stops.retain(|u| {
+        !u.construct
+            .starts_with(skeleton::UNCOMPUTED_PACKAGE_VARIABLE)
+    });
     stops
 }
 
@@ -3694,8 +3705,7 @@ func show(s session) { fmt.Println(s.id, s.err) }
         let text = format!(
             "{HEAD}\n{decl}\n\nfunc login() *user {{ u := &user{{}}; {body}; return u }}\n\nfunc main() {{ fmt.Println(login(), nums, users, store{{}}) }}\n"
         );
-        let found: Vec<(String, String)> = extract(&[("main.go", &text)])
-            .unsupported
+        let found: Vec<(String, String)> = stops_but_untyped(&text)
             .into_iter()
             .map(|u| (u.construct, u.excerpt))
             .collect();
