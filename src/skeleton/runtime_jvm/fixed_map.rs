@@ -391,7 +391,7 @@ impl<K: Object, V: Object, M: MapOps<K, V> + ?Sized> MapOps<K, V> for ReadOnly<K
     }
 
     fn set_value(&self) -> SetValue {
-        SetValue::Throws
+        SetValue::ThrowsInView
     }
 
     fn refusal(&self) -> Option<Refusal> {

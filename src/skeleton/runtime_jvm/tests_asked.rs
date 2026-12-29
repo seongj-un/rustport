@@ -10,7 +10,8 @@ use super::held::stopped;
 use super::{call, illegal_state};
 use jvm::{
     ArrayList, Comparator, HashMap, HashSet, JString, LinkedHashMap, LinkedHashSet, LinkedList,
-    List, Map, Object, OrThrow, PriorityQueue, Set, TreeMap, TreeSet, collectors, hash,
+    List, Map, Object, OrThrow, PriorityQueue, Set, TreeMap, TreeSet, collections, collectors,
+    hash,
 };
 
 thread_local! {
@@ -538,3 +539,40 @@ list:0 true 2\n\
 map:0 2\n\
 iterator:java.util.NoSuchElementException\n\
 ";
+
+/// An entry of a view that cannot change its map is another object in each
+/// walk, and equal to itself whatever its value says.
+#[test]
+fn an_entry_of_a_view_is_not_asked_about_itself() {
+    let map = HashMap::from(&Map::of([("k".into(), never("v", 1))]));
+    let tree = TreeMap::from(&map);
+    let sorted = collections::unmodifiable_sorted_map(&tree);
+    let told = |map: &Map<JString, Key>| {
+        let next = || map.entry_set().iterator().next().or_throw();
+        let (one, again) = (next(), next());
+        let streamed = map
+            .entry_set()
+            .stream()
+            .find_first()
+            .or_throw()
+            .get()
+            .or_throw();
+        LOG.take();
+        let mut is = Vec::new();
+        for other in [&one, &again, &streamed] {
+            is.extend([one.equals(other), one.same(other)]);
+        }
+        let is = is.iter().map(|is| if *is { 'y' } else { 'n' });
+        is.collect::<String>() + " " + LOG.take().trim()
+    };
+    assert_eq!(told(&map), "yyyyyy ");
+    assert_eq!(told(&tree), "nynyny v=v v=v v=v");
+    for view in [
+        collections::unmodifiable_map(&map),
+        collections::unmodifiable_map(&tree),
+        collections::unmodifiable_map(&sorted),
+        sorted.into(),
+    ] {
+        assert_eq!(told(&view), "yynnnn v=v v=v");
+    }
+}
