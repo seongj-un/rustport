@@ -33,6 +33,7 @@ These are the samples in this repository, with the number of cases where the Rus
 
 - **Whole program:** CI replays answers that Claude gave in December 2026 (`tests/replay/`). Nobody edited the converted code. The rules and prompts have changed since then, and how well a model converts other programs with this version has not been tested.
 - **Partial:** the function bodies are Rust written by hand (`reference-partial/`). The numbers show that the code joining the two languages works. They do not show that a model can write the bodies.
+- **Java:** `convert` takes a Java program too, as a whole only. Its function bodies have been filled only with answers written by hand (`tests/convert_java.rs`), never by a live model. `samples/java/tabbook` still stops at a `split` that needs a regular expression.
 - **Partial with a model:** tested in Python, TypeScript and C, but only with a fake model that returns prepared answers (`tests/partial_fill.rs`). No live model has filled a partial conversion yet.
 
 Not supported yet:
@@ -53,6 +54,7 @@ The goal for v1 is to convert a small command-line program that uses only the st
 | Python | `python3` 3.12 or later |
 | C | `cc`, and `clang-18` or `clang` |
 | Go | `go` 1.27 |
+| Java | `java` and `javac` 17 or later |
 
 - For a conversion with a live model, the `claude` CLI, logged in with a Claude subscription.
 
@@ -138,8 +140,8 @@ Without a `sample.toml`, rustport checks only that the Rust code builds. The new
 | `compare <sample> --rust <crate>` | Runs a crate and compares it with the saved results | no |
 | `convert <project> --out <folder>` | Converts the whole program | yes |
 | `convert <project> --out <folder> --skeleton-only` | Writes only the types and signatures | no |
-| `suggest <project>` | Ranks the functions worth moving (not Go) | no |
-| `convert <sample> --partial <functions> --out <folder>` | Moves only those functions (not Go) | yes |
+| `suggest <project>` | Ranks the functions worth moving (not Go or Java) | no |
+| `convert <sample> --partial <functions> --out <folder>` | Moves only those functions (not Go or Java) | yes |
 
 Exit codes: 0 when everything passed, 1 for a difference, a failed run or an unfinished conversion, 2 for wrong usage or a missing sandbox. `rustport --help` lists every option.
 
@@ -153,7 +155,7 @@ Some risks remain, and [docs/sandbox.md](docs/sandbox.md) lists them. A sample's
 
 The documents are in Korean for now.
 
-- Whole program: [common steps, options, report and TypeScript](docs/convert.md), [Python](docs/convert-python.md), [C](docs/convert-c.md), [Go](docs/convert-go.md)
+- Whole program: [common steps, options, report and TypeScript](docs/convert.md), [Python](docs/convert-python.md), [C](docs/convert-c.md), [Go](docs/convert-go.md), [Java](docs/convert-java.md)
 - Partial: [common steps and Python](docs/partial.md), [TypeScript](docs/partial-ts.md), [C](docs/partial-c.md)
 - [Sample format and comparison rules](docs/samples.md)
 - [Sandbox](docs/sandbox.md)
