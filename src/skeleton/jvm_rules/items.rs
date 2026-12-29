@@ -573,6 +573,23 @@ impl<'p> Gen<'p> {
             text.push_str(&self.compared(id, suffix, at));
         }
         text.push_str(&self.asked_equals(id, suffix));
+        if record && decl.asks && self.special(id, "equals(java.lang.Object)").is_none() {
+            let asked = members.iter().filter_map(|m| match m.what {
+                What::Own(f) => Some((self.decls.field_asks(&f.ty), m.name.as_str())),
+                _ => None,
+            });
+            let asked: Vec<_> = asked.collect();
+            let one = |(_, n): &(_, &str)| format!("jvm::Object::asks(&self.{n})");
+            let told: Vec<String> = asked.iter().filter(|a| a.0.is_none()).map(one).collect();
+            let asks = match asked.iter().any(|a| a.0 == Some(true)) {
+                true => "true".into(),
+                false => told.join(" || "),
+            };
+            let _ = write!(
+                text,
+                "\n    fn asks(&self) -> bool {{\n        {asks}\n    }}\n"
+            );
+        }
         text.push_str("}\n");
         self.header(id).push_str(&text);
         Ok(())

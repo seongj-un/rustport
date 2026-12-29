@@ -53,7 +53,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - 클래스의 객체는 손잡이입니다: `struct Tab(pub Rc<TabFields>)`. `Clone`한 것은 같은 객체이고, `Deref`로 필드를 읽습니다. 메서드는 언제나 `&self`를 받습니다.
 - 만들어진 뒤에 바뀌는 필드만 `jvm::Field<T>`입니다. `get()`은 복사한 값을 주고 `set(x)`로 바꿉니다. 빌린 채로 다른 코드를 부르는 일이 없으므로, Java에서 되는 재귀와 콜백이 여기서도 됩니다.
-- 레코드는 값입니다: `#[derive(Clone)] struct Line { .. }`. 규칙이 접근자와 숨은 생성자를 씁니다. 두 객체가 같은 객체인지 묻는 코드가 있거나(`==`), `equals`를 직접 썼거나, 자기 자신을 담으면 클래스처럼 손잡이입니다.
+- 레코드는 값입니다: `#[derive(Clone)] struct Line { .. }`. 규칙이 접근자와 숨은 생성자를 씁니다. 두 객체가 같은 객체인지 묻는 코드가 있거나(`==`), `equals`를 직접 썼거나 그런 타입의 객체를 담을 수 있거나, 자기 자신을 담으면 클래스처럼 손잡이입니다.
 - 객체를 만들지 않는 클래스는 이름만 있습니다(`struct Main;`).
 - 타입마다 `impl jvm::Object`가 있습니다. 직접 쓴 `equals`, `hashCode`, `toString`, `compareTo`로 잇고, 없으면 레코드는 필드로, 클래스는 객체 자체로 답합니다. 레코드의 필드는 JDK 25처럼 마지막 것부터 견주고, 레코드가 손잡이이면 같은 객체인지 먼저 봅니다. 자기 `toString`이 없는 객체를 글로 만들면(`Tab@1b6d3586`) 실행마다 다르므로 런타임이 프로그램을 멈춥니다.
 - 직접 쓴 `equals(Object)`는 클래스가 다른 객체에 대해서도 그대로 불립니다(`equals_v`). `Object`에 담긴 `a`와 `b`를 견주면 Java처럼 왼쪽 객체의 `equals`가 답하고, `List.contains(x)`와 `Map`의 키는 `x`의 것이 답합니다. `Objects.equals`나 `HashMap`처럼 같은 객체인지 먼저 보는 곳에서는 묻지 않습니다. 상위 클래스의 `compareTo`도 그 아래의 다른 클래스와 견줍니다.

@@ -42,8 +42,9 @@ pub trait Object: Clone + 'static {
         }
     }
 
-    /// Whether `equals` is code of the program. It need not say that an
-    /// object equals itself, and it can tell how often it is asked.
+    /// Whether `equals` is code of the program, or that of a record which
+    /// asks such code about what it holds. It need not say that an object
+    /// equals itself, and it can tell how often it is asked.
     #[doc(hidden)]
     fn asks(&self) -> bool {
         false

@@ -4173,6 +4173,99 @@ true null false true
     );
 }
 
+/// Two records that a comparator takes for equal: the JDK keeps the first,
+/// which of them that is changes with the order of a `Set`, and an `equals`
+/// of the program inside them can say that they are equal although one tells
+/// them apart. The JDK does not ask it. The frontend lists the order that it
+/// sees; the runtime looks for itself.
+#[test]
+fn a_record_is_not_the_same_where_an_equals_of_the_program_says_so() {
+    let made = Made::early(
+        r#"
+import java.util.*;
+import java.util.stream.*;
+public class Main {
+    interface Mark { }
+    record Id(int n, String note) implements Mark {
+        @Override public boolean equals(Object o) {
+            System.out.println("asked");
+            return o instanceof Id i && i.n == n;
+        }
+        @Override public int hashCode() { return n; }
+    }
+    record Row(Id id, int k) { }
+    record Far(int k, List<Row> rows) { }
+    record Marked(Mark mark, Integer k) { }
+    record Pair<A, B>(A a, B b) { }
+    record Plain(int n, String note) { }
+    static Id id(int x) { return new Id(1, "n" + x); }
+    static <T> String best(Stream<T> s, Comparator<T> by, boolean sorted) {
+        return "" + (sorted ? s.sorted(by).findFirst() : s.min(by));
+    }
+    public static void main(String[] args) {
+        for (boolean sorted : new boolean[] {false, true}) {
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Row(id(x), 1)), Comparator.comparing(Row::k), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Far(1, List.of(new Row(id(x), 1)))), Comparator.comparing(Far::k), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Marked(id(x), 1)), Comparator.comparing(Marked::k), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Pair<>(id(x), 1)), Comparator.comparing(Pair::b), sorted));
+            Row same = new Row(id(1), 1);
+            System.out.println(best(Set.of(1, 2).stream().map(x -> same), Comparator.comparing(Row::k), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Pair<>("a", 1)), Comparator.comparing(Pair::b), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Plain(1, "a")), Comparator.comparing(Plain::n), sorted));
+        }
+    }
+}
+"#,
+    );
+    let listed = "Main.java:20: order that differs from run to run (Set.of)";
+    assert_eq!(made.stops(), [listed]);
+    let printed = made.runs(&[
+        ("Main::id", r#"Id::new(1, jvm::concat!("n", x))"#),
+        (
+            "Main::best",
+            r#"let best = if sorted { s.sorted_by(by).find_first() } else { s.min(by) };
+jvm::string_of(&best.or_throw())"#,
+        ),
+        (
+            "Main::main",
+            r#"std::panic::set_hook(Box::new(|_| ()));
+fn told<T: jvm::Object>(sorted: bool, one: impl Fn(i32) -> T + 'static, key: fn(&T) -> i32) {
+    let best = || {
+        let of = jvm::Set::of([1, 2]).stream().map(move |x| Ok(one(x)));
+        Main::best(&of, &jvm::Comparator::comparing(move |x: T| Ok(key(&x))), sorted)
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(best)) {
+        Ok(best) => jvm::system::out_println(&best),
+        Err(stop) => jvm::system::out_println(&stop.downcast_ref::<String>().unwrap()[..45]),
+    }
+}
+for sorted in [false, true] {
+    told(sorted, |x| Row::new(Main::id(x), 1), |r| r.k());
+    told(sorted, |x| Far::new(1, jvm::List::of([Row::new(Main::id(x), 1)])), |r| r.k());
+    told(sorted, |x| Marked::new(Main::id(x).into(), 1), |r| r.k());
+    told(sorted, |x| Pair::new(Main::id(x), 1), |r| r.b());
+    let same = Row::new(Main::id(1), 1);
+    told(sorted, move |_| same.clone(), |r| r.k());
+    told(sorted, |_| Pair::new(jvm::JString::from("a"), 1), |r| r.b());
+    told(sorted, |_| Plain::new(1, "a".into()), |r| r.n());
+}"#,
+        ),
+        (
+            "Id::equals",
+            r#"jvm::system::out_println("asked");
+o.as_ref().and_then(|o| o.downcast::<Id>()).is_some_and(|i| i.n == self.n)"#,
+        ),
+        ("Id::hash_code", r#"self.n"#),
+    ]);
+    let stops = "the order of equal elements of a Set or Map w\n".repeat(4);
+    // What does not change from run to run is what JDK 25 prints.
+    let same = r#"Optional[Row[id=Id[n=1, note=n1], k=1]]
+Optional[Pair[a=a, b=1]]
+Optional[Plain[n=1, note=a]]
+"#;
+    assert_eq!(printed, format!("{stops}{same}").repeat(2));
+}
+
 /// `class A extends Base` with `Base implements Comparable<Base>`: an `A` in a
 /// `List<Object>` is compared with every other `Base`.
 #[test]
