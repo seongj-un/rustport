@@ -3,6 +3,7 @@ package main
 import (
 	"go/ast"
 	"go/types"
+	"slices"
 )
 
 // What a use of a variable has to do with what one of its parts was given
@@ -173,9 +174,9 @@ func (t *touched) meets(kept *touched) bool {
 
 // touches is what the use of a variable at the top of stack touches, and
 // the type of the part of it that is used: `c.words` of c. A part that is
-// only put in another local variable (taken) is read, not what it has: the
-// uses of that variable tell what is done with it.
-func (x *extractor) touches(stack []ast.Node, info *types.Info, taken func(*types.Var) bool) (*touched, types.Type) {
+// only put in another variable of the function (given) is read, not what it
+// has: the uses of that variable tell what is done with it.
+func (x *extractor) touches(stack []ast.Node, info *types.Info, given bool) (*touched, types.Type) {
 	cur := stack[len(stack)-1].(ast.Expr)
 	t := info.TypeOf(cur)
 	got := &touched{}
@@ -246,23 +247,26 @@ climb:
 	if i >= 0 {
 		parent = stack[i]
 	}
-	deep := true
+	deep := !given
 	switch p := parent.(type) {
-	case *ast.CallExpr: // the number of elements, not one of them
-		if name := builtinName(p, info); (name == "len" || name == "cap") && len(p.Args) == 1 && p.Args[0] == cur {
+	case *ast.CallExpr:
+		switch name := builtinName(p, info); {
+		case (name == "len" || name == "cap") && len(p.Args) == 1:
+			// The number of elements, not one of them.
 			deep = false
 			if m, ok := t.Underlying().(*types.Map); ok {
 				got.addMap(m)
 			}
+		case name == "copy" || name == "append" && !deep:
+			// The elements, but not what they have.
+			s, ok := t.Underlying().(*types.Slice)
+			if ok && (name == "copy" || p.Args[0] == cur || p.Ellipsis.IsValid()) {
+				deep = false
+				got.cell(s.Elem())
+			}
 		}
-	case *ast.AssignStmt:
-		deep = !gives(p.Lhs, p.Rhs, cur, info, taken)
-	case *ast.ValueSpec:
-		names := make([]ast.Expr, len(p.Names))
-		for k, name := range p.Names {
-			names[k] = name
-		}
-		deep = !gives(names, p.Values, cur, info, taken)
+	case *ast.AssignStmt: // `groups[k] = m` changes no map that was in groups
+		deep = deep && !slices.Contains(p.Lhs, cur)
 	case *ast.RangeStmt:
 		if p.X != cur {
 			break
@@ -271,8 +275,7 @@ climb:
 		if id, ok := p.Value.(*ast.Ident); ok && id.Name == "_" {
 			blank = true
 		}
-		v := localOf(p.Value, info)
-		if !blank && (v == nil || !taken(v)) {
+		if !blank && deep {
 			break
 		}
 		switch u := t.Underlying().(type) {
@@ -297,15 +300,4 @@ climb:
 		}
 	}
 	return got, t
-}
-
-// gives: cur is a value of an assignment, for one of the taken variables.
-func gives(lhs, rhs []ast.Expr, cur ast.Expr, info *types.Info, taken func(*types.Var) bool) bool {
-	for i, e := range rhs {
-		if e == cur && i < len(lhs) {
-			v := localOf(lhs[i], info)
-			return v != nil && taken(v)
-		}
-	}
-	return false
 }

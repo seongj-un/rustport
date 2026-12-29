@@ -127,6 +127,25 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`, `writer.write(text)`는 `write_text(text)`), 이름이 다른 것(`new FileReader(name)`은 `jvm::FileReader::open(name)?`, `file.length()`는 `file_length()`, `new FileWriter(name)`은 `jvm::FileWriter::rt_open(name)?`).
 
+### 응답 검사
+
+모델이 쓴 본문은 `src/fill/accept.rs`를 지나야 크레이트에 들어갑니다. 언어 공통 규칙은 [convert.md](convert.md)에 있고, Java에서 더하는 것은 다음과 같습니다.
+
+- `std::process`는 모두 거절합니다. `System.exit(n)`은 `jvm::system::exit(n)`입니다.
+- `std`의 출력 매크로(`println!`, `print!`, `eprintln!`, `eprint!`, `dbg!`)와 `std::io`의 `stdout`·`stderr`·`stdin`을 거절합니다. `System.out.print`는 바로 나가는데 `std`의 stdout은 줄바꿈까지 담아 두므로, 물음이 입력보다 늦게 나오거나 `System.err`와 순서가 바뀔 수 있습니다. 표준 입력은 `jvm::system::input()`을 읽는 `Scanner`나 `BufferedReader`가 먼저 가져간 글자를 잃습니다. 런타임의 매크로는 `jvm::printf!`와 `jvm::eprintf!`뿐이라 이름이 겹치지 않습니다.
+- `rt_` 쓰기 함수는 원본 메서드가 파일을 바꿀 때만 받고, 부르는 횟수는 멤버의 이름으로 셉니다. 원본의 호출 하나가 런타임 호출 하나입니다.
+
+| 원본의 멤버 | 런타임 함수 |
+|---|---|
+| `new FileOutputStream(..)`, `new FileWriter(..)`, `new PrintWriter(이름)` | `rt_open`, `rt_open_with` (세 타입과 두 함수를 함께 셉니다) |
+| `File.createNewFile()`, `mkdir()`, `mkdirs()` | `rt_create_new_file`, `rt_mkdir`, `rt_mkdirs` |
+| `Files.write(..)` | `rt_write`, `rt_write_lines` (둘을 함께 셉니다) |
+| `Files.writeString(..)`, `newBufferedWriter(..)` | `rt_write_string`, `rt_new_buffered_writer` |
+| `Files.createFile(..)`, `createDirectory(..)`, `createDirectories(..)` | `rt_create_file`, `rt_create_directory`, `rt_create_directories` |
+
+- `try`의 본문은 Rust에서 `jvm::attempt(|| ..)`의 클로저가 됩니다. 런타임이 그 자리에서 한 번만 부르므로 함수 리터럴로 보지 않고, 그 안의 쓰기는 메서드 본문의 쓰기처럼 셉니다. 그 자리에 쓴 클로저일 때만 그렇습니다. 다른 클로저와 중첩 함수 안의 쓰기는 원본의 쓰기가 람다나 메서드 참조 안에 있을 때만 받습니다.
+- 이미 열린 `Writer`나 `OutputStream`에 쓰는 것(`write`, `print`, `append`)은 세지 않습니다. 파일은 위의 함수로만 열립니다.
+
 ## 범위 밖
 
 멈출 때 적는 이유와 함께 봅니다.
@@ -140,7 +159,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - 이름이 같고 인자의 타입만 다른 것은 표에 하나씩 적습니다(`write(int)`는 `write`, `write(String)`은 `write_text`, `write(byte[])`는 `write_bytes`). 적지 않은 것은 이름만으로 찾습니다. 파일이나 폴더를 만드는 멤버는 함수의 이름이 `rt_`로 시작해서 모두 적습니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
-- `Locale.ROOT`, `US`, `ENGLISH`가 아닌 로캘. 이 셋은 `printf`와 `format`의 결과가 로캘이 없을 때와 같아서 규칙이 빼고, 다른 로캘(`Locale.GERMANY`, `Locale.getDefault()`, 매개변수로 받은 `Locale`)은 소수점과 자릿점이 달라질 수 있어 멈춥니다. 문자 집합도 `StandardCharsets.UTF_8`만 받습니다.
+- `Locale.ROOT`, `US`, `ENGLISH`가 아닌 로캘. 이 셋은 `printf`와 `format`의 결과가 로캘이 없을 때와 같아서 규칙이 빼고, 다른 로캘(`Locale.GERMANY`, `Locale.getDefault()`, 매개변수로 받은 `Locale`)은 소수점과 자릿점이 달라질 수 있어 멈춥니다. 문자 집합도 `StandardCharsets.UTF_8`만 받습니다. `Charset` 타입의 필드, 매개변수, 레코드의 칸, 반환값은 값이 `UTF_8`이어도 멈춥니다(`the JVM runtime has no java.nio.charset.Charset`). 메서드 안의 변수에 담는 것은 괜찮습니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴의 값을 모르면 프런트엔드가 `regular expression outside the v1 range`로 멈춥니다.
 - 실행마다 달라지는 값: 씨앗 없는 `new Random()`, `Math.random()`, 지금 시각. 출력이 실행마다 달라 똑같이 실행되는지 확인할 수 없습니다. 씨앗을 주거나(`new Random(42L)`) 인자로 받게 고치면 됩니다.
 - `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
