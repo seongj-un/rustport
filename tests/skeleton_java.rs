@@ -705,6 +705,343 @@ public class Main {
     );
 }
 
+/// Code of the fixed text of the prompts, as it is there, in a program: it
+/// compiles and does what Java does. A constructor, an exception of the
+/// program and one below it, a lambda for an interface of the program, a
+/// shift, and resources of which one fails to open, to close or is null.
+#[test]
+fn the_code_in_the_java_prompt_does_what_java_does() {
+    let made = Made::good(PROMPTED);
+    let system = rustport::fill::prompt::system(&made.skeleton);
+    let told = |code: &str| {
+        assert!(system.contains(code), "the prompt has no {code}");
+        code.to_string()
+    };
+    let throw = told("return Err(e.into())");
+    // `made` and what is between the braces are of each class.
+    let own = told("NotFound::with_super(made, NotFoundFields { .. })");
+    let tab = told("Tab(Rc::new(TabFields { .. }))").replace("..", "name, fails");
+    let stop = own.replace("NotFound", "Stop").replace("..", "code");
+    let gone = told("NotFound::with_super(made)").replace("NotFound", "Gone");
+    let own = own.replace("..", "key");
+    let rule = told("Rule::from_fn(|word, most| word.length() > most)");
+    let shift = told("jvm::shl(a, n)");
+    let suppress = told("e.add_suppressed(&closing)?");
+    // The resource `r`, once `out` is what came of all that follows it.
+    let close = |r: &str| {
+        format!(
+            r#"let closed = jvm::attempt(|| {r}.close());
+match (out, closed) {{
+    (Err(e), Err(closing)) => {{
+        {suppress};
+        Err(e)
+    }}
+    (Ok(_), Err(closing)) => Err(closing),
+    (out, Ok(())) => out,
+}}"#
+        )
+    };
+    let (close_a, close_b) = (close("a"), close("b"));
+    let printed = made.runs(&[
+        (
+            "NotFound::new",
+            &format!("let made = jvm::Throwable::new(\"java.lang.Exception\", jvm::concat!(\"no \", key));\n{own}"),
+        ),
+        (
+            "Gone::new",
+            &format!("let made = NotFound::new(jvm::concat!(key, \"!\"));\n{gone}"),
+        ),
+        (
+            "Stop::new",
+            &format!("let made = jvm::Throwable::new(\"java.lang.RuntimeException\", jvm::concat!(\"stop \", code));\n{stop}"),
+        ),
+        (
+            "Tab::new",
+            &format!(
+                r#"if name.is_empty() {{
+    let e = NotFound::new("name".into());
+    {throw};
+}}
+jvm::system::out_println(&jvm::concat!("open ", name));
+Ok({tab})"#
+            ),
+        ),
+        (
+            "Tab::close",
+            &format!(
+                r#"jvm::system::out_println(&jvm::concat!("close ", self.name));
+if self.fails {{
+    let e = NotFound::new(jvm::concat!("close of ", self.name));
+    {throw};
+}}
+Ok(())"#
+            ),
+        ),
+        (
+            "Main::opened",
+            &format!(
+                r#"let out = jvm::attempt(|| {{
+    let a = Tab::new("a".into(), fails)?;
+    let out = jvm::attempt(|| {{
+        let Some(second) = second else {{
+            jvm::system::out_println("body");
+            return Ok(Some("used".into()));
+        }};
+        let b = Tab::new(second.clone(), fails)?;
+        let out = jvm::attempt(|| {{
+            jvm::system::out_println("body");
+            if body {{
+                let e = NotFound::new("body".into());
+                {throw};
+            }}
+            Ok(Some("used".into()))
+        }});
+        {close_b}
+    }});
+    {close_a}
+}});
+let out = jvm::attempt(|| match out {{
+    Err(e) => match NotFound::catch(&e) {{
+        Some(e) => Ok(e.get_message()),
+        None => Err(e),
+    }},
+    out => out,
+}});
+jvm::system::out_println("finally");
+out.or_throw()"#
+            ),
+        ),
+        (
+            "Main::end",
+            &format!(
+                r#"let a = Tab::new("a".into(), true)?;
+let out = jvm::attempt(|| {{
+    let b = Tab::new("b".into(), true)?;
+    let out: Result<(), _> = jvm::attempt(|| {{
+        let e = Stop::new(3);
+        {throw};
+    }});
+    {close_b}
+}});
+{close_a}"#
+            ),
+        ),
+        (
+            "Main::look",
+            &format!(
+                r#"let out: Result<jvm::JString, _> = jvm::attempt(|| {{
+    if key.is_empty() {{
+        let e = Gone::new("key".into());
+        {throw};
+    }}
+    let e = NotFound::new(key.clone());
+    {throw};
+}});
+let e = match out {{
+    Ok(x) => return x,
+    Err(e) => e,
+}};
+if let Some(e) = Gone::catch(&e) {{
+    return jvm::concat!("gone ", NotFound::from(e).fields.key);
+}}
+let e = NotFound::catch(&e).unwrap();
+jvm::concat!("not found ", e.fields.key, " ", e)"#
+            ),
+        ),
+        (
+            "Tab::to_string",
+            &format!(
+                r#"if self.fails {{
+    let e = Stop::new(7);
+    {throw};
+}}
+Ok(jvm::concat!("tab ", self.name))"#
+            ),
+        ),
+        (
+            "Main::show",
+            r#"match jvm::attempt(|| Ok(jvm::concat!("", tab))) {
+    Ok(shown) => shown,
+    Err(e) => match Stop::catch(&e) {
+        Some(e) => jvm::concat!("stop ", e.fields.code),
+        None => jvm::throw(e),
+    },
+}"#,
+        ),
+        ("Main::shifted", &shift),
+        (
+            "Main::main",
+            &format!(
+                r#"let rule = {rule};
+let step = Step::from_fn(|n| {{
+    if n > 1 {{
+        let e = NotFound::new(jvm::concat!("step ", n));
+        {throw};
+    }}
+    Ok(n.wrapping_add(1))
+}});
+let four = "four".into();
+jvm::system::out_println(&jvm::concat!(rule.ok(&four, 3), " ", rule.ok(&four, 4), " ", Main::shifted(1, 40)));
+let out = jvm::attempt(|| {{
+    jvm::system::out_println(&step.next(1)?);
+    jvm::system::out_println(&step.next(2)?);
+    Ok(())
+}});
+if let Err(e) = out {{
+    let e = NotFound::catch(&e).ok_or(e)?;
+    jvm::system::out_println(&e.get_message());
+}}
+jvm::system::out_println(&jvm::concat!(Main::look(&"".into()), ", ", Main::look(&"x".into())));
+for (second, fails, body) in [(Some("b"), false, false), (Some(""), false, false), (Some("b"), true, false), (Some("b"), true, true), (None, true, false)] {{
+    jvm::system::out_println(&Main::opened(&second.map(jvm::JString::from), fails, body));
+}}
+let (c, d) = (Tab::new("c".into(), false)?, Tab::new("d".into(), true)?);
+jvm::system::out_println(&jvm::concat!(Main::show(&c), ", ", Main::show(&d)));
+Main::end()"#
+            ),
+        ),
+    ]);
+    assert_eq!(printed, PROMPTED_PRINTS);
+}
+
+const PROMPTED: &str = r#"
+public class Main {
+    interface Rule { boolean ok(String word, int most); }
+    interface Step { int next(int n) throws NotFound; }
+    static class NotFound extends Exception {
+        final String key;
+        NotFound(String key) { super("no " + key); this.key = key; }
+    }
+    static class Gone extends NotFound {
+        Gone(String key) { super(key + "!"); }
+    }
+    static class Stop extends RuntimeException {
+        private final int code;
+        Stop(int code) { super("stop " + code); this.code = code; }
+    }
+    static class Tab implements AutoCloseable {
+        private final String name;
+        private final boolean fails;
+        Tab(String name, boolean fails) throws NotFound {
+            if (name.isEmpty()) throw new NotFound("name");
+            System.out.println("open " + name);
+            this.name = name;
+            this.fails = fails;
+        }
+        @Override public void close() throws NotFound {
+            System.out.println("close " + name);
+            if (fails) throw new NotFound("close of " + name);
+        }
+        @Override public String toString() {
+            if (fails) throw new Stop(7);
+            return "tab " + name;
+        }
+    }
+    static String opened(String second, boolean fails, boolean body) {
+        try (Tab a = new Tab("a", fails); Tab b = second == null ? null : new Tab(second, fails)) {
+            System.out.println("body");
+            if (body) throw new NotFound("body");
+            return "used";
+        } catch (NotFound e) {
+            return e.getMessage();
+        } finally {
+            System.out.println("finally");
+        }
+    }
+    static String show(Tab tab) {
+        try {
+            return "" + tab;
+        } catch (Stop e) {
+            return "stop " + e.code;
+        }
+    }
+    static void end() throws NotFound {
+        try (Tab a = new Tab("a", true); Tab b = new Tab("b", true)) {
+            throw new Stop(3);
+        }
+    }
+    static String look(String key) {
+        try {
+            if (key.isEmpty()) throw new Gone("key");
+            assert key.equals("never asked") : "assert ran";
+            throw new NotFound(key);
+        } catch (Gone e) {
+            return "gone " + e.key;
+        } catch (NotFound e) {
+            return "not found " + e.key + " " + e;
+        }
+    }
+    static int shifted(int a, long n) { return a << n; }
+    public static void main(String[] args) throws NotFound {
+        Rule rule = (word, most) -> word.length() > most;
+        Step step = n -> { if (n > 1) throw new NotFound("step " + n); return n + 1; };
+        System.out.println(rule.ok("four", 3) + " " + rule.ok("four", 4) + " " + shifted(1, 40L));
+        try {
+            System.out.println(step.next(1));
+            System.out.println(step.next(2));
+        } catch (NotFound e) {
+            System.out.println(e.getMessage());
+        }
+        System.out.println(look("") + ", " + look("x"));
+        System.out.println(opened("b", false, false));
+        System.out.println(opened("", false, false));
+        System.out.println(opened("b", true, false));
+        System.out.println(opened("b", true, true));
+        System.out.println(opened(null, true, false));
+        System.out.println(show(new Tab("c", false)) + ", " + show(new Tab("d", true)));
+        end();
+    }
+}
+"#;
+
+/// What Java 25 prints, without the lines of the stack.
+const PROMPTED_PRINTS: &str = "\
+true false 256
+2
+no step 2
+gone key!, not found x Main$NotFound: no x
+open a
+open b
+body
+close b
+close a
+finally
+used
+open a
+close a
+finally
+no name
+open a
+open b
+body
+close b
+close a
+finally
+no close of b
+open a
+open b
+body
+close b
+close a
+finally
+no body
+open a
+body
+close a
+finally
+no close of a
+open c
+open d
+tab c, stop 7
+open a
+open b
+close b
+close a
+Exception in thread \"main\" Main$Stop: stop 3
+\tSuppressed: Main$NotFound: no close of b
+\tSuppressed: Main$NotFound: no close of a
+";
+
 /// How the constructor of an exception ends, unless it hands all to another.
 #[test]
 fn a_constructor_of_an_exception_says_what_it_ends_in() {
