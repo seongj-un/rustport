@@ -388,12 +388,13 @@ without fields, where made is the exception that super(..) makes. That is what N
 again.
 - A class or interface with classes below it is an enum of those: .into() makes one from an object of a \
 class below, as_circle() and `match` tell which it is. A method called by its plain name is that of the \
-object's own class, as in Java; super.describe() is self.super_describe(). An interface that a lambda \
-can be is made with Rule::from_fn(|x| ..). Overloads have their parameter types in their names \
-(add_int): take the one Java would call.
-- Lambdas and method references: a closure for the runtime or for from_fn takes values and gives a \
-Result (list.for_each(|x| { ..; Ok(()) })?), a function in a variable is an Rc (Rc::new(move |x| \
-Ok(..))) and is called as f(x)?. Clone what a `move` closure takes in; it is the same object.
+object's own class, as in Java; super.describe() is self.super_describe(). Overloads have \
+their parameter types in their names (add_int): take the one Java would call.
+- Lambdas and method references: a closure for the runtime takes values and gives a Result \
+(list.for_each(|x| { ..; Ok(()) })?), a function in a variable is an Rc (Rc::new(move |x| Ok(..))) and is \
+called as f(x)?. One for an interface of the program is Rule::from_fn(|word, most| word.length() > most): \
+it takes and gives just what from_fn has there, a reference where that has one, and a Result only if \
+that has one. Clone what a `move` closure takes in; it is the same object.
 - equals, hashCode, toString and compareTo of the crate's types go through jvm::Object: a.equals(&b), \
 x.hash_code(), x.to_jstring(), a.compare_to(&b). The rules wrote that impl; it calls the functions you \
 write.
