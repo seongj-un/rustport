@@ -9,14 +9,13 @@
 //! - Dates (`%tY`) and `%a` stop the program with a message.
 
 use super::decimal::{self, Decimal};
-use super::value::code_point_text;
-use super::{JString, Text, Throwable, V};
+use super::{JString, Object, Text, Throwable, V, character};
 
 /// `String.format(format, args...)`: `jvm::format::format("%d %s",
 /// &[jvm::v(&n), jvm::v(&name)])`, or `jvm::format!("%d %s", n, name)`.
 pub fn format(format: impl Into<JString>, args: &[V]) -> Result<JString, Throwable> {
     let mut units = Vec::new();
-    format_to(&mut |s| units.extend(s.to_char_array()), format, args)?;
+    format_to(&mut |s| units.extend(s.to_units()), format, args)?;
     Ok(JString::from_units(&units))
 }
 
@@ -100,7 +99,7 @@ struct Spec {
 }
 
 fn parse(format: &JString) -> Result<Vec<Piece>, Throwable> {
-    let units = format.to_char_array();
+    let units = format.to_units();
     let mut pieces = Vec::new();
     let mut at = 0;
     while at < units.len() {
@@ -348,7 +347,7 @@ impl Spec {
 
     /// `text` cut to the precision and padded.
     fn pad_cut(&self, text: JString) -> JString {
-        let units = text.to_char_array();
+        let units = text.to_units();
         match self.precision {
             Some(n) if (n as usize) < units.len() => {
                 self.pad(JString::from_units(&units[..n as usize]))
@@ -372,8 +371,8 @@ impl Spec {
             ('b', V::Bool(b)) => self.pad_cut(b.to_string().into()),
             ('b', _) => self.pad_cut("true".into()),
             (_, V::Null) => self.pad_cut("null".into()),
-            ('s', arg) => self.pad_cut(arg.text()),
-            ('h', arg) => self.pad_cut(super::integer::to_hex_string(arg.hash_code())),
+            ('s', arg) => self.pad_cut(arg.to_jstring()),
+            ('h', arg) => self.pad_cut(super::integer::to_hex_string(arg.shown_hash_code())),
             ('c', V::Char(c)) => self.pad(JString::from_units(&[*c])),
             ('c', V::Byte(_) | V::Short(_) | V::Int(_)) => {
                 let code = match *arg {
@@ -382,7 +381,7 @@ impl Spec {
                     V::Int(i) => i,
                     _ => 0,
                 };
-                let Some(text) = code_point_text(code) else {
+                let Ok(text) = character::to_string(code) else {
                     return Err(thrown(
                         "IllegalFormatCodePoint",
                         format!("Code point = 0x{code:x}"),

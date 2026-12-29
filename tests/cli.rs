@@ -1390,7 +1390,9 @@ fn help_and_version_exit_0() {
         "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
         "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
         "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
-        "           Java와 Kotlin은 아직 받지 않습니다. 샘플의 record와 compare만 됩니다.",
+        "           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다. Java는",
+        "           --skeleton-only로 뼈대까지만 받습니다(docs/convert-java.md).",
+        "           Kotlin은 아직 받지 않습니다. 샘플의 record와 compare만 됩니다.",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}\n{text}");
     }
@@ -1463,28 +1465,31 @@ fn refuses_a_partial_conversion(lang: &str, files: &[(&str, &str)], function: &s
     }
 }
 
-/// Issues #344 and #345: Java and Kotlin have `record` and `compare` first.
-/// `convert` says so before it writes anything or asks a model, however it
-/// learned the language.
+/// Issues #344 and #345: the model's part of a Java conversion is not here
+/// yet, and Kotlin has only `record` and `compare`. `convert` says so before
+/// it writes anything or asks a model, however it learned the language.
 #[test]
-fn convert_refuses_a_java_or_kotlin_project_until_its_frontend_is_here() {
+fn convert_refuses_what_it_cannot_do_for_java_and_kotlin_yet() {
     refuses_to_convert(
         "java",
-        "Java",
+        "Java는 아직 뼈대까지만 변환합니다. 함수의 본문을 모델이 채우는 변환은 준비 중이니 --skeleton-only를 주세요(docs/convert-java.md)",
+        &[],
         "app/Main.java",
         "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n",
         "java/tabbook",
     );
     refuses_to_convert(
         "kotlin",
-        "Kotlin",
+        "Kotlin 변환은 아직 지원하지 않습니다. Kotlin 샘플은 record와 compare만 됩니다",
+        &["--skeleton-only"],
         "app/Main.kt",
         "package app\n\nfun main() {}\n",
         "kotlin/stride",
     );
 }
 
-fn refuses_to_convert(lang: &str, name: &str, file: &str, main: &str, sample: &str) {
+/// `more` are the options that change nothing about it.
+fn refuses_to_convert(lang: &str, why: &str, more: &[&str], file: &str, main: &str, sample: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let guessed = tmp.path().join("guessed");
     write(&guessed.join("src").join(file), main);
@@ -1495,9 +1500,9 @@ fn refuses_to_convert(lang: &str, name: &str, file: &str, main: &str, sample: &s
     let to = tmp.path().join("out");
     let runs: [(&Path, &[&str]); 4] = [
         (&guessed, &[]),
-        (&guessed, &["--skeleton-only"]),
+        (&guessed, more),
         (&told, &["--lang", lang]),
-        (&sample, &["--skeleton-only"]),
+        (&sample, more),
     ];
     for (project, options) in runs {
         let out = rustport()
@@ -1510,10 +1515,7 @@ fn refuses_to_convert(lang: &str, name: &str, file: &str, main: &str, sample: &s
             .unwrap();
         assert_eq!(
             stderr_text(&out),
-            format!(
-                "rustport: {name} 변환은 아직 지원하지 않습니다. {name} 샘플은 record와 compare만 됩니다: {}\n",
-                project.display()
-            ),
+            format!("rustport: {why}: {}\n", project.display()),
             "{lang} {options:?}"
         );
         assert_eq!(out.status.code(), Some(2), "{lang} {options:?}");

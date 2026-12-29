@@ -47,7 +47,7 @@ struct Declared {
 struct Gen<'p> {
     program: &'p Program,
     /// (module file, item name) to the item.
-    items: BTreeMap<(&'p str, &'p str), &'p Item>,
+    items: Items<'p>,
     /// Module file to Rust module name.
     modules: BTreeMap<String, String>,
     /// (module file, item name) of every type the rules declare.
@@ -56,6 +56,9 @@ struct Gen<'p> {
     model_types: BTreeMap<(String, String), (String, String)>,
     /// (module file, C name) to the Rust name of functions and constants.
     values: BTreeMap<(String, String), String>,
+    /// (module file, item name) to the Rust names of a struct's fields, in
+    /// order: every value of the struct is written with them.
+    fields: BTreeMap<(&'p str, &'p str), Vec<String>>,
     /// The Rust types of the program's functions by their C type
     /// ([`Gen::functions_by_type`]).
     functions: BTreeMap<String, FunctionTypes>,
@@ -67,6 +70,9 @@ struct Gen<'p> {
 /// The Rust types of the functions of one C type, each with the first
 /// function that has it; `None` for functions the model types.
 type FunctionTypes = BTreeMap<Option<String>, String>;
+
+/// Every item of a program by its module's file and its name.
+type Items<'p> = BTreeMap<(&'p str, &'p str), &'p Item>;
 
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     let mut modules = BTreeMap::new();
@@ -94,9 +100,15 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             .iter()
             .map(|item| ((module.file.as_str(), item.name()), item))
     });
+    let items: Items = items.collect();
+    let fields = items.iter().filter_map(|(key, item)| match item {
+        Item::Interface(s) => Some((*key, field_names(s))),
+        _ => None,
+    });
     let mut g = Gen {
         program,
-        items: items.collect(),
+        fields: fields.collect(),
+        items,
         modules,
         declared: BTreeMap::new(),
         model_types: BTreeMap::new(),
@@ -129,9 +141,23 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         })?;
         Some((module, !main.params.is_empty()))
     });
+    let by_itself = |functions: &[ir::FunctionName]| -> Vec<(String, String)> {
+        let rust = |f: &ir::FunctionName| {
+            let name = g.values.get(&(f.file.clone(), f.name.clone()))?;
+            Some((g.modules.get(&f.file)?.clone(), name.clone()))
+        };
+        functions.iter().filter_map(rust).collect()
+    };
+    let (before_main, at_exit) = (by_itself(&program.before_main), by_itself(&program.at_exit));
     if entry.is_none() {
-        g.notes
-            .push("main 함수가 없습니다: src/main.rs는 아무것도 하지 않고 끝납니다".into());
+        let what = if before_main.is_empty() && at_exit.is_empty() {
+            "아무것도 하지 않고"
+        } else {
+            "C가 저절로 부르는 함수(constructor, destructor)만 부르고"
+        };
+        g.notes.push(format!(
+            "main 함수가 없습니다: src/main.rs는 {what} 끝납니다"
+        ));
     }
     // The project files each module's prompts show besides its source and
     // own header: everything its files include, directly or not, as the
@@ -165,10 +191,13 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         python: None,
         script: None,
         go: None,
+        java: None,
         c: Some(CEntry {
             module: entry.as_ref().map(|(m, _)| m.clone()),
             argv: entry.is_some_and(|(_, argv)| argv),
             library_calls: program.library_calls.clone(),
+            before_main,
+            at_exit,
         }),
         references,
         includes,
@@ -451,29 +480,64 @@ fn field_names(s: &ir::Interface) -> Vec<String> {
     value_names(s.fields.iter().map(|f| f.name.as_str()))
 }
 
-/// The modules that have each item, by its file and name: its own, those
+/// The modules that have each type, by its file and name: its own, those
 /// that import it and those whose declarations name it.
-fn seen_by(program: &Program) -> BTreeMap<(&str, &str), BTreeSet<usize>> {
+fn seen_by<'p>(
+    program: &'p Program,
+    items: &Items<'p>,
+) -> BTreeMap<(&'p str, &'p str), BTreeSet<usize>> {
     let mut seen_by: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
     for (at, module) in program.modules.iter().enumerate() {
-        let own = module
-            .items
-            .iter()
-            .map(|item| (module.file.as_str(), item.name()));
+        let own = module.items.iter().filter(|item| item.is_type());
+        let own = own.map(|item| (module.file.as_str(), item.name()));
         let imported = module.imports.iter().flat_map(|import| {
             let file = import.file.as_deref();
-            let names = import.names.iter();
+            let names = import.names.iter().filter(|n| n.type_only);
             names.filter_map(move |n| Some((file?, n.name.as_str())))
         });
-        for of in own.chain(imported).chain(used_types(module)) {
+        for of in own.chain(imported).chain(used_types(module, items)) {
             seen_by.entry(of).or_default().insert(at);
         }
     }
     seen_by
 }
 
-/// The types a module's declarations name, by module file and item name.
-fn used_types(module: &ir::Module) -> BTreeSet<(&str, &str)> {
+/// The types a module's declarations name, by module file and item name:
+/// those of its fields, parameters and variables, and the structs and enums
+/// the first value of a variable is written with (`PointS { x: 1, y: 2 }`
+/// for a variable of the typedef `Point`).
+fn used_types<'p>(module: &'p ir::Module, items: &Items<'p>) -> BTreeSet<(&'p str, &'p str)> {
+    /// `seen` has the types behind which nothing is left to find.
+    fn add_written<'p>(
+        ty: &'p Type,
+        items: &Items<'p>,
+        seen: &mut BTreeSet<(&'p str, &'p str)>,
+        out: &mut BTreeSet<(&'p str, &'p str)>,
+    ) {
+        match ty {
+            Type::CArray { element, .. } => add_written(element, items, seen, out),
+            Type::Named { name, file, .. } => {
+                let key = (file.as_str(), name.as_str());
+                if !seen.insert(key) {
+                    return;
+                }
+                match items.get(&key) {
+                    Some(Item::TypeAlias(t)) => add_written(&t.ty, items, seen, out),
+                    Some(Item::Interface(s)) => {
+                        out.insert(key);
+                        for field in &s.fields {
+                            add_written(&field.ty, items, seen, out);
+                        }
+                    }
+                    Some(Item::Enum(_)) => {
+                        out.insert(key);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
     fn add<'t>(ty: &'t Type, out: &mut BTreeSet<(&'t str, &'t str)>) {
         match ty {
             Type::Named { name, file, .. } => {
@@ -491,11 +555,17 @@ fn used_types(module: &ir::Module) -> BTreeSet<(&str, &str)> {
         }
     }
     let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for item in &module.items {
         match item {
             Item::Interface(s) => s.fields.iter().for_each(|f| add(&f.ty, &mut out)),
             Item::TypeAlias(t) => add(&t.ty, &mut out),
-            Item::Const(c) => add(&c.ty, &mut out),
+            Item::Const(c) => {
+                add(&c.ty, &mut out);
+                if c.literal.is_some() {
+                    add_written(&c.ty, items, &mut seen, &mut out);
+                }
+            }
             Item::Function(f) => {
                 f.params.iter().for_each(|p| add(&p.ty, &mut out));
                 add(&f.returns, &mut out);
@@ -518,7 +588,7 @@ pub fn writes_files(source: &str) -> bool {
     })
 }
 
-impl Gen<'_> {
+impl<'p> Gen<'p> {
     /// The Rust type of a value of `ty` (a field, a return, a parameter
     /// passed by value), when the rules can write it.
     fn value_ty(&self, ty: &Type) -> Option<String> {
@@ -724,7 +794,8 @@ impl Gen<'_> {
                         let names: usize = s.fields.iter().map(|f| f.name.len()).sum();
                         *left = left.checked_sub((rust.len() + names) / 64)?;
                         let mut fields = Vec::new();
-                        for (i, (f, name)) in s.fields.iter().zip(field_names(s)).enumerate() {
+                        let names = &self.fields[&(file.as_str(), name.as_str())];
+                        for (i, (f, name)) in s.fields.iter().zip(names).enumerate() {
                             let value = given.get(i).unwrap_or(&Value::Null);
                             let text = self.value_text(&f.ty, value, left)?;
                             fields.push(format!("{name}: {text}"));
@@ -839,16 +910,17 @@ impl Gen<'_> {
         // A module has one place for a name, so the types it has get
         // different ones: `typedef struct point Point;` of a header and the
         // `struct point` of another file (issue #316).
-        let seen_by = seen_by(program);
+        let seen_by = seen_by(program, &self.items);
         let mut taken = vec![BTreeSet::from(["Arg".to_string()]); program.modules.len()];
-        let mut rust_name = |file: &str, name: &str| {
+        let mut numbers = names::Numbers::default();
+        let mut rust_name = |file: &'p str, name: &'p str| {
             // Every module imports `crate::c::Arg`: a C type `arg` must not
             // take that name (issue #28). Nor may `option`, `vec` or
             // `string` hide Rust's: a table with `NULL` is of `Option`,
             // `main` takes a `Vec`, and bodies use the rest of the prelude
             // (PR #174 review).
             let seen_by = &seen_by[&(file, name)];
-            let n = names::unique(names::pascal(name), |n| {
+            let n = numbers.unique(names::pascal(name), seen_by, |n| {
                 RESERVED_TYPE_NAMES.contains(&n) || seen_by.iter().any(|at| taken[*at].contains(n))
             });
             for at in seen_by {
@@ -981,26 +1053,43 @@ impl Gen<'_> {
     }
 
     /// Rust names of functions and constants. C's `isEmpty` and `is_empty`
-    /// are both `is_empty`: they get two names where a module has both, its
-    /// own or from the headers it reads (issue #242).
+    /// are both `is_empty`: they get two names where one file can use both
+    /// (issue #242).
+    ///
+    /// A file can use what any other file defines but its `static` names: it
+    /// may read the declaration in a header another header reads, or write
+    /// it itself (`extern int count;`), which the program here does not say
+    /// (issue #316). So such a name is told apart from all of the program's,
+    /// and a file's own from those and the file's others.
     fn name_values(&mut self) {
         let program = self.program;
-        let seen_by = seen_by(program);
         let items = || {
-            let modules = program.modules.iter();
-            modules.flat_map(|m| m.items.iter().map(|item| (m.file.as_str(), item)))
+            let modules = program.modules.iter().enumerate();
+            modules.flat_map(|(at, m)| m.items.iter().map(move |item| (at, m, item)))
         };
-        // The names each module has, with the C name each is for. Functions
-        // and constants live in the value namespace, the declared types in
-        // the type namespace: only values can clash.
-        let mut used: Vec<BTreeMap<String, &str>> = vec![BTreeMap::new(); program.modules.len()];
+        // The Rust names given, with the C names each is for: those of every
+        // file, those other files can use, and those of one file alone.
+        // Functions and constants live in the value namespace, the declared
+        // types in the type namespace: only values can clash.
+        let mut all: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        let mut shared: BTreeMap<String, &str> = BTreeMap::new();
+        let mut alone: BTreeMap<(usize, String), &str> = BTreeMap::new();
+        let mut numbers = names::Numbers::default();
         // The model reads calls of `is_empty` in the C code: the function C
         // calls so keeps the name, and `isEmpty` is `is_empty2`.
         for as_written in [true, false] {
-            for (file, item) in items() {
-                let (name, rust) = match item {
-                    Item::Function(f) => (f.name.as_str(), value_name(&f.name)),
-                    Item::Const(c) => (c.name.as_str(), names::screaming(&c.name)),
+            for (at, module, item) in items() {
+                let (name, rust, own) = match item {
+                    Item::Function(f) => {
+                        // A header's is for all its readers.
+                        let copied = f.decorators.iter().any(|d| d == "static");
+                        (f.name.as_str(), value_name(&f.name), !f.exported && !copied)
+                    }
+                    Item::Const(c) => (
+                        c.name.as_str(),
+                        names::screaming(&c.name),
+                        !c.exported && !module.file.ends_with(".h"),
+                    ),
                     _ => continue,
                 };
                 if (names::bare(&rust) == name) != as_written {
@@ -1008,23 +1097,30 @@ impl Gen<'_> {
                 }
                 // A changed variable has a thread-local too.
                 let changed = matches!(item, Item::Const(c) if c.mutated);
-                let state = |n: &str| changed.then(|| super::state_name_of(name, n));
+                let state = |n: &str| changed.then(|| super::c_state_name(n));
                 // One C name twice is no clash: a file's own function hides
                 // the one of another file, and is not imported over.
-                let seen_by = &seen_by[&(file, name)];
                 let taken = |n: &str| {
-                    let other = |at: &usize| used[*at].get(n).is_some_and(|of| *of != name);
-                    seen_by.iter().any(other)
+                    let other = |of: &&str| *of != name;
+                    if own {
+                        let here = alone.get(&(at, n.to_string()));
+                        here.is_some_and(other) || shared.get(n).is_some_and(other)
+                    } else {
+                        all.get(n).is_some_and(|of| of.iter().any(other))
+                    }
                 };
-                let rust = names::unique(rust, |n| {
-                    taken(n) || state(n).is_some_and(|state| taken(&state))
-                });
-                for at in seen_by {
-                    used[*at].insert(rust.clone(), name);
-                    used[*at].extend(state(&rust).map(|state| (state, name)));
+                let taken = |n: &str| taken(n) || state(n).is_some_and(|state| taken(&state));
+                let rust = numbers.unique(rust, (own.then_some(at), changed), taken);
+                for given in state(&rust).into_iter().chain([rust.clone()]) {
+                    all.entry(given.clone()).or_default().insert(name);
+                    if own {
+                        alone.insert((at, given), name);
+                    } else {
+                        shared.insert(given, name);
+                    }
                 }
                 self.values
-                    .insert((file.to_string(), name.to_string()), rust);
+                    .insert((module.file.clone(), name.to_string()), rust);
             }
         }
     }
@@ -1033,7 +1129,7 @@ impl Gen<'_> {
 impl Gen<'_> {
     /// The thread-local of a changed variable.
     fn state(&self, file: &str, name: &str) -> String {
-        super::state_name_of(name, &self.values[&(file.to_string(), name.to_string())])
+        super::c_state_name(&self.values[&(file.to_string(), name.to_string())])
     }
 
     /// The Rust module of a C module and its slots.
@@ -1097,7 +1193,7 @@ impl Gen<'_> {
         // Types of files no `#include` line leads to (`struct list;` in a
         // header, its fields in another file's `.c`).
         let mut more: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (file, name) in used_types(module) {
+        for (file, name) in used_types(module, &self.items) {
             if file != module.file
                 && !imported.contains(&(file, name))
                 && let Some(target_mod) = self.modules.get(file)
@@ -1143,11 +1239,12 @@ impl Gen<'_> {
                         escape_controls(&s.name),
                         d.rust
                     );
-                    for (f, name) in s.fields.iter().zip(field_names(s)) {
+                    let names = &self.fields[&(module.file.as_str(), s.name.as_str())];
+                    for (f, name) in s.fields.iter().zip(names) {
                         let ty = self
                             .value_ty(&f.ty)
                             .expect("declared structs have value fields");
-                        if name != value_name(&f.name) {
+                        if *name != value_name(&f.name) {
                             let _ = writeln!(header, "    /// C `{}`.", escape_controls(&f.name));
                         }
                         let _ = writeln!(header, "    pub {name}: {ty},");
@@ -1218,7 +1315,8 @@ impl Gen<'_> {
                         if c.mutated
                             && let Some(ty) = self.variable_ty(c)
                         {
-                            let state = super::shared_state_decl(&c.name, &slot.name, &ty);
+                            let state = slot.state_name();
+                            let state = super::shared_state_decl(&c.name, &state, &slot.name, &ty);
                             let _ = write!(header, "\n{state}\n");
                         }
                         if let Some(why) = &slot.unmapped {
@@ -1322,6 +1420,7 @@ impl Gen<'_> {
                     self.within_limits(|left| self.value_text(&c.ty, value, left))
                 });
             return Slot {
+                state: None,
                 id: format!("{rust_mod}::{rust}"),
                 module: rust_mod.to_string(),
                 ts_file: module.file.clone(),
@@ -1354,6 +1453,7 @@ impl Gen<'_> {
             _ => why,
         };
         Slot {
+            state: None,
             id: format!("{rust_mod}::{rust}"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -1381,6 +1481,7 @@ impl Gen<'_> {
             self.signature(f, &rust)
         };
         Slot {
+            state: None,
             id: format!("{rust_mod}::{rust}"),
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
@@ -1441,11 +1542,11 @@ impl Gen<'_> {
                 }
             },
         };
-        // A header's static function is called by every module that
-        // includes the header: visible in the crate, not public.
+        // A static function of a header or one that `src/main.rs` calls
+        // ([`ir::Function::decorators`]): visible in the crate, not public.
         let vis = if f.exported {
             "pub "
-        } else if f.decorators.iter().any(|d| d == "static") {
+        } else if !f.decorators.is_empty() {
             "pub(crate) "
         } else {
             ""

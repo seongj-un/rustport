@@ -97,7 +97,7 @@ function touches({ path, anew }, held, used) {
  * (`entry.run(store)`) counts like a call of a function by name. */
 export function functionValues({
   ts, checker, units, assignments, assignedBy, mutating, scan, bare, convertSignature, resolvedDeclaration, targetSymbol, unchangeable, parentClass,
-  isObject, isProjectFile, isLibFile, markUnsupported, note, excerptOf, files,
+  isObject, isProjectFile, isLibFile, libraryCall, markUnsupported, note, excerptOf, order, files,
 }) {
   const inProject = (node) => node !== undefined && isProjectFile(node.getSourceFile());
 
@@ -147,7 +147,15 @@ export function functionValues({
 
   /** The type a function value is given to, else its own; undefined where a
    * library function calls it (`rows.map(..)`). */
-  const kindAt = (e) => kindOf(signatureOf(checker.getContextualType(e)) ?? signatureOf(checker.getTypeAtLocation(e)));
+  const kindAt = (e) => kindOf(signatureOf(ts.isMethodDeclaration(e) ? askedOf(e) : checker.getContextualType(e)) ?? signatureOf(checker.getTypeAtLocation(e)));
+  /** The type a method of an object literal is given to: it may take less
+   * than is asked for (`{ run(store) { .. } }` for `run: (store, args) => ..`). */
+  function askedOf(method) {
+    const type = checker.getContextualType(method.parent);
+    const own = checker.getSymbolAtLocation(method.name);
+    const asked = type && own && checker.getPropertyOfType(checker.getNonNullableType(type), own.name);
+    return asked && checker.getTypeOfSymbol(asked);
+  }
 
   /** The type of the function value `call` calls (`entry.run(store)`,
    * `visit(row)`), undefined where a unit or a library function runs. */
@@ -343,7 +351,7 @@ export function functionValues({
    * that give back something with it in it, and those that give a part of
    * their object, or something with its parts. */
   const PUTS = new Set(["push", "unshift", "splice", "fill", "set", "add"]);
-  const WRAPS = new Set(["concat", "with", "of", "from", "assign", "freeze", "seal", "values", "entries", "fromEntries"]);
+  const WRAPS = new Set(["concat", "with", "of", "from", "freeze", "seal", "values", "entries", "fromEntries"]);
   const GIVES = new Set([
     "get", "at", "pop", "shift", "find", "findLast", "values", "entries", "slice", "concat", "with", "filter", "sort",
     "toSorted", "reverse", "toReversed", "bind",
@@ -415,8 +423,11 @@ export function functionValues({
     if (!inLibrary(call)) return;
     if (ts.isNewExpression(call)) {
       if (ts.isIdentifier(call.expression) && TABLES.has(call.expression.text)) goesOn(flow, call); // `new Map([..])`
+    } else if (libraryCall(call).name === "Object.assign") {
+      const [target] = libraryCall(call).args;
+      if (target !== undefined && call.arguments[index] !== target) putInto(flow, target, false);
+      goesOn(flow, call);
     } else if (ts.isPropertyAccessExpression(call.expression)) {
-      if (call.expression.name.text === "assign" && index > 0) putInto(flow, call.arguments[0], false);
       if (PUTS.has(call.expression.name.text)) putInto(flow, call.expression.expression, false);
       else if (WRAPS.has(call.expression.name.text) && !ts.isFunctionLike(call.arguments[index])) goesOn(flow, call);
     }
@@ -568,6 +579,8 @@ export function functionValues({
         const kind = ts.isFunctionDeclaration(node) ? undefined : kindAt(node);
         kind?.sources.add(unitOf(node));
         if (owner !== undefined) made.push({ node, owner });
+      } else if (owner !== undefined && binds(node)) {
+        made.push({ node, owner });
       } else if (ts.isIdentifier(node) && isValue(node)) {
         const fn = functionNamed(node);
         const e = node.parent.name === node && ts.isPropertyAccessExpression(node.parent) ? node.parent : node;
@@ -603,6 +616,18 @@ export function functionValues({
     if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) e = node.parent;
     else if (!isRead(node)) return false;
     return !(ts.isCallExpression(e.parent) && e.parent.expression === e);
+  }
+
+  /** Whether `node` is `this.add.bind(this)`, a function that holds the object
+   * it is given as one written there does. Not in `this.add =
+   * this.add.bind(this)`, which leaves the method what it is. */
+  function binds(node) {
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || node.expression.name.text !== "bind") return false;
+    const of = bare(node.expression.expression);
+    const { parent } = node;
+    const isItself = ts.isPropertyAccessExpression(of) && ts.isBinaryExpression(parent) && ts.isPropertyAccessExpression(parent.left)
+      && checker.getSymbolAtLocation(parent.left.name) === checker.getSymbolAtLocation(of.name);
+    return !isItself && signatureOf(checker.getTypeAtLocation(of)) !== undefined;
   }
 
   const behind = new Map();
@@ -732,8 +757,8 @@ export function functionValues({
         for (const unit of callees) push(changed.calls, unit, { node, owner });
         if (callees.length === 0 && node.arguments?.some(changesWhatItGets)) {
           changed.read.push({ e: node, node, part: ["*"], anew: false, making: constructing }); // `cfg.rows.forEach(mark)`
-        } else if (callees.length === 0 && inLibrary(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "assign" && node.arguments.length > 0) {
-          changed.read.push({ e: node.arguments[0], node, part: ["*"], anew: false, making: constructing }); // `Object.assign(cfg.page, more)`
+        } else if (callees.length === 0 && libraryCall(node).name === "Object.assign" && libraryCall(node).args.length > 0) {
+          changed.read.push({ e: libraryCall(node).args[0], node, part: ["*"], anew: false, making: constructing }); // `Object.assign(cfg.page, more)`
         }
         for (const unit of callees) {
           node.arguments?.forEach((argument, i) => {
@@ -1141,6 +1166,8 @@ export function functionValues({
             || (!unchangeable(type) && whole.has(cls))
           : objectsChange(cls);
         if (changing) refused ??= "it uses `this`, which changes";
+      } else if (ts.isIdentifier(at) && isRead(at) && rootOf(at).origin?.kind === ts.SyntaxKind.ThisKeyword) {
+        if (partOfThisChanges(at, cls)) refused ??= "it uses `this`, which changes";
       } else if (ts.isIdentifier(at) && isRead(at)) {
         const type = checker.getTypeAtLocation(at);
         const { fn } = units.get(owner);
@@ -1157,9 +1184,28 @@ export function functionValues({
       const lexical = own && !(ts.isFunctionLike(at) && !ts.isArrowFunction(at) && at !== node);
       ts.forEachChild(at, (child) => visit(child, lexical));
     };
-    visit(node, ts.isArrowFunction(node) && cls !== undefined);
+    visit(node, (ts.isArrowFunction(node) || ts.isCallExpression(node)) && cls !== undefined);
     if (refused !== undefined) markUnsupported(node, `${CALLBACK_OUTSIDE_V1} (${refused})`);
     else for (const name of copies) note(node, name);
+  }
+
+  /** Whether what a kept function uses by the name `name` of the object of
+   * the class `cls` (`const self = this`), or of a part of it (`const rows =
+   * this.rows`), changes. A field that gets another value leaves the name
+   * what it was. */
+  function partOfThisChanges(name, cls) {
+    const type = checker.getTypeAtLocation(name);
+    if (cls === undefined || unchangeable(type) || isObject(type)) return false;
+    const { origin, path } = rootOf(name);
+    return usesOf(name).some((use) => {
+      const [step, ...rest] = [...path, ...usesIn(type, use)];
+      const field = step === undefined ? undefined : checker.getPropertyOfType(checker.getTypeAtLocation(origin), step);
+      if (field === undefined || (field.flags & ts.SymbolFlags.Property) === 0) return objectsChange(cls);
+      const held = path.slice(1);
+      return (!unchangeable(checker.getTypeOfSymbol(field)) && changes().whole.has(cls))
+        || changesOf(field).some((change) => touches(change, held, anyCode(rest.slice(held.length))))
+        || (path.length === 0 && changes().assigned.has(field));
+    });
   }
 
   /** The parameters that kept functions hold a copy of, and the path they
@@ -1172,20 +1218,9 @@ export function functionValues({
    * another function. `somewhere` says that it does change, be it at a place
    * not seen. */
   function changesAfter(origin, node, somewhere, held, uses) {
-    const loop = (at) => ts.isIterationStatement(at, false);
-    const within = (node, outer) => ts.findAncestor(node, (at) => at === outer) !== undefined;
-    const made = origin?.valueDeclaration;
-    const home = ts.findAncestor(node.parent, ts.isFunctionLike);
-    const after = (change) => {
-      if (ts.findAncestor(change, ts.isFunctionLike) !== home || change.pos > node.end) return true;
-      for (let at = node.parent; at !== undefined && at !== home; at = at.parent) {
-        if (loop(at) && within(change, at) && !within(made, at)) return true;
-      }
-      return false;
-    };
     const known = changes().places.get(origin) ?? [];
     if (known.length === 0) return somewhere;
-    const late = (change) => change.node !== node && after(change.node);
+    const late = (change) => change.node !== node && order.mayFollow(node, change.node, origin?.valueDeclaration);
     const seen = (places) => places.some((change) => touches(change, held, uses) && late(change));
     // Where only another part changes: does this one, by another name?
     return seen(known) || (known.some(late) && seen(through(origin)));
@@ -1301,6 +1336,14 @@ export function functionValues({
     return member && checker.getSymbolAtLocation(member.name);
   }
 
+  /** Stops at the call `node`, once: a function that stays uses its
+   * `argument`, which changes. */
+  const stopped = new Set();
+  function stopsAt(node, argument) {
+    if (!stopped.has(node)) markUnsupported(node, `${CALLBACK_OUTSIDE_V1} (a function that stays uses ${excerptOf(argument)}, which changes)`);
+    stopped.add(node);
+  }
+
   /** Stops at a call that gives such a parameter an object that changes
    * afterwards. A parameter of the caller given on is one more of them. */
   function checkGiven() {
@@ -1331,10 +1374,14 @@ export function functionValues({
           : bare(argument) === origin ? (alone(cls, used[0]) ? changes().whole.has(cls) || memberChanges(alone(cls, used[0]), [], used.slice(1)) : objectsChange(cls))
             : changes().whole.has(cls) || membersOf(argument).some(({ member, path }) => changesOf(member).some((change) => touches(change, path, used)));
         if (place >= 0 && !stale) holding.push({ unit: caller, index: place, uses: cut([...declared(origin).steps, ...held, ...used]) });
-        if (stale) markUnsupported(node, `${CALLBACK_OUTSIDE_V1} (a function that stays uses ${excerptOf(argument)}, which changes)`);
+        if (stale) stopsAt(node, argument);
       }
     }
   }
 
-  return { register, called, named, takes, literals: () => literals.values(), read, takeAlike, spread, finish };
+  return {
+    register, called, named, takes, literals: () => literals.values(), read, takeAlike, spread, finish, stopsAt,
+    /** What the program changes, and by which way, for shared_objects.mjs. */
+    found: { changes, holding, declared, membersOf, memberAt, stepOf, symbolOf, usesOf, usesIn, touches },
+  };
 }

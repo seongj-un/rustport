@@ -151,6 +151,7 @@ impl Types<'_> {
         self.phantoms.clear();
         self.left_behind = false;
         self.taken.clear();
+        self.numbers = Default::default();
         for (key, declared) in &mut self.declared {
             (self.taken).insert((declared.module.clone(), declared.name.clone()));
             (declared.kind, declared.result) = match refused.remove(key) {

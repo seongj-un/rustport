@@ -13,11 +13,11 @@ import (
 // registry it is in calls itself again.
 func (x *extractor) findReentrant() {
 	x.reentrant = map[*types.Func]bool{}
-	// anyValue stands for a call of a function value, which may be any
-	// function used as a value or holding a function literal.
-	anyValue := types.NewLabel(token.NoPos, nil, "func")
-	calledBy := map[types.Object][]*types.Func{}
-	asValue := map[*types.Func]bool{}
+	// anyValue stands for every function value: it calls each function that
+	// is used as a value or has a function literal in it.
+	noSig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	anyValue := types.NewFunc(token.NoPos, nil, "func", noSig)
+	calledBy := map[*types.Func][]*types.Func{}
 	var todo []*types.Func
 	mark := func(fn *types.Func) {
 		if !x.reentrant[fn] {
@@ -36,13 +36,12 @@ func (x *extractor) findReentrant() {
 		}
 		return x.isShared(t)
 	}
-	for fn, fd := range x.declOf {
-		info := fd.p.info
+	read := func(fn *types.Func, body ast.Node, info *types.Info) {
 		callees := map[*ast.Ident]bool{}
-		ast.Inspect(fd.d.Body, func(n ast.Node) bool {
+		ast.Inspect(body, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.FuncLit:
-				asValue[fn] = true
+				calledBy[fn] = append(calledBy[fn], anyValue)
 			case *ast.CallExpr:
 				if tv, ok := info.Types[n.Fun]; ok && tv.IsType() || builtinName(n, info) != "" {
 					return true
@@ -74,11 +73,15 @@ func (x *extractor) findReentrant() {
 					return true
 				}
 				calledBy[callee] = append(calledBy[callee], fn)
+			case *ast.SelectorExpr: // `run := registry[name].Run`
+				if _, ok := info.Uses[n.Sel].(*types.Func); ok && !callees[n.Sel] && x.isShared(info.TypeOf(n.X)) {
+					mark(anyValue)
+				}
 			case *ast.Ident:
 				switch obj := info.Uses[n].(type) {
 				case *types.Func:
 					if !callees[n] {
-						asValue[obj.Origin()] = true
+						calledBy[obj.Origin()] = append(calledBy[obj.Origin()], anyValue)
 					}
 				case *types.Var:
 					if isPkgVar(obj) && isPointer(obj.Type()) && held(obj.Type()) {
@@ -89,11 +92,28 @@ func (x *extractor) findReentrant() {
 			return true
 		})
 	}
-	// Who runs when an interface's method or a function value is called.
-	into := map[*types.Func][]types.Object{}
-	for obj := range calledBy {
-		m, ok := obj.(*types.Func)
-		if !ok || receiverType(m) != nil {
+	for fn, fd := range x.declOf {
+		read(fn, fd.d.Body, fd.p.info)
+	}
+	for _, p := range x.m.order {
+		for _, f := range p.files {
+			for _, d := range f.ast.Decls {
+				d, ok := d.(*ast.GenDecl)
+				if !ok || d.Tok != token.VAR {
+					continue
+				}
+				// `var run = func(name string) { registry[name].Run() }`, as
+				// if a function gave the value.
+				for _, spec := range d.Specs {
+					read(types.NewFunc(spec.Pos(), nil, "init", noSig), spec, p.info)
+				}
+			}
+		}
+	}
+	// Who runs when an interface's method is called.
+	into := map[*types.Func][]*types.Func{}
+	for m := range calledBy {
+		if receiverType(m) != nil {
 			continue
 		}
 		if recv := m.Type().(*types.Signature).Recv(); recv == nil || !types.IsInterface(recv.Type()) {
@@ -116,16 +136,12 @@ func (x *extractor) findReentrant() {
 		for _, caller := range calledBy[fn] {
 			mark(caller)
 		}
-		through := into[fn]
-		if asValue[fn] {
-			through = append(through[:len(through):len(through)], anyValue)
-		}
-		for _, obj := range through {
-			for _, caller := range calledBy[obj] {
+		for _, m := range into[fn] {
+			for _, caller := range calledBy[m] {
 				mark(caller)
 			}
 			// Once is enough: every caller of it is marked.
-			delete(calledBy, obj)
+			delete(calledBy, m)
 		}
 	}
 }

@@ -109,13 +109,11 @@ public class JvmExpected {
 
     /** What a call gave: `=value`, or `!class: message`. */
     static String result(Call c) {
-        Object v;
         try {
-            v = c.call();
+            return "=" + show(c.call());
         } catch (Throwable e) {
             return "!" + e;
         }
-        return "=" + show(v);
     }
 
     static String show(Object v) {

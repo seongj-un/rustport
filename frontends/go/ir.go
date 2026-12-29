@@ -89,6 +89,7 @@ type TypeAlias struct {
 	Snippet    Snippet   `json:"snippet"`
 	Defined    bool      `json:"defined,omitempty"`
 	Methods    []*Method `json:"methods,omitempty"`
+	ByEffect   bool      `json:"by_effect,omitempty"` // as in Class
 }
 
 type Interface struct {
@@ -122,6 +123,9 @@ type Class struct {
 	Constructor *Function    `json:"constructor"`
 	Methods     []*Method    `json:"methods"`
 	Snippet     Snippet      `json:"snippet"`
+	// ByEffect: the receivers of its methods are what the methods do with
+	// the value, not what the source says (byEffect, issue #231).
+	ByEffect bool `json:"by_effect,omitempty"`
 }
 
 type ClassField struct {

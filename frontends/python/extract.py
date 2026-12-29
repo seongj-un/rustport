@@ -36,6 +36,7 @@ from source_dirs import is_source_dir, shown_dir
 
 SCHEMA_VERSION = 2
 EXCERPT_CHARS = 120
+LONG_NAME = re.compile(rf"([\w.]{{{EXCERPT_CHARS}}})[\w.]+")
 
 # Standard modules in the v1 range (docs/convert-python.md).
 SUPPORTED_MODULES = {
@@ -437,6 +438,12 @@ def objects_class(node):
         return (isinstance(node.func, ast.Name) and node.func.id == "type"
                 and len(node.args) == 1 and not node.keywords)
     return isinstance(node, ast.Attribute) and node.attr == "__class__"
+
+
+def first_parameter(function):
+    """The name of the first parameter, the `self` of a method, also of `def
+    put(self, /, n)`; None when it has none."""
+    return next((a.arg for a in function.args.posonlyargs + function.args.args), None)
 
 
 def sets_globals(node):
@@ -917,7 +924,32 @@ CHANGING_FUNCTIONS = {
 # Methods that give a new container of the receiver's elements: changing it
 # leaves the receiver as it was, changing one of its elements does not.
 COPYING_METHODS = {"copy", "items", "keys", "values", "most_common", "elements"}
-COPYING_FUNCTIONS = {"list", "tuple", "set", "frozenset", "dict", "sorted", "reversed", "enumerate", "zip", "iter", "filter", "map"}
+COPYING_FUNCTIONS = {
+    ("builtin", None, name)
+    for name in ("list", "tuple", "set", "frozenset", "dict", "sorted", "reversed", "enumerate", "zip", "iter", "filter")
+} | {
+    ("std", "collections", "deque"), ("std", "collections", "OrderedDict"), ("std", "copy", "copy"), ("std", "random", "sample"),
+    ("std", "itertools", "chain"), ("std", "itertools", "islice"), ("std", "heapq", "nlargest"), ("std", "heapq", "nsmallest"),
+}
+# Those whose items may be inside the items of what they are given:
+# `dict([("a", row)])`, `chain([row], rows)`.
+UNPACKING_FUNCTIONS = {
+    ("builtin", None, "dict"), ("std", "collections", "OrderedDict"), ("std", "itertools", "chain"),
+}
+# Those that give new tuples of the items, as `rows.items()` does.
+PAIRING_FUNCTIONS = {("builtin", None, "enumerate"), ("builtin", None, "zip")}
+# Functions that give one item of what they are given.
+ITEM_FUNCTIONS = {("builtin", None, "min"), ("builtin", None, "max"), ("builtin", None, "next")} | {
+    ("std", "random", "choice"), ("std", "heapq", "heappop"),
+}
+# Types whose methods may be called by the name of the type:
+# `list.append(rows, 1)`, `dict.setdefault(self, key, [])`.
+CONTAINER_TYPES = {("builtin", None, name) for name in ("list", "dict", "set", "bytearray")} | {
+    ("std", "collections", name) for name in ("deque", "OrderedDict", "Counter", "defaultdict")
+}
+# What a program may set in a standard module without another result: where
+# Python looks for modules, and whether it keeps what it compiled.
+SET_WITHOUT_EFFECT = {("sys", None, "path"), ("sys", None, "dont_write_bytecode")}
 # Methods whose result is a new value unrelated to the receiver (strings).
 FRESH_METHODS = {
     "split", "rsplit", "splitlines", "strip", "lstrip", "rstrip", "lower", "upper",
@@ -927,6 +959,24 @@ FRESH_METHODS = {
     "isdigit", "isalpha", "isalnum", "isspace", "isupper", "islower", "expandtabs",
     "translate", "swapcase",
 }
+# Those that give a new container, perhaps of what is in what they are given.
+GATHERING_FUNCTIONS = {("builtin", None, name) for name in ("map", "sum", "vars")}
+# Standard modules, and functions of others, whose values are never a part of
+# what they are given.
+FRESH_MODULES = {
+    "base64", "binascii", "calendar", "cmath", "codecs", "csv", "datetime", "decimal", "difflib", "fnmatch",
+    "fractions", "getpass", "glob", "hashlib", "hmac", "html", "io", "json", "locale", "logging", "math", "numbers",
+    "os", "pathlib", "platform", "pprint", "random", "re", "secrets", "shlex", "shutil", "socket", "stat",
+    "statistics", "string", "struct", "subprocess", "sys", "tempfile", "textwrap", "time", "unicodedata", "urllib",
+    "uuid", "zlib",
+}
+FRESH_FUNCTIONS = {("std", "copy", "deepcopy"), ("std", "dataclasses", "asdict"), ("std", "dataclasses", "astuple")}
+# Methods that put what they are given into the receiver, with the index of
+# the first argument that they put there; and those that put its items there.
+PLACING_METHODS = {"add": 0, "append": 0, "appendleft": 0, "insert": 1, "setdefault": 1}
+SPREADING_METHODS = {"extend", "extendleft", "update"}
+# Methods of a container that may give back what they are given, the same way.
+PASSING_METHODS = {"get": 1, "pop": 1, "setdefault": 1, "symmetric_difference": 0, "union": 0}
 IMMUTABLE_HINTS = {"str", "int", "float", "bool", "bytes", "tuple", "frozenset", "None"}
 
 # `xs += ys` changes a value of these types for every name that it has
@@ -1507,6 +1557,14 @@ class Program:
         names = list_files(root)
         self.files = [rel for rel in names if not SURROGATE.search(rel)]
         self.by_module = {module_name_of(rel): rel for rel in self.files}
+        # Every module and every folder of one (`pkg` of `pkg/util.py`).
+        self.packages = {name[:i] for name in self.by_module for i in [*(i for i, c in enumerate(name) if c == "."), len(name)]}
+        self.named_methods = None
+        # file -> Scope, and what `origin` found.
+        self.scopes = {}
+        self.origins = {}
+        self.known_names = None
+        self.star_sources = {}  # (file, name) -> the module a star import has it from
         self.sources = {}
         self.trees = {}
         self.tables = {}
@@ -1553,6 +1611,15 @@ class Program:
         # module runs, and the units ModuleCode makes of it.
         self.module_code = {}
         self.module_units = []
+        # The calls whose result may be a part of what they are given: (key,
+        # {parameter or "self": what it is a part of}), with no key where
+        # nothing says what is given back (`Analyzer.perhaps`), or HOLDER for
+        # what a name has been given to hold. `Analyzer.value` has
+        # ("<result>", index, steps) for one, or for what is `steps` into it.
+        self.results = []
+        # For each, once every function is read: the (who, depth, known) that
+        # it is a part of (`Extractor.settle_results`).
+        self.result_parts = []
         # file -> names another module rebinds through it (`consts.MODE =
         # 0o775` in main.py), from Extractor.outside_rebinds.
         self.rebound_outside = {}
@@ -1599,6 +1666,8 @@ class Program:
         (issue #83)."""
         line = getattr(node, "lineno", 1)
         col = getattr(node, "col_offset", 0) + 1
+        # A name in it is as long as the program makes it (issue #372).
+        construct = LONG_NAME.sub(r"\1...", construct)
         key = (rel, line, col, construct)
         if key in self.unsupported_seen:
             return
@@ -2629,15 +2698,188 @@ class Program:
         """The project file an import names, or None for a standard module."""
         return self.by_module.get(self.dotted_module(name, rel, level))
 
+    def module_called(self, dotted):
+        """What `dotted`, a module or a folder of modules, is as a value:
+        ("project", file, None), ("package", dotted, None) for a folder
+        without an `__init__.py`, or None."""
+        if dotted in self.by_module:
+            return ("project", self.by_module[dotted], None)
+        return ("package", dotted, None) if dotted in self.packages else None
+
+    def own_names(self, rel):
+        """The names that statements at the top of module `rel` define:
+        functions, classes, values."""
+        cache = self.__dict__.setdefault("_own_names", {})
+        if rel not in cache:
+            names = cache[rel] = set()
+            for node in self.trees[rel].body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(node.name)
+                elif isinstance(node, ast.TypeAlias):
+                    names.add(node.name.id)
+                elif isinstance(node, ast.Assign) or isinstance(node, ast.AnnAssign) and node.value is not None:
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        names.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+        return cache[rel]
+
+    def handed(self, rel, name):
+        """Where module `rel` has `name` from when it does not define it: what
+        an import of its own code says (`from .animal import Dog` in the
+        `__init__.py` of a package), as `Scope.lookup` gives it, the module
+        that a `from .animal import *` takes it from, or a module of the
+        package. One step; None when `rel` defines the name or has none."""
+        scope = self.scopes[rel]
+        if name in self.own_names(rel):
+            return None
+        if name in scope.handed:
+            return scope.handed[name]
+        if self.module_bindings(rel).get(name):
+            return None  # a statement or a function sets it
+        return self.starred(rel, name) or (
+            self.module_called(f"{module_name_of(rel)}.{name}") if rel.endswith("__init__.py") and module_name_of(rel) else None)
+
+    def starred(self, rel, name):
+        """The module that gives `rel` the name `name` by a `from .. import
+        *`, as ("project", file, name): the last one that has it. Only what
+        is asked for is kept: a table of every name for each of n modules
+        in a chain grew with n² (issue #372)."""
+        if not self.scopes[rel].stars or name not in self.names_anywhere():
+            return None
+        if (rel, name) not in self.star_sources:
+            way, seen, source = [(rel, reversed(self.scopes[rel].stars))], {rel}, None
+            while way and source is None:
+                star = next((each for each in way[-1][1] if self.gives_with_star(each, name)), None)
+                if star is None:
+                    way.pop()
+                elif self.module_bindings(star).get(name):
+                    source = star
+                elif star not in seen:
+                    seen.add(star)
+                    way.append((star, reversed(self.scopes[star].stars)))
+            for each in seen if source is None else (each for each, _ in way):
+                self.star_sources[(each, name)] = source
+        source = self.star_sources[(rel, name)]
+        return source and ("project", source, name)
+
+    def names_anywhere(self):
+        """Every name that a module of the project binds or imports, also in
+        a function, and each part of the names of the modules."""
+        if self.known_names is None:
+            self.known_names = {part for dotted in self.packages for part in dotted.split(".")}
+            for rel, tree in self.trees.items():
+                self.known_names.update(self.module_bindings(rel))
+                for n in ast.walk(tree):
+                    if isinstance(n, (ast.Import, ast.ImportFrom)):
+                        self.known_names.update(a.asname or a.name.split(".")[0] for a in n.names)
+        return self.known_names
+
+    def origin(self, rel, name):
+        """What `name` of module `rel` is, as `Scope.lookup` gives it, where
+        it is defined: through every module that only hands it on. A name in
+        a circle of imports, or that no module has, stays what it is. Each
+        name is followed once."""
+        at, way = ("project", rel, name), []
+        while at not in self.origins:
+            self.origins[at] = at
+            way.append(at)
+            found = self.handed(at[1], at[2])
+            if found is None:
+                break
+            at = found
+            if at[0] != "project" or at[2] is None:
+                break
+        end = self.origins.get(at, at)
+        for each in way:
+            self.origins[each] = end
+        return end
+
+    def parent(self, cls):
+        """The project class (file, name) that a project class comes from."""
+        extends = (self.classes.get(cls) or {}).get("extends") or {}
+        return (extends["file"], extends["name"]) if extends.get("kind") == "named" else None
+
+    def inherited(self, cls, name):
+        """The unit of the method `name` of a class, its own or a parent's."""
+        for _ in range(64):
+            if cls is None:
+                break
+            if (cls[0], f"{cls[1]}.{name}") in self.units:
+                return cls[0], f"{cls[1]}.{name}"
+            cls = self.parent(cls)
+        return None
+
+    def owners(self, found):
+        """Who the owners of `Analyzer.value` are, with what a call gave
+        followed to what it is known to be a part of: each with how many new
+        containers the call put around it."""
+        owners = {}
+        for who, depth in found:
+            if not is_result(who):
+                owners[who] = 0
+            elif who[1] < len(self.result_parts):
+                for end, inside, known in sorted(self.result_parts[who[1]], key=str):
+                    if known:
+                        around = min(max(inside - who[2], 0) + depth, DEEPEST)
+                        owners[end] = min(owners.get(end, around), around)
+        return owners
+
+    def join_overriding(self):
+        """Makes a unit for the methods that classes below its own have in
+        place of a method (`below`): an object of a type may be of one. A
+        call names that unit, not each of them."""
+        found = {}
+        for keys in self.methods_by_name().values():
+            for key in keys:
+                over = self.inherited(self.parent(self.units[key].cls), key[1].rsplit(".", 1)[-1])
+                if over is not None and over != key:
+                    found.setdefault(over, []).append(key)
+        for over, keys in found.items():
+            fn = self.units[over].fn
+            fn = {"params": [{**p, "mutated": False} for p in fn["params"]], "returns": fn["returns"], "throws": False}
+            unit = self.units[self.below(over)] = Unit("", over[1], None, fn, method={"is_static": False, "mutates_this": False})
+            for key in keys + [self.below(key) for key in keys if key in found]:
+                unit.sites.append((key, "calls a method of a class below (line 0)", []))
+                unit.self_calls.add(key)
+                unit.arg_uses += [(p["name"], key, i) for i, p in enumerate(fn["params"])]
+
+    @staticmethod
+    def below(key):
+        return ("<below>", f"{key[0]}:{key[1]}")
+
+    def methods_by_name(self):
+        """name -> the unit keys of the methods of that name on an object."""
+        if self.named_methods is None:
+            self.named_methods = {}
+            for key in sorted(key for key, unit in self.units.items() if unit.method is not None and not unit.method["is_static"]):
+                self.named_methods.setdefault(key[1].rsplit(".", 1)[-1], []).append(key)
+        return self.named_methods
+
     def changes_argument(self, scope, call):
         """Whether `call` is seen to be one of a standard function that
-        changes its first argument: `heapq.heappush(h, x)`, but not `*args`
-        or a function that came through a module of the project."""
+        changes its first argument: `heapq.heappush(h, x)`, also through a
+        module of the project (`util.heapq.heappush(h, x)`), but not
+        `*args`."""
+        bound = self.bound_call(scope, call)
+        if bound is not None:
+            return bound.func.attr in MUTATING_METHODS or bound.func.attr in ("__setitem__", "__delitem__")
         found = scope.dotted(call.func)
         if not found or found[0] != "std" or found[2] not in CHANGING_FUNCTIONS.get(found[1], ()):
             return False
-        root = call.func.value if isinstance(call.func, ast.Attribute) else call.func
+        root = root_of(call.func)
         return bool(call.args) and not isinstance(call.args[0], ast.Starred) and not self.bound_here_at(scope.rel, root, root.id)
+
+    def bound_call(self, scope, call):
+        """`rows.append(1)` for `list.append(rows, 1)`, a method of a
+        container called by the name of the type; None for another call."""
+        func = call.func
+        if not isinstance(func, ast.Attribute) or not isinstance(func.value, (ast.Name, ast.Attribute)) or not call.args or (
+                isinstance(call.args[0], ast.Starred) or scope.dotted(func.value) not in CONTAINER_TYPES):
+            return None
+        root = root_of(func)
+        if self.bound_here_at(scope.rel, root, root.id):
+            return None
+        on = ast.copy_location(ast.Attribute(value=call.args[0], attr=func.attr, ctx=ast.Load()), func)
+        return ast.copy_location(ast.Call(func=on, args=call.args[1:], keywords=call.keywords), call)
 
     def dotted_module(self, name, rel, level):
         """The dotted name an import in `rel` means, whether or not the
@@ -2698,6 +2940,17 @@ def json_literal(value):
     return value
 
 
+def module_code_of(tree):
+    """The nodes of a module's own code, also inside its `if` and `try`: not
+    those of functions, lambdas and classes."""
+    todo = list(tree.body)
+    while todo:
+        node = todo.pop()
+        yield node
+        if not isinstance(node, SCOPE_KINDS):
+            todo.extend(ast.iter_child_nodes(node))
+
+
 def type_vars_of(tree):
     """The type variables a module makes at its top level: name to its
     `TypeVar(...)` call. Read from the module's own imports, before any
@@ -2756,43 +3009,78 @@ class Scope:
         self.rel = rel
         # local name -> (module, name or None) for standard modules
         self.std = {}
-        # local name -> (file, name) for project names; (file, None) for a module
+        # local name -> (file, name) for project names, as the import says;
+        # (file, None) for a module
         self.project = {}
-        # The files that `from x import *` takes every name of.
-        self.stars = []
+        # local name -> `shop` for the `shop` that `import shop.cart` binds
+        self.packages = {}
+        # What the imports in the module's own code bind, which other modules
+        # can take from here: name -> what `lookup` gives, one step on.
+        self.handed = {}
+        # The files that `from x import *` takes every name of, each once, in
+        # order of the last import.
+        self.stars = {}
         self.local_types = set()
 
     def lookup(self, local):
-        """(kind, a, b): ("std", module, name), ("project", file, name),
-        ("local", rel, name) or None."""
+        """What a name of the module is where it is defined, however many
+        modules hand it on: (kind, a, b), ("std", module, name), ("project",
+        file, name), ("local", rel, name) or None. A module of the project is
+        ("project", file, None), and ("package", dotted name, None) without a
+        file."""
+        if local in self.packages:
+            return self.program.module_called(self.packages[local])
         if local in self.project:
             file, name = self.project[local]
-            return ("project", file, name)
+            return ("project", file, None) if name is None else self.program.origin(file, name)
         if local in self.std:
             module, name = self.std[local]
             return ("std", module, name)
         if local in self.local_types:
             return ("local", self.rel, local)
+        if self.stars and not self.program.module_bindings(self.rel).get(local):
+            found = self.program.starred(self.rel, local)
+            return found and self.program.origin(*found[1:])
         return None
 
     def dotted(self, node):
         """For `a.b.c`: the resolved (kind, module or file, name)."""
         if isinstance(node, ast.Name):
-            found = self.lookup(node.id)
-            if found:
-                return found
-            return ("builtin", None, node.id)
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            base = self.lookup(node.value.id)
-            if base and base[0] == "std" and base[2] is None:
-                return ("std", base[1], node.attr)
-            if base and base[0] == "project" and base[2] is None:
-                return ("project", base[1], node.attr)
-        if isinstance(node, ast.Attribute):
-            inner = self.dotted(node.value)
-            if inner and inner[0] == "std" and inner[2] is not None:
-                return ("std", f"{inner[1]}.{inner[2]}", node.attr)
-        return None
+            return self.lookup(node.id) or ("builtin", None, node.id)
+        taken = self.taken(node)
+        return self.defined(taken) if taken else None
+
+    def dotted_by(self, root, names):
+        """`dotted` for `root.b.c`, with `names` for what follows the root."""
+        if not names:
+            return self.dotted(root)
+        taken = self.taken_by(root, names)
+        return self.defined(taken) if taken else None
+
+    def defined(self, found):
+        """A name of a project module, where it is defined."""
+        return self.program.origin(*found[1:]) if found[0] == "project" and found[2] is not None else found
+
+    def taken(self, node):
+        """The same for an attribute, a name of a project module as that
+        module has it: ("project", "util.py", "os") for `util.os`. A loop: a
+        chain is as long as the program makes it."""
+        root, names = steps_of(node)
+        return self.taken_by(root, names) if names and isinstance(root, ast.Name) else None
+
+    def taken_by(self, root, names):
+        found = self.dotted(root)
+        for i, attr in enumerate(names):
+            kind, where, name = self.defined(found) if i else found
+            if kind == "std":
+                found = ("std", where if name is None else f"{where}.{name}", attr)
+            elif name is None and kind == "project":
+                found = ("project", where, attr)
+            else:
+                found = self.program.module_called(f"{where}.{attr}") if kind == "package" else None
+            if found is None:
+                return None
+        return found
 
 
 class TypeReader:
@@ -3021,6 +3309,8 @@ class Unit:
         self.later = Timing()
         # Of a module value: the project function whose result it is.
         self.gives = None
+        # What the function gives back may be part of (`Analyzer.value`).
+        self.returned = {}
 
     def changes(self, who):
         """`who` (`Analyzer.value`) gets another content here."""
@@ -3030,6 +3320,15 @@ class Unit:
             self.mutated_params.add(who)
         else:
             self.consts_mutated.add(who)
+
+    def runs(self, who, callee):
+        """The method `callee` runs on `who`."""
+        if who == "self":
+            self.self_calls.add(callee)
+        elif isinstance(who, str):
+            self.param_calls.setdefault(who, set()).add(callee)
+        else:
+            self.const_calls.setdefault(who, set()).add(callee)
 
 
 class Extractor:
@@ -3085,80 +3384,172 @@ class Extractor:
                 return node.targets[0].id
         return None
 
+    def bind_imports(self, rel, scope):
+        """What each import of a module, also one inside a function, gives the
+        name it binds. Every module's are read before the first one is
+        followed (`Program.origin`)."""
+        program = self.program
+        in_module = {id(node) for node in module_code_of(program.trees[rel])}
+        for node in ast.walk(program.trees[rel]):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                package = None
+                if isinstance(node, ast.Import):
+                    target = program.resolve_module(alias.name, rel, 0)
+                    named = alias.name if alias.asname else local
+                    if target:
+                        found = program.module_called(named)
+                        scope.project[local] = (target, None)
+                        package = None if alias.asname else local
+                    else:
+                        found = ("std", named, None)
+                        scope.std[local] = (named, None)
+                elif alias.name == "*":
+                    target = program.resolve_module(node.module, rel, node.level)
+                    if target:
+                        scope.stars.pop(target, None)
+                        scope.stars[target] = None
+                    continue
+                else:
+                    target, sub = self.import_of(rel, node, alias)
+                    if sub:
+                        found = ("project", sub, None)
+                        scope.project[local] = (sub, None)
+                    elif target:
+                        found = ("project", target, alias.name)
+                        scope.project[local] = (target, alias.name)
+                    else:
+                        found = None if node.level else ("std", node.module, alias.name)
+                        scope.std[local] = (node.module, alias.name)
+                scope.packages.pop(local, None)
+                if package:
+                    scope.packages[local] = package
+                if id(node) in in_module and found:
+                    scope.handed[local] = found
+
+    def import_of(self, rel, node, alias):
+        """The file `from pkg import name` reads, and the one of the submodule
+        pkg/name.py when that is what the name is: unless pkg/__init__.py
+        binds it itself, which Python finds first (issue #53). Its own `from
+        . import name` is the submodule."""
+        program = self.program
+        target = program.resolve_module(node.module, rel, node.level)
+        sub = program.resolve_module(f"{node.module}.{alias.name}" if node.module else alias.name, rel, node.level)
+        bound = () if target is None else program.own_names(rel) if target == rel else program.top_names(target)
+        return target, sub if alias.name not in bound else None
+
     def read_imports(self, rel, scope, module):
+        """The imports at the top of a module for the IR: each name from the
+        file that defines it, after the file that the statement names, which
+        it loads (`from zoo import Dog` with `from .animal import Dog` in
+        zoo/__init__.py)."""
         program = self.program
         # The project module each top-level module import binds to a name:
         # two of them binding one name (`import app` and `import app.klass`
         # both bind `app`) would be two `use .. as app;` lines, which do
         # not compile (issue #83), so that is outside the supported range.
         module_names = {}
+        top_nodes = {id(node) for node in program.trees[rel].body}
+        last_star = next((
+            node for node in reversed(program.trees[rel].body)
+            if isinstance(node, ast.ImportFrom) and node.names[0].name == "*" and program.resolve_module(node.module, rel, node.level)
+        ), None)
 
         def bind_module(node, local, target):
             if module_names.setdefault(local, target) != target:
                 program.mark_unsupported(rel, node, f"two module imports bind the name {local}")
 
+        def whole(spec, target, local):
+            return {"from": spec, "file": target, "names": [{"name": "*", "alias": local, "type_only": False}]}
+
+        def add(entries, spec, file, name, local):
+            """One name of `file`, but for one that only annotations use
+            (the converted module has no `T = TypeVar("T")`) and one of
+            this module that comes back to it."""
+            if (file, name) not in program.type_vars and (file, name) != (rel, local):
+                entry = entries.setdefault(file, {"from": spec, "file": file, "names": []})
+                entry["names"].append({"name": name, "alias": local, "type_only": False})
+
         for node in ast.walk(program.trees[rel]):
+            top = id(node) in top_nodes
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     target = program.resolve_module(alias.name, rel, 0)
                     local = alias.asname or alias.name.split(".")[0]
-                    if target:
-                        scope.project[local] = (target, None)
-                    else:
+                    if not target:
                         self.check_module(rel, node, alias.name)
-                        scope.std[local] = (alias.name if alias.asname else alias.name.split(".")[0], None)
-                    if node in program.trees[rel].body:
+                    if top:
                         if target:
                             bind_module(node, local, target)
-                        module["imports"].append({
-                            "from": alias.name,
-                            "file": target,
-                            "names": [{"name": "*", "alias": local, "type_only": False}],
-                        })
+                        module["imports"].append(whole(alias.name, target, local))
             elif isinstance(node, ast.ImportFrom):
                 target = program.resolve_module(node.module, rel, node.level)
                 spec = "." * node.level + (node.module or "")
-                top = node in program.trees[rel].body
-                names = []
+                entries = {target: {"from": spec, "file": target, "names": []}}
+                modules = []
                 submodules = 0
                 for alias in node.names:
                     if alias.name == "*":
                         program.mark_unsupported(rel, node, "star import")
-                        if target:
-                            scope.stars.append(target)
+                        if node is last_star:
+                            for local, file, name in self.star_names(rel, scope):
+                                add(entries, spec, file, name, local)
                         continue
                     local = alias.asname or alias.name
-                    sub = program.resolve_module(f"{node.module}.{alias.name}" if node.module else alias.name, rel, node.level)
-                    # `from pkg import mod` is the submodule pkg/mod.py
-                    # unless pkg/__init__.py binds `mod` itself, which
-                    # Python finds first (issue #53): imported like
-                    # `import pkg.mod as mod`.
-                    if sub and (target is None or alias.name not in program.top_names(target)):
-                        scope.project[local] = (sub, None)
+                    dotted = f"{spec}.{alias.name}" if node.module else f"{spec}{alias.name}"
+                    _, sub = self.import_of(rel, node, alias)
+                    if sub:
                         if top:
                             bind_module(node, local, sub)
-                            dotted = f"{spec}.{alias.name}" if node.module else f"{spec}{alias.name}"
-                            module["imports"].append({
-                                "from": dotted,
-                                "file": sub,
-                                "names": [{"name": "*", "alias": local, "type_only": False}],
-                            })
+                            module["imports"].append(whole(dotted, sub, local))
                         submodules += 1
                         continue
-                    if target:
-                        scope.project[local] = (target, alias.name)
-                        if (target, alias.name) in program.type_vars:
-                            # Only annotations use it: the converted
-                            # module has nothing of that name.
-                            continue
-                    else:
-                        scope.std[local] = (node.module, alias.name)
-                    names.append({"name": alias.name, "alias": local, "type_only": False})
+                    if not target:
+                        entries[None]["names"].append({"name": alias.name, "alias": local, "type_only": False})
+                        continue
+                    kind, file, name = program.origin(target, alias.name)
+                    if kind == "project" and name is None:
+                        if top:
+                            bind_module(node, local, file)
+                            modules.append(whole(dotted, file, local))
+                    elif kind == "project":
+                        add(entries, spec, file, name, local)
+                    elif kind == "std":
+                        modules.append({"from": file, "file": None, "names": [{"name": name or "*", "alias": local, "type_only": False}]})
                 if target is None and not node.level:
                     self.check_module(rel, node, node.module or "")
                 # Only submodules: their own entries above say it all.
                 if top and not (submodules and submodules == len(node.names)):
-                    module["imports"].append({"from": spec, "file": target, "names": names})
+                    module["imports"] += [*entries.values(), *modules]
+        # `from zoo import Dog` and `from zoo.animal import Dog` give one name
+        # twice: Python keeps the last, and two `use` lines do not compile.
+        given = set()
+        for entry in reversed(module["imports"]):
+            kept = []
+            for name in reversed(entry["names"]):
+                key = (name["alias"], entry["file"]) if name["name"] == "*" else name["alias"]
+                if entry["file"] is None or key not in given:
+                    given.add(key)
+                    kept.insert(0, name)
+            entry["names"] = kept
+
+    def star_names(self, rel, scope):
+        """The names of the project that a module uses and a `from .. import
+        *` of it brings: (name, file that defines it, its name there)."""
+        program = self.program
+        bound = program.module_bindings(rel)
+        found, out = {}, set()
+        for node in ast.walk(program.trees[rel]):
+            if not isinstance(node, ast.Name) or bound.get(node.id) or node.id in scope.project or node.id in scope.std:
+                continue
+            if node.id not in found:
+                found[node.id] = scope.lookup(node.id)
+            kind, file, name = found[node.id] or (None, None, None)
+            if kind == "project" and name in program.own_names(file) and not program.bound_here_at(rel, node, node.id):
+                out.add((node.id, file, name))
+        return sorted(out)
 
     def note_ordered_compares(self, rel, scope):
         """A note for `a == b` of two `OrderedDict`s: Python looks at the
@@ -3292,6 +3683,7 @@ class Extractor:
                             program.mark_unsupported(rel, node, "top-level destructuring")
                 module["statements"].append(snippet(rel, lines, node))
                 code.append((node, None))
+        self.mark_defined_twice(rel, module, body)
         program.module_code[rel] = code
         self.top_level_file_operations(rel, body, scope)
         program.check_regex_outside_units(rel, scope)
@@ -3302,6 +3694,29 @@ class Extractor:
             module["file_modes"] = modes
         return module
 
+    def mark_defined_twice(self, rel, module, body):
+        """Two items of one name (`def f` twice, `class A` and `A =
+        Optional[A]`): which one a use reads depends on when it runs, and a
+        Rust module has one. Marks the second and keeps the last (issue
+        #315). An `@overload` only says types: the function is the one with
+        the body."""
+        last = {item["name"]: item for item in module["items"]}
+        if len(last) == len(module["items"]):
+            return
+        twice = {item["name"] for item in module["items"] if last[item["name"]] is not item}
+        seen = set()
+        for node in body:
+            if any(decorator_name(d) == "overload" for d in getattr(node, "decorator_list", ())):
+                continue
+            name = node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else (
+                node.name.id if isinstance(node, ast.TypeAlias)
+                else self.const_target(node) if isinstance(node, (ast.Assign, ast.AnnAssign)) else None)
+            if name in twice and name in seen:
+                self.program.mark_unsupported(rel, node, f"module name defined twice ({name})")
+                twice.remove(name)
+            seen.add(name)
+        module["items"] = [item for item in module["items"] if last[item["name"]] is item]
+
     def outside_rebinds(self):
         """Review of PR #74: `consts.DIR_MODE = 0o775` (also `+=`, a loop
         or `with` target, `del`) in one module rebinds a name of the
@@ -3309,9 +3724,9 @@ class Extractor:
         `program.rebound_outside` (never constants for a bound) and
         returns the stores as (file, name) for mark_outside_rebinds.
 
-        It runs before the imports are read (pass 2 reads them module by
-        module, and a module's bounds are made with it), so it reads the
-        import statements itself, in any scope of the file (issue #79):
+        It runs before the modules are read (a module's bounds are made
+        with it) and reads the import statements itself, in any scope of the
+        file (issue #79); what a module hands on is `Program.origin`:
         `import consts`, `import consts as c`, `import app.dotted` (binds
         `app`), `from app import consts` and `from .pkg import consts` (a
         submodule, at any level). A store through an attribute chain
@@ -3354,33 +3769,15 @@ class Extractor:
         for name in by_module:
             parts = name.split(".")
             packages.update(".".join(parts[:i]) for i in range(1, len(parts)))
-        aliases = {}
-        for rel in program.files:
-            owner = module_name_of(rel)
-            if not owner:
-                continue
-            for node in program.trees[rel].body:
-                if isinstance(node, ast.ImportFrom):
-                    for a in node.names:
-                        if a.name == "*":
-                            continue
-                        spec = f"{node.module}.{a.name}" if node.module else a.name
-                        sub = program.resolve_module(spec, rel, node.level)
-                        key = f"{owner}.{a.asname or a.name}"
-                        if sub and key not in by_module and key != module_name_of(sub):
-                            aliases[key] = module_name_of(sub)
-                elif isinstance(node, ast.Import):
-                    for a in node.names:
-                        key = f"{owner}.{a.asname}"
-                        if a.asname and a.name in by_module and key not in by_module:
-                            aliases[key] = a.name
 
         def real(dotted):
-            """The module a dotted name is, through the aliases."""
-            for _ in range(8):
-                if dotted in by_module or dotted not in aliases:
-                    break
-                dotted = aliases[dotted]
+            """The module a dotted name is: `app.settings` is app/consts.py
+            when app/__init__.py has it from there (`Program.origin`)."""
+            module, _, name = dotted.rpartition(".")
+            if dotted not in by_module and module in by_module:
+                kind, file, name = program.origin(by_module[module], name)
+                if kind == "project" and name is None:
+                    return module_name_of(file)
             return dotted
 
         def dotted_of(name, rel, level):
@@ -3430,32 +3827,25 @@ class Extractor:
                 if key in by_module and all(each and each[0] == key and not gives_module(*each) for each in given):
                     covered.add(key)
 
-        # The top-level names, (file, name), that are a class: a project
-        # class's own, one a module imports (re-exports followed, the last
-        # import of a name) and, since issue #120, one it assigns such a
-        # name or an object's class (`kind = Config`, `kind = type(shop)`).
-        # Each statement is read once and each name followed once, so n
-        # names cost n (scanning a module per name looked up cost n²,
-        # issue #86).
+        # The top-level names, (file, name), that are a class where they are
+        # defined: a project class's own and, since issue #120, one that a
+        # module assigns a class or an object's class (`kind = Config`,
+        # `kind = type(shop)`). Each statement is read once and each name
+        # followed once, so n names cost n (scanning a module per name
+        # looked up cost n², issue #86).
         classes = {rel: set() for rel in program.files}
         pending, given = [], {}
         for rel in program.files:
-            imported = {}
             for node in program.trees[rel].body:
                 if isinstance(node, ast.ClassDef):
                     classes[rel].add(node.name)
                     pending.append((rel, node.name))
-                elif isinstance(node, ast.ImportFrom):
-                    source = program.resolve_module(node.module, rel, node.level)
-                    imported.update({a.asname or a.name: (source, a.name) for a in node.names if a.name != "*"})
                 elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                     for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                         if isinstance(target, ast.Name) and objects_class(node.value):
                             pending.append((rel, target.id))
                         elif isinstance(target, ast.Name) and isinstance(node.value, ast.Name):
-                            given.setdefault((rel, node.value.id), []).append((rel, target.id))
-            for name, original in imported.items():
-                given.setdefault(original, []).append((rel, name))
+                            given.setdefault(program.origin(rel, node.value.id)[1:], []).append((rel, target.id))
         class_names = set()
         while pending:
             key = pending.pop()
@@ -3493,8 +3883,14 @@ class Extractor:
                             bound[a.asname or a.name] = module_name_of(sub)
                         elif real(dotted_of(spec, rel, node.level)) in by_module:
                             bound[a.asname or a.name] = real(dotted_of(spec, rel, node.level))
-                        elif (source, a.name) in class_names:
+                        elif source and program.origin(source, a.name)[1:] in class_names:
                             class_bound.add(a.asname or a.name)
+                elif isinstance(node, ast.Name) and program.scopes[rel].stars and node.id not in bound:
+                    kind, file, name = program.scopes[rel].lookup(node.id) or (None, None, None)
+                    if kind == "project" and name is None:
+                        bound[node.id] = module_name_of(file)
+                    elif (file, name) in class_names:
+                        class_bound.add(node.id)
             # A store to an object's class, whichever it is (issue #86):
             # `type(self).count += 1`, `obj.__class__.MODE = 3`. In any
             # file, also one that names no project class. A name given an
@@ -3646,7 +4042,7 @@ class Extractor:
                 for part in parts:
                     name = real(f"{name}.{part}")
                 file = by_module.get(name)
-                return (file, target.attr) in class_names
+                return bool(file) and program.origin(file, target.attr)[1:] in class_names
 
             # The aliases: names assigned a class directly, then the names
             # assigned one of those (`b = a`), followed once each in any
@@ -3747,7 +4143,7 @@ class Extractor:
                     name = got.get(id(node))
                     item = real(f"{full}.{name}")
                     read = name is not None and item not in by_module and item not in packages and (
-                        (by_module.get(full), name) not in class_names)
+                        full not in by_module or program.origin(by_module[full], name)[1:] not in class_names)
                     if id(node) in asked or read:
                         program.mark_unsupported(rel, node, "project module only tested or read by name (nothing changes it here)")
                     else:
@@ -3889,37 +4285,38 @@ class Extractor:
         program = self.program
         if isinstance(node, ast.Subscript):
             node = node.value
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            # `abc.ABC` after `import abc`.
-            if program.module_bindings(rel).get(node.value.id) == 1 and any(
-                    isinstance(stmt, ast.Import) and (a.asname or a.name) == node.value.id and program.resolve_module(a.name, rel, 0) is None
-                    for stmt in program.trees[rel].body if isinstance(stmt, ast.Import) for a in stmt.names):
-                return "other" if node.attr in PLAIN_BASES else "library class"
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or not program.global_at(rel, root, root.id):
             return None
-        if not isinstance(node, ast.Name) or not program.global_at(rel, node, node.id):
+        if root is node:
+            return self.class_of_name(rel, node.id)
+        if program.module_bindings(rel).get(root.id, 0) > 1:
             return None
-        return self.class_of_name(rel, node.id)
+        kind, where, name = program.scopes[rel].taken(node) or (None, None, None)
+        if kind == "std":  # `abc.ABC` after `import abc`
+            return "other" if name in PLAIN_BASES else "library class"
+        return self.class_of_name(where, name) if kind == "project" and name is not None else None
 
-    def class_of_name(self, rel, name, depth=0):
-        """`class_at` for global `name` of module `rel`."""
+    def class_of_name(self, rel, name):
+        """`class_at` for global `name` of module `rel`. A name that a
+        module on the way binds twice may be another class."""
         program = self.program
-        count = program.module_bindings(rel).get(name, 0)
-        if count == 0:
+        if not program.module_bindings(rel).get(name) and not program.starred(rel, name):
             return "other" if name == "object" else "library class" if name in BUILTIN_EXCEPTIONS or name in LIBRARY_BASES else None
-        if count != 1 or depth > 8:
-            return None
-        for stmt in program.trees[rel].body:
-            if isinstance(stmt, ast.ClassDef) and stmt.name == name:
-                return rel, name
-            if isinstance(stmt, ast.ImportFrom):
-                for a in stmt.names:
-                    if (a.asname or a.name) == name:
-                        source = program.resolve_module(stmt.module, rel, stmt.level)
-                        if source:
-                            return self.class_of_name(source, a.name, depth + 1)
-                        if stmt.level:
-                            return None
-                        return "other" if a.name in PLAIN_BASES else "library class"
+        kind, seen = "project", set()
+        while kind == "project" and name is not None and (rel, name) not in seen:
+            seen.add((rel, name))
+            if program.module_bindings(rel).get(name, 0) > 1:
+                return None
+            found = program.handed(rel, name)
+            if found is None:
+                defined = any(isinstance(stmt, ast.ClassDef) and stmt.name == name for stmt in program.trees[rel].body)
+                return (rel, name) if defined else None
+            kind, rel, name = found
+        if kind == "std" and name is not None:
+            return "other" if name in PLAIN_BASES else "library class"
         return None
 
     def state_owner(self, rel, node, by_node, derived):
@@ -4603,7 +5000,7 @@ class Extractor:
                 error_chain = [node.name, EXCEPTION_ALIASES.get(found[2], found[2])]
             elif found[0] == "std" and (found[1], found[2]) in MODULE_EXCEPTIONS:
                 error_chain = [node.name, MODULE_EXCEPTIONS[(found[1], found[2])]]
-            elif found[0] in ("project", "local"):
+            elif found[1:] in program.declared:
                 extends = {"kind": "named", "name": found[2], "file": found[1], "args": []}
             elif found[0] == "std" and (found[1], found[2]) in RUNTIME_TYPES:
                 extends = {"kind": "runtime", "name": RUNTIME_TYPES[(found[1], found[2])], "args": []}
@@ -4727,6 +5124,14 @@ class Extractor:
         tuple itself (`__new__`), hides a field or sets an attribute."""
         if not isinstance(base, ast.Call) or len(node.bases) != 1 or node.decorator_list or len(base.args) != 2:
             return None
+        root = base.func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        # `NamedTuple(made(), ..)` calls `made`, and a name bound twice may
+        # be a function of the program's own.
+        if not isinstance(base.args[0], ast.Constant) or (
+                isinstance(root, ast.Name) and self.program.module_bindings(scope.rel).get(root.id, 0) > 1):
+            return None
         found = scope.dotted(base.func)
         hinted = found is not None and found[:3] == ("std", "typing", "NamedTuple")
         if not hinted and (found is None or found[:3] != ("std", "collections", "namedtuple")):
@@ -4765,9 +5170,9 @@ class Extractor:
             ]
             if any(n in names or n in ("__new__", "__init__") for n in own):
                 return None
-            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.args.args and any(
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
                 isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
-                and isinstance(n.value, ast.Name) and n.value.id == member.args.args[0].arg
+                and isinstance(n.value, ast.Name) and n.value.id == first_parameter(member)
                 for n in ast.walk(member)
             ):
                 return None
@@ -4797,7 +5202,7 @@ class Extractor:
         param_types = {p["name"]: p["ty"] for p in constructor["params"]} if constructor is not None else {}
         members = ([init] if init else []) + [m for m in node.body if isinstance(m, ast.FunctionDef) and m is not init]
         for fn in members:
-            self_name = fn.args.args[0].arg if fn.args.args else "self"
+            self_name = first_parameter(fn) or "self"
             for n in ast.walk(fn):
                 target, annotation, value = None, None, None
                 if isinstance(n, ast.Assign):
@@ -4886,6 +5291,91 @@ class Extractor:
                 self.default_factories(scopes[unit.rel], unit)
         for rel, code in self.program.module_code.items():
             ModuleCode(self.program, scopes[rel], rel).run(code)
+        self.settle_results()
+
+    def settle_results(self):
+        """`find(self.rows, name).finish()` changes `self` when `find` gives
+        back an item of its list. Known once every function is read, so a
+        fact about such a result is one about what it is a part of now."""
+        program = self.program
+        results, by_key = program.results, self.every_unit()
+        for key, unit in by_key.items():
+            if key[0] == "<below>":
+                self.gives_as_below(unit)
+        given_back = {}
+        parts = program.result_parts = [set() for _ in results]
+        waiting = {}  # a function or a result -> what is a part of it
+        for index, (callee, given) in enumerate(results):
+            for of in {callee, *(who[1] for owners in given.values() for who, _ in owners if is_result(who))}:
+                waiting.setdefault(of, []).append(index)
+        for key, unit in by_key.items():
+            for who, _ in unit.returned:
+                if is_result(who):
+                    waiting.setdefault(who[1], []).append(key)
+
+        def type_of(const):
+            return program.consts[const].get("ty") or {}
+
+        def ends(owners):
+            """Each owner that is no result, with its depth and whether it is
+            known to be one (`Analyzer.perhaps`)."""
+            for who, depth in owners:
+                if is_result(who):
+                    yield from ((end, min(max(inside - who[2], 0) + depth, DEEPEST), sure) for end, inside, sure in parts[who[1]])
+                elif isinstance(who, str) or type_of(who).get("kind") not in PLAIN_KINDS:
+                    yield who, depth, True
+
+        todo = [*(key for key, unit in by_key.items() if unit.returned), *range(len(results))]
+        while todo:
+            again = {}
+            for each in todo:
+                if not isinstance(each, int):
+                    before = given_back.setdefault(each, set())
+                    now = {(end, depth) for end, depth, _ in ends(by_key[each].returned)}
+                else:
+                    before = parts[each]
+                    callee, given = results[each]
+                    if callee is None or callee == HOLDER:
+                        now = {(end, depth, False) for end, depth, _ in ends(given[None]) if isinstance(end, str) or not is_plain(type_of(end))}
+                    else:
+                        now = {
+                            (end, depth, sure) for who, depth in given_back.get(callee, ())
+                            for end, _, sure in (ends(given.get(who, ())) if isinstance(who, str) else ((who, depth, True),))
+                        }
+                if not now <= before:
+                    before |= now
+                    again.update(dict.fromkeys(waiting.get(each, ())))
+            todo = list(again)
+
+        def changed(who):
+            return dict.fromkeys(end for end, depth, sure in ends(((who, 0),)) if sure and not depth)
+
+        units = [*by_key.values(), *program.module_units]
+        for unit in units:
+            for who in [who for who in unit.consts_mutated if is_result(who)]:
+                unit.consts_mutated.discard(who)
+                for end in changed(who):
+                    unit.changes(end)
+            for who in [who for who in unit.const_calls if is_result(who)]:
+                for callee in unit.const_calls.pop(who):
+                    for end in changed(who):
+                        unit.runs(end, callee)
+            unit.arg_uses = [(end, *use) for who, *use in unit.arg_uses for end in changed(who)]
+            unit.in_place = [(end, *use) for who, *use in unit.in_place for end in changed(who)]
+
+    def gives_as_below(self, unit):
+        """The unit of the methods below a method (`Program.join_overriding`)
+        gives back what they give, by the names of its own parameters."""
+        program = self.program
+        for key in unit.self_calls:
+            fn = program.units[key].fn
+            if key[0] == "<below>" or fn["returns"].get("kind") not in PLAIN_KINDS:
+                params, given = fn["params"], {"self": (("self", 0),)}
+                for i, own in enumerate(unit.fn["params"]):
+                    for p in params[i:i + 1] or [p for p in params[-1:] if p["rest"]]:
+                        given[p["name"]] = given.get(p["name"], ()) + ((own["name"], 0),)
+                program.results.append((key, given))
+                unit.returned[(("<result>", len(program.results) - 1, 0), 0)] = None
 
     def default_factories(self, scope, unit):
         """The generated `__init__` of a dataclass calls the default
@@ -4938,6 +5428,11 @@ class Extractor:
             waiting.setdefault(("function", (rel, f"{name}.__post_init__")), []).append(made)
             if base and base.get("kind") == "named":
                 waiting.setdefault(("function", (base["file"], f"{base['name']}.__init__")), []).append(made)
+        for key, unit in units.items():
+            # `self.ask()` in a class runs the `ask` of one derived from it.
+            over = program.inherited(program.parent(unit.cls), key[1].rsplit(".", 1)[-1]) if unit.cls else None
+            if over is not None:
+                waiting.setdefault(("function", key), []).append(("function", over))
         for key, unit in firsts.items():
             wait(("value", key), unit.timing)
             if self.can_raise(unit):
@@ -5022,27 +5517,19 @@ class Extractor:
                 if isinstance(node, ast.ClassDef):
                     for part in [*node.bases, *(stmt.value for stmt in node.body if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value)]:
                         wait(rel, [(rel, node.name), node.name], part)
-            # `from .animal import Dog` in the `__init__.py` of a package.
-            for name, target in scopes[rel].project.items():
-                waiting.setdefault(target, []).extend([(rel, name), name])
+            # `x.Hound` after `from .animal import Dog as Hound`.
+            for name in scopes[rel].project:
+                found_name = scopes[rel].lookup(name)
+                if found_name and found_name[0] == "project":
+                    waiting.setdefault(found_name[1:], []).append(name)
         for (rel, name), unit in firsts.items():
             wait(rel, [(rel, name), name], unit.node.value)
-        # `from zoo import *`: what is said of a name of `zoo.py` is said of
-        # that name here, and a value that changes there does so here
-        # (`lookup` finds neither).
-        stars = {}
-        for rel, scope in scopes.items():
-            for source in scope.stars:
-                stars.setdefault(source, []).append(rel)
-        found.extend((rel, name) for (source, name), item in program.consts.items() if item["mutated"] for rel in stars.get(source, []))
         done = set()
         while found:
             cause = found.pop()
             if cause not in done:
                 done.add(cause)
                 found.extend(waiting.pop(cause, []))
-                if isinstance(cause, tuple):
-                    found.extend((rel, cause[1]) for rel in stars.get(cause[0], []))
         return [key for key in firsts if key in done]
 
     def keep_together(self, modules):
@@ -5138,7 +5625,8 @@ class Extractor:
                     if isinstance(node, ast.Name) and (rel, node.id) in inside and program.global_at(rel, node, node.id):
                         used.add((rel, node.id))
             for node in walk_without_hints(program.trees[rel]):
-                if isinstance(node, ast.Attribute) and node.attr in attributes:
+                if isinstance(node, ast.Attribute) and node.attr in attributes or (
+                        isinstance(node, ast.Name) and node.id in attributes and scopes[rel].stars and program.global_at(rel, node, node.id)):
                     found = scopes[rel].dotted(node)
                     if found and found[0] == "project" and found[1:] in inside:
                         used.add(found[1:])
@@ -5255,11 +5743,22 @@ class Extractor:
         program = self.program
         units = self.every_unit()
 
+        # The names of the methods that change their object: ("<name>",
+        # "finish") is a call of `finish` on an object of unknown class.
+        changing = {key[1].rsplit(".", 1)[-1] for key, unit in units.items() if unit.method and unit.method["mutates_this"]}
+
+        def changes_object(callee):
+            if callee[0] == "<name>":
+                return callee[1] in changing
+            return callee in units and units[callee].method and units[callee].method["mutates_this"]
+
         def callee_changes(callee, index):
             unit = units.get(callee)
             if unit is None:
                 return False
             params = unit.fn["params"]
+            if isinstance(index, str):  # `fill(rows=self.rows)`
+                return any(p["mutated"] for p in params if p["name"] == index)
             if index < len(params):
                 return params[index]["mutated"]
             return bool(params) and params[-1]["rest"] and params[-1]["mutated"]
@@ -5270,18 +5769,19 @@ class Extractor:
             for unit in units.values():
                 method = unit.method
                 if method is not None and not method["is_static"] and not method["mutates_this"]:
-                    if unit.mutates_self or any(
-                        units[c].method and units[c].method["mutates_this"] for c in unit.self_calls if c in units
-                    ) or any(use[0] == "self" and callee_changes(use[1], use[2]) for use in unit.arg_uses):
+                    if unit.mutates_self or any(map(changes_object, unit.self_calls)) or any(
+                        use[0] == "self" and callee_changes(use[1], use[2]) for use in unit.arg_uses
+                    ):
                         method["mutates_this"] = True
+                        changing.add(unit.qualname.rsplit(".", 1)[-1])
                         changed = True
                 for p in unit.fn["params"]:
                     if p["mutated"]:
                         continue
                     calls = unit.param_calls.get(p["name"], set())
-                    if p["name"] in unit.mutated_params or any(
-                        units[c].method and units[c].method["mutates_this"] for c in calls if c in units
-                    ) or any(use[0] == p["name"] and callee_changes(use[1], use[2]) for use in unit.arg_uses):
+                    if p["name"] in unit.mutated_params or any(map(changes_object, calls)) or any(
+                        use[0] == p["name"] and callee_changes(use[1], use[2]) for use in unit.arg_uses
+                    ):
                         p["mutated"] = True
                         changed = True
                 raises = {}
@@ -5310,7 +5810,7 @@ class Extractor:
                 if const in program.consts:
                     program.consts[const]["mutated"] = True
             for const, callees in unit.const_calls.items():
-                if const in program.consts and any(units[c].method and units[c].method["mutates_this"] for c in callees if c in units):
+                if const in program.consts and any(map(changes_object, callees)):
                     program.consts[const]["mutated"] = True
             for who, callee, index in unit.arg_uses:
                 if isinstance(who, tuple) and who in program.consts and callee_changes(callee, index):
@@ -5444,6 +5944,70 @@ def step_type(program, ty, what, name):
     return ty if name == "copy" else None
 
 
+# In place of the function in `Program.results`: what a name of a function has
+# been given to hold (`Analyzer.holder`).
+HOLDER = "<holder>"
+
+
+def is_result(who):
+    """Whether an owner is what a call gave (`Program.results`)."""
+    return isinstance(who, tuple) and who[0] == "<result>"
+
+
+# How many new containers around a value `Analyzer.value` counts.
+DEEPEST = 3
+
+
+def parts_of(owners, steps=1):
+    """`Analyzer.value` for a part of a value, `steps` into it."""
+    return tuple(dict.fromkeys(
+        (who, depth - steps) if depth >= steps
+        else ((*who[:2], min(who[2] + steps - depth, DEEPEST)) if is_result(who) else who, 0)
+        for who, depth in owners
+    ))
+
+
+def held_in(owners):
+    """`Analyzer.value` for a new container that has a value in it."""
+    return tuple(dict.fromkeys((who, min(depth + 1, DEEPEST)) for who, depth in owners))
+
+
+def copy_of(owners, steps=1):
+    """`Analyzer.value` for a new container of the parts of a value."""
+    return held_in(parts_of(owners, steps))
+
+
+def item_for(target, owners, name):
+    """What of `owners` a name in the target of a `for` takes (`t` of `k, t`),
+    None where the name is not there."""
+    if isinstance(target, ast.Name):
+        return owners if target.id == name else None
+    if isinstance(target, ast.Starred):
+        return item_for(target.value, owners, name)
+    found = [item_for(t, parts_of(owners), name) for t in target.elts] if isinstance(target, (ast.Tuple, ast.List)) else []
+    return next((each for each in found if each is not None), None)
+
+
+def paired(target, value):
+    """The (target, value) of each name of `a, b = self.rows, more`; the two
+    themselves for any other assignment."""
+    shown = (ast.Tuple, ast.List)
+    if not isinstance(target, shown) or not isinstance(value, shown) or len(target.elts) != len(value.elts) or (
+            any(isinstance(e, ast.Starred) for e in target.elts + value.elts)):
+        return [(target, value)]
+    return [pair for t, v in zip(target.elts, value.elts) for pair in paired(t, v)]
+
+
+# What no one can change through the name it is given to.
+PLAIN_KINDS = {"string", "int", "float", "boolean", "null", "void", "regexp"}
+
+
+def is_plain(ty):
+    """Whether no one can change a value of the type, or a part of one."""
+    inside = [*ty.get("elements", ()), *(ty[k] for k in ("key", "value", "element") if k in ty)]
+    return ty.get("kind") in PLAIN_KINDS or bool(inside) and all(map(is_plain, inside))
+
+
 class Analyzer:
     """One unit's raise sites and mutation facts."""
 
@@ -5452,24 +6016,43 @@ class Analyzer:
         self.scope = scope
         self.unit = unit
         self.aliases = {}
+        # What the names bound in the branch being read were before it.
+        self.bound_before = {}
+        # For each `try` around it: the (name, owners) that its parts bound.
+        self.tried = []
+        # What the calls and comprehensions give (`value`).
+        self.calls_read = {}
+        # What each name of the function holds (`holder`), and `whatever`.
+        self.holders = {}
+        self.anything = None
+        # How many functions inside this one the walk is in.
+        self.nested = 0
         # Where the value of each name bound here comes from (`source`).
         self.sources = {}
         # Those whose value is a new list of the items of another.
         self.slices = set()
         node = unit.node
         self.self_name = None
+        # The name of the class in a classmethod.
+        self.class_name = None
         if unit.cls is not None and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             method = unit.method
             static = method is not None and method["is_static"]
-            if node.args.args and not static:
-                self.self_name = node.args.args[0].arg
+            if not static:
+                self.self_name = first_parameter(node)
+            elif "classmethod" in method.get("decorators", ()):
+                self.class_name = first_parameter(node)
         self.params = {p["name"] for p in unit.fn["params"]}
         self.immutable = {
-            a.arg for a in list(node.args.args) + list(node.args.kwonlyargs)
+            a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs
             if a.annotation is not None and ast.unparse(a.annotation).split("[")[0] in IMMUTABLE_HINTS
         } if not isinstance(node, ast.Lambda) else set()
         self.hints = {a.arg: a.annotation for a in ast.walk(node.args) if isinstance(a, ast.arg) and a.annotation is not None}
         self.locals = self.local_names(node)
+        # Those and the names of the functions inside.
+        self.own = set(self.locals)
+        # The functions made inside, which have what is around them.
+        self.made_here = set()
         self.reader_vars = self.reader_names(node)
         # Locals whose project class is known: `x = Cls(...)`, `x: Cls`,
         # and loop variables over a list of a class.
@@ -5494,12 +6077,16 @@ class Analyzer:
         """Names the function binds itself (symtable), so a module constant
         is only one when the function does not shadow it. Its block is
         looked up in the module's index (`scope_index`, the same search
-        order), not searched for once per function (review of #57)."""
+        order), not searched for once per function (review of #57). A name
+        that only an import inside binds is what `lookup` says."""
         key = ("function", node.lineno, getattr(node, "name", "lambda"))
         found = self.program.scope_index(self.unit.rel).get(key)
         if not found:
             return set()
-        return {s.get_name() for s in found[0].get_symbols() if s.is_local() and not s.is_global()}
+        return {
+            s.get_name() for s in found[0].get_symbols()
+            if s.is_local() and not s.is_global() and (s.is_assigned() or not s.is_imported())
+        }
 
     def reader_names(self, node):
         """Parameters annotated with a runtime reader type that raises when
@@ -5513,52 +6100,282 @@ class Analyzer:
                 out[p["name"]] = ty["name"]
         return out
 
+    # ---- names
+
+    def named(self, node):
+        """What `scope.dotted` says a name or an attribute of a module is;
+        None where its first name is a parameter or a local here."""
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or root.id == self.self_name or root.id in self.params or root.id in self.locals:
+            return None
+        return self.scope.dotted(node)
+
+    def unit_of(self, found):
+        """The unit that a call of the project name `found` (`named`) goes
+        to: a function, or the `__init__` of a class."""
+        if not found or found[0] not in ("project", "local") or found[2] is None:
+            return None
+        for name in (found[2], f"{found[2]}.__init__"):
+            if (found[1], name) in self.program.units:
+                return found[1], name
+        return None
+
     # ---- what values are part of
 
     def value(self, e):
-        """(who, copy): `who` is "self", a parameter name, or a module
-        constant as (file, name); `copy` marks a new container of its
-        elements."""
-        while isinstance(e, (ast.Starred,)):
+        """What the value of `e` may be part of, as (who, depth) for each:
+        `who` is "self", a parameter name, a module constant as (file, name)
+        or what a call gives (`Program.results`); `depth` counts the new
+        containers around it, so 0 is the thing itself. Empty for a value of
+        its own."""
+        while isinstance(e, (ast.Starred, ast.NamedExpr, ast.Await)):
             e = e.value
         if isinstance(e, ast.Name):
-            if e.id in self.aliases:
-                return self.aliases[e.id]
-            if e.id == self.self_name:
-                return ("self", False)
-            if e.id in self.params:
-                return None if e.id in self.immutable else (e.id, False)
-            if e.id in self.locals:
-                return None
-            const = self.constant(e.id)
-            return (const, False) if const else None
+            return self.aliases.get(e.id) or self.unbound_value(e.id)
         if isinstance(e, (ast.Attribute, ast.Subscript)):
-            if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
-                found = self.scope.lookup(e.value.id)
-                if found and found[0] == "project" and found[2] is None and (found[1], e.attr) in self.program.consts:
-                    return ((found[1], e.attr), False)
-            inner = self.value(e.value)
-            return (inner[0], False) if inner else None
+            if isinstance(e, ast.Attribute):
+                found = self.named(e)
+                if found and found[0] == "project" and found[1:] in self.program.consts:
+                    return ((found[1:], 0),)
+            # `rows[:]` is a new list.
+            sliced = isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Slice)
+            return (copy_of if sliced else parts_of)(self.value(e.value))
         if isinstance(e, ast.Call):
-            if isinstance(e.func, ast.Attribute):
-                if e.func.attr in FRESH_METHODS:
-                    return None
-                inner = self.value(e.func.value)
-                if inner is None:
-                    return None
-                return (inner[0], e.func.attr in COPYING_METHODS)
-            if isinstance(e.func, ast.Name) and e.func.id in COPYING_FUNCTIONS and e.args:
-                inner = self.value(e.args[0])
-                return (inner[0], True) if inner else None
-            return None
+            # The first of `rows.copy().pop()` first: a chain is as long as
+            # the program makes it.
+            chain = [e]
+            while isinstance(chain[-1], ast.Call) and chain[-1] not in self.calls_read:
+                func = chain[-1].func
+                chain.append(func.value if isinstance(func, ast.Attribute) else None)
+            for call in reversed(chain[:-1]):
+                self.calls_read[call] = self.given_back(call)
+            return self.calls_read[e]
+        if isinstance(e, COMPREHENSIONS):
+            if e not in self.calls_read:
+                self.calls_read[e] = self.made_of(e)
+            return self.calls_read[e]
+        if isinstance(e, (ast.List, ast.Tuple, ast.Set)):
+            return held_in(self.items(e.elts))
+        if isinstance(e, ast.Dict):
+            return held_in(self.items(v if k is not None else ast.Starred(v) for k, v in zip(e.keys, e.values)))
+        if isinstance(e, ast.BinOp) and isinstance(e.op, IN_PLACE_OPERATORS):
+            # `(self.rows + more)[0]`: a new list of what is in both. So is
+            # `self.rows | more`, or a number.
+            added, others = [], []
+            while isinstance(e, ast.BinOp) and isinstance(e.op, IN_PLACE_OPERATORS):
+                if others or not isinstance(e.op, ast.Add):
+                    others.append(e.right)
+                else:
+                    added.append(e.right)
+                e = e.left
+            (others or added).append(e)
+            return copy_of(self.values(reversed(added))) + self.perhaps(copy_of(self.values(others)))
         if isinstance(e, ast.IfExp):
-            return self.value(e.body) or self.value(e.orelse)
+            one_of = []
+            while isinstance(e, ast.IfExp):
+                one_of.append(e.body)
+                e = e.orelse
+            return self.values((*one_of, e))
         if isinstance(e, ast.BoolOp):
-            for v in e.values:
-                found = self.value(v)
-                if found:
-                    return found
-        return None
+            return self.values(e.values)
+        return ()
+
+    def values(self, each):
+        """`value` for a value that is one of several, or has them all."""
+        return tuple(dict.fromkeys(v for e in each for v in self.value(e)))
+
+    def items(self, each):
+        """The same for the items of a display or a call: `*rows` stands for
+        the items of `rows`."""
+        found = {}
+        for e in each:
+            owners = self.value(e)
+            found.update(dict.fromkeys(parts_of(owners) if isinstance(e, ast.Starred) else owners))
+        return tuple(found)
+
+    def made_of(self, e):
+        """`value` of a comprehension: `[row for row in self.rows if
+        row.done]`."""
+        made = e.value if isinstance(e, ast.DictComp) else e.elt
+        item, found = None, []
+
+        def read():
+            nonlocal item
+            for gen in e.generators:
+                owners = parts_of(self.value(gen.iter))
+                taken = item_for(gen.target, owners, made.id) if isinstance(made, ast.Name) else None
+                item = item if taken is None else taken
+                self.bind(gen.target, owners)
+            if item is None:
+                found.extend(self.value(made))
+
+        self.branch(read)
+        return self.perhaps(held_in(found)) if item is None else held_in(item)
+
+    def given_back(self, node):
+        """`value` of a call."""
+        if self.is_super(node):
+            return (("self", 0),) if self.self_name else ()
+        callee = self.callee(node) or self.program.function_values.callee(self, node)
+        unit = self.program.units.get(callee)
+        if unit is not None and callee[0] != "<type>" and not callee[1].endswith(".__init__"):
+            return self.returned_by(callee, node)
+        makes = callee is not None and callee[0] != "<type>"  # an `__init__`
+        return self.given_by_unknown(self.program.bound_call(self.scope, node) or node, makes)
+
+    def given_by_unknown(self, node, makes):
+        """`value` of a call of no function of the project that says what it
+        gives back; `makes` when it is known to make an object."""
+        func, args = node.func, node.args
+        found = self.named(func)
+        kind, where, name = found or (None, None, None)
+        if found in COPYING_FUNCTIONS:
+            given = copy_of(self.items(args), DEEPEST if found in UNPACKING_FUNCTIONS else 1)
+            return held_in(given) if found in PAIRING_FUNCTIONS else given
+        if found in ITEM_FUNCTIONS:
+            return parts_of(self.items(args))
+        if found == ("builtin", None, "getattr") and args:
+            return self.perhaps(parts_of(self.value(args[0]), DEEPEST) + self.items(args[2:]))
+        if found == ("std", "typing", "cast"):
+            return self.perhaps(self.items(args[1:]))
+        if found in FRESH_FUNCTIONS or kind == "std" and where.split(".")[0] in FRESH_MODULES or (
+                kind == "builtin" and hasattr(builtins, name) and found not in GATHERING_FUNCTIONS):
+            return ()
+        given = [*args, *(k.value if k.arg else ast.Starred(k.value) for k in node.keywords)]
+        if found in GATHERING_FUNCTIONS or kind == "std" and (where == "collections" or (name or "")[:1].isupper()):
+            return self.perhaps(copy_of(self.items(given), DEEPEST))
+        called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        # An object keeps what it is made from: `View(self.rows)`, also one of
+        # a class that only its name tells.
+        if makes or self.is_own_class(func) or kind in ("local", "project") and found[1:] in self.program.classes:
+            return self.perhaps(held_in(self.items(given)))
+        if called == "__new__":
+            return self.perhaps(held_in(self.items(given[1:])))
+        kept = self.perhaps(held_in(self.items(given))) if called[:1].isupper() else ()
+        if isinstance(func, ast.Attribute) and kind not in ("std", "local", "project"):
+            if called in FRESH_METHODS:
+                return ()
+            of = self.value(func.value)
+            if called in COPYING_METHODS:
+                return held_in(copy_of(of)) if called == "items" else copy_of(of)
+            if called in BUILTIN_METHOD_NAMES:
+                return parts_of(of) + self.perhaps(self.items(args[PASSING_METHODS.get(called, len(args)):]))
+            # Nothing says what a method of a class outside the project
+            # gives back: `rule = super().process(rule)` may be `rule`.
+            if self.is_super(func.value):
+                return self.perhaps(parts_of(of + self.items(given), DEEPEST))
+            return parts_of(of, DEEPEST) + kept
+        inner = self.whatever() if called in self.made_here else ()
+        return kept or self.perhaps(parts_of(self.items(given) + inner, DEEPEST))
+
+    def returned_by(self, callee, node):
+        """`value` of a call of a project function, or of what a class below
+        has in place of the method."""
+        units, given = self.program.units, {}
+        params = units[callee].fn["params"]
+        for place, arg in self.arguments(callee, node):
+            if isinstance(place, int):
+                rest = place >= len(params) or params[place]["rest"]
+                if rest and not (params and params[-1]["rest"]):
+                    continue
+                place = params[-1 if rest else place]["name"]
+            given[place] = given.get(place, ()) + self.value(arg)
+        keys = [callee] if units[callee].fn["returns"].get("kind") not in PLAIN_KINDS else []
+        below = self.program.below(callee)
+        if below in units and isinstance(node.func, ast.Attribute) and not self.is_super(node.func.value) and not self.by_class_name(callee, node.func):
+            keys.append(below)
+        return tuple((self.result(key, given), 0) for key in keys)
+
+    def result(self, callee, given):
+        self.program.results.append((callee, given))
+        return "<result>", len(self.program.results) - 1, 0
+
+    def perhaps(self, owners):
+        """`value` where nothing says that it is no part of `owners`. That
+        counts once the function gives it back: a caller sees no more than
+        the call. Here it is a value of its own."""
+        return ((self.result(None, {None: owners}), 0),) if owners else ()
+
+    def is_unsure(self, who):
+        return is_result(who) and self.program.results[who[1]][0] in (None, HOLDER)
+
+    def is_holder(self, who):
+        return is_result(who) and self.program.results[who[1]][0] == HOLDER
+
+    def whatever(self):
+        """`perhaps` for anything that the function is given."""
+        if self.anything is None:
+            names = [*([self.self_name] if self.self_name else ()), *self.params]
+            self.anything = self.perhaps(tuple(dict.fromkeys(v for name in names for v in self.unbound_value(name))))
+        return self.anything
+
+    def holder(self, name):
+        """What the container that a name here stands for has been given to
+        hold: `rows.append(row)`, `rows[name] = row`. A `perhaps`."""
+        if name not in self.holders:
+            self.holders[name] = self.result(HOLDER, {None: {}})
+        return self.holders[name]
+
+    def put(self, e, owners):
+        """Notes that `owners` are now in what `e` stands for."""
+        if not owners:
+            return
+        holders = [who for who, depth in self.value(e) if not depth and self.is_holder(who)]
+        # `groups.setdefault(key, []).append(row)` puts it deeper.
+        while not isinstance(e, ast.Name):
+            if isinstance(e, ast.Attribute) or isinstance(e, ast.Subscript) and not isinstance(e.slice, ast.Slice):
+                owners = held_in(owners)
+                e = e.value
+            elif isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
+                owners = held_in(owners) if e.func.attr in ("get", "setdefault") else owners
+                e = e.func.value
+            else:
+                break
+        if not holders and isinstance(e, ast.Name) and e.id != self.self_name and (e.id in self.own or e.id in self.params):
+            holders = [self.holder(e.id)]
+            self.bind(e, ((holders[0], 0),))
+        for who in holders:
+            self.program.results[who[1]][1][None].update(dict.fromkeys(owners))
+
+    def placed(self, node):
+        """Notes what a call puts into a container."""
+        root = root_of(node.func)
+        # Not of `list = []`, also where a lambda has `list.append(row)`.
+        if not isinstance(root, ast.Name) or root.id not in self.own:
+            bound = self.program.bound_call(self.scope, node)
+            if bound is None and self.program.changes_argument(self.scope, node):
+                self.put(node.args[0], held_in(self.items(node.args[1:])))
+            node = bound or node
+        func, args = node.func, node.args
+        if isinstance(func, ast.Attribute) and func.attr in PLACING_METHODS:
+            self.put(func.value, held_in(self.items(args[PLACING_METHODS[func.attr]:])))
+        elif isinstance(func, ast.Attribute) and func.attr in SPREADING_METHODS:
+            self.put(func.value, copy_of(self.values(args), DEEPEST if func.attr == "update" else 1))
+            self.put(func.value, held_in(self.items(k.value if k.arg else ast.Starred(k.value) for k in node.keywords)))
+
+    def arguments(self, callee, node):
+        """What a call of `callee` runs on ("self") and is given, each with
+        the index or the name of its parameter."""
+        args = node.args
+        if self.by_class_name(callee, node.func) and args and not isinstance(args[0], ast.Starred):
+            yield "self", args[0]
+            args = args[1:]
+        elif isinstance(node.func, ast.Attribute):
+            yield "self", node.func.value
+        yield from enumerate(args)
+        yield from ((k.arg, k.value) for k in node.keywords if k.arg)
+
+    def unbound_value(self, name):
+        """`value` of a name that nothing here has bound to a part of
+        something else."""
+        if name == self.self_name:
+            return (("self", 0),)
+        if name in self.params:
+            return () if name in self.immutable else ((name, 0),)
+        const = self.constant(name) if name not in self.locals else None
+        return ((const, 0),) if const else ((self.holder(name), 0),) if name in self.own else ()
 
     def constant(self, name):
         rel = self.unit.rel
@@ -5574,19 +6391,19 @@ class Analyzer:
         if const:
             self.unit.consts_mutated.add(const)
 
-    def changed(self, v):
-        if v is None or v[1]:
-            return
-        self.unit.changes(v[0])
+    def changed(self, owners):
+        for who, depth in owners:
+            if not depth and not self.is_unsure(who):
+                self.unit.changes(who)
 
     def changed_in_place(self, node):
         """`xs += ys` on a name (issue #292)."""
         name = node.target.id
-        v = self.value(node.target)
-        if v is None or v[1] or name in self.slices or not isinstance(node.op, IN_PLACE_OPERATORS):
+        owners = [who for who, depth in self.value(node.target) if not depth and not self.is_unsure(who)]
+        if not owners or name in self.slices or not isinstance(node.op, IN_PLACE_OPERATORS):
             return
         param = None
-        if v[0] == name and name not in self.sources:
+        if owners == [name] and name not in self.sources:
             param = next((p for p in self.unit.fn["params"] if p["name"] == name), None)
         hint = self.hints.get(name) if param is not None else None
         held, given = self.source(node.target), self.source(node.value)
@@ -5608,7 +6425,7 @@ class Analyzer:
                 what = kind_in_place(other)
             return what
 
-        self.unit.in_place.append((v[0], node, changes))
+        self.unit.in_place += [(who, node, changes) for who in owners]
 
     def is_slice(self, e):
         """`x[1:]`, or a name for one: a new list of the items of `x`."""
@@ -5705,6 +6522,7 @@ class Analyzer:
     def bind_source(self, target, source):
         """Where the values that `target` binds come from."""
         if isinstance(target, ast.Name):
+            self.keep(target.id)
             self.sources[target.id] = source
             self.slices.discard(target.id)
         elif isinstance(target, (ast.Tuple, ast.List)):
@@ -5713,63 +6531,217 @@ class Analyzer:
         elif isinstance(target, ast.Starred):
             self.bind_source(target.value, ({"kind": "array", "element": dict(UNKNOWN)}, []))
 
-    def bind(self, target, v):
-        if v is None:
+    def bind(self, target, owners):
+        if not owners:
             return
         if isinstance(target, ast.Name):
-            self.aliases[target.id] = v
+            name = target.id
+            sure = [(who, depth) for who, depth in owners if not self.is_unsure(who)]
+            # The name stands for what another one does (`last = rows`, `row =
+            # rows[0]`). Anything else that is not sure is what it holds, and
+            # it may still be what it was.
+            same = [(who, depth) for who, depth in owners if not depth and self.is_holder(who)]
+            rest = [(who, depth) for who, depth in owners if self.is_unsure(who) and (depth or not self.is_holder(who))]
+            if rest:
+                holder = self.holder(name)
+                same.append((holder, 0))
+                self.program.results[holder[1]][1][None].update(dict.fromkeys(rest))
+            before = () if sure else self.aliases.get(name) or self.unbound_value(name)
+            self.keep(name)
+            self.aliases[name] = tuple(dict.fromkeys((*sure, *before, *same)))
+            for bound in self.tried:
+                bound[name, self.aliases[name]] = None
         elif isinstance(target, (ast.Tuple, ast.List)):
             for t in target.elts:
-                self.bind(t, (v[0], False))
+                self.bind(t, parts_of(owners))
         elif isinstance(target, ast.Starred):
-            self.bind(target.value, v)
+            self.bind(target.value, owners)
+        elif isinstance(target, ast.Attribute):
+            self.put(target.value, held_in(owners))
+        elif isinstance(target, ast.Subscript):
+            self.put(target.value, (copy_of if isinstance(target.slice, ast.Slice) else held_in)(owners))
+
+    def bind_value(self, target, value, source=None):
+        """`target = value`, `source` when a hint says what it is."""
+        read = [(t, self.value(v), source or self.source(v)) for t, v in paired(target, value)]
+        for t, owners, source in read:
+            self.bind(t, owners)
+            self.bind_source(t, source)
+        if isinstance(target, ast.Name) and isinstance(value, ast.Lambda):
+            self.made_here.add(target.id)
+
+    # ---- branches
+
+    def state(self, name):
+        return self.aliases.get(name), name in self.slices
+
+    def set_state(self, name, state):
+        owners, sliced = state
+        if owners is None:
+            self.aliases.pop(name, None)
+        else:
+            self.aliases[name] = owners
+        (self.slices.add if sliced else self.slices.discard)(name)
+
+    def keep(self, name):
+        """Called before `name` is bound (`branch`)."""
+        if name not in self.bound_before:
+            self.bound_before[name] = self.state(name)
+
+    def branch(self, read):
+        """Reads code that may not run and takes back what it binds: name ->
+        what the code leaves it."""
+        outer, self.bound_before = self.bound_before, {}
+        read()
+        left = {name: self.state(name) for name in self.bound_before}
+        for name, state in self.bound_before.items():
+            self.set_state(name, state)
+        self.bound_before = outer
+        return left
+
+    def join(self, branches):
+        """Goes on after code of which one of `branches` ran: `if n: rows =
+        list(rows)` leaves `rows` the caller's list or a copy of it."""
+        found = {}
+        for left in branches:
+            for name, state in left.items():
+                found.setdefault(name, []).append(state)
+        for name, states in found.items():
+            self.keep(name)
+            if len(states) < len(branches):
+                states.append(self.state(name))
+            owners = dict.fromkeys(v for of, _ in states for v in of or self.unbound_value(name))
+            self.set_state(name, (tuple(owners), all(sliced for _, sliced in states)))
+
+    def visit_branches(self, node, handlers, caught_here):
+        """A statement with parts that may not run: `if`, a loop, `match`,
+        `try`. One that ends in a `return` or `raise` leaves nothing."""
+        def read(nodes, inside=handlers, caught=caught_here):
+            for each in nodes:
+                self.visit(each, inside, caught)
+
+        def leaves(body):
+            return bool(body) and isinstance(body[-1], (ast.Return, ast.Raise))
+
+        ends = []
+
+        def part(body, *before):
+            left = self.branch(lambda: (read(before), read(body)))
+            if not leaves(body):
+                ends.append(left)
+
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            names = [self.handler_names(h) for h in node.handlers]
+            caught_by_try = [name for each in names for name in each]
+            bound = {}
+
+            def anywhere():
+                """What each name was in some part so far, also in one that
+                ended in a `return` or `raise`."""
+                return [{name: (owners, True)} for name, owners in bound]
+
+            self.tried.append(bound)
+            body = self.branch(lambda: read(node.body, handlers + [caught_by_try]))
+            raised = [{}, body, *anywhere()]
+            for h, caught_names in zip(node.handlers, names):
+                left = self.branch(lambda: (self.join(raised), read(h.body, handlers, caught_names)))
+                if not leaves(h.body):
+                    ends.append(left)
+            if not leaves(node.body):
+                ends.append(self.branch(lambda: (self.join([body]), read(node.orelse))))
+            self.tried.pop()
+            self.join(ends)
+            if node.finalbody:
+                # What comes after it does not come after a `return`.
+                after = []
+                self.branch(lambda: (self.join([{}, *anywhere()]), after.append(self.branch(lambda: read(node.finalbody)))))
+                self.join(after)
+            return
+        if isinstance(node, ast.Match):
+            read([node.subject])
+            # What a pattern binds is a part of the subject.
+            matched = self.perhaps(parts_of(self.value(node.subject), DEEPEST))
+            for each in [n for case in node.cases for n in ast.walk(case.pattern)]:
+                name = getattr(each, "name", None) or getattr(each, "rest", None)
+                if name:
+                    self.bind(ast.Name(id=name), matched)
+            for case in node.cases:
+                part(case.body, *filter(None, (case.pattern, case.guard)))
+            ends.append({})
+        elif isinstance(node, ast.If):
+            read([node.test])
+            part(node.body)
+            # A loop: there are as many `elif` as the program has. The test
+            # of one may not run, and may bind a name (`:=`).
+            while len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
+                node = node.orelse[0]
+                self.join([{}, self.branch(lambda test=node.test: read([test]))])
+                part(node.body)
+            part(node.orelse)
+        else:
+            read([node.test] if isinstance(node, ast.While) else [node.target, node.iter])
+            ends.append({})
+            part(node.body)
+        self.join(ends)
+        if not isinstance(node, (ast.If, ast.Match)):
+            read(node.orelse)
 
     # ---- calls
+
+    def is_own_class(self, e):
+        """Whether `e` is the class of the object that the method runs on:
+        `cls` in a classmethod, `type(self)`, `self.__class__`."""
+        if isinstance(e, ast.Name):
+            return e.id == self.class_name
+        if self.self_name is None or not objects_class(e):
+            return False
+        of = e.args[0] if isinstance(e, ast.Call) else e.value
+        return isinstance(of, ast.Name) and of.id == self.self_name
+
+    def is_super(self, e):
+        """`super()`: the object that the method runs on, as its parent."""
+        return isinstance(e, ast.Call) and self.unit.cls is not None and self.scope.dotted(e.func) == ("builtin", None, "super")
 
     def callee(self, call):
         """The unit key a call goes to, when it is a project function,
         class or method this analysis can name."""
         func = call.func
         rel = self.unit.rel
-        units = self.program.units
+        if self.is_own_class(func):
+            return self.program.inherited(self.unit.cls, "__init__")
         if isinstance(func, ast.Name):
-            if func.id in self.locals and func.id not in self.aliases:
+            if func.id in self.locals and all(is_result(who) for who, _ in self.aliases.get(func.id) or ()):
                 return None
             found = self.scope.lookup(func.id)
             if found and found[0] == "local":
                 return (rel, f"{func.id}.__init__")
             if found and found[0] == "project" and found[2] is not None:
-                file, name = found[1], found[2]
-                if (file, name) in units:
-                    return (file, name)
-                if (file, f"{name}.__init__") in units:
-                    return (file, f"{name}.__init__")
-                return None
-            if (rel, func.id) in units:
-                return (rel, func.id)
-            return None
+                return self.unit_of(found)
+            return (rel, func.id) if (rel, func.id) in self.program.units else None
         if isinstance(func, ast.Attribute):
-            if isinstance(func.value, ast.Name) and func.value.id == self.self_name and self.unit.cls:
-                cls_rel, cls_name = self.unit.cls
-                return (cls_rel, f"{cls_name}.{func.attr}") if (cls_rel, f"{cls_name}.{func.attr}") in units else None
-            if isinstance(func.value, ast.Name):
-                found = self.scope.lookup(func.value.id)
-                if found and found[0] == "project" and found[2] is None and (found[1], func.attr) in units:
-                    return (found[1], func.attr)
+            if isinstance(func.value, ast.Name) and func.value.id == self.self_name and self.unit.cls or self.is_own_class(func.value):
+                return self.program.inherited(self.unit.cls, func.attr)
+            if self.is_super(func.value):
+                return self.program.inherited(self.program.parent(self.unit.cls), func.attr)
+            key = self.unit_of(self.named(func))
+            if key is None:
+                found = self.named(func.value)
                 if found and found[0] in ("local", "project") and found[2] is not None:
-                    key = (found[1], f"{found[2]}.{func.attr}")
-                    if key in units:
-                        return key
-            cls = self.class_of(func.value)
-            if cls and (cls[0], f"{cls[1]}.{func.attr}") in units:
-                return (cls[0], f"{cls[1]}.{func.attr}")
+                    key = self.program.inherited(found[1:], func.attr)
+            if key is None:
+                cls = self.class_of(func.value)
+                key = self.program.inherited(cls, func.attr) if cls else None
+            return key
         return None
 
     def class_of(self, e):
         """The project class of a receiver: a parameter by its hint, a
         local made from a class or annotated with one, or `self.attr` by
         the field's type."""
-        ty = self.type_of(e)
+        return self.class_in(self.type_of(e))
+
+    def class_in(self, ty):
+        """The project class of a type, also of one `| None`."""
         if ty is not None and ty.get("kind") == "union":
             named = [t for t in ty["types"] if t.get("kind") == "named"]
             ty = named[0] if len(named) == 1 else ty
@@ -5850,11 +6822,23 @@ class Analyzer:
             names = parameter_names(node.args)
             self.path_locals.difference_update(names)
             self.scoped_out.update(names)
+            self.own |= self.local_names(node)
+            # What it is given may be anything that this function is given.
+            outer = {name: self.state(name) for name in names}
+            for name in names:
+                self.keep(name)
+                self.aliases[name] = (self.aliases.get(name) or self.unbound_value(name)) + self.whatever()
             later = id(node) not in self.called | self.passed
             self.inside += later
+            self.nested += 1
             for child in node.body if isinstance(node.body, list) else [node.body]:
                 self.visit(child, handlers)
+            self.nested -= 1
             self.inside -= later
+            for name, state in outer.items():
+                self.set_state(name, state)
+            if not isinstance(node, ast.Lambda):
+                self.made_here.add(node.name)
         self.path_locals, self.scoped_out = saved
 
     @property
@@ -6012,36 +6996,13 @@ class Analyzer:
         unit = self.program.units.get(callee) if callee is not None else None
         if unit is None or unit.fn is None:
             return None
-        ty = unit.fn.get("returns")
-        if ty is not None and ty.get("kind") == "union":
-            named = [t for t in ty["types"] if t.get("kind") == "named"]
-            ty = named[0] if len(named) == 1 else ty
-        if ty is not None and ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
-            return (ty["file"], ty["name"])
-        return None
+        return self.class_in(unit.fn.get("returns"))
 
     def methods_named(self, attr):
         """Project methods called `attr`, for a receiver of unknown class."""
         if attr.startswith("__") or attr in BUILTIN_METHOD_NAMES:
             return []
-        return sorted(
-            key for key, unit in self.program.units.items()
-            if unit.method is not None and not unit.method["is_static"] and key[1].split(".")[-1] == attr
-        )
-
-    def unknown_receiver(self, e):
-        """A receiver this analysis cannot type: a parameter without a
-        hint, a local of unknown origin, or an attribute of one."""
-        if isinstance(e, ast.Name):
-            if e.id == self.self_name:
-                return False
-            if e.id not in self.locals and e.id not in self.params and self.scope.lookup(e.id):
-                # A module, a class or another imported name.
-                return False
-            return self.type_of(e) is None
-        if isinstance(e, ast.Attribute):
-            return self.type_of(e) is None and not (self.scope.dotted(e) or ("",))[0] in ("std", "builtin")
-        return False
+        return self.program.methods_by_name().get(attr, [])
 
     def std_call(self, call):
         func = call.func
@@ -6083,6 +7044,8 @@ class Analyzer:
         given = [k.value for k in call.keywords if k.arg == keyword and keyword]
         if position is not None and position < len(call.args):
             given.append(call.args[position])
+        while given and isinstance(given[0], ast.Call) and given[0].args and self.scope.dotted(given[0].func) == ("std", "functools", "partial"):
+            given[0] = given[0].args[0]  # `map(partial(rank), words)`
         if not given or not isinstance(given[0], (ast.Name, ast.Attribute)):
             return None
         unknown = ast.Starred(value=given[0], ctx=ast.Load())
@@ -6124,15 +7087,7 @@ class Analyzer:
             self.visit_scope(node, handlers, caught_here)
             return
         if isinstance(node, (ast.Try, ast.TryStar)):
-            names = [self.handler_names(h) for h in node.handlers]
-            caught_by_try = [name for each in names for name in each]
-            for stmt in node.body:
-                self.visit(stmt, handlers + [caught_by_try])
-            for h, caught_names in zip(node.handlers, names):
-                for stmt in h.body:
-                    self.visit(stmt, handlers, caught_names)
-            for stmt in node.orelse + node.finalbody:
-                self.visit(stmt, handlers, caught_here)
+            self.visit_branches(node, handlers, caught_here)
             return
         line = getattr(node, "lineno", 0)
         if isinstance(node, ast.Call):
@@ -6143,6 +7098,14 @@ class Analyzer:
             self.called.add(id(node.value))
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             self.names_value(node)
+            if isinstance(node, ast.Attribute) and node.attr in (*PLACING_METHODS, *SPREADING_METHODS) and id(node) not in self.called:
+                # `self.visit(rows.append)`
+                self.put(node.value, held_in(self.whatever()))
+            made = node
+            while isinstance(made, ast.Subscript) or made is node and isinstance(node, ast.Attribute):
+                made = made.value
+            if isinstance(made, ast.Call) and id(node) not in self.called:
+                self.value(made)  # for `is_bound` of `store.first().finish`
         elif isinstance(node, ast.Attribute):
             self.timing.attrs.add(node.attr)
         if isinstance(node, ast.Raise):
@@ -6160,12 +7123,13 @@ class Analyzer:
                 self.changed_at(t)
                 if isinstance(node, ast.AugAssign) and isinstance(t, ast.Name):
                     self.changed_in_place(node)
+                if isinstance(node, ast.AugAssign) and isinstance(node.op, IN_PLACE_OPERATORS):
+                    self.put(t, copy_of(self.value(node.value)))
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                    source = self.source(node.value)
+                    source = None
                     if isinstance(node, ast.AnnAssign) and says_in_place(node.annotation) is not None:
                         source = ({"kind": "array" if says_in_place(node.annotation) else "tuple"}, [])
-                    self.bind(t, self.value(node.value))
-                    self.bind_source(t, source)
+                    self.bind_value(t, node.value, source)
                     if isinstance(t, ast.Name) and self.is_slice(node.value):
                         self.slices.add(t.id)
                 if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -6176,9 +7140,8 @@ class Analyzer:
             for t in node.targets:
                 self.changed_at(t)
         if isinstance(node, (ast.For, ast.comprehension)):
-            iterated = self.value(node.iter)
             root, steps = self.source(node.iter)
-            self.bind(node.target, (iterated[0], False) if iterated else None)
+            self.bind(node.target, parts_of(self.value(node.iter)))
             self.bind_source(node.target, (root, steps + [("item", None)]))
             # Asked before the target is forgotten (`for d in d.iterdir()`),
             # and a list of paths gives paths (`for log in olds` with
@@ -6204,13 +7167,20 @@ class Analyzer:
                 kind = self.reader_vars[node.iter.id]
                 self.unit.sites.append((RAISING_ITERATION[kind], f"reading {kind} raises {', '.join(RAISING_ITERATION[kind])} (line {getattr(node, 'lineno', line)})", handlers))
         if isinstance(node, ast.withitem) and node.optional_vars is not None:
-            self.bind(node.optional_vars, self.value(node.context_expr))
+            self.bind(node.optional_vars, parts_of(self.value(node.context_expr)))
             self.bind_source(node.optional_vars, (UNKNOWN, []))
             self.forget_paths(node.optional_vars)
-        if isinstance(node, ast.ExceptHandler):
-            pass
+        if isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom)) and node.value is not None and not self.nested:
+            owners = self.value(node.value)
+            owners = held_in(owners) if isinstance(node, ast.Yield) else copy_of(owners) if isinstance(node, ast.YieldFrom) else owners
+            self.unit.returned.update(dict.fromkeys(owners))
+        if isinstance(node, ast.NamedExpr):
+            self.bind(node.target, self.value(node.value))
+            self.bind_source(node.target, self.source(node.value))
+            self.note_local(node.target, node.value)
         if isinstance(node, ast.Call):
             self.call(node, handlers, line)
+            self.placed(node)
         if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Store) and not isinstance(node.slice, ast.Slice):
             raised = self.lookup_errors(node.value)
             if raised:
@@ -6234,6 +7204,9 @@ class Analyzer:
             for child in (node.target, node.value):
                 if child is not None:
                     self.visit(child, handlers, caught_here)
+            return
+        if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Match)):
+            self.visit_branches(node, handlers, caught_here)
             return
         for child in ast.iter_child_nodes(node):
             self.visit(child, handlers, caught_here)
@@ -6265,6 +7238,7 @@ class Analyzer:
         dict or str can raise (issue #253). The first two always count: a
         body without a `Result` would leave the missing value out without a
         word. `pop` counts as `receiver[i]` does (`lookup_errors`)."""
+        call = self.program.bound_call(self.scope, call) or call
         func = call.func
         if not isinstance(func, ast.Attribute):
             return []
@@ -6314,7 +7288,9 @@ class Analyzer:
     def call(self, node, handlers, line):
         unit = self.unit
         func = node.func
-        callee = self.callee(node) or self.program.function_values.called(self, node)
+        values = self.program.function_values
+        # The class of an element is what the hints say: `self.rows[0].sell(1)`.
+        callee = self.callee(node) or values.called(self, node) or values.callee(self, node)
         if callee is not None:
             name = "a function value" if callee[0] == "<type>" else callee[1].removesuffix(".__init__")
             unit.sites.append((callee, f"calls {name} (line {line})", handlers))
@@ -6322,10 +7298,27 @@ class Analyzer:
             if callee[0] == "<type>":
                 self.timing.given = True
             self.given_to(callee, node)
+            if isinstance(func, ast.Attribute) and values.type_of(self, func.value) is not None:
+                self.call_below(callee, node, handlers, line)
             return
-        callee = self.program.function_values.callee(self, node)
-        if callee is not None:
-            self.given_to(callee, node)
+        if isinstance(func, ast.Attribute):
+            methods = values.methods_at(self, node)
+            if methods is None:
+                # An object of unknown class (`self._items[name].finish()`
+                # with `_items = {}`): any method of the name may be the one
+                # called, so one that changes its object is enough (issue
+                # #347), and what any of them raises may come out. A `Result`
+                # too many is safer than one missing, which the model could
+                # not add.
+                self.run_on(func.value, ("<name>", func.attr))
+                methods = self.methods_named(func.attr)
+            else:
+                for key in methods:  # one for each class of a union
+                    self.given_to(key, node)
+                    self.call_below(key, node, handlers, line)
+            for key in methods:
+                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+                self.timing.calls.add(key)
         self.outside_call(node, handlers, line)
         given = self.function_given(node)
         if given is not None and self.callee(given) is not None:
@@ -6348,38 +7341,45 @@ class Analyzer:
         if isinstance(func, ast.Name) and func.id == "setattr":
             return
 
+    def call_below(self, callee, node, handlers, line):
+        """Notes that a call of `callee` on an object of a type runs what a
+        class below has in its place, if the object is of one."""
+        below = self.program.below(callee)
+        if below in self.program.units:
+            self.unit.sites.append((below, f"may call {callee[1]} of a class below (line {line})", handlers))
+            self.timing.calls.add(below)
+            self.given_to(below, node)
+
     def given_to(self, callee, node):
         """Notes the objects that a call of `callee` runs on or is given,
         which it may change."""
-        unit = self.unit
-        if isinstance(node.func, ast.Attribute):
-            v = self.value(node.func.value)
-            if v is not None and not v[1]:
-                who = v[0]
-                if who == "self":
-                    unit.self_calls.add(callee)
-                elif isinstance(who, str):
-                    unit.param_calls.setdefault(who, set()).add(callee)
-                else:
-                    unit.const_calls.setdefault(who, set()).add(callee)
-        for index, arg in enumerate(node.args):
-            v = self.value(arg)
-            if v is not None and not v[1]:
-                unit.arg_uses.append((v[0], callee, index))
+        for place, arg in self.arguments(callee, node):
+            if place == "self":
+                self.run_on(arg, callee)
+            else:
+                self.unit.arg_uses += [(who, callee, place) for who, depth in self.value(arg) if not depth and not self.is_unsure(who)]
+
+    def by_class_name(self, callee, func):
+        """Whether a method is called by the name of its class, with the
+        object as the first argument: `Stack.push(self.done, 1)`."""
+        unit = self.program.units.get(callee)
+        if not isinstance(func, ast.Attribute) or unit is None or unit.cls is None or (
+                unit.method is not None and (unit.method["is_static"] or "classmethod" in unit.method.get("decorators", ()))):
+            return False
+        found = self.named(func.value)
+        return self.is_own_class(func.value) or found is not None and found[0] in ("local", "project") and found[1:] in self.program.classes
+
+    def run_on(self, e, callee):
+        """Notes that `callee` runs on the object `e`."""
+        for who, depth in self.value(e):
+            if not depth and not self.is_unsure(who):
+                self.unit.runs(who, callee)
 
     def outside_call(self, node, handlers, line):
-        """Notes what a call can raise that goes to no project function
-        this analysis can name: a standard call, or a method on a receiver
-        of unknown class."""
+        """Notes what a standard call can raise, or one that this analysis
+        cannot name."""
         unit = self.unit
         func = node.func
-        if isinstance(func, ast.Attribute) and self.class_of(func.value) is None and self.unknown_receiver(func.value):
-            # A receiver of unknown class: any project method of this name
-            # may be the one called. A `Result` too many is safer than one
-            # missing, which the model could not add.
-            for key in self.methods_named(func.attr):
-                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
-                self.timing.calls.add(key)
         self.note_time(node)
         raised = self.item_errors(node)
         self.timing.raises |= bool(raised)
@@ -6595,6 +7595,8 @@ class FunctionValues:
         self.changed_anyhow = {}
         self.changed_whole = set()
         self.changing = {}
+        self.held = {}  # a class -> what `fields_inside` gives for it
+        self.extended = {self.parent(cls) for cls in program.classes}
         # The names of the methods that change their object.
         self.changing_methods = set()
         self.changed_types = set()
@@ -6633,6 +7635,7 @@ class FunctionValues:
         self.named = list(program.units.items())
         methods = [(key[1].rsplit(".", 1)[-1], unit.method) for key, unit in self.named if unit.method is not None]
         self.methods = {name for name, _ in methods}
+        program.join_overriding()
         self.properties = {name for name, method in methods if any(d.endswith(("property", "setter")) for d in method.get("decorators", []))}
         for types in self.types.values():
             params = [{**p, "name": f"arg{i}"} for i, p in enumerate(types[0]["params"])]
@@ -6700,7 +7703,11 @@ class FunctionValues:
     def is_bound(self, an, node):
         """Whether an expression is a method taken off its object
         (`self.add`, `log.append`): a function that holds the object."""
-        if not isinstance(node, ast.Attribute) or not self.is_value(node) or not an.value(node.value):
+        if not isinstance(node, ast.Attribute) or not self.is_value(node):
+            return False
+        owners = self.program.owners(an.value(node.value))
+        # `named(self.rows).get`: a new table of texts and numbers is its own.
+        if not owners or min(owners.values()) and not self.shared_parts(an, node.value):
             return False
         if self.function_of(an, node) is not None:
             return True
@@ -6847,9 +7854,10 @@ class FunctionValues:
             an.globals = {name for node in ast.walk(an.unit.node) if isinstance(node, ast.Global) for name in node.names}
 
             def bind(target, value, element):
-                for n in ast.walk(target):
-                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-                        an.bindings.setdefault(n.id, []).append((target, value, element))
+                for t, v in [(target, value)] if element else paired(target, value):
+                    for n in ast.walk(t):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                            an.bindings.setdefault(n.id, []).append((t, v, element))
 
             for node in ast.walk(an.unit.node):
                 if isinstance(node, ast.Assign):
@@ -7260,8 +8268,7 @@ class FunctionValues:
         return [callee, *others], 0
 
     def parent(self, cls):
-        extends = (self.program.classes.get(cls) or {}).get("extends") or {}
-        return (extends["file"], extends["name"]) if extends.get("kind") == "named" else None
+        return self.program.parent(cls)
 
     def is_below(self, cls, over):
         """Whether a class comes from another."""
@@ -7272,14 +8279,7 @@ class FunctionValues:
         return cls == over
 
     def inherited(self, cls, name):
-        """The unit of the method `name` of a class, its own or a parent's."""
-        for _ in range(64):
-            if cls is None:
-                break
-            if (cls[0], f"{cls[1]}.{name}") in self.program.units:
-                return cls[0], f"{cls[1]}.{name}"
-            cls = self.parent(cls)
-        return None
+        return self.program.inherited(cls, name)
 
     def is_partial(self, an, node):
         return isinstance(node, ast.Call) and an.scope.dotted(node.func) == ("std", "functools", "partial")
@@ -7934,6 +8934,8 @@ class FunctionValues:
             used, given, unsure = ast.walk(node), [], []
         else:
             own = parameter_names(node.args) if isinstance(node, FUNCTION_NODES) else set()
+            if isinstance(node, FUNCTION_NODES) and not isinstance(node, ast.Lambda):
+                own |= an.local_names(node)  # `row = rows[0]` in it is made when it runs
             used = [at for at in self.inside(node) if getattr(at, "id", None) not in own] if isinstance(node, FUNCTION_NODES) else []
             given, unsure = self.given_at_once(an, node)
         for at in unsure:
@@ -7944,8 +8946,8 @@ class FunctionValues:
             if not isinstance(at, ast.Name) or not isinstance(at.ctx, ast.Load):
                 continue
             uses = self.used_of(an, node, at)
-            found = an.value(at)
-            who = found[0] if found else None
+            owners = self.program.owners(an.value(at))
+            who = "self" if "self" in owners else next((who for who in owners if who in params), None)
             if who != "self" and at.id in params:
                 who = at.id  # also where it is given a variable of the module
             if at.id != an.self_name and at.id not in params and (who == "self" and unit.cls or who in params):
@@ -8032,25 +9034,54 @@ class FunctionValues:
         return origin != given and self.changes_after(an, node, origin, False, held, uses)
 
     def shared_parts(self, an, at):
-        """The types of what a local variable shares with the object it was
-        taken out of: none for a text or a number, the elements alone for a
-        list or table of its own. None is a type the hints do not say."""
-        values = [(target, value, element) for target, value, element in self.bindings(an).get(at.id, [])]
+        """The types of what a local variable, or another expression, shares
+        with the object it was taken out of: none for a text or a number, the
+        elements alone for a list or table of its own. None is a type the
+        hints do not say."""
+        name = at.id if isinstance(at, ast.Name) else None
+        values = self.bindings(an).get(name, [])
         own = bool(values) and all(not element and isinstance(target, ast.Name) and self.is_own(an, value) for target, value, element in values)
         # `list(self.users)` by what it is made from, elements and all.
-        work, parts = [(self.names(an).get(at.id) or self.type_of(an, at), 0)], []
+        ty = self.names(an).get(name) or self.type_of(an, at)
+        # What a function made (`index(self.rows)`) is new as deep as `made`
+        # says: a container or an object, which shares what its fields hold.
+        made = min(self.program.owners(an.value(at)).values(), default=0)
+        work, parts = [(ty, 0, 0)], []
         while work:
-            ty, depth = work.pop()
+            ty, depth, inside = work.pop()
             ty = self.open(ty)
             kind = ty.get("kind") if ty is not None else None
             if self.is_fixed(ty):
                 continue
+            fields = self.fields_inside(ty) if inside < made and kind == "named" else None
+            if fields is not None:
+                work += [(each, depth + 1, inside + 1) for each in fields]
+                continue
             inner = [*ty.get("types", []), *ty.get("elements", []), *(ty[key] for key in ("element", "key", "value") if ty.get(key))] if ty is not None and depth < 8 else []
-            work += [(each, depth + 1) for each in inner]
-            if kind in ("union", "tuple") or own and depth == 0 and kind != "named":
+            work += [(each, depth + 1, inside + (kind != "union")) for each in inner]
+            if kind in ("union", "tuple") or own and depth == 0 and kind != "named" or inside < made and inner and kind != "named":
                 continue
             parts.append(None if ty is None or is_unknown(ty) or kind == "any" else ty)
         return parts
+
+    def fields_inside(self, ty):
+        """The types of what the fields of an object hold, None where the
+        class may not say them all: one of a class below or of a library
+        above, or one without fields."""
+        cls = start = (ty["file"], ty["name"])
+        if start not in self.held:
+            found = []
+            for _ in range(64):
+                item = self.program.classes.get(cls)
+                if item is None:
+                    found = []
+                    break
+                found += [f["ty"] for f in item["fields"] if not f["is_static"]]
+                if not item["extends"]:
+                    break
+                cls = self.parent(cls)
+            self.held[start] = found if found and start not in self.extended else None
+        return self.held[start]
 
     def is_fixed(self, ty):
         """Whether a value of a type never changes; None is no known type."""
@@ -8460,6 +9491,8 @@ def apply_observations(program, observed, scopes, modules):
             names = seen.get(field["name"], [])
             if not names:
                 continue
+            if item.get("named_tuple") and field["initializer"] == "None" and is_unknown(field["ty"]) and "None" not in names:
+                names = [*names, "None"]  # The default that no run took.
             ty = observed.ty(names, scopes[rel])
             if needs_detail(field["ty"], aliases):
                 filled = fill_detail(field["ty"], ty, aliases)
@@ -9202,7 +10235,7 @@ class SystemCalls:
                         if source is not None:
                             self.taken.setdefault(source, set()).update(a.name for a in node.names)
                     elif isinstance(node, ast.Attribute):
-                        found = scope.dotted(node)
+                        found = scope.taken(node)
                         if found and found[0] == "project":
                             self.taken.setdefault(found[1], set()).add(found[2])
         return self.taken.get(rel, ())
@@ -9324,6 +10357,40 @@ DYNAMIC_ATTRIBUTES = DYNAMIC_DUNDERS - {"__slots__"}
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
+def all_reached(start, step, known):
+    """All that is found from the place `start` on, where `step(place)` gives
+    what is found there and the places to look at next. `known` keeps the
+    answers: names that one module after another hands on are walked once
+    for all of them, not once for each."""
+    way, place, found = [], start, set()
+    walked = set()
+    while place not in known:
+        if place in walked:  # a circle
+            found = set().union(*(here for _, here in way))
+            break
+        walked.add(place)
+        here, onward = step(place)
+        way.append((place, here))
+        if len(onward) != 1:
+            seen, todo = {place}, list(onward)
+            while todo:
+                each = todo.pop()
+                if each in known:
+                    found |= known[each]
+                elif each not in seen:
+                    seen.add(each)
+                    more, further = step(each)
+                    found |= more
+                    todo.extend(further)
+            break
+        place = onward[0]
+    else:
+        found = known[place]
+    for place, here in reversed(way):
+        found = known[place] = found | here if here else found
+    return known[start]
+
+
 class Reach:
     """The code that can run from the entry point: the top-level code of
     the entry file and of each module such code imports, then each function
@@ -9345,16 +10412,16 @@ class Reach:
         self.methods = {}  # id of a class -> name -> its methods and classes
         self.owners = {}  # name of one of these -> classes that define it
         self.defined = set()  # ids of all these functions
-        self.stars = {}  # file -> project files it star-imports
+        self.stars = {}  # file -> project files it star-imports, each once
         self.modules = {}  # (file, name) -> dotted names of the modules it is
         self.modules_found = {}  # what `modules_of` gives
-        # Every module and every folder of one (`pkg` of `pkg/util.py`).
-        self.packages = {name[:i] for name in program.by_module for i in [*(i for i, c in enumerate(name) if c == "."), len(name)]}
+        self.classes_found = {}  # (file, name) -> the classes it means
         for rel in program.files:
             self.define(rel, program.trees[rel].body, None)
             self.bind_modules(rel)
         self.loaded = set()
         self.seen = set()  # ids of the functions reached
+        self.followed = set()  # the (file, name) that `name` was asked
         self.named = {}  # id of a class reached -> (file, class)
         self.inside = set()  # ids of classes without a base from outside
         self.attributes = set()
@@ -9394,7 +10461,7 @@ class Reach:
                 if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names):
                     source = self.program.resolve_module(n.module, rel, n.level)
                     if source is not None:
-                        self.stars.setdefault(rel, []).append(source)
+                        self.stars.setdefault(rel, {})[source] = None
                 for field in ("body", "orelse", "finalbody", "handlers", "cases"):
                     inner = getattr(n, field, None)
                     if isinstance(inner, list):
@@ -9420,31 +10487,42 @@ class Reach:
             else:
                 continue
             for local, dotted in given:
-                if dotted in self.packages:
+                if dotted in program.packages:
                     self.modules.setdefault((rel, local), set()).add(dotted)
 
     def modules_of(self, rel, name):
         """The modules of the project that `name` may be in module `rel`,
         also through the module that `rel` has it from."""
-        key = (rel, name)
-        if key not in self.modules_found:
-            self.modules_found[key] = self.follow_modules(rel, name, set())
-        return self.modules_found[key]
+        return all_reached((rel, name), self.next_modules, self.modules_found)
 
-    def follow_modules(self, rel, name, tried):
-        if (rel, name) in tried:
-            return set()
-        tried.add((rel, name))
-        found = set(self.modules.get((rel, name), ()))
-        source, other = self.scopes[rel].project.get(name, (None, None))
-        if other is not None:
-            found |= self.follow_modules(source, other, tried)
-        for source in self.stars.get(rel, ()):
-            found |= self.follow_modules(source, name, tried)
-        inner = f"{module_name_of(rel)}.{name}"
-        if rel.endswith("/__init__.py") and inner in self.packages and name not in self.program.top_names(rel):
-            found.add(inner)
+    def by_star(self, rel, name, given=lambda star: True, has=lambda star: False):
+        """The modules that the star imports of `rel` may have `name` from.
+        One that has nothing of that name and one star import itself only
+        hands it on, and is passed by: kept for each name, n modules in a
+        chain grew with n² (issue #372). `given` says whether a module gives
+        the name with a star, `has` whether it has more to it than here."""
+        program, found = self.program, {}
+        if name not in program.names_anywhere():
+            return found
+        for star in self.stars.get(rel, ()):
+            passed = set()
+            while star not in passed and given(star):
+                own = program.module_bindings(star).get(name) or name in self.scopes[star].project or (star, name) in self.modules
+                if own or has(star) or star.endswith("__init__.py") or len(self.stars.get(star, ())) != 1:
+                    found[star] = None
+                    break
+                passed.add(star)
+                star = next(iter(self.stars[star]))
         return found
+
+    def next_modules(self, place):
+        rel, name = place
+        found = set(self.modules.get(place, ()))
+        inner = f"{module_name_of(rel)}.{name}"
+        if rel.endswith("/__init__.py") and inner in self.program.packages and name not in self.program.top_names(rel):
+            found.add(inner)
+        source, other = self.scopes[rel].project.get(name, (None, None))
+        return found, [(source, other)] * (other is not None) + [(star, name) for star in self.by_star(rel, name)]
 
     def modules_at(self, rel, node):
         """The modules of the project that the expression `node` is
@@ -9465,7 +10543,7 @@ class Reach:
             for module in modules:
                 if module in by_module:
                     inner |= self.modules_of(by_module[module], part)
-                elif f"{module}.{part}" in self.packages:
+                elif f"{module}.{part}" in self.program.packages:
                     inner.add(f"{module}.{part}")
             modules = inner
         return set() if modules and self.program.bound_here_at(rel, node, node.id) else modules
@@ -9525,14 +10603,14 @@ class Reach:
                 self.reach_all()
             elif (rel, n.id) in self.functions or (rel, n.id) in self.classes or n.id in self.scopes[rel].project or rel in self.stars:
                 if not program.bound_here_at(rel, n, n.id):
-                    self.name(rel, n.id, set())
+                    self.name(rel, n.id)
         elif isinstance(n, ast.Attribute):
             self.module_value(rel, n)
             found = self.members(rel, n)
             if found:
                 self.through[id(n)] = found
                 for file, name in found:
-                    self.name(file, name, set())
+                    self.name(file, name)
             elif n.attr == "__dict__":
                 self.reach_all()
             else:
@@ -9595,20 +10673,22 @@ class Reach:
             for i in range(1, len(parts) + 1):
                 self.load(program.resolve_module(".".join(parts[:i]) or None, rel, level))
 
-    def name(self, rel, name, tried):
+    def name(self, rel, name):
         """Reaches what module `rel` means by `name`, also through its
-        imports."""
-        if (rel, name) in tried or name is None:
-            return
-        tried.add((rel, name))
-        for function in self.functions.get((rel, name), ()):
-            self.function(rel, function)
-        for each in self.classes.get((rel, name), ()):
-            self.reach_class(rel, each)
-        if name in self.scopes[rel].project:
-            self.name(*self.scopes[rel].project[name], tried)
-        for source in self.stars.get(rel, ()):
-            self.name(source, name, tried)
+        imports. Each name is followed once."""
+        todo = [(rel, name)]
+        while todo:
+            rel, name = todo.pop()
+            if (rel, name) in self.followed or name is None:
+                continue
+            self.followed.add((rel, name))
+            for function in self.functions.get((rel, name), ()):
+                self.function(rel, function)
+            for each in self.classes.get((rel, name), ()):
+                self.reach_class(rel, each)
+            todo.extend((source, name) for source in self.by_star(rel, name))
+            if name in self.scopes[rel].project:
+                todo.append(self.scopes[rel].project[name])
 
     def function(self, rel, node):
         if id(node) not in self.seen:
@@ -9651,7 +10731,7 @@ class Reach:
                         return True
                     continue
                 names = [(rel, b.id)] if isinstance(b, ast.Name) else self.members(rel, b)
-                own = [each for file, name in names for each in self.classes_named(file, name, set())]
+                own = [each for place in names for each in all_reached(place, self.next_classes, self.classes_found)]
                 if not own and found is None:
                     return True
                 todo.extend(each for each in own if id(each[1]) not in tried)
@@ -9659,17 +10739,12 @@ class Reach:
         self.inside |= tried
         return False
 
-    def classes_named(self, rel, name, tried):
-        """(file, class) for the classes module `rel` means by `name`."""
-        if (rel, name) in tried or name is None:
-            return []
-        tried.add((rel, name))
-        found = [(rel, each) for each in self.classes.get((rel, name), ())]
-        if name in self.scopes[rel].project:
-            found += self.classes_named(*self.scopes[rel].project[name], tried)
-        for source in self.stars.get(rel, ()):
-            found += self.classes_named(source, name, tried)
-        return found
+    def next_classes(self, place):
+        """(file, class) for the classes that a module means by a name."""
+        rel, name = place
+        source, other = self.scopes[rel].project.get(name, (None, None))
+        onward = [(source, other)] * (other is not None) + [(star, name) for star in self.by_star(rel, name)]
+        return {(rel, each) for each in self.classes.get(place, ())}, onward
 
     def attribute(self, name):
         if name in self.attributes:
@@ -9703,6 +10778,22 @@ class Reach:
                 self.reach_class(rel, each)
 
 
+def root_of(e):
+    """`a` of `a.b.c`."""
+    while isinstance(e, ast.Attribute):
+        e = e.value
+    return e
+
+
+def steps_of(e):
+    """`a` and ["b", "c"] of `a.b.c`."""
+    names = []
+    while isinstance(e, ast.Attribute):
+        names.append(e.attr)
+        e = e.value
+    return e, names[::-1]
+
+
 class OutsideUses:
     """What the converted program would not have, in the code the entry
     point reaches (issue #271): names of standard modules and packages the
@@ -9718,7 +10809,9 @@ class OutsideUses:
         self.system = system
         self.found = set()
         self.imports = {}  # file -> what `imported` gives for it
-        self.names_given = {}  # (file, name) -> what `given` gives for it
+        self.names_given = {}  # (file, name, by a star) -> what `given` gives for it
+        self.named_values = {}  # file -> (the function around, name) -> the names it is set to
+        self.values_read = {}  # a name of the source -> what `values_at` gives for it
         # Every folder and module name of the project: an import of one of
         # these that finds no file is no package.
         self.own = {part for rel in program.files for part in rel[: -len(".py")].split("/")}
@@ -9743,30 +10836,101 @@ class OutsideUses:
                     self.use(rel, n, what)
             elif isinstance(n, (*FUNCTIONS, ast.ClassDef)):
                 self.own_decorators(rel, n)
-            stream = self.stream_set(rel, n)
-            if stream is not None:
-                self.add(rel, n, "construct", f"sys.{stream} = ..")
+            replaced = self.replaced(rel, n)
+            if replaced is not None:
+                self.add(rel, n, "construct", replaced)
+            maker = self.failing_maker(rel, n)
+            if maker is not None:
+                self.add(rel, n, "construct", f"defaultdict({maker})")
         for rel, n, what in self.system.missing:
-            if id(n) in self.reach.ids:
+            if id(n) in self.reach.ids and self.replaced(rel, n) is None:
                 self.add_std(rel, n, what)
         for rel, node in self.reach.named.values():
             if rel in self.reach.loaded:
                 self.class_constructs(rel, node)
         return [{"file": f, "line": line, "kind": kind, "name": name} for f, line, kind, name in sorted(self.found)]
 
-    def stream_set(self, rel, n):
-        """`stdout` for a node that puts another value in `sys.stdout`
-        (review of PR #332): what `print` writes goes there, and the
-        runtime's goes to the real one."""
-        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
+    def replaced(self, rel, n):
+        """`json.dumps = ..` for a node that puts another value in a name of
+        a standard module or takes it away (issue #229): the converted
+        program calls the runtime's (`print` writes to the real `sys.stdout`,
+        review of PR #332). It is the one reason given for the node."""
+        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load):
             of, name = n.value, n.attr
-        elif attribute_set_of(n) is not None and len(n.args) == 3:
-            of, name = n.args[0], literal_of(n.args[1])
+        elif attribute_set_of(n) is not None:
+            of, name = n.args[0], literal_of(n.args[1]) if len(n.args) > 1 else None
         else:
             return None
-        if name not in ("stdin", "stdout", "stderr") or isinstance(of, ast.Name) and self.program.bound_here_at(rel, of, of.id):
+        kind, module, inner = self.standard_name(rel, of) or (None, None, None)
+        if (kind, inner) == ("builtin", "__builtins__"):
+            module, inner = inner, None
+        elif kind != "std" or (module or "").split(".")[0] not in sys.stdlib_module_names or (module, inner, name) in SET_WITHOUT_EFFECT:
             return None
-        return name if self.scopes[rel].dotted(of) == ("std", "sys", None) else None
+        what = ".".join(filter(None, (module, inner, name if isinstance(name, str) else None)))
+        taken_away = isinstance(getattr(n, "ctx", None), ast.Del) or isinstance(n, ast.Call) and len(n.args) < 3
+        return f"del {what}" if taken_away else f"{what} = .."
+
+    def standard_name(self, rel, of):
+        """What `of` is as a name of a standard module or a builtin, also by
+        way of a variable set to one: `s.stdout` after `s = sys` (issue
+        #315). One value of the variable is enough. Each comes with the names
+        that follow it: every step of a chain of variables adds some."""
+        work = [(of, ())]
+        for of, after in work:
+            root, names = steps_of(of)
+            if not isinstance(root, ast.Name):
+                continue
+            names = (*names, *after)
+            here, values = self.values_at(rel, root)
+            found = None if here else self.scopes[rel].dotted_by(root, names)
+            if found and (found[0] == "std" or found == ("builtin", None, "__builtins__")):
+                return found
+            work += [(value, names) for value in values if len(work) < 64]
+        return None
+
+    def values_at(self, rel, root):
+        """Whether a function around the name has a variable of it, and the
+        names that the variable is set to."""
+        if id(root) not in self.values_read:
+            here = self.program.bound_here_at(rel, root, root.id)
+            around = [id(each) for each, _, _ in self.program.around(rel, root) if isinstance(each, FUNCTION_NODES)]
+            found = (self.values_named(rel).get((function, root.id)) for function in (around[-1:] if here else [*around[::-1], None]))
+            self.values_read[id(root)] = here, next(filter(None, found), ())
+        return self.values_read[id(root)]
+
+    def values_named(self, rel):
+        """The assignments of a file that give a variable a name or an
+        attribute: (the function around, variable) -> the values."""
+        if rel not in self.named_values:
+            found = self.named_values[rel] = {}
+            for n in ast.walk(self.program.trees[rel]):
+                if not isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or n.value is None:
+                    continue
+                for target in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                    for t, value in paired(target, n.value):
+                        if isinstance(t, ast.Name) and isinstance(root_of(value), ast.Name):
+                            around = [id(each) for each, _, _ in self.program.around(rel, t) if isinstance(each, FUNCTION_NODES)]
+                            found.setdefault((around[-1] if around else None, t.id), []).append(value)
+        return self.named_values[rel]
+
+    def failing_maker(self, rel, n):
+        """`make` for `defaultdict(make)`, or for `defaultdict(partial(make,
+        1))`, with a function of the project that can raise or a class whose
+        `__init__` can (issue #237): its error comes out of `d[key]`, where
+        the runtime has none to give."""
+        if not isinstance(n, ast.Call) or not n.args:
+            return None
+        scope, maker = self.scopes[rel], n.args[0]
+        while isinstance(maker, ast.Call) and maker.args and scope.dotted(maker.func) == ("std", "functools", "partial"):
+            maker = maker.args[0]
+        if not isinstance(maker, (ast.Name, ast.Attribute)):
+            return None
+        if scope.dotted(n.func) != ("std", "collections", "defaultdict") or self.program.bound_here_at(rel, n.func, getattr(n.func, "id", "")):
+            return None
+        found = scope.dotted(maker)
+        made = found[1:] if found and found[0] == "project" else (rel, getattr(maker, "id", None))
+        unit = self.program.units.get(made) or self.program.units.get(self.program.inherited(made, "__init__"))
+        return made[1] if unit is not None and unit.raises else None
 
     def add(self, rel, node, kind, name):
         # The text of a decorator is as long as the source makes it.
@@ -9782,27 +10946,28 @@ class OutsideUses:
         """What `name` of module `rel` is that comes from no module of the
         project, also where another module of it imports that: `from util
         import random`, `from common import *`."""
-        key = (rel, name)
-        if key not in self.names_given:
-            self.names_given[key] = self.follow(rel, name, False, set())
-        return self.names_given[key]
+        return all_reached((rel, name, False), self.next_given, self.names_given)
 
-    def follow(self, rel, name, starred, tried):
-        if (rel, name) in tried or name is None:
-            return set()
-        tried.add((rel, name))
-        if rel not in self.imports:
-            self.imports[rel] = self.imported(rel)
+    def next_given(self, place):
+        rel, name, starred = place
         # `SystemCalls` reads the `os` a file imports itself and marks the
         # one it takes by name; what comes with a star is left to here.
-        found = {what for what in self.imports[rel].get(name, ()) if starred or what.split(".")[0] not in SYSTEM_MODULES}
+        found = {what for what in self.imports_of(rel).get(name, ()) if starred or what.split(".")[0] not in SYSTEM_MODULES}
+        onward = []
         if name in self.scopes[rel].project:
-            found |= self.follow(*self.scopes[rel].project[name], starred, tried)
+            source, other = self.scopes[rel].project[name]
+            onward = [(source, other, starred)] * (other is not None)
         elif not found and not self.program.module_bindings(rel).get(name):
-            for source in self.reach.stars.get(rel, ()):
-                if self.program.gives_with_star(source, name):
-                    found |= self.follow(source, name, True, tried)
-        return found
+            onward = [
+                (source, name, True) for source in self.reach.by_star(
+                    rel, name, lambda star: self.program.gives_with_star(star, name), lambda star: name in self.imports_of(star))
+            ]
+        return found, onward
+
+    def imports_of(self, rel):
+        if rel not in self.imports:
+            self.imports[rel] = self.imported(rel)
+        return self.imports[rel]
 
     def imported(self, rel):
         """Name -> what it is, for the imports of no project module that
@@ -9862,7 +11027,7 @@ class OutsideUses:
         while isinstance(parents.get(id(node)), ast.Attribute):
             node = parents[id(node)]
             what = f"{what}.{node.attr}"
-        if ".".join(what.split(".")[:2]) in PLAIN_NAMES or self.computes(rel, node, what):
+        if ".".join(what.split(".")[:2]) in PLAIN_NAMES or self.computes(rel, node, what) or self.replaced(rel, node) is not None:
             return
         if what in SYSTEM_FUNCTIONS or what in self.system.folder_calls():
             # `given` leaves to `SystemCalls` what no star brought.
@@ -9981,7 +11146,9 @@ def main(argv):
         fail(f"not a folder: {root}")
     program = Program(root)
     extractor = Extractor(program)
-    scopes = {rel: extractor.bind_names(rel) for rel in program.files}
+    scopes = program.scopes = {rel: extractor.bind_names(rel) for rel in program.files}
+    for rel, scope in scopes.items():
+        extractor.bind_imports(rel, scope)
     rebinds = extractor.outside_rebinds()
     modules = [extractor.module(rel, scopes[rel]) for rel in program.files]
     extractor.mark_outside_rebinds(rebinds)

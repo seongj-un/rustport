@@ -241,7 +241,7 @@ func (f *follower) scan(owner funcDecl, out *keeping, of types.Type) *scan {
 		follower: f, owner: owner, info: owner.p.info, out: out, of: of,
 		params: map[*types.Var]bool{}, has: map[*types.Var]map[shape]bool{},
 		lits: map[*ast.FuncLit]map[shape]bool{}, litGives: map[given]bool{},
-		placed: map[put]token.Pos{}, deep: map[put]token.Pos{}, went: map[visit]bool{},
+		placed: map[put]token.Pos{}, deep: map[put]token.Pos{}, behind: map[put]bool{}, went: map[visit]bool{},
 	}
 	for _, list := range []*ast.FieldList{owner.d.Recv, owner.d.Type.Params} {
 		if list == nil {
@@ -284,6 +284,9 @@ type scan struct {
 	// placed is what is put in a part of what a variable has, deep what of
 	// that is put where origin.deep says.
 	placed map[put]token.Pos
+	// behind are the ones of placed that are put behind a pointer, a slice
+	// or a map of what the variable has.
+	behind map[put]bool
 	deep   map[put]token.Pos
 	went   map[visit]bool
 	// made are the locals a constructor returns, nil for any other
@@ -553,7 +556,7 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 			for _, got := range sortedGives(s.litGives) {
 				s.goes(up, got.as, got.result)
 			}
-			if sig, ok := s.info.TypeOf(p.Fun).Underlying().(*types.Signature); ok && as == within {
+			if sig, ok := typeOf(s.info, p.Fun).Underlying().(*types.Signature); ok && as == within {
 				s.results(up, sig)
 			}
 			return
@@ -707,7 +710,7 @@ func written(stack []ast.Node) bool {
 // literalType is what a composite literal makes, a T for the `{..}` in
 // `[]*T{{..}}`.
 func (s *scan) literalType(lit ast.Node) types.Type {
-	t := s.info.TypeOf(lit.(*ast.CompositeLit)).Underlying()
+	t := typeOf(s.info, lit.(*ast.CompositeLit)).Underlying()
 	if p, ok := t.(*types.Pointer); ok {
 		t = p.Elem().Underlying()
 	}
@@ -718,7 +721,7 @@ func (s *scan) literalType(lit ast.Node) types.Type {
 func (s *scan) literal(stack []ast.Node, as shape) {
 	if as.shared() && !s.fails(stack) {
 		s.out.held = true
-		s.inOther(as, s.info.TypeOf(stack[len(stack)-1].(ast.Expr)))
+		s.inOther(as, typeOf(s.info, stack[len(stack)-1].(ast.Expr)))
 	}
 	s.goes(stack, as.in(), 0)
 }
@@ -856,8 +859,11 @@ func (s *scan) put(at origin, as shape, pos token.Pos) {
 		earliest(s.out.puts, put{v, as}, pos)
 		return
 	}
+	behind := at.far || at.behind
 	_, known := s.placed[put{v, as}]
+	known = known && (!behind || s.behind[put{v, as}])
 	earliest(s.placed, put{v, as}, pos)
+	s.behind[put{v, as}] = s.behind[put{v, as}] || behind
 	own := s.has[v][whole] || s.has[v][part]
 	if own {
 		s.itself(as, pos)
@@ -866,16 +872,24 @@ func (s *scan) put(at origin, as shape, pos token.Pos) {
 		return
 	}
 	values, all := s.valuesOf(v)
+	// `o := defaults(); o.err = a`: a struct is a new one wherever its value
+	// is from, but not what it points at.
+	copies := !refers(v.Type()) && !behind
 	for _, from := range values {
 		if !from.fresh {
+			from.behind = from.behind || behind
 			s.put(from, as, pos)
 		} else if from.kept {
 			s.outside(as, pos)
 		}
-		all = all && (!from.fresh || from.made && !from.far)
+		all = all && (!from.fresh || copies || from.made && !from.far)
 	}
-	if !all { // something else may have what v is a pointer to
+	switch { // something else may have what v is a pointer to
+	case all:
+	case as.shared():
 		s.stays(as)
+	default: // `h := current(); h.err = a`
+		s.outside(as, pos)
 	}
 	if !own {
 		s.local(v, as.in())
@@ -962,8 +976,9 @@ type origin struct {
 	// far: a pointer, a slice or a map is on the way to it, and something
 	// else may have the same. deep: what is on the way may be the followed
 	// pointer itself or a value of the type that points at. Of root the
-	// function knows what it has.
-	far, deep bool
+	// function knows what it has. behind: something is put that far into the
+	// variable whose value is from here.
+	far, deep, behind bool
 }
 
 // refers: two values of type t may be one.
@@ -1083,6 +1098,9 @@ func (s *scan) argument(stack []ast.Node, call *ast.CallExpr, k int, as shape) {
 			as = as.at(s.x, elemType(s.info.TypeOf(call))).in()
 			s.out.held = s.out.held || as.shared()
 		}
+		if to, ok := unparen(call.Args[0]).(*ast.SliceExpr); ok && k > 0 {
+			s.store(to.X, as, arg.Pos()) // `append(xs[:0], a)` writes into xs
+		}
 		s.goes(stack, as, 0)
 		return
 	case "copy":
@@ -1132,7 +1150,7 @@ func (s *scan) lent(stack []ast.Node, call *ast.CallExpr, it ast.Expr, fn *types
 		s.results(stack, sig)
 	}
 	for _, arg := range call.Args {
-		sig, ok := s.info.TypeOf(arg).Underlying().(*types.Signature)
+		sig, ok := typeOf(s.info, arg).Underlying().(*types.Signature)
 		if !ok || arg == it {
 			continue
 		}
