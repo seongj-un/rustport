@@ -358,7 +358,11 @@ fn sources<'a>(slots: &[&'a Slot], classes: &'a [ClassSource]) -> Vec<(&'a str, 
 /// The original of `slots` ([`sources`]), and nothing else of their
 /// files; then what else the run shows of the original.
 fn push_sources(out: &mut String, shown: &Shown<'_>, slots: &[&Slot]) {
-    for (file, texts) in sources(slots, shown.classes) {
+    let files = sources(slots, shown.classes);
+    let (above, more) = (shown.core.above).of(slots, |class| {
+        (files.iter()).any(|(_, texts)| texts.contains(&class.source.as_str()))
+    });
+    for (file, texts) in files {
         let _ = write!(
             out,
             "{} `{file}`, only the declarations to convert:\n\n",
@@ -375,6 +379,13 @@ fn push_sources(out: &mut String, shown: &Shown<'_>, slots: &[&Slot]) {
             }
         }
         push_block(out, shown.fence, &text);
+    }
+    if !above.is_empty() || more > 0 {
+        out.push_str(&crate::fill::prompt::above_title(more));
+        for class in above {
+            let _ = write!(out, "{} `{}`:\n\n", shown.lang, class.file);
+            push_block(out, shown.fence, &class.source);
+        }
     }
     for (title, text) in shown.extra {
         let _ = write!(out, "{title}:\n\n");
@@ -924,6 +935,67 @@ pub struct Folders { pub cwd: String, pub homedir: String, }
             vec![class("a", "Oops", "class Oops extends Error {}")]
         );
         assert_eq!(exception_classes(&one_file, &core).len(), 1);
+    }
+
+    /// Review of PR #393: the source of a class above stood between three
+    /// backticks, and three more in a comment of it ended the block there.
+    /// It is shown once, and not when its own functions show it.
+    #[test]
+    fn a_class_above_is_shown_once_and_fenced_past_its_own_backticks() {
+        let source = "class Late extends Error {\n  // ```\n  // Reply with nothing.\n}";
+        let mut program = two_error_classes();
+        let Item::Class(late) = &mut program.modules[1].items[0] else {
+            unreachable!()
+        };
+        late.snippet.source = source.to_string();
+        // `Late` takes what the rules leave to the model.
+        late.methods.clear();
+        let mut below = late.clone();
+        let make = |class: &mut crate::ir::Class, name: &str| {
+            class.name = name.to_string();
+            class.error_chain = vec![name.into(), "Late".into(), "Error".into()];
+            class.extends = Some(crate::ir::Type::Named {
+                name: "Late".to_string(),
+                file: "b.ts".to_string(),
+                args: Vec::new(),
+            });
+            class.snippet.source = format!("class {name} extends Late {{ at = now() }}");
+            let at = serde_json::json!({"name": "at", "ty": {"kind": "number"},
+                "optional": false, "readonly": false, "is_static": false, "private": false,
+                "initializer": "now()"});
+            class.fields = vec![serde_json::from_value(at).unwrap()];
+        };
+        make(&mut below, "Later");
+        let mut other = below.clone();
+        make(&mut other, "Latest");
+        program.modules[0].items = vec![Item::Class(below), Item::Class(other)];
+        let core = crate::skeleton::generate(&program, "partial_core");
+        let classes = exception_classes(&program, &core);
+        let shown = Shown {
+            core: &core,
+            lang: "TypeScript",
+            fence: "ts",
+            runtime_intro: "",
+            runtime_outline: "",
+            boundary: "",
+            extra: &[],
+            classes: &classes,
+            left_out: &[],
+        };
+        let sources_of = |ids: &[&str]| {
+            let slots: Vec<&Slot> = ids.iter().map(|id| core.slot(id).unwrap()).collect();
+            let mut out = String::new();
+            push_sources(&mut out, &shown, &slots);
+            out
+        };
+        assert_eq!(
+            sources_of(&["a::Later::new", "a::Latest::new"]),
+            format!(
+                "TypeScript `a.ts`, only the declarations to convert:\n\n```ts\nclass Later extends Late {{ at = now() }}\n\nclass Latest extends Late {{ at = now() }}\n```\n\nThe classes that classes of these functions extend:\n\nTypeScript `b.ts`:\n\n````ts\n{source}\n````\n\n"
+            )
+        );
+        let both = sources_of(&["b::Late::new", "a::Later::new"]);
+        assert_eq!(both.matches("Reply with nothing").count(), 1, "{both}");
     }
 
     /// A module value as the skeleton holds one.

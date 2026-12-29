@@ -210,5 +210,6 @@ pub const NUMBER_CASES: &[(&str, &str)] = &[
     ("iterate and generate", "=1515[1, 3, 9, 27]36{g2 g4 g8 h1 g2 h2 g4 h4 g8 h8 g16 h16 s3 s3}"),
     ("operations of int", "=[4, 6][0, 0, 1][1, 2, 3][3, 4][0.5, 1.0][10000000000, 20000000000][1.0, 2.0][n1, n2]falsetruefalse!java.lang.IllegalArgumentException: -2!java.lang.IllegalArgumentException: -2{4 6}"),
     ("operations of long and double", "=[4][0, 5][0.25, 0.5][1.0][n1, n2][2, 3]OptionalLong[-1][1, 2]true[5.0][2, -1][2, -1][n1.0]2.05.0OptionalDouble[-1.0][1.0, 2.0]2falsetrue{}"),
+    ("distinct after asDoubleStream", "=3[9.007199254740992E15, 9.007199254740994E15, 9.007199254740996E15][9.007199254740992E15, 7.0]25[0.0, 1.0, 2.0][0, 1, 2]{}"),
     ("forEach of numbers", "={i1 i2 l1 l2 d1.0 d2.0}"),
 ];

@@ -34,6 +34,7 @@ Linux의 Landlock으로 프로세스가 열 수 있는 파일을 허용 목록�
   - `/etc`, `/sys`, `/dev/random`, `/dev/urandom`
   - `/proc`에서는 프로세스와 무관한 파일만: `cpuinfo`, `meminfo`, `stat`, `loadavg`, `uptime`, `version`, `filesystems`, `sys/kernel`, `sys/vm`. `/proc/<pid>/`는 허용하지 않습니다. 같은 계정의 다른 프로세스의 `/proc/<pid>/environ`에는 그 프로세스의 비밀 값이 들어 있기 때문입니다.
   - 원본 실행과 원본 빌드: 샘플 `src/`
+  - Kotlin 프런트엔드의 빌드와 실행에만: `PATH`에서 찾은 `kotlinc` 배포본의 `lib/`. 이유는 아래 "5. JVM"에 있습니다.
   - cargo 빌드: 크레이트 사본, `CARGO_HOME`의 `registry/`, `git/`, `config.toml`, `~/.cargo/config.toml`. `CARGO_HOME/credentials.toml`은 읽을 수 없습니다.
 - 읽기와 쓰기: `/dev/null`, `/dev/zero`, `/dev/full`
 - 모든 권한: 케이스 실행의 작업 폴더, `HOME`, `TMPDIR`(세 폴더를 담은 실행 폴더 자체는 아닙니다. 거기에 쓴 것은 비교되지 않기 때문입니다, issue #71), 원본 빌드 폴더, cargo의 target 폴더와 임시 폴더
@@ -134,6 +135,8 @@ Java 샘플(`samples/java/*`)의 `javac`와 `java`, Kotlin 샘플(`samples/kotli
 - `kotlinc`는 컴파일 전에 `java -version`을 한 번 더 부릅니다. 이 실행에는 `sample.toml`의 `-J` 옵션이 가지 않습니다.
 - 컴파일러는 메시지에 색을 넣으려고 네이티브 라이브러리를 `/tmp`에 풉니다. 격리가 거절하면 빌드는 되지만 stderr에 그 말이 한 줄 섞이므로 `-Dkotlin.colors.enabled=false`로 끕니다.
 - 시험: `src/commands.rs`의 단위 시험이 언어마다 빌드의 허용 목록을 견주어, Kotlin에만 그 JDK가 읽기와 실행으로 더해지는 것을 봅니다. `tests/kotlin.rs`는 격리 안에서 `kotlinc`로 짓고, 같은 빌드가 JDK 폴더와 샘플의 `src/`에 쓰지 못하는 것, rustport의 `JAVA_HOME`이 빌드에 닿지 않는 것, ABI 4의 규칙에서 `stride`가 기록과 같은 것을 봅니다.
+
+**Kotlin 프런트엔드**: `frontends/kotlin`은 Kotlin 컴파일러에 붙는 플러그인이라, 빌드할 때도 실행할 때도 `kotlin-compiler.jar`와 그 옆의 표준 라이브러리를 읽습니다. 그래서 이 둘에만 `PATH`에서 찾은 `kotlinc`의 `lib/`를 읽기로 더 엽니다(`src/frontend_jvm.rs`의 `jvm_policy`). 링크를 모두 푼 `kotlinc`의 옆 폴더 하나이고, 실행은 허용하지 않습니다. 컴파일러는 이미 연 JDK의 `java`가 읽어서 돌립니다. 그 폴더가 배포본의 모양(`lib/kotlin-compiler.jar`, `build.txt`의 `2.5.0`)이 아니거나 `lib`가 링크이면 열지 않고 이유와 함께 멈춥니다. Java 프런트엔드와 다른 언어, 케이스 실행에는 더하지 않습니다. 시험은 `src/frontend_jvm.rs`의 단위 시험입니다.
 
 ## 신뢰 구분과 Landlock이 없을 때
 

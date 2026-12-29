@@ -16,9 +16,10 @@ impl<'a> LongStream<'a> {
         Ok(self.summary_statistics()?.get_sum())
     }
 
-    /// `s.asDoubleStream()`.
+    /// `s.asDoubleStream()`: great numbers that differ may be the same
+    /// `double`.
     pub fn as_double_stream(&self) -> DoubleStream<'a> {
-        DoubleStream(self.0.cast(|x| x as f64))
+        DoubleStream(self.0.cast_to_fewer(|x| x as f64))
     }
 
     /// `s.mapToInt(change)`.

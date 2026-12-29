@@ -5070,6 +5070,39 @@ console.log(names, sorted, copy, made);
             ],
             vec![],
         ),
+        // A name is there before the value of another changes the object (review of PR
+        // #324): an element of it does, or the object is what both name.
+        (
+            "interface Row { n: number }
+const rows: Row[] = [{ n: 1 }, { n: 2 }];
+function touch(all: Row[]): Row[] { for (const row of all) row.n = 9; return all; }
+const best = rows[0]!;
+const all = touch(rows);
+console.log(best.n, all.length);
+",
+            vec![("rows", true)],
+            vec![4, 5],
+        ),
+        (
+            "const names = [\"b\", \"a\"];
+const sorted = names.sort();
+const back = names.reverse();
+console.log(sorted, back);
+",
+            vec![("names", true)],
+            vec![2, 3],
+        ),
+        // The elements stay as they are.
+        (
+            "interface Row { n: number }
+const rows: Row[] = [{ n: 2 }, { n: 1 }];
+const best = rows[0]!;
+const sorted = rows.sort((a, b) => a.n - b.n);
+console.log(best.n, sorted.length);
+",
+            vec![("rows", true), ("best", false), ("sorted", false)],
+            vec![],
+        ),
     ] {
         let program = read_main(text);
         let found = constants(&program);
@@ -5084,6 +5117,181 @@ console.log(names, sorted, copy, made);
             let construct = "second top-level name for an object that changes";
             assert_eq!(u.construct, construct, "{text}");
         }
+    }
+}
+
+/// Review of PR #324: `const { todos } = store` is there before the value of
+/// a later name changes what is in `store`, which nothing else names. Refused
+/// where the change may be in the part both have, or in one the first has.
+#[test]
+fn a_name_is_refused_when_the_value_of_a_later_one_changes_its_object() {
+    let base = "type T = { done: boolean };
+type Store = { todos: T[]; cols: T[] };
+const store: Store = { todos: [{ done: false }], cols: [{ done: false }] };
+function mark(t: T): T { t.done = true; return t; }
+function markAll(ts: T[]): T[] { for (const t of ts) t.done = true; return ts; }
+function markOne(a: T[], b: T[]): T[] { a[0]!.done = true; return b; }
+function sizeOf(ts: T[]): number { return ts.length; }
+";
+    let second = "second top-level name for an object that changes";
+    for (first, later, refused) in [
+        (
+            "const { todos: one } = store;",
+            "markAll(store.todos)",
+            true,
+        ),
+        (
+            "const { todos: one = [] } = store;",
+            "markAll(store.todos)",
+            true,
+        ),
+        (
+            "const { todos: [one] } = store;",
+            "markAll(store.todos)",
+            true,
+        ),
+        ("const [one] = store.todos;", "markAll(store.todos)", true),
+        ("const one = store.todos;", "markAll(store.todos)", true),
+        (
+            "const one = store.todos[0]!;",
+            "mark(store.todos[0]!)",
+            true,
+        ),
+        ("const one = store.todos;", "store.todos.shift()", true),
+        // It changes one part and gives another.
+        (
+            "const one = store.todos;",
+            "markOne(store.todos, store.cols)",
+            true,
+        ),
+        (
+            "const one = store.todos;",
+            "markOne(store[\"todos\"], store[\"cols\"])",
+            true,
+        ),
+        ("const one = store.todos;", "sizeOf(store.todos)", false),
+    ] {
+        let text = format!("{base}{first}\nconst all = {later};\nconsole.log(one, all);\n");
+        let want = if refused {
+            vec![(8, second), (9, second)]
+        } else {
+            vec![]
+        };
+        assert_eq!(listed(&read_main(&text)), want, "{text}");
+    }
+    // How deep and when a call changes what it is given is not known, so these
+    // stop too: another part, and a name that comes after the change.
+    for text in [
+        "const one = store.cols;\nconst all = markAll(store.todos);\nconsole.log(one, all);\n",
+        "const one = store.cols;\nconst all = markAll(store[\"todos\"]);\nconsole.log(one, all);\n",
+        "const all = markAll(store.todos);\nconst { todos } = store;\nconsole.log(todos, all);\n",
+    ] {
+        let line = if text.starts_with("const one") { 8 } else { 9 };
+        let program = read_main(&format!("{base}{text}"));
+        assert_eq!(listed(&program), [(line, second)], "{text}");
+    }
+}
+
+/// Issue #278: the name that was there first may be the only one in use
+/// (`one` of `const one = rows; const all = grow(rows);`). The value of the
+/// later name changed its object, so it is refused; where nothing uses an
+/// earlier name it is not.
+#[test]
+fn a_name_in_use_alone_is_refused_when_the_value_of_a_later_one_changes_its_object() {
+    let base = "const rows = [1];
+function grow(rs: number[]): number[] { rs.push(2); return rs; }
+function sizeOf(rs: number[]): number { return rs.length; }
+class Shop { static items: number[] = [1]; }
+";
+    let second = "second top-level name for an object that changes";
+    for (first, later, used, refused) in [
+        ("const one = rows;", "grow(rows)", "one.length", true),
+        ("const one = rows;", "grow(one)", "rows.length", true),
+        (
+            "const { items: one } = Shop;",
+            "grow(Shop.items)",
+            "one.length",
+            true,
+        ),
+        // Only the later name, or the name its value was computed by.
+        ("const one = rows;", "grow(one)", "one.length", false),
+        ("const one = rows;", "grow(rows)", "all.length", false),
+        (
+            "const one = rows;",
+            "grow(rows)",
+            "all.length, rows.length",
+            false,
+        ),
+        // No change.
+        ("const one = rows;", "sizeOf(rows)", "one.length", false),
+    ] {
+        let text = format!("{base}{first}\nconst all = {later};\nconsole.log({used});\n");
+        let want = if refused {
+            vec![(5, second), (6, second)]
+        } else {
+            vec![]
+        };
+        assert_eq!(listed(&read_main(&text)), want, "{text}");
+    }
+}
+
+/// Second review of PR #324: a call that gives a part of its argument still
+/// reads and changes it, as one that gives nothing does. A name made after it
+/// may be of a name that was there before, the function may print what it is
+/// given, and a function that is passed on may make the change later.
+#[test]
+fn a_call_that_gives_its_argument_uses_it_as_any_other_call_does() {
+    let base = "type Todo = { done: boolean; tags: string[] };
+type Store = { todos: Todo[]; log: string[] };
+const hooks: (() => void)[] = [];
+function markAll(s: Store): Store { for (const t of s.todos) t.done = true; s.log.push(\"all\"); return s; }
+function show(s: Store): Store { console.log(s.todos[0]!.done); return s; }
+function onEnd(s: Store, f: () => void): Store { hooks.push(f); return s; }
+function tagsOf(t: Todo): string[] { return t.tags; }
+const store: Store = { todos: [{ done: false, tags: [] }], log: [] };
+";
+    let second = "second top-level name for an object that changes";
+    let marked = "const after = markAll(store);\n";
+    for (text, refused) in [
+        // Node prints `true`, and a copy of `todos` has `false`.
+        (
+            format!("const {{ todos }} = store;\n{marked}const first = todos[0]!;\nconsole.log(first.done, after.log.length);\n"),
+            vec![9, 10, 11],
+        ),
+        (
+            format!("const {{ todos }} = store;\n{marked}const first = todos[0]!;\nconsole.log(first.done);\n"),
+            vec![9, 10, 11],
+        ),
+        (
+            format!("const one = store;\n{marked}const {{ todos }} = one;\nconsole.log(todos[0]!.done, store.log.length);\n"),
+            vec![9, 10, 11],
+        ),
+        (
+            format!("const head = store.todos[0]!;\n{marked}const tags = tagsOf(head);\nconsole.log(tags.length, after.log.length);\n"),
+            vec![9, 10, 11],
+        ),
+        // What `show` prints is what `todos` changed.
+        (
+            "const { todos } = store;\ntodos[0]!.done = true;\nconst after = show(store);\n".to_string(),
+            vec![9],
+        ),
+        // It changes after there is a `first`.
+        (
+            "const after = onEnd(store, () => { store.todos[0]!.done = true; });\nconst first = store.todos[0]!;\nhooks[0]!();\nconsole.log(first.done, after.log.length);\n".to_string(),
+            vec![10],
+        ),
+        // Only what the call gave is in use.
+        (
+            format!("const one = store;\n{marked}console.log(after.log.length);\n"),
+            vec![],
+        ),
+        (
+            format!("const one = store;\n{marked}const first = after.todos[0]!;\nconsole.log(first.done);\n"),
+            vec![],
+        ),
+    ] {
+        let want: Vec<_> = refused.into_iter().map(|line| (line, second)).collect();
+        assert_eq!(listed(&read_main(&format!("{base}{text}"))), want, "{text}");
     }
 }
 
@@ -6082,6 +6290,839 @@ class Log {
         ),
     ] {
         assert_eq!(hints(&text), want, "{text}");
+    }
+}
+
+/// Issue #278: a function that gives a part of its parameter gives a copy
+/// too. The code that changes it changes its own argument, so that is `&mut`
+/// where it is a parameter, and the prompt says to change it there.
+#[test]
+fn a_part_of_an_argument_that_a_function_gave_is_changed_in_the_argument() {
+    let types = "type In = { k: number };\ntype Row = { n: number; in: In; tags: string[] };\n";
+    let gives = "const byId = (rows: Row[], n: number): Row => rows.find((r) => r.n === n)!;
+const open = (rows: Row[]): Row[] => rows.filter((r) => r.n > 0);
+const same = (r: Row): Row => r;
+const inner = (r: Row): In => r.in;
+const larger = (a: Row, b: Row): Row => (a.n > b.n ? a : b);
+const twice = (rows: Row[], n: number): Row => same(byId(rows, n));
+const copied = (r: Row): Row => ({ ...r });
+const first = (rows: Row[]): Row => { const r = rows[0]!; rows.shift(); return r; };
+const count = (r: Row): number => r.n;
+const label = (r: Row, tag: string): void => { r.tags.push(tag); };
+";
+    // The function under test is in line 13.
+    let changes = |params: &str, body: &str| {
+        let program = read_main(&format!(
+            "{types}{gives}export function go({params}): void {{ {body} }}\n"
+        ));
+        let go = program.modules[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Function(f) if f.name == "go" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let mutated: Vec<String> = go
+            .params
+            .iter()
+            .filter(|p| p.mutated)
+            .map(|p| p.name.clone())
+            .collect();
+        let told: Vec<(u32, String, Vec<String>)> = program
+            .copy_changes
+            .into_iter()
+            .map(|c| (c.line, c.from, c.of_params))
+            .collect();
+        (mutated.join(" "), told)
+    };
+    let told = |from: &str, params: &[&str]| {
+        let params = params.iter().map(|p| p.to_string()).collect();
+        (13, from.to_string(), params)
+    };
+    for (params, body, mutated, want) in [
+        (
+            "todos: Row[]",
+            "const t = byId(todos, 1); t.n = 2;",
+            "todos",
+            vec![told("byId", &["rows"])],
+        ),
+        // An element of the new array, and a call that changes its argument.
+        (
+            "todos: Row[]",
+            "for (const t of open(todos)) t.n += 1;",
+            "todos",
+            vec![told("open", &["rows"])],
+        ),
+        (
+            "todos: Row[]",
+            "label(byId(todos, 1), \"a\");",
+            "todos",
+            vec![told("byId", &["rows"])],
+        ),
+        // One of two, through a second function, and a part of a part.
+        (
+            "x: Row, y: Row",
+            "larger(x, y).n = 1;",
+            "x y",
+            vec![told("larger", &["a", "b"])],
+        ),
+        (
+            "todos: Row[]",
+            "twice(todos, 1).n = 1;",
+            "todos",
+            vec![told("twice", &["rows"])],
+        ),
+        (
+            "x: Row",
+            "inner(same(x)).k = 1;",
+            "x",
+            vec![told("inner", &["r"]), told("same", &["r"])],
+        ),
+        // Only read, the new array itself, a new object, a number.
+        ("todos: Row[]", "console.log(byId(todos, 1).n);", "", vec![]),
+        ("todos: Row[]", "open(todos).reverse();", "", vec![]),
+        ("x: Row", "copied(x).n = 1;", "", vec![]),
+        (
+            "x: Row",
+            "let n = count(x); n += 1; console.log(n);",
+            "",
+            vec![],
+        ),
+        // What the function took out is not in the argument any more.
+        ("todos: Row[]", "first(todos).n = 1;", "todos", vec![]),
+        // What it gives takes the place of the argument.
+        ("x: Row", "x = same(x); x.n = 1;", "x", vec![]),
+        (
+            "x: Row",
+            "let y = same(x); y = same(y); y.n = 1;",
+            "x",
+            vec![told("same", &["r"])],
+        ),
+        // Nothing else has the argument.
+        (
+            "",
+            "same({ n: 1, in: { k: 1 }, tags: [] }).n = 2;",
+            "",
+            vec![],
+        ),
+    ] {
+        assert_eq!(changes(params, body), (mutated.to_string(), want), "{body}");
+    }
+    let program = read_main(&format!(
+        "{types}{gives}class Store {{
+  rows: Row[] = [];
+  mark(): void {{ byId(this.rows, 1).n = 2; }}
+}}
+const shared: Row[] = [];
+function touch(): void {{ byId(shared, 1).n = 2; }}
+new Store().mark();
+touch();
+"
+    ));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let hints = |id: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.id == id);
+        slot.unwrap().hints.join(" ")
+    };
+    let copy = |line: u32| {
+        format!(
+            "`byId` gives a copy here (line {line}); in the original the change stays in what `byId` is given as `rows`, as long as the value is still in there. Change it in its place (`get_mut(..)`, `iter_mut()` or `&mut` on the argument for `rows`), not in what `byId` gives."
+        )
+    };
+    assert_eq!(hints("main_ts::Store::mark"), copy(15));
+    assert_eq!(hints("main_ts::touch"), copy(18));
+    let mark = skeleton
+        .slots
+        .iter()
+        .find(|s| s.id == "main_ts::Store::mark");
+    let signature = mark.unwrap().signature.clone().unwrap();
+    assert_eq!(signature, "pub fn mark(&mut self)");
+}
+
+/// Review of PR #324: `[...rows].sort()` gives the new array, so what is done
+/// to it is not done to `rows`, and a function that gave its parameter a new
+/// value gives nothing of its argument.
+#[test]
+fn what_is_done_to_a_copy_is_not_done_to_the_original() {
+    let base = "type Row = { n: number }; type Day = { rows: Row[] };\nconst all: Row[] = [{ n: 2 }, { n: 1 }];\n";
+    // The constants, parameters and objects that the program changes.
+    let changed = |program: &rustport::ir::Program| -> String {
+        let items = program.modules[0].items.iter();
+        let names: Vec<String> = items
+            .flat_map(|item| match item {
+                Item::Const(c) if c.mutated => vec![c.name.clone()],
+                Item::Function(f) => {
+                    let params = f.params.iter().filter(|p| p.mutated);
+                    params.map(|p| format!("{}.{}", f.name, p.name)).collect()
+                }
+                Item::Class(c) => {
+                    let methods = c.methods.iter().filter(|m| m.mutates_this);
+                    methods
+                        .map(|m| format!("{}.{}", c.name, m.function.name))
+                        .collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        names.join(" ")
+    };
+    let told = |line: u32, from: &str, params: &[&str]| {
+        let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+        (line, from.to_string(), params)
+    };
+    for (text, want, hints) in [
+        // The copy a method or a function gave, and one of its own (these were wrong before issue #278 too).
+        (
+            "class Box { rows: Row[] = []; sorted(): Row[] { return [...this.rows].sort((a, b) => a.n - b.n); } }\nfunction go(): void { const box = new Box(); box.sorted().pop(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function sorted(): Row[] { return all.slice().sort((a, b) => a.n - b.n); }\nfunction go(): void { sorted().shift(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function go(): void { const queue = [...all].sort((a, b) => a.n - b.n); queue.shift(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "class Box { rows: Row[] = []; last(): Row | undefined { return this.rows.filter((r) => r.n > 0).reverse().shift(); } }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function sorted(rows: Row[]): Row[] { return [...rows].sort((a, b) => a.n - b.n); }\nconst queue = sorted(all);\nqueue.shift();\n",
+            "queue",
+            vec![],
+        ),
+        (
+            "function sorted(rows: Row[]): Row[] { return [...rows].sort((a, b) => a.n - b.n); }\nfunction go(rows: Row[]): void { sorted(rows).shift(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function back(rows: Row[]): Row[] { return Array.from(rows).reverse(); }\nfunction go(rows: Row[]): void { back(rows).push({ n: 3 }); }\n",
+            "",
+            vec![],
+        ),
+        // An element is still one of the original, and `sort` alone gives the array.
+        (
+            "function sorted(rows: Row[]): Row[] { return [...rows].sort((a, b) => a.n - b.n); }\nfunction go(rows: Row[]): void { sorted(rows)[0]!.n = 1; }\n",
+            "go.rows",
+            vec![told(4, "sorted", &["rows"])],
+        ),
+        (
+            "function go(): void { all.sort((a, b) => a.n - b.n).shift(); }\n",
+            "all",
+            vec![],
+        ),
+        // A parameter that has a new value, surely or maybe, or another one again.
+        (
+            "function next(r: Row): Row { r = { ...r }; r.n += 1; return r; }\nfunction go(r: Row): void { next(r).n = 0; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function next(r: Row, copy: boolean): Row { if (copy) { r = { ...r }; } return r; }\nfunction go(r: Row): void { next(r, false).n = 0; }\n",
+            "go.r",
+            vec![told(4, "next", &["r"])],
+        ),
+        (
+            "function next(r: Row, other: Row): Row { r = { ...r }; r = other; return r; }\nfunction go(a: Row, b: Row): void { next(a, b).n = 0; }\n",
+            "go.b",
+            vec![told(4, "next", &["other"])],
+        ),
+        // What is in a new value that is made of the old one is still the argument's.
+        (
+            "function go(rows: Row[]): void { rows = [...rows]; rows[0]!.n = 1; }\n",
+            "go.rows",
+            vec![],
+        ),
+        (
+            "function next(day: Day): Day { day = { ...day }; return day; }\nfunction go(day: Day): void { next(day).rows.pop(); }\n",
+            "go.day",
+            vec![told(4, "next", &["day"])],
+        ),
+        (
+            "function go(day: Day): void { day = { rows: [] }; day.rows.push({ n: 1 }); }\n",
+            "",
+            vec![],
+        ),
+        // One of two by a name.
+        (
+            "function larger(a: Row, b: Row): Row { const best = a.n > b.n ? a : b; return best; }\nfunction go(x: Row, y: Row): void { larger(x, y).n = 0; }\n",
+            "go.x go.y",
+            vec![told(4, "larger", &["a", "b"])],
+        ),
+        // Only the call has the new array, and then a name has it too.
+        (
+            "function same(rows: Row[]): Row[] { return rows; }\nfunction go(rows: Row[]): void { same(rows.slice()).pop(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function same(rows: Row[]): Row[] { return rows; }\nfunction go(text: string): void { same(JSON.parse(text)).pop(); }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function same(rows: Row[]): Row[] { return rows; }\nfunction go(rows: Row[]): void { const own = rows.slice(); same(own).pop(); console.log(own.length); }\n",
+            "",
+            vec![told(4, "same", &["rows"])],
+        ),
+        // A new value of something else has the members of that; of two, the old one's.
+        (
+            "function go(day: Day, all: boolean): void { let rows = day.rows; if (all) { rows = [...day.rows]; for (const r of rows) r.n = 5; } }\n",
+            "go.day",
+            vec![],
+        ),
+        (
+            "function go(): void { let rows = all; rows = [...all]; rows[0]!.n = 5; }\n",
+            "all",
+            vec![],
+        ),
+        (
+            "class Box { rows: Row[] = []; go(): void { let rows = this.rows; rows = [...this.rows]; rows[0]!.n = 5; } }\n",
+            "Box.go",
+            vec![],
+        ),
+        (
+            "function go(day: Day, rows: Row[]): void { day = { rows }; day.rows.pop(); }\n",
+            "go.rows",
+            vec![],
+        ),
+        (
+            "function go(a: Row[], b: Row[]): void { let rows = a; rows = [...b, ...a]; rows[0]!.n = 5; }\n",
+            "go.a",
+            vec![],
+        ),
+        (
+            "function clear(day: Day): void { day.rows.pop(); }\nfunction go(day: Day): void { day = { ...day }; clear(day); }\n",
+            "clear.day go.day",
+            vec![],
+        ),
+        // What a callback makes is not what the function gave, but may have a part of it.
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { for (const r of open(rows).map((r) => ({ ...r }))) r.n = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction view(r: Row): Row { return { n: r.n }; }\nfunction go(rows: Row[]): void { open(rows).map((r) => view(r))[0]!.n = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { open(rows).flatMap((r) => [{ ...r }])[0]!.n = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { Array.from(open(rows), (r) => ({ ...r }))[0]!.n = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { open(rows).map((r) => r)[0]!.n = 5; }\n",
+            "go.rows",
+            vec![told(4, "open", &["rows"])],
+        ),
+        (
+            "function open(days: Day[]): Day[] { return days.filter((d) => d.rows.length > 0); }\nfunction go(days: Day[]): void { open(days).map((d) => ({ ...d }))[0]!.rows.pop(); }\n",
+            "go.days",
+            vec![told(4, "open", &["days"])],
+        ),
+        // A name has what a function made, or what is in it, unless only the call has it.
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction load(): Day { return { rows: [{ n: 1 }] }; }\nfunction go(): void { const day = load(); first(day.rows).n = 5; console.log(day); }\n",
+            "",
+            vec![told(5, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction go(): void { const days = new Map([[\"a\", [{ n: 1 }]]]); first(days.get(\"a\")!).n = 5; console.log(days); }\n",
+            "",
+            vec![told(4, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction go(): void { const rows: Row[] = [{ n: 1 }]; first(rows.filter((r) => r.n > 0)).n = 5; console.log(rows); }\n",
+            "",
+            vec![told(4, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction go(): void { const days: Day[] = [{ rows: [{ n: 1 }] }]; first(days.find((d) => d.rows.length > 0)!.rows).n = 5; first(days.at(-1)!.rows).n = 6; console.log(days); }\n",
+            "",
+            vec![told(4, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction go(): void { const rows: Record<string, Row> = { a: { n: 1 } }; first(Object.values(rows)).n = 5; console.log(rows); }\n",
+            "",
+            vec![told(4, "first", &["rows"])],
+        ),
+        (
+            "function first(rows: Row[]): Row { return rows[0]!; }\nfunction load(): Day { return { rows: [{ n: 1 }] }; }\nfunction go(): void { first(load().rows).n = 5; }\n",
+            "",
+            vec![],
+        ),
+        // `reduce` gives one of the elements, or what it began with.
+        (
+            "function best(rows: Row[]): Row { return rows.reduce((a, b) => (a.n > b.n ? a : b)); }\nfunction go(rows: Row[]): void { best(rows).n = 5; }\n",
+            "go.rows",
+            vec![told(4, "best", &["rows"])],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { open(rows).reduce((a, b) => (a.n > b.n ? a : b)).n = 5; }\n",
+            "go.rows",
+            vec![told(4, "open", &["rows"])],
+        ),
+        (
+            "function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }\nfunction go(rows: Row[]): void { const byN = open(rows).reduce((all, r) => ({ ...all, [r.n]: r.n }), {} as Record<string, number>); byN[\"0\"] = 5; }\n",
+            "",
+            vec![],
+        ),
+        (
+            "function apply(steps: any[], row: Row): Row { return steps.reduce((r, step) => step(r), row); }\nfunction go(steps: any[]): void { apply(steps, { n: 1 }).n = 5; }\n",
+            "",
+            vec![],
+        ),
+    ] {
+        let program = read_main(&format!("{base}{text}"));
+        assert_eq!(listed(&program), [], "{text}");
+        assert_eq!(changed(&program), want, "{text}");
+        let copies = program.copy_changes.into_iter();
+        let found: Vec<_> = copies.map(|c| (c.line, c.from, c.of_params)).collect();
+        assert_eq!(found, hints, "{text}");
+    }
+}
+
+/// Review of PR #324: `rel.get(row)` gives a part of `row`, so a change of it
+/// is one of `row`. It is told of as one of `rel` too: whether a method may
+/// give something of its own, by whatever way, is not known, and a change that
+/// is not told of is lost.
+#[test]
+fn a_change_of_what_a_method_gave_is_told_of_for_its_object_and_its_argument() {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    let before = "type Row = { n: number };
+function bump(r: Row): void { r.n = 9; }
+function same(r: Row): Row { return r; }
+function pick(rows: Row[], e: Row): Row { let r: Row; if (e.n === 1) { r = rows[0]!; } else { r = e; } return r; }
+class Base { rows: Row[] = [{ n: 1 }]; own(): Row { return this.rows[0]!; } list(rows: Row[]): Row[] { return rows; } }
+";
+    let after = "class Holder { all = [new Rel()]; first(): Rel { return this.all[0]!; } }
+const holder = new Holder();
+holder.first().touch({ n: 1 });
+const rel = new Rel();
+rel.touch({ n: 1 });
+function go(r: Rel): void { r.touch({ n: 1 }); }
+go(rel);
+";
+    for (get, touch, below, argument) in [
+        // Only a part of the argument.
+        ("return e;", "const r = this.get(e); bump(r);", "", true),
+        ("return e;", "bump(same(this.get(e)));", "", true),
+        // What is in a new list is not seen to be the argument.
+        ("return e;", "this.list([e]).forEach(bump);", "", false),
+        (
+            "if (this.rows.length > 5) return e; return e;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        // A part of its own too, in one of the branches or by another name.
+        (
+            "return e.n === 1 ? this.rows[0]! : e;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r: Row; if (e.n === 1) { r = this.rows[0]!; } else { r = e; } return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r: Row; switch (e.n) { case 1: r = this.rows[0]!; break; default: r = e; } return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r: Row; try { r = this.rows[0]!; if (e.n > 1) throw new Error(\"x\"); } catch { r = e; } return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "let r: Row | undefined = e.n > 1 ? e : undefined; r ??= this.rows[0]!; return r;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            "const own = (): Row => this.rows[0]!; return e.n === 1 ? own() : e;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        (
+            // Of the two that `r` may be, only the later is seen: not the argument.
+            "let r = e; this.rows.forEach((x) => { if (x.n === e.n) r = x; }); return r;",
+            "bump(this.get(e));",
+            "",
+            false,
+        ),
+        (
+            "return e.n === 1 ? super.own() : e;",
+            "bump(this.get(e));",
+            "",
+            true,
+        ),
+        ("return pick(this.rows, e);", "bump(this.get(e));", "", true),
+        // The class below gives its own.
+        (
+            "return e;",
+            "bump(this.get(e));",
+            "class Low extends Rel { override get(e: Row): Row { return this.rows[0]!; } }\n",
+            true,
+        ),
+    ] {
+        let text = format!(
+            "{before}class Rel extends Base {{ get(e: Row): Row {{ {get} }} touch(e: Row): void {{ {touch} }} }}\n{below}{after}"
+        );
+        let program = read_main(&text);
+        let line = |start: &str| {
+            let before = text.lines().take_while(|line| !line.starts_with(start));
+            before.count() as u32 + 1
+        };
+        let refused = listed(&program).contains(&(line("class Holder"), LOST));
+        assert!(refused, "{text}");
+        let call = line("holder.first()");
+        let mut copies = program.copy_changes.iter();
+        let hinted = copies.any(|c| c.line == call && c.from == "first");
+        assert!(hinted, "{text}");
+        let mut copies = program.copy_changes.iter();
+        let hinted = copies.any(|c| c.from == "get" && c.of_params == ["e"]);
+        assert_eq!(hinted, argument, "{text}");
+        let rel = class_of(&program, "Rel");
+        let touch = rel.methods.iter().find(|m| m.function.name == "touch");
+        assert!(touch.unwrap().mutates_this, "{text}");
+        let of_touch = &touch.unwrap().function;
+        assert_eq!(of_touch.params[0].mutated, argument, "{text}");
+        let Some(Item::Function(go)) = program.item("main.ts", "go") else {
+            panic!("{:?}", program.modules[0].items);
+        };
+        assert!(go.params[0].mutated, "{text}");
+        let state = constants(&program);
+        let rel = state.iter().find(|(name, ..)| name == "rel");
+        assert!(rel.unwrap().2, "{text}");
+    }
+}
+
+/// A `Rel` that a method gives and one that a function gives, each changed by
+/// its `touch`.
+const REL_GIVEN: &str = "class Holder { all = [new Rel()]; first(): Rel { return this.all[0]!; } }
+const holder = new Holder();
+const REG = new Rel();
+function reg(): Rel { return REG; }
+holder.first().touch({ n: 1 }, []);
+reg().touch({ n: 1 }, []);
+";
+
+/// Whether the changes of the two `Rel` of [`REL_GIVEN`] are told of: in the
+/// list, in the prompt and by the mark of the top-level one.
+fn assert_told_of_rel(text: &str, own: bool) {
+    const LOST: &str = "returned top-level value or field that the caller changes";
+    let program = read_main(text);
+    let line = |start: &str| {
+        let before = text.lines().take_while(|line| !line.starts_with(start));
+        before.count() as u32 + 1
+    };
+    let given = line("class Holder");
+    let mut stops = listed(&program);
+    stops.retain(|(line, _)| *line >= given);
+    let lost = [(given, LOST), (line("function reg"), LOST)];
+    assert_eq!(stops, &lost[..if own { 2 } else { 0 }], "{text}");
+    let copies = program.copy_changes.iter().filter(|c| c.line >= given);
+    let found: Vec<_> = copies.map(|c| (c.line, c.from.as_str())).collect();
+    let told = [
+        (line("holder.first()"), "first"),
+        (line("reg().touch"), "reg"),
+    ];
+    assert_eq!(found, &told[..if own { 2 } else { 0 }], "{text}");
+    let state = constants(&program);
+    let reg = state.iter().find(|(name, ..)| name == "REG");
+    assert_eq!(reg.unwrap().2, own, "{text}");
+    let rel = class_of(&program, "Rel");
+    let touch = rel.methods.iter().find(|m| m.function.name == "touch");
+    assert_eq!(touch.unwrap().mutates_this, own, "{text}");
+}
+
+/// Review of PR #324: `this.collect(out)` may put something of the object in
+/// `out`, so a method that calls it may give that. Its object is told of as
+/// changed, whoever gave it: a function or a method.
+#[test]
+fn a_method_that_lets_a_call_fill_what_it_gives_may_give_its_own() {
+    let before = "type Row = { n: number; next?: Row };
+function bump(r: Row): void { r.n = 9; if (r.next) r.next.n = 9; }
+class Store { rows: Row[] = [{ n: 1 }]; copy(out: Row[]): void { out.push(this.rows[0]!); } }
+class Rel {
+  rows: Row[] = [{ n: 1 }];
+  store = new Store();
+  take = (out: Row[]): void => { out.push(this.rows[0]!); };
+  collect(out: Row[]): void { out.push(this.rows[0]!); }
+  walk(i: number, out: Row[]): void { if (i < 1) { out.push(this.rows[i]!); this.walk(i + 1, out); } }
+  each(f: (r: Row) => void): void { for (const r of this.rows) f(r); }
+  has(n: number, out: Row[]): boolean { out.push(...this.rows); return out.length >= n; }
+  index(m: Map<number, Row>): void { for (const r of this.rows) m.set(r.n, r); }
+  link(e: Row): void { e.next = this.rows[0]!; }
+  log(n: number): void { console.log(n); }
+  touch(e: Row, es: Row[]): void { bump(this.get(e)); }
+";
+    for get in [
+        "const out: Row[] = []; this.collect(out); return out[0] ?? e;",
+        "const found: Row[] = []; this.walk(0, found); return found[0] ?? e;",
+        "let best = e; this.each((r) => { best = r; }); return best;",
+        "const out: Row[] = []; if (this.has(e.n, out)) return out[0]!; return e;",
+        "const out: Row[] = []; this.store.copy(out); return out[0] ?? e;",
+        "const m = new Map<number, Row>(); this.index(m); return m.get(1) ?? e;",
+        "this.link(e); return e;",
+        // A function that a field has.
+        "const out: Row[] = []; this.take(out); return out[0] ?? e;",
+        // The last of a comma is what it gives.
+        "let i = 0; let r = e; r = (i++, this.rows[0]!); return r;",
+        // Only a part of the argument: told of all the same.
+        "this.log(1); return e;",
+        "if (this.rows.indexOf(e) > 5) return e; return (this.rows.length, e);",
+    ] {
+        let text = format!("{before}  get(e: Row): Row {{ {get} }}\n}}\n{REL_GIVEN}");
+        assert_told_of_rel(&text, true);
+    }
+}
+
+/// Review of PR #324: a method that gives a part of its arguments gives a part
+/// of its object where the caller puts that in one of them. So does one that
+/// gives what it caught.
+#[test]
+fn a_part_of_an_object_in_an_argument_or_an_error_is_told_of() {
+    let before = "type Row = { n: number; next?: Row };
+class Hit extends Error { row: Row; constructor(row: Row) { super(\"hit\"); this.row = row; } }
+class Box { row: Row; constructor(row: Row) { this.row = row; } open(): Row { return this.row; } }
+function bump(r: Row): void { r.n = 9; }
+function pick(rows: Row[], e: Row): Row { let r: Row; if (e.n === 1) { r = rows[0]!; } else { r = e; } return r; }
+function tie(e: Row, rel: Rel): void { e.next = rel.rows[0]!; }
+class Rel {
+  rows: Row[] = [{ n: 1 }];
+  get(e: Row): Row { return e; }
+  first(rows: Row[], e: Row): Row { return rows[0] ?? e; }
+  orMake(e: Row, make: () => Row): Row { if (e.n > 5) return e; return make(); }
+  seek(n: number): void { for (const r of this.rows) if (r.n === n) throw new Hit(r); }
+  tried(e: Row): Row { try { this.seek(e.n); } catch (x) { if (x instanceof Hit) return x.row; } return e; }
+  next(e: Row): Row { return e.next!; }
+  last(rows: Row[]): Row { return rows[rows.length - 1]!; }
+  link(e: Row): void { e.next = this.rows[0]!; }
+  collect(out: Row[]): void { out.push(this.rows[0]!); }
+  late(r: Row = this.rows[0]!): void { bump(this.get(r)); }
+";
+    for (touch, own) in [
+        ("bump(this.orMake(e, () => this.rows[0]!));", true),
+        ("bump(this.first([this.rows[0]!], e));", true),
+        (
+            "let r: Row; if (e.n === 1) { r = this.rows[0]!; } else { r = e; } bump(this.get(r));",
+            true,
+        ),
+        ("bump(this.tried(e));", true),
+        // What a function, or a method of another object, was given.
+        ("bump(this.get(pick(this.rows, e)));", true),
+        (
+            "const box = new Box(this.rows[0]!); bump(this.get(box.open()));",
+            true,
+        ),
+        // One of two values.
+        ("bump(this.get(e.next ?? this.rows[0]!));", true),
+        ("bump(this.get(e.n === 9 ? e : this.rows[0]!));", true),
+        (
+            "const hit = es.find((r) => r.n === 1) ?? this.rows.find((r) => r.n === 1); if (hit) bump(this.get(hit));",
+            true,
+        ),
+        (
+            "const { next = this.rows[0]! } = e; bump(this.get(next));",
+            true,
+        ),
+        ("this.late();", true),
+        ("bump(this.first(es.concat(this.rows), e));", true),
+        (
+            "for (let i = 0; i < 2; i++) { bump(this.get(e)); e = this.rows[0]!; }",
+            true,
+        ),
+        // Put in the argument before.
+        ("e.next = this.rows[0]!; bump(this.next(e));", true),
+        ("this.link(e); bump(this.next(e));", true),
+        ("tie(e, this); bump(this.next(e));", true),
+        ("es.push(this.rows[0]!); bump(this.last(es));", true),
+        ("this.collect(es); bump(this.last(es));", true),
+        ("const f = es; this.collect(f); bump(this.last(es));", true),
+        // What no method of the object gave.
+        (
+            "bump(e); es.forEach(bump); console.log(this.get(e).n);",
+            false,
+        ),
+    ] {
+        let text =
+            format!("{before}  touch(e: Row, es: Row[]): void {{ {touch} }}\n}}\n{REL_GIVEN}");
+        assert_told_of_rel(&text, own);
+    }
+}
+
+/// Review of PR #324: `function mark({ todos }: Store)` that changes `todos`
+/// changes its argument.
+#[test]
+fn a_change_of_what_a_parameter_pattern_names_changes_the_argument() {
+    let base = "type T = { done: boolean };
+type Store = { todos: T[]; cols: T[] };
+const store: Store = { todos: [{ done: false }], cols: [] };
+";
+    let second = "second top-level name for an object that changes";
+    for (function, argument, changes) in [
+        (
+            "{ todos }: Store): T[] { todos[0]!.done = true; return todos; }",
+            "store",
+            true,
+        ),
+        (
+            "{ todos: list }: Store): T[] { list.pop(); return list; }",
+            "store",
+            true,
+        ),
+        (
+            "{ todos: list = [] }: Partial<Store>): T[] { list.pop(); return list; }",
+            "store",
+            true,
+        ),
+        (
+            "{ todos: [one] }: Store): T { one!.done = true; return one!; }",
+            "store",
+            true,
+        ),
+        (
+            "[one]: T[]): T { one!.done = true; return one!; }",
+            "store.todos",
+            true,
+        ),
+        (
+            "{ todos }: Store): number { return todos.length; }",
+            "store",
+            false,
+        ),
+        (
+            "{ todos }: Store): T[] { const own = [...todos]; own.pop(); return own; }",
+            "store",
+            false,
+        ),
+    ] {
+        let program = read_main(&format!(
+            "{base}function mark({function}\nconst {{ todos }} = store;\nconst all = mark({argument});\nconsole.log(todos, all);\n"
+        ));
+        let Some(Item::Function(mark)) = program.item("main.ts", "mark") else {
+            panic!("{:?}", program.modules[0].items);
+        };
+        assert_eq!(mark.params[0].mutated, changes, "{function}");
+        let lines: Vec<(u32, &str)> = listed(&program);
+        assert_eq!(lines.contains(&(5, second)), changes, "{function}");
+    }
+}
+
+/// Issue #278 with the function types of issue #158: a function known only by
+/// its type may be what changes the part that a function gave, and a function
+/// in a table changes its own parameter so.
+#[test]
+fn a_part_of_an_argument_is_changed_by_way_of_a_function_type() {
+    let base = "type Row = { n: number };
+type Store = { rows: Row[] };
+type Change = (store: Store) => void;
+function byId(rows: Row[], n: number): Row { return rows.find((r) => r.n === n)!; }
+function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }
+";
+    for (text, changed, from) in [
+        // The type is what the part is given to.
+        (
+            "function go(store: Store, f: (r: Row) => void): void { f(byId(store.rows, 1)); }
+go({ rows: [{ n: 1 }] }, (r) => { r.n = 9; });
+",
+            true,
+            "byId",
+        ),
+        (
+            "function go(store: Store, f: (r: Row) => void): void { open(store.rows).forEach(f); }
+go({ rows: [{ n: 1 }] }, (r) => { r.n = 9; });
+",
+            true,
+            "open",
+        ),
+        (
+            "function go(store: Store, f: (r: Row) => number): void { f(byId(store.rows, 1)); }
+go({ rows: [{ n: 1 }] }, (r) => r.n);
+",
+            false,
+            "",
+        ),
+        // A function of the type changes a part of what it is given.
+        (
+            "const TABLE: Record<string, Change> = { up: (s) => { byId(s.rows, 1).n = 9; } };
+function go(store: Store): void { TABLE[\"up\"]!(store); }
+go({ rows: [{ n: 1 }] });
+",
+            true,
+            "byId",
+        ),
+        (
+            "const TABLE: Record<string, Change> = { up: (s) => { console.log(byId(s.rows, 1).n); } };
+function go(store: Store): void { TABLE[\"up\"]!(store); }
+go({ rows: [{ n: 1 }] });
+",
+            false,
+            "",
+        ),
+    ] {
+        let program = read_main(&format!("{base}{text}"));
+        assert_eq!(listed(&program), [], "{text}");
+        let go = function_of(&program, "go");
+        assert_eq!(go.params[0].mutated, changed, "{text}");
+        let copies = program.copy_changes.iter();
+        let found: Vec<_> = copies
+            .map(|c| (c.from.as_str(), c.of_params.join(" ")))
+            .collect();
+        let want = [(from, "rows".to_string())];
+        assert_eq!(found, &want[..usize::from(changed)], "{text}");
+    }
+}
+
+/// Issue #278, for a method called through an interface (issue #157): told
+/// only where the method of each class gives a part of the argument.
+#[test]
+fn a_part_of_an_argument_that_a_method_of_an_interface_gave() {
+    let before = "interface Row { n: number }
+interface Finder { find(rows: Row[]): Row }
+class First implements Finder { find(rows: Row[]): Row { return rows[0]!; } }
+class Last implements Finder { find(rows: Row[]): Row { return rows[rows.length - 1]!; } }
+class Made implements Finder { find(rows: Row[]): Row { return { n: rows.length }; } }
+function go(finder: Finder, todos: Row[]): void { finder.find(todos).n = 2; }
+";
+    let told = vec![(6, "find", vec!["rows"], true)];
+    for (second, want) in [("Last", told), ("Made", vec![])] {
+        let program = read_main(&format!(
+            "{before}go(new First(), [{{ n: 1 }}]);\ngo(new {second}(), [{{ n: 1 }}]);\n"
+        ));
+        assert_eq!(listed(&program), []);
+        let found: Vec<_> = (program.copy_changes.iter())
+            .map(|c| {
+                let params: Vec<_> = c.of_params.iter().map(|p| p.as_str()).collect();
+                (c.line, c.from.as_str(), params, c.by_interface)
+            })
+            .collect();
+        assert_eq!(found, want, "{second}");
     }
 }
 
@@ -8223,6 +9264,38 @@ fn shared_stops(source: &str) -> usize {
     (program.unsupported.iter())
         .filter(|u| u.construct.starts_with(SHARED_OUTSIDE_V1))
         .count()
+}
+
+/// Issue #278: a field holds the part of a top-level value that a function
+/// gave, and `same(row)` is `row` itself, whose other fields may change. What
+/// `find` gives is any part: it goes on from its parameter to the next one.
+#[test]
+fn a_part_of_an_argument_that_a_field_holds_is_refused_when_it_changes() {
+    let base = "type Row = { n: number; m: number; next?: Row };
+class View { constructor(private row: Row) {} show(): number { return this.row.n; } }
+function pick(rs: Row[]): Row { return rs[0]!; }
+function same(r: Row): Row { return r; }
+function find(r: Row | undefined, m: number): Row | undefined { while (r) { if (r.m === m) return r; r = r.next; } return undefined; }
+function get(from: Row, m: number): Row { return find(from, m)!; }
+const rows: Row[] = [{ n: 1, m: 1 }];
+const row: Row = { n: 1, m: 1, next: { n: 2, m: 2 } };
+";
+    for (held, then, stops) in [
+        ("pick(rows)", "rows[0]!.n = 9;", 1),
+        ("rows[0]!", "pick(rows).n = 9;", 1),
+        ("pick(rows)", "", 0),
+        ("same(row)", "row.n = 9;", 1),
+        ("row", "same(row).n = 9;", 1),
+        ("same(row)", "row.m = 9;", 0),
+        ("row", "same(row).m = 9;", 0),
+        ("find(row, 2)!", "row.next!.n = 9;", 1),
+        ("row.next!", "find(row, 2)!.n = 9;", 1),
+        ("get(row, 2)", "row.next!.n = 9;", 1),
+    ] {
+        let source =
+            format!("{base}const view = new View({held});\n{then}\nconsole.log(view.show());\n");
+        assert_eq!(shared_stops(&source), stops, "{held}: {then}");
+    }
 }
 
 /// A member of a mapped type is declared nowhere, so the frontend had no place

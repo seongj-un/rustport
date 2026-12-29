@@ -1,0 +1,203 @@
+map: listOf(1).map { bad(it) }
+mapIndexed: listOf(1).mapIndexed { i, _ -> bad(i) }
+mapNotNull: listOf(1).mapNotNull { bad(it) }
+mapTo: listOf(1).mapTo(ArrayList()) { bad(it) }
+flatMap: listOf(1).flatMap { listOf(bad(it)) }
+filter: listOf(1).filter { bad(it) > 0 }
+filterNot: listOf(1).filterNot { bad(it) > 0 }
+filterIndexed: listOf(1).filterIndexed { i, _ -> bad(i) > 0 }
+forEach: listOf(1).forEach { bad(it) }
+forEachIndexed: listOf(1).forEachIndexed { i, _ -> bad(i) }
+onEach: listOf(1).onEach { bad(it) }
+any: listOf(1).any { bad(it) > 0 }
+all: listOf(1).all { bad(it) > 0 }
+none: listOf(1).none { bad(it) > 0 }
+count: listOf(1).count { bad(it) > 0 }
+find: listOf(1).find { bad(it) > 0 }
+first: listOf(1).firstOrNull { bad(it) > 0 }
+last: listOf(1).lastOrNull { bad(it) > 0 }
+single: listOf(1).singleOrNull { bad(it) > 0 }
+indexOfFirst: listOf(1).indexOfFirst { bad(it) > 0 }
+indexOfLast: listOf(1).indexOfLast { bad(it) > 0 }
+sumOf: listOf(1).sumOf { bad(it) }
+maxOf: listOf(1).maxOfOrNull { bad(it) }
+maxBy: listOf(1, 2).maxByOrNull { bad(it) }
+minBy: listOf(1, 2).minByOrNull { bad(it) }
+sortedBy: listOf(1, 2).sortedBy { bad(it) }
+sortedByDescending: listOf(1, 2).sortedByDescending { bad(it) }
+sortedWith: listOf(1, 2).sortedWith { a, b -> bad(a - b) }
+sortedWith_compareBy: listOf(1, 2).sortedWith(compareBy { bad(it) })
+sortedWith_thenBy: listOf(1, 2).sortedWith(compareBy<Int> { it }.thenBy { bad(it) })
+sortBy: mutableListOf(1, 2).sortBy { bad(it) }
+sortWith: mutableListOf(1, 2).sortWith { a, b -> bad(a - b) }
+fold: listOf(1).fold(0) { a, b -> bad(a + b) }
+foldRight: listOf(1).foldRight(0) { a, b -> bad(a + b) }
+reduce: listOf(1, 2).reduce { a, b -> bad(a + b) }
+scan: listOf(1).scan(0) { a, b -> bad(a + b) }
+groupBy: listOf(1).groupBy { bad(it) }
+associate: listOf(1).associate { bad(it) to 1 }
+associateBy: listOf(1).associateBy { bad(it) }
+associateWith: listOf(1).associateWith { bad(it) }
+partition: listOf(1).partition { bad(it) > 0 }
+zip: listOf(1).zip(listOf(1)) { a, b -> bad(a + b) }
+zipWithNext: listOf(1, 2).zipWithNext { a, b -> bad(a + b) }
+chunked: listOf(1).chunked(1) { bad(it.size) }
+windowed: listOf(1).windowed(1) { bad(it.size) }
+takeWhile: listOf(1).takeWhile { bad(it) > 0 }
+dropWhile: listOf(1).dropWhile { bad(it) > 0 }
+distinctBy: listOf(1).distinctBy { bad(it) }
+joinToString: listOf(1).joinToString { bad(it).toString() }
+removeAll: mutableListOf(1).removeAll { bad(it) > 0 }
+removeIf: mutableListOf(1).removeIf { bad(it) > 0 }
+retainAll: mutableListOf(1).retainAll { bad(it) > 0 }
+replaceAll: mutableListOf(1).replaceAll { bad(it) }
+getOrElse: listOf<Int>().getOrElse(0) { bad(it) }
+ifEmpty: listOf<Int>().ifEmpty { listOf(bad(1)) }
+getOrPut: HashMap<Int, Int>().getOrPut(1) { bad(1) }
+map_getOrElse: HashMap<Int, Int>().getOrElse(1) { bad(1) }
+map_forEach: mapOf(1 to 1).forEach { (k, v) -> bad(k + v) }
+map_forEach_java: mapOf(1 to 1).forEach { k, v -> bad(k + v) }
+map_map: mapOf(1 to 1).map { bad(it.key) }
+map_filter: mapOf(1 to 1).filter { bad(it.key) > 0 }
+map_mapValues: mapOf(1 to 1).mapValues { bad(it.value) }
+map_mapKeys: mapOf(1 to 1).mapKeys { bad(it.key) }
+map_filterKeys: mapOf(1 to 1).filterKeys { bad(it) > 0 }
+map_computeIfAbsent: HashMap<Int, Int>().computeIfAbsent(1) { bad(it) }
+map_compute: HashMap<Int, Int>().compute(1) { k, _ -> bad(k) }
+map_merge: hashMapOf(1 to 1).merge(1, 1) { a, b -> bad(a + b) }
+let: 1.let { bad(it) }
+run: 1.run { bad(this) }
+with: with(1) { bad(this) }
+apply: 1.apply { bad(this) }
+also: 1.also { bad(it) }
+takeIf: 1.takeIf { bad(it) > 0 }
+repeat: repeat(1) { bad(it) }
+buildString: buildString { append(bad(1)) }
+buildList: buildList { add(bad(1)) }
+buildMap: buildMap { put(1, bad(1)) }
+array_init: Array(1) { bad(it) }
+intarray_init: IntArray(1) { bad(it) }
+list_init: List(1) { bad(it) }
+mutablelist_init: MutableList(1) { bad(it) }
+intarray_map: intArrayOf(1).map { bad(it) }
+intarray_forEach: intArrayOf(1).forEach { bad(it) }
+array_sortWith: arrayOf(1, 2).sortWith { a, b -> bad(a - b) }
+range_map: (1..2).map { bad(it) }
+range_forEach: (1..2).forEach { bad(it) }
+string_map: "a".map { bad(it.code) }
+string_filter: "a".filter { bad(it.code) > 0 }
+string_forEach: "a".forEach { bad(it.code) }
+string_all: "a".all { bad(it.code) > 0 }
+string_count: "a".count { bad(it.code) > 0 }
+string_trim: "a".trim { bad(it.code) > 0 }
+string_indexOfFirst: "a".indexOfFirst { bad(it.code) > 0 }
+string_replaceFirstChar: "a".replaceFirstChar { bad(it.code).toChar() }
+regex_replace: Regex("a").replace("a") { bad(1).toString() }
+requireLazy: require(false) { bad(1) }
+checkLazy: check(false) { bad(1) }
+requireNotNullLazy: requireNotNull(null as Int?) { bad(1) }
+seq_toList: listOf(1).asSequence().map { bad(it) }.toList()
+seq_first: sequenceOf(1).map { bad(it) }.first()
+seq_forEach: sequenceOf(1).filter { bad(it) > 0 }.forEach { }
+seq_loop: for (x in sequenceOf(1).map { bad(it) }) { }
+seq_generate: generateSequence(1) { bad(it) }.take(2).toList()
+seq_sum: sequenceOf(1).map { bad(it) }.sum()
+seq_stored: val s = sequenceOf(1).map { bad(it) }; s.toList()
+seq_elsewhere: used(sequenceOf(1).map { bad(it) })
+seq_list_elsewhere: usedAll(listOf(sequenceOf(1).map { bad(it) }))
+grouping: listOf(1).groupingBy { bad(it) }.eachCount()
+grouping_fold: listOf(1).groupingBy { it }.fold(0) { a, b -> bad(a + b) }
+lazy_value: val l = lazy { bad(1) }; l.value
+result_map: runCatching { 1 }.map { bad(it) }
+result_getOrElse: runCatching { 1 / 0 }.getOrElse { bad(1) }
+result_fold: runCatching { 1 }.fold({ bad(it) }, { 1 })
+result_onFailure: runCatching { 1 / 0 }.onFailure { bad(1) }
+optional_map: java.util.Optional.of(1).map { bad(it) }
+optional_orElseGet: java.util.Optional.empty<Int>().orElseGet { bad(1) }
+stream_map: listOf(1).stream().map { bad(it) }.toList()
+stream_filter: listOf(1).stream().filter { bad(it) > 0 }.count()
+stream_sum: listOf(1).stream().mapToInt { bad(it) }.sum()
+comparator: val c = Comparator<Int> { a, b -> bad(a - b) }; c.compare(1, 2)
+comparator_max: java.util.Collections.max(listOf(1, 2)) { a, b -> bad(a - b) }
+maxWith: listOf(1, 2).maxWithOrNull { a, b -> bad(a - b) }
+minWith_cmp: listOf(1, 2).minWithOrNull(compareBy { bad(it) })
+treemap_cmp: val m = java.util.TreeMap<Int, Int> { a, b -> bad(a - b) }; m[1] = 1
+treeset_cmp: val s = java.util.TreeSet<Int> { a, b -> bad(a - b) }; s.add(1)
+pq_cmp: val q = java.util.PriorityQueue<Int> { a, b -> bad(a - b) }; q.add(1); q.add(2)
+toSortedSet_cmp: listOf(1, 2).toSortedSet { a, b -> bad(a - b) }
+toSortedMap_cmp: mapOf(1 to 1, 2 to 2).toSortedMap { a, b -> bad(a - b) }
+use: java.io.StringReader("a").use { bad(1) }
+useLines: java.io.File("x").useLines { bad(1) }
+forEachLine: java.io.File("x").forEachLine { bad(1) }
+supplier: val s = java.util.function.Supplier { bad(1) }; s.get()
+fun_value: val f = { bad(1) }; f()
+fun_list: val f = listOf({ bad(1) }); f[0]()
+fun_map: val f = mapOf("a" to { bad(1) }); f["a"]!!()
+fun_map_invoke: val f = mapOf("a" to { x: Int -> bad(x) }); f["a"]?.invoke(1)
+fun_ref: val f = ::bad; f(1)
+fun_ref_map: listOf(1).map(::bad)
+fun_ref_bound: val o = Holder(); val f = o::hit; f(1)
+fun_ref_member: val f = Holder::hit; f(Holder(), 1)
+fun_ref_ctor: listOf(1).map(::Made)
+fun_property: val h = Holder(); h.act()
+fun_param: applied { bad(1) }
+fun_param_ext: 1.appliedTo { bad(this) }
+fun_returned: made()()
+fun_nullable: val f: (() -> Int)? = { bad(1) }; f?.invoke()
+fun_iface: Act { bad(it) }.act(1)
+object_iface: val a = object : Act { override fun act(n: Int) = bad(n) }; a.act(1)
+operator_get: Holder()[1]
+operator_set: Holder()[1] = 2
+operator_invoke: Holder()(1)
+operator_plus: Holder() + 1
+operator_contains: 1 in Holder()
+operator_iterator: for (x in Holder()) { }
+operator_compare: Holder() < Holder()
+operator_equals: Eq() == Eq()
+operator_notEquals: Eq() != Eq()
+operator_inc: var h = Holder(); h++
+operator_plusAssign: val h = Holder(); h += 1
+operator_component: val (a) = Holder()
+operator_rangeTo: Holder()..1
+operator_unary: -Holder()
+hash_set: hashSetOf(Eq())
+hash_contains: HashSet<Eq>().contains(Eq())
+hash_map: HashMap<Eq, Int>()[Eq()] = 1
+list_contains: listOf(Eq()).contains(Eq())
+list_indexOf: listOf(Eq()).indexOf(Eq())
+list_equals: listOf(Eq()) == listOf(Eq())
+list_distinct: listOf(Eq()).distinct()
+data_equals: Wrap(Eq()) == Wrap(Eq())
+data_hash: Wrap(Eq()).hashCode()
+pair_equals: (Eq() to 1) == (Eq() to 1)
+sorted: listOf(Cmp(), Cmp()).sorted()
+max: listOf(Cmp(), Cmp()).maxOrNull()
+compareTo: Cmp().compareTo(Cmp())
+coerce: Cmp().coerceAtLeast(Cmp())
+range_contains: Cmp() in Cmp()..Cmp()
+treeset: java.util.TreeSet<Cmp>().add(Cmp())
+sortedBy_cmp: listOf(1, 2).sortedBy { Cmp() }
+compareBy_cmp: listOf(1, 2).sortedWith(compareBy { Cmp() })
+compareValues: compareValues(Cmp(), Cmp())
+maxOf_cmp: maxOf(Cmp(), Cmp())
+default_param: withDefault()
+getter: Prop().v
+setter: Prop().v = 1
+init_block: Init()
+init_field: InitField()
+companion: Comp.made()
+object_init: Obj.touch()
+super_call: Sub().hit()
+ext_property: 1.wrong
+by_lazy_member: LazyHas().v
+close: Closing().use { }
+iterable_map: Holder().map { it }
+iterable_toList: Holder().toList()
+when_subject: when (bad(1)) { 1 -> 2; else -> 3 }
+elvis_right: (null as Int?) ?: bad(1)
+string_template: "${bad(1)}"
+return_try: try { bad(1) } finally { println() }
+rethrow: try { bad(1) } catch (e: NumberFormatException) { 1 }
+nested_fun: fun inner(): Int { return bad(1) }; inner()
+nested_lambda: run { run { bad(1) } }
+nonlocal: listOf(1).forEach { if (it > 0) bad(it) else return }
