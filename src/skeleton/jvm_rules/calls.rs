@@ -1172,7 +1172,7 @@ pub(super) fn facts(program: &Program, has_objects: bool, source: &str) -> Vec<S
     }
     if calls(&["null"]) && (has_objects || calls(&["Object"])) {
         facts.push(
-            "An `Object` (`jvm::V`) can be null as `None` and as `Some(V::Null)`: ask one for null with `jvm::Object::is_null(&x)`, not `is_none()`, and make one of an `Option` with `x.map(|x| jvm::v(&x))`.".into(),
+            "An `Object` (`jvm::V`) can be null as `None` and as `Some(V::Null)`: ask one for null with `jvm::Object::is_null(&x)`, not `is_none()`, and make one of an `Option` with `x.clone().map(|x| jvm::v(&x))`.".into(),
         );
     }
     facts.extend(super::files::facts(program, &tokens));

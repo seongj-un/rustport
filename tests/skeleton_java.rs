@@ -6500,7 +6500,7 @@ public class Main {{
     static String plain(String s) {{ return s; }}
     @Override public boolean equals(Object o) {{ return o != null; }}
     @Override public int hashCode() {{ return 1; }}
-    public static void main(String[] args) {{ System.out.println(local(null) + text(null) + plain("a")); }}
+    public static void main(String[] args) {{ System.out.println(local(null) + local("b") + text(null) + plain("a")); }}
 }}
 "#
         )
@@ -6511,7 +6511,27 @@ public class Main {{
         let told = slots.filter(|s| s.hints.iter().any(ask));
         told.map(|s| s.name.clone()).collect()
     };
-    assert_eq!(told(&Made::good(&source(""))), ["local", "equals"]);
+    let made = Made::good(&source(""));
+    assert_eq!(told(&made), ["local", "equals"]);
+    // What it says to write is right for a parameter, which is a reference,
+    // and for a variable.
+    let local = "let o = s.clone().map(|x| jvm::v(&x));
+let x = s.clone();
+let same = x.clone().map(|x| jvm::v(&x));
+assert_eq!(jvm::Object::is_null(&o), jvm::Object::is_null(&same));
+if jvm::Object::is_null(&o) { \"none\".into() } else { \"some\".into() }";
+    let printed = made.runs(&[
+        ("Main::local", local),
+        ("Main::text", "s.clone().unwrap_or_else(|| \"none\".into())"),
+        ("Main::plain", "s.clone()"),
+        ("Main::equals", "!jvm::Object::is_null(o)"),
+        ("Main::hash_code", "1"),
+        (
+            "Main::main",
+            "jvm::system::out_println(&jvm::concat!(Main::local(&None), Main::local(&Some(\"b\".into())), Main::text(&None), Main::plain(&\"a\".into())));",
+        ),
+    ]);
+    assert_eq!(printed, "nonesomenonea\n");
     // Code can have the field without the word.
     assert_eq!(
         told(&Made::good(&source("static Object kept;"))),
