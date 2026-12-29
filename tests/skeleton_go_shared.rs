@@ -988,6 +988,297 @@ fn a_registry_in_place_that_its_command_uses_again_stops() {
     );
 }
 
+/// The methods that stop because the registry they run on is in place and
+/// used again.
+fn in_place_stops(text: &str) -> Vec<String> {
+    extract(&[("main.go", text)])
+        .unsupported
+        .into_iter()
+        .filter(|u| {
+            u.construct
+                .starts_with("registry that is not behind a pointer")
+        })
+        .map(|u| u.excerpt)
+        .collect()
+}
+
+/// Issue #231: to put a pointer to a registry in another place is no use of
+/// the registry. Something that goes through one is, for the value may be
+/// the one a method runs on. A tree of commands, for which Go prints
+/// `hello you [a]`, stopped at its `Add`.
+#[test]
+fn a_pointer_that_is_only_put_somewhere_is_no_use_of_a_registry() {
+    const TREE: &str = "package main
+
+import (
+	\"fmt\"
+	\"os\"
+)
+
+type Handler interface{ Run(args []string) }
+
+type Command struct {
+	name    string
+	subs    []*Command
+	by      map[string]*Command
+	parent  *Command
+	handler Handler
+	runs    int
+	app     *App
+}
+
+type App struct {
+	title string
+	main  Command
+}
+
+type undo struct{ c *Command }
+
+func (c *Command) Exec(args []string) {
+	if len(args) > 0 {
+		for _, s := range c.subs {
+			if s.name == args[0] {
+				s.Exec(args[1:])
+				return
+			}
+		}
+	}
+	c.handler.Run(args)
+}
+
+func (c *Command) up() *Command { return c.parent }
+
+func (c *Command) tick() { c.runs++ }
+
+func show(c *Command) { fmt.Println(c.name) }
+
+type hello struct{ who string }
+
+func (h hello) Run(args []string) { fmt.Println(\"hello\", h.who, args) }
+
+var root Command
+
+func main() {
+	root.subs = append(root.subs, &Command{name: \"hello\", handler: hello{\"you\"}})
+	root.M(root.subs[0])
+	root.Exec(os.Args[1:])
+}
+
+func (c *Command) M(s *Command) ";
+    let cases = [
+        (false, "{ c.subs = append(c.subs, s) }"),
+        (false, "{ c.runs++; c.by[s.name], c.parent = s, s }"),
+        (false, "{ c.runs += len(c.subs) + len(c.by) }"),
+        (
+            false,
+            "{ c.runs++; if c.parent == nil { s.parent = c.parent } }",
+        ),
+        (false, "{ c.runs++; delete(c.by, s.name); clear(c.by) }"),
+        (false, "{ kids := c.subs; c.subs = append(kids, s) }"),
+        (
+            false,
+            "{ c.runs++; for _, k := range c.subs { s.subs = append(s.subs, k) } }",
+        ),
+        (false, "{ c.runs++; copy(c.subs[1:], c.subs) }"),
+        // `Group{r: g.r}`, and the value it runs on in one of another type.
+        (
+            false,
+            "*Command { c.runs++; return &Command{parent: c.parent, subs: []*Command{c.parent}} }",
+        ),
+        (false, "*undo { c.runs++; u := &undo{c: c}; return u }"),
+        // What it returns is used when it no longer runs.
+        (
+            false,
+            "(last *Command) { last = c.subs[0]; c.subs = c.subs[1:]; return }",
+        ),
+        (
+            false,
+            "(*Command, bool) { c.runs++; got, ok := c.by[s.name]; return got, ok }",
+        ),
+        // It calls nothing: only a pointer to itself would be the same one.
+        (false, "{ c.runs++; c.parent.runs++ }"),
+        (
+            false,
+            "*Command { last := c.subs[0]; c.subs = c.subs[1:]; last.parent = nil; return last }",
+        ),
+        // One to what it is in is to a value that is borrowed with it.
+        (true, "{ c.runs++; c.app.title = c.name }"),
+        (true, "{ c.runs++; a := c.app; fmt.Println(a.title) }"),
+        (false, "{ c.runs++; c.app = s.app }"),
+        (true, "{ c.tick(); c.parent.runs++ }"),
+        (true, "{ c.tick(); fmt.Println(c.subs[0].name) }"),
+        (true, "{ c.tick(); *c.parent = Command{} }"),
+        (true, "{ c.tick(); show(c.parent) }"),
+        (
+            true,
+            "{ c.tick(); for _, k := range c.subs { k.Exec(nil) } }",
+        ),
+        // The pointer goes through other variables first.
+        (true, "{ c.tick(); p := c.parent; q := p; q.runs++ }"),
+        (
+            true,
+            "{ c.tick(); if p, ok := c.by[s.name]; ok { p.runs++ } }",
+        ),
+        (
+            true,
+            "{ c.tick(); ps := []*Command{c.parent}; ps[0].runs++ }",
+        ),
+        (
+            true,
+            "{ c.tick(); ps := make([]*Command, 1); copy(ps, c.subs); ps[0].runs++ }",
+        ),
+        (true, "{ c.tick(); u := undo{c.parent}; u.c.runs++ }"),
+        (
+            true,
+            "{ c.tick(); var p any = c.parent; p.(*Command).runs++ }",
+        ),
+        (true, "{ c.tick(); p := c.parent; func() { p.runs++ }() }"),
+        // Or comes from a function it calls.
+        (true, "{ c.tick(); c.up().runs++ }"),
+        (
+            true,
+            "{ c.tick(); f := func() (p *Command) { p = c.parent; return }; f().runs++ }",
+        ),
+    ];
+    for (stops, method) in cases {
+        let found = in_place_stops(&format!("{TREE}{method}\n"));
+        let want = usize::from(stops);
+        assert_eq!(found.len(), want, "{method}: {found:?}");
+        assert!(found.iter().all(|l| l.contains(") M(")), "{found:?}");
+    }
+}
+
+/// Issue #231: a command of one registry may run another of the same type
+/// (`tool remote add origin`, for which Go prints `add [origin]`). The two
+/// are told apart where each command is only ever made for one of them, and
+/// none is taken from one to the other.
+#[test]
+fn registries_of_one_type_with_commands_of_their_own_are_told_apart() {
+    const GROUPS: &str = "package main
+
+import (
+	\"fmt\"
+	\"os\"
+)
+
+type Command interface {
+	Name() string
+	Run(args []string)
+}
+
+type entry struct {
+	name string
+	cmd  Command
+}
+
+type Group struct {
+	cmds  map[string]Command
+	all   []entry
+	calls int
+}
+
+func (g *Group) Add(name string, c Command) { g.cmds[name] = c }
+func (g *Group) Put(c Command)              { g.all = append(g.all, entry{c.Name(), c}); g.Add(c.Name(), c) }
+func (g *Group) Show() {
+	for name, c := range g.cmds {
+		fmt.Println(name, c.Name())
+	}
+}
+func (g *Group) Dispatch(args []string) {
+	g.calls++
+	g.cmds[args[0]].Run(args[1:])
+}
+
+type remoteCmd struct{}
+
+func (remoteCmd) Name() string      { return \"remote\" }
+func (remoteCmd) Run(args []string) { remote.Dispatch(args) }
+
+type addCmd struct{ n int }
+
+func (addCmd) Name() string      { return \"add\" }
+func (addCmd) Run(args []string) { ADD }
+
+var _ Command = (*addCmd)(nil)
+
+";
+    const EMPTY: &str = "var root = Group{cmds: map[string]Command{}}\nvar remote = Group{cmds: map[string]Command{}}\n";
+    const FULL: &str = "var root = Group{cmds: map[string]Command{\"remote\": remoteCmd{}}}\nvar remote = Group{cmds: map[string]Command{\"add\": &addCmd{1}}}\n";
+    const ADD: &str = "root.Add(\"remote\", remoteCmd{}); remote.Add(\"add\", addCmd{})";
+    const PRINT: &str = "fmt.Println(\"add\", args)";
+    // (stops, the variables and more, what `add` does, what `main` does)
+    let cases = [
+        (false, EMPTY, PRINT, ADD.to_string()),
+        (false, FULL, PRINT, "root.Show()".to_string()),
+        (
+            false,
+            EMPTY,
+            PRINT,
+            "root.Put(&remoteCmd{}); remote.cmds[\"add\"] = addCmd{}; remote.Show()".to_string(),
+        ),
+        // `remote` is used again while it runs.
+        (true, EMPTY, "fmt.Println(remote.calls)", ADD.to_string()),
+        (true, EMPTY, "root.Show()", ADD.to_string()),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; remote.Add(\"self\", remoteCmd{{}})"),
+        ),
+        // A command of `root` may be in `remote` too.
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; remote.cmds[\"r\"] = root.cmds[\"remote\"]"),
+        ),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; for n, c := range root.cmds {{ remote.Add(n, c) }}"),
+        ),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; remote.cmds = root.cmds"),
+        ),
+        (true, EMPTY, PRINT, format!("{ADD}; remote = root")),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; p := &remote; p.Add(\"r\", remoteCmd{{}})"),
+        ),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; run := root.cmds[\"remote\"].Run; run(nil)"),
+        ),
+        // It is not known which one a value that has a name is for.
+        (
+            true,
+            EMPTY,
+            PRINT,
+            "c := remoteCmd{}; root.Add(\"remote\", c); remote.Add(\"add\", addCmd{})".to_string(),
+        ),
+    ];
+    for (stops, vars, add, setup) in cases {
+        let text = format!(
+            "{}{vars}\nfunc main() {{\n\t{setup}\n\troot.Dispatch(os.Args[1:])\n}}\n",
+            GROUPS.replace("ADD", add)
+        );
+        let want: &[&str] = if stops {
+            &["func (g *Group) Dispatch(args []string) {"]
+        } else {
+            &[]
+        };
+        assert_eq!(in_place_stops(&text), want, "{vars}{add}\n{setup}");
+    }
+}
+
 /// Issue #231: a command that has a pointer to the registry is a type the
 /// model writes, but the functions it calls borrow the registry for what they
 /// do, so the methods have to as well. The frontend says of which types this
@@ -2083,7 +2374,9 @@ fn a_variable_with_many_aliases_is_read_in_seconds() {
 /// Issues #231 and #343: long lines of names, functions and types, each of
 /// which took the time of its square or more: 2,000 names of a map in 60
 /// loops 11 s, 1,600 functions that call their neighbours 9 s, 8,000 types
-/// one in the other 7 s, ten uses of a slice of 80,000 dimensions 7 s.
+/// one in the other 7 s, ten uses of a slice of 80,000 dimensions 7 s, as
+/// many methods of a registry in place, functions and field types, 1,600 of
+/// each, 56 s.
 #[test]
 fn long_lines_of_names_functions_and_types_are_read_in_seconds() {
     let commands = "package main\n\nimport \"fmt\"\n\ntype Command interface{ Run() }\n\ntype add struct{ m map[string]int }\n\nfunc (c *add) Run() { c.m[\"x\"]++ }\n\nvar commands = map[string]Command{}\n\nfunc register(n string, c Command) { commands[n] = c }\n\n";
@@ -2124,7 +2417,23 @@ fn long_lines_of_names_functions_and_types_are_read_in_seconds() {
         "[]".repeat(80_000),
         "\tfmt.Sscan(\"\", &v)\n".repeat(60)
     );
+
+    let mut registry = format!(
+        "{commands}type Registry struct {{ cmds map[string]Command }}\n\nvar reg Registry\n\nvar all struct {{\n"
+    );
+    for k in 0..1600 {
+        registry += &format!("a{k} A{k}\n");
+    }
+    registry += "}\n\n";
+    for k in 0..1600 {
+        registry += &format!(
+            "type A{k} struct{{ n int }}\n\nfunc f{k}() {{ all.a{k}.n = 1; f{}() }}\n\nfunc (r *Registry) M{k}() {{ f{k}() }}\n\n",
+            (k + 1) % 1600
+        );
+    }
+    registry += "func main() { reg.M0(); fmt.Println(all.a0.n) }\n";
     for (what, text, stops) in [
+        ("registry", registry, 0),
         ("names", names, 0),
         ("functions", functions, 0),
         ("types", types, 0),
