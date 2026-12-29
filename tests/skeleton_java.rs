@@ -5690,6 +5690,43 @@ fn what_cannot_be_written_stops_with_its_place() {
         "    static Integer one = Integer.MAX_VALUE;\n    static boolean of(Object o) { return o instanceof int[]; }",
         &[],
     );
+    // The brackets can be after the name.
+    let boxed = format!("Main.java:3: instanceof int[]: {same} Integer[], which the program has");
+    for there in [
+        "    static Integer boxes[] = { 1, 2 };",
+        "    static int sum(Integer first, Integer... more) { return first; }",
+        "    static int sum(int a, Integer more[]) { return a; }",
+        "    static Integer made(int n)[] { return null; }",
+        "    static void f() { Integer a = Math.max(1, 2), b[] = { a }; }",
+        "    static java.util.List<Integer[]> all;",
+    ] {
+        let of = "    static boolean of(Object o) { return o instanceof int[]; }";
+        stops(&format!("{there}\n{of}"), &[&boxed]);
+    }
+    stops(
+        "    static Integer sum(Integer a, int[] b) { Integer c = a, d = b[0]; return c + d; }\n    static boolean of(Object o) { return o instanceof int[]; }",
+        &[],
+    );
+    // What `toArray()` gives is an array of the elements here.
+    let given = "with each Integer that toArray() gives";
+    for there in [
+        "java.util.List<Integer> l = java.util.List.of(1); Object o = l.toArray();",
+        "Object o = java.util.Map.of(\"a\", 1).values().toArray();",
+    ] {
+        stops(
+            &format!(
+                "    static boolean of() {{ {there} return o instanceof int[]; }}\n    static int[] to(Object o) {{ return (int[]) o; }}"
+            ),
+            &[
+                &format!(
+                    "Main.java:2: instanceof int[]: the JVM runtime cannot tell one from the Object[] {given}"
+                ),
+                &format!(
+                    "Main.java:3: a cast to int[]: the JVM runtime cannot tell one from the Object[] {given}"
+                ),
+            ],
+        );
+    }
     // `toArray` fills the array that it gets when that is long enough.
     let longer = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
     stops(
@@ -5714,6 +5751,50 @@ fn what_cannot_be_written_stops_with_its_place() {
             &format!("Main.java:13: {longer}"),
             &format!("Main.java:14: {longer}"),
             &format!("Main.java:15: {longer}"),
+        ],
+    );
+    // A `this.` before one of the two changes nothing, unless a variable has
+    // the name of the field.
+    stops(
+        r#"    static class Items {
+        java.util.List<String> items;
+        String[] a() { return this.items.toArray(new String[items.size()]); }
+        String[] b() { return items.toArray(new String[this.items.size()]); }
+        String[] c() { return this.items.toArray(new String[this.items.size()]); }
+        String[] d(Items other) { return other.items.toArray(new String[items.size()]); }
+        String[] e(Items other) { return items.toArray(new String[other.items.size()]); }
+    }
+    static class Hidden {
+        java.util.List<String> items, more;
+        String[] a(java.util.List<String> items) { return this.items.toArray(new String[items.size()]); }
+        String[] b() { return this.items.toArray(new String[this.items.size()]); }
+        java.util.function.Function<java.util.List<String>, String[]> c = more -> more.toArray(new String[this.more.size()]);
+    }"#,
+        &[
+            &format!("Main.java:7: {longer}"),
+            &format!("Main.java:8: {longer}"),
+            &format!("Main.java:12: {longer}"),
+            &format!("Main.java:14: {longer}"),
+        ],
+    );
+    // With its type argument too. What a call gives can be another one the
+    // next time.
+    stops(
+        r#"    static java.util.List<String> next() { return java.util.List.of(); }
+    static class Rows { java.util.List<String> all() { return next(); } }
+    static void of(java.util.List<String> l, String[] there, Rows rows, java.util.Map<String, Integer> map) {
+        String[] a = l.<String>toArray(there);
+        String[] b = l.<String>toArray(new String[l.size()]);
+        String[] c = next().toArray(new String[next().size()]);
+        String[] d = rows.all().toArray(new String[rows.all().size()]);
+        String[] e = next().<String>toArray(new String[0]);
+        Integer[] f = map.values().toArray(new Integer[map.values().size()]);
+        String[][] g = { l.toArray(new String[l.size()]), next().toArray(String[]::new) };
+    }"#,
+        &[
+            &format!("Main.java:5: {longer}"),
+            &format!("Main.java:7: {longer}"),
+            &format!("Main.java:8: {longer}"),
         ],
     );
     // Once, from the class that it is in.
