@@ -207,6 +207,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         json_reads: Default::default(),
         model_types: Vec::new(),
         classes: Default::default(),
+        above: Default::default(),
         recursion_limit: String::new(),
     }
 }
