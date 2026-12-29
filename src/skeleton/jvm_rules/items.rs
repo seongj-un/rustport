@@ -711,7 +711,7 @@ impl<'p> Gen<'p> {
         let body = self.plain_constructor(id, f, &sig)?;
         let guarded = !parts && self.guards(id);
         let inner = if guarded {
-            format!("{}_body", names::bare(&name))
+            self.body_name(id, &name)
         } else {
             name.clone()
         };

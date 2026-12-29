@@ -99,7 +99,7 @@ impl<'p> Gen<'p> {
         let guarded = is_static && self.guards(id);
         let code = match (asks, guarded) {
             (true, _) => self.code_name((id, at)),
-            (_, true) => format!("{}_body", names::bare(&name)),
+            (_, true) => self.body_name(id, &name),
             _ => name.clone(),
         };
         let public = !guarded;
@@ -132,6 +132,27 @@ impl<'p> Gen<'p> {
             );
         }
         self.super_calls(id, (id, at))
+    }
+
+    /// A name for the code of the function `name`, which another one of that
+    /// name runs after the static initialiser.
+    pub(super) fn body_name(&mut self, id: Id, name: &str) -> String {
+        let name = format!("{}_body", names::bare(name));
+        self.functions(id).give(name, |_| Vec::new())
+    }
+
+    /// The names that the functions of a type have.
+    pub(super) fn functions(&mut self, id: Id) -> &mut names::Given {
+        let (decls, names) = (&self.decls, &self.names);
+        self.functions.entry(id).or_insert_with(|| {
+            let mut given = names::Given::default();
+            let methods = names.of_type(decls, id);
+            methods.iter().for_each(|n| given.reserve(n.to_string()));
+            let late = names.late[id].iter().filter(|_| decls[id].late);
+            let constructors = names.constructors[id].iter().chain(late);
+            constructors.for_each(|n| given.reserve(n.clone()));
+            given
+        })
     }
 
     /// `Main.add`, with the parameter types of one of several.

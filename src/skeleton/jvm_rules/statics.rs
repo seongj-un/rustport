@@ -87,10 +87,7 @@ impl<'p> Gen<'p> {
     pub(super) fn statics(&mut self, id: Id) -> Result<(), String> {
         self.quiet_init(id)?;
         let side = naming::static_side(&self.decls, &self.names, id);
-        let mut given = names::Given::default();
-        for name in self.names.of_type(&self.decls, id) {
-            given.reserve(name.to_string());
-        }
+        let mut given = std::mem::take(self.functions(id));
         given.reserve("CLASS".into());
         self.variants_of(id)
             .into_iter()
@@ -124,6 +121,7 @@ impl<'p> Gen<'p> {
         if init {
             self.class_init(id, &side, &cells, &mut given)?;
         }
+        *self.functions(id) = given;
         if self.decls[id].form == Form::Enum && self.has_constant_fields(id) {
             let (name, cell) = (self.names.types[id].clone(), self.cell(id, CONSTANTS));
             let text = format!(

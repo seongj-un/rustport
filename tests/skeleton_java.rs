@@ -4279,6 +4279,76 @@ no order
     );
 }
 
+/// The code of a method that runs the static initialiser first is in a function
+/// of its own, which takes no name of another method.
+#[test]
+fn the_code_of_a_guarded_method_has_a_name_of_its_own() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static class Log {
+        static int count = start();
+        final int n;
+        Log() { n = count; }
+        static int start() { System.out.println("first"); return 1; }
+        static int x() { return count; }
+        static int xBody() { return count + 1; }
+        static int xBody2() { return count + 2; }
+        static int newBody() { return count + 3; }
+    }
+    public static void main(String[] args) {
+        System.out.println("main");
+        System.out.println(Log.x() + " " + Log.xBody() + " " + Log.xBody2() + " " + Log.newBody() + " " + new Log().n);
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Log::init_count",
+            r#"Log::start()"#,
+        ),
+        (
+            "Log::new_body2",
+            r#"Log(Rc::new(LogFields { n: Log::count() }))"#,
+        ),
+        (
+            "Log::start_body",
+            r#"jvm::system::out_println("first");
+1"#,
+        ),
+        (
+            "Log::x_body3",
+            r#"Log::count()"#,
+        ),
+        (
+            "Log::x_body_body",
+            r#"Log::count() + 1"#,
+        ),
+        (
+            "Log::x_body2_body",
+            r#"Log::count() + 2"#,
+        ),
+        (
+            "Log::new_body_body",
+            r#"Log::count() + 3"#,
+        ),
+        (
+            "Main::main",
+            r#"jvm::system::out_println("main");
+jvm::system::out_println(&jvm::concat!(Log::x(), " ", Log::x_body(), " ", Log::x_body2(), " ", Log::new_body(), " ", Log::new().n));"#,
+        ),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"main
+first
+1 2 3 4 1
+"#
+    );
+}
+
 /// A field with the name of one above it is another field, and `super.who()`
 /// is the code of the nearest class above that has some.
 #[test]
@@ -4902,6 +4972,10 @@ fn what_cannot_be_written_stops_with_its_place() {
     stops(
         "    static class Odd extends RuntimeException {\n        @Override public boolean equals(Object o) { return true; }\n        @Override public int hashCode() { return 1; }\n    }",
         &["Main.java:2: the exception Main.Odd with a equals of its own"],
+    );
+    stops(
+        "    static class Up { String who() { return \"u\"; } }\n    static class Low extends Up {\n        static int superWho = 1;\n        @Override String who() { return super.who() + ++superWho; }\n    }",
+        &["Main.java:3: two functions of Low with the name super_who in Rust"],
     );
     // A pattern in a pattern asks too, unless it is of the type that is there.
     stops(
