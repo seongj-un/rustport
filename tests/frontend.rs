@@ -5193,6 +5193,48 @@ function sizeOf(ts: T[]): number { return ts.length; }
     assert_eq!(listed(&read_main(&text)), [], "{text}");
 }
 
+/// Issue #278: the name that was there first may be the only one in use
+/// (`one` of `const one = rows; const all = grow(rows);`). The value of the
+/// later name changed its object, so it is refused; where nothing uses an
+/// earlier name it is not.
+#[test]
+fn a_name_in_use_alone_is_refused_when_the_value_of_a_later_one_changes_its_object() {
+    let base = "const rows = [1];
+function grow(rs: number[]): number[] { rs.push(2); return rs; }
+function sizeOf(rs: number[]): number { return rs.length; }
+class Shop { static items: number[] = [1]; }
+";
+    let second = "second top-level name for an object that changes";
+    for (first, later, used, refused) in [
+        ("const one = rows;", "grow(rows)", "one.length", true),
+        ("const one = rows;", "grow(one)", "rows.length", true),
+        (
+            "const { items: one } = Shop;",
+            "grow(Shop.items)",
+            "one.length",
+            true,
+        ),
+        // Only the later name, or the name its value was computed by.
+        ("const one = rows;", "grow(rows)", "all.length", false),
+        (
+            "const one = rows;",
+            "grow(rows)",
+            "all.length, rows.length",
+            false,
+        ),
+        // No change.
+        ("const one = rows;", "sizeOf(rows)", "one.length", false),
+    ] {
+        let text = format!("{base}{first}\nconst all = {later};\nconsole.log({used});\n");
+        let want = if refused {
+            vec![(5, second), (6, second)]
+        } else {
+            vec![]
+        };
+        assert_eq!(listed(&read_main(&text)), want, "{text}");
+    }
+}
+
 /// Review of PR #215: `const best = rows[0]` is a value of its own while
 /// only `rows` changes (`rows.push(..)`), or what changed `rows[0]` ran
 /// before there was a `best`; a change of the element itself is refused, by
