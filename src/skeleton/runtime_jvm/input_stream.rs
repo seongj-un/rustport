@@ -2,13 +2,13 @@
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek};
 use std::os::fd::AsFd;
 use std::rc::Rc;
 
-use super::exceptions::{io_error, stream_closed};
+use super::exceptions::{io_error, out_of_memory, stream_closed};
 use super::object::identity_object;
-use super::{Array, Throwable};
+use super::{Array, JString, Throwable};
 
 /// A Java `InputStream`: `System.in` or a `FileInputStream`. Copies are the
 /// same one, and take turns.
@@ -20,8 +20,9 @@ use super::{Array, Throwable};
 pub struct InputStream(Rc<RefCell<State>>);
 
 struct State {
-    /// A `FileInputStream`, which does not read ahead.
-    file: bool,
+    /// The name a `FileInputStream` was opened with. That one does not read
+    /// ahead.
+    file: Option<JString>,
     /// `None` once the stream is closed.
     from: Option<Box<dyn Supply>>,
     /// What was read ahead, and how much of it is given already.
@@ -37,6 +38,61 @@ const AHEAD: usize = 8192;
 trait Supply: Read {
     /// Whether there may be more without waiting, after a read.
     fn more(&self) -> bool;
+
+    /// How many bytes a file has, and how many of them are read.
+    fn length_and_place(&mut self) -> Option<(u64, u64)> {
+        None
+    }
+}
+
+/// How many bytes `readAllBytes` gives. An array has no more than
+/// `Integer.MAX_VALUE` elements. The JDK makes one that long for a file
+/// whose length the system says, and one that is 8 shorter of bytes it
+/// counts as they come.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Most {
+    pub(super) known: u64,
+    pub(super) counted: u64,
+}
+
+impl Most {
+    pub(super) const OF_JAVA: Most = Most {
+        known: i32::MAX as u64,
+        counted: i32::MAX as u64 - 8,
+    };
+
+    /// `OutOfMemoryError` for a file that is too long, before it is read.
+    /// `what` is said behind the reason.
+    pub(super) fn check_known(
+        self,
+        length: u64,
+        what: impl FnOnce() -> JString,
+    ) -> Result<(), Throwable> {
+        if length <= self.known {
+            return Ok(());
+        }
+        let message = JString::new("Required array size too large");
+        Err(out_of_memory(message.concat(what())))
+    }
+
+    /// The same for the bytes that came so far.
+    pub(super) fn check_counted(self, bytes: usize) -> Result<(), Throwable> {
+        match bytes as u64 <= self.counted {
+            true => Ok(()),
+            false => Err(out_of_memory("Required array size too large")),
+        }
+    }
+
+    /// The same for a file that turned out longer than the system said.
+    pub(super) fn check_grown(self, bytes: usize) -> Result<(), Throwable> {
+        let most = self.known;
+        match bytes as u64 <= most {
+            true => Ok(()),
+            false => Err(out_of_memory(format!(
+                "Required array length {most} + 1 is too large"
+            ))),
+        }
+    }
 }
 
 /// A file: a read that gave less than it was asked for was the last one.
@@ -59,6 +115,27 @@ impl<R: Read> Supply for Ready<R> {
     }
 }
 
+/// The file of a `FileInputStream`.
+struct Opened(Ready<File>);
+
+impl Read for Opened {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(to)
+    }
+}
+
+impl Supply for Opened {
+    fn more(&self) -> bool {
+        self.0.more()
+    }
+
+    fn length_and_place(&mut self) -> Option<(u64, u64)> {
+        let what = self.0.from.metadata().ok()?;
+        let place = self.0.from.stream_position();
+        what.is_file().then_some((what.len(), place.ok()?))
+    }
+}
+
 /// A pipe or a terminal. A read that filled its room says nothing of what
 /// is left, and one more could wait for it, so this asks for more than
 /// there can be at a time and hands that out.
@@ -70,7 +147,11 @@ struct Waited<R> {
     given: usize,
 }
 
-/// More than a pipe holds, which is 65536 bytes.
+/// More than a pipe holds, which is 65536 bytes. A pipe that was made
+/// larger, or a socket, may give exactly this much at once with nothing
+/// behind it. Then this waits for the next byte before the program sees
+/// what came, where the JDK goes on; the system tells how much is left only
+/// by a call the standard library does not have.
 const ROOM: usize = 2 * 65536;
 
 impl<R: Read> Read for Waited<R> {
@@ -100,8 +181,8 @@ impl State {
     /// Reads into `to` what one call gives, 0 at the end.
     fn read(&mut self, to: &mut [u8]) -> Result<usize, Throwable> {
         let closed = || match self.file {
-            true => Throwable::new("java.io.IOException", "Stream Closed"),
-            false => stream_closed(),
+            Some(_) => Throwable::new("java.io.IOException", "Stream Closed"),
+            None => stream_closed(),
         };
         let from = self.from.as_mut().ok_or_else(closed)?;
         loop {
@@ -141,30 +222,31 @@ impl InputStream {
     }
 
     /// As `System.in` when that is a file.
-    pub(crate) fn over(from: impl Read + 'static) -> InputStream {
-        InputStream::made(Ready { from, short: false }, false)
+    pub(super) fn over(from: impl Read + 'static) -> InputStream {
+        InputStream::made(Ready { from, short: false }, None)
     }
 
     /// As `System.in` when that is a pipe or a terminal.
-    pub(crate) fn waited(from: impl Read + 'static) -> InputStream {
+    pub(super) fn waited(from: impl Read + 'static) -> InputStream {
         let from = Waited {
             from,
             room: Vec::new(),
             end: 0,
             given: 0,
         };
-        InputStream::made(from, false)
+        InputStream::made(from, None)
     }
 
-    pub(super) fn of_file(file: File) -> InputStream {
+    /// The file `name`, which is open.
+    pub(super) fn of_file(file: File, name: JString) -> InputStream {
         let from = Ready {
             from: file,
             short: false,
         };
-        InputStream::made(from, true)
+        InputStream::made(Opened(from), Some(name))
     }
 
-    fn made(from: impl Supply + 'static, file: bool) -> InputStream {
+    fn made(from: impl Supply + 'static, file: Option<JString>) -> InputStream {
         InputStream(Rc::new(RefCell::new(State {
             file,
             from: Some(Box::new(from)),
@@ -206,21 +288,42 @@ impl InputStream {
         })
     }
 
-    /// `s.readAllBytes()`: the rest.
+    /// `s.readAllBytes()`: the rest. `OutOfMemoryError` when that is more
+    /// than an array holds.
     pub fn read_all_bytes(&self) -> Result<Array<i8>, Throwable> {
-        {
+        self.rest(Most::OF_JAVA)
+    }
+
+    pub(super) fn rest(&self, most: Most) -> Result<Array<i8>, Throwable> {
+        let is_known = {
             let state = &mut *self.0.borrow_mut();
-            if state.file && state.from.is_none() && !state.all {
+            if state.file.is_some() && state.from.is_none() && !state.all {
                 // The JDK first asks the system how long the file is.
                 return Err(Throwable::new("java.io.IOException", "Bad file descriptor"));
             }
             state.all = true;
-        }
+            let from = state.from.as_mut();
+            let file = from.and_then(|from| from.length_and_place());
+            match (&state.file, file) {
+                (Some(name), Some((length, at))) if length > at => {
+                    let left = length - at;
+                    let sizes = format!(": {left} = {length} - {at}");
+                    let what = || JString::new(" for ").concat(name).concat(sizes);
+                    most.check_known(left, what)?;
+                    true
+                }
+                _ => false,
+            }
+        };
         let (mut all, mut part) = (Vec::new(), vec![0; AHEAD]);
         loop {
             match self.fetch(&mut part)? {
                 0 => return Ok(all.into()),
                 n => all.extend(part[..n].iter().map(|b| *b as i8)),
+            }
+            match is_known {
+                true => most.check_grown(all.len())?,
+                false => most.check_counted(all.len())?,
             }
         }
     }
@@ -245,7 +348,7 @@ impl InputStream {
     /// The same, with how many bytes it has by the time the reading fails.
     fn fetch_until(&self, to: &mut [u8], n: &mut usize) -> Result<(), Throwable> {
         let state = &mut *self.0.borrow_mut();
-        if state.file && state.is_empty() {
+        if state.file.is_some() && state.is_empty() {
             if !to.is_empty() {
                 *n = state.read(to)?;
             }
@@ -292,6 +395,6 @@ impl InputStream {
 }
 
 identity_object!(InputStream, |s: &InputStream| match s.0.borrow().file {
-    true => "java.io.FileInputStream",
-    false => "java.io.BufferedInputStream",
+    Some(_) => "java.io.FileInputStream",
+    None => "java.io.BufferedInputStream",
 });

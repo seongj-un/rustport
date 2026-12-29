@@ -551,6 +551,8 @@ public class JvmFiles extends JvmIo {
     }
 
     /** The files that the cases begin with. */
+    static boolean withLoop;
+
     static void again() {
         try {
             if (Files.exists(base)) remove(base);
@@ -560,6 +562,7 @@ public class JvmFiles extends JvmIo {
             Files.createSymbolicLink(base.resolve("link"), base.resolve("ok"));
             Files.createSymbolicLink(base.resolve("broken"), base.resolve("nothing"));
             Files.createSymbolicLink(base.resolve("dirlink"), base.resolve("dir"));
+            if (withLoop) Files.createSymbolicLink(base.resolve("loop"), base.resolve("loop"));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -579,6 +582,11 @@ public class JvmFiles extends JvmIo {
             }
             kase(name, () -> reads(name) + "\n" + writes(name));
         }
+        withLoop = true;
+        again();
+        for (String name : List.of("loop", "loop/x", "loop/x/y")) kase(name, () -> reads(name) + "\n" + writes(name));
+        withLoop = false;
+        again();
         kase("wrong UTF-8", () -> {
             StringBuilder b = new StringBuilder();
             Path file = base.resolve("wrong");
@@ -610,6 +618,15 @@ public class JvmFiles extends JvmIo {
                         b.append(' ');
                     }
                 }
+            }
+            return b.toString();
+        });
+        kase("wrong UTF-8 after a carriage return and a newline", () -> {
+            StringBuilder b = new StringBuilder();
+            for (String wrong : WRONG) {
+                InputStream in = new ByteArrayInputStream(HexFormat.of().parseHex("410D0A" + wrong));
+                BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()), 2);
+                b.append(result(r::readLine)).append(result(r::ready)).append(result(r::readLine)).append(' ');
             }
             return b.toString();
         });
@@ -770,10 +787,11 @@ public class JvmFiles extends JvmIo {
                     for (String s : List.of("NAME", "EMPTY", "NONE", "KOREAN", "", "A=B", "NAME=x", "A\0B")) show("[" + System.getenv(s) + "]");
                 }
                 case "nothing is flushed" -> {
-                    PrintWriter small = new PrintWriter("small"), large = new PrintWriter(new FileWriter("large")), direct = new PrintWriter(new OutputStreamWriter(new FileOutputStream("direct")));
+                    PrintWriter small = new PrintWriter("small"), large = new PrintWriter(new FileWriter("large")), direct = new PrintWriter(new OutputStreamWriter(new FileOutputStream("direct"))), wide = new PrintWriter(new FileWriter("wide"));
                     BufferedWriter lines = Files.newBufferedWriter(Path.of("lines"));
                     for (int i = 0; i < 3000; i++) {
                         if (i < 100) small.println("line " + i);
+                        if (i < 9) wide.printf("%200d%-600s%0300d", i, "x", i);
                         large.println("line " + i);
                         direct.printf("%d,", i);
                         lines.write("line " + i);

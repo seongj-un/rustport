@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::exceptions::null_pointer_message;
-use super::format::format_to;
+use super::format::format_apart;
 use super::object::identity_object;
 use super::writer::Target;
 use super::{
@@ -179,8 +179,16 @@ impl PrintWriter {
             self.0.borrow_mut().failed = true;
             return Ok(());
         }
-        let write = &mut |piece: &JString| self.0.borrow_mut().write(|to| to.text(piece));
-        format_to(write, format, args)?;
+        // The spaces go one by one, which a writer that is never closed
+        // shows.
+        let write = |text: &JString| self.0.borrow_mut().write(|to| to.text(text));
+        let space = JString::new(" ");
+        let write = &mut |before, text: &JString, after| {
+            (0..before).for_each(|_| write(&space));
+            write(text);
+            (0..after).for_each(|_| write(&space));
+        };
+        format_apart(write, &format.into(), args)?;
         if self.0.borrow().auto_flush {
             self.flush();
         }

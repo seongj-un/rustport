@@ -16,7 +16,10 @@ use super::{JString, Throwable};
 // Issue #71: the most permission bits the program may give a file and a
 // folder it makes, from the original's calls (`None`: no cap). `src/main.rs`
 // seals them before anything else runs; a later call changes nothing. Until
-// then nothing can be made. Not public: the prompt shows the public items
+// then no file and no folder can be made. That is all it says: an option
+// such as `APPEND` or `TRUNCATE_EXISTING` alone makes no file, so it writes
+// or empties one that is there already, whatever the caps are and also
+// before they are sealed. Not public: the prompt shows the public items
 // only.
 pub(crate) fn seal_mode_caps(file: Option<u32>, folder: Option<u32>) {
     let _ = MODE_CAPS.set(Some(ModeCaps { file, folder }));
