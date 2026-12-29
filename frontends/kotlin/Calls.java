@@ -260,7 +260,7 @@ final class Calls extends Walk {
 
     /** A class is used: its static initialisation runs if it has not. */
     private void uses(IrElement at, Project.TypeInfo used) {
-        if (used == null || used == type || type == null || used.starts.isEmpty() && used.instance == null) {
+        if (used == null || used == type || type == null) {
             return;
         }
         for (Project.TypeInfo each = type; each != null; each = each.superclass()) {

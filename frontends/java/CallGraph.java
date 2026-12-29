@@ -180,19 +180,40 @@ final class CallGraph {
         spread();
         inText(units);
         // A static initialiser that fails: the class that needed it gets another exception.
+        Deque<Unit> late = new ArrayDeque<>();
         for (Unit unit : units) {
             for (Call call : unit.calls) {
-                if (call.starts && !(call.to.raises.isEmpty() && call.to.traps.isEmpty())) {
-                    if (isNoticed(unit, call.in, failedStart)) {
-                        raise(unit, call.in, failedStart, call.because);
-                    } else {
-                        unit.traps.add(failedStart);
-                    }
+                if (call.starts && fails(call.to)) {
+                    needed(call, late);
+                }
+            }
+        }
+        while (!late.isEmpty()) {
+            for (Call call : late.poll().callers) {
+                if (call.starts) {
+                    needed(call, late);
                 }
             }
         }
         spread();
         inText(units);
+    }
+
+    private static boolean fails(Unit unit) {
+        return !(unit.raises.isEmpty() && unit.traps.isEmpty());
+    }
+
+    /** A static initialisation that fails was needed here; {@code late} gets one that fails because of it, as of a class below. */
+    private void needed(Call call, Deque<Unit> late) {
+        boolean failed = fails(call.from);
+        if (isNoticed(call.from, call.in, failedStart)) {
+            raise(call.from, call.in, failedStart, call.because);
+        } else {
+            call.from.traps.add(failedStart);
+        }
+        if (call.from.isStart && !failed && fails(call.from)) {
+            late.add(call.from);
+        }
     }
 
     /**

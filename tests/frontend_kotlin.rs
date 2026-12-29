@@ -2032,6 +2032,27 @@ fn a_null_of_the_jdk_is_followed_into_what_holds_it() {
     assert_eq!(found, expected);
 }
 
+/// `Sub` has nothing static of its own, but to make one initialises `Base`.
+#[test]
+fn a_class_starts_the_one_above_it() {
+    let program = read(
+        r#"open class Base { companion object { val n = "x".toInt() } }
+open class Mid(val m: Int) : Base()
+class Sub(val k: Int) : Mid(k)
+
+fun made(): Int = Sub(1).k
+
+fun main() {
+    println(made())
+}
+"#,
+    );
+    assert_eq!(unsupported(&program), []);
+    let main = part(&program, "MainKt");
+    let line = "  made() i32 traps ExceptionInInitializerError";
+    assert!(main.lines().any(|l| l == line), "{main}");
+}
+
 /// With a default of another type than the values it is no member of `Map`,
 /// but an extension of the library.
 #[test]
