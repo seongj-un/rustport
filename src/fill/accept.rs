@@ -5,10 +5,9 @@
 //! - a signature the rules wrote must come back unchanged (receiver,
 //!   parameter names and types, return type);
 //! - no `unsafe` or `extern`, no crate outside the allowed list, no process
-//!   started (`std::process` beyond exiting; a Python crate no
-//!   `std::process` at all, the runtime exits), no network, and no file
-//!   written unless the original (TypeScript or Python) function writes
-//!   files;
+//!   started (`std::process` beyond exiting; a Python, C, Go or Java crate
+//!   no `std::process` at all, the runtime exits), no network, and no file
+//!   written unless the original function writes files;
 //! - functions the rules wrote, and items other than functions, `use` lines,
 //!   helper types, consts and `impl` blocks, are not taken.
 
@@ -22,8 +21,8 @@ use syn::parse::Parser;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
 use crate::skeleton::{
-    Filled, RUNTIME_C_WRITES, RUNTIME_GO_WRITES, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton,
-    Slot, SlotKind,
+    Filled, RUNTIME_C_WRITES, RUNTIME_GO_WRITES, RUNTIME_JS_WRITES, RUNTIME_JVM_WRITES,
+    RUNTIME_PY_WRITES, Skeleton, Slot, SlotKind,
 };
 
 /// Path roots every module may use besides the allowed crates and the
@@ -933,6 +932,8 @@ impl Reader<'_> {
             "C"
         } else if self.ask.skeleton.is_go() {
             "Go"
+        } else if self.ask.skeleton.is_java() {
+            "Java"
         } else {
             "TypeScript"
         }
@@ -942,8 +943,8 @@ impl Reader<'_> {
     /// original changes files. Each is called where it is named (not
     /// taken as a value, which would hide the calls); in a closure or a
     /// nested function only where the original's write is in a function
-    /// literal; and in TypeScript and Go a slot makes no more calls of one
-    /// function than the frontend recorded calls of its original
+    /// literal; and in TypeScript, Go and Java a slot makes no more calls of
+    /// one function than the frontend recorded calls of its original
     /// (`os.MkdirAll` for `rt_mkdir_all`). A mode the frontend could not
     /// follow is refused (issue #43; `convert` stops before asking for
     /// such a function, issue #45).
@@ -967,15 +968,22 @@ impl Reader<'_> {
         // called, past the count below (PR #70 review): taken only where
         // the frontend recorded the original's write in a function
         // literal (Go `func(..) {..}`, a TypeScript arrow or function
-        // expression; Python a `lambda` or nested `def` in the source; C
-        // has none).
+        // expression, a Java lambda or method reference; Python a `lambda`
+        // or nested `def` in the source; C has none). The body of a Java
+        // `try` is a closure in Rust and no function literal in Java.
         problems.extend(opaque_macro_problems(tokens, self.runtime_writes()));
-        let in_closures = rt_in_closures(tokens, self.runtime_writes());
+        let tries = self.ask.skeleton.is_java();
+        let in_closures = rt_in_closures(tokens, self.runtime_writes(), tries);
         if !in_closures.is_empty() && !self.function_literal_writes(slot) {
             problems.push(format!(
-                "원본 {} 함수의 파일 쓰기는 함수 리터럴(클로저) 안에 있지 않으므로, 클로저나 중첩 함수 안에서 파일을 바꾸는 런타임 함수를 부를 수 없습니다: {}. 자리 함수 본문에서 바로 부르세요",
+                "원본 {} 함수의 파일 쓰기는 함수 리터럴(클로저) 안에 있지 않으므로, 클로저나 중첩 함수 안에서 파일을 바꾸는 런타임 함수를 부를 수 없습니다: {}. 자리 함수 본문에서 바로 부르세요{}",
                 self.lang(),
-                in_closures.into_iter().collect::<Vec<_>>().join(", ")
+                in_closures.into_iter().collect::<Vec<_>>().join(", "),
+                if tries {
+                    "(try의 본문은 그 자리에 쓴 jvm::attempt(|| ..)의 클로저이면 됩니다)"
+                } else {
+                    ""
+                }
             ));
         }
         let lang = self.lang();
@@ -986,6 +994,8 @@ impl Reader<'_> {
             PY_WRITE_CALLS
         } else if skeleton.is_c() {
             return problems;
+        } else if skeleton.is_java() {
+            JAVA_WRITE_CALLS
         } else {
             TS_WRITE_CALLS
         };
@@ -1016,7 +1026,7 @@ impl Reader<'_> {
         // (TypeScript's writeFileSync with `flag: "a"` is rt_append_file).
         let mut recorded: BTreeMap<String, usize> = BTreeMap::new();
         for record in &slot.file_modes {
-            let last = record.call.rsplit('.').next().unwrap_or(&record.call);
+            let last = original_name(&record.call);
             if let Some(call) = known.iter().find(|c| c.originals.contains(&last)) {
                 *recorded.entry(call.family()).or_default() += 1;
             }
@@ -1178,6 +1188,14 @@ impl Reader<'_> {
             );
             go_standard_streams(&flat, &tokens_for_writes, &mut problems);
         }
+        if self.ask.skeleton.is_java() {
+            no_std_process(
+                &flat,
+                "Java 변환에서는 std::process를 쓸 수 없습니다. System.exit(n)은 jvm::system::exit(n)입니다",
+                &mut problems,
+            );
+            java_standard_streams(&flat, &tokens_for_writes, &mut problems);
+        }
         // `::name` at the start of a path.
         for (i, token) in flat.iter().enumerate() {
             if let (Tok::PathSep, Some(Tok::Ident(name))) = (token, flat.get(i + 1)) {
@@ -1226,8 +1244,8 @@ impl Reader<'_> {
         }
     }
 
-    /// Whether the original writes in a function literal: Go and
-    /// TypeScript as the frontend recorded each call, Python by a `lambda`
+    /// Whether the original writes in a function literal: Go, TypeScript
+    /// and Java as the frontend recorded each call, Python by a `lambda`
     /// or a nested `def` in the source; C has none.
     fn function_literal_writes(&self, slot: &Slot) -> bool {
         if self.ask.skeleton.is_python() {
@@ -1245,6 +1263,8 @@ impl Reader<'_> {
             RUNTIME_C_WRITES
         } else if self.ask.skeleton.is_go() {
             RUNTIME_GO_WRITES
+        } else if self.ask.skeleton.is_java() {
+            RUNTIME_JVM_WRITES
         } else {
             RUNTIME_JS_WRITES
         }
@@ -1258,6 +1278,8 @@ impl Reader<'_> {
             "c::fopen(r, rb), c::rt_fopen_write(w, wb, a, ab), c::fgets, c::fread, c::getc, c::fputs, c::fwrite, c::fprintf, c::fflush, c::fclose"
         } else if self.ask.skeleton.is_go() {
             "go::os::read_file, go::os::open, go::os::rt_write_file, go::os::rt_create, go::os::rt_open_file, go::os::rt_mkdir, go::os::rt_mkdir_all"
+        } else if self.ask.skeleton.is_java() {
+            "jvm::files(exists, read_string, read_all_lines, new_buffered_reader, rt_write_string, rt_write_lines, rt_new_buffered_writer, rt_create_directories), jvm::FileReader::open, jvm::FileInputStream::open, jvm::FileWriter::rt_open, jvm::FileOutputStream::rt_open, jvm::PrintWriter::rt_open, jvm::File(exists, is_file, rt_create_new_file, rt_mkdir, rt_mkdirs)"
         } else {
             "js::read_file_utf8, js::read_stdin_utf8, js::exists, js::rt_write_file, js::rt_append_file, js::rt_mkdir"
         };
@@ -1267,8 +1289,8 @@ impl Reader<'_> {
     }
 }
 
-/// Python and C crates use no `std::process` at all (decision 7: only
-/// the runtime exits, after writing out what waits): `std::process`, and
+/// Python, C, Go and Java crates use no `std::process` at all (decision 7:
+/// only the runtime exits, after writing out what waits): `std::process`, and
 /// the items TypeScript may use (`process::exit`), are refused. Other
 /// `process::` items are refused for every language already.
 fn no_std_process(flat: &[Tok], message: &str, problems: &mut BTreeSet<String>) {
@@ -1329,8 +1351,20 @@ fn go_standard_streams(flat: &[Tok], tokens: &TokenStream, problems: &mut BTreeS
     standard_streams(flat, tokens, MESSAGE, "Go", true, problems);
 }
 
+/// Java: the same through the JVM runtime. `System.out.print` goes out at
+/// once, while std's stdout keeps a line until its newline: a prompt would
+/// wait, and what goes to `System.err` next would come before it. A closed
+/// stdout ends `println!` with a panic, where Java only remembers the error;
+/// and std::io::stdin would take input a `Scanner` or `BufferedReader` on
+/// `jvm::system::input()` has buffered. The runtime has no macro of these
+/// names (`jvm::printf!`, `jvm::eprintf!`).
+fn java_standard_streams(flat: &[Tok], tokens: &TokenStream, problems: &mut BTreeSet<String>) {
+    const MESSAGE: &str = "Java 변환에서는 표준 입출력을 런타임으로만 씁니다: System.out의 println, print, printf는 jvm::system::out_println, jvm::system::out_print, jvm::printf!이고 System.err는 jvm::system::err_println, jvm::system::err_print, jvm::eprintf!, System.in은 jvm::system::input()입니다(std의 println!, print!, eprintln!, eprint!, dbg!, std::io::stdout/stderr/stdin 금지)";
+    standard_streams(flat, tokens, MESSAGE, "Java", false, problems);
+}
+
 /// The printing macros and std::io's streams, refused with `message`
-/// (`c_standard_streams`, `go_standard_streams`). With `runtime_macros`, a
+/// (`c_standard_streams`, `go_standard_streams`, `java_standard_streams`). With `runtime_macros`, a
 /// printing macro under a path other than `std` or `core` is the
 /// runtime's (`go::println!`). `lang` names the language in the problem
 /// about renaming `io`.
@@ -1995,6 +2029,70 @@ const GO_WRITE_CALLS: &[WriteCall] = &[
     },
 ];
 
+/// Java: one runtime call for one call of the original, by the member's
+/// name. `new FileWriter(..)`, `new FileOutputStream(..)` and `new
+/// PrintWriter(..)` are all `new` in the records and `rt_open` or
+/// `rt_open_with` here, so they are one family; `Files.write` is two
+/// functions, by its argument.
+const JAVA_WRITE_CALLS: &[WriteCall] = &[
+    WriteCall {
+        runtime: "rt_open",
+        originals: &["new"],
+    },
+    WriteCall {
+        runtime: "rt_open_with",
+        originals: &["new"],
+    },
+    WriteCall {
+        runtime: "rt_create_new_file",
+        originals: &["createNewFile"],
+    },
+    WriteCall {
+        runtime: "rt_mkdir",
+        originals: &["mkdir"],
+    },
+    WriteCall {
+        runtime: "rt_mkdirs",
+        originals: &["mkdirs"],
+    },
+    WriteCall {
+        runtime: "rt_write",
+        originals: &["write"],
+    },
+    WriteCall {
+        runtime: "rt_write_lines",
+        originals: &["write"],
+    },
+    WriteCall {
+        runtime: "rt_write_string",
+        originals: &["writeString"],
+    },
+    WriteCall {
+        runtime: "rt_new_buffered_writer",
+        originals: &["newBufferedWriter"],
+    },
+    WriteCall {
+        runtime: "rt_create_file",
+        originals: &["createFile"],
+    },
+    WriteCall {
+        runtime: "rt_create_directory",
+        originals: &["createDirectory"],
+    },
+    WriteCall {
+        runtime: "rt_create_directories",
+        originals: &["createDirectories"],
+    },
+];
+
+/// The name of the function a record's call is of: `MkdirAll` of
+/// `os.MkdirAll`, and of Java's member with its parameter types
+/// (`java.nio.file.Files.write(Path,byte[],OpenOption[])`) `write`.
+fn original_name(call: &str) -> &str {
+    let name = call.split('(').next().unwrap_or(call);
+    name.rsplit('.').next().unwrap_or(name)
+}
+
 /// Python: `Path.rt_mkdir(parents, exist_ok, mode)` (no records, so
 /// neither `originals` nor counts are compared).
 const PY_WRITE_CALLS: &[WriteCall] = &[WriteCall {
@@ -2049,9 +2147,27 @@ fn rt_write_calls(tokens: TokenStream, writes: &[&str]) -> (Vec<String>, Vec<Str
 /// function or a nested `impl` (the item's own body is not one). A
 /// macro's arguments are read as expressions; tokens that are none count
 /// when they hold `|`, `fn` or `move`.
-fn rt_in_closures(tokens: &TokenStream, writes: &[&str]) -> BTreeSet<String> {
+///
+/// `tries`: the closure given to `jvm::attempt(|| ..)`, the body of a Java
+/// `try`, is not one either: the runtime calls it once, where it stands.
+fn rt_in_closures(tokens: &TokenStream, writes: &[&str], tries: bool) -> BTreeSet<String> {
+    /// The body of the `try` this call is.
+    fn try_body(call: &syn::ExprCall) -> Option<&syn::Expr> {
+        let syn::Expr::Path(p) = &*call.func else {
+            return None;
+        };
+        let mut names = p.path.segments.iter().rev().map(|s| &s.ident);
+        if names.next()? != "attempt" || names.next()? != "jvm" || call.args.len() != 1 {
+            return None;
+        }
+        match call.args.first()? {
+            syn::Expr::Closure(c) => Some(&c.body),
+            _ => None,
+        }
+    }
     struct Finder<'w> {
         writes: &'w [&'w str],
+        tries: bool,
         depth: usize,
         found: BTreeSet<String>,
     }
@@ -2086,6 +2202,12 @@ fn rt_in_closures(tokens: &TokenStream, writes: &[&str]) -> BTreeSet<String> {
             self.depth -= 1;
         }
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if self.tries
+                && let Some(body) = try_body(call)
+            {
+                self.visit_expr(body);
+                return;
+            }
             if let syn::Expr::Path(p) = &*call.func
                 && let Some(last) = p.path.segments.last()
             {
@@ -2125,8 +2247,17 @@ fn rt_in_closures(tokens: &TokenStream, writes: &[&str]) -> BTreeSet<String> {
             }
         }
     }
+    // The module's own import makes `jvm` the runtime (`jvm_rules`), unless
+    // the item gives the name to something else: then it stands somewhere
+    // without `::` after it.
+    let mut flat = Vec::new();
+    flatten(tokens.clone(), &mut flat);
+    let runtime = flat.iter().enumerate().all(|(i, t)| {
+        !matches!(t, Tok::Ident(w) if w == "jvm") || matches!(flat.get(i + 1), Some(Tok::PathSep))
+    });
     let mut finder = Finder {
         writes,
+        tries: tries && runtime,
         depth: 0,
         found: BTreeSet::new(),
     };
