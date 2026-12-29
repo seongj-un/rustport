@@ -186,6 +186,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - Java는 `o instanceof Box<?>`에서 클래스만 보고, Rust는 `Box<String>`과 `Box<Integer>`를 다른 타입으로 봅니다. `Object`에 담긴 제네릭 클래스를 다른 타입 인자로 묻거나 비교하면, 또는 제네릭 클래스가 구현한 인터페이스인지 물으면(`o instanceof Shown`) 거짓이라고 하지 않고 이유를 말하며 멈춥니다. 뼈대가 제네릭 클래스에 적는 `GENERIC`(Java 이름)으로 알아봅니다.
 
+- null에서 필드를 읽거나 메서드를 부르면 Java는 `NullPointerException`에 이유를 적습니다(`Cannot invoke "String.length()" because "<local1>" is null`). 옮긴 프로그램의 예외에는 메시지가 없습니다. `getMessage()`는 null이고, 잡지 않았을 때 오류 출력에는 클래스 이름만 나옵니다. 프로그램이나 JDK가 메시지를 준 것(`Objects.requireNonNull(x, "message")`)은 같습니다.
+
 ## 파일 권한
 
 다른 언어와 같은 원칙입니다([convert.md](convert.md)의 파일 권한). Java가 파일을 만드는 호출은 권한 인자가 없어 언제나 0666, 폴더는 0777이고 프로그램의 상한도 그것입니다. 생성자와 초기값 안의 호출, 메서드 참조(`File::mkdirs`)도 셉니다.
