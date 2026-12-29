@@ -56,7 +56,6 @@ import org.jetbrains.kotlin.ir.expressions.IrSetValue;
 import org.jetbrains.kotlin.ir.expressions.IrSpreadElement;
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin;
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation;
-import org.jetbrains.kotlin.ir.expressions.IrSyntheticBody;
 import org.jetbrains.kotlin.ir.expressions.IrThrow;
 import org.jetbrains.kotlin.ir.expressions.IrTry;
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator;
@@ -152,17 +151,12 @@ final class Check extends Walk {
     public void visitElement(IrElement tree) {
         int around = place;
         place = tree.getStartOffset() >= 0 ? tree.getStartOffset() : place;
-        if (KNOWN.stream().noneMatch(k -> k.isInstance(tree)) || tree instanceof IrSyntheticBody && !isOfEnum(tree)) {
+        if (KNOWN.stream().noneMatch(k -> k.isInstance(tree))) {
             outside(tree, "syntax outside the Kotlin range (" + tree.getClass().getSimpleName().replaceAll("^Ir|Impl$", "") + ")");
         } else {
             children(tree);
         }
         place = around;
-    }
-
-    /** {@code values()}, {@code valueOf(..)} and {@code entries}: they have no code of their own. */
-    private static boolean isOfEnum(IrElement tree) {
-        return tree instanceof IrSyntheticBody;
     }
 
     // Declarations.

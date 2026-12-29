@@ -940,7 +940,9 @@ final class Calls extends Walk {
                 }
                 long value = number.longValue();
                 boolean isCount = value > 0 || value == 0 && !NOT_ZERO.contains(member.name());
-                if (RISING.contains(member.name()) ? value <= before : !isCount || RADIX.contains(member.name()) && (value < 2 || value > 36)) {
+                // nextInt(5) starts at 0.
+                boolean isRising = RISING.contains(member.name()) && (before != Long.MIN_VALUE || i < args.size() - 1);
+                if (isRising ? value <= before : !isCount || RADIX.contains(member.name()) && (value < 2 || value > 36)) {
                     return false;
                 }
                 before = value;

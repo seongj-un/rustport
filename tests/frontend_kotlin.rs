@@ -2079,6 +2079,36 @@ fun main() {
     assert_eq!(unsupported(&program), [(11, text), (12, hash), (13, text)]);
 }
 
+/// `nextInt(5)` starts at 0, so that no number is in `nextInt(0)`.
+#[test]
+fn a_random_number_needs_a_range() {
+    let program = read(
+        r#"import kotlin.random.Random
+
+fun none(): Int = Random(1).nextInt(0)
+fun below(): Int = Random(1).nextInt(-5)
+fun some(): Int = Random(1).nextInt(5)
+fun between(): Int = Random(1).nextInt(-5, 5)
+fun nothing(): Int = Random(1).nextInt(5, 5)
+
+fun main() {
+    println(none() + below() + some() + between() + nothing())
+}
+"#,
+    );
+    assert_eq!(unsupported(&program), []);
+    let main = part(&program, "MainKt");
+    for line in [
+        "  none() i32 traps IllegalArgumentException",
+        "  below() i32 traps IllegalArgumentException",
+        "  some() i32",
+        "  between() i32",
+        "  nothing() i32 traps IllegalArgumentException",
+    ] {
+        assert!(main.lines().any(|l| l == line), "{line}\n{main}");
+    }
+}
+
 /// With a default of another type than the values it is no member of `Map`,
 /// but an extension of the library.
 #[test]
