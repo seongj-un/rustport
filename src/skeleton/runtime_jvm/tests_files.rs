@@ -842,6 +842,43 @@ fn paths_match_the_jdk() {
     runs(PATH_SWEEP, path_run);
 }
 
+/// `for`, `forEach` and `iterator()`.
+#[test]
+fn a_path_is_gone_through_name_by_name() {
+    let mut c = Cases::of(NAME_CASES);
+    for (name, _) in NAME_CASES {
+        c.case(name, || {
+            let p = Path::of(*name, &[]).unwrap();
+            let one = |q: &Path| rs(&q.to_jstring());
+            let mut b = String::new();
+            for q in &p {
+                b += &format!("{}{}{} ", one(&q), q.is_absolute(), q.get_name_count());
+            }
+            let done = p.for_each(|q| {
+                b += &format!("{};", one(&q));
+                match one(&q) == "b" {
+                    true => Err(Throwable::new("java.lang.IllegalStateException", "b")),
+                    false => Ok(()),
+                }
+            });
+            b += &shown(done.map(|()| js("all")));
+            let (it, other) = (p.iterator(), p.iterator());
+            while it.has_next() {
+                b += &shown(it.next());
+            }
+            b += &shown(it.next());
+            b += &shown(it.remove().map(|()| js("")));
+            b + &format!(
+                "{}{}{}",
+                other.has_next(),
+                it.same(&other),
+                it.same(&it.clone())
+            )
+        });
+    }
+    c.report();
+}
+
 // ------------------------------------------------------- opening files
 
 #[test]
