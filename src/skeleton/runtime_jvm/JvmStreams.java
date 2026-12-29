@@ -546,6 +546,15 @@ public class JvmStreams extends JvmCases {
             + LongStream.of(1, 2).mapToObj(x -> "n" + x).toList() + LongStream.range(0, 9).skip(2).limit(3).takeWhile(x -> x < 4).boxed().toList() + LongStream.of(1, 2).reduce((a, b) -> a - b) + Arrays.toString(LongStream.of(1, 2).toArray()) + LongStream.of(1).anyMatch(x -> x == 1)
             + DoubleStream.of(2.5, 1.5).sorted().map(x -> x * 2).filter(x -> x > 3).boxed().toList() + DoubleStream.of(2.5, -1.5).mapToInt(x -> (int) x).boxed().toList() + DoubleStream.of(2.5, -1.5).mapToLong(x -> (long) x).boxed().toList() + DoubleStream.of(1).mapToObj(x -> "n" + x).toList()
             + DoubleStream.of(1, 2, 3).skip(1).limit(1).sum() + DoubleStream.of(1, 2).reduce(10, (a, b) -> a / b) + DoubleStream.of(1, 2).reduce((a, b) -> a - b) + Arrays.toString(DoubleStream.of(1, 2).toArray()) + DoubleStream.of(1, 2).count() + DoubleStream.of(1).allMatch(x -> x > 1) + DoubleStream.of(1).noneMatch(x -> x > 1));
+        all.put("distinct after asDoubleStream", () -> {
+            long from = 1L << 53;
+            Supplier<LongStream> l = () -> LongStream.rangeClosed(from, from + 4);
+            Supplier<LongStream> twice = () -> LongStream.of(from + 1, 7, from).distinct();
+            Supplier<IntStream> i = () -> IntStream.range(0, 3);
+            return "" + l.get().asDoubleStream().distinct().count() + l.get().asDoubleStream().distinct().boxed().toList()
+                + twice.get().asDoubleStream().distinct().boxed().toList() + twice.get().asDoubleStream().boxed().distinct().count() + l.get().boxed().distinct().count()
+                + i.get().asDoubleStream().distinct().boxed().toList() + i.get().asLongStream().distinct().boxed().toList();
+        });
         all.put("forEach of numbers", () -> {
             IntStream.of(1, 2).forEach(x -> note("i", x));
             LongStream.of(1, 2).forEach(x -> note("l", x));
