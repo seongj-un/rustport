@@ -4484,6 +4484,85 @@ base1MB1KBKL
     );
 }
 
+/// `Loud.super.name()` is the method that the interface has, whatever a class
+/// above has: one function while there is one such method, and one for each
+/// when there are more.
+#[test]
+fn a_super_call_goes_to_the_interface_that_it_names() {
+    let made = Made::good(
+        r#"
+public class Main {
+    interface Named { default String name2() { return "named"; } }
+    interface Loud extends Named { default String name2() { return "LOUD"; } }
+    static class Mid implements Named { }
+    static class Low extends Mid implements Loud {
+        String who() { return Loud.super.name2(); }
+    }
+    static class Both extends Mid implements Loud {
+        String who() { return super.name2() + Loud.super.name2(); }
+    }
+    interface A { default String hi(int n) { return "a" + n; } }
+    interface B { default String hi(int n) { return "b" + n; } }
+    static class Two implements A, B {
+        @Override public String hi(int n) { return A.super.hi(n) + B.super.hi(n + 1); }
+    }
+    static class Up { public String hi(int n) { return "up" + n; } }
+    static class Three extends Up implements A, Main.B {
+        @Override public String hi(int n) { return super.hi(n) + A.super.hi(n) + Main.B.super.hi(n); }
+        class In {
+            String up() { return Three.super.hi(9); }
+        }
+    }
+    static class Last extends Three {
+        @Override public String hi(int n) { return "last" + super.hi(n); }
+    }
+    public static void main(String[] args) {
+        System.out.println(new Low().who() + " " + new Low().name2() + " " + new Both().who());
+        System.out.println(new Two().hi(1) + " " + new Three().hi(1) + " " + new Last().hi(2));
+        System.out.println(new Last().new In().up());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let print = |x: jvm::JString| jvm::system::out_println(&x);
+print(jvm::concat!(Low::new().who(), " ", Low::new().name2(), " ", Both::new().who()));
+print(jvm::concat!(Two::new().hi(1), " ", Three::new().hi(1), " ", Last::new().hi(2)));
+print(In::new(Last::new().into()).up());"#,
+        ),
+        ("Low::who", "self.super_name2()"),
+        (
+            "Both::who",
+            "jvm::concat!(self.super_name2(), self.loud_super_name2())",
+        ),
+        ("Named::named_name2", r#""named".into()"#),
+        ("Loud::name2", r#""LOUD".into()"#),
+        ("A::a_hi", r#"jvm::concat!("a", n)"#),
+        ("B::b_hi", r#"jvm::concat!("b", n)"#),
+        (
+            "Two::hi",
+            "jvm::concat!(self.a_super_hi(n), self.b_super_hi(n + 1))",
+        ),
+        ("Up::up_hi", r#"jvm::concat!("up", n)"#),
+        (
+            "Three::three_hi",
+            "jvm::concat!(self.super_hi(n), self.a_super_hi(n), self.b_super_hi(n))",
+        ),
+        ("In::up", "self.outer.super_hi(9)"),
+        ("Last::hi", r#"jvm::concat!("last", self.super_hi(n))"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"LOUD LOUD namedLOUD
+a1b2 up1a1b1 lastup2a2b2
+up9
+"#
+    );
+}
+
 /// An object that other code has when its constructor ends in an exception stays
 /// as far as it came.
 #[test]

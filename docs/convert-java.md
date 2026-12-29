@@ -68,7 +68,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - 닫힌 것은 enum입니다. 인터페이스, 추상 클래스, 하위 클래스가 있는 클래스가 `enum Shape { Circle(Circle), Square(Square) }`가 되고, `switch`와 `instanceof`는 `match`가 됩니다. 갈래는 실제로 객체가 있는 클래스마다 하나이고, 중간의 인터페이스는 갈래가 되지 않습니다. 넓히는 것은 `.into()`, 좁히는 것은 `as_circle()`과 `Shape::from_v(&v)`입니다.
 - 열린 것은 `Rc<dyn ..>`를 담은 손잡이입니다. 람다나 메서드 참조가 될 수 있는 인터페이스와, 구현하는 클래스가 타입 인자를 정해 버린 인터페이스(`implements Visitor<Double>`)입니다. 람다는 `Rule::from_fn(|x| ..)`로 만듭니다.
-- 재정의되는 메서드는 함수가 둘입니다. 부르는 쪽이 쓰는 이름(`describe`)은 객체의 클래스를 보고 고르고, 그 클래스 자신의 코드는 `shape_describe`입니다. `super.describe()`는 규칙이 쓴 `super_describe()`입니다. 그 클래스가 재정의하지 않은 메서드도 같습니다. 이때 `self.describe()`를 부르면 하위 클래스의 것이 불릴 수 있습니다.
+- 재정의되는 메서드는 함수가 둘입니다. 부르는 쪽이 쓰는 이름(`describe`)은 객체의 클래스를 보고 고르고, 그 클래스 자신의 코드는 `shape_describe`입니다. `super.describe()`는 규칙이 쓴 `super_describe()`입니다. 그 클래스가 재정의하지 않은 메서드도 같습니다. 이때 `self.describe()`를 부르면 하위 클래스의 것이 불릴 수 있습니다. 인터페이스의 이름을 적은 `Loud.super.describe()`는 그 인터페이스의 것입니다. 한 클래스가 이런 호출로 서로 다른 메서드를 부르면 함수가 여럿이고, 인터페이스의 것은 `loud_super_describe()`입니다.
 - 인터페이스가 선언한 `name()`, `toString()`, `getMessage()`처럼 JDK의 상위 클래스가 이미 가진 메서드는, 프로그램에 코드가 없으면 규칙이 JDK의 것으로 잇습니다.
 - JDK의 인터페이스를 구현하는 클래스는 규칙이 런타임의 타입으로 잇습니다: `Iterator`와 `Iterable`은 `jvm::Iterate`와 `jvm::Iterable`의 구현, `Runnable`과 `java.util.function`의 것은 `.into()`로 `jvm::Func0` 등. 코드가 하위 클래스나 상수의 몸에만 있으면(`enum Op implements IntBinaryOperator { ADD { .. } }`) 위의 타입에 객체를 보고 고르는 메서드를 둡니다.
 - 상위 클래스의 필드는 `base: ShapeFields`에 있고 `Deref`로 이어집니다. 하위 클래스가 있는 클래스의 생성자는 필드 묶음(`ShapeFields::new`)을 만듭니다.

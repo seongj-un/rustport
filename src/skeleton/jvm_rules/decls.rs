@@ -82,8 +82,10 @@ pub(super) struct Decl<'p> {
     /// that give one its value.
     static_fields: BTreeMap<&'p str, &'p ir::ClassField>,
     static_steps: BTreeMap<&'p str, &'p ir::InitStep>,
-    /// `describe` of `super.describe()`, which the source has somewhere.
-    pub of_super: BTreeSet<&'p str>,
+    /// `describe` of `super.describe()`, which the source has somewhere, with
+    /// the last name before each `super`: `Shape` of `Shape.super.describe()`
+    /// and nothing of the plain one.
+    pub of_super: BTreeMap<&'p str, BTreeSet<&'p str>>,
     /// How many methods have a name.
     pub named: BTreeMap<&'p str, usize>,
 }
@@ -221,8 +223,14 @@ impl<'p> Decls<'p> {
                 decls.by_name.insert((file, name), decls.all.len());
                 let source = snippet(item);
                 let tokens = source::tokens(&source.source, source.span.line);
-                let of_super = tokens.windows(3);
-                let of_super = of_super.filter(|w| w[0].is("super") && w[1].is("."));
+                let mut of_super: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+                for (i, w) in tokens.windows(3).enumerate() {
+                    if w[0].is("super") && w[1].is(".") {
+                        let before = tokens[..i].last_chunk::<2>();
+                        let named = before.filter(|b| b[1].is(".")).map_or("", |b| b[0].text);
+                        of_super.entry(w[2].text).or_default().insert(named);
+                    }
+                }
                 let steps = jvm.static_init.iter();
                 let mut decl = Decl {
                     item,
@@ -233,7 +241,7 @@ impl<'p> Decls<'p> {
                     supers: Vec::new(),
                     subs: Vec::new(),
                     methods: Vec::new(),
-                    of_super: of_super.map(|w| w[2].text).collect(),
+                    of_super,
                     named: BTreeMap::new(),
                     tokens,
                     late: false,
@@ -333,6 +341,33 @@ impl<'p> Decls<'p> {
     pub fn superclass(&self, id: Id) -> Option<Id> {
         let above = self.all[id].supers.first()?.0;
         (self.all[above].jvm.kind != JvmKind::Interface).then_some(above)
+    }
+
+    /// The interface that `Loud` in `Loud.super.name()` is in the class `id`:
+    /// one that the class names itself. Another name is that of a class around,
+    /// whose `super` is meant.
+    pub fn super_interface(&self, id: Id, name: &str) -> Result<Option<Id>, String> {
+        let named = self.all[id].supers.iter().map(|(above, _)| *above);
+        let mut named = named.filter(|above| {
+            let above = &self.all[*above];
+            above.jvm.kind == JvmKind::Interface && above.simple() == Some(name)
+        });
+        match (named.next(), named.next()) {
+            (Some(_), Some(_)) => Err(format!(
+                "{name}.super, where {} has two interfaces of that name",
+                self.all[id].name
+            )),
+            (found, _) => Ok(found),
+        }
+    }
+
+    /// The group of the method with this signature that the interface `id`
+    /// has: not that of the one of a class which knows nothing of `id`.
+    pub fn group_in(&self, id: Id, signature: &str) -> Option<usize> {
+        let all = std::iter::once(id).chain(self.above(id));
+        let mut methods = all.flat_map(|of| &self.all[of].methods);
+        let found = methods.find(|m| m.signature == signature && !m.is_static && !m.private);
+        found.map(|m| m.group)
     }
 
     /// The type arguments `above` has where `id` stands for it: for `class

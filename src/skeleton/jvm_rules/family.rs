@@ -7,6 +7,7 @@
 //! the type before it (`shape_describe`). A type below that does not
 //! override it hands the call on.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{ClassField, Function, JvmKind, Type};
@@ -719,19 +720,50 @@ impl<'p> Gen<'p> {
 
     /// `super.describe()` in the class `id`: `super_describe`. The method is
     /// its own or, at `at`, that of a class above: then a class below can have
-    /// another one, which `self.describe()` is.
+    /// another one, which `self.describe()` is. `Shape.super.describe()` has
+    /// that name too, unless the class also calls the method of another one
+    /// above it: then it is `shape_super_describe`.
     pub(super) fn super_calls(&mut self, id: Id, at: (Id, usize)) -> Result<(), String> {
         let m = &self.decls[at.0].methods[at.1];
-        let (group, java) = (m.group, m.java);
-        if m.is_static || !self.decls[id].of_super.contains(java) {
-            return Ok(());
-        }
-        let Some(code) = self.decls.above(id).into_iter().find_map(|a| {
-            let found = self.decls.implementation(a, group)?;
-            (found.0 != id).then_some(found)
-        }) else {
+        let (own, java, signature) = (m.group, m.java, &m.signature);
+        let named = self.decls[id].of_super.get(java);
+        let Some(named) = named.filter(|_| !m.is_static) else {
             return Ok(());
         };
+        // Whose `super` it is, and where the code of its method is.
+        let mut calls: BTreeMap<Option<Id>, (Id, usize)> = BTreeMap::new();
+        for name in named {
+            let interface = self.decls.super_interface(id, name)?;
+            let there = interface.and_then(|i| self.decls.group_in(i, signature));
+            let group = there.unwrap_or(own);
+            let above = interface.map_or_else(|| self.decls.above(id), |i| vec![i]);
+            let code = above.into_iter().find_map(|a| {
+                let found = self.decls.implementation(a, group)?;
+                (found.0 != id).then_some(found)
+            });
+            calls.extend(code.map(|code| (interface, code)));
+        }
+        let one = calls.values().collect::<BTreeSet<_>>().len() == 1;
+        for (interface, code) in calls {
+            let interface = interface.filter(|_| !one);
+            self.super_call(id, at, interface, code)?;
+            if one {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// One of the functions of [`Gen::super_calls`], which runs `code`; it has
+    /// the name of the interface when that is there.
+    fn super_call(
+        &mut self,
+        id: Id,
+        at: (Id, usize),
+        interface: Option<Id>,
+        code: (Id, usize),
+    ) -> Result<(), String> {
+        let java = self.decls[at.0].methods[at.1].java;
         let seen = self.seen(id, at)?;
         let to = self.seen(id, code)?;
         let up = self.names.path(&self.decls, &self.module(id), code.0, "");
@@ -748,11 +780,20 @@ impl<'p> Gen<'p> {
         };
         let body = self.hand_on(id, &of, &self.code_name(code), &from, &to)?;
         let of_type = self.names.of_type(&self.decls, id);
-        let name = names::unique(format!("super_{}", names::bare(&seen.name)), |n| {
-            of_type.contains(n)
-        });
+        let whose = interface.and_then(|i| self.decls[i].simple());
+        let (before, java) = match whose {
+            Some(whose) => (
+                format!("{}_", names::snake_plain(whose)),
+                format!("{}: {whose}.super.{java}", self.decls[id].name),
+            ),
+            None => (
+                String::new(),
+                format!("{}.super.{java}", self.decls[id].name),
+            ),
+        };
+        let name = format!("{before}super_{}", names::bare(&seen.name));
+        let name = names::unique(name, |n| of_type.contains(n));
         let ty = self.names.types[id].clone();
-        let java = format!("{}.super.{java}", self.decls[id].name);
         self.put(
             id,
             Put::rule(&ty, &name, &java, from.sig.text(true, &name, true), &body),
