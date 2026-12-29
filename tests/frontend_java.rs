@@ -2538,6 +2538,8 @@ InMapKeys | static <K, V> void cut(Map<K, V> m) { for (K k : m.keySet()) { m.put
 InBoundThree | static <A extends List<String>, B extends A, C extends B> void add(C c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
 InBoundInner | static <A extends Box<String>, B extends A> void add(List<B> l) { l.get(0).set(null); } | List<Box<String>> c = new ArrayList<>(List.of(new Box<>("x"))) | add(c); | c.get(0).get()
 InBoundLater | static <B extends A, A extends List<String>> void add(B c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
+InBoundSeveral | static <A extends Object & List<String>, B extends A> void add(B c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
+InBoundSeveralLow | static <A extends Object & List<String>, B extends A, C extends B> void add(C c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
 InCopyList | static void copy(Object from, Object to) { System.arraycopy(from, 0, to, 0, 1); } @SuppressWarnings("unchecked") static List<String>[] lists() { return new List[] {new ArrayList<>(List.of("x"))}; } | List<String>[] c = lists() | List<String> n = new ArrayList<>(); n.add(null); copy(new List<?>[] {n}, c); | c[0].get(0)
 InCopyField | static Object kept; | String[] c = {"x"} | kept = c; System.arraycopy(new String[1], 0, kept, 0, 1); | c[0]"#;
 

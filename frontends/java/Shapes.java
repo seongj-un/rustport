@@ -289,6 +289,7 @@ final class Shapes {
             if (stood == null || Env.isAround(env, above.asElement())) {
                 graph.edge(arg.node(), nulls(above.asElement()), Graph.NULL);
             }
+            fitsAll(arg, boundsOf(above.asElement()), env);
             return;
         }
         Shape above = bound.args().length == 0 || element(bound) == null ? null : asSuper(arg, element(bound));
@@ -304,6 +305,16 @@ final class Shapes {
             } else {
                 unify(wanted, above.args()[i]);
             }
+        }
+    }
+
+    /** {@code T extends Object & List<String>}: what stands for T may have the type of one of them, but U is all of them. */
+    private void fitsAll(Shape arg, List<Shape> bounds, Env env) {
+        while (bounds.size() == 1 && core(bounds.get(0).type()) instanceof TypeVariable above) {
+            bounds = boundsOf(above.asElement());
+        }
+        for (int i = 0; bounds.size() > 1 && i < bounds.size(); i++) {
+            fits(arg, bounds.get(i), env);
         }
     }
 
