@@ -418,8 +418,12 @@ pub struct Types<'p> {
     /// Anonymous object and union types already declared: module and key
     /// to path, with the type parameters each uses.
     anon: BTreeMap<(String, String), (RTy, Met)>,
-    /// What they and the refused ones took of [`UNNAMED_BYTES`].
+    /// What they took of `unnamed_most`.
     unnamed_bytes: usize,
+    /// The bytes they may take: [`UNNAMED_BYTES`] unless nothing is built.
+    pub unnamed_most: usize,
+    /// One did not fit: no other is written after it.
+    unnamed_full: bool,
     /// A refused declaration named an unnamed type of its own first
     /// ([`Types::refused_to_take_back`]).
     left_behind: bool,
@@ -701,16 +705,29 @@ pub(super) const RESERVED_TYPE_NAMES: &[&str] = &[
     "JsError",
 ];
 
-/// How many bytes the unnamed types of a program may take, each counted
-/// as what it is made of and the name of its place. They are written out
-/// at every place, so an interface that holds the next one in two fields
-/// doubles them per interface: 18 interfaces took more than 2 GB (issue
-/// #137). What is past the limit is refused with the reason.
-pub(super) const UNNAMED_BYTES: usize = 8 << 20;
+/// How many bytes of code the unnamed types of a program may take in the
+/// headers of a crate. They are written out at every place, so an interface
+/// that holds the next one in two fields doubles them per interface: 18
+/// interfaces took more than 2 GB (issue #137). What is past the limit is
+/// refused with the reason.
+///
+/// It is what `cargo check` takes: rustc holds up to 2 MiB per KB of
+/// structs, and a build may hold 2 GiB ([`crate::sandbox`]). With 8 MiB a
+/// skeleton within the limit failed there (issue #170: from about 1 MB on).
+pub(super) const UNNAMED_BYTES: usize = 768 << 10;
+
+/// The same for the survey of a partial conversion, which no compiler
+/// reads: the types of a whole project, of which the functions chosen later
+/// take a few to their crate.
+pub(super) const SURVEY_UNNAMED_BYTES: usize = 8 << 20;
+
+/// The least bytes a field takes in a variant of a tagged union:
+/// `        x: f64,` and the end of the line, with a type parameter for the
+/// type.
+const VARIANT_FIELD: usize = "        x: T,\n".len();
 
 /// How many parts the fields of one intersection may be read from, itself
-/// included. `type A = B & C` where B and C hold the same next alias reads
-/// twice as many per level (issue #137).
+/// included.
 pub(super) const INTERSECTION_PARTS: usize = 4096;
 
 /// The tag field of a tagged union and, per member, its tag values, how
@@ -767,6 +784,8 @@ impl<'p> Types<'p> {
             numbers: names::Numbers::default(),
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
+            unnamed_most: UNNAMED_BYTES,
+            unnamed_full: false,
             left_behind: false,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
@@ -1200,18 +1219,19 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.t().claim(module, names::pascal(hint))
     }
 
-    /// Counts the unnamed type made of `parts` at the place `hint` against
-    /// [`UNNAMED_BYTES`]; `Err` with the reason when it does not fit.
-    fn count_unnamed(&self, parts: &str, hint: &str) -> Result<(), String> {
+    /// Whether an unnamed type of `bytes` bytes of code fits in what is left
+    /// of `unnamed_most`; `Err` with the reason when not, and for every
+    /// one after it. Those are not even read: each interface of a long chain
+    /// went down the whole of it to find that nothing fits (issue #170).
+    fn unnamed_fits(&self, bytes: usize) -> Result<(), String> {
         let mut types = self.t();
-        let bytes = types.unnamed_bytes + parts.len() + hint.len();
-        if bytes > UNNAMED_BYTES {
+        types.unnamed_full |= types.unnamed_bytes + bytes > types.unnamed_most;
+        if types.unnamed_full {
             return Err(format!(
-                "이름 없는 타입이 너무 많습니다(구성과 이름을 합쳐 {}MiB까지). 타입에 이름을 지으면 한 번만 씁니다",
-                UNNAMED_BYTES >> 20
+                "이름 없는 타입이 너무 많습니다(코드로 {}KiB까지). 타입에 이름을 지으면 한 번만 씁니다",
+                types.unnamed_most >> 10
             ));
         }
-        types.unnamed_bytes = bytes;
         Ok(())
     }
 
@@ -1299,6 +1319,41 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let entry = types.declared.get_mut(&key).expect("present");
         entry.kind = Some(kind);
         entry.result = Some(result);
+    }
+
+    /// Adds the declaration of an unnamed type, with the type parameters it
+    /// met, to the header of `module` if its code fits ([`UNNAMED_BYTES`]).
+    /// Counted as it is written, not by what the type is made of: a union of
+    /// two interfaces is made of two names and writes all of their fields
+    /// once per value of the tag, and an object is made of all that is
+    /// inside it and writes only its own fields (issue #170).
+    fn push_unnamed(
+        &self,
+        module: &str,
+        name: &str,
+        plain: bool,
+        reads: bool,
+        body: DeclBody,
+    ) -> Result<Params, String> {
+        let params = self.params_met();
+        let decl = Decl {
+            name: name.to_string(),
+            type_params: params.names.clone(),
+            bounded: params.bounded.clone(),
+            plain,
+            reads,
+            body,
+        };
+        let bytes = decl.code(self.python).len();
+        self.unnamed_fits(bytes)?;
+        let mut types = self.t();
+        types.unnamed_bytes += bytes;
+        types
+            .decls
+            .entry(module.to_string())
+            .or_default()
+            .push(decl);
+        Ok(params)
     }
 
     /// Adds a declaration to the header of `module`.
@@ -1753,8 +1808,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             sequence: false,
             error: false,
         };
-        let params = params.unwrap_or_else(|| self.params_met());
-        self.push_decl(module, rust_name, &params, plain, reads, body);
+        let params = match params {
+            Some(params) => {
+                self.push_decl(module, rust_name, &params, plain, reads, body);
+                params
+            }
+            None => self.push_unnamed(module, rust_name, plain, reads, body)?,
+        };
         Ok(RTy::Named {
             path: format!("{rust_name}{}", generics(&params.names)),
             args: params.names.into_iter().map(RTy::Param).collect(),
@@ -1774,6 +1834,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         (tag, members): TaggedMembers<'c>,
         file: &str,
     ) -> Result<RTy, String> {
+        if params.is_none() {
+            // Every value of the tag writes the fields again, so a union far
+            // past the limit is refused before it is made.
+            let fields = (members.iter()).map(|(values, _, fields)| values.len() * fields.len());
+            self.unnamed_fits(fields.sum::<usize>() * VARIANT_FIELD)?;
+        }
         let mut variants: Vec<Variant> = Vec::new();
         for (values, tag_at, fields) in &members {
             for value in values {
@@ -1805,8 +1871,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             variants,
             tag_enum,
         };
-        let params = params.unwrap_or_else(|| self.params_met());
-        self.push_decl(module, rust_name, &params, plain, reads, body);
+        let params = match params {
+            Some(params) => {
+                self.push_decl(module, rust_name, &params, plain, reads, body);
+                params
+            }
+            None => self.push_unnamed(module, rust_name, plain, reads, body)?,
+        };
         Ok(RTy::Named {
             path: format!("{rust_name}{}", generics(&params.names)),
             args: params.names.into_iter().map(RTy::Param).collect(),
@@ -2647,7 +2718,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             if let Some(name) = self.unnamed(&parts) {
                 return Err(format!("자기 자신을 담는 이름 없는 유니언 {name}"));
             }
-            self.count_unnamed(&parts, hint)?;
+            self.unnamed_fits(0)?;
             let name = self.claim_unnamed(module, hint);
             self.begin_unnamed(&parts, &name);
             let ty = self
@@ -2687,7 +2758,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         if let Some(name) = self.unnamed(&parts) {
             return Err(format!("자기 자신을 담는 이름 없는 객체 타입 {name}"));
         }
-        self.count_unnamed(&parts, hint)?;
+        self.unnamed_fits(0)?;
         let name = self.claim_unnamed(module, hint);
         self.begin_unnamed(&parts, &name);
         let ty = self.declare_struct(module, &name, None, fields, file).await;

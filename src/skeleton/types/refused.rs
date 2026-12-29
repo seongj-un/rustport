@@ -145,6 +145,7 @@ impl Types<'_> {
         self.decls.clear();
         self.anon.clear();
         self.unnamed_bytes = 0;
+        self.unnamed_full = false;
         self.error_classes.clear();
         self.class_fields.clear();
         self.runtime_bases.clear();
