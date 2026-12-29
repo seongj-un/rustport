@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::entry::Pair;
+use super::entry::{Pair, SetValue};
 use super::exceptions::concurrent_modification;
 use super::hash_table::{Cursor, HashTable, Order, Streamed, spread};
 use super::map::{Change, Each, MapOps, View, When, not_null};
@@ -274,6 +274,10 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
 
     fn clear(self: Rc<Self>) {
         self.remove_all_entries();
+    }
+
+    fn set_value(&self) -> SetValue {
+        SetValue::WorksInTable
     }
 
     fn source(self: Rc<Self>, _view: View) -> Start<Rc<Pair<K, V>>> {

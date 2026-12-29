@@ -6,7 +6,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use super::erased::Erased;
-use super::{JString, character, double, float, hash};
+use super::{JString, array, character, double, float, hash};
 
 /// What Java asks of an object: a class of the program, an element of a
 /// collection, a key, a type parameter. A copy is the same object, or as
@@ -302,7 +302,7 @@ impl<T: Object> Object for Option<T> {
     fn deep_equals(&self, other: &Self) -> bool {
         match (self, other) {
             (Some(a), Some(b)) => a.deep_equals(b),
-            _ => self.is_null() && other.is_null(),
+            _ => self.equals(other),
         }
     }
 
@@ -334,6 +334,7 @@ pub trait AnyObject {
     fn class_of(&self) -> &str;
     fn equals_any(&self, other: &V) -> bool;
     fn asks_any(&self) -> bool;
+    fn deep_equals_any(&self, other: &V) -> bool;
     fn same_any(&self, other: &V) -> bool;
     fn hash_of(&self) -> i32;
     fn text_of(&self) -> JString;
@@ -354,6 +355,18 @@ impl<T: Object> AnyObject for T {
 
     fn asks_any(&self) -> bool {
         self.asks()
+    }
+
+    fn deep_equals_any(&self, other: &V) -> bool {
+        match other.as_any().and_then(|o| o.downcast_ref()) {
+            Some(other) => self.deep_equals(other),
+            // The JDK compares a `String[]` with an `Object[]`, and an `int[]`
+            // with no other array: which of them these are is not known.
+            None if self.class_name() == array::CLASS && other.class_name() == array::CLASS => {
+                super::unsupported("deepEquals of two arrays with other elements")
+            }
+            None => self.equals_v(other),
+        }
     }
 
     fn same_any(&self, other: &V) -> bool {
@@ -489,6 +502,13 @@ impl Object for V {
     fn same(&self, other: &V) -> bool {
         match self.object() {
             Some(object) => object.same_any(other),
+            None => other.is_null(),
+        }
+    }
+
+    fn deep_equals(&self, other: &V) -> bool {
+        match self.object() {
+            Some(object) => object.deep_equals_any(other),
             None => other.is_null(),
         }
     }

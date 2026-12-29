@@ -105,6 +105,11 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         self.has_value(&|there| value.equals(there))
     }
 
+    /// `equals`, for a map that does not have that of `AbstractMap`.
+    fn own_equals(&self, _other: &Map<K, V>) -> Option<bool> {
+        None
+    }
+
     /// Whether `is_it` is so for a value.
     fn has_value(self: Rc<Self>, is_it: &dyn Fn(&V) -> bool) -> bool {
         let is_it = |pair: Rc<Pair<K, V>>| is_it(&pair.value());
@@ -563,6 +568,9 @@ impl<K: Object, V: Object> Object for Map<K, V> {
         }
         if let Some(map) = self.0.viewed() {
             return map.equals(other);
+        }
+        if let Some(equal) = self.0.own_equals(other) {
+            return equal;
         }
         let is_there = |pair: Rc<Pair<K, V>>| {
             let (key, value) = (pair.key(), pair.value());
