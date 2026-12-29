@@ -5552,6 +5552,72 @@ jvm::system::out_println(&jvm::concat!(made.who_object(&Some(7)), ask(made.clone
     );
 }
 
+/// `who(Object)` of a class answers for the `who(T)` of an interface it does
+/// not know: what comes in is an `Object` there.
+#[test]
+fn an_object_can_stand_for_a_type_parameter() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Named<T> { default String who(T x) { return "N" + x; } }
+    static class Base { public String who(Object x) { return "obj" + x; } }
+    static class Won extends Base implements Named<String> { }
+    static class Count extends Base implements Named<Integer> { }
+    static class Many extends Base implements Named<List<String>> { }
+    static class Kept extends Base implements Named<Object> { }
+    interface Two<T> { default String two(T x, T y) { return "D" + x + y; } }
+    static class Pair { public String two(Object x, Object y) { return "two" + x + y; } }
+    static class Both extends Pair implements Two<Integer> { }
+    static class Texts extends Pair implements Two<String> { }
+    static <T> String ask(Named<T> n, T x) { return n.who(x); }
+    public static void main(String[] args) {
+        Map<String, Integer> map = new HashMap<>();
+        System.out.println(ask(new Won(), "a") + ask(new Count(), 2) + ask(new Many(), List.of("b")) + ask(new Kept(), 3));
+        System.out.println(ask(new Count(), map.get("k")) + new Won().who("c"));
+        Two<Integer> both = new Both();
+        Two<String> texts = new Texts();
+        System.out.println(both.two(4, 5) + texts.two("p", "q"));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let map: jvm::Map<jvm::JString, i32> = jvm::HashMap::new();
+let none = map.get(&"k".into());
+let count = |n: Option<i32>| Main::ask(&Count::new().into(), &n);
+let list = jvm::List::of(["b".into()]);
+jvm::system::out_println(&jvm::concat!(Main::ask(&Won::new().into(), &"a".into()), count(Some(2)), Main::ask(&Many::new().into(), &list), Main::ask(&Kept::new().into(), &jvm::v(&3))));
+jvm::system::out_println(&jvm::concat!(count(none), Won::new().who(&Some(jvm::v("c")))));
+let (both, texts): (Two<i32>, Two<jvm::JString>) = (Both::new().into(), Texts::new().into());
+jvm::system::out_println(&jvm::concat!(both.two(&4, &5), texts.two(&"p".into(), &"q".into())));"#,
+        ),
+        ("Main::ask", "n.who(x)"),
+        ("Named::named_who", r#"jvm::concat!("N", x)"#),
+        ("Base::who", r#"jvm::concat!("obj", x)"#),
+        ("Two::two_two", r#"jvm::concat!("D", x, y)"#),
+        ("Pair::two", r#"jvm::concat!("two", x, y)"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "objaobj2obj[b]obj3\nobjnullobjc\ntwo45twopq\n");
+    // Nothing tells `Pair` of the `null` that comes in here.
+    let made = Made::from(
+        r#"
+public class Main {
+    interface Two<T> { default String two(T x) { return "D" + x; } }
+    static class Pair { public String two(Object x) { return "two" + x; } }
+    static class Both extends Pair implements Two<Integer> { }
+    static String of(Two<Integer> both, java.util.Map<String, Integer> map) { return both.two(map.get("k")); }
+    public static void main(String[] args) { of(new Both(), new java.util.HashMap<>()); }
+}
+"#,
+    );
+    let maybe = "Main.java:3: a method whose parameter x may be null for one whose may not";
+    assert_eq!(made.stops(), [maybe]);
+}
+
 /// `equals(Q)` alone is not the `equals` that an `Option` has too, and
 /// `is_some` would say something else of one.
 #[test]

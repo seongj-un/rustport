@@ -1051,11 +1051,17 @@ pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, Str
             .map(str::to_string)
     };
     match (have.strip_prefix('&'), want.strip_prefix('&')) {
-        (Some(have), Some(want)) => match optional(want) {
-            Some(inner) if inner == have => Ok(format!("&Some({name}.clone())")),
-            _ if optional(have).as_deref() == Some(want) => Err(format!(
+        (Some(have), Some(want)) => match (optional(have), optional(want)) {
+            (_, Some(inner)) if inner == have => Ok(format!("&Some({name}.clone())")),
+            (Some(inner), None) if inner == want || want == "jvm::V" => Err(format!(
                 "a method whose parameter {name} may be null for one whose may not"
             )),
+            // Anything is an `Object`.
+            (_, None) if want == "jvm::V" => Ok(format!("&jvm::v({name})")),
+            (Some(_), Some(inner)) if inner == "jvm::V" => {
+                Ok(format!("&{name}.as_ref().map(jvm::v)"))
+            }
+            (None, Some(inner)) if inner == "jvm::V" => Ok(format!("&Some(jvm::v({name}))")),
             // Two names of one type parameter, or a wider type.
             _ if have.chars().all(char::is_alphanumeric)
                 && want.chars().all(char::is_alphanumeric)
