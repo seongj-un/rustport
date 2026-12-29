@@ -3130,6 +3130,47 @@ fn a_place_past_the_limit_is_refused_before_its_fields_are_read() {
     assert_eq!(reasons(&many).len(), reasons(&few).len() + 1580);
 }
 
+/// The fields that error classes inherit have a limit (issue #388), and so
+/// have the unnamed types in them, which each class writes again. Both start
+/// again with the declarations: here each is filled to more than half when
+/// `Late` is refused, which left something behind, and all is there after
+/// the second time around.
+#[test]
+fn the_limits_start_again_with_the_declarations() {
+    let fields = (0..100).map(|i| {
+        let name = format!("f{i}{}", "x".repeat(130));
+        let object = ir_object(vec![ir_field("y", ir_kind("number"))]);
+        let ty = if i < 30 { object } else { ir_kind("number") };
+        ir_class_field(&name, ty, None)
+    });
+    let app = ir_error("App", 1, ("a.ts", &["Error"]), fields.collect());
+    let mut items = vec![app];
+    items.extend((0..60).map(|i| {
+        let above: &[&str] = &["App", "Error"];
+        ir_error(&format!("E{i}"), i + 2, ("a.ts", above), vec![])
+    }));
+    let behind = ir_object(vec![ir_field("z", ir_kind("number"))]);
+    let late = vec![
+        ir_field("behind", behind),
+        ir_field("big", ir_kind("bigint")),
+    ];
+    items.push(ir_interface("Late", 100, late));
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    let unnamed: usize = (header.split("#[derive").skip(1))
+        .filter(|code| code.contains("pub y: f64,"))
+        .map(|code| "#[derive".len() + code.len())
+        .sum();
+    assert!(2 * unnamed > super::types::UNNAMED_BYTES, "{unnamed}");
+    let inherited = 60 * 100 * (40 + 3 * 130);
+    assert!(2 * inherited > super::types::INHERITED_BYTES);
+    assert_eq!(reasons(&s)["Late"], "필드 big: bigint");
+    let limits = s.notes.iter().filter(|note| note.contains("너무 많"));
+    assert_eq!(limits.collect::<Vec<_>>(), Vec::<&String>::new());
+    assert_eq!(header.matches("pub y: f64,").count(), 61 * 30);
+    assert!(!header.contains("LateBehind"));
+}
+
 /// Issue #170: an object is made of all that is inside it and writes only
 /// its own fields. Counted by the first, a public program with objects deep
 /// inside each other took 154% of the limit for 26% of it in code. Here 60
