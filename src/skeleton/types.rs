@@ -1280,6 +1280,33 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.unnamed_fits(0)
     }
 
+    /// Why the object type `ty` at the place `hint` is refused before its
+    /// fields are read: no unnamed type fits any more, and none at a place
+    /// of this name was written, which `ty` could be. To read the fields of
+    /// a large type at every place only to refuse it took the square of the
+    /// program (review of PR #399).
+    fn unnamed_left_out(&self, ty: &Type, module: &str, hint: &str) -> Option<String> {
+        let types = self.t();
+        let reason = types.unnamed_full.as_ref()?;
+        if let Type::Intersection { types } = ty
+            && !(types.iter()).all(|t| {
+                matches!(
+                    t,
+                    Type::Object { .. } | Type::Intersection { .. } | Type::Named { .. }
+                )
+            })
+        {
+            // Not an object, which is a reason of its own.
+            return None;
+        }
+        let place = format!("struct:{hint}:");
+        let written = (types.anon)
+            .range((module.to_string(), place.clone())..)
+            .next()
+            .is_some_and(|((m, text), _)| m == module && text.starts_with(&place));
+        (!written).then(|| reason.clone())
+    }
+
     /// Declares one item (the first time [`Pass::resolve`] meets it).
     async fn declare(&self, file: String, name: String) {
         let key = (file, name);
@@ -2521,6 +2548,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
             Type::Union { types } => self.union(types, file, module, hint).await?,
             Type::Intersection { .. } | Type::Object { .. } => {
+                if let Some(reason) = self.unnamed_left_out(ty, module, hint) {
+                    return Err(reason);
+                }
                 let fields = self
                     .object_fields(ty)?
                     .ok_or_else(|| "객체가 아닌 타입의 교차 타입".to_string())?;

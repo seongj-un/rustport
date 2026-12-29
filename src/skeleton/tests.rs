@@ -3085,6 +3085,51 @@ fn what_unnamed_types_are_told_apart_by_has_a_limit() {
     }
 }
 
+/// Review of PR #399: once no unnamed type fits, a place is refused before
+/// its fields are read. An intersection of 400 interfaces of 10 fields fills
+/// the limit at some ten places; at the ones after them its 4000 fields were
+/// read only to refuse it, and 1600 places took seven times as long as 20.
+/// An intersection that is no object keeps its own reason.
+#[test]
+fn a_place_past_the_limit_is_refused_before_its_fields_are_read() {
+    let of = |places: usize| {
+        let mut items = Vec::new();
+        for i in 0..400 {
+            let fields = (0..10).map(|k| ir_field(&format!("f{i}k{k}"), ir_kind("number")));
+            items.push(ir_interface(&format!("I{i}"), i + 1, fields.collect()));
+        }
+        let all = (0..400).map(|i| ir_named("a.ts", &format!("I{i}")));
+        let all: Vec<_> = all.collect();
+        let all = serde_json::json!({"kind": "intersection", "types": all});
+        items.push(ir_alias("All", 401, all));
+        for i in 0..places {
+            let own = ir_object(vec![ir_field(&format!("x{i}"), ir_kind("number"))]);
+            let types = [ir_named("a.ts", "All"), own];
+            let ty = serde_json::json!({"kind": "intersection", "types": types});
+            items.push(ir_interface(
+                &format!("H{i}"),
+                402 + i,
+                vec![ir_field("f", ty)],
+            ));
+        }
+        let brand = ir_object(vec![ir_field("brand", ir_literal("Id"))]);
+        let id = serde_json::json!({"kind": "intersection", "types": [ir_kind("string"), brand]});
+        items.push(ir_interface("Last", 5000, vec![ir_field("id", id)]));
+        ir_program("typescript", "a.ts", items)
+    };
+    let ((few_took, few), (many_took, many)) = part_and_whole(&of(20), 1, &of(1600), 3);
+    let times = format!("20 places {few_took:.3}s, 1600 {many_took:.3}s");
+    eprintln!("{times}");
+    assert!(many_took < 3.5 * few_took, "{times}");
+    for s in [&few, &many] {
+        let reasons = reasons(s);
+        assert!(reasons["H19"].contains("이름 없는 타입이 너무 많습니다"));
+        assert!(!reasons.contains_key("H0"));
+        assert_eq!(reasons["Last"], "필드 id: 객체가 아닌 타입의 교차 타입");
+    }
+    assert_eq!(reasons(&many).len(), reasons(&few).len() + 1580);
+}
+
 /// Issue #170: an object is made of all that is inside it and writes only
 /// its own fields. Counted by the first, a public program with objects deep
 /// inside each other took 154% of the limit for 26% of it in code. Here 60
