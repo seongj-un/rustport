@@ -1500,7 +1500,7 @@ fn java_writes_of_one_member_count_together() {
     for (body, expected) in [
         (
             "jvm::FileWriter::rt_open(\"a\")?; jvm::FileOutputStream::rt_open(\"b\")?; jvm::PrintWriter::rt_open(\"c\")?; Ok(n)",
-            "원본 Java 함수의 new 호출은 2번인데 응답은 한 실행 경로에서 rt_open, rt_open_with를 3번 부릅니다",
+            "원본 Java 함수의 new FileOutputStream·FileWriter·PrintWriter 호출은 2번인데 응답은 한 실행 경로에서 rt_open, rt_open_with를 3번 부릅니다",
         ),
         (
             "jvm::files::rt_write(&p, &bytes, &[])?; jvm::files::rt_write_lines(&p, &lines, &[])?; Ok(n)",
@@ -1560,6 +1560,15 @@ fn a_java_try_is_no_function_literal() {
         let answer = java_answer(&s, "later", &body);
         assert!(!messages(&answer).contains(refused), "{body}");
     }
+    // The name given a second time: refused, and told why.
+    let again = format!("use crate::jvm; jvm::attempt(|| {{ {write} Ok(n) }})");
+    let answer = java_answer(&s, "save", &again);
+    assert!(
+        messages(&answer).contains(refused)
+            && messages(&answer).contains("jvm::로 쓰지 않은 jvm이 있으면(use crate::jvm; 포함)"),
+        "{}",
+        messages(&answer)
+    );
     // A write in a `try` is counted like any other.
     let twice =
         format!("jvm::attempt(|| {{ {write} Ok(n) }})?; jvm::attempt(|| {{ {write} Ok(n) }})");

@@ -110,7 +110,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 | `Files.writeString(..)`, `newBufferedWriter(..)` | `rt_write_string`, `rt_new_buffered_writer` |
 | `Files.createFile(..)`, `createDirectory(..)`, `createDirectories(..)` | `rt_create_file`, `rt_create_directory`, `rt_create_directories` |
 
-- `try`의 본문은 Rust에서 `jvm::attempt(|| ..)`의 클로저가 됩니다. 런타임이 그 자리에서 한 번만 부르므로 함수 리터럴로 보지 않고, 그 안의 쓰기는 메서드 본문의 쓰기처럼 셉니다. 그 자리에 쓴 클로저일 때만 그렇습니다. 다른 클로저와 중첩 함수 안의 쓰기는 원본의 쓰기가 람다나 메서드 참조 안에 있을 때만 받습니다.
+- `try`의 본문은 Rust에서 `jvm::attempt(|| ..)`의 클로저가 됩니다. 런타임이 그 자리에서 한 번만 부르므로 함수 리터럴로 보지 않고, 그 안의 쓰기는 메서드 본문의 쓰기처럼 셉니다. 그 자리에 쓴 클로저일 때만 그렇습니다. 본문에 `use crate::jvm;`처럼 `jvm::`이 아닌 `jvm`이 있거나 매개변수의 이름이 `jvm`이면 알아보지 못해 그 안의 쓰기를 거절합니다. 다른 클로저와 중첩 함수 안의 쓰기는 원본의 쓰기가 람다나 메서드 참조 안에 있을 때만 받습니다.
 - 이미 열린 `Writer`나 `OutputStream`에 쓰는 것(`write`, `print`, `append`)은 세지 않습니다. 파일은 위의 함수로만 열립니다.
 
 ## 범위 밖
