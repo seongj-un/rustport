@@ -3,6 +3,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -177,24 +178,75 @@ final class CallGraph {
             }
         }
         spread();
+        inText(units);
         // A static initialiser that fails: the class that needed it gets another exception.
+        Deque<Unit> late = new ArrayDeque<>();
         for (Unit unit : units) {
             for (Call call : unit.calls) {
-                if (call.starts && !(call.to.raises.isEmpty() && call.to.traps.isEmpty())) {
-                    if (isNoticed(unit, call.in, failedStart)) {
-                        raise(unit, call.in, failedStart, call.because);
-                    } else {
-                        unit.traps.add(failedStart);
-                    }
+                if (call.starts && fails(call.to)) {
+                    needed(call, late);
+                }
+            }
+        }
+        while (!late.isEmpty()) {
+            for (Call call : late.poll().callers) {
+                if (call.starts) {
+                    needed(call, late);
                 }
             }
         }
         spread();
-        // What ends the program in a lambda is in the text of the code around it, which is made first.
+        inText(units);
+    }
+
+    private static boolean fails(Unit unit) {
+        return !(unit.raises.isEmpty() && unit.traps.isEmpty());
+    }
+
+    /** A static initialisation that fails was needed here; {@code late} gets one that fails because of it, as of a class below. */
+    private void needed(Call call, Deque<Unit> late) {
+        boolean failed = fails(call.from);
+        if (isNoticed(call.from, call.in, failedStart)) {
+            raise(call.from, call.in, failedStart, call.because);
+        } else {
+            call.from.traps.add(failedStart);
+        }
+        if (call.from.isStart && !failed && fails(call.from)) {
+            late.add(call.from);
+        }
+    }
+
+    /**
+     * What ends the program in a lambda is in the text of the code around it,
+     * which is made first. A static initialisation has it only when it runs
+     * the lambda: one it keeps for later does not make the class fail.
+     */
+    private void inText(List<Unit> units) {
+        Map<Unit, List<Unit>> kept = new LinkedHashMap<>();
         for (int i = units.size() - 1; i >= 0; i--) {
             Unit unit = units.get(i);
-            if (unit.around != null) {
+            if (unit.around != null && unit.around.isStart && !unit.traps.isEmpty()) {
+                kept.computeIfAbsent(unit.around, u -> new ArrayList<>()).add(unit);
+            } else if (unit.around != null) {
                 unit.around.traps.addAll(unit.traps);
+            }
+        }
+        long visited = 0;
+        for (Map.Entry<Unit, List<Unit>> each : kept.entrySet()) {
+            Object search = new Object();
+            Deque<Unit> queue = new ArrayDeque<>();
+            reach(each.getKey(), search, queue);
+            while (!queue.isEmpty() && visited <= MOST_VISITS) {
+                Unit unit = queue.poll();
+                visited += 1 + unit.calls.size();
+                for (Call call : unit.calls) {
+                    reach(call.to, search, queue);
+                }
+            }
+            for (Unit lambda : each.getValue()) {
+                if (lambda.seenBy == search || visited > MOST_VISITS) {
+                    each.getKey().traps.addAll(lambda.traps);
+                }
             }
         }
     }

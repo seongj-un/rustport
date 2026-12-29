@@ -75,10 +75,12 @@ pub struct Program {
     /// #184). Go: the same for `fmt.Scan` and its forms
     /// (`skeleton::RUNTIME_GO_SCAN`, issue #312). Java: every member of the
     /// JDK the program uses, as the frontend's table names it
-    /// (`java.util.List.get(int)`).
+    /// (`java.util.List.get(int)`). Kotlin: also those of its own library, a
+    /// function outside of classes under its package with its receiver as
+    /// the first parameter (`kotlin.text.trim(String)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_calls: Vec<String>,
-    /// Java: the first places, at most three, that use each member of
+    /// Java and Kotlin: the first places, at most three, that use each member of
     /// `library_calls`, sorted by member, regular expression and place: a
     /// member that takes a regular expression has them for each expression
     /// it is given.
@@ -144,7 +146,7 @@ pub struct Program {
     pub main_class: Option<ClassRef>,
 }
 
-/// Java: a place that uses a member of the JDK.
+/// Java and Kotlin: a place that uses a member of a standard library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryUse {
@@ -307,6 +309,9 @@ pub struct CopyChange {
     pub values: Vec<ConstRef>,
     /// It is a part of the object that `from` was called on.
     pub of_object: bool,
+    /// The parameters of `from` whose argument it is, or is a part of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of_params: Vec<String>,
     /// `from` was called through an interface that is a trait in Rust
     /// ([`Interface::objects`]), which shows no field of the object.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -826,6 +831,22 @@ pub struct JvmType {
     pub binary_name: String,
     /// `public`, `static`, `sealed`, .., those the language adds included.
     pub modifiers: Vec<String>,
+    /// Kotlin: the class the JVM has for what a file has outside of classes
+    /// (`MainKt`). Its functions and properties are static ones here, and
+    /// its snippet is the whole file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file: bool,
+    /// Kotlin: an `object` that is used as a value. The one there is is in
+    /// the static field `INSTANCE`, made by the last step of `static_init`
+    /// that names it. One that is only a name for its members is a class
+    /// whose members are static, a companion part of the class around it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub object: bool,
+    /// Kotlin, of [`JvmKind::Data`]: the fields that `equals`, `hashCode`,
+    /// `toString`, `copy` and `component1()` are made of, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<String>,
+
     /// The type parameters with bounds (`T extends Comparable<T>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_bounds: Vec<TypeBound>,
@@ -901,6 +922,8 @@ pub struct JvmType {
 pub enum JvmKind {
     Class,
     Record,
+    /// Kotlin: a `data class`, a `data object` and a value class.
+    Data,
     Enum,
     Interface,
 }
@@ -920,6 +943,19 @@ pub struct TypeBound {
 pub struct Capture {
     pub name: String,
     pub ty: Type,
+    /// Kotlin: it is set after the object was made, there or here, and both
+    /// see it. Java takes only variables that nobody sets again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+}
+
+/// Kotlin: the property that a method reads or sets (`getSize()`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JvmProperty {
+    /// As the source has it: `size`.
+    pub name: String,
+    pub kind: Accessor,
 }
 
 /// Java: a constant of an enum.
@@ -984,9 +1020,23 @@ pub struct JvmFunction {
     /// The constructor of a record without its parameters (`Range { .. }`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact: bool,
-    /// The constructor Java adds. `snippet` is empty.
+    /// The constructor Java adds. `snippet` is empty. Kotlin: also the
+    /// accessor of a property without one in the source that is there
+    /// because it overrides, or is overridden or abstract.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub implicit: bool,
+    /// Kotlin: the method is an accessor of this property. A property whose
+    /// accessors are the ones Kotlin gives it is only its field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<JvmProperty>,
+    /// Kotlin: an extension (`fun String.shout()`). The value it is called
+    /// on is its first parameter, named `this`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extension: bool,
+    /// Kotlin, of a primary constructor: the parameters that are properties
+    /// too (`class Row(val name: String)`). No code sets those fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<String>,
     /// A constructor: other code can have the object before it is done. It
     /// hands `this` on (a lambda or an object of an inner class has it too)
     /// or calls a method of it, or an initialiser or the constructor it

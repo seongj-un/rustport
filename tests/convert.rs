@@ -1420,10 +1420,39 @@ fn every_fixture_skeleton_passes_cargo_check() {
     let errors = fs::read_to_string(out.join("errors.rs")).unwrap();
     for expect in [
         "        NotFound {\n            message: message.to_string(),\n            name: \"NotFound\".to_string(),\n",
-        "        Gone {\n            name: \"NotFound\".to_string(),\n",
+        "        Gone {\n            message: message.to_string(),\n            name: \"NotFound\".to_string(),\n",
         "        Plain {\n            name: \"Error\".to_string(),\n",
     ] {
         assert!(errors.contains(expect), "{expect}\n{errors}");
+    }
+    // An error class has the fields of those above it, and their constructor
+    // when it has none of its own (issue #388). What the rules cannot make
+    // alike in every class is the model's: `kind`, and a type without a name.
+    let out = dir.path().join("error-subclasses/src");
+    let code = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Missing {\n    pub name: String,\n    pub message: String,\n    pub code: f64,\n    pub hint: Option<String>,\n}",
+        "        Late {\n            name: \"Error\".to_string(),\n            message: message.to_string(),\n            code: 7.0,\n            hint: None,\n            days: 3.0,\n",
+        "pub struct Gone {\n    pub name: String,\n    pub message: String,\n    pub status: f64,\n",
+        "    pub fn new(message: &str, status: f64, path: Option<&str>) -> Self {\n        let base = NotFound::new(message, status, path);\n        NoPage {\n            name: base.name,\n            message: base.message,\n            status: base.status,\n            path: base.path,\n            tags: base.tags,\n            reason: \"no page\".to_string(),\n",
+        "        let base = crate::errors::Named::new(message);\n        Renamed {\n            name: \"Renamed\".to_string(),\n            message: base.message,\n",
+        "        let base = crate::errors::Checked::new(limit)?;\n        Ok(Below {\n            name: base.name,\n            message: base.message,\n            limit: base.limit,\n",
+        "impl Typed {\n\n    pub fn new(message: &str) -> Self {\n        todo!()\n",
+        "impl BadToken {\n\n    pub fn new(message: &str, at: &ConstructorAt) -> Self {\n        todo!()\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let out = dir.path().join("error-subclasses-py/src");
+    let code = fs::read_to_string(out.join("main_py.rs")).unwrap();
+    for expect in [
+        "        let base = NotFound::new(message, code);\n        NoPage {\n            message: base.message,\n            code: base.code,\n",
+        "pub struct Calls {\n    pub message: String,\n    pub code: i64,\n    pub path: String,\n}",
+        "pub struct Leaves {\n    pub message: String,\n    pub path: String,\n}",
+        "        Loud {\n            message: message.to_string(),\n            level: 2,\n",
+        "impl Missing {\n\n    pub fn new(message: &str) -> Self {\n        todo!()\n",
+        "impl Same {\n\n    pub fn new(code: i64) -> Self {\n        todo!()\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
     }
     // An interface that stands for objects of classes is a trait, and a
     // parameter property a field (issue #157).

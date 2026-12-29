@@ -27,7 +27,7 @@ const SHOWN: usize = 6;
 pub struct ParamForm {
     pub name: String,
     /// Its type, without the `Option` of one the caller may leave out.
-    ty: RTy,
+    pub ty: RTy,
     /// As the function takes it, without that `Option`.
     inner: String,
     /// The caller may leave it out.
@@ -58,6 +58,23 @@ impl FunctionForm {
         (self.params.iter())
             .map(|p| format!(", {}: {}", p.name, p.code()))
             .collect()
+    }
+
+    /// The parameters.
+    pub fn listed(&self) -> String {
+        let params: Vec<String> = (self.params.iter())
+            .map(|p| format!("{}: {}", p.name, p.code()))
+            .collect();
+        params.join(", ")
+    }
+
+    /// The signature of a constructor.
+    pub fn constructor(&self) -> String {
+        let made = match self.throws {
+            true => "Result<Self, Exception>",
+            false => "Self",
+        };
+        format!("pub fn new({}) -> {made}", self.listed())
     }
 
     /// ` -> T`, with the `Result` of a function that throws.
@@ -416,11 +433,12 @@ impl<'p> Types<'p> {
             let (own, wanted) = (cut(own, 100), cut(&ty.owned(), 100));
             format!("클래스의 타입 {own}이(가) interface의 {wanted}과(와) 다름")
         };
-        let own: Vec<&ir::ClassField> = class.fields.iter().filter(|f| !f.is_static).collect();
-        if let Some(at) = own.iter().position(|f| f.name == field.name) {
+        let mut own = class.fields.iter().filter(|f| !f.is_static);
+        if own.any(|f| f.name == field.name) {
             let all = &self.class_fields[&(home.module.clone(), home.name.clone())];
-            // `name` and `message` of an error class come before its own.
-            let (rust_name, own_ty, ..) = &all[all.len() - own.len() + at];
+            let own = all.iter().find(|f| f.ts_name == field.name);
+            let own = own.expect("a field of the class");
+            let (rust_name, own_ty) = (&own.rust_name, &own.ty);
             if own_ty.owned() != ty.owned() {
                 return Err(differs(&own_ty.owned()));
             }
