@@ -2885,6 +2885,35 @@ InBoundedRow | static class X<T extends Comparable<T>> { T v; X(T v) { this.v = 
     assert_eq!(facts(&compared).traps, ["java.lang.NullPointerException"]);
 }
 
+/// The parameter of a lambda that is given what a `Bag<?>` holds has the type
+/// behind the `?`. Where its bound names it again there is a `?`.
+#[test]
+fn a_type_whose_bound_names_it_again_has_an_end_where_it_is_written() {
+    let ways = ways(
+        "Any | T | java.lang.Object
+Bound | T extends List<String> | java.util.List<String>
+One | T extends Comparable<T> | java.lang.Comparable<?>
+Above | T extends Comparable<? super T> | java.lang.Comparable<?>
+Below | T extends List<? extends T> | java.util.List<?>
+Within | T extends Comparable<List<T>> | java.lang.Comparable<java.util.List<?>>
+Crossed | T extends Comparable<U>, U extends List<T> | java.lang.Comparable<java.util.List<?>>
+Chained | T extends Comparable<U>, U extends T | java.lang.Comparable<?>",
+    );
+    let program = a_file_for_each(ways.iter().map(|way| {
+        let params = way[1];
+        let any = if params.contains(", ") { "?, ?" } else { "?" };
+        let members = format!(
+            "    static class Bag<{params}> {{ final List<T> all = new ArrayList<>(); }}\n    static void each(Bag<{any}> bag) {{ bag.all.forEach(x -> {{ Runnable r = new Runnable() {{ public void run() {{ System.out.println(x == null); }} }}; r.run(); }}); }}\n"
+        );
+        (way[0].to_string(), members)
+    }));
+    for way in ways {
+        let taken = &jvm(&program, &format!("{}.1", way[0])).captures;
+        assert_eq!(taken.len(), 1, "{}", way[0]);
+        assert_eq!(shown(&taken[0].ty), way[2], "{}", way[0]);
+    }
+}
+
 /// `(Box<?>) o` asks for nothing the JVM does not look at; javac warns of the
 /// others.
 #[test]

@@ -100,6 +100,8 @@ final class Shapes {
     /** What the types above a class hold by its declaration. */
     private final Map<TypeElement, Integer> written = new HashMap<>();
     private final Map<TypeElement, Map<TypeElement, List<? extends TypeMirror>>> libraryArguments = new HashMap<>();
+    /** The captured types that are being written, each as its bound. */
+    private final List<Element> writing = new ArrayList<>();
     /** Whether a type parameter means itself where the scan is. */
     Predicate<Element> inScope = p -> true;
 
@@ -754,7 +756,9 @@ final class Shapes {
 
     /** Writes the type as the IR has it, {@code jvm_nullable} where null can be. */
     void write(Json json, Shape shape) {
-        if (shape.type().getKind() == TypeKind.WILDCARD) {
+        if (isInItself(shape.type())) {
+            any(json);
+        } else if (shape.type().getKind() == TypeKind.WILDCARD) {
             wildcard(json, (WildcardType) shape.type(), shape);
         } else if (graph.has(shape.node(), Graph.NULL)) {
             json.open('{').field("kind", "jvm_nullable").key("target");
@@ -770,11 +774,16 @@ final class Shapes {
     }
 
     private void plain(Json json, TypeMirror type, Shape[] args) {
+        if (isInItself(type)) {
+            any(json);
+            return;
+        }
         if (type.getKind() == TypeKind.WILDCARD) {
             wildcard(json, (WildcardType) type, null);
             return;
         }
-        TypeMirror core = core(type);
+        int outside = writing.size();
+        TypeMirror core = core(type, writing);
         json.open('{');
         switch (core.getKind()) {
             case BOOLEAN -> json.field("kind", "boolean");
@@ -800,6 +809,19 @@ final class Shapes {
             case DECLARED -> declared(json, (DeclaredType) core, args);
             default -> json.field("kind", "other").field("text", core.toString());
         }
+        json.close('}');
+        writing.subList(outside, writing.size()).clear();
+    }
+
+    /** The {@code Comparable} that is the bound of a captured type is one of that type again, without an end. */
+    private boolean isInItself(TypeMirror type) {
+        return !writing.isEmpty() && isCaptured(core(type, new ArrayList<>(writing)));
+    }
+
+    /** {@code ?} */
+    private static void any(Json json) {
+        json.open('{').field("kind", "jvm_wildcard").field("bound", "none").key("target");
+        json.nothing();
         json.close('}');
     }
 
