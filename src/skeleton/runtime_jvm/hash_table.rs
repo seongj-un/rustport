@@ -670,9 +670,19 @@ impl<K: Object, V: Object> HashTable<K, V> {
         &self,
         action: &mut dyn FnMut(Rc<Pair<K, V>>) -> Result<(), Throwable>,
     ) -> Result<(), Throwable> {
-        let (changes, first) = (self.changes(), self.first());
+        let changes = self.changes();
+        self.follow(action)?;
+        self.check(changes)
+    }
+
+    /// The same for `containsValue`, which never looks for changes.
+    pub(super) fn follow<E>(
+        &self,
+        action: &mut dyn FnMut(Rc<Pair<K, V>>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let first = self.first();
         if self.order == Order::Bins {
-            return self.walk_bins(self.bins(), changes, action);
+            return self.follow_bins(self.bins(), action);
         }
         let _work = AtWork::start(self);
         let mut at = first;
@@ -680,16 +690,14 @@ impl<K: Object, V: Object> HashTable<K, V> {
             action(self.pair(at))?;
             at = self.links.borrow()[at as usize][1];
         }
-        self.check(changes)
+        Ok(())
     }
 
-    /// The same for the first `bins` bins of a table that had `changes`.
-    fn walk_bins(
+    fn follow_bins<E>(
         &self,
         bins: usize,
-        changes: u32,
-        action: &mut dyn FnMut(Rc<Pair<K, V>>) -> Result<(), Throwable>,
-    ) -> Result<(), Throwable> {
+        action: &mut dyn FnMut(Rc<Pair<K, V>>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let grown = self.times_grown.get();
         let _work = AtWork::start(self);
         for bin in 0..bins {
@@ -702,7 +710,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
                 at = self.next(at);
             }
         }
-        self.check(changes)
+        Ok(())
     }
 
     fn check(&self, changes: u32) -> Result<(), Throwable> {
@@ -799,7 +807,10 @@ impl<K: Object, V: Object> Source<Rc<Pair<K, V>>> for Streamed<K, V> {
         let Left { changes, bins, .. } = *self.left();
         match bins {
             0 => Ok(()),
-            _ => self.table.walk_bins(bins, changes, to),
+            _ => {
+                self.table.follow_bins(bins, to)?;
+                self.table.check(changes)
+            }
         }
     }
 

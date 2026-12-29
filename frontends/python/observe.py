@@ -9,8 +9,9 @@ every function defined in a file under <src>, the type NAMES of its
 arguments, return values and yielded values, and the attribute types of
 instances of classes defined under <src>. Values are never recorded:
 neither strings nor numbers nor dictionary keys, and an attribute name only
-when the class's file spells it as an identifier. At exit the record is
-written as JSON to <record>, a file name in the starting working folder.
+when the file of the class, or of a class under <src> that it extends,
+spells it as an identifier. At exit the record is written as JSON to
+<record>, a file name in the starting working folder.
 """
 
 import atexit
@@ -20,6 +21,7 @@ import re
 import runpy
 import sys
 import types
+import weakref
 
 # Elements of a container looked at, and how deep, for its type name.
 SAMPLED_ELEMENTS = 16
@@ -47,6 +49,12 @@ CALLABLE_TYPES = (
     types.FunctionType, types.BuiltinFunctionType, types.MethodType,
     types.BuiltinMethodType, types.LambdaType,
 )
+# The identifiers in the text of a file: one may have any letter past ASCII.
+IDENTIFIER = re.compile("[0-9A-Za-z_\x80-\U0010ffff]+")
+# What `type` itself says of a class. `cls.__mro__` would run a property or
+# a `__getattribute__` that a metaclass of the program has.
+MRO = type.__dict__["__mro__"].__get__
+CLASS_DICT = type.__dict__["__dict__"].__get__
 
 
 class Recorder:
@@ -56,7 +64,8 @@ class Recorder:
         self.functions = {}
         self.classes = {}
         self.instances = {}
-        self.sources = {}
+        self.identifiers = {}
+        self.spellings = {}
         self.keys = {}
 
     # ---- which code is the project's
@@ -79,8 +88,10 @@ class Recorder:
         return found
 
     def project_file(self, cls):
-        module = sys.modules.get(cls.__module__)
-        path = getattr(module, "__file__", None)
+        return self.module_file(cls.__module__)
+
+    def module_file(self, name):
+        path = getattr(sys.modules.get(name), "__file__", None)
         if not path:
             return None
         path = os.path.realpath(path)
@@ -152,23 +163,42 @@ class Recorder:
             attrs = dict(zip(names, tuple.__iter__(value)))
         if not isinstance(attrs, dict):
             return
-        source = self.source(rel)
+        spelled = self.spelled(cls, rel)
         record = self.classes.setdefault(key, {})
         for attr, item in list(attrs.items()):
-            # Only names the class's file spells: an attribute whose name
-            # came from data would put that data in the record.
-            if not isinstance(attr, str) or not attr.isidentifier() or attr not in source:
+            # Only names the project spells for this class: an attribute
+            # whose name came from data would put that data in the record.
+            if not isinstance(attr, str) or not attr.isidentifier() or not any(attr in names for names in spelled):
                 continue
             add(record.setdefault(attr, []), self.name(item, depth + 1))
 
-    def source(self, rel):
-        if rel not in self.sources:
+    def spelled(self, cls, rel):
+        """The identifiers of the file `rel` of `cls` and of those of the
+        project's classes it extends, a set for each file: the `self.code =
+        code` of a parent may be in another file (issue #402). Looked up
+        once for a class."""
+        # By its id, checked: a metaclass may have a `__hash__` of its own,
+        # and a class that is kept here would live longer than it does.
+        known = self.spellings.get(id(cls))
+        if known is not None and known[0]() is cls:
+            return known[1]
+        modules = [CLASS_DICT(above).get("__module__") for above in MRO(cls) or ()]
+        # A class can be made without a module name, or with another value.
+        modules = dict.fromkeys(name for name in modules if type(name) is str)
+        files = dict.fromkeys([rel, *filter(None, map(self.module_file, modules))])
+        spelled = [self.identifiers_of(file) for file in files]
+        self.spellings[id(cls)] = (weakref.ref(cls), spelled)
+        return spelled
+
+    def identifiers_of(self, rel):
+        if rel not in self.identifiers:
             try:
                 with open(os.path.join(self.src, rel), encoding="utf-8") as handle:
-                    self.sources[rel] = handle.read()
+                    text = handle.read()
             except (OSError, UnicodeDecodeError):
-                self.sources[rel] = ""
-        return self.sources[rel]
+                text = ""
+            self.identifiers[rel] = set(IDENTIFIER.findall(text))
+        return self.identifiers[rel]
 
     # ---- events
 

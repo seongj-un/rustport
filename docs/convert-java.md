@@ -24,8 +24,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - 파일 하나가 모듈 하나입니다. 모든 파일에 공통인 앞 폴더는 뺍니다(`tabbook/Line.java`는 `line`). `Main.java`는 `main_java`입니다.
 - 타입은 자기 이름입니다. 안쪽 클래스 `Main.Row`는 `Row`이고, 같은 이름이 있으면 `Row2`입니다. 나머지는 snake_case입니다.
-- Rust의 예약어는 `r#match`로, `self`와 `crate`처럼 그것도 안 되는 것은 `self_`로 씁니다. 규칙이나 Rust가 모든 타입에 주는 메서드의 이름(`clone`, `into`, `new`, `from`, `class_init` 등, `naming.rs`의 `OWN_METHODS`)도 뒤에 `_`를 붙입니다.
-- 이름이 같은 메서드가 둘 이상이면 **모두** 매개변수 타입을 붙입니다(`add(int)`는 `add_int`, `add(Object)`는 `add_object`). 하나라도 원래 이름을 남기면, `remove(int)`와 `remove(Integer)`처럼 Rust에서 인자 타입이 같은 둘 중 틀린 것을 불러도 컴파일되기 때문입니다. 재정의한 메서드는 언제나 같은 이름입니다. 생성자는 `new`이고 여럿이면 `new_int_int`입니다.
+- Rust의 예약어는 `r#match`로, `self`와 `crate`처럼 그것도 안 되는 것은 `self_`로 씁니다. 규칙이나 Rust가 모든 타입에 주는 메서드의 이름(`clone`, `into`, `new`, `from`, `class_init` 등, `naming.rs`의 `OWN_METHODS`)도 뒤에 `_`를 붙입니다. null일 수 있는 값은 `Option`이라, 그것이 스스로 답하는 `is_some`과 `is_none`도 그렇게 합니다.
+- 이름이 같은 메서드가 둘 이상이면 **모두** 매개변수 타입을 붙입니다(`add(int)`는 `add_int`, `add(Object)`는 `add_object`). 하나라도 원래 이름을 남기면, `remove(int)`와 `remove(Integer)`처럼 Rust에서 인자 타입이 같은 둘 중 틀린 것을 불러도 컴파일되기 때문입니다. 재정의한 메서드는 언제나 같은 이름입니다. `equals`는 `equals(Object)`만 그 이름이고, 다른 타입을 받는 것은 하나뿐이어도 `equals_q`입니다. 생성자는 `new`이고 여럿이면 `new_int_int`입니다.
 
 ### 타입
 
@@ -47,7 +47,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 인자는 `Copy`이면 값, 아니면 `&T`입니다. 생성자의 인자는 담아 두는 것이라 값입니다. 돌려주는 것은 값입니다.
 - 매개변수, 반환값, 필드의 스트림은 `'static`이라 클로저가 쓰는 것을 가져야 합니다(`move`와 `clone()`). 한 함수 안에서만 쓰는 스트림의 클로저는 둘레의 변수를 빌려도 됩니다.
 - 예외가 밖으로 나갈 수 있는 함수(IR의 `raises`)는 `Result<T, jvm::Throwable>`을 돌려줍니다. 프로그램의 어떤 코드도 잡지 않는 것(`traps`)뿐이면 `T`를 그대로 돌려주고, 본문이 그 자리에서 `.or_throw()`로 끝냅니다.
-- 제네릭의 매개변수는 `T: jvm::Object`입니다. 타입 인자에 null이 올 수 있으면 그 자리가 `Option`입니다(`Maker<Option<jvm::JString>>`). 이때 제네릭 타입의 `T?`는 `Option` 안의 `Option`이 되는데, 런타임의 `equals`, `is_null`, 글로 바꾸기는 둘을 같은 null로 봅니다.
+- 제네릭의 매개변수는 `T: jvm::Object`입니다. 타입 인자에 null이 올 수 있으면 그 자리가 `Option`입니다(`Maker<Option<jvm::JString>>`). 이때 제네릭 타입의 `T?`는 `Option` 안의 `Option`이 되는데, 런타임의 `equals`, `is_null`, 글로 바꾸기는 둘을 같은 null로 봅니다. `T`로 받는 인자는 숫자나 열거형이어도 빌려 받습니다: `Typed<Integer>`의 `who(T)`는 `who(&5)`이고, 그것을 구현한 클래스의 `who(Integer)`는 `who(5)`입니다.
 
 ### 클래스와 레코드
 
@@ -71,6 +71,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 닫힌 것은 enum입니다. 인터페이스, 추상 클래스, 하위 클래스가 있는 클래스가 `enum Shape { Circle(Circle), Square(Square) }`가 되고, `switch`와 `instanceof`는 `match`가 됩니다. 갈래는 실제로 객체가 있는 클래스마다 하나이고, 중간의 인터페이스는 갈래가 되지 않습니다. 넓히는 것은 `.into()`, 좁히는 것은 `as_circle()`과 `Shape::from_v(&v)`입니다.
 - 열린 것은 `Rc<dyn ..>`를 담은 손잡이입니다. 람다나 메서드 참조가 될 수 있는 인터페이스와, 구현하는 클래스가 타입 인자를 정해 버린 인터페이스(`implements Visitor<Double>`)입니다. 람다는 `Rule::from_fn(|x| ..)`로 만듭니다.
 - 재정의되는 메서드는 함수가 둘입니다. 부르는 쪽이 쓰는 이름(`describe`)은 객체의 클래스를 보고 고르고, 그 클래스 자신의 코드는 `shape_describe`입니다. `super.describe()`는 규칙이 쓴 `super_describe()`입니다. 그 클래스가 재정의하지 않은 메서드도 같습니다. 이때 `self.describe()`를 부르면 하위 클래스의 것이 불릴 수 있습니다. 인터페이스의 이름을 적은 `Loud.super.describe()`는 그 인터페이스의 것입니다. 한 클래스가 이런 호출로 서로 다른 메서드를 부르면 함수가 여럿이고, 인터페이스의 것은 `loud_super_describe()`입니다.
+- 상위 클래스의 메서드는 인터페이스를 몰라도 그 기본 메서드를 이깁니다. 같은 메서드인지는 그 클래스가 정한 타입 인자를 넣어 봅니다: `class Won extends Base implements Named<String>`에서 `Base`의 `who(String)`은 `Named<T>`의 `who(T)`입니다.
 - 인터페이스가 선언한 `name()`, `toString()`, `getMessage()`처럼 JDK의 상위 클래스가 이미 가진 메서드는, 프로그램에 코드가 없으면 규칙이 JDK의 것으로 잇습니다.
 - JDK의 인터페이스를 구현하는 클래스는 규칙이 런타임의 타입으로 잇습니다: `Iterator`와 `Iterable`은 `jvm::Iterate`와 `jvm::Iterable`의 구현, `Runnable`과 `java.util.function`의 것은 `.into()`로 `jvm::Func0` 등. 코드가 하위 클래스나 상수의 몸에만 있으면(`enum Op implements IntBinaryOperator { ADD { .. } }`) 위의 타입에 객체를 보고 고르는 메서드를 둡니다.
 - 상위 클래스의 필드는 `base: ShapeFields`에 있고 `Deref`로 이어집니다. 하위 클래스가 있는 클래스의 생성자는 필드 묶음(`ShapeFields::new`)을 만듭니다.
@@ -124,12 +125,14 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 다른 타입과 비교하는 `Comparable`
   - `Object`에 담긴 값이 무엇인지 런타임이 답할 수 없는 `instanceof`와 `case`: `List`, `Set`, `Map`이 아닌 컬렉션(`o instanceof ArrayList`), JDK의 인터페이스와 추상 클래스(`Runnable`, `Comparable`, `CharSequence`, `Number`, `Record`), 객체의 배열(`Object[]`, `String[]`), 바이트와 글자의 스트림(`o instanceof BufferedReader`. 런타임은 `FileReader`와 `InputStreamReader`를 모두 `jvm::Reader`로 봅니다). `int[]`는 물을 수 있지만, 프로그램에 `Integer[]`(또는 `T[]`)도 있거나 컬렉션이나 `Stream`의 `toArray()`를 부르면 둘 다 `jvm::Array<i32>`여서 멈춥니다. 레코드 패턴 안의 타입도 같고(`case Box(ArrayList<?> a)`), 레코드에 적힌 타입 그대로면 묻는 것이 아니어서 괜찮습니다. 런타임은 객체의 Rust 타입 하나만 알고, `ArrayList`와 `LinkedList`는 둘 다 `jvm::List`입니다. 상자 타입, `String`, `StringBuilder`, 예외, `File`, `Path`, `Scanner`, `int[]` 같은 기본형 배열, 프로그램의 타입은 그대로 물을 수 있습니다.
   - 그런 컬렉션, 인터페이스와 추상 클래스, 객체의 배열로 바꾸는 형 변환(`(LinkedList<String>) o`, `(Runnable) o`, `(CharSequence) o`, `(String[]) o`). 객체를 보지 않아도 되는 것은 괜찮습니다: 람다에 타입을 적는 `(Comparator<String>) (a, b) -> 0`, 이미 배열인 값을 바꾸는 `(T[]) new Object[n]`과 `(String[]) list.toArray(..)`. `(Object[]) o`는 받습니다. 원소가 같은 Rust 타입이면 그 배열이고, 배열이 아니면 `ClassCastException`이고, 원소의 타입이 다르면(`String[]`) 실행 중에 이유를 말하며 멈춥니다.
-  - 컬렉션보다 길 수 있는 배열을 넘기는 `toArray(there)`. Java는 그 배열을 채워서 돌려주고 런타임은 새로 만듭니다. `new T[0]`, `new T[] {}`, `list.toArray(new T[list.size()])`, `T[]::new`는 괜찮습니다. `next().toArray(new T[next().size()])`처럼 크기를 묻는 쪽이 호출이면 같은 컬렉션인지 알 수 없어 멈춥니다(`map.keySet()`, `values()`, `entrySet()`은 괜찮습니다).
+  - `int[]`와 `Integer[]`(또는 `T[]`, 컬렉션이나 `Stream`의 `toArray()`가 준 `Object[]`)가 함께 있는 프로그램의 `Arrays.deepEquals`. Java는 둘을 언제나 다르다고 하는데 런타임에서는 같은 `jvm::Array<i32>`입니다. 다른 기본형도 같습니다.
+  - 컬렉션보다 길 수 있는 배열을 넘기는 `toArray(there)`. Java는 그 배열을 채워서 돌려주고 런타임은 새로 만듭니다. `new T[0]`, `new T[] {}`, `list.toArray(new T[list.size()])`, `T[]::new`는 괜찮습니다. `next().toArray(new T[next().size()])`처럼 크기를 묻는 쪽이 호출이면 같은 컬렉션인지 알 수 없어 멈춥니다. `map.keySet()`, `values()`, `entrySet()`과 `map.get(k)`, 필드 하나를 돌려주기만 하는 메서드(`getItems()`)는 괜찮습니다. 배열을 받는 함수로 쓰는 `list::toArray`도 어떤 배열이 올지 알 수 없어 멈춥니다.
   - JDK의 인터페이스를 구현하는 클래스인데, 그 인터페이스의 디폴트 메서드를 하위 클래스만 재정의한 것(`Iterator`의 `remove`)
   - `getMessage`, `getCause`, `toString`, `equals`, `hashCode` 등을 재정의한 예외
   - 규칙이 더하는 함수와 이름이 같아지는 멤버(`super.who()`를 쓰는 클래스의 정적 필드 `superWho`): `two functions of Low with the name super_who in Rust`
   - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
   - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
+  - 예외나 열거형이 구현한 인터페이스의 기본 메서드 가운데 `Throwable`이나 `Enum`에도 있는 것(`getMessage`, `name`). Java에서는 클래스의 메서드가 이깁니다: `the default getMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable`
   - 만들고 있는 객체를 쓰는(`register(this)`, 자기 메서드 호출) 열거형의 생성자. 하위 클래스가 있는 클래스는, 그 클래스가 바깥 객체나 메서드의 지역 변수를 쓸 때만 멈춥니다.
   - 하위 클래스가 제네릭 상위 클래스의 타입 인자를 정하는 것(`class Names extends Bag<String>`)
   - 필드가 있는 몸을 가진 열거형 상수, 열거형에는 없고 상수의 몸에만 있는 `toString`
@@ -147,6 +150,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 스트림의 크기를 미리 알고 배열에 다 담을 수 없으면(2,147,483,639개부터) Java처럼 원소를 하나도 만들지 않고 던집니다: `sorted()`는 `IllegalArgumentException`, `toArray()`와 `toList()`는 `OutOfMemoryError`. 이보다 적어도 Java는 JVM의 메모리에 다 들어가지 않으면 던지지만, 옮긴 프로그램은 컴퓨터의 메모리를 씁니다.
 
 - 반복문이 중간 연산을 수만 개 이어 붙인 스트림은 돌 때 연산마다 스택을 씁니다. `map` 50,000개는 릴리스 빌드와 JDK 25에서 모두 돌고, 100,000개는 Java가 `StackOverflowError`를 던지는 자리에서 옮긴 프로그램이 끝나 버릴 수 있습니다. 디버그 빌드는 20,000개까지입니다. `Stream.concat`을 이어 붙인 것은 버릴 때도 그만큼 씁니다.
+
+- `equals`를 쓰고 `hashCode`는 쓰지 않은 클래스를 원소가 셋 이상인 `Set.of`나 둘 이상인 `Map.of`에 넣고 값이 같은 다른 객체로 찾으면, Java의 답이 실행마다 다릅니다. 런타임은 답을 고르지 않고 이유를 말하며 멈춥니다. 그런 객체를 필드로 가진 레코드는 알아보지 못해 없다고 답합니다.
 
 ## 파일 권한
 
