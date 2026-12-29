@@ -12,7 +12,7 @@ use jvm::{
     Array, ArrayDeque, ArrayList, Comparator, DoubleStream, HashMap, HashSet, IntStream, Iterator,
     LinkedHashMap, LinkedHashSet, LinkedList, List, LongStream, Map, Object, OptionalDouble,
     OptionalInt, OptionalLong, PriorityQueue, Set, Stack, Stream, Throwable, ToCollection, TreeMap,
-    TreeSet, arrays, collections,
+    TreeSet, arrays, collections, collectors,
 };
 
 include!("expected_streams.rs");
@@ -571,6 +571,32 @@ fn what_needs_an_order_stops_where_the_order_varies() {
             format!("map: {order}"),
         ]
     );
+    // An `equals` of the program is not asked whether two are the same.
+    let (same, two) = (thing(12), [thing(12), thing(12)]);
+    let of = |two: [&Thing; 2]| Map::of([(1, two[0].clone()), (2, two[1].clone())]);
+    let (once, twice) = (of([&same, &same]), of([&two[0], &two[1]]));
+    let ends: &[End<Thing>] = &[
+        ("sorted", |s| Ok(text(&s.sorted().to_list()?))),
+        ("max", |s| Ok(text(&s.max(&Comparator::natural_order())?))),
+        ("minBy", |s| {
+            let least = collectors::min_by(&Comparator::natural_order());
+            Ok(text(&s.collect(&least)?))
+        }),
+    ];
+    LOG.take();
+    assert_eq!(
+        stops(&|| once.values().stream(), ends),
+        [
+            "sorted: =[12, 12]",
+            "max: =Optional[12]",
+            "minBy: =Optional[12]"
+        ]
+    );
+    assert_eq!(
+        stops(&|| twice.values().stream(), ends),
+        ["sorted", "max", "minBy"].map(|what| format!("{what}: {equal}"))
+    );
+    assert!(!LOG.take().contains('='));
     // One element is in the same place each time.
     let one = || Set::of([1]).stream();
     assert!(

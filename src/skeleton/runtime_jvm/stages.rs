@@ -470,9 +470,10 @@ impl<T: Object> SortSink<'_, T> {
 
 /// Whether a comparator takes two elements for equal and `equals` does not:
 /// in a source without a fixed order it changes from run to run which of
-/// them is the first.
+/// them is the first. An `equals` of the program is not asked: the JDK does
+/// not, and it can say so of two that the program tells apart.
 fn is_tie<T: Object>(order: i32, a: &T, b: &T) -> bool {
-    order == 0 && !a.equals(b)
+    order == 0 && !a.same(b) && (a.asks() || !a.equals(b))
 }
 
 const TIE: &str = "the order of equal elements of a Set or Map without a fixed order";

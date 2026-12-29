@@ -3,10 +3,10 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use super::entry::{Pair, Slot, State};
+use super::entry::{Pair, SetValue, Slot, State};
 use super::exceptions::{illegal_argument, illegal_state, no_such_element};
 use super::map::{By, Groups, MapOps, Unfilled, View};
-use super::{Entry, Enum, Iterate, Iterator, Map, Object, Throwable};
+use super::{Entry, Enum, Iterate, Iterator, JString, Map, Object, Throwable, V as Any};
 
 /// Makes a `Map<K, V>` in the order of an enum's constants:
 /// `EnumMap::new()`.
@@ -35,7 +35,51 @@ impl EnumMap {
     }
 }
 
-const CLASS: &str = "java.util.EnumMap";
+pub(super) const CLASS: &str = "java.util.EnumMap";
+
+/// What the JDK has in the place of a value that is `null`. The `equals` of
+/// the program is asked about it.
+#[derive(Clone)]
+struct Masked;
+
+impl Object for Masked {
+    fn class_name(&self) -> &str {
+        "java.util.EnumMap$1"
+    }
+
+    fn equals(&self, _other: &Masked) -> bool {
+        true
+    }
+
+    fn hash_code(&self) -> i32 {
+        0
+    }
+
+    fn to_jstring(&self) -> JString {
+        "java.util.EnumMap.NULL".into()
+    }
+}
+
+/// Whether `value` says that it equals what is in a place, `None` for a free
+/// one: that has `null`.
+fn is_at<V: Object>(value: &V, place: Option<&V>) -> bool {
+    match place {
+        _ if value.is_null() => place.is_some_and(V::is_null),
+        Some(there) if there.is_null() => value.equals_v(&Masked.to_v()),
+        Some(there) => value.equals(there),
+        None => value.equals_v(&Any::Null),
+    }
+}
+
+/// `equals` of two `EnumMap`s at one constant: here the value of the other one
+/// is asked, unless it is the same object.
+pub(super) fn equal_at<V: Object>(ours: Option<&V>, theirs: Option<&V>) -> bool {
+    match (ours, theirs) {
+        (_, None) => ours.is_none(),
+        (Some(ours), Some(theirs)) if theirs.asks() && theirs.same(ours) => true,
+        (_, Some(theirs)) => is_at(theirs, ours),
+    }
+}
 
 /// A place for each constant. Its iterators do not look for changes. An
 /// entry whose key was removed keeps its place while the program holds it:
@@ -53,6 +97,12 @@ impl<K: Enum, V: Object> EnumTable<K, V> {
         let places = self.places.borrow();
         let mut rest = places.iter().enumerate().skip(from);
         rest.find_map(|(i, pair)| Some((i, pair.clone().filter(is_there)?)))
+    }
+
+    fn value_at(&self, at: usize) -> Option<V> {
+        self.unfilled.check();
+        let place = self.places.borrow()[at].clone().filter(is_there);
+        place.map(|pair| pair.value())
     }
 
     fn take(&self, at: usize) -> Option<V> {
@@ -97,10 +147,34 @@ impl<K: Enum, V: Object> MapOps<K, V> for EnumTable<K, V> {
         place.clone().filter(is_there)
     }
 
-    /// Here the value of the entry is asked.
+    /// Here the value of the entry is asked, about a free place too.
     fn contains_entry(&self, entry: &Entry<K, V>) -> bool {
-        let pair = self.find(&entry.get_key());
-        pair.is_some_and(|pair| entry.get_value().equals(&pair.value()))
+        let there = self.value_at(entry.get_key().ordinal() as usize);
+        is_at(&entry.get_value(), there.as_ref())
+    }
+
+    fn contains_value(self: Rc<Self>, value: &V) -> bool {
+        let constants = self.places.borrow().len();
+        (0..constants).any(|at| is_at(value, self.value_at(at).as_ref()))
+    }
+
+    /// An exception of an `equals` goes on, and does not mean `false`.
+    fn own_equals(&self, other: &Map<K, V>) -> Option<bool> {
+        let both = other.0.class_name() == CLASS;
+        let is_equal = |key: &K| {
+            let (ours, theirs) = (self.get(key), other.0.get(key));
+            match (ours, theirs) {
+                (ours, theirs) if both => equal_at(ours.as_ref(), theirs.as_ref()),
+                (None, _) => true,
+                (Some(ours), Some(theirs)) => ours.equals(&theirs),
+                (Some(ours), None) => !ours.is_null() && ours.equals_v(&Any::Null),
+            }
+        };
+        Some(self.size() == other.size() && K::values().iter().all(is_equal))
+    }
+
+    fn set_value(&self) -> SetValue {
+        SetValue::WorksInTable
     }
 
     fn walk(self: Rc<Self>) -> Iterator<Rc<Pair<K, V>>> {
