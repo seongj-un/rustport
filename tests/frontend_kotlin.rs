@@ -1958,6 +1958,21 @@ fn every_comparison_of_a_class_without_equals_is_one_of_its_objects() {
     }
 }
 
+/// The keys of a `Map<*, *>` can be of any class.
+#[test]
+fn a_map_of_anything_compares_every_class() {
+    let read_with = |use_of: &str| {
+        read(&format!(
+            "class P(val n: Int)\n\nfun main() {{\n    val o: Any = mapOf(1 to P(1))\n    if (o is Map<*, *>) println({use_of})\n}}\n"
+        ))
+    };
+    for (use_of, expected) in [("o.containsKey(1)", true), ("o.size", false)] {
+        let program = read_with(use_of);
+        assert_eq!(unsupported(&program), [], "{use_of}");
+        assert_eq!(jvm(&program, "P").identity, expected, "{use_of}");
+    }
+}
+
 /// An object is changed after it was made in every way that code outside of
 /// its class can set a property of it, and not by a change of what it holds
 /// or by its own `init`. Each line of `changed.txt` has a class of its own,
