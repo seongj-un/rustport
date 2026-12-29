@@ -3319,6 +3319,64 @@ match word.to_string().as_str() {
     }
 }
 
+/// `(Object[]) o` is right for every array of objects. The runtime has the one
+/// with these elements, and stops for one with others.
+#[test]
+fn an_object_is_cast_to_an_array_of_objects() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static int count(Object o) { Object[] all = (Object[]) o; return all.length; }
+    static boolean holds(Object a, Object b) { return new ArrayList<>(List.of(a)).contains(b); }
+    public static void main(String[] args) {
+        System.out.println(count(new Object[] {1, "a"}) + " " + holds(new Object[0], new String[0]));
+        try {
+            count("x");
+        } catch (ClassCastException e) {
+            System.out.println("no array");
+        }
+        System.out.println(count(new String[] {"a"}));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::count",
+            r#"let all: jvm::Array<jvm::V> = match o.downcast() {
+    Some(all) => all,
+    None => return Err(jvm::Throwable::new("java.lang.ClassCastException", "")),
+};
+Ok(all.length())"#,
+        ),
+        (
+            "Main::holds",
+            "jvm::ArrayList::from(&jvm::List::of([a.clone()])).contains(b)",
+        ),
+        (
+            "Main::main",
+            r#"let objects = |all: Vec<jvm::V>| jvm::v(&jvm::Array::from(all));
+let texts = |all: Vec<jvm::JString>| jvm::v(&jvm::Array::from(all));
+jvm::system::out_println(&jvm::concat!(
+    Main::count(&objects(vec![jvm::v(&1), jvm::v("a")]))?, " ", Main::holds(&objects(vec![]), &texts(vec![]))
+));
+match Main::count(&jvm::v("x")) {
+    Err(e) if e.is_instance("java.lang.ClassCastException") => jvm::system::out_println("no array"),
+    _ => jvm::system::out_println("an array"),
+}
+jvm::system::out_println(&Main::count(&texts(vec!["a".into()]))?);
+Ok(())"#,
+        ),
+    ]);
+    // JDK 25 ends with a 1.
+    assert!(printed.starts_with("2 false\nno array\n"), "{printed}");
+    assert!(
+        printed.contains("an array with other elements is outside rustport's JVM runtime"),
+        "{printed}"
+    );
+}
+
 /// The `equals` that an editor writes for a class with type parameters.
 #[test]
 fn a_generic_class_is_cast_to_after_its_class_is_known() {
@@ -4663,8 +4721,17 @@ fn what_cannot_be_written_stops_with_its_place() {
         String[] f = (String[]) new java.util.ArrayList<Object>().get(0);
         Object[] g = (Object[]) (all == null ? o : made());
     }
-    static Object made() { return null; }
-    static void kept(Object o, String[] names, java.util.List<String> list, int[]... grid) {
+    static Object made() { return null; }"#,
+        &[
+            "Main.java:9: cast that Java does not check (Main.Node<K>[])",
+            "Main.java:12: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:13: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:14: a cast to int[][]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:16: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
+    stops(
+        r#"    static void kept(Object o, String[] names, java.util.List<String> list, int[]... grid) {
         int[] a = (int[]) o;
         String[] b = (String[]) null;
         Object[] c = (Object[]) names;
@@ -4676,16 +4743,69 @@ fn what_cannot_be_written_stops_with_its_place() {
         String[][] deep = { names };
         String[] i = (String[]) deep[a[0]];
     }"#,
+        &[],
+    );
+    // An `Integer[]` and an `int[]` have one type in Rust.
+    let same = "the JVM runtime cannot tell one from a";
+    stops(
+        r#"    static Integer[] boxes = {1, 2};
+    static String of(Object o, Character... more) {
+        if (o instanceof int[] a) return "i" + a.length;
+        if (o instanceof long[] a) return "l" + a.length;
+        int[] b = (int[]) o;
+        return switch (o) { case int[] c -> "i"; case char[] d -> "c"; case byte[] e -> "b"; default -> ""; };
+    }"#,
         &[
-            "Main.java:9: cast that Java does not check (Main.Node<K>[])",
-            "Main.java:11: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
-            "Main.java:12: a cast to String[]: the JVM runtime cannot tell whether an object is one",
-            "Main.java:13: a cast to String[]: the JVM runtime cannot tell whether an object is one",
-            "Main.java:14: a cast to int[][]: the JVM runtime cannot tell whether an object is one",
-            "Main.java:15: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
-            "Main.java:16: a cast to String[]: the JVM runtime cannot tell whether an object is one",
-            "Main.java:17: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
+            &format!("Main.java:4: instanceof int[]: {same} Integer[], which the program has"),
+            &format!("Main.java:6: a cast to int[]: {same} Integer[], which the program has"),
+            &format!("Main.java:7: a case of char[]: {same} Character[], which the program has"),
+            &format!("Main.java:7: a case of int[]: {same} Integer[], which the program has"),
         ],
+    );
+    stops(
+        "    static <T> Object all(T... all) { return all; }\n    static boolean of(Object o) { return o instanceof short[] || Short.MAX_VALUE > 1; }",
+        &[&format!(
+            "Main.java:3: instanceof short[]: {same} Short[], which the program has"
+        )],
+    );
+    stops(
+        "    static Integer one = Integer.MAX_VALUE;\n    static boolean of(Object o) { return o instanceof int[]; }",
+        &[],
+    );
+    // `toArray` fills the array that it gets when that is long enough.
+    let longer = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
+    stops(
+        r#"    static void of(java.util.List<String> list, java.util.Map<String, Integer> map, String[] there) {
+        String[] a = list.toArray(new String[0]);
+        String[] b = list.toArray(new String[list.size()]);
+        String[] c = map.keySet().toArray(new String[map.size()]);
+        String[] d = map.keySet().toArray(new String[map.keySet().size()]);
+        String[] e = list.toArray(new String[] {});
+        String[] f = list.toArray(String[]::new);
+        Object[] g = list.toArray();
+        int[][] h = new java.util.ArrayList<int[]>().toArray(new int[0][]);
+        String[] i = list.toArray(there);
+        String[] j = list.toArray(new String[5]);
+        String[] k = list.toArray(new String[map.size()]);
+        String[] l = list.toArray(new String[] { "a", null });
+        String[] m = list.toArray(new String[list.size() + 1]);
+    }"#,
+        &[
+            &format!("Main.java:11: {longer}"),
+            &format!("Main.java:12: {longer}"),
+            &format!("Main.java:13: {longer}"),
+            &format!("Main.java:14: {longer}"),
+            &format!("Main.java:15: {longer}"),
+        ],
+    );
+    // Once, from the class that it is in.
+    stops(
+        "    static class In {\n        void of(java.util.List<String> list, String[] there) { list.toArray(there); }\n    }",
+        &[&format!("Main.java:3: {longer}")],
+    );
+    stops(
+        "    static class Own { String[] toArray(String[] there) { return there; } }\n    static int of(String[] there) { return new Own().toArray(there).length; }",
+        &[],
     );
     stops(
         "    static class Odd extends RuntimeException {\n        @Override public boolean equals(Object o) { return true; }\n        @Override public int hashCode() { return 1; }\n    }",

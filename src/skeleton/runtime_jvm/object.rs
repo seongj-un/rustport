@@ -409,7 +409,11 @@ impl V {
     fn seen_as<T: Object>(&self) -> Option<&T> {
         let found = self.as_any()?.downcast_ref();
         if found.is_none() && !T::GENERIC.is_empty() && self.class_name() == T::GENERIC {
-            super::unsupported(&format!("{} with other type arguments", T::GENERIC));
+            let arguments = match T::GENERIC {
+                "an array" => "elements",
+                _ => "type arguments",
+            };
+            super::unsupported(&format!("{} with other {arguments}", T::GENERIC));
         }
         found
     }

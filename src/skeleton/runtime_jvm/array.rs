@@ -231,6 +231,10 @@ impl<T: Clone> IntoIterator for Array<T> {
 
 /// An array equals only itself; `jvm::arrays::equals` compares elements.
 impl<T: Object> Object for Array<T> {
+    /// `(Object[]) x` is right for every array of objects, and the program
+    /// stops for one with elements of another Rust type.
+    const GENERIC: &'static str = if T::PLAIN { "" } else { "an array" };
+
     identity_methods!("an array");
 
     fn equals_v(&self, other: &V) -> bool {
