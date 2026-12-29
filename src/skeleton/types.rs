@@ -422,8 +422,13 @@ pub struct Types<'p> {
     unnamed_bytes: usize,
     /// The bytes they may take: [`UNNAMED_BYTES`] unless nothing is built.
     pub unnamed_most: usize,
-    /// One did not fit: no other is written after it.
-    unnamed_full: bool,
+    /// The bytes of what they are made of and the names of their places
+    /// ([`UNNAMED_TEXT`]), the refused ones included.
+    unnamed_text: usize,
+    /// The bytes that may take: [`UNNAMED_TEXT`] but in a test.
+    pub(super) unnamed_text_most: usize,
+    /// Why one did not fit: no other is written after it.
+    unnamed_full: Option<String>,
     /// A refused declaration named an unnamed type of its own first
     /// ([`Types::refused_to_take_back`]).
     left_behind: bool,
@@ -721,6 +726,19 @@ pub(super) const UNNAMED_BYTES: usize = 768 << 10;
 /// take a few to their crate.
 pub(super) const SURVEY_UNNAMED_BYTES: usize = 8 << 20;
 
+/// How many bytes the texts may take that tell the unnamed types of a
+/// program apart, what each is made of and the name of its place
+/// ([`PLACE_HELD`]). The rules hold them while the code can be short: a
+/// field of 2000 string literals is `String`. In a chain of 240 interfaces,
+/// 27 KB of source, they took 2 GB (review of PR #399). What the types of
+/// the largest known public program are made of is 13 MB.
+pub(super) const UNNAMED_TEXT: usize = 64 << 20;
+
+/// How often the name of a place is held while the type at it is read: in
+/// its key, as the name of the type, among the names in use, in front of the
+/// names of the places inside it. A chain of long names holds little else.
+pub(super) const PLACE_HELD: usize = 8;
+
 /// The least bytes a field takes in a variant of a tagged union:
 /// `        x: f64,` and the end of the line, with a type parameter for the
 /// type.
@@ -785,7 +803,9 @@ impl<'p> Types<'p> {
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
             unnamed_most: UNNAMED_BYTES,
-            unnamed_full: false,
+            unnamed_text: 0,
+            unnamed_text_most: UNNAMED_TEXT,
+            unnamed_full: None,
             left_behind: false,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
@@ -1234,14 +1254,30 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     /// went down the whole of it to find that nothing fits (issue #170).
     fn unnamed_fits(&self, bytes: usize) -> Result<(), String> {
         let mut types = self.t();
-        types.unnamed_full |= types.unnamed_bytes + bytes > types.unnamed_most;
-        if types.unnamed_full {
-            return Err(format!(
+        if types.unnamed_full.is_none() && types.unnamed_bytes + bytes > types.unnamed_most {
+            types.unnamed_full = Some(format!(
                 "이름 없는 타입이 너무 많습니다(코드로 {}KiB까지). 타입에 이름을 지으면 한 번만 씁니다",
                 types.unnamed_most >> 10
             ));
         }
-        Ok(())
+        types.unnamed_full.clone().map_or(Ok(()), Err)
+    }
+
+    /// Counts the unnamed type made of `parts` at the place `hint` against
+    /// [`UNNAMED_TEXT`], before what is inside it is read; `Err` with the
+    /// reason when it does not fit, and for every one after it.
+    fn hold_unnamed(&self, parts: &str, hint: &str) -> Result<(), String> {
+        {
+            let mut types = self.t();
+            types.unnamed_text += parts.len() + PLACE_HELD * hint.len();
+            if types.unnamed_full.is_none() && types.unnamed_text > types.unnamed_text_most {
+                types.unnamed_full = Some(format!(
+                    "이름 없는 타입이 너무 많습니다(구성과 자리 이름의 메모리로 {}MiB까지). 타입에 이름을 지으면 한 번만 씁니다",
+                    types.unnamed_text_most >> 20
+                ));
+            }
+        }
+        self.unnamed_fits(0)
     }
 
     /// Declares one item (the first time [`Pass::resolve`] meets it).
@@ -2727,7 +2763,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             if let Some(name) = self.unnamed(&parts) {
                 return Err(format!("자기 자신을 담는 이름 없는 유니언 {name}"));
             }
-            self.unnamed_fits(0)?;
+            self.hold_unnamed(&parts, hint)?;
             let name = self.claim_unnamed(module, hint);
             self.begin_unnamed(&parts, &name);
             let ty = self
@@ -2767,7 +2803,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         if let Some(name) = self.unnamed(&parts) {
             return Err(format!("자기 자신을 담는 이름 없는 객체 타입 {name}"));
         }
-        self.unnamed_fits(0)?;
+        self.hold_unnamed(&parts, hint)?;
         let name = self.claim_unnamed(module, hint);
         self.begin_unnamed(&parts, &name);
         let ty = self.declare_struct(module, &name, None, fields, file).await;

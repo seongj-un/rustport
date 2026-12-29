@@ -211,6 +211,58 @@ fn a_type_parameter_is_held_once_per_way() {
     assert!(deep < one + (1 << 20), "{sizes}");
 }
 
+/// A TypeScript module of `interface E<i> { <field>: E<i+1> & Big }`,
+/// `levels` of them, and `interface Big { k: "v0" | "v1" | .. }` of `values`.
+fn a_chain_of_literals(levels: usize, field: &str, values: usize) -> Program {
+    let named =
+        |name: &str| serde_json::json!({"kind": "named", "name": name, "file": "a.ts", "args": []});
+    let item = |name: &str, line: usize, field: &str, ty: serde_json::Value| {
+        serde_json::json!({"item": "interface", "name": name, "exported": true, "type_params": [],
+            "fields": [{"name": field, "ty": ty, "optional": false, "readonly": false}],
+            "snippet": {"span": {"line": line, "column": 1, "end_line": line}, "source": "..."}})
+    };
+    let values: Vec<_> = (0..values)
+        .map(|i| serde_json::json!({"kind": "literal", "value": format!("v{i}")}))
+        .collect();
+    let values = serde_json::json!({"kind": "union", "types": values});
+    let mut items = vec![item("Big", 1, "k", values)];
+    for i in 0..levels {
+        let next = [named(&format!("E{}", i + 1)), named("Big")];
+        let ty = serde_json::json!({"kind": "intersection", "types": next});
+        items.push(item(&format!("E{i}"), i + 2, field, ty));
+    }
+    let last = serde_json::json!({"kind": "number"});
+    items.push(item(&format!("E{levels}"), levels + 2, "v", last));
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "typescript", "frontend": "typescript",
+        "modules": [{"file": "a.ts", "imports": [], "statements": [], "items": items}],
+        "unsupported": []
+    });
+    Program::from_json(&program.to_string()).expect("a program")
+}
+
+/// Review of PR #399: the rules hold what every unnamed type is made of, and
+/// only its code was counted. A field of 2000 string literals is one line of
+/// code and 80 KB of that, at each of 5050 places here; and in a chain of
+/// 1700 interfaces the names of the places, one field longer per level, were
+/// 87 MB by the end of the first one. Both stop with the reason.
+#[test]
+fn what_unnamed_types_are_made_of_is_held_up_to_a_limit() {
+    for (levels, field, values) in [(100, "f", 2000), (1700, "f".repeat(60).as_str(), 2)] {
+        let program = a_chain_of_literals(levels, field, values);
+        let mut refused = Vec::new();
+        let most = most_held(|| refused = skeleton::generate(&program, "demo").notes);
+        eprintln!("{levels} levels: {most} bytes held");
+        let reason = "이름 없는 타입이 너무 많습니다(구성과 자리 이름의 메모리로 64MiB까지)";
+        assert!(
+            refused.iter().any(|note| note.contains(reason)),
+            "{levels} levels: {:?}",
+            refused.first()
+        );
+        assert!(most < 160 << 20, "{levels} levels: {most} bytes held");
+    }
+}
+
 /// Issue #200: the note on a circle of types shows six of the fields that
 /// got a `Box`, and the rules made the shown name of every one, the name of
 /// its type and the field's, three times over: a type with a long name and

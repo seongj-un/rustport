@@ -3034,6 +3034,57 @@ fn the_unnamed_types_of_a_program_have_a_limit() {
     }
 }
 
+/// Review of PR #399: what the unnamed types are told apart by has a limit
+/// of its own, since it can be long where the code is short. The text of an
+/// object and the name of its place fit at the limit and not one byte past
+/// it, and once they do not no other type is written.
+#[test]
+fn what_unnamed_types_are_told_apart_by_has_a_limit() {
+    let values = vec![ir_literal("one"), ir_literal("two")];
+    let held = ir_object(vec![ir_field("k", ir_union(values))]);
+    let small = ir_object(vec![ir_field("y", ir_kind("number"))]);
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_interface("Hold", 1, vec![ir_field("v", held.clone())]),
+            ir_interface("Next", 2, vec![ir_field("w", small.clone())]),
+        ],
+    );
+    let bytes = |ty: &serde_json::Value, place: &str| {
+        let ty: crate::ir::Type = serde_json::from_value(ty.clone()).unwrap();
+        let crate::ir::Type::Object { fields } = ty else {
+            panic!("an object");
+        };
+        let field = &fields[0];
+        let text = format!("struct:a.ts:a:{}:{:?}", field.name, field.ty);
+        text.len() + super::types::PLACE_HELD * place.len()
+    };
+    let (hold, next) = (bytes(&held, "HoldV"), bytes(&small, "NextW"));
+    let reason = "이름 없는 타입이 너무 많습니다(구성과 자리 이름의 메모리로 0MiB까지). 타입에 이름을 지으면 한 번만 씁니다";
+    let v = format!("필드 v: {reason}");
+    let w = format!("필드 w: {reason}");
+    for (most, refused) in [
+        (hold + next, [None, None]),
+        (hold + next - 1, [None, Some(&w)]),
+        (hold, [None, Some(&w)]),
+        (hold - 1, [Some(&v), Some(&w)]),
+    ] {
+        let modules = BTreeMap::from([("a.ts".to_string(), "a".to_string())]);
+        let mut types = Types::new(&program, modules);
+        types.unnamed_text_most = most;
+        types.declare_all();
+        let found = ["Hold", "Next"].map(|name| {
+            let declared = &types.declared[&("a.ts".to_string(), name.to_string())];
+            declared.result.clone().unwrap().err()
+        });
+        assert_eq!(found.each_ref().map(Option::as_ref), refused, "{most}");
+        let written = types.decls.values().flatten().count();
+        let kept = refused.iter().filter(|r| r.is_none()).count();
+        assert_eq!(written, 2 * kept, "{most}");
+    }
+}
+
 /// Issue #170: an object is made of all that is inside it and writes only
 /// its own fields. Counted by the first, a public program with objects deep
 /// inside each other took 154% of the limit for 26% of it in code. Here 60
