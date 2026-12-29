@@ -6259,6 +6259,50 @@ fn what_cannot_be_written_stops_with_its_place() {
             &format!("Main.java:8: {longer}"),
         ],
     );
+    // But not that of a method which only gives a field, or of a map.
+    stops(
+        r#"    static class Items {
+        java.util.List<String> items, more;
+        java.util.List<String> getItems() { return items; }
+        java.util.List<String> getMore() { return this.more; }
+        java.util.List<String> next() { items = more; return items; }
+        String[] a() { return getItems().toArray(new String[getItems().size()]); }
+        String[] b(Items other) { return other.getMore().toArray(new String[other.getMore().size()]); }
+        String[] c(Items other) { return other.getMore().toArray(new String[getMore().size()]); }
+        String[] d() { return next().toArray(new String[next().size()]); }
+    }
+    record Row(java.util.List<String> all) { }
+    interface Source { java.util.List<String> give(); }
+    record Given(java.util.List<String> give) implements Source { }
+    static void of(java.util.Map<String, java.util.List<String>> by, String k, java.util.List<Row> rows, int i, Source s) {
+        String[] a = by.get(k).toArray(new String[by.get(k).size()]);
+        String[] b = by.get("k").toArray(new String[by.get(k).size()]);
+        String[] c = rows.get(i).all().toArray(new String[rows.get(i).all().size()]);
+        String[] d = rows.get(i++).all().toArray(new String[rows.get(i++).all().size()]);
+        String[] e = s.give().toArray(new String[s.give().size()]);
+    }
+    static void at(java.util.List<String>[] all, int i) {
+        String[] a = all[i].toArray(new String[all[i].size()]);
+        String[] b = all[i++].toArray(new String[all[i++].size()]);
+    }"#,
+        &[
+            &format!("Main.java:9: {longer}"),
+            &format!("Main.java:10: {longer}"),
+            &format!("Main.java:17: {longer}"),
+            &format!("Main.java:19: {longer}"),
+            &format!("Main.java:20: {longer}"),
+            &format!("Main.java:24: {longer}"),
+        ],
+    );
+    // A `get` of the program can give another one each time.
+    stops(
+        r#"    static java.util.List<String> get(int i) { return new java.util.ArrayList<>(); }
+    static void of(java.util.function.Supplier<String> s) {
+        String[] a = get(1).toArray(new String[get(1).size()]);
+        String b = s.get();
+    }"#,
+        &[&format!("Main.java:4: {longer}")],
+    );
     // An `int[]` and an `Integer[]` are never equal in Java.
     for (arrays, reason) in [
         (

@@ -53,13 +53,14 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
             found.push(in_file(decls, file, *line, reason));
         }
     }
+    let steady = Steady::of(program, decls);
     let fills = |member: &String| member.ends_with(".toArray(Object[])");
     let fills = program.library_calls.iter().any(fills);
     for (id, code) in decls.ids().zip(asking.code()) {
         found.extend(asking.asked(id, &code));
         let fields = decls[id].fields().into_iter().chain(decls[id].statics());
         let fields: BTreeSet<&str> = fields.map(|f| f.name.as_str()).collect();
-        let filled = filled_arrays(&code, &fields).into_iter();
+        let filled = filled_arrays(&code, &fields, &steady).into_iter();
         for line in filled.filter(|_| fills) {
             let reason = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
             found.push(at(decls, id, line, reason.into()));
@@ -830,13 +831,79 @@ fn numbers_of(calls: &[String]) -> BTreeSet<&'static str> {
     calls.iter().filter_map(gives).collect()
 }
 
+/// The calls that give the same object each time.
+struct Steady<'p> {
+    /// The methods without parameters that only give a field, all of that
+    /// name: `getItems` of `getItems() { return items; }`.
+    getters: BTreeSet<&'p str>,
+    /// `rows.get(key)` is that of a map or of a list.
+    get: bool,
+}
+
+impl<'p> Steady<'p> {
+    fn of(program: &'p Program, decls: &Decls<'p>) -> Steady<'p> {
+        let mut only: BTreeMap<&str, bool> = BTreeMap::new();
+        for m in decls.ids().flat_map(|id| &decls[id].methods) {
+            let gives_a_field = m.func.is_none_or(|f| {
+                let code = super::source::tokens(&f.snippet.source, 1);
+                let code = match &code[..] {
+                    [code @ .., semicolon, end] if semicolon.is(";") && end.is("}") => code,
+                    _ => return false,
+                };
+                let code = match code {
+                    [code @ .., this, dot, _] if this.is("this") && dot.is(".") => code,
+                    [code @ .., field] if field.kind == Kind::Word => code,
+                    _ => return false,
+                };
+                let starts = |open: &Token, gives: &Token| open.is("{") && gives.is("return");
+                f.params.is_empty() && matches!(code, [.., a, b] if starts(a, b))
+            });
+            let all = only.entry(m.java).or_insert(true);
+            *all &= gives_a_field;
+        }
+        let get = !only.contains_key("get");
+        // `Queue.poll()` where the program has a `poll()` too.
+        for member in &program.library_calls {
+            let name = member.strip_suffix("()").and_then(|m| m.rsplit_once('.'));
+            name.map(|(_, name)| only.remove(name));
+        }
+        Steady {
+            get,
+            getters: only.into_iter().filter(|m| m.1).map(|m| m.0).collect(),
+        }
+    }
+
+    /// Whether `tokens` are the same object where they are written twice.
+    fn is_same(&self, tokens: &[Token]) -> bool {
+        let changes = |t: &[Token]| t[0].text == t[1].text && (t[0].is("+") || t[0].is("-"));
+        if tokens.windows(2).any(changes) || tokens.iter().any(|t| t.is("=")) {
+            return false;
+        }
+        let is_plain = |t: &Token| t.is(".") || t.kind != Kind::Mark;
+        let mut calls = tokens.iter().enumerate().filter(|(_, t)| t.is("("));
+        calls.all(|(at, _)| {
+            let args = &tokens[at + 1..];
+            let args = &args[..closing(args)];
+            let name = at.checked_sub(1).map_or("", |name| tokens[name].text);
+            match args.is_empty() {
+                true => self.getters.contains(name),
+                false => self.get && name == "get" && args.iter().all(is_plain),
+            }
+        })
+    }
+}
+
 /// The lines where `list.toArray(there)` fills an array that is there: Java
 /// gives that one back when it is long enough, and the runtime a new one. The
 /// array is new and no longer than the collection in `new T[0]`, `new T[] {}`
 /// and `list.toArray(new T[list.size()])`, also where one of the two has a
 /// `this.` before it. `fields` are those of the type that `tokens` are of.
 /// Nothing says which array `list::toArray` gets.
-fn filled_arrays<'p>(tokens: &[Token<'p>], fields: &BTreeSet<&'p str>) -> Vec<u32> {
+fn filled_arrays<'p>(
+    tokens: &[Token<'p>],
+    fields: &BTreeSet<&'p str>,
+    steady: &Steady,
+) -> Vec<u32> {
     let mut found = Vec::new();
     let hidden = OnceCell::new();
     let is_field = |name: &str| {
@@ -860,7 +927,7 @@ fn filled_arrays<'p>(tokens: &[Token<'p>], fields: &BTreeSet<&'p str>) -> Vec<u3
         let end = closing(args);
         let args = &args[..end];
         let makes = args.iter().any(|t| t.is("::") || t.is("->"));
-        if args.is_empty() || makes || is_small(args, of, &is_field) {
+        if args.is_empty() || makes || is_small(args, of, &is_field, steady) {
             continue;
         }
         found.push(name.line);
@@ -920,11 +987,12 @@ fn closing(tokens: &[Token]) -> usize {
 /// Whether `array` is `new T[..]` with no more places than what `before` ends
 /// with, a collection, has elements. `is_field` says that a name is that field
 /// without a `this.` too. What a call gives can be another one the next time,
-/// unless it is a view of a map.
+/// unless it is `steady` or a view of a map.
 fn is_small<'t, 'p>(
     array: &'t [Token<'p>],
     before: &'t [Token<'p>],
     is_field: &impl Fn(&str) -> bool,
+    steady: &Steady,
 ) -> bool {
     let is = |tokens: &[Token], texts: &[&str]| {
         tokens.len() == texts.len() && tokens.iter().zip(texts).all(|(t, text)| t.is(text))
@@ -956,7 +1024,7 @@ fn is_small<'t, 'p>(
         let mut views = ["keySet", "values", "entrySet"].into_iter();
         views.any(|v| is(view, &[".", v, "(", ")"])).then_some(map)
     };
-    if view_of(of).unwrap_or(of).iter().any(|t| t.is("(")) {
+    if !steady.is_same(view_of(of).unwrap_or(of)) {
         return false;
     }
     // `map.keySet().toArray(new T[map.size()])` too.
