@@ -4251,6 +4251,68 @@ fn classes_behind_a_refused_one_are_refused_in_one_round() {
     assert!(whole_took < 4.5 * part_took, "{times}");
 }
 
+/// Review of PR #399: an interface whose method takes or gives an object of
+/// a refused one was refused one round later too, so nine of them in a row
+/// passed the limit of rounds and every type of the program was refused, the
+/// `Point` next to them as well. Now they go in one round, with the reasons
+/// they had.
+#[test]
+fn interfaces_behind_a_refused_one_in_a_method_leave_the_rest() {
+    for takes in [true, false] {
+        let method = |i: usize| {
+            let none = serde_json::json!({});
+            let other = || ir_named("a.ts", &format!("T{}", i - 1));
+            match (i, takes) {
+                (0, _) => ir_method("go", vec![], "void", none),
+                (_, true) => ir_method("go", vec![("t", other(), none.clone())], "void", none),
+                (_, false) => {
+                    let gives = serde_json::json!({"returns": other()});
+                    ir_method("go", vec![], "void", gives)
+                }
+            }
+        };
+        let mut items = Vec::new();
+        for i in 0..12 {
+            let mut step = ir_interface(&format!("T{i}"), 2 * i + 1, vec![]);
+            step["methods"] = serde_json::json!([method(i)]);
+            step["objects"] = serde_json::json!({
+                "classes": [{"name": format!("C{i}"), "file": "a.ts"}], "changed": []});
+            let held = ir_kind(if i == 0 { "bigint" } else { "number" });
+            let held = vec![ir_class_field("n", held, None)];
+            let mut class = ir_class(&format!("C{i}"), 2 * i + 2, held);
+            class["methods"] = serde_json::json!([method(i)]);
+            items.extend([step, class]);
+        }
+        let point = vec![ir_field("x", ir_kind("number"))];
+        items.push(ir_interface("Point", 25, point));
+        items.push(ir_function("norm", 26, ir_named("a.ts", "Point")));
+        let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+        let first = "interface T0: 클래스 C0: 필드 n: bigint";
+        let place = if takes {
+            "매개변수 t"
+        } else {
+            "반환 타입"
+        };
+        let reasons = reasons(&s);
+        assert_eq!(reasons["C0"], "필드 n: bigint");
+        assert_eq!(reasons["T0"], first);
+        assert_eq!(
+            reasons["T1"],
+            format!("interface T1: 메서드 go: {place}: {first}")
+        );
+        assert_eq!(
+            reasons["T2"],
+            format!("interface T2: 메서드 go: {place}: {}", reasons["T1"])
+        );
+        let header = &s.modules[0].header;
+        assert!(header.contains("pub struct Point {"), "{:?}", s.notes);
+        assert!(header.contains("pub struct C11 {"), "{:?}", s.notes);
+        assert!(!header.contains("pub trait "));
+        let norm = s.slots.iter().find(|slot| slot.ts_name == "norm").unwrap();
+        assert_eq!(norm.signature.as_deref(), Some("pub fn norm(a: &Point)"));
+    }
+}
+
 /// Issue #227: how often the declarations are made again without the
 /// refused ones has a limit. Past it every type left is refused, so nothing
 /// names a type that is nowhere; a program within it is as before.

@@ -19,11 +19,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use super::traits::TraitName;
 use super::{Decl, DeclBody, DeclKind, Types, on_the_way};
 use crate::ir::Item;
 
 /// How many times the declarations of a program are made again without the
-/// refused ones. Once is enough for all we know: whatever needs a refused
+/// refused ones. Once is enough for all we know: whatever names a refused
 /// type is refused with it. But if a rule ever judges a type by what was
 /// declared before it, a program can have one more refused each time, and
 /// takes the square of its size (issue #227: 6 s for 50 KB).
@@ -109,6 +110,8 @@ impl Types<'_> {
             Alias,
             /// The interface of this name, whose trait the type is a class of.
             Trait(&'d str),
+            /// In what the trait of an interface asks for.
+            Member(&'d TraitName),
         }
         type User<'d> = ((&'d str, &'d str), Place<'d>);
         let texts: Vec<(&str, &Decl, Vec<Text>)> = (self.decls.iter())
@@ -127,10 +130,18 @@ impl Types<'_> {
                 }
             }
         }
-        // A trait needs each of its classes: the rules refuse one without
-        // ([`Types::close_traits`]), but only the next time around, and of
-        // classes that hold an object of each other's interface that was one
-        // more round per class (issue #227).
+        // A trait needs each of its classes and each type in its members:
+        // the rules refuse one without ([`Types::close_traits`]), but only
+        // the next time around, and of classes that hold an object of each
+        // other's interface, or interfaces with methods that take one of the
+        // next, that was one more round each (issue #227, review of PR #399).
+        for named in &self.trait_names {
+            for held in named_in(&named.text, &named.module) {
+                let user = (named.of.0.as_str(), named.of.1.as_str());
+                let user = (user, Place::Member(named));
+                users.entry(held).or_default().push(user);
+            }
+        }
         for (key, declared) in &self.declared {
             let Some((_, Item::Interface(i))) = self.items.get(&(key.0.as_str(), key.1.as_str()))
             else {
@@ -155,16 +166,19 @@ impl Types<'_> {
                 if reasons.contains_key(&user) {
                     continue;
                 }
-                let step = match (place, items.get(&user)) {
-                    (Place::Field(field), _) => format!("필드 {field}"),
+                let reason = &reasons[&held];
+                let reason = match (place, items.get(&user)) {
+                    (Place::Field(field), _) => on_the_way(&format!("필드 {field}"), reason),
                     (Place::Trait(name), _) => {
                         let class = items.get(&held).map_or("", |((_, class), _)| class);
-                        format!("interface {name}: 클래스 {class}")
+                        on_the_way(&format!("interface {name}: 클래스 {class}"), reason)
                     }
-                    (Place::Alias, Some(((_, alias), _))) => format!("타입 {alias}"),
+                    (Place::Member(named), _) => named.reason(reason),
+                    (Place::Alias, Some(((_, alias), _))) => {
+                        on_the_way(&format!("타입 {alias}"), reason)
+                    }
                     (Place::Alias, None) => unreachable!("an alias is an item"),
                 };
-                let reason = on_the_way(&step, &reasons[&held]);
                 reasons.insert(user, reason);
                 open.push_back(user);
             }
@@ -201,6 +215,7 @@ impl Types<'_> {
         self.unnamed_bytes = 0;
         self.unnamed_text = 0;
         self.unnamed_full = None;
+        self.trait_names.clear();
         self.error_classes.clear();
         self.class_fields.clear();
         self.runtime_bases.clear();

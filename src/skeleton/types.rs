@@ -429,6 +429,9 @@ pub struct Types<'p> {
     pub(super) unnamed_text_most: usize,
     /// Why one did not fit: no other is written after it.
     unnamed_full: Option<String>,
+    /// The types in the members of the traits: a trait is refused with each
+    /// ([`Types::refused_to_take_back`]).
+    trait_names: Vec<traits::TraitName>,
     /// A refused declaration named an unnamed type of its own first
     /// ([`Types::refused_to_take_back`]).
     left_behind: bool,
@@ -806,6 +809,7 @@ impl<'p> Types<'p> {
             unnamed_text: 0,
             unnamed_text_most: UNNAMED_TEXT,
             unnamed_full: None,
+            trait_names: Vec::new(),
             left_behind: false,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
