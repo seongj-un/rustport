@@ -29,7 +29,12 @@ func (x *extractor) findKeptResults() {
 		}
 	})
 	x.follower.settled = true
-	hits := x.follower.hits
+	var hits []keptUse
+	for _, hit := range x.follower.results {
+		if hit != nil {
+			hits = append(hits, *hit)
+		}
+	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
 	for i, h := range hits {
 		if i > 0 && h == hits[i-1] {
@@ -43,43 +48,49 @@ func (x *extractor) findKeptResults() {
 // somewhere it stays before that. What another function puts in such a
 // result is not its own, so fn is read when it is asked for, whichever is
 // first in the program. Of functions that call each other one asks while fn
-// is being read: if the answer was wrong then, all are read again.
+// is being read, and is read again if the answer was wrong then.
 func (f *follower) keepsResult(fn *types.Func) (made, kept bool) {
 	x := f.x
 	fd, ok := x.declOf[fn]
 	if !ok {
 		return false, false
 	}
-	sig := fn.Type().(*types.Signature)
-	locals, made := x.returnsNew(fd.p, fd.d, sig)
+	locals, made := x.returnsNew(fd.p, fd.d, fn.Type().(*types.Signature))
 	if !made || len(locals) == 0 || f.settled {
 		return made, x.keptResults[fn]
 	}
-	if _, had := f.results[fn]; had {
-		f.results[fn] = true
-		return true, x.keptResults[fn]
+	f.asked(fn)
+	if _, read := f.results[fn]; !read {
+		f.readResult(fn)
 	}
-	f.results[fn] = false
+	return true, x.keptResults[fn]
+}
+
+func (f *follower) readResult(fn *types.Func) {
+	x := f.x
+	_, read := f.results[fn]
+	f.results[fn] = nil
+	fd := x.declOf[fn]
+	sig := fn.Type().(*types.Signature)
 	s := f.scan(fd, newKeeping(), f.one(sig.Results().At(0).Type()))
-	s.made = locals
-	for _, v := range sortedVars(locals) {
+	s.made, _ = x.returnsNew(fd.p, fd.d, sig)
+	f.reading = append(f.reading, fn)
+	for _, v := range sortedVars(s.made) {
 		s.local(v, whole)
 	}
-	if s.hit != nil {
-		f.hits = append(f.hits, *s.hit)
-	}
+	f.reading = f.reading[:len(f.reading)-1]
+	f.results[fn] = s.hit
 	if !s.out.stays || x.keptResults[fn] {
-		return true, x.keptResults[fn]
+		return
 	}
 	x.keptResults[fn] = true
-	f.grew = f.grew || f.results[fn]
+	f.changed(fn, !read)
 	target := types.Unalias(sig.Results().At(0).Type().(*types.Pointer).Elem())
 	if nt, ok := target.(*types.Named); ok && nt.TypeParams().Len() == 0 && !types.IsInterface(nt) {
 		if _, own := x.declFile[nt.Obj()]; own {
 			x.keptTypes[nt.Obj()] = true
 		}
 	}
-	return true, true
 }
 
 // keptUse is a use that keeps a pointer where Rust cannot share it.

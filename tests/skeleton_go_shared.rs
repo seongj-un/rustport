@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use rustport::frontend_go::extract_go;
-use rustport::ir::{Item, Program};
+use rustport::ir::{Item, Program, Unsupported};
 use rustport::skeleton::{self, Rendered, Skeleton};
 
 fn extract(files: &[(&str, &str)]) -> Program {
@@ -830,11 +830,12 @@ var app = &App{commands: Registry{cmds: map[string]Command{}}, title: \"app\"}
 
 type help struct{}
 
-func (help) Run() { app.Show() }
+func (help) Run() { fmt.Println(\"help\") }
 
 func main() {
 	app.commands.Add(\"help\", help{})
 	app.Rename(\"tool\")
+	app.Show()
 	app.commands.Run(\"help\")
 	app.commands.Count(\"help\")
 	o, p := &Other{}, &Plain{}
@@ -860,6 +861,421 @@ func main() {
         ("Plain::get", "pub fn get(&mut self) -> i64"),
     ] {
         assert_eq!(signature(&s, &format!("main_go::{id}")), want);
+    }
+}
+
+/// A registry and one command, before the variable that has the registry.
+const REGISTRY: &str = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type Registry struct {
+	cmds  map[string]Command
+	calls int
+}
+
+func (r *Registry) Add(name string, c Command) { r.cmds[name] = c }
+func (r *Registry) Len() int                   { return len(r.cmds) }
+func (r *Registry) Run(name string)            { r.cmds[name].Run() }
+func (r *Registry) Count(name string)          { r.calls++; r.cmds[name].Run() }
+
+type help struct{}
+
+func (help) Run() { HELP }
+
+type App struct {
+	commands Registry
+	title    string
+}
+
+func (a *App) Show() { fmt.Println(a.title) }
+
+func set(s *string) { *s = \"x\" }
+
+func main() {
+	REG.Add(\"help\", help{})
+	REG.Run(\"help\")
+	REG.Count(\"help\")
+}
+
+";
+
+/// Issue #231: a registry that is a variable or a field itself has no
+/// pointer its methods could take, so what a command does with it while one
+/// of them runs would end the program with `RefCell already borrowed`. That
+/// stops with a reason when one of the two changes it.
+#[test]
+fn a_registry_in_place_that_its_command_uses_again_stops() {
+    const APP: &str = "var app = &App{commands: Registry{cmds: map[string]Command{}}}";
+    const POINTER: &str = "var app = &App{commands: &Registry{cmds: map[string]Command{}}}";
+    const VALUE: &str = "var reg = Registry{cmds: map[string]Command{}}";
+    const SHOWN: &str =
+        "var reg = Registry{cmds: map[string]Command{}}\nfunc usage() { fmt.Println(reg.Len()) }";
+    const HOOKS: &str = "var reg = Registry{cmds: map[string]Command{}}\nvar hooks = map[string]func(){\"a\": func() { fmt.Println(reg.calls) }}";
+    const BOTH: &str = "var reg = &Registry{cmds: map[string]Command{}}\nvar app = &App{}";
+    const ALONE: &str = "var reg = &Registry{cmds: map[string]Command{}}";
+    // (the methods that stop, the variable, what `help` does)
+    let cases: [(&[&str], &str, &str); 20] = [
+        (&[], APP, "fmt.Println(\"help\")"),
+        (&["Count"], APP, "fmt.Println(app.commands.Len())"),
+        // What the registry is in is borrowed with it.
+        (&["Count"], APP, "fmt.Println(app.title)"),
+        (&["Count"], APP, "app.Show()"),
+        (&["Run", "Count"], APP, "app.title = \"x\""),
+        (&["Run", "Count"], APP, "set(&app.title)"),
+        (&["Run", "Count"], APP, "app.commands.Add(\"x\", help{})"),
+        (&["Run", "Count"], APP, "delete(app.commands.cmds, \"x\")"),
+        // Only the registry is, where the field is a pointer.
+        (&["Count"], POINTER, "fmt.Println(app.commands.Len())"),
+        (&[], POINTER, "app.title = \"x\""),
+        (&[], VALUE, "fmt.Println(\"help\")"),
+        (&["Count"], VALUE, "fmt.Println(reg.calls)"),
+        (&["Run", "Count"], VALUE, "reg.calls++"),
+        (&["Run", "Count"], VALUE, "reg = Registry{}"),
+        (&["Count"], SHOWN, "usage()"),
+        (&["Count"], HOOKS, "hooks[\"a\"]()"),
+        // One type both ways: the field has no pointer to give.
+        (&[], BOTH, "fmt.Println(\"help\")"),
+        (&["Count"], BOTH, "fmt.Println(reg.Len())"),
+        (&[], ALONE, "fmt.Println(reg.Len())"),
+        (&[], ALONE, "reg.calls++"),
+    ];
+    for (stops, var, help) in cases {
+        let registry = if var.contains("reg =") {
+            "reg"
+        } else {
+            "app.commands"
+        };
+        let mut text = REGISTRY.replace("HELP", help).replace("REG", registry) + var;
+        if var == POINTER {
+            text = text.replace("commands Registry", "commands *Registry");
+        }
+        let found: Vec<String> = stops_but_untyped(&text)
+            .into_iter()
+            .map(|u| {
+                assert_eq!(
+                    u.construct,
+                    "registry that is not behind a pointer, used again while one of its methods runs, which one of them changes"
+                );
+                u.excerpt
+            })
+            .collect();
+        let want: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                stops
+                    .iter()
+                    .any(|m| l.contains(&format!("(r *Registry) {m}(")))
+            })
+            .collect();
+        assert_eq!(found, want, "{var}\n{help}");
+    }
+    // No method takes the pointer where a field may be what it is called on.
+    let count = |var: &str, help: &str| {
+        let text = REGISTRY.replace("HELP", help).replace("REG", "reg") + var;
+        let s = rendered(&[("main.go", &text)]).0;
+        signature(&s, "main_go::Registry::count").to_string()
+    };
+    assert_eq!(
+        count(BOTH, "fmt.Println(\"help\")"),
+        "pub fn count(&mut self, mut name: &str)"
+    );
+    assert_eq!(
+        count(ALONE, "fmt.Println(reg.Len())"),
+        "pub fn count(this: &go::Ptr<Registry>, mut name: &str)"
+    );
+}
+
+/// The methods that stop because the registry they run on is in place and
+/// used again.
+fn in_place_stops(text: &str) -> Vec<String> {
+    extract(&[("main.go", text)])
+        .unsupported
+        .into_iter()
+        .filter(|u| {
+            u.construct
+                .starts_with("registry that is not behind a pointer")
+        })
+        .map(|u| u.excerpt)
+        .collect()
+}
+
+/// Issue #231: to put a pointer to a registry in another place is no use of
+/// the registry. Something that goes through one is, for the value may be
+/// the one a method runs on. A tree of commands, for which Go prints
+/// `hello you [a]`, stopped at its `Add`.
+#[test]
+fn a_pointer_that_is_only_put_somewhere_is_no_use_of_a_registry() {
+    const TREE: &str = "package main
+
+import (
+	\"fmt\"
+	\"os\"
+)
+
+type Handler interface{ Run(args []string) }
+
+type Command struct {
+	name    string
+	subs    []*Command
+	by      map[string]*Command
+	parent  *Command
+	handler Handler
+	runs    int
+	app     *App
+}
+
+type App struct {
+	title string
+	main  Command
+}
+
+type undo struct{ c *Command }
+
+func (c *Command) Exec(args []string) {
+	if len(args) > 0 {
+		for _, s := range c.subs {
+			if s.name == args[0] {
+				s.Exec(args[1:])
+				return
+			}
+		}
+	}
+	c.handler.Run(args)
+}
+
+func (c *Command) up() *Command { return c.parent }
+
+func (c *Command) tick() { c.runs++ }
+
+func show(c *Command) { fmt.Println(c.name) }
+
+type hello struct{ who string }
+
+func (h hello) Run(args []string) { fmt.Println(\"hello\", h.who, args) }
+
+var root Command
+
+func main() {
+	root.subs = append(root.subs, &Command{name: \"hello\", handler: hello{\"you\"}})
+	root.M(root.subs[0])
+	root.Exec(os.Args[1:])
+}
+
+func (c *Command) M(s *Command) ";
+    let cases = [
+        (false, "{ c.subs = append(c.subs, s) }"),
+        (false, "{ c.runs++; c.by[s.name], c.parent = s, s }"),
+        (false, "{ c.runs += len(c.subs) + len(c.by) }"),
+        (
+            false,
+            "{ c.runs++; if c.parent == nil { s.parent = c.parent } }",
+        ),
+        (false, "{ c.runs++; delete(c.by, s.name); clear(c.by) }"),
+        (false, "{ kids := c.subs; c.subs = append(kids, s) }"),
+        (
+            false,
+            "{ c.runs++; for _, k := range c.subs { s.subs = append(s.subs, k) } }",
+        ),
+        (false, "{ c.runs++; copy(c.subs[1:], c.subs) }"),
+        // `Group{r: g.r}`, and the value it runs on in one of another type.
+        (
+            false,
+            "*Command { c.runs++; return &Command{parent: c.parent, subs: []*Command{c.parent}} }",
+        ),
+        (false, "*undo { c.runs++; u := &undo{c: c}; return u }"),
+        // What it returns is used when it no longer runs.
+        (
+            false,
+            "(last *Command) { last = c.subs[0]; c.subs = c.subs[1:]; return }",
+        ),
+        (
+            false,
+            "(*Command, bool) { c.runs++; got, ok := c.by[s.name]; return got, ok }",
+        ),
+        // It calls nothing: only a pointer to itself would be the same one.
+        (false, "{ c.runs++; c.parent.runs++ }"),
+        (
+            false,
+            "*Command { last := c.subs[0]; c.subs = c.subs[1:]; last.parent = nil; return last }",
+        ),
+        // One to what it is in is to a value that is borrowed with it.
+        (true, "{ c.runs++; c.app.title = c.name }"),
+        (true, "{ c.runs++; a := c.app; fmt.Println(a.title) }"),
+        (false, "{ c.runs++; c.app = s.app }"),
+        (true, "{ c.tick(); c.parent.runs++ }"),
+        (true, "{ c.tick(); fmt.Println(c.subs[0].name) }"),
+        (true, "{ c.tick(); *c.parent = Command{} }"),
+        (true, "{ c.tick(); show(c.parent) }"),
+        (
+            true,
+            "{ c.tick(); for _, k := range c.subs { k.Exec(nil) } }",
+        ),
+        // The pointer goes through other variables first.
+        (true, "{ c.tick(); p := c.parent; q := p; q.runs++ }"),
+        (
+            true,
+            "{ c.tick(); if p, ok := c.by[s.name]; ok { p.runs++ } }",
+        ),
+        (
+            true,
+            "{ c.tick(); ps := []*Command{c.parent}; ps[0].runs++ }",
+        ),
+        (
+            true,
+            "{ c.tick(); ps := make([]*Command, 1); copy(ps, c.subs); ps[0].runs++ }",
+        ),
+        (true, "{ c.tick(); u := undo{c.parent}; u.c.runs++ }"),
+        (
+            true,
+            "{ c.tick(); var p any = c.parent; p.(*Command).runs++ }",
+        ),
+        (true, "{ c.tick(); p := c.parent; func() { p.runs++ }() }"),
+        // Or comes from a function it calls.
+        (true, "{ c.tick(); c.up().runs++ }"),
+        (
+            true,
+            "{ c.tick(); f := func() (p *Command) { p = c.parent; return }; f().runs++ }",
+        ),
+    ];
+    for (stops, method) in cases {
+        let found = in_place_stops(&format!("{TREE}{method}\n"));
+        let want = usize::from(stops);
+        assert_eq!(found.len(), want, "{method}: {found:?}");
+        assert!(found.iter().all(|l| l.contains(") M(")), "{found:?}");
+    }
+}
+
+/// Issue #231: a command of one registry may run another of the same type
+/// (`tool remote add origin`, for which Go prints `add [origin]`). The two
+/// are told apart where each command is only ever made for one of them, and
+/// none is taken from one to the other.
+#[test]
+fn registries_of_one_type_with_commands_of_their_own_are_told_apart() {
+    const GROUPS: &str = "package main
+
+import (
+	\"fmt\"
+	\"os\"
+)
+
+type Command interface {
+	Name() string
+	Run(args []string)
+}
+
+type entry struct {
+	name string
+	cmd  Command
+}
+
+type Group struct {
+	cmds  map[string]Command
+	all   []entry
+	calls int
+}
+
+func (g *Group) Add(name string, c Command) { g.cmds[name] = c }
+func (g *Group) Put(c Command)              { g.all = append(g.all, entry{c.Name(), c}); g.Add(c.Name(), c) }
+func (g *Group) Show() {
+	for name, c := range g.cmds {
+		fmt.Println(name, c.Name())
+	}
+}
+func (g *Group) Dispatch(args []string) {
+	g.calls++
+	g.cmds[args[0]].Run(args[1:])
+}
+
+type remoteCmd struct{}
+
+func (remoteCmd) Name() string      { return \"remote\" }
+func (remoteCmd) Run(args []string) { remote.Dispatch(args) }
+
+type addCmd struct{ n int }
+
+func (addCmd) Name() string      { return \"add\" }
+func (addCmd) Run(args []string) { ADD }
+
+var _ Command = (*addCmd)(nil)
+
+";
+    const EMPTY: &str = "var root = Group{cmds: map[string]Command{}}\nvar remote = Group{cmds: map[string]Command{}}\n";
+    const FULL: &str = "var root = Group{cmds: map[string]Command{\"remote\": remoteCmd{}}}\nvar remote = Group{cmds: map[string]Command{\"add\": &addCmd{1}}}\n";
+    const ADD: &str = "root.Add(\"remote\", remoteCmd{}); remote.Add(\"add\", addCmd{})";
+    const PRINT: &str = "fmt.Println(\"add\", args)";
+    // (stops, the variables and more, what `add` does, what `main` does)
+    let cases = [
+        (false, EMPTY, PRINT, ADD.to_string()),
+        (false, FULL, PRINT, "root.Show()".to_string()),
+        (
+            false,
+            EMPTY,
+            PRINT,
+            "root.Put(&remoteCmd{}); remote.cmds[\"add\"] = addCmd{}; remote.Show()".to_string(),
+        ),
+        // `remote` is used again while it runs.
+        (true, EMPTY, "fmt.Println(remote.calls)", ADD.to_string()),
+        (true, EMPTY, "root.Show()", ADD.to_string()),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; remote.Add(\"self\", remoteCmd{{}})"),
+        ),
+        // A command of `root` may be in `remote` too.
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; remote.cmds[\"r\"] = root.cmds[\"remote\"]"),
+        ),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; for n, c := range root.cmds {{ remote.Add(n, c) }}"),
+        ),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; remote.cmds = root.cmds"),
+        ),
+        (true, EMPTY, PRINT, format!("{ADD}; remote = root")),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; p := &remote; p.Add(\"r\", remoteCmd{{}})"),
+        ),
+        (
+            true,
+            EMPTY,
+            PRINT,
+            format!("{ADD}; run := root.cmds[\"remote\"].Run; run(nil)"),
+        ),
+        // It is not known which one a value that has a name is for.
+        (
+            true,
+            EMPTY,
+            PRINT,
+            "c := remoteCmd{}; root.Add(\"remote\", c); remote.Add(\"add\", addCmd{})".to_string(),
+        ),
+    ];
+    for (stops, vars, add, setup) in cases {
+        let text = format!(
+            "{}{vars}\nfunc main() {{\n\t{setup}\n\troot.Dispatch(os.Args[1:])\n}}\n",
+            GROUPS.replace("ADD", add)
+        );
+        let want: &[&str] = if stops {
+            &["func (g *Group) Dispatch(args []string) {"]
+        } else {
+            &[]
+        };
+        assert_eq!(in_place_stops(&text), want, "{vars}{add}\n{setup}");
     }
 }
 
@@ -1015,6 +1431,18 @@ fn kept_stops(decls: &str, body: &str) -> Vec<String> {
         .map(|u| u.excerpt)
         .collect();
     stops.dedup();
+    stops
+}
+
+/// What stops the program, but for the package variables whose type the rules
+/// cannot write (`var app = &App{..}` with a pointer in a field): those stop
+/// on their own, whatever is done with them.
+fn stops_but_untyped(text: &str) -> Vec<Unsupported> {
+    let mut stops = extract(&[("main.go", text)]).unsupported;
+    stops.retain(|u| {
+        !u.construct
+            .starts_with(skeleton::UNCOMPUTED_PACKAGE_VARIABLE)
+    });
     stops
 }
 
@@ -1314,8 +1742,8 @@ fn a_map_that_has_another_name_too_stops() {
         ),
         (
             Some("setup(items)"),
-            "var items = map[string]int{}\nvar other map[string]int\nfunc setup(m map[string]int) { other = m; register(\"a\", add{m}) }",
-            "setup(items); fmt.Println(other)",
+            "var items = map[string]int{}\nfunc setup(m map[string]int) { register(\"a\", add{m}) }",
+            "setup(items); fmt.Println(items)",
         ),
         (
             Some("setup := func() { for n, m := range groups { register(n, add{m}) } }"),
@@ -1618,6 +2046,316 @@ fn only_a_use_that_reaches_the_map_stops() {
     }
 }
 
+/// Issue #231: `groups[k]` is another element in every turn, but the same map
+/// may have been put in two of them since they were made.
+#[test]
+fn elements_that_got_the_same_map_later_stop() {
+    const DECLS: &str = "type group struct{ items map[string]int }\nfunc fill(g *group, m map[string]int) { g.items = m }\ntype say struct{ words []string }\nfunc (s *say) Run(args []string) { fmt.Println(s.words) }";
+    const GROUPS: &str =
+        "groups := map[string]*group{\"a\": {}, \"b\": {}}; one := map[string]int{}; ";
+    for (stops, body) in [
+        // A field that is given later, by name, by a variable, in a loop and by a
+        // function.
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS groups[\"a\"].items = one; groups[\"b\"].items = one; for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS a, b := groups[\"a\"], groups[\"b\"]; a.items = one; b.items = one; for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS for _, g := range groups { g.items = one }; for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS fill(groups[\"a\"], one); fill(groups[\"b\"], one); for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        (
+            Some("register(k, add{g.items}) }"),
+            "GROUPS groups[\"a\"].items = one; groups[\"b\"].items = groups[\"a\"].items; for k := range groups { g := groups[k]; register(k, add{g.items}) }",
+        ),
+        // Elements that are maps, slices or structs.
+        (
+            Some("register(k, add{g[\"x\"]}) }"),
+            "all := map[string]map[string]map[string]int{\"a\": {}, \"b\": {}}; one := map[string]int{}; all[\"a\"][\"x\"] = one; all[\"b\"][\"x\"] = one; for k := range all { g := all[k]; register(k, add{g[\"x\"]}) }",
+        ),
+        (
+            Some("register(fmt.Sprint(i), add{g.items}) }"),
+            "groups := []*group{{}, {}}; one := map[string]int{}; groups[0].items = one; groups[1].items = one; for i := range groups { g := groups[i]; register(fmt.Sprint(i), add{g.items}) }",
+        ),
+        (
+            Some("register(fmt.Sprint(i), add{g.items}) }"),
+            "groups := []group{{}, {}}; one := map[string]int{}; groups[0].items = one; groups[1].items = one; for i := range groups { g := groups[i]; register(fmt.Sprint(i), add{g.items}) }",
+        ),
+        // Nothing is in the elements that two could have.
+        (
+            None,
+            "groups := map[string]map[string]int{\"a\": {}, \"b\": {}}; for k := range groups { g := groups[k]; register(k, add{g}) }",
+        ),
+        (
+            None,
+            "words := map[string][]string{}; words[\"a\"] = append(words[\"a\"], \"x\"); words[\"b\"] = append(words[\"b\"], \"z\", \"y\"); for k := range words { ws := words[k]; sort.Strings(ws); register(k, &say{ws}) }",
+        ),
+    ] {
+        kept_stops_at(stops, DECLS, &body.replace("GROUPS ", GROUPS));
+    }
+}
+
+/// Issue #231: more ways for a local variable to have the map of another
+/// one, or to be used after the map was given away.
+#[test]
+fn a_map_that_a_defer_a_result_an_any_or_a_copy_has_stops() {
+    const CONFIG: &str = "type config struct { name string; items map[string]int }\nfunc (c *config) show() { fmt.Println(c.items) }";
+    const LINES: &str = "type lines struct { words []string }\nfunc (l *lines) Run(args []string) { fmt.Println(l.words) }";
+    const GIVE: &str = "m := map[string]int{}; ";
+    const FILE: &str = "type file struct { name string; rows []string }\ntype bump struct { words []string }\nfunc (b *bump) Run(args []string) { b.words[0] = \"z\" }\n";
+    const ITEMS: &str = "type item struct { n int; name string }\nfunc bump(p *item) { p.n++ }\ntype list struct{ all []item }\nfunc (l *list) Run(args []string) { fmt.Println(l.all) }\ntype nums struct{ all []int }\nfunc (l *nums) Run(args []string) { fmt.Println(l.all) }";
+    const GET: &str = "all := []item{{n: 1}, {n: 2}}; p := &all[0]; ";
+    for (stops, decls, body) in [
+        // A `defer` runs its call at the end, with what it was given before.
+        (true, "", "GIVE defer show(m); register(\"a\", add{m})"),
+        (
+            true,
+            "",
+            "GIVE defer show(m); defer register(\"a\", add{m})",
+        ),
+        (
+            true,
+            CONFIG,
+            "c := &config{items: map[string]int{}}; defer c.show(); register(\"a\", add{c.items})",
+        ),
+        (
+            false,
+            "",
+            "GIVE defer fmt.Println(len(m), m[\"a\"]); register(\"a\", add{m})",
+        ),
+        // A method has only to do with what it reads of its receiver.
+        (
+            false,
+            "FILEfunc (f *file) close() { fmt.Println(f.name) }",
+            "f := &file{rows: []string{\"a\"}}; defer f.close(); register(\"a\", &bump{f.rows})",
+        ),
+        (
+            true,
+            "FILEfunc (f *file) close() { fmt.Println(f.rows) }",
+            "f := &file{rows: []string{\"a\"}}; defer f.close(); register(\"a\", &bump{f.rows})",
+        ),
+        (
+            true,
+            "FILEfunc (f *file) close() { f.show() }\nfunc (f *file) show() { fmt.Println(f.rows) }",
+            "f := &file{rows: []string{\"a\"}}; defer f.close(); register(\"a\", &bump{f.rows})",
+        ),
+        (
+            true,
+            "FILEfunc (f *file) close() {}\nfunc (f *file) show() *file { fmt.Println(f.rows); return f }",
+            "f := &file{rows: []string{\"a\"}}; register(\"a\", &bump{f.rows}); defer f.show().close()",
+        ),
+        (false, "", "GIVE defer register(\"a\", add{m})"),
+        (false, "", "GIVE defer show(m); register(\"c\", &count{m})"),
+        // A `return` with no values gives back the named results.
+        (
+            true,
+            "func build() (m map[string]int) { m = map[string]int{}; register(\"a\", add{m}); return }",
+            "show(build())",
+        ),
+        (
+            true,
+            "",
+            "f := func() (m map[string]int) { m = map[string]int{}; register(\"a\", add{m}); return }; show(f())",
+        ),
+        (
+            true,
+            "func build() (c config) { c.items = map[string]int{}; register(\"a\", add{c.items}); return }\nCONFIG",
+            "fmt.Println(build().name)",
+        ),
+        (
+            false,
+            "func build() (n int) { m := map[string]int{}; register(\"a\", add{m}); return }",
+            "fmt.Println(build())",
+        ),
+        (
+            false,
+            "func build() (m map[string]int) { m = map[string]int{}; f := func() { register(\"a\", add{nil}); return }; f(); return }",
+            "show(build())",
+        ),
+        // An `any` has the map that was put in it.
+        (
+            true,
+            "",
+            "GIVE var i any = m; register(\"a\", add{i.(map[string]int)}); show(m)",
+        ),
+        (
+            true,
+            "",
+            "GIVE i := any(m); n, ok := i.(map[string]int); register(\"a\", add{n}); fmt.Println(ok); show(m)",
+        ),
+        (
+            true,
+            "",
+            "GIVE i := any(m); switch n := i.(type) { case map[string]int: register(\"a\", add{n}); case string: fmt.Println(n) }; show(m)",
+        ),
+        (
+            true,
+            "",
+            "GIVE i := any(m); register(\"a\", add{m}); fmt.Println(i)",
+        ),
+        (
+            true,
+            "func put(v any) { register(\"a\", add{v.(map[string]int)}) }",
+            "GIVE put(m); show(m)",
+        ),
+        (
+            false,
+            "func put(v any) { register(\"a\", add{v.(map[string]int)}) }",
+            "put(map[string]int{})",
+        ),
+        (
+            false,
+            "",
+            "GIVE i := any(m); register(\"a\", add{i.(map[string]int)})",
+        ),
+        // The elements of a slice are copied, not the maps they are.
+        (
+            true,
+            "",
+            "gs := []map[string]int{{}}; ms := make([]map[string]int, 1); copy(ms, gs); register(\"a\", add{ms[0]}); show(gs[0])",
+        ),
+        (
+            true,
+            "",
+            "gs := []map[string]int{{}}; ms := append([]map[string]int(nil), gs...); register(\"a\", add{ms[0]}); show(gs[0])",
+        ),
+        (
+            true,
+            "",
+            "GIVE ms := []map[string]int{}; ms = append(ms, m); register(\"a\", add{m}); show(ms[0])",
+        ),
+        (
+            false,
+            LINES,
+            "words := []string{\"a\"}; more := make([]string, 1); copy(more, words); register(\"a\", &lines{more}); words[0] = \"b\"",
+        ),
+        // Put in a field or an element first.
+        (
+            true,
+            CONFIG,
+            "GIVE c := config{}; c.items = m; register(\"a\", add{m}); show(c.items)",
+        ),
+        (
+            true,
+            CONFIG,
+            "GIVE c := config{items: m}; register(\"a\", add{m}); show(c.items)",
+        ),
+        (
+            false,
+            CONFIG,
+            "GIVE c := config{}; c.items = m; register(\"a\", add{m}); fmt.Println(c.name)",
+        ),
+        (
+            true,
+            "",
+            "GIVE groups := map[string]map[string]int{}; groups[\"x\"] = m; register(\"a\", add{m}); fmt.Println(groups)",
+        ),
+        (
+            true,
+            "var last map[string]int",
+            "GIVE last = m; register(\"a\", add{m}); show(last)",
+        ),
+        (
+            false,
+            "",
+            "GIVE a := &add{}; a.items = m; register(\"a\", a)",
+        ),
+        (
+            true,
+            "",
+            "GIVE all := append([]Command{}, tags(m)); register(\"a\", all[0]); show(m)",
+        ),
+        // The caller has what a parameter points at, not a copy of it.
+        (
+            true,
+            "CONFIG\nfunc setup(c *config) { m := map[string]int{}; c.items = m; register(\"a\", add{m}) }",
+            "c := &config{}; setup(c); show(c.items)",
+        ),
+        (
+            true,
+            "func setup(groups map[string]map[string]int) { m := map[string]int{}; register(\"a\", add{m}); groups[\"x\"] = m }",
+            "groups := map[string]map[string]int{}; setup(groups); fmt.Println(groups)",
+        ),
+        (
+            false,
+            "CONFIG\nfunc setup(c config) { m := map[string]int{}; c.items = m; register(\"a\", add{m}) }",
+            "c := config{}; setup(c); show(c.items)",
+        ),
+        (
+            false,
+            "CONFIG\nfunc setup(c *config) { m := map[string]int{}; c = &config{items: m}; register(\"a\", add{m}) }",
+            "c := &config{}; setup(c); show(c.items)",
+        ),
+        // Another map in the same place changes none.
+        (
+            false,
+            "",
+            "groups := map[string]map[string]int{}; for _, n := range []string{\"a\", \"b\"} { m := map[string]int{}; groups[n] = m; register(n, &count{m}) }; fmt.Println(groups)",
+        ),
+        // What a slice is of, by a pointer that was given on, and an array
+        // that gets another value in its place.
+        (
+            true,
+            "ITEMS",
+            "GET r := p; register(\"a\", &list{all}); r.n = 7",
+        ),
+        (
+            true,
+            "ITEMS",
+            "GET var r *item; r = p; register(\"a\", &list{all}); bump(r)",
+        ),
+        (
+            true,
+            "ITEMS",
+            "sizes := [3]int{1}; register(\"a\", &nums{sizes[:]}); sizes = [3]int{7}",
+        ),
+        (
+            true,
+            "ITEMS",
+            "var sizes [3]int; for i := range 3 { sizes = [3]int{i}; register(fmt.Sprint(i), &nums{sizes[:]}) }",
+        ),
+        (
+            false,
+            "ITEMS",
+            "GET r := p; r.n = 7; register(\"a\", &list{all})",
+        ),
+        (
+            false,
+            "ITEMS",
+            "GET p = &item{}; r := *p; register(\"a\", &list{all}); r.n = 7; fmt.Println(r)",
+        ),
+        (
+            false,
+            "ITEMS",
+            "for i := range 3 { sizes := [3]int{}; sizes = [3]int{i}; register(fmt.Sprint(i), &nums{sizes[:]}) }",
+        ),
+        (
+            false,
+            "ITEMS",
+            "sizes := []int{1}; register(\"a\", &nums{sizes}); sizes = []int{7}; fmt.Println(\"b\")",
+        ),
+    ] {
+        let body = body.replace("GIVE ", GIVE).replace("GET ", GET);
+        let decls = format!(
+            "func show(m map[string]int) {{ fmt.Println(m) }}\n{}",
+            decls
+                .replace("CONFIG", CONFIG)
+                .replace("ITEMS", ITEMS)
+                .replace("FILE", FILE)
+        );
+        let found = kept_stops(&decls, &body);
+        assert_eq!(!found.is_empty(), stops, "{decls}\n{body}\n{found:?}");
+    }
+}
+
 /// A variable that is given a part of itself many times is read once for
 /// each depth an alias is followed to, not once for each way through them.
 #[test]
@@ -1631,6 +2369,88 @@ fn a_variable_with_many_aliases_is_read_in_seconds() {
     assert_eq!(found.len(), 1, "{found:?}");
     let took = started.elapsed();
     assert!(took.as_secs() < 30, "{took:?}");
+}
+
+/// Issues #231 and #343: long lines of names, functions and types, each of
+/// which took the time of its square or more: 2,000 names of a map in 60
+/// loops 11 s, 1,600 functions that call their neighbours 9 s, 8,000 types
+/// one in the other 7 s, ten uses of a slice of 80,000 dimensions 7 s, as
+/// many methods of a registry in place, functions and field types, 1,600 of
+/// each, 56 s.
+#[test]
+fn long_lines_of_names_functions_and_types_are_read_in_seconds() {
+    let commands = "package main\n\nimport \"fmt\"\n\ntype Command interface{ Run() }\n\ntype add struct{ m map[string]int }\n\nfunc (c *add) Run() { c.m[\"x\"]++ }\n\nvar commands = map[string]Command{}\n\nfunc register(n string, c Command) { commands[n] = c }\n\n";
+    let mut names = format!("{commands}func main() {{\n");
+    for k in 0..60 {
+        names += &format!("for i{k} := 0; i{k} < 1; i{k}++ {{\n");
+    }
+    names += "m0 := map[string]int{}\n";
+    for k in 1..6000 {
+        names += &format!("m{k} := m{}\n", k - 1);
+    }
+    names += "fmt.Println(len(m5999))\n";
+    names += &"}\n".repeat(61);
+
+    let mut functions =
+        "package main\n\nimport \"fmt\"\n\ntype app struct{ n int }\n\nvar held []*app\n\nfunc open() *app { a := &app{}; f0(a, 3); return a }\n\nfunc main() { fmt.Println(open().n) }\n\n"
+            .to_string();
+    let n = 6000;
+    for k in 0..n {
+        functions += &format!("func f{k}(a *app, i int) {{\n");
+        if k + 1 < n {
+            functions += &format!("if i > 0 {{ f{}(a, i-1) }}\n", k + 1);
+        }
+        functions += &match k {
+            0 => "held = append(held, a)\n}\n\n".to_string(),
+            _ => format!("if i > 1 {{ f{}(a, i-2) }}\n}}\n\n", k - 1),
+        };
+    }
+
+    let mut types = commands.to_string();
+    for k in 0..24_000 {
+        types += &format!("type t{k} struct{{ next *t{} }}\n\n", k + 1);
+    }
+    types += "type t24000 struct{ c Command }\n\nvar all t0\n\nfunc main() { fmt.Println(all.next == nil) }\n";
+
+    let slices = format!(
+        "package main\n\nimport \"fmt\"\n\nfunc main() {{\n\tvar v {}int\n{}}}\n",
+        "[]".repeat(80_000),
+        "\tfmt.Sscan(\"\", &v)\n".repeat(60)
+    );
+
+    let mut registry = format!(
+        "{commands}type Registry struct {{ cmds map[string]Command }}\n\nvar reg Registry\n\nvar all struct {{\n"
+    );
+    for k in 0..1600 {
+        registry += &format!("a{k} A{k}\n");
+    }
+    registry += "}\n\n";
+    for k in 0..1600 {
+        registry += &format!(
+            "type A{k} struct{{ n int }}\n\nfunc f{k}() {{ all.a{k}.n = 1; f{}() }}\n\nfunc (r *Registry) M{k}() {{ f{k}() }}\n\n",
+            (k + 1) % 1600
+        );
+    }
+    registry += "func main() { reg.M0(); fmt.Println(all.a0.n) }\n";
+    for (what, text, stops) in [
+        ("registry", registry, 0),
+        ("names", names, 0),
+        ("functions", functions, 0),
+        ("types", types, 0),
+        ("slices", slices, 5),
+    ] {
+        let started = Instant::now();
+        let found = extract(&[("main.go", &text)]).unsupported;
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "{what}: {took:?}");
+        assert_eq!(found.len(), stops, "{what}: {found:?}");
+        for u in found {
+            assert_eq!(
+                u.construct,
+                "standard library function outside the v1 runtime (fmt.Sscan into *[][][][][][][]...)"
+            );
+        }
+    }
 }
 
 /// Issue #231: a map declared in a `for` clause is the same one in every
@@ -3106,6 +3926,129 @@ func held() holder { return holder{last: sessions[0], list: list} }
             ("part", "h := defaults(); h.num = &u.n; list[0] = h"),
         ],
     );
+}
+
+/// Issue #231: what is put in a struct that is the function's own is followed
+/// when a part of the struct is taken out, also in a function that gets it.
+/// What a method or a function does with its copy is seen by nobody, but what
+/// it puts behind a pointer of the copy is.
+#[test]
+fn a_part_of_a_struct_that_has_a_new_value_is_followed() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type user struct {
+	name string
+	n    int
+}
+
+func (u *user) Error() string { return u.name }
+
+type session struct {
+	id  int
+	num *int
+	err error
+}
+
+type holder struct {
+	own  session
+	last *session
+	two  [2]session
+}
+
+type store struct{ last *session }
+
+var sessions = []*session{{}}
+
+var list = []session{{}}
+
+var errs []error
+
+var nums []*int
+
+var users []*user
+
+func held() holder { return holder{last: sessions[0]} }
+
+func (h holder) mine(u *user) { h.own.err = u; fmt.Println(h.own.err) }
+
+func own(h holder, u *user) { h.own.err = u; fmt.Println(h.own.err) }
+
+func note(s session) { errs = append(errs, s.err) }
+
+func show(s session) { fmt.Println(s.id, s.err) }
+";
+    logins_give_back(
+        HEAD,
+        &[
+            ("stop", "h := held(); h.own.err = u; list[0] = h.own"),
+            ("stop", "h := held(); h.own.err = u; h.last.err = h.own.err"),
+            (
+                "stop",
+                "h := held(); h.own.err = u; errs = append(errs, h.own.err)",
+            ),
+            ("stop", "h := held(); h.own.err = u; note(h.own)"),
+            (
+                "stop",
+                "h := held(); h.two[1].err = u; for _, x := range h.two { errs = append(errs, x.err) }",
+            ),
+            ("part", "h := held(); h.own.num = &u.n; list[0] = h.own"),
+            (
+                "part",
+                "h := held(); h.own.num = &u.n; p := h.own.num; nums = append(nums, p)",
+            ),
+            (
+                "fresh",
+                "h := held(); h.mine(u); own(h, u); errs = append(errs, h.own.err)",
+            ),
+            (
+                "fresh",
+                "h := held(); h.own.err = u; show(h.own); u.n = h.own.id",
+            ),
+            (
+                "fresh",
+                "h := held(); h.own.num = &u.n; list[0].id = *h.own.num",
+            ),
+        ],
+    );
+
+    // The stop is where the function puts it.
+    for (line, decl, body) in [
+        (
+            Some("h.last.err = u"),
+            "func (h holder) set(u *user) {\n\th.last.err = u\n}",
+            "h := held(); h.set(u)",
+        ),
+        (
+            Some("h.last.err = u"),
+            "func set(h holder, u *user) {\n\th.last.err = u\n}",
+            "set(held(), u)",
+        ),
+        (
+            Some("list[0] = h.own"),
+            "func set(h holder, u *user) {\n\th.own.err = u\n\tlist[0] = h.own\n}",
+            "set(held(), u)",
+        ),
+        (
+            None,
+            "func build(h holder) *user {\n\tu := &user{}\n\th.own.err = u\n\tfmt.Println(h.own.err)\n\treturn u\n}",
+            "u = build(held())",
+        ),
+    ] {
+        let text = format!(
+            "{HEAD}\n{decl}\n\nfunc login() *user {{ u := &user{{}}; {body}; return u }}\n\nfunc main() {{ fmt.Println(login(), nums, users, store{{}}) }}\n"
+        );
+        let found: Vec<(String, String)> = stops_but_untyped(&text)
+            .into_iter()
+            .map(|u| (u.construct, u.excerpt))
+            .collect();
+        let want: Vec<(String, String)> = line
+            .map(|line| ("pointer that a function returns after giving it to an error or a standard library value".to_string(), line.to_string()))
+            .into_iter()
+            .collect();
+        assert_eq!(found, want, "{decl}\n{body}");
+    }
 }
 
 /// The signatures that go with it: the pointer itself, also next to an

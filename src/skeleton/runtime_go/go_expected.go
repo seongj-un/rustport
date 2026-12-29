@@ -316,7 +316,8 @@ func calls() {
 		cs = append(cs, call{"parse_bool", s, "", 0, 0})
 	}
 	for _, s := range []string{"\"hi\"", "`raw\\n`", "'x'", "\"a\\tb\\u00e9\\U0001F600\\x41\\101\"", "\"bad", "'ab'",
-		"\"\\q\"", "''", "\"'\"", "'\"'", "\"\\'\"", "x"} {
+		"\"\\q\"", "''", "\"'\"", "'\"'", "\"\\'\"", "x", `"\xea\xb0\x80\352\260\200"`, `'\xea\xb0\x80'`, `'\x41'`,
+		`'\u00e9'`, `'\\'`, `'\''`, `'\"'`, `"\400"`, `"\ud800"`, `"\x4"`, `"\x4g"`, `"\12"`} {
 		cs = append(cs, call{"unquote", s, "", 0, 0})
 	}
 	for _, s := range []string{"plain", "tab\there", "quote\"", "é and ☺", "\x07\x7f", "line\nbreak", "😀", "\u00a0", "\ufeff"} {
