@@ -5253,6 +5253,9 @@ public class Main {
     interface Ranked<T> { default int compareTo(T o) { return 7; } }
     enum F implements Ranked<F> { A, B }
     static class Plain implements Reason, Named { }
+    interface HasFile { default String getFile() { return "default"; } default String getReason() { return "why"; } }
+    static class Missing extends java.nio.file.NoSuchFileException implements HasFile { Missing(String f) { super(f, null, "gone"); } }
+    static class Other extends RuntimeException implements HasFile { }
     public static void main(String[] args) {}
 }
 "#,
@@ -5263,10 +5266,95 @@ public class Main {
         "11: the default name() of Main.Named, which Main.E has from java.lang.Enum",
         "11: the default ordinal() of Main.Named, which Main.E has from java.lang.Enum",
         "13: the default compareTo(java.lang.Object) of Main.Ranked, which Main.F has from java.lang.Enum",
+        "16: the default getFile() of Main.HasFile, which Main.Missing has from java.nio.file.FileSystemException",
+        "16: the default getReason() of Main.HasFile, which Main.Missing has from java.nio.file.FileSystemException",
     ];
     let expected = expected.map(|stop| format!("Main.java:{stop}"));
     assert_eq!(made.stops(), expected);
 }
+
+/// The JDK itself says which methods those are, for every class of it that a
+/// class of the program can be below: one that the rules do not know would be
+/// answered by the default one.
+#[test]
+fn every_method_the_jdk_has_code_for_comes_before_a_default_one() {
+    let table = fs::read_to_string(repo().join("frontends/java/LibraryTable.java")).unwrap();
+    let extended = table.lines().filter_map(|line| {
+        let mut words = line.trim().strip_prefix("= ")?.split(' ');
+        let name = words.next()?;
+        words.any(|word| word == "extend").then_some(name)
+    });
+    let above: Vec<&str> = extended
+        .chain(["java.lang.Enum", "java.lang.Record"])
+        .collect();
+    assert!(
+        above.contains(&"java.nio.file.FileSystemException"),
+        "{above:?}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let ask = dir.path().join("Above.java");
+    fs::write(&ask, ABOVE).unwrap();
+    let out = Run::new("java").arg(&ask).args(&above).output().unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{errors}");
+    let main = String::from_utf8(out.stdout).unwrap();
+    let wanted: Vec<&str> = main.lines().filter_map(|l| l.strip_prefix("// ")).collect();
+    assert!(wanted.len() > above.len(), "{main}");
+    let stops = Made::from(&main).stops();
+    let told = |want: &&&str| !stops.iter().any(|stop| stop.ends_with(**want));
+    let missing: Vec<_> = wanted.iter().filter(told).collect();
+    assert_eq!(missing, [] as [&&str; 0]);
+}
+
+/// Prints a program with a class below each class of the JDK it is given. The
+/// class has an interface with a default method for every one it gets from
+/// there, and a comment has the stop for each. `Object` is above the
+/// interfaces too, and one that is not public cannot stand for theirs: javac
+/// takes neither.
+const ABOVE: &str = r#"
+import java.lang.reflect.*;
+import java.util.*;
+public class Above {
+    public static void main(String[] names) throws Exception {
+        StringBuilder types = new StringBuilder();
+        for (int n = 0; n < names.length; n++) {
+            Class<?> up = Class.forName(names[n]);
+            String asks = "I" + n, own = "C" + n;
+            types.append("    interface " + asks + " {\n");
+            LinkedList<Class<?>> line = new LinkedList<>();
+            for (Class<?> at = up; at != Object.class; at = at.getSuperclass()) line.addFirst(at);
+            Set<String> told = new HashSet<>();
+            for (Method m : Object.class.getDeclaredMethods()) told.add(m.getName() + List.of(m.getParameterTypes()));
+            for (Class<?> at : line) for (Method m : at.getDeclaredMethods()) {
+                int is = m.getModifiers();
+                boolean seen = Modifier.isPublic(is) && !Modifier.isStatic(is) && !m.isBridge();
+                if (!seen || !told.add(m.getName() + List.of(m.getParameterTypes()))) continue;
+                List<String> of = new ArrayList<>(), given = new ArrayList<>();
+                for (Type type : m.getGenericParameterTypes()) {
+                    // The `E` of an enum is the enum.
+                    String name = type instanceof TypeVariable ? "Main." + own : type.getTypeName();
+                    of.add(name);
+                    given.add(name + " x" + of.size());
+                }
+                Class<?> gives = m.getReturnType();
+                String body = gives == void.class ? "" : gives == boolean.class ? "return false;" : gives.isPrimitive() ? "return 0;" : "return null;";
+                types.append("        default " + (gives.isPrimitive() ? gives : "Object") + " " + m.getName() + "(" + String.join(", ", given) + ") { " + body + " }\n");
+                System.out.println("// the default " + m.getName() + "(" + String.join(",", of) + ") of Main." + asks + ", which Main." + own + " has from " + at.getName());
+            }
+            types.append("    }\n    ");
+            if (up == Enum.class || up == Record.class) {
+                types.append((up == Enum.class ? "enum " + own : "record " + own + "()") + " implements " + asks + " { }\n");
+                continue;
+            }
+            Constructor<?> made = Collections.min(List.of(up.getConstructors()), Comparator.comparing(Constructor::getParameterCount));
+            List<String> args = new ArrayList<>();
+            for (Class<?> type : made.getParameterTypes()) args.add("(" + type.getName() + ") null");
+            types.append("static class " + own + " extends " + up.getName() + " implements " + asks + " { " + own + "() { super(" + String.join(", ", args) + "); } }\n");
+        }
+        System.out.println("public class Main {\n" + types + "    public static void main(String[] args) { }\n}");
+    }
+}
+"#;
 
 /// The same for classes that have objects of their own and others below them.
 #[test]

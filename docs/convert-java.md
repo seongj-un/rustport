@@ -123,7 +123,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 규칙이 더하는 함수와 이름이 같아지는 멤버(`super.who()`를 쓰는 클래스의 정적 필드 `superWho`): `two functions of Low with the name super_who in Rust`
   - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
   - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
-  - 예외나 열거형이 구현한 인터페이스의 기본 메서드 가운데 `Throwable`이나 `Enum`에도 있는 것(`getMessage`, `name`). Java에서는 클래스의 메서드가 이깁니다: `the default getMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable`
+  - 예외나 열거형이 구현한 인터페이스의 기본 메서드 가운데 JDK의 상위 클래스에도 있는 것(`Throwable`의 `getMessage`, `FileSystemException`의 `getFile`, `Enum`의 `name`). Java에서는 클래스의 메서드가 이깁니다: `the default getMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable`
   - 만들고 있는 객체를 쓰는(`register(this)`, 자기 메서드 호출) 열거형의 생성자. 하위 클래스가 있는 클래스는, 그 클래스가 바깥 객체나 메서드의 지역 변수를 쓸 때만 멈춥니다.
   - 하위 클래스가 제네릭 상위 클래스의 타입 인자를 정하는 것(`class Names extends Bag<String>`)
   - 필드가 있는 몸을 가진 열거형 상수, 열거형에는 없고 상수의 몸에만 있는 `toString`

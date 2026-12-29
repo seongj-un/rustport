@@ -69,27 +69,41 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
     found
 }
 
-/// The methods of `java.lang.Throwable` and of `java.lang.Enum` that an
-/// interface can have a default one for, each with how many parameters it has.
-const OF_THROWABLE: &[(&str, usize)] = &[
-    ("addSuppressed", 1),
-    ("fillInStackTrace", 0),
-    ("getCause", 0),
-    ("getLocalizedMessage", 0),
-    ("getMessage", 0),
-    ("getStackTrace", 0),
-    ("getSuppressed", 0),
-    ("initCause", 1),
-    ("printStackTrace", 0),
-    ("printStackTrace", 1),
-    ("setStackTrace", 1),
-];
-const OF_ENUM: &[(&str, usize)] = &[
-    ("compareTo", 1),
-    ("describeConstable", 0),
-    ("getDeclaringClass", 0),
-    ("name", 0),
-    ("ordinal", 0),
+/// The classes of the JDK that an exception or an enum can be below, each with
+/// the methods that an interface can have a default one for and how many
+/// parameters those have. The other classes there have no more of them:
+/// `tests/skeleton_java.rs` asks the JDK.
+const KEPT: &[(&str, &[(&str, usize)])] = &[
+    (
+        "java.lang.Throwable",
+        &[
+            ("addSuppressed", 1),
+            ("fillInStackTrace", 0),
+            ("getCause", 0),
+            ("getLocalizedMessage", 0),
+            ("getMessage", 0),
+            ("getStackTrace", 0),
+            ("getSuppressed", 0),
+            ("initCause", 1),
+            ("printStackTrace", 0),
+            ("printStackTrace", 1),
+            ("setStackTrace", 1),
+        ],
+    ),
+    (
+        "java.nio.file.FileSystemException",
+        &[("getFile", 0), ("getOtherFile", 0), ("getReason", 0)],
+    ),
+    (
+        "java.lang.Enum",
+        &[
+            ("compareTo", 1),
+            ("describeConstable", 0),
+            ("getDeclaringClass", 0),
+            ("name", 0),
+            ("ordinal", 0),
+        ],
+    ),
 ];
 
 /// The exceptions and enums with a default method of an interface that their
@@ -98,10 +112,13 @@ const OF_ENUM: &[(&str, usize)] = &[
 fn kept_by_the_jdk(decls: &Decls) -> Vec<Unsupported> {
     let mut found = Vec::new();
     for id in decls.ids() {
-        let (class, methods) = match decls[id].form {
-            Form::Exception => ("java.lang.Throwable", OF_THROWABLE),
-            Form::Enum => ("java.lang.Enum", OF_ENUM),
-            _ => continue,
+        let is_below = |up: &str| match decls[id].form {
+            Form::Exception => {
+                let class = decls[id].class();
+                class.is_some_and(|c| c.error_chain.iter().any(|e| e == up))
+            }
+            Form::Enum => up == "java.lang.Enum",
+            _ => false,
         };
         let told = decls.superclass(id).map(|up| decls.above(up));
         let told = told.unwrap_or_default();
@@ -111,7 +128,10 @@ fn kept_by_the_jdk(decls: &Decls) -> Vec<Unsupported> {
             }
             for (i, m) in decls[up].methods.iter().enumerate() {
                 let params = m.func.map_or(0, |f| f.params.len());
-                if methods.contains(&(m.java, params))
+                let has = |(class, methods): &&(&str, &[(&str, usize)])| {
+                    methods.contains(&(m.java, params)) && is_below(class)
+                };
+                if let Some((class, _)) = KEPT.iter().find(has)
                     && decls.implementation(id, m.group) == Some((up, i))
                 {
                     let reason = format!(
