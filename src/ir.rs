@@ -685,8 +685,8 @@ pub struct ClassField {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mutated: bool,
     /// Java: the value of a compile-time constant (`static final int MAX =
-    /// 4 * 1024`); a `char` is its number. Left out for NaN and the
-    /// infinities.
+    /// 4 * 1024`); a `char` is its number. JSON has no number for NaN and
+    /// the infinities: they are `"NaN"`, `"Infinity"` and `"-Infinity"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal: Option<serde_json::Value>,
 }

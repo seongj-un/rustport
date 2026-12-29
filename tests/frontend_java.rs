@@ -342,7 +342,7 @@ fn fields_have_their_constants_and_run_in_order() {
     assert!(field(&program, "Main", "GREETING").private);
     assert_eq!(literal("Main", "MARK"), Some(120.into()));
     // No JSON number is NaN; what is computed is no constant.
-    assert_eq!(literal("Main", "NONE"), None);
+    assert_eq!(literal("Main", "NONE"), Some("NaN".into()));
     assert_eq!(literal("Main", "made"), None);
     assert_eq!(literal("Main.Rule", "DEPTH"), Some(3.into()));
 

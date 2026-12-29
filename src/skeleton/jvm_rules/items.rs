@@ -8,7 +8,7 @@ use crate::ir::{ClassField, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
 use super::decls::{Form, Id, leaks_this};
-use super::source::{self, Kind};
+use super::source;
 use super::statics::constant;
 use super::types::{Sig, angle, default_value, literal};
 use super::{Gen, Put, naming};
@@ -932,7 +932,7 @@ impl<'p> Gen<'p> {
             Type::JvmNullable { target } => (&**target, true),
             ty => (ty, false),
         };
-        if field.literal.is_none() && !self.is_endless(ty, field) {
+        if field.literal.is_none() {
             return Ok(None);
         }
         let (_, mut value) = constant(ty, field)?;
@@ -943,30 +943,6 @@ impl<'p> Gen<'p> {
             true => format!("Some({value})"),
             false => value,
         }))
-    }
-
-    /// Whether the value is made of numbers and constants only. It is one too
-    /// then, and has no `literal` when it is NaN or an infinity.
-    fn is_endless(&self, ty: &Type, field: &ClassField) -> bool {
-        const NAMES: &str =
-            "Double Float double float MAX_VALUE MIN_VALUE NaN POSITIVE_INFINITY NEGATIVE_INFINITY";
-        let java = field.initializer.as_deref().unwrap_or_default();
-        let tokens = source::tokens(java, 1);
-        let named = |name: &str| {
-            let mut all = self.decls.ids().flat_map(|id| {
-                let decl = &self.decls[id];
-                decl.fields().into_iter().chain(decl.statics())
-            });
-            NAMES.split(' ').any(|n| n == name)
-                || all.any(|f| f.name == name && f.literal.is_some())
-        };
-        let known = |(i, t): (usize, &source::Token)| match t.kind {
-            Kind::Word => tokens.get(i + 1).is_some_and(|t| t.is(".")) || named(t.text),
-            kind => kind != Kind::Text,
-        };
-        matches!(ty, Type::JvmFloat { .. })
-            && !tokens.is_empty()
-            && tokens.iter().enumerate().all(known)
     }
 
     /// The Java code a constructor runs: the initialisers of the fields,

@@ -181,13 +181,15 @@ final class Items {
         json.close('}');
     }
 
-    /** The value of a compile-time constant; NaN and the infinities have no JSON and are left out. */
+    /** The value of a compile-time constant; NaN and the infinities have no JSON number and are their names. */
     private void literal(Object value) {
-        if (value == null || value instanceof Double number && !Double.isFinite(number) || value instanceof Float real && !Float.isFinite(real)) {
+        if (value == null) {
             return;
         }
         json.key("literal");
-        if (value instanceof String text) {
+        if (value instanceof Double number && !Double.isFinite(number) || value instanceof Float real && !Float.isFinite(real)) {
+            json.value(value.toString());
+        } else if (value instanceof String text) {
             json.value(text);
         } else if (value instanceof Boolean truth) {
             json.value(truth.booleanValue());
