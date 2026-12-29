@@ -5906,7 +5906,7 @@ public class Main {
     assert_eq!(
         made.told("Main::save"),
         [
-            "`new FileWriter(name, append)` is `jvm::FileWriter::open_with(name, append)?`, a `jvm::Writer`.",
+            "`new FileWriter(name, append)` is `jvm::FileWriter::rt_open_with(name, append)?`, a `jvm::Writer`.",
             "`write(text)` with a `String` is `write_text(text)`.",
         ]
     );
@@ -5916,13 +5916,15 @@ public class Main {
     );
     assert_eq!(
         made.told("Main::lost"),
-        ["`new PrintWriter(name)` with a `String` or a `File` is `jvm::PrintWriter::open(name)?`."]
+        [
+            "`new PrintWriter(name)` with a `String` or a `File` is `jvm::PrintWriter::rt_open(name)?`."
+        ]
     );
     assert_eq!(made.told("Main::why"), [] as [&str; 0]);
     let built = made.built(&[
         (
             "Main::save",
-            r#"let out = jvm::BufferedWriter::new(jvm::FileWriter::open_with(name, more)?);
+            r#"let out = jvm::BufferedWriter::new(jvm::FileWriter::rt_open_with(name, more)?);
 let done = jvm::attempt(|| {
     for line in lines {
         out.write_text(line)?;
@@ -5949,7 +5951,7 @@ done.and_then(|count| closed.map(|()| count))"#,
         ),
         (
             "Main::lost",
-            r#"let out = jvm::PrintWriter::open(name)?;
+            r#"let out = jvm::PrintWriter::rt_open(name)?;
 out.println("never seen");
 Ok(())"#,
         ),
@@ -5990,16 +5992,16 @@ Main::lost(&"lost.txt".into())?;
 system::out_println(&jvm::concat!(jvm::File::new("lost.txt").exists(), " ", jvm::File::new("lost.txt").file_length()));
 let path = jvm::Path::of("b.txt", &[])?;
 system::out_println(&Main::why_not(&path));
-files::write_string(&path, "x 1\n", &[])?;
-files::write_string(&path, "y 2\n", &[Append])?;
-files::write_lines(&path, &list(&["z", "3"]), &[Create, Append])?;
+files::rt_write_string(&path, "x 1\n", &[])?;
+files::rt_write_string(&path, "y 2\n", &[Append])?;
+files::rt_write_lines(&path, &list(&["z", "3"]), &[Create, Append])?;
 system::out_println(&jvm::concat!(files::read_all_lines(&path)?, " ", files::size(&path)?));
 let scanner = jvm::Scanner::from_file(&path)?;
 scanner.next()?;
 system::out_println(&scanner.next_int()?);
 scanner.close();
 let none = jvm::Path::of("c.txt", &[])?;
-match files::write_string(&none, "c", &[Append]) {
+match files::rt_write_string(&none, "c", &[Append]) {
     Ok(_) => {}
     Err(e) if e.is_instance("java.nio.file.NoSuchFileException") => {
         system::out_println(&jvm::concat!(e.get_message(), " ", files::exists(&none)));
@@ -6259,13 +6261,13 @@ public class Main {
             "Main::streams",
             r#"use crate::jvm::{Array, FileInputStream, FileOutputStream, system};
 let bytes = Array::<i8>::of([65, 66, 67, 68]);
-let out = FileOutputStream::open(file)?;
+let out = FileOutputStream::rt_open(file)?;
 out.write(300)?;
 out.write_bytes(&bytes)?;
 out.write_part(&bytes, 1, 2)?;
 out.flush()?;
 out.close()?;
-let out = FileOutputStream::open_with(file.get_path(), true)?;
+let out = FileOutputStream::rt_open_with(file.get_path(), true)?;
 out.write(10)?;
 out.close()?;
 let from = FileInputStream::open(file)?;
@@ -6284,14 +6286,14 @@ Ok(())"#,
             "Main::writers",
             r#"use crate::jvm::{Array, BufferedReader, File, FileOutputStream, FileReader, FileWriter, JString, OutputStreamWriter, PrintWriter, system};
 let chars = Array::<u16>::of(['c' as u16, 'd' as u16, 'e' as u16]);
-let out = OutputStreamWriter::new(FileOutputStream::open(name)?);
+let out = OutputStreamWriter::new(FileOutputStream::rt_open(name)?);
 out.write(97)?;
 out.write_text("bc")?;
 out.write_part("abcde", 3, 2)?;
 out.write_chars(&chars)?;
 out.append(&('f' as u16))?.append("gh")?.append(&None::<JString>)?;
 out.close()?;
-let out = PrintWriter::with_flush(FileWriter::open_with(File::new(name), true)?, true);
+let out = PrintWriter::with_flush(FileWriter::rt_open_with(File::new(name), true)?, true);
 out.write(97);
 out.write_text("bc");
 out.write_part("abcde", 3, 2)?;
@@ -6348,7 +6350,7 @@ let below = File::within("top", "low.txt");
 let same = File::within(File::new("top/"), "low.txt");
 system::out_println(&jvm::concat!(below, " ", below.equals(&same), " ", below.get_name(), " ", below.get_parent(), " ", same.get_path(), " ", File::new("x").get_parent(), File::SEPARATOR));
 let new = File::new("new.txt");
-system::out_println(&jvm::concat!(below.exists(), " ", below.is_file(), " ", below.is_directory(), " ", below.file_length(), " ", new.create_new_file()?, new.create_new_file()?));
+system::out_println(&jvm::concat!(below.exists(), " ", below.is_file(), " ", below.is_directory(), " ", below.file_length(), " ", new.rt_create_new_file()?, new.rt_create_new_file()?));
 let path = Path::of("a", &["b".into(), "c.txt".into()])?;
 let a = Path::of("a", &[])?;
 system::out_println(&jvm::concat!(path, " ", path.get_file_name(), " ", path.get_parent(), " ", path.get_name_count(), " ", path.get_name(1)?, " ", path.is_absolute(), " ", a.get_parent()));
@@ -6366,20 +6368,20 @@ Ok(())"#,
             r#"use crate::jvm::StandardOpenOption::{Append, CreateNew, Read, TruncateExisting, Write};
 use crate::jvm::{Array, File, JString, List, Path, Scanner, files, system};
 let path = Path::of("f.txt", &[])?;
-files::write(&path, &Array::<i8>::of([120, 10]), &[])?;
-files::write_lines(&path, &List::<JString>::of(["one".into(), "two".into()]), &[Write, Append])?;
-files::write_string(&path, "end", &[Append])?;
+files::rt_write(&path, &Array::<i8>::of([120, 10]), &[])?;
+files::rt_write_lines(&path, &List::<JString>::of(["one".into(), "two".into()]), &[Write, Append])?;
+files::rt_write_string(&path, "end", &[Append])?;
 system::out_println(&jvm::concat!(files::read_string(&path)?.replace("\n", "/"), files::read_all_lines(&path)?, files::read_all_bytes(&path)?.length()));
-let out = files::new_buffered_writer(&path, &[TruncateExisting])?;
+let out = files::rt_new_buffered_writer(&path, &[TruncateExisting])?;
 out.write_text("again")?;
 out.close()?;
 let from = files::new_buffered_reader(&path)?;
 system::out_println(&from.read_line()?);
 from.close()?;
 system::out_println(&jvm::concat!(files::exists(&path), " ", files::not_exists(&path), " ", files::is_directory(&path), " ", files::is_regular_file(&path), " ", files::size(&path)?));
-files::create_file(&Path::of("made.txt", &[])?)?;
+files::rt_create_file(&Path::of("made.txt", &[])?)?;
 for option in [CreateNew, Read] {
-    if let Err(e) = files::write_string(&path, "", &[option]) {
+    if let Err(e) = files::rt_write_string(&path, "", &[option]) {
         system::out_println(&e);
     }
 }
@@ -6498,8 +6500,8 @@ public class Main {
         (
             "Main::add",
             r#"let all = [how.first().clone(), how.more().at(0)];
-jvm::files::write_string(path, "x", &all)?;
-jvm::files::write_string(path, "y", &[Main::usual().get(0)?, how.first().clone()])?;
+jvm::files::rt_write_string(path, "x", &all)?;
+jvm::files::rt_write_string(path, "y", &[Main::usual().get(0)?, how.first().clone()])?;
 Ok(())"#,
         ),
         (
@@ -6638,7 +6640,7 @@ public class Main {{
     let bodies = [
         (
             "Main::folder",
-            r#"match jvm::attempt(|| Ok(jvm::File::new(name).mkdirs())) {
+            r#"match jvm::attempt(|| Ok(jvm::File::new(name).rt_mkdirs())) {
     Ok(made) => made,
     Err(e) => {
         jvm::system::out_println(&e);
@@ -6648,7 +6650,7 @@ public class Main {{
         ),
         (
             "Main::main",
-            r#"jvm::FileWriter::open("f.txt")?.close()?;
+            r#"jvm::FileWriter::rt_open("f.txt")?.close()?;
 jvm::system::out_println(&jvm::concat!(Main::folder(&"a/b".into()), " ", jvm::File::new("f.txt").exists()));
 Ok(())"#,
         ),

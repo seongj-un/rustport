@@ -113,29 +113,35 @@ new(Reader,int) with_size
 = java.io.OutputStream | OutputStream | output_stream
 write(byte[]) write_bytes; write(byte[],int,int) write_part
 = java.io.FileOutputStream | OutputStream | file_output_stream
-new(String) open; new(File) open; new(String,boolean) open_with; new(File,boolean) open_with
+new(String) rt_open; new(File) rt_open; new(String,boolean) rt_open_with; new(File,boolean) rt_open_with
 = java.io.Writer | Writer | writer
 write(String) write_text; write(String,int,int) write_part; write(char[]) write_chars
 = java.io.OutputStreamWriter | Writer | output_stream_writer
 new(OutputStream,Charset) new
 = java.io.FileWriter | Writer | file_writer
-new(String) open; new(File) open; new(String,boolean) open_with; new(File,boolean) open_with
+new(String) rt_open; new(File) rt_open; new(String,boolean) rt_open_with; new(File,boolean) rt_open_with
 = java.io.StringWriter | StringWriter | string_writer
 toString() to_jstring
 = java.io.BufferedWriter | BufferedWriter | buffered_writer
 new(Writer,int) with_size
 = java.io.PrintWriter | PrintWriter | print_writer
-new(Writer,boolean) with_flush; new(OutputStream,boolean) with_flush; new(String) open; new(File) open
+new(Writer,boolean) with_flush; new(OutputStream,boolean) with_flush; new(String) rt_open; new(File) rt_open
 print(char[]) print_chars; println(char[]) println_chars; format(String,Object[]) printf
 printf(Locale,String,Object[]) printf; format(Locale,String,Object[]) printf
 = java.io.File | File | file
 new(String,String) within; new(File,String) within; toString() to_jstring; length() file_length
+createNewFile() rt_create_new_file; mkdir() rt_mkdir; mkdirs() rt_mkdirs
 = java.nio.file.Path | Path | path
 resolve(Path) resolve_path; startsWith(Path) starts_with_path; endsWith(Path) ends_with_path; toString() to_jstring
 = java.nio.file.Paths | - | path
 get(String,String[]) of
 = java.nio.file.Files | files | files
-write(Path,Iterable,OpenOption[]) write_lines; write(Path,Iterable,Charset,OpenOption[]) write_lines
+write(Path,byte[],OpenOption[]) rt_write
+write(Path,Iterable,OpenOption[]) rt_write_lines; write(Path,Iterable,Charset,OpenOption[]) rt_write_lines
+writeString(Path,CharSequence,OpenOption[]) rt_write_string; writeString(Path,CharSequence,Charset,OpenOption[]) rt_write_string
+newBufferedWriter(Path,OpenOption[]) rt_new_buffered_writer; newBufferedWriter(Path,Charset,OpenOption[]) rt_new_buffered_writer
+createFile(Path,FileAttribute[]) rt_create_file; createDirectory(Path,FileAttribute[]) rt_create_directory
+createDirectories(Path,FileAttribute[]) rt_create_directories
 = java.nio.file.OpenOption | StandardOpenOption | standard_open_option
 = java.nio.file.StandardOpenOption | StandardOpenOption | standard_open_option
 READ Read; WRITE Write; APPEND Append; TRUNCATE_EXISTING TruncateExisting; CREATE Create; CREATE_NEW CreateNew
@@ -947,10 +953,10 @@ java.io.OutputStream.write(byte[]) output_stream::write_bytes
 java.io.OutputStream.write(byte[],int,int) output_stream::write_part
 java.io.OutputStream.flush() output_stream::flush
 java.io.OutputStream.close() output_stream::close
-java.io.FileOutputStream.new(String) file_output_stream::open
-java.io.FileOutputStream.new(String,boolean) file_output_stream::open_with
-java.io.FileOutputStream.new(File) file_output_stream::open
-java.io.FileOutputStream.new(File,boolean) file_output_stream::open_with
+java.io.FileOutputStream.new(String) file_output_stream::rt_open
+java.io.FileOutputStream.new(String,boolean) file_output_stream::rt_open_with
+java.io.FileOutputStream.new(File) file_output_stream::rt_open
+java.io.FileOutputStream.new(File,boolean) file_output_stream::rt_open_with
 java.io.PrintStream.print(boolean) system::out_print
 java.io.PrintStream.print(char) system::out_print
 java.io.PrintStream.print(int) system::out_print
@@ -989,10 +995,10 @@ java.io.Writer.flush() writer::flush
 java.io.Writer.close() writer::close
 java.io.OutputStreamWriter.new(OutputStream) output_stream_writer::new
 java.io.OutputStreamWriter.new(OutputStream,Charset) output_stream_writer::new
-java.io.FileWriter.new(String) file_writer::open
-java.io.FileWriter.new(String,boolean) file_writer::open_with
-java.io.FileWriter.new(File) file_writer::open
-java.io.FileWriter.new(File,boolean) file_writer::open_with
+java.io.FileWriter.new(String) file_writer::rt_open
+java.io.FileWriter.new(String,boolean) file_writer::rt_open_with
+java.io.FileWriter.new(File) file_writer::rt_open
+java.io.FileWriter.new(File,boolean) file_writer::rt_open_with
 java.io.StringWriter.new() string_writer::new
 java.io.StringWriter.toString() string_writer::to_jstring
 java.io.BufferedWriter.new(Writer) buffered_writer::new
@@ -1002,8 +1008,8 @@ java.io.PrintWriter.new(Writer) print_writer::new
 java.io.PrintWriter.new(Writer,boolean) print_writer::with_flush
 java.io.PrintWriter.new(OutputStream) print_writer::new
 java.io.PrintWriter.new(OutputStream,boolean) print_writer::with_flush
-java.io.PrintWriter.new(String) print_writer::open
-java.io.PrintWriter.new(File) print_writer::open
+java.io.PrintWriter.new(String) print_writer::rt_open
+java.io.PrintWriter.new(File) print_writer::rt_open
 java.io.PrintWriter.print(boolean) print_writer::print
 java.io.PrintWriter.print(char) print_writer::print
 java.io.PrintWriter.print(int) print_writer::print
@@ -1041,9 +1047,9 @@ java.io.File.exists() file::exists
 java.io.File.isFile() file::is_file
 java.io.File.isDirectory() file::is_directory
 java.io.File.length() file::file_length
-java.io.File.mkdir() file::mkdir
-java.io.File.mkdirs() file::mkdirs
-java.io.File.createNewFile() file::create_new_file
+java.io.File.mkdir() file::rt_mkdir
+java.io.File.mkdirs() file::rt_mkdirs
+java.io.File.createNewFile() file::rt_create_new_file
 java.io.IOException.new() throwable::without_message
 java.io.IOException.new(String) throwable::new
 java.io.IOException.new(String,Throwable) throwable::with_cause
@@ -1095,16 +1101,16 @@ java.nio.file.Files.lines(Path) stops
 java.nio.file.Files.lines(Path,Charset) stops
 java.nio.file.Files.newBufferedReader(Path) files::new_buffered_reader
 java.nio.file.Files.newBufferedReader(Path,Charset) files::new_buffered_reader
-java.nio.file.Files.writeString(Path,CharSequence,OpenOption[]) files::write_string
-java.nio.file.Files.writeString(Path,CharSequence,Charset,OpenOption[]) files::write_string
-java.nio.file.Files.write(Path,byte[],OpenOption[]) files::write
-java.nio.file.Files.write(Path,Iterable,OpenOption[]) files::write_lines
-java.nio.file.Files.write(Path,Iterable,Charset,OpenOption[]) files::write_lines
-java.nio.file.Files.newBufferedWriter(Path,OpenOption[]) files::new_buffered_writer
-java.nio.file.Files.newBufferedWriter(Path,Charset,OpenOption[]) files::new_buffered_writer
-java.nio.file.Files.createFile(Path,FileAttribute[]) files::create_file
-java.nio.file.Files.createDirectory(Path,FileAttribute[]) files::create_directory
-java.nio.file.Files.createDirectories(Path,FileAttribute[]) files::create_directories
+java.nio.file.Files.writeString(Path,CharSequence,OpenOption[]) files::rt_write_string
+java.nio.file.Files.writeString(Path,CharSequence,Charset,OpenOption[]) files::rt_write_string
+java.nio.file.Files.write(Path,byte[],OpenOption[]) files::rt_write
+java.nio.file.Files.write(Path,Iterable,OpenOption[]) files::rt_write_lines
+java.nio.file.Files.write(Path,Iterable,Charset,OpenOption[]) files::rt_write_lines
+java.nio.file.Files.newBufferedWriter(Path,OpenOption[]) files::rt_new_buffered_writer
+java.nio.file.Files.newBufferedWriter(Path,Charset,OpenOption[]) files::rt_new_buffered_writer
+java.nio.file.Files.createFile(Path,FileAttribute[]) files::rt_create_file
+java.nio.file.Files.createDirectory(Path,FileAttribute[]) files::rt_create_directory
+java.nio.file.Files.createDirectories(Path,FileAttribute[]) files::rt_create_directories
 java.nio.file.FileSystemException.new(String) throwable::new
 java.nio.file.FileSystemException.new(String,String,String) throwable::for_files
 java.nio.file.FileSystemException.getFile() throwable::get_file
