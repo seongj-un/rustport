@@ -6,7 +6,7 @@ pub const UTF8_SWEEP: (u64, u32, u64) = (0x3729d4, 6000, 0x6814db8122f3b73d);
 
 pub const NUMBER_SWEEP: (u64, u32, u64) = (0xffffffff89fb118c, 20000, 0x236c1ce5c891ba3c);
 
-pub const SCAN_SWEEP: (u64, u32, u64) = (0x3600c0, 3000, 0xefa050d648810ace);
+pub const SCAN_SWEEP: (u64, u32, u64) = (0x3600c0, 3000, 0x2793e4d2c87d8b77);
 
 pub const PRINT_CASES: &[(&str, &str)] = &[
     ("a pair in halves", "a\u{f0}\u{9f}\u{98}\u{80}b\u{ea}\u{b0}\u{80}"),
@@ -36,6 +36,14 @@ pub const INPUT_CASES: &[(&str, &str)] = &[
     ("readers of a text", "=97=3=true=-1=true=0=-1!java.io.IOException: Stream closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed =a=98==c=true=-1=null =x=true=1y=0=closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed!java.lang.IllegalArgumentException: Buffer size <= 0!java.lang.IllegalArgumentException: Buffer size <= 0"),
     ("a closed System.in", "=97=closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed=98=99!java.io.IOException: Stream closed=false=false!java.io.IOException: Stream closed=closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed!java.io.IOException: Stream closed"),
     ("an array of char when the reading fails", "=55357= !java.io.IOException: Stream closed28629151 0 !java.io.IOException: Stream closed28629151 0 !java.io.IOException: Stream closed28629151 0 =55357= !java.io.IOException: Stream closed28629151 0 !java.io.IOException: Stream closed28629151 0 !java.io.IOException: Stream closed28629151 0 =55357= !java.io.IOException: Stream closed977456798 56832 !java.io.IOException: Stream closed28629151 0 !java.io.IOException: Stream closed28629151 0 =55357= =5977598077 56832 !java.io.IOException: Stream closed28629151 0 !java.io.IOException: Stream closed28629151 0 =55357= !java.io.IOException: Stream closed977550976 56832 !java.io.IOException: Stream closed28629151 0 !java.io.IOException: Stream closed28629151 0 "),
+    ("an array of byte when the reading fails", "=97=1010=97 =97=81918191!java.io.IOException: broken =97!java.io.IOException: broken8191!java.io.IOException: broken =97!java.io.IOException: broken8191!java.io.IOException: broken =97!java.io.IOException: broken8191!java.io.IOException: broken =97!java.io.IOException: broken8191!java.io.IOException: broken "),
+    ("what comes at once is not waited behind: [8191, 5]", "=8191@1=5@2=-1@2=-1@2=-1@2 =8191@1=97@2=4@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2 =8191@1=5@2=-1@2=-1@2=-1@2 =8191@1=5@2=-1@2=-1@2=-1@2 "),
+    ("what comes at once is not waited behind: [8192, 5]", "=8192@1=5@2=-1@2=-1@2=-1@2 =8192@1=97@2=4@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2 =8192@1=5@2=-1@2=-1@2=-1@2 =8192@1=5@2=-1@2=-1@2=-1@2 "),
+    ("what comes at once is not waited behind: [8193, 5]", "=8193@1=5@2=-1@2=-1@2=-1@2 =8193@1=97@2=4@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2 =8193@1=5@2=-1@2=-1@2=-1@2 =8193@1=5@2=-1@2=-1@2=-1@2 "),
+    ("what comes at once is not waited behind: [16384, 5]", "=16384@1=5@2=-1@2=-1@2=-1@2 =16384@1=97@2=4@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2 =16384@1=5@2=-1@2=-1@2=-1@2 =16384@1=5@2=-1@2=-1@2=-1@2 "),
+    ("what comes at once is not waited behind: [65536, 5]", "=65536@1=5@2=-1@2=-1@2=-1@2 =65536@1=97@2=4@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2 =65536@1=5@2=-1@2=-1@2=-1@2 =65536@1=5@2=-1@2=-1@2=-1@2 "),
+    ("what comes at once is not waited behind: [65537, 5]", "=65537@1=5@2=-1@2=-1@2=-1@2 =65537@1=97@2=4@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2=-1@2 =65537@1=5@2=-1@2=-1@2=-1@2 =65537@1=5@2=-1@2=-1@2=-1@2 "),
+    ("what comes at once is not waited behind: [8192, 8192, 5]", "=8192@1=8192@2=5@3=-1@3=-1@3 =8192@1=97@2=8191@2=97@3=4@3=-1@3=-1@3=-1@3=-1@3=-1@3 =8192@1=8192@2=5@3=-1@3=-1@3 =8192@1=8192@2=5@3=-1@3=-1@3 "),
     ("bytes", "=97=2-22 -80=0=[-128, 10]=-1=-1=0=0"),
 ];
 

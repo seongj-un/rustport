@@ -6,7 +6,7 @@
 use std::any::Any;
 use std::rc::Rc;
 
-use super::collection::{Sort, equal};
+use super::collection::{Sort, Walked, equal, equal_walks, walk_objects};
 use super::{Collection, Entry, HashMap, HashSet, Map, Object, V, unsupported};
 
 /// What decides which others it can equal.
@@ -27,6 +27,11 @@ trait Held {
     fn size(&self) -> i32;
     /// The elements, or the keys and the values.
     fn items(&self) -> Vec<(V, V)>;
+    /// A list on the way through `equals`: the one that is `asked`, or the
+    /// other.
+    fn walk(&self, _asked: bool) -> Option<Box<dyn Walked<V>>> {
+        None
+    }
     /// `equals` and `==`; `None` when the elements have other types.
     fn equals(&self, other: &dyn Any) -> Option<bool>;
     fn same(&self, other: &dyn Any) -> Option<bool>;
@@ -88,10 +93,16 @@ impl Erased {
             return equal;
         }
         let (a, b) = (&self.0, &other.0);
-        if a.family() != b.family() || a.family() == Family::Other || a.size() != b.size() {
+        if a.family() != b.family() || a.family() == Family::Other {
             return false;
         }
-        if matches!(a.family(), Family::List | Family::Entry) {
+        if let (Some(list), Some(other)) = (a.walk(true), b.walk(false)) {
+            return equal_walks::<V>(&*list, &*other);
+        }
+        if a.size() != b.size() {
+            return false;
+        }
+        if a.family() == Family::Entry {
             let (a, b) = (a.items(), b.items());
             let mut pairs = a.iter().zip(&b);
             return pairs.all(|(x, y)| x.0.equals(&y.0) && x.1.equals(&y.1));
@@ -145,6 +156,10 @@ impl<T: Object> Held for Collection<T> {
 
     fn items(&self) -> Vec<(V, V)> {
         self.any_order().map(|x| (x.to_v(), V::Null)).collect()
+    }
+
+    fn walk(&self, asked: bool) -> Option<Box<dyn Walked<V>>> {
+        (self.0.sort_of() == Sort::List).then(|| walk_objects(self, asked))
     }
 
     fn equals(&self, other: &dyn Any) -> Option<bool> {

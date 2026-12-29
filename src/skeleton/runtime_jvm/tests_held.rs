@@ -450,14 +450,25 @@ fn letters(names: &str) -> Vec<Asked> {
 }
 
 fn kinds(elements: &[Asked]) -> Vec<List<Asked>> {
+    kinds_with(elements, Asked("z".into()))
+}
+
+/// The same lists as those of [`kinds`] for a program that has them as
+/// `List<Object>`: another Rust type, and one type in Java.
+fn any_kinds(elements: &[Asked]) -> Vec<List<V>> {
+    let elements: Vec<V> = elements.iter().map(jvm::v).collect();
+    kinds_with(&elements, jvm::v(&Asked("z".into())))
+}
+
+fn kinds_with<T: Object>(elements: &[T], past: T) -> Vec<List<T>> {
     let all = arrays::as_list(&jvm::Array::of(elements.to_vec()));
     let (more, back) = (ArrayList::from(&all), ArrayList::from(&all));
-    more.add(Asked("z".into()));
+    more.add(past);
     collections::reverse(&back);
     let stack = Stack::new();
     stack.add_all(&all);
     let n = elements.len() as i32;
-    let part = |list: &List<Asked>| list.sub_list(0, n).or_throw();
+    let part = |list: &List<T>| list.sub_list(0, n).or_throw();
     vec![
         ArrayList::from(&all),
         LinkedList::from(&all).into(),
@@ -471,6 +482,101 @@ fn kinds(elements: &[Asked]) -> Vec<List<Asked>> {
         part(&LinkedList::from(&more)),
         collections::unmodifiable_list(&LinkedList::from(&all)),
     ]
+}
+
+/// A record: a value, so `same` is what the trait gives it.
+#[derive(Clone)]
+struct Tree {
+    n: i32,
+    kids: List<Tree>,
+}
+
+thread_local! {
+    static CALLS: Cell<i32> = const { Cell::new(0) };
+}
+
+impl Object for Tree {
+    fn class_name(&self) -> &str {
+        "JvmHeld$Tree"
+    }
+
+    fn equals(&self, other: &Tree) -> bool {
+        CALLS.set(CALLS.get() + 1);
+        self.n == other.n && self.kids.equals(&other.kids)
+    }
+
+    fn hash_code(&self) -> i32 {
+        7
+    }
+
+    fn to_jstring(&self) -> JString {
+        unreachable!()
+    }
+}
+
+/// Trees that differ in the last leaf only.
+fn tree(kind: usize, depth: i32, leaf: i32) -> Tree {
+    let single = |n| Tree {
+        n,
+        kids: List::of([]),
+    };
+    if depth == 0 {
+        return single(leaf);
+    }
+    let kids = List::of([single(5), single(6), tree(kind, depth - 1, leaf)]);
+    let more = ArrayList::from(&kids);
+    more.add(single(9));
+    let kids = match kind {
+        0 => ArrayList::from(&kids),
+        1 => LinkedList::from(&kids).into(),
+        2 => kids,
+        3 => more.sub_list(0, 3).or_throw(),
+        _ => List::copy_of(&more).sub_list(0, 3).or_throw(),
+    };
+    Tree { n: 0, kids }
+}
+
+fn records() -> String {
+    let mut text = String::new();
+    for kind in 0..5 {
+        let tree = |depth, leaf| tree(kind, depth, leaf);
+        let (one, two, leaf) = (tree(12, 1), tree(12, 2), tree(1, 3));
+        let (set, map) = (HashSet::new(), LinkedHashMap::new());
+        let ring = ArrayDeque::new();
+        ring.add(one.clone());
+        let single = arrays::as_list(&jvm::Array::of([one.clone()]));
+        let mut asks = |got: &dyn Fn() -> String| {
+            CALLS.set(0);
+            text += &format!("={} {} ", got(), CALLS.get());
+        };
+        asks(&|| one.equals(&two).show());
+        asks(&|| one.equals(&tree(12, 1)).show());
+        asks(&|| one.kids.equals(&two.kids).show());
+        asks(&|| one.kids.contains(&two).show());
+        asks(&|| two.kids.index_of(&leaf).show());
+        asks(&|| two.kids.last_index_of(&leaf).show());
+        asks(&|| set.add(one.clone()).show());
+        asks(&|| set.add(two.clone()).show());
+        asks(&|| set.add(leaf.clone()).show());
+        asks(&|| set.contains(&tree(12, 4)).show());
+        asks(&|| set.contains(&tree(12, 2)).show());
+        asks(&|| set.remove(&tree(2, 2)).show());
+        asks(&|| map.put(one.clone(), 1).show());
+        asks(&|| map.put(two.clone(), 2).show());
+        asks(&|| map.get(&leaf).show());
+        asks(&|| map.put(tree(12, 2), 3).show());
+        asks(&|| map.contains_key(&two.kids.at(2)).show());
+        asks(&|| objects::equals(&one, &two).show());
+        asks(&|| single.contains(&two).show());
+        let copies = |n| collections::n_copies(n, one.clone()).or_throw();
+        asks(&|| copies(3).contains(&two).show());
+        asks(&|| copies(3).index_of(&tree(12, 1)).show());
+        asks(&|| copies(3).last_index_of(&tree(12, 1)).show());
+        asks(&|| copies(3).last_index_of(&two).show());
+        asks(&|| copies(0).last_index_of(&two).show());
+        asks(&|| ring.contains(&two).show());
+    }
+    text
 }
 
 #[test]
@@ -586,11 +692,13 @@ fn a_collection_asks_its_elements_as_in_the_jdk() {
         let hash = jvm::hash!(Label, counter());
         jvm::concat!(text.unwrap(), hash, objects::to_string(&price)).to_string()
     });
+    c.case("how often a record is asked", records);
     for kind in 0..11 {
         c.case(&format!("what equals of list {kind} asks"), || {
-            let mut text = String::new();
+            let (mut text, mut held) = (String::new(), String::new());
             let own = letters("abc");
             let list = &kinds(&own)[kind];
+            let object = jvm::v(list);
             for others in ["", "ABC", "ABCD", "AB", "AX"] {
                 let others = match others {
                     "" => own.clone(),
@@ -601,7 +709,14 @@ fn a_collection_asks_its_elements_as_in_the_jdk() {
                     let equal = list.equals(&other);
                     text += &format!("{equal}{} ", LOG.take().len() / 4);
                 }
+                for other in any_kinds(&others) {
+                    let other = jvm::v(&other);
+                    LOG.take();
+                    let equal = object.equals(&other);
+                    held += &format!("{equal}{} ", LOG.take().len() / 4);
+                }
             }
+            assert_eq!(held, text, "list {kind} as an Object, of another type");
             text + &asks(|| list.equals(list))
                 + &asks(|| list.hash_code())
                 + &asks(|| list.contains(&own[1]))
@@ -666,12 +781,14 @@ fn stopped<T>(body: impl FnOnce() -> T) -> Option<String> {
 fn an_element_changes_what_asks_it_as_in_the_jdk() {
     let mut c = Cases::of(ASKED_CHANGES);
     for (kind, of) in [0, 1, 2, 5, 9].into_iter().enumerate() {
-        c.case(&format!("an element that changes list {kind}"), || {
+        let changes = |held: bool| {
             let mut text = String::new();
             for (how, op) in (0..27).map(|i| (i / 9, i % 9)) {
                 let list = kinds(&letters("abc"))[of].clone();
                 let other = ArrayList::from(&List::of(letters("ABC")));
                 let (first, last) = (other.at(0), other.at(2));
+                let any = ArrayList::from(&List::of([0, 1, 2].map(|i| jvm::v(&other.at(i)))));
+                let object = jvm::v(&list);
                 let only = List::of([last.clone()]);
                 let changed = list.clone();
                 CHANGE.set(Some(Rc::new(move || match how {
@@ -683,6 +800,8 @@ fn an_element_changes_what_asks_it_as_in_the_jdk() {
                 let stop = stopped(|| {
                     got = call(|| {
                         Ok(match op {
+                            0 if held => object.equals(&jvm::v(&any)).show(),
+                            8 if held => object.equals(&jvm::v(&LinkedList::from(&any))).show(),
                             0 => list.equals(&other).show(),
                             1 => list.contains(&last).show(),
                             2 => list.index_of(&last).show(),
@@ -701,6 +820,11 @@ fn an_element_changes_what_asks_it_as_in_the_jdk() {
                     None => got + &call(|| Ok(list.to_jstring())) + " ",
                 };
             }
+            text
+        };
+        c.case(&format!("an element that changes list {kind}"), || {
+            let text = changes(false);
+            assert_eq!(changes(true), text, "list {kind} as an Object");
             text
         });
     }

@@ -8729,3 +8729,47 @@ fn a_name_defined_twice_ends_suggest_and_convert_partial() {
         assert!(!report.exists() && !out_dir.exists());
     }
 }
+
+/// Review of PR #370: `util.heapq.heappush(h, x)` changes `h` for
+/// `suggest` and `convert --partial` too. The function passed as one that
+/// changes nothing, and the caller would have kept its own list.
+#[test]
+fn a_change_by_a_standard_function_through_a_module_stays_in_python() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("heap");
+    write(
+        &project.join("src/util.py"),
+        "import heapq\nfrom bisect import insort as put\n",
+    );
+    let main = "import util\nfrom util import heapq as hq\n\nQUEUE: list[int] = []\n\n\ndef push(h: list[int], x: int) -> int:\n    util.heapq.heappush(h, x)\n    return len(h)\n\n\ndef put_in(xs: list[int], x: int) -> int:\n    util.put(xs, x)\n    return len(xs)\n\n\ndef pop(h: list[int]) -> int:\n    return hq.heappop(h)\n\n\ndef keep(x: int) -> int:\n    util.heapq.heappush(QUEUE, x)\n    return x\n\n\ndef top(h: list[int]) -> int:\n    return util.heapq.nlargest(1, h)[0]\n\n\nprint(push([], 1), put_in([], 1), pop([1]), keep(1), top([1]))\n";
+    write(&project.join("src/main.py"), main);
+    let report = suggest(&project, true, dir.path());
+    for (name, code) in [
+        ("push", "mutates_args"),
+        ("put_in", "mutates_args"),
+        ("pop", "mutates_args"),
+        ("keep", "state"),
+    ] {
+        let found = entry(&report, &format!("main.py:{name}"));
+        assert!(codes(found).contains(&code.to_string()), "{name}: {found}");
+    }
+    let top = entry(&report, "main.py:top");
+    assert!(!codes(top).contains(&"mutates_args".to_string()), "{top}");
+
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", "main.py:push", "--skeleton-only", "--out"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let text = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(
+        text.contains("옮길 수 없는 함수입니다: main.py:push: ")
+            && text.contains("인자를 제자리에서 바꿉니다(경계를 넘으면 사본이 바뀝니다): h"),
+        "{text}"
+    );
+    assert!(!out_dir.exists());
+}

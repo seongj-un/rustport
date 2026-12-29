@@ -1579,6 +1579,15 @@ pub const NODE_OUTSIDE_V1: &str = "Node feature outside the v1 range";
 /// parameter of that call, the object its method runs on (issue #158).
 pub const CALLBACK_OUTSIDE_V1: &str = "stored callback outside the v1 range";
 
+/// The start of the `construct` of an [`Unsupported`] entry for an object
+/// that two places of a TypeScript program hold, one of which changes it
+/// before the other is used (`shared object outside the v1 range (store is
+/// also Service.store)`, issue #272): a field that is given a top-level value or an
+/// argument, and what a function gives inside an object or an array. Each has
+/// a value of its own in Rust, so `convert` stops before any model call where
+/// the entry point reaches it; elsewhere it is a note.
+pub const SHARED_OUTSIDE_V1: &str = "shared object outside the v1 range";
+
 /// The start of the `construct` of an [`Unsupported`] entry for a TypeScript
 /// use of a class that would go another way in Rust (issue #156): `class use
 /// outside the v1 range (a static field assigned through a subclass)`, which

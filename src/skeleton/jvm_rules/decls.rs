@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{self, Function, Item, JvmKind, JvmType, Program, Type};
 
-use super::source::{self, Kind, Token};
+use super::source::{self, Token};
 
 pub(super) type Id = usize;
 
@@ -75,6 +75,9 @@ pub(super) struct Decl<'p> {
     pub methods: Vec<Meth<'p>>,
     /// The words of its source.
     pub tokens: Vec<Token<'p>>,
+    /// The object is there before its constructor runs: a constructor of the
+    /// class, or of one above or below it, uses the object it makes.
+    pub late: bool,
     /// [`Decl::statics`] by name, and the steps of the static initialiser
     /// that give one its value.
     static_fields: BTreeMap<&'p str, &'p ir::ClassField>,
@@ -233,6 +236,7 @@ impl<'p> Decls<'p> {
                     of_super: of_super.map(|w| w[2].text).collect(),
                     named: BTreeMap::new(),
                     tokens,
+                    late: false,
                     static_fields: BTreeMap::new(),
                     static_steps: steps
                         .filter_map(|s| Some((s.field.as_deref()?, s)))
@@ -676,8 +680,35 @@ impl<'p> Decls<'p> {
             };
             self.all[id].form = form;
         }
-        self.open(has_lambdas(program));
+        self.open();
         self.values();
+        self.late();
+    }
+
+    /// Finds the classes whose object has to be there before their
+    /// constructor runs. One without a class below it makes the object in the
+    /// middle of its constructor instead.
+    fn late(&mut self) {
+        for id in self.ids() {
+            let decl = &self.all[id];
+            if decl.form != Form::Closed || !decl.jvm.constructors.iter().any(leaks_this) {
+                continue;
+            }
+            let mut family = vec![id];
+            while let Some(above) = self.superclass(family[0]) {
+                family.insert(0, above);
+            }
+            family.extend(self.below(family[0]));
+            // What Java hands to such a class without a word comes from the
+            // constructor below it, which has not run.
+            let hidden = |id: &Id| {
+                let decl = &self.all[*id];
+                !decl.subs.is_empty() && (decl.jvm.holds_outer || !decl.jvm.captures.is_empty())
+            };
+            if !family.iter().any(hidden) {
+                family.into_iter().for_each(|id| self.all[id].late = true);
+            }
+        }
     }
 
     /// Every name after `new` and before `::new`.
@@ -713,7 +744,7 @@ impl<'p> Decls<'p> {
 
     /// Finds the interfaces whose objects are not all known, or not of one
     /// type here.
-    fn open(&mut self, lambdas: bool) {
+    fn open(&mut self) {
         let mut open = BTreeSet::new();
         for id in self.ids() {
             let decl = &self.all[id];
@@ -734,7 +765,7 @@ impl<'p> Decls<'p> {
                 }
                 continue;
             }
-            if fixed.is_some() || lambdas && self.functional(id).is_some() {
+            if fixed.is_some() || decl.jvm.lambda {
                 open.insert(id);
                 open.extend(self.above(id));
             }
@@ -837,33 +868,9 @@ fn used_types(program: &Program) -> BTreeSet<(String, String)> {
 
 /// Whether the program has a lambda or a method reference anywhere. The `->`
 /// of a `case` is none.
-fn has_lambdas(program: &Program) -> bool {
-    let snippets = program.modules.iter().flat_map(|m| &m.items);
-    snippets
-        .filter_map(|item| match item {
-            Item::Class(c) => Some(&c.snippet),
-            Item::Interface(i) => Some(&i.snippet),
-            _ => None,
-        })
-        .any(|s| {
-            let tokens = source::tokens(&s.source, 1);
-            tokens
-                .iter()
-                .enumerate()
-                .any(|(at, t)| t.is("::") || t.is("->") && !is_of_a_case(&tokens[..at]))
-        })
-}
-
-/// Whether the `->` after `before` ends a `case ..` or a `default`.
-fn is_of_a_case(before: &[Token]) -> bool {
-    for t in before.iter().rev() {
-        match t.text {
-            "case" | "default" if t.kind == Kind::Word => return true,
-            ";" | "{" | "}" | "->" => return false,
-            _ => {}
-        }
-    }
-    false
+/// Whether other code can have the object before its constructor is done.
+pub(super) fn leaks_this(f: &Function) -> bool {
+    f.jvm.as_ref().is_some_and(|jvm| jvm.leaks_this)
 }
 
 /// `ty` with `args` for the type parameters `params`; a raw type's are any
