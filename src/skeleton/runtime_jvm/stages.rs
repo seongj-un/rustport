@@ -400,9 +400,10 @@ impl<T: Object> Sink<T> for SortSink<'_, T> {
 
 /// Stops the program for two elements of a source without a fixed order that
 /// a comparator takes for equal and `equals` does not: which of them is the
-/// first changes from run to run.
+/// first changes from run to run. An `equals` of the program is not asked: the
+/// JDK does not, and it can say so of two that the program tells apart.
 fn tie<T: Object>(order: i32, a: &T, b: &T) {
-    if order == 0 && !a.equals(b) {
+    if order == 0 && !a.same(b) && (a.asks() || !a.equals(b)) {
         unsupported("the order of equal elements of a Set or Map without a fixed order");
     }
 }
