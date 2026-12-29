@@ -241,13 +241,14 @@ impl<'a, 'p> Asking<'a, 'p> {
     /// arrays that the object also is.
     fn asked(&self, id: Id, tokens: &[Token]) -> Vec<Unsupported> {
         let mut found = Vec::new();
+        let lambdas = lambdas(tokens);
         for (i, t) in tokens.iter().enumerate() {
             // The name is after it: a `case` ends the block of the one before.
             let (place, after) = (Place { id, at: i + 1 }, &tokens[i + 1..]);
             let (word, reasons) = match t.text {
                 "instanceof" => ("instanceof", self.pattern(place, after, false)),
                 "case" => ("a case of", self.cases(place, after)),
-                "(" => ("a cast to", self.cast(place, after)),
+                "(" => ("a cast to", self.cast(place, after, &lambdas[i + 1..])),
                 _ => continue,
             };
             for (line, reason) in reasons {
@@ -258,7 +259,8 @@ impl<'a, 'p> Asking<'a, 'p> {
     }
 
     /// Why the cast whose parenthesis is before `tokens` cannot be written.
-    fn cast(&self, place: Place, tokens: &[Token]) -> Vec<(u32, String)> {
+    /// `lambdas` says of each of them whether a lambda starts there.
+    fn cast(&self, place: Place, tokens: &[Token], lambdas: &[bool]) -> Vec<(u32, String)> {
         let Some((name, end)) = type_name(tokens) else {
             return Vec::new();
         };
@@ -267,7 +269,7 @@ impl<'a, 'p> Asking<'a, 'p> {
         let is_type = after.get(2 * arrays).is_some_and(|t| t.is(")"));
         let value = after.get(2 * arrays + 1..).filter(|_| is_type);
         let reason = value.and_then(|value| match arrays {
-            0 => self.wrong_cast(place, &name, value),
+            0 => self.wrong_cast(place, &name, value.first()?, lambdas[end + 1]),
             _ if self.is_array(value) => None,
             // One with other elements stops the program there.
             1 if self.is_object(place, &name) => None,
@@ -322,8 +324,8 @@ impl<'a, 'p> Asking<'a, 'p> {
             return self.parts(place, &name, after);
         }
         let arrays = array_marks(after);
-        let binds = |n: &Token| n.kind == Kind::Word && !n.is("when");
-        let is_type = arrays > 0 || after.first().is_some_and(binds);
+        // The name of the variable can be `when` too. No constant has a guard.
+        let is_type = arrays > 0 || after.first().is_some_and(|t| t.kind == Kind::Word);
         let reason = match arrays {
             _ if in_case && !is_type => None,
             0 => self.untold(place, &name),
@@ -416,16 +418,16 @@ fn is_told(java: &str) -> bool {
 }
 
 impl Asking<'_, '_> {
-    /// Why `(name) value` cannot be written.
-    fn wrong_cast(&self, id: Place, name: &str, value: &[Token]) -> Option<String> {
-        let first = value.first()?;
+    /// Why `(name) value` cannot be written, where `first` is the first token
+    /// of the value.
+    fn wrong_cast(&self, id: Place, name: &str, first: &Token, is_lambda: bool) -> Option<String> {
         if !first.is("(") && !matches!(first.kind, Kind::Word | Kind::Text) {
             return None;
         }
         let java = library::java_type(name).filter(|j| !self.shadowed(id, name, j))?;
         let reason = match library::is_function(java) {
             // `(Comparator<String>) (a, b) -> 0` says what a lambda is.
-            true if is_lambda(value) => return None,
+            true if is_lambda => return None,
             true => OTHERS,
             false if is_told(java) || library::is_exact(java) => return None,
             false if library::has_parameters(java) => COLLECTIONS,
@@ -776,41 +778,101 @@ fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<(&'p str, usize)> {
     found
 }
 
-/// Whether the value that `tokens` starts with is itself `x -> ..`, `(a, b)
-/// -> ..` or `Main::run`, with parentheses around it or a cast before it too.
-/// A call that gets one is not: `pick(o, () -> 1)`.
-fn is_lambda(tokens: &[Token]) -> bool {
+/// Of each token, whether the value that starts there is itself `x -> ..`,
+/// `(a, b) -> ..` or `Main::run`, with parentheses around it or a cast before
+/// it too. A call that gets one is not: `pick(o, () -> 1)`. From the last one
+/// to the first, so that each asks only what is known of those after it.
+fn lambdas(tokens: &[Token]) -> Vec<bool> {
     let is = |at: usize, text: &str| tokens.get(at).is_some_and(|t| t.is(text));
     let is_word = |at: usize| tokens.get(at).is_some_and(|t| t.kind == Kind::Word);
-    let past = |at: usize| at + closing(&tokens[at + 1..]) + 2;
-    let mut at = 1;
-    if is(0, "(") {
-        at = past(0);
-        if is(at, "(") || is_word(at) {
-            return is_lambda(&tokens[at..]);
-        }
-        if !["->", "::", ".", "["].iter().any(|next| is(at, next)) {
-            return is_lambda(tokens.get(1..at - 1).unwrap_or_default());
-        }
-    }
-    if is(at, "->") {
-        return true;
-    }
-    // `new Job(1).all[0]::run`: the names and the calls before the mark.
-    while let Some(t) = tokens.get(at) {
-        at = match t.text {
-            "::" => return true,
-            "(" | "[" | "{" => past(at),
-            "<" => match type_arguments(&tokens[at..]) {
-                Some(end) => at + end,
-                None => return false,
-            },
-            "." => at + 1,
-            _ if is_word(at) && [".", ">", "new"].iter().any(|t| is(at - 1, t)) => at + 1,
-            _ => return false,
+    let (past, labels) = (past_closing(tokens), arrows_of_labels(tokens));
+    let is_arrow = |at: usize| is(at, "->") && !labels.contains(&at);
+    // Whether the names and the calls from there on, as in `new
+    // Job(1).all[0]::run`, end with the mark.
+    let mut refers = vec![false; tokens.len() + 1];
+    let mut found = vec![false; tokens.len() + 1];
+    for (at, t) in tokens.iter().enumerate().rev() {
+        refers[at] = match t.text {
+            "::" => true,
+            "(" | "[" | "{" | "<" => refers[past[at]],
+            "." => refers[at + 1],
+            _ => {
+                let goes_on = |t| at > 0 && is(at - 1, t);
+                is_word(at) && [".", ">", "new"].into_iter().any(goes_on) && refers[at + 1]
+            }
+        };
+        let after = if t.is("(") { past[at] } else { at + 1 };
+        found[at] = match t.text {
+            "(" if is(after, "(") || is_word(after) => found[after],
+            "(" if !["->", "::", ".", "["].iter().any(|next| is(after, next)) => found[at + 1],
+            _ => is_arrow(after) || refers[after],
         };
     }
-    false
+    found
+}
+
+/// Where the code goes on after the bracket that each token opens, or after
+/// the `<..>` when it is one of types.
+fn past_closing(tokens: &[Token]) -> Vec<usize> {
+    let mut past = vec![tokens.len(); tokens.len()];
+    let (mut open, mut types) = (Vec::new(), Vec::new());
+    for (at, t) in tokens.iter().enumerate() {
+        if !in_type_arguments(t) {
+            types.clear();
+        }
+        match t.text {
+            "<" => types.push(at),
+            ">" => {
+                if let Some(from) = types.pop() {
+                    past[from] = at + 1;
+                }
+            }
+            "(" | "[" | "{" => open.push(at),
+            ")" | "]" | "}" => {
+                if let Some(from) = open.pop() {
+                    past[from] = at + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    past
+}
+
+/// The `->` that end a `case ..`. No lambda is in one but in parentheses, so
+/// in `case Job j when j == (Runnable) o ->` the first one is that.
+fn arrows_of_labels(tokens: &[Token]) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let mut depth = 0usize;
+    // The labels around the token: how deep each is, and the `?` in it that
+    // wait for their `:`.
+    let mut labels: Vec<(usize, usize)> = Vec::new();
+    for (at, t) in tokens.iter().enumerate() {
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "case" => labels.push((depth, 0)),
+            _ => {}
+        }
+        while labels.pop_if(|(of, _)| *of > depth).is_some() {}
+        let Some((_, waiting)) = labels.last_mut().filter(|(of, _)| *of == depth) else {
+            continue;
+        };
+        match t.text {
+            // Not that of a `List<?>`.
+            "?" if !(tokens[at - 1].is("<") || tokens[at - 1].is(",")) => *waiting += 1,
+            ":" if *waiting > 0 => *waiting -= 1,
+            ":" => {
+                labels.pop();
+            }
+            "->" => {
+                found.insert(at);
+                labels.pop();
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// `Map.Entry` of `Map.Entry<?, ?> e`, and how many tokens it has with its
@@ -837,8 +899,7 @@ fn type_arguments(tokens: &[Token]) -> Option<usize> {
         match t.text {
             "<" => depth += 1,
             ">" => depth -= 1,
-            "." | "," | "?" | "&" | "[" | "]" => {}
-            _ if t.kind == Kind::Word => {}
+            _ if in_type_arguments(t) => {}
             _ => return None,
         }
         if depth == 0 {
@@ -846,6 +907,11 @@ fn type_arguments(tokens: &[Token]) -> Option<usize> {
         }
     }
     None
+}
+
+fn in_type_arguments(t: &Token) -> bool {
+    let marks = ["<", ">", ".", ",", "?", "&", "[", "]"];
+    t.kind == Kind::Word || marks.contains(&t.text)
 }
 
 const PRIMITIVES: [&str; 8] = [
@@ -1116,6 +1182,30 @@ pub(super) fn facts(program: &Program, has_objects: bool, source: &str) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skeleton::jvm_rules::source::tokens;
+
+    /// Casts and parentheses that follow each other are gone over once, and
+    /// however many there are takes no stack.
+    #[test]
+    fn a_lambda_behind_many_casts_is_found_in_proportion() {
+        let code = |n: usize, value: &str| {
+            let (casts, open, close) = ("(Runnable) ".repeat(n), "(".repeat(n), ")".repeat(n));
+            format!("{casts}{open}{value}{close};")
+        };
+        let time = |n: usize| {
+            let text = code(n, "o");
+            let tokens = tokens(&text, 1);
+            let once = |_| {
+                let start = std::time::Instant::now();
+                assert!(!lambdas(&tokens)[0]);
+                start.elapsed()
+            };
+            (0..3).map(once).min().unwrap()
+        };
+        let (small, large) = (time(15_000), time(60_000));
+        assert!(large < small * 8, "{small:?} {large:?}");
+        assert!(lambdas(&tokens(&code(60_000, "() -> { }"), 1))[0]);
+    }
 
     #[test]
     fn an_array_of_objects_is_told_from_one_of_numbers() {

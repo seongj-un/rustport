@@ -6248,6 +6248,63 @@ public class Main {
     );
 }
 
+/// The `->` after a guard is the one of the `case`, and `when` can be the name
+/// of the variable before it.
+#[test]
+fn the_end_of_a_case_is_no_lambda() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+public class Main {
+    static void none() { }
+    static boolean is(Runnable r) { return r != null; }
+    static int named(Object o) {
+        return switch (o) {
+            case ArrayList<?> when -> when.size();
+            case LinkedList<?> when when when.isEmpty() -> 1;
+            case Runnable when -> 2;
+            default -> 3;
+        };
+    }
+    static int guarded(Object o, Object r) {
+        return switch (r) {
+            case Integer i when null != (Runnable) o -> 1;
+            case Long l when o == (Runnable) (o) -> 2;
+            case Short s when s > 1 ? o == null : null != (Runnable) o -> 3;
+            case Map<?, ?> m when null != (Runnable) o -> 4;
+            case Byte b when is((Runnable) () -> { }) -> 5;
+            case String s when is((Runnable) Main::none) -> 6;
+            default -> { Runnable a = (Runnable) () -> { }; yield 7; }
+        };
+    }
+    static int before(Object o) {
+        switch (o) {
+            case Integer i when i > 1 ? o == null : i < 5: Runnable a = (Runnable) () -> { }; return 1;
+            case List<?> l: Runnable b = (Runnable) () -> { }; return 2;
+            default: Runnable c = (Runnable) () -> { }; return 3;
+        }
+    }
+    public static void main(String[] args) { }
+}
+"#,
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    let others = "the JVM runtime cannot tell whether an object is one";
+    let cast = |line| format!("Main.java:{line}: a cast to java.lang.Runnable: {others}");
+    assert_eq!(
+        made.stops(),
+        [
+            format!("Main.java:8: a case of java.util.ArrayList: {only}"),
+            format!("Main.java:9: a case of java.util.LinkedList: {only}"),
+            format!("Main.java:10: a case of java.lang.Runnable: {others}"),
+            cast(16),
+            cast(17),
+            cast(18),
+            cast(19),
+        ]
+    );
+}
+
 /// Every pattern of a `case` is asked, and `_` has no name after it.
 #[test]
 fn every_pattern_of_a_case_is_asked() {
