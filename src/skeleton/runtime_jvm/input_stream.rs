@@ -148,12 +148,17 @@ impl Supply for Opened {
 }
 
 /// The first bytes of a file, as `Files.lines` reads them: no more than were
-/// there when it was opened, and it never says that there are more.
+/// there when it was opened, and it never says that there are more. Where
+/// the file ends before that, this ends for good.
 struct Part(Take<File>);
 
 impl Read for Part {
     fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(to)
+        let n = self.0.read(to)?;
+        if n == 0 && !to.is_empty() {
+            self.0.set_limit(0);
+        }
+        Ok(n)
     }
 }
 

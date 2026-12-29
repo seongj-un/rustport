@@ -173,6 +173,12 @@ public class JvmLines extends JvmFiles {
         }
     }
 
+    static int rest(Iterator<String> it) {
+        int n = 0;
+        for (; it.hasNext(); n++) it.next();
+        return n;
+    }
+
     /** How many lines come after the next one when `closed` is closed then. */
     static String after(Stream<String> s, Stream<String> closed) {
         Iterator<String> it = s.iterator();
@@ -233,6 +239,21 @@ public class JvmLines extends JvmFiles {
                 b.append(used("file", s -> {
                     Files.delete(base.resolve("file"));
                     return s.toList();
+                }));
+            }
+            return b.toString();
+        });
+        kase("a file that gets shorter while it is read", () -> {
+            StringBuilder b = new StringBuilder();
+            for (boolean longer : new boolean[] {false, true}) {
+                put("file", "one\n".repeat(5000));
+                b.append(used("file", s -> {
+                    Iterator<String> it = s.iterator();
+                    it.next();
+                    put("file", "o");
+                    int n = rest(it);
+                    if (longer) put("file", "one\n".repeat(6250)); else s.close();
+                    return n + " " + result(() -> "" + rest(it));
                 }));
             }
             return b.toString();

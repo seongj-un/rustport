@@ -274,6 +274,15 @@ fn used(folder: &Folder, name: &str, end: impl Fn(&Lines) -> Got) -> String {
     got.replace(folder.name(), "~")
 }
 
+fn rest(it: &Iterator<JString>) -> Result<i32, Throwable> {
+    let mut n = 0;
+    while it.has_next() {
+        it.next()?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// How many lines come after the next one when `closed` is closed then.
 fn after(s: &Lines, closed: &Lines) -> Got {
     let it = s.iterator();
@@ -383,6 +392,23 @@ fn the_lines_of_a_file_match_the_jdk() {
             });
         }
         b
+    });
+    c.case("a file that gets shorter while it is read", || {
+        let read = |longer: bool| {
+            put("file", "one\n".repeat(5000).as_bytes());
+            used(&folder, "file", |s| {
+                let it = s.iterator();
+                it.next()?;
+                put("file", b"o");
+                let n = rest(&it)?;
+                match longer {
+                    true => put("file", "one\n".repeat(6250).as_bytes()),
+                    false => s.close(),
+                }
+                Ok(format!("{n} {}", call(|| Ok(rest(&it)?.to_string()))))
+            })
+        };
+        read(false) + &read(true)
     });
     put("long", "one\n".repeat(5000).as_bytes());
     c.case("a long file that is closed", || {
