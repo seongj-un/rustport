@@ -5268,6 +5268,46 @@ fn an_error_class_is_there_without_a_field_above_it_that_has_no_type() {
     assert!(passed, "{report}");
 }
 
+/// Review of PR #393: 2,000 fields and 2,000 classes below them, a source of
+/// 74 KB, gave 156 MB of Rust in 20 s. The inherited fields of a program
+/// have a limit, and a class past it says what it is without. A name of the
+/// source is cut in a reason that stands at every class below.
+#[test]
+fn the_fields_that_error_classes_inherit_have_a_limit() {
+    let program = |classes: usize| {
+        let long = "x".repeat(10_000);
+        let fields = (0..300).map(|n| ir_class_field(&format!("f{n}"), ir_kind("int"), None));
+        let mut items = vec![with_constructor(
+            ir_error("App", 1, ("a.py", &["Exception"]), fields.collect()),
+            &[(long.as_str(), ir_kind("unknown"))],
+            "def __init__(self, x): ...",
+        )];
+        items.extend((0..classes).map(|n| {
+            let above: &[&str] = &["App", "Exception"];
+            ir_error(&format!("E{n}"), n + 2, ("a.py", above), vec![])
+        }));
+        generate(&ir_program_unchecked("python", "a.py", items), "demo")
+    };
+    let few = program(2);
+    assert_eq!(few.modules[0].header.matches("pub f299: i64").count(), 3);
+    assert!(few.notes.iter().all(|note| note.contains("시그니처")));
+    let many = program(400);
+    let header = &many.modules[0].header;
+    assert!(header.len() < 2 * super::types::INHERITED_BYTES);
+    let whole = header.matches("pub f299: i64").count();
+    assert!((100..400).contains(&whole), "{whole}");
+    let last = "a.py: E399: 상위 클래스의 필드를 struct에 넣지 못했습니다: f0(프로그램의 물려받은 필드가 너무 많음(4MiB까지)), ";
+    let note = many.notes.iter().find(|note| note.starts_with(last));
+    assert!(
+        note.is_some_and(|note| note.ends_with(" 외 295개")),
+        "{note:?}"
+    );
+    assert!(header.contains("pub struct E399 {\n    pub message: String,\n}"));
+    let below = many.notes.iter().filter(|note| note.starts_with("a.py: E"));
+    let longest = below.map(String::len).max();
+    assert!(longest < Some(1_000), "{longest:?}");
+}
+
 /// Review of PR #393: the class between two others that has only a method
 /// was left out of the request, and the constructor two classes up gives
 /// `status` what that method returns. Every class above is shown, once for

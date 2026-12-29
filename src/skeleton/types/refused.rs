@@ -160,6 +160,7 @@ impl Types<'_> {
         self.error_classes.clear();
         self.class_fields.clear();
         self.runtime_bases.clear();
+        self.inherited_bytes = 0;
         self.left_out.clear();
         self.phantoms.clear();
         self.left_behind = false;

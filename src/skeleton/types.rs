@@ -420,6 +420,8 @@ pub struct Types<'p> {
     anon: BTreeMap<(String, String), (RTy, Met)>,
     /// What they and the refused ones took of [`UNNAMED_BYTES`].
     unnamed_bytes: usize,
+    /// What the inherited fields took of [`INHERITED_BYTES`].
+    inherited_bytes: usize,
     /// What the struct of an error class is without, by (module, Rust
     /// name): one field above it that the rules cannot type does not refuse
     /// the class (issue #388).
@@ -781,6 +783,12 @@ pub(super) const RESERVED_TYPE_NAMES: &[&str] = &[
 /// #137). What is past the limit is refused with the reason.
 pub(super) const UNNAMED_BYTES: usize = 8 << 20;
 
+/// How many bytes of Rust the fields that error classes inherit may take in
+/// a program. Each class has all the fields of those above it: 2,000 fields
+/// and as many classes below them, 74 KB, were 156 MB (issue #388). What is
+/// past the limit is left out with the reason.
+pub(super) const INHERITED_BYTES: usize = 4 << 20;
+
 /// How many parts the fields of one intersection may be read from, itself
 /// included. `type A = B & C` where B and C hold the same next alias reads
 /// twice as many per level (issue #137).
@@ -824,6 +832,13 @@ enum Wanted<'c> {
 }
 
 impl<'p> Types<'p> {
+    /// [`classes_above`] by the names of the program.
+    pub fn above(&self, class: &'p ir::Class) -> Vec<(&'p str, &'p ir::Class)> {
+        classes_above(class, |file, name| {
+            self.items.get(&(file, name)).map(|(_, item)| *item)
+        })
+    }
+
     pub fn new(program: &'p Program, modules: BTreeMap<String, String>) -> Types<'p> {
         let mut types = Types {
             program,
@@ -840,6 +855,7 @@ impl<'p> Types<'p> {
             numbers: names::Numbers::default(),
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
+            inherited_bytes: 0,
             left_out: BTreeMap::new(),
             left_behind: false,
             error_classes: Vec::new(),
@@ -1761,6 +1777,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         owner: &str,
     ) -> Result<Vec<FieldCode>, String> {
         let mut out: Vec<FieldCode> = Vec::new();
+        let (mut taken, mut numbers) = (HashSet::new(), names::Numbers::default());
         for f in fields {
             let hint = format!("{owner}{}", names::pascal(&f.name));
             let ty = self
@@ -1782,7 +1799,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             } else {
                 name
             };
-            let rust_name = names::unique(name, |n| out.iter().any(|o| o.rust_name == n));
+            let rust_name = numbers.unique(name, (), |n| taken.contains(n));
+            taken.insert(rust_name.clone());
             out.push(FieldCode {
                 ts_name: f.name.clone(),
                 rust_name,
@@ -2217,7 +2235,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     }
 
     /// Whether the struct `owner` can have the field `f` of a class above
-    /// it: a type the rules know.
+    /// it: a type the rules know, within [`INHERITED_BYTES`].
     async fn holds_above(
         &self,
         f: &'c ir::ClassField,
@@ -2225,8 +2243,17 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         module: &str,
         owner: &str,
     ) -> Result<(), String> {
+        if self.t().inherited_bytes > INHERITED_BYTES {
+            return Err(format!(
+                "프로그램의 물려받은 필드가 너무 많음({}MiB까지)",
+                INHERITED_BYTES >> 20
+            ));
+        }
         let hint = format!("{owner}{}", names::pascal(&f.name));
-        self.value(&f.ty, file, module, &hint).await.map(|_| ())
+        let ty = self.value(&f.ty, file, module, &hint).await?;
+        // Its line in the struct and the one in the constructor.
+        self.t().inherited_bytes += 40 + 3 * f.name.len() + ty.owned().len();
+        Ok(())
     }
 
     /// A Python `Enum` as a `Copy` enum (`Color.RED` is `Color::Red`).

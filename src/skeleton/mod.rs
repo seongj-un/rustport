@@ -20,7 +20,7 @@
 pub mod names;
 pub mod types;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::ir::{self, Item, Program, Type};
@@ -1003,6 +1003,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         class_states: BTreeMap::new(),
         above: ClassesAbove::default(),
         above_places: BTreeMap::new(),
+        alike: BTreeMap::new(),
         python,
     };
     builder.name_values();
@@ -1262,6 +1263,8 @@ struct Gen<'p> {
     /// (file, name).
     above: ClassesAbove,
     above_places: BTreeMap<(String, String), usize>,
+    /// [`alike_below`] of the error classes, by (file, name).
+    alike: BTreeMap<(String, String), bool>,
     python: bool,
 }
 
@@ -2601,8 +2604,7 @@ impl Gen<'_> {
                 .methods
                 .iter()
                 .any(|m| m.function.name == "__post_init__");
-        let program = self.program;
-        let above = types::classes_above(class, |file, name| program.item(file, name));
+        let above = self.types.above(class);
         let unknown = types::constructor_unknown(class, &above);
         self.note_left_out(module, rust_mod, &owner, class, above.len());
         match &class.constructor {
@@ -2757,14 +2759,14 @@ impl Gen<'_> {
         rust_mod: &str,
         class: &ir::Class,
     ) -> Option<Result<FunctionForm, String>> {
-        let program = self.program;
-        let above = types::classes_above(class, |file, name| program.item(file, name));
+        let above = self.types.above(class);
         if let Some(reason) = types::constructor_unknown(class, &above) {
             return Some(Err(reason));
         }
         let (file, ctor) =
             (above.iter()).find_map(|(file, c)| Some((*file, c.constructor.as_ref()?)))?;
-        Some((self.types).function_form(ctor, file, rust_mod, false))
+        let form = (self.types).function_form(ctor, file, rust_mod, false);
+        Some(form.map_err(|reason| cut(&reason, types::CAUSE)))
     }
 
     /// The class above `class` as the code of `rust_mod` names it, and its
@@ -2774,20 +2776,23 @@ impl Gen<'_> {
     /// `message` of Python is `str(exc)`, which a `__str__` may make of what
     /// the class below has.
     fn made_above(
-        &self,
+        &mut self,
         rust_mod: &str,
         class: &ir::Class,
         form: &FunctionForm,
         fields: &[ClassField],
     ) -> Option<(String, Vec<ClassField>)> {
-        let program = self.program;
-        let above = types::classes_above(class, |file, name| program.item(file, name));
+        let above = self.types.above(class);
         let worded = |c: &ir::Class| c.methods.iter().any(|m| m.function.name == "__str__");
         let passed = (form.params.iter()).all(|p| is_plain_value(&p.ty))
             && (fields.iter())
                 .filter(|f| matches!(f.first, FirstValue::Above))
                 .all(|f| is_plain_value(&f.ty))
-            && (above.iter()).all(|(_, c)| alike_below(c, self.python))
+            && (above.iter()).all(|(file, c)| {
+                let key = (file.to_string(), c.name.clone());
+                let known = self.alike.entry(key);
+                *known.or_insert_with(|| alike_below(c, self.python))
+            })
             && !(self.python && (above.iter().map(|(_, c)| *c)).chain([class]).any(worded));
         let (file, parent) = above.first().filter(|_| passed)?;
         let declared = (self.types.declared).get(&(file.to_string(), parent.name.clone()))?;
@@ -2814,8 +2819,7 @@ impl Gen<'_> {
         owner: &str,
         class: &ir::Class,
     ) -> Option<String> {
-        let program = self.program;
-        let above = types::classes_above(class, |file, name| program.item(file, name));
+        let above = self.types.above(class);
         let mut nearest = None;
         for (file, class) in above.iter().rev() {
             let classes = &mut self.above.classes;
@@ -2912,6 +2916,10 @@ impl Gen<'_> {
         let above = form
             .as_ref()
             .and_then(|form| self.made_above(rust_mod, class, form, &fields));
+        let theirs: HashMap<&str, &str> = (above.iter())
+            .flat_map(|(_, theirs)| theirs)
+            .map(|f| (f.ts_name.as_str(), f.rust_name.as_str()))
+            .collect();
         let mut inits = Vec::new();
         let mut all_rules = unmapped.is_none() && form.is_some() == above.is_some();
         for (i, field) in fields.iter().enumerate() {
@@ -2927,10 +2935,7 @@ impl Gen<'_> {
                     {
                         rule_initializer(ty, Some(&name))
                     }
-                    _ => (above.iter())
-                        .flat_map(|(_, theirs)| theirs)
-                        .find(|f| f.ts_name == field.ts_name)
-                        .map(|f| format!("base.{}", f.rust_name)),
+                    _ => (theirs.get(field.ts_name.as_str())).map(|name| format!("base.{name}")),
                 },
                 FirstValue::Written(init)
                     if error && field.builtin && (self.python || init.is_none()) =>
@@ -3378,11 +3383,15 @@ fn alike_below(class: &ir::Class, python: bool) -> bool {
             return false;
         };
         let rest = rest.trim_start_matches(word).trim_start_matches(' ');
-        let Some((hint, value)) = rest.split_once('=') else {
-            return false;
+        // What follows a hint is on its line.
+        let rest = match python && rest.starts_with(':') {
+            true => rest
+                .split('\n')
+                .next()
+                .and_then(|line| line.split_once('=')),
+            false => rest.strip_prefix('=').map(|value| ("", value)),
         };
-        let hinted = python && hint.starts_with(':') && !hint.contains('\n');
-        (hint.is_empty() || hinted) && !value.starts_with(['=', '>'])
+        rest.is_some_and(|(_, value)| !value.starts_with(['=', '>']))
     };
     let alone = |text: &str| {
         text.match_indices(this).all(|(at, _)| {
