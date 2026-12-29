@@ -316,7 +316,7 @@ impl<'p> Gen<'p> {
             java: Some(JavaEntry {
                 start,
                 heads: self.heads,
-                used: used::used(self.program),
+                used: used::used(self.program, &self.decls),
             }),
             references: BTreeMap::new(),
             includes: BTreeMap::new(),

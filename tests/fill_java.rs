@@ -151,6 +151,41 @@ fn a_java_program_sees_the_part_of_the_runtime_it_uses() {
     assert!(small.len() < 45_000, "{}", small.len());
 }
 
+/// `import java.util.*;` names no type, and no member of a `List` or a
+/// `PrintStream` is called on what the words of the code say it is.
+#[test]
+fn a_java_type_that_is_only_named_is_in_the_outline() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = r#"
+import java.io.*;
+import java.util.*;
+public class Main {
+    static class Random { int next() { return 4; } }
+    static String kind(Object o) { return o instanceof List ? "list" : "other"; }
+    public static void main(String[] args) {
+        boolean quiet = args.length > 0;
+        var out = quiet ? System.err : System.out;
+        out.println(kind(args) + new Random().next());
+    }
+}
+"#;
+    fs::write(dir.path().join("Main.java"), main).unwrap();
+    let (skeleton, _) = read(dir.path());
+    let runtime = prompt::runtime_outline_java(&skeleton);
+    for there in [
+        "(src/jvm/list.rs)",
+        "(src/jvm/print_stream.rs)",
+        "pub fn out() -> PrintStream",
+        "pub fn err() -> PrintStream",
+    ] {
+        assert!(runtime.contains(there), "{there}");
+    }
+    // The program has a `Random` of its own, and no map.
+    for not in ["random", "map"] {
+        assert!(!runtime.contains(&format!("(src/jvm/{not}.rs)")), "{not}");
+    }
+}
+
 /// The parts of a class's initialization, which have no name in Java.
 #[test]
 fn a_place_of_java_says_what_it_gives() {

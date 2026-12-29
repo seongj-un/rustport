@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use crate::ir::Program;
 
+use super::decls::Decls;
 use super::library;
+use super::source::{Kind, Token};
 
 /// The part of the runtime that stands for the JDK a program uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,10 +29,11 @@ pub struct Function {
     pub of: Option<String>,
 }
 
-/// From the JDK members the program uses and the JDK types its files import.
-/// A type that is only named (`for (Map.Entry<..> e : ..)`) is of use too:
-/// the members say nothing about a local variable no method is called on.
-pub(super) fn used(program: &Program) -> Used {
+/// From the JDK members the program uses and the JDK types its files import
+/// or name. A type that is only named (`for (Map.Entry<..> e : ..)`) is of
+/// use too: the members say nothing about a local variable no method is
+/// called on, and `import java.util.*;` says no type.
+pub(super) fn used(program: &Program, decls: &Decls) -> Used {
     let mut used = Used::default();
     for member in &program.library_calls {
         let one = of_member(member);
@@ -40,7 +43,34 @@ pub(super) fn used(program: &Program) -> Used {
     for import in program.modules.iter().flat_map(|m| &m.imports) {
         used.types.extend(type_name(&import.from));
     }
+    let all: Vec<&Token> = decls.ids().flat_map(|id| &decls[id].tokens).collect();
+    let words = all.iter().filter(|t| t.kind == Kind::Word);
+    let mut words: BTreeSet<&str> = words.map(|t| t.text).collect();
+    // A class of the program hides the JDK's of its name.
+    for own in decls.ids().filter_map(|id| decls[id].simple()) {
+        words.remove(own);
+    }
+    let named = words.iter().filter_map(|word| library::java_type(word));
+    used.types.extend(named.filter_map(type_name));
+    if words.contains("System") {
+        used.functions.extend(standard_streams(&all));
+    }
     used
+}
+
+/// `jvm::system::out()` for a `System.out` that is a value: one that is
+/// printed to at once (`System.out.println(x)`, `System.out::println`) is
+/// none.
+fn standard_streams<'t>(code: &'t [&Token]) -> impl Iterator<Item = Function> + 't {
+    let value = |w: &&[&Token]| {
+        let stream = w[0].is("System") && w[1].is(".") && (w[2].is("out") || w[2].is("err"));
+        stream && !w[3].is(".") && !w[3].is("::")
+    };
+    code.windows(4).filter(value).map(|w| Function {
+        file: "system",
+        name: w[2].text.to_string(),
+        of: Some("PrintStream".into()),
+    })
 }
 
 fn of_member(member: &str) -> Used {
@@ -89,7 +119,8 @@ mod tests {
             "modules": [{ "file": "Main.java", "imports": imports, "items": [], "statements": [] }],
             "unsupported": [], "library_calls": calls,
         });
-        used(&serde_json::from_value(program).unwrap())
+        let program = serde_json::from_value(program).unwrap();
+        used(&program, &Decls::new(&program))
     }
 
     fn told(used: &Used) -> (Vec<String>, Vec<&str>) {
