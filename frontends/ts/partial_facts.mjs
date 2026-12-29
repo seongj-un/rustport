@@ -1160,11 +1160,20 @@ function aliasText(init) {
  * (`external`; issue #353: `const home = homedir()` was a constant of the
  * core, which has no `homedir`), with those of the bindings it reads. Not
  * inside a function it holds: that runs only when called, and calling
- * through such a binding (opaque by its type) counts as changing it. Once
- * per declaration. */
+ * through such a binding (opaque by its type) counts as changing it. One
+ * called where it is written (`(() => homedir())()`) runs with the
+ * initializer and is read (issue #314). What a function of the project it
+ * calls names is not: `suggest` follows the calls of functions, not of
+ * initializers. Once per declaration. */
 const initNamesMemo = new Map();
 const directInitMemo = new Map();
 const membersOfAnyKey = new Map(); // type -> what `x[k]` may read from it
+
+/** Whether a function expression is called where it is written. */
+function calledInPlace(fn) {
+  const callee = wrapped(fn);
+  return ts.isCallExpression(callee.parent) && callee.parent.expression === callee;
+}
 
 /** The globals and outside modules `decl`'s initializer names itself
  * (`external` and `lists`: see `addOutside`) and the module bindings it
@@ -1175,15 +1184,52 @@ function directInit(decl) {
   info = { globals: new Set(), external: new Set(), lists: new Set(), deps: [] };
   directInitMemo.set(decl, info);
   const outside = (names) => addOutside(names, info.external, info.lists);
+  // A use of the global `name` where `at` stands: of its member as well
+  // (`Date.now`).
+  const global = (name, at) => {
+    info.globals.add(name);
+    const p = at.parent;
+    if (!name.includes(".") && ts.isPropertyAccessExpression(p) && p.expression === at) info.globals.add(`${name}.${p.name.text}`);
+  };
+  // `o.name`, `o` being a file of the project (issue #314: such a read was
+  // not followed, so `paths.root` and `handed.homedir()` named nothing
+  // where `root` and `homedir`, imported by name, named `os`): the binding
+  // of that name, as if it were imported by name; a global the file has
+  // under that name (`export const { random } = Math`); a name the file
+  // passes on from outside; or, the file having no such name, one only an
+  // outside module it passes on whole can give.
+  const member = (symbol, read) => {
+    const exports = exportsOf(symbol);
+    const target = exports.get(read.name);
+    if (target === undefined) {
+      if (exports.has(read.name)) return;
+      const file = symbol.declarations?.find((d) => ts.isSourceFile(d));
+      const origin = file ? starOrigin(file, read.name) : undefined;
+      if (origin !== undefined && !coreCanWrite(read.node, origin)) outside(origin.list.use.names);
+      return;
+    }
+    const passed = passedOn(exportOf(symbol, read.name), read.node);
+    if (passed !== undefined) {
+      outside(passed.names);
+      return;
+    }
+    const k = symbolKind(target, read.name);
+    if (k.kind === "state" && k.decl !== decl) {
+      info.deps.push(k.decl);
+    } else if (k.kind === "alias") {
+      global(k.name, read.node);
+    } else if (k.kind === "namespace") {
+      // `export * as inner from "./paths.ts"`, read as `mid.inner.root`.
+      const inner = namespaceRead(read.node);
+      if (inner) member(k.symbol, inner);
+    }
+  };
   const walk = (n) => {
     if (ts.isIdentifier(n)) {
       if (isNameOnly(n) || isTypePosition(n)) return;
       const k = kindOf(n);
       if (k.kind === "global" || k.kind === "alias") {
-        const name = k.kind === "global" ? n.text : k.name;
-        info.globals.add(name);
-        const p = n.parent;
-        if (!name.includes(".") && ts.isPropertyAccessExpression(p) && p.expression === n) info.globals.add(`${name}.${p.name.text}`);
+        global(k.kind === "global" ? n.text : k.name, n);
       } else if (k.kind === "state" && k.decl !== decl) {
         info.deps.push(k.decl);
       } else if (k.kind === "external") {
@@ -1192,15 +1238,13 @@ function directInit(decl) {
         const origin = outsideOrigin(symbolAt(n));
         if (origin === undefined || !coreCanWrite(n, origin)) outside(k.names);
       } else if (k.kind === "namespace") {
-        // `io.homedir()`, `io` being a file that passes `node:os` on.
         const read = namespaceRead(n);
-        const passed = read ? passedOn(exportOf(k.symbol, read.name), read.node) : undefined;
-        if (passed) outside(passed.names);
+        if (read) member(k.symbol, read);
       }
       return;
     }
     if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
-    if (isFunctionLike(n) || ts.isClassExpression(n)) return;
+    if (ts.isClassExpression(n) || (isFunctionLike(n) && !calledInPlace(n))) return;
     ts.forEachChild(n, walk);
   };
   const init = stateIds.get(decl)?.init;
