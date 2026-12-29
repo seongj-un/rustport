@@ -1052,8 +1052,9 @@ fn is_small<'t, 'p>(
 }
 
 /// What the prompt says about methods of the JDK in `source` that have more
-/// than one name in the runtime.
-pub(super) fn facts(program: &Program, source: &str) -> Vec<String> {
+/// than one name in the runtime. `above` is the class of the JDK that the
+/// class of the function extends.
+pub(super) fn facts(program: &Program, source: &str, above: Option<&str>) -> Vec<String> {
     let tokens = super::source::tokens(source, 1);
     let calls = |words: &[&str]| {
         let mut all = tokens.windows(words.len());
@@ -1069,7 +1070,7 @@ pub(super) fn facts(program: &Program, source: &str) -> Vec<String> {
     if calls(&[".", "orElse", "(", "null", ")"]) {
         facts.push("`orElse(null)` is `into_option()`.".into());
     }
-    facts.extend(super::files::facts(program, &tokens));
+    facts.extend(super::files::facts(program, &tokens, above));
     facts
 }
 

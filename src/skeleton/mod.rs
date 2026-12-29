@@ -436,6 +436,26 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ("src/jvm/writer.rs", include_str!("runtime_jvm/writer.rs")),
 ];
 
+/// The functions of [`RUNTIME_JVM`] that change files (see
+/// [`RUNTIME_JS_WRITES`]). A name stands for each function that has it:
+/// `rt_open` is one of `FileOutputStream`, `FileWriter` and `PrintWriter`.
+/// `rt_open_path` is only in `src/jvm/disk.rs`, which is private.
+pub const RUNTIME_JVM_WRITES: &[&str] = &[
+    "rt_open",
+    "rt_open_with",
+    "rt_open_path",
+    "rt_create_new_file",
+    "rt_mkdir",
+    "rt_mkdirs",
+    "rt_write",
+    "rt_write_lines",
+    "rt_write_string",
+    "rt_new_buffered_writer",
+    "rt_create_file",
+    "rt_create_directory",
+    "rt_create_directories",
+];
+
 /// The module of [`RUNTIME_GO`] the prompts describe only when the program
 /// calls `fmt.Scan` or one of its forms ([`Program::library_calls`], issue
 /// #312): every other program's prompt stays as it was, and recordings are

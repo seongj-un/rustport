@@ -274,9 +274,9 @@ pub enum Origin {
     /// language. Outside its runtime files (`src/js.rs`, `src/py.rs` and
     /// `src/py/`, `src/c.rs`, `src/go.rs` and `src/go/`, `src/jvm.rs` and
     /// `src/jvm/`) only the rules and the model wrote it, and it may not
-    /// name a `fs` module: files go
-    /// through the runtime, so the answer check sees every write of the
-    /// program that later runs unconfined (`docs/sandbox.md`). Its runtime
+    /// name a `fs` module: files are changed through the runtime's `rt_`
+    /// functions, so the answer check sees every write of the program
+    /// that later runs unconfined (`docs/sandbox.md`). Its runtime
     /// files are its language's only and rustport's byte for byte (issue
     /// #101, as [`Origin::PartialCore`]), since they are not scanned:
     /// another language's runtime path holds no file, so a project module

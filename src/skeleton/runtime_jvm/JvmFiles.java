@@ -33,6 +33,7 @@ public class JvmFiles extends JvmIo {
             group("FILE_CASES", JvmFiles::files);
             group("DENIED_CASES", JvmFiles::denied);
             group("PROGRAM_CASES", JvmFiles::programs);
+            group("NAME_CASES", JvmFiles::names);
         }
         remove(base);
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
@@ -53,6 +54,33 @@ public class JvmFiles extends JvmIo {
     /** Without the name of the folder. */
     static String shown(Call c) {
         return result(c).replace(base.toString(), "~");
+    }
+
+    // ------------------------------------------------- names of a path
+
+    static void names() {
+        for (String s : new String[] {"", "/", "a", "/a", "a/b/c", "a//b/", "../.", "\uCEE4\uD53C/ 2"}) {
+            kase(s, () -> {
+                Path p = Path.of(s);
+                StringBuilder b = new StringBuilder();
+                for (Path q : p) b.append(q).append(q.isAbsolute()).append(q.getNameCount()).append(' ');
+                b.append(result(() -> {
+                    p.forEach(q -> {
+                        b.append(q).append(';');
+                        if (q.toString().equals("b")) throw new IllegalStateException("b");
+                    });
+                    return "all";
+                }));
+                Iterator<Path> it = p.iterator(), other = p.iterator();
+                while (it.hasNext()) b.append(result(it::next));
+                b.append(result(it::next));
+                b.append(result(() -> {
+                    it.remove();
+                    return "";
+                }));
+                return b.append(other.hasNext()).append(it.equals(other)).append(it.equals(it)).toString();
+            });
+        }
     }
 
     // --------------------------------------------------------- writing

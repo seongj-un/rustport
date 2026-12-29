@@ -16,7 +16,7 @@ use crate::skeleton::names;
 use super::decls::{Form, Id, Leaf, has, substitute};
 use super::items::{indented, matching};
 use super::types::{Sig, Types, angle};
-use super::{Gen, Put};
+use super::{Gen, Put, naming};
 
 /// A class behind a [`Form::Closed`] type.
 pub(super) struct Variant {
@@ -387,11 +387,11 @@ impl<'p> Gen<'p> {
         if m.is_static || m.private || !self.decls.overridden(at.0, m.group) {
             return name.clone();
         }
-        let long = format!(
+        let long = naming::apart(format!(
             "{}_{}",
             names::snake_plain(&self.names.types[at.0]),
             names::bare(name)
-        );
+        ));
         let of_type = self.names.of_type(&self.decls, at.0);
         names::unique(long, |n| of_type.contains(n))
     }
@@ -569,10 +569,8 @@ impl<'p> Gen<'p> {
                 continue;
             };
             let names = self.names.methods[at].iter().map(|m| {
-                given.give(
-                    format!("{}_{}", names::snake_plain(&variant), names::bare(m)),
-                    |_| vec![],
-                )
+                let long = format!("{}_{}", names::snake_plain(&variant), names::bare(m));
+                given.give(naming::apart(long), |_| vec![])
             });
             let names: Vec<String> = names.collect();
             if at == body {
