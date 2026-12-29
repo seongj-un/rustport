@@ -2,15 +2,15 @@
 //! an `equals` changes the map, and what a part of a tree says of its size.
 //! Every text is what JDK 25 prints for the same calls.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::super::{Show, jvm};
-use super::call;
 use super::held::stopped;
+use super::{call, illegal_state};
 use jvm::{
     ArrayList, Comparator, HashMap, HashSet, JString, LinkedHashMap, LinkedHashSet, LinkedList,
-    List, Map, Object, OrThrow, PriorityQueue, Set, TreeMap, hash,
+    List, Map, Object, OrThrow, PriorityQueue, Set, TreeMap, TreeSet, hash,
 };
 
 thread_local! {
@@ -310,6 +310,87 @@ fn a_queue_says_whether_an_element_came() {
     told.is(QUEUE);
 }
 
+/// A part of a tree that threw while it counted says 0 until the tree
+/// changes, and a copy of it has as many entries as it says.
+#[test]
+fn a_copy_of_a_part_has_as_many_entries_as_the_part_says() {
+    let told = Told::default();
+    let fails = Rc::new(Cell::new(false));
+    let now = fails.clone();
+    let by = Comparator::new(move |a: i32, b: i32| match now.get() {
+        true => Err(illegal_state("no order")),
+        false => Ok(a - b),
+    });
+    let map = TreeMap::with_comparator(&by);
+    let put = |n: i32| map.put(n, JString::from(format!("v{n}").as_str()));
+    (1..5).for_each(|n| _ = put(n));
+    let part = map.sub_map(&2, &5).or_throw();
+    fails.set(true);
+    told.tell("size", || part.size());
+    fails.set(false);
+    told.tell("size after", || part.size());
+    told.tell("copy", || TreeMap::from(&part).to_jstring());
+    let any: Map<i32, JString> = part.clone().into();
+    told.tell("copy of any", || TreeMap::from(&any).to_jstring());
+    told.tell("copy put", || {
+        let to = TreeMap::with_comparator(&by);
+        to.put_all(&part);
+        to.to_jstring()
+    });
+    put(9);
+    told.tell("size later", || {
+        let size = part.size();
+        format!("{size} {}", TreeMap::from(&part).to_jstring())
+    });
+    told.is(PARTS);
+}
+
+/// `addAll` of a sorted set to an empty `TreeSet` counts as no change, so a
+/// part of it goes on with the size that it knows.
+#[test]
+fn a_part_of_an_empty_set_keeps_its_size_when_a_sorted_set_comes() {
+    let told = Told::default();
+    let show = |part: &TreeSet<i32>| format!("{} {}", part.size(), part.to_jstring());
+    let sorted = |elements: &[i32]| TreeSet::from(&List::of(elements.to_vec()));
+    let set = TreeSet::new();
+    let head = set.head_set(&3);
+    told.tell("head", || show(&head));
+    told.tell("filled", || {
+        format!("{} {}", set.add_all(&sorted(&[1, 2, 5])), set.size())
+    });
+    told.tell("head after", || {
+        format!("{} {}", show(&head), head.is_empty())
+    });
+    told.tell("copy", || {
+        let copies = (TreeSet::from(&head), ArrayList::from(&head));
+        format!("{} {}", copies.0.to_jstring(), copies.1.to_jstring())
+    });
+    set.add(0);
+    told.tell("head later", || show(&head));
+    let one = TreeSet::new();
+    let low = one.head_set(&3);
+    told.tell("list", || {
+        let size = low.size();
+        let added = one.add_all(&List::of([1, 2, 5]));
+        format!("{size} {added} {}", low.size())
+    });
+    let map = TreeMap::new();
+    let below = map.head_map(&3);
+    told.tell("map", || {
+        let size = below.size();
+        map.put_all(&TreeMap::from(&Map::of([(1, 1), (2, 2), (5, 5)])));
+        format!("{size} {}", below.size())
+    });
+    let walked = TreeSet::new();
+    let it = walked.iterator();
+    walked.add_all(&sorted(&[1, 2]));
+    told.tell("iterator", || {
+        let has_next = it.has_next();
+        format!("{has_next} {}", it.next().or_throw())
+    });
+    told.is(SETS);
+}
+
 const OF: &str = "\
 never:false #a #b b=a #c c=a c=b #a a=a a=b a=c\n\
 never get:null #a #b b=a #a a=a a=b\n\
@@ -429,4 +510,24 @@ queue:true [3, 7]\n\
 queue none:false [3, 7]\n\
 queue list:java.util.ConcurrentModificationException\n\
 queue after:[3, 7]\n\
+";
+
+const PARTS: &str = "\
+size:java.lang.IllegalStateException: no order\n\
+size after:0\n\
+copy:{}\n\
+copy of any:{2=v2, 3=v3, 4=v4}\n\
+copy put:{2=v2, 3=v3, 4=v4}\n\
+size later:3 {2=v2, 3=v3, 4=v4}\n\
+";
+
+const SETS: &str = "\
+head:0 []\n\
+filled:true 3\n\
+head after:0 [1, 2] false\n\
+copy:[1, 2] [1, 2]\n\
+head later:3 [0, 1, 2]\n\
+list:0 true 2\n\
+map:0 2\n\
+iterator:java.util.NoSuchElementException\n\
 ";

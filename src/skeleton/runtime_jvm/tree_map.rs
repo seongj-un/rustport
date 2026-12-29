@@ -23,9 +23,9 @@ pub trait ToMap<K: Object, V: Object> {
     /// The same map as a [`Map`].
     fn to_map(&self) -> Map<K, V>;
 
-    /// The comparator of a map whose type is a sorted one.
+    /// The order of a map whose type is a sorted one: its comparator.
     #[doc(hidden)]
-    fn comparator(&self) -> Option<Comparator<K>> {
+    fn order(&self) -> Option<Option<Comparator<K>>> {
         None
     }
 }
@@ -41,8 +41,8 @@ impl<K: Object, V: Object> ToMap<K, V> for TreeMap<K, V> {
         self.0.clone()
     }
 
-    fn comparator(&self) -> Option<Comparator<K>> {
-        self.0.0.order().flatten()
+    fn order(&self) -> Option<Option<Comparator<K>>> {
+        Some(self.0.0.order().flatten())
     }
 }
 
@@ -61,9 +61,15 @@ impl<K: Object, V: Object> TreeMap<K, V> {
     /// `new TreeMap<>(map)`: with the order of `map` when its type is
     /// `TreeMap`, else natural.
     pub fn from(map: &impl ToMap<K, V>) -> TreeMap<K, V> {
-        let copy = TreeMap::ordered(map.comparator());
-        copy.put_all(&map.to_map());
-        copy
+        let other = map.to_map();
+        let Some(by) = map.order() else {
+            let copy = TreeMap::new();
+            copy.put_all(&other);
+            return copy;
+        };
+        let tree = Tree::new(by);
+        tree.fill_from(&other);
+        TreeMap::over(Rc::new(tree))
     }
 
     fn ordered(by: Option<Comparator<K>>) -> TreeMap<K, V> {
