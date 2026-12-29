@@ -23,6 +23,7 @@ use crate::text::{cut, escape_controls};
 mod circles;
 mod refused;
 mod traits;
+pub use traits::FunctionForm;
 mod unused;
 #[cfg(test)]
 pub(super) use circles::OWNED_NOTE;
@@ -578,10 +579,77 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
     keyed
 }
 
-/// A class field for constructors the rules write: the Rust name, the
-/// type, the initializer as written, and whether it is one of the `name`
-/// and `message` fields an error class inherits.
-pub type ClassField = (String, RTy, Option<String>, bool);
+/// A class field for constructors the rules write.
+#[derive(Debug, Clone)]
+pub struct ClassField {
+    /// The name in the source.
+    pub ts_name: String,
+    pub rust_name: String,
+    pub ty: RTy,
+    pub first: FirstValue,
+    /// One of the `name` and `message` fields an error class inherits.
+    pub builtin: bool,
+}
+
+/// What gives a field its first value in a class without a constructor.
+#[derive(Debug, Clone)]
+pub enum FirstValue {
+    /// The initializer as written.
+    Written(Option<String>),
+    /// The constructor an error class inherits (issue #388).
+    Above,
+    /// Classes of one line say the field differently, and which of the
+    /// values it has is not known here.
+    Unclear,
+}
+
+/// The project classes the error class `class` extends, the nearest first,
+/// each with its file. `item` finds an item by its file and name.
+pub(super) fn classes_above<'a>(
+    class: &'a ir::Class,
+    item: impl Fn(&str, &str) -> Option<&'a Item>,
+) -> Vec<(&'a str, &'a ir::Class)> {
+    let mut above: Vec<(&str, &ir::Class)> = Vec::new();
+    // A class cannot extend itself; the count ends a broken input.
+    while above.len() < class.error_chain.len() {
+        let below = above.last().map_or(class, |(_, c)| c);
+        let Some(Type::Named { name, file, .. }) = &below.extends else {
+            break;
+        };
+        let Some(Item::Class(parent)) = item(file, name) else {
+            break;
+        };
+        above.push((file, parent));
+    }
+    above
+}
+
+/// Python: whether `@dataclass` made the constructor of `class` (the
+/// frontend gives it the class's own snippet).
+pub(super) fn made_by_dataclass(class: &ir::Class) -> bool {
+    class.decorators.iter().any(|d| d == "dataclass")
+        && (class.constructor.as_ref()).is_some_and(|c| c.snippet.source == class.snippet.source)
+}
+
+/// Python: whether the constructor `init` of an error class calls the one
+/// of a project class above it: any `X.__init__(..)` but that of `root`,
+/// the exception of the standard library the line ends in.
+fn calls_init_above(init: &ir::Function, root: &str) -> bool {
+    let mut parts: Vec<&str> = init.snippet.source.split(".__init__(").collect();
+    parts.pop();
+    let named = |c: char| c.is_alphanumeric() || c == '_';
+    (parts.iter()).any(|before| before.rsplit(|c| !named(c)).next() != Some(root))
+}
+
+/// Whether the field is one of `class` alone, which a class that extends it
+/// may have beside its own of that name: `#code`, and Python's `__code`.
+fn of_one_class(class: &ir::Class, field: &ir::ClassField, python: bool) -> bool {
+    field.private
+        && match python {
+            true => field.name.starts_with("__"),
+            false => (class.snippet.source).contains(&format!("#{}", field.name)),
+        }
+}
 
 /// Type names a declaration may not take: Rust's prelude (types, variants
 /// and traits), the names every module header imports (`Rc`, `IndexMap`,
@@ -1837,10 +1905,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         // Failure<T> extends Error` is E0107 in `src/thrown.rs`, and the
         // whole crate fails (issue #226).
         // A class that extends one has its fields and takes its arguments.
-        let mut above = class;
-        for _ in 0..class.error_chain.len() {
+        let mut line = vec![class];
+        line.extend(
+            classes_above(class, |file, name| self.item(file, name))
+                .iter()
+                .map(|(_, c)| *c),
+        );
+        for above in line.iter().take(class.error_chain.len()) {
             if !above.type_params.is_empty() {
-                let whose = if std::ptr::eq(above, class) {
+                let whose = if std::ptr::eq(*above, class) {
                     String::new()
                 } else {
                     format!("상위 클래스 {}: ", above.name)
@@ -1850,14 +1923,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     class.name
                 ));
             }
-            above = match &above.extends {
-                Some(Type::Named { name, file, .. }) => match self.item(file, name) {
-                    Some(Item::Class(parent)) => parent,
-                    _ => break,
-                },
-                _ => break,
-            };
         }
+        let given = self.fields_of(&line)?;
         let params = self.params(module, file, &class.name, &class.type_params);
         let (bounded, generics) = (generics(&params.bounded), generics(&params.names));
         let mut flat = Vec::new();
@@ -1868,37 +1935,57 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         } else {
             &["name", "message"]
         };
+        let mut firsts = Vec::new();
+        let inherits =
+            class.constructor.is_none() && line[1..].iter().any(|c| c.constructor.is_some());
         if !class.error_chain.is_empty() {
             for &name in inherited {
-                if !class.fields.iter().any(|f| f.name == name) {
+                if !given.iter().any(|(_, f)| f.name == name) {
                     flat.push(FlatField {
                         name: name.into(),
                         ty: &Type::String,
                         optional: false,
                     });
+                    firsts.push(match inherits {
+                        true => FirstValue::Above,
+                        false => FirstValue::Written(None),
+                    });
                 }
             }
         }
-        flat.extend(
-            class
-                .fields
-                .iter()
-                .filter(|f| !f.is_static)
-                .map(|f| FlatField {
-                    name: f.name.clone(),
-                    ty: &f.ty,
-                    optional: f.optional,
-                }),
-        );
+        for &(at, f) in &given {
+            flat.push(FlatField {
+                name: f.name.clone(),
+                ty: &f.ty,
+                optional: f.optional,
+            });
+            let says = |c: &&ir::Class| c.fields.iter().any(|other| other.name == f.name);
+            let init = &f.initializer;
+            // A class attribute of Python hides the one above it, but not
+            // what an `__init__` sets. In TypeScript the value written last
+            // counts, and `code: number` without one may clear the field,
+            // as the program is compiled.
+            let again =
+                line[at + 1..].iter().any(says) && (init.is_none() || self.python && inherits);
+            firsts.push(if line[..at].iter().any(says) {
+                FirstValue::Unclear
+            } else if at > 0 && inherits {
+                FirstValue::Above
+            } else if again {
+                FirstValue::Unclear
+            } else {
+                FirstValue::Written(init.clone())
+            });
+        }
         let mut fields = self.fields_code(&flat, file, module, rust_name).await?;
         // Only `#name` fields are private at run time; TypeScript's
         // `private` keyword is erased, and JSON.stringify prints those.
         // The IR marks both as private; the class source tells them apart.
         for field in fields.iter_mut() {
-            field.skip = class.fields.iter().any(|f| {
+            field.skip = given.iter().any(|(at, f)| {
                 f.name == field.ts_name
                     && f.private
-                    && class.snippet.source.contains(&format!("#{}", f.name))
+                    && (line[*at].snippet.source).contains(&format!("#{}", f.name))
             });
         }
         if let Some(base) = &runtime_base {
@@ -1915,24 +2002,20 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     skip: true,
                 },
             );
+            firsts.insert(0, FirstValue::Written(None));
         }
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.t().class_fields.insert(
             (module.to_string(), rust_name.to_string()),
             fields
                 .iter()
-                .map(|f| {
-                    let init = class
-                        .fields
-                        .iter()
-                        .find(|c| c.name == f.ts_name)
-                        .and_then(|c| c.initializer.clone());
-                    (
-                        f.rust_name.clone(),
-                        f.ty.clone(),
-                        init,
-                        inherited.contains(&f.ts_name.as_str()),
-                    )
+                .zip(firsts)
+                .map(|(f, first)| ClassField {
+                    ts_name: f.ts_name.clone(),
+                    rust_name: f.rust_name.clone(),
+                    ty: f.ty.clone(),
+                    first,
+                    builtin: inherited.contains(&f.ts_name.as_str()),
                 })
                 .collect(),
         );
@@ -1975,6 +2058,76 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             hashable: false,
             class: true,
         })
+    }
+
+    /// The fields of the first class of `line`, which holds an error class
+    /// and the project classes above it, or one other class: each with the
+    /// place in `line` of the class that says it last (issue #388). Those of
+    /// the classes above come first, and one that is said again keeps its
+    /// place, as in the original.
+    fn fields_of(
+        &self,
+        line: &[&'c ir::Class],
+    ) -> Result<Vec<(usize, &'c ir::ClassField)>, String> {
+        let class = line[0];
+        // The class itself and the language's own have no place in `line`.
+        if let Some(missing) = class.error_chain.get(line.len())
+            && line.len() + 1 < class.error_chain.len()
+        {
+            return Err(format!(
+                "클래스 {}: 상위 클래스 {missing}을(를) 찾지 못해 물려받는 필드를 알 수 없습니다",
+                class.name
+            ));
+        }
+        // In Python an attribute that `__init__` sets is there once that has
+        // run: above a class whose own does not call it, only class
+        // attributes are left.
+        let runs = |init: &ir::Function| {
+            calls_init_above(init, class.error_chain.last().map_or("", String::as_str))
+        };
+        let ends = line
+            .iter()
+            .position(|c| self.python && c.constructor.as_ref().is_some_and(|init| !runs(init)))
+            .unwrap_or(line.len());
+        let mut given: Vec<(usize, &ir::ClassField)> = Vec::new();
+        for (at, by) in line.iter().enumerate().rev() {
+            // The generated `__init__` takes the fields of the dataclasses
+            // above it first, and the IR has only its own.
+            let takes = |c: &&ir::Class| {
+                c.decorators.iter().any(|d| d == "dataclass")
+                    && c.fields.iter().any(|f| !f.is_static)
+            };
+            if made_by_dataclass(by)
+                && let Some(above) = line[at + 1..].iter().find(|c| takes(c))
+            {
+                return Err(format!(
+                    "클래스 {}: dataclass인 오류 클래스 {}을(를) 상속한 dataclass는 지원하지 않습니다",
+                    by.name, above.name
+                ));
+            }
+            for field in by.fields.iter().filter(|f| !f.is_static) {
+                if at > ends && field.initializer.is_none() {
+                    continue;
+                }
+                let same = |(other, f): &&mut (usize, &ir::ClassField)| {
+                    *other != at && f.name == field.name
+                };
+                let Some(above) = given.iter_mut().find(same) else {
+                    given.push((at, field));
+                    continue;
+                };
+                if of_one_class(line[above.0], above.1, self.python)
+                    || of_one_class(by, field, self.python)
+                {
+                    return Err(format!(
+                        "클래스 {}: 상위 클래스 {}에도 있는 비공개 필드 {}는 지원하지 않습니다",
+                        by.name, line[above.0].name, field.name
+                    ));
+                }
+                *above = (at, field);
+            }
+        }
+        Ok(given)
     }
 
     /// A Python `Enum` as a `Copy` enum (`Color.RED` is `Color::Red`).
