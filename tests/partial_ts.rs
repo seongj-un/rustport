@@ -2008,6 +2008,544 @@ export function throughNamespace(n: number): string { return consts.homeText + S
     }
 }
 
+/// Issue #314 (the review of PR #361): what an initializer reads through
+/// the namespace of a file of the project counts as what it reads by name
+/// does. `` `${root}/a.json` `` gave its readers the module `os`, `root`
+/// being set with `homedir()`, and `` `${paths.root}/a.json` `` gave them
+/// nothing: the member read was not followed, so a function that only
+/// compares with it stayed a candidate no core can hold. A name only an
+/// outside module passed on whole can give (`handed.homedir()`,
+/// `handed.ts` being `export * from "node:os"`) was not found either: the
+/// file's exports do not list it. A namespace inside a namespace, a
+/// renamed re-export and `export *` of a file of the project lead to the
+/// same binding; its globals come along (`Date.now()`), and so does a
+/// global the file has under a name of its own (`paths.random()`); what a
+/// core can write of `node:path` stays in reach.
+#[test]
+fn ts_facts_follow_what_an_initializer_reads_through_a_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("through");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("paths.ts"),
+        r#"import { homedir } from "node:os";
+
+export const root = `${homedir()}/.app`;
+export const stamp = `${Date.now()}`;
+export const plain = "plain";
+export const { random } = Math;
+export const clock = Date;
+"#,
+    );
+    write(&src.join("handed.ts"), "export * from \"node:os\";\n");
+    write(&src.join("pathLike.ts"), "export * from \"node:path\";\n");
+    write(
+        &src.join("mid.ts"),
+        r#"export * as inner from "./paths.ts";
+export { root as again } from "./paths.ts";
+export * from "./paths.ts";
+"#,
+    );
+    write(
+        &src.join("conf.ts"),
+        r#"import * as handed from "./handed.ts";
+import * as mid from "./mid.ts";
+import * as pathLike from "./pathLike.ts";
+import { root } from "./paths.ts";
+import * as paths from "./paths.ts";
+
+export const byName = `${root}/a.json`;
+export const member = `${paths.root}/a.json`;
+export const byKey = `${paths["root"]}/a.json`;
+export const inner = `${mid.inner.root}/a.json`;
+export const renamed = `${mid.again}/a.json`;
+export const starred = `${mid.root}/a.json`;
+export const further = `${member}/more`;
+export const stamped = `${paths.stamp}/a.json`;
+export const drawn = `${paths.random()}`;
+export const clocked = `${mid.inner.clock.now()}`;
+export const plainText = `${paths.plain}/a.json`;
+export const starHome = `${handed.homedir()}/a.json`;
+export const starEol = `a.json${handed.EOL}`;
+export const starResolve = `${pathLike.resolve("a")}/a.json`;
+export const starJoin = `${pathLike.join("a", "b")}${pathLike.posix.sep}`;
+"#,
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import {
+  byKey, byName, clocked, drawn, further, inner, member, plainText, renamed, stamped, starEol, starHome, starJoin,
+  starResolve, starred,
+} from "./conf.ts";
+import * as conf from "./conf.ts";
+
+export function isByName(p: string): boolean { return p === byName; }
+export function isMember(p: string): boolean { return p === member; }
+export function isByKey(p: string): boolean { return p === byKey; }
+export function isInner(p: string): boolean { return p === inner; }
+export function isRenamed(p: string): boolean { return p === renamed; }
+export function isStarred(p: string): boolean { return p === starred; }
+export function isFurther(p: string): boolean { return p === further; }
+export function isStamped(p: string): boolean { return p === stamped; }
+export function isDrawn(p: string): boolean { return p === drawn; }
+export function isClocked(p: string): boolean { return p === clocked; }
+export function isPlainText(p: string): boolean { return p === plainText; }
+export function isStarHome(p: string): boolean { return p === starHome; }
+export function isStarEol(p: string): boolean { return p === starEol; }
+export function isStarResolve(p: string): boolean { return p === starResolve; }
+export function isStarJoin(p: string): boolean { return p === starJoin; }
+export function throughConf(p: string): boolean { return p === conf.member; }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, modules, globals) in [
+        ("isByName", "os", ""),
+        ("isMember", "os", ""),
+        ("isByKey", "os", ""),
+        ("isInner", "os", ""),
+        ("isRenamed", "os", ""),
+        ("isStarred", "os", ""),
+        ("isFurther", "os", ""),
+        ("isStamped", "", "Date,Date.now"),
+        ("isDrawn", "", "Math.random"),
+        ("isClocked", "", "Date,Date.now"),
+        ("isPlainText", "", ""),
+        ("isStarHome", "os", ""),
+        ("isStarEol", "os", ""),
+        ("isStarResolve", "path", ""),
+        ("isStarJoin", "", ""),
+        ("throughConf", "os", ""),
+    ] {
+        let f = function(name);
+        assert_eq!(f.external.join(","), modules, "{name}");
+        assert_eq!(f.builtins.join(","), globals, "{name}");
+        // Nothing else of the facts leaves the function out: it reads the
+        // binding and changes nothing.
+        assert_eq!(f.reads_state.len(), 1, "{name}: {:?}", f.reads_state);
+        assert!(f.writes_state.is_empty(), "{name}: {:?}", f.writes_state);
+        assert!(
+            f.reads_changing_state.is_empty(),
+            "{name}: {:?}",
+            f.reads_changing_state
+        );
+    }
+
+    // So `suggest` leaves the readers out, each for what its binding needs.
+    let report = suggest(&project, dir.path());
+    let has = |code: &str, names: &[&str]| {
+        for (name, found) in core_codes(&report, names) {
+            assert!(found.iter().any(|c| c == code), "{name}: {found:?}");
+        }
+    };
+    has(
+        "io",
+        &[
+            "isByName",
+            "isMember",
+            "isByKey",
+            "isInner",
+            "isRenamed",
+            "isStarred",
+            "isFurther",
+            "isStarHome",
+            "isStarEol",
+            "throughConf",
+        ],
+    );
+    has("framework", &["isStarResolve"]);
+    has("nondeterministic", &["isStamped", "isDrawn", "isClocked"]);
+    for (name, found) in core_codes(&report, &["isPlainText", "isStarJoin"]) {
+        let left_out = ["io", "framework", "nondeterministic"];
+        assert!(
+            !found.iter().any(|c| left_out.contains(&c.as_str())),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+/// Issue #314 (the review of PR #361): a function that takes members a
+/// core can write out of a `node:path` another file passes on (`const {
+/// join } = path`) stays what it was before issue #353, a candidate. Only
+/// a member read (`path.join`) counted as the core's to write, so taking
+/// `join` out of the module was a use of the whole module and left the
+/// function out as `framework`, though the core calls the same
+/// `js::path_join`. The rule is the pattern's: every name it takes is one
+/// of the members a core can write, by its own name, another one, a string
+/// key or with a default, out of `path`, `path.posix` or a namespace that
+/// is the module. A name a core cannot write (`resolve`), the rest
+/// (`...rest`), a pattern inside the pattern, a computed key, an
+/// assignment and `path.win32` are a use of the module as before, and so
+/// is the module held under another name (`const p = path`): what is done
+/// with `p` afterwards is not followed.
+///
+/// Only inside a function, whose text a request shows. At module level
+/// (`const { join: put } = path`) the pattern stands in no request, and
+/// `put(a, "x")` alone does not say what `put` is: a function that uses
+/// such a name, or a constant made with one, is left out as before.
+#[test]
+fn ts_facts_leave_path_members_taken_out_of_the_module_to_a_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("apart");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("h.ts"),
+        r#"export { default as path } from "node:path";
+export * as whole from "node:path";
+"#,
+    );
+    write(
+        &src.join("consts.ts"),
+        r#"import nodePath from "node:path";
+import { path } from "./h.ts";
+
+const { join: put, sep } = path;
+const { extname } = nodePath;
+
+export const joined = `${put("a", "b")}${sep}`;
+export const ext = `${extname("a.txt")}!`;
+export const called = `${(() => { const { basename: b } = path; return b("a/b.txt"); })()}!`;
+export function callsPut(a: string): string { return put(a, "x"); }
+export function readsSep(a: string): boolean { return a === sep; }
+"#,
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import { called, ext, joined } from "./consts.ts";
+import { path, whole } from "./h.ts";
+
+export function direct(a: string): string { return path.join(a, "x"); }
+export function taken(a: string): string { const { join } = path; return join(a, "x"); }
+export function renamedKey(a: string): string { const { join: j, sep } = path; return j(a, sep); }
+export function stringKey(a: string): string { const { "join": j } = path; return j(a, "x"); }
+export function withDefault(a: string): string { const { join = (...parts: string[]) => parts[0] } = path; return join(a, "x"); }
+export function ofPosix(a: string): string { const { join } = path.posix; return join(a, "x"); }
+export function ofNamespace(a: string): string { const { basename } = whole; return basename(a); }
+export function behindCast(a: string): string { const { join } = (path as typeof path); return join(a, "x"); }
+export function inClosure(a: string[]): string[] { return a.map((x) => { const { dirname } = path; return dirname(x); }); }
+export function held(a: string): string { const p = path; return p.join(a, "x"); }
+export function notWritable(a: string): string { const { resolve } = path; return resolve(a, "x"); }
+export function oneNotWritable(a: string): string { const { join, resolve } = path; return join(a, resolve("x")); }
+export function withRest(a: string): string { const { join, ...rest } = path; return join(a, String(Object.keys(rest).length)); }
+export function nested(a: string): string { const { posix: { join } } = path; return join(a, "x"); }
+export function assigned(a: string): string { let join: (...parts: string[]) => string; ({ join } = path); return join(a, "x"); }
+export function computedKey(a: string, k: "join"): string { const { [k]: j } = path; return j(a, "x"); }
+export function ofWin32(a: string): string { const { join } = path.win32; return join(a, "x"); }
+export function handedOn(a: string): string { return String(Object.keys(path).length) + a; }
+export function isJoined(p: string): boolean { return p === joined; }
+export function isExt(p: string): boolean { return p === ext; }
+export function isCalled(p: string): boolean { return p === called; }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let kept = [
+        "core.ts:direct",
+        "core.ts:taken",
+        "core.ts:renamedKey",
+        "core.ts:stringKey",
+        "core.ts:withDefault",
+        "core.ts:ofPosix",
+        "core.ts:ofNamespace",
+        "core.ts:behindCast",
+        "core.ts:inClosure",
+        "core.ts:isCalled",
+    ];
+    let used = [
+        "core.ts:held",
+        "core.ts:notWritable",
+        "core.ts:oneNotWritable",
+        "core.ts:withRest",
+        "core.ts:nested",
+        "core.ts:assigned",
+        "core.ts:computedKey",
+        "core.ts:ofWin32",
+        "core.ts:handedOn",
+        "core.ts:isJoined",
+        "core.ts:isExt",
+        "consts.ts:callsPut",
+        "consts.ts:readsSep",
+    ];
+    for (ids, modules) in [(&kept[..], ""), (&used[..], "path")] {
+        for id in ids {
+            let f = facts.facts.functions.iter().find(|f| f.id == *id);
+            let f = f.unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(f.external.join(","), modules, "{id}");
+        }
+    }
+
+    // So `suggest` leaves out the functions that use the module, and no
+    // other for it.
+    let report = suggest(&project, dir.path());
+    for id in used {
+        let found = codes(entry(&report, id));
+        assert!(found.iter().any(|c| c == "framework"), "{id}: {found:?}");
+    }
+    for id in kept {
+        let found = codes(entry(&report, id));
+        assert!(
+            !found.iter().any(|c| c == "io" || c == "framework"),
+            "{id}: {found:?}"
+        );
+    }
+}
+
+/// Issue #314 (the review of PR #361): a function an initializer calls
+/// where it is written runs with the initializer, so what it names counts
+/// for the readers of the binding as what the initializer names itself
+/// does. `` `${(() => homedir())()}/.app` `` named nothing, the body of
+/// every function in an initializer being passed over. A function that is
+/// not called there is still passed over: one handed to a method, one held
+/// in a name. And a function of the project the initializer calls is not
+/// read here (`home()`): `suggest` follows the calls of functions, not of
+/// initializers, so that reader stays a candidate as before.
+#[test]
+fn ts_facts_read_a_function_an_initializer_calls_where_it_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("inplace");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("env.ts"),
+        r#"import { homedir } from "node:os";
+
+export function home(): string { return homedir(); }
+"#,
+    );
+    write(
+        &src.join("consts.ts"),
+        r#"import { homedir } from "node:os";
+import { home } from "./env.ts";
+
+export const now = `${(() => `${homedir()}`)()}/.app`;
+export const twice = `${(() => (() => homedir())())()}/.app`;
+export const stamp = `${(function (): number { return Date.now(); })()}`;
+export const plain = `${(() => "plain")()}/.app`;
+export const later = `${[1].map(() => homedir()).length}`;
+export const inner = `${(() => { const held = () => homedir(); return String(held.length); })()}`;
+export const called = `${home()}/.app`;
+"#,
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import { called, inner, later, now, plain, stamp, twice } from "./consts.ts";
+
+export function isNow(p: string): boolean { return p === now; }
+export function isTwice(p: string): boolean { return p === twice; }
+export function isStamp(p: string): boolean { return p === stamp; }
+export function isPlain(p: string): boolean { return p === plain; }
+export function isLater(p: string): boolean { return p === later; }
+export function isInner(p: string): boolean { return p === inner; }
+export function isCalled(p: string): boolean { return p === called; }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, modules, globals) in [
+        ("isNow", "os", ""),
+        ("isTwice", "os", ""),
+        ("isStamp", "", "Date,Date.now"),
+        ("isPlain", "", ""),
+        ("isLater", "", ""),
+        ("isInner", "", "String"),
+        ("isCalled", "", ""),
+    ] {
+        let f = function(name);
+        assert_eq!(f.external.join(","), modules, "{name}");
+        assert_eq!(f.builtins.join(","), globals, "{name}");
+        assert_eq!(f.reads_state.len(), 1, "{name}: {:?}", f.reads_state);
+        assert!(f.writes_state.is_empty(), "{name}: {:?}", f.writes_state);
+    }
+
+    let report = suggest(&project, dir.path());
+    for (name, found) in core_codes(&report, &["isNow", "isTwice"]) {
+        assert!(found.iter().any(|c| c == "io"), "{name}: {found:?}");
+    }
+    for (name, found) in core_codes(&report, &["isStamp"]) {
+        assert!(
+            found.iter().any(|c| c == "nondeterministic"),
+            "{name}: {found:?}"
+        );
+    }
+    for (name, found) in core_codes(&report, &["isPlain"]) {
+        let left_out = ["io", "framework", "nondeterministic"];
+        assert!(
+            !found.iter().any(|c| left_out.contains(&c.as_str())),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+/// Issue #314 (the security review of PR #361): the outside modules a file
+/// passes on whole are one list, which every name only they can give and
+/// every use of such a name share. What a function names of them is what
+/// it was when each use had a list of its own: the list alone (`before`
+/// and `after` the functions that add to it, so none of those changed
+/// it), named twice, with a module that is not in it (`one.ts` passes a
+/// single module on, so its names are that module's), with one that is,
+/// with the list of another file, and the same through the initializers
+/// of the constants a function reads.
+#[test]
+fn ts_facts_merge_the_outside_modules_of_names_passed_on_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("merged").join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("both.ts"),
+        "export * from \"node:url\";\nexport * from \"node:os\";\n",
+    );
+    write(
+        &src.join("more.ts"),
+        "export * from \"node:os\";\nexport * from \"node:fs\";\n",
+    );
+    write(&src.join("one.ts"), "export * from \"node:zlib\";\n");
+    write(
+        &src.join("core.ts"),
+        r#"import { fileURLToPath as direct } from "node:url";
+import { fileURLToPath as either, pathToFileURL as back } from "./both.ts";
+import { homedir as more } from "./more.ts";
+import { gzipSync as one } from "./one.ts";
+
+const where = `${either("file:///x")}`;
+const there = `${more()}`;
+
+export function before(u: string): string { return either(u); }
+export function twice(u: string): string { return either(back(u).href); }
+export function withOne(u: string): string { return either(u) + String(one(u)); }
+export function withItsOwn(u: string): string { return either(u) + direct(u); }
+export function twoLists(u: string): string { return either(u) + more(); }
+export function read(p: string): boolean { return p === where; }
+export function readBoth(p: string): boolean { return p === where || p === there; }
+export function readAndOne(p: string): boolean { return p === where || String(one(p)) === p; }
+export function after(u: string): string { return back(u).href; }
+export function none(n: number): number { return n + 1; }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let external = |name: &str| {
+        let id = format!("core.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}")).external.join(",")
+    };
+    for (name, modules) in [
+        ("before", "os,url"),
+        ("twice", "os,url"),
+        ("withOne", "os,url,zlib"),
+        ("withItsOwn", "os,url"),
+        ("twoLists", "fs,os,url"),
+        ("read", "os,url"),
+        ("readBoth", "fs,os,url"),
+        ("readAndOne", "os,url,zlib"),
+        ("after", "os,url"),
+        ("none", ""),
+    ] {
+        assert_eq!(external(name), modules, "{name}");
+    }
+}
+
+/// The names only outside modules passed on whole can give, at their worst
+/// (issue #314, the security review of PR #361): `stars.ts` passes `k`
+/// outside modules on, and of the names only they can give, one is called
+/// `uses` times by one function, `names` are called once each by another,
+/// and `consts` set a constant each that a third function compares with.
+fn passed_on_whole_shapes(src: &Path, k: usize, uses: usize, names: usize, consts: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut stars = String::new();
+    for i in 0..k {
+        stars.push_str(&format!("export * from \"m{i}\";\n"));
+    }
+    write(&src.join("stars.ts"), &stars);
+    let mut often = String::from(
+        "import { n } from \"./stars.ts\";\nexport function often(p: string): void {\n",
+    );
+    for _ in 0..uses {
+        often.push_str("  n(p);\n");
+    }
+    often.push_str("}\n");
+    write(&src.join("uses.ts"), &often);
+    let mut each = String::from("import {");
+    for i in 0..names {
+        each.push_str(&format!(" n{i},"));
+    }
+    each.push_str(" } from \"./stars.ts\";\nexport function each(p: string): void {\n");
+    for i in 0..names {
+        each.push_str(&format!("  n{i}(p);\n"));
+    }
+    each.push_str("}\n");
+    write(&src.join("names.ts"), &each);
+    let mut same = String::from("import {");
+    for i in 0..consts {
+        same.push_str(&format!(" v{i},"));
+    }
+    same.push_str(" } from \"./stars.ts\";\n");
+    for i in 0..consts {
+        same.push_str(&format!("const c{i} = `${{v{i}()}}`;\n"));
+    }
+    same.push_str("export function same(p: string): number {\n  let hits = 0;\n");
+    for i in 0..consts {
+        same.push_str(&format!("  if (p === c{i}) hits += 1;\n"));
+    }
+    same.push_str("  return hits;\n}\n");
+    write(&src.join("consts.ts"), &same);
+}
+
+/// The facts of `passed_on_whole_shapes` take time in proportion to its
+/// size: four times the modules, uses, names and constants (3000, 60,000,
+/// 500 and 500) take less than eight times as long, halfway between work in
+/// proportion (four times) and modules times uses or names (sixteen times).
+/// Nearer to four a CI runner decides (`in_proportion` in
+/// tests/partial_py.rs). Each of the three functions names every module, in
+/// order and each once. The modules were listed again for each name, and the
+/// list was sorted again at each use.
+#[test]
+fn ts_facts_of_3000_modules_passed_on_whole_read_in_time() {
+    let took = timed(8.0, 0.0, || {
+        let mut took = Vec::new();
+        for k in [750usize, 3000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            let consts = k / 6;
+            passed_on_whole_shapes(&src, k, 20 * k, k / 6, consts);
+            let mut modules: Vec<String> = (0..k).map(|i| format!("m{i}")).collect();
+            modules.sort();
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            took.push(started.elapsed().as_secs_f64());
+            let f = |id: &str| {
+                let f = facts.facts.functions.iter().find(|f| f.id == id);
+                f.unwrap_or_else(|| panic!("{id}"))
+            };
+            for id in ["uses.ts:often", "names.ts:each", "consts.ts:same"] {
+                assert_eq!(f(id).external, modules, "k={k}: {id}");
+            }
+            let same = f("consts.ts:same");
+            assert_eq!(same.reads_state.len(), consts, "k={k}");
+            assert_eq!(same.reads_state[0], "consts.ts:c0", "k={k}");
+            assert!(
+                same.writes_state.is_empty(),
+                "k={k}: {:?}",
+                same.writes_state
+            );
+        }
+        took
+    });
+    assert!(
+        took[1] < 8.0 * took[0],
+        "750 modules {:.2}s, 3000 modules {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// Issue #353: `partial_facts.mjs` takes a core to be able to write these
 /// members of `node:path` and nothing else of an outside module. That
 /// list is the script's own, in JavaScript, so it is held here against
