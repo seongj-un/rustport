@@ -1634,6 +1634,22 @@ const NUMBERS: &[Program] = &[
         ]
         .concat())
     }),
+    ("distinct after asDoubleStream", || {
+        let from = 1 << 53;
+        let l = || LongStream::range_closed(from, from + 4);
+        let twice = || LongStream::of([from + 1, 7, from]).distinct();
+        let i = || IntStream::range(0, 3);
+        Ok([
+            text(&l().as_double_stream().distinct().count()?),
+            listed(&l().as_double_stream().distinct().boxed())?,
+            listed(&twice().as_double_stream().distinct().boxed())?,
+            text(&twice().as_double_stream().boxed().distinct().count()?),
+            text(&l().boxed().distinct().count()?),
+            listed(&i().as_double_stream().distinct().boxed())?,
+            listed(&i().as_long_stream().distinct().boxed())?,
+        ]
+        .concat())
+    }),
     ("forEach of numbers", || {
         IntStream::of([1, 2]).for_each(noted("i"))?;
         LongStream::of([1, 2]).for_each(noted("l"))?;

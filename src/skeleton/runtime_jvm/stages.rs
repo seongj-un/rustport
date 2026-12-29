@@ -111,7 +111,21 @@ impl<'a, T: Object> Pipe<'a, T> {
 
     /// The same elements as another type: `boxed()`, `asLongStream()`.
     pub(super) fn cast<B: 'static>(&self, cast: fn(T) -> B) -> Pipe<'a, B> {
-        self.through(self.facts(), Size::Same, Order::Kept, move |x, next| {
+        self.cast_with(self.facts(), cast)
+    }
+
+    /// The same for a type that has fewer values, in the same order:
+    /// elements that differ may be equal after it.
+    pub(super) fn cast_to_fewer<B: 'static>(&self, cast: fn(T) -> B) -> Pipe<'a, B> {
+        let facts = Facts {
+            distinct: false,
+            ..self.facts()
+        };
+        self.cast_with(facts, cast)
+    }
+
+    fn cast_with<B: 'static>(&self, facts: Facts, cast: fn(T) -> B) -> Pipe<'a, B> {
+        self.through(facts, Size::Same, Order::Kept, move |x, next| {
             next.accept(cast(x)).map(|()| true)
         })
     }
