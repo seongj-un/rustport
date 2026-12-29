@@ -7,11 +7,14 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use super::collection::Action;
 use super::comparator::natural;
 use super::entry::{Pair, Slot};
 use super::exceptions::{concurrent_modification, illegal_state, no_such_element, null_pointer};
 use super::map::{Change, Each, MapOps, View, When, not_null};
+use super::pipeline::{Source, Step};
 use super::red_black::{LEFT, NONE, RIGHT, RedBlack};
+use super::stream_sources::{Start, key_facts};
 use super::{Comparator, Entry, Iterate, Iterator, Map, Object, Throwable, unsupported};
 
 /// The entries of a sorted map, counted from 1.
@@ -234,6 +237,15 @@ impl<K: Object, V: Object> Tree<K, V> {
         nodes[middle]
     }
 
+    /// The source of a stream along the tree to a side of it.
+    pub(super) fn source_of(tree: Rc<Tree<K, V>>, side: usize) -> Box<dyn Source<Rc<Pair<K, V>>>> {
+        Box::new(Streamed {
+            tree,
+            side,
+            left: None,
+        })
+    }
+
     /// The iterator from the entry `first` to before the key `end`.
     pub(super) fn iterator(
         self: &Rc<Self>,
@@ -249,6 +261,60 @@ impl<K: Object, V: Object> Tree<K, V> {
             end,
             side,
         })
+    }
+}
+
+/// A stream along the tree.
+struct Streamed<K: Object, V: Object> {
+    tree: Rc<Tree<K, V>>,
+    side: usize,
+    /// The next entry, and the size and the changes of the tree when it was
+    /// looked at first.
+    left: Option<(u32, usize, u32)>,
+}
+
+impl<K: Object, V: Object> Streamed<K, V> {
+    fn left(&mut self) -> (u32, usize, u32) {
+        let Streamed { tree, side, left } = self;
+        *left.get_or_insert_with(|| (tree.end(1 - *side), tree.size.get(), tree.changes.get()))
+    }
+
+    /// The JDK goes on from an entry, wherever it is now.
+    fn stop_when_changed(&self, changes: u32) {
+        if self.tree.changes.get() != changes {
+            unsupported("a TreeMap or TreeSet that is changed while a stream goes through it");
+        }
+    }
+}
+
+impl<K: Object, V: Object> Source<Rc<Pair<K, V>>> for Streamed<K, V> {
+    fn size(&mut self) -> Option<i64> {
+        Some(self.left().1 as i64)
+    }
+
+    fn all(&mut self, to: &mut Action<'_, Rc<Pair<K, V>>>) -> Step {
+        let (mut at, size, changes) = self.left();
+        self.left = Some((NONE, size, changes));
+        while at != NONE {
+            self.stop_when_changed(changes);
+            to(self.tree.entry(at))?;
+            self.stop_when_changed(changes);
+            at = self.tree.shape.beside(at, self.side);
+        }
+        Ok(())
+    }
+
+    fn one(&mut self, to: &mut Action<'_, Rc<Pair<K, V>>>) -> Result<bool, Throwable> {
+        let (at, size, changes) = self.left();
+        if at == NONE {
+            return Ok(false);
+        }
+        self.stop_when_changed(changes);
+        let next = self.tree.shape.beside(at, self.side);
+        self.left = Some((next, size, changes));
+        to(self.tree.entry(at))?;
+        self.tree.check(changes)?;
+        Ok(true)
     }
 }
 
@@ -278,6 +344,11 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
 
     fn walk(self: Rc<Self>) -> Iterator<Rc<Pair<K, V>>> {
         self.iterator(self.end(LEFT), None, RIGHT)
+    }
+
+    fn source(self: Rc<Self>, _view: View) -> Start<Rc<Pair<K, V>>> {
+        let facts = key_facts(&*self);
+        (Tree::source_of(self, RIGHT), facts)
     }
 
     fn put(&self, key: K, value: V) -> Option<V> {

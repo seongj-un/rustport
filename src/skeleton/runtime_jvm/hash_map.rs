@@ -4,9 +4,11 @@ use std::rc::Rc;
 
 use super::entry::Pair;
 use super::exceptions::concurrent_modification;
-use super::hash_table::{Cursor, HashTable, Order, spread};
+use super::hash_table::{Cursor, HashTable, Order, Streamed, spread};
 use super::map::{Change, Each, MapOps, View, When, not_null};
+use super::pipeline::Facts;
 use super::red_black::NONE;
+use super::stream_sources::{self, Start};
 use super::{Entry, Iterator, Map, Object, Throwable, unsupported};
 
 /// Makes a `Map<K, V>` in the JDK's order of hash codes: `HashMap::new()`.
@@ -262,6 +264,13 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
 
     fn clear(self: Rc<Self>) {
         self.remove_all_entries();
+    }
+
+    fn source(self: Rc<Self>, _view: View) -> Start<Rc<Pair<K, V>>> {
+        match self.order {
+            Order::Bins => (Box::new(Streamed::new(self)), Facts::default()),
+            _ => stream_sources::of_map(self),
+        }
     }
 
     fn each_of_view(self: Rc<Self>, action: &mut Each<'_, K, V>) -> Result<(), Throwable> {

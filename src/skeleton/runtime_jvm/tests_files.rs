@@ -1,6 +1,7 @@
 //! The writers, `File`, `Path` and `Files` against JDK 25: the programs of
 //! `JvmFiles.java`, which wrote `expected_files.rs`.
 
+use std::cell::Cell;
 use std::io::Write as _;
 
 use super::io::{
@@ -11,27 +12,35 @@ use super::{Cases, Digest, Fails, Rng, js, jvm, res, rs};
 use jvm::StandardOpenOption::{self, *};
 use jvm::{
     Array, BufferedReader, BufferedWriter, File, FileInputStream, FileOutputStream, FileReader,
-    FileWriter, InputStreamReader, JString, Object, OutputStreamWriter, Path, PrintStream,
-    PrintWriter, Reader, Scanner, StringWriter, Throwable, Value, Writer, files,
+    FileWriter, InputStream, InputStreamReader, JString, Object, OutputStreamWriter, Path,
+    PrintStream, PrintWriter, Reader, Scanner, StringWriter, Throwable, Value, Writer, files,
+    for_tests,
 };
 
 include!("expected_files.rs");
 
 /// A folder for one test, which is `~` in the table.
-struct Folder(NewFolder);
+struct Folder {
+    all: NewFolder,
+    /// Whether there is a link to itself.
+    with_loop: Cell<bool>,
+}
 
 impl std::ops::Deref for Folder {
     type Target = std::path::Path;
 
     fn deref(&self) -> &std::path::Path {
-        &self.0.0
+        &self.all.0
     }
 }
 
 impl Folder {
     fn new(name: &str) -> Folder {
         jvm::seal_mode_caps(None, None);
-        Folder(NewFolder::new(name))
+        Folder {
+            all: NewFolder::new(name),
+            with_loop: Cell::new(false),
+        }
     }
 
     fn name(&self) -> &str {
@@ -60,6 +69,9 @@ impl Folder {
         std::fs::create_dir(self.join("dir")).unwrap();
         for (name, to) in [("link", "ok"), ("broken", "nothing"), ("dirlink", "dir")] {
             symlink(self.join(to), self.join(name)).unwrap();
+        }
+        if self.with_loop.get() {
+            symlink(self.join("loop"), self.join("loop")).unwrap();
         }
     }
 }
@@ -137,7 +149,7 @@ fn written(r: &mut Rng) -> JString {
 
 fn write_run(r: &mut Rng, d: &mut Digest) {
     let sink = Sink::default();
-    let out = PrintStream::over(sink.clone());
+    let out = for_tests::output(sink.clone());
     let kept = StringWriter::new();
     let (kind, size) = (r.below(10), pick(r, &[1, 2, 7, 600, 8192, 9000]));
     let encoder = || OutputStreamWriter::new(out.clone());
@@ -158,7 +170,7 @@ fn write_run(r: &mut Rng, d: &mut Digest) {
             .clone()
             .into(),
         7 => {
-            let strict = OutputStreamWriter::made(out.clone().into(), "", true);
+            let strict = for_tests::strict_writer(out.clone().into());
             b.insert(sized(strict)).clone().into()
         }
         8 => p.insert(PrintWriter::new(kept.clone())).clone().into(),
@@ -254,11 +266,11 @@ fn writers_match_the_jdk() {
 }
 
 fn screen() -> PrintStream {
-    PrintStream::over(Sink::default())
+    for_tests::output(Sink::default())
 }
 
 fn strict(to: PrintStream) -> BufferedWriter {
-    BufferedWriter::new(OutputStreamWriter::made(to.into(), "", true))
+    BufferedWriter::new(for_tests::strict_writer(to.into()))
 }
 
 fn bytes(bytes: impl IntoIterator<Item = u8>) -> Array<i8> {
@@ -475,7 +487,7 @@ fn writers_do_as_in_the_jdk() {
             ];
             for (from, length) in ranges {
                 let sink = Sink::default();
-                let out = PrintStream::over(sink.clone());
+                let out = for_tests::output(sink.clone());
                 out.write(0x61);
                 let some = Array::new(n).unwrap();
                 b += "\n";
@@ -537,7 +549,87 @@ fn writers_do_as_in_the_jdk() {
     c.report();
 }
 
+/// What JDK 25 said of a folder that nobody may look into.
+#[test]
+fn a_locked_folder_is_not_taken_for_a_missing_one() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new("locked");
+    let locked = folder.join("locked");
+    std::fs::create_dir_all(locked.join("in")).unwrap();
+    std::fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+    // The superuser may look into every folder.
+    let is_locked = std::fs::read_dir(&locked).is_err();
+    let made = ["locked", "locked/in", "locked/new", "locked/new/x/y"].map(|name| {
+        let path = folder.path(name);
+        let is = [files::exists(&path), files::not_exists(&path)];
+        format!("{is:?} {}", folder.shown(files::create_directories(&path)))
+    });
+    std::fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
+    if is_locked {
+        let refused = "[false, false] !java.nio.file.AccessDeniedException: ~/locked/";
+        assert_eq!(
+            made,
+            [
+                "[true, false] =~/locked".to_string(),
+                format!("{refused}in"),
+                format!("{refused}new"),
+                format!("{refused}new/x"),
+            ]
+        );
+    }
+}
+
 // ------------------------------------------------------------- reading
+
+/// An array of the JDK has no more than `Integer.MAX_VALUE` elements, and
+/// `length()` of a longer one would be negative here. The limits are looked
+/// at with the numbers alone, and each way to read a whole file with little
+/// room.
+#[test]
+fn more_bytes_than_an_array_holds_are_refused() {
+    let most = i32::MAX as u64;
+    let too_large = "!java.lang.OutOfMemoryError: Required array size too large";
+    let grown = "!java.lang.OutOfMemoryError: Required array length 2147483647 + 1 is too large";
+    for (bytes, want) in [
+        (0, ["="; 3]),
+        (most - 8, ["="; 3]),
+        (most - 7, ["=", too_large, "="]),
+        (most, ["=", too_large, "="]),
+        (most + 1, [too_large, too_large, grown]),
+        (1 << 40, [too_large, too_large, grown]),
+    ] {
+        let got = for_tests::check_length(bytes).map(|r| res(r.map(|()| "")));
+        assert_eq!(got, want, "{bytes}");
+    }
+
+    let folder = Folder::new("room");
+    std::fs::write(folder.join("five"), "12345").unwrap();
+    let (name, path) = (folder.file("five"), folder.path("five"));
+    let whole = |room| res(for_tests::file_length(&path, [room, 0]).map(|n| n.to_string()));
+    assert_eq!([whole(5), whole(4)], ["=5", too_large]);
+    let rest = |from: &InputStream, room| {
+        let rest = for_tests::rest(from, room);
+        folder.shown(rest.map(|bytes| bytes.length()))
+    };
+    let open = || FileInputStream::open(&name).unwrap();
+    assert_eq!(rest(&open(), [5, 0]), "=5");
+    let from = open();
+    let sizes = |sizes: &str| format!("{too_large} for ~/five: {sizes}");
+    assert_eq!(rest(&from, [4, 9]), sizes("5 = 5 - 0"));
+    // It has read nothing by then.
+    assert_eq!(from.read().unwrap(), 0x31);
+    assert_eq!(rest(&from, [3, 9]), sizes("4 = 5 - 1"));
+    assert_eq!(rest(&from, [4, 0]), "=4");
+    let ways: [fn(&'static [u8]) -> InputStream; 2] = [
+        |all| for_tests::input(all),
+        |all| for_tests::piped_input(all),
+    ];
+    for system in ways {
+        assert_eq!(rest(&system(b"12345"), [0, 5]), "=5");
+        assert_eq!(rest(&system(b"12345"), [9, 4]), too_large);
+    }
+}
 
 fn read_run(folder: &Folder, r: &mut Rng, d: &mut Digest) {
     let mut all = Vec::new();
@@ -947,6 +1039,15 @@ fn files_are_made_and_read_as_by_the_jdk() {
             got.concat()
         });
     }
+    folder.with_loop.set(true);
+    folder.again();
+    for name in ["loop", "loop/x", "loop/x/y"] {
+        c.case(name, || {
+            reads(&folder, name) + "\n" + &writes(&folder, name)
+        });
+    }
+    folder.with_loop.set(false);
+    folder.again();
     c.case("wrong UTF-8", || {
         let (real, path) = (folder.join("wrong"), folder.path("wrong"));
         let mut b = String::new();
@@ -969,8 +1070,8 @@ fn files_are_made_and_read_as_by_the_jdk() {
             for after in ["", "42", "42424242"] {
                 for room in 2..6 {
                     let from = std::io::Cursor::new(hex(&["414243", wrong, after].concat()));
-                    let from = jvm::InputStream::over(from);
-                    let strict = InputStreamReader::made(from, "", true);
+                    let from = for_tests::input(from);
+                    let strict = for_tests::strict_reader(from);
                     for _ in 0..3 {
                         let to = Array::new(room).unwrap();
                         b += &match strict.read_into(&to) {
@@ -983,6 +1084,16 @@ fn files_are_made_and_read_as_by_the_jdk() {
                     b += " ";
                 }
             }
+        }
+        b
+    });
+    c.case("wrong UTF-8 after a carriage return and a newline", || {
+        let mut b = String::new();
+        for wrong in WRONG.split(' ') {
+            let from = std::io::Cursor::new(hex(&["410D0A", wrong].concat()));
+            let strict = for_tests::strict_reader(for_tests::input(from));
+            let r = BufferedReader::with_size(strict, 2).unwrap();
+            b += &(res(r.read_line()) + &res(r.ready()) + &res(r.read_line()) + " ");
         }
         b
     });
@@ -1429,11 +1540,15 @@ fn program(name: &str) -> Result<(), Throwable> {
             let large = PrintWriter::new(FileWriter::open("large")?);
             let direct = OutputStreamWriter::new(FileOutputStream::open("direct")?);
             let direct = PrintWriter::new(direct);
+            let wide = PrintWriter::new(FileWriter::open("wide")?);
             let lines = files::new_buffered_writer(&path("lines"), &[])?;
             for i in 0..3000 {
                 let line = format!("line {i}");
                 if i < 100 {
                     small.println(line.as_str());
+                }
+                if i < 9 {
+                    wide.printf("%200d%-600s%0300d", &jvm::values!(i, "x", i))?;
                 }
                 large.println(line.as_str());
                 direct.printf("%d,", &jvm::values!(i))?;

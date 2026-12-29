@@ -12,6 +12,6 @@ impl FileInputStream {
     pub fn open(name: impl FileName) -> Result<InputStream, Throwable> {
         let name = name.file().get_path();
         let file = disk::open_to_read(&name)?;
-        Ok(InputStream::of_file(file))
+        Ok(InputStream::of_file(file, name))
     }
 }

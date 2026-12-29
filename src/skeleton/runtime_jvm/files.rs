@@ -11,6 +11,7 @@ use std::io::{self, ErrorKind, Read, Write};
 
 use super::StandardOpenOption::{self, *};
 use super::exceptions::{illegal_argument, io_error, system_text};
+use super::input_stream::Most;
 use super::output_stream_writer::both;
 use super::{
     Array, ArrayList, BufferedReader, BufferedWriter, FileOutputStream, InputStream,
@@ -19,12 +20,16 @@ use super::{
 };
 
 const ACCESS_DENIED: i32 = 13;
+/// A link that leads to itself.
+const LOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
 
 fn failed(path: &Path, e: &io::Error) -> Throwable {
+    let more = " or unable to access attributes of symbolic link";
     let (kind, reason) = match e.kind() {
         ErrorKind::NotFound => ("NoSuchFile", None),
         ErrorKind::AlreadyExists => ("FileAlreadyExists", None),
         _ if e.raw_os_error() == Some(ACCESS_DENIED) => ("AccessDenied", None),
+        _ if e.raw_os_error() == Some(LOOP) => ("FileSystem", Some(system_text(e) + more)),
         _ => ("FileSystem", Some(system_text(e))),
     };
     let class = ["java.nio.file.", kind, "Exception"].concat();
@@ -82,24 +87,33 @@ fn open(path: &Path) -> Result<fs::File, Throwable> {
 }
 
 pub(super) fn open_to_read(path: &Path) -> Result<InputStream, Throwable> {
-    Ok(InputStream::of_file(open(path)?))
+    Ok(InputStream::of_file(open(path)?, path.to_jstring()))
 }
 
-fn bytes(path: &Path) -> Result<Vec<u8>, Throwable> {
+/// All bytes of a file: `OutOfMemoryError` for more than an array holds.
+pub(super) fn bytes(path: &Path, most: Most) -> Result<Vec<u8>, Throwable> {
+    let file = open(path)?;
+    let length = file.metadata().map_err(|e| io_error(&e))?.len();
+    most.check_known(length, JString::default)?;
     let mut bytes = Vec::new();
-    let read = open(path)?.read_to_end(&mut bytes);
+    let read = file.take(most.known + 1).read_to_end(&mut bytes);
     read.map_err(|e| io_error(&e))?;
+    most.check_grown(bytes.len())?;
     Ok(bytes)
 }
 
-/// `Files.readString(path)`: the text of the file.
+/// `Files.readString(path)`: the text of the file. `OutOfMemoryError` for a
+/// file of 2 GiB or more.
 pub fn read_string(path: &Path) -> Result<JString, Throwable> {
-    Ok(utf8::text(bytes(path)?)?.into())
+    Ok(utf8::text(bytes(path, Most::OF_JAVA)?)?.into())
 }
 
-/// `Files.readAllBytes(path)`.
+/// `Files.readAllBytes(path)`: `OutOfMemoryError` for a file of 2 GiB or
+/// more.
 pub fn read_all_bytes(path: &Path) -> Result<Array<i8>, Throwable> {
-    Ok(Array::of(bytes(path)?.into_iter().map(|b| b as i8)))
+    Ok(Array::of(
+        bytes(path, Most::OF_JAVA)?.into_iter().map(|b| b as i8),
+    ))
 }
 
 /// `Files.readAllLines(path)`: the lines without their ends, in an
@@ -235,9 +249,13 @@ pub fn create_directories(path: &Path) -> Result<Path, Throwable> {
     // From the first folder that is there on.
     let current = std::env::current_dir().map_err(|e| io_error(&e))?;
     let whole = Path::of(current.to_string_lossy().into_owned(), &[])?.resolve_path(path);
-    let mut folder = whole.clone();
-    while !exists(&folder) {
-        folder = folder.get_parent().unwrap_or(Path::of("/", &[])?);
+    let above = |folder: Path| folder.get_parent().map_or_else(|| Path::of("/", &[]), Ok);
+    let mut folder = above(whole.clone())?;
+    while let Err(e) = stat(&folder) {
+        if !is_missing(&e) {
+            return Err(failed(&folder, &e));
+        }
+        folder = above(folder)?;
     }
     let rest = folder.relativize(&whole)?;
     for i in 0..rest.get_name_count() {

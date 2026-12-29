@@ -6,6 +6,8 @@ use super::erased::{Erased, Family};
 use super::exceptions::{concurrent_modification, unsupported_operation};
 use super::map::{View, holds};
 use super::object::same_or_equal;
+use super::pipeline::Facts;
+use super::stream_sources::{ByIterator, OfCollection, Start};
 use super::{
     Comparator, Iterator, JString, List, Object, OrThrow, Set, Throwable, V, hash, throw,
     unsupported,
@@ -35,7 +37,7 @@ pub(super) enum Sort {
 /// What a kind of collection does in its own way. The rest is as in
 /// `AbstractCollection`: made of the iterator. No method runs code of the
 /// program (`equals`, a closure) while anything is borrowed.
-pub(super) trait CollectionOps<T: Object> {
+pub(super) trait CollectionOps<T: Object>: 'static {
     fn class_name(&self) -> &'static str;
 
     fn sort_of(&self) -> Sort {
@@ -88,6 +90,17 @@ pub(super) trait CollectionOps<T: Object> {
     }
 
     fn iterator(self: Rc<Self>) -> Iterator<T>;
+
+    /// What a stream takes its elements from.
+    fn source(self: Rc<Self>) -> Start<T> {
+        let distinct = self.sort_of() == Sort::Set;
+        let facts = Facts {
+            distinct,
+            natural: distinct && matches!(self.clone().order(), Some(None)),
+            short: false,
+        };
+        (Box::new(ByIterator::new(OfCollection(self))), facts)
+    }
 
     fn to_vec(self: Rc<Self>) -> Vec<T> {
         self.iterator().into_iter().collect()
@@ -267,6 +280,13 @@ macro_rules! collection_handle {
             /// `c.iterator()`.
             pub fn iterator(&self) -> super::Iterator<T> {
                 self.0.clone().iterator()
+            }
+
+            /// `c.stream()`. It looks at the elements when its last operation
+            /// asks for them.
+            pub fn stream(&self) -> super::Stream<'static, T> {
+                let (source, facts) = self.0.clone().source();
+                super::Stream(super::pipeline::Pipe::of_box(source, facts))
             }
 
             /// `c == other`: the same collection.

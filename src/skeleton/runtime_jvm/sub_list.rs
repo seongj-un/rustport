@@ -8,6 +8,8 @@ use super::collection::{CollectionOps, ListKind, Sort, Test, remove_where};
 use super::exceptions::{concurrent_modification, index_out_of_bounds};
 use super::list::{Change, ListOps, check_index, check_position, check_range, outside, sort_copy};
 use super::list_iterator::{Manner, Walk};
+use super::pipeline::Facts;
+use super::stream_sources::{ByIndex, ByIterator, OfCollection, Start};
 use super::{
     Collection, Comparator, Iterator, List, Object, OrThrow, Throwable, throw, unsupported,
 };
@@ -151,6 +153,23 @@ impl<T: Object> CollectionOps<T> for Sub<T> {
 
     fn iterator(self: Rc<Self>) -> Iterator<T> {
         Iterator::new(self.walk(false))
+    }
+
+    fn source(self: Rc<Self>) -> Start<T> {
+        let Some(root) = self.root_array() else {
+            return match self.root.0.manner() {
+                Manner::Array => (Box::new(ByIndex::new(self.list())), Facts::default()),
+                _ => (
+                    Box::new(ByIterator::new(OfCollection(self))),
+                    Facts::default(),
+                ),
+            };
+        };
+        self.check().or_throw();
+        Growing::source_of(root, move || {
+            let (from, to) = self.range();
+            (from, to, self.changes.get())
+        })
     }
 
     fn contains(self: Rc<Self>, x: &T) -> bool {
