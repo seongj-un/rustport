@@ -32,6 +32,8 @@ final class Graph {
     /** A value of a type parameter: null where the argument says so, which its own class does not see. */
     static final int OPEN = 64;
     static final int ALL = 127;
+    /** The null is there for certain. NULL alone is also where the frontend cannot tell. */
+    static final int PUT = NULL << 7;
     /** A place of a container that {@link SamePlace} has other names of. It goes from one name of a place to another only. */
     static final int NAMED = 1 << 14;
     /** What a container shows of what it holds. */
@@ -88,6 +90,12 @@ final class Graph {
         edge(b, a, ALL | ALL << HELD | NAMED, 0);
     }
 
+    /** What goes in by {@code name} is in the place too, but of its marks only the text and the order go there. */
+    void alsoNamed(int name, int place) {
+        edge(name, place, SHOWN | SHOWN << HELD | NAMED, 0);
+        edge(place, name, NAMED, 0);
+    }
+
     /** The nodes that are known to be the same place as {@code node}. */
     void names(int node, IntConsumer each) {
         for (int edge = first[node]; edge != -1; edge = next[edge]) {
@@ -118,14 +126,15 @@ final class Graph {
         source = into;
     }
 
-    /** Where the values at a node come from; not what they hold. */
-    void sources(int node, IntConsumer each) {
+    /** Where the values at a node come from, and what they are known to hold. */
+    void sources(int node, Source each) {
         for (int edge = node < into.length ? into[node] : -1; edge != -1; edge = nextInto[edge]) {
-            boolean ofContent = moves[edge] > 0 || moves[edge] == 0 && lets[edge] == SHOWN << HELD;
-            if (!ofContent) {
-                each.accept(source[edge]);
-            }
+            each.accept(source[edge], moves[edge] > 0 || moves[edge] == 0 && (lets[edge] & ALL) == 0);
         }
+    }
+
+    interface Source {
+        void accept(int from, boolean isHeld);
     }
 
     /** {@code value} shows {@code part}, whose type says what it is. */
@@ -197,6 +206,21 @@ final class Graph {
             reasons.add(reason);
             spread(node, mark, reasons.size() - 1);
         }
+        if (node != NONE && mark == NULL) {
+            spread(node, PUT, 0);
+        }
+    }
+
+    /** As far as the frontend can tell the value may be null. */
+    void mayBeNull(int node) {
+        if (node != NONE) {
+            spread(node, NULL, 0);
+        }
+    }
+
+    /** All nodes so far are below this one. */
+    int size() {
+        return nodes;
     }
 
     boolean has(int node, int mark) {

@@ -1,13 +1,16 @@
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 import javax.lang.model.element.Element;
 import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
@@ -27,7 +30,25 @@ final class SamePlace {
     private static final int MOST_GIVEN = 1_000_000;
     private static final int MOST_STEPS = 200_000_000;
 
-    private record Put(Shapes.Shape value, int place) {}
+    /** Nodes of which each is asked for once: a new question costs nothing, however many nodes there are. */
+    private static final class Asked {
+        private int[] in = {};
+        private int question;
+
+        Asked again() {
+            question++;
+            return this;
+        }
+
+        boolean add(int node) {
+            if (node >= in.length) {
+                in = Arrays.copyOf(in, Math.max(node + 1, in.length * 2));
+            }
+            boolean isNew = in[node] != question;
+            in[node] = question;
+            return isNew;
+        }
+    }
 
     /** One place with everything that is known to go in and out of it. */
     private static final class Place {
@@ -36,14 +57,19 @@ final class SamePlace {
         final Map<Object, Shapes.Shape> plain = new LinkedHashMap<>();
         final List<Shapes.Shape> named = new ArrayList<>();
         final List<Shapes.Shape> put = new ArrayList<>();
-        final BitSet names = new BitSet();
+        final Set<Integer> names = new HashSet<>();
     }
 
     private final Shapes shapes;
     private final Graph graph;
-    /** The places of containers: elements of arrays and type arguments. */
-    private final BitSet places = new BitSet();
-    private final List<Put> puts = new ArrayList<>();
+    /**
+     * Every value with the node it goes to. Only when all is read is it known
+     * which nodes are names of a place: the {@code T} of a call is one when
+     * the array it got has another name.
+     */
+    private Shapes.Shape[] put = new Shapes.Shape[1024];
+    private int[] putIn = new int[1024];
+    private int puts;
     /** Where a put went to in the round before. */
     private final Map<Integer, Place> placeOf = new HashMap<>();
     /** The other names of a place, by arrays of another type. */
@@ -52,28 +78,32 @@ final class SamePlace {
     private final Map<Integer, List<Integer>> foundIn = new HashMap<>();
     /** The places in a value whose type does not name them. */
     private final Map<Integer, List<Shapes.Shape>> hidden = new HashMap<>();
+    /** The nodes for what a class names above it, which every value of the class has. */
+    private final BitSet ofClasses = new BitSet();
     /** What stands for a type parameter of the program. */
     private final Map<Element, List<Shapes.Shape>> uses = new HashMap<>();
-    private boolean closing;
+    private final Asked asked = new Asked();
+    private final Asked lookedIn = new Asked();
+    /** Set once all is read. */
+    private Shapes.Shape none;
     private int given;
-    private int steps;
+    private long steps;
 
     SamePlace(Shapes shapes, Graph graph) {
         this.shapes = shapes;
         this.graph = graph;
     }
 
-    /** The shape is a type argument or the element of an array. */
-    void isPlace(Shapes.Shape shape) {
-        if (shape.node() != Graph.NONE) {
-            places.set(shape.node());
-        }
-    }
-
     void puts(Shapes.Shape value, Shapes.Shape place) {
-        if (!closing && place.node() != Graph.NONE && places.get(place.node()) && value.node() != Graph.NONE) {
-            puts.add(new Put(value, place.node()));
+        if (none != null || place.node() == Graph.NONE || value.node() == Graph.NONE) {
+            return;
         }
+        if (puts == put.length) {
+            put = Arrays.copyOf(put, puts * 2);
+            putIn = Arrays.copyOf(putIn, puts * 2);
+        }
+        put[puts] = value;
+        putIn[puts++] = place.node();
     }
 
     /** Two arrays are one: their elements are the same places. */
@@ -104,6 +134,11 @@ final class SamePlace {
         }
     }
 
+    /** What is hidden in the node is so in every value that holds it. */
+    void isOfClass(int node) {
+        ofClasses.set(node);
+    }
+
     void standsFor(Shapes.Shape arg, Element param) {
         uses.computeIfAbsent(param, p -> new ArrayList<>(1)).add(arg);
     }
@@ -127,13 +162,14 @@ final class SamePlace {
     }
 
     /** Gives each value to every name of the place it was put in; false when that would take too long. */
-    boolean close() {
-        closing = true;
-        boolean more = puts.stream().anyMatch(p -> graph.has(p.place(), Graph.NAMED));
+    boolean close(TypeMirror nothing) {
+        none = shapes.none(nothing);
+        boolean more = IntStream.range(0, graph.size()).anyMatch(node -> graph.has(node, Graph.NAMED));
         while (more && !isTooMuch()) {
             more = round();
         }
         graph.forgetBackwards();
+        put = new Shapes.Shape[0];
         return !isTooMuch();
     }
 
@@ -143,11 +179,18 @@ final class SamePlace {
 
     /** One value given to a place that holds others may give those a new name: then there is another round. */
     private boolean round() {
+        steps += graph.size();
         graph.readBackwards();
         Map<Integer, List<Integer>> byPlace = new LinkedHashMap<>();
-        for (int i = 0; i < puts.size(); i++) {
-            if (graph.has(puts.get(i).place(), Graph.NAMED)) {
-                add(byPlace, puts.get(i).place(), i);
+        for (int i = 0; i < puts; i++) {
+            if (graph.has(putIn[i], Graph.NAMED)) {
+                add(byPlace, putIn[i], i);
+            }
+        }
+        // The code of a List<T> may put a null in: no value goes to the place, but its mark does.
+        for (int node = 0; node < graph.size(); node++) {
+            if (graph.has(node, Graph.NAMED) && graph.has(node, Graph.PUT)) {
+                byPlace.putIfAbsent(node, List.of());
             }
         }
         boolean more = false;
@@ -157,7 +200,8 @@ final class SamePlace {
                 List<Integer> here = new ArrayList<>();
                 Set<Shapes.Shape> others = new LinkedHashSet<>();
                 namesOf(start, seen, byPlace, here, others);
-                more |= give(here, others);
+                more |= !here.isEmpty() && give(here, others);
+                more |= graph.has(start, Graph.PUT) && givesNull(others);
             }
         }
         return more;
@@ -171,8 +215,10 @@ final class SamePlace {
         Place place = before.size() == 1 ? before.iterator().next() : new Place();
         int then = given;
         for (Shapes.Shape name : others) {
-            if (!place.names.get(name.node())) {
-                place.names.set(name.node());
+            if (isTooMuch()) {
+                break;
+            }
+            if (place.names.add(name.node())) {
                 if (name.args().length > 0) {
                     place.named.add(name);
                     place.values.values().forEach(v -> gives(v, name));
@@ -190,8 +236,11 @@ final class SamePlace {
             }
         }
         for (int i : here) {
+            if (isTooMuch()) {
+                break;
+            }
             if (placeOf.put(i, place) != place) {
-                Shapes.Shape value = puts.get(i).value();
+                Shapes.Shape value = put[i];
                 place.put.add(value);
                 place.plain.values().forEach(all -> gives(value, all));
                 Shapes.Shape same = place.values.get(key(value.type()));
@@ -208,9 +257,23 @@ final class SamePlace {
         return given > then;
     }
 
+    private boolean givesNull(Set<Shapes.Shape> others) {
+        int then = given;
+        for (Shapes.Shape name : others) {
+            if (name.node() != Graph.NONE && !graph.has(name.node(), Graph.PUT)) {
+                gives(none, name);
+            }
+        }
+        return given > then;
+    }
+
     private void gives(Shapes.Shape value, Shapes.Shape name) {
+        // Past the limit nothing is counted: the number would come round to less than none.
+        if (isTooMuch()) {
+            return;
+        }
         given++;
-        if (!isTooMuch() && shapes.mayBe(value, name)) {
+        if (shapes.mayBe(value, name)) {
             shapes.flow(value, name);
         }
     }
@@ -223,21 +286,26 @@ final class SamePlace {
     private void namesOf(int start, BitSet seen, Map<Integer, List<Integer>> byPlace, List<Integer> here, Set<Shapes.Shape> others) {
         Deque<Integer> own = new ArrayDeque<>(List.of(start));
         Deque<Integer> found = new ArrayDeque<>();
-        BitSet asked = new BitSet();
+        asked.again();
+        lookedIn.again();
         seen.set(start);
         while (!own.isEmpty()) {
             int at = own.pop();
             here.addAll(byPlace.getOrDefault(at, List.of()));
-            graph.names(at, next -> push(next, seen, own));
-            asked.set(at);
-            found.push(at);
+            graph.names(at, next -> {
+                steps++;
+                if (!seen.get(next)) {
+                    seen.set(next);
+                    own.push(next);
+                }
+            });
+            push(at, asked, found);
         }
-        BitSet lookedIn = new BitSet();
         while (!found.isEmpty() && !isTooMuch()) {
             int at = found.pop();
             Set<Shapes.Shape> more = new LinkedHashSet<>();
             names.getOrDefault(at, List.of()).forEach(name -> withUses(name, more));
-            foundIn.getOrDefault(at, List.of()).forEach(value -> cameFrom(value, lookedIn, more));
+            foundIn.getOrDefault(at, List.of()).forEach(value -> cameFrom(value, more));
             for (Shapes.Shape each : more) {
                 others.add(each);
                 push(each.node(), asked, found);
@@ -246,10 +314,9 @@ final class SamePlace {
         }
     }
 
-    private void push(int node, BitSet asked, Deque<Integer> queue) {
+    private void push(int node, Asked asked, Deque<Integer> queue) {
         steps++;
-        if (node != Graph.NONE && !asked.get(node)) {
-            asked.set(node);
+        if (node != Graph.NONE && asked.add(node)) {
             queue.push(node);
         }
     }
@@ -267,13 +334,18 @@ final class SamePlace {
     }
 
     /** The places in everything that the value may be. */
-    private void cameFrom(int value, BitSet asked, Set<Shapes.Shape> all) {
+    private void cameFrom(int value, Set<Shapes.Shape> all) {
         Deque<Integer> queue = new ArrayDeque<>();
-        push(value, asked, queue);
+        push(value, lookedIn, queue);
         while (!queue.isEmpty() && !isTooMuch()) {
             int at = queue.pop();
             hidden.getOrDefault(at, List.of()).forEach(place -> withUses(place, all));
-            graph.sources(at, from -> push(from, asked, queue));
+            boolean isClass = ofClasses.get(at);
+            graph.sources(at, (from, isHeld) -> {
+                if (!isHeld && !isClass || ofClasses.get(from)) {
+                    push(from, lookedIn, queue);
+                }
+            });
         }
     }
 }
