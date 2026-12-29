@@ -1305,7 +1305,158 @@ const STATES: &[Program] = &[
         ]
         .concat())
     }),
+    ("an iterator after an exception", || {
+        let tens = Stream::of([1, 2, 3]).flat_map(|x| {
+            let three = Stream::of([x * 10, x * 10 + 1, x * 10 + 2]);
+            Ok(three.map(|y| refuse(y, 22)))
+        });
+        let some = |numbers: &[i32]| Stream::of(numbers.to_vec()).map(|x| refuse(x, 2));
+        let used = Stream::of([1]);
+        used.count()?;
+        // This exception does not come as a result.
+        let uses = Stream::of([1, 2]).flat_map(move |x| {
+            let used = used.clone();
+            let three = Stream::of([x * 10, x * 10 + 1, x * 10 + 2]);
+            Ok(three.peek(move |y| match y {
+                12 => used.skip(1).map(drop),
+                _ => Ok(()),
+            }))
+        });
+        Ok([
+            go_on(&uses.iterator()),
+            go_on(&some(&[1, 2, 3, 4]).iterator()),
+            go_on(&tens.iterator()),
+            go_on(
+                &Stream::of([3, 1, 2])
+                    .sorted()
+                    .map(|x| refuse(x, 2))
+                    .iterator(),
+            ),
+            go_on(&Stream::concat(&some(&[1, 2, 3]), &Stream::of([8, 9])).iterator()),
+        ]
+        .concat())
+    }),
+    ("an iterator of a list that grows", || {
+        let (l, plain) = (nums(4), nums(4));
+        let (it, other) = (l.stream().map(Ok).iterator(), plain.stream().iterator());
+        let first = text(&it.next()?) + &text(&other.next()?);
+        l.add(9);
+        plain.add(9);
+        Ok(first + &go_on(&it) + &go_on(&other))
+    }),
+    ("closed while its size is asked", || {
+        type Entries = Stream<'static, jvm::Entry<i32, i32>>;
+        let asked: Rc<RefCell<Option<Entries>>> = Rc::default();
+        let seen = asked.clone();
+        let m: TreeMap<i32, i32> = TreeMap::with_comparator(&Comparator::new(move |a: i32, b| {
+            let stream = seen.borrow().clone();
+            if let Some(stream) = stream {
+                log("close");
+                stream.close();
+            }
+            Ok(a - b)
+        }));
+        for i in 0..9 {
+            m.put(i, i);
+        }
+        let part = || m.sub_map(&2, &7).map(|part| part.entry_set().stream());
+        let (count, list) = (part()?, part()?);
+        asked.replace(Some(count.clone()));
+        let n = count.count()?;
+        asked.replace(Some(list.clone()));
+        Ok(text(&n) + &listed(&list)?)
+    }),
+    ("sorted with too many", || {
+        let down = |n| LongStream::range(0, n).map(|x: i64| Ok(-x));
+        let by = Comparator::reverse_order();
+        Ok([
+            call(|| Ok(text(&down(i32::MAX as i64 - 8).sorted().find_first()?))),
+            call(|| Ok(text(&down(1 << 31).boxed().sorted_by(&by).find_first()?))),
+            call(|| Ok(text(&down(1 << 40).sorted().to_array()?.length()))),
+            text(&down(1 << 31).sorted().count()?),
+            text(&LongStream::range(0, 1 << 31).sorted().find_first()?),
+        ]
+        .concat())
+    }),
 ];
+
+fn refuse(x: i32, refused: i32) -> Result<i32, Throwable> {
+    match x == refused {
+        true => Err(Throwable::new(
+            "java.lang.IllegalStateException",
+            format!("at {x}"),
+        )),
+        false => Ok(x),
+    }
+}
+
+/// What an iterator says when it is asked on after what it threw.
+fn go_on(it: &Iterator<i32>) -> String {
+    let next = || match it.has_next() {
+        true => Ok(text(&it.next()?)),
+        false => Ok("end".to_owned()),
+    };
+    let all: Vec<String> = (0..12).map(|_| call(next) + " ").collect();
+    format!("|{}", all.concat())
+}
+
+/// The JDK has no array for so many elements, whatever the memory. An array
+/// here holds fewer than 3: the same rule without the gigabytes.
+#[test]
+fn a_stream_of_more_than_an_array_holds_is_refused() {
+    let said = |r: Result<usize, Throwable>| match r {
+        Ok(n) => n.to_string(),
+        Err(e) => rs(&e.to_jstring()),
+    };
+    let memory = "java.lang.OutOfMemoryError: Java heap space";
+    let size = "java.lang.IllegalArgumentException: Stream size exceeds max array size";
+    let known = |n: i32| Stream::of((0..n).collect::<Vec<i32>>());
+    let counted = |n| known(n).filter(|_| Ok(true));
+    let asked = Rc::new(Cell::new(0));
+    for (n, array, sorted) in [(2, "2", "2"), (3, memory, size), (4, memory, size)] {
+        let seen = asked.clone();
+        seen.set(0);
+        let noted = known(n).map(move |x| {
+            seen.set(seen.get() + 1);
+            Ok(x)
+        });
+        assert_eq!(said(jvm::for_tests::length_within(&noted, 3)), array);
+        // A known size is refused before the first element.
+        assert_eq!(asked.get(), if n < 3 { n } else { 0 });
+        assert_eq!(said(jvm::for_tests::sorted_within(&known(n), 3)), sorted);
+        assert_eq!(said(jvm::for_tests::length_within(&counted(n), 3)), array);
+        assert_eq!(said(jvm::for_tests::sorted_within(&counted(n), 3)), array);
+    }
+    assert_eq!(jvm::for_tests::MOST_OF_A_STREAM, i32::MAX as i64 - 8);
+}
+
+/// A loop makes such a stream, and the JDK runs one of 50,000 operations. To
+/// give it up takes no stack for each of them, and to run it takes less than
+/// a program has.
+#[test]
+fn a_stream_of_many_operations_is_given_up() {
+    let long = |n: i32| {
+        let mut s = Stream::of([1, 2]);
+        for i in 0..n {
+            s = match i % 4 {
+                0 => s.map(|x| Ok(x + 1)),
+                1 => s.filter(|_| Ok(true)),
+                2 => s.sorted_by(&Comparator::natural_order()),
+                _ => s.flat_map(|x| Ok(Stream::of([x]))),
+            };
+        }
+        s
+    };
+    let small = std::thread::Builder::new().stack_size(256 << 10);
+    let given_up = small.spawn(move || {
+        drop(long(100_000));
+        let kept = long(100_000);
+        let shared = kept.map(Ok);
+        drop(kept);
+        drop(shared);
+    });
+    given_up.unwrap().join().unwrap();
+}
 
 // ------------------------------------------------------------ numbers
 

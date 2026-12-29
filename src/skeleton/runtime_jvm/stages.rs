@@ -3,7 +3,9 @@
 use std::cell::{Cell, RefCell};
 
 use super::exceptions::illegal_argument;
-use super::pipeline::{Facts, How, Link, Order, Pipe, Rules, Sink, Size, Step, Varied};
+use super::pipeline::{
+    Facts, How, LONGEST, Link, Order, Pipe, Rules, Sink, Size, Step, Varied, check_length,
+};
 use super::{Comparator, HashSet, Object, Set, Throwable, sorting, unsupported};
 
 /// An operation that looks at one element at a time. Its step hands on what
@@ -222,6 +224,11 @@ impl<'a, T: Object> Pipe<'a, T> {
 
     /// `sorted()`, or `sorted(by)`.
     pub(super) fn sorted(&self, by: Option<&Comparator<T>>) -> Pipe<'a, T> {
+        self.sorted_within(by, LONGEST)
+    }
+
+    /// The same where an array is shorter than `longest`.
+    pub(super) fn sorted_within(&self, by: Option<&Comparator<T>>, longest: i64) -> Pipe<'a, T> {
         let facts = self.facts();
         let is_sorted = facts.natural && by.is_none();
         let rules = Rules {
@@ -237,10 +244,10 @@ impl<'a, T: Object> Pipe<'a, T> {
         };
         match is_sorted {
             true => self.then(rules, Nothing),
-            false => self.then(
-                rules,
-                Sort(by.map_or_else(Comparator::natural_order, Comparator::clone)),
-            ),
+            false => {
+                let by = by.map_or_else(Comparator::natural_order, Comparator::clone);
+                self.then(rules, Sort { by, longest })
+            }
         }
     }
 
@@ -358,7 +365,10 @@ where
 }
 
 /// `sorted(by)`: keeps all elements until the last one came.
-struct Sort<T: Object>(Comparator<T>);
+struct Sort<T: Object> {
+    by: Comparator<T>,
+    longest: i64,
+}
 
 struct SortSink<'s, T: Object> {
     next: Box<dyn Sink<T> + 's>,
@@ -366,6 +376,7 @@ struct SortSink<'s, T: Object> {
     kept: RefCell<Vec<T>>,
     /// The length of the array, when it is known.
     size: Option<i64>,
+    longest: i64,
     /// Whether the source ever asked if this is done: then the next sinks
     /// are asked too.
     asked: bool,
@@ -387,9 +398,10 @@ impl<T: Object> Link<T, T> for Sort<T> {
     {
         Box::new(SortSink {
             next,
-            by: self.0,
+            by: self.by,
             kept: RefCell::default(),
             size: None,
+            longest: self.longest,
             asked: false,
             varied: varied.clone(),
             how: how.clone(),
@@ -399,6 +411,9 @@ impl<T: Object> Link<T, T> for Sort<T> {
 
 impl<T: Object> Sink<T> for SortSink<'_, T> {
     fn begin(&mut self, size: Option<i64>) -> Step {
+        if size.is_some_and(|size| size >= self.longest) {
+            return Err(illegal_argument("Stream size exceeds max array size"));
+        }
         self.size = size;
         Ok(())
     }
@@ -409,13 +424,30 @@ impl<T: Object> Sink<T> for SortSink<'_, T> {
             return Err(super::array::bad_index(n as i32, n));
         }
         self.kept.borrow_mut().push(x);
-        Ok(())
+        check_length(n as i64 + 1, self.longest)
     }
 
+    /// An iterator asks for it again after an exception of what comes next:
+    /// then all elements go there again.
     fn end(&mut self) -> Step {
         let n = self.kept.borrow().len();
         sorting::sort(&self.kept, 0, n, Some(&self.by), &|| ());
         let sorted = self.kept.take();
+        let given = self.give(&sorted);
+        if given.is_err() {
+            self.kept.replace(sorted);
+        }
+        given
+    }
+
+    fn done(&mut self) -> bool {
+        self.asked = true;
+        false
+    }
+}
+
+impl<T: Object> SortSink<'_, T> {
+    fn give(&mut self, sorted: &[T]) -> Step {
         if self.varied.get() {
             let is_tie = |two: &[T]| is_tie(self.by.compare(&two[0], &two[1]), &two[0], &two[1]);
             if sorted.windows(2).any(is_tie) {
@@ -425,19 +457,14 @@ impl<T: Object> Sink<T> for SortSink<'_, T> {
                 }
             }
         }
-        self.next.begin(Some(n as i64))?;
+        self.next.begin(Some(sorted.len() as i64))?;
         for x in sorted {
             if self.asked && self.next.done() {
                 break;
             }
-            self.next.accept(x)?;
+            self.next.accept(x.clone())?;
         }
         self.next.end()
-    }
-
-    fn done(&mut self) -> bool {
-        self.asked = true;
-        false
     }
 }
 

@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::collection::Action;
-use super::exceptions::illegal_state_message;
+use super::exceptions::{illegal_state_message, out_of_memory};
 use super::{OrThrow, Throwable};
 
 pub(super) type Step = Result<(), Throwable>;
@@ -167,6 +167,26 @@ pub(super) trait Stage<T> {
 
     /// What the source does when a stream over it is closed.
     fn on_close(&self) {}
+
+    /// Gives up the stage before it, which is dropped after this one.
+    fn before<'s>(&mut self) -> Option<Box<dyn Held<'s> + 's>>
+    where
+        Self: 's,
+    {
+        None
+    }
+}
+
+/// A stage that another one held, whatever its elements are.
+pub(super) trait Held<'a> {
+    /// The one before it, when no stream needs it any more.
+    fn before(&mut self) -> Option<Box<dyn Held<'a> + 'a>>;
+}
+
+impl<'a, T: 'static> Held<'a> for Rc<dyn Stage<T> + 'a> {
+    fn before(&mut self) -> Option<Box<dyn Held<'a> + 'a>> {
+        Rc::get_mut(self)?.before()
+    }
 }
 
 struct Head<'a, T> {
@@ -191,8 +211,12 @@ impl<T> Stage<T> for Head<'_, T> {
     }
 
     fn size(&self) -> Result<Option<i64>, Throwable> {
-        let mut source = self.source.borrow_mut();
-        Ok(source.as_mut().ok_or_else(no_source)?.size())
+        // It is not there while it is asked: a comparator of the program can
+        // close the stream meanwhile, and the last operation goes on.
+        let mut source = self.take()?;
+        let size = source.size();
+        self.source.replace(Some(source));
+        Ok(size)
     }
 
     fn start<'s>(
@@ -281,10 +305,37 @@ pub(super) struct Rules {
     pub(super) order: Order,
 }
 
-struct Operation<'a, A, L> {
-    before: Rc<dyn Stage<A> + 'a>,
+struct Operation<'a, A: 'static, L> {
+    /// `None` only when it is dropped.
+    before: Option<Rc<dyn Stage<A> + 'a>>,
     link: Cell<Option<L>>,
     rules: Rules,
+}
+
+impl<'a, A, L> Operation<'a, A, L> {
+    fn stage(&self) -> &(dyn Stage<A> + 'a) {
+        self.before.as_deref().expect("a stage before an operation")
+    }
+
+    fn give_up<'s>(&mut self) -> Option<Box<dyn Held<'s> + 's>>
+    where
+        Self: 's,
+        'a: 's,
+    {
+        let before: Rc<dyn Stage<A> + 's> = self.before.take()?;
+        Some(Box::new(before))
+    }
+}
+
+/// One stage after the other. A call for each inside that of the next would
+/// need more stack than there is for a stream that a loop made.
+impl<A, L> Drop for Operation<'_, A, L> {
+    fn drop(&mut self) {
+        let mut held = self.give_up();
+        while let Some(mut stage) = held {
+            held = stage.before();
+        }
+    }
 }
 
 impl<A, B, L: Link<A, B>> Stage<B> for Operation<'_, A, L> {
@@ -293,7 +344,7 @@ impl<A, B, L: Link<A, B>> Stage<B> for Operation<'_, A, L> {
     }
 
     fn size(&self) -> Result<Option<i64>, Throwable> {
-        let size = self.before.size()?;
+        let size = self.stage().size()?;
         Ok(self.rules.size.after(size))
     }
 
@@ -317,11 +368,18 @@ impl<A, B, L: Link<A, B>> Stage<B> for Operation<'_, A, L> {
             Order::Matters => false,
             Order::New => true,
         };
-        self.before.start(sink, how)
+        self.stage().start(sink, how)
     }
 
     fn on_close(&self) {
-        self.before.on_close();
+        self.stage().on_close();
+    }
+
+    fn before<'s>(&mut self) -> Option<Box<dyn Held<'s> + 's>>
+    where
+        Self: 's,
+    {
+        self.give_up()
     }
 }
 
@@ -397,7 +455,7 @@ impl<'a, T: 'static> Pipe<'a, T> {
         let before = self.take().or_throw();
         let short = before.facts().short || rules.facts.short;
         Pipe::over(Operation {
-            before,
+            before: Some(before),
             link: Cell::new(Some(link)),
             rules: Rules {
                 facts: Facts {
@@ -456,12 +514,18 @@ impl<'a, T: 'static> Pipe<'a, T> {
 
     /// The elements, for an array.
     pub(super) fn to_vec(&self) -> Result<Vec<T>, Throwable> {
+        self.to_vec_within(LONGEST)
+    }
+
+    /// The same where an array is shorter than `longest`.
+    pub(super) fn to_vec_within(&self, longest: i64) -> Result<Vec<T>, Throwable> {
         let stage = self.take()?;
         let size = stage.size()?;
         let mut kept = Vec::new();
         let array = InArray {
             kept: &mut kept,
             size,
+            longest,
         };
         run(&*stage, &How::default(), array)?;
         Ok(kept)
@@ -557,15 +621,29 @@ impl<T, F: FnMut(T) -> Result<bool, Throwable>> Sink<T> for Until<F> {
     }
 }
 
+/// How many elements are too many for the array of a stream.
+pub(super) const LONGEST: i64 = i32::MAX as i64 - 8;
+
+/// `OutOfMemoryError` for as many elements as no array has. The JDK gives up
+/// there too, for less when the JVM has less memory.
+pub(super) fn check_length(n: i64, longest: i64) -> Step {
+    match n < longest {
+        true => Ok(()),
+        false => Err(out_of_memory("Java heap space")),
+    }
+}
+
 /// An array for as many elements as there will be. One with a known size
 /// takes no other number of them.
 struct InArray<'s, T> {
     kept: &'s mut Vec<T>,
     size: Option<i64>,
+    longest: i64,
 }
 
 impl<T> Sink<T> for InArray<'_, T> {
     fn begin(&mut self, size: Option<i64>) -> Step {
+        check_length(self.size.unwrap_or(0), self.longest)?;
         match self.size {
             Some(fixed) if size != Some(fixed) => {
                 let size = size.unwrap_or(-1);
@@ -584,7 +662,7 @@ impl<T> Sink<T> for InArray<'_, T> {
             }
             _ => {
                 self.kept.push(x);
-                Ok(())
+                check_length(self.kept.len() as i64, self.longest)
             }
         }
     }
@@ -659,13 +737,17 @@ impl<T: 'static> Pull<'_, T> {
             if next.is_some() {
                 return Ok(next);
             }
+            let mut lost = Lost(Some(buffer));
             if running.done() || !running.one()? {
-                if self.finished {
-                    return Ok(None);
+                if !self.finished {
+                    running.end()?;
+                    self.finished = true;
+                    lost.0 = None;
+                    continue;
                 }
-                running.end()?;
-                self.finished = true;
+                return Ok(None);
             }
+            lost.0 = None;
         }
     }
 }
@@ -694,6 +776,19 @@ impl<T: 'static> Source<T> for Pull<'_, T> {
     fn in_any_order(&mut self, varied: &Varied) {
         self.how.any_order = true;
         self.how.varied = varied.clone();
+    }
+}
+
+/// Takes the first element out when it is dropped with a buffer: an exception
+/// leaves out the first of what came with it, and what is asked next goes on
+/// behind that.
+struct Lost<'b, T>(Option<&'b RefCell<VecDeque<T>>>);
+
+impl<T> Drop for Lost<'_, T> {
+    fn drop(&mut self) {
+        if let Some(Ok(mut buffer)) = self.0.map(RefCell::try_borrow_mut) {
+            buffer.pop_front();
+        }
     }
 }
 
