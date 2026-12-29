@@ -5299,6 +5299,58 @@ jvm::system::out_println(&jvm::concat!(subs.at(0).n, " ", subs.at(0).compare_to(
     assert_eq!(printed, "1 3 5 1 -5\n4 -5\n");
 }
 
+/// `equals(Q)` alone is not the `equals` that an `Option` has too, and
+/// `is_some` would say something else of one.
+#[test]
+fn an_equals_of_another_type_has_a_name_of_its_own() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Q {
+        final int n;
+        Q(int n) { this.n = n; }
+        boolean equals(Q o) { return o != null && o.n == n; }
+        boolean isSome() { return n > 1; }
+        boolean isNone() { return n < 1; }
+    }
+    static class Own {
+        @Override public boolean equals(Object o) { return o instanceof Own; }
+        @Override public int hashCode() { return 1; }
+    }
+    static class Both {
+        boolean equals(Both o) { return o != null; }
+        @Override public boolean equals(Object o) { return o instanceof Both; }
+        @Override public int hashCode() { return 1; }
+    }
+    static class Many {
+        boolean equals(Many a, Many b) { return a == b; }
+    }
+    public static void main(String[] args) {
+        Map<String, Q> m = new HashMap<>();
+        m.put("q", new Q(1));
+        m.put("r", new Q(1));
+        System.out.println(m.get("q").equals(m.get("r")) + " " + m.get("q").isSome() + " " + m.get("q").isNone());
+        System.out.println(List.of(new Own()).contains(new Own()) + " " + List.of(new Q(1)).contains(new Q(1)) + " " + new Both().equals(new Both()));
+    }
+}
+"#,
+    );
+    made.has(&[
+        "    pub fn equals_q(&self, o: &Option<Q>) -> bool {",
+        "    pub fn is_some_(&self) -> bool {",
+        "    pub fn is_none_(&self) -> bool {",
+        "    pub fn equals_both(&self, o: &Both) -> bool {",
+        "    pub fn equals_object(&self, o: &Option<jvm::V>) -> bool {",
+        "    pub fn equals_many_many(&self, a: &Many, b: &Many) -> bool {",
+    ]);
+    // The one that every object has keeps its name.
+    assert_eq!(
+        made.signature("Own::equals"),
+        "pub fn equals(&self, o: &Option<jvm::V>) -> bool"
+    );
+}
+
 /// An object that other code has when its constructor ends in an exception stays
 /// as far as it came.
 #[test]

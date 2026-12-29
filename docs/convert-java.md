@@ -24,8 +24,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - 파일 하나가 모듈 하나입니다. 모든 파일에 공통인 앞 폴더는 뺍니다(`tabbook/Line.java`는 `line`). `Main.java`는 `main_java`입니다.
 - 타입은 자기 이름입니다. 안쪽 클래스 `Main.Row`는 `Row`이고, 같은 이름이 있으면 `Row2`입니다. 나머지는 snake_case입니다.
-- Rust의 예약어는 `r#match`로, `self`와 `crate`처럼 그것도 안 되는 것은 `self_`로 씁니다. 규칙이나 Rust가 모든 타입에 주는 메서드의 이름(`clone`, `into`, `new`, `from`, `class_init` 등, `naming.rs`의 `OWN_METHODS`)도 뒤에 `_`를 붙입니다.
-- 이름이 같은 메서드가 둘 이상이면 **모두** 매개변수 타입을 붙입니다(`add(int)`는 `add_int`, `add(Object)`는 `add_object`). 하나라도 원래 이름을 남기면, `remove(int)`와 `remove(Integer)`처럼 Rust에서 인자 타입이 같은 둘 중 틀린 것을 불러도 컴파일되기 때문입니다. 재정의한 메서드는 언제나 같은 이름입니다. 생성자는 `new`이고 여럿이면 `new_int_int`입니다.
+- Rust의 예약어는 `r#match`로, `self`와 `crate`처럼 그것도 안 되는 것은 `self_`로 씁니다. 규칙이나 Rust가 모든 타입에 주는 메서드의 이름(`clone`, `into`, `new`, `from`, `class_init` 등, `naming.rs`의 `OWN_METHODS`)도 뒤에 `_`를 붙입니다. null일 수 있는 값은 `Option`이라, 그것이 스스로 답하는 `is_some`과 `is_none`도 그렇게 합니다.
+- 이름이 같은 메서드가 둘 이상이면 **모두** 매개변수 타입을 붙입니다(`add(int)`는 `add_int`, `add(Object)`는 `add_object`). 하나라도 원래 이름을 남기면, `remove(int)`와 `remove(Integer)`처럼 Rust에서 인자 타입이 같은 둘 중 틀린 것을 불러도 컴파일되기 때문입니다. 재정의한 메서드는 언제나 같은 이름입니다. `equals`는 `equals(Object)`만 그 이름이고, 다른 타입을 받는 것은 하나뿐이어도 `equals_q`입니다. 생성자는 `new`이고 여럿이면 `new_int_int`입니다.
 
 ### 타입
 

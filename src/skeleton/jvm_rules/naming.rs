@@ -9,7 +9,8 @@ use super::super::{RESERVED_MODULES, types::RESERVED_TYPE_NAMES};
 use super::decls::{Decls, Form, Id};
 use super::source::Kind;
 
-/// Method names the rules or Rust itself give every type.
+/// Method names the rules or Rust itself give every type, and those that say
+/// something of an `Option` where the check for `null` is forgotten.
 const OWN_METHODS: &[&str] = &[
     "as_ref",
     "asks",
@@ -31,7 +32,9 @@ const OWN_METHODS: &[&str] = &[
     "from_fn",
     "from_v",
     "into",
+    "is_none",
     "is_null",
+    "is_some",
     "narrowed",
     "ne",
     "new",
@@ -227,7 +230,9 @@ impl Names {
                 rust.insert(*group, name.clone());
                 continue;
             }
-            let overloaded = signatures[&(*family, *java)].len() > 1;
+            // `equals(Q)` alone is not the `equals` that every object has.
+            let other_equals = *java == "equals" && *signature != "equals(java.lang.Object)";
+            let overloaded = signatures[&(*family, *java)].len() > 1 || other_equals;
             let name = method(java, overloaded.then_some(signature));
             let free = |n: &str| {
                 taken
@@ -421,6 +426,8 @@ mod tests {
             ("into", "into_"),
             ("same", "same_"),
             ("asks", "asks_"),
+            ("isSome", "is_some_"),
+            ("isNone", "is_none_"),
             ("classInit", "class_init_"),
             ("match", "r#match"),
             ("type", "r#type"),
