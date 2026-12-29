@@ -6124,8 +6124,9 @@ fn names_and_records_take_time_in_proportion() {
     }
 }
 
-/// Interfaces that meet again at each of eleven steps are gone past once: four
-/// ways at each are four million.
+/// Interfaces that meet again at each of nine steps are gone past once: four
+/// ways at each are a quarter of a million. `javac` goes all of them, so more
+/// steps take it long.
 #[test]
 fn interfaces_that_meet_again_are_walked_once() {
     let steps = |count: usize| {
@@ -6149,8 +6150,8 @@ fn interfaces_that_meet_again_are_walked_once() {
         };
         (0..3).map(|_| once()).fold(f64::MAX, f64::min)
     };
-    let took = [took(5), took(11)];
-    assert!(took[1] < 40.0 * took[0], "{took:?}");
+    let took = [took(5), took(9)];
+    assert!(took[1] < 15.0 * took[0], "{took:?}");
 }
 
 /// Whether a name is always that of an array is found once: a cast of each
