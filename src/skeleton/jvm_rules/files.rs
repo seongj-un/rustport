@@ -302,10 +302,11 @@ const FACTS: &[(&[&str], &str)] = &[
     ),
 ];
 
-/// What the prompt of a function with these words says about files.
-pub(super) fn facts(program: &Program, tokens: &[Token]) -> Vec<String> {
+/// What the prompt of a function with these words says about files. `above`
+/// is the class of the JDK that the function's own class extends.
+pub(super) fn facts(program: &Program, tokens: &[Token], above: Option<&str>) -> Vec<String> {
     let used = |member: &&&str| {
-        is_named(tokens, member) && program.library_calls.iter().any(|call| call == *member)
+        is_named(tokens, member, above) && program.library_calls.iter().any(|call| call == *member)
     };
     let told = FACTS.iter().filter(|fact| fact.0.iter().any(|m| used(&m)));
     told.map(|fact| fact.1.to_string()).collect()
@@ -313,7 +314,7 @@ pub(super) fn facts(program: &Program, tokens: &[Token]) -> Vec<String> {
 
 /// Whether `tokens` may use the member: they have its name where a call, a
 /// method reference or a constant has it.
-fn is_named(tokens: &[Token], member: &str) -> bool {
+fn is_named(tokens: &[Token], member: &str, above: Option<&str>) -> bool {
     let Some((java, name)) = library::split(member) else {
         return false;
     };
@@ -323,19 +324,21 @@ fn is_named(tokens: &[Token], member: &str) -> bool {
     let mut words = tokens.iter().enumerate();
     words.any(|(i, t)| match name.split_once('(') {
         Some(("new", _)) => {
-            let above = t.is("super") && after(i) == "(" && java.ends_with("Exception");
-            t.is(class) && matches!(after(i), "(" | "::") || above
+            let made = t.is(class) && matches!(after(i), "(" | "::");
+            made || t.is("super") && after(i) == "(" && above == Some(java)
         }
         Some((method, _)) => {
             // `Files.write(..)` is not of a writer, `out.write(..)` not of
-            // `Files`. After `import static` there is nothing before the name.
+            // `Files`, `List.of(..)` not of `Path`. After `import static`
+            // there is nothing before the name.
+            let of_class = matches!(class, "Files" | "Paths") || method == "of";
             let of = match before(i, 1) {
                 "." | "::" => before(i, 2),
                 _ => class,
             };
             let same = match of {
                 "Files" | "Path" | "Paths" => of == class,
-                _ => !matches!(class, "Files" | "Paths"),
+                _ => !of_class,
             };
             same && t.is(method) && (after(i) == "(" || before(i, 1) == "::")
         }
@@ -414,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_member_is_told_where_its_name_can_be_it() {
-        let named = |source: &str, member: &str| is_named(&tokens(source, 1), member);
+        let named = |source: &str, member: &str| is_named(&tokens(source, 1), member, None);
         let write = "java.io.Writer.write(String)";
         let lines = "java.nio.file.Files.write(Path,Iterable,OpenOption[])";
         for (source, writer, files) in [
@@ -431,12 +434,29 @@ mod tests {
             assert_eq!(named(source, lines), files, "{source}");
         }
         let of = "java.nio.file.Path.of(String,String[])";
-        assert!(named("Path.of(a)", of) && !named("List.of(a)", "java.nio.file.Paths.get(..)"));
+        // After `import static java.nio.file.Path.of` nothing is before it.
+        for source in [
+            "Path.of(a)",
+            "java.nio.file.Path.of(a)",
+            "of(a)",
+            "Path::of",
+        ] {
+            assert!(named(source, of), "{source}");
+        }
+        for source in ["List.of(a)", "Optional.of(a)", "Map.of(a, b)", "List::of"] {
+            assert!(!named(source, of), "{source}");
+        }
+        let resolve = "java.nio.file.Path.resolve(Path)";
+        assert!(named("a.resolve(b)", resolve) && named("Path::resolve", resolve));
         let made = "java.io.FileReader.new(String)";
         assert!(named("new FileReader(name)", made) && named("FileReader::new", made));
         assert!(!named("FileReader in = null; super(name);", made));
         let lost = "java.nio.file.NoSuchFileException.new(String,String,String)";
-        assert!(named("super(file, null, why);", lost));
+        // The class of the constructor extends it, or another one.
+        let extends =
+            |above: Option<&str>| is_named(&tokens("super(file, null, why);", 1), lost, above);
+        assert!(extends(Some("java.nio.file.NoSuchFileException")));
+        assert!(!extends(Some("java.nio.file.FileSystemException")) && !extends(None));
         assert!(named(
             "f(CREATE)",
             "java.nio.file.StandardOpenOption.CREATE"

@@ -6067,6 +6067,8 @@ public class Main {
     );
     let told = "An exception of `java.nio.file` made with `(file, other, reason)` is `jvm::Throwable::for_files(class, file, other, reason)`, with the full name of its class.";
     assert_eq!(made.told("NoBook::new"), [told]);
+    // Its `super(..)` is `NoBook`.
+    assert_eq!(made.told("NoPage::new"), [] as [&str; 0]);
     assert_eq!(made.told("Main::main"), [told]);
     assert_eq!(made.told("Main::of"), [] as [&str; 0]);
     let built = made.built(&[
