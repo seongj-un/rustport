@@ -4553,6 +4553,132 @@ fn what_differs_from_run_to_run_is_listed_and_nothing_else() {
     );
 }
 
+/// The end of these streams gives the same in every order, but their
+/// functions show in which order they were called: one in a line.
+#[test]
+fn a_function_of_a_stream_that_shows_the_order_is_listed() {
+    let program = read_files(&[
+        (
+            "Fields.java",
+            r#"import java.util.*;
+import java.util.stream.*;
+
+class Fields {
+    static int calls;
+    int seen;
+
+    int own(Set<Integer> in) {
+        return in.stream().mapToInt(x -> { seen = x; return x; }).sum();
+    }
+
+    static long run(Item item, int[] total) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        return all.stream().filter(x -> total[0]++ > 0).count()
+            + all.stream().collect(Collectors.toMap(x -> x, x -> calls += x)).size()
+            + all.stream().sorted((a, b) -> { item.count += a; return a - b; }).toList().size();
+    }
+}
+
+class Item {
+    int count;
+}
+"#,
+        ),
+        (
+            "Calls.java",
+            r#"import java.util.*;
+import java.util.function.*;
+import java.util.stream.*;
+
+class Calls {
+    static long one(Set<Integer> kept) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        return all.stream().map(x -> { System.out.println(x); return x; }).count()
+            + all.stream().filter(kept::add).count()
+            + all.stream().filter(x -> kept.add(x / 2)).count();
+    }
+}
+
+class More {
+    static long two(Iterator<String> names, Random random) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        return all.stream().map(x -> names.next() + x).collect(Collectors.toSet()).size()
+            + all.stream().mapToInt(x -> x * random.nextInt(9)).sum();
+    }
+}
+"#,
+        ),
+        (
+            "Main.java",
+            r#"import java.util.*;
+import java.util.function.*;
+import java.util.stream.*;
+
+class Main {
+    static int twice(int x) {
+        return x * 2;
+    }
+
+    static long three(StringBuilder text, List<Integer> list) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        long n = all.stream().anyMatch(x -> { text.append(x); return x == 2; }) ? 1 : 0;
+        return n + all.stream().collect(Collectors.summingInt(new ToIntFunction<Integer>() {
+            public int applyAsInt(Integer x) {
+                Collections.addAll(list, x);
+                return x;
+            }
+        }));
+    }
+
+    /** None of these shows it. */
+    static long quiet(int[] total, Set<Integer> kept) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        int calls = 0;
+        return all.stream().map(x -> { int y = x; y += 1; y++; return y; }).count()
+            + all.stream().map(x -> { List<Integer> two = new ArrayList<>(); two.add(x); two.add(x); return two; }).count()
+            + all.stream().map(x -> { int[] a = new int[2]; a[0] = x; a[1]++; return a[0] + a[1]; }).mapToInt(x -> x).sum()
+            + all.stream().map(x -> new StringBuilder().append(x).append(kept.size()).toString()).collect(Collectors.toSet()).size()
+            + all.stream().map(x -> { Item made = new Item(); made.count = x; return made; }).mapToInt(i -> ++i.count).sum()
+            + all.stream().map(Main::twice).sorted().peek(System.out::println).filter(x -> total[0]++ > 0).count()
+            + all.stream().filter(new HashSet<>(List.of(calls++, 2))::contains).count()
+            + List.of(1, 2, 3).stream().filter(x -> kept.add(x)).peek(x -> total[0] += x).count();
+    }
+
+    public static void main(String[] args) {
+        long n = new Fields().own(Set.of(1, 2)) + Fields.run(new Item(), new int[1]);
+        n += Calls.one(new HashSet<>()) + More.two(List.of("a", "b", "c").iterator(), new Random(1));
+        n += three(new StringBuilder(), new ArrayList<>()) + quiet(new int[1], new HashSet<>());
+        System.out.println(n);
+    }
+}
+"#,
+        ),
+    ]);
+    let listed = program.unsupported.iter().map(|u| {
+        assert!(
+            u.construct == "order that differs from run to run (Set.of)",
+            "{u:?}"
+        );
+        (u.file.as_str(), u.line)
+    });
+    assert_eq!(
+        listed.collect::<Vec<_>>(),
+        [
+            ("Calls.java", 8),
+            ("Calls.java", 9),
+            ("Calls.java", 10),
+            ("Calls.java", 17),
+            ("Calls.java", 18),
+            ("Fields.java", 9),
+            ("Fields.java", 14),
+            ("Fields.java", 15),
+            ("Fields.java", 16),
+            ("Main.java", 12),
+            ("Main.java", 13),
+        ]
+    );
+}
+
 #[test]
 fn patterns_in_a_switch_are_read_where_the_jdk_has_them() {
     let read = extract_java(&fixture("modern"));
