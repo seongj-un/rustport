@@ -5672,7 +5672,6 @@ fn the_sample_compiles_and_tells_what_the_runtime_lacks() {
             "tabbook/BookReader.java:29: the JVM runtime has no java.nio.file.Path.of(String,String[])",
             "tabbook/BookReader.java:52: the JVM runtime has no String.split with the pattern \"\\\\s+\"",
             "tabbook/Main.java:45: the JVM runtime has no java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])",
-            "tabbook/Main.java:48: the JVM runtime has no java.util.Collection.stream()",
             "tabbook/Main.java:49: the JVM runtime has no java.util.stream.Stream.filter(Predicate)",
             "tabbook/Main.java:50: the JVM runtime has no java.util.stream.Stream.map(Function)",
             "tabbook/Main.java:51: the JVM runtime has no java.util.stream.Collectors.joining(CharSequence)",

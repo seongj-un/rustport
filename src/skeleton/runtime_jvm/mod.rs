@@ -60,6 +60,8 @@ mod decimal;
 mod deque;
 mod disk;
 pub mod double;
+mod double_stream;
+mod double_summary_statistics;
 mod entry;
 mod enum_map;
 mod enum_set;
@@ -86,21 +88,30 @@ mod hash_table;
 mod hash_trees;
 mod input_stream;
 mod input_stream_reader;
+mod int_stream;
+mod int_summary_statistics;
 pub mod integer;
 mod iterator;
 mod linked_list;
 mod list;
 mod list_iterator;
 pub mod long;
+mod long_stream;
+mod long_summary_statistics;
 mod map;
 pub mod math;
+mod number_stream;
 mod object;
 pub mod objects;
 mod optional;
+mod optional_double;
+mod optional_int;
+mod optional_long;
 mod output_stream;
 mod output_stream_writer;
 mod past_arrays;
 mod path;
+mod pipeline;
 mod print_stream;
 mod print_writer;
 mod priority_queue;
@@ -117,7 +128,10 @@ pub mod short;
 mod sorted_set;
 mod sorting;
 mod stack;
+mod stages;
 mod standard_open_option;
+mod stream;
+mod stream_sources;
 pub mod strict_math;
 mod string;
 mod string_builder;
@@ -157,6 +171,10 @@ pub use deque::Deque;
 
 pub(crate) use disk::seal_mode_caps;
 #[allow(unused_imports)]
+pub use double_stream::DoubleStream;
+#[allow(unused_imports)]
+pub use double_summary_statistics::DoubleSummaryStatistics;
+#[allow(unused_imports)]
 pub use entry::{Entry, SimpleEntry};
 #[allow(unused_imports)]
 pub use enum_map::EnumMap;
@@ -187,11 +205,19 @@ pub use input_stream::InputStream;
 #[allow(unused_imports)]
 pub use input_stream_reader::InputStreamReader;
 #[allow(unused_imports)]
+pub use int_stream::IntStream;
+#[allow(unused_imports)]
+pub use int_summary_statistics::IntSummaryStatistics;
+#[allow(unused_imports)]
 pub use iterator::{Iterable, Iterate, Iterator};
 #[allow(unused_imports)]
 pub use linked_list::LinkedList;
 #[allow(unused_imports)]
 pub use list::List;
+#[allow(unused_imports)]
+pub use long_stream::LongStream;
+#[allow(unused_imports)]
+pub use long_summary_statistics::LongSummaryStatistics;
 #[allow(unused_imports)]
 pub use map::Map;
 #[allow(unused_imports)]
@@ -200,6 +226,12 @@ pub use math::{Int, Num};
 pub use object::{Object, V, Value, identity_text};
 #[allow(unused_imports)]
 pub use optional::Optional;
+#[allow(unused_imports)]
+pub use optional_double::OptionalDouble;
+#[allow(unused_imports)]
+pub use optional_int::OptionalInt;
+#[allow(unused_imports)]
+pub use optional_long::OptionalLong;
 #[allow(unused_imports)]
 pub use output_stream::OutputStream;
 #[allow(unused_imports)]
@@ -227,6 +259,8 @@ pub use stack::Stack;
 #[allow(unused_imports)]
 pub use standard_open_option::StandardOpenOption;
 #[allow(unused_imports)]
+pub use stream::Stream;
+#[allow(unused_imports)]
 #[cfg(test)]
 pub use string::COPIES;
 #[allow(unused_imports)]
@@ -249,7 +283,7 @@ pub use writer::Writer;
 
 /// Stops the program where the JDK goes on with an answer this runtime does
 /// not know. A panic, not an exception: the program must not catch it and
-/// go on with something else.
+/// go on with something else. The rules write calls of it into the program.
 pub(crate) fn unsupported(what: &str) -> ! {
     panic!("{what} is outside rustport's JVM runtime");
 }
@@ -386,3 +420,70 @@ pub(crate) use {
     concat_values as concat, error_print_format as eprintf, format_values as format,
     hash_values as hash, print_format as printf, value_list as values,
 };
+
+/// What the runtime's own tests need and a program does not: streams over
+/// something other than the system's, the strict readers and writers of
+/// `Files`, and `readAllBytes` with less room.
+#[cfg(test)]
+pub(crate) mod for_tests {
+    use std::io::{Read, Write};
+
+    use super::input_stream::Most;
+    use super::{
+        Array, InputStream, InputStreamReader, OutputStream, OutputStreamWriter, Path, PrintStream,
+        Reader, Throwable, Writer, files,
+    };
+
+    /// `System.in` when it is a file.
+    pub(crate) fn input(from: impl Read + 'static) -> InputStream {
+        InputStream::over(from)
+    }
+
+    /// `System.in` when it is a pipe.
+    pub(crate) fn piped_input(from: impl Read + 'static) -> InputStream {
+        InputStream::waited(from)
+    }
+
+    pub(crate) fn output(to: impl Write + 'static) -> PrintStream {
+        PrintStream::over(to)
+    }
+
+    pub(crate) fn strict_reader(from: InputStream) -> Reader {
+        InputStreamReader::made(from, "", true)
+    }
+
+    pub(crate) fn strict_writer(to: OutputStream) -> Writer {
+        OutputStreamWriter::made(to, "", true)
+    }
+
+    /// The most bytes of a file whose length is known, and of what is
+    /// counted as it comes.
+    pub(crate) fn most_bytes() -> [u64; 2] {
+        [Most::OF_JAVA.known, Most::OF_JAVA.counted]
+    }
+
+    fn most([known, counted]: [u64; 2]) -> Most {
+        Most { known, counted }
+    }
+
+    /// What `readAllBytes` says of a file that long, of that many bytes that
+    /// came, and of a file that has that many when its length was another.
+    pub(crate) fn check_length(bytes: u64) -> [Result<(), Throwable>; 3] {
+        let java = Most::OF_JAVA;
+        [
+            java.check_known(bytes, super::JString::default),
+            java.check_counted(bytes as usize),
+            java.check_grown(bytes as usize),
+        ]
+    }
+
+    /// `readAllBytes` where an array holds no more than `room`.
+    pub(crate) fn rest(from: &InputStream, room: [u64; 2]) -> Result<Array<i8>, Throwable> {
+        from.rest(most(room))
+    }
+
+    /// `Files.readAllBytes` where an array holds no more than `room`.
+    pub(crate) fn file_length(path: &Path, room: [u64; 2]) -> Result<usize, Throwable> {
+        files::bytes(path, most(room)).map(|bytes| bytes.len())
+    }
+}

@@ -11,6 +11,7 @@ use super::fixed_set::{
 use super::hash_table::{HashTable, Order, spread};
 use super::map::{Change, Each, MapOps, Refusal, View, Views, When};
 use super::red_black::NONE;
+use super::stream_sources::Start;
 use super::sub_map::{Bound, SortedOps};
 use super::{Collection, Comparator, Entry, Iterator, Map, Object, Set, Throwable, TreeMap, views};
 
@@ -367,6 +368,10 @@ impl<K: Object, V: Object, M: MapOps<K, V> + ?Sized> MapOps<K, V> for ReadOnly<K
 
     fn replace_all(self: Rc<Self>, _change: &mut Each<'_, K, V>) -> Result<(), Throwable> {
         unsupported_operation()
+    }
+
+    fn source(self: Rc<Self>, view: View) -> Start<Rc<Pair<K, V>>> {
+        self.of.clone().source(view)
     }
 
     fn each_of_view(self: Rc<Self>, action: &mut Each<'_, K, V>) -> Result<(), Throwable> {

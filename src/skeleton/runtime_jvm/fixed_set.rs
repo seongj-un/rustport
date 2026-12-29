@@ -13,6 +13,7 @@ use super::hash_table::{HashTable, Order, spread};
 use super::red_black::NONE;
 use super::set::{remove_all_of_set, retain_all};
 use super::sorted_set::SortedSetOps;
+use super::stream_sources::Start;
 use super::sub_map::Bound;
 use super::{Collection, Comparator, Iterate, Iterator, Object, Set, Throwable, TreeSet, throw};
 
@@ -382,6 +383,10 @@ impl<T: Object> CollectionOps<T> for ReadOnly<T> {
 
     fn clear(self: Rc<Self>) {
         unsupported_operation()
+    }
+
+    fn source(self: Rc<Self>) -> Start<T> {
+        self.of.0.clone().source()
     }
 
     fn for_each(self: Rc<Self>, action: &mut Action<'_, T>) -> Result<(), Throwable> {

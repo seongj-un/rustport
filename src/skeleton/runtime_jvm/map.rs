@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::entry::{Pair, SetValue};
 use super::erased::{Erased, Family};
 use super::exceptions::{null_pointer, unsupported_operation};
+use super::stream_sources::{self, Start};
 use super::views;
 use super::{
     Collection, Comparator, Entry, Iterator, JString, Object, OrThrow, Set, Throwable, attempt,
@@ -205,6 +206,11 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
     /// `replaceAll`.
     fn replace_all(self: Rc<Self>, change: &mut Each<'_, K, V>) -> Result<(), Throwable> {
         self.for_each(change)
+    }
+
+    /// What a stream of a view takes its entries from.
+    fn source(self: Rc<Self>, _view: View) -> Start<Rc<Pair<K, V>>> {
+        stream_sources::of_map(self)
     }
 
     /// `forEach` of a view.
