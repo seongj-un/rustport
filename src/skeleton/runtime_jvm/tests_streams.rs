@@ -1339,7 +1339,12 @@ const STATES: &[Program] = &[
         let some = |numbers: &[i32]| Stream::of(numbers.to_vec()).map(|x| refuse(x, 2));
         let used = Stream::of([1]);
         used.count()?;
-        // This exception does not come as a result.
+        // This exception does not come as a result, here and after `sorted()`.
+        let again = used.clone();
+        let sorted = Stream::of([3, 1, 2]).sorted().peek(move |x| match x {
+            2 => again.skip(1).map(drop),
+            _ => Ok(()),
+        });
         let uses = Stream::of([1, 2]).flat_map(move |x| {
             let used = used.clone();
             let three = Stream::of([x * 10, x * 10 + 1, x * 10 + 2]);
@@ -1358,6 +1363,7 @@ const STATES: &[Program] = &[
                     .map(|x| refuse(x, 2))
                     .iterator(),
             ),
+            go_on(&sorted.iterator()),
             go_on(&Stream::concat(&some(&[1, 2, 3]), &Stream::of([8, 9])).iterator()),
         ]
         .concat())

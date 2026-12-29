@@ -492,6 +492,7 @@ public class JvmStreams extends JvmCases {
             used.count();
             Stream<Integer> uses = Stream.of(1, 2).flatMap(x -> Stream.of(x * 10, x * 10 + 1, x * 10 + 2).peek(y -> { if (y == 12) used.skip(1); }));
             return goOn(uses.iterator()) + goOn(Stream.of(1, 2, 3, 4).map(x -> refuse(x, 2)).iterator()) + goOn(tens.get().iterator()) + goOn(Stream.of(3, 1, 2).sorted().map(x -> refuse(x, 2)).iterator())
+                + goOn(Stream.of(3, 1, 2).sorted().peek(x -> { if (x == 2) used.skip(1); }).iterator())
                 + goOn(Stream.concat(Stream.of(1, 2, 3).map(x -> refuse(x, 2)), Stream.of(8, 9)).iterator());
         });
         all.put("an iterator of a list that grows", () -> {

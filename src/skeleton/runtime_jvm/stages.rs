@@ -427,17 +427,14 @@ impl<T: Object> Sink<T> for SortSink<'_, T> {
         check_length(n as i64 + 1, self.longest)
     }
 
-    /// An iterator asks for it again after an exception of what comes next:
-    /// then all elements go there again.
+    /// An iterator asks for it again after an exception of what comes next,
+    /// also one that no `Result` carries: then all elements go there again.
     fn end(&mut self) -> Step {
         let n = self.kept.borrow().len();
         sorting::sort(&self.kept, 0, n, Some(&self.by), &|| ());
-        let sorted = self.kept.take();
-        let given = self.give(&sorted);
-        if given.is_err() {
-            self.kept.replace(sorted);
-        }
-        given
+        self.give(n)?;
+        self.kept.take();
+        Ok(())
     }
 
     fn done(&mut self) -> bool {
@@ -447,22 +444,23 @@ impl<T: Object> Sink<T> for SortSink<'_, T> {
 }
 
 impl<T: Object> SortSink<'_, T> {
-    fn give(&mut self, sorted: &[T]) -> Step {
+    fn give(&mut self, n: usize) -> Step {
         if self.varied.get() {
             let is_tie = |two: &[T]| is_tie(self.by.compare(&two[0], &two[1]), &two[0], &two[1]);
-            if sorted.windows(2).any(is_tie) {
+            if self.kept.borrow().windows(2).any(is_tie) {
                 match self.how.any_order {
                     true => self.how.varied.set(true),
                     false => unsupported(TIE),
                 }
             }
         }
-        self.next.begin(Some(sorted.len() as i64))?;
-        for x in sorted {
+        self.next.begin(Some(n as i64))?;
+        for i in 0..n {
             if self.asked && self.next.done() {
                 break;
             }
-            self.next.accept(x.clone())?;
+            let x = self.kept.borrow()[i].clone();
+            self.next.accept(x)?;
         }
         self.next.end()
     }
