@@ -13205,3 +13205,111 @@ fn a_method_kept_off_what_a_function_gives_back_stops() {
         assert_eq!(reasons, expected, "{kept}");
     }
 }
+
+/// Second review of PR #381: what a comprehension gathers is as deep in what
+/// it reads as its `for` says, `c` of `for k, c in d.items()` in the pairs
+/// and of `for row in rows for c in row` in each row.
+const GATHERED_BY_A_COMPREHENSION: &str = r#"class Cell:
+    def __init__(self) -> None:
+        self.on = False
+
+    def turn(self) -> None:  # &mut self
+        self.on = True
+
+
+class Board:
+    def __init__(self) -> None:
+        self.rows: list[list[Cell]] = [[Cell()]]
+        self.cells: list[Cell] = [Cell()]
+        self.named: dict[str, Cell] = {"a": Cell()}
+
+    def of_items(self) -> dict[str, Cell]:  #
+        return {k: c for k, c in self.named.items() if not c.on}
+
+    def of_enumerate(self) -> list[Cell]:  #
+        return [c for i, c in enumerate(self.cells) if i]
+
+    def of_zip(self, flags: list[bool]) -> list[Cell]:  #
+        return [c for c, flag in zip(self.cells, flags) if flag]
+
+    def of_rows(self) -> list[Cell]:  #
+        return [c for row in self.rows for c in row]
+
+    def of_numbered_rows(self) -> list[Cell]:  #
+        return [c for i, row in enumerate(self.rows) if i for c in row]
+
+    def of_fresh(self) -> list[Cell]:  #
+        return [c for row in [[Cell()], [Cell()]] for c in row]
+
+    def of_names(self) -> list[str]:  #
+        return [k for k, c in self.named.items()]
+
+    def turn_items(self) -> None:  # &mut self
+        for c in self.of_items().values():
+            c.turn()
+
+    def turn_enumerate(self) -> None:  # &mut self
+        for c in self.of_enumerate():
+            c.turn()
+
+    def turn_zip(self) -> None:  # &mut self
+        for c in self.of_zip([True]):
+            c.turn()
+
+    def turn_rows(self) -> None:  # &mut self
+        for c in self.of_rows():
+            c.turn()
+
+    def turn_numbered_rows(self) -> None:  # &mut self
+        self.of_numbered_rows()[0].on = True
+
+    def turn_first(self) -> None:  # &mut self
+        max((c for k, c in self.named.items()), key=lambda c: c.on).turn()
+
+    def turn_fresh(self) -> None:  #
+        for c in self.of_fresh():
+            c.turn()
+
+    def more_items(self) -> None:  #
+        found = self.of_items()
+        found["b"] = Cell()
+
+    def more_rows(self) -> None:  #
+        found = self.of_rows()
+        found.append(Cell())
+
+
+def turn_here(named: dict[str, Cell]) -> None:  # mut named
+    todo = [c for k, c in named.items() if not c.on]
+    for c in todo:
+        c.turn()
+
+
+def turn_rows_here(rows: list[list[Cell]]) -> None:  # mut rows
+    for c in [c for row in rows for c in row]:
+        c.turn()
+
+
+def shadowed(c: Cell, rows: list[list[Cell]]) -> list[Cell]:  #
+    return [c for c in [Cell(), Cell()]]
+
+
+def turn_shadowed(c: Cell) -> None:  #
+    shadowed(c, [])[0].turn()
+
+
+def more_here(named: dict[str, Cell]) -> int:  #
+    todo = [c for k, c in named.items() if not c.on]
+    todo.append(Cell())
+    return len(todo)
+
+
+turn_here({})
+"#;
+
+#[test]
+fn a_change_of_what_a_comprehension_gathers_changes_what_it_reads() {
+    let (found, expected) = effects(GATHERED_BY_A_COMPREHENSION);
+    assert_eq!(expected.len(), 22);
+    assert_eq!(found, expected);
+}

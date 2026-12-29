@@ -5973,6 +5973,17 @@ def copy_of(owners, steps=1):
     return held_in(parts_of(owners, steps))
 
 
+def item_for(target, owners, name):
+    """What of `owners` a name in the target of a `for` takes (`t` of `k, t`),
+    None where the name is not there."""
+    if isinstance(target, ast.Name):
+        return owners if target.id == name else None
+    if isinstance(target, ast.Starred):
+        return item_for(target.value, owners, name)
+    found = [item_for(t, parts_of(owners), name) for t in target.elts] if isinstance(target, (ast.Tuple, ast.List)) else []
+    return next((each for each in found if each is not None), None)
+
+
 def paired(target, value):
     """The (target, value) of each name of `a, b = self.rows, more`; the two
     themselves for any other assignment."""
@@ -6184,18 +6195,20 @@ class Analyzer:
         """`value` of a comprehension: `[row for row in self.rows if
         row.done]`."""
         made = e.value if isinstance(e, ast.DictComp) else e.elt
-        for gen in e.generators:
-            if isinstance(made, ast.Name) and made.id in {n.id for n in ast.walk(gen.target) if isinstance(n, ast.Name)}:
-                return copy_of(self.value(gen.iter))
-        found = []
+        item, found = None, []
 
         def read():
+            nonlocal item
             for gen in e.generators:
-                self.bind(gen.target, parts_of(self.value(gen.iter)))
-            found.extend(self.value(made))
+                owners = parts_of(self.value(gen.iter))
+                taken = item_for(gen.target, owners, made.id) if isinstance(made, ast.Name) else None
+                item = item if taken is None else taken
+                self.bind(gen.target, owners)
+            if item is None:
+                found.extend(self.value(made))
 
         self.branch(read)
-        return self.perhaps(held_in(found))
+        return self.perhaps(held_in(found)) if item is None else held_in(item)
 
     def given_back(self, node):
         """`value` of a call."""
