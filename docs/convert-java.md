@@ -24,7 +24,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 시스템 프롬프트(`src/fill/prompt.rs`의 `SYSTEM_JAVA`)는 뼈대와 런타임이 정한 것을 본문에서 어떻게 쓰는지만 적습니다.
   - 정수는 넘칩니다: `+`는 `wrapping_add`, `/`는 `jvm::div(a, b)?`. `byte`, `short`, `char`는 먼저 `i32`가 됩니다. 글자의 길이와 자리는 UTF-16 단위입니다.
   - 예외는 `Err`와 `?`이고, `Result`가 없는 함수에서는 `.or_throw()`입니다. `try`는 언제나 `jvm::attempt(|| ..)`입니다. `Result`가 없는 호출에서 나온 예외도 여기서 잡히기 때문입니다. `catch`는 적힌 순서로 보고, 잡지 않은 것은 그대로 넘깁니다.
-  - `finally`는 `catch`까지 끝난 뒤 한 번 돌고, 거기서 나온 것이 앞의 것을 대신합니다. try-with-resources는 나중에 연 것부터 닫고 나서 `catch`와 `finally`로 갑니다. 닫다가 난 예외는 본문의 예외에 `add_suppressed`로 붙습니다.
+  - `finally`는 `catch`까지 끝난 뒤 한 번 돌고, 거기서 나온 것이 앞의 것을 대신합니다. try-with-resources는 자원마다 `try` 하나로, 앞의 것 안에 다음 것이 들어갑니다. 그래서 다음 것을 열다가 실패해도 앞의 것은 닫습니다. 닫다가 난 예외는 먼저 난 예외에 `add_suppressed`로 붙고, 모두 닫은 뒤에 `catch`와 `finally`로 갑니다.
   - 정적 초기화는 규칙이 합니다. 본문은 `class_init()`을 부르지 않고, `hello`와 `hello_body`가 있으면 `hello`를 부릅니다.
   - 출력과 종료, 파일은 런타임으로만 합니다. 파일이나 폴더를 만드는 함수는 이름이 `rt_`로 시작하고, 원본의 그 함수가 부르는 곳에서 부르는 만큼만 부릅니다.
 - 사용자 프롬프트는 런타임 개요, 크레이트 개요, 그 모듈의 Java 소스, 채울 자리의 순서입니다. 런타임 개요는 한 변환에서 언제나 같습니다.

@@ -55,7 +55,7 @@ fn the_java_system_prompt_holds_the_rules_of_the_bodies() {
         "Overloads have their parameter types in their names (add_int)",
         "a function in a variable is an Rc",
         "A return or an exception of the finally code takes its place.",
-        "the last opened first and none that is null, and only then run catch and finally",
+        "also when the next one did not open, close the first once unless it is null",
         "equals, hashCode, toString and compareTo of the crate's types go through jvm::Object",
         "HashMap and HashSet are walked in the JDK's order",
         "System.exit(n) is jvm::system::exit(n): it runs no finally and closes nothing",

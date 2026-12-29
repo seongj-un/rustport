@@ -372,10 +372,11 @@ what no clause takes goes on as it is. `return`, `break` and `continue` in a try
 let it give what is to happen and do that after it.
 - finally: run the catch clauses in a jvm::attempt too, keep what came out, run the finally code once, \
 and only then go on with what was kept. A return or an exception of the finally code takes its place.
-- try with resources: open them in order; when the body is done, whatever came out, close them once \
-each, the last opened first and none that is null, and only then run catch and finally. The exception \
-of the body goes on and takes one of a close() with it (e.add_suppressed(&closing)?); without one, that \
-of the close() goes on.
+- try with resources: each resource is a try of its own inside that of the one before it. Open the \
+first; then, in a jvm::attempt, open the next and so on down to the body; whatever came out of that, also \
+when the next one did not open, close the first once unless it is null. An exception that is there \
+already goes on and takes one of the close() with it (e.add_suppressed(&closing)?); without one, that of \
+the close() goes on. Only after the last close() run catch and finally.
 - Java works out operands and arguments from left to right, each once. Put them in `let`s where Rust \
 would do it in another order or borrows too long.
 - Static initialization is the rules': never call class_init(). Where the crate has hello and hello_body, \
