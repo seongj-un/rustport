@@ -1,6 +1,6 @@
 # 중간 표현
 
-언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. Java 프런트엔드(`frontends/java`)도 같습니다(issue #344). 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
+언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. Java(`frontends/java`, issue #344)와 Kotlin(`frontends/kotlin`, issue #345) 프런트엔드도 같고, Kotlin은 아직 `convert`가 부르지 않습니다. 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
 
 ## 원칙
 
@@ -36,7 +36,7 @@
 - `regex_patterns`(Python만, issue #182): 규칙이 `py::pattern::Pattern`으로 쓸 패턴. `file`, `line`, `source`(`re` 호출), `rust`(번역한 패턴), `groups`(이름과 번호), `repeats`(`sub`·`split`·`findall`·`finditer`도 Python과 같은지), `uses`(쓰는 줄), 그리고 `name`과 `constant`(모듈 상수), `class`(클래스 속성. 그 클래스의 `fields`에는 없습니다). 없으면 빠집니다.
 - `enum_values`(TypeScript만, issue #271): 다른 파일에 선언한 `enum`의 멤버를 쓰는 곳. `file`, `line`, `declared`(선언한 파일), `enum`, `member`(쓴 그대로, `Result.HomeWin`), `value`(`"H"`나 `5`). `enum` 자체를 쓰는 곳(`Object.keys(Level)`)에는 멤버를 모두 적습니다. 실행 중에 계산하는 값은 적지 않습니다. 없으면 빠집니다.
 - `waits`(TypeScript만, issue #269): `async` 함수가 시작하는 줄과 약속을 기다리는 줄(`await f()`, 진입 파일의 마지막 `main()`). `file`과 `line`. 모두 적힌 순서대로 실행되므로 뼈대에서는 보통 함수와 호출이고, 프롬프트에 그렇게 적습니다. 없으면 빠집니다.
-- `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부), `by_interface`(trait이 된 interface로 부른 메서드가 줌, issue #157. `false`면 빠짐). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 준 함수가 그 값을 꺼내고 비웠으면(`const all = this.rows; this.rows = []; return all;`) 더는 객체의 일부가 아니므로 넣지 않습니다. 다른 열쇠를 지우거나, 지운 뒤 다른 `return`이나 `throw`로 끝나는 가지는 세지 않습니다. 꺼냈는지 알 수 없는 것(`this.rows = this.rows.filter(..)`)이 있으므로 프롬프트는 "값이 아직 그 안에 있으면"이라고 적습니다. 한 문장에는 값 5개, 한 슬롯에는 문장 8개까지만 적고 나머지는 개수와 줄 번호로 적습니다. 없으면 빠집니다.
+- `copy_changes`(TypeScript만, issue #156): 함수, 메서드, getter가 준 최상위 값이나 객체의 일부를 받은 쪽이 바꾸는 자리. `file`, `line`, `from`(준 함수의 이름), `values`(그 값이거나 그 값을 담은 상수의 `file`과 `name`), `of_object`(그 메서드를 부른 객체의 일부), `of_params`(넘긴 인자가 그 값이거나 그 값을 담은, `from`의 매개변수 이름. 없으면 빠집니다. issue #278), `by_interface`(trait이 된 interface로 부른 메서드가 줌, issue #157. `false`면 빠짐). Rust에서는 사본이므로 뼈대가 프롬프트에 원래 자리에서 바꾸라고 적습니다. 준 함수가 그 값을 꺼내고 비웠으면(`const all = this.rows; this.rows = []; return all;`) 더는 객체의 일부가 아니므로 넣지 않습니다. 다른 열쇠를 지우거나, 지운 뒤 다른 `return`이나 `throw`로 끝나는 가지는 세지 않습니다. 꺼냈는지 알 수 없는 것(`this.rows = this.rows.filter(..)`)이 있으므로 프롬프트는 "값이 아직 그 안에 있으면"이라고 적습니다. 한 문장에는 값 5개, 한 슬롯에는 문장 8개까지만 적고 나머지는 개수와 줄 번호로 적습니다. 없으면 빠집니다.
 - `prints`(TypeScript만, 비어 있으면 빠짐, issue #268): `console.log`, `info`, `debug`, `error`, `warn`이 문자열 하나가 아닌 것을 찍는 자리. `file`, `line`, `shapes`(문자열, 숫자, 불리언이 아닌 인자마다 `text`는 인자의 소스, `shape`는 Node가 보여 주는 모양)
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
 - `library_calls`: C와 Go, Java만 채우고, 비어 있으면 JSON에서 빠집니다. Java는 아래 "Java 필드"에 적은 대로 쓰고, 다음은 C와 Go의 설명입니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(C는 `sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184. Go는 `fmt.Scan`과 `Fscan`, `Sscan` 계열, `skeleton::RUNTIME_GO_SCAN`, issue #312).
@@ -122,7 +122,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
   - `identity`: 두 객체가 같은 객체인지 묻는 코드가 있음(`==`, `Object`의 `equals`나 `hashCode`). 자기 `equals`가 없는 클래스를 집합이나 맵이 견주는 것(원소와 키를 넣거나 찾는 호출, `Collectors.toSet()`, `Set.copyOf`)과 `super.equals(o)`도 셉니다. `Collections.singleton`과 `singletonMap`은 만들 때 견주지 않으므로, 그 뒤에 `contains`나 `get`처럼 견주는 호출이 있을 때만 셉니다.
   - `lambda`: 이 인터페이스의 객체가 되는 람다나 메서드 참조가 있음. `(Sorted) (a, b) -> 0`처럼 JDK에 넘기는 것도 셉니다. 그 위의 인터페이스에는 따로 적지 않습니다(`interface Named extends Op`의 람다는 `Named`에만).
   - `constants`(열거형: `name`, `source`, `line`, 몸이 있는 상수면 그 클래스 `body`), `constructors`.
-  - `static_init`: 클래스를 처음 쓸 때 한 번 도는 것을 도는 순서로. 열거형의 상수, 그 뒤에 컴파일 시점 상수가 아닌 정적 필드와 `static { .. }`. `field`가 없으면 블록입니다. `static_plain`이 참이면 값만 만들어서 언제 돌아도 차이가 없습니다. `static_raises`는 그 코드가 끝날 수 있는 예외이고, 그때 클래스를 처음 쓴 자리는 `ExceptionInInitializerError`로 끝납니다. `instance_init`은 `super(..)` 뒤에 객체마다 도는 것입니다.
+  - `static_init`: 클래스를 처음 쓸 때 한 번 도는 것을 도는 순서로. 열거형의 상수, 그 뒤에 컴파일 시점 상수가 아닌 정적 필드와 `static { .. }`. `field`가 없으면 블록입니다. `static_plain`이 참이면 값만 만들어서 언제 돌아도 차이가 없습니다. `static_raises`는 그 코드가 끝날 수 있는 예외이고, 그때 클래스를 처음 쓴 자리는 `ExceptionInInitializerError`로 끝납니다. 초기화가 부르지 않고 담아 두기만 하는 람다의 것(`DIV((a, b) -> a / b)`)은 넣지 않습니다. `instance_init`은 `super(..)` 뒤에 객체마다 도는 것입니다.
 - 필드의 `literal`: 컴파일 시점 상수의 값(`char`는 숫자). NaN과 무한대는 JSON에 쓸 수 없어 빠집니다. `mutated`: 바뀌는 것이 다른 코드에 보임. 객체(정적 필드는 클래스)가 만들어진 뒤에 바뀌거나, 값을 넣기 전에 읽습니다(생성자가 부른 메서드, 정적 초기화 도중에 부른 코드). 넣기 전에 읽을 수 있는 필드에는 `jvm_nullable`도 붙습니다.
 - `jvm`(메서드와 생성자)
   - `signature`: 이름과 지운 매개변수 타입(`add(java.lang.String,int)`). 이름이 같은 메서드가 여럿이라 이것으로 구분합니다. `type_bounds`, `modifiers`, `overrides`(재정의한 메서드), `overridden`(프로그램의 다른 메서드가 재정의함. 원문에 없는 메서드가 대신하는 것도 셈: 레코드의 접근자, 열거형의 `name()`, JDK 클래스에서 물려받은 `getMessage()`), `compact`(레코드의 짧은 생성자), `implicit`(Java가 만든 생성자. 원문이 비어 있음), `leaks_this`(생성자가 끝나기 전에 다른 코드가 객체를 볼 수 있음: `this`를 넘기거나, 그 메서드를 부르거나, `this`를 쓰는 람다나 안쪽 클래스의 객체를 만듦. 필드 초기식과 초기화 블록, 먼저 부르는 `super(..)`와 `this(..)`가 그러는 것도 셈. 자기 필드를 읽고 넣기만 하면 아님). 레코드의 접근자처럼 Java가 만든 메서드는 적지 않습니다.
@@ -131,7 +131,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
   - `raises`(함수의 필드)와 `traps`: 잡히지 않고 밖으로 나갈 수 있는 예외의 바이너리 이름. `traps`는 함수의 코드와 그 안의 람다에서 연산과 JDK 호출이 내는 검사하지 않는 예외(`a[i]`, `list.get(i)`, null) 가운데 프로그램의 어떤 코드도 알아차릴 수 없는 것입니다. 위로 올라가는 길에 잡는 `catch`도, 도는 `finally`나 `close()`도 없어서 그 자리에서 스택 추적과 상태 1로 끝납니다. `throw`가 던지는 것과 나머지는 `raises`이고, `raises`가 있을 때만 `throws`가 참입니다. 재정의되는 메서드의 `raises`는 재정의한 메서드들의 것을 합칩니다. null이 올 수 있는 값을 자연 순서나 JDK가 그것으로 만든 비교 함수(`reverseOrder()`, 키가 null일 수 있는 `comparing(..)`)로 견주는 정렬과 컬렉션에는 `NullPointerException`이 적힙니다. `nullsFirst`와 `nullsLast`에는 적히지 않습니다.
 - `file_modes`: 파일이나 폴더를 만드는 호출. `target`은 경로의 원문이고, 권한을 줄 수 있는 호출은 범위 밖이라 `mode`는 언제나 `null`, `bound`는 파일 438(0666), 폴더 511(0777)입니다. `folder`가 참이면 폴더를 만드는 호출입니다(`Files.createDirectory`는 이름에 `mkdir`가 없어 이름으로는 모릅니다). `options`는 파일을 어떻게 여는지 정하는 인자의 원문입니다: 여는 옵션(그 배열을 담은 변수 포함), 덧쓸지 정하는 참과 거짓(`new FileWriter(name, true)`의 `true`), 부르는 쪽이 정하는 메서드 참조이면 그 참조. 인자의 타입이 아니라 불리는 메서드가 무엇을 받는지로 정하므로 `Boolean`이나 `T`인 값도 적힙니다. 원문만 있으니 값을 모르는 식(`more`, `set.get("k")`)이면 덧쓰는지는 모르는 것입니다. 그런 인자가 없을 때만 `null`이고 새로 씁니다. 메서드 말고도 `jvm.constructors`와, `static_init`과 `instance_init`의 단계에 있습니다.
 - 타입
-  - `jvm_int`(`bits` 8, 16, 32, 64), `jvm_float`(`bits` 32, 64), `jvm_char`(UTF-16 단위). `jvm_int`는 부호가 있습니다. Kotlin의 `UInt`가 필요해지면 `unsigned: true`를 더할 수 있고, 없으면 부호가 있는 것입니다.
+  - `jvm_int`(`bits` 8, 16, 32, 64), `jvm_float`(`bits` 32, 64), `jvm_char`(UTF-16 단위). `jvm_int`는 언제나 부호가 있습니다. Kotlin의 `UInt`는 `runtime`입니다(아래 "Kotlin 필드").
   - `jvm_boxed`(`of`): `Integer` 같은 객체. `jvm_array`(`element`). `jvm_wildcard`(`bound`: `none`, `extends`, `super`. `none`이 아니면 `target`).
   - `jvm_nullable`(`target`): null이 올 수 있음. 이것이 없는 참조 타입에는 null이 오지 않음을 프로그램 전체의 값 흐름으로 확인했습니다. 제네릭에서는 null을 넣은 쪽에 붙습니다.
     - 클래스나 메서드가 스스로 넣으면 `T`에 붙습니다(`return all.isEmpty() ? null : all.get(0)`, `this.held = null`). 이때 그 클래스를 쓰는 모든 곳에서 null이 올 수 있습니다.
@@ -143,9 +143,40 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
   - JDK의 클래스는 `runtime`(`java.util.List`), `String`은 `string`입니다.
 - 알려진 빈틈(적지 않습니다): `StackOverflowError`와 `OutOfMemoryError`, 더 좁은 타입의 배열을 넓은 타입으로 받아 넣을 때의 `ArrayStoreException`, 도는 중인 컬렉션을 다른 메서드가 바꾸거나 다른 이름으로 바꿀 때의 `ConcurrentModificationException`, 기본 로캘에 따라 달라지는 서식(C 로캘로 봅니다).
 
+## Kotlin 필드
+
+Kotlin 프런트엔드(issue #345)는 위의 "Java 필드"를 같은 뜻으로 채웁니다. 뜻이 같은 두 프로그램은 필드와 값이 같습니다(`tests/fixtures/twins`의 Java와 Kotlin 쌍으로 확인). 아래는 Java에 없는 것과, 값을 정하는 방식이 다른 것입니다. 비어 있거나 거짓이면 JSON에서 빠집니다.
+
+- 문서
+  - `main_class`: `fun main()`이나 `fun main(args: Array<String>)`이 있는 클래스. 최상위 함수면 파일의 클래스(`MainKt`)이고, `object`나 `companion object`의 `@JvmStatic` 함수도 봅니다. 한 클래스에 둘 다 있으면 JVM은 `args`를 받는 쪽을 시작합니다. 여러 클래스 가운데 고르는 규칙은 Java와 같습니다.
+  - `library_calls`: JDK 멤버와 Kotlin 표준 라이브러리의 멤버. 클래스 밖의 함수는 패키지 이름 아래에, 받는 값을 첫 매개변수로 적습니다(`kotlin.text.trim(String)`). JDK 멤버는 Java의 표를, `kotlin.*`는 `frontends/kotlin/KotlinTable.java`를 봅니다.
+  - `library_uses`: 멤버마다 쓰는 자리(`file`, `line`) 앞의 세 곳. 정규식을 받는 멤버(`Regex(..)`, `toRegex()`와 JDK의 것)는 정규식(`regex`)마다 세 곳입니다. 값을 모르거나 1000자가 넘으면 `unsupported`이고 `regex`는 비웁니다.
+- 클래스의 `jvm`
+  - `file`: 파일에서 클래스 밖에 있는 함수와 값을 담는, JVM이 만드는 클래스(`MainKt`, `@file:JvmName`이면 그 이름). 멤버는 모두 정적이고 `snippet`은 파일 전체입니다.
+  - `kind`가 `data`: `data class`, `data object`, 값 클래스(`@JvmInline value class`). 컴파일러가 더하는 `equals`, `hashCode`, `toString`, `copy`, `component1()`은 메서드로 적지 않고, 그것들이 쓰는 필드를 `components`에 순서대로 적습니다. `toString`은 `Row(name=a, qty=1)` 모양이고, `data object`는 이름만입니다.
+  - `object`: 값으로 쓰이는 `object`. 하나뿐인 객체가 정적 필드 `INSTANCE`에 있고, `static_init`에서 그 이름을 적은 마지막 단계가 만듭니다. 이름으로만 쓰이는 `object`는 멤버가 모두 정적인 클래스이고, 그런 `companion object`의 멤버는 바깥 클래스의 정적 멤버입니다.
+  - `lambda`: 람다나 함수 참조가 객체가 되는 인터페이스(`fun interface`).
+  - `static_plain`: 표준 라이브러리의 호출은 값을 만들거나 받은 함수를 담아 두기만 하는 것(`listOf(1, 2)`, `lazy { .. }`)일 때만 참입니다. 람다를 그 자리에서 돌리는 것(`run`, `map`, `buildString`)과 읽고 쓰는 것이 있으면 거짓입니다.
+  - `captures`의 `changed`: 가져다 쓰는 지역 `var`를 객체가 만들어진 뒤에 어느 한쪽이 바꾸고, 둘 다 그 값을 봅니다.
+- 메서드의 `jvm`
+  - `property`(`name`, `kind`): 프로퍼티의 접근자(`getArea()`는 `{"name": "area", "kind": "get"}`). 접근자를 따로 쓰지 않은 프로퍼티는 필드만 적습니다. 그 접근자가 재정의하거나 재정의되거나 추상이면 `implicit`으로 적습니다.
+  - `extension`: 확장 함수와 확장 프로퍼티. 받는 값은 이름이 `this`인 첫 매개변수입니다.
+  - `sets`(기본 생성자): 필드이기도 한 매개변수(`class Row(val name: String)`). 필드에 넣는 코드가 원문에 없습니다.
+  - `leaks_this`(생성자): 뜻은 Java와 같습니다. 접근자를 직접 쓴 프로퍼티나 추상 프로퍼티를 읽는 것은 메서드를 부르는 것이고, 필드만 있는 프로퍼티를 읽는 것은 아닙니다. `by lazy`의 람다는 생성자가 그 값을 읽을 때만 셉니다. 객체를 쓰지 않는 `object : ..`와 람다는 세지 않습니다(Java에서는 이름 없는 클래스가 언제나 바깥 객체를 가집니다).
+  - 기본값이 있는 매개변수는 원문을 `default`에 적습니다. 인자를 빼고 부르는 메서드(`shout$default`)는 적지 않습니다.
+- 실행마다 달라지는 글, 순서, 해시 코드는 Java처럼 값을 따라가 찾고, 쓰는 자리를 `unsupported`에 적습니다. 타입 매개변수가 뜻하는 것은 쓰는 곳마다 따로 봅니다: `Box(list).v.add(x)`로 넣은 값은 `list`에도 있고, `Box<Sure>`는 다른 곳의 `Box<Odd>` 때문에 멈추지 않습니다. 타입 매개변수가 없는 자리(`val all: MutableList<Val>`)와 `is Box<*>`로 되찾은 값은 프로그램에 자리가 하나라서, 그곳을 쓰는 다른 코드도 함께 멈출 수 있습니다.
+- `raises`와 `traps`는 Java와 같습니다. Kotlin에는 검사하는 예외가 없으므로 `declared_throws`는 `@Throws`가 적은 것입니다. `inline` 함수와 표준 라이브러리에 준 람다는 부른 자리에서 도는 것으로 셉니다.
+- 타입
+  - 원문의 `?`는 언제나 `jvm_nullable`입니다(null이 오지 않아도). JDK가 준 값처럼 Kotlin이 null인지 모르는 타입은 Java와 같은 값 흐름으로 정합니다. 컴파일러는 그런 값이 `String`인 자리로 갈 때 검사하지만 타입 인자가 될 때는 하지 않으므로, `listOf(System.getenv("A"))`는 `List<String>`이라고 적었어도 원소가 `jvm_nullable`이고 거기서 꺼낸 값도 그렇습니다. 원문에 `?`가 없어도 값을 넣기 전에 읽을 수 있는 필드에는 붙습니다. `lateinit`는 언제나 그렇고, 읽는 곳에 `UninitializedPropertyAccessException`이 붙습니다.
+  - `Int`는 `jvm_int`, `Int?`와 `List<Int>`의 `Int`는 `jvm_boxed`입니다. `kotlin.collections.List`와 `MutableList`는 둘 다 `java.util.List`입니다.
+  - 함수 타입은 `runtime`의 `kotlin.Function1`이고 마지막 인자가 돌려주는 타입입니다. `by lazy`의 필드는 `kotlin.Lazy`입니다.
+  - `UInt`, `ULong`, `UByte`, `UShort`는 `runtime`의 `kotlin.UInt` 등입니다. 나눗셈과 비교가 부호 있는 정수와 달라서 `jvm_int`로 적지 않고, 그 연산을 `library_calls`에 적습니다(`kotlin.UInt.div(UInt)`).
+- 범위 밖(`unsupported`): 코루틴, 리플렉션, `by lazy` 말고의 위임, `reified` 타입 매개변수, 스레드, 씨앗 없는 난수, 시각, Java 소스와 섞인 폴더, `.kts`. 표준 라이브러리 말고의 의존성을 적은 빌드 파일은 거절합니다.
+
 ## 프런트엔드 실행
 
 - `rustport convert`가 `node frontends/ts/extract.mjs <src>`를 실행합니다. 다른 자식 프로세스와 같이 `exec::run`으로 만들고, Landlock이 있으면 격리 안에서(소스 폴더, 프런트엔드, 런타임 읽기, 빈 임시 폴더 쓰기만), 빌드 자원 상한과 깨끗한 환경으로 돕니다.
 - TypeScript 컴파일러는 npm `typescript` 6.0.3으로 고정합니다(`frontends/ts/package-lock.json`). 먼저 `npm ci --prefix frontends/ts`가 필요합니다. `RUSTPORT_TS_FRONTEND`에 절대 경로를 주면 다른 위치의 프런트엔드를 씁니다.
 - 시험: `tests/fixtures/ts/<이름>/src`의 작은 픽스처마다 중간 표현을 `ir.json` 스냅숏과 비교합니다(`tests/frontend.rs`). `RUSTPORT_UPDATE_SNAPSHOTS=1`이면 스냅숏을 새로 씁니다.
 - Java 프런트엔드(`frontends/java`, issue #344)는 JDK만 쓰는 Java 프로그램이고 `convert --skeleton-only`가 `frontend_jvm::extract_java`로 부릅니다([convert-java.md](convert-java.md)). `PATH`의 JDK 17 이상으로 처음 쓸 때 빌드해 rustport 캐시(`java-frontend/<키>`)에 두고, 키는 프런트엔드 소스와 JDK 버전으로 만듭니다. 프로젝트의 클래스를 싣거나 실행하지 않고, 애너테이션 처리기도 돌리지 않습니다(`-proc:none`). `RUSTPORT_JAVA_FRONTEND`에 절대 경로를 주면 다른 위치의 소스를 씁니다. 시험은 `tests/frontend_java.rs`이고 픽스처는 `tests/fixtures/java/<이름>`입니다.
+- Kotlin 프런트엔드(`frontends/kotlin`, issue #345)는 표준 라이브러리만 쓰는 Kotlin 프로그램이고 `frontend_jvm::extract_kotlin`이 부릅니다(`convert`에는 아직 잇지 않았습니다). `PATH`의 `kotlinc` 2.5.0 배포본에 든 컴파일러를 플러그인으로 부르고, 다른 판이면 이유와 함께 멈춥니다. 컴파일러가 만든 중간 표현을 읽은 뒤 클래스 파일을 만들기 전에 끝냅니다. 짓고 캐시에 두는 방법은 Java와 같고(`kotlin-frontend/<키>`), 키에 `kotlinc`의 판도 들어갑니다. `RUSTPORT_KOTLIN_FRONTEND`에 절대 경로를 주면 다른 위치의 소스를 씁니다. 표의 멤버가 라이브러리에 정말 있는지는 시험이 `--check-table`로 확인합니다. 시험은 `tests/frontend_kotlin.rs`이고, 픽스처는 `tests/fixtures/kotlin/<이름>`과 Java와 견주는 `tests/fixtures/twins/<이름>`입니다.

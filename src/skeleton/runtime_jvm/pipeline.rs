@@ -217,9 +217,16 @@ impl<T> Stage<T> for Head<'_, T> {
     }
 }
 
-/// What an operation makes its sink of: `A` comes in and `B` goes out.
+/// What an operation makes its sink of: `A` comes in and `B` goes out. The
+/// stages after it run as `how` says, and those before it set `varied`.
 pub(super) trait Link<A, B> {
-    fn link<'s>(self, next: Box<dyn Sink<B> + 's>, size: Size, how: &How) -> Box<dyn Sink<A> + 's>
+    fn link<'s>(
+        self,
+        next: Box<dyn Sink<B> + 's>,
+        size: Size,
+        how: &How,
+        varied: &Varied,
+    ) -> Box<dyn Sink<A> + 's>
     where
         Self: 's;
 }
@@ -288,7 +295,12 @@ impl<A, B, L: Link<A, B>> Stage<B> for Operation<'_, A, L> {
         Self: 's,
     {
         let link = self.link.take().ok_or_else(no_source)?;
-        let sink = link.link(sink, self.rules.size, &how);
+        let varied = match self.rules.order {
+            Order::New => Varied::default(),
+            _ => how.varied.clone(),
+        };
+        let sink = link.link(sink, self.rules.size, &how, &varied);
+        how.varied = varied;
         how.any_order = match self.rules.order {
             Order::Kept => how.any_order,
             Order::Matters => false,
@@ -379,10 +391,15 @@ impl<'a, T: 'static> Pipe<'a, T> {
 
     // --------------------------------------------- the last operation
 
+    /// Gives the elements to `sink`.
+    pub(super) fn end_in(&self, how: &How, sink: impl Sink<T>) -> Step {
+        let stage = self.take()?;
+        run(&*stage, how, sink)
+    }
+
     /// Gives every element to `action`.
     pub(super) fn each(&self, how: &How, action: impl FnMut(T) -> Step) -> Step {
-        let stage = self.take()?;
-        run(&*stage, how, Each(action))
+        self.end_in(how, Each(action))
     }
 
     /// Gives the elements to `enough` until that is true.
@@ -391,9 +408,8 @@ impl<'a, T: 'static> Pipe<'a, T> {
         how: &How,
         enough: impl FnMut(T) -> Result<bool, Throwable>,
     ) -> Step {
-        let stage = self.take()?;
         let done = false;
-        run(&*stage, &how.of(true), Until { enough, done })
+        self.end_in(&how.of(true), Until { enough, done })
     }
 
     /// `count()`: without looking at the elements when their number is

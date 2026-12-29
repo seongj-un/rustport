@@ -1,0 +1,62 @@
+list_mapped List<String?>: fun out(): List<String> = listOf("A", "NOPE").map { System.getenv(it) }
+list_of List<String?>: fun out(): List<String> = listOf(none())
+list_of_two List<String?>: fun out(): List<String> = listOf("a", none())
+list_inferred List<String?>: fun out() = listOf(none())
+list_of_lists List<List<String?>>: fun out(): List<List<String>> = listOf(listOf(none()))
+list_filled List<String?>: fun out(): List<String> { val all = ArrayList<String>(); all.add(none()); return all }
+list_inferred_filled List<String?>: fun out(): List<String> { val all = mutableListOf(none()); all.add(none()); return all }
+list_plus List<String?>: fun out(): List<String> = listOf("a") + none()
+list_added_up List<String?>: fun out(): List<String> { var all = listOf<String>(); all = all + listOf(none()); return all }
+list_made List<String?>: fun out(): List<String> = List(2) { none() }
+list_copied List<String?>: fun all(): List<String> = listOf(none()); fun out(): List<String> = all().toList()
+list_filtered List<String?>: fun all(): List<String> = listOf(none()); fun out(): List<String> = all().filter { true }
+list_same List<String?>: fun all(): List<String> = listOf(none()); fun out(): List<String> = all().map { it }
+list_flat List<String?>: fun out(): List<String> = listOf(1).flatMap { listOf(none()) }
+list_of_pairs List<Pair<String, String?>>: fun out(): List<Pair<String, String>> = listOf("a").map { it to none() }
+list_zipped List<Pair<String, String?>>: fun out(): List<Pair<String, String>> = listOf("a").zip(listOf(none()))
+set_of Set<String?>: fun out(): Set<String> = setOf(none())
+array String?[]: fun out(): Array<String> = arrayOf(none())
+map_of Map<String, String?>: fun out(): Map<String, String> = mapOf("home" to none())
+map_put Map<String, String?>: fun out(): Map<String, String> { val all = HashMap<String, String>(); all["a"] = none(); return all }
+map_associated Map<String, String?>: fun out(): Map<String, String> = listOf("a").associateWith { none() }
+map_values Map<String, String?>: fun out(): Map<String, String> = mapOf("a" to 1).mapValues { none() }
+pair Pair<String, String?>: fun out(): Pair<String, String> = Pair("a", none())
+pair_to Pair<String, String?>: fun out(): Pair<String, String> = "a" to none()
+pair_first Pair<String?, Box(i32)>: fun out(): Pair<String, Int> = none() to 1
+triple Triple<String, String?, String>: fun out(): Triple<String, String, String> = Triple("a", none(), "b")
+box Box<String?>: fun out(): Box<String> = Box(none())
+box_inferred Box<String?>: fun out() = Box(none())
+box_named Box<String?>: fun out(): Box<String> = Box<String>(none())
+box_of_list Box<List<String?>>: fun out(): Box<List<String>> = Box(listOf(none()))
+box_above Named: class Named : Box<String>(none()); fun out(): Named = Named()
+data Row<String?>: data class Row<T>(val n: Int, val held: T); fun out(): Row<String> = Row(1, none())
+data_copied Row<String?>: data class Row<T>(val n: Int, val held: T); fun out(): Row<String> = Row(1, none()).copy(n = 2)
+same_list List<String?>: fun <T> wrapped(t: T): List<T> = listOf(t); fun out(): List<String> = wrapped(none())
+read_of_list String?: fun all(): List<String> = listOf(none()); fun out(): String = all()[0]
+read_first String?: fun all(): List<String> = listOf(none()); fun out(): String = all().first()
+read_in_loop String?: fun all(): List<String> = listOf(none()); fun out(): String { for (each in all()) return each; return "a" }
+read_of_pair String?: fun all(): Pair<String, String> = "a" to none(); fun out(): String = all().second
+read_of_parts String?: fun all(): Pair<String, String> = "a" to none(); fun out(): String { val (_, b) = all(); return b }
+read_of_map String?: fun all(): Map<String, String> = mapOf("a" to none()); fun out(): String = all().getValue("a")
+read_of_box String?: fun made(): Box<String> = Box(none()); fun out(): String = made().held
+read_of_box_by_name String?: fun made(): Box<String> = Box(none()); fun out(): String = made().get()
+read_of_array String?: fun all(): Array<String> = arrayOf(none()); fun out(): String = all()[0]
+read_kept String?: fun all(): List<String> = listOf(none()); class Kept { val s: String = all()[0] }; fun out(): String = Kept().s
+read_by_lambda String?: fun all(): List<String> = listOf(none()); fun out(): String { var s = "a"; all().forEach { s = it }; return s }
+private_parameter String?: fun all(): List<String> = listOf(none()); private fun taken(s: String): String = s; fun out(): String = taken(all()[0])
+to_nullable String?: fun taken(s: String?): String? = s; fun out(): String? = taken(none())
+property_set_inside String?: fun all(): List<String> = listOf(none()); class Kept { private var s: String = "a"; fun set(): String { s = all()[0]; return s } }; fun out(): String = Kept().set()
+public_set_inside String?: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; fun set(): String { s = all()[0]; return s } }; fun out(): String = Kept().set()
+variable String?: fun all(): List<String> = listOf(none()); fun out(): String { val s = all()[0]; return s }
+chosen String?: fun all(): List<String> = listOf(none()); fun out(): String = if (all().size > 3) "a" else all()[0]
+local_parameter String?: fun all(): List<String> = listOf(none()); fun out(): String { fun taken(s: String): String { return s }; return taken(all()[0]) }
+let String?: fun all(): List<String> = listOf(none()); fun out(): String = all()[0].let { it }
+set_in_lambda String?: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; fun set(): String { listOf(1).forEach { s = all()[0] }; return s } }; fun out(): String = Kept().set()
+set_in_kept_lambda String?: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; fun set(): String { val f = { s = all()[0] }; f(); return s } }; fun out(): String = Kept().set()
+set_on_other String?: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; fun set(o: Kept): String { o.s = all()[0]; return o.s } }; fun out(): String = Kept().set(Kept())
+set_of_file String?: fun all(): List<String> = listOf(none()); var s: String = "a"; fun out(): String { s = all()[0]; return s }
+set_of_companion String?: fun all(): List<String> = listOf(none()); class Kept { companion object { var s: String = "a" }; fun set(): String { s = all()[0]; return s } }; fun out(): String = Kept().set()
+set_of_object String?: fun all(): List<String> = listOf(none()); object Kept { var s: String = "a"; fun set(): String { s = all()[0]; return s } }; fun out(): String = Kept.set()
+set_with_private_setter String?: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; private set; fun set(): String { s = all()[0]; return s } }; fun out(): String = Kept().set()
+private_of_file String?: fun all(): List<String> = listOf(none()); private var s: String = "a"; fun out(): String { s = all()[0]; return s }
+set_of_jvm_field String?: fun all(): List<String> = listOf(none()); class Kept { @JvmField var s: String = "a" }; fun out(): String { val k = Kept(); k.s = all()[0]; return k.s }

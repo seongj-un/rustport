@@ -539,9 +539,9 @@ impl Types<'_> {
             // The constructors the rules write take the fields' types.
             let class = (module.clone(), decl.name.clone());
             if let Some(class) = self.class_fields.get_mut(&class) {
-                for ((_, ty, ..), own) in class.iter_mut().zip(&fields) {
+                for (field, own) in class.iter_mut().zip(&fields) {
                     if *own {
-                        boxed(ty);
+                        boxed(&mut field.ty);
                     }
                 }
             }

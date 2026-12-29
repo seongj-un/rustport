@@ -629,6 +629,45 @@ fn a_method_says_what_a_call_can_end_in() {
     assert!(chain("Main.Row").is_empty());
 }
 
+/// A class that keeps a function for later does not fail when it is
+/// initialised, one that runs it does.
+#[test]
+fn only_a_lambda_that_runs_makes_its_class_fail() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.function.IntBinaryOperator;
+import java.util.function.IntSupplier;
+
+enum Op {
+    DIV((a, b) -> a / b);
+    final IntBinaryOperator f;
+    Op(IntBinaryOperator f) { this.f = f; }
+}
+
+class Ran {
+    static int zero = 0;
+    static final int N = made(() -> 1 / zero);
+    static int made(IntSupplier f) { return f.getAsInt(); }
+}
+
+public class Main {
+    static int ran() { return Ran.N; }
+
+    public static void main(String[] args) {
+        System.out.println(Op.DIV.f.applyAsInt(1, 1));
+        System.out.println(ran());
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(jvm(&program, "Op").static_raises, Vec::<String>::new());
+    let ran = &jvm(&program, "Ran").static_raises;
+    assert_eq!(*ran, ["java.lang.ArithmeticException"]);
+    let traps = facts(&function(&program, "Main", "ran()")).traps.clone();
+    assert_eq!(traps, ["java.lang.ExceptionInInitializerError"]);
+}
+
 #[test]
 fn a_class_says_what_changes_and_whether_two_are_told_apart() {
     let program = read("changes");
