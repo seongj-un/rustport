@@ -71,3 +71,14 @@ pub const PROGRAM_CASES: &[(&str, &str)] = &[
     ("no such file", "|Exception in thread \"main\" java.io.FileNotFoundException: missing.txt (No such file or directory)\n|1"),
     ("no such path", "|Exception in thread \"main\" java.nio.file.NoSuchFileException: missing.txt\n|1"),
 ];
+
+pub const NAME_CASES: &[(&str, &str)] = &[
+    ("", "false1 ;=all=!java.util.NoSuchElementException!java.lang.UnsupportedOperationException: removetruefalsetrue"),
+    ("/", "=all!java.util.NoSuchElementException!java.lang.UnsupportedOperationException: removefalsefalsetrue"),
+    ("a", "afalse1 a;=all=a!java.util.NoSuchElementException!java.lang.UnsupportedOperationException: removetruefalsetrue"),
+    ("/a", "afalse1 a;=all=a!java.util.NoSuchElementException!java.lang.UnsupportedOperationException: removetruefalsetrue"),
+    ("a/b/c", "afalse1 bfalse1 cfalse1 a;b;!java.lang.IllegalStateException: b=a=b=c!java.util.NoSuchElementException!java.lang.UnsupportedOperationException: removetruefalsetrue"),
+    ("a//b/", "afalse1 bfalse1 a;b;!java.lang.IllegalStateException: b=a=b!java.util.NoSuchElementException!java.lang.UnsupportedOperationException: removetruefalsetrue"),
+    ("../.", "..false1 .false1 ..;.;=all=..=.!java.util.NoSuchElementException!java.lang.UnsupportedOperationException: removetruefalsetrue"),
+    ("\u{cee4}\u{d53c}/ 2", "\u{cee4}\u{d53c}false1  2false1 \u{cee4}\u{d53c}; 2;=all=\u{cee4}\u{d53c}= 2!java.util.NoSuchElementException!java.lang.UnsupportedOperationException: removetruefalsetrue"),
+];

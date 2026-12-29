@@ -6018,6 +6018,128 @@ Ok(())"#,
     );
 }
 
+/// A `Path` is an `Iterable` of its names, each a path of one name.
+#[test]
+fn the_names_of_a_path_go_one_by_one() {
+    let made = Made::good(
+        r#"
+import java.nio.file.*;
+import java.util.*;
+
+public class Main {
+    static String each(Path path) {
+        StringBuilder all = new StringBuilder();
+        for (Path name : path) all.append(name).append(name.isAbsolute()).append(' ');
+        return all.toString();
+    }
+
+    static void first(Path path) {
+        path.forEach(name -> {
+            if (name.toString().equals("b")) throw new IllegalStateException("at " + name);
+            System.out.print(name + ";");
+        });
+    }
+
+    static Iterator<Path> names(Path path) {
+        return path.iterator();
+    }
+
+    static String rest(Path path) {
+        Iterator<Path> left = names(path);
+        StringBuilder all = new StringBuilder();
+        while (left.hasNext()) all.append(left.next().getNameCount());
+        try {
+            left.next();
+        } catch (NoSuchElementException e) {
+            all.append(e.getMessage());
+        }
+        return all.toString();
+    }
+
+    static List<String> texts() {
+        return List.of("", "/", "a", "/a/b", "x//../y/");
+    }
+
+    public static void main(String[] args) {
+        for (String text : texts()) {
+            Path path = Path.of(text);
+            try {
+                first(path);
+            } catch (IllegalStateException e) {
+                System.out.print(e.getMessage());
+            }
+            System.out.println("[" + each(path) + "]" + rest(path));
+        }
+    }
+}
+"#,
+    );
+    // `List.of` is not `Path.of`.
+    assert_eq!(made.told("Main::texts"), [] as [&str; 0]);
+    assert_eq!(made.told("Main::main").len(), 1);
+    let built = made.built(&[
+        (
+            "Main::each",
+            r#"let mut all = jvm::concat!("");
+for name in path {
+    all = jvm::concat!(all, name, name.is_absolute(), " ");
+}
+all"#,
+        ),
+        (
+            "Main::first",
+            r#"path.for_each(|name| {
+    if name.ends_with("b")? {
+        let message = jvm::concat!("at ", name);
+        return Err(jvm::Throwable::new("java.lang.IllegalStateException", message));
+    }
+    jvm::system::out_print(&jvm::concat!(name, ";"));
+    Ok(())
+})"#,
+        ),
+        ("Main::names", "path.iterator()"),
+        (
+            "Main::rest",
+            r#"use crate::jvm::OrThrow;
+let left = Main::names(path);
+let mut all = jvm::concat!("");
+while left.has_next() {
+    all = jvm::concat!(all, left.next().or_throw().get_name_count());
+}
+match jvm::attempt(|| left.next()) {
+    Err(e) if e.is_instance("java.util.NoSuchElementException") => {
+        jvm::concat!(all, e.get_message())
+    }
+    Err(e) => Err(e).or_throw(),
+    Ok(_) => all,
+}"#,
+        ),
+        (
+            "Main::texts",
+            r#"jvm::List::of(["".into(), "/".into(), "a".into(), "/a/b".into(), "x//../y/".into()])"#,
+        ),
+        (
+            "Main::main",
+            r#"use crate::jvm::OrThrow;
+for text in Main::texts() {
+    let path = jvm::Path::of(text, &[]).or_throw();
+    match jvm::attempt(|| Main::first(&path)) {
+        Err(e) if e.is_instance("java.lang.IllegalStateException") => {
+            jvm::system::out_print(&e.get_message());
+        }
+        done => done.or_throw(),
+    }
+    jvm::system::out_println(&jvm::concat!("[", Main::each(&path), "]", Main::rest(&path)));
+}"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        ";[false ]1null\n[]null\na;[afalse ]1null\na;at b[afalse bfalse ]11null\nx;..;y;[xfalse ..false yfalse ]111null\n"
+    );
+}
+
 #[test]
 fn a_file_exception_of_the_program_keeps_the_file_and_its_own_fields() {
     let made = Made::good(
