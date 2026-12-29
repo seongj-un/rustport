@@ -8167,7 +8167,7 @@ fn chains_of_changed_names_read_in_time() {
         ("calls", 40, 0),
         ("either", 2000, 1),
         ("same", 2000, 1),
-        ("mixed", 2000, 2),
+        ("mixed", 2000, 1),
         ("starts", 2000, 0),
     ] {
         let mut main = String::from(
