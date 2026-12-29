@@ -263,7 +263,8 @@ pub const MAX_DEPTH: usize = 16;
 const VALUE_PARTS: usize = 4096;
 
 /// The same for all functions of a program together: its plan keeps the
-/// shape of every one.
+/// shape of every one. Those of a function that does not cross are dropped
+/// and count no more ([`Reader::boundary`]).
 const PROGRAM_PARTS: usize = 1 << 19;
 
 impl<'a> Reader<'a> {
@@ -454,6 +455,20 @@ impl<'a> Reader<'a> {
     /// The boundary of `function` (of `file`), whose core signature the
     /// rules wrote in `module` as `signature`.
     pub fn boundary(
+        &self,
+        function: &ir::Function,
+        module: &str,
+        signature: &str,
+    ) -> Result<Boundary, String> {
+        let before = self.read.get();
+        let found = self.boundary_of(function, module, signature);
+        if found.is_err() {
+            self.read.set(before);
+        }
+        found
+    }
+
+    fn boundary_of(
         &self,
         function: &ir::Function,
         module: &str,
@@ -903,6 +918,27 @@ mod tests {
             found[count],
             Err("경계를 넘을 수 없는 타입입니다: 매개변수 a: 함수들이 주고받는 값에 든 타입이 너무 많습니다(모두 합쳐 524288개까지)".into())
         );
+
+        // What a function that does not cross was read from is not kept, so
+        // more of them than would fill the limit leave `plus` as it is
+        // (review of PR #399): one whose first value is too large, and one
+        // whose second is after a first that fits.
+        let too_large = vec![wide(VALUE_PARTS), function("a", 2, named("Wide"))];
+        let mut second = function("a", 2, named("Wide"));
+        second["returns"] = json!({"kind": "set", "element": number()});
+        for mut items in [too_large, vec![wide(VALUE_PARTS - 2), second]] {
+            let one = items.pop().unwrap();
+            items.extend((0..=count).map(|i| {
+                let mut one = one.clone();
+                one["name"] = format!("a{i:03}").into();
+                one["snippet"] = snippet(i + 2);
+                one
+            }));
+            items.push(function("plus", count + 3, number()));
+            let found = boundaries_of(items);
+            assert!(found[..=count].iter().all(Result::is_err));
+            assert!(found[count + 1].is_ok(), "{:?}", found[count + 1]);
+        }
     }
 
     /// An observed value crosses as its declared shape only.
