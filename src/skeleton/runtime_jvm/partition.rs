@@ -8,7 +8,7 @@ use super::exceptions::unsupported_operation;
 use super::fixed_list::Fixed;
 use super::fixed_set::fixed_iterator;
 use super::map::{Each, MapOps, View};
-use super::{Iterator, Map, Object, Throwable};
+use super::{Entry, Iterator, Map, Object, Throwable, objects};
 
 struct Partition<V>([Rc<Pair<bool, V>>; 2]);
 
@@ -40,6 +40,18 @@ impl<V: Object> MapOps<bool, V> for Partition<V> {
 
     fn walk(self: Rc<Self>) -> Iterator<Rc<Pair<bool, V>>> {
         fixed_iterator(self.0.to_vec(), Fixed::Single)
+    }
+
+    /// Looks at the value for `true` first, which comes last in a walk.
+    fn contains_value(self: Rc<Self>, value: &V) -> bool {
+        let [for_false, for_true] = &self.0;
+        objects::equals(value, &for_true.value()) || objects::equals(value, &for_false.value())
+    }
+
+    /// Here the value of the entry is asked.
+    fn contains_entry(&self, entry: &Entry<bool, V>) -> bool {
+        let mut pairs = self.0.iter().cloned();
+        pairs.any(|pair| entry.equals(&Entry::over(pair, SetValue::Throws)))
     }
 
     fn put(&self, _key: bool, _value: V) -> Option<V> {

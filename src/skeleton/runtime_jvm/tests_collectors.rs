@@ -479,6 +479,35 @@ fn a_partition() -> Got {
     Ok(b + &text(&m))
 }
 
+/// Which of two values that are equal is asked.
+fn what_a_partition_asks() -> Got {
+    let first = collecting_and_then(&to_list(), |l: List<Thing>| l.get(0));
+    let by = partitioning_by_with(|x: Thing| Ok(*x.0 > 3), &first);
+    let m = things([3, 4]).stream().collect(&by)?;
+    let (four, other, five) = (m.get(&true).unwrap(), thing(4), thing(5));
+    let (copy, unlike) = (HashMap::from(&m), HashMap::from(&m));
+    unlike.put(true, five.clone());
+    let entry = |key: bool, value: &Thing| Map::entry(key, value.clone());
+    let calls: [&dyn Fn() -> bool; 14] = [
+        &|| m.contains_value(&five),
+        &|| m.contains_value(&four),
+        &|| m.values().contains(&other),
+        &|| m.entry_set().contains(&entry(true, &five)),
+        &|| m.entry_set().contains(&entry(true, &four)),
+        &|| m.entry_set().contains(&entry(false, &five)),
+        &|| m.entry_set().remove(&entry(true, &five)),
+        &|| m.entry_set().remove(&entry(true, &other)),
+        &|| m.values().remove(&five),
+        &|| m.values().remove(&other),
+        &|| m.equals(&copy),
+        &|| copy.equals(&m),
+        &|| m.equals(&unlike),
+        &|| unlike.equals(&m),
+    ];
+    let told = calls.map(|one| note("|", JString::from(call(|| Ok(text(&one()))))));
+    Ok(told.map(|one| text(&one)).concat())
+}
+
 fn words() -> Got {
     let words = JString::from("the quick brown fox jumps over the lazy dog and the cat Aa BB C#");
     let words = List::of(&words.split(" "));
@@ -633,6 +662,7 @@ const PROGRAMS: &[Program] = &[
             + &refused(&list, &List::of([1, 2])))
     }),
     ("a partition", a_partition),
+    ("what a partition asks", what_a_partition_asks),
     ("a map that is given", || {
         let m = TreeMap::with_comparator(&Comparator::reverse_order());
         let given = m.clone();

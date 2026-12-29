@@ -96,6 +96,10 @@ impl Object for Thing {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
+    fn asks(&self) -> bool {
+        true
+    }
+
     fn to_jstring(&self) -> jvm::JString {
         self.0.to_string().into()
     }
